@@ -3990,7 +3990,8 @@ pub unsafe fn format_merge(ft: *mut format_tree, from: *mut format_tree) {
     unsafe {
         for fe in rb_foreach(&raw mut (*from).tree).map(NonNull::as_ptr) {
             if !(*fe).value.is_null() {
-                format_add!(ft, &cstr_to_str((*fe).key), "{}", _s((*fe).value));
+                // The value is copied as it is: its bytes that are not UTF-8 stay.
+                format_add_cstr(ft, &cstr_to_str((*fe).key), (*fe).value);
             }
         }
     }

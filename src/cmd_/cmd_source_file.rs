@@ -136,14 +136,15 @@ fn cmd_source_file_done(data: &SourceFileRef, call: FileCall<'_>) {
     };
 
     if call.error != 0 {
-        cmdq_error_id!(item, "{}: {}", strerror_text(call.error), _b(call.path));
+        cmdq_error_bytes_id(
+            item,
+            &[strerror_text(call.error).as_bytes(), b": ", call.path].concat(),
+        );
     } else if !call.buffer.is_empty() {
-        // The name of the file is a text with its bad bytes replaced (as it always was).
-        let path = String::from_utf8_lossy(call.path);
         let target = cmdq_get_target_id(item);
         match load_cfg_from_buffer(
             call.buffer.data(),
-            path.as_bytes(),
+            call.path,
             c,
             Some(after),
             Some(&target),
@@ -283,11 +284,10 @@ fn cmd_source_file_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             continue;
         }
 
-        // The pattern is made of text (a path that is not valid UTF-8 does not match).
         let pattern = if path.first() == Some(&b'/') {
             path.clone()
         } else {
-            format!("{}/{}", _b(&cwd), _b(&path)).into_bytes()
+            [&cwd[..], b"/", &path].concat()
         };
         log_debug!("{}: {}", __func__, _b(&pattern));
 
@@ -303,7 +303,10 @@ fn cmd_source_file_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                     } else {
                         EINVAL
                     };
-                    cmdq_error_id!(item, "{}: {}", strerror_text(error), _b(&path));
+                    cmdq_error_bytes_id(
+                        item,
+                        &[strerror_text(error).as_bytes(), b": ", &path].concat(),
+                    );
                     retval = cmd_retval::CMD_RETURN_ERROR;
                 }
             }

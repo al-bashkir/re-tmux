@@ -135,7 +135,7 @@ fn cfg_queue(
         Some(state) => state.copy(current),
         None => cmdq_state::new(None, None, cmdq_state_flags::empty()),
     };
-    state.add_format("current_file", _b(path));
+    state.add_format_bytes("current_file", path);
     let state = Rc::new(state);
 
     let first = cmdq_new_commands(cmdlist, Some(&state));

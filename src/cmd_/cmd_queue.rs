@@ -457,9 +457,9 @@ impl cmdq_state {
         )
     }
 
-    /// Add a format for the commands to expand.
-    pub fn add_format(&mut self, key: &str, value: impl std::fmt::Display) {
-        self.formats_mut().add(key, value);
+    /// Add a format with a value of bytes (they stay as they are).
+    pub fn add_format_bytes(&mut self, key: &str, value: &[u8]) {
+        self.formats_mut().add_bytes(key, value);
     }
 
     /// Add the formats of a tree that old code holds (adapter for the hooks).
