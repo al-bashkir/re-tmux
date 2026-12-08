@@ -704,7 +704,9 @@ unsafe fn window_customize_build_options(
         let mut loop_ = options_first(oo0);
         while !loop_.is_null() {
             let name = options_name(loop_);
-            if name.starts_with('@') {
+            // A user option with a name that is not UTF-8 gives "": the mode has text names and
+            // leaves it out.
+            if name.is_empty() || name.starts_with('@') {
                 loop_ = options_next(loop_);
                 continue;
             }

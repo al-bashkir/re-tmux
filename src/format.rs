@@ -4108,10 +4108,12 @@ pub(crate) use format_add;
 
 /// Add a key-value pair.
 /// The entry for `key` in the format tree, new or not, with no value.
-unsafe fn format_add_entry(ft: *mut format_tree, key: &str) -> *mut format_entry {
+unsafe fn format_add_entry(ft: *mut format_tree, key: &[u8]) -> *mut format_entry {
     unsafe {
+        let mut key = key.to_vec();
+        key.push(0);
         let fe = Box::leak(Box::new(format_entry {
-            key: xstrdup__(key),
+            key: key.leak().as_mut_ptr(),
             value: null_mut(),
             time: 0,
             cb: None,
@@ -4133,7 +4135,7 @@ unsafe fn format_add_entry(ft: *mut format_tree, key: &str) -> *mut format_entry
 
 pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Arguments) {
     unsafe {
-        let fe = format_add_entry(ft, key);
+        let fe = format_add_entry(ft, key.as_bytes());
 
         let mut value = args.to_string();
         value.push('\0');
@@ -4141,10 +4143,11 @@ pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Argum
     }
 }
 
-/// Add a value that is a C string, so that bytes that are not UTF-8 stay in it.
-pub(crate) unsafe fn format_add_cstr(ft: *mut format_tree, key: &str, value: *const u8) {
+/// Add a value that is a C string, so that bytes that are not UTF-8 stay in it. The key can have
+/// bytes that are not UTF-8 too.
+pub(crate) unsafe fn format_add_cstr(ft: *mut format_tree, key: impl ByteName, value: *const u8) {
     unsafe {
-        let fe = format_add_entry(ft, key);
+        let fe = format_add_entry(ft, key.byte_name());
         (*fe).value = xstrdup(value).as_ptr();
     }
 }
@@ -4377,36 +4380,23 @@ fn format_find(
         let mut found = null_mut();
 
         'found: {
-            let mut o = options_parse_get(GLOBAL_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
+            // The key is bytes: the name of a user option can have bytes that are not UTF-8.
+            let key_bytes = cstr_bytes(key).unwrap_or_default();
+            let mut o = options_parse_get(GLOBAL_OPTIONS, key_bytes, &mut array_key, 0);
             if o.is_null() && !(*ft).wp.is_null() {
-                o = options_parse_get(
-                    (*(*ft).wp).options_ptr(),
-                    &cstr_to_str(key),
-                    &mut array_key,
-                    0,
-                );
+                o = options_parse_get((*(*ft).wp).options_ptr(), key_bytes, &mut array_key, 0);
             }
             if o.is_null() && !(*ft).w.is_null() {
-                o = options_parse_get(
-                    (*(*ft).w).options_ptr(),
-                    &cstr_to_str(key),
-                    &mut array_key,
-                    0,
-                );
+                o = options_parse_get((*(*ft).w).options_ptr(), key_bytes, &mut array_key, 0);
             }
             if o.is_null() {
-                o = options_parse_get(GLOBAL_W_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
+                o = options_parse_get(GLOBAL_W_OPTIONS, key_bytes, &mut array_key, 0);
             }
             if o.is_null() && !(*ft).s.is_null() {
-                o = options_parse_get(
-                    (*(*ft).s).options_ptr(),
-                    &cstr_to_str(key),
-                    &mut array_key,
-                    0,
-                );
+                o = options_parse_get((*(*ft).s).options_ptr(), key_bytes, &mut array_key, 0);
             }
             if o.is_null() {
-                o = options_parse_get(GLOBAL_S_OPTIONS, &cstr_to_str(key), &mut array_key, 0);
+                o = options_parse_get(GLOBAL_S_OPTIONS, key_bytes, &mut array_key, 0);
             }
             if !o.is_null() {
                 found = options_to_string(o, array_key.as_deref(), 1);
@@ -5263,10 +5253,10 @@ unsafe fn format_add_window_neighbour(
 
         let mut o = options_first((*(*wl).window).options_ptr());
         while !o.is_null() {
-            let oname = options_name(o);
-            if oname.starts_with('@') {
+            let oname = options_name_bytes(o);
+            if is_user_option_name(oname) {
                 let oval = options_to_string(o, None, 1);
-                format_add!(nft, &format!("{prefix}_{oname}"), "{}", _s(oval));
+                format_add_cstr(nft, [prefix.as_bytes(), b"_", oname].concat(), oval);
                 free_(oval);
             }
             o = options_next(o);
@@ -5463,7 +5453,8 @@ unsafe fn format_loop_add_option_values(
 ) {
     unsafe {
         let oe = options_table_entry(o);
-        format_add!(nft, "option_name", "{}", options_name(o));
+        let name = CString::new(until_nul(options_name_bytes(o))).unwrap_or_default();
+        format_add_cstr(nft, "option_name", name.as_ptr().cast());
         format_add_cstr(nft, "option_value", value);
         format_add!(
             nft,
@@ -5489,7 +5480,7 @@ unsafe fn format_loop_add_option(
             es,
             c!("format_loop_options"),
             "option loop: {}",
-            options_name(o)
+            _b(options_name_bytes(o))
         );
         let is_array = options_is_array(o) as i32;
         format_loop_expand(es, fmt, buffer, |nft| {
@@ -5531,7 +5522,7 @@ unsafe fn format_loop_add_array_item(
             es,
             c!("format_loop_options"),
             "option loop: {}[{}]",
-            options_name(o),
+            _b(options_name_bytes(o)),
             array_key
         );
         format_loop_expand(es, fmt, buffer, |nft| {

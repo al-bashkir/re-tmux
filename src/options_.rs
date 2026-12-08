@@ -1187,7 +1187,7 @@ pub fn options_find_with_key(
 /// `oo` points to valid options.
 pub unsafe fn options_parse_get(
     oo: *mut options,
-    s: &str,
+    s: impl ByteName,
     array_key: &mut Option<String>,
     only: i32,
 ) -> *mut options_entry {

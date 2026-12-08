@@ -119,8 +119,7 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let argument =
         format_single_from_target_bytes(item, args.string(0).map_or(&[][..], CStr::to_bytes));
 
-    let (name, array_key) = match options_match_name(String::from_utf8_lossy(&argument).as_bytes())
-    {
+    let (name, array_key) = match options_match_name(&argument) {
         Ok(found) => found,
         Err(why) => {
             if args.has(b'q') {

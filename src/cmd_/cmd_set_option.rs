@@ -124,7 +124,7 @@ fn cmd_set_hook_event_exec(args: &args, item: CmdqItemId) -> cmd_retval {
     if let Some(wp) = target.wp.filter(|&wp| !pane_ptr_any(wp).is_null()) {
         event_payload_set_pane_id(&mut ep, "pane", wp);
     }
-    events_fire(&String::from_utf8_lossy(&argument), ep);
+    events_fire(&argument, ep);
     cmd_retval::CMD_RETURN_NORMAL
 }
 
@@ -233,13 +233,12 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     // If set-hook -R, fire the hook straight away.
     if hook && args.has(b'R') {
-        hooks_run(item, &String::from_utf8_lossy(&argument));
+        hooks_run(item, &argument);
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
     // Parse option name and array key.
-    let (name, array_key) = match options_match_name(String::from_utf8_lossy(&argument).as_bytes())
-    {
+    let (name, array_key) = match options_match_name(&argument) {
         Ok(found) => found,
         Err(why) => {
             if args.has(b'q') {
