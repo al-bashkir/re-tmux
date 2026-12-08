@@ -217,8 +217,13 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             let oe = options_search("pane-border-lines").unwrap();
             match options_find_choice(oe, value) {
                 Ok(choice) => pane_lines::try_from(choice).unwrap_or_default(),
-                Err(cause) => {
-                    cmdq_error_id!(item, "pane-border-lines {}", cause.to_string_lossy());
+                Err(_) => {
+                    // The only cause is an unknown value. The text of the cause has the marker
+                    // for a byte that is not UTF-8, so the text is made from the bytes of the value.
+                    cmdq_error_bytes_id(
+                        item,
+                        &[b"pane-border-lines unknown value: ", value].concat(),
+                    );
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             }
