@@ -83,8 +83,7 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         None => {
             // tmux 3.8 reads a null pointer here when the command is empty (confirm-before ''),
             // and the server stops: this does too, on purpose.
-            // SAFETY: `cmdlist` is a live list (this function holds a reference).
-            let first = unsafe { cmd_list_first(Rc::as_ptr(&cmdlist).cast_mut()).as_ref() }.expect(
+            let first = cmdlist.cmds.first().expect(
                 "confirm-before with an empty command (tmux 3.8 reads a null pointer here)",
             );
             format!(

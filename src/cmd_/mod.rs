@@ -805,17 +805,6 @@ pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8)
     new_cmdlist
 }
 
-/// The first command of a list, or null (adapter for confirm-before).
-pub unsafe fn cmd_list_first(cmdlist: *mut cmd_list) -> *mut cmd {
-    // SAFETY: the caller gives a live shared list.
-    unsafe {
-        (*cmdlist)
-            .cmds
-            .first()
-            .map_or(null_mut(), |cmd| std::ptr::from_ref(cmd).cast_mut())
-    }
-}
-
 /// Whether every command of the list has one of the flags (adapter for the callers that hold
 /// `*mut cmd_list`).
 pub unsafe fn cmd_list_all_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool {
