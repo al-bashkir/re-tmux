@@ -67,7 +67,7 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
 
     let prompt = match args.flag_values(b'p').last().and_then(args_value::as_bytes) {
-        Some(prompt) => format!("{} ", _b(prompt)),
+        Some(prompt) => [prompt, b" "].concat(),
         None => {
             // tmux 3.8 reads a null pointer here when the command is empty (confirm-before ''),
             // and the server stops: this does too, on purpose.
@@ -78,9 +78,9 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 "Confirm '{}'? ({}/n) ",
                 first.entry.name, confirm_key as char
             )
+            .into_bytes()
         }
     };
-    let prompt = CString::new(prompt).unwrap_or_default();
 
     let handler = Rc::new(cmd_confirm_before_data {
         item: wait.then_some(item),
@@ -91,7 +91,7 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     status_prompt_set(
         tc,
         Some(target),
-        prompt.as_bytes(),
+        &prompt,
         b"",
         handler,
         prompt_flags::PROMPT_SINGLE,

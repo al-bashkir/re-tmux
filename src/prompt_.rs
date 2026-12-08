@@ -1576,11 +1576,10 @@ fn prompt_format_tree(pr: &prompt) -> FormatTree {
 }
 
 /// Expand prompt string using the current input.
-fn prompt_expand1(pr: &prompt, ft: &mut FormatTree) -> String {
+fn prompt_expand1(pr: &prompt, ft: &mut FormatTree) -> Vec<u8> {
     let prompt = ft.expand_time(pr.string.to_bytes());
-    ft.add("message", _b(&prompt));
-    let expanded = ft.expand_time(pr.message_format.to_bytes());
-    String::from_utf8_lossy(&expanded).into_owned()
+    ft.add_bytes("message", &prompt);
+    ft.expand_time(pr.message_format.to_bytes())
 }
 
 /// Get the effective message style for the current prompt.
@@ -1616,7 +1615,7 @@ struct prompt_layout {
 
 /// Work out where the editable prompt content appears: the layout, the expanded label and the
 /// effective style.
-fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, String, style) {
+fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, Vec<u8>, style) {
     let mut pl = prompt_layout::default();
 
     let mut ft = prompt_format_tree(p);
@@ -1628,7 +1627,7 @@ fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, String, style)
         return (pl, expanded, sy);
     }
 
-    pl.label_width = format_width(expanded.as_bytes()).min(aw);
+    pl.label_width = format_width(&expanded).min(aw);
 
     let pcursor = buffer_width(&p.buffer, p.index);
     let mut pwidth = buffer_width(&p.buffer, p.buffer.len());
@@ -1736,14 +1735,7 @@ pub unsafe fn prompt_draw_id(id: PromptId, pd: &mut prompt_draw_data) {
         if pl.content_width != 0 {
             screen_write_cursormove(ctx, pl.content_x as i32, py as i32, 0);
             if pl.label_width != 0 {
-                format_draw(
-                    ctx,
-                    &raw const gc,
-                    pl.label_width,
-                    expanded.as_bytes(),
-                    null_mut(),
-                    0,
-                );
+                format_draw(ctx, &raw const gc, pl.label_width, &expanded, null_mut(), 0);
             }
 
             screen_write_cursormove(ctx, pl.input_x as i32, py as i32, 0);

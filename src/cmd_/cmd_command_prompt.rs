@@ -100,7 +100,7 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let state = args_command_state::new(self_, item, 0, Some(b"%1"), wait, args.has(b'F'));
     let prompts: Vec<u8> = match args.flag_values(b'p').last().and_then(args_value::as_bytes) {
         Some(prompts) => prompts.to_vec(),
-        None if count != 0 => format!("({})", _b(&state.command_name())).into_bytes(),
+        None if count != 0 => [b"(", state.command_name().as_slice(), b")"].concat(),
         None => {
             space = false;
             b":".to_vec()
@@ -128,7 +128,7 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let mut inputs = inputs.map(|inputs| inputs.split(|&b| b == b','));
         for prompt in prompts.split(|&b| b == b',') {
             let prompt = if space {
-                until_nul(format!("{} ", _b(prompt)).as_bytes()).to_vec()
+                until_nul(&[prompt, b" "].concat()).to_vec()
             } else {
                 until_nul(prompt).to_vec()
             };
