@@ -12,6 +12,9 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use crate::compat::HOST_NAME_MAX;
 use crate::libc::{
@@ -161,14 +164,43 @@ pub enum format_type {
     FORMAT_TYPE_PANE,
 }
 
-// Entry in format tree.
-#[repr(C)]
+/// Entry in format tree. The key is the key of the map. The value has no value until it is set
+/// or a function gives it: a value is set with get then set, so that a function that reads the
+/// tree again cannot find the cell in use. Like a C string, a value ends at its first NUL byte.
 pub struct format_entry {
-    pub key: *mut u8,
-    pub value: *mut u8,
+    pub value: OnceCell<Vec<u8>>,
     pub time: time_t,
     pub cb: Option<format_cb>,
-    pub entry: rb_entry<format_entry>,
+}
+
+impl format_entry {
+    /// An entry that has a value (it ends at its first NUL byte).
+    fn from_vec(mut value: Vec<u8>) -> Self {
+        value.truncate(until_nul(&value).len());
+        Self {
+            value: OnceCell::from(value),
+            time: 0,
+            cb: None,
+        }
+    }
+
+    /// An entry for a time.
+    fn from_time(time: time_t) -> Self {
+        Self {
+            value: OnceCell::new(),
+            time,
+            cb: None,
+        }
+    }
+
+    /// An entry for a function.
+    fn from_cb(cb: format_cb) -> Self {
+        Self {
+            value: OnceCell::new(),
+            time: 0,
+            cb: Some(cb),
+        }
+    }
 }
 
 #[repr(C)]
@@ -189,16 +221,9 @@ pub struct format_tree {
 
     pub m: mouse_event,
 
-    pub tree: format_entry_tree,
+    /// The entries by key. The order of the keys is the order of `strcmp` (`format_each`).
+    pub tree: BTreeMap<Vec<u8>, format_entry>,
 }
-pub type format_entry_tree = rb_head<format_entry>;
-RB_GENERATE!(
-    format_entry_tree,
-    format_entry,
-    entry,
-    discr_entry,
-    format_entry_cmp
-);
 
 /// Format expand state.
 #[repr(C)]
@@ -220,11 +245,6 @@ pub struct format_modifier {
 
     pub argv: *mut *mut u8,
     pub argc: i32,
-}
-
-/// Format entry tree comparison function.
-fn format_entry_cmp(fe1: &format_entry, fe2: &format_entry) -> cmp::Ordering {
-    unsafe { i32_to_ordering(strcmp(fe1.key, fe2.key)) }
 }
 
 /// Single-character uppercase aliases.
@@ -3716,6 +3736,18 @@ pub enum format_table_type {
 }
 
 impl format_table_type {
+    /// The value as bytes, up to the first NUL byte, for the value of a key of a format tree.
+    /// None and a time have no text.
+    fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = match self {
+            format_table_type::None | format_table_type::Time(_) => Vec::new(),
+            format_table_type::String(cow) => cow.into_owned().into_bytes(),
+            format_table_type::Bytes(bytes) => bytes,
+        };
+        bytes.truncate(until_nul(&bytes).len());
+        bytes
+    }
+
     /// The value as a C string for the format tree. A time has no text.
     fn into_c_string(self) -> *mut u8 {
         match self {
@@ -4029,10 +4061,15 @@ pub unsafe fn format_table_get(key: *const u8) -> Option<&'static format_table_e
 
 pub unsafe fn format_merge(ft: *mut format_tree, from: *mut format_tree) {
     unsafe {
-        for fe in rb_foreach(&raw mut (*from).tree).map(NonNull::as_ptr) {
-            if !(*fe).value.is_null() {
-                // The value is copied as it is: its bytes that are not UTF-8 stay.
-                format_add_cstr(ft, &cstr_to_str((*fe).key), (*fe).value);
+        if ft == from {
+            return;
+        }
+        // Only the keys that have a value now: not a time, and not a function that has not run.
+        for (key, fe) in &(*from).tree {
+            if let Some(value) = fe.value.get() {
+                (*ft)
+                    .tree
+                    .insert(key.clone(), format_entry::from_vec(value.clone()));
             }
         }
     }
@@ -4059,8 +4096,21 @@ pub unsafe fn format_create(
     flags: format_flags,
 ) -> *mut format_tree {
     unsafe {
-        let ft = xcalloc1::<format_tree>() as *mut format_tree;
-        rb_init(&raw mut (*ft).tree);
+        let ft = Box::into_raw(Box::new(format_tree {
+            type_: format_type::FORMAT_TYPE_UNKNOWN,
+            c: null_mut(),
+            s: null_mut(),
+            wl: null_mut(),
+            w: null_mut(),
+            wp: null_mut(),
+            pb: null_mut(),
+            item: null_mut(),
+            client: null_mut(),
+            flags: format_flags::empty(),
+            tag: 0,
+            m: mouse_event::default(),
+            tree: BTreeMap::new(),
+        }));
 
         if !c.is_null() {
             (*ft).client = c;
@@ -4080,17 +4130,13 @@ pub unsafe fn format_create(
 
 pub unsafe fn format_free(ft: *mut format_tree) {
     unsafe {
-        for fe in rb_foreach(&raw mut (*ft).tree).map(NonNull::as_ptr) {
-            rb_remove(&raw mut (*ft).tree, fe);
-            free_((*fe).value);
-            free_((*fe).key);
-            free_(fe);
-        }
+        // SAFETY: the caller gives a tree from `format_create`, which is a box.
+        let mut ft = Box::from_raw(ft);
+        ft.tree.clear();
 
-        if !(*ft).client.is_null() {
-            server_client_unref((*ft).client);
+        if !ft.client.is_null() {
+            server_client_unref(ft.client);
         }
-        free(ft as *mut c_void);
     }
 }
 
@@ -4124,18 +4170,50 @@ pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])
             }
         }
 
-        for fe in rb_foreach(&raw mut (*ft).tree).map(NonNull::as_ptr) {
-            let key = cstr_bytes((*fe).key).unwrap_or_default();
-            if (*fe).time != 0 {
-                cb(key, (*fe).time.to_string().as_bytes());
+        // Each step looks for the key after the last one, so a function or a callback that adds
+        // keys cannot leave the walk on an entry that is gone (C: RB_FOREACH).
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let from = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            let Some((key, fe)) = (*ft)
+                .tree
+                .range::<[u8], _>((from, Bound::<&[u8]>::Unbounded))
+                .next()
+            else {
+                break;
+            };
+            let key = key.clone();
+            let (time, fe_cb, value) = (fe.time, fe.cb, fe.value.get().cloned());
+            if time != 0 {
+                cb(&key, time.to_string().as_bytes());
             } else {
-                if let Some(fe_cb) = (*fe).cb
-                    && (*fe).value.is_null()
-                {
-                    (*fe).value = fe_cb(ft).into_c_string();
-                }
-                cb(key, cstr_bytes((*fe).value).unwrap_or_default());
+                let value = match (value, fe_cb) {
+                    (Some(value), _) => value,
+                    (None, Some(fe_cb)) => format_entry_value(ft, &key, fe_cb(ft)),
+                    (None, None) => Vec::new(),
+                };
+                cb(&key, &value);
             }
+            after = Some(key);
+        }
+    }
+}
+
+/// Keep the value that a function gave for a key, unless the value was set while the function
+/// ran (get then set: the first value stays), and give the value of the key.
+unsafe fn format_entry_value(
+    ft: *mut format_tree,
+    key: &[u8],
+    value: format_table_type,
+) -> Vec<u8> {
+    unsafe {
+        match (*ft).tree.get(key) {
+            Some(fe) => {
+                // The cell is not in use now, and `set` fails if it has a value.
+                _ = fe.value.set(value.into_bytes());
+                fe.value.get().cloned().unwrap_or_default()
+            }
+            None => value.into_bytes(),
         }
     }
 }
@@ -4147,42 +4225,19 @@ macro_rules! format_add {
 }
 pub(crate) use format_add;
 
-/// Add a key-value pair.
-/// The entry for `key` in the format tree, new or not, with no value.
-unsafe fn format_add_entry(ft: *mut format_tree, key: &[u8]) -> *mut format_entry {
+/// Put an entry in the tree. A key that is there takes the new entry, as in C. The key ends at its
+/// first NUL byte.
+unsafe fn format_set_entry(ft: *mut format_tree, key: &[u8], fe: format_entry) {
     unsafe {
-        let mut key = key.to_vec();
-        key.push(0);
-        let fe = Box::leak(Box::new(format_entry {
-            key: key.leak().as_mut_ptr(),
-            value: null_mut(),
-            time: 0,
-            cb: None,
-            entry: zeroed(),
-        })) as *mut format_entry;
-
-        match rb_insert(&raw mut (*ft).tree, fe) {
-            fe_now if !fe_now.is_null() => {
-                free_((*fe).key);
-                free_(fe);
-                free_((*fe_now).value);
-                (*fe_now).value = null_mut();
-                (*fe_now).time = 0;
-                (*fe_now).cb = None;
-                fe_now
-            }
-            _ => fe,
-        }
+        (*ft).tree.insert(until_nul(key).to_vec(), fe);
     }
 }
 
+/// Add a key-value pair.
 pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Arguments) {
     unsafe {
-        let fe = format_add_entry(ft, key.as_bytes());
-
-        let mut value = args.to_string();
-        value.push('\0');
-        (*fe).value = value.leak().as_mut_ptr().cast();
+        let value = args.to_string().into_bytes();
+        format_set_entry(ft, key.as_bytes(), format_entry::from_vec(value));
     }
 }
 
@@ -4190,56 +4245,24 @@ pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Argum
 /// bytes that are not UTF-8 too.
 pub(crate) unsafe fn format_add_cstr(ft: *mut format_tree, key: impl ByteName, value: *const u8) {
     unsafe {
-        let fe = format_add_entry(ft, key.byte_name());
-        (*fe).value = xstrdup(value).as_ptr();
+        let value = CStr::from_ptr(value.cast()).to_bytes().to_vec();
+        format_set_entry(ft, key.byte_name(), format_entry::from_vec(value));
     }
 }
 
 /// Add a key and time.
 pub unsafe fn format_add_tv(ft: *mut format_tree, key: *const u8, tv: *const timeval) {
     unsafe {
-        let fe = Box::leak(Box::new(format_entry {
-            key: xstrdup(key).as_ptr(),
-            value: null_mut(),
-            time: (*tv).tv_sec,
-            cb: None,
-            entry: zeroed(),
-        })) as *mut format_entry;
-
-        // A key that is there takes the new time, as in C.
-        let fe_now = rb_insert(&raw mut (*ft).tree, fe);
-        if !fe_now.is_null() {
-            free_((*fe).key);
-            free_(fe);
-            free_((*fe_now).value);
-            (*fe_now).value = null_mut();
-            (*fe_now).time = (*tv).tv_sec;
-            (*fe_now).cb = None;
-        }
+        let key = CStr::from_ptr(key.cast()).to_bytes();
+        format_set_entry(ft, key, format_entry::from_time((*tv).tv_sec));
     }
 }
 
 /// Add a key and function.
 pub unsafe fn format_add_cb(ft: *mut format_tree, key: *const u8, cb: format_cb) {
     unsafe {
-        let fe = Box::leak(Box::new(format_entry {
-            key: xstrdup(key).as_ptr(),
-            value: null_mut(),
-            time: 0,
-            cb: Some(cb),
-            entry: zeroed(),
-        })) as *mut format_entry;
-
-        // A key that is there takes the new function, as in C.
-        let fe_now = rb_insert(&raw mut (*ft).tree, fe);
-        if !fe_now.is_null() {
-            free_((*fe).key);
-            free_(fe);
-            free_((*fe_now).value);
-            (*fe_now).value = null_mut();
-            (*fe_now).time = 0;
-            (*fe_now).cb = Some(cb);
-        }
+        let key = CStr::from_ptr(key.cast()).to_bytes();
+        format_set_entry(ft, key, format_entry::from_cb(cb));
     }
 }
 
@@ -4423,7 +4446,6 @@ fn format_find(
     unsafe {
         let mut s = MaybeUninit::<[u8; 512]>::uninit();
         let s = s.as_mut_ptr() as *mut u8;
-        let mut fe_find = MaybeUninit::<format_entry>::uninit();
 
         const SIZEOF_S: usize = 512;
         let mut t: time_t = 0;
@@ -4465,19 +4487,21 @@ fn format_find(
                 break 'found;
             }
 
-            (*fe_find.as_mut_ptr()).key = key.cast_mut(); // TODO: check if this is correct casting away const
-            let fe = rb_find(&raw mut (*ft).tree, fe_find.as_mut_ptr());
-            if !fe.is_null() {
-                if (*fe).time != 0 {
-                    t = (*fe).time;
+            // The function runs with no borrow of the tree: it can read the tree again.
+            let fe = (*ft)
+                .tree
+                .get(key_bytes)
+                .map(|fe| (fe.time, fe.cb, fe.value.get().is_some()));
+            if let Some((time, cb, has_value)) = fe {
+                if time != 0 {
+                    t = time;
                     break 'found;
                 }
-                if let Some(cb) = (*fe).cb
-                    && (*fe).value.is_null()
-                {
-                    (*fe).value = cb(ft).into_c_string();
+                if !has_value && let Some(cb) = cb {
+                    format_entry_value(ft, key_bytes, cb(ft));
                 }
-                found = xstrdup((*fe).value).as_ptr();
+                let value = (*ft).tree.get(key_bytes).and_then(|fe| fe.value.get());
+                found = xstrdup_bytes(value.map_or(&[][..], Vec::as_slice)).as_ptr();
                 break 'found;
             }
 
