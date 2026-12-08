@@ -19,7 +19,7 @@ use crate::libc::{
     FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, free, gethostname, gettimeofday, ioctl,
     regcomp, regex_t, regexec, regfree, winsize,
 };
-use crate::options_::{options_create, options_get_number___};
+use crate::options_::{options_create, options_get_number___, options_set_parent};
 #[cfg(feature = "utempter")]
 use crate::utempter::utempter_remove_record;
 use crate::*;
@@ -1013,10 +1013,21 @@ pub(crate) unsafe fn window_fire_pane_moved(
     new_w: *mut window,
     new_idx: i32,
 ) {
-    let mut ep = event_payload_create();
     // SAFETY: the caller gives a valid pane and valid windows.
     let (pane, new_window, old_window) =
         unsafe { (pane_id_of(wp), window_id_of(new_w), window_id_of(old_w)) };
+    window_fire_pane_moved_id(pane, old_window, old_idx, new_window, new_idx);
+}
+
+/// Fire the event for a pane that moved to another window, with the old and new window and index.
+pub fn window_fire_pane_moved_id(
+    pane: PaneId,
+    old_window: WindowId,
+    old_idx: i32,
+    new_window: WindowId,
+    new_idx: i32,
+) {
+    let mut ep = event_payload_create();
 
     events_set_target_pane(&mut ep, pane);
     event_payload_set_pane_id(&mut ep, "pane", pane);
@@ -1250,6 +1261,41 @@ pub fn window_pane_link_window_id(wp: PaneId, w: Option<WindowId>) {
         st.panes.with_mut_any(wp, |p| {
             p.window_id = w;
             p.window = ptr;
+        })
+    });
+}
+
+/// Make the options of a window the parent of the options of a pane (adapter for the options code,
+/// which links by pointer). Nothing happens if the pane has no options or the window is gone.
+pub fn window_pane_set_options_parent_id(wp: PaneId, w: WindowId) {
+    let parent = window_ptr_any(w);
+    if parent.is_null() {
+        return;
+    }
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            let Some(oo) = p.options.as_mut() else {
+                return;
+            };
+            // SAFETY: the table gave the pointer of a live or closed window just now. The options of
+            // a window stay valid as long as the pane is in the window (the pane code sets the
+            // parent again when the pane moves), as in C.
+            unsafe {
+                let parent = (*parent).options_ptr();
+                options_set_parent(oo.get_mut(), parent);
+            }
+        })
+    });
+}
+
+/// Take the palette of a pane from its options (adapter for the colour code, which reads the
+/// options by pointer).
+pub fn window_pane_palette_from_options_id(wp: PaneId) {
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            let oo = p.options_ptr();
+            // SAFETY: the options of the pane are valid while the pane is in the table.
+            unsafe { colour_palette_from_option(Some(&mut p.palette), oo) };
         })
     });
 }
@@ -4537,6 +4583,10 @@ pub unsafe fn window_pane_first(w: *mut window) -> *mut window_pane {
 ///
 /// # Safety
 /// `w` points to a live or closed window.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the unit tests of the pane lists use it")
+)]
 pub unsafe fn window_pane_last(w: *mut window) -> *mut window_pane {
     // SAFETY: the caller gives a valid window.
     pane_list_last(unsafe { window_id_of(w) }, PaneList::Panes).map_or(null_mut(), item_ptr)
@@ -4547,6 +4597,10 @@ pub unsafe fn window_pane_last(w: *mut window) -> *mut window_pane {
 ///
 /// # Safety
 /// `w` points to a live or closed window and `wp` to a live or closed pane.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the unit tests of the pane lists use it")
+)]
 pub unsafe fn window_pane_next(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
     if wp.is_null() {
         return null_mut();
@@ -4561,6 +4615,10 @@ pub unsafe fn window_pane_next(w: *mut window, wp: *mut window_pane) -> *mut win
 ///
 /// # Safety
 /// `w` points to a live or closed window and `wp` to a live or closed pane.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the unit tests of the pane lists use it")
+)]
 pub unsafe fn window_pane_prev(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
     if wp.is_null() {
         return null_mut();
@@ -4651,22 +4709,6 @@ pub unsafe fn window_pane_list_remove(w: *mut window, list: PaneList, wp: *mut w
     pane_list_remove(w, list, wp);
 }
 
-/// Put `new` in the place of `old` in a list of a window (adapter for the old code that has
-/// pointers).
-///
-/// # Safety
-/// `w` points to a live or closed window, `old` and `new` to live or closed panes.
-pub unsafe fn window_pane_list_replace(
-    w: *mut window,
-    list: PaneList,
-    old: *mut window_pane,
-    new: *mut window_pane,
-) {
-    // SAFETY: the caller gives a valid window and panes.
-    let (w, old, new) = unsafe { (window_id_of(w), pane_id_of(old), pane_id_of(new)) };
-    pane_list_replace(w, list, old, new);
-}
-
 /// The position before a pane, for `window_pane_list_insert` (adapter for the old code that has
 /// pointers).
 ///
@@ -4724,6 +4766,10 @@ pub fn window_pane_stack_remove_id(w: WindowId, wp: PaneId) {
 ///
 /// # Safety
 /// `w` points to a live window, and `wp` is null or points to a live pane.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the unit tests of the pane lists use it")
+)]
 pub unsafe fn window_pane_stack_remove(w: *mut window, wp: *mut window_pane) {
     // SAFETY: the caller gives a valid window, and a valid pane if `wp` is not null.
     unsafe {

@@ -141,9 +141,10 @@ fn cmd_new_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         flags |= SPAWN_KILL;
     }
 
-    let mut spec = NewWindow {
+    let mut spec = WindowSpec {
         item,
         s,
+        wl: None,
         tc,
         name: wname.as_deref().map(str::as_bytes),
         argv: args.to_vector(),
@@ -152,7 +153,7 @@ fn cmd_new_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cwd: args.flag_values(b'c').last().map(args_value::as_string),
         flags,
     };
-    let new_wl = match spawn_new_window(&mut spec) {
+    let new_wl = match spawn_window_spec(&mut spec) {
         Ok(new_wl) => new_wl,
         Err(cause) => {
             cmdq_error_id!(item, "create window failed: {}", cause);

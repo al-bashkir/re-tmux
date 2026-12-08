@@ -187,10 +187,13 @@ pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut 
     }
 }
 
-/// What a command gives to make a window.
-pub struct NewWindow<'a> {
+/// What a command gives to make a window, or to respawn the first pane of one (`wl` and the
+/// `SPAWN_RESPAWN` flag).
+pub struct WindowSpec<'a> {
     pub item: CmdqItemId,
     pub s: SessionId,
+    /// The winlink of the window to respawn, none for a new window.
+    pub wl: Option<WinlinkId>,
     pub tc: Option<ClientId>,
     /// The name of the window: checked, expanded and cleaned by the command.
     pub name: Option<&'a [u8]>,
@@ -201,9 +204,9 @@ pub struct NewWindow<'a> {
     pub flags: spawn_flags,
 }
 
-/// Make a window in a session (`spawn_window` for the commands that have IDs and Rust values).
-/// An error is the text that the user sees.
-pub fn spawn_new_window(spec: &mut NewWindow) -> Result<WinlinkId, String> {
+/// Make a window in a session, or respawn one (`spawn_window` for the commands that have IDs and
+/// Rust values). An error is the text that the user sees.
+pub fn spawn_window_spec(spec: &mut WindowSpec) -> Result<WinlinkId, String> {
     let name = spec
         .name
         .map(|name| CString::new(until_nul(name)).unwrap_or_default());
@@ -216,7 +219,7 @@ pub fn spawn_new_window(spec: &mut NewWindow) -> Result<WinlinkId, String> {
     let mut sc = spawn_context {
         item: cmdq_item_ptr(spec.item),
         s: session_ptr_any(spec.s),
-        wl: null_mut(),
+        wl: spec.wl.map_or(null_mut(), winlink_ptr),
         tc: spec.tc.map_or(null_mut(), client_ptr_any),
         wp0: null_mut(),
         lc: None,
@@ -237,8 +240,8 @@ pub fn spawn_new_window(spec: &mut NewWindow) -> Result<WinlinkId, String> {
         return Err(String::new());
     }
     // SAFETY: the context is valid: the session is the pointer of a session in its table (checked
-    // above), the item and the client are null or pointers of objects in their tables, and the
-    // name, the arguments, the environment and the directory live until this call ends.
+    // above), the winlink, the item and the client are null or pointers of objects in their tables,
+    // and the name, the arguments, the environment and the directory live until this call ends.
     unsafe {
         let mut g = Spawn::read(&sc);
         spawn_window_graph(&mut sc, &mut g)
@@ -430,6 +433,65 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
             unsafe { *cause = format_nul!("{}", text) };
             null_mut()
         }
+    }
+}
+
+/// What a command gives to make a pane in a window, or to respawn one (the `SPAWN_RESPAWN` flag).
+pub struct PaneSpec<'a> {
+    pub item: CmdqItemId,
+    pub s: SessionId,
+    pub wl: WinlinkId,
+    /// The pane to split, or to respawn.
+    pub wp0: Option<PaneId>,
+    /// The layout cell of the new pane.
+    pub cell: Option<LayoutCellId>,
+    pub argv: Vec<&'a CStr>,
+    pub environ: Environ,
+    pub cwd: Option<&'a CStr>,
+    pub flags: spawn_flags,
+}
+
+/// Make a pane in a window, or respawn one (`spawn_pane` for the commands that have IDs and Rust
+/// values). An error is the text that the user sees.
+pub fn spawn_pane_spec(spec: &mut PaneSpec) -> Result<PaneId, String> {
+    // The context only reads the arguments (the pane copies them).
+    let mut argv: Vec<*mut u8> = spec
+        .argv
+        .iter()
+        .map(|arg| arg.as_ptr().cast_mut().cast())
+        .collect();
+    let mut sc = spawn_context {
+        item: cmdq_item_ptr(spec.item),
+        s: session_ptr_any(spec.s),
+        wl: winlink_ptr(spec.wl),
+        tc: null_mut(),
+        wp0: spec.wp0.map_or(null_mut(), pane_ptr_any),
+        lc: None,
+        name: null(),
+        argc: argv.len() as i32,
+        argv: if argv.is_empty() {
+            null_mut()
+        } else {
+            argv.as_mut_ptr()
+        },
+        environ: &raw mut spec.environ,
+        idx: -1,
+        cwd: spec.cwd.map_or(null(), |cwd| cwd.as_ptr().cast()),
+        flags: spec.flags,
+    };
+    if let Some(cell) = spec.cell {
+        sc.set_cell(cell);
+    }
+    if sc.s.is_null() || sc.wl.is_null() {
+        // The session or the winlink is gone: C would use the pointer that it freed.
+        return Err(String::new());
+    }
+    // SAFETY: the context is valid: the session and the winlink are pointers of objects in their
+    // tables (checked above), the item and the first pane are null or pointers of objects in their
+    // tables, and the arguments, the environment and the directory live until this call ends.
+    unsafe {
+        let g = Spawn::read(&sc);
+        spawn_pane_graph(&mut sc, &g)
     }
 }
 
