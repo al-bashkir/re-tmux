@@ -94,9 +94,8 @@ unsafe fn spawn_log(from: &str, sc: *const spawn_context, g: &Spawn) {
 fn spawn_fire_pane_created(g: &Spawn, wp: PaneId) {
     let mut ep = event_payload_create();
 
-    if let Some(wl) = g.wl.map(winlink_ptr).filter(|wl| !wl.is_null()) {
-        // SAFETY: the table gave the winlink just now, and it is in a session.
-        unsafe { events_set_target_winlink_pane(&mut ep, wl, wp) };
+    if let Some(wl) = g.wl.filter(|&wl| winlink_idx(wl).is_some()) {
+        events_set_target_winlink_pane(&mut ep, wl, wp);
     }
     event_payload_set_session_id(&mut ep, "session", g.s);
     events_set_window_of_pane(&mut ep, "window", wp);
