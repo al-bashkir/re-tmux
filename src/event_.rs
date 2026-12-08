@@ -133,6 +133,15 @@ impl Timer {
         unsafe { event_add(ev.as_ptr(), tv.map_or(std::ptr::null(), std::ptr::from_ref)) }
     }
 
+    /// Make the callback run at the next pass of the loop with `res` as its events, without a
+    /// delay (`event_active`). Nothing happens if `set` was not called.
+    pub fn active(&self, res: c_int, ncalls: c_short) {
+        if let Some(ev) = self.ev {
+            // SAFETY: `ev` is the event of this timer, valid until the drop.
+            unsafe { event_active(ev.as_ptr(), res, ncalls) };
+        }
+    }
+
     /// Delete the timer if it was set (`evtimer_del`).
     pub fn del(&self) {
         if self.initialized()

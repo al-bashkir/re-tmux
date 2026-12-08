@@ -650,7 +650,6 @@ pub fn job_status_id(id: JobId) -> i32 {
 
 /// A copy of what the job has written that nobody read yet (the input of its buffered event), or
 /// nothing if the job is gone. The buffer is not changed.
-#[expect(dead_code, reason = "no command uses it yet")]
 pub fn job_output_id(id: JobId) -> Vec<u8> {
     let event = with_state(|s| s.jobs.with(id, |job| job.event)).unwrap_or(null_mut());
     if event.is_null() {

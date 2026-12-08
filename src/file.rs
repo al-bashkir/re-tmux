@@ -277,10 +277,18 @@ unsafe fn client_owner(c: *mut client) -> Option<ClientId> {
 
 /// The working directory of the commands of client `c` (of no client: of the server).
 pub fn file_cwd_id(c: Option<ClientId>) -> Vec<u8> {
+    client_cwd_id(c, None)
+}
+
+/// The working directory of the commands of client `c` for session `s`
+/// (`server_client_get_cwd`).
+pub fn client_cwd_id(c: Option<ClientId>, s: Option<SessionId>) -> Vec<u8> {
     let c = c.map_or(null_mut(), client_ptr_any);
-    // SAFETY: `c` is null or a client entry that lives until it is freed. The working directory
-    // is a NUL-terminated string that lives as long as the client or its session.
-    let cwd = unsafe { CStr::from_ptr(server_client_get_cwd(c, null_mut()).cast()) };
+    let s = s.map_or(null_mut(), session_ptr_any);
+    // SAFETY: `c` and `s` are null or the entries of a client and a session that live until they
+    // are freed. The working directory is a NUL-terminated string that lives as long as the
+    // client or its session.
+    let cwd = unsafe { CStr::from_ptr(server_client_get_cwd(c, s).cast()) };
     cwd.to_bytes().to_vec()
 }
 

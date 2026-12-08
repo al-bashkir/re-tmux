@@ -661,7 +661,9 @@ pub unsafe fn args_escape(s: *const u8) -> *mut u8 {
     unsafe { xstrdup_bytes(&args_escape_bytes(CStr::from_ptr(s.cast()).to_bytes())).as_ptr() }
 }
 
-/// Make a command now.
+/// Make a command now (adapter for the callers that hold raw pointers; see
+/// `args_command_state::make_now`). The list has one reference that the caller gives back with
+/// `cmd_list_free`, and the pointer is null after an error.
 pub unsafe fn args_make_commands_now(
     self_: *mut cmd,
     item: *mut cmdq_item,
@@ -669,20 +671,15 @@ pub unsafe fn args_make_commands_now(
     expand: bool,
 ) -> *mut cmd_list {
     // SAFETY: the caller gives a valid command and a valid queue item.
-    unsafe {
-        let mut error = null_mut();
-        let state = args_make_commands_prepare(self_, item, idx, null_mut(), false, expand);
-        let cmdlist = args_make_commands(state, 0, null_mut(), &raw mut error);
-        if cmdlist.is_null() {
-            cmdq_error_bytes(item, CStr::from_ptr(error.cast()).to_bytes());
-            free_(error);
-        }
-        args_make_commands_free(state);
-        cmdlist
+    let (self_, item) = unsafe { (&*self_, cmdq_item_id_of(item)) };
+    match args_command_state::make_now(self_, item, idx, expand) {
+        Some(cmdlist) => Rc::into_raw(cmdlist).cast_mut(),
+        None => null_mut(),
     }
 }
 
-/// Save bits to make a command later.
+/// Save bits to make a command later (adapter for the callers that hold raw pointers; see
+/// `args_command_state::new`). The state is freed with `args_make_commands_free`.
 pub unsafe fn args_make_commands_prepare<'a>(
     self_: *mut cmd,
     item: *mut cmdq_item,
@@ -691,12 +688,36 @@ pub unsafe fn args_make_commands_prepare<'a>(
     wait: bool,
     expand: bool,
 ) -> *mut args_command_state<'a> {
-    let __func__ = "args_make_commands_prepare";
-    // SAFETY: the caller gives a valid command and a valid queue item.
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let tc = cmdq_get_target_client(item);
+    // SAFETY: the caller gives a valid command, a valid queue item and a C string or null.
+    let (self_, item, default_command) =
+        unsafe { (&*self_, cmdq_item_id_of(item), cstr_bytes(default_command)) };
+    Box::into_raw(Box::new(args_command_state::new(
+        self_,
+        item,
+        idx,
+        default_command,
+        wait,
+        expand,
+    )))
+}
+
+impl args_command_state<'_> {
+    /// Save bits to make a command later: the argument `idx` of the command (a list of commands
+    /// is kept as it is, and a text is expanded for the target of the item if `expand` is set),
+    /// or `default_command` if the command has no such argument. If `wait` is set the state
+    /// names the item, so the commands that it makes are queued after it. The state holds a
+    /// reference of the target client.
+    pub fn new(
+        self_: &cmd,
+        item: CmdqItemId,
+        idx: u32,
+        default_command: Option<&[u8]>,
+        wait: bool,
+        expand: bool,
+    ) -> Self {
+        let __func__ = "args_make_commands_prepare";
+        let target = cmdq_get_target_id(item);
+        let tc = cmdq_get_target_client_id(item);
 
         let mut state = args_command_state {
             cmdlist: None,
@@ -710,42 +731,50 @@ pub unsafe fn args_make_commands_prepare<'a>(
             _lifetime: std::marker::PhantomData,
         };
 
-        let cmd = if let Some(value) = (*args).value(idx) {
+        let cmd = if let Some(value) = self_.args.value(idx) {
             if let ArgsKind::Commands(cmdlist) = value.kind() {
                 state.cmdlist = Some(Rc::clone(cmdlist));
-                return Box::into_raw(Box::new(state));
+                return state;
             }
             value.as_bytes().unwrap_or_default()
         } else {
-            if default_command.is_null() {
+            let Some(default_command) = default_command else {
                 fatalx("argument out of range");
-            }
-            CStr::from_ptr(default_command.cast()).to_bytes()
+            };
+            default_command
         };
 
         state.cmd = if expand {
-            args_expand(item, cmd)
+            format_single_from_target_bytes(item, cmd)
         } else {
             cmd.to_vec()
         };
         log_debug!("{}: {}", __func__, _b(&state.cmd));
 
         if wait {
-            state.item = Some(cmdq_item_id_of(item));
+            state.item = Some(item);
         }
-        let (file, line) = (*self_).source();
+        let (file, line) = self_.source();
         state.line = line;
         state.file = file.map(<[u8]>::to_vec);
-        if !tc.is_null() {
-            state.c = Some(Held::new(client_id_of(tc), "args_make_commands_prepare"));
-        }
-        cmd_find_copy_state(&raw mut state.fs, target);
-
-        Box::into_raw(Box::new(state))
+        state.c = tc.map(|tc| Held::new(tc, "args_make_commands_prepare"));
+        state.fs.copy_from(&target);
+        state
     }
-}
 
-impl args_command_state<'_> {
+    /// Make the commands of an argument now, or show why not as an error of the item and give
+    /// `None`.
+    pub fn make_now(self_: &cmd, item: CmdqItemId, idx: u32, expand: bool) -> Option<Rc<cmd_list>> {
+        let mut state = Self::new(self_, item, idx, None, false, expand);
+        match state.make_commands(&[]) {
+            Ok(cmdlist) => Some(cmdlist),
+            Err(error) => {
+                cmdq_error_bytes_id(item, &error);
+                None
+            }
+        }
+    }
+
     /// The commands to run, with the replies of the user in the place of `%1`, `%2`, and so on.
     /// A list that the command already has is shared (or copied, when there are replies). A text
     /// is parsed on each call, from the line and with the flags where the last call ended.
