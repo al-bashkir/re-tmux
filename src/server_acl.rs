@@ -14,7 +14,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use crate::libc::{getgrgid, getpwuid, getuid, id_t};
+use crate::libc::{getgrgid, getgrnam, getpwnam, getpwuid, getuid, id_t};
 use crate::*;
 
 bitflags::bitflags! {
@@ -115,50 +115,81 @@ pub fn server_acl_find(id: id_t, flags: server_acl_flags) -> bool {
     server_acl_entry_find(id, flags).is_some()
 }
 
+/// The ID and the name of the user with this name, or none.
+pub fn server_acl_user_by_name(name: &CStr) -> Option<(id_t, Vec<u8>)> {
+    // SAFETY: getpwnam takes a C string; its result is null or a valid entry that stays valid until
+    // the next call of a getpw function. The name is copied out at once.
+    unsafe {
+        let pw = getpwnam(name.as_ptr().cast());
+        (!pw.is_null()).then(|| {
+            (
+                (*pw).pw_uid,
+                CStr::from_ptr((*pw).pw_name.cast()).to_bytes().to_vec(),
+            )
+        })
+    }
+}
+
+/// The ID and the name of the group with this name, or none.
+pub fn server_acl_group_by_name(name: &CStr) -> Option<(id_t, Vec<u8>)> {
+    // SAFETY: getgrnam takes a C string; its result is null or a valid entry that stays valid until
+    // the next call of a getgr function. The name is copied out at once.
+    unsafe {
+        let gr = getgrnam(name.as_ptr().cast());
+        (!gr.is_null()).then(|| {
+            (
+                (*gr).gr_gid,
+                CStr::from_ptr((*gr).gr_name.cast()).to_bytes().to_vec(),
+            )
+        })
+    }
+}
+
+/// Is this user ID the one of root or of the owner of the server?
+pub fn server_acl_is_owner(id: id_t) -> bool {
+    // SAFETY: getuid has no arguments and cannot fail.
+    id == 0 || id == unsafe { getuid() }
+}
+
 /// Display the tree.
-///
-/// # Safety
-/// `item` points to a live command queue item.
-pub unsafe fn server_acl_display(item: *mut cmdq_item) {
+pub fn server_acl_display(item: CmdqItemId) {
     // The entries are copied out: the printing runs with no borrow of the list.
     let entries: Vec<_> = with_state(|st| st.acl.borrow().iter().map(|(&k, &v)| (k, v)).collect());
     for ((is_group, id), flags) in entries {
         let type_;
-        let name: *const u8;
+        let name: Vec<u8>;
         if !is_group {
             if id == 0 {
                 continue;
             }
             // SAFETY: getpwuid takes an id; its result is null or a valid entry that stays valid
-            // until the next call of a getpw function.
-            let pw = unsafe { getpwuid(id) };
-            name = if !pw.is_null() {
-                // SAFETY: pw is not null here.
-                unsafe { (*pw).pw_name.cast() }
-            } else {
-                c!("unknown")
+            // until the next call of a getpw function. The name is copied out at once.
+            name = unsafe {
+                let pw = getpwuid(id);
+                if !pw.is_null() {
+                    CStr::from_ptr((*pw).pw_name.cast()).to_bytes().to_vec()
+                } else {
+                    b"unknown".to_vec()
+                }
             };
             type_ = 'U';
         } else {
             // SAFETY: getgrgid takes an id; its result is null or a valid entry that stays valid
-            // until the next call of a getgr function.
-            let gr = unsafe { getgrgid(id) };
-            name = if !gr.is_null() {
-                // SAFETY: gr is not null here.
-                unsafe { (*gr).gr_name.cast() }
-            } else {
-                c!("unknown")
+            // until the next call of a getgr function. The name is copied out at once.
+            name = unsafe {
+                let gr = getgrgid(id);
+                if !gr.is_null() {
+                    CStr::from_ptr((*gr).gr_name.cast()).to_bytes().to_vec()
+                } else {
+                    b"unknown".to_vec()
+                }
             };
             type_ = 'G';
         }
-        // SAFETY: `name` is a NUL-terminated string (a passwd or group entry, or a literal), and
-        // the caller gives a valid item.
-        unsafe {
-            if flags.contains(server_acl_flags::SERVER_ACL_READONLY) {
-                cmdq_print!(item, "{} ({},R)", _s(name), type_);
-            } else {
-                cmdq_print!(item, "{} ({},W)", _s(name), type_);
-            }
+        if flags.contains(server_acl_flags::SERVER_ACL_READONLY) {
+            cmdq_print_id!(item, "{} ({},R)", _b(&name), type_);
+        } else {
+            cmdq_print_id!(item, "{} ({},W)", _b(&name), type_);
         }
     }
 }
