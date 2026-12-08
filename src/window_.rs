@@ -3255,6 +3255,72 @@ pub unsafe fn window_pane_reset_mode_all(wp: *mut window_pane) {
     }
 }
 
+/// Leave all the modes of a pane, and do not kill the pane (a pane that is gone changes nothing).
+pub fn window_pane_reset_mode_all_id(id: PaneId) {
+    let wp = pane_ptr_any(id);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: the table gave the pointer of a live or closed pane just now, and the pane stays in
+    // the table while the modes leave.
+    unsafe { window_pane_reset_mode_all(wp) };
+}
+
+/// A screen of a pane that a command reads (see `window_pane_with_screen_id`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PaneScreen {
+    /// The screen of the pane.
+    Base,
+    /// The screen that the pane has saved while it shows the alternate screen.
+    Alternate,
+    /// The screen of the first mode of the pane, or the base screen if the mode has none.
+    Mode,
+}
+
+/// Run `f` on a screen of a pane, with its grid and the width of the base screen. None if the pane
+/// is gone, or if the alternate screen is asked for and there is none. `f` must not call other
+/// server code.
+pub fn window_pane_with_screen_id<R>(
+    id: PaneId,
+    which: PaneScreen,
+    f: impl FnOnce(&screen, &grid, u32) -> R,
+) -> Option<R> {
+    with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            let sx = p.base.grid().sx;
+            match which {
+                PaneScreen::Base => Some(f(&p.base, p.base.grid(), sx)),
+                PaneScreen::Alternate => {
+                    let saved = p.base.saved_grid.as_deref()?;
+                    Some(f(&p.base, saved, sx))
+                }
+                PaneScreen::Mode => {
+                    // SAFETY: `modes` is the list of the pane, and its first entry is valid. The
+                    // screen of a mode is a part of the data of the mode, which the entry holds
+                    // while the pane is in the table and nothing changes the modes (`f` calls no
+                    // server code).
+                    let mode_screen = unsafe {
+                        let wme = tailq_first(&raw mut p.modes);
+                        if wme.is_null() {
+                            None
+                        } else {
+                            (*(*wme).mode)
+                                .get_screen
+                                .map(|get_screen| get_screen(wme))
+                                .and_then(|s| s.as_ref())
+                        }
+                    };
+                    match mode_screen {
+                        Some(s) => Some(f(s, s.grid(), sx)),
+                        None => Some(f(&p.base, p.base.grid(), sx)),
+                    }
+                }
+            }
+        })
+    })
+    .flatten()
+}
+
 /// Open a prompt owned by a pane, drawn over the pane instead of the status line. `c` is the
 /// client that opens it (the callbacks get the client that types).
 pub unsafe fn window_pane_set_prompt<T>(

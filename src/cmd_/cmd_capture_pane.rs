@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::Write;
 
 use crate::*;
@@ -26,7 +28,7 @@ pub static CMD_CAPTURE_PANE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: CmdExec::Raw(cmd_capture_pane_exec),
+    exec: CmdExec::Safe(cmd_capture_pane_exec),
 };
 
 pub static CMD_CLEAR_HISTORY_ENTRY: cmd_entry = cmd_entry {
@@ -44,7 +46,7 @@ pub static CMD_CLEAR_HISTORY_ENTRY: cmd_entry = cmd_entry {
     },
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: CmdExec::Raw(cmd_capture_pane_exec),
+    exec: CmdExec::Safe(cmd_capture_pane_exec),
 };
 
 unsafe fn cmd_capture_pane_append(
@@ -53,6 +55,8 @@ unsafe fn cmd_capture_pane_append(
     line: *const u8,
     linelen: usize,
 ) -> *mut u8 {
+    // SAFETY: the caller gives a buffer from `xrealloc_` (or `xstrdup`) with `*len` bytes in use,
+    // and `line` valid for `linelen` bytes.
     unsafe {
         buf = xrealloc_(buf, *len + linelen + 1).as_ptr();
         memcpy_(buf.add(*len), line, linelen);
@@ -61,8 +65,22 @@ unsafe fn cmd_capture_pane_append(
     }
 }
 
+/// The bytes of a buffer that the old functions made, and free it (adapter for them).
+///
+/// # Safety
+/// `buf` is memory from `xrealloc_` or `xstrdup` with `len` bytes in use.
+unsafe fn cmd_capture_pane_take(buf: *mut u8, len: usize) -> Vec<u8> {
+    // SAFETY: as the caller says.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(buf, len).to_vec();
+        free_(buf);
+        bytes
+    }
+}
+
 /// One cell of the raw grid output.
 unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
+    // SAFETY: the caller gives a valid screen with a grid, and `xx` and `yy` are in the grid.
     unsafe {
         let gd = screen_grid(s);
         let gc = grid_get_cell(&*gd, xx, yy);
@@ -129,6 +147,7 @@ unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
 
 /// The raw grid of a pane, for debugging and regression tests.
 unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u8 {
+    // SAFETY: the caller gives a valid pane and `len` valid for a write.
     unsafe {
         let s = &raw mut (*wp).base;
         let gd = screen_grid(s);
@@ -176,13 +195,17 @@ unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u
     }
 }
 
+/// The bytes of the escape sequence that the parser of the pane has not finished (capture-pane -P).
+/// With `escape` the bytes that are not printable, and the backslash, are shown as `\NNN`.
 unsafe fn cmd_capture_pane_pending(
-    args: *mut args,
+    escape: bool,
     wp: *const window_pane,
     len: *mut usize,
 ) -> *mut u8 {
     let mut tmp: [u8; 5] = [0; 5];
 
+    // SAFETY: the caller gives a valid pane and `len` valid for a write. The input buffer of the
+    // pane has `EVBUFFER_LENGTH` bytes at `EVBUFFER_DATA`.
     unsafe {
         let pending = input_pending((*wp).ictx);
         if pending.is_null() {
@@ -193,7 +216,7 @@ unsafe fn cmd_capture_pane_pending(
         let linelen = EVBUFFER_LENGTH(pending);
 
         let mut buf = xstrdup(c!("")).as_ptr();
-        if args_has(args, 'C') {
+        if escape {
             for i in 0usize..linelen {
                 if *line.add(i) >= b' ' && *line.add(i) != b'\\' {
                     tmp[0] = *line.add(i) as _;
@@ -213,212 +236,162 @@ unsafe fn cmd_capture_pane_pending(
 
 /// The distinct hyperlinks of the cells of a line, as text separated by blanks. `links` has the ones
 /// found on the lines before, so that each is shown once.
-unsafe fn cmd_capture_pane_hyperlinks(
-    gd: *mut grid,
-    s: *mut screen,
+fn cmd_capture_pane_hyperlinks(
+    gd: &grid,
+    hyperlinks: Option<HyperlinksId>,
     py: u32,
     links: &mut Vec<u32>,
-    len: *mut usize,
-) -> *mut u8 {
-    unsafe {
-        let mut line = xstrdup(c!("")).as_ptr();
+) -> Vec<u8> {
+    let mut line = Vec::new();
 
-        *len = 0;
+    let Some(hl) = hyperlinks else {
+        return line;
+    };
+    // There is always a line here: the caller gives a line of the grid.
+    let Some(gl) = grid_peek_line(gd, py) else {
+        return line;
+    };
+    if !gl.flags.intersects(grid_line_flag::HYPERLINK) {
+        return line;
+    }
 
-        let Some(hl) = (*s).hyperlinks else {
-            return line;
-        };
-        // There is always a line here: the caller gives a line of the grid.
-        let Some(gl) = grid_peek_line(&*gd, py) else {
-            return line;
-        };
-        if !gl.flags.intersects(grid_line_flag::HYPERLINK) {
-            return line;
+    for i in 0..gl.cellused as u32 {
+        let gc = grid_get_cell(gd, i, py);
+        if gc.link == 0 || links.contains(&gc.link) {
+            continue;
         }
+        let Some(link) = hyperlinks_get(hl, gc.link) else {
+            continue;
+        };
 
-        for i in 0..gl.cellused as u32 {
-            let gc = grid_get_cell(&*gd, i, py);
-            if gc.link == 0 || links.contains(&gc.link) {
-                continue;
-            }
-            let Some(link) = hyperlinks_get(hl, gc.link) else {
-                continue;
+        if links.len() as u32 == gd.sx {
+            break;
+        }
+        links.push(gc.link);
+
+        if !line.is_empty() {
+            line.push(b' ');
+        }
+        line.extend_from_slice(link.uri.to_bytes());
+    }
+    line
+}
+
+/// The first or the last line to capture, from the value of -S or -E after the formats in it are
+/// expanded: `None` is "-" (the end of the grid that the flag stands for), `Some(None)` is a value
+/// that is not a number.
+type CaptureLine = Option<Option<i64>>;
+
+/// The line of the grid that a value of -S or -E names: counted from the first line of the
+/// screen, so a negative number is a line of the history, and a line that is outside the grid is
+/// the nearest line of it. `dash` is the line for "-", and `invalid` the line for a value that is
+/// not a number.
+fn cmd_capture_pane_line(gd: &grid, line: CaptureLine, dash: u32, invalid: u32) -> u32 {
+    match line {
+        None => dash,
+        Some(None) => invalid,
+        Some(Some(n)) => {
+            let line = if n < 0 && (-n) as u32 > gd.hsize {
+                0
+            } else {
+                // Signed, as C: n may be negative down to -hsize.
+                (gd.hsize as i64 + n) as u32
             };
-
-            if links.len() as u32 == (*gd).sx {
-                break;
-            }
-            links.push(gc.link);
-
-            if *len != 0 {
-                line = cmd_capture_pane_append(line, len, c!(" "), 1);
-            }
-            let uri = link.uri.to_bytes();
-            line = cmd_capture_pane_append(line, len, link.uri.as_ptr().cast(), uri.len());
+            line.min(gd.hsize + gd.sy - 1)
         }
-        line
     }
 }
 
-unsafe fn cmd_capture_pane_history(
-    args: *mut args,
-    item: *mut cmdq_item,
-    wp: *mut window_pane,
-    len: *mut usize,
-) -> *mut u8 {
-    unsafe {
-        let gd: *mut grid;
-        let s: *mut screen;
-        let mut gc: Option<grid_cell> = None;
-        let mut n;
-        let mut flags = grid_string_flags::empty();
-
-        let tmp: u32;
-        let mut bottom: u32;
-        let mut cause: *mut u8 = null_mut();
-        let mut line: *mut u8;
-
-        let mut linelen: usize = 0;
-
-        let sx = screen_size_x(&raw mut (*wp).base);
-        if args_has(args, 'a') {
-            gd = (*wp)
-                .base
-                .saved_grid
-                .as_deref_mut()
-                .map_or(null_mut(), |saved| saved as *mut grid);
-            if gd.is_null() {
-                if !args_has(args, 'q') {
-                    cmdq_error!(item, "no alternate screen");
-                    return null_mut();
-                }
-                return xstrdup(c!("")).as_ptr();
-            }
-            s = &raw mut (*wp).base;
-        } else if args_has(args, 'M') {
-            let wme = tailq_first(&raw mut (*wp).modes);
-            if !wme.is_null()
-                && let Some(get_screen) = (*(*wme).mode).get_screen
-            {
-                s = get_screen(wme);
-                gd = screen_grid(s);
-            } else {
-                s = &raw mut (*wp).base;
-                gd = screen_grid(&raw mut (*wp).base);
-            }
-        } else {
-            s = &raw mut (*wp).base;
-            gd = screen_grid(&raw mut (*wp).base);
+/// The text of the lines of a pane, for capture-pane. None if there is an error (it is reported).
+fn cmd_capture_pane_history(args: &args, item: CmdqItemId, wp: PaneId) -> Option<Vec<u8>> {
+    let which = if args.has(b'a') {
+        PaneScreen::Alternate
+    } else if args.has(b'M') {
+        PaneScreen::Mode
+    } else {
+        PaneScreen::Base
+    };
+    if which == PaneScreen::Alternate
+        && window_pane_with_screen_id(wp, which, |_, _, _| ()).is_none()
+    {
+        if !args.has(b'q') {
+            cmdq_error_id!(item, "no alternate screen");
+            return None;
         }
+        return Some(Vec::new());
+    }
 
-        let sflag: *const u8 = args_get(args, b'S');
-        let mut top;
-        if !sflag.is_null() && streq_(sflag, "-") {
-            top = 0;
-        } else {
-            n = args_strtonum_and_expand(
-                args,
-                b'S',
-                i32::MIN as i64,
-                i16::MAX as i64,
-                item,
-                &raw mut cause,
-            );
-            if !cause.is_null() {
-                top = (*gd).hsize;
-                free_(cause);
-            } else if n < 0 && (-n) as u32 > (*gd).hsize {
-                top = 0;
-            } else {
-                // Signed, as C: n may be negative down to -hsize.
-                top = ((*gd).hsize as i64 + n) as u32;
-            }
-            if top > (*gd).hsize + (*gd).sy - 1 {
-                top = (*gd).hsize + (*gd).sy - 1;
-            }
+    // The formats in -S and -E are expanded before the grid is read: the expansion runs server
+    // code.
+    let range = |flag: u8| -> CaptureLine {
+        match args.flag_values(flag).last().and_then(args_value::as_bytes) {
+            Some(b"-") => None,
+            _ => Some(
+                args.strtonum_expand(item, flag, i64::from(i32::MIN), i64::from(i16::MAX))
+                    .ok(),
+            ),
         }
+    };
+    let (top_line, bottom_line) = (range(b'S'), range(b'E'));
 
-        let eflag: *const u8 = args_get(args, b'E');
-        if !eflag.is_null() && streq_(eflag, "-") {
-            bottom = (*gd).hsize + (*gd).sy - 1;
-        } else {
-            n = args_strtonum_and_expand(
-                args,
-                b'E',
-                i32::MIN as i64,
-                i16::MAX as i64,
-                item,
-                &raw mut cause,
-            );
-            if !cause.is_null() {
-                bottom = (*gd).hsize + (*gd).sy - 1;
-                free_(cause);
-            } else if n < 0 && (-n) as u32 > (*gd).hsize {
-                bottom = 0;
-            } else {
-                bottom = ((*gd).hsize as i64 + n) as u32;
-            }
-            if bottom > (*gd).hsize + (*gd).sy - 1 {
-                bottom = (*gd).hsize + (*gd).sy - 1;
-            }
-        }
+    let mut flags = grid_string_flags::empty();
+    let join_lines = args.has(b'J');
+    if args.has(b'e') {
+        flags |= grid_string_flags::GRID_STRING_WITH_SEQUENCES;
+    }
+    if args.has(b'C') {
+        flags |= grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES;
+    }
+    if !join_lines && !args.has(b'T') {
+        flags |= grid_string_flags::GRID_STRING_EMPTY_CELLS;
+    }
+    if !join_lines && !args.has(b'N') {
+        flags |= grid_string_flags::GRID_STRING_TRIM_SPACES;
+    }
 
+    let number_lines = args.has(b'L');
+    let show_flags = args.has(b'F');
+    let show_time = args.has(b'I');
+    let hyperlinks = args.has(b'H');
+
+    window_pane_with_screen_id(wp, which, |s, gd, sx| {
+        // "-" is the first line for -S, and the last line for -E. A value that is not a number
+        // is the first line of the screen for -S, and the last line for -E.
+        let mut top = cmd_capture_pane_line(gd, top_line, 0, gd.hsize);
+        let last = gd.hsize + gd.sy - 1;
+        let mut bottom = cmd_capture_pane_line(gd, bottom_line, last, last);
         if bottom < top {
-            tmp = bottom;
-            bottom = top;
-            top = tmp;
+            std::mem::swap(&mut top, &mut bottom);
         }
 
-        let join_lines = args_has(args, 'J');
-        if args_has(args, 'e') {
-            flags |= grid_string_flags::GRID_STRING_WITH_SEQUENCES;
-        }
-        if args_has(args, 'C') {
-            flags |= grid_string_flags::GRID_STRING_ESCAPE_SEQUENCES;
-        }
-        if !join_lines && !args_has(args, 'T') {
-            flags |= grid_string_flags::GRID_STRING_EMPTY_CELLS;
-        }
-        if !join_lines && !args_has(args, 'N') {
-            flags |= grid_string_flags::GRID_STRING_TRIM_SPACES;
-        }
-
-        let number_lines = args_has(args, 'L');
-        let show_flags = args_has(args, 'F');
-        let show_time = args_has(args, 'I');
-        let hyperlinks = args_has(args, 'H');
+        let mut gc: Option<grid_cell> = None;
         let mut links: Vec<u32> = Vec::new();
-
-        let mut buf = null_mut();
+        let mut buf = Vec::new();
         for i in top..=bottom {
-            if hyperlinks {
-                line = cmd_capture_pane_hyperlinks(gd, s, i, &mut links, &raw mut linelen);
+            let line = if hyperlinks {
+                cmd_capture_pane_hyperlinks(gd, s.hyperlinks, i, &mut links)
             } else {
-                let cells = grid_string_cells(&*gd, 0, i, sx, &mut gc, flags, (*s).hyperlinks);
+                let mut cells = grid_string_cells(gd, 0, i, sx, &mut gc, flags, s.hyperlinks);
                 // The line is a C string: it ends at its first NUL byte.
-                linelen = cells.iter().position(|&c| c == 0).unwrap_or(cells.len());
-                line = xstrdup_bytes(&cells[..linelen]).as_ptr();
-            }
-            if hyperlinks && linelen == 0 {
-                free_(line);
+                cells.truncate(cells.iter().position(|&c| c == 0).unwrap_or(cells.len()));
+                cells
+            };
+            if hyperlinks && line.is_empty() {
                 continue;
             }
 
             // Every line from top to bottom is a line of the grid.
-            let Some(gl) = grid_peek_line(&*gd, i) else {
-                free_(line);
+            let Some(gl) = grid_peek_line(gd, i) else {
                 continue;
             };
 
             if number_lines {
                 // Lines of the history are negative.
-                let n = i as i32 - (*gd).hsize as i32;
-                let b = format!("{n} ");
-                buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
+                let n = i as i32 - gd.hsize as i32;
+                buf.extend_from_slice(format!("{n} ").as_bytes());
             }
             if show_time {
-                let b = format!("{} ", grid_line_time(gl) as u64);
-                buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
+                buf.extend_from_slice(format!("{} ", grid_line_time(gl) as u64).as_bytes());
             }
             if show_flags {
                 let mut b = String::new();
@@ -438,83 +411,92 @@ unsafe fn cmd_capture_pane_history(
                     b.push('-');
                 }
                 b.push(' ');
-                buf = cmd_capture_pane_append(buf, len, b.as_bytes().as_ptr(), b.len());
+                buf.extend_from_slice(b.as_bytes());
             }
-            buf = cmd_capture_pane_append(buf, len, line, linelen);
+            buf.extend_from_slice(&line);
 
             if !join_lines || !gl.flags.intersects(grid_line_flag::WRAPPED) {
-                *buf.add(*len) = b'\n' as _;
-                (*len) += 1;
+                buf.push(b'\n');
             }
-
-            free_(line);
-        }
-        if buf.is_null() {
-            buf = xstrdup(c!("")).as_ptr();
         }
         buf
-    }
+    })
 }
 
-unsafe fn cmd_capture_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let c = cmdq_get_client(item);
-        let wp = (*cmdq_get_target(item)).wp_ptr();
+fn cmd_capture_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let c = cmdq_get_client_id(item);
+    let Some(wp) = cmdq_get_target_id(item).wp else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_CLEAR_HISTORY_ENTRY) {
-            window_pane_reset_mode_all(wp);
-            grid_clear_history(&mut *screen_grid(&raw mut (*wp).base));
-            if args_has(args, 'H') {
-                screen_reset_hyperlinks(&mut *(*wp).screen);
-            }
-            server_redraw_window((*wp).window);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let mut len = 0;
-        let buf = if args_has(args, 'R') {
-            cmd_capture_pane_grid(wp, &raw mut len)
-        } else if args_has(args, 'P') && !args_has(args, 'H') {
-            cmd_capture_pane_pending(args, wp, &raw mut len)
-        } else {
-            cmd_capture_pane_history(args, item, wp, &raw mut len)
-        };
-        if buf.is_null() {
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        if args_has(args, 'p') {
-            if len > 0 && *buf.add(len - 1) == b'\n' {
-                len -= 1;
-            }
-            if (*c).flags.intersects(client_flag::CONTROL) {
-                control_write!(c, "{1:0$}", len, _s(buf));
-            } else {
-                if !file_can_print(c) {
-                    cmdq_error!(item, "can't write to client");
-                    free_(buf);
-                    return cmd_retval::CMD_RETURN_ERROR;
+    if std::ptr::eq(self_.entry, &CMD_CLEAR_HISTORY_ENTRY) {
+        window_pane_reset_mode_all_id(wp);
+        let hyperlinks = args.has(b'H');
+        with_state(|st| {
+            st.panes.with_mut_any(wp, |p| {
+                grid_clear_history(p.base.grid_mut());
+                if hyperlinks {
+                    // The screen of the pane is its base screen: the modes have left.
+                    screen_reset_hyperlinks(&mut p.base);
                 }
-                file_print_buffer(c, buf as _, len);
-                file_print!(c, "\n");
-            }
-            free_(buf);
-        } else {
-            let mut bufname = None;
-            let mut cause = null_mut();
-            if args_has(args, 'b') {
-                bufname = cstr_bytes(args_get(args, b'b'));
-            }
+            })
+        });
+        if let Some(w) = pane_window_id(wp) {
+            server_redraw_window_id(w);
+        }
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
 
-            if paste_set(buf, len, bufname, &raw mut cause) != 0 {
-                cmdq_error_bytes(item, cstr_bytes(cause).unwrap_or_default());
-                free_(cause);
-                free_(buf);
+    let buf = if args.has(b'R') || (args.has(b'P') && !args.has(b'H')) {
+        let wp_ptr = pane_ptr_any(wp);
+        let mut len = 0;
+        // SAFETY: the table gave the pointer of a live or closed pane just now, and `len` is a
+        // local that the functions write.
+        unsafe {
+            if wp_ptr.is_null() {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+            let buf = if args.has(b'R') {
+                cmd_capture_pane_grid(wp_ptr, &raw mut len)
+            } else {
+                cmd_capture_pane_pending(args.has(b'C'), wp_ptr, &raw mut len)
+            };
+            Some(cmd_capture_pane_take(buf, len))
+        }
+    } else {
+        cmd_capture_pane_history(args, item, wp)
+    };
+    let Some(mut buf) = buf else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+
+    if args.has(b'p') {
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        // C reads the flags of the client that is not there (a hook or a command with no client
+        // has none) and the server stops: keep that.
+        let c = c.expect("capture-pane -p: no client (tmux 3.8 reads the flags of a null client)");
+        let control = with_state(|st| st.clients.with_any(c, |c| c.flags))
+            .is_some_and(|flags| flags.intersects(client_flag::CONTROL));
+        if control {
+            control_write_bytes_id(c, format!("{}", _b(&buf)).as_bytes());
+        } else {
+            if !file_can_print_id(c) {
+                cmdq_error_id!(item, "can't write to client");
                 return cmd_retval::CMD_RETURN_ERROR;
             }
+            file_print_bytes(c, &buf);
+            file_print_bytes(c, b"\n");
         }
-
-        cmd_retval::CMD_RETURN_NORMAL
+    } else {
+        let bufname = args.flag_values(b'b').last().and_then(args_value::as_bytes);
+        if let Err(cause) = paste_set_bytes(&buf, bufname) {
+            cmdq_error_bytes_id(item, &cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
     }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

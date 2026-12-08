@@ -505,6 +505,17 @@ pub unsafe fn control_write_bytes(c: *mut client, msg: &[u8]) {
     }
 }
 
+/// `control_write_bytes` for a client by ID (nothing happens if the client is gone).
+pub fn control_write_bytes_id(c: ClientId, msg: &[u8]) {
+    let c = client_ptr_any(c);
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: the table gave the pointer of a live or closed client just now, and the memory of
+    // a client stays valid while it is in the table.
+    unsafe { control_write_bytes(c, msg) };
+}
+
 /// Write a %begin, %end or %error guard around the output of a command. This is the only place
 /// guard lines are produced, so the block depth is maintained here; when the outermost block
 /// closes any deferred notifications are flushed after it. `guard` is always one of the fixed

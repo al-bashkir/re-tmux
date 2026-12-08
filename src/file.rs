@@ -433,15 +433,6 @@ pub fn file_can_print_id(c: ClientId) -> bool {
     !client_flags_of(c).intersects(client_flag::ATTACHED | client_flag::DEAD | client_flag::CONTROL)
 }
 
-/// Can the server write to the standard output of this client? (adapter for the old callers)
-///
-/// # Safety
-/// `c` is null or points to a live or closed client.
-pub unsafe fn file_can_print(c: *mut client) -> bool {
-    // SAFETY: the caller gives a valid client if it is not null.
-    unsafe { client_owner(c) }.is_some_and(file_can_print_id)
-}
-
 macro_rules! file_print {
    ($client:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
         crate::file::file_vprint($client, format_args!($fmt $(, $args)*))
