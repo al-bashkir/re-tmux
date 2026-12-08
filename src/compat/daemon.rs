@@ -25,6 +25,8 @@
 // OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 // SUCH DAMAGE.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(target_os = "linux")]
 pub use libc::daemon;
 
@@ -32,6 +34,8 @@ pub use libc::daemon;
 // does not offer it for Apple targets). daemon_darwin (compat/daemon-darwin.c) is not ported.
 #[cfg(target_os = "macos")]
 pub unsafe fn daemon(nochdir: i32, noclose: i32) -> i32 {
+    // SAFETY: plain libc calls; the paths are C string literals, and the descriptor that open
+    // gives is closed once.
     unsafe {
         match libc::fork() {
             -1 => return -1,

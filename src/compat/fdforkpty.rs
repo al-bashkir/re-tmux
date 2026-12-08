@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use core::ffi::c_int;
 
 use libc::{pid_t, termios, winsize};
@@ -13,5 +15,7 @@ pub unsafe fn fdforkpty(
     tio: *mut termios,
     ws: *mut winsize,
 ) -> pid_t {
+    // SAFETY: the caller gives the pointers that forkpty needs: `master` is valid for a write, and
+    // `name`, `tio` and `ws` are null or valid (`name` for a buffer that forkpty can fill).
     unsafe { ::libc::forkpty(master, name.cast(), tio, ws) }
 }

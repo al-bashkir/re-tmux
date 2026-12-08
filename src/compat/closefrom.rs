@@ -12,6 +12,8 @@
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     pub fn closefrom(__lowfd: i32);
@@ -20,6 +22,7 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 /// Closes all file descriptors >= `start_fd`.
 pub fn closefrom(start_fd: i32) {
+    // SAFETY: plain libc calls on integers; closing a descriptor that is not open only fails.
     unsafe {
         let max_fd = libc::getdtablesize();
         for fd in start_fd..max_fd {

@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
@@ -26,6 +28,9 @@ pub unsafe fn recallocarray(
         fn getpagesize() -> i32;
     }
 
+    // SAFETY: the caller gives a null pointer, or a pointer that malloc gave and that is valid for
+    // `oldnmemb * size` bytes. The new block is made here, the old bytes are copied only up to the
+    // smaller of the two sizes, and the old block is cleared and freed once.
     unsafe {
         if ptr.is_null() {
             return libc::calloc(newnmemb, size);

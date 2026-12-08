@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub unsafe fn strtonum<T>(
     nptr: *const u8,
     minval: T,
@@ -7,6 +9,7 @@ where
     T: Into<i64>,
     i64: TryInto<T>,
 {
+    // SAFETY: the caller gives a C string, so it is valid for `strlen` bytes.
     let buf = unsafe { std::slice::from_raw_parts(nptr, crate::libc::strlen(nptr)) };
     let s = std::str::from_utf8(buf).map_err(|_| c"invalid")?;
     strtonum_(s, minval, maxval)

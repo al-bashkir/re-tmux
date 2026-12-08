@@ -14,10 +14,14 @@
 
 // a custom version of setproctitle which just supports our usage:
 // setproctitle( c!("%s (%s)"), name, socket_path);
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(target_os = "linux")]
 pub unsafe fn setproctitle_(_fmt: *const u8, name: *const u8, socket_path: *const u8) {
     use crate::libc;
 
+    // SAFETY: the caller gives C strings for `name` and `socket_path`. snprintf writes at most
+    // `title.len()` bytes (with the NUL) to `title`, and the cut after it stays inside `title`.
     unsafe {
         let mut title: [u8; 16] = [0; 16];
 

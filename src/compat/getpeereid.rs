@@ -1,8 +1,12 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 /// The uid and gid of the process at the other end of unix socket `s`, as C
 /// tmux gets them with `SO_PEERCRED`. The server access list depends on it: it
 /// must never report this process's own ids for a peer.
 #[cfg(target_os = "linux")]
 pub unsafe fn getpeereid(s: i32, uid: *mut libc::uid_t, gid: *mut libc::gid_t) -> i32 {
+    // SAFETY: `uc` and `len` are valid for the write of getsockopt, and the caller gives `uid` and
+    // `gid` that are valid for a write (they are written only when the call succeeds).
     unsafe {
         let mut uc: libc::ucred = std::mem::zeroed();
         let mut len = size_of::<libc::ucred>() as libc::socklen_t;
@@ -24,6 +28,7 @@ pub unsafe fn getpeereid(s: i32, uid: *mut libc::uid_t, gid: *mut libc::gid_t) -
 
 #[cfg(not(target_os = "linux"))]
 pub unsafe fn getpeereid(s: i32, uid: *mut libc::uid_t, gid: *mut libc::gid_t) -> i32 {
+    // SAFETY: the caller gives `uid` and `gid` that are valid for a write.
     unsafe { libc::getpeereid(s, uid, gid) }
 }
 

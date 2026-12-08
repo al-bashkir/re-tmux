@@ -12,6 +12,8 @@
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(target_os = "macos")]
 pub unsafe fn reallocarray(
     optr: *mut core::ffi::c_void,
@@ -20,6 +22,8 @@ pub unsafe fn reallocarray(
 ) -> *mut core::ffi::c_void {
     const MUL_NO_OVERFLOW: usize = 1usize << (size_of::<usize>() * 4);
 
+    // SAFETY: the caller gives a null pointer or a pointer that malloc gave; the size is checked
+    // for overflow before realloc runs.
     unsafe {
         if (nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW)
             && nmemb > 0

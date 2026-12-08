@@ -11,9 +11,13 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use core::ffi::c_void;
 
 pub unsafe fn freezero(ptr: *mut c_void, size: usize) {
+    // SAFETY: the caller gives a null pointer, or a pointer that malloc gave and that is valid for
+    // `size` bytes; it is cleared and freed once.
     unsafe {
         if !ptr.is_null() {
             libc::memset(ptr, 0, size);
