@@ -225,6 +225,86 @@ pub struct format_tree {
     pub tree: BTreeMap<Vec<u8>, format_entry>,
 }
 
+impl format_tree {
+    /// The client of the defaults, or null.
+    pub fn c_ptr(&self) -> *mut client {
+        self.c
+    }
+
+    /// The session, or null.
+    pub fn s_ptr(&self) -> *mut session {
+        self.s
+    }
+
+    /// The winlink, or null.
+    pub fn wl_ptr(&self) -> *mut winlink {
+        self.wl
+    }
+
+    /// The window, or null.
+    pub fn w_ptr(&self) -> *mut window {
+        self.w
+    }
+
+    /// The pane, or null.
+    pub fn wp_ptr(&self) -> *mut window_pane {
+        self.wp
+    }
+
+    /// The paste buffer, or null.
+    pub fn pb_ptr(&self) -> *mut paste_buffer {
+        self.pb
+    }
+
+    /// Set the client of the defaults.
+    ///
+    /// # Safety
+    /// `c` is null or points to a live or closed client.
+    pub unsafe fn set_c_ptr(&mut self, c: *mut client) {
+        self.c = c;
+    }
+
+    /// Set the session.
+    ///
+    /// # Safety
+    /// `s` is null or points to a live or closed session.
+    pub unsafe fn set_s_ptr(&mut self, s: *mut session) {
+        self.s = s;
+    }
+
+    /// Set the winlink.
+    ///
+    /// # Safety
+    /// `wl` is null or points to a live winlink.
+    pub unsafe fn set_wl_ptr(&mut self, wl: *mut winlink) {
+        self.wl = wl;
+    }
+
+    /// Set the window.
+    ///
+    /// # Safety
+    /// `w` is null or points to a live or closed window.
+    pub unsafe fn set_w_ptr(&mut self, w: *mut window) {
+        self.w = w;
+    }
+
+    /// Set the pane.
+    ///
+    /// # Safety
+    /// `wp` is null or points to a live or closed pane.
+    pub unsafe fn set_wp_ptr(&mut self, wp: *mut window_pane) {
+        self.wp = wp;
+    }
+
+    /// Set the paste buffer.
+    ///
+    /// # Safety
+    /// `pb` is null or points to a buffer of the store.
+    pub unsafe fn set_pb_ptr(&mut self, pb: *mut paste_buffer) {
+        self.pb = pb;
+    }
+}
+
 /// Format expand state.
 #[repr(C)]
 pub struct format_expand_state {
@@ -586,7 +666,7 @@ pub unsafe fn format_cb_pid(_ft: *mut format_tree) -> format_table_type {
 /// Callback for `session_attached_list`.
 pub unsafe fn format_cb_session_attached_list(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let s = (*ft).s;
+        let s = (*ft).s_ptr();
 
         if s.is_null() {
             return format_table_type::None;
@@ -620,7 +700,7 @@ pub unsafe fn format_cb_session_attached_list(ft: *mut format_tree) -> format_ta
 /// Callback for `session_alert`.
 pub unsafe fn format_cb_session_alert(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let s: *mut session = (*ft).s;
+        let s: *mut session = (*ft).s_ptr();
         if s.is_null() {
             return format_table_type::None;
         }
@@ -647,7 +727,7 @@ pub unsafe fn format_cb_session_alert(ft: *mut format_tree) -> format_table_type
 /// Callback for `session_alerts`.
 pub unsafe fn format_cb_session_alerts(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let s: *mut session = (*ft).s;
+        let s: *mut session = (*ft).s_ptr();
         const SIZEOF_ALERTS: usize = 1024;
         const SIZEOF_TMP: usize = 16;
         let mut alerts = MaybeUninit::<[u8; 1024]>::uninit();
@@ -687,7 +767,7 @@ pub unsafe fn format_cb_session_alerts(ft: *mut format_tree) -> format_table_typ
 /// Callback for `session_stack`.
 pub unsafe fn format_cb_session_stack(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let s = (*ft).s;
+        let s = (*ft).s_ptr();
         const SIZEOF_RESULT: usize = 1024;
         const SIZEOF_TMP: usize = 16;
 
@@ -716,16 +796,16 @@ pub unsafe fn format_cb_session_stack(ft: *mut format_tree) -> format_table_type
 /// Callback for `window_stack_index`.
 pub unsafe fn format_cb_window_stack_index(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if (*ft).wl.is_null() {
+        if (*ft).wl_ptr().is_null() {
             return format_table_type::None;
         }
-        let s = (*(*ft).wl).session;
+        let s = (*(*ft).wl_ptr()).session;
 
         let mut idx: u32 = 0;
         let mut found = false;
         for wl in session_lastw(s).map(NonNull::as_ptr) {
             idx += 1;
-            if wl == (*ft).wl {
+            if wl == (*ft).wl_ptr() {
                 found = true;
                 break;
             }
@@ -740,10 +820,10 @@ pub unsafe fn format_cb_window_stack_index(ft: *mut format_tree) -> format_table
 /// Callback for `window_linked_sessions_list`.
 pub unsafe fn format_cb_window_linked_sessions_list(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if (*ft).wl.is_null() {
+        if (*ft).wl_ptr().is_null() {
             return format_table_type::None;
         }
-        let w = (*(*ft).wl).window;
+        let w = (*(*ft).wl_ptr()).window;
 
         let buffer = evbuffer_new();
         if buffer.is_null() {
@@ -770,10 +850,10 @@ pub unsafe fn format_cb_window_linked_sessions_list(ft: *mut format_tree) -> for
 /// Callback for `window_active_sessions`.
 pub unsafe fn format_cb_window_active_sessions(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if (*ft).wl.is_null() {
+        if (*ft).wl_ptr().is_null() {
             return format_table_type::None;
         }
-        let w = (*(*ft).wl).window;
+        let w = (*(*ft).wl_ptr()).window;
 
         let n = window_winlinks(w)
             .filter(|wl| (*(*wl.as_ptr()).session).curw == wl.as_ptr())
@@ -786,10 +866,10 @@ pub unsafe fn format_cb_window_active_sessions(ft: *mut format_tree) -> format_t
 /// Callback for `window_active_sessions_list`.
 pub unsafe fn format_cb_window_active_sessions_list(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if (*ft).wl.is_null() {
+        if (*ft).wl_ptr().is_null() {
             return format_table_type::None;
         }
-        let w = (*(*ft).wl).window;
+        let w = (*(*ft).wl_ptr()).window;
 
         let buffer = evbuffer_new();
         if buffer.is_null() {
@@ -818,10 +898,10 @@ pub unsafe fn format_cb_window_active_sessions_list(ft: *mut format_tree) -> for
 /// Callback for `window_active_clients`.
 pub unsafe fn format_cb_window_active_clients(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if (*ft).wl.is_null() {
+        if (*ft).wl_ptr().is_null() {
             return format_table_type::None;
         }
-        let w = (*(*ft).wl).window;
+        let w = (*(*ft).wl_ptr()).window;
 
         let mut n = 0u32;
         for loop_ in all_clients().map(NonNull::as_ptr) {
@@ -842,10 +922,10 @@ pub unsafe fn format_cb_window_active_clients(ft: *mut format_tree) -> format_ta
 /// Callback for `window_active_clients_list`.
 pub unsafe fn format_cb_window_active_clients_list(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if (*ft).wl.is_null() {
+        if (*ft).wl_ptr().is_null() {
             return format_table_type::None;
         }
-        let w = (*(*ft).wl).window;
+        let w = (*(*ft).wl_ptr()).window;
 
         let buffer = evbuffer_new();
         if buffer.is_null() {
@@ -880,7 +960,7 @@ pub unsafe fn format_cb_window_active_clients_list(ft: *mut format_tree) -> form
 pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
         let c = (*ft).client;
-        let w = (*ft).w;
+        let w = (*ft).w_ptr();
 
         if w.is_null() {
             return format_table_type::None;
@@ -894,7 +974,7 @@ pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type
 pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_table_type {
     unsafe {
         let c = (*ft).client;
-        let w = (*ft).w;
+        let w = (*ft).w_ptr();
 
         if w.is_null() {
             return format_table_type::None;
@@ -907,7 +987,7 @@ pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_ta
 /// Callback for `pane_start_command`.
 pub unsafe fn format_cb_start_command(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if wp.is_null() {
             return format_table_type::None;
@@ -926,7 +1006,7 @@ fn quote_command_list<'a>(argv: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
 /// Callback for `pane_start_command_list`.
 pub unsafe fn format_cb_start_command_list(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if wp.is_null() {
             return format_table_type::None;
@@ -945,7 +1025,7 @@ pub unsafe fn format_cb_start_command_list(ft: *mut format_tree) -> format_table
 /// Callback for `pane_start_path`.
 pub unsafe fn format_cb_start_path(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if wp.is_null() {
             return format_table_type::None;
@@ -961,7 +1041,7 @@ pub unsafe fn format_cb_start_path(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_current_command`.
 pub unsafe fn format_cb_current_command(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if wp.is_null() || (*wp).shell.is_null() {
             return format_table_type::None;
@@ -988,7 +1068,7 @@ pub unsafe fn format_cb_current_command(ft: *mut format_tree) -> format_table_ty
 /// Callback for `pane_current_path`.
 pub unsafe fn format_cb_current_path(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if wp.is_null() {
             return format_table_type::None;
@@ -1010,7 +1090,7 @@ const C_GRID_LINE_SIZE: usize = 40;
 /// Callback for `history_bytes`.
 pub unsafe fn format_cb_history_bytes(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if wp.is_null() {
             return format_table_type::None;
@@ -1033,7 +1113,7 @@ pub unsafe fn format_cb_history_bytes(ft: *mut format_tree) -> format_table_type
 /// Callback for `history_all_bytes`.
 pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if wp.is_null() {
             return format_table_type::None;
@@ -1066,7 +1146,7 @@ pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_
 /// Callback for `pane_tabs`.
 pub unsafe fn format_cb_pane_tabs(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if wp.is_null() {
             return format_table_type::None;
@@ -1104,7 +1184,7 @@ pub unsafe fn format_cb_pane_tabs(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_fg`.
 pub unsafe fn format_cb_pane_fg(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         let mut gc = MaybeUninit::<grid_cell>::uninit();
 
         if wp.is_null() {
@@ -1120,8 +1200,8 @@ pub unsafe fn format_cb_pane_fg(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_flags`.
 pub unsafe fn format_cb_pane_flags(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return window_pane_printable_flags((*ft).wp).into();
+        if !(*ft).wp_ptr().is_null() {
+            return window_pane_printable_flags((*ft).wp_ptr()).into();
         }
         format_table_type::None
     }
@@ -1130,7 +1210,7 @@ pub unsafe fn format_cb_pane_flags(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_floating_flag`.
 pub unsafe fn format_cb_pane_floating_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if !wp.is_null() {
             if window_pane_is_floating(wp) {
@@ -1145,7 +1225,7 @@ pub unsafe fn format_cb_pane_floating_flag(ft: *mut format_tree) -> format_table
 /// Callback for `pane_modal_flag`.
 pub unsafe fn format_cb_pane_modal_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if !wp.is_null() {
             if wp == (*(*wp).window).modal {
@@ -1160,7 +1240,7 @@ pub unsafe fn format_cb_pane_modal_flag(ft: *mut format_tree) -> format_table_ty
 /// Callback for `pane_bg`.
 pub unsafe fn format_cb_pane_bg(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         let mut gc = MaybeUninit::<grid_cell>::uninit();
 
         if wp.is_null() {
@@ -1176,7 +1256,7 @@ pub unsafe fn format_cb_pane_bg(ft: *mut format_tree) -> format_table_type {
 /// Callback for `session_group_list`.
 pub unsafe fn format_cb_session_group_list(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let s = (*ft).s;
+        let s = (*ft).s_ptr();
         if s.is_null() {
             return format_table_type::None;
         }
@@ -1212,7 +1292,7 @@ pub unsafe fn format_cb_session_group_list(ft: *mut format_tree) -> format_table
 /// Callback for `session_group_attached_list`.
 pub unsafe fn format_cb_session_group_attached_list(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let s = (*ft).s;
+        let s = (*ft).s_ptr();
         if s.is_null() {
             return format_table_type::None;
         }
@@ -1257,7 +1337,7 @@ pub unsafe fn format_cb_session_group_attached_list(ft: *mut format_tree) -> for
 /// Callback for `pane_in_mode`.
 pub unsafe fn format_cb_pane_in_mode(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -1271,7 +1351,7 @@ pub unsafe fn format_cb_pane_in_mode(ft: *mut format_tree) -> format_table_type 
 /// Callback for `pane_at_top`.
 pub unsafe fn format_cb_pane_at_top(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -1290,7 +1370,7 @@ pub unsafe fn format_cb_pane_at_top(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_at_bottom`.
 pub unsafe fn format_cb_pane_at_bottom(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -1311,7 +1391,7 @@ pub unsafe fn format_cb_pane_at_bottom(ft: *mut format_tree) -> format_table_typ
 /// Callback for `cursor_character`.
 pub unsafe fn format_cb_cursor_character(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -1418,7 +1498,12 @@ pub unsafe fn format_cb_mouse_status_line(ft: *mut format_tree) -> format_table_
         if !(*ft).m.valid {
             return format_table_type::None;
         }
-        if (*ft).c.is_null() || !(*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
+        if (*ft).c_ptr().is_null()
+            || !(*(*ft).c_ptr())
+                .tty
+                .flags
+                .intersects(tty_flags::TTY_STARTED)
+        {
             return format_table_type::None;
         }
 
@@ -1440,7 +1525,12 @@ pub unsafe fn format_cb_mouse_status_range(ft: *mut format_tree) -> format_table
         if !(*ft).m.valid {
             return format_table_type::None;
         }
-        if (*ft).c.is_null() || !(*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
+        if (*ft).c_ptr().is_null()
+            || !(*(*ft).c_ptr())
+                .tty
+                .flags
+                .intersects(tty_flags::TTY_STARTED)
+        {
             return format_table_type::None;
         }
 
@@ -1452,7 +1542,7 @@ pub unsafe fn format_cb_mouse_status_range(ft: *mut format_tree) -> format_table
             return format_table_type::None;
         };
 
-        let Some(sr) = status_get_range((*ft).c, x, y) else {
+        let Some(sr) = status_get_range((*ft).c_ptr(), x, y) else {
             return format_table_type::None;
         };
 
@@ -1471,8 +1561,8 @@ pub unsafe fn format_cb_mouse_status_range(ft: *mut format_tree) -> format_table
 
 pub unsafe fn format_cb_alternate_on(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.saved_grid.is_some() {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr()).base.saved_grid.is_some() {
                 return "1".into();
             }
             return "0".into();
@@ -1483,8 +1573,8 @@ pub unsafe fn format_cb_alternate_on(ft: *mut format_tree) -> format_table_type 
 
 pub unsafe fn format_cb_alternate_saved_x(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).base.saved_cx).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).base.saved_cx).into();
         }
         format_table_type::None
     }
@@ -1492,8 +1582,8 @@ pub unsafe fn format_cb_alternate_saved_x(ft: *mut format_tree) -> format_table_
 
 pub unsafe fn format_cb_alternate_saved_y(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).base.saved_cy).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).base.saved_cy).into();
         }
         format_table_type::None
     }
@@ -1502,8 +1592,8 @@ pub unsafe fn format_cb_alternate_saved_y(ft: *mut format_tree) -> format_table_
 /// Callback for `bracket_paste_flag`.
 pub unsafe fn format_cb_bracket_paste_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() && !(*(*ft).wp).screen.is_null() {
-            if (*(*(*ft).wp).screen)
+        if !(*ft).wp_ptr().is_null() && !(*(*ft).wp_ptr()).screen.is_null() {
+            if (*(*(*ft).wp_ptr()).screen)
                 .mode
                 .intersects(mode_flag::MODE_BRACKETPASTE)
             {
@@ -1517,7 +1607,7 @@ pub unsafe fn format_cb_bracket_paste_flag(ft: *mut format_tree) -> format_table
 
 pub unsafe fn format_cb_buffer_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if let Some(pb) = NonNull::new((*ft).pb) {
+        if let Some(pb) = NonNull::new((*ft).pb_ptr()) {
             return paste_buffer_name(pb).to_string().into();
         }
         format_table_type::None
@@ -1526,8 +1616,8 @@ pub unsafe fn format_cb_buffer_name(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_buffer_sample(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).pb.is_null() {
-            return paste_make_sample((*ft).pb).into();
+        if !(*ft).pb_ptr().is_null() {
+            return paste_make_sample((*ft).pb_ptr()).into();
         }
         format_table_type::None
     }
@@ -1536,9 +1626,9 @@ pub unsafe fn format_cb_buffer_sample(ft: *mut format_tree) -> format_table_type
 /// Callback for `buffer_full`.
 pub unsafe fn format_cb_buffer_full(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).pb.is_null() {
+        if !(*ft).pb_ptr().is_null() {
             let mut size = 0usize;
-            let s = paste_buffer_data((*ft).pb, &mut size);
+            let s = paste_buffer_data((*ft).pb_ptr(), &mut size);
             if !s.is_null() {
                 // SAFETY: the paste buffer owns size bytes at s. Like xstrndup, stop at a NUL.
                 let data = std::slice::from_raw_parts(s, size);
@@ -1552,9 +1642,9 @@ pub unsafe fn format_cb_buffer_full(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_buffer_size(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).pb.is_null() {
+        if !(*ft).pb_ptr().is_null() {
             let mut size = 0usize;
-            paste_buffer_data((*ft).pb, &mut size);
+            paste_buffer_data((*ft).pb_ptr(), &mut size);
             return format!("{size}").into();
         }
         format_table_type::None
@@ -1563,8 +1653,13 @@ pub unsafe fn format_cb_buffer_size(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_client_cell_height(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() && (*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
-            return format!("{}", (*(*ft).c).tty.ypixel).into();
+        if !(*ft).c_ptr().is_null()
+            && (*(*ft).c_ptr())
+                .tty
+                .flags
+                .intersects(tty_flags::TTY_STARTED)
+        {
+            return format!("{}", (*(*ft).c_ptr()).tty.ypixel).into();
         }
         format_table_type::None
     }
@@ -1572,8 +1667,13 @@ pub unsafe fn format_cb_client_cell_height(ft: *mut format_tree) -> format_table
 
 pub unsafe fn format_cb_client_cell_width(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() && (*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
-            return format!("{}", (*(*ft).c).tty.xpixel).into();
+        if !(*ft).c_ptr().is_null()
+            && (*(*ft).c_ptr())
+                .tty
+                .flags
+                .intersects(tty_flags::TTY_STARTED)
+        {
+            return format!("{}", (*(*ft).c_ptr()).tty.xpixel).into();
         }
         format_table_type::None
     }
@@ -1582,10 +1682,15 @@ pub unsafe fn format_cb_client_cell_width(ft: *mut format_tree) -> format_table_
 /// Callback for `client_colours`.
 pub unsafe fn format_cb_client_colours(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if (*ft).c.is_null() || !(*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
+        if (*ft).c_ptr().is_null()
+            || !(*(*ft).c_ptr())
+                .tty
+                .flags
+                .intersects(tty_flags::TTY_STARTED)
+        {
             return format_table_type::None;
         }
-        let term = (*(*ft).c).tty.term;
+        let term = (*(*ft).c_ptr()).tty.term;
 
         let colours = if (*term).flags.intersects(term_flags::TERM_RGBCOLOURS) {
             16777216
@@ -1604,8 +1709,8 @@ pub unsafe fn format_cb_client_colours(ft: *mut format_tree) -> format_table_typ
 
 pub unsafe fn format_cb_client_control_mode(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            if (*(*ft).c).flags.intersects(client_flag::CONTROL) {
+        if !(*ft).c_ptr().is_null() {
+            if (*(*ft).c_ptr()).flags.intersects(client_flag::CONTROL) {
                 return "1".into();
             }
             return "0".into();
@@ -1616,8 +1721,8 @@ pub unsafe fn format_cb_client_control_mode(ft: *mut format_tree) -> format_tabl
 
 pub unsafe fn format_cb_client_discarded(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            return format!("{}", (*(*ft).c).discarded).into();
+        if !(*ft).c_ptr().is_null() {
+            return format!("{}", (*(*ft).c_ptr()).discarded).into();
         }
         format_table_type::None
     }
@@ -1625,8 +1730,8 @@ pub unsafe fn format_cb_client_discarded(ft: *mut format_tree) -> format_table_t
 
 pub unsafe fn format_cb_client_flags(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            return format!("{}", _s(server_client_get_flags((*ft).c))).into();
+        if !(*ft).c_ptr().is_null() {
+            return format!("{}", _s(server_client_get_flags((*ft).c_ptr()))).into();
         }
         format_table_type::None
     }
@@ -1634,8 +1739,13 @@ pub unsafe fn format_cb_client_flags(ft: *mut format_tree) -> format_table_type 
 
 pub unsafe fn format_cb_client_height(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() && (*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
-            return format!("{}", (*(*ft).c).tty.sy).into();
+        if !(*ft).c_ptr().is_null()
+            && (*(*ft).c_ptr())
+                .tty
+                .flags
+                .intersects(tty_flags::TTY_STARTED)
+        {
+            return format!("{}", (*(*ft).c_ptr()).tty.sy).into();
         }
         format_table_type::None
     }
@@ -1643,8 +1753,8 @@ pub unsafe fn format_cb_client_height(ft: *mut format_tree) -> format_table_type
 
 pub unsafe fn format_cb_client_key_table(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            return format!("{}", _s((*(*(*ft).c).keytable).name_ptr())).into();
+        if !(*ft).c_ptr().is_null() {
+            return format!("{}", _s((*(*(*ft).c_ptr()).keytable).name_ptr())).into();
         }
         format_table_type::None
     }
@@ -1652,11 +1762,11 @@ pub unsafe fn format_cb_client_key_table(ft: *mut format_tree) -> format_table_t
 
 pub unsafe fn format_cb_client_last_session(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null()
-            && !(*(*ft).c).last_session.is_null()
-            && session_alive((*(*ft).c).last_session)
+        if !(*ft).c_ptr().is_null()
+            && !(*(*ft).c_ptr()).last_session.is_null()
+            && session_alive((*(*ft).c_ptr()).last_session)
         {
-            return format!("{}", (*(*(*ft).c).last_session).name).into();
+            return format!("{}", (*(*(*ft).c_ptr()).last_session).name).into();
         }
         format_table_type::None
     }
@@ -1664,8 +1774,8 @@ pub unsafe fn format_cb_client_last_session(ft: *mut format_tree) -> format_tabl
 
 pub unsafe fn format_cb_client_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() && !(*(*ft).c).name.is_null() {
-            return format!("{}", _s((*(*ft).c).name)).into();
+        if !(*ft).c_ptr().is_null() && !(*(*ft).c_ptr()).name.is_null() {
+            return format!("{}", _s((*(*ft).c_ptr()).name)).into();
         }
         format_table_type::None
     }
@@ -1673,8 +1783,8 @@ pub unsafe fn format_cb_client_name(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_client_pid(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            return format!("{}", (*(*ft).c).pid as c_long).into();
+        if !(*ft).c_ptr().is_null() {
+            return format!("{}", (*(*ft).c_ptr()).pid as c_long).into();
         }
         format_table_type::None
     }
@@ -1683,9 +1793,9 @@ pub unsafe fn format_cb_client_pid(ft: *mut format_tree) -> format_table_type {
 /// Callback for `client_prefix`.
 pub unsafe fn format_cb_client_prefix(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            let name = server_client_get_key_table((*ft).c);
-            if strcmp((*(*(*ft).c).keytable).name_ptr(), name) == 0 {
+        if !(*ft).c_ptr().is_null() {
+            let name = server_client_get_key_table((*ft).c_ptr());
+            if strcmp((*(*(*ft).c_ptr()).keytable).name_ptr(), name) == 0 {
                 return "0".into();
             }
             return "1".into();
@@ -1696,8 +1806,8 @@ pub unsafe fn format_cb_client_prefix(ft: *mut format_tree) -> format_table_type
 
 pub unsafe fn format_cb_client_readonly(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            if (*(*ft).c).flags.intersects(client_flag::READONLY) {
+        if !(*ft).c_ptr().is_null() {
+            if (*(*ft).c_ptr()).flags.intersects(client_flag::READONLY) {
                 return "1".into();
             }
             return "0".into();
@@ -1708,8 +1818,8 @@ pub unsafe fn format_cb_client_readonly(ft: *mut format_tree) -> format_table_ty
 
 pub unsafe fn format_cb_client_session(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() && !(*(*ft).c).session.is_null() {
-            return format!("{}", (*(*(*ft).c).session).name).into();
+        if !(*ft).c_ptr().is_null() && !(*(*ft).c_ptr()).session.is_null() {
+            return format!("{}", (*(*(*ft).c_ptr()).session).name).into();
         }
         format_table_type::None
     }
@@ -1717,8 +1827,8 @@ pub unsafe fn format_cb_client_session(ft: *mut format_tree) -> format_table_typ
 
 pub unsafe fn format_cb_client_termfeatures(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            return tty_get_features((*(*ft).c).term_features).into();
+        if !(*ft).c_ptr().is_null() {
+            return tty_get_features((*(*ft).c_ptr()).term_features).into();
         }
         format_table_type::None
     }
@@ -1726,8 +1836,8 @@ pub unsafe fn format_cb_client_termfeatures(ft: *mut format_tree) -> format_tabl
 
 pub unsafe fn format_cb_client_termname(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() && !(*(*ft).c).term_name.is_null() {
-            return format!("{}", _s((*(*ft).c).term_name)).into();
+        if !(*ft).c_ptr().is_null() && !(*(*ft).c_ptr()).term_name.is_null() {
+            return format!("{}", _s((*(*ft).c_ptr()).term_name)).into();
         }
         format_table_type::None
     }
@@ -1735,11 +1845,11 @@ pub unsafe fn format_cb_client_termname(ft: *mut format_tree) -> format_table_ty
 
 pub unsafe fn format_cb_client_termtype(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            if (*(*ft).c).term_type.is_null() {
+        if !(*ft).c_ptr().is_null() {
+            if (*(*ft).c_ptr()).term_type.is_null() {
                 return "".into();
             }
-            return format!("{}", _s((*(*ft).c).term_type)).into();
+            return format!("{}", _s((*(*ft).c_ptr()).term_type)).into();
         }
         format_table_type::None
     }
@@ -1748,8 +1858,8 @@ pub unsafe fn format_cb_client_termtype(ft: *mut format_tree) -> format_table_ty
 /// Callback for `client_theme`.
 pub unsafe fn format_cb_client_theme(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            match (*(*ft).c).theme {
+        if !(*ft).c_ptr().is_null() {
+            match (*(*ft).c_ptr()).theme {
                 client_theme::THEME_DARK => return "dark".into(),
                 client_theme::THEME_LIGHT => return "light".into(),
                 client_theme::THEME_UNKNOWN => return format_table_type::None,
@@ -1761,8 +1871,8 @@ pub unsafe fn format_cb_client_theme(ft: *mut format_tree) -> format_table_type 
 
 pub unsafe fn format_cb_client_tty(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() && !(*(*ft).c).ttyname.is_null() {
-            return format!("{}", _s((*(*ft).c).ttyname)).into();
+        if !(*ft).c_ptr().is_null() && !(*(*ft).c_ptr()).ttyname.is_null() {
+            return format!("{}", _s((*(*ft).c_ptr()).ttyname)).into();
         }
         format_table_type::None
     }
@@ -1770,8 +1880,8 @@ pub unsafe fn format_cb_client_tty(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_client_uid(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            let uid = proc_get_peer_uid((*(*ft).c).peer);
+        if !(*ft).c_ptr().is_null() {
+            let uid = proc_get_peer_uid((*(*ft).c_ptr()).peer);
             if uid != -1_i32 as uid_t {
                 return format!("{}", uid as c_long).into();
             }
@@ -1782,7 +1892,7 @@ pub unsafe fn format_cb_client_uid(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_client_user(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let c = (*ft).c;
+        let c = (*ft).c_ptr();
         if !c.is_null() {
             if !(*c).user.is_null() {
                 return format!("{}", _s((*c).user)).into();
@@ -1801,8 +1911,8 @@ pub unsafe fn format_cb_client_user(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_client_utf8(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            if (*(*ft).c).flags.intersects(client_flag::UTF8) {
+        if !(*ft).c_ptr().is_null() {
+            if (*(*ft).c_ptr()).flags.intersects(client_flag::UTF8) {
                 return "1".into();
             }
             return "0".into();
@@ -1813,8 +1923,8 @@ pub unsafe fn format_cb_client_utf8(ft: *mut format_tree) -> format_table_type {
 
 pub unsafe fn format_cb_client_width(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            return format!("{}", (*(*ft).c).tty.sx).into();
+        if !(*ft).c_ptr().is_null() {
+            return format!("{}", (*(*ft).c_ptr()).tty.sx).into();
         }
         format_table_type::None
     }
@@ -1822,8 +1932,8 @@ pub unsafe fn format_cb_client_width(ft: *mut format_tree) -> format_table_type 
 
 pub unsafe fn format_cb_client_written(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            return format!("{}", (*(*ft).c).written).into();
+        if !(*ft).c_ptr().is_null() {
+            return format!("{}", (*(*ft).c_ptr()).written).into();
         }
         format_table_type::None
     }
@@ -1844,7 +1954,7 @@ pub unsafe fn format_cb_config_files(_ft: *mut format_tree) -> format_table_type
 /// Callback for `cursor_colour`.
 pub unsafe fn format_cb_cursor_colour(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() || (*wp).screen.is_null() {
             return format_table_type::None;
         }
@@ -1863,7 +1973,7 @@ pub unsafe fn format_cb_cursor_colour(ft: *mut format_tree) -> format_table_type
 /// Callback for `cursor_shape`.
 pub unsafe fn format_cb_cursor_shape(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() || (*wp).screen.is_null() {
             return format_table_type::None;
         }
@@ -1880,7 +1990,7 @@ pub unsafe fn format_cb_cursor_shape(ft: *mut format_tree) -> format_table_type 
 /// Callback for `cursor_very_visible`.
 pub unsafe fn format_cb_cursor_very_visible(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() || (*wp).screen.is_null() {
             return format_table_type::None;
         }
@@ -1899,7 +2009,7 @@ pub unsafe fn format_cb_cursor_very_visible(ft: *mut format_tree) -> format_tabl
 /// Callback for `cursor_blinking`.
 pub unsafe fn format_cb_cursor_blinking(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() || (*wp).screen.is_null() {
             return format_table_type::None;
         }
@@ -1918,8 +2028,12 @@ pub unsafe fn format_cb_cursor_blinking(ft: *mut format_tree) -> format_table_ty
 /// Callback for `cursor_flag`.
 pub unsafe fn format_cb_cursor_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_CURSOR) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
+                .base
+                .mode
+                .intersects(mode_flag::MODE_CURSOR)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -1931,8 +2045,8 @@ pub unsafe fn format_cb_cursor_flag(ft: *mut format_tree) -> format_table_type {
 /// Callback for `cursor_x`.
 pub unsafe fn format_cb_cursor_x(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).base.cx).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).base.cx).into();
         }
         format_table_type::None
     }
@@ -1941,8 +2055,8 @@ pub unsafe fn format_cb_cursor_x(ft: *mut format_tree) -> format_table_type {
 /// Callback for `cursor_y`.
 pub unsafe fn format_cb_cursor_y(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).base.cy).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).base.cy).into();
         }
         format_table_type::None
     }
@@ -1951,8 +2065,12 @@ pub unsafe fn format_cb_cursor_y(ft: *mut format_tree) -> format_table_type {
 /// Callback for `history_added`.
 pub unsafe fn format_cb_history_added(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp).base)).scroll_added).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!(
+                "{}",
+                (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).scroll_added
+            )
+            .into();
         }
         format_table_type::None
     }
@@ -1961,10 +2079,10 @@ pub unsafe fn format_cb_history_added(ft: *mut format_tree) -> format_table_type
 /// Callback for `history_collected`.
 pub unsafe fn format_cb_history_collected(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
+        if !(*ft).wp_ptr().is_null() {
             return format!(
                 "{}",
-                (*screen_grid(&raw mut (*(*ft).wp).base)).scroll_collected
+                (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).scroll_collected
             )
             .into();
         }
@@ -1975,10 +2093,10 @@ pub unsafe fn format_cb_history_collected(ft: *mut format_tree) -> format_table_
 /// Callback for `history_generation`.
 pub unsafe fn format_cb_history_generation(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
+        if !(*ft).wp_ptr().is_null() {
             return format!(
                 "{}",
-                (*screen_grid(&raw mut (*(*ft).wp).base)).scroll_generation
+                (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).scroll_generation
             )
             .into();
         }
@@ -1989,8 +2107,8 @@ pub unsafe fn format_cb_history_generation(ft: *mut format_tree) -> format_table
 /// Callback for `history_limit`.
 pub unsafe fn format_cb_history_limit(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp).base)).hlimit).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).hlimit).into();
         }
         format_table_type::None
     }
@@ -1999,8 +2117,8 @@ pub unsafe fn format_cb_history_limit(ft: *mut format_tree) -> format_table_type
 /// Callback for `history_size`.
 pub unsafe fn format_cb_history_size(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp).base)).hsize).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).hsize).into();
         }
         format_table_type::None
     }
@@ -2009,8 +2127,12 @@ pub unsafe fn format_cb_history_size(ft: *mut format_tree) -> format_table_type 
 /// Callback for `insert_flag`.
 pub unsafe fn format_cb_insert_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_INSERT) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
+                .base
+                .mode
+                .intersects(mode_flag::MODE_INSERT)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -2022,8 +2144,12 @@ pub unsafe fn format_cb_insert_flag(ft: *mut format_tree) -> format_table_type {
 /// Callback for `keypad_cursor_flag`.
 pub unsafe fn format_cb_keypad_cursor_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_KCURSOR) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
+                .base
+                .mode
+                .intersects(mode_flag::MODE_KCURSOR)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -2035,8 +2161,12 @@ pub unsafe fn format_cb_keypad_cursor_flag(ft: *mut format_tree) -> format_table
 /// Callback for `keypad_flag`.
 pub unsafe fn format_cb_keypad_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_KKEYPAD) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
+                .base
+                .mode
+                .intersects(mode_flag::MODE_KKEYPAD)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -2048,8 +2178,12 @@ pub unsafe fn format_cb_keypad_flag(ft: *mut format_tree) -> format_table_type {
 /// Callback for `mouse_all_flag`.
 pub unsafe fn format_cb_mouse_all_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_MOUSE_ALL) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
+                .base
+                .mode
+                .intersects(mode_flag::MODE_MOUSE_ALL)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -2061,8 +2195,8 @@ pub unsafe fn format_cb_mouse_all_flag(ft: *mut format_tree) -> format_table_typ
 /// Callback for `mouse_any_flag`.
 pub unsafe fn format_cb_mouse_any_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(ALL_MOUSE_MODES) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr()).base.mode.intersects(ALL_MOUSE_MODES) {
                 return "1".into();
             }
             return "0".into();
@@ -2074,8 +2208,8 @@ pub unsafe fn format_cb_mouse_any_flag(ft: *mut format_tree) -> format_table_typ
 /// Callback for `mouse_button_flag`.
 pub unsafe fn format_cb_mouse_button_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp)
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
                 .base
                 .mode
                 .intersects(mode_flag::MODE_MOUSE_BUTTON)
@@ -2104,8 +2238,12 @@ pub unsafe fn format_cb_mouse_pane(ft: *mut format_tree) -> format_table_type {
 /// Callback for `mouse_sgr_flag`.
 pub unsafe fn format_cb_mouse_sgr_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_MOUSE_SGR) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
+                .base
+                .mode
+                .intersects(mode_flag::MODE_MOUSE_SGR)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -2117,8 +2255,8 @@ pub unsafe fn format_cb_mouse_sgr_flag(ft: *mut format_tree) -> format_table_typ
 /// Callback for `mouse_standard_flag`.
 pub unsafe fn format_cb_mouse_standard_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp)
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
                 .base
                 .mode
                 .intersects(mode_flag::MODE_MOUSE_STANDARD)
@@ -2134,8 +2272,12 @@ pub unsafe fn format_cb_mouse_standard_flag(ft: *mut format_tree) -> format_tabl
 /// Callback for `mouse_utf8_flag`.
 pub unsafe fn format_cb_mouse_utf8_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_MOUSE_UTF8) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
+                .base
+                .mode
+                .intersects(mode_flag::MODE_MOUSE_UTF8)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -2158,7 +2300,12 @@ pub unsafe fn format_cb_mouse_x(ft: *mut format_tree) -> format_table_type {
         {
             return format!("{x}").into();
         }
-        if !(*ft).c.is_null() && (*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
+        if !(*ft).c_ptr().is_null()
+            && (*(*ft).c_ptr())
+                .tty
+                .flags
+                .intersects(tty_flags::TTY_STARTED)
+        {
             if (*ft).m.statusat == 0 && (*ft).m.y < (*ft).m.statuslines {
                 return format!("{}", (*ft).m.x).into();
             }
@@ -2184,7 +2331,12 @@ pub unsafe fn format_cb_mouse_y(ft: *mut format_tree) -> format_table_type {
         {
             return format!("{y}").into();
         }
-        if !(*ft).c.is_null() && (*(*ft).c).tty.flags.intersects(tty_flags::TTY_STARTED) {
+        if !(*ft).c_ptr().is_null()
+            && (*(*ft).c_ptr())
+                .tty
+                .flags
+                .intersects(tty_flags::TTY_STARTED)
+        {
             if (*ft).m.statusat == 0 && (*ft).m.y < (*ft).m.statuslines {
                 return format!("{}", (*ft).m.y).into();
             }
@@ -2205,8 +2357,12 @@ pub unsafe fn format_cb_next_session_id(_ft: *mut format_tree) -> format_table_t
 /// Callback for `origin_flag`.
 pub unsafe fn format_cb_origin_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_ORIGIN) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
+                .base
+                .mode
+                .intersects(mode_flag::MODE_ORIGIN)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -2218,8 +2374,8 @@ pub unsafe fn format_cb_origin_flag(ft: *mut format_tree) -> format_table_type {
 /// Callback for `synchronized_output_flag`.
 pub unsafe fn format_cb_synchronized_output_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_SYNC) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr()).base.mode.intersects(mode_flag::MODE_SYNC) {
                 return "1".into();
             }
             return "0".into();
@@ -2248,10 +2404,10 @@ pub unsafe fn format_cb_pane_private_modes(ft: *mut format_tree) -> format_table
     ];
 
     unsafe {
-        if (*ft).wp.is_null() {
+        if (*ft).wp_ptr().is_null() {
             return format_table_type::None;
         }
-        let mode = (*(*ft).wp).base.mode;
+        let mode = (*(*ft).wp_ptr()).base.mode;
 
         let mut value = String::new();
         for (flag, number) in TABLE {
@@ -2277,8 +2433,8 @@ pub unsafe fn format_cb_pane_private_modes(ft: *mut format_tree) -> format_table
 /// Callback for `pane_active`.
 pub unsafe fn format_cb_pane_active(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*ft).wp == (*(*(*ft).wp).window).active {
+        if !(*ft).wp_ptr().is_null() {
+            if (*ft).wp_ptr() == (*(*(*ft).wp_ptr()).window).active {
                 return "1".into();
             }
             return "0".into();
@@ -2291,8 +2447,8 @@ pub unsafe fn format_cb_pane_active(ft: *mut format_tree) -> format_table_type {
 /// reported, empty when there is none.
 pub unsafe fn format_cb_pane_agent_session(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return agent_session(PaneId((*(*ft).wp).id))
+        if !(*ft).wp_ptr().is_null() {
+            return agent_session(PaneId((*(*ft).wp_ptr()).id))
                 .map_or_else(String::new, |(_, id)| {
                     String::from_utf8_lossy(&id).into_owned()
                 })
@@ -2305,8 +2461,8 @@ pub unsafe fn format_cb_pane_agent_session(ft: *mut format_tree) -> format_table
 /// Callback for `pane_agent_state` (retmux only): empty when the pane is not an agent.
 pub unsafe fn format_cb_pane_agent_state(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return agent_state(PaneId((*(*ft).wp).id))
+        if !(*ft).wp_ptr().is_null() {
+            return agent_state(PaneId((*(*ft).wp_ptr()).id))
                 .map_or("", AgentState::as_str)
                 .into();
         }
@@ -2318,8 +2474,8 @@ pub unsafe fn format_cb_pane_agent_state(ft: *mut format_tree) -> format_table_t
 /// window, empty when it has no agent.
 pub unsafe fn format_cb_window_agent_state(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            return window_agent_state((*ft).w)
+        if !(*ft).w_ptr().is_null() {
+            return window_agent_state((*ft).w_ptr())
                 .map_or("", AgentState::as_str)
                 .into();
         }
@@ -2330,8 +2486,8 @@ pub unsafe fn format_cb_window_agent_state(ft: *mut format_tree) -> format_table
 /// Callback for `pane_at_left`.
 pub unsafe fn format_cb_pane_at_left(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).xoff == 0 {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr()).xoff == 0 {
                 return "1".into();
             }
             return "0".into();
@@ -2343,8 +2499,10 @@ pub unsafe fn format_cb_pane_at_left(ft: *mut format_tree) -> format_table_type 
 /// Callback for `pane_at_right`.
 pub unsafe fn format_cb_pane_at_right(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).xoff as i64 + (*(*ft).wp).sx as i64 == (*(*(*ft).wp).window).sx as i64 {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr()).xoff as i64 + (*(*ft).wp_ptr()).sx as i64
+                == (*(*(*ft).wp_ptr()).window).sx as i64
+            {
                 return "1".into();
             }
             return "0".into();
@@ -2356,8 +2514,12 @@ pub unsafe fn format_cb_pane_at_right(ft: *mut format_tree) -> format_table_type
 /// Callback for `pane_bottom`.
 pub unsafe fn format_cb_pane_bottom(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).yoff + (*(*ft).wp).sy as i32 - 1).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!(
+                "{}",
+                (*(*ft).wp_ptr()).yoff + (*(*ft).wp_ptr()).sy as i32 - 1
+            )
+            .into();
         }
         format_table_type::None
     }
@@ -2366,7 +2528,7 @@ pub unsafe fn format_cb_pane_bottom(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_dead`.
 pub unsafe fn format_cb_pane_dead(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if !wp.is_null() {
             if (*wp).fd == -1 && (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
@@ -2381,7 +2543,7 @@ pub unsafe fn format_cb_pane_dead(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_dead_signal`.
 pub unsafe fn format_cb_pane_dead_signal(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if !wp.is_null() {
             if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
                 && WIFSIGNALED((*wp).status)
@@ -2397,7 +2559,7 @@ pub unsafe fn format_cb_pane_dead_signal(ft: *mut format_tree) -> format_table_t
 /// Callback for `pane_dead_status`.
 pub unsafe fn format_cb_pane_dead_status(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if !wp.is_null() {
             if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
                 && WIFEXITED((*wp).status)
@@ -2413,7 +2575,7 @@ pub unsafe fn format_cb_pane_dead_status(ft: *mut format_tree) -> format_table_t
 /// Callback for `pane_dead_time`.
 pub unsafe fn format_cb_pane_dead_time(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if !wp.is_null() && (*wp).flags.intersects(window_pane_flags::PANE_STATUSDRAWN) {
             return format_table_type::Time((*wp).dead_time);
         }
@@ -2435,7 +2597,7 @@ fn format_pane_time(t: time_t) -> format_table_type {
 /// Callback for `pane_last_output_time`.
 pub unsafe fn format_cb_pane_last_output_time(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -2446,7 +2608,7 @@ pub unsafe fn format_cb_pane_last_output_time(ft: *mut format_tree) -> format_ta
 /// Callback for `pane_output_generation`.
 pub unsafe fn format_cb_pane_output_generation(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -2457,7 +2619,7 @@ pub unsafe fn format_cb_pane_output_generation(ft: *mut format_tree) -> format_t
 /// Callback for `pane_last_prompt_time`.
 pub unsafe fn format_cb_pane_last_prompt_time(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -2468,7 +2630,7 @@ pub unsafe fn format_cb_pane_last_prompt_time(ft: *mut format_tree) -> format_ta
 /// Callback for `pane_command_start_time`.
 pub unsafe fn format_cb_pane_command_start_time(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -2479,7 +2641,7 @@ pub unsafe fn format_cb_pane_command_start_time(ft: *mut format_tree) -> format_
 /// Callback for `pane_command_end_time`.
 pub unsafe fn format_cb_pane_command_end_time(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -2490,7 +2652,7 @@ pub unsafe fn format_cb_pane_command_end_time(ft: *mut format_tree) -> format_ta
 /// Callback for `pane_command_running`.
 pub unsafe fn format_cb_pane_command_running(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if !wp.is_null() {
             return format!(
                 "{}",
@@ -2505,7 +2667,7 @@ pub unsafe fn format_cb_pane_command_running(ft: *mut format_tree) -> format_tab
 /// Callback for `pane_command_duration`.
 pub unsafe fn format_cb_pane_command_duration(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() || (*wp).cmd_start_time == 0 {
             return format_table_type::None;
         }
@@ -2525,7 +2687,7 @@ pub unsafe fn format_cb_pane_command_duration(ft: *mut format_tree) -> format_ta
 /// Callback for `pane_command_status`.
 pub unsafe fn format_cb_pane_command_status(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if !wp.is_null() && (*wp).cmd_status != -1 {
             return format!("{}", (*wp).cmd_status).into();
         }
@@ -2546,8 +2708,8 @@ pub unsafe fn format_cb_pane_format(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_height`.
 pub unsafe fn format_cb_pane_height(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).sy).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).sy).into();
         }
         format_table_type::None
     }
@@ -2556,8 +2718,8 @@ pub unsafe fn format_cb_pane_height(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_id`.
 pub unsafe fn format_cb_pane_id(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("%{}", (*(*ft).wp).id).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("%{}", (*(*ft).wp_ptr()).id).into();
         }
         format_table_type::None
     }
@@ -2567,7 +2729,7 @@ pub unsafe fn format_cb_pane_id(ft: *mut format_tree) -> format_table_type {
 pub unsafe fn format_cb_pane_index(ft: *mut format_tree) -> format_table_type {
     unsafe {
         let mut idx: u32 = 0;
-        if !(*ft).wp.is_null() && window_pane_index((*ft).wp, &mut idx) == 0 {
+        if !(*ft).wp_ptr().is_null() && window_pane_index((*ft).wp_ptr(), &mut idx) == 0 {
             return format!("{idx}").into();
         }
         format_table_type::None
@@ -2577,8 +2739,8 @@ pub unsafe fn format_cb_pane_index(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_input_off`.
 pub unsafe fn format_cb_pane_input_off(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp)
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
                 .flags
                 .intersects(window_pane_flags::PANE_INPUTOFF)
             {
@@ -2593,8 +2755,8 @@ pub unsafe fn format_cb_pane_input_off(ft: *mut format_tree) -> format_table_typ
 /// Callback for `pane_unseen_changes`.
 pub unsafe fn format_cb_pane_unseen_changes(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp)
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr())
                 .flags
                 .intersects(window_pane_flags::PANE_UNSEENCHANGES)
             {
@@ -2609,8 +2771,8 @@ pub unsafe fn format_cb_pane_unseen_changes(ft: *mut format_tree) -> format_tabl
 /// Callback for `pane_key_mode`.
 pub unsafe fn format_cb_pane_key_mode(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() && !(*(*ft).wp).screen.is_null() {
-            match (*(*(*ft).wp).screen).mode & EXTENDED_KEY_MODES {
+        if !(*ft).wp_ptr().is_null() && !(*(*ft).wp_ptr()).screen.is_null() {
+            match (*(*(*ft).wp_ptr()).screen).mode & EXTENDED_KEY_MODES {
                 mode_flag::MODE_KEYS_EXTENDED => return "Ext 1".into(),
                 mode_flag::MODE_KEYS_EXTENDED_2 => {
                     return "Ext 2".into();
@@ -2625,8 +2787,8 @@ pub unsafe fn format_cb_pane_key_mode(ft: *mut format_tree) -> format_table_type
 /// Callback for `pane_last`.
 pub unsafe fn format_cb_pane_last(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*ft).wp == window_last_pane_first((*(*ft).wp).window) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*ft).wp_ptr() == window_last_pane_first((*(*ft).wp_ptr()).window) {
                 return "1".into();
             }
             return "0".into();
@@ -2638,8 +2800,8 @@ pub unsafe fn format_cb_pane_last(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_left`.
 pub unsafe fn format_cb_pane_left(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).xoff).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).xoff).into();
         }
         format_table_type::None
     }
@@ -2648,8 +2810,8 @@ pub unsafe fn format_cb_pane_left(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_marked`.
 pub unsafe fn format_cb_pane_marked(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if server_check_marked() && marked_wp() == (*ft).wp {
+        if !(*ft).wp_ptr().is_null() {
+            if server_check_marked() && marked_wp() == (*ft).wp_ptr() {
                 return "1".into();
             }
             return "0".into();
@@ -2661,7 +2823,7 @@ pub unsafe fn format_cb_pane_marked(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_marked_set`.
 pub unsafe fn format_cb_pane_marked_set(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
+        if !(*ft).wp_ptr().is_null() {
             if server_check_marked() {
                 return "1".into();
             }
@@ -2674,8 +2836,8 @@ pub unsafe fn format_cb_pane_marked_set(ft: *mut format_tree) -> format_table_ty
 /// Callback for `pane_mode`.
 pub unsafe fn format_cb_pane_mode(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if let Some(name) = window_pane_mode_name((*ft).wp) {
+        if !(*ft).wp_ptr().is_null() {
+            if let Some(name) = window_pane_mode_name((*ft).wp_ptr()) {
                 return name.into();
             }
             return format_table_type::None;
@@ -2687,8 +2849,8 @@ pub unsafe fn format_cb_pane_mode(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_path`.
 pub unsafe fn format_cb_pane_path(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            let Some(path) = (*(*ft).wp).base.path() else {
+        if !(*ft).wp_ptr().is_null() {
+            let Some(path) = (*(*ft).wp_ptr()).base.path() else {
                 return "".into();
             };
             return format!("{}", String::from_utf8_lossy(path)).into();
@@ -2700,8 +2862,8 @@ pub unsafe fn format_cb_pane_path(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_pb_progress`.
 pub unsafe fn format_cb_pane_pb_progress(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).base.progress_bar.progress).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).base.progress_bar.progress).into();
         }
         format_table_type::None
     }
@@ -2710,8 +2872,8 @@ pub unsafe fn format_cb_pane_pb_progress(ft: *mut format_tree) -> format_table_t
 /// Callback for `pane_pb_state`.
 pub unsafe fn format_cb_pane_pb_state(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return match (*(*ft).wp).base.progress_bar.state {
+        if !(*ft).wp_ptr().is_null() {
+            return match (*(*ft).wp_ptr()).base.progress_bar.state {
                 progress_bar_state::PROGRESS_BAR_HIDDEN => "hidden",
                 progress_bar_state::PROGRESS_BAR_NORMAL => "normal",
                 progress_bar_state::PROGRESS_BAR_ERROR => "error",
@@ -2727,8 +2889,8 @@ pub unsafe fn format_cb_pane_pb_state(ft: *mut format_tree) -> format_table_type
 /// Callback for `pane_pid`.
 pub unsafe fn format_cb_pane_pid(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() && (*(*ft).wp).fd != -1 {
-            return format!("{}", (*(*ft).wp).pid as i64).into();
+        if !(*ft).wp_ptr().is_null() && (*(*ft).wp_ptr()).fd != -1 {
+            return format!("{}", (*(*ft).wp_ptr()).pid as i64).into();
         }
         format_table_type::None
     }
@@ -2737,8 +2899,8 @@ pub unsafe fn format_cb_pane_pid(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_pipe`.
 pub unsafe fn format_cb_pane_pipe(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).pipe_fd != -1 {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr()).pipe_fd != -1 {
                 return "1".into();
             }
             return "0".into();
@@ -2750,8 +2912,8 @@ pub unsafe fn format_cb_pane_pipe(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_pipe_pid`.
 pub unsafe fn format_cb_pane_pipe_pid(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() && (*(*ft).wp).pipe_fd != -1 {
-            return format!("{}", (*(*ft).wp).pipe_pid as i64).into();
+        if !(*ft).wp_ptr().is_null() && (*(*ft).wp_ptr()).pipe_fd != -1 {
+            return format!("{}", (*(*ft).wp_ptr()).pipe_pid as i64).into();
         }
         format_table_type::None
     }
@@ -2760,8 +2922,12 @@ pub unsafe fn format_cb_pane_pipe_pid(ft: *mut format_tree) -> format_table_type
 /// Callback for `pane_right`.
 pub unsafe fn format_cb_pane_right(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).xoff + (*(*ft).wp).sx as i32 - 1).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!(
+                "{}",
+                (*(*ft).wp_ptr()).xoff + (*(*ft).wp_ptr()).sx as i32 - 1
+            )
+            .into();
         }
         format_table_type::None
     }
@@ -2770,8 +2936,8 @@ pub unsafe fn format_cb_pane_right(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_search_string`.
 pub unsafe fn format_cb_pane_search_string(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            let searchstr = (*(*ft).wp).searchstr_ptr();
+        if !(*ft).wp_ptr().is_null() {
+            let searchstr = (*(*ft).wp_ptr()).searchstr_ptr();
             if searchstr.is_null() {
                 return "".into();
             }
@@ -2784,8 +2950,10 @@ pub unsafe fn format_cb_pane_search_string(ft: *mut format_tree) -> format_table
 /// Callback for `pane_synchronized`.
 pub unsafe fn format_cb_pane_synchronized(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if options_get_number___::<i64>(&*(*(*ft).wp).options_ptr(), "synchronize-panes") != 0 {
+        if !(*ft).wp_ptr().is_null() {
+            if options_get_number___::<i64>(&*(*(*ft).wp_ptr()).options_ptr(), "synchronize-panes")
+                != 0
+            {
                 return "1".into();
             }
             return "0".into();
@@ -2797,8 +2965,12 @@ pub unsafe fn format_cb_pane_synchronized(ft: *mut format_tree) -> format_table_
 /// Callback for `pane_title`.
 pub unsafe fn format_cb_pane_title(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", String::from_utf8_lossy((*(*ft).wp).base.title())).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!(
+                "{}",
+                String::from_utf8_lossy((*(*ft).wp_ptr()).base.title())
+            )
+            .into();
         }
         format_table_type::None
     }
@@ -2807,8 +2979,8 @@ pub unsafe fn format_cb_pane_title(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_top`.
 pub unsafe fn format_cb_pane_top(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).yoff).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).yoff).into();
         }
         format_table_type::None
     }
@@ -2817,8 +2989,8 @@ pub unsafe fn format_cb_pane_top(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_tty`.
 pub unsafe fn format_cb_pane_tty(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", _s((*(*ft).wp).tty.as_ptr())).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", _s((*(*ft).wp_ptr()).tty.as_ptr())).into();
         }
         format_table_type::None
     }
@@ -2827,7 +2999,7 @@ pub unsafe fn format_cb_pane_tty(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_unzoomed_height`.
 pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -2866,7 +3038,7 @@ pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_tab
 /// Callback for `pane_unzoomed_width`.
 pub unsafe fn format_cb_pane_unzoomed_width(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -2900,8 +3072,8 @@ pub unsafe fn format_cb_pane_unzoomed_width(ft: *mut format_tree) -> format_tabl
 /// Callback for `pane_width`.
 pub unsafe fn format_cb_pane_width(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).sx).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).sx).into();
         }
         format_table_type::None
     }
@@ -2910,8 +3082,8 @@ pub unsafe fn format_cb_pane_width(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_x`.
 pub unsafe fn format_cb_pane_x(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).xoff).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).xoff).into();
         }
         format_table_type::None
     }
@@ -2920,8 +3092,8 @@ pub unsafe fn format_cb_pane_x(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_y`.
 pub unsafe fn format_cb_pane_y(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).yoff).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).yoff).into();
         }
         format_table_type::None
     }
@@ -2932,7 +3104,7 @@ pub unsafe fn format_cb_pane_z(ft: *mut format_tree) -> format_table_type {
     unsafe {
         let mut idx = 0;
 
-        if !(*ft).wp.is_null() && window_pane_zindex((*ft).wp, &raw mut idx) == 0 {
+        if !(*ft).wp_ptr().is_null() && window_pane_zindex((*ft).wp_ptr(), &raw mut idx) == 0 {
             return format!("{idx}").into();
         }
         format_table_type::None
@@ -2942,7 +3114,7 @@ pub unsafe fn format_cb_pane_z(ft: *mut format_tree) -> format_table_type {
 /// Callback for `pane_zoomed_flag`.
 pub unsafe fn format_cb_pane_zoomed_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
 
         if !wp.is_null() {
             if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
@@ -2957,8 +3129,8 @@ pub unsafe fn format_cb_pane_zoomed_flag(ft: *mut format_tree) -> format_table_t
 /// Callback for `scroll_region_lower`.
 pub unsafe fn format_cb_scroll_region_lower(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).base.rlower).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).base.rlower).into();
         }
         format_table_type::None
     }
@@ -2967,8 +3139,8 @@ pub unsafe fn format_cb_scroll_region_lower(ft: *mut format_tree) -> format_tabl
 /// Callback for `scroll_region_upper`.
 pub unsafe fn format_cb_scroll_region_upper(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            return format!("{}", (*(*ft).wp).base.rupper).into();
+        if !(*ft).wp_ptr().is_null() {
+            return format!("{}", (*(*ft).wp_ptr()).base.rupper).into();
         }
         format_table_type::None
     }
@@ -2983,10 +3155,10 @@ pub unsafe fn format_cb_server_sessions(_ft: *mut format_tree) -> format_table_t
 /// Callback for `session_active`.
 pub unsafe fn format_cb_session_active(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if (*ft).s.is_null() || (*ft).c.is_null() {
+        if (*ft).s_ptr().is_null() || (*ft).c_ptr().is_null() {
             return format_table_type::None;
         }
-        if (*(*ft).c).session == (*ft).s {
+        if (*(*ft).c_ptr()).session == (*ft).s_ptr() {
             return "1".into();
         }
         "0".into()
@@ -2999,10 +3171,10 @@ unsafe fn format_session_alert_flag(
     flag: winlink_flags,
 ) -> format_table_type {
     unsafe {
-        if (*ft).s.is_null() {
+        if (*ft).s_ptr().is_null() {
             return format_table_type::None;
         }
-        if session_winlinks((*ft).s).any(|wl| (*wl.as_ptr()).flags.intersects(flag)) {
+        if session_winlinks((*ft).s_ptr()).any(|wl| (*wl.as_ptr()).flags.intersects(flag)) {
             return "1".into();
         }
         "0".into()
@@ -3027,8 +3199,8 @@ pub unsafe fn format_cb_session_silence_flag(ft: *mut format_tree) -> format_tab
 /// Callback for `session_attached`.
 pub unsafe fn format_cb_session_attached(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            return format!("{}", (*(*ft).s).attached).into();
+        if !(*ft).s_ptr().is_null() {
+            return format!("{}", (*(*ft).s_ptr()).attached).into();
         }
         format_table_type::None
     }
@@ -3047,8 +3219,8 @@ pub unsafe fn format_cb_session_format(ft: *mut format_tree) -> format_table_typ
 /// Callback for `session_group`.
 pub unsafe fn format_cb_session_group(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            let sg = session_group_contains((*ft).s);
+        if !(*ft).s_ptr().is_null() {
+            let sg = session_group_contains((*ft).s_ptr());
             if !sg.is_null() {
                 return format!("{}", (*sg).name).into();
             }
@@ -3060,8 +3232,8 @@ pub unsafe fn format_cb_session_group(ft: *mut format_tree) -> format_table_type
 /// Callback for `session_group_attached`.
 pub unsafe fn format_cb_session_group_attached(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            let sg = session_group_contains((*ft).s);
+        if !(*ft).s_ptr().is_null() {
+            let sg = session_group_contains((*ft).s_ptr());
             if !sg.is_null() {
                 return format!("{}", session_group_attached_count(sg)).into();
             }
@@ -3073,8 +3245,8 @@ pub unsafe fn format_cb_session_group_attached(ft: *mut format_tree) -> format_t
 /// Callback for `session_group_many_attached`.
 pub unsafe fn format_cb_session_group_many_attached(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            let sg = session_group_contains((*ft).s);
+        if !(*ft).s_ptr().is_null() {
+            let sg = session_group_contains((*ft).s_ptr());
             if !sg.is_null() {
                 if session_group_attached_count(sg) > 1 {
                     return "1".into();
@@ -3089,8 +3261,8 @@ pub unsafe fn format_cb_session_group_many_attached(ft: *mut format_tree) -> for
 /// Callback for `session_group_size`.
 pub unsafe fn format_cb_session_group_size(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            let sg = session_group_contains((*ft).s);
+        if !(*ft).s_ptr().is_null() {
+            let sg = session_group_contains((*ft).s_ptr());
             if !sg.is_null() {
                 return format!("{}", session_group_count(sg)).into();
             }
@@ -3102,8 +3274,8 @@ pub unsafe fn format_cb_session_group_size(ft: *mut format_tree) -> format_table
 /// Callback for `session_grouped`.
 pub unsafe fn format_cb_session_grouped(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            if !session_group_contains((*ft).s).is_null() {
+        if !(*ft).s_ptr().is_null() {
+            if !session_group_contains((*ft).s_ptr()).is_null() {
                 return "1".into();
             }
             return "0".into();
@@ -3115,8 +3287,8 @@ pub unsafe fn format_cb_session_grouped(ft: *mut format_tree) -> format_table_ty
 /// Callback for `session_id`.
 pub unsafe fn format_cb_session_id(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            return format!("${}", (*(*ft).s).id).into();
+        if !(*ft).s_ptr().is_null() {
+            return format!("${}", (*(*ft).s_ptr()).id).into();
         }
         format_table_type::None
     }
@@ -3125,8 +3297,8 @@ pub unsafe fn format_cb_session_id(ft: *mut format_tree) -> format_table_type {
 /// Callback for `session_many_attached`.
 pub unsafe fn format_cb_session_many_attached(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            if (*(*ft).s).attached > 1 {
+        if !(*ft).s_ptr().is_null() {
+            if (*(*ft).s_ptr()).attached > 1 {
                 return "1".into();
             }
             return "0".into();
@@ -3138,8 +3310,8 @@ pub unsafe fn format_cb_session_many_attached(ft: *mut format_tree) -> format_ta
 /// Callback for `session_marked`.
 pub unsafe fn format_cb_session_marked(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            if server_check_marked() && marked_s() == (*ft).s {
+        if !(*ft).s_ptr().is_null() {
+            if server_check_marked() && marked_s() == (*ft).s_ptr() {
                 return "1".into();
             }
             return "0".into();
@@ -3151,8 +3323,8 @@ pub unsafe fn format_cb_session_marked(ft: *mut format_tree) -> format_table_typ
 /// Callback for `session_name`.
 pub unsafe fn format_cb_session_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            return format!("{}", (*(*ft).s).name).into();
+        if !(*ft).s_ptr().is_null() {
+            return format!("{}", (*(*ft).s_ptr()).name).into();
         }
         format_table_type::None
     }
@@ -3161,9 +3333,9 @@ pub unsafe fn format_cb_session_name(ft: *mut format_tree) -> format_table_type 
 /// Callback for `session_path`.
 pub unsafe fn format_cb_session_path(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
+        if !(*ft).s_ptr().is_null() {
             return format_table_type::Bytes(
-                (*(*ft).s)
+                (*(*ft).s_ptr())
                     .cwd
                     .as_ref()
                     .map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
@@ -3176,8 +3348,8 @@ pub unsafe fn format_cb_session_path(ft: *mut format_tree) -> format_table_type 
 /// Callback for `session_windows`.
 pub unsafe fn format_cb_session_windows(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            return format!("{}", winlink_count(&raw mut (*(*ft).s).windows)).into();
+        if !(*ft).s_ptr().is_null() {
+            return format!("{}", winlink_count(&raw mut (*(*ft).s_ptr()).windows)).into();
         }
         format_table_type::None
     }
@@ -3207,8 +3379,8 @@ pub fn format_cb_sixel_support(_ft: *mut format_tree) -> format_table_type {
 /// Callback for `active_window_index`.
 pub unsafe fn format_cb_active_window_index(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            return format!("{}", (*(*(*ft).s).curw).idx).into();
+        if !(*ft).s_ptr().is_null() {
+            return format!("{}", (*(*(*ft).s_ptr()).curw).idx).into();
         }
         format_table_type::None
     }
@@ -3217,8 +3389,8 @@ pub unsafe fn format_cb_active_window_index(ft: *mut format_tree) -> format_tabl
 /// Callback for `last_window_index`.
 pub unsafe fn format_cb_last_window_index(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            let wl = session_winlink_last((*ft).s);
+        if !(*ft).s_ptr().is_null() {
+            let wl = session_winlink_last((*ft).s_ptr());
             return format!("{}", (*wl).idx).into();
         }
         format_table_type::None
@@ -3228,8 +3400,8 @@ pub unsafe fn format_cb_last_window_index(ft: *mut format_tree) -> format_table_
 /// Callback for `window_active`.
 pub unsafe fn format_cb_window_active(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            if (*ft).wl == (*(*(*ft).wl).session).curw {
+        if !(*ft).wl_ptr().is_null() {
+            if (*ft).wl_ptr() == (*(*(*ft).wl_ptr()).session).curw {
                 return "1".into();
             }
             return "0".into();
@@ -3241,8 +3413,8 @@ pub unsafe fn format_cb_window_active(ft: *mut format_tree) -> format_table_type
 /// Callback for `window_activity_flag`.
 pub unsafe fn format_cb_window_activity_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            if (*(*ft).wl)
+        if !(*ft).wl_ptr().is_null() {
+            if (*(*ft).wl_ptr())
                 .flags
                 .intersects(winlink_flags::WINLINK_ACTIVITY)
             {
@@ -3257,8 +3429,11 @@ pub unsafe fn format_cb_window_activity_flag(ft: *mut format_tree) -> format_tab
 /// Callback for `window_bell_flag`.
 pub unsafe fn format_cb_window_bell_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            if (*(*ft).wl).flags.intersects(winlink_flags::WINLINK_BELL) {
+        if !(*ft).wl_ptr().is_null() {
+            if (*(*ft).wl_ptr())
+                .flags
+                .intersects(winlink_flags::WINLINK_BELL)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -3270,12 +3445,19 @@ pub unsafe fn format_cb_window_bell_flag(ft: *mut format_tree) -> format_table_t
 /// Callback for `window_bigger`.
 pub unsafe fn format_cb_window_bigger(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
+        if !(*ft).c_ptr().is_null() {
             let mut ox: u32 = 0;
             let mut oy: u32 = 0;
             let mut sx: u32 = 0;
             let mut sy: u32 = 0;
-            if tty_window_offset(&raw mut (*(*ft).c).tty, &mut ox, &mut oy, &mut sx, &mut sy) != 0 {
+            if tty_window_offset(
+                &raw mut (*(*ft).c_ptr()).tty,
+                &mut ox,
+                &mut oy,
+                &mut sx,
+                &mut sy,
+            ) != 0
+            {
                 return "1".into();
             }
             return "0".into();
@@ -3287,8 +3469,8 @@ pub unsafe fn format_cb_window_bigger(ft: *mut format_tree) -> format_table_type
 /// Callback for `window_cell_height`.
 pub unsafe fn format_cb_window_cell_height(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            return format!("{}", (*(*ft).w).ypixel).into();
+        if !(*ft).w_ptr().is_null() {
+            return format!("{}", (*(*ft).w_ptr()).ypixel).into();
         }
         format_table_type::None
     }
@@ -3297,8 +3479,8 @@ pub unsafe fn format_cb_window_cell_height(ft: *mut format_tree) -> format_table
 /// Callback for `window_cell_width`.
 pub unsafe fn format_cb_window_cell_width(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            return format!("{}", (*(*ft).w).xpixel).into();
+        if !(*ft).w_ptr().is_null() {
+            return format!("{}", (*(*ft).w_ptr()).xpixel).into();
         }
         format_table_type::None
     }
@@ -3307,8 +3489,8 @@ pub unsafe fn format_cb_window_cell_width(ft: *mut format_tree) -> format_table_
 /// Callback for `window_end_flag`.
 pub unsafe fn format_cb_window_end_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            if (*ft).wl == session_winlink_last((*(*ft).wl).session) {
+        if !(*ft).wl_ptr().is_null() {
+            if (*ft).wl_ptr() == session_winlink_last((*(*ft).wl_ptr()).session) {
                 return "1".into();
             }
             return "0".into();
@@ -3320,8 +3502,8 @@ pub unsafe fn format_cb_window_end_flag(ft: *mut format_tree) -> format_table_ty
 /// Callback for `window_flags`.
 pub unsafe fn format_cb_window_flags(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            return window_printable_flags((*ft).wl, 1).into();
+        if !(*ft).wl_ptr().is_null() {
+            return window_printable_flags((*ft).wl_ptr(), 1).into();
         }
         format_table_type::None
     }
@@ -3340,8 +3522,8 @@ pub unsafe fn format_cb_window_format(ft: *mut format_tree) -> format_table_type
 /// Callback for `window_height`.
 pub unsafe fn format_cb_window_height(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            return format!("{}", (*(*ft).w).sy).into();
+        if !(*ft).w_ptr().is_null() {
+            return format!("{}", (*(*ft).w_ptr()).sy).into();
         }
         format_table_type::None
     }
@@ -3350,8 +3532,8 @@ pub unsafe fn format_cb_window_height(ft: *mut format_tree) -> format_table_type
 /// Callback for `window_id`.
 pub unsafe fn format_cb_window_id(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            return format!("@{}", (*(*ft).w).id).into();
+        if !(*ft).w_ptr().is_null() {
+            return format!("@{}", (*(*ft).w_ptr()).id).into();
         }
         format_table_type::None
     }
@@ -3360,8 +3542,8 @@ pub unsafe fn format_cb_window_id(ft: *mut format_tree) -> format_table_type {
 /// Callback for `window_index`.
 pub unsafe fn format_cb_window_index(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            return format!("{}", (*(*ft).wl).idx).into();
+        if !(*ft).wl_ptr().is_null() {
+            return format!("{}", (*(*ft).wl_ptr()).idx).into();
         }
         format_table_type::None
     }
@@ -3370,8 +3552,8 @@ pub unsafe fn format_cb_window_index(ft: *mut format_tree) -> format_table_type 
 /// Callback for `window_last_flag`.
 pub unsafe fn format_cb_window_last_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            if (*ft).wl == session_lastw_first((*(*ft).wl).session) {
+        if !(*ft).wl_ptr().is_null() {
+            if (*ft).wl_ptr() == session_lastw_first((*(*ft).wl_ptr()).session) {
                 return "1".into();
             }
             return "0".into();
@@ -3383,12 +3565,12 @@ pub unsafe fn format_cb_window_last_flag(ft: *mut format_tree) -> format_table_t
 /// Callback for `window_linked`.
 pub unsafe fn format_cb_window_linked(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
+        if !(*ft).wl_ptr().is_null() {
             // Do not use the window reference count: it is also held by notifications.
             let mut found = false;
             for s in all_sessions().map(NonNull::as_ptr) {
                 for wl in session_winlinks(s).map(NonNull::as_ptr) {
-                    if (*wl).window == (*(*ft).wl).window {
+                    if (*wl).window == (*(*ft).wl_ptr()).window {
                         if found {
                             return "1".into();
                         }
@@ -3405,10 +3587,10 @@ pub unsafe fn format_cb_window_linked(ft: *mut format_tree) -> format_table_type
 /// Callback for `window_linked_sessions`.
 pub unsafe fn format_cb_window_linked_sessions(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if (*ft).wl.is_null() {
+        if (*ft).wl_ptr().is_null() {
             return format_table_type::None;
         }
-        let w = (*(*ft).wl).window;
+        let w = (*(*ft).wl_ptr()).window;
         let mut n: u32 = 0;
 
         for sg in all_session_groups().map(NonNull::as_ptr) {
@@ -3432,8 +3614,8 @@ pub unsafe fn format_cb_window_linked_sessions(ft: *mut format_tree) -> format_t
 /// Callback for `window_marked_flag`.
 pub unsafe fn format_cb_window_marked_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            if server_check_marked() && marked_wl() == (*ft).wl {
+        if !(*ft).wl_ptr().is_null() {
+            if server_check_marked() && marked_wl() == (*ft).wl_ptr() {
                 return "1".into();
             }
             return "0".into();
@@ -3445,8 +3627,8 @@ pub unsafe fn format_cb_window_marked_flag(ft: *mut format_tree) -> format_table
 /// Callback for `window_modal_pane`.
 pub unsafe fn format_cb_window_modal_pane(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() && !(*(*ft).w).modal.is_null() {
-            return format!("%{}", (*(*(*ft).w).modal).id).into();
+        if !(*ft).w_ptr().is_null() && !(*(*ft).w_ptr()).modal.is_null() {
+            return format!("%{}", (*(*(*ft).w_ptr()).modal).id).into();
         }
         format_table_type::None
     }
@@ -3455,8 +3637,8 @@ pub unsafe fn format_cb_window_modal_pane(ft: *mut format_tree) -> format_table_
 /// Callback for `window_name`.
 pub unsafe fn format_cb_window_name(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            return format!("{}", _s((*(*ft).w).name_ptr())).into();
+        if !(*ft).w_ptr().is_null() {
+            return format!("{}", _s((*(*ft).w_ptr()).name_ptr())).into();
         }
         format_table_type::None
     }
@@ -3465,12 +3647,19 @@ pub unsafe fn format_cb_window_name(ft: *mut format_tree) -> format_table_type {
 /// Callback for `window_offset_x`.
 pub unsafe fn format_cb_window_offset_x(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
+        if !(*ft).c_ptr().is_null() {
             let mut ox: u32 = 0;
             let mut oy: u32 = 0;
             let mut sx: u32 = 0;
             let mut sy: u32 = 0;
-            if tty_window_offset(&raw mut (*(*ft).c).tty, &mut ox, &mut oy, &mut sx, &mut sy) != 0 {
+            if tty_window_offset(
+                &raw mut (*(*ft).c_ptr()).tty,
+                &mut ox,
+                &mut oy,
+                &mut sx,
+                &mut sy,
+            ) != 0
+            {
                 return format!("{ox}").into();
             }
         }
@@ -3481,12 +3670,19 @@ pub unsafe fn format_cb_window_offset_x(ft: *mut format_tree) -> format_table_ty
 /// Callback for `window_offset_y`.
 pub unsafe fn format_cb_window_offset_y(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
+        if !(*ft).c_ptr().is_null() {
             let mut ox: u32 = 0;
             let mut oy: u32 = 0;
             let mut sx: u32 = 0;
             let mut sy: u32 = 0;
-            if tty_window_offset(&raw mut (*(*ft).c).tty, &mut ox, &mut oy, &mut sx, &mut sy) != 0 {
+            if tty_window_offset(
+                &raw mut (*(*ft).c_ptr()).tty,
+                &mut ox,
+                &mut oy,
+                &mut sx,
+                &mut sy,
+            ) != 0
+            {
                 return format!("{oy}").into();
             }
         }
@@ -3497,8 +3693,8 @@ pub unsafe fn format_cb_window_offset_y(ft: *mut format_tree) -> format_table_ty
 /// Callback for `window_panes`.
 pub unsafe fn format_cb_window_panes(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            return format!("{}", window_count_panes((*ft).w, true)).into();
+        if !(*ft).w_ptr().is_null() {
+            return format!("{}", window_count_panes((*ft).w_ptr(), true)).into();
         }
         format_table_type::None
     }
@@ -3507,8 +3703,8 @@ pub unsafe fn format_cb_window_panes(ft: *mut format_tree) -> format_table_type 
 /// Callback for `window_raw_flags`.
 pub unsafe fn format_cb_window_raw_flags(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            return window_printable_flags((*ft).wl, 0).into();
+        if !(*ft).wl_ptr().is_null() {
+            return window_printable_flags((*ft).wl_ptr(), 0).into();
         }
         format_table_type::None
     }
@@ -3517,8 +3713,11 @@ pub unsafe fn format_cb_window_raw_flags(ft: *mut format_tree) -> format_table_t
 /// Callback for `window_silence_flag`.
 pub unsafe fn format_cb_window_silence_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            if (*(*ft).wl).flags.intersects(winlink_flags::WINLINK_SILENCE) {
+        if !(*ft).wl_ptr().is_null() {
+            if (*(*ft).wl_ptr())
+                .flags
+                .intersects(winlink_flags::WINLINK_SILENCE)
+            {
                 return "1".into();
             }
             return "0".into();
@@ -3530,8 +3729,8 @@ pub unsafe fn format_cb_window_silence_flag(ft: *mut format_tree) -> format_tabl
 /// Callback for `window_start_flag`.
 pub unsafe fn format_cb_window_start_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wl.is_null() {
-            if (*ft).wl == session_winlink_first((*(*ft).wl).session) {
+        if !(*ft).wl_ptr().is_null() {
+            if (*ft).wl_ptr() == session_winlink_first((*(*ft).wl_ptr()).session) {
                 return "1".into();
             }
             return "0".into();
@@ -3543,8 +3742,8 @@ pub unsafe fn format_cb_window_start_flag(ft: *mut format_tree) -> format_table_
 /// Callback for `window_width`.
 pub unsafe fn format_cb_window_width(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            return format!("{}", (*(*ft).w).sx).into();
+        if !(*ft).w_ptr().is_null() {
+            return format!("{}", (*(*ft).w_ptr()).sx).into();
         }
         format_table_type::None
     }
@@ -3556,7 +3755,7 @@ unsafe fn format_window_manual_size(
     size: fn(*mut window) -> u32,
 ) -> format_table_type {
     unsafe {
-        let w = (*ft).w;
+        let w = (*ft).w_ptr();
         if w.is_null() {
             return format_table_type::None;
         }
@@ -3584,8 +3783,8 @@ pub unsafe fn format_cb_window_manual_width(ft: *mut format_tree) -> format_tabl
 /// Callback for `window_zoomed_flag`.
 pub unsafe fn format_cb_window_zoomed_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            if (*(*ft).w).flags.intersects(window_flag::ZOOMED) {
+        if !(*ft).w_ptr().is_null() {
+            if (*(*ft).w_ptr()).flags.intersects(window_flag::ZOOMED) {
                 return "1".into();
             }
             return "0".into();
@@ -3597,8 +3796,8 @@ pub unsafe fn format_cb_window_zoomed_flag(ft: *mut format_tree) -> format_table
 /// Callback for `wrap_flag`.
 pub unsafe fn format_cb_wrap_flag(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).wp.is_null() {
-            if (*(*ft).wp).base.mode.intersects(mode_flag::MODE_WRAP) {
+        if !(*ft).wp_ptr().is_null() {
+            if (*(*ft).wp_ptr()).base.mode.intersects(mode_flag::MODE_WRAP) {
                 return "1".into();
             }
             return "0".into();
@@ -3610,7 +3809,7 @@ pub unsafe fn format_cb_wrap_flag(ft: *mut format_tree) -> format_table_type {
 /// Callback for `buffer_created`.
 pub unsafe fn format_cb_buffer_created(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if let Some(pb) = NonNull::new((*ft).pb) {
+        if let Some(pb) = NonNull::new((*ft).pb_ptr()) {
             format_table_type::Time(timeval {
                 tv_sec: paste_buffer_created(pb),
                 tv_usec: 0,
@@ -3624,8 +3823,8 @@ pub unsafe fn format_cb_buffer_created(ft: *mut format_tree) -> format_table_typ
 /// Callback for `client_activity`.
 pub unsafe fn format_cb_client_activity(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            return format_table_type::Time((*(*ft).c).activity_time);
+        if !(*ft).c_ptr().is_null() {
+            return format_table_type::Time((*(*ft).c_ptr()).activity_time);
         }
         format_table_type::None
     }
@@ -3634,8 +3833,8 @@ pub unsafe fn format_cb_client_activity(ft: *mut format_tree) -> format_table_ty
 /// Callback for `client_created`.
 pub unsafe fn format_cb_client_created(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).c.is_null() {
-            return format_table_type::Time((*(*ft).c).creation_time);
+        if !(*ft).c_ptr().is_null() {
+            return format_table_type::Time((*(*ft).c_ptr()).creation_time);
         }
         format_table_type::None
     }
@@ -3644,8 +3843,8 @@ pub unsafe fn format_cb_client_created(ft: *mut format_tree) -> format_table_typ
 /// Callback for `session_activity`.
 pub unsafe fn format_cb_session_activity(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            return format_table_type::Time((*(*ft).s).activity_time);
+        if !(*ft).s_ptr().is_null() {
+            return format_table_type::Time((*(*ft).s_ptr()).activity_time);
         }
         format_table_type::None
     }
@@ -3654,8 +3853,8 @@ pub unsafe fn format_cb_session_activity(ft: *mut format_tree) -> format_table_t
 /// Callback for `session_created`.
 pub unsafe fn format_cb_session_created(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            return format_table_type::Time((*(*ft).s).creation_time);
+        if !(*ft).s_ptr().is_null() {
+            return format_table_type::Time((*(*ft).s_ptr()).creation_time);
         }
         format_table_type::None
     }
@@ -3664,8 +3863,8 @@ pub unsafe fn format_cb_session_created(ft: *mut format_tree) -> format_table_ty
 /// Callback for `session_last_attached`.
 pub unsafe fn format_cb_session_last_attached(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).s.is_null() {
-            return format_table_type::Time((*(*ft).s).last_attached_time);
+        if !(*ft).s_ptr().is_null() {
+            return format_table_type::Time((*(*ft).s_ptr()).last_attached_time);
         }
         format_table_type::None
     }
@@ -3679,8 +3878,8 @@ pub unsafe fn format_cb_start_time(_ft: *mut format_tree) -> format_table_type {
 /// Callback for `window_activity`.
 pub unsafe fn format_cb_window_activity(ft: *mut format_tree) -> format_table_type {
     unsafe {
-        if !(*ft).w.is_null() {
-            return format_table_type::Time((*(*ft).w).activity_time);
+        if !(*ft).w_ptr().is_null() {
+            return format_table_type::Time((*(*ft).w_ptr()).activity_time);
         }
         format_table_type::None
     }
@@ -4076,7 +4275,7 @@ pub unsafe fn format_merge(ft: *mut format_tree, from: *mut format_tree) {
 }
 
 pub unsafe fn format_get_pane(ft: *mut format_tree) -> *mut window_pane {
-    unsafe { (*ft).wp }
+    unsafe { (*ft).wp_ptr() }
 }
 
 pub unsafe fn format_create_add_item(ft: *mut format_tree, item: *mut cmdq_item) {
@@ -4456,17 +4655,22 @@ fn format_find(
             // The key is bytes: the name of a user option can have bytes that are not UTF-8.
             let key_bytes = cstr_bytes(key).unwrap_or_default();
             let mut o = options_parse_get(GLOBAL_OPTIONS, key_bytes, &mut array_key, 0);
-            if o.is_null() && !(*ft).wp.is_null() {
-                o = options_parse_get((*(*ft).wp).options_ptr(), key_bytes, &mut array_key, 0);
+            if o.is_null() && !(*ft).wp_ptr().is_null() {
+                o = options_parse_get(
+                    (*(*ft).wp_ptr()).options_ptr(),
+                    key_bytes,
+                    &mut array_key,
+                    0,
+                );
             }
-            if o.is_null() && !(*ft).w.is_null() {
-                o = options_parse_get((*(*ft).w).options_ptr(), key_bytes, &mut array_key, 0);
+            if o.is_null() && !(*ft).w_ptr().is_null() {
+                o = options_parse_get((*(*ft).w_ptr()).options_ptr(), key_bytes, &mut array_key, 0);
             }
             if o.is_null() {
                 o = options_parse_get(GLOBAL_W_OPTIONS, key_bytes, &mut array_key, 0);
             }
-            if o.is_null() && !(*ft).s.is_null() {
-                o = options_parse_get((*(*ft).s).options_ptr(), key_bytes, &mut array_key, 0);
+            if o.is_null() && !(*ft).s_ptr().is_null() {
+                o = options_parse_get((*(*ft).s_ptr()).options_ptr(), key_bytes, &mut array_key, 0);
             }
             if o.is_null() {
                 o = options_parse_get(GLOBAL_S_OPTIONS, key_bytes, &mut array_key, 0);
@@ -4507,8 +4711,8 @@ fn format_find(
 
             if !modifiers.intersects(format_modifiers::FORMAT_TIMESTRING) {
                 let mut envent = null();
-                if !(*ft).s.is_null() {
-                    envent = environ_find((*(*ft).s).environ, key);
+                if !(*ft).s_ptr().is_null() {
+                    envent = environ_find((*(*ft).s_ptr()).environ, key);
                 }
                 if envent.is_null() {
                     envent = environ_find(GLOBAL_ENVIRON, key);
@@ -5262,9 +5466,9 @@ pub unsafe fn format_loop_sessions(
             format_log1!(es, c!("format_loop_sessions"), "session loop: ${}", (*s).id,);
             // The session of the client, if there is one.
             let use_ = if !active.is_null()
-                && !(*ft).c.is_null()
-                && !(*(*ft).c).session.is_null()
-                && (*s).id == (*(*(*ft).c).session).id
+                && !(*ft).c_ptr().is_null()
+                && !(*(*ft).c_ptr()).session.is_null()
+                && (*s).id == (*(*(*ft).c_ptr()).session).id
             {
                 active
             } else {
@@ -5272,7 +5476,7 @@ pub unsafe fn format_loop_sessions(
             };
             let nft = format_create(c, item, FORMAT_NONE, (*ft).flags);
             format_loop_add(nft, i, n);
-            format_defaults(nft, (*ft).c, NonNull::new(s), None, None);
+            format_defaults(nft, (*ft).c_ptr(), NonNull::new(s), None, None);
             let mut next = zeroed();
             format_copy_state(&mut next, es, format_expand_flags::empty());
             next.ft = nft;
@@ -5292,13 +5496,13 @@ pub unsafe fn format_loop_sessions(
 pub unsafe fn format_window_name(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
-        if (*ft).s.is_null() {
+        if (*ft).s_ptr().is_null() {
             format_log1!(es, c!("format_window_name"), "window name but no session",);
             return null_mut();
         }
 
         let name = format_expand1(es, fmt);
-        for wl in session_winlinks((*ft).s).map(NonNull::as_ptr) {
+        for wl in session_winlinks((*ft).s_ptr()).map(NonNull::as_ptr) {
             if strcmp((*(*wl).window).name_ptr(), name) == 0 {
                 free_(name);
                 return xstrdup(c!("1")).as_ptr();
@@ -5350,7 +5554,7 @@ pub unsafe fn format_loop_windows(
         let mut all: *mut u8 = null_mut();
         let mut active: *mut u8 = null_mut();
 
-        if (*ft).s.is_null() {
+        if (*ft).s_ptr().is_null() {
             format_log1!(es, c!("format_loop_windows"), "window loop but no session",);
             return null_mut();
         }
@@ -5365,7 +5569,7 @@ pub unsafe fn format_loop_windows(
             fatalx("out of memory");
         }
 
-        let l = sort_get_winlinks_session((*ft).s, sc);
+        let l = sort_get_winlinks_session((*ft).s_ptr(), sc);
         let n = l.len();
         for (i, wl) in l.iter().copied().enumerate() {
             let w = (*wl).window;
@@ -5376,7 +5580,7 @@ pub unsafe fn format_loop_windows(
                 (*wl).idx,
                 (*w).id,
             );
-            let use_ = if !active.is_null() && wl == (*(*ft).s).curw {
+            let use_ = if !active.is_null() && wl == (*(*ft).s_ptr()).curw {
                 active
             } else {
                 all
@@ -5384,10 +5588,16 @@ pub unsafe fn format_loop_windows(
 
             let nft = format_create(c, item, FORMAT_WINDOW as i32 | (*w).id as i32, (*ft).flags);
             format_loop_add(nft, i, n);
-            format_defaults(nft, (*ft).c, NonNull::new((*ft).s), NonNull::new(wl), None);
+            format_defaults(
+                nft,
+                (*ft).c_ptr(),
+                NonNull::new((*ft).s_ptr()),
+                NonNull::new(wl),
+                None,
+            );
 
             // Add neighbour window data to the format tree.
-            let curw = (*(*ft).s).curw;
+            let curw = (*(*ft).s_ptr()).curw;
             format_add!(
                 nft,
                 "window_after_active",
@@ -5401,10 +5611,10 @@ pub unsafe fn format_loop_windows(
                 (i + 1 < n && l[i + 1] == curw) as i32
             );
             if i + 1 < n {
-                format_add_window_neighbour(nft, l[i + 1], (*ft).s, "next");
+                format_add_window_neighbour(nft, l[i + 1], (*ft).s_ptr(), "next");
             }
             if i > 0 {
-                format_add_window_neighbour(nft, l[i - 1], (*ft).s, "prev");
+                format_add_window_neighbour(nft, l[i - 1], (*ft).s_ptr(), "prev");
             }
 
             let mut next = zeroed();
@@ -5434,7 +5644,7 @@ pub unsafe fn format_loop_panes(
         let c = (*ft).client;
         let item = (*ft).item;
 
-        if (*ft).w.is_null() {
+        if (*ft).w_ptr().is_null() {
             format_log1!(es, c!("format_loop_panes"), "pane loop but no window");
             return null_mut();
         }
@@ -5453,11 +5663,11 @@ pub unsafe fn format_loop_panes(
 
         let mut next = MaybeUninit::<format_expand_state>::uninit();
         let next = next.as_mut_ptr();
-        let l = sort_get_panes_window((*ft).w, sc);
+        let l = sort_get_panes_window((*ft).w_ptr(), sc);
         let n = l.len();
         for (i, wp) in l.into_iter().enumerate() {
             format_log1!(es, c!("format_loop_panes"), "pane loop: %{}", (*wp).id,);
-            let use_ = if !active.is_null() && wp == (*(*ft).w).active {
+            let use_ = if !active.is_null() && wp == (*(*ft).w_ptr()).active {
                 active
             } else {
                 all
@@ -5466,9 +5676,9 @@ pub unsafe fn format_loop_panes(
             format_loop_add(nft, i, n);
             format_defaults(
                 nft,
-                (*ft).c,
-                NonNull::new((*ft).s),
-                NonNull::new((*ft).wl),
+                (*ft).c_ptr(),
+                NonNull::new((*ft).s_ptr()),
+                NonNull::new((*ft).wl_ptr()),
                 NonNull::new(wp),
             );
             format_copy_state(next, es, format_expand_flags::empty());
@@ -5501,10 +5711,10 @@ unsafe fn format_loop_expand(
         add(nft);
         format_defaults(
             nft,
-            (*ft).c,
-            NonNull::new((*ft).s),
-            NonNull::new((*ft).wl),
-            NonNull::new((*ft).wp),
+            (*ft).c_ptr(),
+            NonNull::new((*ft).s_ptr()),
+            NonNull::new((*ft).wl_ptr()),
+            NonNull::new((*ft).wp_ptr()),
         );
 
         let mut next = MaybeUninit::<format_expand_state>::uninit();
@@ -5647,23 +5857,23 @@ unsafe fn format_loop_options_tree(ft: *mut format_tree, flags: &[u8]) -> *mut o
         if has(b'w') {
             if global {
                 GLOBAL_W_OPTIONS
-            } else if !(*ft).w.is_null() {
-                (*(*ft).w).options_ptr()
+            } else if !(*ft).w_ptr().is_null() {
+                (*(*ft).w_ptr()).options_ptr()
             } else {
                 null_mut()
             }
         } else if has(b's') {
             if global {
                 GLOBAL_S_OPTIONS
-            } else if !(*ft).s.is_null() {
-                (*(*ft).s).options_ptr()
+            } else if !(*ft).s_ptr().is_null() {
+                (*(*ft).s_ptr()).options_ptr()
             } else {
                 null_mut()
             }
         } else if has(b'p') {
             // There are no global pane options.
-            if !global && !(*ft).wp.is_null() {
-                (*(*ft).wp).options_ptr()
+            if !global && !(*ft).wp_ptr().is_null() {
+                (*(*ft).wp_ptr()).options_ptr()
             } else {
                 null_mut()
             }
@@ -5730,7 +5940,7 @@ unsafe fn format_loop_environ(
     unsafe {
         let ft = (*es).ft;
         let env = match CStr::from_ptr(flags.cast()).to_bytes() {
-            b"" | b"s" if !(*ft).s.is_null() => (*(*ft).s).environ,
+            b"" | b"s" if !(*ft).s_ptr().is_null() => (*(*ft).s_ptr()).environ,
             b"g" => GLOBAL_ENVIRON,
             b"c" if !(*ft).client.is_null() => (*(*ft).client).environ,
             _ => null_mut(),
@@ -5810,9 +6020,9 @@ pub unsafe fn format_loop_clients(
             format_defaults(
                 nft,
                 c,
-                NonNull::new((*ft).s),
-                NonNull::new((*ft).wl),
-                NonNull::new((*ft).wp),
+                NonNull::new((*ft).s_ptr()),
+                NonNull::new((*ft).wl_ptr()),
+                NonNull::new((*ft).wp_ptr()),
             );
             format_copy_state(next, es, format_expand_flags::empty());
             (*next).ft = nft;
@@ -6092,7 +6302,7 @@ pub unsafe fn format_replace(
 
     unsafe {
         let ft = (*es).ft;
-        let wp = (*ft).wp;
+        let wp = (*ft).wp_ptr();
         let mut copy: *const u8;
         let mut marker: *const u8 = null();
 
@@ -6334,7 +6544,7 @@ pub unsafe fn format_replace(
                         | format_modifiers::FORMAT_CLIENT_TERMFEAT
                         | format_modifiers::FORMAT_CLIENT_ENVIRON,
                 ) {
-                    let c = (*ft).c;
+                    let c = (*ft).c_ptr();
                     if c.is_null()
                         || (*c).tty.term.is_null()
                         || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS)
@@ -6403,7 +6613,7 @@ pub unsafe fn format_replace(
                             xstrdup(c!("")).as_ptr()
                         } else {
                             let bg = modifiers.intersects(format_modifiers::FORMAT_COLOUR_ESC_BG);
-                            match colour_toescape((*ft).c, c, bg) {
+                            match colour_toescape((*ft).c_ptr(), c, bg) {
                                 Some(sgr) => xstrdup__(&sgr),
                                 None => xstrdup(c!("")).as_ptr(),
                             }
@@ -7540,44 +7750,44 @@ pub unsafe fn format_defaults(
 /// Set default format keys for a session.
 pub unsafe fn format_defaults_session(ft: *mut format_tree, s: *mut session) {
     unsafe {
-        (*ft).s = s;
+        (*ft).set_s_ptr(s);
     }
 }
 
 /// Set default format keys for a client.
 pub unsafe fn format_defaults_client(ft: *mut format_tree, c: *mut client) {
     unsafe {
-        if (*ft).s.is_null() {
-            (*ft).s = (*c).session;
+        if (*ft).s_ptr().is_null() {
+            (*ft).set_s_ptr((*c).session);
         }
-        (*ft).c = c;
+        (*ft).set_c_ptr(c);
     }
 }
 
 /// Set default format keys for a window.
 pub unsafe fn format_defaults_window(ft: *mut format_tree, w: *mut window) {
     unsafe {
-        (*ft).w = w;
+        (*ft).set_w_ptr(w);
     }
 }
 
 /// Set default format keys for a winlink.
 pub unsafe fn format_defaults_winlink(ft: *mut format_tree, wl: *mut winlink) {
     unsafe {
-        if (*ft).w.is_null() {
+        if (*ft).w_ptr().is_null() {
             format_defaults_window(ft, (*wl).window);
         }
-        (*ft).wl = wl;
+        (*ft).set_wl_ptr(wl);
     }
 }
 
 /// Set default format keys for a window pane.
 pub unsafe fn format_defaults_pane(ft: *mut format_tree, wp: *mut window_pane) {
     unsafe {
-        if (*ft).w.is_null() {
+        if (*ft).w_ptr().is_null() {
             format_defaults_window(ft, (*wp).window);
         }
-        (*ft).wp = wp;
+        (*ft).set_wp_ptr(wp);
 
         window_pane_mode_formats(wp, ft);
     }
@@ -7586,7 +7796,7 @@ pub unsafe fn format_defaults_pane(ft: *mut format_tree, wp: *mut window_pane) {
 /// Set default format keys for paste buffer.
 pub unsafe fn format_defaults_paste_buffer(ft: *mut format_tree, pb: *mut paste_buffer) {
     unsafe {
-        (*ft).pb = pb;
+        (*ft).set_pb_ptr(pb);
     }
 }
 
@@ -7826,7 +8036,7 @@ mod client_not_identified_tests {
         unsafe {
             let mut c: Box<client> = Box::new(zeroed());
             let ft = format_create(null_mut(), null_mut(), 0, format_flags::empty());
-            (*ft).c = &raw mut *c;
+            (*ft).set_c_ptr(&raw mut *c);
             assert!(matches!(format_cb_client_name(ft), format_table_type::None));
             assert!(matches!(
                 format_cb_client_termname(ft),
