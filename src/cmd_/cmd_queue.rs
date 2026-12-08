@@ -297,16 +297,6 @@ pub unsafe fn cmdq_get_target_client(item: *mut cmdq_item) -> *mut client {
     unsafe { (*item).target_client.map_or(null_mut(), client_ptr_any) }
 }
 
-/// The state of an item as a pointer (for the callers that pass it on, for example to
-/// `cmdq_copy_state`). The item holds the reference.
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_get_state(item: *mut cmdq_item) -> *mut cmdq_state {
-    // SAFETY: as the caller says.
-    unsafe { Rc::as_ptr(&(*item).state).cast_mut() }
-}
-
 /// The target of the command of an item.
 ///
 /// # Safety

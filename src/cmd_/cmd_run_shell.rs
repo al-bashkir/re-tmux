@@ -321,20 +321,38 @@ fn cmd_run_shell_fire(data: &Rc<RunShell>) {
         .borrow_mut()
         .as_mut()
         .map(|state| state.make_commands(&[]));
+    if let Some(made) = made {
+        cmd_run_shell_queue(made, data.item, c);
+    }
+
+    if let Some(item) = data.item {
+        cmdq_continue_id(item);
+    }
+}
+
+/// Queue the commands that run-shell -C and if-shell made, or show why there are none. A command
+/// that waits (`item`) gets the commands after its item and the error as its own error; a command
+/// that does not wait puts the commands in the queue of the client `c`, and shows the error in the
+/// status line of `c` with its first byte in upper case.
+pub fn cmd_run_shell_queue(
+    made: Result<Rc<cmd_list>, Vec<u8>>,
+    item: Option<CmdqItemId>,
+    c: Option<ClientId>,
+) {
     match made {
-        None => {}
-        Some(Err(mut text)) => match data.item {
+        Err(mut text) => match item {
             None => {
                 if let Some(first) = text.first_mut() {
                     first.make_ascii_uppercase();
                 }
                 let cp = c.map_or(null_mut(), client_ptr_any);
-                // SAFETY: as above.
+                // SAFETY: `cp` is null or the pointer of a client entry that the caller holds a
+                // reference of, so it lives until the caller frees its data.
                 unsafe { status_message_set_bytes(cp, -1, 1, false, false, &text) };
             }
             Some(item) => cmdq_error_bytes_id(item, &text),
         },
-        Some(Ok(cmdlist)) => match data.item {
+        Ok(cmdlist) => match item {
             None => {
                 let new_item = cmdq_new_commands(&cmdlist, None);
                 cmdq_append_id(c, new_item);
@@ -345,10 +363,6 @@ fn cmd_run_shell_fire(data: &Rc<RunShell>) {
                 cmdq_insert_after_id(item, new_item);
             }
         },
-    }
-
-    if let Some(item) = data.item {
-        cmdq_continue_id(item);
     }
 }
 
