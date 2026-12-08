@@ -274,13 +274,11 @@ fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if let Some(style) = args.flag_values(b'P').last().and_then(args_value::as_bytes) {
-        // The text is kept as `_s` made it: the bytes that are not valid UTF-8 become a marker.
-        let text = format!("{}", _b(style));
-        if !window_pane_set_string_option_id(target_wp, "window-style", text.as_bytes()) {
-            cmdq_error_id!(item, "bad style: {}", _b(style));
+        if !window_pane_set_string_option_id(target_wp, "window-style", style) {
+            cmdq_error_bytes_id(item, &[b"bad style: ", style].concat());
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        window_pane_set_string_option_id(target_wp, "window-active-style", text.as_bytes());
+        window_pane_set_string_option_id(target_wp, "window-active-style", style);
         window_pane_set_flags_id(
             target_wp,
             window_pane_flags::PANE_REDRAW
@@ -290,7 +288,7 @@ fn cmd_select_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
     if args.has(b'g') {
         let style = window_pane_string_option_id(target_wp, "window-style").unwrap_or_default();
-        cmdq_print_id!(item, "{}", _b(&style));
+        cmdq_print_bytes_id(item, &style);
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
