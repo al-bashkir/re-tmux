@@ -2672,6 +2672,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         },
         searchstr: None,
         searchregex: 0,
+        prompt_id: None,
         prompt: null_mut(),
         prompt_cx: 0,
         border_gc_set: 0,
@@ -3391,30 +3392,41 @@ pub unsafe fn window_pane_set_prompt<T>(
         pd.type_ = prompt_type;
         pd.flags = flags;
         pd.set_callbacks(inputcb, freecb, data);
-        (*wp).prompt = prompt_create(&pd);
+        let id = prompt_create(&pd);
+        window_pane_store_prompt(wp, Some(id));
         (*wp).flags |= window_pane_flags::PANE_REDRAW;
 
-        prompt_incremental_start((*wp).prompt, c);
+        prompt_incremental_start(id, c);
         window_fire_pane_prompt("pane-prompt-opened", pane_id_of(wp), prompt_type);
+    }
+}
+
+/// Set the prompt of a pane: the ID and the mirror pointer that other files read (the only writer
+/// of both).
+///
+/// # Safety
+/// `wp` points to a live or closed pane.
+unsafe fn window_pane_store_prompt(wp: *mut window_pane, id: Option<PromptId>) {
+    // SAFETY: the caller gives a valid pane.
+    unsafe {
+        (*wp).prompt_id = id;
+        (*wp).prompt = id.map_or(null_mut(), prompt_ptr);
     }
 }
 
 /// Close a pane prompt.
 pub unsafe fn window_pane_clear_prompt(wp: *mut window_pane) {
-    // SAFETY: the caller gives a live or closed pane `wp`. `prompt` is null or the valid prompt
-    // that `window_pane_set_prompt` stored; the field is set to null before the prompt is freed,
-    // so no second free can follow.
+    // SAFETY: the caller gives a live or closed pane `wp`. The ID is taken out of the pane before
+    // the prompt is freed, so no second free can follow.
     unsafe {
-        let prompt = (*wp).prompt;
-
-        if prompt.is_null() {
+        let Some(id) = (*wp).prompt_id else {
             return;
-        }
-        let type_ = prompt_get_type(prompt);
+        };
+        let type_ = prompt_get_type(id).unwrap_or_default();
 
         // The free callback runs with no prompt on the pane.
-        (*wp).prompt = null_mut();
-        prompt_free(prompt);
+        window_pane_store_prompt(wp, None);
+        prompt_free(id);
         (*wp).flags |= window_pane_flags::PANE_REDRAW;
 
         if !(*wp).flags.intersects(window_pane_flags::PANE_DESTROYED) {
@@ -3426,16 +3438,16 @@ pub unsafe fn window_pane_clear_prompt(wp: *mut window_pane) {
 /// Does this pane have an open prompt?
 pub unsafe fn window_pane_has_prompt(wp: *mut window_pane) -> bool {
     // SAFETY: the caller gives a live or closed pane; the pointer is only compared with null.
-    unsafe { !(*wp).prompt.is_null() }
+    unsafe { (*wp).prompt_id.is_some() }
 }
 
 /// Replace the message and input of an open pane prompt.
 pub unsafe fn window_pane_update_prompt(wp: *mut window_pane, msg: *const u8, input: *const u8) {
     // SAFETY: the caller gives a live pane `wp`, and `msg` and `input` that are null or C strings.
-    // `prompt` is null or the valid prompt of the pane (see `window_pane_clear_prompt`).
+    // `prompt_id` is none or the ID of the prompt of the pane (see `window_pane_clear_prompt`).
     unsafe {
-        if !(*wp).prompt.is_null() {
-            prompt_update((*wp).prompt, msg, input);
+        if let Some(id) = (*wp).prompt_id {
+            prompt_update(id, msg, input);
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
     }
@@ -3446,7 +3458,7 @@ pub unsafe fn window_pane_update_prompt(wp: *mut window_pane, msg: *const u8, in
 unsafe fn window_pane_prompt_mouse(
     wp: *mut window_pane,
     c: *mut client,
-    prompt: *mut prompt,
+    prompt: PromptId,
     m: *mut mouse_event,
     redraw: &mut bool,
 ) -> prompt_key_result {
@@ -3489,15 +3501,13 @@ pub unsafe fn window_pane_prompt_key(
     // SAFETY: the caller gives a live pane `wp`, a client `c` that is null or live, and a mouse
     // event `m` that is null or valid. `prompt` is the open prompt of the pane (null is handled).
     // The callback of the prompt can free the prompt and the pane: the pane is looked up again by
-    // its ID after the key, and `prompt` is only read again (by `prompt_closed`) while the flag
-    // `alive` that the prompt code owns says that the prompt still exists.
+    // its ID after the key, and the prompt is only read again (by `prompt_closed`) while it is
+    // still in the table.
     unsafe {
-        let prompt = (*wp).prompt;
-        if prompt.is_null() {
+        let Some(prompt) = (*wp).prompt_id else {
             return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        }
+        };
         let wp_id = (*wp).id;
-        let alive = prompt_alive(prompt);
         let mut redraw = false;
 
         let result = if KEYC_IS_MOUSE(key) {
@@ -3513,10 +3523,11 @@ pub unsafe fn window_pane_prompt_key(
 
         // Only an explicit close or the prompt marking itself closed ends it; cursor movement
         // and editing keep it open.
-        if alive.get() && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
+        let alive = prompt_is_open(prompt);
+        if alive && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
             window_pane_clear_prompt(wp);
         }
-        if redraw || !alive.get() {
+        if redraw || !alive {
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
         result

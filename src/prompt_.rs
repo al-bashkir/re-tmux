@@ -15,13 +15,12 @@
 //! a client: the host (the status line of a client, a pane, a mode) owns it, passes the keys and
 //! draws it. The input callback is called with the client the host gives to `prompt_key`.
 //!
-//! A callback can free the prompt (the host sets a new one, or clears it). `prompt_key` therefore
-//! takes the pointer, holds no reference to the prompt over a callback and writes to it after a
-//! callback only if `prompt_alive` says that it is still there.
+//! The prompts are in a table (`ServerState::prompts`) and the host holds the ID. A callback can
+//! free the prompt (the host sets a new one, or clears it). `prompt_key` therefore holds no
+//! reference to the prompt over a callback and writes to it after a callback only if the prompt
+//! is still in the table (`prompt_is_open`).
 
-use std::cell::Cell;
 use std::ffi::{CStr, CString};
-use std::rc::Rc;
 
 use crate::options_::*;
 use crate::*;
@@ -201,6 +200,7 @@ pub struct prompt_draw_data {
 }
 
 pub struct prompt {
+    id: PromptId,
     string: CString,
     buffer: Vec<utf8_data>,
     state: cmd_find_state,
@@ -234,13 +234,10 @@ pub struct prompt {
 
     complete_list: Vec<String>,
     complete_display: Option<String>,
-
-    alive: Rc<Cell<bool>>,
 }
 
 impl Drop for prompt {
     fn drop(&mut self) {
-        self.alive.set(false);
         if let (Some(freecb), Some(data)) = (self.freecb, NonNull::new(self.data)) {
             // SAFETY: the callback and the data were given together by the host.
             unsafe { freecb(data) }
@@ -1243,10 +1240,12 @@ unsafe fn cstr_bytes<'a>(s: *const u8) -> &'a [u8] {
     }
 }
 
-/// Create prompt. The prompt is freed with `prompt_free`.
-pub unsafe fn prompt_create(pd: &prompt_create_data) -> *mut prompt {
+/// Create prompt. The prompt is in the table until `prompt_free` removes it.
+pub unsafe fn prompt_create(pd: &prompt_create_data) -> PromptId {
     unsafe {
+        let id = take_next_prompt_id();
         let mut pr = Box::new(prompt {
+            id,
             string: cstring(cstr_bytes(pd.prompt)),
             buffer: Vec::new(),
             state: cmd_find_state::default(),
@@ -1275,7 +1274,6 @@ pub unsafe fn prompt_create(pd: &prompt_create_data) -> *mut prompt {
             copied: None,
             complete_list: Vec::new(),
             complete_display: None,
-            alive: Rc::new(Cell::new(true)),
         });
 
         let ft = if !pd.fs.is_null() {
@@ -1300,7 +1298,8 @@ pub unsafe fn prompt_create(pd: &prompt_create_data) -> *mut prompt {
         pr.index = pr.buffer.len();
 
         format_free(ft);
-        Box::into_raw(pr)
+        with_state(|st| st.prompts.insert(id, pr, 0));
+        id
     }
 }
 
@@ -1315,29 +1314,37 @@ unsafe fn expand_time(ft: *mut format_tree, s: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Free prompt. The free callback is called.
-pub unsafe fn prompt_free(pr: *mut prompt) {
-    if !pr.is_null() {
-        // SAFETY: a prompt is made by Box::into_raw in prompt_create.
-        drop(unsafe { Box::from_raw(pr) });
-    }
+/// Free prompt: it leaves the table, and its free callback is called.
+pub fn prompt_free(id: PromptId) {
+    // The prompt drops here, outside of the table (the free callback can call any server code).
+    drop(with_state(|st| st.prompts.remove(id)));
 }
 
-/// Tells whether the prompt is still there: a callback can free it.
-pub unsafe fn prompt_alive(pr: *mut prompt) -> Rc<Cell<bool>> {
-    unsafe { (*pr).alive.clone() }
+/// Is the prompt still in the table? A callback can free it.
+pub fn prompt_is_open(id: PromptId) -> bool {
+    with_state(|st| st.prompts.find(id)).is_some()
+}
+
+/// The pointer of an open prompt, or null (adapter for the code that works on the pointer, and for
+/// the mirror pointer of a host). It dereferences nothing.
+pub fn prompt_ptr(id: PromptId) -> *mut prompt {
+    with_state(|st| st.prompts.find(id)).map_or(null_mut(), NonNull::as_ptr)
 }
 
 /// Fire the input callback. Returns true if the prompt is finished or false if still open.
 unsafe fn prompt_fire_callback(
-    pr: *mut prompt,
+    id: PromptId,
     c: *mut client,
     s: Option<&[u8]>,
     type_: prompt_key_result,
     redraw: Option<&mut bool>,
 ) -> bool {
     unsafe {
-        let (inputcb, data, alive) = ((*pr).inputcb, (*pr).data, (*pr).alive.clone());
+        let pr = prompt_ptr(id);
+        if pr.is_null() {
+            return true;
+        }
+        let (inputcb, data) = ((*pr).inputcb, (*pr).data);
         let s = s.map(cstring);
         let sp = s.as_ref().map_or(null(), |s| s.as_ptr().cast());
 
@@ -1346,7 +1353,8 @@ unsafe fn prompt_fire_callback(
             _ => prompt_result::PROMPT_CLOSE,
         };
         if result == prompt_result::PROMPT_CLOSE {
-            if alive.get() {
+            let pr = prompt_ptr(id);
+            if !pr.is_null() {
                 (*pr).closed = true;
             }
             return true;
@@ -1359,12 +1367,16 @@ unsafe fn prompt_fire_callback(
 }
 
 /// Start incremental prompt.
-pub unsafe fn prompt_incremental_start(pr: *mut prompt, c: *mut client) {
+pub unsafe fn prompt_incremental_start(id: PromptId, c: *mut client) {
     unsafe {
+        let pr = prompt_ptr(id);
+        if pr.is_null() {
+            return;
+        }
         if (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
             let cp = (*pr).incremental_text(b'=');
             prompt_fire_callback(
-                pr,
+                id,
                 c,
                 Some(&cp),
                 prompt_key_result::PROMPT_KEY_HANDLED,
@@ -1386,8 +1398,12 @@ unsafe fn prompt_format(pr: *mut prompt) -> *mut format_tree {
 }
 
 /// Update prompt.
-pub unsafe fn prompt_update(pr: *mut prompt, msg: *const u8, input: *const u8) {
+pub unsafe fn prompt_update(id: PromptId, msg: *const u8, input: *const u8) {
     unsafe {
+        let pr = prompt_ptr(id);
+        if pr.is_null() {
+            return;
+        }
         let ft = prompt_format(pr);
 
         (*pr).string = cstring(cstr_bytes(msg));
@@ -1409,14 +1425,14 @@ pub unsafe fn prompt_update(pr: *mut prompt, msg: *const u8, input: *const u8) {
     }
 }
 
-/// Is this prompt closed?
-pub unsafe fn prompt_closed(pr: *mut prompt) -> bool {
-    unsafe { (*pr).closed }
+/// Is this prompt closed? A prompt that is gone is not.
+pub fn prompt_closed(id: PromptId) -> bool {
+    with_state(|st| st.prompts.with(id, |p| p.closed)).unwrap_or(false)
 }
 
-/// The type of a prompt.
-pub unsafe fn prompt_get_type(pr: *mut prompt) -> prompt_type {
-    unsafe { (*pr).type_ }
+/// The type of a prompt, or none if it is gone.
+pub fn prompt_get_type(id: PromptId) -> Option<prompt_type> {
+    with_state(|st| st.prompts.with(id, |p| p.type_))
 }
 
 /// Redraw character. Return true if can continue redrawing, false otherwise.
@@ -1663,9 +1679,26 @@ unsafe fn prompt_layout(pr: *mut prompt, ax: u32, aw: u32) -> (prompt_layout, St
     }
 }
 
-/// Draw prompt.
+/// Draw the prompt that a host keeps as a pointer (adapter for the host that gets the pointer of
+/// the prompt, `prompt_draw_id` for the ones that have the ID).
+///
+/// # Safety
+/// `pr` points to an open prompt. `pd` has a valid context and cursor.
 pub unsafe fn prompt_draw(pr: *mut prompt, pd: &mut prompt_draw_data) {
+    // SAFETY: the caller gives an open prompt.
+    unsafe { prompt_draw_id((*pr).id, pd) }
+}
+
+/// Draw prompt.
+///
+/// # Safety
+/// `pd` has a valid context and cursor.
+pub unsafe fn prompt_draw_id(id: PromptId, pd: &mut prompt_draw_data) {
     unsafe {
+        let pr = prompt_ptr(id);
+        if pr.is_null() {
+            return;
+        }
         let ctx = pd.ctx;
         let s = (*ctx).s;
         let (ax, py, aw) = (pd.area_x, pd.prompt_line, pd.area_width);
@@ -1834,8 +1867,8 @@ impl prompt {
 
 /// Move the cursor in the prompt from a mouse position `x`; the prompt is drawn in the area that is
 /// `aw` wide at `ax`. A click on a completion takes it.
-pub unsafe fn prompt_mouse(
-    pr: *mut prompt,
+pub fn prompt_mouse(
+    id: PromptId,
     x: u32,
     ax: u32,
     aw: u32,
@@ -1843,7 +1876,13 @@ pub unsafe fn prompt_mouse(
 ) -> prompt_key_result {
     use prompt_key_result::*;
 
+    // SAFETY: the prompt is in the table, so the pointer is valid; no callback runs here, so
+    // nothing frees it.
     unsafe {
+        let pr = prompt_ptr(id);
+        if pr.is_null() {
+            return PROMPT_KEY_NOT_HANDLED;
+        }
         if x < ax || x >= ax.saturating_add(aw) {
             return PROMPT_KEY_NOT_HANDLED;
         }
@@ -1884,13 +1923,13 @@ pub unsafe fn prompt_mouse(
 
 /// Fire the callback when done.
 unsafe fn prompt_done(
-    pr: *mut prompt,
+    id: PromptId,
     c: *mut client,
     s: Option<&[u8]>,
     redraw: &mut bool,
 ) -> prompt_key_result {
     unsafe {
-        if prompt_fire_callback(pr, c, s, prompt_key_result::PROMPT_KEY_CLOSE, Some(redraw)) {
+        if prompt_fire_callback(id, c, s, prompt_key_result::PROMPT_KEY_CLOSE, Some(redraw)) {
             prompt_key_result::PROMPT_KEY_CLOSE
         } else {
             prompt_key_result::PROMPT_KEY_HANDLED
@@ -1899,50 +1938,59 @@ unsafe fn prompt_done(
 }
 
 /// Handle keys in prompt. `c` is passed to the callback. The prompt can be freed when this
-/// returns (see `prompt_alive`), and `redraw` is set when the prompt has to be drawn again.
+/// returns (see `prompt_is_open`), and `redraw` is set when the prompt has to be drawn again.
 pub unsafe fn prompt_key(
-    pr: *mut prompt,
+    id: PromptId,
     c: *mut client,
     key: key_code,
     redraw: &mut bool,
 ) -> prompt_key_result {
     use prompt_key_result::*;
 
+    // Mark the prompt closed, if a callback did not free it.
+    fn close(id: PromptId) {
+        let pr = prompt_ptr(id);
+        if !pr.is_null() {
+            // SAFETY: the prompt is in the table, so the pointer is valid.
+            unsafe { (*pr).closed = true };
+        }
+    }
+
     unsafe {
-        let alive = prompt_alive(pr);
+        let pr = prompt_ptr(id);
+        if pr.is_null() {
+            return PROMPT_KEY_NOT_HANDLED;
+        }
         // The reference to the prompt ends here: the callbacks below can free it.
         let step = (*pr).handle_key(key, redraw);
         match step {
             Step::Return(result) => result,
             Step::KeyClose(ks) => {
-                prompt_fire_callback(pr, c, Some(&ks), PROMPT_KEY_CLOSE, None);
-                if alive.get() {
-                    (*pr).closed = true;
-                }
+                prompt_fire_callback(id, c, Some(&ks), PROMPT_KEY_CLOSE, None);
+                close(id);
                 PROMPT_KEY_CLOSE
             }
             Step::Numeric(s) => {
-                prompt_fire_callback(pr, c, Some(&s), PROMPT_KEY_CLOSE, None);
-                if alive.get() {
-                    (*pr).closed = true;
-                }
+                prompt_fire_callback(id, c, Some(&s), PROMPT_KEY_CLOSE, None);
+                close(id);
                 PROMPT_KEY_NOT_HANDLED
             }
             Step::Move(s) => {
-                if prompt_fire_callback(pr, c, Some(&s), PROMPT_KEY_MOVE, None) {
+                if prompt_fire_callback(id, c, Some(&s), PROMPT_KEY_MOVE, None) {
                     PROMPT_KEY_CLOSE
                 } else {
                     PROMPT_KEY_MOVE
                 }
             }
-            Step::Done(s) => prompt_done(pr, c, s.as_deref(), redraw),
+            Step::Done(s) => prompt_done(id, c, s.as_deref(), redraw),
             Step::Single(s) => {
-                let result = prompt_done(pr, c, Some(&s), redraw);
+                let result = prompt_done(id, c, Some(&s), redraw);
                 // The callback can free the prompt, or change the flags.
                 *redraw = true;
-                if alive.get() && (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
+                let pr = prompt_ptr(id);
+                if !pr.is_null() && (*pr).flags.intersects(prompt_flags::PROMPT_INCREMENTAL) {
                     let cp = (*pr).incremental_text(b'=');
-                    prompt_fire_callback(pr, c, Some(&cp), PROMPT_KEY_HANDLED, None);
+                    prompt_fire_callback(id, c, Some(&cp), PROMPT_KEY_HANDLED, None);
                 }
                 result
             }
@@ -1951,7 +1999,7 @@ pub unsafe fn prompt_key(
                 result,
             } => {
                 if let Some(cp) = incremental {
-                    prompt_fire_callback(pr, c, Some(&cp), PROMPT_KEY_HANDLED, None);
+                    prompt_fire_callback(id, c, Some(&cp), PROMPT_KEY_HANDLED, None);
                 }
                 result
             }
@@ -1968,6 +2016,7 @@ mod tests {
         // SAFETY: a grid cell is plain data.
         let gc: grid_cell = unsafe { zeroed() };
         prompt {
+            id: take_next_prompt_id(),
             string: CString::default(),
             index: buffer.len(),
             buffer,
@@ -1996,8 +2045,14 @@ mod tests {
             copied: None,
             complete_list: Vec::new(),
             complete_display: None,
-            alive: Rc::new(Cell::new(true)),
         }
+    }
+
+    /// Put a prompt in the table, as `prompt_create` does.
+    fn add(pr: prompt) -> PromptId {
+        let id = pr.id;
+        with_state(|st| st.prompts.insert(id, Box::new(pr), 0));
+        id
     }
 
     fn emacs(text: &str) -> prompt {
@@ -2806,7 +2861,7 @@ mod tests {
         _key: prompt_key_result,
     ) -> prompt_result {
         unsafe {
-            prompt_free(data.as_ptr().cast());
+            prompt_free((*data.as_ptr().cast::<prompt>()).id);
         }
         prompt_result::PROMPT_CONTINUE
     }
@@ -2842,13 +2897,13 @@ mod tests {
                 ),
             ] {
                 // The history is global to the thread: no line is added for an empty text.
-                let pr = Box::into_raw(Box::new(make("", flags, modekey::MODEKEY_EMACS)));
+                let id = add(make("", flags, modekey::MODEKEY_EMACS));
+                let pr = prompt_ptr(id);
                 (*pr).inputcb = Some(free_the_prompt);
                 (*pr).data = pr.cast();
-                let alive = prompt_alive(pr);
                 let mut redraw = false;
-                prompt_key(pr, null_mut(), key, &mut redraw);
-                assert!(!alive.get(), "{:x} {key:x}", flags.bits());
+                prompt_key(id, null_mut(), key, &mut redraw);
+                assert!(!prompt_is_open(id), "{:x} {key:x}", flags.bits());
             }
         }
     }
@@ -2859,15 +2914,12 @@ mod tests {
         let mut pr = make("", prompt_flags::empty(), modekey::MODEKEY_EMACS);
         pr.freecb = Some(count_free);
         pr.data = (&raw mut count).cast();
-        // SAFETY: the prompt is made by Box::into_raw as prompt_create does.
-        unsafe {
-            let pr = Box::into_raw(Box::new(pr));
-            let alive = prompt_alive(pr);
-            assert!(alive.get());
-            prompt_free(pr);
-            assert!(!alive.get());
-            prompt_free(null_mut());
-        }
+        let id = add(pr);
+        assert!(prompt_is_open(id));
+        prompt_free(id);
+        assert!(!prompt_is_open(id));
+        // A prompt that is gone has nothing to free.
+        prompt_free(id);
         assert_eq!(count, 1);
     }
 
@@ -2878,23 +2930,23 @@ mod tests {
             let mut pr = make("", prompt_flags::empty(), modekey::MODEKEY_EMACS);
             pr.inputcb = Some(never_close);
             pr.data = std::ptr::dangling_mut::<c_void>();
-            let pr = Box::into_raw(Box::new(pr));
+            let id = add(pr);
             let mut redraw = false;
             assert!(
-                prompt_key(pr, null_mut(), 'a' as key_code, &mut redraw)
+                prompt_key(id, null_mut(), 'a' as key_code, &mut redraw)
                     == prompt_key_result::PROMPT_KEY_HANDLED
             );
-            assert!(redraw && !prompt_closed(pr));
+            assert!(redraw && !prompt_closed(id));
             // Enter calls the callback; it keeps the prompt open. (The text is empty: a line for
             // the history needs the options.)
-            prompt_key(pr, null_mut(), code::U_CTRL, &mut redraw);
+            prompt_key(id, null_mut(), code::U_CTRL, &mut redraw);
             assert!(
-                prompt_key(pr, null_mut(), code::CR, &mut redraw)
+                prompt_key(id, null_mut(), code::CR, &mut redraw)
                     == prompt_key_result::PROMPT_KEY_HANDLED
             );
-            assert!(!prompt_closed(pr));
-            (*pr).freecb = None;
-            prompt_free(pr);
+            assert!(!prompt_closed(id));
+            (*prompt_ptr(id)).freecb = None;
+            prompt_free(id);
         }
     }
 }

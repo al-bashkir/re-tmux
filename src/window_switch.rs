@@ -227,7 +227,7 @@ pub struct window_switch_modedata {
 
     type_: window_switch_type,
     filter: Vec<u8>,
-    prompt: *mut prompt,
+    prompt: Option<PromptId>,
     prompt_cx: u32,
 
     list: window_switch_list,
@@ -379,7 +379,7 @@ unsafe fn window_switch_draw_screen(wme: NonNull<window_mode_entry>) {
             window_switch_draw_row(&raw mut ctx, item, i, selected.then_some(&sgc), &mgc);
         }
 
-        if !(*data).prompt.is_null() {
+        if let Some(prompt) = (*data).prompt {
             let mut pdd = prompt_draw_data {
                 ctx: &raw mut ctx,
                 cursor_x: &raw mut (*data).prompt_cx,
@@ -388,7 +388,7 @@ unsafe fn window_switch_draw_screen(wme: NonNull<window_mode_entry>) {
                 prompt_line: sy - 1,
             };
             (*s).mode |= mode_flag::MODE_CURSOR;
-            prompt_draw((*data).prompt, &mut pdd);
+            prompt_draw_id(prompt, &mut pdd);
             screen_write_cursormove(&raw mut ctx, (*data).prompt_cx as i32, (sy - 1) as i32, 0);
         }
         screen_write_stop(&raw mut ctx);
@@ -447,7 +447,7 @@ unsafe fn window_switch_init(
             command,
             type_,
             filter: Vec::new(),
-            prompt: null_mut(),
+            prompt: None,
             prompt_cx: 0,
             list: window_switch_list::default(),
         })) as *mut window_switch_modedata;
@@ -475,8 +475,9 @@ unsafe fn window_switch_init(
             window_switch_prompt_free,
             data,
         );
-        (*data).prompt = prompt_create(&pd);
-        prompt_update((*data).prompt, c!("(search) "), c!(""));
+        let prompt = prompt_create(&pd);
+        (*data).prompt = Some(prompt);
+        prompt_update(prompt, c!("(search) "), c!(""));
 
         // The screen is needed before the zoom, which resizes the pane and so the mode.
         let s = &raw mut (*data).screen;
@@ -492,7 +493,7 @@ unsafe fn window_switch_init(
         }
 
         window_switch_build(data);
-        prompt_incremental_start((*data).prompt, null_mut());
+        prompt_incremental_start(prompt, null_mut());
         window_switch_draw_screen(wme);
 
         s
@@ -507,7 +508,9 @@ unsafe fn window_switch_free(wme: NonNull<window_mode_entry>) {
             server_unzoom_window((*(*wme.as_ptr()).wp).window);
         }
 
-        prompt_free((*data).prompt);
+        if let Some(prompt) = (*data).prompt.take() {
+            prompt_free(prompt);
+        }
         screen_free(&mut (*data).screen);
 
         // SAFETY: the data was made by Box::leak in window_switch_init and is freed once.
@@ -640,9 +643,11 @@ unsafe fn window_switch_mouse(
         let s = &raw const (*data).screen;
         let visible = window_switch_visible(data);
 
-        if !(*data).prompt.is_null() && window_switch_is_prompt_click(y, screen_size_y(s), (*m).b) {
+        if let Some(prompt) = (*data).prompt
+            && window_switch_is_prompt_click(y, screen_size_y(s), (*m).b)
+        {
             let mut redraw = false;
-            let result = prompt_mouse((*data).prompt, x, 0, screen_size_x(s), &mut redraw);
+            let result = prompt_mouse(prompt, x, 0, screen_size_x(s), &mut redraw);
             if redraw || result == prompt_key_result::PROMPT_KEY_HANDLED {
                 window_switch_redraw(wme);
             }
@@ -740,9 +745,9 @@ unsafe fn window_switch_key(
             return;
         }
 
-        if !(*data).prompt.is_null() {
+        if let Some(prompt) = (*data).prompt {
             let mut redraw = false;
-            let result = prompt_key((*data).prompt, c, key, &mut redraw);
+            let result = prompt_key(prompt, c, key, &mut redraw);
             if redraw {
                 window_switch_redraw(wme);
             }

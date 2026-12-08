@@ -21,8 +21,8 @@ use crate::job_::job;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
-    client, cmd_find_state, cmdq_item, cmdq_list, key_table, session, session_group, window,
-    window_pane, winlink,
+    client, cmd_find_state, cmdq_item, cmdq_list, key_table, prompt, session, session_group,
+    window, window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,6 +81,11 @@ impl CmdqItemId {
 /// first: walk the IDs in reverse for that order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JobId(pub u64);
+
+/// Internal ID of a prompt, from a counter that never repeats (never shown to a user). It is not
+/// zero, so a host that is made from zero bytes holds `None` for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PromptId(pub std::num::NonZeroU64);
 
 /// An ID that fits in the bits of a pointer, for the argument of a libevent callback (see
 /// `id_bits`).
@@ -734,6 +739,11 @@ pub struct ServerState {
     pub jobs: Table<JobId, job>,
     /// The ID of the next job. It is 64-bit, so it does not wrap in practice.
     pub next_job: Cell<u64>,
+    /// The open prompts of the status line of a client, of a pane and of a mode. The host holds
+    /// the ID; the prompt stays in the table until `prompt_free` removes it.
+    pub prompts: Table<PromptId, prompt>,
+    /// The ID of the next prompt (never 0). It is 64-bit, so it does not wrap in practice.
+    pub next_prompt: Cell<u64>,
     /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
     pub next_winlink: Cell<u64>,
     /// The ID of the next layout cell. It is 64-bit, so it does not wrap in practice.
@@ -808,6 +818,8 @@ impl ServerState {
             winlinks: Table::new(),
             jobs: Table::new(),
             next_job: Cell::new(0),
+            prompts: Table::new(),
+            next_prompt: Cell::new(1),
             next_winlink: Cell::new(0),
             next_layout_cell: Cell::new(0),
             next_session: Cell::new(0),
@@ -1036,6 +1048,16 @@ pub fn take_next_pane_id() -> u32 {
         let id = st.next_pane.get();
         st.next_pane.set(id.wrapping_add(1));
         id
+    })
+}
+
+/// Take the ID of a new prompt. Each call gives the next ID, and an ID is never used twice.
+pub fn take_next_prompt_id() -> PromptId {
+    with_state(|st| {
+        let id = st.next_prompt.get();
+        st.next_prompt.set(id + 1);
+        // The counter starts at 1 and does not wrap in practice.
+        PromptId(std::num::NonZeroU64::new(id).unwrap_or(std::num::NonZeroU64::MIN))
     })
 }
 

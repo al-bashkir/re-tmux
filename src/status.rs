@@ -665,6 +665,19 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
     }
 }
 
+/// Set the prompt of a client: the ID and the mirror pointer that other files read (the only
+/// writer of both).
+///
+/// # Safety
+/// `c` points to a live client.
+unsafe fn status_store_prompt(c: *mut client, id: Option<PromptId>) {
+    // SAFETY: the caller gives a live client.
+    unsafe {
+        (*c).prompt_id = id;
+        (*c).prompt = id.map_or(null_mut(), prompt_ptr);
+    }
+}
+
 /// Accept prompt immediately.
 unsafe fn status_prompt_accept(_item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
     unsafe {
@@ -704,7 +717,8 @@ pub unsafe fn status_prompt_set<T>(
         pd.type_ = prompt_type;
         pd.flags = flags;
         pd.set_callbacks(inputcb, freecb, data);
-        (*c).prompt = prompt_create(&pd);
+        let id = prompt_create(&pd);
+        status_store_prompt(c, Some(id));
 
         if !flags.intersects(prompt_flags::PROMPT_INCREMENTAL)
             && !flags.intersects(prompt_flags::PROMPT_NOFREEZE)
@@ -713,7 +727,7 @@ pub unsafe fn status_prompt_set<T>(
         }
         (*c).flags |= client_flag::REDRAWSTATUS;
 
-        prompt_incremental_start((*c).prompt, c);
+        prompt_incremental_start(id, c);
 
         if flags.intersects(prompt_flags::PROMPT_SINGLE)
             && flags.intersects(prompt_flags::PROMPT_ACCEPT)
@@ -729,14 +743,13 @@ pub unsafe fn status_prompt_set<T>(
 /// Remove status line prompt.
 pub unsafe fn status_prompt_clear(c: *mut client) {
     unsafe {
-        if (*c).prompt.is_null() {
+        let Some(id) = (*c).prompt_id else {
             return;
-        }
+        };
 
         // The free callback runs with no prompt on the client.
-        let pr = (*c).prompt;
-        (*c).prompt = null_mut();
-        prompt_free(pr);
+        status_store_prompt(c, None);
+        prompt_free(id);
 
         (*c).tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
         (*c).flags |= CLIENT_ALLREDRAWFLAGS; // was frozen and may have changed
@@ -748,10 +761,10 @@ pub unsafe fn status_prompt_clear(c: *mut client) {
 /// Update status line prompt with a new prompt string.
 pub unsafe fn status_prompt_update(c: *mut client, msg: *const u8, input: *const u8) {
     unsafe {
-        if (*c).prompt.is_null() {
+        let Some(id) = (*c).prompt_id else {
             return;
-        }
-        prompt_update((*c).prompt, msg, input);
+        };
+        prompt_update(id, msg, input);
         (*c).flags |= client_flag::REDRAWSTATUS;
     }
 }
@@ -813,7 +826,9 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
             prompt_line: promptline,
             cursor_x: &raw mut (*sl).prompt_cx,
         };
-        prompt_draw((*c).prompt, &mut pdd);
+        if let Some(id) = (*c).prompt_id {
+            prompt_draw_id(id, &mut pdd);
+        }
 
         screen_write_stop(&raw mut ctx);
 
@@ -842,13 +857,11 @@ pub unsafe fn status_prompt_key(
     m: *mut mouse_event,
 ) -> prompt_key_result {
     unsafe {
-        let pr = (*c).prompt;
-        if pr.is_null() {
+        let Some(id) = (*c).prompt_id else {
             return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        }
+        };
 
         // The callback can set another prompt: this one is then freed and the host leaves it.
-        let alive = prompt_alive(pr);
         let mut redraw = false;
         let result = if KEYC_IS_MOUSE(key) {
             if m.is_null()
@@ -860,14 +873,14 @@ pub unsafe fn status_prompt_key(
                 return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
             }
             let (ax, aw) = status_message_area(c);
-            prompt_mouse(pr, (*m).x, ax, aw, &mut redraw)
+            prompt_mouse(id, (*m).x, ax, aw, &mut redraw)
         } else {
-            prompt_key(pr, c, key, &mut redraw)
+            prompt_key(id, c, key, &mut redraw)
         };
-        if redraw && !(*c).prompt.is_null() {
+        if redraw && (*c).prompt_id.is_some() {
             (*c).flags |= client_flag::REDRAWSTATUS;
         }
-        if alive.get() && prompt_closed(pr) {
+        if prompt_closed(id) {
             status_prompt_clear(c);
         }
         result

@@ -102,7 +102,7 @@ pub struct mode_tree_data {
     /// The prompt of the mode, drawn over its last line (the first one when the status line is
     /// at the top). The mode holds a reference while there is a prompt: `mode_tree_clear_prompt`
     /// is the only place that frees it.
-    prompt: *mut prompt,
+    prompt: Option<PromptId>,
     prompt_cx: u32,
     prompt_top: bool,
 
@@ -612,7 +612,7 @@ pub unsafe fn mode_tree_start(
             offset: Default::default(),
             current: Default::default(),
             screen: zeroed(),
-            prompt: null_mut(),
+            prompt: None,
             prompt_cx: 0,
             prompt_top: false,
             search: Default::default(),
@@ -1159,7 +1159,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
         if mtd.help {
             mode_tree_draw_help(mtd, &raw mut ctx);
         }
-        if !mtd.prompt.is_null() {
+        if mtd.prompt.is_some() {
             mode_tree_draw_prompt(mtd, &raw mut ctx);
         } else {
             (*s).mode &= !mode_flag::MODE_CURSOR;
@@ -1190,7 +1190,9 @@ unsafe fn mode_tree_draw_prompt(mtd: &mut mode_tree_data, ctx: *mut screen_write
         };
 
         (*s).mode |= mode_flag::MODE_CURSOR;
-        prompt_draw(mtd.prompt, &mut pdd);
+        if let Some(id) = mtd.prompt {
+            prompt_draw_id(id, &mut pdd);
+        }
         screen_write_cursormove(ctx, mtd.prompt_cx as i32, py as i32, 0);
     }
 }
@@ -1222,17 +1224,17 @@ unsafe fn mode_tree_prompt_mouse(
         if py != Some(y) {
             return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
         }
-        prompt_mouse((*mtd).prompt, x, 0, sx, redraw)
+        match (*mtd).prompt {
+            Some(id) => prompt_mouse(id, x, 0, sx, redraw),
+            None => prompt_key_result::PROMPT_KEY_NOT_HANDLED,
+        }
     }
 }
 
 /// Close the prompt of the mode and let go of the reference that it holds.
 pub unsafe fn mode_tree_clear_prompt(mtd: *mut mode_tree_data) {
     unsafe {
-        let prompt = (*mtd).prompt;
-
-        if !prompt.is_null() {
-            (*mtd).prompt = null_mut();
+        if let Some(prompt) = (*mtd).prompt.take() {
             prompt_free(prompt);
             // The reference is the last thing: it can be the last one.
             (*mtd).screen.mode &= !mode_flag::MODE_CURSOR;
@@ -1249,7 +1251,7 @@ unsafe fn mode_tree_prompt_accept(item: *mut cmdq_item, data: *mut c_void) -> cm
         let c = cmdq_get_client(item);
         let mut key: key_code = 'y' as key_code;
 
-        if (*mtd).dead == 0 && !(*mtd).prompt.is_null() && !c.is_null() {
+        if (*mtd).dead == 0 && (*mtd).prompt.is_some() && !c.is_null() {
             mode_tree_key(mtd, c, &raw mut key, null_mut(), null_mut(), null_mut());
         }
 
@@ -1292,7 +1294,7 @@ pub unsafe fn mode_tree_set_prompt<T>(
         pd.type_ = type_;
         pd.flags = flags | prompt_flags::PROMPT_ISMODE;
         pd.set_callbacks(inputcb, freecb.unwrap_or(no_free::<T>), data);
-        (*mtd).prompt = prompt_create(&pd);
+        (*mtd).prompt = Some(prompt_create(&pd));
 
         mode_tree_draw(&mut *mtd);
         (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
@@ -1765,12 +1767,10 @@ pub unsafe fn mode_tree_key(
             return 1;
         }
 
-        if !(*mtd).prompt.is_null() {
+        if let Some(prompt) = (*mtd).prompt {
             // A callback can end the mode and free it (the kill of its own window): hold a
             // reference, and leave when it is dead.
             (*mtd).references += 1;
-            let prompt = (*mtd).prompt;
-            let alive = prompt_alive(prompt);
             let mut redraw = false;
             let result = if KEYC_IS_MOUSE(*key) {
                 mode_tree_prompt_mouse(mtd, m, &mut redraw)
@@ -1780,13 +1780,12 @@ pub unsafe fn mode_tree_key(
 
             // Only an explicit close or the prompt marking itself closed ends it; cursor
             // movement and editing keep it open.
-            if alive.get()
-                && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt))
-            {
+            let alive = prompt_is_open(prompt);
+            if alive && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
                 mode_tree_clear_prompt(mtd);
             }
             let dead = (*mtd).dead != 0;
-            if !dead && (redraw || !alive.get()) {
+            if !dead && (redraw || !alive) {
                 mode_tree_draw(&mut *mtd);
                 (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
             }

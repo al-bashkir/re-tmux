@@ -1569,6 +1569,9 @@ struct window_pane {
     searchstr: Option<CString>,
     searchregex: i32,
 
+    /// The open prompt of the pane, or none: the ID (the truth) and a mirror pointer that the
+    /// readers in other files compare with null. Write both with `window_pane_store_prompt`.
+    prompt_id: Option<PromptId>,
     prompt: *mut prompt,
     prompt_cx: u32,
 
@@ -2833,6 +2836,9 @@ struct client {
     message_string: *mut u8,
     message_timer: event,
 
+    /// The open prompt of the status line, or none: the ID (the truth) and a mirror pointer that
+    /// the readers in other files compare with null. Write both with `status_store_prompt`.
+    prompt_id: Option<PromptId>,
     prompt: *mut prompt,
 
     session: *mut session,
