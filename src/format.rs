@@ -770,6 +770,57 @@ fn format_pane_default_colour(ft: &format_tree, pick: fn(&grid_cell) -> i32) -> 
     colour_tostring(colour).into()
 }
 
+/// Run `f` on a pane to change it, like `with_pane`. The grid functions that fill a line on
+/// demand need it.
+impl format_tree {
+    fn with_pane_mut<R>(&self, f: impl FnOnce(&mut window_pane) -> R) -> Option<R> {
+        let wp = self.wp?;
+        with_state(|st| st.panes.with_mut_any(wp, f))
+    }
+}
+
+/// Run `f` on the screen of a pane: its base screen, or the screen of its first mode. It gives
+/// none if the pane has no screen yet.
+fn format_pane_screen<R>(wp: &window_pane, f: impl FnOnce(&screen) -> R) -> Option<R> {
+    if wp.screen.is_null() {
+        return None;
+    }
+    // SAFETY: the screen of a pane is its base screen or the screen of its first mode, and the
+    // pane keeps both while it is in the table.
+    Some(f(unsafe { &*wp.screen }))
+}
+
+/// A flag of the mode of the screen of a pane (none without a screen).
+fn format_screen_mode_flag(ft: &format_tree, flag: mode_flag) -> format_table_type {
+    ft.with_pane(|wp| format_pane_screen(wp, |screen| format_flag(screen.mode.intersects(flag))))
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// A flag of the mode of the base screen of a pane.
+fn format_base_mode_flag(ft: &format_tree, flag: mode_flag) -> format_table_type {
+    ft.with_pane(|wp| format_flag(wp.base.mode.intersects(flag)))
+        .unwrap_or_default()
+}
+
+/// The pane that a mouse event is in, if it is live (as `cmd_mouse_pane` finds it).
+fn format_mouse_pane(m: &mouse_event) -> Option<PaneId> {
+    let (_, wl) = mouse_window(m)?;
+    let wp = mouse_pane_in(wl?, m)??;
+    with_state(|st| st.panes.find(wp)).map(|_| wp)
+}
+
+/// The pane of the mouse event of the tree and the place in it, if the event is valid and in a
+/// pane.
+fn format_mouse_place(ft: &format_tree) -> Option<(PaneId, u32, u32)> {
+    if !ft.m.valid {
+        return None;
+    }
+    let wp = format_mouse_pane(&ft.m)?;
+    let (x, y) = mouse_at(wp, &ft.m, false)?;
+    Some((wp, x, y))
+}
+
 /// The name of this host, or none if the system gives none.
 fn format_host_name() -> Option<Vec<u8>> {
     let mut host = [0u8; HOST_NAME_MAX + 1];
@@ -1139,44 +1190,33 @@ pub fn format_cb_current_path(ft: &format_tree) -> format_table_type {
 const C_GRID_LINE_SIZE: usize = 40;
 
 /// Callback for `history_bytes`.
-pub unsafe fn format_cb_history_bytes(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        let gd = screen_grid(&raw mut (*wp).base);
+pub fn format_cb_history_bytes(ft: &format_tree) -> format_table_type {
+    ft.with_pane_mut(|wp| {
+        let gd = wp.base.grid_mut();
         let mut size: usize = 0;
 
-        for i in 0..((*gd).hsize + (*gd).sy) {
-            let gl = grid_get_line(&mut *gd, i);
+        for i in 0..(gd.hsize + gd.sy) {
+            let gl = grid_get_line(gd, i);
             size += gl.cellsize as usize * std::mem::size_of::<grid_cell_entry>();
             size += gl.extdsize() as usize * std::mem::size_of::<grid_extd_entry>();
         }
-        size += ((*gd).hsize + (*gd).sy) as usize * C_GRID_LINE_SIZE;
+        size += (gd.hsize + gd.sy) as usize * C_GRID_LINE_SIZE;
 
         format!("{size}").into()
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `history_all_bytes`.
-pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        let gd = screen_grid(&raw mut (*wp).base);
-        let lines = (*gd).hsize + (*gd).sy;
+pub fn format_cb_history_all_bytes(ft: &format_tree) -> format_table_type {
+    ft.with_pane_mut(|wp| {
+        let gd = wp.base.grid_mut();
+        let lines = gd.hsize + gd.sy;
         let mut cells = 0u32;
         let mut extended_cells = 0;
 
         for i in 0..lines {
-            let gl = grid_get_line(&mut *gd, i);
+            let gl = grid_get_line(gd, i);
             cells += gl.cellsize as u32;
             extended_cells += gl.extdsize();
         }
@@ -1191,7 +1231,8 @@ pub unsafe fn format_cb_history_all_bytes(ft: *mut format_tree) -> format_table_
             extended_cells as usize * std::mem::size_of::<grid_extd_entry>(),
         )
         .into()
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_tabs`.
@@ -1369,107 +1410,84 @@ pub fn format_cb_pane_at_bottom(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `cursor_character`.
-pub unsafe fn format_cb_cursor_character(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
+pub fn format_cb_cursor_character(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        let gc = grid_view_get_cell(wp.base.grid(), wp.base.cx, wp.base.cy);
+        if gc.flags.intersects(grid_flag::PADDING) {
             return format_table_type::None;
         }
-        let gc = grid_view_get_cell(
-            &*screen_grid(&raw mut (*wp).base),
-            (*wp).base.cx,
-            (*wp).base.cy,
-        );
-        if !gc.flags.intersects(grid_flag::PADDING) {
-            format!(
-                "{1:0$}",
-                gc.data.size as usize,
-                _s((&raw const gc.data.data).cast::<u8>())
-            )
-            .into()
-        } else {
-            format_table_type::None
-        }
-    }
+        format!("{1:0$}", gc.data.size as usize, _b(&gc.data.data)).into()
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `mouse_word`.
-pub unsafe fn format_cb_mouse_word(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).m.valid {
-            return format_table_type::None;
+pub fn format_cb_mouse_word(ft: &format_tree) -> format_table_type {
+    let Some((wp, x, y)) = format_mouse_place(ft) else {
+        return format_table_type::None;
+    };
+    if window_pane_has_mode_id(wp) {
+        if window_pane_mode_id(wp) != WINDOW_PANE_NO_MODE {
+            // SAFETY: the pane is live (`format_mouse_place` found it) and has a mode that is not
+            // the plain mode. The copy mode function reads the pane and its mode data only.
+            return unsafe { window_copy_get_word(pane_ptr(wp), x, y) }.into();
         }
-        let Some(wp) = cmd_mouse_pane(&raw mut (*ft).m, null_mut(), null_mut()) else {
-            return format_table_type::None;
-        };
-        let mut x = 0;
-        let mut y = 0;
-        if cmd_mouse_at(wp.as_ptr(), &raw mut (*ft).m, &mut x, &mut y, 0) != 0 {
-            return format_table_type::None;
-        }
-
-        if !window_pane_mode_first(wp.as_ptr()).is_null() {
-            if window_pane_mode(wp.as_ptr()) != WINDOW_PANE_NO_MODE {
-                return window_copy_get_word(wp.as_ptr(), x, y).into();
-            }
-            return format_table_type::None;
-        }
-        let gd = screen_grid(&raw mut (*wp.as_ptr()).base);
-        format_grid_word(gd, x, (*gd).hsize + y).into()
+        return format_table_type::None;
     }
+    with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            let gd = p.base.grid();
+            format_grid_word_of(gd, x, gd.hsize + y).into()
+        })
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `mouse_hyperlink`.
-pub unsafe fn format_cb_mouse_hyperlink(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).m.valid {
-            return format_table_type::None;
+pub fn format_cb_mouse_hyperlink(ft: &format_tree) -> format_table_type {
+    let Some((wp, x, y)) = format_mouse_place(ft) else {
+        return format_table_type::None;
+    };
+    if window_pane_has_mode_id(wp) {
+        if window_pane_mode_id(wp) != WINDOW_PANE_NO_MODE {
+            // SAFETY: as in `format_cb_mouse_word`.
+            return unsafe { window_copy_get_hyperlink(pane_ptr(wp), x, y) }
+                .map_or_default(Into::into);
         }
-        let Some(wp) = cmd_mouse_pane(&raw mut (*ft).m, null_mut(), null_mut()) else {
-            return format_table_type::None;
-        };
-        let mut x = 0;
-        let mut y = 0;
-        if cmd_mouse_at(wp.as_ptr(), &raw mut (*ft).m, &mut x, &mut y, 0) != 0 {
-            return format_table_type::None;
-        }
-
-        if !window_pane_mode_first(wp.as_ptr()).is_null() {
-            if window_pane_mode(wp.as_ptr()) != WINDOW_PANE_NO_MODE {
-                return window_copy_get_hyperlink(wp.as_ptr(), x, y).map_or_default(Into::into);
-            }
-            return format_table_type::None;
-        }
-        let gd = screen_grid(&raw mut (*wp.as_ptr()).base);
-        format_grid_hyperlink(gd, x, (*gd).hsize + y, (*wp.as_ptr()).screen)
-            .map_or_default(Into::into)
+        return format_table_type::None;
     }
+    with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            let gd = p.base.grid();
+            format_pane_screen(p, |screen| {
+                format_grid_hyperlink_of(gd, x, gd.hsize + y, screen).map_or_default(Into::into)
+            })
+            .unwrap_or_default()
+        })
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `mouse_line`.
-pub unsafe fn format_cb_mouse_line(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).m.valid {
-            return format_table_type::None;
+pub fn format_cb_mouse_line(ft: &format_tree) -> format_table_type {
+    let Some((wp, x, y)) = format_mouse_place(ft) else {
+        return format_table_type::None;
+    };
+    let _ = x;
+    if window_pane_has_mode_id(wp) {
+        if window_pane_mode_id(wp) != WINDOW_PANE_NO_MODE {
+            // SAFETY: as in `format_cb_mouse_word`.
+            return unsafe { window_copy_get_line(pane_ptr(wp), y) }.into();
         }
-        let Some(wp) = cmd_mouse_pane(&raw mut (*ft).m, null_mut(), null_mut()) else {
-            return format_table_type::None;
-        };
-        let mut x = 0;
-        let mut y = 0;
-        if cmd_mouse_at(wp.as_ptr(), &raw mut (*ft).m, &mut x, &mut y, 0) != 0 {
-            return format_table_type::None;
-        }
-
-        if !window_pane_mode_first(wp.as_ptr()).is_null() {
-            if window_pane_mode(wp.as_ptr()) != WINDOW_PANE_NO_MODE {
-                return window_copy_get_line(wp.as_ptr(), y).into();
-            }
-            return format_table_type::None;
-        }
-        let gd = screen_grid(&raw mut (*wp.as_ptr()).base);
-        format_grid_line(gd, (*gd).hsize + y).into()
+        return format_table_type::None;
     }
+    with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            let gd = p.base.grid();
+            format_grid_line_of(gd, gd.hsize + y).into()
+        })
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `mouse_status_line`.
@@ -1522,50 +1540,24 @@ pub fn format_cb_mouse_status_range(ft: &format_tree) -> format_table_type {
     }
 }
 
-pub unsafe fn format_cb_alternate_on(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr()).base.saved_grid.is_some() {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_alternate_on(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_flag(wp.base.saved_grid.is_some()))
+        .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_alternate_saved_x(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).base.saved_cx).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_alternate_saved_x(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.saved_cx).into())
+        .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_alternate_saved_y(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).base.saved_cy).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_alternate_saved_y(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.saved_cy).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `bracket_paste_flag`.
-pub unsafe fn format_cb_bracket_paste_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() && !(*(*ft).wp_ptr()).screen.is_null() {
-            if (*(*(*ft).wp_ptr()).screen)
-                .mode
-                .intersects(mode_flag::MODE_BRACKETPASTE)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_bracket_paste_flag(ft: &format_tree) -> format_table_type {
+    format_screen_mode_flag(ft, mode_flag::MODE_BRACKETPASTE)
 }
 
 pub unsafe fn format_cb_buffer_name(ft: *mut format_tree) -> format_table_type {
@@ -1808,400 +1800,180 @@ pub fn format_cb_config_files(_ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `cursor_colour`.
-pub unsafe fn format_cb_cursor_colour(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() || (*wp).screen.is_null() {
-            return format_table_type::None;
-        }
-
-        let screen = (*wp).screen;
-        if (*screen).ccolour != -1 {
-            colour_tostring((*screen).ccolour).into_owned().into()
-        } else {
-            colour_tostring((*screen).default_ccolour)
-                .into_owned()
-                .into()
-        }
-    }
+pub fn format_cb_cursor_colour(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        format_pane_screen(wp, |screen| {
+            if screen.ccolour != -1 {
+                colour_tostring(screen.ccolour).into_owned().into()
+            } else {
+                colour_tostring(screen.default_ccolour).into_owned().into()
+            }
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 /// Callback for `cursor_shape`.
-pub unsafe fn format_cb_cursor_shape(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() || (*wp).screen.is_null() {
-            return format_table_type::None;
-        }
-
-        match (*(*wp).screen).cstyle {
+pub fn format_cb_cursor_shape(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        format_pane_screen(wp, |screen| match screen.cstyle {
             screen_cursor_style::SCREEN_CURSOR_BLOCK => "block".into(),
             screen_cursor_style::SCREEN_CURSOR_UNDERLINE => "underline".into(),
             screen_cursor_style::SCREEN_CURSOR_BAR => "bar".into(),
             _ => "default".into(),
-        }
-    }
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 /// Callback for `cursor_very_visible`.
-pub unsafe fn format_cb_cursor_very_visible(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() || (*wp).screen.is_null() {
-            return format_table_type::None;
-        }
-
-        if (*(*wp).screen)
-            .mode
-            .intersects(mode_flag::MODE_CURSOR_VERY_VISIBLE)
-        {
-            "1".into()
-        } else {
-            "0".into()
-        }
-    }
+pub fn format_cb_cursor_very_visible(ft: &format_tree) -> format_table_type {
+    format_screen_mode_flag(ft, mode_flag::MODE_CURSOR_VERY_VISIBLE)
 }
 
 /// Callback for `cursor_blinking`.
-pub unsafe fn format_cb_cursor_blinking(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() || (*wp).screen.is_null() {
-            return format_table_type::None;
-        }
-
-        if (*(*wp).screen)
-            .mode
-            .intersects(mode_flag::MODE_CURSOR_BLINKING)
-        {
-            "1".into()
-        } else {
-            "0".into()
-        }
-    }
+pub fn format_cb_cursor_blinking(ft: &format_tree) -> format_table_type {
+    format_screen_mode_flag(ft, mode_flag::MODE_CURSOR_BLINKING)
 }
 
 /// Callback for `cursor_flag`.
-pub unsafe fn format_cb_cursor_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_CURSOR)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_cursor_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_CURSOR)
 }
 
 /// Callback for `cursor_x`.
-pub unsafe fn format_cb_cursor_x(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).base.cx).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_cursor_x(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.cx).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `cursor_y`.
-pub unsafe fn format_cb_cursor_y(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).base.cy).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_cursor_y(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.cy).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `history_added`.
-pub unsafe fn format_cb_history_added(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!(
-                "{}",
-                (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).scroll_added
-            )
-            .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_history_added(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.grid().scroll_added).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `history_collected`.
-pub unsafe fn format_cb_history_collected(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!(
-                "{}",
-                (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).scroll_collected
-            )
-            .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_history_collected(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.grid().scroll_collected).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `history_generation`.
-pub unsafe fn format_cb_history_generation(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!(
-                "{}",
-                (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).scroll_generation
-            )
-            .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_history_generation(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.grid().scroll_generation).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `history_limit`.
-pub unsafe fn format_cb_history_limit(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).hlimit).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_history_limit(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.grid().hlimit).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `history_size`.
-pub unsafe fn format_cb_history_size(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*screen_grid(&raw mut (*(*ft).wp_ptr()).base)).hsize).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_history_size(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.grid().hsize).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `insert_flag`.
-pub unsafe fn format_cb_insert_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_INSERT)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_insert_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_INSERT)
 }
 
 /// Callback for `keypad_cursor_flag`.
-pub unsafe fn format_cb_keypad_cursor_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_KCURSOR)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_keypad_cursor_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_KCURSOR)
 }
 
 /// Callback for `keypad_flag`.
-pub unsafe fn format_cb_keypad_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_KKEYPAD)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_keypad_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_KKEYPAD)
 }
 
 /// Callback for `mouse_all_flag`.
-pub unsafe fn format_cb_mouse_all_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_MOUSE_ALL)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_mouse_all_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_MOUSE_ALL)
 }
 
 /// Callback for `mouse_any_flag`.
-pub unsafe fn format_cb_mouse_any_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr()).base.mode.intersects(ALL_MOUSE_MODES) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_mouse_any_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, ALL_MOUSE_MODES)
 }
 
 /// Callback for `mouse_button_flag`.
-pub unsafe fn format_cb_mouse_button_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_MOUSE_BUTTON)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_mouse_button_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_MOUSE_BUTTON)
 }
 
 /// Callback for `mouse_pane`.
-pub unsafe fn format_cb_mouse_pane(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).m.valid {
-            if let Some(wp) = cmd_mouse_pane(&raw mut (*ft).m, null_mut(), null_mut()) {
-                return format!("%{}", (*wp.as_ptr()).id).into();
-            }
-            return format_table_type::None;
-        }
-        format_table_type::None
+pub fn format_cb_mouse_pane(ft: &format_tree) -> format_table_type {
+    if !ft.m.valid {
+        return format_table_type::None;
     }
+    format_mouse_pane(&ft.m).map_or_default(|wp| format!("%{}", wp.0).into())
 }
 
 /// Callback for `mouse_sgr_flag`.
-pub unsafe fn format_cb_mouse_sgr_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_MOUSE_SGR)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_mouse_sgr_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_MOUSE_SGR)
 }
 
 /// Callback for `mouse_standard_flag`.
-pub unsafe fn format_cb_mouse_standard_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_MOUSE_STANDARD)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_mouse_standard_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_MOUSE_STANDARD)
 }
 
 /// Callback for `mouse_utf8_flag`.
-pub unsafe fn format_cb_mouse_utf8_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_MOUSE_UTF8)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_mouse_utf8_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_MOUSE_UTF8)
 }
 
 /// Callback for `mouse_x`.
-pub unsafe fn format_cb_mouse_x(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).m.valid {
-            return format_table_type::None;
-        }
-        let wp = cmd_mouse_pane(&raw mut (*ft).m, null_mut(), null_mut());
-        let mut x: u32 = 0;
-        let mut y: u32 = 0;
-        if let Some(wp) = wp
-            && cmd_mouse_at(wp.as_ptr(), &raw mut (*ft).m, &mut x, &mut y, 0) == 0
-        {
-            return format!("{x}").into();
-        }
-        if !(*ft).c_ptr().is_null()
-            && (*(*ft).c_ptr())
-                .tty
-                .flags
-                .intersects(tty_flags::TTY_STARTED)
-        {
-            if (*ft).m.statusat == 0 && (*ft).m.y < (*ft).m.statuslines {
-                return format!("{}", (*ft).m.x).into();
-            }
-            if (*ft).m.statusat > 0 && (*ft).m.y >= (*ft).m.statusat as u32 {
-                return format!("{}", (*ft).m.x).into();
-            }
-        }
-        format_table_type::None
+pub fn format_cb_mouse_x(ft: &format_tree) -> format_table_type {
+    if !ft.m.valid {
+        return format_table_type::None;
     }
+    if let Some((x, _)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+        return format!("{x}").into();
+    }
+    if ft.with_started_tty(|_| ()).is_some() {
+        if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
+            return format!("{}", ft.m.x).into();
+        }
+        if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
+            return format!("{}", ft.m.x).into();
+        }
+    }
+    format_table_type::None
 }
 
 /// Callback for `mouse_y`.
-pub unsafe fn format_cb_mouse_y(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).m.valid {
-            return format_table_type::None;
-        }
-        let wp = cmd_mouse_pane(&raw mut (*ft).m, null_mut(), null_mut());
-        let mut x: u32 = 0;
-        let mut y: u32 = 0;
-        if let Some(wp) = wp
-            && cmd_mouse_at(wp.as_ptr(), &raw mut (*ft).m, &mut x, &mut y, 0) == 0
-        {
-            return format!("{y}").into();
-        }
-        if !(*ft).c_ptr().is_null()
-            && (*(*ft).c_ptr())
-                .tty
-                .flags
-                .intersects(tty_flags::TTY_STARTED)
-        {
-            if (*ft).m.statusat == 0 && (*ft).m.y < (*ft).m.statuslines {
-                return format!("{}", (*ft).m.y).into();
-            }
-            if (*ft).m.statusat > 0 && (*ft).m.y >= (*ft).m.statusat as u32 {
-                return format!("{}", (*ft).m.y - (*ft).m.statusat as u32).into();
-            }
-        }
-        format_table_type::None
+pub fn format_cb_mouse_y(ft: &format_tree) -> format_table_type {
+    if !ft.m.valid {
+        return format_table_type::None;
     }
+    if let Some((_, y)) = format_mouse_pane(&ft.m).and_then(|wp| mouse_at(wp, &ft.m, false)) {
+        return format!("{y}").into();
+    }
+    if ft.with_started_tty(|_| ()).is_some() {
+        if ft.m.statusat == 0 && ft.m.y < ft.m.statuslines {
+            return format!("{}", ft.m.y).into();
+        }
+        if ft.m.statusat > 0 && ft.m.y >= ft.m.statusat as u32 {
+            return format!("{}", ft.m.y - ft.m.statusat as u32).into();
+        }
+    }
+    format_table_type::None
 }
 
 /// Callback for `next_session_id`.
@@ -2217,20 +1989,12 @@ pub fn format_cb_origin_flag(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `synchronized_output_flag`.
-pub unsafe fn format_cb_synchronized_output_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr()).base.mode.intersects(mode_flag::MODE_SYNC) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_synchronized_output_flag(ft: &format_tree) -> format_table_type {
+    format_base_mode_flag(ft, mode_flag::MODE_SYNC)
 }
 
 /// Callback for `pane_private_modes`: the DEC private modes that are on, in table order.
-pub unsafe fn format_cb_pane_private_modes(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_pane_private_modes(ft: &format_tree) -> format_table_type {
     const TABLE: [(mode_flag, u32); 14] = [
         (mode_flag::MODE_KCURSOR, 1),           // DECCKM
         (mode_flag::MODE_ORIGIN, 6),            // DECOM
@@ -2248,11 +2012,8 @@ pub unsafe fn format_cb_pane_private_modes(ft: *mut format_tree) -> format_table
         (mode_flag::MODE_THEME_UPDATES, 2031),  // theme update notifications
     ];
 
-    unsafe {
-        if (*ft).wp_ptr().is_null() {
-            return format_table_type::None;
-        }
-        let mode = (*(*ft).wp_ptr()).base.mode;
+    ft.with_pane(|wp| {
+        let mode = wp.base.mode;
 
         let mut value = String::new();
         for (flag, number) in TABLE {
@@ -2272,7 +2033,8 @@ pub unsafe fn format_cb_pane_private_modes(ft: *mut format_tree) -> format_table
             value.push_str(&number.to_string());
         }
         value.into()
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_active`.
@@ -3421,10 +3183,10 @@ impl format_table_entry {
 // here. Only variables which are added by the caller go into the tree.
 static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("active_window_index", format_cb_active_window_index),
-    format_table_entry::new("alternate_on", format_cb_alternate_on),
-    format_table_entry::new("alternate_saved_x", format_cb_alternate_saved_x),
-    format_table_entry::new("alternate_saved_y", format_cb_alternate_saved_y),
-    format_table_entry::new("bracket_paste_flag", format_cb_bracket_paste_flag),
+    format_table_entry::safe("alternate_on", format_cb_alternate_on),
+    format_table_entry::safe("alternate_saved_x", format_cb_alternate_saved_x),
+    format_table_entry::safe("alternate_saved_y", format_cb_alternate_saved_y),
+    format_table_entry::safe("bracket_paste_flag", format_cb_bracket_paste_flag),
     format_table_entry::new("buffer_created", format_cb_buffer_created),
     format_table_entry::new("buffer_full", format_cb_buffer_full),
     format_table_entry::safe("buffer_mode_format", format_cb_buffer_mode_format),
@@ -3459,41 +3221,41 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("client_width", format_cb_client_width),
     format_table_entry::safe("client_written", format_cb_client_written),
     format_table_entry::safe("config_files", format_cb_config_files),
-    format_table_entry::new("cursor_blinking", format_cb_cursor_blinking),
-    format_table_entry::new("cursor_character", format_cb_cursor_character),
-    format_table_entry::new("cursor_colour", format_cb_cursor_colour),
-    format_table_entry::new("cursor_flag", format_cb_cursor_flag),
-    format_table_entry::new("cursor_shape", format_cb_cursor_shape),
-    format_table_entry::new("cursor_very_visible", format_cb_cursor_very_visible),
-    format_table_entry::new("cursor_x", format_cb_cursor_x),
-    format_table_entry::new("cursor_y", format_cb_cursor_y),
-    format_table_entry::new("history_added", format_cb_history_added),
-    format_table_entry::new("history_all_bytes", format_cb_history_all_bytes),
-    format_table_entry::new("history_bytes", format_cb_history_bytes),
-    format_table_entry::new("history_collected", format_cb_history_collected),
-    format_table_entry::new("history_generation", format_cb_history_generation),
-    format_table_entry::new("history_limit", format_cb_history_limit),
-    format_table_entry::new("history_size", format_cb_history_size),
+    format_table_entry::safe("cursor_blinking", format_cb_cursor_blinking),
+    format_table_entry::safe("cursor_character", format_cb_cursor_character),
+    format_table_entry::safe("cursor_colour", format_cb_cursor_colour),
+    format_table_entry::safe("cursor_flag", format_cb_cursor_flag),
+    format_table_entry::safe("cursor_shape", format_cb_cursor_shape),
+    format_table_entry::safe("cursor_very_visible", format_cb_cursor_very_visible),
+    format_table_entry::safe("cursor_x", format_cb_cursor_x),
+    format_table_entry::safe("cursor_y", format_cb_cursor_y),
+    format_table_entry::safe("history_added", format_cb_history_added),
+    format_table_entry::safe("history_all_bytes", format_cb_history_all_bytes),
+    format_table_entry::safe("history_bytes", format_cb_history_bytes),
+    format_table_entry::safe("history_collected", format_cb_history_collected),
+    format_table_entry::safe("history_generation", format_cb_history_generation),
+    format_table_entry::safe("history_limit", format_cb_history_limit),
+    format_table_entry::safe("history_size", format_cb_history_size),
     format_table_entry::safe("host", format_cb_host),
     format_table_entry::safe("host_short", format_cb_host_short),
-    format_table_entry::new("insert_flag", format_cb_insert_flag),
-    format_table_entry::new("keypad_cursor_flag", format_cb_keypad_cursor_flag),
-    format_table_entry::new("keypad_flag", format_cb_keypad_flag),
+    format_table_entry::safe("insert_flag", format_cb_insert_flag),
+    format_table_entry::safe("keypad_cursor_flag", format_cb_keypad_cursor_flag),
+    format_table_entry::safe("keypad_flag", format_cb_keypad_flag),
     format_table_entry::safe("last_window_index", format_cb_last_window_index),
-    format_table_entry::new("mouse_all_flag", format_cb_mouse_all_flag),
-    format_table_entry::new("mouse_any_flag", format_cb_mouse_any_flag),
-    format_table_entry::new("mouse_button_flag", format_cb_mouse_button_flag),
-    format_table_entry::new("mouse_hyperlink", format_cb_mouse_hyperlink),
-    format_table_entry::new("mouse_line", format_cb_mouse_line),
-    format_table_entry::new("mouse_pane", format_cb_mouse_pane),
-    format_table_entry::new("mouse_sgr_flag", format_cb_mouse_sgr_flag),
-    format_table_entry::new("mouse_standard_flag", format_cb_mouse_standard_flag),
+    format_table_entry::safe("mouse_all_flag", format_cb_mouse_all_flag),
+    format_table_entry::safe("mouse_any_flag", format_cb_mouse_any_flag),
+    format_table_entry::safe("mouse_button_flag", format_cb_mouse_button_flag),
+    format_table_entry::safe("mouse_hyperlink", format_cb_mouse_hyperlink),
+    format_table_entry::safe("mouse_line", format_cb_mouse_line),
+    format_table_entry::safe("mouse_pane", format_cb_mouse_pane),
+    format_table_entry::safe("mouse_sgr_flag", format_cb_mouse_sgr_flag),
+    format_table_entry::safe("mouse_standard_flag", format_cb_mouse_standard_flag),
     format_table_entry::safe("mouse_status_line", format_cb_mouse_status_line),
     format_table_entry::safe("mouse_status_range", format_cb_mouse_status_range),
-    format_table_entry::new("mouse_utf8_flag", format_cb_mouse_utf8_flag),
-    format_table_entry::new("mouse_word", format_cb_mouse_word),
-    format_table_entry::new("mouse_x", format_cb_mouse_x),
-    format_table_entry::new("mouse_y", format_cb_mouse_y),
+    format_table_entry::safe("mouse_utf8_flag", format_cb_mouse_utf8_flag),
+    format_table_entry::safe("mouse_word", format_cb_mouse_word),
+    format_table_entry::safe("mouse_x", format_cb_mouse_x),
+    format_table_entry::safe("mouse_y", format_cb_mouse_y),
     format_table_entry::safe("next_session_id", format_cb_next_session_id),
     format_table_entry::safe("origin_flag", format_cb_origin_flag),
     format_table_entry::safe("pane_active", format_cb_pane_active),
@@ -3541,7 +3303,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_pid", format_cb_pane_pid),
     format_table_entry::safe("pane_pipe", format_cb_pane_pipe),
     format_table_entry::safe("pane_pipe_pid", format_cb_pane_pipe_pid),
-    format_table_entry::new("pane_private_modes", format_cb_pane_private_modes),
+    format_table_entry::safe("pane_private_modes", format_cb_pane_private_modes),
     format_table_entry::safe("pane_right", format_cb_pane_right),
     format_table_entry::safe("pane_search_string", format_cb_pane_search_string),
     format_table_entry::safe("pane_start_command", format_cb_start_command),
@@ -3600,7 +3362,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("sixel_support", format_cb_sixel_support),
     format_table_entry::safe("socket_path", format_cb_socket_path),
     format_table_entry::safe("start_time", format_cb_start_time),
-    format_table_entry::new(
+    format_table_entry::safe(
         "synchronized_output_flag",
         format_cb_synchronized_output_flag,
     ),
@@ -7255,138 +7017,152 @@ pub unsafe fn format_defaults_paste_buffer(ft: *mut format_tree, pb: *mut paste_
     unsafe { (*ft).pb = NonNull::new(pb).map(|pb| paste_buffer_order(pb)) }
 }
 
-unsafe fn format_is_word_separator(ws: *const u8, gc: *const grid_cell) -> bool {
-    unsafe {
-        if utf8_cstrhas(CStr::from_ptr(ws.cast()).to_bytes(), &(*gc).data) {
-            return true;
-        }
-        if (*gc).flags.intersects(grid_flag::TAB) {
-            return true;
-        }
-        (*gc).data.size == 1 && (*gc).data.data[0] == b' '
+/// True if a cell separates words: one of the word separators, a tab or a space.
+fn format_is_word_separator(ws: &[u8], gc: &grid_cell) -> bool {
+    if utf8_cstrhas(ws, &gc.data) {
+        return true;
     }
+    if gc.flags.intersects(grid_flag::TAB) {
+        return true;
+    }
+    gc.data.size == 1 && gc.data.data[0] == b' '
 }
 
-/// Return word at given coordinates. Caller frees.
-pub unsafe fn format_grid_word(gd: *mut grid, mut x: u32, mut y: u32) -> Vec<u8> {
-    unsafe {
-        let mut ud: Vec<utf8_data> = Vec::new();
-        let mut gc = MaybeUninit::<grid_cell>::uninit();
-        let gc = gc.as_mut_ptr();
-        let mut found = false;
+/// Return word at given coordinates (adapter for the old code that has a pointer).
+///
+/// # Safety
+/// `gd` points to a grid that is valid.
+pub unsafe fn format_grid_word(gd: *mut grid, x: u32, y: u32) -> Vec<u8> {
+    // SAFETY: as the caller says.
+    format_grid_word_of(unsafe { &*gd }, x, y)
+}
 
-        let ws: *const u8 = options_get_string_(GLOBAL_S_OPTIONS, "word-separators");
+/// Return word at given coordinates.
+pub fn format_grid_word_of(gd: &grid, mut x: u32, mut y: u32) -> Vec<u8> {
+    let mut ud: Vec<utf8_data> = Vec::new();
+    let mut found = false;
 
-        loop {
-            *gc = grid_get_cell(&*gd, x, y);
-            if !(*gc).flags.intersects(grid_flag::PADDING) && format_is_word_separator(ws, gc) {
-                found = true;
+    let ws = options_global_s_string("word-separators");
+
+    loop {
+        let gc = grid_get_cell(gd, x, y);
+        if !gc.flags.intersects(grid_flag::PADDING) && format_is_word_separator(&ws, &gc) {
+            found = true;
+            break;
+        }
+
+        if x == 0 {
+            if y == 0 {
                 break;
             }
-
+            let gl = grid_peek_line(gd, y - 1);
+            if !gl.is_some_and(|gl| gl.flags.intersects(grid_line_flag::WRAPPED)) {
+                break;
+            }
+            y -= 1;
+            x = grid_line_length(gd, y);
             if x == 0 {
-                if y == 0 {
+                break;
+            }
+        }
+        x -= 1;
+    }
+    loop {
+        if found {
+            let end = grid_line_length(gd, y);
+            if end == 0 || x == end - 1 {
+                if y == gd.hsize + gd.sy - 1 {
                     break;
                 }
-                let gl = grid_peek_line(&*gd, y - 1);
+                let gl = grid_peek_line(gd, y);
                 if !gl.is_some_and(|gl| gl.flags.intersects(grid_line_flag::WRAPPED)) {
                     break;
                 }
-                y -= 1;
-                x = grid_line_length(&*gd, y);
-                if x == 0 {
-                    break;
-                }
-            }
-            x -= 1;
-        }
-        loop {
-            if found {
-                let end = grid_line_length(&*gd, y);
-                if end == 0 || x == end - 1 {
-                    if y == (*gd).hsize + (*gd).sy - 1 {
-                        break;
-                    }
-                    let gl = grid_peek_line(&*gd, y);
-                    if !gl.is_some_and(|gl| gl.flags.intersects(grid_line_flag::WRAPPED)) {
-                        break;
-                    }
-                    y += 1;
-                    x = 0;
-                } else {
-                    x += 1;
-                }
-            }
-            found = true;
-
-            *gc = grid_get_cell(&*gd, x, y);
-            if (*gc).flags.intersects(grid_flag::PADDING) {
-                continue;
-            }
-            if format_is_word_separator(ws, gc) {
-                break;
-            }
-
-            ud.push((*gc).data);
-        }
-
-        utf8_to_bytes(&ud)
-    }
-}
-
-/// Return line at given coordinates. Caller frees.
-pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> Vec<u8> {
-    unsafe {
-        let mut ud: Vec<utf8_data> = Vec::new();
-        let mut gc = MaybeUninit::<grid_cell>::uninit();
-        let gc = gc.as_mut_ptr();
-        for x in 0..grid_line_length(&*gd, y) {
-            *gc = grid_get_cell(&*gd, x, y);
-            if (*gc).flags.intersects(grid_flag::PADDING) {
-                continue;
-            }
-
-            if (*gc).flags.intersects(grid_flag::TAB) {
-                let mut tab: utf8_data = zeroed();
-                utf8_set(&mut tab, b'\t');
-                ud.push(tab);
+                y += 1;
+                x = 0;
             } else {
-                ud.push((*gc).data);
+                x += 1;
             }
         }
-        utf8_to_bytes(&ud)
+        found = true;
+
+        let gc = grid_get_cell(gd, x, y);
+        if gc.flags.intersects(grid_flag::PADDING) {
+            continue;
+        }
+        if format_is_word_separator(&ws, &gc) {
+            break;
+        }
+
+        ud.push(gc.data);
     }
+
+    utf8_to_bytes(&ud)
 }
 
-/// Return hyperlink at given coordinates. Caller frees.
+/// Return line at given coordinates (adapter for the old code that has a pointer).
+///
+/// # Safety
+/// `gd` points to a grid that is valid.
+pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> Vec<u8> {
+    // SAFETY: as the caller says.
+    format_grid_line_of(unsafe { &*gd }, y)
+}
+
+/// Return line at given coordinates.
+pub fn format_grid_line_of(gd: &grid, y: u32) -> Vec<u8> {
+    let mut ud: Vec<utf8_data> = Vec::new();
+    for x in 0..grid_line_length(gd, y) {
+        let gc = grid_get_cell(gd, x, y);
+        if gc.flags.intersects(grid_flag::PADDING) {
+            continue;
+        }
+
+        if gc.flags.intersects(grid_flag::TAB) {
+            // SAFETY: a zeroed `utf8_data` is a valid value (no bytes, size 0).
+            let mut tab: utf8_data = unsafe { zeroed() };
+            utf8_set(&mut tab, b'\t');
+            ud.push(tab);
+        } else {
+            ud.push(gc.data);
+        }
+    }
+    utf8_to_bytes(&ud)
+}
+
+/// Return hyperlink at given coordinates (adapter for the old code that has pointers).
+///
+/// # Safety
+/// `gd` points to a grid that is valid, and `s` to a screen that is valid.
 pub unsafe fn format_grid_hyperlink(
     gd: *mut grid,
-    mut x: u32,
+    x: u32,
     y: u32,
     s: *mut screen,
 ) -> Option<String> {
-    unsafe {
-        let mut gc = MaybeUninit::<grid_cell>::uninit();
-        let gc = gc.as_mut_ptr();
+    // SAFETY: as the caller says.
+    format_grid_hyperlink_of(unsafe { &*gd }, x, y, unsafe { &*s })
+}
 
-        // Skip back over the padding cells of a wide character.
-        loop {
-            *gc = grid_get_cell(&*gd, x, y);
-            if !(*gc).flags.intersects(grid_flag::PADDING) {
-                break;
-            }
-            if x == 0 {
-                return None;
-            }
-            x -= 1;
+/// Return hyperlink at given coordinates.
+pub fn format_grid_hyperlink_of(gd: &grid, mut x: u32, y: u32, s: &screen) -> Option<String> {
+    // Skip back over the padding cells of a wide character.
+    let gc = loop {
+        let gc = grid_get_cell(gd, x, y);
+        if !gc.flags.intersects(grid_flag::PADDING) {
+            break gc;
         }
-        let hl = (*s).hyperlinks?;
-        if (*gc).link == 0 {
+        if x == 0 {
             return None;
         }
-        let link = hyperlinks_get(hl, (*gc).link)?;
-        Some(String::from_utf8_lossy(link.uri.to_bytes()).into_owned())
+        x -= 1;
+    };
+    let hl = s.hyperlinks?;
+    if gc.link == 0 {
+        return None;
     }
+    let link = hyperlinks_get(hl, gc.link)?;
+    Some(String::from_utf8_lossy(link.uri.to_bytes()).into_owned())
 }
 
 #[cfg(test)]
