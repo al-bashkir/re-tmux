@@ -190,11 +190,23 @@ impl args {
     }
 }
 
-#[repr(C)]
+/// What a command that runs another command later (if-shell, run-shell -C, command-prompt, ...)
+/// keeps to make the commands: the list that an argument already is, or the text of the command
+/// and where it comes from. The fields drop in the order of the C free: the list, the reference of
+/// the client, the file name, the text.
 pub struct args_command_state<'a> {
-    pub cmdlist: *mut cmd_list,
-    pub cmd: *mut u8,
-    pub pi: cmd_parse_input<'a>,
+    cmdlist: Option<Rc<cmd_list>>,
+    /// The reference of the client of the target.
+    c: Option<Held<ClientId>>,
+    file: Option<Vec<u8>>,
+    cmd: Vec<u8>,
+    /// The line and the flags of the input: each parse goes on from where the one before ended.
+    line: u32,
+    flags: cmd_parse_input_flags,
+    item: Option<CmdqItemId>,
+    fs: cmd_find_state,
+    /// The users of the state still name its lifetime.
+    _lifetime: std::marker::PhantomData<&'a ()>,
 }
 
 /// The pointer forms of the readers (adapters for the callers that hold `*mut args`).
@@ -686,129 +698,172 @@ pub unsafe fn args_make_commands_prepare<'a>(
         let target = cmdq_get_target(item);
         let tc = cmdq_get_target_client(item);
 
-        let state = xcalloc1::<args_command_state>() as *mut args_command_state;
-        // The input is not valid as zero bytes.
-        (&raw mut (*state).pi).write(cmd_parse_input::default());
+        let mut state = args_command_state {
+            cmdlist: None,
+            c: None,
+            file: None,
+            cmd: Vec::new(),
+            line: 0,
+            flags: cmd_parse_input_flags::empty(),
+            item: None,
+            fs: cmd_find_state::default(),
+            _lifetime: std::marker::PhantomData,
+        };
 
         let cmd = if let Some(value) = (*args).value(idx) {
             if let ArgsKind::Commands(cmdlist) = value.kind() {
-                (*state).cmdlist = cmd_list_to_raw(cmdlist);
-                return state;
+                state.cmdlist = Some(Rc::clone(cmdlist));
+                return Box::into_raw(Box::new(state));
             }
-            value.string_ptr()
+            value.as_bytes().unwrap_or_default()
         } else {
             if default_command.is_null() {
                 fatalx("argument out of range");
             }
-            default_command
+            CStr::from_ptr(default_command.cast()).to_bytes()
         };
 
-        if expand {
-            (*state).cmd = format_single_from_target(item, cmd);
+        state.cmd = if expand {
+            args_expand(item, cmd)
         } else {
-            (*state).cmd = xstrdup(cmd).as_ptr();
-        }
-        log_debug!("{}: {}", __func__, _s((*state).cmd));
+            cmd.to_vec()
+        };
+        log_debug!("{}: {}", __func__, _b(&state.cmd));
 
         if wait {
-            (*state).pi.item = Some(cmdq_item_id_of(item));
+            state.item = Some(cmdq_item_id_of(item));
         }
         let (file, line) = (*self_).source();
-        (*state).pi.line.set(line);
-        if let Some(file) = file {
-            (*state).pi.file = Some(String::from_utf8_lossy(file).into_owned().leak().as_bytes());
-        }
+        state.line = line;
+        state.file = file.map(<[u8]>::to_vec);
         if !tc.is_null() {
-            (*state).pi.c = Some(client_id_of(tc));
-            (*tc).references += 1;
+            state.c = Some(Held::new(client_id_of(tc), "args_make_commands_prepare"));
         }
-        cmd_find_copy_state(&raw mut (*state).pi.fs, target);
+        cmd_find_copy_state(&raw mut state.fs, target);
 
-        state
+        Box::into_raw(Box::new(state))
     }
 }
 
-/// Return argument as command.
+impl args_command_state<'_> {
+    /// The commands to run, with the replies of the user in the place of `%1`, `%2`, and so on.
+    /// A list that the command already has is shared (or copied, when there are replies). A text
+    /// is parsed on each call, from the line and with the flags where the last call ended.
+    pub fn make_commands(&mut self, argv: &[&[u8]]) -> Result<Rc<cmd_list>, Vec<u8>> {
+        let __func__ = "args_make_commands";
+
+        if let Some(cmdlist) = &self.cmdlist {
+            if argv.is_empty() {
+                return Ok(Rc::clone(cmdlist));
+            }
+            let strings: Vec<CString> = argv
+                .iter()
+                .map(|arg| CString::new(until_nul(arg)).unwrap_or_default())
+                .collect();
+            let mut pointers: Vec<*mut u8> = strings
+                .iter()
+                .map(|string| string.as_ptr().cast_mut().cast())
+                .collect();
+            // SAFETY: `pointers` has the C strings of `strings`, which live until the end of the
+            // call, and the copy only reads them.
+            let copy =
+                unsafe { cmd_list_copy(cmdlist, pointers.len() as c_int, pointers.as_mut_ptr()) };
+            return Ok(Rc::new(copy));
+        }
+
+        let mut cmd = self.cmd.clone();
+        log_debug!("{}: {}", __func__, _b(&cmd));
+        argv_log(__func__, argv);
+        for (i, arg) in argv.iter().enumerate() {
+            // The reply is made text, as before.
+            let arg = String::from_utf8_lossy(arg);
+            let new_cmd = template_replace(&cmd, Some(arg.as_bytes()), i as c_int + 1);
+            log_debug!("{}: %%{} {}: {}", __func__, i + 1, arg, _b(&new_cmd));
+            cmd = new_cmd;
+        }
+        log_debug!("{}: {}", __func__, _b(&cmd));
+
+        let pi = cmd_parse_input {
+            flags: std::cell::Cell::new(self.flags),
+            file: self.file.as_deref(),
+            line: std::cell::Cell::new(self.line),
+            item: self.item,
+            c: self.c.as_ref().map(Held::id),
+            fs: self.fs,
+        };
+        // The text is made lossy, as before.
+        let result = cmd_parse_bytes(String::from_utf8_lossy(&cmd).as_bytes(), Some(&pi));
+        self.flags = pi.flags.get();
+        self.line = pi.line.get();
+        result
+    }
+
+    /// The word that shows what the command is: the name of the first command of a list, or the
+    /// text up to the first space or comma.
+    pub fn command_name(&self) -> Vec<u8> {
+        if let Some(cmdlist) = &self.cmdlist {
+            return cmdlist
+                .cmds
+                .first()
+                .map_or_else(Vec::new, |first| first.entry.name.as_bytes().to_vec());
+        }
+        let n = self
+            .cmd
+            .iter()
+            .position(|b| matches!(b, b' ' | b','))
+            .unwrap_or(self.cmd.len());
+        format!("{1:0$}", n, _b(&self.cmd)).into_bytes()
+    }
+}
+
+/// Return argument as command (adapter for the callers that hold raw pointers; see
+/// `args_command_state::make_commands`). The list has one reference that the caller gives back
+/// with `cmd_list_free`, and the error is a C string that the caller frees.
+///
+/// # Safety
+///
+/// `state` is a state from `args_make_commands_prepare` that is not freed. `argv` has `argc` valid
+/// C strings. `error` is a valid pointer.
 pub unsafe fn args_make_commands(
     state: *mut args_command_state,
     argc: i32,
     argv: *mut *mut u8,
     error: *mut *mut u8,
 ) -> *mut cmd_list {
-    let __func__ = "args_make_commands";
-    // SAFETY: the caller gives a state from `args_make_commands_prepare` and valid `error`.
-    unsafe {
-        if !(*state).cmdlist.is_null() {
-            if argc == 0 {
-                cmd_list_ref((*state).cmdlist);
-                return (*state).cmdlist;
-            }
-            return cmd_list_into_raw(cmd_list_copy(&*(*state).cmdlist, argc, argv));
-        }
-
-        let mut cmd = xstrdup((*state).cmd).as_ptr();
-        log_debug!("{}: {}", __func__, _s(cmd));
-        cmd_log_argv!(argc, argv, "args_make_commands");
-        for i in 0..argc {
-            let new_cmd =
-                cmd_template_replace(cmd, cstr_to_str_(*argv.add(i as usize)).as_deref(), i + 1);
-            log_debug!(
-                "{}: %%{} {}: {}",
-                __func__,
-                i + 1,
-                _s(*argv.add(i as usize)),
-                _s(new_cmd)
-            );
-            free_(cmd);
-            cmd = new_cmd;
-        }
-        log_debug!("{}: {}", __func__, _s(cmd));
-
-        let pr = cmd_parse_from_string(&cstr_to_str(cmd), Some(&(*state).pi));
-        free_(cmd);
-
-        match pr {
-            Err(err) => {
-                *error = err;
-                null_mut()
-            }
-            Ok(cmdlist) => cmdlist,
+    // SAFETY: the caller gives `argc` valid C strings.
+    let argv: Vec<&[u8]> = (0..argc.max(0) as usize)
+        .map(|i| unsafe { cstr_bytes(*argv.add(i)) }.unwrap_or_default())
+        .collect();
+    // SAFETY: the caller gives a state that is not freed.
+    match unsafe { &mut *state }.make_commands(&argv) {
+        Ok(cmdlist) => Rc::into_raw(cmdlist).cast_mut(),
+        Err(err) => {
+            // SAFETY: the caller gives a valid `error`.
+            unsafe { *error = xstrdup_bytes(&err).as_ptr() };
+            null_mut()
         }
     }
 }
 
-/// Free commands state.
+/// Free commands state (adapter for the callers that hold raw pointers).
+///
+/// # Safety
+///
+/// `state` is a state from `args_make_commands_prepare`, and nothing uses it after this.
 pub unsafe fn args_make_commands_free(state: *mut args_command_state) {
-    // SAFETY: the caller gives a state from `args_make_commands_prepare`, freed once.
-    unsafe {
-        if !(*state).cmdlist.is_null() {
-            cmd_list_free((*state).cmdlist);
-        }
-        // The reference that the state holds keeps the client entry in the table.
-        if let Some(c) = (*state).pi.c.map(client_ptr_any)
-            && !c.is_null()
-        {
-            server_client_unref(c);
-        }
-        free_((*state).pi.file.map_or_default(<[u8]>::as_ptr).cast_mut()); // TODO casting away const
-        free_((*state).cmd);
-        free_(state);
-    }
+    // SAFETY: the caller gives a state from `args_make_commands_prepare` (a `Box`), freed once.
+    drop(unsafe { Box::from_raw(state) });
 }
 
-/// Get prepared command.
+/// Get prepared command (adapter for the callers that hold raw pointers). The text is a C string
+/// that the caller frees.
+///
+/// # Safety
+///
+/// `state` is a state from `args_make_commands_prepare` that is not freed.
 pub unsafe fn args_make_commands_get_command(state: *mut args_command_state) -> *mut u8 {
-    // SAFETY: the caller gives a state from `args_make_commands_prepare`.
-    unsafe {
-        if !(*state).cmdlist.is_null() {
-            let Some(first) = (*(*state).cmdlist).cmds.first() else {
-                return xstrdup_(c"").as_ptr();
-            };
-            return xstrdup__(first.entry.name);
-        }
-        let n = libc::strcspn((*state).cmd, c!(" ,"));
-        format_nul!("{1:0$}", n, _s((*state).cmd))
-    }
+    // SAFETY: the caller gives a state that is not freed.
+    xstrdup_bytes(&unsafe { &*state }.command_name()).as_ptr()
 }
 
 /// The number in a text, or why it is not one ("invalid", "too small" or "too large").

@@ -1091,7 +1091,8 @@ mod tests {
     }
 
     fn bind_with(name: &CStr, key: key_code, note: *const u8, repeat: bool) -> *mut cmd_list {
-        let cmdlist: *mut cmd_list = cmd_list_into_raw(cmd_list_new());
+        let cmdlist: *mut cmd_list =
+            std::rc::Rc::into_raw(std::rc::Rc::new(cmd_list_new())).cast_mut();
         // SAFETY: the name is a C string, and the list is a new one that the binding owns.
         unsafe { key_bindings_add(name.as_ptr().cast(), key, note, repeat, cmdlist) };
         cmdlist
