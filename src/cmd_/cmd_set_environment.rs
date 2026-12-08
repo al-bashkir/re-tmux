@@ -66,7 +66,7 @@ fn cmd_set_environment_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     } else {
         let Some(s) = target.s else {
             match args.flag_values(b't').last().and_then(args_value::as_bytes) {
-                Some(tflag) => cmdq_error_id!(item, "no such session: {}", _b(tflag)),
+                Some(tflag) => cmdq_error_bytes_id(item, &[b"no such session: ", tflag].concat()),
                 None => cmdq_error_id!(item, "no current session"),
             }
             return cmd_retval::CMD_RETURN_ERROR;

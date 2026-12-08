@@ -92,7 +92,7 @@ fn cmd_show_environment_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if let Some(tflag) = tflag
         && target.s.is_none()
     {
-        cmdq_error_id!(item, "no such session: {}", _b(tflag));
+        cmdq_error_bytes_id(item, &[b"no such session: ", tflag].concat());
         return cmd_retval::CMD_RETURN_ERROR;
     }
 
@@ -101,7 +101,7 @@ fn cmd_show_environment_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     } else {
         let Some(s) = target.s else {
             match tflag {
-                Some(tflag) => cmdq_error_id!(item, "no such session: {}", _b(tflag)),
+                Some(tflag) => cmdq_error_bytes_id(item, &[b"no such session: ", tflag].concat()),
                 None => cmdq_error_id!(item, "no current session"),
             }
             return cmd_retval::CMD_RETURN_ERROR;
@@ -127,7 +127,10 @@ fn cmd_show_environment_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         None => with_global_environ(lines),
     };
     let Some(lines) = lines.unwrap_or(Some(Vec::new())) else {
-        cmdq_error_id!(item, "unknown variable: {}", _b(name.unwrap_or_default()));
+        cmdq_error_bytes_id(
+            item,
+            &[b"unknown variable: ", name.unwrap_or_default()].concat(),
+        );
         return cmd_retval::CMD_RETURN_ERROR;
     };
 
