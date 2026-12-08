@@ -7137,7 +7137,6 @@ pub struct FormatTree {
     ft: NonNull<format_tree>,
 }
 
-#[expect(dead_code, reason = "no caller yet")]
 impl FormatTree {
     /// A tree for a client and a command queue item (`format_create`). The tree holds a
     /// reference of the client.
@@ -7208,6 +7207,7 @@ impl FormatTree {
     }
 
     /// Add the keys of another tree (`format_merge`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "only the tests call it"))]
     pub fn merge(&mut self, from: &FormatTree) {
         // SAFETY: both trees are valid until their owners drop them.
         unsafe { format_merge(self.ft.as_ptr(), from.ft.as_ptr()) }

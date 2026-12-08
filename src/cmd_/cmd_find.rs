@@ -124,16 +124,6 @@ pub fn cmd_find_best_client_id(s: Option<SessionId>) -> Option<ClientId> {
     best.map(|(c, _)| c)
 }
 
-/// The best client of a session (adapter for old code that has pointers).
-///
-/// # Safety
-/// `s` is null or points to a valid session.
-pub unsafe fn cmd_find_best_client(s: *const session) -> *mut client {
-    // SAFETY: the caller gives a valid session if it is not null.
-    let s = (!s.is_null()).then(|| unsafe { session_id_of(s) });
-    cmd_find_best_client_id(s).map_or(null_mut(), client_ptr_any)
-}
-
 /// The attach count and activity time of a session.
 fn session_rank(s: SessionId) -> Option<(u32, (time_t, libc::suseconds_t))> {
     with_state(|st| {
