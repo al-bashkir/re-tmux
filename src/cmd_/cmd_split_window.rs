@@ -54,11 +54,6 @@ pub static CMD_SPLIT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 };
 
-/// The text of a flag value as `_s` made it: the bytes that are not valid UTF-8 become a marker.
-fn cmd_split_window_text(value: &[u8]) -> String {
-    format!("{}", _b(value))
-}
-
 /// Set the styles and what happens on exit for a new pane from -s, -S, -R, -B, -k and -m. Return
 /// false (after an error) if a style is not valid. `lines` is the value of -B (checked before the
 /// pane is made).
@@ -71,12 +66,11 @@ fn cmd_split_window_set_options(
     let value = |flag| args.flag_values(flag).last().and_then(args_value::as_bytes);
 
     if let Some(style) = value(b's') {
-        let text = cmd_split_window_text(style);
-        if !window_pane_set_string_option_id(new_wp, "window-style", text.as_bytes()) {
-            cmdq_error_id!(item, "bad style: {}", text);
+        if !window_pane_set_string_option_id(new_wp, "window-style", style) {
+            cmdq_error_bytes_id(item, &[b"bad style: ", style].concat());
             return false;
         }
-        window_pane_set_string_option_id(new_wp, "window-active-style", text.as_bytes());
+        window_pane_set_string_option_id(new_wp, "window-active-style", style);
         window_pane_set_flags_id(
             new_wp,
             window_pane_flags::PANE_REDRAW
@@ -84,19 +78,17 @@ fn cmd_split_window_set_options(
                 | window_pane_flags::PANE_THEMECHANGED,
         );
     }
-    if let Some(style) = value(b'S') {
-        let text = cmd_split_window_text(style);
-        if !window_pane_set_string_option_id(new_wp, "pane-active-border-style", text.as_bytes()) {
-            cmdq_error_id!(item, "bad active border style: {}", text);
-            return false;
-        }
+    if let Some(style) = value(b'S')
+        && !window_pane_set_string_option_id(new_wp, "pane-active-border-style", style)
+    {
+        cmdq_error_bytes_id(item, &[b"bad active border style: ", style].concat());
+        return false;
     }
-    if let Some(style) = value(b'R') {
-        let text = cmd_split_window_text(style);
-        if !window_pane_set_string_option_id(new_wp, "pane-border-style", text.as_bytes()) {
-            cmdq_error_id!(item, "bad inactive border style: {}", text);
-            return false;
-        }
+    if let Some(style) = value(b'R')
+        && !window_pane_set_string_option_id(new_wp, "pane-border-style", style)
+    {
+        cmdq_error_bytes_id(item, &[b"bad inactive border style: ", style].concat());
+        return false;
     }
     if args.has(b'B') {
         window_pane_set_number_option_id(new_wp, "pane-border-lines", lines as i64);
@@ -104,8 +96,8 @@ fn cmd_split_window_set_options(
     if args.has(b'k') || args.has(b'm') {
         window_pane_set_number_option_id(new_wp, "remain-on-exit", 3);
         if args.has(b'm') {
-            let message = value(b'm').map_or_else(String::new, cmd_split_window_text);
-            window_pane_set_string_option_id(new_wp, "remain-on-exit-format", message.as_bytes());
+            let message = value(b'm').unwrap_or_default();
+            window_pane_set_string_option_id(new_wp, "remain-on-exit-format", message);
         }
     }
     true
