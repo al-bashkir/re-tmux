@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_LIST_PANES_ENTRY: cmd_entry = cmd_entry {
@@ -27,142 +29,106 @@ pub static CMD_LIST_PANES_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: CmdExec::Raw(cmd_list_panes_exec),
+    exec: CmdExec::Safe(cmd_list_panes_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_list_panes_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let s = (*target).s_ptr();
-        let wl = (*target).wl_ptr();
+/// The default template of a list of panes: the same after its first part, which tells the pane
+/// apart in the list of a window, of a session, or of the server.
+macro_rules! list_panes_template {
+    ($first:literal) => {
+        concat!(
+            $first,
+            "[#{pane_width}x#{pane_height}",
+            "#{?pane_floating_flag, ",
+            "#{pane_x}#,#{pane_y}#,#{pane_z}}] [history ",
+            "#{history_size}/#{history_limit}, ",
+            "#{history_bytes} bytes] #{pane_id}",
+            "#{?pane_active, (active),}#{?pane_dead, (dead),}"
+        )
+        .as_bytes()
+    };
+}
 
-        if sort_criteria_from_args_checked(args, item).is_none() {
-            return cmd_retval::CMD_RETURN_ERROR;
+/// What the list shows: the panes of a window, of a session, or of all the sessions.
+#[derive(Clone, Copy)]
+enum ListPanes {
+    Window,
+    Session,
+    Server,
+}
+
+fn cmd_list_panes_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+
+    if sort_criteria_of_args_checked(args, item).is_none() {
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    if args.has(b'a') {
+        cmd_list_panes_server(self_, item);
+    } else if args.has(b's') {
+        if let Some(s) = target.s {
+            cmd_list_panes_session(self_, s, item, ListPanes::Session);
         }
+    } else if let (Some(s), Some(wl)) = (target.s, target.wl) {
+        cmd_list_panes_window(self_, s, wl, item, ListPanes::Window);
+    }
 
-        if args_has(args, 'a') {
-            cmd_list_panes_server(self_, item);
-        } else if args_has(args, 's') {
-            cmd_list_panes_session(self_, s, item, 1);
-        } else {
-            cmd_list_panes_window(self_, s, wl, item, 0);
-        }
+    cmd_retval::CMD_RETURN_NORMAL
+}
 
-        cmd_retval::CMD_RETURN_NORMAL
+fn cmd_list_panes_server(self_: &cmd, item: CmdqItemId) {
+    for s in all_session_ids() {
+        cmd_list_panes_session(self_, s, item, ListPanes::Server);
     }
 }
 
-unsafe fn cmd_list_panes_server(self_: *mut cmd, item: *mut cmdq_item) {
-    unsafe {
-        for s in all_sessions().map(NonNull::as_ptr) {
-            cmd_list_panes_session(self_, s, item, 2);
-        }
-    }
-}
-
-unsafe fn cmd_list_panes_session(
-    self_: *mut cmd,
-    s: *mut session,
-    item: *mut cmdq_item,
-    type_: i32,
-) {
-    unsafe {
-        for wl in session_winlinks(s).map(NonNull::as_ptr) {
-            cmd_list_panes_window(self_, s, wl, item, type_);
-        }
+fn cmd_list_panes_session(self_: &cmd, s: SessionId, item: CmdqItemId, kind: ListPanes) {
+    for wl in session_winlink_ids(s) {
+        cmd_list_panes_window(self_, s, wl, item, kind);
     }
 }
 
 fn cmd_list_panes_window(
-    self_: *mut cmd,
-    s: *mut session,
-    wl: *mut winlink,
-    item: *mut cmdq_item,
-    type_: i32,
+    self_: &cmd,
+    s: SessionId,
+    wl: WinlinkId,
+    item: CmdqItemId,
+    kind: ListPanes,
 ) {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let c = cmdq_get_client(item);
+    let args = &self_.args;
+    let c = cmdq_get_client_id(item);
 
-        let mut template = args_get_(args, 'F');
-        if template.is_null() {
-            match type_ {
-                0 => {
-                    template = cstring_concat!(
-                        "#{pane_index}: ",
-                        "[#{pane_width}x#{pane_height}",
-                        "#{?pane_floating_flag, ",
-                        "#{pane_x}#,#{pane_y}#,#{pane_z}}] [history ",
-                        "#{history_size}/#{history_limit}, ",
-                        "#{history_bytes} bytes] #{pane_id}",
-                        "#{?pane_active, (active),}#{?pane_dead, (dead),}"
-                    )
-                    .as_ptr()
-                    .cast();
-                }
-                1 => {
-                    template = cstring_concat!(
-                        "#{window_index}.#{pane_index}: ",
-                        "[#{pane_width}x#{pane_height}",
-                        "#{?pane_floating_flag, ",
-                        "#{pane_x}#,#{pane_y}#,#{pane_z}}] [history ",
-                        "#{history_size}/#{history_limit}, ",
-                        "#{history_bytes} bytes] #{pane_id}",
-                        "#{?pane_active, (active),}#{?pane_dead, (dead),}"
-                    )
-                    .as_ptr()
-                    .cast();
-                }
-                2 => {
-                    template = cstring_concat!(
-                        "#{session_name}:#{window_index}.",
-                        "#{pane_index}: [#{pane_width}x#{pane_height}",
-                        "#{?pane_floating_flag, ",
-                        "#{pane_x}#,#{pane_y}#,#{pane_z}}] [history ",
-                        "#{history_size}/#{history_limit}, ",
-                        "#{history_bytes} bytes] #{pane_id}",
-                        "#{?pane_active, (active),}#{?pane_dead, (dead),}"
-                    )
-                    .as_ptr()
-                    .cast();
-                }
-                _ => (),
+    let template = args
+        .flag_values(b'F')
+        .last()
+        .and_then(args_value::as_bytes)
+        .unwrap_or(match kind {
+            ListPanes::Window => list_panes_template!("#{pane_index}: "),
+            ListPanes::Session => list_panes_template!("#{window_index}.#{pane_index}: "),
+            ListPanes::Server => {
+                list_panes_template!("#{session_name}:#{window_index}.#{pane_index}: ")
             }
-        }
-        let filter = args_get_(args, 'f');
+        });
+    let filter = args.flag_values(b'f').last().and_then(args_value::as_bytes);
 
-        let sort_crit = sort_criteria_from_args(args);
+    let sort_crit = sort_criteria_of_args(args);
 
-        let l = sort_get_panes_window((*wl).window, &sort_crit);
-        // tmux 3.8 sets line to the count of the list, not the index.
-        let n = l.len();
-        for wp in l {
-            let ft = format_create(
-                cmdq_get_client(item),
-                item,
-                FORMAT_NONE,
-                format_flags::empty(),
-            );
-            format_add!(ft, "line", "{n}");
-            format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
+    let Some(w) = winlink_window(wl) else {
+        return;
+    };
+    let l = sort_get_pane_ids_window(w, &sort_crit);
+    // tmux 3.8 sets line to the count of the list, not the index.
+    let n = l.len();
+    for wp in l {
+        let mut ft = FormatTree::new(c, Some(item), FORMAT_NONE, format_flags::empty());
+        ft.add("line", n);
+        ft.defaults(c, Some(s), Some(wl), Some(wp));
 
-            let flag;
-            if !filter.is_null() {
-                let expanded = format_expand(ft, filter);
-                flag = format_true(expanded);
-                free_(expanded);
-            } else {
-                flag = true;
-            }
-            if flag {
-                let line = format_expand(ft, template);
-                cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
-                free_(line);
-            }
-
-            format_free(ft);
+        if filter.is_none_or(|filter| format_true_bytes(&ft.expand(filter))) {
+            cmdq_print_bytes_id(item, &ft.expand(template));
         }
     }
 }
