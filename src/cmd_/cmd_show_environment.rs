@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -28,7 +29,7 @@ pub static CMD_SHOW_ENVIRONMENT_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: CmdExec::Raw(cmd_show_environment_exec),
+    exec: CmdExec::Safe(cmd_show_environment_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -45,92 +46,93 @@ fn cmd_show_environment_escape(value: &[u8]) -> Vec<u8> {
     ret
 }
 
-unsafe fn cmd_show_environment_print(self_: *mut cmd, item: *mut cmdq_item, envent: &EnvironEntry) {
-    unsafe {
-        let args = cmd_get_args(self_);
+/// The line of a variable, or none if -h does not show it. The name and the value are printed with
+/// their bytes as they are.
+fn cmd_show_environment_line(args: &args, envent: &EnvironEntry) -> Option<Vec<u8>> {
+    let hidden = envent.flags.intersects(ENVIRON_HIDDEN);
+    if args.has(b'h') != hidden {
+        return None;
+    }
 
-        if !args_has(args, 'h') && envent.flags.intersects(ENVIRON_HIDDEN) {
-            return;
-        }
-        if args_has(args, 'h') && !envent.flags.intersects(ENVIRON_HIDDEN) {
-            return;
-        }
-
-        // The name and the value are printed with their bytes as they are.
-        let name = envent.name();
-
-        if !args_has(args, 's') {
-            let mut line = Vec::new();
-            if let Some(value) = envent.value() {
-                line.extend_from_slice(name);
-                line.push(b'=');
-                line.extend_from_slice(value);
-            } else {
-                line.push(b'-');
-                line.extend_from_slice(name);
-            }
-            cmdq_print_bytes(item, &line);
-            return;
-        }
-
-        let mut line = Vec::new();
+    let name = envent.name();
+    let mut line = Vec::new();
+    if !args.has(b's') {
         if let Some(value) = envent.value() {
             line.extend_from_slice(name);
-            line.extend_from_slice(b"=\"");
-            line.extend_from_slice(&cmd_show_environment_escape(value));
-            line.extend_from_slice(b"\"; export ");
-            line.extend_from_slice(name);
-            line.push(b';');
+            line.push(b'=');
+            line.extend_from_slice(value);
         } else {
-            line.extend_from_slice(b"unset ");
+            line.push(b'-');
             line.extend_from_slice(name);
-            line.push(b';');
         }
-        cmdq_print_bytes(item, &line);
+        return Some(line);
     }
+
+    if let Some(value) = envent.value() {
+        line.extend_from_slice(name);
+        line.extend_from_slice(b"=\"");
+        line.extend_from_slice(&cmd_show_environment_escape(value));
+        line.extend_from_slice(b"\"; export ");
+        line.extend_from_slice(name);
+        line.push(b';');
+    } else {
+        line.extend_from_slice(b"unset ");
+        line.extend_from_slice(name);
+        line.push(b';');
+    }
+    Some(line)
 }
 
-unsafe fn cmd_show_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let name = args_string(args, 0);
+fn cmd_show_environment_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let name = args.string(0).map(CStr::to_bytes);
 
-        let mut tflag = args_get_(args, 't');
-        if !tflag.is_null() && (*target).s_ptr().is_null() {
-            cmdq_error!(item, "no such session: {}", _s(tflag));
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let env: *mut Environ = if args_has(args, 'g') {
-            GLOBAL_ENVIRON
-        } else {
-            if (*target).s_ptr().is_null() {
-                tflag = args_get_(args, 't');
-                if !tflag.is_null() {
-                    cmdq_error!(item, "no such session: {}", _s(tflag));
-                } else {
-                    cmdq_error!(item, "no current session");
-                }
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            (*(*target).s_ptr()).environ
-        };
-
-        if !name.is_null() {
-            let envent = environ_find(env, name);
-            if envent.is_null() {
-                cmdq_error!(item, "unknown variable: {}", _s(name));
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            cmd_show_environment_print(self_, item, &*envent);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        // Printing does not change the environment, so the borrow can last the whole loop.
-        for envent in (*env).iter() {
-            cmd_show_environment_print(self_, item, envent);
-        }
-        cmd_retval::CMD_RETURN_NORMAL
+    let tflag = args.flag_values(b't').last().and_then(args_value::as_bytes);
+    if let Some(tflag) = tflag
+        && target.s.is_none()
+    {
+        cmdq_error_id!(item, "no such session: {}", _b(tflag));
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+
+    let session = if args.has(b'g') {
+        None
+    } else {
+        let Some(s) = target.s else {
+            match tflag {
+                Some(tflag) => cmdq_error_id!(item, "no such session: {}", _b(tflag)),
+                None => cmdq_error_id!(item, "no current session"),
+            }
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+        Some(s)
+    };
+
+    // The lines are made inside the environment and printed after it: printing is server code.
+    let lines = |env: &mut Environ| match name {
+        Some(name) => env.find(name).map(|envent| {
+            cmd_show_environment_line(args, envent)
+                .into_iter()
+                .collect()
+        }),
+        None => Some(
+            env.iter()
+                .filter_map(|envent| cmd_show_environment_line(args, envent))
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let lines = match session {
+        Some(s) => with_session_environ(s, lines),
+        None => with_global_environ(lines),
+    };
+    let Some(lines) = lines.unwrap_or(Some(Vec::new())) else {
+        cmdq_error_id!(item, "unknown variable: {}", _b(name.unwrap_or_default()));
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+
+    for line in lines {
+        cmdq_print_bytes_id(item, &line);
+    }
+    cmd_retval::CMD_RETURN_NORMAL
 }

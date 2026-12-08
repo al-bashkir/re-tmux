@@ -394,6 +394,27 @@ pub unsafe fn environ_log_(env: *mut Environ, args: std::fmt::Arguments) {
     unsafe { (*env).log(&args.to_string()) };
 }
 
+/// Run `f` with the global environment, or give none if it is not set up (adapter: the server
+/// holds the environment in a raw pointer). `f` calls no other server code.
+pub fn with_global_environ<R>(f: impl FnOnce(&mut Environ) -> R) -> Option<R> {
+    // SAFETY: `GLOBAL_ENVIRON` is null or the environment of the server. The server runs in one
+    // thread, and `f` calls no code that reads the environment, so no other reference to it lives
+    // during the call.
+    let env = unsafe { GLOBAL_ENVIRON.as_mut() }?;
+    Some(f(env))
+}
+
+/// Run `f` with the environment of a session, or give none if the session is gone. `f` calls no
+/// other server code.
+pub fn with_session_environ<R>(s: SessionId, f: impl FnOnce(&mut Environ) -> R) -> Option<R> {
+    let env = with_state(|st| st.sessions.with_any(s, |s| s.environ))?;
+    // SAFETY: the environment of a session lives until the session is freed, and the session is in
+    // the table. The server runs in one thread, and `f` calls no code that reads the environment,
+    // so no other reference to it lives during the call.
+    let env = unsafe { env.as_mut() }?;
+    Some(f(env))
+}
+
 /// The environment of a child of a session (adapter for old callers).
 ///
 /// # Safety
