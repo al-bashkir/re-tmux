@@ -1068,42 +1068,6 @@ pub unsafe fn args_string_percentage(
     }
 }
 
-/// Convert an argument to a number which may be a percentage, and expand formats.
-pub unsafe fn args_percentage_and_expand(
-    args: *mut args,
-    flag: u8,
-    minval: i64,
-    maxval: i64,
-    curval: i64,
-    item: *mut cmdq_item,
-    cause: *mut *mut u8,
-) -> i64 {
-    // SAFETY: the caller gives a valid `args`, a valid item and a valid `cause` out pointer.
-    unsafe {
-        match (*args).percentage_value(flag) {
-            Ok(value) => args_percentage_expand_bytes(value, minval, maxval, curval, item, cause),
-            Err(reason) => args_result(Err(reason), cause),
-        }
-    }
-}
-
-unsafe fn args_percentage_expand_bytes(
-    value: &[u8],
-    minval: i64,
-    maxval: i64,
-    curval: i64,
-    item: *mut cmdq_item,
-    cause: *mut *mut u8,
-) -> i64 {
-    // SAFETY: the caller gives a valid item and a valid `cause` out pointer.
-    unsafe {
-        let result = args_percentage_expanded(value, minval, maxval, curval, |text| {
-            args_expand(item, text)
-        });
-        args_result(result, cause)
-    }
-}
-
 /// A text as a number which may be a percentage, after `expand` has expanded the text (the number
 /// before the percent sign).
 fn args_percentage_expanded(

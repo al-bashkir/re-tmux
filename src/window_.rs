@@ -1016,20 +1016,6 @@ unsafe fn window_fire_pane_changed(w: *mut window, wp: *mut window_pane, lastwp:
 }
 
 /// Fire the event for a pane that moved to another window, with the old and new window and index.
-pub(crate) unsafe fn window_fire_pane_moved(
-    wp: *mut window_pane,
-    old_w: *mut window,
-    old_idx: i32,
-    new_w: *mut window,
-    new_idx: i32,
-) {
-    // SAFETY: the caller gives a valid pane and valid windows.
-    let (pane, new_window, old_window) =
-        unsafe { (pane_id_of(wp), window_id_of(new_w), window_id_of(old_w)) };
-    window_fire_pane_moved_id(pane, old_window, old_idx, new_window, new_idx);
-}
-
-/// Fire the event for a pane that moved to another window, with the old and new window and index.
 pub fn window_fire_pane_moved_id(
     pane: PaneId,
     old_window: WindowId,
@@ -1314,6 +1300,10 @@ pub fn window_pane_palette_from_options_id(wp: PaneId) {
 ///
 /// # Safety
 /// `wp` points to a live or closed pane, and `w` is null or points to a live or closed window.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the unit tests of the pane lists use it")
+)]
 pub unsafe fn window_pane_link_window(wp: *mut window_pane, w: *mut window) {
     // SAFETY: the caller gives a valid pane, and a valid window if it is not null.
     unsafe {
@@ -2180,11 +2170,6 @@ pub fn window_pane_fire_title_changed_id(wp: PaneId, title: &[u8]) {
     events_fire("pane-title-changed", ep);
 }
 
-pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid window and pane.
-    unsafe { window_lost_pane_id(window_id_of(w), pane_id_of(wp)) }
-}
-
 /// A pane is gone from a window: forget it in the links, and choose a new active pane.
 pub fn window_lost_pane_id(w: WindowId, wp: PaneId) {
     window_lost_pane_after_remove_id(w, wp, None);
@@ -2377,16 +2362,6 @@ unsafe fn pane_cell_flags(wp: *mut window_pane, id: Option<LayoutCellId>) -> Opt
 pub unsafe fn window_pane_is_floating(wp: *mut window_pane) -> bool {
     // SAFETY: the caller gives a valid pane.
     unsafe { pane_cell_flags(wp, (*wp).layout_cell).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0) }
-}
-
-/// Is the pane floating, also when it is hidden (it has no cell and its floating cell is saved)?
-pub unsafe fn window_pane_is_floating_with_hidden(wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    unsafe {
-        pane_cell_flags(wp, (*wp).layout_cell)
-            .or_else(|| pane_cell_flags(wp, (*wp).saved_layout_cell))
-            .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
-    }
 }
 
 /// The place of a pane in the stacking order: the number of floating panes in front of it, and one
@@ -4726,6 +4701,10 @@ pub unsafe fn window_pane_prev(w: *mut window, wp: *mut window_pane) -> *mut win
 ///
 /// # Safety
 /// `w` points to a live or closed window and `wp` to a live or closed pane.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the unit tests of the pane lists use it")
+)]
 pub unsafe fn window_pane_z_next(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
     if wp.is_null() {
         return null_mut();
@@ -4810,15 +4789,6 @@ pub unsafe fn window_pane_list_remove(w: *mut window, list: PaneList, wp: *mut w
 pub unsafe fn window_pane_list_before(wp: *mut window_pane) -> PaneListPos {
     // SAFETY: the caller gives a valid pane.
     PaneListPos::Before(unsafe { pane_id_of(wp) })
-}
-
-/// The position after a pane, for `window_pane_list_insert`.
-///
-/// # Safety
-/// `wp` points to a live or closed pane.
-pub unsafe fn window_pane_list_after(wp: *mut window_pane) -> PaneListPos {
-    // SAFETY: the caller gives a valid pane.
-    PaneListPos::After(unsafe { pane_id_of(wp) })
 }
 
 /// Put a pane on the top of the stack of the last panes of a window, and mark it as visited.

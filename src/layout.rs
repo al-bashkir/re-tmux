@@ -917,45 +917,6 @@ pub fn layout_spread_cell(w: WindowId, parent: LayoutCellId) -> bool {
     with_tree(w, |t| t.spread_cell(parent, &env)).unwrap_or(false)
 }
 
-/// The arguments of a command (adapter for the code that reads a size from the arguments).
-pub struct CommandArgs {
-    item: *mut cmdq_item,
-    args: *mut args,
-}
-
-impl CommandArgs {
-    /// # Safety
-    /// `item` and `args` are valid as long as the value lives.
-    pub unsafe fn new(item: *mut cmdq_item, args: *mut args) -> Self {
-        Self { item, args }
-    }
-}
-
-impl LayoutArgs for CommandArgs {
-    fn has(&self, flag: u8) -> bool {
-        // SAFETY: `new` promises a valid `args`.
-        unsafe { args_has(self.args, flag as char) }
-    }
-
-    fn percentage(&mut self, flag: u8, min: i64, max: i64, curval: i64) -> Result<i64, String> {
-        let mut error: *mut u8 = null_mut();
-        // SAFETY: `new` promises a valid `args` and `item`.
-        let value = unsafe {
-            args_percentage_and_expand(self.args, flag, min, max, curval, self.item, &raw mut error)
-        };
-        take_args_error(error).map_or(Ok(value), Err)
-    }
-
-    fn number(&mut self, flag: u8, min: i64, max: i64) -> Result<i64, String> {
-        let mut error: *mut u8 = null_mut();
-        // SAFETY: `new` promises a valid `args` and `item`.
-        let value = unsafe {
-            args_strtonum_and_expand(self.args, flag, min, max, self.item, &raw mut error)
-        };
-        take_args_error(error).map_or(Ok(value), Err)
-    }
-}
-
 /// The arguments of a command that run in a queue item: the values are expanded as formats for
 /// the target of the item.
 pub struct ItemArgs<'a> {
@@ -987,19 +948,6 @@ impl LayoutArgs for ItemArgs<'_> {
     }
 }
 
-/// The text of an error of the arguments (null for none), and free it.
-fn take_args_error(error: *mut u8) -> Option<String> {
-    if error.is_null() {
-        return None;
-    }
-    // SAFETY: the error is a string that the argument code made with `xmalloc`.
-    unsafe {
-        let text = _s(error).to_string();
-        free_(error);
-        Some(text)
-    }
-}
-
 /// Push the zoom of the window before a new pane. `over` says that a floating pane over the zoom is
 /// wanted.
 fn layout_push_zoom(w: WindowId, over: bool, zoom: bool) {
@@ -1021,25 +969,8 @@ pub fn layout_pane_is_floating(wp: PaneId) -> bool {
     }) == Some(true)
 }
 
-/// Get a new tiled cell by splitting the pane `wp` as the arguments of join-pane say (adapter for
-/// the code that has pointers). The error is the text of the message.
-///
-/// # Safety
-/// `item` and `args` are valid.
-pub unsafe fn layout_get_tiled_cell(
-    item: *mut cmdq_item,
-    args: *mut args,
-    w: WindowId,
-    wp: PaneId,
-    flags: spawn_flags,
-) -> Result<LayoutCellId, String> {
-    // SAFETY: the caller gives a valid `item` and `args`.
-    let mut args = unsafe { CommandArgs::new(item, args) };
-    layout_get_tiled_cell_args(&mut args, w, wp, flags)
-}
-
-/// Get a new tiled cell by splitting the pane `wp` as the arguments of new-pane and split-window
-/// say. The error is the text of the message.
+/// Get a new tiled cell by splitting the pane `wp` as the arguments of new-pane, split-window and
+/// join-pane say. The error is the text of the message.
 pub fn layout_get_tiled_cell_args(
     args: &mut dyn LayoutArgs,
     w: WindowId,
