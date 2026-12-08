@@ -1240,33 +1240,15 @@ pub unsafe fn format_cb_pane_flags(ft: *mut format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_floating_flag`.
-pub unsafe fn format_cb_pane_floating_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if !wp.is_null() {
-            if window_pane_is_floating(wp) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_floating_flag(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| PaneId(wp.id))
+        .map_or_default(|wp| format_flag(layout_pane_is_floating(wp)))
 }
 
 /// Callback for `pane_modal_flag`.
-pub unsafe fn format_cb_pane_modal_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if !wp.is_null() {
-            if wp == (*(*wp).window).modal {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_modal_flag(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| PaneId(wp.id))
+        .map_or_default(|wp| format_flag(pane_window_id(wp).and_then(window_modal_id) == Some(wp)))
 }
 
 /// Callback for `pane_bg`.
@@ -1381,43 +1363,36 @@ pub unsafe fn format_cb_pane_in_mode(ft: *mut format_tree) -> format_table_type 
 }
 
 /// Callback for `pane_at_top`.
-pub unsafe fn format_cb_pane_at_top(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        let status = i64::from(window_pane_get_pane_status(wp));
-        let flag = if status == pane_status::PANE_STATUS_TOP as i64 {
-            (*wp).yoff == 1
-        } else {
-            (*wp).yoff == 0
-        };
-
-        if flag { "1" } else { "0" }.into()
-    }
+pub fn format_cb_pane_at_top(ft: &format_tree) -> format_table_type {
+    let Some((id, yoff)) = ft.with_pane(|wp| (PaneId(wp.id), wp.yoff)) else {
+        return format_table_type::None;
+    };
+    let status = i64::from(window_pane_get_pane_status_id(id));
+    format_flag(if status == pane_status::PANE_STATUS_TOP as i64 {
+        yoff == 1
+    } else {
+        yoff == 0
+    })
 }
 
 /// Callback for `pane_at_bottom`.
-pub unsafe fn format_cb_pane_at_bottom(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        let w = (*wp).window;
-        let status = i64::from(window_pane_get_pane_status(wp));
-        let bottom = (*wp).yoff as i64 + (*wp).sy as i64;
-        let flag = if status == pane_status::PANE_STATUS_BOTTOM as i64 {
-            bottom == (*w).sy as i64 - 1
-        } else {
-            bottom == (*w).sy as i64
-        };
-
-        if flag { "1" } else { "0" }.into()
-    }
+pub fn format_cb_pane_at_bottom(ft: &format_tree) -> format_table_type {
+    let Some((id, yoff, sy)) = ft.with_pane(|wp| (PaneId(wp.id), wp.yoff, wp.sy)) else {
+        return format_table_type::None;
+    };
+    // C reads the window without a check: a pane has one while it is in the window.
+    let Some(wsy) =
+        pane_window_id(id).and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.sy)))
+    else {
+        return format_table_type::None;
+    };
+    let status = i64::from(window_pane_get_pane_status_id(id));
+    let bottom = yoff as i64 + sy as i64;
+    format_flag(if status == pane_status::PANE_STATUS_BOTTOM as i64 {
+        bottom == wsy as i64 - 1
+    } else {
+        bottom == wsy as i64
+    })
 }
 
 /// Callback for `cursor_character`.
@@ -2328,16 +2303,9 @@ pub unsafe fn format_cb_pane_private_modes(ft: *mut format_tree) -> format_table
 }
 
 /// Callback for `pane_active`.
-pub unsafe fn format_cb_pane_active(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*ft).wp_ptr() == (*(*(*ft).wp_ptr()).window).active {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_active(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| PaneId(wp.id))
+        .map_or_default(|wp| format_flag(pane_window_id(wp).and_then(window_active_id) == Some(wp)))
 }
 
 /// Callback for `pane_agent_session` (retmux only): the session ID that the agent of the pane
@@ -2376,103 +2344,72 @@ pub fn format_cb_window_agent_state(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_at_left`.
-pub unsafe fn format_cb_pane_at_left(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr()).xoff == 0 {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_at_left(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_flag(wp.xoff == 0))
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_at_right`.
-pub unsafe fn format_cb_pane_at_right(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr()).xoff as i64 + (*(*ft).wp_ptr()).sx as i64
-                == (*(*(*ft).wp_ptr()).window).sx as i64
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_at_right(ft: &format_tree) -> format_table_type {
+    let Some((id, xoff, sx)) = ft.with_pane(|wp| (PaneId(wp.id), wp.xoff, wp.sx)) else {
+        return format_table_type::None;
+    };
+    let Some(wsx) =
+        pane_window_id(id).and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.sx)))
+    else {
+        return format_table_type::None;
+    };
+    format_flag(xoff as i64 + sx as i64 == wsx as i64)
 }
 
 /// Callback for `pane_bottom`.
-pub unsafe fn format_cb_pane_bottom(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!(
-                "{}",
-                (*(*ft).wp_ptr()).yoff + (*(*ft).wp_ptr()).sy as i32 - 1
-            )
-            .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_bottom(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.yoff + wp.sy as i32 - 1).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_dead`.
-pub unsafe fn format_cb_pane_dead(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if !wp.is_null() {
-            if (*wp).fd == -1 && (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_dead(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        format_flag(wp.fd == -1 && wp.flags.intersects(window_pane_flags::PANE_STATUSREADY))
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_dead_signal`.
-pub unsafe fn format_cb_pane_dead_signal(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if !wp.is_null() {
-            if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
-                && WIFSIGNALED((*wp).status)
-            {
-                return format!("{}", WTERMSIG((*wp).status)).into();
-            }
-            return format_table_type::None;
+pub fn format_cb_pane_dead_signal(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.flags.intersects(window_pane_flags::PANE_STATUSREADY) && WIFSIGNALED(wp.status) {
+            format!("{}", WTERMSIG(wp.status)).into()
+        } else {
+            format_table_type::None
         }
-        format_table_type::None
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_dead_status`.
-pub unsafe fn format_cb_pane_dead_status(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if !wp.is_null() {
-            if (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
-                && WIFEXITED((*wp).status)
-            {
-                return format!("{}", WEXITSTATUS((*wp).status)).into();
-            }
-            return format_table_type::None;
+pub fn format_cb_pane_dead_status(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.flags.intersects(window_pane_flags::PANE_STATUSREADY) && WIFEXITED(wp.status) {
+            format!("{}", WEXITSTATUS(wp.status)).into()
+        } else {
+            format_table_type::None
         }
-        format_table_type::None
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_dead_time`.
-pub unsafe fn format_cb_pane_dead_time(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if !wp.is_null() && (*wp).flags.intersects(window_pane_flags::PANE_STATUSDRAWN) {
-            return format_table_type::Time((*wp).dead_time);
+pub fn format_cb_pane_dead_time(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.flags.intersects(window_pane_flags::PANE_STATUSDRAWN) {
+            format_table_type::Time(wp.dead_time)
+        } else {
+            format_table_type::None
         }
-        format_table_type::None
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Time of a pane as a format table value, or none if it is not set.
@@ -2487,104 +2424,77 @@ fn format_pane_time(t: time_t) -> format_table_type {
 }
 
 /// Callback for `pane_last_output_time`.
-pub unsafe fn format_cb_pane_last_output_time(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-        format_pane_time((*wp).last_output_time)
-    }
+pub fn format_cb_pane_last_output_time(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_pane_time(wp.last_output_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_output_generation`.
-pub unsafe fn format_cb_pane_output_generation(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-        format!("{}", (*wp).output_generation).into()
-    }
+pub fn format_cb_pane_output_generation(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.output_generation).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_last_prompt_time`.
-pub unsafe fn format_cb_pane_last_prompt_time(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-        format_pane_time((*wp).last_prompt_time)
-    }
+pub fn format_cb_pane_last_prompt_time(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_pane_time(wp.last_prompt_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_command_start_time`.
-pub unsafe fn format_cb_pane_command_start_time(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-        format_pane_time((*wp).cmd_start_time)
-    }
+pub fn format_cb_pane_command_start_time(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_pane_time(wp.cmd_start_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_command_end_time`.
-pub unsafe fn format_cb_pane_command_end_time(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-        format_pane_time((*wp).cmd_end_time)
-    }
+pub fn format_cb_pane_command_end_time(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_pane_time(wp.cmd_end_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_command_running`.
-pub unsafe fn format_cb_pane_command_running(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if !wp.is_null() {
-            return format!(
-                "{}",
-                (*wp).flags.intersects(window_pane_flags::PANE_CMDRUNNING) as i32
-            )
-            .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_command_running(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        format!(
+            "{}",
+            wp.flags.intersects(window_pane_flags::PANE_CMDRUNNING) as i32
+        )
+        .into()
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_command_duration`.
-pub unsafe fn format_cb_pane_command_duration(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() || (*wp).cmd_start_time == 0 {
+pub fn format_cb_pane_command_duration(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.cmd_start_time == 0 {
             return format_table_type::None;
         }
-        let mut end = if (*wp).flags.intersects(window_pane_flags::PANE_CMDRUNNING) {
+        let mut end = if wp.flags.intersects(window_pane_flags::PANE_CMDRUNNING) {
             libc::time(null_mut())
         } else {
-            (*wp).cmd_end_time
+            wp.cmd_end_time
         };
-        if end < (*wp).cmd_start_time {
-            end = (*wp).cmd_start_time;
+        if end < wp.cmd_start_time {
+            end = wp.cmd_start_time;
         }
         // end >= start, and both are positive times: no overflow
-        format!("{}", end - (*wp).cmd_start_time).into()
-    }
+        format!("{}", end - wp.cmd_start_time).into()
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_command_status`.
-pub unsafe fn format_cb_pane_command_status(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if !wp.is_null() && (*wp).cmd_status != -1 {
-            return format!("{}", (*wp).cmd_status).into();
+pub fn format_cb_pane_command_status(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.cmd_status != -1 {
+            format!("{}", wp.cmd_status).into()
+        } else {
+            format_table_type::None
         }
-        format_table_type::None
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_format`.
@@ -2593,66 +2503,37 @@ pub fn format_cb_pane_format(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_height`.
-pub unsafe fn format_cb_pane_height(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).sy).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_height(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.sy).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_id`.
-pub unsafe fn format_cb_pane_id(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("%{}", (*(*ft).wp_ptr()).id).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_id(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("%{}", wp.id).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_index`.
-pub unsafe fn format_cb_pane_index(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let mut idx: u32 = 0;
-        if !(*ft).wp_ptr().is_null() && window_pane_index((*ft).wp_ptr(), &mut idx) == 0 {
-            return format!("{idx}").into();
-        }
+pub fn format_cb_pane_index(ft: &format_tree) -> format_table_type {
+    let (idx, found) = window_pane_index_id(ft.wp.unwrap_or(PaneId(0)));
+    if ft.with_pane(|_| ()).is_some() && found {
+        format!("{idx}").into()
+    } else {
         format_table_type::None
     }
 }
 
 /// Callback for `pane_input_off`.
-pub unsafe fn format_cb_pane_input_off(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .flags
-                .intersects(window_pane_flags::PANE_INPUTOFF)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_input_off(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_flag(wp.flags.intersects(window_pane_flags::PANE_INPUTOFF)))
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_unseen_changes`.
-pub unsafe fn format_cb_pane_unseen_changes(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .flags
-                .intersects(window_pane_flags::PANE_UNSEENCHANGES)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_unseen_changes(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_flag(wp.flags.intersects(window_pane_flags::PANE_UNSEENCHANGES)))
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_key_mode`.
@@ -2672,52 +2553,32 @@ pub unsafe fn format_cb_pane_key_mode(ft: *mut format_tree) -> format_table_type
 }
 
 /// Callback for `pane_last`.
-pub unsafe fn format_cb_pane_last(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*ft).wp_ptr() == window_last_pane_first((*(*ft).wp_ptr()).window) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_last(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| PaneId(wp.id)).map_or_default(|wp| {
+        let first = pane_window_id(wp)
+            .and_then(|w| window_pane_ids_of(w, PaneList::LastPanes).first().copied());
+        format_flag(first == Some(wp))
+    })
 }
 
 /// Callback for `pane_left`.
-pub unsafe fn format_cb_pane_left(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).xoff).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_left(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.xoff).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_marked`.
-pub unsafe fn format_cb_pane_marked(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if server_check_marked() && marked_wp() == (*ft).wp_ptr() {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_marked(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| PaneId(wp.id)).map_or_default(|wp| {
+        let marked = marked_state();
+        format_flag(marked.is_valid() && marked.wp == Some(wp))
+    })
 }
 
 /// Callback for `pane_marked_set`.
-pub unsafe fn format_cb_pane_marked_set(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if server_check_marked() {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_marked_set(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|_| format_flag(marked_state().is_valid()))
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_mode`.
@@ -2774,50 +2635,39 @@ pub unsafe fn format_cb_pane_pb_state(ft: *mut format_tree) -> format_table_type
 }
 
 /// Callback for `pane_pid`.
-pub unsafe fn format_cb_pane_pid(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() && (*(*ft).wp_ptr()).fd != -1 {
-            return format!("{}", (*(*ft).wp_ptr()).pid as i64).into();
+pub fn format_cb_pane_pid(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.fd != -1 {
+            format!("{}", wp.pid as i64).into()
+        } else {
+            format_table_type::None
         }
-        format_table_type::None
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_pipe`.
-pub unsafe fn format_cb_pane_pipe(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr()).pipe_fd != -1 {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_pipe(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_flag(wp.pipe_fd != -1))
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_pipe_pid`.
-pub unsafe fn format_cb_pane_pipe_pid(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() && (*(*ft).wp_ptr()).pipe_fd != -1 {
-            return format!("{}", (*(*ft).wp_ptr()).pipe_pid as i64).into();
+pub fn format_cb_pane_pipe_pid(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| {
+        if wp.pipe_fd != -1 {
+            format!("{}", wp.pipe_pid as i64).into()
+        } else {
+            format_table_type::None
         }
-        format_table_type::None
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `pane_right`.
-pub unsafe fn format_cb_pane_right(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!(
-                "{}",
-                (*(*ft).wp_ptr()).xoff + (*(*ft).wp_ptr()).sx as i32 - 1
-            )
-            .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_right(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.xoff + wp.sx as i32 - 1).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_search_string`.
@@ -2864,13 +2714,9 @@ pub unsafe fn format_cb_pane_title(ft: *mut format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_top`.
-pub unsafe fn format_cb_pane_top(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).yoff).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_top(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.yoff).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_tty`.
@@ -2884,106 +2730,85 @@ pub unsafe fn format_cb_pane_tty(ft: *mut format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_unzoomed_height`.
-pub unsafe fn format_cb_pane_unzoomed_height(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-        let w = (*wp).window;
-        let wpid = pane_id_of(wp);
+pub fn format_cb_pane_unzoomed_height(ft: &format_tree) -> format_table_type {
+    let Some(wpid) = ft.with_pane(|wp| PaneId(wp.id)) else {
+        return format_table_type::None;
+    };
 
-        let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(wpid) else {
-            return format_table_type::None;
-        };
-        let (Some(g), Some(flags)) = (layout_cell_geometry(cw, lc), layout_cell_flags(cw, lc))
-        else {
-            return format_table_type::None;
-        };
-        let mut sy = g.sy;
-        let floating = flags & LAYOUT_CELL_FLOATING != 0;
+    let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(wpid) else {
+        return format_table_type::None;
+    };
+    let (Some(g), Some(flags)) = (layout_cell_geometry(cw, lc), layout_cell_flags(cw, lc)) else {
+        return format_table_type::None;
+    };
+    let mut sy = g.sy;
+    let floating = flags & LAYOUT_CELL_FLOATING != 0;
 
-        let root = layout_unzoomed_root(cw);
-        let status = if saved && !floating {
-            window_get_pane_status(w)
-        } else {
-            window_pane_get_pane_status(wp)
-        };
-        let status: pane_status = pane_status::try_from(status).unwrap();
-        if !floating
-            && root.is_some()
-            && layout_add_horizontal_border(cw, root, lc, status)
-            && sy > 1
-        {
-            sy -= 1;
-        }
-
-        format!("{sy}").into()
+    let root = layout_unzoomed_root(cw);
+    let status = match pane_window_id(wpid) {
+        Some(w) if saved && !floating => window_get_pane_status_id(w),
+        _ => window_pane_get_pane_status_id(wpid),
+    };
+    let status: pane_status = pane_status::try_from(status).unwrap();
+    if !floating && root.is_some() && layout_add_horizontal_border(cw, root, lc, status) && sy > 1 {
+        sy -= 1;
     }
+
+    format!("{sy}").into()
 }
 
 /// Callback for `pane_unzoomed_width`.
-pub unsafe fn format_cb_pane_unzoomed_width(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
+pub fn format_cb_pane_unzoomed_width(ft: &format_tree) -> format_table_type {
+    let Some((wpid, alternate, sb_w, sb_pad)) = ft.with_pane(|wp| {
+        (
+            PaneId(wp.id),
+            wp.base.saved_grid.is_some(),
+            wp.scrollbar_style.width.max(1),
+            wp.scrollbar_style.pad.max(0),
+        )
+    }) else {
+        return format_table_type::None;
+    };
+
+    let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(wpid) else {
+        return format_table_type::None;
+    };
+    let Some(g) = layout_cell_geometry(cw, lc) else {
+        return format_table_type::None;
+    };
+    let mut sx = g.sx;
+
+    let always = || {
+        pane_window_id(wpid).and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.sb)))
+            == Some(PANE_SCROLLBARS_ALWAYS)
+    };
+    if (saved && !alternate && always()) || (!saved && window_pane_scrollbar_reserve_id(wpid)) {
+        if i64::from(sx) - i64::from(sb_w) - i64::from(sb_pad) < i64::from(PANE_MINIMUM) {
+            sx = PANE_MINIMUM;
+        } else {
+            sx -= (sb_w + sb_pad) as u32;
         }
-
-        let Some((cw, lc, saved)) = layout_pane_unzoomed_cell(pane_id_of(wp)) else {
-            return format_table_type::None;
-        };
-        let Some(g) = layout_cell_geometry(cw, lc) else {
-            return format_table_type::None;
-        };
-        let mut sx = g.sx;
-
-        if (saved
-            && !SCREEN_IS_ALTERNATE(&raw mut (*wp).base)
-            && (*(*wp).window).sb == PANE_SCROLLBARS_ALWAYS)
-            || (!saved && window_pane_scrollbar_reserve(wp))
-        {
-            let sb_w = (*wp).scrollbar_style.width.max(1);
-            let sb_pad = (*wp).scrollbar_style.pad.max(0);
-            if i64::from(sx) - i64::from(sb_w) - i64::from(sb_pad) < i64::from(PANE_MINIMUM) {
-                sx = PANE_MINIMUM;
-            } else {
-                sx -= (sb_w + sb_pad) as u32;
-            }
-        }
-
-        format!("{sx}").into()
     }
+
+    format!("{sx}").into()
 }
 
 /// Callback for `pane_width`.
-pub unsafe fn format_cb_pane_width(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).sx).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_width(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.sx).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_x`.
-pub unsafe fn format_cb_pane_x(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).xoff).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_x(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.xoff).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_y`.
-pub unsafe fn format_cb_pane_y(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).yoff).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_y(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.yoff).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `pane_z`.
@@ -2999,38 +2824,21 @@ pub unsafe fn format_cb_pane_z(ft: *mut format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_zoomed_flag`.
-pub unsafe fn format_cb_pane_zoomed_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let wp = (*ft).wp_ptr();
-
-        if !wp.is_null() {
-            if (*wp).flags.intersects(window_pane_flags::PANE_ZOOMED) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_pane_zoomed_flag(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_flag(wp.flags.intersects(window_pane_flags::PANE_ZOOMED)))
+        .unwrap_or_default()
 }
 
 /// Callback for `scroll_region_lower`.
-pub unsafe fn format_cb_scroll_region_lower(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).base.rlower).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_scroll_region_lower(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.rlower).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `scroll_region_upper`.
-pub unsafe fn format_cb_scroll_region_upper(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return format!("{}", (*(*ft).wp_ptr()).base.rupper).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_scroll_region_upper(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format!("{}", wp.base.rupper).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `server_sessions`.
@@ -3751,53 +3559,53 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("mouse_y", format_cb_mouse_y),
     format_table_entry::safe("next_session_id", format_cb_next_session_id),
     format_table_entry::safe("origin_flag", format_cb_origin_flag),
-    format_table_entry::new("pane_active", format_cb_pane_active),
+    format_table_entry::safe("pane_active", format_cb_pane_active),
     format_table_entry::new("pane_agent_session", format_cb_pane_agent_session),
     format_table_entry::new("pane_agent_state", format_cb_pane_agent_state),
-    format_table_entry::new("pane_at_bottom", format_cb_pane_at_bottom),
-    format_table_entry::new("pane_at_left", format_cb_pane_at_left),
-    format_table_entry::new("pane_at_right", format_cb_pane_at_right),
-    format_table_entry::new("pane_at_top", format_cb_pane_at_top),
+    format_table_entry::safe("pane_at_bottom", format_cb_pane_at_bottom),
+    format_table_entry::safe("pane_at_left", format_cb_pane_at_left),
+    format_table_entry::safe("pane_at_right", format_cb_pane_at_right),
+    format_table_entry::safe("pane_at_top", format_cb_pane_at_top),
     format_table_entry::new("pane_bg", format_cb_pane_bg),
-    format_table_entry::new("pane_bottom", format_cb_pane_bottom),
-    format_table_entry::new("pane_command_duration", format_cb_pane_command_duration),
-    format_table_entry::new("pane_command_end_time", format_cb_pane_command_end_time),
-    format_table_entry::new("pane_command_running", format_cb_pane_command_running),
-    format_table_entry::new("pane_command_start_time", format_cb_pane_command_start_time),
-    format_table_entry::new("pane_command_status", format_cb_pane_command_status),
+    format_table_entry::safe("pane_bottom", format_cb_pane_bottom),
+    format_table_entry::safe("pane_command_duration", format_cb_pane_command_duration),
+    format_table_entry::safe("pane_command_end_time", format_cb_pane_command_end_time),
+    format_table_entry::safe("pane_command_running", format_cb_pane_command_running),
+    format_table_entry::safe("pane_command_start_time", format_cb_pane_command_start_time),
+    format_table_entry::safe("pane_command_status", format_cb_pane_command_status),
     format_table_entry::new("pane_current_command", format_cb_current_command),
     format_table_entry::new("pane_current_path", format_cb_current_path),
-    format_table_entry::new("pane_dead", format_cb_pane_dead),
-    format_table_entry::new("pane_dead_signal", format_cb_pane_dead_signal),
-    format_table_entry::new("pane_dead_status", format_cb_pane_dead_status),
-    format_table_entry::new("pane_dead_time", format_cb_pane_dead_time),
+    format_table_entry::safe("pane_dead", format_cb_pane_dead),
+    format_table_entry::safe("pane_dead_signal", format_cb_pane_dead_signal),
+    format_table_entry::safe("pane_dead_status", format_cb_pane_dead_status),
+    format_table_entry::safe("pane_dead_time", format_cb_pane_dead_time),
     format_table_entry::new("pane_fg", format_cb_pane_fg),
     format_table_entry::new("pane_flags", format_cb_pane_flags),
-    format_table_entry::new("pane_floating_flag", format_cb_pane_floating_flag),
+    format_table_entry::safe("pane_floating_flag", format_cb_pane_floating_flag),
     format_table_entry::safe("pane_format", format_cb_pane_format),
-    format_table_entry::new("pane_height", format_cb_pane_height),
-    format_table_entry::new("pane_id", format_cb_pane_id),
+    format_table_entry::safe("pane_height", format_cb_pane_height),
+    format_table_entry::safe("pane_id", format_cb_pane_id),
     format_table_entry::new("pane_in_mode", format_cb_pane_in_mode),
-    format_table_entry::new("pane_index", format_cb_pane_index),
-    format_table_entry::new("pane_input_off", format_cb_pane_input_off),
+    format_table_entry::safe("pane_index", format_cb_pane_index),
+    format_table_entry::safe("pane_input_off", format_cb_pane_input_off),
     format_table_entry::new("pane_key_mode", format_cb_pane_key_mode),
-    format_table_entry::new("pane_last", format_cb_pane_last),
-    format_table_entry::new("pane_last_output_time", format_cb_pane_last_output_time),
-    format_table_entry::new("pane_last_prompt_time", format_cb_pane_last_prompt_time),
-    format_table_entry::new("pane_left", format_cb_pane_left),
-    format_table_entry::new("pane_marked", format_cb_pane_marked),
-    format_table_entry::new("pane_marked_set", format_cb_pane_marked_set),
-    format_table_entry::new("pane_modal_flag", format_cb_pane_modal_flag),
+    format_table_entry::safe("pane_last", format_cb_pane_last),
+    format_table_entry::safe("pane_last_output_time", format_cb_pane_last_output_time),
+    format_table_entry::safe("pane_last_prompt_time", format_cb_pane_last_prompt_time),
+    format_table_entry::safe("pane_left", format_cb_pane_left),
+    format_table_entry::safe("pane_marked", format_cb_pane_marked),
+    format_table_entry::safe("pane_marked_set", format_cb_pane_marked_set),
+    format_table_entry::safe("pane_modal_flag", format_cb_pane_modal_flag),
     format_table_entry::new("pane_mode", format_cb_pane_mode),
-    format_table_entry::new("pane_output_generation", format_cb_pane_output_generation),
+    format_table_entry::safe("pane_output_generation", format_cb_pane_output_generation),
     format_table_entry::new("pane_path", format_cb_pane_path),
     format_table_entry::new("pane_pb_progress", format_cb_pane_pb_progress),
     format_table_entry::new("pane_pb_state", format_cb_pane_pb_state),
-    format_table_entry::new("pane_pid", format_cb_pane_pid),
-    format_table_entry::new("pane_pipe", format_cb_pane_pipe),
-    format_table_entry::new("pane_pipe_pid", format_cb_pane_pipe_pid),
+    format_table_entry::safe("pane_pid", format_cb_pane_pid),
+    format_table_entry::safe("pane_pipe", format_cb_pane_pipe),
+    format_table_entry::safe("pane_pipe_pid", format_cb_pane_pipe_pid),
     format_table_entry::new("pane_private_modes", format_cb_pane_private_modes),
-    format_table_entry::new("pane_right", format_cb_pane_right),
+    format_table_entry::safe("pane_right", format_cb_pane_right),
     format_table_entry::new("pane_search_string", format_cb_pane_search_string),
     format_table_entry::new("pane_start_command", format_cb_start_command),
     format_table_entry::new("pane_start_command_list", format_cb_start_command_list),
@@ -3805,20 +3613,20 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_synchronized", format_cb_pane_synchronized),
     format_table_entry::new("pane_tabs", format_cb_pane_tabs),
     format_table_entry::new("pane_title", format_cb_pane_title),
-    format_table_entry::new("pane_top", format_cb_pane_top),
+    format_table_entry::safe("pane_top", format_cb_pane_top),
     format_table_entry::new("pane_tty", format_cb_pane_tty),
-    format_table_entry::new("pane_unseen_changes", format_cb_pane_unseen_changes),
-    format_table_entry::new("pane_unzoomed_height", format_cb_pane_unzoomed_height),
-    format_table_entry::new("pane_unzoomed_width", format_cb_pane_unzoomed_width),
-    format_table_entry::new("pane_width", format_cb_pane_width),
-    format_table_entry::new("pane_x", format_cb_pane_x),
-    format_table_entry::new("pane_y", format_cb_pane_y),
+    format_table_entry::safe("pane_unseen_changes", format_cb_pane_unseen_changes),
+    format_table_entry::safe("pane_unzoomed_height", format_cb_pane_unzoomed_height),
+    format_table_entry::safe("pane_unzoomed_width", format_cb_pane_unzoomed_width),
+    format_table_entry::safe("pane_width", format_cb_pane_width),
+    format_table_entry::safe("pane_x", format_cb_pane_x),
+    format_table_entry::safe("pane_y", format_cb_pane_y),
     format_table_entry::new("pane_z", format_cb_pane_z),
-    format_table_entry::new("pane_zoomed_flag", format_cb_pane_zoomed_flag),
+    format_table_entry::safe("pane_zoomed_flag", format_cb_pane_zoomed_flag),
     format_table_entry::safe("pid", format_cb_pid),
     format_table_entry::safe("retmux_version", format_cb_retmux_version),
-    format_table_entry::new("scroll_region_lower", format_cb_scroll_region_lower),
-    format_table_entry::new("scroll_region_upper", format_cb_scroll_region_upper),
+    format_table_entry::safe("scroll_region_lower", format_cb_scroll_region_lower),
+    format_table_entry::safe("scroll_region_upper", format_cb_scroll_region_upper),
     format_table_entry::safe("server_sessions", format_cb_server_sessions),
     format_table_entry::safe("session_active", format_cb_session_active),
     format_table_entry::safe("session_activity", format_cb_session_activity),
