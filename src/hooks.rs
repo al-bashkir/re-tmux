@@ -14,17 +14,34 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::options_::*;
 use crate::*;
 
-/// Hook monitor state owned by an option entry: a hook that is run when the value of a
-/// subscription changes (set-hook -B). It is made by `hooks_monitor_add` with `Box::into_raw`
-/// and freed by `hooks_monitor_free`. The sink and the monitor set keep its pointer as their data;
-/// the payload of an event of the monitor holds the ID of the sink (not the pointer), and the
-/// sink takes the events with its ID.
-pub struct hooks_monitor {
+/// The ID of a hook monitor in the registry of the server (`HookMonitors`). The ID is a counter
+/// that never repeats, so an ID of a monitor that is freed names no other monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HooksMonitorId(pub u64);
+
+impl IdBits for HooksMonitorId {
+    fn to_bits(self) -> u64 {
+        self.0
+    }
+
+    fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+}
+
+/// Hook monitor state: a hook that is run when the value of a subscription changes (set-hook
+/// -B). It is in the registry of the server from `hooks_monitor_add` until `hooks_monitor_free`.
+/// The option entry that has the hook holds its ID, and so do the sink and the monitor set: they
+/// look the monitor up when they run. The payload of an event of the monitor holds the ID of the
+/// sink, and the sink takes the events with its ID.
+struct hooks_monitor {
     oo: *mut options,
 
     set: *mut monitor_set,
@@ -34,6 +51,40 @@ pub struct hooks_monitor {
     type_: monitor_type,
     id: i32,
     format: CString,
+}
+
+/// The hook monitors of the server (a field of `ServerState`). The map is never borrowed while
+/// a monitor set, a sink or any other server code runs.
+pub struct HookMonitors {
+    monitors: RefCell<BTreeMap<HooksMonitorId, hooks_monitor>>,
+    /// The last ID that was given.
+    last_id: Cell<u64>,
+}
+
+impl HookMonitors {
+    pub const fn new() -> Self {
+        Self {
+            monitors: RefCell::new(BTreeMap::new()),
+            last_id: Cell::new(0),
+        }
+    }
+}
+
+/// Read a hook monitor. None if the monitor is gone. `f` calls no other server code.
+fn hooks_monitor_with<R>(id: HooksMonitorId, f: impl FnOnce(&hooks_monitor) -> R) -> Option<R> {
+    with_state(|st| st.hook_monitors.monitors.borrow().get(&id).map(f))
+}
+
+/// The data of an option entry for the hook monitor that it holds, if it holds one (adapter for
+/// `window_customize`, which tests that an entry has a monitor).
+#[derive(Clone, Copy)]
+pub struct MonitorData(pub Option<HooksMonitorId>);
+
+impl MonitorData {
+    /// True if the entry holds no monitor.
+    pub fn is_null(self) -> bool {
+        self.0.is_none()
+    }
 }
 
 /// Hook command data built from an event payload.
@@ -422,20 +473,19 @@ pub unsafe fn hooks_run(item: *mut cmdq_item, name: &str) {
 }
 
 /// Free a hook monitor.
-///
-/// # Safety
-/// `hm` was made by `hooks_monitor_add` and is not freed yet.
-pub unsafe fn hooks_monitor_free(hm: *mut hooks_monitor) {
-    // SAFETY: the caller gives a valid monitor.
-    if let Some(sink) = unsafe { (*hm).sink } {
+/// A monitor that is already freed (or never was) does nothing.
+pub fn hooks_monitor_free(id: HooksMonitorId) {
+    let removed = with_state(|st| st.hook_monitors.monitors.borrow_mut().remove(&id));
+    let Some(hm) = removed else {
+        return;
+    };
+    if let Some(sink) = hm.sink {
         events_remove_sink(sink);
     }
-    // SAFETY: the set was made by `hooks_monitor_add` and only the monitor owns it. The sink is
-    // gone, so no event reaches the monitor from here.
-    unsafe { monitor_destroy((*hm).set) };
-    // SAFETY: `hm` comes from `Box::into_raw`, and the sink and the set that had its pointer are
-    // gone.
-    drop(unsafe { Box::from_raw(hm) });
+    // SAFETY: the set was made by `hooks_monitor_add` and only the monitor owns it. The monitor
+    // left the registry, so it is destroyed once. The sink is gone, so no event reaches the
+    // monitor from here.
+    unsafe { monitor_destroy(hm.set) };
 }
 
 /// Remove the subscription of a hook, if it has one.
@@ -449,28 +499,23 @@ pub unsafe fn hooks_monitor_remove(oo: *mut options, name: &str) {
         return;
     }
 
-    // SAFETY: `o` is an entry of the options. A monitor that it holds is valid until it is freed
-    // here.
+    // SAFETY: `o` is an entry of the options.
     unsafe {
-        let hm = options_get_monitor_data(o);
-        if !hm.is_null() {
-            options_set_monitor_data(o, null_mut());
+        if let Some(hm) = options_get_monitor_data(o).0 {
+            options_set_monitor_data(o, MonitorData(None));
             hooks_monitor_free(hm);
         }
     }
 }
 
 /// Handle a hook monitor event. Only the sink of the monitor that fired it runs the hook, with
-/// the options of the monitor.
-///
-/// # Safety
-/// `sink_data` points to the monitor that `hooks_monitor_add` made for this sink.
-unsafe fn hooks_monitor_hook_cb(name: &str, ep: &event_payload, sink_data: *mut c_void) {
-    let hm: *mut hooks_monitor = sink_data.cast();
+/// the options of the monitor. The data of the sink is the ID of the monitor in its bits.
+fn hooks_monitor_hook_cb(name: &str, ep: &event_payload, sink_data: *mut c_void) {
+    let hm: HooksMonitorId = id_from_bits(sink_data);
 
-    // SAFETY: the caller gives the monitor, which lives until `hooks_monitor_free` has removed the
-    // sink.
-    let (sink, oo) = unsafe { ((*hm).sink, (*hm).oo) };
+    let Some((sink, oo)) = hooks_monitor_with(hm, |hm| (hm.sink, hm.oo)) else {
+        return;
+    };
     if let (Some(sink), Some(from)) = (sink, event_payload_get_sink(ep, "_hooks_monitor"))
         && sink == from
     {
@@ -511,17 +556,19 @@ fn hooks_pane_window(wp: PaneId) -> Option<WindowId> {
 ///
 /// # Safety
 /// `change_ptr` points to a monitor change that is valid for this call, and its objects are live.
-/// `data` points to the monitor that `hooks_monitor_add` made for the monitor set.
+/// `data` is the ID of the monitor that `hooks_monitor_add` made for the monitor set, in its bits.
 unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change, data: *mut c_void) {
-    let hm: *mut hooks_monitor = data.cast();
+    let hm: HooksMonitorId = id_from_bits(data);
+    // The monitor set is destroyed when the monitor is freed, so the monitor is there.
+    let Some((sink, monitor_fs)) = hooks_monitor_with(hm, |hm| (hm.sink, hm.fs)) else {
+        return;
+    };
     // SAFETY: the caller gives a valid change.
     let change = unsafe { &*change_ptr };
     let mut ep = event_payload_create();
-    let mut fs = cmd_find_state::default();
 
     // The sink of the monitor takes the event, and no other sink does.
-    // SAFETY: the monitor set that calls this is destroyed before the monitor is freed.
-    if let Some(sink) = unsafe { (*hm).sink } {
+    if let Some(sink) = sink {
         event_payload_set_sink(&mut ep, "_hooks_monitor", sink);
     }
 
@@ -536,26 +583,24 @@ unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change, data: *mut c_void) {
     };
     let wl_parts = wl.map(|wl| hooks_winlink_parts(wl).unwrap_or((None, None, 0)));
 
-    // SAFETY: `fs` is a local state, and the objects of the change are live. The copy of the state
-    // of the monitor is valid: it was made from a valid state.
-    unsafe {
-        cmd_find_clear_state(&raw mut fs, cmd_find_flags::empty());
-        if wl.is_some()
-            && let Some(wp_id) = wp
-            && hooks_pane_window(wp_id) == wl_parts.and_then(|p| p.1)
-        {
-            cmd_find_from_winlink_pane(&raw mut fs, change.wl, change.wp, cmd_find_flags::empty());
-        } else if wl.is_some() {
-            cmd_find_from_winlink(&raw mut fs, change.wl, cmd_find_flags::empty());
-        } else if wp.is_some() {
-            cmd_find_from_pane(&raw mut fs, change.wp, cmd_find_flags::empty());
-        } else if s.is_some() {
-            cmd_find_from_session(&raw mut fs, change.s, cmd_find_flags::empty());
-        } else {
-            cmd_find_copy_state(&raw mut fs, &raw mut (*hm).fs);
-        }
-        event_payload_set_target(&mut ep, &fs);
+    let flags = cmd_find_flags::empty();
+    let mut fs = cmd_find_state::cleared(flags);
+    if let Some(wl) = wl
+        && let Some(wp_id) = wp
+        && hooks_pane_window(wp_id) == wl_parts.and_then(|p| p.1)
+    {
+        fs = cmd_find_state::from_winlink_pane(wl, wp_id, flags);
+    } else if let Some(wl) = wl {
+        fs = cmd_find_state::from_winlink(wl, flags);
+    } else if let Some(wp) = wp {
+        // A pane in no session makes no state: the state is empty.
+        fs = cmd_find_state::from_pane(wp, flags).unwrap_or(fs);
+    } else if let Some(s) = s {
+        fs = cmd_find_state::from_session(s, flags);
+    } else {
+        fs.copy_from(&monitor_fs);
     }
+    event_payload_set_target(&mut ep, &fs);
 
     // SAFETY: the monitor gives C strings or null.
     unsafe {
@@ -597,8 +642,7 @@ unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change, data: *mut c_void) {
 /// Add a subscription to a hook: when the value of the format changes, the hook runs.
 ///
 /// # Safety
-/// `oo` points to valid options. `fs` points to a valid state, and `s` is null or points to a
-/// live session.
+/// `oo` points to valid options.
 pub unsafe fn hooks_monitor_add(
     oo: *mut options,
     name: &str,
@@ -606,8 +650,8 @@ pub unsafe fn hooks_monitor_add(
     id: i32,
     format: &str,
     flags: u32,
-    fs: *mut cmd_find_state,
-    s: *mut session,
+    fs: &cmd_find_state,
+    s: Option<SessionId>,
 ) {
     let (Ok(cname), Ok(cformat)) = (CString::new(name), CString::new(format)) else {
         return;
@@ -622,31 +666,66 @@ pub unsafe fn hooks_monitor_add(
         o = unsafe { options_set_string!(oo, name, false, "") };
     }
 
-    let hm = Box::into_raw(Box::new(hooks_monitor {
-        oo,
-        set: null_mut(),
-        sink: None,
-        fs: cmd_find_state::default(),
-        type_,
-        id,
-        format: cformat,
-    }));
-    // SAFETY: `hm` was just made, the caller gives a valid state and session, and the monitor is
+    let mut monitor_fs = cmd_find_state::default();
+    monitor_fs.copy_from(fs);
+    let hm = with_state(|st| {
+        let hm = HooksMonitorId(st.hook_monitors.last_id.get().wrapping_add(1));
+        st.hook_monitors.last_id.set(hm.0);
+        st.hook_monitors.monitors.borrow_mut().insert(
+            hm,
+            hooks_monitor {
+                oo,
+                set: null_mut(),
+                sink: None,
+                fs: monitor_fs,
+                type_,
+                id,
+                format: cformat.clone(),
+            },
+        );
+        hm
+    });
+    // SAFETY: `s` is null or the pointer of a session that is in its table. The monitor is
     // freed only by `hooks_monitor_free`, which removes the sink and destroys the set first.
+    let set = unsafe {
+        monitor_create_session(
+            s.map_or(null_mut(), session_ptr_any),
+            hooks_monitor_cb,
+            id_bits(hm),
+        )
+    };
+    // SAFETY: the data of the sink is the ID of the monitor in its bits: the callback reads it as an
+    // ID, not as a pointer, so nothing has to stay valid for it.
+    let sink = unsafe { events_add_sink(name, hooks_monitor_hook_cb, id_bits(hm)) };
+    with_state(|st| {
+        if let Some(entry) = st.hook_monitors.monitors.borrow_mut().get_mut(&hm) {
+            entry.set = set;
+            entry.sink = Some(sink);
+        }
+    });
+    // SAFETY: `o` is an entry of the options that the caller gave, and `set` was just made. The
+    // monitor set copies the name and the format.
     unsafe {
-        cmd_find_copy_state(&raw mut (*hm).fs, fs);
-        (*hm).set = monitor_create_session(s, hooks_monitor_cb, hm.cast());
-        (*hm).sink = Some(events_add_sink(name, hooks_monitor_hook_cb, hm.cast()));
-        options_set_monitor_data(o, hm);
+        options_set_monitor_data(o, MonitorData(Some(hm)));
         monitor_add(
-            (*hm).set,
+            set,
             cname.as_ptr().cast(),
             type_,
             id,
-            (*hm).format.as_ptr().cast(),
+            cformat.as_ptr().cast(),
             flags,
         );
     }
+}
+
+/// The set of the hook monitor that an option entry holds, if it holds one.
+///
+/// # Safety
+/// `o` points to a valid options entry.
+unsafe fn hooks_monitor_set_of(o: *mut options_entry) -> Option<*mut monitor_set> {
+    // SAFETY: the caller gives a valid entry.
+    let hm = unsafe { options_get_monitor_data(o) }.0?;
+    hooks_monitor_with(hm, |hm| hm.set)
 }
 
 /// Get the number of times the subscription of a hook has fired.
@@ -655,16 +734,15 @@ pub unsafe fn hooks_monitor_add(
 /// `o` points to a valid options entry.
 pub unsafe fn hooks_monitor_get_fire_count(o: *mut options_entry) -> u32 {
     // SAFETY: the caller gives a valid entry.
-    let hm = unsafe { options_get_monitor_data(o) };
-    if hm.is_null() {
+    let Some(set) = (unsafe { hooks_monitor_set_of(o) }) else {
         return 0;
-    }
+    };
     // SAFETY: as above.
     let Ok(name) = CString::new(unsafe { options_name(o) }) else {
         return 0;
     };
-    // SAFETY: the entry holds the monitor, so it is valid, and so is its set.
-    unsafe { monitor_get_fire_count((*hm).set, name.as_ptr().cast()) }
+    // SAFETY: the entry holds the monitor, so its set is valid.
+    unsafe { monitor_get_fire_count(set, name.as_ptr().cast()) }
 }
 
 /// Get the time the subscription of a hook last fired.
@@ -673,16 +751,15 @@ pub unsafe fn hooks_monitor_get_fire_count(o: *mut options_entry) -> u32 {
 /// `o` points to a valid options entry.
 pub unsafe fn hooks_monitor_get_fire_time(o: *mut options_entry) -> time_t {
     // SAFETY: the caller gives a valid entry.
-    let hm = unsafe { options_get_monitor_data(o) };
-    if hm.is_null() {
+    let Some(set) = (unsafe { hooks_monitor_set_of(o) }) else {
         return 0;
-    }
+    };
     // SAFETY: as above.
     let Ok(name) = CString::new(unsafe { options_name(o) }) else {
         return 0;
     };
-    // SAFETY: the entry holds the monitor, so it is valid, and so is its set.
-    unsafe { monitor_get_fire_time((*hm).set, name.as_ptr().cast()) }
+    // SAFETY: the entry holds the monitor, so its set is valid.
+    unsafe { monitor_get_fire_time(set, name.as_ptr().cast()) }
 }
 
 /// Get the type, id and format of the subscription of a hook, or None if it has none.
@@ -691,12 +768,8 @@ pub unsafe fn hooks_monitor_get_fire_time(o: *mut options_entry) -> time_t {
 /// `o` points to a valid options entry.
 pub unsafe fn hooks_monitor_get(o: *mut options_entry) -> Option<(monitor_type, i32, CString)> {
     // SAFETY: the caller gives a valid entry.
-    let hm = unsafe { options_get_monitor_data(o) };
-    if hm.is_null() {
-        return None;
-    }
-    // SAFETY: the entry holds the monitor, so it is valid.
-    Some(unsafe { ((*hm).type_, (*hm).id, (*hm).format.clone()) })
+    let hm = unsafe { options_get_monitor_data(o) }.0?;
+    hooks_monitor_with(hm, |hm| (hm.type_, hm.id, hm.format.clone()))
 }
 
 /// Convert the subscription of a hook to the text that sets it, or None if it has none.
@@ -705,14 +778,12 @@ pub unsafe fn hooks_monitor_get(o: *mut options_entry) -> Option<(monitor_type, 
 /// `o` points to a valid options entry.
 pub unsafe fn hooks_monitor_to_string(o: *mut options_entry) -> Option<String> {
     // SAFETY: the caller gives a valid entry.
-    let hm = unsafe { options_get_monitor_data(o) };
-    if hm.is_null() {
-        return None;
-    }
+    let hm = unsafe { options_get_monitor_data(o) }.0?;
     // SAFETY: as above.
     let name = unsafe { options_name(o) };
-    // SAFETY: the entry holds the monitor, so it is valid.
-    let (type_, id, format) = unsafe { ((*hm).type_, (*hm).id, (*hm).format.to_string_lossy()) };
+    let (type_, id, format) = hooks_monitor_with(hm, |hm| {
+        (hm.type_, hm.id, hm.format.to_string_lossy().into_owned())
+    })?;
 
     Some(match type_ {
         monitor_type::MONITOR_SESSION => format!("{name}::{format}"),

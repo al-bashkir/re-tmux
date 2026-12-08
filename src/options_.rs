@@ -96,7 +96,7 @@ pub struct options_entry {
     array: options_array,
     cached: i32,
     style: style,
-    monitor_data: *mut hooks_monitor,
+    monitor_data: Option<HooksMonitorId>,
     fire_count: u32,
     fire_time: time_t,
 }
@@ -209,7 +209,7 @@ impl options_entry {
 
     /// This option holds the subscription of a hook.
     pub fn has_monitor(&self) -> bool {
-        !self.monitor_data.is_null()
+        self.monitor_data.is_some()
     }
 
     pub fn fire_count(&self) -> u32 {
@@ -678,7 +678,7 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
             array: BTreeMap::new(),
             cached: 0,
             style: zeroed(),
-            monitor_data: null_mut(),
+            monitor_data: None,
             fire_count: 0,
             fire_time: 0,
         });
@@ -699,8 +699,8 @@ unsafe fn options_remove(o: *mut options_entry) {
             // The value goes here, as C frees it here.
             drop(std::mem::take(&mut (*o).value));
         }
-        if !(*o).monitor_data.is_null() {
-            hooks_monitor_free((*o).monitor_data);
+        if let Some(hm) = (*o).monitor_data {
+            hooks_monitor_free(hm);
         }
         // The entry goes with its box, which is its only owner.
         let name = (*o).name.clone();
@@ -716,13 +716,13 @@ pub unsafe fn options_owner(o: *mut options_entry) -> *mut options {
     unsafe { (*o).owner }
 }
 
-pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> *mut hooks_monitor {
-    unsafe { (*o).monitor_data }
+pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> MonitorData {
+    unsafe { MonitorData((*o).monitor_data) }
 }
 
-pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: *mut hooks_monitor) {
+pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: MonitorData) {
     unsafe {
-        (*o).monitor_data = data;
+        (*o).monitor_data = data.0;
     }
 }
 

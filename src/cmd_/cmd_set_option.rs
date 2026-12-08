@@ -195,18 +195,17 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
     }
 
     let s = if options_is_global(oo) {
-        null_mut()
+        None
     } else {
-        target.s_ptr()
+        target.s
     };
     let flags = if args.has(b'T') {
         MONITOR_NOTIFY_TRUE
     } else {
         0
     };
-    // SAFETY: `oo` is as above, `fs` is a local state, and `s` is null or the session of the
-    // target, which is live.
-    unsafe { hooks_monitor_add(oo, &name, type_, id, &format, flags, &raw mut fs, s) };
+    // SAFETY: `oo` is as above.
+    unsafe { hooks_monitor_add(oo, &name, type_, id, &format, flags, &fs, s) };
     cmd_retval::CMD_RETURN_NORMAL
 }
 

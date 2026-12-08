@@ -13,6 +13,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use crate::events::EventSinks;
+use crate::hooks::HookMonitors;
 use crate::hyperlinks_::HyperlinkStore;
 #[cfg(feature = "sixel")]
 use crate::image_::ImageStore;
@@ -759,6 +760,8 @@ pub struct ServerState {
     /// The names of the events that have a hook sink, in the order the sinks were added. The
     /// sink of a name is added once.
     pub hook_events: RefCell<Vec<String>>,
+    /// The hook monitors of set-hook -B (see `hooks.rs`).
+    pub hook_monitors: HookMonitors,
     /// The access list of the server (see `server_acl.rs`): the key is `(is_group, id)`, so the
     /// order is users first, then groups, each by id. A borrow lasts for one step: no code that
     /// runs while it lasts calls other server code.
@@ -815,6 +818,7 @@ impl ServerState {
             session_groups_borrows: Cell::new(0),
             events: EventSinks::new(),
             hook_events: RefCell::new(Vec::new()),
+            hook_monitors: HookMonitors::new(),
             acl: RefCell::new(BTreeMap::new()),
             alerts: RefCell::new(VecDeque::new()),
             alerts_fired: Cell::new(false),
