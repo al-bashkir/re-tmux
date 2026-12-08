@@ -7939,6 +7939,112 @@ mod format_tree_tests {
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
     }
 
+    /// The pairs of the tree with a key that starts with `prefix`, in the order of `format_each`.
+    fn prefixed(ft: &FormatTree, prefix: &str) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        // SAFETY: the tree is valid while `ft` lives.
+        unsafe {
+            format_each(ft.as_ptr(), |key, value| {
+                if key.starts_with(prefix.as_bytes()) {
+                    pairs.push((
+                        String::from_utf8_lossy(key).into_owned(),
+                        String::from_utf8_lossy(value).into_owned(),
+                    ));
+                }
+            });
+        }
+        pairs
+    }
+
+    /// The keys are in the order of `strcmp`: bytes as unsigned numbers, a key before the keys that
+    /// it is the start of. The order is the one of `display-message -a`.
+    #[test]
+    fn the_keys_are_in_byte_order() {
+        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        for key in [
+            "ztest_b",
+            "ztest_a",
+            "ztest_B",
+            "ztest_ab",
+            "ztest_a_",
+            "ztest_aa",
+            "ztest_\u{e9}",
+            "ztest_Z",
+            "ztest_",
+        ] {
+            ft.add(key, key.len());
+        }
+        let keys: Vec<String> = prefixed(&ft, "ztest")
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "ztest_",
+                "ztest_B",
+                "ztest_Z",
+                "ztest_a",
+                "ztest_a_",
+                "ztest_aa",
+                "ztest_ab",
+                "ztest_b",
+                "ztest_\u{e9}"
+            ]
+        );
+    }
+
+    /// A merge copies the keys that have a value now: not the times, and not the functions that
+    /// were not read yet. A function that was read is copied with its value.
+    #[test]
+    fn a_merge_copies_the_keys_that_have_a_value() {
+        let mut from = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        from.add("ztest_v", "text");
+        from.add_tv(
+            "ztest_t",
+            &timeval {
+                tv_sec: 5,
+                tv_usec: 0,
+            },
+        );
+        from.add_cb("ztest_c", test_cb);
+        let mut to = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        to.add("ztest_v", "old");
+        to.add("ztest_w", "kept");
+        to.merge(&from);
+        assert_eq!(
+            prefixed(&to, "ztest"),
+            [
+                ("ztest_v".into(), "text".into()),
+                ("ztest_w".into(), "kept".into())
+            ]
+        );
+        // Read the function, then merge again.
+        assert_eq!(
+            prefixed(&from, "ztest_c"),
+            [("ztest_c".into(), "v1".into())]
+        );
+        to.merge(&from);
+        assert_eq!(prefixed(&to, "ztest_c"), [("ztest_c".into(), "v1".into())]);
+    }
+
+    /// A value and a key end at their first NUL byte, as C strings do.
+    #[test]
+    fn a_value_and_a_key_end_at_a_nul_byte() {
+        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        ft.add("ztest_a", "x\0y");
+        ft.add_bytes("ztest_b", b"p\0q");
+        ft.add("ztest_c\0d", "z");
+        assert_eq!(
+            prefixed(&ft, "ztest"),
+            [
+                ("ztest_a".into(), "x".into()),
+                ("ztest_b".into(), "p".into()),
+                ("ztest_c".into(), "z".into())
+            ]
+        );
+    }
+
     /// A key that is added again takes the new value, time or function, whatever it had before.
     #[test]
     fn a_key_that_is_added_again_takes_the_last_one() {
