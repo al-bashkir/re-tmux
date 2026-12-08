@@ -101,11 +101,11 @@ fn cmd_list_keys_filter_key_list(
 /// Add the formats for a binding.
 fn cmd_list_keys_format_add_key_binding(ft: &mut FormatTree, bd: &KeyBindingInfo, prefix: &str) {
     ft.add("key_repeat", if bd.repeat { "1" } else { "0" });
-    ft.add("key_note", _b(bd.note.as_deref().unwrap_or_default()));
+    ft.add_bytes("key_note", bd.note.as_deref().unwrap_or_default());
     ft.add("key_prefix", prefix);
-    ft.add("key_table", _b(&bd.table));
-    ft.add("key_string", _b(&key_string_lookup_key(bd.key, 0)));
-    ft.add("key_command", _b(&bd.command));
+    ft.add_bytes("key_table", &bd.table);
+    ft.add_bytes("key_string", &key_string_lookup_key(bd.key, 0));
+    ft.add_bytes("key_command", &bd.command);
 }
 
 fn cmd_list_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
@@ -117,7 +117,7 @@ fn cmd_list_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if let Some(keystr) = keystr {
         only = key_string_lookup_string(keystr);
         if only == KEYC_UNKNOWN {
-            cmdq_error_id!(item, "invalid key: {}", _b(keystr));
+            cmdq_error_bytes_id(item, &[b"invalid key: ", keystr].concat());
             return cmd_retval::CMD_RETURN_ERROR;
         }
         only &= KEYC_MASK_KEY | KEYC_MASK_MODIFIERS;
@@ -130,7 +130,7 @@ fn cmd_list_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let mut table = None;
     if let Some(tablename) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
         let Some(id) = key_tables_find(tablename) else {
-            cmdq_error_id!(item, "table {} doesn't exist", _b(tablename));
+            cmdq_error_bytes_id(item, &[b"table ", tablename, b" doesn't exist"].concat());
             return cmd_retval::CMD_RETURN_ERROR;
         };
         table = Some(id);
@@ -164,7 +164,10 @@ fn cmd_list_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cmd_list_keys_filter_key_list(filter_notes, filter_key, only, &mut l);
     }
     if filter_key && l.is_empty() {
-        cmdq_error_id!(item, "unknown key: {}", _b(keystr.unwrap_or_default()));
+        cmdq_error_bytes_id(
+            item,
+            &[b"unknown key: ", keystr.unwrap_or_default()].concat(),
+        );
         return cmd_retval::CMD_RETURN_ERROR;
     }
     if single {
@@ -193,11 +196,10 @@ fn cmd_list_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
         let line = ft.expand(template);
         if single && let Some(tc) = status_client {
-            let text = format!("{}", _b(&line));
             // SAFETY: the pointer is the one of a client that is in the table, and the call is
             // the last use of it here.
             unsafe {
-                status_message_set_bytes(client_ptr_any(tc), -1, 1, false, false, text.as_bytes());
+                status_message_set_bytes(client_ptr_any(tc), -1, 1, false, false, &line);
             }
         } else if !line.is_empty() {
             cmdq_print_bytes_id(item, &line);
