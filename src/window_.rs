@@ -13,6 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::rc::Rc;
+
 use crate::compat::HOST_NAME_MAX;
 use crate::json::is_c_space;
 use crate::libc::{
@@ -3358,45 +3360,38 @@ pub fn window_pane_pending_id(id: PaneId) -> Option<Vec<u8>> {
 
 /// Open a prompt owned by a pane, drawn over the pane instead of the status line. `c` is the
 /// client that opens it (the callbacks get the client that types).
-pub unsafe fn window_pane_set_prompt<T: 'static>(
+pub unsafe fn window_pane_set_prompt(
     wp: *mut window_pane,
-    c: *mut client,
-    fs: *mut cmd_find_state,
-    msg: *const u8,
-    input: *const u8,
-    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
-    freecb: unsafe fn(NonNull<T>),
-    data: *mut T,
+    c: Option<ClientId>,
+    fs: Option<cmd_find_state>,
+    msg: &[u8],
+    input: &[u8],
+    handler: Rc<dyn PromptHandler>,
     flags: prompt_flags,
     prompt_type: prompt_type,
 ) {
-    // SAFETY: the caller gives a live pane `wp`, a client `c` that is null or live, `fs`, `msg`,
-    // `input` and `data` that are null or valid for the prompt (the prompt code reads them), and
-    // callbacks that fit `data`. `prompt` is the field that this function and
+    // SAFETY: the caller gives a live pane `wp`. `prompt` is the field that this function and
     // `window_pane_clear_prompt` own: the new prompt is stored before the incremental start reads
     // it, and the prompt code owns the prompt until `prompt_free`.
     unsafe {
-        let s = if c.is_null() {
-            null_mut()
-        } else {
-            (*c).session
-        };
-
         window_pane_clear_prompt(wp);
 
         let mut pd = prompt_create_data::new();
-        prompt_set_options(&mut pd, s);
-        pd.fs = (!fs.is_null()).then(|| *fs);
-        pd.prompt = cstr_bytes(msg).unwrap_or_default().to_vec();
-        pd.input = cstr_bytes(input).unwrap_or_default().to_vec();
+        prompt_set_options_id(
+            &mut pd,
+            c.and_then(client_flags_and_session).and_then(|(_, s)| s),
+        );
+        pd.fs = fs;
+        pd.prompt = msg.to_vec();
+        pd.input = input.to_vec();
         pd.type_ = prompt_type;
         pd.flags = flags;
-        pd.handler = Some(RawPromptHandler::wrap(inputcb, freecb, data));
+        pd.handler = Some(handler);
         let id = prompt_create(&pd);
         window_pane_store_prompt(wp, Some(id));
         (*wp).flags |= window_pane_flags::PANE_REDRAW;
 
-        prompt_incremental_start(id, prompt_client(c));
+        prompt_incremental_start(id, c);
         window_fire_pane_prompt("pane-prompt-opened", pane_id_of(wp), prompt_type);
     }
 }
@@ -3442,16 +3437,12 @@ pub unsafe fn window_pane_has_prompt(wp: *mut window_pane) -> bool {
 }
 
 /// Replace the message and input of an open pane prompt.
-pub unsafe fn window_pane_update_prompt(wp: *mut window_pane, msg: *const u8, input: *const u8) {
-    // SAFETY: the caller gives a live pane `wp`, and `msg` and `input` that are null or C strings.
-    // `prompt_id` is none or the ID of the prompt of the pane (see `window_pane_clear_prompt`).
+pub unsafe fn window_pane_update_prompt(wp: *mut window_pane, msg: &[u8], input: &[u8]) {
+    // SAFETY: the caller gives a live pane `wp`. `prompt_id` is none or the ID of the prompt of
+    // the pane (see `window_pane_clear_prompt`).
     unsafe {
         if let Some(id) = (*wp).prompt_id {
-            prompt_update(
-                id,
-                cstr_bytes(msg).unwrap_or_default(),
-                cstr_bytes(input).unwrap_or_default(),
-            );
+            prompt_update(id, msg, input);
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
     }

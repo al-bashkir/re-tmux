@@ -31,7 +31,7 @@ pub static CMD_CONFIRM_BEFORE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::zeroed(),
 };
 
-/// What the prompt keeps for its callbacks. The prompt owns it until its free callback.
+/// What the prompt keeps for its callbacks. The prompt owns it (as its handler) until it goes.
 struct cmd_confirm_before_data {
     /// The item that waits for the answer (none with -b).
     item: Option<CmdqItemId>,
@@ -50,7 +50,7 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let Some(tc) = cmdq_get_target_client_id(item) else {
         return cmd_retval::CMD_RETURN_ERROR;
     };
-    let mut target = cmdq_get_target_id(item);
+    let target = cmdq_get_target_id(item);
     let wait = !args.has(b'b');
 
     let Some(cmdlist) = args_command_state::make_now(self_, item, 0, true) else {
@@ -82,28 +82,21 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
     let prompt = CString::new(prompt).unwrap_or_default();
 
-    let cdata = Box::new(cmd_confirm_before_data {
+    let handler = Rc::new(cmd_confirm_before_data {
         item: wait.then_some(item),
         cmdlist,
         confirm_key,
         default_yes: args.has(b'y'),
     });
-    // SAFETY: `tc` is the pointer of the target client, which the table holds. The prompt copies
-    // the text and the target state; the data pointer goes to the callbacks, and the free
-    // callback gives it back.
-    unsafe {
-        status_prompt_set(
-            client_ptr_any(tc),
-            &raw mut target,
-            prompt.as_ptr().cast(),
-            null_mut(),
-            cmd_confirm_before_callback,
-            cmd_confirm_before_free,
-            Box::into_raw(cdata),
-            prompt_flags::PROMPT_SINGLE,
-            prompt_type::PROMPT_TYPE_COMMAND,
-        );
-    }
+    status_prompt_set(
+        tc,
+        Some(target),
+        prompt.as_bytes(),
+        b"",
+        handler,
+        prompt_flags::PROMPT_SINGLE,
+        prompt_type::PROMPT_TYPE_COMMAND,
+    );
 
     if !wait {
         return cmd_retval::CMD_RETURN_NORMAL;
@@ -111,72 +104,60 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     cmd_retval::CMD_RETURN_WAIT
 }
 
-unsafe fn cmd_confirm_before_callback(
-    c: *mut client,
-    cdata: NonNull<cmd_confirm_before_data>,
-    s: *const u8,
-    _key: prompt_key_result,
-) -> prompt_result {
-    // SAFETY: the prompt gives the data that `cmd_confirm_before_exec` made, which stays until the
-    // free callback.
-    let cdata = unsafe { cdata.as_ref() };
-    // SAFETY: the prompt gives a live client.
-    let cid = unsafe { client_id_of(c) };
-    // SAFETY: `s` is null or a C string that the prompt owns for this call.
-    let answer = (!s.is_null()).then(|| unsafe { CStr::from_ptr(s.cast()) }.to_bytes());
-    let item = cdata.item;
-    let mut retcode: i32 = 1;
+impl PromptHandler for cmd_confirm_before_data {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        answer: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let item = self.item;
+        let mut retcode: i32 = 1;
 
-    'out: {
-        if client_flags_and_session(cid)
-            .is_none_or(|(flags, _)| flags.intersects(client_flag::DEAD))
-        {
-            break 'out;
-        }
-
-        let Some(answer) = answer else {
-            break 'out;
-        };
-        let first = answer.first().copied().unwrap_or(b'\0');
-        if first != cdata.confirm_key && (first != b'\r' || !cdata.default_yes) {
-            break 'out;
-        }
-        retcode = 0;
-
-        match item {
-            None => {
-                let new_item = cmdq_new_commands(&cdata.cmdlist, None);
-                cmdq_append_id(Some(cid), new_item);
+        'out: {
+            if client
+                .and_then(client_flags_and_session)
+                .is_none_or(|(flags, _)| flags.intersects(client_flag::DEAD))
+            {
+                break 'out;
             }
-            Some(item) => {
-                let state = cmdq_get_state_id(item);
-                let new_item = cmdq_new_commands(&cdata.cmdlist, state.as_ref());
-                cmdq_insert_after_id(item, new_item);
-            }
-        }
-    }
 
-    // out:
-    if let Some(item) = item {
-        // A client that has no session (a command client) gets the status as its exit status.
-        if let Some(client) = cmdq_get_client_id(item).map(client_ptr_any)
-            && !client.is_null()
-        {
-            // SAFETY: `client` is the pointer of a client that the table holds; the field is
-            // read and written here only.
-            unsafe {
-                if (*client).session.is_null() {
-                    (*client).retval = retcode;
+            let Some(answer) = answer else {
+                break 'out;
+            };
+            let first = answer.first().copied().unwrap_or(b'\0');
+            if first != self.confirm_key && (first != b'\r' || !self.default_yes) {
+                break 'out;
+            }
+            retcode = 0;
+
+            match item {
+                None => {
+                    let new_item = cmdq_new_commands(&self.cmdlist, None);
+                    cmdq_append_id(client, new_item);
+                }
+                Some(item) => {
+                    let state = cmdq_get_state_id(item);
+                    let new_item = cmdq_new_commands(&self.cmdlist, state.as_ref());
+                    cmdq_insert_after_id(item, new_item);
                 }
             }
         }
-        cmdq_continue_id(item);
-    }
-    prompt_result::PROMPT_CLOSE
-}
 
-unsafe fn cmd_confirm_before_free(cdata: NonNull<cmd_confirm_before_data>) {
-    // SAFETY: the data came from `Box::into_raw` in `cmd_confirm_before_exec`, and the prompt
-    // frees it once.
-    drop(unsafe { Box::from_raw(cdata.as_ptr()) });
+        // out:
+        if let Some(item) = item {
+            // A client that has no session (a command client) gets the status as its exit status.
+            if let Some(owner) = cmdq_get_client_id(item) {
+                with_state(|st| {
+                    st.clients.with_mut_any(owner, |c| {
+                        if c.session.is_null() {
+                            c.retval = retcode;
+                        }
+                    })
+                });
+            }
+            cmdq_continue_id(item);
+        }
+        prompt_result::PROMPT_CLOSE
+    }
 }

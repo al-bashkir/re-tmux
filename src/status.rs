@@ -11,7 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::cmd_::cmd_queue::cmdq_get_callback;
+use std::rc::Rc;
+
 use crate::options_::*;
 use crate::*;
 
@@ -666,111 +667,135 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
 }
 
 /// Set the prompt of a client: the ID and the mirror pointer that other files read (the only
-/// writer of both).
-///
-/// # Safety
-/// `c` points to a live client.
-unsafe fn status_store_prompt(c: *mut client, id: Option<PromptId>) {
-    // SAFETY: the caller gives a live client.
-    unsafe {
-        (*c).prompt_id = id;
-        (*c).prompt = id.map_or(null_mut(), prompt_ptr);
-    }
+/// writer of both). A client that is gone is not changed.
+fn status_store_prompt(c: ClientId, id: Option<PromptId>) {
+    let mirror = id.map_or(null_mut(), prompt_ptr);
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            c.prompt_id = id;
+            c.prompt = mirror;
+        })
+    });
+}
+
+/// The prompt of a client, if it has one.
+fn status_prompt_id(c: ClientId) -> Option<PromptId> {
+    with_state(|st| st.clients.with_any(c, |c| c.prompt_id)).flatten()
+}
+
+/// Does the client have a status prompt?
+pub fn status_prompt_has(c: ClientId) -> bool {
+    status_prompt_id(c).is_some()
 }
 
 /// Accept prompt immediately.
-unsafe fn status_prompt_accept(_item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let c: *mut client = data.cast();
-
-        if !(*c).prompt.is_null() {
-            status_prompt_key(c, 'y' as key_code, null_mut());
-        }
-        cmd_retval::CMD_RETURN_NORMAL
+fn status_prompt_accept(c: ClientId) -> cmd_retval {
+    if status_prompt_id(c).is_some() {
+        status_prompt_key_id(c, 'y' as key_code, None);
     }
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
-/// Enable status line prompt.
-pub unsafe fn status_prompt_set<T: 'static>(
-    c: *mut client,
-    fs: *mut cmd_find_state,
-    msg: *const u8,
-    input: *const u8,
-    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
-    freecb: unsafe fn(NonNull<T>),
-    data: *mut T,
+/// Enable status line prompt. The handler owns the callbacks and what they use; its drop is the
+/// free callback. A client that is not in the table gets no prompt.
+pub fn status_prompt_set(
+    c: ClientId,
+    fs: Option<cmd_find_state>,
+    msg: &[u8],
+    input: &[u8],
+    handler: Rc<dyn PromptHandler>,
     flags: prompt_flags,
     prompt_type: prompt_type,
 ) {
+    let cp = client_ptr_any(c);
+    let Some(cp) = NonNull::new(cp) else {
+        return;
+    };
+    // SAFETY: `cp` is the pointer of a client that the table holds, and nothing frees the client
+    // in these calls.
     unsafe {
-        server_client_clear_overlay(c);
+        server_client_clear_overlay(cp.as_ptr());
+        status_message_clear(cp);
+    }
+    status_prompt_clear_id(c);
+    // SAFETY: as above.
+    unsafe { status_push_screen(cp.as_ptr()) };
 
-        status_message_clear(NonNull::new_unchecked(c));
-        status_prompt_clear(c);
-        status_push_screen(c);
+    let mut pd = prompt_create_data::new();
+    prompt_set_options_id(&mut pd, client_flags_and_session(c).and_then(|(_, s)| s));
+    pd.fs = fs;
+    pd.prompt = msg.to_vec();
+    pd.input = input.to_vec();
+    pd.type_ = prompt_type;
+    pd.flags = flags;
+    pd.handler = Some(handler);
+    let id = prompt_create(&pd);
+    status_store_prompt(c, Some(id));
 
-        let mut pd = prompt_create_data::new();
-        prompt_set_options(&mut pd, (*c).session);
-        pd.fs = (!fs.is_null()).then(|| *fs);
-        pd.prompt = cstr_bytes(msg).unwrap_or_default().to_vec();
-        pd.input = cstr_bytes(input).unwrap_or_default().to_vec();
-        pd.type_ = prompt_type;
-        pd.flags = flags;
-        pd.handler = Some(RawPromptHandler::wrap(inputcb, freecb, data));
-        let id = prompt_create(&pd);
-        status_store_prompt(c, Some(id));
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            if !flags.intersects(prompt_flags::PROMPT_INCREMENTAL)
+                && !flags.intersects(prompt_flags::PROMPT_NOFREEZE)
+            {
+                c.tty.flags |= tty_flags::TTY_FREEZE;
+            }
+            c.flags |= client_flag::REDRAWSTATUS;
+        })
+    });
 
-        if !flags.intersects(prompt_flags::PROMPT_INCREMENTAL)
-            && !flags.intersects(prompt_flags::PROMPT_NOFREEZE)
-        {
-            (*c).tty.flags |= tty_flags::TTY_FREEZE;
-        }
-        (*c).flags |= client_flag::REDRAWSTATUS;
+    prompt_incremental_start(id, Some(c));
 
-        prompt_incremental_start(id, prompt_client(c));
-
-        if flags.intersects(prompt_flags::PROMPT_SINGLE)
-            && flags.intersects(prompt_flags::PROMPT_ACCEPT)
-        {
-            cmdq_append(
-                c,
-                cmdq_get_callback!(status_prompt_accept, c.cast()).as_ptr(),
-            );
-        }
+    // No caller of the status prompt gives PROMPT_ACCEPT: the modes have their own accept.
+    if flags.intersects(prompt_flags::PROMPT_SINGLE)
+        && flags.intersects(prompt_flags::PROMPT_ACCEPT)
+    {
+        cmdq_append_id(
+            Some(c),
+            cmdq_new_callback("status_prompt_accept", move |_| status_prompt_accept(c)),
+        );
     }
 }
 
 /// Remove status line prompt.
-pub unsafe fn status_prompt_clear(c: *mut client) {
-    unsafe {
-        let Some(id) = (*c).prompt_id else {
-            return;
-        };
+pub fn status_prompt_clear_id(c: ClientId) {
+    let Some(id) = status_prompt_id(c) else {
+        return;
+    };
 
-        // The free callback runs with no prompt on the client.
-        status_store_prompt(c, None);
-        prompt_free(id);
+    // The free callback runs with no prompt on the client.
+    status_store_prompt(c, None);
+    prompt_free(id);
 
-        (*c).tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
-        (*c).flags |= CLIENT_ALLREDRAWFLAGS; // was frozen and may have changed
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            c.tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
+            c.flags |= CLIENT_ALLREDRAWFLAGS; // was frozen and may have changed
+        })
+    });
 
-        status_pop_screen(c);
+    let cp = client_ptr_any(c);
+    if !cp.is_null() {
+        // SAFETY: `cp` is the pointer of a client that the table holds.
+        unsafe { status_pop_screen(cp) };
     }
 }
 
+/// Remove status line prompt (adapter for the code that has a client pointer).
+///
+/// # Safety
+/// `c` points to a live client.
+pub unsafe fn status_prompt_clear(c: *mut client) {
+    // SAFETY: the caller gives a live client.
+    status_prompt_clear_id(unsafe { client_id_of(c) });
+}
+
 /// Update status line prompt with a new prompt string.
-pub unsafe fn status_prompt_update(c: *mut client, msg: *const u8, input: *const u8) {
-    unsafe {
-        let Some(id) = (*c).prompt_id else {
-            return;
-        };
-        prompt_update(
-            id,
-            cstr_bytes(msg).unwrap_or_default(),
-            cstr_bytes(input).unwrap_or_default(),
-        );
-        (*c).flags |= client_flag::REDRAWSTATUS;
-    }
+pub fn status_prompt_update(c: ClientId, msg: &[u8], input: &[u8]) {
+    let Some(id) = status_prompt_id(c) else {
+        return;
+    };
+    prompt_update(id, msg, input);
+    server_set_client_flags(c, client_flag::REDRAWSTATUS);
 }
 
 /// Get the screen line on which the prompt is drawn.
@@ -855,38 +880,54 @@ pub unsafe fn status_prompt_cursor(c: *mut client) -> (u32, u32) {
 
 /// Handle keys in prompt. `m` is the mouse event of a mouse key: a click of the first button on
 /// the line of the prompt moves the cursor or takes a completion.
+pub fn status_prompt_key_id(
+    c: ClientId,
+    key: key_code,
+    m: Option<mouse_event>,
+) -> prompt_key_result {
+    let Some(id) = status_prompt_id(c) else {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    };
+    let cp = client_ptr_any(c);
+
+    // The callback can set another prompt: this one is then freed and the host leaves it.
+    let mut redraw = false;
+    let result = if KEYC_IS_MOUSE(key) {
+        // SAFETY: `cp` is the pointer of a client that the table holds; the functions read it.
+        let line = || unsafe { status_prompt_screen_line(cp) };
+        let Some(m) = m.filter(|m| {
+            MOUSE_BUTTONS(m.b) == MOUSE_BUTTON_1
+                && !MOUSE_DRAG(m.b)
+                && !MOUSE_RELEASE(m.b)
+                && m.y == line()
+        }) else {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        };
+        // SAFETY: as above.
+        let (ax, aw) = unsafe { status_message_area(cp) };
+        prompt_mouse(id, m.x, ax, aw, &mut redraw)
+    } else {
+        prompt_key(id, Some(c), key, &mut redraw)
+    };
+    if redraw && status_prompt_id(c).is_some() {
+        server_set_client_flags(c, client_flag::REDRAWSTATUS);
+    }
+    if prompt_closed(id) {
+        status_prompt_clear_id(c);
+    }
+    result
+}
+
+/// Handle keys in prompt (adapter for the code that has a client pointer and a pointer to the
+/// mouse event: `m` is null for a key that is not a mouse key).
+///
+/// # Safety
+/// `c` points to a live client. `m` is null or points to a valid mouse event.
 pub unsafe fn status_prompt_key(
     c: *mut client,
     key: key_code,
     m: *mut mouse_event,
 ) -> prompt_key_result {
-    unsafe {
-        let Some(id) = (*c).prompt_id else {
-            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        };
-
-        // The callback can set another prompt: this one is then freed and the host leaves it.
-        let mut redraw = false;
-        let result = if KEYC_IS_MOUSE(key) {
-            if m.is_null()
-                || MOUSE_BUTTONS((*m).b) != MOUSE_BUTTON_1
-                || MOUSE_DRAG((*m).b)
-                || MOUSE_RELEASE((*m).b)
-                || (*m).y != status_prompt_screen_line(c)
-            {
-                return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-            }
-            let (ax, aw) = status_message_area(c);
-            prompt_mouse(id, (*m).x, ax, aw, &mut redraw)
-        } else {
-            prompt_key(id, prompt_client(c), key, &mut redraw)
-        };
-        if redraw && (*c).prompt_id.is_some() {
-            (*c).flags |= client_flag::REDRAWSTATUS;
-        }
-        if prompt_closed(id) {
-            status_prompt_clear(c);
-        }
-        result
-    }
+    // SAFETY: the caller gives a live client and a null or valid event.
+    unsafe { status_prompt_key_id(client_id_of(c), key, (!m.is_null()).then(|| *m)) }
 }
