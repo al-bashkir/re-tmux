@@ -686,6 +686,24 @@ impl format_tree {
     fn session_id(&self) -> Option<SessionId> {
         self.with_session(|s| SessionId(s.id))
     }
+
+    /// Run `f` on the window of the tree (see `with_pane`).
+    fn with_window<R>(&self, f: impl FnOnce(&window) -> R) -> Option<R> {
+        let w = self.w?;
+        with_state(|st| st.windows.with_any(w, f))
+    }
+
+    /// The winlink of the tree. A winlink that is gone, or not in the table, gives none.
+    fn winlink_id(&self) -> Option<WinlinkId> {
+        let wl = self.wl?;
+        winlink_idx(wl).map(|_| wl)
+    }
+
+    /// The session ID of the winlink of the tree.
+    fn winlink_session_id(&self) -> Option<SessionId> {
+        let wl = self.winlink_id()?;
+        with_state(|st| st.winlinks.with(wl, |x| x.session_id)).flatten()
+    }
 }
 
 /// Names or numbers that a format lists, separated by commas.
@@ -718,6 +736,22 @@ fn format_client_list_name(c: ClientId) -> String {
         .flatten()
         .unwrap_or_else(|| b"(null)".to_vec());
     format!("{}", _b(&name))
+}
+
+/// True if a winlink is the current one of its session.
+fn format_winlink_is_current(wl: WinlinkId) -> bool {
+    let Some(Some(s)) = with_state(|st| st.winlinks.with(wl, |x| x.session_id)) else {
+        return false;
+    };
+    session_curw(s) == Some(wl)
+}
+
+/// True if the session of a client has the window as its current window.
+fn format_client_shows_window(c: ClientId, w: WindowId) -> bool {
+    let Some(Some(s)) = client_fields::with_client(c, client_session_id) else {
+        return false;
+    };
+    session_curw(s).and_then(winlink_window) == Some(w)
 }
 
 /// The name of this host, or none if the system gives none.
@@ -881,142 +915,77 @@ pub unsafe fn format_cb_window_stack_index(ft: *mut format_tree) -> format_table
 }
 
 /// Callback for `window_linked_sessions_list`.
-pub unsafe fn format_cb_window_linked_sessions_list(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).wl_ptr().is_null() {
-            return format_table_type::None;
-        }
-        let w = (*(*ft).wl_ptr()).window;
+pub fn format_cb_window_linked_sessions_list(ft: &format_tree) -> format_table_type {
+    let Some(w) = ft.winlink_id().and_then(winlink_window) else {
+        return format_table_type::None;
+    };
 
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
+    let mut list = FormatList::default();
+    for wl in window_winlink_ids(w) {
+        // A winlink that is not in the table is skipped, as the old walk did.
+        let Some(s) = with_state(|st| st.winlinks.with(wl, |x| x.session_id)).flatten() else {
+            continue;
+        };
+        if let Some(name) = with_state(|st| st.sessions.with_any(s, |s| s.name.to_string())) {
+            list.push(name);
         }
-
-        for wl in window_winlinks(w).map(NonNull::as_ptr) {
-            if EVBUFFER_LENGTH(buffer) > 0 {
-                evbuffer_add(buffer, c!(",").cast(), 1);
-            }
-            evbuffer_add_printf!(buffer, "{}", (*(*wl).session).name);
-        }
-
-        let size = EVBUFFER_LENGTH(buffer);
-        let mut value = format_table_type::None;
-        if size != 0 {
-            value = format_table_type::String(evbuffer_to_string(buffer).into());
-        }
-        evbuffer_free(buffer);
-        value
     }
+    list.into_value()
 }
 
 /// Callback for `window_active_sessions`.
-pub unsafe fn format_cb_window_active_sessions(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).wl_ptr().is_null() {
-            return format_table_type::None;
-        }
-        let w = (*(*ft).wl_ptr()).window;
+pub fn format_cb_window_active_sessions(ft: &format_tree) -> format_table_type {
+    let Some(w) = ft.winlink_id().and_then(winlink_window) else {
+        return format_table_type::None;
+    };
 
-        let n = window_winlinks(w)
-            .filter(|wl| (*(*wl.as_ptr()).session).curw == wl.as_ptr())
-            .count() as u32;
-
-        format!("{n}").into()
-    }
+    let n = window_winlink_ids(w)
+        .filter(|&wl| format_winlink_is_current(wl))
+        .count() as u32;
+    format!("{n}").into()
 }
 
 /// Callback for `window_active_sessions_list`.
-pub unsafe fn format_cb_window_active_sessions_list(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).wl_ptr().is_null() {
-            return format_table_type::None;
-        }
-        let w = (*(*ft).wl_ptr()).window;
+pub fn format_cb_window_active_sessions_list(ft: &format_tree) -> format_table_type {
+    let Some(w) = ft.winlink_id().and_then(winlink_window) else {
+        return format_table_type::None;
+    };
 
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
+    let mut list = FormatList::default();
+    for wl in window_winlink_ids(w).filter(|&wl| format_winlink_is_current(wl)) {
+        let Some(s) = with_state(|st| st.winlinks.with(wl, |x| x.session_id)).flatten() else {
+            continue;
+        };
+        if let Some(name) = with_state(|st| st.sessions.with_any(s, |s| s.name.to_string())) {
+            list.push(name);
         }
-
-        for wl in window_winlinks(w).map(NonNull::as_ptr) {
-            if (*(*wl).session).curw == wl {
-                if EVBUFFER_LENGTH(buffer) > 0 {
-                    evbuffer_add(buffer, c!(",").cast(), 1);
-                }
-                evbuffer_add_printf!(buffer, "{}", (*(*wl).session).name);
-            }
-        }
-
-        let size = EVBUFFER_LENGTH(buffer);
-        let mut value = format_table_type::None;
-        if size != 0 {
-            value = format_table_type::String(evbuffer_to_string(buffer).into());
-        }
-        evbuffer_free(buffer);
-        value
     }
+    list.into_value()
 }
 
 /// Callback for `window_active_clients`.
-pub unsafe fn format_cb_window_active_clients(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).wl_ptr().is_null() {
-            return format_table_type::None;
-        }
-        let w = (*(*ft).wl_ptr()).window;
+pub fn format_cb_window_active_clients(ft: &format_tree) -> format_table_type {
+    let Some(w) = ft.winlink_id().and_then(winlink_window) else {
+        return format_table_type::None;
+    };
 
-        let mut n = 0u32;
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            let client_session = (*loop_).session;
-            if client_session.is_null() {
-                continue;
-            }
-
-            if w == (*(*client_session).curw).window {
-                n += 1;
-            }
-        }
-
-        format!("{n}").into()
-    }
+    let n = all_client_ids()
+        .filter(|&c| format_client_shows_window(c, w))
+        .count() as u32;
+    format!("{n}").into()
 }
 
 /// Callback for `window_active_clients_list`.
-pub unsafe fn format_cb_window_active_clients_list(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).wl_ptr().is_null() {
-            return format_table_type::None;
-        }
-        let w = (*(*ft).wl_ptr()).window;
+pub fn format_cb_window_active_clients_list(ft: &format_tree) -> format_table_type {
+    let Some(w) = ft.winlink_id().and_then(winlink_window) else {
+        return format_table_type::None;
+    };
 
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
-        }
-
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            let client_session = (*loop_).session;
-            if client_session.is_null() {
-                continue;
-            }
-
-            if w == (*(*client_session).curw).window {
-                if EVBUFFER_LENGTH(buffer) > 0 {
-                    evbuffer_add(buffer, c!(",").cast(), 1);
-                }
-                evbuffer_add_printf!(buffer, "{}", _s((*loop_).name));
-            }
-        }
-
-        let size = EVBUFFER_LENGTH(buffer);
-        let mut value = format_table_type::None;
-        if size != 0 {
-            value = format_table_type::String(evbuffer_to_string(buffer).into());
-        }
-        evbuffer_free(buffer);
-        value
+    let mut list = FormatList::default();
+    for c in all_client_ids().filter(|&c| format_client_shows_window(c, w)) {
+        list.push(format_client_list_name(c));
     }
+    list.into_value()
 }
 
 /// Callback for `window_layout`.
@@ -2400,15 +2369,10 @@ pub unsafe fn format_cb_pane_agent_state(ft: *mut format_tree) -> format_table_t
 
 /// Callback for `window_agent_state` (retmux only): the most urgent state of the agents of the
 /// window, empty when it has no agent.
-pub unsafe fn format_cb_window_agent_state(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            return window_agent_state((*ft).w_ptr())
-                .map_or("", AgentState::as_str)
-                .into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_agent_state(ft: &format_tree) -> format_table_type {
+    // The window must be in the table (live or closed), as for the other window keys.
+    ft.with_window(|w| WindowId(w.id))
+        .map_or_default(|w| window_agent_state(w).map_or("", AgentState::as_str).into())
 }
 
 /// Callback for `pane_at_left`.
@@ -3264,48 +3228,23 @@ pub fn format_cb_last_window_index(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_active`.
-pub unsafe fn format_cb_window_active(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            if (*ft).wl_ptr() == (*(*(*ft).wl_ptr()).session).curw {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_active(ft: &format_tree) -> format_table_type {
+    ft.winlink_id()
+        .map_or_default(|wl| format_flag(format_winlink_is_current(wl)))
 }
 
 /// Callback for `window_activity_flag`.
-pub unsafe fn format_cb_window_activity_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            if (*(*ft).wl_ptr())
-                .flags
-                .intersects(winlink_flags::WINLINK_ACTIVITY)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_activity_flag(ft: &format_tree) -> format_table_type {
+    ft.winlink_id().map_or_default(|wl| {
+        format_flag(winlink_flags_of(wl).intersects(winlink_flags::WINLINK_ACTIVITY))
+    })
 }
 
 /// Callback for `window_bell_flag`.
-pub unsafe fn format_cb_window_bell_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            if (*(*ft).wl_ptr())
-                .flags
-                .intersects(winlink_flags::WINLINK_BELL)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_bell_flag(ft: &format_tree) -> format_table_type {
+    ft.winlink_id().map_or_default(|wl| {
+        format_flag(winlink_flags_of(wl).intersects(winlink_flags::WINLINK_BELL))
+    })
 }
 
 /// Callback for `window_bigger`.
@@ -3315,23 +3254,15 @@ pub fn format_cb_window_bigger(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_cell_height`.
-pub unsafe fn format_cb_window_cell_height(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            return format!("{}", (*(*ft).w_ptr()).ypixel).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_cell_height(ft: &format_tree) -> format_table_type {
+    ft.with_window(|w| format!("{}", w.ypixel).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `window_cell_width`.
-pub unsafe fn format_cb_window_cell_width(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            return format!("{}", (*(*ft).w_ptr()).xpixel).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_cell_width(ft: &format_tree) -> format_table_type {
+    ft.with_window(|w| format!("{}", w.xpixel).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `window_end_flag`.
@@ -3363,68 +3294,44 @@ pub fn format_cb_window_format(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_height`.
-pub unsafe fn format_cb_window_height(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            return format!("{}", (*(*ft).w_ptr()).sy).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_height(ft: &format_tree) -> format_table_type {
+    ft.with_window(|w| format!("{}", w.sy).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `window_id`.
-pub unsafe fn format_cb_window_id(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            return format!("@{}", (*(*ft).w_ptr()).id).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_id(ft: &format_tree) -> format_table_type {
+    ft.with_window(|w| format!("@{}", w.id).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `window_index`.
-pub unsafe fn format_cb_window_index(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            return format!("{}", (*(*ft).wl_ptr()).idx).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_index(ft: &format_tree) -> format_table_type {
+    ft.winlink_id()
+        .and_then(winlink_idx)
+        .map_or_default(|idx| format!("{idx}").into())
 }
 
 /// Callback for `window_last_flag`.
-pub unsafe fn format_cb_window_last_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            if (*ft).wl_ptr() == session_lastw_first((*(*ft).wl_ptr()).session) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_last_flag(ft: &format_tree) -> format_table_type {
+    let (Some(wl), Some(s)) = (ft.winlink_id(), ft.winlink_session_id()) else {
+        return format_table_type::None;
+    };
+    format_flag(session_lastw_ids(s).next() == Some(wl))
 }
 
 /// Callback for `window_linked`.
-pub unsafe fn format_cb_window_linked(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            // Do not use the window reference count: it is also held by notifications.
-            let mut found = false;
-            for s in all_sessions().map(NonNull::as_ptr) {
-                for wl in session_winlinks(s).map(NonNull::as_ptr) {
-                    if (*wl).window == (*(*ft).wl_ptr()).window {
-                        if found {
-                            return "1".into();
-                        }
-                        found = true;
-                    }
-                }
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_linked(ft: &format_tree) -> format_table_type {
+    let Some(w) = ft.winlink_id().and_then(winlink_window) else {
+        return format_table_type::None;
+    };
+    // Do not use the window reference count: it is also held by notifications.
+    let n = all_session_ids()
+        .flat_map(session_winlink_ids)
+        .filter(|&wl| winlink_window(wl) == Some(w))
+        .take(2)
+        .count();
+    format_flag(n > 1)
 }
 
 /// Callback for `window_linked_sessions`.
@@ -3455,36 +3362,24 @@ pub unsafe fn format_cb_window_linked_sessions(ft: *mut format_tree) -> format_t
 }
 
 /// Callback for `window_marked_flag`.
-pub unsafe fn format_cb_window_marked_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            if server_check_marked() && marked_wl() == (*ft).wl_ptr() {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_marked_flag(ft: &format_tree) -> format_table_type {
+    let Some(wl) = ft.winlink_id() else {
+        return format_table_type::None;
+    };
+    let marked = marked_state();
+    format_flag(marked.is_valid() && marked.wl == Some(wl))
 }
 
 /// Callback for `window_modal_pane`.
-pub unsafe fn format_cb_window_modal_pane(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() && !(*(*ft).w_ptr()).modal.is_null() {
-            return format!("%{}", (*(*(*ft).w_ptr()).modal).id).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_modal_pane(ft: &format_tree) -> format_table_type {
+    ft.w.and_then(window_modal_id)
+        .map_or_default(|wp| format!("%{}", wp.0).into())
 }
 
 /// Callback for `window_name`.
-pub unsafe fn format_cb_window_name(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            return format!("{}", _s((*(*ft).w_ptr()).name_ptr())).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_name(ft: &format_tree) -> format_table_type {
+    ft.with_window(|w| format!("{}", _b(w.name.to_bytes())).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `window_offset_x`.
@@ -3502,13 +3397,9 @@ pub fn format_cb_window_offset_y(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_panes`.
-pub unsafe fn format_cb_window_panes(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            return format!("{}", window_count_panes((*ft).w_ptr(), true)).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_panes(ft: &format_tree) -> format_table_type {
+    ft.with_window(|w| WindowId(w.id))
+        .map_or_default(|w| format!("{}", window_count_panes_id(w, true)).into())
 }
 
 /// Callback for `window_raw_flags`.
@@ -3522,19 +3413,10 @@ pub unsafe fn format_cb_window_raw_flags(ft: *mut format_tree) -> format_table_t
 }
 
 /// Callback for `window_silence_flag`.
-pub unsafe fn format_cb_window_silence_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            if (*(*ft).wl_ptr())
-                .flags
-                .intersects(winlink_flags::WINLINK_SILENCE)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_silence_flag(ft: &format_tree) -> format_table_type {
+    ft.winlink_id().map_or_default(|wl| {
+        format_flag(winlink_flags_of(wl).intersects(winlink_flags::WINLINK_SILENCE))
+    })
 }
 
 /// Callback for `window_start_flag`.
@@ -3551,57 +3433,42 @@ pub unsafe fn format_cb_window_start_flag(ft: *mut format_tree) -> format_table_
 }
 
 /// Callback for `window_width`.
-pub unsafe fn format_cb_window_width(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            return format!("{}", (*(*ft).w_ptr()).sx).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_width(ft: &format_tree) -> format_table_type {
+    ft.with_window(|w| format!("{}", w.sx).into())
+        .unwrap_or_default()
 }
 
 /// The manual size of the window, as text; empty if window-size is not manual.
-unsafe fn format_window_manual_size(
-    ft: *mut format_tree,
-    size: fn(*mut window) -> u32,
-) -> format_table_type {
-    unsafe {
-        let w = (*ft).w_ptr();
-        if w.is_null() {
-            return format_table_type::None;
+fn format_window_manual_size(ft: &format_tree, size: fn(&window) -> u32) -> format_table_type {
+    ft.with_window(|w| {
+        // C reads the options without a check: a window has them while it is not destroyed.
+        let manual =
+            w.options.as_ref().map(OwnedOptions::get).map(|oo| {
+                oo.number("window-size") == window_size_option::WINDOW_SIZE_MANUAL as i64
+            });
+        match manual {
+            Some(true) => size(w).to_string().into(),
+            Some(false) => "".into(),
+            None => format_table_type::None,
         }
-        if options_get_number_((*w).options_ptr(), "window-size")
-            != window_size_option::WINDOW_SIZE_MANUAL as i64
-        {
-            return "".into();
-        }
-        size(w).to_string().into()
-    }
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `window_manual_height`.
-pub unsafe fn format_cb_window_manual_height(ft: *mut format_tree) -> format_table_type {
-    // SAFETY: the window is valid while the format tree has it.
-    unsafe { format_window_manual_size(ft, |w| (*w).manual_sy) }
+pub fn format_cb_window_manual_height(ft: &format_tree) -> format_table_type {
+    format_window_manual_size(ft, |w| w.manual_sy)
 }
 
 /// Callback for `window_manual_width`.
-pub unsafe fn format_cb_window_manual_width(ft: *mut format_tree) -> format_table_type {
-    // SAFETY: the window is valid while the format tree has it.
-    unsafe { format_window_manual_size(ft, |w| (*w).manual_sx) }
+pub fn format_cb_window_manual_width(ft: &format_tree) -> format_table_type {
+    format_window_manual_size(ft, |w| w.manual_sx)
 }
 
 /// Callback for `window_zoomed_flag`.
-pub unsafe fn format_cb_window_zoomed_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            if (*(*ft).w_ptr()).flags.intersects(window_flag::ZOOMED) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_zoomed_flag(ft: &format_tree) -> format_table_type {
+    ft.with_window(|w| format_flag(w.flags.intersects(window_flag::ZOOMED)))
+        .unwrap_or_default()
 }
 
 /// Callback for `wrap_flag`.
@@ -3667,13 +3534,9 @@ pub fn format_cb_start_time(_ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_activity`.
-pub unsafe fn format_cb_window_activity(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).w_ptr().is_null() {
-            return format_table_type::Time((*(*ft).w_ptr()).activity_time);
-        }
-        format_table_type::None
-    }
+pub fn format_cb_window_activity(ft: &format_tree) -> format_table_type {
+    ft.with_window(|w| format_table_type::Time(w.activity_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `buffer_mode_format`.
@@ -4000,53 +3863,53 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("uid", format_cb_uid),
     format_table_entry::safe("user", format_cb_user),
     format_table_entry::safe("version", format_cb_version),
-    format_table_entry::new("window_active", format_cb_window_active),
-    format_table_entry::new("window_active_clients", format_cb_window_active_clients),
-    format_table_entry::new(
+    format_table_entry::safe("window_active", format_cb_window_active),
+    format_table_entry::safe("window_active_clients", format_cb_window_active_clients),
+    format_table_entry::safe(
         "window_active_clients_list",
         format_cb_window_active_clients_list,
     ),
-    format_table_entry::new("window_active_sessions", format_cb_window_active_sessions),
-    format_table_entry::new(
+    format_table_entry::safe("window_active_sessions", format_cb_window_active_sessions),
+    format_table_entry::safe(
         "window_active_sessions_list",
         format_cb_window_active_sessions_list,
     ),
-    format_table_entry::new("window_activity", format_cb_window_activity),
-    format_table_entry::new("window_activity_flag", format_cb_window_activity_flag),
-    format_table_entry::new("window_agent_state", format_cb_window_agent_state),
-    format_table_entry::new("window_bell_flag", format_cb_window_bell_flag),
+    format_table_entry::safe("window_activity", format_cb_window_activity),
+    format_table_entry::safe("window_activity_flag", format_cb_window_activity_flag),
+    format_table_entry::safe("window_agent_state", format_cb_window_agent_state),
+    format_table_entry::safe("window_bell_flag", format_cb_window_bell_flag),
     format_table_entry::safe("window_bigger", format_cb_window_bigger),
-    format_table_entry::new("window_cell_height", format_cb_window_cell_height),
-    format_table_entry::new("window_cell_width", format_cb_window_cell_width),
+    format_table_entry::safe("window_cell_height", format_cb_window_cell_height),
+    format_table_entry::safe("window_cell_width", format_cb_window_cell_width),
     format_table_entry::new("window_end_flag", format_cb_window_end_flag),
     format_table_entry::new("window_flags", format_cb_window_flags),
     format_table_entry::safe("window_format", format_cb_window_format),
-    format_table_entry::new("window_height", format_cb_window_height),
-    format_table_entry::new("window_id", format_cb_window_id),
-    format_table_entry::new("window_index", format_cb_window_index),
-    format_table_entry::new("window_last_flag", format_cb_window_last_flag),
+    format_table_entry::safe("window_height", format_cb_window_height),
+    format_table_entry::safe("window_id", format_cb_window_id),
+    format_table_entry::safe("window_index", format_cb_window_index),
+    format_table_entry::safe("window_last_flag", format_cb_window_last_flag),
     format_table_entry::new("window_layout", format_cb_window_layout),
-    format_table_entry::new("window_linked", format_cb_window_linked),
+    format_table_entry::safe("window_linked", format_cb_window_linked),
     format_table_entry::new("window_linked_sessions", format_cb_window_linked_sessions),
-    format_table_entry::new(
+    format_table_entry::safe(
         "window_linked_sessions_list",
         format_cb_window_linked_sessions_list,
     ),
-    format_table_entry::new("window_manual_height", format_cb_window_manual_height),
-    format_table_entry::new("window_manual_width", format_cb_window_manual_width),
-    format_table_entry::new("window_marked_flag", format_cb_window_marked_flag),
-    format_table_entry::new("window_modal_pane", format_cb_window_modal_pane),
-    format_table_entry::new("window_name", format_cb_window_name),
+    format_table_entry::safe("window_manual_height", format_cb_window_manual_height),
+    format_table_entry::safe("window_manual_width", format_cb_window_manual_width),
+    format_table_entry::safe("window_marked_flag", format_cb_window_marked_flag),
+    format_table_entry::safe("window_modal_pane", format_cb_window_modal_pane),
+    format_table_entry::safe("window_name", format_cb_window_name),
     format_table_entry::safe("window_offset_x", format_cb_window_offset_x),
     format_table_entry::safe("window_offset_y", format_cb_window_offset_y),
-    format_table_entry::new("window_panes", format_cb_window_panes),
+    format_table_entry::safe("window_panes", format_cb_window_panes),
     format_table_entry::new("window_raw_flags", format_cb_window_raw_flags),
-    format_table_entry::new("window_silence_flag", format_cb_window_silence_flag),
+    format_table_entry::safe("window_silence_flag", format_cb_window_silence_flag),
     format_table_entry::new("window_stack_index", format_cb_window_stack_index),
     format_table_entry::new("window_start_flag", format_cb_window_start_flag),
     format_table_entry::new("window_visible_layout", format_cb_window_visible_layout),
-    format_table_entry::new("window_width", format_cb_window_width),
-    format_table_entry::new("window_zoomed_flag", format_cb_window_zoomed_flag),
+    format_table_entry::safe("window_width", format_cb_window_width),
+    format_table_entry::safe("window_zoomed_flag", format_cb_window_zoomed_flag),
     format_table_entry::new("wrap_flag", format_cb_wrap_flag),
 ];
 

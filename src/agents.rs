@@ -660,9 +660,12 @@ fn most_urgent(states: impl IntoIterator<Item = AgentState>) -> Option<AgentStat
 }
 
 /// The most urgent state of the agents in the panes of window `w`, `None` if it has no agent.
-pub unsafe fn window_agent_state(w: *mut window) -> Option<AgentState> {
-    // SAFETY: the caller gives a valid window; its panes are valid while it is.
-    unsafe { most_urgent(window_panes(w).filter_map(|wp| agent_state(PaneId((*wp.as_ptr()).id)))) }
+pub fn window_agent_state(w: WindowId) -> Option<AgentState> {
+    most_urgent(
+        window_pane_ids_of(w, PaneList::Panes)
+            .into_iter()
+            .filter_map(agent_state),
+    )
 }
 
 /// True if the pane with this ID is seen. A pane that is gone counts as seen: nobody needs a
