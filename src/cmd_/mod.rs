@@ -661,7 +661,7 @@ pub fn cmd_parse(
             return Err(format!("usage: {} {}", entry.name, entry.usage).into_bytes());
         }
         Err(ArgsError::Cause(cause)) => {
-            return Err(format!("command {}: {}", entry.name, _b(&cause)).into_bytes());
+            return Err([b"command ", entry.name.as_bytes(), b": ", &cause].concat());
         }
     };
 

@@ -1180,10 +1180,10 @@ pub unsafe fn cmdq_get_callback_raw(
     cmdq_make_callback(name, Box::new(callback)).1
 }
 
-/// The callback that shows an error (the bytes are shown as a lossy text, as C shows the string).
+/// The callback that shows an error (its bytes, also when they are not valid UTF-8).
 fn cmdq_error_callback(error: Vec<u8>) -> CmdqCallback {
     Box::new(move |id| {
-        cmdq_error_id!(id, "{}", _b(&error));
+        cmdq_error_bytes_id(id, &error);
         cmd_retval::CMD_RETURN_NORMAL
     })
 }

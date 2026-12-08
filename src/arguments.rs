@@ -354,7 +354,7 @@ fn args_parse_flags(
             return Err(ArgsError::Usage);
         }
         if !flag.is_ascii_alphanumeric() {
-            return Err(args_cause(format!("invalid flag -{}", flag as char)));
+            return Err(ArgsError::Cause([b"invalid flag -", &[flag][..]].concat()));
         }
 
         let Some(found) = template.iter().position(|&ch| ch == flag) else {
