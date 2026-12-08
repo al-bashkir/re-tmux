@@ -691,7 +691,7 @@ unsafe fn status_prompt_accept(_item: *mut cmdq_item, data: *mut c_void) -> cmd_
 }
 
 /// Enable status line prompt.
-pub unsafe fn status_prompt_set<T>(
+pub unsafe fn status_prompt_set<T: 'static>(
     c: *mut client,
     fs: *mut cmd_find_state,
     msg: *const u8,
@@ -716,7 +716,7 @@ pub unsafe fn status_prompt_set<T>(
         pd.input = input;
         pd.type_ = prompt_type;
         pd.flags = flags;
-        pd.set_callbacks(inputcb, freecb, data);
+        pd.handler = Some(RawPromptHandler::wrap(inputcb, freecb, data));
         let id = prompt_create(&pd);
         status_store_prompt(c, Some(id));
 

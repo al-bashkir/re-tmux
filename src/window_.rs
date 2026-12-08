@@ -3358,7 +3358,7 @@ pub fn window_pane_pending_id(id: PaneId) -> Option<Vec<u8>> {
 
 /// Open a prompt owned by a pane, drawn over the pane instead of the status line. `c` is the
 /// client that opens it (the callbacks get the client that types).
-pub unsafe fn window_pane_set_prompt<T>(
+pub unsafe fn window_pane_set_prompt<T: 'static>(
     wp: *mut window_pane,
     c: *mut client,
     fs: *mut cmd_find_state,
@@ -3391,7 +3391,7 @@ pub unsafe fn window_pane_set_prompt<T>(
         pd.input = input;
         pd.type_ = prompt_type;
         pd.flags = flags;
-        pd.set_callbacks(inputcb, freecb, data);
+        pd.handler = Some(RawPromptHandler::wrap(inputcb, freecb, data));
         let id = prompt_create(&pd);
         window_pane_store_prompt(wp, Some(id));
         (*wp).flags |= window_pane_flags::PANE_REDRAW;

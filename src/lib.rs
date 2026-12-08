@@ -2660,10 +2660,6 @@ enum prompt_key_result {
     PROMPT_KEY_MOVE,
 }
 
-type prompt_input_cb =
-    Option<unsafe fn(*mut client, NonNull<c_void>, *const u8, prompt_key_result) -> prompt_result>;
-type prompt_free_cb = Option<unsafe fn(NonNull<c_void>)>;
-
 type overlay_check_cb =
     Option<unsafe fn(*mut client, *mut c_void, u32, u32, u32) -> *mut visible_ranges>;
 type overlay_mode_cb =

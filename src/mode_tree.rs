@@ -1262,7 +1262,7 @@ unsafe fn mode_tree_prompt_accept(item: *mut cmdq_item, data: *mut c_void) -> cm
 
 /// Open a prompt for the mode: the callbacks get `c`, the client that types. `freecb` is called
 /// when the prompt goes (None for no call).
-pub unsafe fn mode_tree_set_prompt<T>(
+pub unsafe fn mode_tree_set_prompt<T: 'static>(
     mtd: *mut mode_tree_data,
     c: *mut client,
     prompt: *const u8,
@@ -1293,7 +1293,11 @@ pub unsafe fn mode_tree_set_prompt<T>(
         pd.input = input;
         pd.type_ = type_;
         pd.flags = flags | prompt_flags::PROMPT_ISMODE;
-        pd.set_callbacks(inputcb, freecb.unwrap_or(no_free::<T>), data);
+        pd.handler = Some(RawPromptHandler::wrap(
+            inputcb,
+            freecb.unwrap_or(no_free::<T>),
+            data,
+        ));
         (*mtd).prompt = Some(prompt_create(&pd));
 
         mode_tree_draw(&mut *mtd);

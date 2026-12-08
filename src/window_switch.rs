@@ -470,11 +470,11 @@ unsafe fn window_switch_init(
             | prompt_flags::PROMPT_NOFORMAT
             | prompt_flags::PROMPT_ISMODE
             | prompt_flags::PROMPT_EDITARROWS;
-        pd.set_callbacks(
+        pd.handler = Some(RawPromptHandler::wrap(
             window_switch_prompt_callback,
             window_switch_prompt_free,
             data,
-        );
+        ));
         let prompt = prompt_create(&pd);
         (*data).prompt = Some(prompt);
         prompt_update(prompt, c!("(search) "), c!(""));

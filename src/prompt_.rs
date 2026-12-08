@@ -21,6 +21,7 @@
 //! is still in the table (`prompt_is_open`).
 
 use std::ffi::{CStr, CString};
+use std::rc::Rc;
 
 use crate::options_::*;
 use crate::*;
@@ -148,44 +149,105 @@ pub struct prompt_create_data {
     pub keys: modekey,
     pub word_separators: *const u8,
 
-    pub inputcb: prompt_input_cb,
-    pub freecb: prompt_free_cb,
-    pub data: *mut c_void,
+    /// The owner of the prompt: it gets the input, and its drop is the free callback. None: the
+    /// prompt closes at the first input.
+    pub handler: Option<Rc<dyn PromptHandler>>,
 }
 
 impl prompt_create_data {
     pub fn new() -> Self {
-        // SAFETY: all of the fields are pointers, options of a function, flags or numbers (that
-        // are valid as zero), or enums with a variant 0.
-        unsafe { zeroed() }
+        Self {
+            fs: null_mut(),
+            prompt: null(),
+            input: null(),
+            type_: prompt_type::default(),
+            flags: prompt_flags::empty(),
+            style: GRID_DEFAULT_CELL,
+            command_style: GRID_DEFAULT_CELL,
+            style_str: null(),
+            command_style_str: null(),
+            cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+            command_cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+            ccolour: 0,
+            command_ccolour: 0,
+            cmode: mode_flag::empty(),
+            command_cmode: mode_flag::empty(),
+            message_format: null(),
+            keys: modekey::MODEKEY_EMACS,
+            word_separators: null(),
+            handler: None,
+        }
     }
+}
 
-    /// Set the callbacks and their data. A host gives them with the type of its data: the prompt
-    /// calls them with a pointer to the data, so the type is only a check for the host.
-    pub fn set_callbacks<T>(
-        &mut self,
+/// The owner of a prompt (a command, a mode). The prompt calls it with each input; the drop of the
+/// handler is the free callback of C. The prompt holds the handler until it is freed, and a call
+/// holds a clone: if the call frees the prompt, the free runs when the call returns.
+pub trait PromptHandler {
+    /// The text of the prompt changed or is done. `client` is the client that types (none: no
+    /// client). `text` is none when the prompt is cancelled; it ends at its first NUL byte.
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        key: prompt_key_result,
+    ) -> prompt_result;
+}
+
+/// A handler for the callbacks of C style that the modes still use (adapter for the mode tree and
+/// the switch mode): the input function gets the pointer of the data, and the free function runs
+/// when the handler drops.
+pub struct RawPromptHandler {
+    input: Box<dyn Fn(*mut client, *const u8, prompt_key_result) -> prompt_result>,
+    free: Option<Box<dyn FnOnce()>>,
+}
+
+impl RawPromptHandler {
+    /// A handler from the functions and the data of a host. Without data (null), the input closes
+    /// the prompt and nothing is freed, as the prompt did when it had no data. `new` is the name
+    /// of a function that makes a `Self`: this one gives the handler as a trait object.
+    ///
+    /// # Safety
+    /// `data` is null, or `inputcb` and `freecb` can be called with it until the handler drops,
+    /// and `freecb` is the last use of it.
+    pub unsafe fn wrap<T: 'static>(
         inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
         freecb: unsafe fn(NonNull<T>),
         data: *mut T,
-    ) {
-        // SAFETY: NonNull<T> and NonNull<c_void> are both a non-null pointer: the same function
-        // is called with the same pointer.
-        unsafe {
-            self.inputcb = Some(std::mem::transmute::<
-                unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
-                unsafe fn(
-                    *mut client,
-                    NonNull<c_void>,
-                    *const u8,
-                    prompt_key_result,
-                ) -> prompt_result,
-            >(inputcb));
-            self.freecb = Some(std::mem::transmute::<
-                unsafe fn(NonNull<T>),
-                unsafe fn(NonNull<c_void>),
-            >(freecb));
+    ) -> Rc<dyn PromptHandler> {
+        let data = NonNull::new(data);
+        Rc::new(Self {
+            input: Box::new(move |c, text, key| match data {
+                // SAFETY: as the caller of `new` says.
+                Some(data) => unsafe { inputcb(c, data, text, key) },
+                None => prompt_result::PROMPT_CLOSE,
+            }),
+            free: data.map(|data| {
+                // SAFETY: as the caller of `new` says.
+                Box::new(move || unsafe { freecb(data) }) as Box<dyn FnOnce()>
+            }),
+        })
+    }
+}
+
+impl PromptHandler for RawPromptHandler {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        key: prompt_key_result,
+    ) -> prompt_result {
+        let c = client.map_or(null_mut(), client_ptr_any);
+        let text = text.map(cstring);
+        (self.input)(c, text.as_ref().map_or(null(), |s| s.as_ptr().cast()), key)
+    }
+}
+
+impl Drop for RawPromptHandler {
+    fn drop(&mut self) {
+        if let Some(free) = self.free.take() {
+            free();
         }
-        self.data = data.cast();
     }
 }
 
@@ -207,9 +269,9 @@ pub struct prompt {
     last: Option<CString>,
     index: usize,
 
-    inputcb: prompt_input_cb,
-    freecb: prompt_free_cb,
-    data: *mut c_void,
+    /// The owner. Its drop (when the prompt and every call that holds it are gone) is the free
+    /// callback.
+    handler: Option<Rc<dyn PromptHandler>>,
 
     message_format: CString,
     keys: modekey,
@@ -234,15 +296,6 @@ pub struct prompt {
 
     complete_list: Vec<String>,
     complete_display: Option<String>,
-}
-
-impl Drop for prompt {
-    fn drop(&mut self) {
-        if let (Some(freecb), Some(data)) = (self.freecb, NonNull::new(self.data)) {
-            // SAFETY: the callback and the data were given together by the host.
-            unsafe { freecb(data) }
-        }
-    }
 }
 
 /// Get prompt flags as a string.
@@ -1251,9 +1304,7 @@ pub unsafe fn prompt_create(pd: &prompt_create_data) -> PromptId {
             state: cmd_find_state::default(),
             last: None,
             index: 0,
-            inputcb: pd.inputcb,
-            freecb: pd.freecb,
-            data: pd.data,
+            handler: pd.handler.clone(),
             message_format: cstring(cstr_bytes(pd.message_format)),
             keys: pd.keys,
             word_separators: cstring(cstr_bytes(pd.word_separators)),
@@ -1339,31 +1390,26 @@ unsafe fn prompt_fire_callback(
     type_: prompt_key_result,
     redraw: Option<&mut bool>,
 ) -> bool {
-    unsafe {
-        let pr = prompt_ptr(id);
-        if pr.is_null() {
-            return true;
-        }
-        let (inputcb, data) = ((*pr).inputcb, (*pr).data);
-        let s = s.map(cstring);
-        let sp = s.as_ref().map_or(null(), |s| s.as_ptr().cast());
+    // The handler is cloned out of the table: the callback can free the prompt, and the free
+    // callback then runs when this function ends.
+    let Some(handler) = with_state(|st| st.prompts.with(id, |p| p.handler.clone())) else {
+        return true;
+    };
+    // SAFETY: the caller gives a client that is null or live.
+    let client = (!c.is_null()).then(|| unsafe { client_id_of(c) });
 
-        let result = match (inputcb, NonNull::new(data)) {
-            (Some(inputcb), Some(data)) => inputcb(c, data, sp, type_),
-            _ => prompt_result::PROMPT_CLOSE,
-        };
-        if result == prompt_result::PROMPT_CLOSE {
-            let pr = prompt_ptr(id);
-            if !pr.is_null() {
-                (*pr).closed = true;
-            }
-            return true;
-        }
-        if let Some(redraw) = redraw {
-            *redraw = true;
-        }
-        false
+    let result = match &handler {
+        Some(handler) => handler.input(client, s.map(until_nul), type_),
+        None => prompt_result::PROMPT_CLOSE,
+    };
+    if result == prompt_result::PROMPT_CLOSE {
+        with_state(|st| st.prompts.with_mut(id, |p| p.closed = true));
+        return true;
     }
+    if let Some(redraw) = redraw {
+        *redraw = true;
+    }
+    false
 }
 
 /// Start incremental prompt.
@@ -2022,9 +2068,7 @@ mod tests {
             buffer,
             state: cmd_find_state::default(),
             last: None,
-            inputcb: None,
-            freecb: None,
-            data: null_mut(),
+            handler: None,
             message_format: CString::default(),
             keys,
             word_separators: CString::new("-/").unwrap(),
@@ -2853,38 +2897,46 @@ mod tests {
         assert_eq!(p.index, 1);
     }
 
-    /// A callback that frees the prompt it gets (the prompt is the data).
-    unsafe fn free_the_prompt(
-        _c: *mut client,
-        data: NonNull<c_void>,
-        _s: *const u8,
-        _key: prompt_key_result,
-    ) -> prompt_result {
-        unsafe {
-            prompt_free((*data.as_ptr().cast::<prompt>()).id);
-        }
-        prompt_result::PROMPT_CONTINUE
+    /// A handler for the tests: `input` is what a call does, and `drops` counts the drops of the
+    /// handler (the free callback).
+    struct TestHandler {
+        input: Box<dyn Fn() -> prompt_result>,
+        drops: std::rc::Rc<std::cell::Cell<u32>>,
     }
 
-    unsafe fn count_free(data: NonNull<c_void>) {
-        unsafe {
-            *data.as_ptr().cast::<u32>() += 1;
+    impl PromptHandler for TestHandler {
+        fn input(
+            &self,
+            _: Option<ClientId>,
+            _: Option<&[u8]>,
+            _: prompt_key_result,
+        ) -> prompt_result {
+            (self.input)()
         }
     }
 
-    unsafe fn never_close(
-        _c: *mut client,
-        _data: NonNull<c_void>,
-        _s: *const u8,
-        _key: prompt_key_result,
-    ) -> prompt_result {
-        prompt_result::PROMPT_CONTINUE
+    impl Drop for TestHandler {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    /// Give the prompt a handler, and the count of its drops.
+    fn handled(
+        pr: &mut prompt,
+        input: impl Fn() -> prompt_result + 'static,
+    ) -> std::rc::Rc<std::cell::Cell<u32>> {
+        let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+        pr.handler = Some(Rc::new(TestHandler {
+            input: Box::new(input),
+            drops: drops.clone(),
+        }));
+        drops
     }
 
     #[test]
     fn a_callback_can_free_the_prompt() {
-        // SAFETY: the prompt is made and freed here; the callback frees it once.
-        unsafe {
+        {
             for (flags, key) in [
                 (prompt_flags::empty(), code::CR),
                 (prompt_flags::PROMPT_SINGLE, 'y' as key_code),
@@ -2897,12 +2949,16 @@ mod tests {
                 ),
             ] {
                 // The history is global to the thread: no line is added for an empty text.
-                let id = add(make("", flags, modekey::MODEKEY_EMACS));
-                let pr = prompt_ptr(id);
-                (*pr).inputcb = Some(free_the_prompt);
-                (*pr).data = pr.cast();
+                let mut pr = make("", flags, modekey::MODEKEY_EMACS);
+                let id = pr.id;
+                handled(&mut pr, move || {
+                    prompt_free(id);
+                    prompt_result::PROMPT_CONTINUE
+                });
+                add(pr);
                 let mut redraw = false;
-                prompt_key(id, null_mut(), key, &mut redraw);
+                // SAFETY: no client.
+                unsafe { prompt_key(id, null_mut(), key, &mut redraw) };
                 assert!(!prompt_is_open(id), "{:x} {key:x}", flags.bits());
             }
         }
@@ -2910,17 +2966,15 @@ mod tests {
 
     #[test]
     fn the_free_callback_runs_once_when_the_prompt_goes() {
-        let mut count = 0u32;
         let mut pr = make("", prompt_flags::empty(), modekey::MODEKEY_EMACS);
-        pr.freecb = Some(count_free);
-        pr.data = (&raw mut count).cast();
+        let count = handled(&mut pr, || prompt_result::PROMPT_CONTINUE);
         let id = add(pr);
         assert!(prompt_is_open(id));
         prompt_free(id);
         assert!(!prompt_is_open(id));
         // A prompt that is gone has nothing to free.
         prompt_free(id);
-        assert_eq!(count, 1);
+        assert_eq!(count.get(), 1);
     }
 
     #[test]
@@ -2928,8 +2982,7 @@ mod tests {
         // SAFETY: the prompt is made and freed here.
         unsafe {
             let mut pr = make("", prompt_flags::empty(), modekey::MODEKEY_EMACS);
-            pr.inputcb = Some(never_close);
-            pr.data = std::ptr::dangling_mut::<c_void>();
+            handled(&mut pr, || prompt_result::PROMPT_CONTINUE);
             let id = add(pr);
             let mut redraw = false;
             assert!(
@@ -2945,7 +2998,6 @@ mod tests {
                     == prompt_key_result::PROMPT_KEY_HANDLED
             );
             assert!(!prompt_closed(id));
-            (*prompt_ptr(id)).freecb = None;
             prompt_free(id);
         }
     }
