@@ -1564,7 +1564,7 @@ unsafe fn prompt_draw_complete(
 fn prompt_format_tree(pr: &prompt) -> FormatTree {
     let mut ft = prompt_format(pr);
     let tmp = buffer_bytes(&pr.buffer);
-    ft.add("prompt_input", String::from_utf8_lossy(&tmp));
+    ft.add_bytes("prompt_input", &tmp);
 
     ft.add("prompt_flags", prompt_flags_to_string(pr.flags));
     ft.add("prompt_type", prompt_type_string(pr.type_));
