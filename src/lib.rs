@@ -2543,6 +2543,7 @@ struct cmd_entry {
 enum CmdExec {
     /// A function that takes the pointers of the command and of its queue item. Each command has
     /// this form until it is rewritten.
+    #[expect(dead_code, reason = "no command uses it now")]
     Raw(unsafe fn(*mut cmd, *mut cmdq_item) -> cmd_retval),
     /// A function of a rewritten command: it gets the command and the ID of its queue item.
     Safe(fn(&cmd, CmdqItemId) -> cmd_retval),

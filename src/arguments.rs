@@ -215,11 +215,6 @@ pub unsafe fn args_count(args: *const args) -> u32 {
     unsafe { (*args).count() }
 }
 
-pub unsafe fn args_values(args: *mut args) -> *mut args_value {
-    // SAFETY: the caller gives a valid `args` pointer.
-    unsafe { (*args).values.as_mut_ptr() }
-}
-
 pub unsafe fn args_string(args: *mut args, idx: u32) -> *const u8 {
     // SAFETY: the caller gives a valid `args` pointer.
     unsafe { (*args).string(idx).map_or(null(), |s| s.as_ptr().cast()) }

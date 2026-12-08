@@ -551,11 +551,6 @@ pub unsafe fn cmd_stringify_argv(argc: c_int, argv: *mut *mut u8) -> String {
     String::from_utf8_lossy(&argv_stringify(&argv)).into_owned()
 }
 
-pub unsafe fn cmd_get_args(cmd: *mut cmd) -> *mut args {
-    // SAFETY: the caller gives a valid command; `args` is a field of it.
-    unsafe { &raw mut (*cmd).args }
-}
-
 /// The text that the alias `name` stands for: an item `name=text` of the option `command-alias`.
 pub fn cmd_get_alias(name: &[u8]) -> Option<Vec<u8>> {
     let name = until_nul(name);
