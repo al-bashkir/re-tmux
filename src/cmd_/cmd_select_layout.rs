@@ -141,7 +141,10 @@ fn cmd_select_layout_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
             if let Some(input) = layoutname {
                 if let Err(cause) = layout_parse(w, input) {
-                    cmdq_error_id!(item, "{}: {}", cause, _b(input));
+                    // The layout string goes out with its bytes as they are.
+                    let mut text = format!("{cause}: ").into_bytes();
+                    text.extend_from_slice(input);
+                    cmdq_error_bytes_id(item, &text);
                     break 'error;
                 }
                 break 'changed;
