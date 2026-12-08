@@ -4167,6 +4167,8 @@ unsafe fn format_add_entry(ft: *mut format_tree, key: &[u8]) -> *mut format_entr
                 free_(fe);
                 free_((*fe_now).value);
                 (*fe_now).value = null_mut();
+                (*fe_now).time = 0;
+                (*fe_now).cb = None;
                 fe_now
             }
             _ => fe,
@@ -4204,11 +4206,15 @@ pub unsafe fn format_add_tv(ft: *mut format_tree, key: *const u8, tv: *const tim
             entry: zeroed(),
         })) as *mut format_entry;
 
+        // A key that is there takes the new time, as in C.
         let fe_now = rb_insert(&raw mut (*ft).tree, fe);
         if !fe_now.is_null() {
             free_((*fe).key);
             free_(fe);
             free_((*fe_now).value);
+            (*fe_now).value = null_mut();
+            (*fe_now).time = (*tv).tv_sec;
+            (*fe_now).cb = None;
         }
     }
 }
@@ -4224,11 +4230,15 @@ pub unsafe fn format_add_cb(ft: *mut format_tree, key: *const u8, cb: format_cb)
             entry: zeroed(),
         })) as *mut format_entry;
 
+        // A key that is there takes the new function, as in C.
         let fe_now = rb_insert(&raw mut (*ft).tree, fe);
         if !fe_now.is_null() {
             free_((*fe).key);
             free_(fe);
             free_((*fe_now).value);
+            (*fe_now).value = null_mut();
+            (*fe_now).time = 0;
+            (*fe_now).cb = Some(cb);
         }
     }
 }
@@ -7927,6 +7937,33 @@ mod format_tree_tests {
         ft.add_cb("k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
+    }
+
+    /// A key that is added again takes the new value, time or function, whatever it had before.
+    #[test]
+    fn a_key_that_is_added_again_takes_the_last_one() {
+        let time = |sec| timeval {
+            tv_sec: sec,
+            tv_usec: 0,
+        };
+        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        ft.add_tv("k", &time(100));
+        ft.add_tv("k", &time(200));
+        assert_eq!(value(&ft, "k").as_deref(), Some(&b"200"[..]));
+        ft.add("k", "text");
+        assert_eq!(value(&ft, "k").as_deref(), Some(&b"text"[..]));
+        ft.add_tv("k", &time(300));
+        assert_eq!(value(&ft, "k").as_deref(), Some(&b"300"[..]));
+        ft.add("k", "again");
+        ft.add_cb("k", test_cb);
+        assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
+        ft.add("k", "last");
+        assert_eq!(value(&ft, "k").as_deref(), Some(&b"last"[..]));
+        // A function that has a value cached is replaced too.
+        ft.add_cb("k", test_cb);
+        assert_eq!(value(&ft, "k").as_deref(), Some(&b"v2"[..]));
+        ft.add_cb("k", test_cb);
+        assert_eq!(value(&ft, "k").as_deref(), Some(&b"v3"[..]));
     }
 
     /// An object that is gone adds no keys, and a state with no object adds none either.
