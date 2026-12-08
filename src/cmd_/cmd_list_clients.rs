@@ -55,8 +55,9 @@ fn cmd_list_clients_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_ERROR;
     };
 
-    let mut idx = 0;
-    for tc in sort_get_client_ids(&sort_crit) {
+    // tmux 3.8 sets line to the place in the list of all the clients, also for the clients that
+    // are not listed.
+    for (idx, tc) in sort_get_client_ids(&sort_crit).into_iter().enumerate() {
         let session = client_flags_and_session(tc).and_then(|(_, session)| session);
         if session.is_none() || (s.is_some() && s != session) {
             continue;
@@ -69,8 +70,6 @@ fn cmd_list_clients_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         if filter.is_none_or(|filter| format_true_bytes(&ft.expand(filter))) {
             cmdq_print_bytes_id(item, &ft.expand(template));
         }
-
-        idx += 1;
     }
 
     cmd_retval::CMD_RETURN_NORMAL
