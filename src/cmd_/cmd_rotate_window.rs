@@ -141,6 +141,7 @@ fn cmd_rotate_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     window_pop_zoom_id(w);
     redraw_invalidate_scene_id(w);
     server_redraw_window_id(w);
+    persist_dirty();
 
     cmd_retval::CMD_RETURN_NORMAL
 }

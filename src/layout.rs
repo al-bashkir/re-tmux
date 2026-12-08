@@ -854,7 +854,7 @@ pub fn layout_assign_pane(lc: LayoutCellId, wp: PaneId, do_not_resize: bool) {
 /// Split the cell of a pane into two, or the root cell with `SPAWN_FULLSIZE`. size is a hint, or
 /// -1 for default half/half split. This must be followed by `layout_assign_pane` before much else
 /// happens!
-fn layout_split_pane(
+pub fn layout_split_pane(
     wp: PaneId,
     type_: layout_type,
     size: i32,

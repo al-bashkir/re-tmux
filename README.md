@@ -8,38 +8,34 @@ an independent project: it has its own name, binary (`retmux`), socket
 directory and version format. The original code and its history stay, under
 the ISC licence (see `COPYING`), with thanks to Collin Richards.
 
+The documentation is in [docs](docs/):
+
+- [Status](docs/status.md): what retmux shares with tmux 3.8, and where it
+  differs on purpose.
+- [retmux.conf](docs/retmux-conf.md): the configuration file that only retmux
+  reads.
+- [Agents](docs/agents.md): the sidebar of AI coding agents, their states and
+  notifications.
+- [Status bar](docs/bar.md): the own status bar, with segments in the order
+  you choose and optional Powerline joins.
+- [Save and restore](docs/persist.md): sessions, windows, panes, programs and
+  agents that come back when the server starts again.
+- [Tests](docs/tests.md): the unit tests and the regress scripts.
+- [Comparison report](docs/retmux-vs-tmux-report.html): retmux and tmux 3.8
+  side by side, with the results of the test suites.
+
 ## Why this project exists
 
 retmux exists because its author wanted the features of tmux 3.8 in the Rust
 port, and the upstream project stops at tmux 3.5a. It was written mainly for
 personal use. The code is public in case it is useful to someone else too.
 
-## Status
-
-retmux has the features of tmux 3.8: every tmux commit up to tag `3.8` is
-ported. The target is the behaviour of C tmux 3.8, so your tmux 3.8
-configuration, scripts and plugins work.
-
-- `retmux -V` prints `tmux 3.8` and `#{version}` is `3.8`, because plugins
-  check the tmux version. `#{retmux_version}` gives the retmux version.
-- The client and server use the tmux 3.8 protocol: a tmux 3.8 client can talk
-  to a retmux server, and the other way round.
-- By default the socket is in `/tmp/retmux-UID/`, so retmux does not use
-  the server of a C tmux that runs on the same machine.
-- A few differences from tmux 3.8 are on purpose. For example, read-only
-  clients have extra checks: a read-only control client can run only read-only
-  commands, a key binding that names another client cannot send keys for a
-  read-only client, and a key from a read-only client does not close a pane
-  that `remain-on-exit key` keeps
-  ([tmux/tmux#5958](https://github.com/tmux/tmux/issues/5958)). The
-  [comparison report](docs/retmux-vs-tmux-report.html) lists them, and the
-  results of the test suites.
-
 ## Installation
 
 ### Linux
 
-Like `tmux`, it requires `libevent2` and terminfo database (usually packaged with ncurses).
+Like `tmux`, it needs `libevent2` and a terminfo database (usually packaged
+with ncurses).
 
 ```sh
 sudo apt-get install libncurses libevent-dev
@@ -72,20 +68,6 @@ mkdir -p ~/.cache/libevent-link
 ln -sf /usr/lib64/libevent_core-2.1.so.7 ~/.cache/libevent-link/libevent_core.so
 RUSTFLAGS="-L $HOME/.cache/libevent-link" cargo build --release
 ```
-
-## Tests
-
-```sh
-cargo test                  # unit tests
-cargo build                 # debug build, used by the regress scripts
-cd regress
-TEST_TMUX=$PWD/../target/debug/retmux sh new-session-size.sh   # one script
-make                        # all scripts, one after the other
-```
-
-Each regress script starts its own server on the socket `-Ltest`. Do not run
-two scripts at the same time: they stop each other's servers. Run a script
-with `TEST_TMUX=/usr/bin/tmux` to see what C tmux does.
 
 ## Authors
 

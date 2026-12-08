@@ -83,6 +83,7 @@ fn cmd_swap_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         server_redraw_session_group_id(dst);
     }
     recalculate_sizes();
+    persist_dirty();
 
     cmd_retval::CMD_RETURN_NORMAL
 }

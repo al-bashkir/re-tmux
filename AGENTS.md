@@ -28,7 +28,13 @@ touches it (see "How to change code").
 - `regress/` has the shell test scripts (as in tmux, plus many new ones).
 - `tools/` has the gate tools: `regress-suite.sh` (the whole regress suite in
   a clean environment) and `bench-output.sh` (server CPU time for output).
+  `release-notes.sh` prints the `CHANGELOG.md` section of a release tag.
+  `regress-limit.sh` runs one regress script with a time limit for
+  `regress/Makefile` (the Coverage job): a script that hangs gets a snapshot of
+  its processes in the log. `regress-limit-test.sh` checks it.
 - `docs/retmux-vs-tmux-report.html` compares retmux with tmux 3.8.
+- Releases: the release skill (`.claude/skills/release/SKILL.md`) tags `vX.Y.Z`
+  on `main`, and `.github/workflows/release.yml` publishes the release.
 
 ## Build
 
@@ -42,10 +48,9 @@ touches it (see "How to change code").
   `git ls-files '*.rs' | xargs rustfmt --check --edition 2024`.
   `cargo fmt --check` is not enough: it does not see the modules declared
   inside the `cfg_pub_mods!` macro. `rustfmt.toml` has nightly-only options,
-  and CI checks with stable rustfmt and with the fixed nightly
-  `nightly-2026-12-04` (`.github/workflows/build.yml`), so format with that
-  nightly when you have it. A new nightly can change the layout: move CI to
-  it only in a commit that formats every file with it.
+  but CI uses stable Rust only and checks with stable rustfmt, which skips
+  them. Format with `nightly-2026-12-04` when you have it: the files are in
+  that form, and stable rustfmt accepts it.
 
 ## Tests
 

@@ -50,9 +50,18 @@ macro_rules! cfg_pub_mods {
 }
 
 cfg_pub_mods! {
+    mod agent_detect;
+    mod agent_setup;
+    mod agent_place;
+    mod agent_sidebar;
+    mod agents;
     mod alerts;
     mod arguments;
     mod attributes;
+    mod bar;
+    mod bar_data;
+    mod bar_plugin;
+    mod bar_tools;
     mod bitstr;
     mod cfg_;
     mod client_;
@@ -96,6 +105,9 @@ cfg_pub_mods! {
     mod options_table;
     mod osdep;
     mod paste;
+    mod persist;
+    mod persist_saves;
+    mod persist_state;
     mod popup;
     mod proc;
     mod prompt_;
@@ -160,9 +172,17 @@ use std::{
 use crate::log::*;
 pub use crate::tmux::tmux_main;
 use crate::{
+    agent_detect::*,
+    agent_place::*,
+    agent_sidebar::*,
+    agents::*,
     alerts::*,
     arguments::*,
     attributes::*,
+    bar::*,
+    bar_data::*,
+    bar_plugin::*,
+    bar_tools::*,
     bitstr::*,
     cfg_::*,
     client_::*,
@@ -210,6 +230,7 @@ use crate::{
     options_table::*,
     osdep::*,
     paste::*,
+    persist::*,
     popup::*,
     proc::*,
     prompt_::*,
@@ -279,6 +300,11 @@ const TMUX_VERSION: &str = env_or!("TMUX_VERSION", "3.8");
 const TMUX_CONF: &str = env_or!(
     "TMUX_CONF",
     "/etc/tmux.conf:~/.tmux.conf:$XDG_CONFIG_HOME/tmux/tmux.conf:~/.config/tmux/tmux.conf"
+);
+/// The configuration files that only retmux reads, after `TMUX_CONF` (not with `-f`).
+const RETMUX_CONF: &str = env_or!(
+    "RETMUX_CONF",
+    "/etc/retmux.conf:~/.retmux.conf:$XDG_CONFIG_HOME/retmux/retmux.conf:~/.config/retmux/retmux.conf"
 );
 const TMUX_SOCK: &str = env_or!("TMUX_SOCK", "$TMUX_TMPDIR:/tmp/");
 /// Mode bits that must not be set on the socket directory (default o+rwx).
@@ -700,6 +726,15 @@ const COLOUR_THEME_COUNT: usize = 10;
 
 /// The index of the theme colour light grey.
 const COLOUR_THEME_LIGHT_GREY: i32 = 2;
+
+/// The index of the theme colour green.
+const COLOUR_THEME_GREEN: i32 = 4;
+
+/// The index of the theme colour yellow.
+const COLOUR_THEME_YELLOW: i32 = 5;
+
+/// The index of the theme colour red.
+const COLOUR_THEME_RED: i32 = 6;
 
 /// The index of the theme colour cyan.
 const COLOUR_THEME_CYAN: i32 = 8;
@@ -1487,6 +1522,8 @@ struct window_pane {
     editor: *mut spawn_editor_state,
 
     output_generation: u64,
+    /// Time in ms of the last agent name check of the pane (src/agents.rs), 0 for never.
+    agent_checked: u64,
     last_output_time: time_t,
     last_prompt_time: time_t,
     cmd_start_time: time_t,
@@ -1969,6 +2006,8 @@ struct mouse_event {
 
     statusat: i32,
     statuslines: u32,
+    /// The columns of the agents sidebar: the window area starts at this terminal column.
+    sidebar: u32,
 
     x: u32,
     y: u32,
@@ -2828,6 +2867,9 @@ struct client {
 
     /// Internal ID: the key in the client table, in arrival order.
     id: u64,
+
+    /// The agents sidebar (`src/agent_sidebar.rs`). All zero means hidden.
+    agent_sidebar: AgentSidebar,
 }
 
 /// Monitor.

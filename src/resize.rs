@@ -53,8 +53,8 @@ fn client_state(c: ClientId) -> Option<(client_flag, Option<SessionId>)> {
     with_state(|st| st.clients.with_any(c, |c| (c.flags, client_session_id(c))))
 }
 
-/// What the size of a window needs from a client: the size of its terminal, the lines of its
-/// status line, and the size of a cell in pixels.
+/// What the size of a window needs from a client: the size of its terminal (less the columns of
+/// the sidebar), the lines of its status line, and the size of a cell in pixels.
 struct ClientSize {
     sx: u32,
     sy: u32,
@@ -67,7 +67,7 @@ struct ClientSize {
 fn client_size(c: ClientId) -> Option<ClientSize> {
     with_state(|st| {
         st.clients.with_any(c, |c| ClientSize {
-            sx: c.tty.sx,
+            sx: c.tty.sx - sidebar_width(c),
             sy: c.tty.sy,
             xpixel: c.tty.xpixel,
             ypixel: c.tty.ypixel,

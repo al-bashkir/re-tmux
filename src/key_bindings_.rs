@@ -641,7 +641,7 @@ fn key_bindings_init_done() {
 
 pub fn key_bindings_init() {
     #[rustfmt::skip]
-    static DEFAULTS: [&str; 308] = [
+    static DEFAULTS: [&str; 309] = [
         // Prefix keys.
         "bind -N 'Send the prefix key' C-b { send-prefix }",
         "bind -N 'Rotate through the panes' C-o { rotate-window }",
@@ -683,6 +683,7 @@ pub fn key_bindings_init() {
         "bind -N 'Change the pane title' T { command-prompt -I'#T' { select-pane -T '%%' } }",
         "bind -N 'Enter copy mode' [ { copy-mode }",
         "bind -N 'Paste the most recent paste buffer' ] { paste-buffer -p }",
+        "bind -N 'Show or hide the agents sidebar' a { toggle-agents }",
         "bind -N 'Create a new window' c { new-window }",
         "bind -N 'Detach the current client' d { detach-client }",
         "bind -N 'Search for a pane' f { command-prompt { find-window -Z -- '%%' } }",

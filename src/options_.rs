@@ -1298,6 +1298,15 @@ pub unsafe fn options_get_string_(oo: *const options, name: &str) -> *const u8 {
     unsafe { (*oo).string_ptr(name) }
 }
 
+/// The value of the user option `name` (it starts with @) in `oo` or a parent, None if it is not
+/// set.
+pub fn options_get_user<'a>(oo: &'a options, name: &str) -> Option<&'a [u8]> {
+    match &oo.find(name)?.value {
+        OptionsValue::String(string) => Some(string.to_bytes()),
+        _ => None,
+    }
+}
+
 /// The command option `name` (adapter for old callers; see `options::command`).
 ///
 /// # Safety

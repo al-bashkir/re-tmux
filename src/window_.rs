@@ -2633,6 +2633,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         wait_item: null_mut(),
         editor: null_mut(),
         output_generation: 0,
+        agent_checked: 0,
         last_output_time: 0,
         last_prompt_time: 0,
         cmd_start_time: 0,

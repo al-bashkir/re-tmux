@@ -2268,6 +2268,46 @@ pub unsafe fn format_cb_pane_active(ft: *mut format_tree) -> format_table_type {
     }
 }
 
+/// Callback for `pane_agent_session` (retmux only): the session ID that the agent of the pane
+/// reported, empty when there is none.
+pub unsafe fn format_cb_pane_agent_session(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return agent_session(PaneId((*(*ft).wp).id))
+                .map_or_else(String::new, |(_, id)| {
+                    String::from_utf8_lossy(&id).into_owned()
+                })
+                .into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `pane_agent_state` (retmux only): empty when the pane is not an agent.
+pub unsafe fn format_cb_pane_agent_state(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).wp.is_null() {
+            return agent_state(PaneId((*(*ft).wp).id))
+                .map_or("", AgentState::as_str)
+                .into();
+        }
+        format_table_type::None
+    }
+}
+
+/// Callback for `window_agent_state` (retmux only): the most urgent state of the agents of the
+/// window, empty when it has no agent.
+pub unsafe fn format_cb_window_agent_state(ft: *mut format_tree) -> format_table_type {
+    unsafe {
+        if !(*ft).w.is_null() {
+            return window_agent_state((*ft).w)
+                .map_or("", AgentState::as_str)
+                .into();
+        }
+        format_table_type::None
+    }
+}
+
 /// Callback for `pane_at_left`.
 pub unsafe fn format_cb_pane_at_left(ft: *mut format_tree) -> format_table_type {
     unsafe {
@@ -3812,6 +3852,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("next_session_id", format_cb_next_session_id),
     format_table_entry::new("origin_flag", format_cb_origin_flag),
     format_table_entry::new("pane_active", format_cb_pane_active),
+    format_table_entry::new("pane_agent_session", format_cb_pane_agent_session),
+    format_table_entry::new("pane_agent_state", format_cb_pane_agent_state),
     format_table_entry::new("pane_at_bottom", format_cb_pane_at_bottom),
     format_table_entry::new("pane_at_left", format_cb_pane_at_left),
     format_table_entry::new("pane_at_right", format_cb_pane_at_right),
@@ -3934,6 +3976,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     ),
     format_table_entry::new("window_activity", format_cb_window_activity),
     format_table_entry::new("window_activity_flag", format_cb_window_activity_flag),
+    format_table_entry::new("window_agent_state", format_cb_window_agent_state),
     format_table_entry::new("window_bell_flag", format_cb_window_bell_flag),
     format_table_entry::new("window_bigger", format_cb_window_bigger),
     format_table_entry::new("window_cell_height", format_cb_window_cell_height),

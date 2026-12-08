@@ -138,6 +138,7 @@ pub fn events_fire(name: impl ByteName, mut ep: event_payload) {
     assert_no_scope("events_fire");
     let generation = with_state(|st| st.events.generation.get());
 
+    persist_event(name);
     event_payload_set_string(&mut ep, "event", name);
 
     if log_get_level() != 0 {

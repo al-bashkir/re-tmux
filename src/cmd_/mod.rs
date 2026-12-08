@@ -52,6 +52,7 @@ pub mod cmd_lock_server;
 pub mod cmd_move_window;
 pub mod cmd_new_session;
 pub mod cmd_new_window;
+pub mod cmd_next_agent;
 pub mod cmd_paste_buffer;
 pub mod cmd_pipe_pane;
 pub mod cmd_queue;
@@ -70,6 +71,7 @@ pub mod cmd_select_pane;
 pub mod cmd_select_window;
 pub mod cmd_send_keys;
 pub mod cmd_server_access;
+pub mod cmd_set_agent_state;
 pub mod cmd_set_buffer;
 pub mod cmd_set_environment;
 pub mod cmd_set_option;
@@ -82,6 +84,7 @@ pub mod cmd_split_window;
 pub mod cmd_swap_pane;
 pub mod cmd_swap_window;
 pub mod cmd_switch_client;
+pub mod cmd_toggle_agents;
 pub mod cmd_unbind_key;
 pub mod cmd_wait_for;
 
@@ -123,6 +126,8 @@ use cmd_move_window::CMD_MOVE_WINDOW_ENTRY;
 use cmd_new_session::CMD_HAS_SESSION_ENTRY;
 use cmd_new_session::CMD_NEW_SESSION_ENTRY;
 use cmd_new_window::CMD_NEW_WINDOW_ENTRY;
+use cmd_next_agent::CMD_NEXT_AGENT_ENTRY;
+use cmd_next_agent::CMD_PREVIOUS_AGENT_ENTRY;
 use cmd_paste_buffer::CMD_PASTE_BUFFER_ENTRY;
 use cmd_pipe_pane::CMD_PIPE_PANE_ENTRY;
 use cmd_refresh_client::CMD_REFRESH_CLIENT_ENTRY;
@@ -148,6 +153,7 @@ use cmd_select_window::CMD_SELECT_WINDOW_ENTRY;
 use cmd_send_keys::CMD_SEND_KEYS_ENTRY;
 use cmd_send_keys::CMD_SEND_PREFIX_ENTRY;
 use cmd_server_access::CMD_SERVER_ACCESS_ENTRY;
+use cmd_set_agent_state::CMD_SET_AGENT_STATE_ENTRY;
 use cmd_set_buffer::CMD_DELETE_BUFFER_ENTRY;
 use cmd_set_buffer::CMD_SET_BUFFER_ENTRY;
 use cmd_set_environment::CMD_SET_ENVIRONMENT_ENTRY;
@@ -165,10 +171,11 @@ use cmd_split_window::{CMD_NEW_PANE_ENTRY, CMD_SPLIT_WINDOW_ENTRY};
 use cmd_swap_pane::CMD_SWAP_PANE_ENTRY;
 use cmd_swap_window::CMD_SWAP_WINDOW_ENTRY;
 use cmd_switch_client::CMD_SWITCH_CLIENT_ENTRY;
+use cmd_toggle_agents::CMD_TOGGLE_AGENTS_ENTRY;
 use cmd_unbind_key::CMD_UNBIND_KEY_ENTRY;
 use cmd_wait_for::CMD_WAIT_FOR_ENTRY;
 
-pub static CMD_TABLE: [&cmd_entry; 92] = [
+pub static CMD_TABLE: [&cmd_entry; 96] = [
     &CMD_ATTACH_SESSION_ENTRY,
     &CMD_BIND_KEY_ENTRY,
     &CMD_BREAK_PANE_ENTRY,
@@ -216,10 +223,12 @@ pub static CMD_TABLE: [&cmd_entry; 92] = [
     &CMD_NEW_PANE_ENTRY,
     &CMD_NEW_SESSION_ENTRY,
     &CMD_NEW_WINDOW_ENTRY,
+    &CMD_NEXT_AGENT_ENTRY,
     &CMD_NEXT_LAYOUT_ENTRY,
     &CMD_NEXT_WINDOW_ENTRY,
     &CMD_PASTE_BUFFER_ENTRY,
     &CMD_PIPE_PANE_ENTRY,
+    &CMD_PREVIOUS_AGENT_ENTRY,
     &CMD_PREVIOUS_LAYOUT_ENTRY,
     &CMD_PREVIOUS_WINDOW_ENTRY,
     &CMD_REFRESH_CLIENT_ENTRY,
@@ -238,6 +247,7 @@ pub static CMD_TABLE: [&cmd_entry; 92] = [
     &CMD_SEND_KEYS_ENTRY,
     &CMD_SEND_PREFIX_ENTRY,
     &CMD_SERVER_ACCESS_ENTRY,
+    &CMD_SET_AGENT_STATE_ENTRY,
     &CMD_SET_BUFFER_ENTRY,
     &CMD_SET_ENVIRONMENT_ENTRY,
     &CMD_SET_HOOK_ENTRY,
@@ -258,6 +268,7 @@ pub static CMD_TABLE: [&cmd_entry; 92] = [
     &CMD_SWAP_WINDOW_ENTRY,
     &CMD_SWITCH_CLIENT_ENTRY,
     &CMD_SWITCH_MODE_ENTRY,
+    &CMD_TOGGLE_AGENTS_ENTRY,
     &CMD_UNBIND_KEY_ENTRY,
     &CMD_UNLINK_WINDOW_ENTRY,
     &CMD_WAIT_FOR_ENTRY,
@@ -780,14 +791,17 @@ pub unsafe fn cmd_list_any_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool 
 
 /// The place of a mouse event in a pane that has the offsets `xoff` and `yoff` and the size `sx`
 /// and `sy`: the column and the line in the pane, or none if the event is not in the pane. The
-/// last event is the one before it (`last`).
+/// last event is the one before it (`last`). The window area starts after the sidebar; a drag that
+/// goes into it stays at the left edge.
 fn mouse_at_in(
     (xoff, yoff, sx, sy): (i32, i32, u32, u32),
     m: &mouse_event,
     last: bool,
 ) -> Option<(u32, u32)> {
     // C `u_int` sums, which wrap.
-    let x = if last { m.lx } else { m.x }.wrapping_add(m.ox);
+    let x = if last { m.lx } else { m.x }
+        .saturating_sub(m.sidebar)
+        .wrapping_add(m.ox);
     let mut y = if last { m.ly } else { m.y }.wrapping_add(m.oy);
     log_debug!(
         "{}: x={}, y={}{}",
@@ -1115,6 +1129,77 @@ mod test {
         assert_eq!(template_replace(b"%1", None, 1), b"");
     }
 
+    /// A pane at (xoff, yoff) of sx by sy cells, and a mouse event at (x, y) with the window
+    /// scrolled by (ox, oy) and `statuslines` status lines at the top (statusat 0).
+    fn mouse_in_pane(
+        pane: (i32, i32, u32, u32),
+        mouse: (u32, u32),
+        scroll: (u32, u32),
+        statuslines: u32,
+    ) -> Option<(u32, u32)> {
+        // SAFETY: an all-zero mouse event is valid; only the fields set here are read.
+        let mut m: mouse_event = unsafe { zeroed() };
+        (m.x, m.y, m.ox, m.oy) = (mouse.0, mouse.1, scroll.0, scroll.1);
+        (m.lx, m.ly) = (mouse.0 + 1, mouse.1 + 1);
+        m.statuslines = statuslines;
+        mouse_at_in(pane, &m, false)
+    }
+
+    #[test]
+    fn the_mouse_is_in_a_pane_or_outside_it() {
+        // The cell is counted from the corner of the pane.
+        assert_eq!(
+            mouse_in_pane((10, 5, 20, 8), (12, 7), (0, 0), 0),
+            Some((2, 2))
+        );
+        // The window scrolled: the offset is added.
+        assert_eq!(
+            mouse_in_pane((10, 5, 20, 8), (7, 2), (5, 5), 0),
+            Some((2, 2))
+        );
+        // A status line at the top takes rows.
+        assert_eq!(
+            mouse_in_pane((10, 5, 20, 8), (12, 8), (0, 0), 1),
+            Some((2, 2))
+        );
+        // The last cell is in; the next one is out.
+        assert_eq!(
+            mouse_in_pane((10, 5, 20, 8), (29, 12), (0, 0), 0),
+            Some((19, 7))
+        );
+        assert_eq!(mouse_in_pane((10, 5, 20, 8), (30, 12), (0, 0), 0), None);
+        assert_eq!(mouse_in_pane((10, 5, 20, 8), (29, 13), (0, 0), 0), None);
+        assert_eq!(mouse_in_pane((10, 5, 20, 8), (9, 5), (0, 0), 0), None);
+        assert_eq!(mouse_in_pane((10, 5, 20, 8), (10, 4), (0, 0), 0), None);
+        // A floating pane can start before the window.
+        assert_eq!(
+            mouse_in_pane((-3, 0, 10, 4), (0, 0), (0, 0), 0),
+            Some((3, 0))
+        );
+    }
+
+    #[test]
+    fn the_window_area_starts_after_the_sidebar() {
+        // SAFETY: as in mouse_in_pane.
+        let mut m: mouse_event = unsafe { zeroed() };
+        m.sidebar = 26;
+        (m.x, m.lx) = (26 + 12, 26 + 15);
+        assert_eq!(mouse_at_in((10, 0, 20, 5), &m, false), Some((2, 0)));
+        assert_eq!(mouse_at_in((10, 0, 20, 5), &m, true), Some((5, 0)));
+        // A drag that goes into the sidebar stays at the left edge of the window.
+        (m.x, m.lx) = (3, 3);
+        assert_eq!(mouse_at_in((0, 0, 20, 5), &m, false), Some((0, 0)));
+    }
+
+    #[test]
+    fn the_last_position_of_the_mouse_can_be_used() {
+        // SAFETY: as in mouse_in_pane.
+        let mut m: mouse_event = unsafe { zeroed() };
+        (m.x, m.y, m.lx, m.ly) = (1, 1, 3, 4);
+        assert_eq!(mouse_at_in((0, 0, 5, 5), &m, true), Some((3, 4)));
+        assert_eq!(mouse_at_in((0, 0, 5, 5), &m, false), Some((1, 1)));
+    }
+
     // <https://github.com/richardscollin/tmux-rs/issues/50>
     #[test]
     fn test_template_replace() {
@@ -1202,6 +1287,7 @@ mod test {
             key: 0,
             statusat,
             statuslines: 1,
+            sidebar: 0,
             x,
             y,
             b: 0,

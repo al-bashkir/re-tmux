@@ -98,6 +98,28 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let count = args.count();
     let value = |flag| args.flag_values(flag).last();
 
+    // A bare `retmux` (no flag, no argument, a client not attached yet), the first after a restore,
+    // attaches to the restored session as `-A -s NAME` does.
+    if let Some(c) = c
+        && with_state(|st| st.clients.with_any(c, client_session_id))
+            .flatten()
+            .is_none()
+        && count == 0
+        && args.flag_entries().next().is_none()
+        && let Some(target) = persist_take_restored_target()
+    {
+        return cmd_attach_session(
+            item,
+            Some(target.as_bytes()),
+            false,
+            false,
+            false,
+            None,
+            false,
+            None,
+        );
+    }
+
     if args.has(b't') && (count != 0 || args.has(b'n')) {
         cmdq_error_id!(item, "command or window name given with target");
         return cmd_retval::CMD_RETURN_ERROR;

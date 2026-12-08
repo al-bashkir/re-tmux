@@ -1152,8 +1152,10 @@ pub unsafe fn tty_window_offset1(
         let cy: u32;
 
         let lines: u32 = status_line_size(c);
+        // The window area: the terminal less the sidebar and the status lines.
+        let tsx = (*tty).sx - sidebar_width(&*c);
 
-        if (*tty).sx >= (*w).sx && (*tty).sy - lines >= (*w).sy {
+        if tsx >= (*w).sx && (*tty).sy - lines >= (*w).sy {
             *ox = 0;
             *oy = 0;
             *sx = (*w).sx;
@@ -1163,7 +1165,7 @@ pub unsafe fn tty_window_offset1(
             return 0;
         }
 
-        *sx = (*tty).sx;
+        *sx = tsx;
         *sy = (*tty).sy - lines;
 
         if (*c).pan_window.cast() == w {
@@ -1373,6 +1375,8 @@ pub unsafe fn tty_clamp_line(
             return false;
         }
         *ry = (*ctx).yoff + py - (*ctx).woy;
+        // The columns of the sidebar: xoff is a column of the terminal, rxoff one of the window.
+        let left = (*ctx).xoff.wrapping_sub((*ctx).rxoff);
 
         if xoff >= (*ctx).wox as i32 && xend <= (*ctx).wox + (*ctx).wsx {
             // All visible.
@@ -1382,18 +1386,18 @@ pub unsafe fn tty_clamp_line(
         } else if xoff < (*ctx).wox as i32 && xend > (*ctx).wox + (*ctx).wsx {
             // Both left and right not visible.
             *i = (*ctx).wox;
-            *x = 0;
+            *x = left;
             *rx = (*ctx).wsx;
         } else if xoff < (*ctx).wox as i32 {
             // Left not visible.
-            *i = (*ctx).wox - ((*ctx).xoff + px);
-            *x = 0;
+            *i = (*ctx).wox - ((*ctx).rxoff + px);
+            *x = left;
             *rx = nx - *i;
         } else {
             // Right not visible.
             *i = 0;
             *x = ((*ctx).xoff + px) - (*ctx).wox;
-            *rx = (*ctx).wsx - *x;
+            *rx = (*ctx).wsx - (*x - left);
         }
         if *rx > nx {
             panic!("tty_clamp_line: x too big, {} > {}", *rx, nx);
@@ -1523,6 +1527,9 @@ pub unsafe fn tty_clamp_area(
             return false;
         }
 
+        // The columns of the sidebar: xoff is a column of the terminal, rxoff one of the window.
+        let left = (*ctx).xoff.wrapping_sub((*ctx).rxoff);
+
         if xoff >= (*ctx).wox && xoff + nx <= (*ctx).wox + (*ctx).wsx {
             // All visible.
             *i = 0;
@@ -1531,18 +1538,18 @@ pub unsafe fn tty_clamp_area(
         } else if xoff < (*ctx).wox && xoff + nx > (*ctx).wox + (*ctx).wsx {
             // Both left and right not visible.
             *i = (*ctx).wox;
-            *x = 0;
+            *x = left;
             *rx = (*ctx).wsx;
         } else if xoff < (*ctx).wox {
             // Left not visible.
-            *i = (*ctx).wox - ((*ctx).xoff + px);
-            *x = 0;
+            *i = (*ctx).wox - ((*ctx).rxoff + px);
+            *x = left;
             *rx = nx - *i;
         } else {
             // Right not visible.
             *i = 0;
             *x = ((*ctx).xoff + px) - (*ctx).wox;
-            *rx = (*ctx).wsx - *x;
+            *rx = (*ctx).wsx - (*x - left);
         }
         if *rx > nx {
             panic!("tty_clamp_area: x too big, {} > {}", *rx, nx);
@@ -1845,6 +1852,8 @@ pub unsafe fn tty_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
         } else {
             (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         }
+
+        (*ttyctx).xoff = (*ttyctx).rxoff.wrapping_add(sidebar_width(&*c));
 
         (*ttyctx).yoff = (*wp).yoff as u32;
         (*ttyctx).ryoff = (*wp).yoff as u32;
@@ -2192,7 +2201,7 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
         tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
-        tty_margin_pane(tty, ctx);
+        tty_margin_pane(tty, &*ctx);
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).orupper);
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_RI) {
@@ -2229,7 +2238,7 @@ unsafe fn tty_cmd_linefeed(tty: *mut tty, ctx: *const tty_ctx) {
         tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
-        tty_margin_pane(tty, ctx);
+        tty_margin_pane(tty, &*ctx);
 
         // If we want to wrap a pane while using margins, the cursor needs to
         // be exactly on the right of the region. If the cursor is entirely off
@@ -2271,7 +2280,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
         tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
-        tty_margin_pane(tty, ctx);
+        tty_margin_pane(tty, &*ctx);
 
         if (*ctx).data.n() == 1 || !tty_term_has((*tty).term, tty_code_code::TTYC_INDN) {
             if !tty_use_margin(tty) {
@@ -2316,7 +2325,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
         tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
 
         tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
-        tty_margin_pane(tty, ctx);
+        tty_margin_pane(tty, &*ctx);
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).orupper);
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_RIN) {
@@ -2504,8 +2513,8 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
         if (*ctx)
             .flags
             .intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
-            && ((*ctx).xoff + (*ctx).ocx < (*ctx).wox
-                || (*ctx).xoff + (*ctx).ocx + n > (*ctx).wox + (*ctx).wsx)
+            && ((*ctx).rxoff + (*ctx).ocx < (*ctx).wox
+                || (*ctx).rxoff + (*ctx).ocx + n > (*ctx).wox + (*ctx).wsx)
         {
             if !(*ctx).flags.intersects(tty_ctx_flags::TTY_CTX_WRAPPED)
                 || !tty_full_width(tty, ctx)
@@ -2875,21 +2884,23 @@ pub unsafe fn tty_margin_off(tty: *mut tty) {
 }
 
 /// Set margin inside pane.
-pub unsafe fn tty_margin_pane(tty: *mut tty, ctx: *const tty_ctx) {
+pub unsafe fn tty_margin_pane(tty: *mut tty, ctx: &tty_ctx) {
     unsafe {
-        // The offsets are signed (a floating pane can be partly outside the window) and the
-        // margins stay inside the window.
-        let wsx = (*ctx).wsx as i32;
-        let l = ((*ctx).xoff.wrapping_sub((*ctx).wox) as i32).clamp(0, wsx);
-        let r = ((*ctx)
-            .xoff
-            .wrapping_add((*ctx).sx)
-            .wrapping_sub(1)
-            .wrapping_sub((*ctx).wox) as i32)
-            .clamp(0, wsx);
-
-        tty_margin(tty, l as u32, r as u32);
+        let left = ctx.xoff.wrapping_sub(ctx.rxoff);
+        let (l, r) = pane_margin(left, ctx.rxoff, ctx.sx, ctx.wox, ctx.wsx);
+        tty_margin(tty, l, r);
     }
+}
+
+/// The left and right margin of a pane that is `sx` wide at column `rxoff` of a window that is
+/// `wsx` wide and drawn from column `wox`, on a terminal that has `left` columns (the sidebar)
+/// before the window. The offsets are signed (a floating pane can be partly outside the window)
+/// and the margins stay inside the window.
+fn pane_margin(left: u32, rxoff: u32, sx: u32, wox: u32, wsx: u32) -> (u32, u32) {
+    let wsx = wsx as i32;
+    let l = (rxoff.wrapping_sub(wox) as i32).clamp(0, wsx);
+    let r = (rxoff.wrapping_add(sx).wrapping_sub(1).wrapping_sub(wox) as i32).clamp(0, wsx);
+    (l as u32 + left, r as u32 + left)
 }
 
 // Set margin at absolute position.
@@ -3910,5 +3921,24 @@ mod tests {
     #[test]
     fn a_bright_aixterm_colour_is_kept_for_another_bright_aixterm_colour() {
         assert!(bright_kept_by_fg_change(91, 92));
+    }
+
+    #[test]
+    fn the_pane_margin_stays_inside_the_window() {
+        assert_eq!(pane_margin(0, 0, 10, 0, 80), (0, 9));
+        assert_eq!(pane_margin(0, 11, 10, 5, 80), (6, 15));
+        // A floating pane partly left of the window and one partly right of it.
+        assert_eq!(pane_margin(0, 0u32.wrapping_sub(3), 10, 0, 80), (0, 6));
+        assert_eq!(pane_margin(0, 75, 20, 0, 80), (75, 80));
+        assert_eq!(pane_margin(0, 0u32.wrapping_sub(30), 10, 0, 80), (0, 0));
+    }
+
+    #[test]
+    fn the_pane_margin_starts_after_the_sidebar() {
+        // The margins are terminal columns: the window area begins at column 26, and the right
+        // margin of a pane at the right edge of the window is not cut.
+        assert_eq!(pane_margin(26, 0, 27, 0, 54), (26, 52));
+        assert_eq!(pane_margin(26, 28, 26, 0, 54), (54, 79));
+        assert_eq!(pane_margin(26, 0, 54, 0, 54), (26, 79));
     }
 }

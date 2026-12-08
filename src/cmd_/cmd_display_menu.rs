@@ -95,6 +95,8 @@ struct PlaceView {
     ox: u32,
     oy: u32,
     osy: u32,
+    /// The columns of the sidebar: the window area starts after them (`sidebar_width`).
+    sidebar: u32,
     /// The line of the screen where the status lines start (`status_at_line`): -1 if there is none.
     status_at: i32,
     /// The number of status lines.
@@ -176,6 +178,7 @@ fn place_view(tc: ClientId, target: &cmd_find_state) -> Option<PlaceView> {
             ox,
             oy,
             osy,
+            sidebar: sidebar_width(&*c),
             status_at: status_at_line(c),
             lines,
             position: (!s.is_null())
@@ -361,9 +364,12 @@ fn cmd_display_menu_get_popup_pos(
     );
     ft.add(
         "popup_pane_left",
-        (view.wp_xoff as u32).wrapping_sub(view.ox),
+        (view.wp_xoff as u32)
+            .wrapping_sub(view.ox)
+            .wrapping_add(view.sidebar),
     );
-    n = i64::from(view.wp_xoff) + i64::from(view.wp_sx) - i64::from(view.ox) - i64::from(w);
+    n = i64::from(view.wp_xoff) + i64::from(view.wp_sx) - i64::from(view.ox) - i64::from(w)
+        + i64::from(view.sidebar);
     ft.add("popup_pane_right", n.max(0));
 
     // Expand horizontal position.
@@ -440,7 +446,8 @@ fn cmd_display_menu_get_menu_pos(
 
     let mut ft = FormatTree::from_target(item);
     if m.valid {
-        mouse_x = i64::from(m.x.wrapping_add(ox));
+        // The menu is in the window: its columns start after the sidebar.
+        mouse_x = i64::from(m.x.saturating_sub(m.sidebar).wrapping_add(ox));
         if m.statusat == 0 {
             if m.y >= m.statuslines {
                 mouse_y = i64::from(m.y.wrapping_sub(m.statuslines).wrapping_add(oy));
@@ -464,7 +471,10 @@ fn cmd_display_menu_get_menu_pos(
     let position = view.position_of();
     if view.status_at != -1 && view.lines != 0 {
         if let Some((_, start)) = view.window_range {
-            ft.add("popup_window_status_line_x", start.wrapping_add(ox));
+            ft.add(
+                "popup_window_status_line_x",
+                start.saturating_sub(view.sidebar).wrapping_add(ox),
+            );
             if position == 0 {
                 ft.add("popup_window_status_line_y", h);
             } else {

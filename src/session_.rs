@@ -1077,6 +1077,7 @@ pub fn session_renumber_windows(s: SessionId) {
         // The entry goes, also if the winlink is not in the table.
         old_wins.remove(&idx);
     }
+    persist_dirty();
 }
 
 /// The panes of the windows of a session, window by window in the order of the winlinks. The list

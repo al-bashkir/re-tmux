@@ -38,6 +38,10 @@ pub static CFG_QUIET: AtomicBool = AtomicBool::new(true);
 
 pub static CFG_FILES: Mutex<Vec<CString>> = Mutex::new(Vec::new());
 
+/// The retmux-only configuration files, read after `CFG_FILES`. They are not in
+/// `#{config_files}`, so that format gives what tmux 3.8 gives.
+pub static RETMUX_CFG_FILES: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+
 /// A load that gave an error: its cause is in the list of the causes.
 #[derive(Debug)]
 pub struct CfgLoadFailed;
@@ -49,6 +53,9 @@ fn cfg_done() -> cmd_retval {
     CFG_FINISHED.store(true, atomic::Ordering::Release);
 
     cfg_show_causes_id(None);
+
+    // Before the command of the first client: it finds the restored sessions.
+    persist_restore();
 
     if let Some(item) = CFG_ITEM.get() {
         cmdq_continue_id(item);
@@ -91,7 +98,8 @@ pub fn start_cfg() {
         cmd_parse_input_flags::empty()
     };
 
-    let files = CFG_FILES.lock().unwrap().clone();
+    let mut files = CFG_FILES.lock().unwrap().clone();
+    files.extend(RETMUX_CFG_FILES.lock().unwrap().iter().cloned());
     for file in &files {
         let _ = load_cfg(file.to_bytes(), c, None, None, flags);
     }

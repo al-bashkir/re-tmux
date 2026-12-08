@@ -35,10 +35,29 @@ fn main() {
     }
 
     if is_static_linking() {
+        // rustc looks for a static library only in the -L paths, not in the default paths of
+        // the linker (/usr/lib/<multiarch> on Debian): give it the directory of pkg-config.
+        #[cfg(not(target_os = "macos"))]
+        if let Some(dir) = pkg_config_libdir("libevent_core") {
+            println!("cargo::rustc-link-search=native={dir}");
+        }
         println!("cargo::rustc-link-lib=static=event_core");
     } else {
         println!("cargo::rustc-link-lib=event_core");
     }
+}
+
+/// The library directory of the pkg-config package `package`; None without pkg-config or the
+/// package.
+#[cfg(not(target_os = "macos"))]
+fn pkg_config_libdir(package: &str) -> Option<String> {
+    println!("cargo::rerun-if-env-changed=PKG_CONFIG_PATH");
+    let output = std::process::Command::new("pkg-config")
+        .args(["--variable=libdir", package])
+        .output()
+        .ok()?;
+    let dir = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (output.status.success() && !dir.is_empty()).then_some(dir)
 }
 
 /// determine how external c libraries should be linked

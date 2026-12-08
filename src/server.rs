@@ -241,6 +241,7 @@ unsafe extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mu
         let t = get_timer();
 
         format_tidy_jobs();
+        plugin_tidy(std::time::Instant::now());
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -337,6 +338,9 @@ pub unsafe fn server_start(
         key_bindings_init();
         control_build_events();
         hooks_build_events();
+        agents_init();
+        persist_init();
+        bar_init();
         let mut started: timeval = zeroed();
         gettimeofday(&raw mut started, null_mut());
         set_start_time(started);
@@ -437,6 +441,9 @@ pub unsafe fn server_loop() -> i32 {
         if job_still_running() {
             return 0;
         }
+
+        // The last session is closed (no signal): the saved state must not bring it back.
+        persist_exit_empty();
 
         1
     }
@@ -579,6 +586,8 @@ unsafe fn server_signal(sig: i32) {
         log_debug!("{}: {}", "server_signal", _s(strsignal(sig).cast::<u8>()));
         match sig {
             libc::SIGINT | libc::SIGTERM => {
+                // First: the sessions that server_send_exit closes must not be saved as closed.
+                persist_stop();
                 SERVER_EXIT = 1;
                 server_send_exit();
             }

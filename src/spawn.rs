@@ -150,6 +150,26 @@ fn spawn_fire_pane_created(g: &Spawn, wp: PaneId) {
     events_fire("pane-created", ep);
 }
 
+/// Make a window of the context, which has no item (adapter for the restore of the saved
+/// sessions, which has no command). It gives the winlink, or null with the error text in `cause`.
+///
+/// # Safety
+/// `sc` points to a valid context (see `Spawn::read`) with an empty or valid name, and `cause`
+/// points to a place for the error text.
+pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut winlink {
+    // SAFETY: as the caller says.
+    let mut g = unsafe { Spawn::read(sc) };
+    // SAFETY: as the caller says.
+    match unsafe { spawn_window_graph(sc, &mut g) } {
+        Ok(wl) => winlink_ptr(wl),
+        Err(text) => {
+            // SAFETY: as the caller says.
+            unsafe { *cause = format_nul!("{}", text) };
+            null_mut()
+        }
+    }
+}
+
 /// What a command gives to make a window, or to respawn the first pane of one (`wl` and the
 /// `SPAWN_RESPAWN` flag).
 pub struct WindowSpec<'a> {
