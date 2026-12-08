@@ -336,17 +336,6 @@ pub unsafe fn cmdq_get_event(item: *mut cmdq_item) -> *mut key_event {
     state.event.as_ptr()
 }
 
-/// The current state of the state of an item. The items of a group share the state, so a command
-/// that sets it changes it for the later commands of the group, as in C.
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_get_current(item: *mut cmdq_item) -> *mut cmd_find_state {
-    // SAFETY: as the caller says.
-    let state: &cmdq_state = unsafe { &(*item).state };
-    state.current.as_ptr()
-}
-
 /// The flags of the state of an item.
 ///
 /// # Safety
@@ -391,8 +380,8 @@ pub fn cmdq_get_current_id(item: CmdqItemId) -> cmd_find_state {
     with_item(item, |item| item.state.current.get()).unwrap_or(cmd_find_state::EMPTY)
 }
 
-/// Set the current state of the state of an item (C writes the state that `cmdq_get_current`
-/// gives). An item that is gone changes nothing.
+/// Set the current state of the state of an item (C writes the state in place). An item that is
+/// gone changes nothing.
 pub fn cmdq_set_current_id(item: CmdqItemId, current: cmd_find_state) {
     with_item(item, |item| item.state.current.set(current));
 }
@@ -1718,10 +1707,13 @@ mod tests {
         let two = cmdq_new_item("two", cmdq_type::CMDQ_CALLBACK, 0, Rc::clone(&shared));
         // SAFETY: the items are valid, and nothing else uses the state at the same time.
         unsafe {
-            (*cmdq_get_current(one.as_ptr())).idx = 7;
-            assert_eq!((*cmdq_get_current(two.as_ptr())).idx, 7);
-            cmdq_remove_id(cmdq_item_id_of(one.as_ptr()));
-            cmdq_remove_id(cmdq_item_id_of(two.as_ptr()));
+            let (one_id, two_id) = (cmdq_item_id_of(one.as_ptr()), cmdq_item_id_of(two.as_ptr()));
+            let mut current = cmd_find_state::EMPTY;
+            current.idx = 7;
+            cmdq_set_current_id(one_id, current);
+            assert_eq!(cmdq_get_current_id(two_id).idx, 7);
+            cmdq_remove_id(one_id);
+            cmdq_remove_id(two_id);
         }
         assert_eq!(Rc::strong_count(&shared), 1);
 

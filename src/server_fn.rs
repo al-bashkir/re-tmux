@@ -411,6 +411,22 @@ pub fn server_client_reset_key_table_id(c: ClientId) {
     }
 }
 
+/// Make a table the key table of a client: the client takes a reference to the new table and gives
+/// up the one of the old table (adapter for the client code).
+pub fn server_client_replace_key_table_id(c: ClientId, table: KeyTableId) {
+    let (c, table) = (client_ptr_any(c), key_table_ptr(table));
+    if c.is_null() || table.is_null() {
+        return;
+    }
+    // SAFETY: the pointers are the ones of a client and a table that are in their tables. The
+    // client holds a reference of its table, which it gives up after it took the new one.
+    unsafe {
+        key_bindings_ref_table(table);
+        key_bindings_unref_table((*c).keytable);
+        (*c).keytable = table;
+    }
+}
+
 /// Detach a client (adapter for the client code).
 pub fn server_client_detach_id(c: ClientId, msgtype: msgtype) {
     let c = client_ptr_any(c);

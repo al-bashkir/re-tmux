@@ -11,7 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::libc::strcspn;
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_SWITCH_CLIENT_ENTRY: cmd_entry = cmd_entry {
@@ -22,129 +23,133 @@ pub static CMD_SWITCH_CLIENT_ENTRY: cmd_entry = cmd_entry {
     usage: "[-ElnprZ] [-c target-client] [-t target-session] [-T key-table] [-O order]",
 
     flags: cmd_flag::CMD_READONLY.union(cmd_flag::CMD_CLIENT_CFLAG),
-    exec: CmdExec::Raw(cmd_switch_client_exec),
+    exec: CmdExec::Safe(cmd_switch_client_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_switch_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let current = cmdq_get_current(item);
-        let mut target = cmd_find_state::default();
-        let tflag = args_get_(args, 't');
-        let tc = cmdq_get_target_client(item);
+fn cmd_switch_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let tflag = args.flag_values(b't').last().and_then(args_value::as_bytes);
+    let Some(tc) = cmdq_get_target_client_id(item) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        let type_: cmd_find_type;
-        let flags: cmd_find_flags;
-        if !tflag.is_null()
-            && (*tflag.add(strcspn(tflag, c!(":.%"))) != b'\0' || streq_(tflag, "="))
-        {
-            type_ = cmd_find_type::CMD_FIND_PANE;
-            flags = cmd_find_flags::empty();
+    let (type_, flags) =
+        if tflag.is_some_and(|tflag| tflag.iter().any(|b| b":.%".contains(b)) || tflag == b"=") {
+            (cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty())
         } else {
-            type_ = cmd_find_type::CMD_FIND_SESSION;
-            flags = cmd_find_flags::CMD_FIND_PREFER_UNATTACHED;
-        }
-        if cmd_find_target(&raw mut target, item, cstr_bytes(tflag), type_, flags) != 0 {
+            (
+                cmd_find_type::CMD_FIND_SESSION,
+                cmd_find_flags::CMD_FIND_PREFER_UNATTACHED,
+            )
+        };
+    let mut target = cmd_find_state::default();
+    if target.find_target(item, tflag, type_, flags) != 0 {
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    let mut s = target.s;
+    let (wl, wp) = (target.wl, target.wp);
+
+    if args.has(b'r') {
+        // A client of another user that is read-only must not make itself or another client
+        // read-write. (C reads the issuing client without a check for NULL.)
+        let c = cmdq_get_client_id(item);
+        let readonly = client_flags_and_session(tc)
+            .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY));
+        if readonly && c.is_some_and(server_client_is_other_user_id) {
+            cmdq_error_id!(item, "client is read-only");
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        let mut s = target.s_ptr();
-        let wl = target.wl_ptr();
-        let wp = target.wp_ptr();
+        with_state(|st| {
+            st.clients.with_mut_any(tc, |tc| {
+                if tc.flags.intersects(client_flag::READONLY) {
+                    tc.flags &= !(client_flag::READONLY | client_flag::IGNORESIZE);
+                } else {
+                    tc.flags |= client_flag::READONLY | client_flag::IGNORESIZE;
+                }
+            });
+        });
+    }
 
-        if args_has(args, 'r') {
-            // A client of another user that is read-only must not make itself or another client
-            // read-write. (C reads the issuing client without a check for NULL.)
-            let c = cmdq_get_client(item);
-            if (*tc).flags.intersects(client_flag::READONLY)
-                && !c.is_null()
-                && proc_get_peer_uid((*c).peer) != libc::getuid()
-            {
-                cmdq_error!(item, "client is read-only");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            if (*tc).flags.intersects(client_flag::READONLY) {
-                (*tc).flags &= !(client_flag::READONLY | client_flag::IGNORESIZE);
-            } else {
-                (*tc).flags |= client_flag::READONLY | client_flag::IGNORESIZE;
-            }
-        }
-
-        let tablename = args_get_(args, 'T');
-        if !tablename.is_null() {
-            let table = key_bindings_get_table(tablename, false);
-            if table.is_null() {
-                cmdq_error!(item, "table {} doesn't exist", _s(tablename));
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            key_bindings_ref_table(table);
-            key_bindings_unref_table((*tc).keytable);
-            (*tc).keytable = table;
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
+    if let Some(tablename) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
+        let Some(table) = key_tables_get(tablename, false) else {
+            cmdq_error_id!(item, "table {} doesn't exist", _b(tablename));
             return cmd_retval::CMD_RETURN_ERROR;
         };
-
-        if args_has(args, 'n') {
-            s = session_next_session((*tc).session, &sort_crit);
-            if s.is_null() {
-                cmdq_error!(item, "can't find next session");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        } else if args_has(args, 'p') {
-            s = session_previous_session((*tc).session, &sort_crit);
-            if s.is_null() {
-                cmdq_error!(item, "can't find previous session");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        } else if args_has(args, 'l') {
-            if !(*tc).last_session.is_null() && session_alive((*tc).last_session) {
-                s = (*tc).last_session;
-            } else {
-                s = null_mut();
-            }
-            if s.is_null() {
-                cmdq_error!(item, "can't find last session");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        } else {
-            if cmdq_get_client(item).is_null() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            if !wl.is_null() && !wp.is_null() && wp != (*(*wl).window).active {
-                let w = (*wl).window;
-                let visible = if !(*w).modal.is_null() && wp != (*w).modal {
-                    true
-                } else {
-                    window_pane_is_visible(wp)
-                };
-                if !visible && window_push_zoom(w, false, args_has(args, 'Z')) {
-                    server_redraw_window(w);
-                }
-                window_redraw_active_switch(w, wp);
-                window_set_active_pane(w, wp, 1);
-                if !visible && window_pop_zoom(w) {
-                    server_redraw_window(w);
-                }
-            }
-            if !wl.is_null() {
-                session_set_current(s, wl);
-                cmd_find_from_session(current, s, cmd_find_flags::empty());
-            }
-        }
-
-        if !args_has(args, 'E') {
-            environ_update((*s).options_ptr(), (*tc).environ, (*s).environ);
-        }
-
-        server_client_set_session(tc, s);
-        if !cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {
-            server_client_set_key_table(tc, null_mut());
-        }
-
-        cmd_retval::CMD_RETURN_NORMAL
+        server_client_replace_key_table_id(tc, table);
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    let Some(sort_crit) = sort_criteria_of_args_checked(args, item) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let (session, last_session) = with_state(|st| {
+        st.clients
+            .with_any(tc, |c| (client_session_id(c), client_last_session_id(c)))
+    })
+    .unwrap_or_default();
+
+    if args.has(b'n') {
+        s = session.and_then(|session| session_next_session_id(session, &sort_crit));
+        if s.is_none() {
+            cmdq_error_id!(item, "can't find next session");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    } else if args.has(b'p') {
+        s = session.and_then(|session| session_previous_session_id(session, &sort_crit));
+        if s.is_none() {
+            cmdq_error_id!(item, "can't find previous session");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    } else if args.has(b'l') {
+        s = last_session.filter(|&last| !session_ptr(last).is_null());
+        if s.is_none() {
+            cmdq_error_id!(item, "can't find last session");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    } else {
+        if cmdq_get_client_id(item).is_none() {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        if let (Some(wl), Some(wp)) = (wl, wp)
+            && let Some(w) = winlink_window(wl)
+            && Some(wp) != window_active_id(w)
+        {
+            let visible = if window_modal_id(w).is_some_and(|modal| wp != modal) {
+                true
+            } else {
+                window_pane_is_visible_id(wp)
+            };
+            if !visible && window_push_zoom_id(w, false, args.has(b'Z')) {
+                server_redraw_window_id(w);
+            }
+            window_redraw_active_switch_id(w, wp);
+            window_set_active_pane_id(w, wp, true);
+            if !visible && window_pop_zoom_id(w) {
+                server_redraw_window_id(w);
+            }
+        }
+        if let (Some(s), Some(wl)) = (s, wl) {
+            session_set_current_id(s, Some(wl));
+            cmdq_set_current_id(
+                item,
+                cmd_find_state::from_session(s, cmd_find_flags::empty()),
+            );
+        }
+    }
+
+    let Some(s) = s else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    if !args.has(b'E') {
+        environ_update_session_id(tc, s);
+    }
+
+    server_client_set_session_id(tc, Some(s));
+    if !cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {
+        server_client_reset_key_table_id(tc);
+    }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

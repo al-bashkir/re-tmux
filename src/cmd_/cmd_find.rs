@@ -1489,22 +1489,6 @@ impl cmd_find_state {
     }
 }
 
-/// Find the target of a command (adapter for old code that has a pointer to the state).
-///
-/// # Safety
-/// `fs` points to a valid state that is not the current state of `item`, and `item` to a valid
-/// queue item.
-pub unsafe fn cmd_find_target(
-    fs: *mut cmd_find_state,
-    item: *mut cmdq_item,
-    target: Option<&[u8]>,
-    type_: cmd_find_type,
-    flags: cmd_find_flags,
-) -> i32 {
-    // SAFETY: as the caller says.
-    unsafe { (*fs).find_target(cmdq_item_id_of(item), target, type_, flags) }
-}
-
 /// The client of a command that has no target: the client of the item if it has a session, else
 /// the best client. No item (or an item that is gone) is the same as an item with no client.
 pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> Option<ClientId> {

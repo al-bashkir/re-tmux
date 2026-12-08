@@ -469,24 +469,6 @@ pub fn session_previous_session_id(s: SessionId, sort_crit: &sort_criteria) -> O
     session_in_order(s, sort_crit, false)
 }
 
-/// Find the next usable session in the sort order (adapter for the old callers that have
-/// pointers). A null or stale pointer has no next session.
-pub fn session_next_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
-    // SAFETY: the pointer is live (`session_alive` only compares it), so it is valid.
-    let id = session_alive(s).then(|| unsafe { session_id_of(s) });
-    id.and_then(|id| session_next_session_id(id, sort_crit))
-        .map_or(null_mut(), session_ptr)
-}
-
-/// Find the previous usable session in the sort order (adapter for the old callers that have
-/// pointers). A null or stale pointer has no previous session.
-pub fn session_previous_session(s: *mut session, sort_crit: &sort_criteria) -> *mut session {
-    // SAFETY: the pointer is live (`session_alive` only compares it), so it is valid.
-    let id = session_alive(s).then(|| unsafe { session_id_of(s) });
-    id.and_then(|id| session_previous_session_id(id, sort_crit))
-        .map_or(null_mut(), session_ptr)
-}
-
 /// Attach a window to a session at a window index (a negative index asks for the first free index
 /// from `!idx` on). The error is the text for the user.
 pub fn session_attach(s: SessionId, w: WindowId, idx: i32) -> Result<WinlinkId, Vec<u8>> {
