@@ -447,7 +447,7 @@ fn cmd_wait_for_unlock(item: CmdqItemId, name: &[u8]) -> cmd_retval {
         true
     });
     if !found {
-        cmdq_error_id!(item, "channel {} not locked", _b(name));
+        cmdq_error_bytes_id(item, &[b"channel ", name, b" not locked"].concat());
         return cmd_retval::CMD_RETURN_ERROR;
     }
     cmd_retval::CMD_RETURN_NORMAL
