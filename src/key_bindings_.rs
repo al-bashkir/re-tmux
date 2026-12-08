@@ -392,14 +392,38 @@ pub fn key_bindings_list(table: KeyTableId) -> Vec<*mut key_binding> {
     .unwrap_or_default()
 }
 
-/// Does any of the bindings repeat?
-///
-/// # Safety
-/// Every pointer in `l` points to a binding that is in a table.
-pub unsafe fn key_bindings_has_repeat(l: &[*mut key_binding]) -> bool {
-    // SAFETY: the bindings in the list are valid.
-    l.iter()
-        .any(|&bd| unsafe { (*bd).flags } & KEY_BINDING_REPEAT != 0)
+/// What list-keys shows of a key binding, copied out of the table.
+pub struct KeyBindingInfo {
+    pub key: key_code,
+    pub note: Option<Vec<u8>>,
+    pub table: Vec<u8>,
+    pub repeat: bool,
+    /// The commands as bind-key prints them (escaped, with no groups).
+    pub command: Vec<u8>,
+}
+
+/// The values of the binding of a key in a table, or none if there is no such binding.
+pub fn key_binding_info(table: KeyTableId, key: key_code) -> Option<KeyBindingInfo> {
+    let ptr = key_bindings_get(table, key);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: a binding in a table is valid until it is removed, and this reads it and the command
+    // list that it owns and calls no code that changes a table. The note and the name of the
+    // table are NUL-terminated strings, or null for a note that is not set.
+    unsafe {
+        let bd = &*ptr;
+        let command = bd.cmdlist.as_ref().map_or_else(Vec::new, |cmdlist| {
+            cmd_list_print(cmdlist, CMD_LIST_PRINT_ESCAPED | CMD_LIST_PRINT_NO_GROUPS)
+        });
+        Some(KeyBindingInfo {
+            key: bd.key,
+            note: cstr_bytes(bd.note).map(<[u8]>::to_vec),
+            table: cstr_bytes(bd.tablename).unwrap_or_default().to_vec(),
+            repeat: bd.flags & KEY_BINDING_REPEAT != 0,
+            command,
+        })
+    }
 }
 
 /// Take the binding of a key out of a table (not freed), or none.

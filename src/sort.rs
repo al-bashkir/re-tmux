@@ -756,34 +756,6 @@ pub fn sort_get_key_binding_ids_table(
     sort_key_binding_ids(key_binding_snaps(table), sort_crit)
 }
 
-/// The key bindings of all the tables, sorted (adapter for list-keys). The bindings are valid
-/// until one is removed.
-pub fn sort_get_key_bindings(sort_crit: &sort_criteria) -> Vec<*mut key_binding> {
-    sort_get_key_binding_ids(sort_crit)
-        .into_iter()
-        .map(|(table, key)| key_bindings_get(table, key))
-        .collect()
-}
-
-/// The key bindings of a table, sorted (adapter for list-keys). A null table has none.
-///
-/// # Safety
-/// `table` is null or a valid table, and its bindings are valid until one is removed.
-pub unsafe fn sort_get_key_bindings_table(
-    table: *mut key_table,
-    sort_crit: &sort_criteria,
-) -> Vec<*mut key_binding> {
-    if table.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the caller gives a valid table.
-    let table = unsafe { key_table_id_of(table) };
-    sort_get_key_binding_ids_table(table, sort_crit)
-        .into_iter()
-        .map(|(table, key)| key_bindings_get(table, key))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::ptr::without_provenance_mut;
@@ -1287,13 +1259,6 @@ mod tests {
         assert!(would_swap(SORT_NAME, &a, &c));
         assert!(!would_swap(SORT_INDEX, &a, &c));
         assert!(would_swap(SORT_ACTIVITY, &a, &winlink(2, "w", 2)));
-    }
-
-    #[test]
-    fn a_null_table_has_no_key_bindings() {
-        // SAFETY: a null table is allowed.
-        let l = unsafe { sort_get_key_bindings_table(null_mut(), &crit(SORT_NAME, false)) };
-        assert!(l.is_empty());
     }
 
     #[test]

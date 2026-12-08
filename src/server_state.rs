@@ -1181,6 +1181,11 @@ pub fn client_session_id(c: &client) -> Option<SessionId> {
     c.session_id.map(|n| SessionId((n.get() - 1) as u32))
 }
 
+/// The flags and the session of a client, or none if the client is not in the table.
+pub fn client_flags_and_session(c: ClientId) -> Option<(crate::client_flag, Option<SessionId>)> {
+    with_state(|st| st.clients.with_any(c, |c| (c.flags, client_session_id(c))))
+}
+
 /// Set the session of a client and the mirror of its ID (the only writer of `session`).
 ///
 /// # Safety
