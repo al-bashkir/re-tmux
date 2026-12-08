@@ -161,7 +161,7 @@ fn cmd_run_shell_print(data: &RunShell, msg: &[u8]) {
         }
     }
     // SAFETY: as above. The view mode is the first mode of the pane now.
-    unsafe { window_copy_add!(wp_ptr, 1, "{}", _b(msg)) };
+    unsafe { window_copy_add_bytes(wp_ptr, msg) };
 }
 
 /// The delay of -d as `strtod` reads it, or `None` if there is more text after the number.

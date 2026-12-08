@@ -627,7 +627,34 @@ pub(crate) use window_copy_add;
 
 pub unsafe fn window_copy_init_ctx_cb(_ctx: *mut screen_write_ctx, _ttyctx: *mut tty_ctx) {}
 
+/// The text that a line of the view mode of a pane adds: bytes for the input parser, or text to
+/// write as it is.
+enum WindowCopyAdd<'a> {
+    Parsed(Vec<u8>),
+    Plain(std::fmt::Arguments<'a>),
+}
+
 pub unsafe fn window_copy_vadd(wp: *mut window_pane, parse: i32, args: std::fmt::Arguments) {
+    let add = if parse != 0 {
+        WindowCopyAdd::Parsed(args.to_string().into_bytes())
+    } else {
+        WindowCopyAdd::Plain(args)
+    };
+    // SAFETY: as the caller says.
+    unsafe { window_copy_add_text(wp, add) }
+}
+
+/// Add a line of bytes to the view mode of a pane, through the input parser: the bytes that are
+/// not valid UTF-8 are not changed before the parser reads them.
+///
+/// # Safety
+/// `wp` is a valid pane whose first mode is the view mode.
+pub unsafe fn window_copy_add_bytes(wp: *mut window_pane, text: &[u8]) {
+    // SAFETY: as the caller says.
+    unsafe { window_copy_add_text(wp, WindowCopyAdd::Parsed(text.to_vec())) }
+}
+
+unsafe fn window_copy_add_text(wp: *mut window_pane, add: WindowCopyAdd) {
     unsafe {
         let wme: *mut window_mode_entry = tailq_first(&raw mut (*wp).modes);
         let data: *mut window_copy_mode_data = (*wme).data.cast();
@@ -649,19 +676,19 @@ pub unsafe fn window_copy_vadd(wp: *mut window_pane, parse: i32, args: std::fmt:
             (*data).backing_written = 1;
         }
         let old_cy = (*backing).cy;
-        if parse != 0 {
-            let mut text = args.to_string().into_bytes();
-            input_parse_screen(
+        match add {
+            WindowCopyAdd::Parsed(mut text) => input_parse_screen(
                 (*data).ictx,
                 backing,
                 Some(window_copy_init_ctx_cb),
                 data.cast(),
                 text.as_mut_ptr(),
                 text.len(),
-            );
-        } else {
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            screen_write_vnputs_(&raw mut backing_ctx, 0, &raw const gc, args);
+            ),
+            WindowCopyAdd::Plain(args) => {
+                memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+                screen_write_vnputs_(&raw mut backing_ctx, 0, &raw const gc, args);
+            }
         }
         screen_write_stop(&raw mut backing_ctx);
 
