@@ -11,6 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use std::rc::Rc;
+
 use crate::*;
 
 pub static CMD_CONFIRM_BEFORE_ENTRY: cmd_entry = cmd_entry {
@@ -21,15 +26,17 @@ pub static CMD_CONFIRM_BEFORE_ENTRY: cmd_entry = cmd_entry {
     usage: "[-by] [-c confirm-key] [-p prompt] [-t target-client] command",
 
     flags: cmd_flag::CMD_CLIENT_TFLAG,
-    exec: CmdExec::Raw(cmd_confirm_before_exec),
+    exec: CmdExec::Safe(cmd_confirm_before_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-#[derive(Default)]
-pub struct cmd_confirm_before_data {
-    item: *mut cmdq_item,
-    cmdlist: *mut cmd_list,
+/// What the prompt keeps for its callbacks. The prompt owns it until its free callback.
+struct cmd_confirm_before_data {
+    /// The item that waits for the answer (none with -b).
+    item: Option<CmdqItemId>,
+    /// The commands that the answer yes runs.
+    cmdlist: Rc<cmd_list>,
     confirm_key: u8,
     default_yes: bool,
 }
@@ -38,50 +45,70 @@ fn cmd_confirm_before_args_parse(_: &args, _: u32) -> args_parse_type {
     args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING
 }
 
-unsafe fn cmd_confirm_before_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let tc = cmdq_get_target_client(item);
-        let target = cmdq_get_target(item);
-        let wait = !args_has(args, 'b');
+fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let Some(tc) = cmdq_get_target_client_id(item) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let mut target = cmdq_get_target_id(item);
+    let wait = !args.has(b'b');
 
-        let mut cdata: Box<cmd_confirm_before_data> = Box::default();
-        cdata.cmdlist = args_make_commands_now(self_, item, 0, true);
-        if cdata.cmdlist.is_null() {
-            // free_(cdata);
+    // SAFETY: the command and the item are the ones that run (the function only reads the
+    // command); the list that it gives has one reference, which `Rc::from_raw` takes.
+    let cmdlist = unsafe {
+        args_make_commands_now(
+            std::ptr::from_ref(self_).cast_mut(),
+            cmdq_item_ptr(item),
+            0,
+            true,
+        )
+    };
+    if cmdlist.is_null() {
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    // SAFETY: as above: `cmdlist` is a list with one reference that nobody else owns.
+    let cmdlist = unsafe { Rc::from_raw(cmdlist.cast_const()) };
+
+    let confirm_key = match args.flag_values(b'c').last().and_then(args_value::as_bytes) {
+        Some(&[key]) if (32..127).contains(&key) => key,
+        Some(_) => {
+            cmdq_error_id!(item, "invalid confirm key");
             return cmd_retval::CMD_RETURN_ERROR;
         }
+        None => b'y',
+    };
 
-        if wait {
-            cdata.item = item;
+    let prompt = match args.flag_values(b'p').last().and_then(args_value::as_bytes) {
+        Some(prompt) => format!("{} ", _b(prompt)),
+        None => {
+            // tmux 3.8 reads a null pointer here when the command is empty (confirm-before ''),
+            // and the server stops: this does too, on purpose.
+            // SAFETY: `cmdlist` is a live list (this function holds a reference).
+            let first = unsafe { cmd_list_first(Rc::as_ptr(&cmdlist).cast_mut()).as_ref() }.expect(
+                "confirm-before with an empty command (tmux 3.8 reads a null pointer here)",
+            );
+            format!(
+                "Confirm '{}'? ({}/n) ",
+                first.entry.name, confirm_key as char
+            )
         }
+    };
+    let prompt = CString::new(prompt).unwrap_or_default();
 
-        cdata.default_yes = args_has(args, 'y');
-        let confirm_key = args_get(args, b'c');
-        if !confirm_key.is_null() {
-            if *confirm_key.add(1) == b'\0' && *confirm_key > 31 && *confirm_key < 127 {
-                cdata.confirm_key = *confirm_key as _;
-            } else {
-                cmdq_error!(item, "invalid confirm key");
-                cmd_list_free(cdata.cmdlist);
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        } else {
-            cdata.confirm_key = b'y';
-        }
-
-        let prompt = args_get(args, b'p');
-        let new_prompt = if !prompt.is_null() {
-            format_nul!("{} ", _s(prompt))
-        } else {
-            let cmd = cmd_get_entry(cmd_list_first(cdata.cmdlist)).name;
-            format_nul!("Confirm '{}'? ({}/n) ", cmd, cdata.confirm_key as char)
-        };
-
+    let cdata = Box::new(cmd_confirm_before_data {
+        item: wait.then_some(item),
+        cmdlist,
+        confirm_key,
+        default_yes: args.has(b'y'),
+    });
+    // SAFETY: `tc` is the pointer of the target client, which the table holds. The prompt copies
+    // the text and the target state; the data pointer goes to the callbacks, and the free
+    // callback gives it back.
+    unsafe {
         status_prompt_set(
-            tc,
-            target,
-            new_prompt,
+            client_ptr_any(tc),
+            &raw mut target,
+            prompt.as_ptr().cast(),
             null_mut(),
             cmd_confirm_before_callback,
             cmd_confirm_before_free,
@@ -89,13 +116,12 @@ unsafe fn cmd_confirm_before_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_
             prompt_flags::PROMPT_SINGLE,
             prompt_type::PROMPT_TYPE_COMMAND,
         );
-        free_(new_prompt);
-
-        if !wait {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        cmd_retval::CMD_RETURN_WAIT
     }
+
+    if !wait {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    cmd_retval::CMD_RETURN_WAIT
 }
 
 unsafe fn cmd_confirm_before_callback(
@@ -104,49 +130,66 @@ unsafe fn cmd_confirm_before_callback(
     s: *const u8,
     _key: prompt_key_result,
 ) -> prompt_result {
-    unsafe {
-        let item = (*cdata.as_ptr()).item;
-        let mut retcode: i32 = 1;
+    // SAFETY: the prompt gives the data that `cmd_confirm_before_exec` made, which stays until the
+    // free callback.
+    let cdata = unsafe { cdata.as_ref() };
+    // SAFETY: the prompt gives a live client.
+    let cid = unsafe { client_id_of(c) };
+    // SAFETY: `s` is null or a C string that the prompt owns for this call.
+    let answer = (!s.is_null()).then(|| unsafe { CStr::from_ptr(s.cast()) }.to_bytes());
+    let item = cdata.item;
+    let mut retcode: i32 = 1;
 
-        'out: {
-            if (*c).flags.intersects(client_flag::DEAD) {
-                break 'out;
-            }
-
-            if s.is_null() {
-                break 'out;
-            }
-            if *s != (*cdata.as_ptr()).confirm_key
-                && (*s != b'\r' || !(*cdata.as_ptr()).default_yes)
-            {
-                break 'out;
-            }
-            retcode = 0;
-
-            let new_item;
-            if item.is_null() {
-                new_item = cmdq_get_command((*cdata.as_ptr()).cmdlist, null_mut());
-                cmdq_append(c, new_item);
-            } else {
-                new_item = cmdq_get_command((*cdata.as_ptr()).cmdlist, cmdq_get_state(item));
-                cmdq_insert_after(item, new_item);
-            }
+    'out: {
+        if client_flags_and_session(cid)
+            .is_none_or(|(flags, _)| flags.intersects(client_flag::DEAD))
+        {
+            break 'out;
         }
 
-        // out:
-        if !item.is_null() {
-            if !cmdq_get_client(item).is_null() && (*cmdq_get_client(item)).session.is_null() {
-                (*cmdq_get_client(item)).retval = retcode;
-            }
-            cmdq_continue(item);
+        let Some(answer) = answer else {
+            break 'out;
+        };
+        let first = answer.first().copied().unwrap_or(b'\0');
+        if first != cdata.confirm_key && (first != b'\r' || !cdata.default_yes) {
+            break 'out;
         }
-        prompt_result::PROMPT_CLOSE
+        retcode = 0;
+
+        match item {
+            None => {
+                let new_item = cmdq_new_commands(&cdata.cmdlist, None);
+                cmdq_append_id(Some(cid), new_item);
+            }
+            Some(item) => {
+                let state = cmdq_get_state_id(item);
+                let new_item = cmdq_new_commands(&cdata.cmdlist, state.as_ref());
+                cmdq_insert_after_id(item, new_item);
+            }
+        }
     }
+
+    // out:
+    if let Some(item) = item {
+        // A client that has no session (a command client) gets the status as its exit status.
+        if let Some(client) = cmdq_get_client_id(item).map(client_ptr_any)
+            && !client.is_null()
+        {
+            // SAFETY: `client` is the pointer of a client that the table holds; the field is
+            // read and written here only.
+            unsafe {
+                if (*client).session.is_null() {
+                    (*client).retval = retcode;
+                }
+            }
+        }
+        cmdq_continue_id(item);
+    }
+    prompt_result::PROMPT_CLOSE
 }
 
 unsafe fn cmd_confirm_before_free(cdata: NonNull<cmd_confirm_before_data>) {
-    unsafe {
-        cmd_list_free((*cdata.as_ptr()).cmdlist);
-        free_(cdata.as_ptr());
-    }
+    // SAFETY: the data came from `Box::into_raw` in `cmd_confirm_before_exec`, and the prompt
+    // frees it once.
+    drop(unsafe { Box::from_raw(cdata.as_ptr()) });
 }

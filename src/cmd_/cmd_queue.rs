@@ -359,7 +359,6 @@ pub fn cmdq_get_target_client_id(item: CmdqItemId) -> Option<ClientId> {
 }
 
 /// The state of an item, with one more reference (the items of a group share it).
-#[expect(dead_code, reason = "no command uses it yet")]
 pub fn cmdq_get_state_id(item: CmdqItemId) -> Option<Rc<cmdq_state>> {
     with_item(item, |item| Rc::clone(&item.state))
 }
