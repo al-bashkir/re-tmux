@@ -40,7 +40,7 @@ fn server_fire_pane_exit(name: &str, wp: PaneId) {
 }
 
 /// A number option of a session, or none if the session or its options are gone.
-fn session_number_option(s: SessionId, name: &str) -> Option<i64> {
+pub fn session_number_option(s: SessionId, name: &str) -> Option<i64> {
     with_state(|st| {
         st.sessions
             .with_any(s, |s| s.options.as_ref().map(|o| o.get().number(name)))

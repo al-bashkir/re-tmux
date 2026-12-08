@@ -11,7 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::options_::*;
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_MOVE_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -28,7 +29,7 @@ pub static CMD_MOVE_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: CmdExec::Raw(cmd_move_window_exec),
+    exec: CmdExec::Safe(cmd_move_window_exec),
     target: cmd_entry_flag::zeroed(),
 };
 
@@ -46,85 +47,78 @@ pub static CMD_LINK_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: CmdExec::Raw(cmd_move_window_exec),
+    exec: CmdExec::Safe(cmd_move_window_exec),
     target: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_move_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let source = cmdq_get_source(item);
-        let mut target = cmd_find_state::default();
-        let tflag = args_get(args, b't');
-        let src = (*source).s_ptr();
-        let wl = (*source).wl_ptr();
-        let mut cause = null_mut();
+fn cmd_move_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let source = cmdq_get_source_id(item);
+    let mut target = cmd_find_state::default();
+    let tflag = args.flag_values(b't').last().and_then(args_value::as_bytes);
 
-        if args_has(args, 'r') {
-            if cmd_find_target(
-                &raw mut target,
-                item,
-                cstr_bytes(tflag),
-                cmd_find_type::CMD_FIND_SESSION,
-                cmd_find_flags::CMD_FIND_QUIET,
-            ) != 0
-            {
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-
-            session_renumber_windows(session_id_of(target.s_ptr()));
-            recalculate_sizes();
-            server_status_session(target.s_ptr());
-
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        if cmd_find_target(
-            &raw mut target,
+    if args.has(b'r') {
+        if target.find_target(
             item,
-            cstr_bytes(tflag),
-            cmd_find_type::CMD_FIND_WINDOW,
-            cmd_find_flags::CMD_FIND_WINDOW_INDEX,
+            tflag,
+            cmd_find_type::CMD_FIND_SESSION,
+            cmd_find_flags::CMD_FIND_QUIET,
         ) != 0
         {
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        let dst = target.s_ptr();
-        let mut idx = target.idx;
 
-        let kflag = args_has(args, 'k');
-        let dflag = args_has(args, 'd');
-        let sflag = args_has(args, 's');
-
-        let before = args_has(args, 'b');
-        if args_has(args, 'a') || before {
-            if !target.wl_ptr().is_null() {
-                idx = winlink_shuffle_up(dst, target.wl_ptr(), before);
-            } else {
-                idx = winlink_shuffle_up(dst, (*dst).curw, before);
-            }
-            if idx == -1 {
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
+        if let Some(s) = target.s {
+            session_renumber_windows(s);
+            recalculate_sizes();
+            server_status_session_id(s);
         }
 
-        if server_link_window(src, wl, dst, idx, kflag, !dflag, &raw mut cause) != 0 {
-            cmdq_error!(item, "{}", _s(cause));
-            free_(cause);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    if target.find_target(
+        item,
+        tflag,
+        cmd_find_type::CMD_FIND_WINDOW,
+        cmd_find_flags::CMD_FIND_WINDOW_INDEX,
+    ) != 0
+    {
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    let (Some(src), Some(wl), Some(dst)) = (source.s, source.wl, target.s) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let mut idx = target.idx;
+
+    let kflag = args.has(b'k');
+    let dflag = args.has(b'd');
+    let sflag = args.has(b's');
+
+    let before = args.has(b'b');
+    if args.has(b'a') || before {
+        idx = winlink_shuffle_up_id(dst, target.wl.or_else(|| session_curw(dst)), before);
+        if idx == -1 {
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_MOVE_WINDOW_ENTRY) {
-            server_unlink_window(src, wl);
-        }
-
-        // Renumber the winlinks in the src session only, the destination
-        // session already has the correct winlink id to us, either
-        // automatically or specified by -s.
-        if !sflag && options_get_number___::<i64>(&*(*src).options_ptr(), "renumber-windows") != 0 {
-            session_renumber_windows(session_id_of(src));
-        }
-
-        recalculate_sizes();
-
-        cmd_retval::CMD_RETURN_NORMAL
     }
+
+    if let Err(cause) = server_link_window_id(src, wl, dst, idx, kflag, !dflag) {
+        cmdq_error_bytes_id(item, &cause);
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    if std::ptr::eq(self_.entry, &CMD_MOVE_WINDOW_ENTRY) {
+        server_unlink_window_id(src, wl);
+    }
+
+    // Renumber the winlinks in the src session only, the destination
+    // session already has the correct winlink id to us, either
+    // automatically or specified by -s. The session can be gone now, if the
+    // window was its last one.
+    if !sflag && session_number_option(src, "renumber-windows").is_some_and(|n| n != 0) {
+        session_renumber_windows(src);
+    }
+
+    recalculate_sizes();
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

@@ -534,22 +534,42 @@ pub unsafe fn winlink_stack_remove(s: *mut session, wl: *mut winlink) {
 /// the window of the other one, at the end of the list of the winlinks of that window, and takes
 /// the reference to it with it, so each window keeps its number of references.
 ///
+/// A winlink that has no window, or is gone, changes nothing.
+pub fn winlink_swap_windows_id(a: WinlinkId, b: WinlinkId) {
+    let (Some(wa), Some(wb)) = (winlink_window(a), winlink_window(b)) else {
+        return;
+    };
+    window_unlink_winlink(wa, a);
+    window_unlink_winlink(wb, b);
+
+    // The references change places in two steps; the mirror pointers of the windows go with them.
+    let (pa, pb) = (window_ptr_any(wa), window_ptr_any(wb));
+    let held_a = with_state(|st| {
+        st.winlinks.with_mut(a, |x| {
+            x.window = pb;
+            x.window_ref.take()
+        })
+    })
+    .flatten();
+    let held_b = with_state(|st| {
+        st.winlinks.with_mut(b, |x| {
+            x.window = pa;
+            std::mem::replace(&mut x.window_ref, held_a)
+        })
+    })
+    .flatten();
+    with_state(|st| st.winlinks.with_mut(a, |x| x.window_ref = held_b));
+    with_state(|st| st.windows.with_mut_any(wb, |w| w.winlinks.push(a)));
+    with_state(|st| st.windows.with_mut_any(wa, |w| w.winlinks.push(b)));
+}
+
+/// Swap the windows of two winlinks (adapter for the old callers that have pointers).
+///
 /// # Safety
 /// `a` and `b` point to two different winlinks that have a window.
 pub unsafe fn winlink_swap_windows(a: *mut winlink, b: *mut winlink) {
-    // SAFETY: the caller gives valid winlinks that have windows.
-    unsafe {
-        let wa = (*a).window;
-        window_unlink_winlink(WindowId((*wa).id), (*a).id);
-        let wb = (*b).window;
-        window_unlink_winlink(WindowId((*wb).id), (*b).id);
-
-        (*a).window = wb;
-        (*wb).winlinks.push((*a).id);
-        (*b).window = wa;
-        (*wa).winlinks.push((*b).id);
-        std::ptr::swap(&raw mut (*a).window_ref, &raw mut (*b).window_ref);
-    }
+    // SAFETY: the caller gives valid winlinks.
+    winlink_swap_windows_id(unsafe { (*a).id }, unsafe { (*b).id });
 }
 
 /// The owner of a list of winlink IDs that a walk reads: the winlinks that show a window, or the
@@ -641,6 +661,17 @@ pub unsafe fn session_lastw_first(s: *const session) -> *mut winlink {
 
 pub fn window_find_by_id(id: u32) -> *mut window {
     with_state(|s| s.windows.find(WindowId(id))).map_or(null_mut(), NonNull::as_ptr)
+}
+
+/// Set a number option of a window. A window that is gone, or has no options, changes nothing.
+pub fn window_set_number_option_id(id: WindowId, name: &str, value: i64) {
+    with_state(|st| {
+        st.windows.with_mut_any(id, |win| {
+            if let Some(oo) = win.options.as_mut() {
+                oo.get_mut().set_number(name, value);
+            }
+        })
+    });
 }
 
 /// Set the client that used a window last (the size of the window follows it with the option

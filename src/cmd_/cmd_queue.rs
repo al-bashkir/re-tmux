@@ -381,7 +381,6 @@ pub fn cmdq_get_target_id(item: CmdqItemId) -> cmd_find_state {
 }
 
 /// The source of the command of an item.
-#[expect(dead_code, reason = "no command uses it yet")]
 pub fn cmdq_get_source_id(item: CmdqItemId) -> cmd_find_state {
     with_item(item, |item| item.source).unwrap_or(cmd_find_state::EMPTY)
 }

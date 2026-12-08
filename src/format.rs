@@ -7247,7 +7247,6 @@ impl Drop for FormatTree {
 
 /// Expand a template with the defaults of the target of an item (`format_single_from_target`).
 /// The template ends at its first NUL byte.
-#[expect(dead_code, reason = "no caller yet")]
 pub fn format_single_from_target_bytes(item: CmdqItemId, template: &[u8]) -> Vec<u8> {
     let item = cmdq_item_ptr(item);
     if item.is_null() {

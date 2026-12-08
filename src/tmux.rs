@@ -364,17 +364,34 @@ pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
 /// allowed). Other characters that `clean_name` would change (for example with `utf8_stravis`)
 /// are allowed and fixed silently.
 pub unsafe fn check_name(name: *const u8) -> bool {
-    unsafe { utf8_isvalid(CStr::from_ptr(name.cast()).to_bytes()) }
+    // SAFETY: the caller gives a C string.
+    check_name_bytes(unsafe { CStr::from_ptr(name.cast()) }.to_bytes())
+}
+
+/// `check_name` for the bytes of a name (the name ends at the first NUL).
+pub fn check_name_bytes(name: &[u8]) -> bool {
+    utf8_isvalid(until_nul(name))
 }
 
 /// Report "invalid WHAT name: NAME" for a name that `check_name` refused. NAME has its bytes as
 /// they are, which are not valid UTF-8.
 pub unsafe fn invalid_name_error(item: *mut cmdq_item, what: &str, name: *const u8) {
+    // SAFETY: the caller gives an item in the table and a C string.
     unsafe {
-        let mut msg = format!("invalid {what} name: ").into_bytes();
-        msg.extend_from_slice(CStr::from_ptr(name.cast()).to_bytes());
-        cmdq_error_bytes(item, &msg);
+        invalid_name_error_id(
+            cmdq_item_id_of(item),
+            what,
+            CStr::from_ptr(name.cast()).to_bytes(),
+        );
     }
+}
+
+/// `invalid_name_error` for an item by ID and the bytes of a name (the name ends at the first
+/// NUL).
+pub fn invalid_name_error_id(item: CmdqItemId, what: &str, name: &[u8]) {
+    let mut msg = format!("invalid {what} name: ").into_bytes();
+    msg.extend_from_slice(until_nul(name));
+    cmdq_error_bytes_id(item, &msg);
 }
 
 pub fn find_cwd() -> Option<PathBuf> {
