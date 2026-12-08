@@ -275,14 +275,19 @@ unsafe fn client_owner(c: *mut client) -> Option<ClientId> {
     (!c.is_null()).then(|| unsafe { client_id_of(c) })
 }
 
-/// The path of `file` for a command of client `c`. Paths are bytes, so a name that is not valid
-/// UTF-8 keeps its bytes.
-fn file_get_path_id(c: Option<ClientId>, file: &[u8]) -> Vec<u8> {
+/// The working directory of the commands of client `c` (of no client: of the server).
+pub fn file_cwd_id(c: Option<ClientId>) -> Vec<u8> {
     let c = c.map_or(null_mut(), client_ptr_any);
     // SAFETY: `c` is null or a client entry that lives until it is freed. The working directory
     // is a NUL-terminated string that lives as long as the client or its session.
     let cwd = unsafe { CStr::from_ptr(server_client_get_cwd(c, null_mut()).cast()) };
-    file_path(file, find_home().map(CStr::to_bytes), cwd.to_bytes())
+    cwd.to_bytes().to_vec()
+}
+
+/// The path of `file` for a command of client `c`. Paths are bytes, so a name that is not valid
+/// UTF-8 keeps its bytes.
+fn file_get_path_id(c: Option<ClientId>, file: &[u8]) -> Vec<u8> {
+    file_path(file, find_home().map(CStr::to_bytes), &file_cwd_id(c))
 }
 
 /// `~/` at the start of `file` is the home directory (none: the root), and a relative path is

@@ -11,7 +11,13 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::libc::{EINVAL, ENOENT, ENOMEM, GLOB_NOMATCH, GLOB_NOSPACE, glob, glob_t, globfree};
+use crate::server_state::{ClientId, Held};
 use crate::*;
 
 const CMD_SOURCE_FILE_DEPTH_LIMIT: u32 = 50;
@@ -31,279 +37,301 @@ pub static CMD_SOURCE_FILE_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: CmdExec::Raw(cmd_source_file_exec),
+    exec: CmdExec::Safe(cmd_source_file_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-#[repr(C)]
-pub struct cmd_source_file_data {
-    pub item: *mut cmdq_item,
-    pub client: *mut client,
-    pub flags: cmd_parse_input_flags,
-
-    pub after: *mut cmdq_item,
-    pub retval: cmd_retval,
-
-    pub current: u32,
-    pub files: *mut *mut u8,
-    pub nfiles: u32,
+/// What source-file keeps while it reads its files, one after the other.
+struct SourceFile {
+    item: CmdqItemId,
+    /// The client of the item: the command holds a reference to it until it is done.
+    client: Option<Held<ClientId>>,
+    flags: cmd_parse_input_flags,
+    /// The last item that the files queued so far: the next file goes after it.
+    after: CmdqItemId,
+    retval: cmd_retval,
+    current: usize,
+    files: Vec<Vec<u8>>,
 }
 
-unsafe fn cmd_source_file_free_data(cdata: *mut cmd_source_file_data) {
-    unsafe {
-        for i in 0..(*cdata).nfiles {
-            free_(*(*cdata).files.add(i as usize));
-        }
-        free_((*cdata).files);
-        if !(*cdata).client.is_null() {
-            server_client_unref((*cdata).client);
-        }
-        free_(cdata);
+type SourceFileRef = Rc<RefCell<SourceFile>>;
+
+impl SourceFile {
+    fn client_id(&self) -> Option<ClientId> {
+        self.client.as_ref().map(Held::id)
     }
 }
 
-unsafe fn cmd_source_file_complete_cb(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let cdata = data as *mut cmd_source_file_data;
-        let c = (*cdata).client;
-
-        if c.is_null() {
+fn cmd_source_file_complete_cb(data: SourceFileRef, item: CmdqItemId) -> cmd_retval {
+    let client = data.borrow().client_id();
+    match client {
+        None => {
             let depth = CMD_SOURCE_FILE_DEPTH.fetch_sub(1, atomic::Ordering::Relaxed);
             log_debug!(
                 "cmd_source_file_complete_cb: depth now {}",
                 depth.wrapping_sub(1)
             );
-        } else {
-            (*c).source_file_depth = (*c).source_file_depth.saturating_sub(1);
+        }
+        Some(c) => {
+            let depth = with_state(|st| {
+                st.clients.with_mut_any(c, |c| {
+                    c.source_file_depth = c.source_file_depth.saturating_sub(1);
+                    c.source_file_depth
+                })
+            });
             log_debug!(
                 "cmd_source_file_complete_cb: depth now {}",
-                (*c).source_file_depth
+                depth.unwrap_or(0)
             );
         }
+    }
 
-        cfg_print_causes(cmdq_item_id_of(item));
-        cmd_source_file_free_data(cdata);
-        cmd_retval::CMD_RETURN_NORMAL
+    cfg_print_causes(item);
+    // The data and the reference to the client go here.
+    drop(data);
+    cmd_retval::CMD_RETURN_NORMAL
+}
+
+/// Queue the item that ends the command, after the commands of the files.
+fn cmd_source_file_complete(data: &SourceFileRef) {
+    if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
+        return;
+    }
+
+    let (c, retval, after) = {
+        let d = data.borrow();
+        (d.client_id(), d.retval, d.after)
+    };
+    if retval == cmd_retval::CMD_RETURN_ERROR
+        && let Some(c) = c
+    {
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                if c.session.is_null() {
+                    c.retval = 1;
+                }
+            })
+        });
+    }
+    let data = Rc::clone(data);
+    let new_item = cmdq_new_callback("cmd_source_file_complete_cb", move |item| {
+        cmd_source_file_complete_cb(data, item)
+    });
+    cmdq_insert_after_id(after, new_item);
+}
+
+/// The handler of a file: it gets the end of the file, and goes on with the next file.
+fn cmd_source_file_handler(data: SourceFileRef) -> FileHandler {
+    Box::new(move |event| {
+        if let FileEvent::Done(call) = event {
+            cmd_source_file_done(&data, call);
+        }
+    })
+}
+
+fn cmd_source_file_done(data: &SourceFileRef, call: FileCall<'_>) {
+    let (item, c, after, flags) = {
+        let d = data.borrow();
+        (d.item, d.client_id(), d.after, d.flags)
+    };
+
+    if call.error != 0 {
+        cmdq_error_id!(item, "{}: {}", strerror_text(call.error), _b(call.path));
+    } else if !call.buffer.is_empty() {
+        // The name of the file is a text with its bad bytes replaced (as it always was).
+        let path = String::from_utf8_lossy(call.path);
+        let target = cmdq_get_target_id(item);
+        match load_cfg_from_buffer(
+            call.buffer.data(),
+            path.as_bytes(),
+            c,
+            Some(after),
+            Some(&target),
+            flags,
+        ) {
+            Err(_) => data.borrow_mut().retval = cmd_retval::CMD_RETURN_ERROR,
+            Ok(Some(new_item)) => data.borrow_mut().after = new_item,
+            Ok(None) => {}
+        }
+    }
+
+    let next = {
+        let mut d = data.borrow_mut();
+        d.current += 1;
+        d.files.get(d.current).cloned()
+    };
+    match next {
+        Some(path) => {
+            file_read_path(c, &path, Some(cmd_source_file_handler(Rc::clone(data))));
+        }
+        None => {
+            cmd_source_file_complete(data);
+            cmdq_continue_id(item);
+        }
     }
 }
 
-unsafe fn cmd_source_file_complete(cdata: *mut cmd_source_file_data) {
+/// Put a backslash before each byte of the path that a glob would read as a pattern.
+fn cmd_source_file_quote_for_glob(path: &[u8]) -> Vec<u8> {
+    let mut quoted = Vec::with_capacity(path.len() * 2);
+    for &c in until_nul(path) {
+        if c < 128 && !c.is_ascii_alphanumeric() && c != b'/' {
+            quoted.push(b'\\');
+        }
+        quoted.push(c);
+    }
+    quoted
+}
+
+/// The paths that match a glob pattern, in the order that `glob` gives them. The error is the
+/// result of `glob`.
+fn cmd_source_file_glob(pattern: &[u8]) -> Result<Vec<Vec<u8>>, c_int> {
+    // The bytes after a NUL are not a part of the pattern (C reads a string).
+    let pattern = CString::new(until_nul(pattern)).unwrap_or_default();
+    let mut g = MaybeUninit::<glob_t>::uninit();
+
+    // SAFETY: `pattern` is a NUL-terminated string that lives for the call. `glob` fills `g` when
+    // it gives 0, and `globfree` is called on it in every case (as the C code does): the paths
+    // are NUL-terminated strings that are valid until then, and `gl_pathc` of them are in
+    // `gl_pathv`.
     unsafe {
-        let c = (*cdata).client;
-
-        if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
-            cmd_source_file_free_data(cdata);
-            return;
+        let result = glob(pattern.as_ptr().cast(), 0, None, g.as_mut_ptr());
+        if result != 0 {
+            globfree(g.as_mut_ptr());
+            return Err(result);
         }
-
-        if (*cdata).retval == cmd_retval::CMD_RETURN_ERROR && !c.is_null() && (*c).session.is_null()
-        {
-            (*c).retval = 1;
-        }
-        let new_item = cmdq_get_callback!(cmd_source_file_complete_cb, cdata.cast()).as_ptr();
-        cmdq_insert_after((*cdata).after, new_item);
+        let paths = (0..(*g.as_ptr()).gl_pathc)
+            .map(|j| {
+                CStr::from_ptr((*(*g.as_ptr()).gl_pathv.add(j)).cast())
+                    .to_bytes()
+                    .to_vec()
+            })
+            .collect();
+        globfree(g.as_mut_ptr());
+        Ok(paths)
     }
 }
 
-unsafe fn cmd_source_file_done(
-    _oc: *mut client,
-    path: *mut u8,
-    error: i32,
-    closed: i32,
-    buffer: *mut evbuffer,
-    data: *mut c_void,
-) {
-    unsafe {
-        let cdata = data as *mut cmd_source_file_data;
-        let item = (*cdata).item;
-        let c = (*cdata).client;
-        let bdata = EVBUFFER_DATA(buffer);
-        let bsize = EVBUFFER_LENGTH(buffer);
-        let target = cmdq_get_target(item);
-
-        if closed == 0 {
-            return;
-        }
-
-        if error != 0 {
-            cmdq_error!(item, "{}: {}", strerror(error), _s(path));
-        } else if bsize != 0 {
-            match load_cfg_from_buffer(
-                std::slice::from_raw_parts(bdata, bsize),
-                cstr_to_str(path).as_bytes(),
-                (!c.is_null()).then(|| client_id_of(c)),
-                Some(cmdq_item_id_of((*cdata).after)),
-                target.as_ref(),
-                (*cdata).flags,
-            ) {
-                Err(_) => (*cdata).retval = cmd_retval::CMD_RETURN_ERROR,
-                Ok(Some(new_item)) => (*cdata).after = cmdq_item_ptr(new_item),
-                Ok(None) => {}
-            }
-        }
-
-        (*cdata).current += 1;
-        let n = (*cdata).current;
-        if n < (*cdata).nfiles {
-            file_read(
-                c,
-                *(*cdata).files.add(n as usize),
-                Some(cmd_source_file_done),
-                cdata.cast(),
-            );
-        } else {
-            cmd_source_file_complete(cdata);
-            cmdq_continue(item);
-        }
-    }
-}
-
-unsafe fn cmd_source_file_add(cdata: *mut cmd_source_file_data, path: *const u8) {
-    unsafe {
-        log_debug!("cmd_source_file_add: {}", _s(path));
-        (*cdata).files = xreallocarray_((*cdata).files, ((*cdata).nfiles + 1) as usize).as_ptr();
-        *(*cdata).files.add((*cdata).nfiles as usize) = xstrdup(path).as_ptr();
-        (*cdata).nfiles += 1;
-    }
-}
-
-unsafe fn cmd_source_file_quote_for_glob(path: *const u8) -> *mut u8 {
-    unsafe {
-        let quoted: *mut u8 = xmalloc(2 * strlen(path) + 1).as_ptr().cast();
-        let mut q = quoted;
-        let mut p = path;
-
-        let mut c;
-        while {
-            c = *p;
-            c != b'\0'
-        } {
-            if c < 128 && libc::isalnum(c.into()) == 0 && c != b'/' {
-                q.write(b'\\');
-                q = q.add(1);
-            }
-            q.write(c);
-            q = q.add(1);
-            p = p.add(1);
-        }
-        q.write(b'\0');
-        quoted
-    }
-}
-
-unsafe fn cmd_source_file_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
+fn cmd_source_file_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let __func__ = "cmd_source_file_exec";
 
-    unsafe {
-        let args = cmd_get_args(self_);
-        let c = cmdq_get_client(item);
-        let mut retval = cmd_retval::CMD_RETURN_NORMAL;
-        let mut pattern: *mut u8;
-        let mut expanded: *mut u8 = null_mut();
-        let mut g = MaybeUninit::<glob_t>::uninit();
-        let mut result;
+    let args = &self_.args;
+    let c = cmdq_get_client_id(item);
+    let mut retval = cmd_retval::CMD_RETURN_NORMAL;
 
-        if c.is_null() {
+    match c {
+        None => {
             if CMD_SOURCE_FILE_DEPTH.load(atomic::Ordering::Relaxed) >= CMD_SOURCE_FILE_DEPTH_LIMIT
             {
-                cmdq_error!(item, "too many nested files");
+                cmdq_error_id!(item, "too many nested files");
                 return cmd_retval::CMD_RETURN_ERROR;
             }
             let depth = CMD_SOURCE_FILE_DEPTH.fetch_add(1, atomic::Ordering::Relaxed) + 1;
             log_debug!("{}: depth now {}", __func__, depth);
-        } else {
-            if (*c).source_file_depth >= CMD_SOURCE_FILE_DEPTH_LIMIT {
-                cmdq_error!(item, "too many nested files");
+        }
+        Some(c) => {
+            let depth = with_state(|st| {
+                st.clients.with_mut_any(c, |c| {
+                    if c.source_file_depth >= CMD_SOURCE_FILE_DEPTH_LIMIT {
+                        return None;
+                    }
+                    c.source_file_depth += 1;
+                    Some(c.source_file_depth)
+                })
+            })
+            .flatten();
+            let Some(depth) = depth else {
+                cmdq_error_id!(item, "too many nested files");
                 return cmd_retval::CMD_RETURN_ERROR;
-            }
-            (*c).source_file_depth += 1;
-            log_debug!("{}: depth now {}", __func__, (*c).source_file_depth);
+            };
+            log_debug!("{}: depth now {}", __func__, depth);
+        }
+    }
+
+    let mut flags = cmd_parse_input_flags::empty();
+    if args.has(b'q') {
+        flags |= cmd_parse_input_flags::CMD_PARSE_QUIET;
+    }
+    if args.has(b'n') {
+        flags |= cmd_parse_input_flags::CMD_PARSE_PARSEONLY;
+    }
+    let control = c
+        .and_then(client_flags_and_session)
+        .is_some_and(|(flags, _)| flags.intersects(client_flag::CONTROL));
+    if !control
+        && (args.has(b'v')
+            || self_
+                .parse_flags
+                .intersects(cmd_parse_input_flags::CMD_PARSE_VERBOSE))
+    {
+        flags |= cmd_parse_input_flags::CMD_PARSE_VERBOSE;
+    }
+
+    let cwd = cmd_source_file_quote_for_glob(&file_cwd_id(c));
+
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    for i in 0..args.count() {
+        let mut path = args
+            .string(i)
+            .map_or_else(Vec::new, |s| s.to_bytes().to_vec());
+        if args.has(b'F') {
+            path = until_nul(&FormatTree::from_target(item).expand(&path)).to_vec();
+        }
+        if path == b"-" {
+            log_debug!("cmd_source_file_add: -");
+            files.push(path);
+            continue;
         }
 
-        let cdata = xcalloc_::<cmd_source_file_data>(1).as_ptr();
-        (*cdata).item = item;
-        (*cdata).client = c;
-        if !c.is_null() {
-            (*c).references += 1;
-        }
+        // The pattern is made of text (a path that is not valid UTF-8 does not match).
+        let pattern = if path.first() == Some(&b'/') {
+            path.clone()
+        } else {
+            format!("{}/{}", _b(&cwd), _b(&path)).into_bytes()
+        };
+        log_debug!("{}: {}", __func__, _b(&pattern));
 
-        if args_has(args, 'q') {
-            (*cdata).flags |= cmd_parse_input_flags::CMD_PARSE_QUIET;
-        }
-        if args_has(args, 'n') {
-            (*cdata).flags |= cmd_parse_input_flags::CMD_PARSE_PARSEONLY;
-        }
-        if c.is_null() || !(*c).flags.intersects(client_flag::CONTROL) {
-            let parse_flags = cmd_get_parse_flags(self_);
-            if args_has(args, 'v')
-                || parse_flags.intersects(cmd_parse_input_flags::CMD_PARSE_VERBOSE)
-            {
-                (*cdata).flags |= cmd_parse_input_flags::CMD_PARSE_VERBOSE;
-            }
-        }
-
-        let cwd = cmd_source_file_quote_for_glob(server_client_get_cwd(c, null_mut()));
-
-        for i in 0..args_count(args) {
-            let mut path = args_string(args, i);
-            if args_has(args, 'F') {
-                free_(expanded);
-                expanded = format_single_from_target(item, path);
-                path = expanded;
-            }
-            if streq_(path, "-") {
-                cmd_source_file_add(cdata, c!("-"));
-                continue;
-            }
-
-            if *path == b'/' {
-                pattern = xstrdup(path).as_ptr();
-            } else {
-                pattern = format_nul!("{}/{}", _s(cwd), _s(path));
-            }
-            log_debug!("{}: {}", __func__, _s(pattern));
-
-            result = glob(pattern, 0, None, g.as_mut_ptr());
-            if result != 0 {
+        match cmd_source_file_glob(&pattern) {
+            Err(result) => {
                 if result != GLOB_NOMATCH
-                    || !(*cdata)
-                        .flags
-                        .intersects(cmd_parse_input_flags::CMD_PARSE_QUIET)
+                    || !flags.intersects(cmd_parse_input_flags::CMD_PARSE_QUIET)
                 {
                     let error = if result == GLOB_NOMATCH {
-                        strerror(ENOENT)
+                        ENOENT
                     } else if result == GLOB_NOSPACE {
-                        strerror(ENOMEM)
+                        ENOMEM
                     } else {
-                        strerror(EINVAL)
+                        EINVAL
                     };
-                    cmdq_error!(item, "{}: {}", error, _s(path));
+                    cmdq_error_id!(item, "{}: {}", strerror_text(error), _b(&path));
                     retval = cmd_retval::CMD_RETURN_ERROR;
                 }
-                globfree(g.as_mut_ptr());
-                free_(pattern);
-                continue;
             }
-            free_(pattern);
-
-            for j in 0..(*g.as_ptr()).gl_pathc {
-                cmd_source_file_add(cdata, *(*g.as_ptr()).gl_pathv.add(j).cast());
+            Ok(paths) => {
+                for found in paths {
+                    log_debug!("cmd_source_file_add: {}", _b(&found));
+                    files.push(found);
+                }
             }
-            globfree(g.as_mut_ptr());
         }
-        free_(expanded);
-
-        (*cdata).after = item;
-        (*cdata).retval = retval;
-
-        if (*cdata).nfiles != 0 {
-            file_read(c, *(*cdata).files, Some(cmd_source_file_done), cdata as _);
-            retval = cmd_retval::CMD_RETURN_WAIT;
-        } else {
-            cmd_source_file_complete(cdata);
-        }
-
-        free_(cwd);
-        retval
     }
+
+    let first = files.first().cloned();
+    let data = Rc::new(RefCell::new(SourceFile {
+        item,
+        client: c.map(|c| Held::new(c, "cmd_source_file_exec")),
+        flags,
+        after: item,
+        retval,
+        current: 0,
+        files,
+    }));
+
+    if let Some(first) = first {
+        file_read_path(c, &first, Some(cmd_source_file_handler(data)));
+        retval = cmd_retval::CMD_RETURN_WAIT;
+    } else {
+        cmd_source_file_complete(&data);
+    }
+    retval
 }

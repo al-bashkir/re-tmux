@@ -556,11 +556,6 @@ pub unsafe fn cmd_get_args(cmd: *mut cmd) -> *mut args {
     unsafe { &raw mut (*cmd).args }
 }
 
-/// Get parse flags for command.
-pub unsafe fn cmd_get_parse_flags(cmd: *mut cmd) -> cmd_parse_input_flags {
-    unsafe { (*cmd).parse_flags }
-}
-
 /// The text that the alias `name` stands for: an item `name=text` of the option `command-alias`.
 pub fn cmd_get_alias(name: &[u8]) -> Option<Vec<u8>> {
     let name = until_nul(name);
