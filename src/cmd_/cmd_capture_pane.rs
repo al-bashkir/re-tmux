@@ -162,7 +162,8 @@ fn cmd_capture_pane_pending(escape: bool, wp: PaneId) -> Vec<u8> {
     }
     let mut buf = Vec::with_capacity(line.len());
     for &byte in &line {
-        if byte >= b' ' && byte != b'\\' {
+        // C compares a signed char, so a byte of 128 or more is below the blank.
+        if (b' '..0x80).contains(&byte) && byte != b'\\' {
             buf.push(byte);
         } else {
             buf.extend_from_slice(format!("\\{byte:03o}").as_bytes());
