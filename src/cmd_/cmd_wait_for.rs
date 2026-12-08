@@ -168,10 +168,7 @@ fn cmd_wait_for_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
 /// Handle an event for a waiter: print it if wanted and continue the command if the filter is
 /// true or there is none. The data of the sink is the key of the waiter in its bits.
-///
-/// # Safety
-/// `data` is the data that `cmd_wait_for_event` gave to the sink (it is not read as a pointer).
-unsafe fn cmd_wait_for_event_cb(_name: &str, ep: &event_payload, data: *mut c_void) {
+fn cmd_wait_for_event_cb(_name: &str, ep: &event_payload, data: *mut c_void) {
     let key: WaitEventId = id_from_bits(data);
     let Some((item, sink, verbose, filter)) = WAIT_EVENT_ITEMS.with_borrow(|items| {
         items
@@ -189,14 +186,13 @@ unsafe fn cmd_wait_for_event_cb(_name: &str, ep: &event_payload, data: *mut c_vo
     }
 
     if let Some(filter) = filter {
-        let ft = FormatTree::new(
+        let mut ft = FormatTree::new(
             cmdq_get_client_id(item),
             Some(item),
             FORMAT_NONE,
             format_flags::FORMAT_NOJOBS,
         );
-        // SAFETY: the tree is valid until `ft` drops it.
-        unsafe { event_payload_add_formats(ep, ft.as_ptr(), None) };
+        event_payload_add_formats(ep, &mut ft, None);
         if !format_true_bytes(&ft.expand(&filter)) {
             return;
         }
@@ -254,9 +250,7 @@ fn cmd_wait_for_event(self_: &cmd, item: CmdqItemId, name: &[u8]) -> cmd_retval 
         next.set(next.get() + 1);
         next.get()
     });
-    // SAFETY: the data of the sink is the key of the waiter in its bits: the callback reads it as
-    // a key, not as a pointer, so nothing has to stay valid for it.
-    let sink = unsafe { events_add_sink(&name, cmd_wait_for_event_cb, id_bits(WaitEventId(id))) };
+    let sink = events_add_sink(&name, cmd_wait_for_event_cb, id_bits(WaitEventId(id)));
     WAIT_EVENT_ITEMS.with_borrow_mut(|items| {
         items.push(wait_event_item {
             id,

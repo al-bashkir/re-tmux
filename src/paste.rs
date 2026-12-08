@@ -694,7 +694,7 @@ mod tests {
 
     /// Writes the event, the buffer, and if the buffer is in the store: the store is not
     /// borrowed while an event runs, and a deleted buffer is still there when its event runs.
-    unsafe fn cb_log(name: &str, ep: &event_payload, _data: *mut c_void) {
+    fn cb_log(name: &str, ep: &event_payload, _data: *mut c_void) {
         let pbname = event_payload_get_string(ep, "paste_buffer")
             .unwrap()
             .to_str()
@@ -706,8 +706,7 @@ mod tests {
 
     fn watch() {
         for name in ["paste-buffer-deleted", "paste-buffer-changed"] {
-            // SAFETY: the callback does not read its data, which is null.
-            unsafe { events_add_sink(name, cb_log, null_mut()) };
+            events_add_sink(name, cb_log, null_mut());
         }
     }
 

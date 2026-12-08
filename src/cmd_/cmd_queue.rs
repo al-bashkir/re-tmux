@@ -330,6 +330,7 @@ pub unsafe fn cmdq_get_event(item: *mut cmdq_item) -> *mut key_event {
 ///
 /// # Safety
 /// `item` is an item in the table.
+#[cfg_attr(not(test), expect(dead_code, reason = "only the tests call it"))]
 pub unsafe fn cmdq_get_flags(item: *const cmdq_item) -> cmdq_state_flags {
     // SAFETY: as the caller says.
     unsafe { (*Rc::as_ptr(&(*item).state)).flags }
@@ -665,7 +666,7 @@ pub fn cmdq_insert_hook_id(
     if let Some(current) = current {
         event_payload_set_target(&mut ep, current);
     }
-    event_payload_set_pointer(&mut ep, "_cmdq_item", cmdq_item_ptr(item).cast());
+    event_payload_set_cmdq_item_id(&mut ep, "_cmdq_item", item);
 
     event_payload_set_string(&mut ep, "arguments", &args.print());
 
@@ -1219,16 +1220,6 @@ pub fn cmdq_next_in(queue: Option<ClientId>) -> u32 {
 
     log_debug!("{} {}: exit (empty)", __func__, name);
     items
-}
-
-/// The item that runs now in the queue of a client (adapter for the callers that hold a client
-/// pointer). It is null if no item runs or the item waits.
-///
-/// # Safety
-/// `c` is null or a live or closed client.
-pub unsafe fn cmdq_running(c: *mut client) -> *mut cmdq_item {
-    // SAFETY: as the caller says.
-    cmdq_running_in(unsafe { client_key(c) }).map_or(null_mut(), cmdq_item_ptr)
 }
 
 /// The item that runs now in a queue (`None` for the global queue), or none if no item runs or

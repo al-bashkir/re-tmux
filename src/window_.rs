@@ -5875,7 +5875,7 @@ mod tests {
     }
 
     /// Says the name of the event and the references to the window of the ID in `data`.
-    unsafe fn cb_seen(name: &str, _ep: &event_payload, data: *mut c_void) {
+    fn cb_seen(name: &str, _ep: &event_payload, data: *mut c_void) {
         let refs = window_references(WindowId(id_from_data(data)));
         SEEN.with_borrow_mut(|seen| seen.push(format!("{name} refs={refs}")));
     }
@@ -5887,9 +5887,7 @@ mod tests {
     /// Add a sink whose data is a number: the callbacks of these tests do not read it as a
     /// pointer.
     fn add_sink(name: &str, cb: events_cb, data: *mut c_void) -> EventsSinkId {
-        // SAFETY: the callbacks of these tests treat `data` as a number, never as a pointer
-        // (see `id_from_data`), so any value is valid.
-        unsafe { events_add_sink(name, cb, data) }
+        events_add_sink(name, cb, data)
     }
 
     /// A window with no panes and no session, in the table with `refs` references.
@@ -5965,7 +5963,7 @@ mod tests {
     }
 
     /// Says the ID of the window of a "window-closed" event.
-    unsafe fn cb_closed(_name: &str, ep: &event_payload, _data: *mut c_void) {
+    fn cb_closed(_name: &str, ep: &event_payload, _data: *mut c_void) {
         let id = event_payload_get_window(ep, "window").map(|id| id.0);
         CLOSED.with_borrow_mut(|closed| closed.extend(id));
     }
@@ -6216,12 +6214,10 @@ mod tests {
         static AT_CLOSE: RefCell<Vec<(usize, u32)>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Says how many winlinks the session in `data` has, and the references to the window of the
-    /// event, when the window closes.
-    unsafe fn cb_at_close(_name: &str, ep: &event_payload, data: *mut c_void) {
-        let s: *mut session = data.cast();
-        // SAFETY: the test gives the pointer of a session that it does not free.
-        let n = unsafe { (*s).windows.len() };
+    /// Says how many winlinks the session in `data` (its ID in the bits) has, and the references
+    /// to the window of the event, when the window closes.
+    fn cb_at_close(_name: &str, ep: &event_payload, data: *mut c_void) {
+        let n = session_winlink_count(id_from_bits(data)) as usize;
         let refs = event_payload_get_window(ep, "window").map_or(0, window_references);
         AT_CLOSE.with_borrow_mut(|v| v.push((n, refs)));
     }
@@ -6241,7 +6237,7 @@ mod tests {
             let w = window_find_by_id(925);
             assert_eq!((*w).winlinks, [id]);
 
-            let sink = add_sink("window-closed", cb_at_close, s.cast());
+            let sink = add_sink("window-closed", cb_at_close, id_bits(SessionId((*s).id)));
             winlink_remove(&raw mut (*s).windows, wl);
             events_remove_sink(sink);
 

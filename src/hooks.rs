@@ -329,81 +329,62 @@ unsafe fn hooks_insert(mut item: *mut cmdq_item, hd: &hooks_data) {
 /// Insert commands for a hook event.
 ///
 /// # Safety
-/// `item` is null or a valid command queue item, and `oo` is null or valid options.
+/// `oo` is null or valid options.
 unsafe fn hooks_insert_event(
-    item: *mut cmdq_item,
+    item: Option<CmdqItemId>,
     name: &str,
     ep: &event_payload,
     oo: *mut options,
     expand: bool,
 ) {
-    if !item.is_null() {
-        // SAFETY: the item is not null, so the caller gives a valid item.
-        let flags = unsafe { cmdq_get_flags(item) };
-        if flags.intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS) {
-            return;
-        }
+    if let Some(item) = item
+        && cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS)
+    {
+        return;
     }
 
     // The payload holds a reference to the client, so the entry is in the table.
-    let c = event_payload_get_client(ep, "client").map_or(null_mut(), client_ptr_any);
-    // SAFETY: `c` is null or the pointer of a client of the table, and `item` is null or valid.
-    let ft = unsafe { format_create(c, item, FORMAT_NONE, format_flags::FORMAT_NOJOBS) };
-    // SAFETY: `ft` was just made.
-    unsafe {
-        event_payload_add_formats(ep, ft, Some("hook_"));
-        format_add!(ft, "hook", "{}", name);
-        format_log_debug(ft, c!("hooks_insert_event"));
-    }
+    let c = event_payload_get_client(ep, "client");
+    let mut ft = FormatTree::new(c, item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+    event_payload_add_formats(ep, &mut ft, Some("hook_"));
+    ft.add("hook", name);
+    // SAFETY: the tree is valid until `ft` drops it.
+    unsafe { format_log_debug(ft.as_ptr(), c!("hooks_insert_event")) };
 
-    let mut hd = hooks_data {
+    // The target of the payload holds a reference to each of its objects.
+    let flags = cmd_find_flags::empty();
+    let hd = hooks_data {
         name,
-        fs: cmd_find_state::default(),
-        formats: ft,
+        fs: event_payload_get_target(ep, flags).unwrap_or_else(|| cmd_find_state::cleared(flags)),
+        formats: ft.as_ptr(),
         oo,
-        client: c,
+        client: c.map_or(null_mut(), client_ptr_any),
         expand,
     };
-    // SAFETY: `hd.fs` is a local state. The target of the payload holds a reference to each of
-    // its objects, so the pointers that it gives are of objects in the tables.
-    unsafe {
-        cmd_find_clear_state(&raw mut hd.fs, cmd_find_flags::empty());
-        event_payload_get_target(ep, &raw mut hd.fs);
-    }
 
-    // SAFETY: the caller gives the item and the options, `ft` and `c` are valid, and the state has
-    // live objects.
-    unsafe { hooks_insert(item, &hd) };
-    // SAFETY: `ft` is not used after this.
-    unsafe { format_free(ft) };
+    // SAFETY: the caller gives the options, the tree and the client are valid, `item` is null or
+    // the pointer of an item in the table, and the state has live objects.
+    unsafe { hooks_insert(item.map_or(null_mut(), cmdq_item_ptr), &hd) };
 }
 
 /// Handle an event for hooks.
-///
-/// # Safety
-/// The item `_cmdq_item` of the payload is null or points to a valid command queue item.
-unsafe fn hooks_event_cb(name: &str, ep: &event_payload, _sink_data: *mut c_void) {
+fn hooks_event_cb(name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     if event_payload_get_sink(ep, "_hooks_monitor").is_some() {
         return;
     }
 
-    let item: *mut cmdq_item = event_payload_get_pointer(ep, "_cmdq_item").cast();
-    if !item.is_null() {
-        // SAFETY: the caller gives a valid item.
-        unsafe { hooks_insert_event(item, name, ep, null_mut(), false) };
+    if let Some(item) = event_payload_get_cmdq_item_id(ep, "_cmdq_item") {
+        // SAFETY: the options are null.
+        unsafe { hooks_insert_event(Some(item), name, ep, null_mut(), false) };
         return;
     }
 
-    // SAFETY: the running item is null or valid.
-    let item = unsafe { cmdq_running(null_mut()) };
-    let nohooks = !item.is_null() && {
-        // SAFETY: the item is not null, so it is a valid running item.
-        let flags = unsafe { cmdq_get_flags(item) };
-        flags.intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS)
-    };
+    let nohooks = cmdq_running_in(None).is_some_and(|item| {
+        cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS)
+    });
     if !nohooks {
-        // SAFETY: there is no item.
-        unsafe { hooks_insert_event(null_mut(), name, ep, null_mut(), false) };
+        // SAFETY: the options are null.
+        unsafe { hooks_insert_event(None, name, ep, null_mut(), false) };
     }
 }
 
@@ -413,8 +394,7 @@ pub fn hooks_add_event(name: &str) {
         return;
     }
 
-    // SAFETY: the callback does not read its data, which is null.
-    unsafe { events_add_sink(name, hooks_event_cb, null_mut()) };
+    events_add_sink(name, hooks_event_cb, null_mut());
     with_state(|st| st.hook_events.borrow_mut().push(name.to_string()));
 }
 
@@ -519,8 +499,8 @@ fn hooks_monitor_hook_cb(name: &str, ep: &event_payload, sink_data: *mut c_void)
     if let (Some(sink), Some(from)) = (sink, event_payload_get_sink(ep, "_hooks_monitor"))
         && sink == from
     {
-        // SAFETY: the running item is null or valid, and `oo` is the options of the monitor.
-        unsafe { hooks_insert_event(cmdq_running(null_mut()), name, ep, oo, true) };
+        // SAFETY: `oo` is the options of the monitor, which lives while its entry does.
+        unsafe { hooks_insert_event(cmdq_running_in(None), name, ep, oo, true) };
     }
 }
 
@@ -694,9 +674,7 @@ pub unsafe fn hooks_monitor_add(
             id_bits(hm),
         )
     };
-    // SAFETY: the data of the sink is the ID of the monitor in its bits: the callback reads it as an
-    // ID, not as a pointer, so nothing has to stay valid for it.
-    let sink = unsafe { events_add_sink(name, hooks_monitor_hook_cb, id_bits(hm)) };
+    let sink = events_add_sink(name, hooks_monitor_hook_cb, id_bits(hm));
     with_state(|st| {
         if let Some(entry) = st.hook_monitors.monitors.borrow_mut().get_mut(&hm) {
             entry.set = set;

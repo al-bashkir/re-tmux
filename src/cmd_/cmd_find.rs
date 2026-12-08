@@ -999,19 +999,6 @@ pub unsafe fn cmd_find_from_winlink(
     unsafe { *fs = cmd_find_state::from_winlink(winlink_id_of(wl), flags) };
 }
 
-pub unsafe fn cmd_find_from_session_window(
-    fs: *mut cmd_find_state,
-    s: *mut session,
-    w: *mut window,
-    flags: cmd_find_flags,
-) -> i32 {
-    // SAFETY: the caller gives a valid state, session and window.
-    unsafe {
-        let found = cmd_find_state::from_session_window(session_id_of(s), window_id_of(w), flags);
-        cmd_find_store(fs, found, flags)
-    }
-}
-
 pub unsafe fn cmd_find_from_window(
     fs: *mut cmd_find_state,
     w: *mut window,

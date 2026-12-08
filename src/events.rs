@@ -18,7 +18,10 @@ use std::cell::{Cell, RefCell};
 use crate::*;
 
 /// The callback of an event sink: the name of the event, its payload and the data of the sink.
-pub type events_cb = unsafe fn(&str, &event_payload, *mut c_void);
+/// The data is a value that the callback gave when it added the sink, for example an ID in its
+/// bits (`id_bits`): the events code never reads it as a pointer, and neither does a callback
+/// (a callback that does is an `unsafe fn`, which is not of this type).
+pub type events_cb = fn(&str, &event_payload, *mut c_void);
 
 /// Event sink.
 struct events_sink {
@@ -84,11 +87,7 @@ impl EventSinks {
 }
 
 /// Add an event sink. The sink sees the events that start after it was added.
-///
-/// # Safety
-/// `data` stays valid for `cb` until `events_remove_sink` for the sink returns: `cb` is called
-/// with it when an event of the name is fired.
-pub unsafe fn events_add_sink(name: &str, cb: events_cb, data: *mut c_void) -> EventsSinkId {
+pub fn events_add_sink(name: &str, cb: events_cb, data: *mut c_void) -> EventsSinkId {
     with_state(|st| {
         let ev = &st.events;
         let generation = ev.generation.get().wrapping_add(1);
@@ -153,9 +152,7 @@ pub fn events_fire(name: &str, mut ep: event_payload) {
             match step {
                 SinkStep::End => break,
                 SinkStep::Skip => (),
-                // SAFETY: a sink is freed only when no event is dispatched, and the caller of
-                // events_add_sink promised that the data is valid until the sink is removed.
-                SinkStep::Run(cb, data) => unsafe { cb(name, &ep, data) },
+                SinkStep::Run(cb, data) => cb(name, &ep, data),
             }
         }
         ev.dispatching.set(ev.dispatching.get() - 1);
@@ -371,11 +368,14 @@ mod tests {
         events_fire(name, ep);
     }
 
-    /// Add a sink. The data of every sink in these tests is a number or a place that lives until
-    /// the end of the test, and the callbacks that read a place are the ones that get one.
+    thread_local! {
+        /// The sink that a callback of these tests uses: the sink that it adds or removes.
+        static PLACE: Cell<Option<EventsSinkId>> = const { Cell::new(None) };
+    }
+
+    /// Add a sink. The data of every sink in these tests is a number.
     fn add(name: &str, cb: events_cb, data: *mut c_void) -> EventsSinkId {
-        // SAFETY: see above.
-        unsafe { events_add_sink(name, cb, data) }
+        events_add_sink(name, cb, data)
     }
 
     /// The number of sinks in the list, dead ones too.
@@ -384,7 +384,7 @@ mod tests {
     }
 
     /// The data of the sink is the number that it says.
-    unsafe fn cb_say(name: &str, ep: &event_payload, data: *mut c_void) {
+    fn cb_say(name: &str, ep: &event_payload, data: *mut c_void) {
         let event = event_payload_get_string(ep, "event")
             .unwrap()
             .to_str()
@@ -413,39 +413,37 @@ mod tests {
     }
 
     /// Adds a sink while the event is dispatched.
-    unsafe fn cb_add(_name: &str, _ep: &event_payload, data: *mut c_void) {
+    fn cb_add(_name: &str, _ep: &event_payload, _data: *mut c_void) {
         say("add".to_string());
         let es = add("x", cb_say, 9 as *mut c_void);
-        // SAFETY: data is a place for the ID.
-        unsafe { *data.cast::<Option<EventsSinkId>>() = Some(es) };
+        PLACE.set(Some(es));
     }
 
     #[test]
     fn sink_added_while_dispatching_waits_for_the_next_event() {
-        let mut added: Option<EventsSinkId> = None;
-        let a = add("x", cb_add, (&raw mut added).cast());
+        PLACE.set(None);
+        let a = add("x", cb_add, null_mut());
         fire("x");
         assert_eq!(log(), ["add"]);
         events_remove_sink(a);
         fire("x");
         assert_eq!(log(), ["x/x/9"]);
-        events_remove_sink(added.unwrap());
+        events_remove_sink(PLACE.get().unwrap());
         assert_eq!(sink_count(), 0);
     }
 
-    /// Removes the sink that the place in data has, while the event is dispatched.
-    unsafe fn cb_remove(_name: &str, _ep: &event_payload, data: *mut c_void) {
+    /// Removes the sink that the place has, while the event is dispatched.
+    fn cb_remove(_name: &str, _ep: &event_payload, _data: *mut c_void) {
         say("remove".to_string());
-        // SAFETY: data is a place with a sink.
-        if let Some(id) = unsafe { *data.cast::<Option<EventsSinkId>>() } {
+        if let Some(id) = PLACE.get() {
             events_remove_sink(id);
         }
     }
 
     #[test]
     fn sink_removed_while_dispatching_is_freed_at_the_end() {
-        let victim = Cell::new(Some(add("x", cb_say, 5 as *mut c_void)));
-        let remover = add("x", cb_remove, victim.as_ptr().cast());
+        PLACE.set(Some(add("x", cb_say, 5 as *mut c_void)));
+        let remover = add("x", cb_remove, null_mut());
         fire("x");
         // The victim ran before the remover removed it.
         assert_eq!(log(), ["x/x/5", "remove"]);
@@ -456,9 +454,9 @@ mod tests {
 
     #[test]
     fn dead_sink_does_not_run() {
-        let victim = Cell::new(None);
-        let remover = add("x", cb_remove, victim.as_ptr().cast());
-        victim.set(Some(add("x", cb_say, 7 as *mut c_void)));
+        PLACE.set(None);
+        let remover = add("x", cb_remove, null_mut());
+        PLACE.set(Some(add("x", cb_say, 7 as *mut c_void)));
         fire("x");
         assert_eq!(log(), ["remove"]);
         assert_eq!(sink_count(), 1);
@@ -480,7 +478,7 @@ mod tests {
     }
 
     /// Fires an event inside the event.
-    unsafe fn cb_nested(_name: &str, _ep: &event_payload, _data: *mut c_void) {
+    fn cb_nested(_name: &str, _ep: &event_payload, _data: *mut c_void) {
         say("nested".to_string());
         fire("y");
     }

@@ -28,7 +28,9 @@ pub enum event_payload_value {
     Session(Held<SessionId>),
     Window(Held<WindowId>),
     Pane(Held<PaneId>),
-    Pointer(*mut c_void),
+    /// A command queue item: the payload does not own it, and the item can be gone when the
+    /// value is read.
+    Item(CmdqItemId),
     /// An event sink: the payload does not own it.
     Sink(EventsSinkId),
 }
@@ -120,80 +122,81 @@ pub fn event_payload_set_target(ep: &mut event_payload, fs: &cmd_find_state) {
     event_payload_set_target_id(ep, wl.map_or(-1, |(idx, _, _)| idx), s, w, wp);
 }
 
-/// Get the target into a state that the caller cleared (its flags are kept). Returns false if
-/// there is no valid target (adapter for the code that finds with a `cmd_find_state`).
-pub unsafe fn event_payload_get_target(ep: &event_payload, fs: *mut cmd_find_state) -> bool {
-    // The target holds a reference to each of its objects, so they are in their tables.
+/// The target of a payload as a find state with `flags`, or None if there is no valid target.
+/// The target holds a reference to each of its objects, so they are in their tables.
+pub fn event_payload_get_target(
+    ep: &event_payload,
+    flags: cmd_find_flags,
+) -> Option<cmd_find_state> {
     let t = &ep.target;
     let (idx, ts, tw, twp) = (
         t.idx,
-        t.s.as_ref().map_or(null_mut(), |h| session_ptr_any(h.id())),
-        t.w.as_ref().map_or(null_mut(), |h| window_ptr_any(h.id())),
-        t.wp.as_ref().map_or(null_mut(), |h| pane_ptr_any(h.id())),
+        t.s.as_ref().map(Held::id),
+        t.w.as_ref().map(Held::id),
+        t.wp.as_ref().map(Held::id),
     );
-    // SAFETY: the target pointers are kept alive by the references of the payload.
-    unsafe {
-        let mut wl = null_mut();
-        let flags = (*fs).flags;
+    let alive = ts.is_some_and(|s| with_state(|st| st.sessions.find(s).is_some()));
 
-        if idx != -1 && !ts.is_null() && !tw.is_null() && session_alive(ts) {
-            wl = winlink_find_by_index(&raw mut (*ts).windows, idx);
-            if !wl.is_null() && (*wl).window != tw {
-                wl = null_mut();
-            }
-        }
-
-        cmd_find_clear_state(fs, flags);
-        (*fs).set_s_ptr(ts);
-        (*fs).set_w_ptr(tw);
-        (*fs).set_wp_ptr(twp);
-        (*fs).set_wl_ptr(wl);
-        (*fs).idx = if wl.is_null() { -1 } else { (*wl).idx };
-        if cmd_find_valid_state(fs) {
-            return true;
-        }
-
-        if !wl.is_null() && !twp.is_null() && window_has_pane((*wl).window, twp) {
-            cmd_find_from_winlink_pane(fs, wl, twp, flags);
-            if cmd_find_valid_state(fs) {
-                return true;
-            }
-        }
-
-        if !twp.is_null() && cmd_find_from_pane(fs, twp, flags) == 0 && cmd_find_valid_state(fs) {
-            return true;
-        }
-
-        if !wl.is_null() {
-            cmd_find_from_winlink(fs, wl, flags);
-            if cmd_find_valid_state(fs) {
-                return true;
-            }
-        }
-
-        if !ts.is_null()
-            && !tw.is_null()
-            && session_alive(ts)
-            && cmd_find_from_session_window(fs, ts, tw, flags) == 0
-            && cmd_find_valid_state(fs)
-        {
-            return true;
-        }
-
-        if !ts.is_null() && session_alive(ts) {
-            cmd_find_from_session(fs, ts, flags);
-            if cmd_find_valid_state(fs) {
-                return true;
-            }
-        }
-
-        if cmd_find_from_nothing(fs, flags) == 0 {
-            return true;
-        }
-
-        cmd_find_clear_state(fs, flags);
-        false
+    let mut wl = None;
+    if let Some(s) = ts
+        && idx >= 0
+        && tw.is_some()
+        && alive
+    {
+        wl = session_winlink_at(s, idx).filter(|&wl| winlink_window(wl) == tw);
     }
+
+    let mut fs = cmd_find_state::cleared(flags);
+    fs.s = ts;
+    fs.w = tw;
+    fs.wp = twp;
+    fs.wl = wl;
+    fs.idx = wl.and_then(winlink_idx).unwrap_or(-1);
+    if fs.is_valid() {
+        return Some(fs);
+    }
+
+    if let (Some(wl), Some(twp)) = (wl, twp)
+        && winlink_window(wl).is_some_and(|w| window_has_pane_id(w, twp))
+    {
+        let fs = cmd_find_state::from_winlink_pane(wl, twp, flags);
+        if fs.is_valid() {
+            return Some(fs);
+        }
+    }
+
+    if let Some(twp) = twp
+        && let Some(fs) = cmd_find_state::from_pane(twp, flags)
+        && fs.is_valid()
+    {
+        return Some(fs);
+    }
+
+    if let Some(wl) = wl {
+        let fs = cmd_find_state::from_winlink(wl, flags);
+        if fs.is_valid() {
+            return Some(fs);
+        }
+    }
+
+    if let (Some(s), Some(w)) = (ts, tw)
+        && alive
+        && let Some(fs) = cmd_find_state::from_session_window(s, w, flags)
+        && fs.is_valid()
+    {
+        return Some(fs);
+    }
+
+    if let Some(s) = ts
+        && alive
+    {
+        let fs = cmd_find_state::from_session(s, flags);
+        if fs.is_valid() {
+            return Some(fs);
+        }
+    }
+
+    cmd_find_state::from_nothing(flags)
 }
 
 /// Set a string item. Like a C string, the value ends at the first NUL.
@@ -282,9 +285,9 @@ pub unsafe fn event_payload_set_pane(ep: &mut event_payload, name: &str, wp: *mu
     }
 }
 
-/// Set a pointer item: the payload does not own what it points to.
-pub fn event_payload_set_pointer(ep: &mut event_payload, name: &str, ptr: *mut c_void) {
-    event_payload_set_item(ep, name, event_payload_value::Pointer(ptr));
+/// Set a command queue item: the payload does not own it.
+pub fn event_payload_set_cmdq_item_id(ep: &mut event_payload, name: &str, item: CmdqItemId) {
+    event_payload_set_item(ep, name, event_payload_value::Item(item));
 }
 
 /// Set a sink item: the ID of an event sink, which the payload does not own.
@@ -325,11 +328,11 @@ event_payload_getter!(event_payload_get_session, Session, SessionId);
 event_payload_getter!(event_payload_get_window, Window, WindowId);
 event_payload_getter!(event_payload_get_pane, Pane, PaneId);
 
-/// Get a pointer item: NULL if there is none.
-pub fn event_payload_get_pointer(ep: &event_payload, name: &str) -> *mut c_void {
+/// Get a command queue item: None if there is none. The item can be gone: look it up by its ID.
+pub fn event_payload_get_cmdq_item_id(ep: &event_payload, name: &str) -> Option<CmdqItemId> {
     match ep.items.get(name) {
-        Some(event_payload_value::Pointer(ptr)) => *ptr,
-        _ => null_mut(),
+        Some(event_payload_value::Item(item)) => Some(*item),
+        _ => None,
     }
 }
 
@@ -354,7 +357,7 @@ fn event_payload_item_print(value: &event_payload_value) -> Vec<u8> {
         event_payload_value::Session(s) => format!("${}", s.id().0).into_bytes(),
         event_payload_value::Window(w) => format!("@{}", w.id().0).into_bytes(),
         event_payload_value::Pane(wp) => format!("%{}", wp.id().0).into_bytes(),
-        event_payload_value::Pointer(ptr) => format!("{:p}", *ptr).into_bytes(),
+        event_payload_value::Item(item) => format!("{}", item.0).into_bytes(),
         event_payload_value::Sink(sink) => format!("{}", sink.0).into_bytes(),
     }
 }
@@ -371,41 +374,27 @@ pub fn event_payload_texts(ep: &event_payload) -> Vec<(&str, Vec<u8>)> {
 
 /// Add the items of a payload as formats. The items whose names start with an underscore are
 /// private to the code and are left out; a session or window also adds its name.
-///
-/// # Safety
-/// `ft` is a valid format tree.
-pub unsafe fn event_payload_add_formats(
-    ep: &event_payload,
-    ft: *mut format_tree,
-    prefix: Option<&str>,
-) {
+pub fn event_payload_add_formats(ep: &event_payload, ft: &mut FormatTree, prefix: Option<&str>) {
     let prefix = prefix.unwrap_or("");
     for (key, value) in &ep.items {
         if key.starts_with('_') {
             continue;
         }
 
-        let text = CString::new(event_payload_item_print(value)).unwrap_or_default();
-        // SAFETY: the caller gives a valid format tree.
-        unsafe { format_add_cstr(ft, &format!("{prefix}{key}"), text.as_ptr().cast()) };
+        ft.add_bytes(&format!("{prefix}{key}"), &event_payload_item_print(value));
 
+        // The value holds a reference, so the session or window is in its table.
         match value {
             event_payload_value::Session(s) => {
-                let s = session_ptr_any(s.id());
-                if !s.is_null() {
-                    // SAFETY: the value holds a reference, so the session is not freed. The
-                    // caller gives a valid format tree.
-                    unsafe {
-                        format_add!(ft, &format!("{prefix}{key}_name"), "{}", (*s).name);
-                    }
+                let name = with_state(|st| st.sessions.with_any(s.id(), |s| s.name.clone()));
+                if let Some(name) = name {
+                    ft.add(&format!("{prefix}{key}_name"), name);
                 }
             }
             event_payload_value::Window(w) => {
-                let w = window_ptr_any(w.id());
-                if !w.is_null() {
-                    // SAFETY: the value holds a reference, so the window is not freed. The
-                    // caller gives a valid format tree.
-                    unsafe { format_add_cstr(ft, &format!("{prefix}{key}_name"), (*w).name_ptr()) };
+                let name = with_state(|st| st.windows.with_any(w.id(), |w| w.name.clone()));
+                if let Some(name) = name {
+                    ft.add_bytes(&format!("{prefix}{key}_name"), name.to_bytes());
                 }
             }
             _ => (),
@@ -467,14 +456,18 @@ mod tests {
     }
 
     #[test]
-    fn pointer_item() {
+    fn item_item() {
         let mut ep = event_payload_create();
-        let mut x = 0u8;
-        let ptr: *mut c_void = (&raw mut x).cast();
-        assert!(event_payload_get_pointer(&ep, "_p").is_null());
-        event_payload_set_pointer(&mut ep, "_p", ptr);
-        assert_eq!(event_payload_get_pointer(&ep, "_p"), ptr);
-        assert_eq!(text(&ep, "_p"), format!("{ptr:p}"));
+        assert_eq!(event_payload_get_cmdq_item_id(&ep, "_p"), None);
+        event_payload_set_cmdq_item_id(&mut ep, "_p", CmdqItemId(5));
+        assert_eq!(
+            event_payload_get_cmdq_item_id(&ep, "_p"),
+            Some(CmdqItemId(5))
+        );
+        assert_eq!(text(&ep, "_p"), "5");
+        // Another type of item is not a command queue item.
+        event_payload_set_int(&mut ep, "_n", 5);
+        assert_eq!(event_payload_get_cmdq_item_id(&ep, "_n"), None);
     }
 
     #[test]
