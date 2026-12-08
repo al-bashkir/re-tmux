@@ -775,10 +775,8 @@ impl args_command_state<'_> {
         log_debug!("{}: {}", __func__, _b(&cmd));
         argv_log(__func__, argv);
         for (i, arg) in argv.iter().enumerate() {
-            // The reply is made text, as before.
-            let arg = String::from_utf8_lossy(arg);
-            let new_cmd = template_replace(&cmd, Some(arg.as_bytes()), i as c_int + 1);
-            log_debug!("{}: %%{} {}: {}", __func__, i + 1, arg, _b(&new_cmd));
+            let new_cmd = template_replace(&cmd, Some(arg), i as c_int + 1);
+            log_debug!("{}: %%{} {}: {}", __func__, i + 1, _b(arg), _b(&new_cmd));
             cmd = new_cmd;
         }
         log_debug!("{}: {}", __func__, _b(&cmd));
@@ -791,8 +789,7 @@ impl args_command_state<'_> {
             c: self.c.as_ref().map(Held::id),
             fs: self.fs,
         };
-        // The text is made lossy, as before.
-        let result = cmd_parse_bytes(String::from_utf8_lossy(&cmd).as_bytes(), Some(&pi));
+        let result = cmd_parse_bytes(&cmd, Some(&pi));
         self.flags = pi.flags.get();
         self.line = pi.line.get();
         result
