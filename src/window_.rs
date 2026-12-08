@@ -3321,6 +3321,34 @@ pub fn window_pane_with_screen_id<R>(
     .flatten()
 }
 
+/// The bytes that the parser of a pane has read since the last ground state (the part of an
+/// escape sequence that is not finished). None if the pane is gone or has no parser.
+pub fn window_pane_pending_id(id: PaneId) -> Option<Vec<u8>> {
+    with_state(|st| {
+        st.panes.with_any(id, |p| {
+            if p.ictx.is_null() {
+                return None;
+            }
+            // SAFETY: the input context of a pane is valid while the pane is in the table, and
+            // its buffer holds `EVBUFFER_LENGTH` bytes at `EVBUFFER_DATA`. The bytes are copied
+            // here.
+            unsafe {
+                let pending = input_pending(p.ictx);
+                if pending.is_null() {
+                    return None;
+                }
+                // An empty buffer can have a null pointer for its data.
+                let len = EVBUFFER_LENGTH(pending);
+                if len == 0 {
+                    return Some(Vec::new());
+                }
+                Some(std::slice::from_raw_parts(EVBUFFER_DATA(pending), len).to_vec())
+            }
+        })
+    })
+    .flatten()
+}
+
 /// Open a prompt owned by a pane, drawn over the pane instead of the status line. `c` is the
 /// client that opens it (the callbacks get the client that types).
 pub unsafe fn window_pane_set_prompt<T>(

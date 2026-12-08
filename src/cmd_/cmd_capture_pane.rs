@@ -11,9 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
-
-use std::io::Write;
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -49,125 +47,83 @@ pub static CMD_CLEAR_HISTORY_ENTRY: cmd_entry = cmd_entry {
     exec: CmdExec::Safe(cmd_capture_pane_exec),
 };
 
-unsafe fn cmd_capture_pane_append(
-    mut buf: *mut u8,
-    len: *mut usize,
-    line: *const u8,
-    linelen: usize,
-) -> *mut u8 {
-    // SAFETY: the caller gives a buffer from `xrealloc_` (or `xstrdup`) with `*len` bytes in use,
-    // and `line` valid for `linelen` bytes.
-    unsafe {
-        buf = xrealloc_(buf, *len + linelen + 1).as_ptr();
-        memcpy_(buf.add(*len), line, linelen);
-        *len += linelen;
-        buf
-    }
-}
-
-/// The bytes of a buffer that the old functions made, and free it (adapter for them).
-///
-/// # Safety
-/// `buf` is memory from `xrealloc_` or `xstrdup` with `len` bytes in use.
-unsafe fn cmd_capture_pane_take(buf: *mut u8, len: usize) -> Vec<u8> {
-    // SAFETY: as the caller says.
-    unsafe {
-        let bytes = std::slice::from_raw_parts(buf, len).to_vec();
-        free_(buf);
-        bytes
-    }
-}
-
 /// One cell of the raw grid output.
-unsafe fn cmd_capture_pane_cell(s: *mut screen, xx: u32, yy: u32) -> Vec<u8> {
-    // SAFETY: the caller gives a valid screen with a grid, and `xx` and `yy` are in the grid.
-    unsafe {
-        let gd = screen_grid(s);
-        let gc = grid_get_cell(&*gd, xx, yy);
+fn cmd_capture_pane_cell(s: &screen, gd: &grid, xx: u32, yy: u32) -> Vec<u8> {
+    let gc = grid_get_cell(gd, xx, yy);
 
-        // The data stops at a NUL byte, as a C string would.
-        let data = gc.data.initialized_slice();
-        let data = &data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())];
-        let mut vis = Vec::new();
-        utf8_strvis(
-            &mut vis,
-            data,
-            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
-        );
+    // The data stops at a NUL byte, as a C string would.
+    let data = gc.data.initialized_slice();
+    let data = &data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())];
+    let mut vis = Vec::new();
+    utf8_strvis(
+        &mut vis,
+        data,
+        vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+    );
 
-        let found = (*s)
-            .hyperlinks
-            .filter(|_| gc.link != 0)
-            .and_then(|hl| hyperlinks_get(hl, gc.link));
-        let (link, linkid) = if let Some(found) = found {
-            let linkid = if !found.internal_id.is_empty() {
-                found.internal_id.to_bytes().to_vec()
-            } else {
-                b"NONE".to_vec()
-            };
-            (found.uri.to_bytes().to_vec(), linkid)
+    let found = s
+        .hyperlinks
+        .filter(|_| gc.link != 0)
+        .and_then(|hl| hyperlinks_get(hl, gc.link));
+    let (link, linkid) = if let Some(found) = found {
+        let linkid = if !found.internal_id.is_empty() {
+            found.internal_id.to_bytes().to_vec()
         } else {
-            (b"NONE".to_vec(), b"NONE".to_vec())
+            b"NONE".to_vec()
         };
+        (found.uri.to_bytes().to_vec(), linkid)
+    } else {
+        (b"NONE".to_vec(), b"NONE".to_vec())
+    };
 
-        let mut flags = gc.flags;
-        if gc.fg & COLOUR_FLAG_256 != 0 {
-            flags |= grid_flag::FG256;
-        }
-        if gc.bg & COLOUR_FLAG_256 != 0 {
-            flags |= grid_flag::BG256;
-        }
-
-        let mut line =
-            format!("\t\tC {yy},{xx} data=({},{},", gc.data.width, gc.data.size).into_bytes();
-        line.extend_from_slice(&vis);
-        line.extend_from_slice(
-            format!(
-                ") flags={}[{:x}] attr={}[{:x}] fg={}[{:x}] bg={}[{:x}] us={}[{:x}] link=",
-                grid_cell_flags_string(flags),
-                flags.bits(),
-                grid_cell_attr_string(gc.attr),
-                gc.attr.bits(),
-                colour_tostring(gc.fg),
-                gc.fg,
-                colour_tostring(gc.bg),
-                gc.bg,
-                colour_tostring(gc.us),
-                gc.us,
-            )
-            .as_bytes(),
-        );
-        line.extend_from_slice(&link);
-        line.extend_from_slice(b" linkid=");
-        line.extend_from_slice(&linkid);
-        line.push(b'\n');
-        line
+    let mut flags = gc.flags;
+    if gc.fg & COLOUR_FLAG_256 != 0 {
+        flags |= grid_flag::FG256;
     }
+    if gc.bg & COLOUR_FLAG_256 != 0 {
+        flags |= grid_flag::BG256;
+    }
+
+    let mut line =
+        format!("\t\tC {yy},{xx} data=({},{},", gc.data.width, gc.data.size).into_bytes();
+    line.extend_from_slice(&vis);
+    line.extend_from_slice(
+        format!(
+            ") flags={}[{:x}] attr={}[{:x}] fg={}[{:x}] bg={}[{:x}] us={}[{:x}] link=",
+            grid_cell_flags_string(flags),
+            flags.bits(),
+            grid_cell_attr_string(gc.attr),
+            gc.attr.bits(),
+            colour_tostring(gc.fg),
+            gc.fg,
+            colour_tostring(gc.bg),
+            gc.bg,
+            colour_tostring(gc.us),
+            gc.us,
+        )
+        .as_bytes(),
+    );
+    line.extend_from_slice(&link);
+    line.extend_from_slice(b" linkid=");
+    line.extend_from_slice(&linkid);
+    line.push(b'\n');
+    line
 }
 
 /// The raw grid of a pane, for debugging and regression tests.
-unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u8 {
-    // SAFETY: the caller gives a valid pane and `len` valid for a write.
-    unsafe {
-        let s = &raw mut (*wp).base;
-        let gd = screen_grid(s);
-        let mut buf = xstrdup(c!("")).as_ptr();
+fn cmd_capture_pane_grid(wp: PaneId) -> Option<Vec<u8>> {
+    window_pane_with_screen_id(wp, PaneScreen::Base, |s, gd, _| {
+        let mut buf = format!("G {}x{} ({}/{})\n", gd.sx, gd.sy, gd.hsize, gd.hlimit).into_bytes();
 
-        let line = format!(
-            "G {}x{} ({}/{})\n",
-            (*gd).sx,
-            (*gd).sy,
-            (*gd).hsize,
-            (*gd).hlimit
-        );
-        buf = cmd_capture_pane_append(buf, len, line.as_bytes().as_ptr(), line.len());
-
-        for yy in 0..(*gd).hsize + (*gd).sy {
-            let gl = grid_get_line(&mut *gd, yy);
-            let p = if yy < (*gd).hsize {
+        for yy in 0..gd.hsize + gd.sy {
+            // Every line from 0 to the end of the grid is a line of it.
+            let Some(gl) = grid_peek_line(gd, yy) else {
+                continue;
+            };
+            let p = if yy < gd.hsize {
                 "-".to_string()
             } else {
-                (yy - (*gd).hsize).to_string()
+                (yy - gd.hsize).to_string()
             };
             let od = gl.osc133_data;
             let mut line = format!(
@@ -184,54 +140,35 @@ unsafe fn cmd_capture_pane_grid(wp: *mut window_pane, len: *mut usize) -> *mut u
                 ));
             }
             line.push('\n');
-            buf = cmd_capture_pane_append(buf, len, line.as_bytes().as_ptr(), line.len());
+            buf.extend_from_slice(line.as_bytes());
 
-            for xx in 0..(*gd).sx {
-                let line = cmd_capture_pane_cell(s, xx, yy);
-                buf = cmd_capture_pane_append(buf, len, line.as_ptr(), line.len());
+            for xx in 0..gd.sx {
+                buf.extend_from_slice(&cmd_capture_pane_cell(s, gd, xx, yy));
             }
         }
         buf
-    }
+    })
 }
 
 /// The bytes of the escape sequence that the parser of the pane has not finished (capture-pane -P).
 /// With `escape` the bytes that are not printable, and the backslash, are shown as `\NNN`.
-unsafe fn cmd_capture_pane_pending(
-    escape: bool,
-    wp: *const window_pane,
-    len: *mut usize,
-) -> *mut u8 {
-    let mut tmp: [u8; 5] = [0; 5];
+fn cmd_capture_pane_pending(escape: bool, wp: PaneId) -> Vec<u8> {
+    let Some(line) = window_pane_pending_id(wp) else {
+        return Vec::new();
+    };
 
-    // SAFETY: the caller gives a valid pane and `len` valid for a write. The input buffer of the
-    // pane has `EVBUFFER_LENGTH` bytes at `EVBUFFER_DATA`.
-    unsafe {
-        let pending = input_pending((*wp).ictx);
-        if pending.is_null() {
-            return xstrdup(c!("")).as_ptr();
-        }
-
-        let line = EVBUFFER_DATA(pending);
-        let linelen = EVBUFFER_LENGTH(pending);
-
-        let mut buf = xstrdup(c!("")).as_ptr();
-        if escape {
-            for i in 0usize..linelen {
-                if *line.add(i) >= b' ' && *line.add(i) != b'\\' {
-                    tmp[0] = *line.add(i) as _;
-                    tmp[1] = b'\0' as _;
-                } else {
-                    _ = write!(tmp.as_mut_slice(), "\\{:03o}\0", *line.add(i));
-                }
-                buf =
-                    cmd_capture_pane_append(buf, len, &raw mut tmp as _, strlen(&raw mut tmp as _));
-            }
-        } else {
-            buf = cmd_capture_pane_append(buf, len, line, linelen);
-        }
-        buf
+    if !escape {
+        return line;
     }
+    let mut buf = Vec::with_capacity(line.len());
+    for &byte in &line {
+        if byte >= b' ' && byte != b'\\' {
+            buf.push(byte);
+        } else {
+            buf.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+        }
+    }
+    buf
 }
 
 /// The distinct hyperlinks of the cells of a line, as text separated by blanks. `links` has the ones
@@ -448,22 +385,10 @@ fn cmd_capture_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
-    let buf = if args.has(b'R') || (args.has(b'P') && !args.has(b'H')) {
-        let wp_ptr = pane_ptr_any(wp);
-        let mut len = 0;
-        // SAFETY: the table gave the pointer of a live or closed pane just now, and `len` is a
-        // local that the functions write.
-        unsafe {
-            if wp_ptr.is_null() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            let buf = if args.has(b'R') {
-                cmd_capture_pane_grid(wp_ptr, &raw mut len)
-            } else {
-                cmd_capture_pane_pending(args.has(b'C'), wp_ptr, &raw mut len)
-            };
-            Some(cmd_capture_pane_take(buf, len))
-        }
+    let buf = if args.has(b'R') {
+        cmd_capture_pane_grid(wp)
+    } else if args.has(b'P') && !args.has(b'H') {
+        Some(cmd_capture_pane_pending(args.has(b'C'), wp))
     } else {
         cmd_capture_pane_history(args, item, wp)
     };
