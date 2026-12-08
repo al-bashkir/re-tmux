@@ -7186,6 +7186,27 @@ impl FormatTree {
         unsafe { format_add_(self.ft.as_ptr(), key, format_args!("{value}")) }
     }
 
+    /// Add a key with a value of bytes (`format_add_cstr`): the bytes that are not UTF-8 stay as
+    /// they are. The value ends at its first NUL byte.
+    pub fn add_bytes(&mut self, key: &str, value: &[u8]) {
+        let value = CString::new(until_nul(value)).unwrap_or_default();
+        // SAFETY: the tree is valid until the owner drops it, and the value is a C string.
+        unsafe { format_add_cstr(self.ft.as_ptr(), key, value.as_ptr().cast()) }
+    }
+
+    /// Add a key with a time (`format_add_tv`).
+    pub fn add_tv(&mut self, key: &str, tv: &timeval) {
+        let key = CString::new(until_nul(key.as_bytes())).unwrap_or_default();
+        // SAFETY: the tree is valid until the owner drops it, and the key is a C string.
+        unsafe { format_add_tv(self.ft.as_ptr(), key.as_ptr().cast(), tv) }
+    }
+
+    /// Call `cb` with each key and its value (`format_each`).
+    pub fn each(&mut self, cb: impl FnMut(&[u8], &[u8])) {
+        // SAFETY: the tree is valid until the owner drops it.
+        unsafe { format_each(self.ft.as_ptr(), cb) }
+    }
+
     /// Add the keys of another tree (`format_merge`).
     pub fn merge(&mut self, from: &FormatTree) {
         // SAFETY: both trees are valid until their owners drop them.
@@ -7246,6 +7267,19 @@ impl FormatTree {
         // SAFETY: the tree is valid until the owner drops it, and the template is a C string.
         unsafe {
             let expanded = format_expand(self.ft.as_ptr(), template.as_ptr().cast());
+            let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
+            free_(expanded);
+            bytes
+        }
+    }
+
+    /// Expand the keys of a template, and then the time formats of the result
+    /// (`format_expand_time`). The template ends at its first NUL byte, as a C string.
+    pub fn expand_time(&self, template: &[u8]) -> Vec<u8> {
+        let template = CString::new(until_nul(template)).unwrap_or_default();
+        // SAFETY: the tree is valid until the owner drops it, and the template is a C string.
+        unsafe {
+            let expanded = format_expand_time(self.ft.as_ptr(), template.as_ptr().cast());
             let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
             free_(expanded);
             bytes
