@@ -41,6 +41,31 @@ pub const FORMAT_WINDOW: u32 = 0x40000000u32;
 
 pub type format_cb = unsafe fn(_: *mut format_tree) -> format_table_type;
 
+/// A function that gives the value of a key. A raw function reads the tree and its objects through
+/// pointers (the old callbacks, and the ones of other files). A safe function gets a reference of
+/// the tree, looks its objects up by ID in short scopes of the tables, and expands no format in a
+/// scope.
+#[derive(Clone, Copy)]
+pub enum FormatCb {
+    Raw(format_cb),
+    Safe(fn(&format_tree) -> format_table_type),
+}
+
+impl FormatCb {
+    /// Call the function.
+    ///
+    /// # Safety
+    /// `ft` points to a valid tree, and no reference to it that can change it is live.
+    unsafe fn call(self, ft: *mut format_tree) -> format_table_type {
+        match self {
+            // SAFETY: as the caller says.
+            FormatCb::Raw(cb) => unsafe { cb(ft) },
+            // SAFETY: as the caller says. A safe function only reads the tree.
+            FormatCb::Safe(cb) => cb(unsafe { &*ft }),
+        }
+    }
+}
+
 // Entry in format job tree.
 #[repr(C)]
 pub struct format_job {
@@ -170,7 +195,7 @@ pub enum format_type {
 pub struct format_entry {
     pub value: OnceCell<Vec<u8>>,
     pub time: time_t,
-    pub cb: Option<format_cb>,
+    pub cb: Option<FormatCb>,
 }
 
 impl format_entry {
@@ -194,7 +219,7 @@ impl format_entry {
     }
 
     /// An entry for a function.
-    fn from_cb(cb: format_cb) -> Self {
+    fn from_cb(cb: FormatCb) -> Self {
         Self {
             value: OnceCell::new(),
             time: 0,
@@ -615,38 +640,52 @@ pub unsafe fn format_lost_client(c: *mut client) {
     }
 }
 
-pub unsafe fn format_cb_host(_ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let mut host = MaybeUninit::<[u8; HOST_NAME_MAX + 1]>::uninit();
+/// "1" for a flag that is set, "0" for one that is not.
+fn format_flag(set: bool) -> format_table_type {
+    if set { "1" } else { "0" }.into()
+}
 
-        if libc::gethostname(host.as_mut_ptr().cast(), HOST_NAME_MAX + 1) != 0 {
-            "".into()
-        } else {
-            format!("{}", _s(host.as_ptr().cast::<u8>())).into()
-        }
+impl format_tree {
+    /// Run `f` on the pane of the tree. It gives none if the tree has no pane or the pane is gone
+    /// (C reads the pane while it is closed but not freed). The scope of the table lasts for `f`
+    /// only: `f` calls no server code.
+    fn with_pane<R>(&self, f: impl FnOnce(&window_pane) -> R) -> Option<R> {
+        let wp = self.wp?;
+        with_state(|st| st.panes.with_any(wp, f))
+    }
+}
+
+/// The name of this host, or none if the system gives none.
+fn format_host_name() -> Option<Vec<u8>> {
+    let mut host = [0u8; HOST_NAME_MAX + 1];
+    // SAFETY: the buffer has room for HOST_NAME_MAX + 1 bytes, and the call writes at most that many.
+    if unsafe { libc::gethostname(host.as_mut_ptr(), HOST_NAME_MAX + 1) } != 0 {
+        return None;
+    }
+    // The buffer starts as zeros, so a name that fills it still ends with a NUL byte.
+    Some(until_nul(&host).to_vec())
+}
+
+/// Callback for `host`.
+pub fn format_cb_host(_ft: &format_tree) -> format_table_type {
+    match format_host_name() {
+        Some(host) => format!("{}", _b(&host)).into(),
+        None => "".into(),
     }
 }
 
 /// Callback for `host_short`.
-pub unsafe fn format_cb_host_short(_ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let mut host = MaybeUninit::<[u8; HOST_NAME_MAX + 1]>::uninit();
-
-        if libc::gethostname(host.as_mut_ptr().cast(), HOST_NAME_MAX + 1) != 0 {
-            return "".into();
-        }
-
-        let cp = strchr(host.as_mut_ptr().cast(), b'.' as i32);
-        if !cp.is_null() {
-            *cp = b'\0';
-        }
-        format!("{}", _s(&raw const host as *const u8)).into()
-    }
+pub fn format_cb_host_short(_ft: &format_tree) -> format_table_type {
+    let Some(host) = format_host_name() else {
+        return "".into();
+    };
+    let short = host.split(|&b| b == b'.').next().unwrap_or_default();
+    format!("{}", _b(short)).into()
 }
 
 /// Callback for pid.
-pub unsafe fn format_cb_pid(_ft: *mut format_tree) -> format_table_type {
-    unsafe { format!("{}", libc::getpid()).into() }
+pub fn format_cb_pid(_ft: &format_tree) -> format_table_type {
+    std::process::id().to_string().into()
 }
 
 /// Callback for `session_attached_list`.
@@ -1926,7 +1965,7 @@ pub unsafe fn format_cb_client_written(ft: *mut format_tree) -> format_table_typ
 }
 
 /// Callback for `config_files`.
-pub unsafe fn format_cb_config_files(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_config_files(_ft: &format_tree) -> format_table_type {
     CFG_FILES
         .lock()
         .unwrap()
@@ -2335,26 +2374,15 @@ pub unsafe fn format_cb_mouse_y(ft: *mut format_tree) -> format_table_type {
 }
 
 /// Callback for `next_session_id`.
-pub unsafe fn format_cb_next_session_id(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_next_session_id(_ft: &format_tree) -> format_table_type {
     let value = peek_next_session_id();
     format!("${value}").into()
 }
 
 /// Callback for `origin_flag`.
-pub unsafe fn format_cb_origin_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if (*(*ft).wp_ptr())
-                .base
-                .mode
-                .intersects(mode_flag::MODE_ORIGIN)
-            {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_origin_flag(ft: &format_tree) -> format_table_type {
+    ft.with_pane(|wp| format_flag(wp.base.mode.intersects(mode_flag::MODE_ORIGIN)))
+        .unwrap_or_default()
 }
 
 /// Callback for `synchronized_output_flag`.
@@ -2682,13 +2710,8 @@ pub unsafe fn format_cb_pane_command_status(ft: *mut format_tree) -> format_tabl
 }
 
 /// Callback for `pane_format`.
-pub unsafe fn format_cb_pane_format(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).type_ == format_type::FORMAT_TYPE_PANE {
-            return "1".into();
-        }
-        "0".into()
-    }
+pub fn format_cb_pane_format(ft: &format_tree) -> format_table_type {
+    format_flag(ft.type_ == format_type::FORMAT_TYPE_PANE)
 }
 
 /// Callback for `pane_height`.
@@ -3133,7 +3156,7 @@ pub unsafe fn format_cb_scroll_region_upper(ft: *mut format_tree) -> format_tabl
 }
 
 /// Callback for `server_sessions`.
-pub unsafe fn format_cb_server_sessions(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_server_sessions(_ft: &format_tree) -> format_table_type {
     let n: u32 = with_state(|s| s.sessions.count_live()) as u32;
     format!("{n}").into()
 }
@@ -3193,13 +3216,8 @@ pub unsafe fn format_cb_session_attached(ft: *mut format_tree) -> format_table_t
 }
 
 /// Callback for `session_format`.
-pub unsafe fn format_cb_session_format(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).type_ == format_type::FORMAT_TYPE_SESSION {
-            return "1".into();
-        }
-        "0".into()
-    }
+pub fn format_cb_session_format(ft: &format_tree) -> format_table_type {
+    format_flag(ft.type_ == format_type::FORMAT_TYPE_SESSION)
 }
 
 /// Callback for `session_group`.
@@ -3342,23 +3360,25 @@ pub unsafe fn format_cb_session_windows(ft: *mut format_tree) -> format_table_ty
 }
 
 /// Callback for `socket_path`.
-pub unsafe fn format_cb_socket_path(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_socket_path(_ft: &format_tree) -> format_table_type {
+    // SAFETY: SOCKET_PATH is set once at start, before the server runs any format, and then
+    // it is a C string that is never freed.
     unsafe { format!("{}", _s(SOCKET_PATH)).into() }
 }
 
 /// Callback for version.
-pub fn format_cb_version(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_version(_ft: &format_tree) -> format_table_type {
     getversion().into()
 }
 
 /// Callback for `retmux_version`: the retmux build version (a retmux extra;
 /// `version` gives the tmux version that retmux matches).
-pub fn format_cb_retmux_version(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_retmux_version(_ft: &format_tree) -> format_table_type {
     env!("CARGO_PKG_VERSION").into()
 }
 
 /// Callback for `sixel_support`.
-pub fn format_cb_sixel_support(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_sixel_support(_ft: &format_tree) -> format_table_type {
     if cfg!(feature = "sixel") { "1" } else { "0" }.into()
 }
 
@@ -3496,13 +3516,8 @@ pub unsafe fn format_cb_window_flags(ft: *mut format_tree) -> format_table_type 
 }
 
 /// Callback for `window_format`.
-pub unsafe fn format_cb_window_format(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).type_ == format_type::FORMAT_TYPE_WINDOW {
-            return "1".into();
-        }
-        "0".into()
-    }
+pub fn format_cb_window_format(ft: &format_tree) -> format_table_type {
+    format_flag(ft.type_ == format_type::FORMAT_TYPE_WINDOW)
 }
 
 /// Callback for `window_height`.
@@ -3857,7 +3872,7 @@ pub unsafe fn format_cb_session_last_attached(ft: *mut format_tree) -> format_ta
 }
 
 /// Callback for `start_time`.
-pub unsafe fn format_cb_start_time(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_start_time(_ft: &format_tree) -> format_table_type {
     format_table_type::Time(start_time())
 }
 
@@ -3872,40 +3887,45 @@ pub unsafe fn format_cb_window_activity(ft: *mut format_tree) -> format_table_ty
 }
 
 /// Callback for `buffer_mode_format`.
-pub unsafe fn format_cb_buffer_mode_format(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_buffer_mode_format(_ft: &format_tree) -> format_table_type {
     WINDOW_BUFFER_MODE.default_format.unwrap().into()
 }
 
 /// Callback for `client_mode_format`.
-pub unsafe fn format_cb_client_mode_format(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_client_mode_format(_ft: &format_tree) -> format_table_type {
     WINDOW_CLIENT_MODE.default_format.unwrap().into()
 }
 
 /// Callback for `tree_mode_format`.
-pub unsafe fn format_cb_tree_mode_format(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_tree_mode_format(_ft: &format_tree) -> format_table_type {
     WINDOW_TREE_MODE.default_format.unwrap().into()
 }
 
 /// Callback for uid.
-pub unsafe fn format_cb_uid(_ft: *mut format_tree) -> format_table_type {
-    unsafe { format!("{}", getuid() as i64).into() }
+pub fn format_cb_uid(_ft: &format_tree) -> format_table_type {
+    // SAFETY: getuid has no precondition and cannot fail.
+    format!("{}", unsafe { getuid() } as i64).into()
 }
 
 /// Callback for user.
-pub unsafe fn format_cb_user(_ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_user(_ft: &format_tree) -> format_table_type {
     // The name is cached because getpwuid can be very expensive on some platforms.
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-    unsafe {
-        if CACHED.get().is_none()
-            && let Some(pw) = NonNull::new(getpwuid(getuid()))
-        {
-            let _ = CACHED.set(cstr_to_str((*pw.as_ptr()).pw_name.cast()).into_owned());
+    if CACHED.get().is_none() {
+        // SAFETY: getuid has no precondition. getpwuid gives null or a record that stays valid
+        // until the next call of a getpw function, and the name in it is read before that.
+        let name = unsafe {
+            NonNull::new(getpwuid(getuid()))
+                .map(|pw| cstr_to_str((*pw.as_ptr()).pw_name.cast()).into_owned())
+        };
+        if let Some(name) = name {
+            let _ = CACHED.set(name);
         }
-        match CACHED.get() {
-            Some(user) => user.clone().into(),
-            None => format_table_type::None,
-        }
+    }
+    match CACHED.get() {
+        Some(user) => user.clone().into(),
+        None => format_table_type::None,
     }
 }
 
@@ -3977,12 +3997,24 @@ impl From<&'static str> for format_table_type {
 #[repr(C)]
 pub struct format_table_entry {
     key: &'static str,
-    cb: format_cb,
+    cb: FormatCb,
 }
 
 impl format_table_entry {
+    /// An entry with a raw function.
     pub const fn new(key: &'static str, cb: format_cb) -> Self {
-        Self { key, cb }
+        Self {
+            key,
+            cb: FormatCb::Raw(cb),
+        }
+    }
+
+    /// An entry with a safe function.
+    pub const fn safe(key: &'static str, cb: fn(&format_tree) -> format_table_type) -> Self {
+        Self {
+            key,
+            cb: FormatCb::Safe(cb),
+        }
     }
 }
 
@@ -3997,7 +4029,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("bracket_paste_flag", format_cb_bracket_paste_flag),
     format_table_entry::new("buffer_created", format_cb_buffer_created),
     format_table_entry::new("buffer_full", format_cb_buffer_full),
-    format_table_entry::new("buffer_mode_format", format_cb_buffer_mode_format),
+    format_table_entry::safe("buffer_mode_format", format_cb_buffer_mode_format),
     format_table_entry::new("buffer_name", format_cb_buffer_name),
     format_table_entry::new("buffer_sample", format_cb_buffer_sample),
     format_table_entry::new("buffer_size", format_cb_buffer_size),
@@ -4012,7 +4044,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("client_height", format_cb_client_height),
     format_table_entry::new("client_key_table", format_cb_client_key_table),
     format_table_entry::new("client_last_session", format_cb_client_last_session),
-    format_table_entry::new("client_mode_format", format_cb_client_mode_format),
+    format_table_entry::safe("client_mode_format", format_cb_client_mode_format),
     format_table_entry::new("client_name", format_cb_client_name),
     format_table_entry::new("client_pid", format_cb_client_pid),
     format_table_entry::new("client_prefix", format_cb_client_prefix),
@@ -4028,7 +4060,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("client_utf8", format_cb_client_utf8),
     format_table_entry::new("client_width", format_cb_client_width),
     format_table_entry::new("client_written", format_cb_client_written),
-    format_table_entry::new("config_files", format_cb_config_files),
+    format_table_entry::safe("config_files", format_cb_config_files),
     format_table_entry::new("cursor_blinking", format_cb_cursor_blinking),
     format_table_entry::new("cursor_character", format_cb_cursor_character),
     format_table_entry::new("cursor_colour", format_cb_cursor_colour),
@@ -4044,8 +4076,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("history_generation", format_cb_history_generation),
     format_table_entry::new("history_limit", format_cb_history_limit),
     format_table_entry::new("history_size", format_cb_history_size),
-    format_table_entry::new("host", format_cb_host),
-    format_table_entry::new("host_short", format_cb_host_short),
+    format_table_entry::safe("host", format_cb_host),
+    format_table_entry::safe("host_short", format_cb_host_short),
     format_table_entry::new("insert_flag", format_cb_insert_flag),
     format_table_entry::new("keypad_cursor_flag", format_cb_keypad_cursor_flag),
     format_table_entry::new("keypad_flag", format_cb_keypad_flag),
@@ -4064,8 +4096,8 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("mouse_word", format_cb_mouse_word),
     format_table_entry::new("mouse_x", format_cb_mouse_x),
     format_table_entry::new("mouse_y", format_cb_mouse_y),
-    format_table_entry::new("next_session_id", format_cb_next_session_id),
-    format_table_entry::new("origin_flag", format_cb_origin_flag),
+    format_table_entry::safe("next_session_id", format_cb_next_session_id),
+    format_table_entry::safe("origin_flag", format_cb_origin_flag),
     format_table_entry::new("pane_active", format_cb_pane_active),
     format_table_entry::new("pane_agent_session", format_cb_pane_agent_session),
     format_table_entry::new("pane_agent_state", format_cb_pane_agent_state),
@@ -4089,7 +4121,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_fg", format_cb_pane_fg),
     format_table_entry::new("pane_flags", format_cb_pane_flags),
     format_table_entry::new("pane_floating_flag", format_cb_pane_floating_flag),
-    format_table_entry::new("pane_format", format_cb_pane_format),
+    format_table_entry::safe("pane_format", format_cb_pane_format),
     format_table_entry::new("pane_height", format_cb_pane_height),
     format_table_entry::new("pane_id", format_cb_pane_id),
     format_table_entry::new("pane_in_mode", format_cb_pane_in_mode),
@@ -4130,11 +4162,11 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("pane_y", format_cb_pane_y),
     format_table_entry::new("pane_z", format_cb_pane_z),
     format_table_entry::new("pane_zoomed_flag", format_cb_pane_zoomed_flag),
-    format_table_entry::new("pid", format_cb_pid),
-    format_table_entry::new("retmux_version", format_cb_retmux_version),
+    format_table_entry::safe("pid", format_cb_pid),
+    format_table_entry::safe("retmux_version", format_cb_retmux_version),
     format_table_entry::new("scroll_region_lower", format_cb_scroll_region_lower),
     format_table_entry::new("scroll_region_upper", format_cb_scroll_region_upper),
-    format_table_entry::new("server_sessions", format_cb_server_sessions),
+    format_table_entry::safe("server_sessions", format_cb_server_sessions),
     format_table_entry::new("session_active", format_cb_session_active),
     format_table_entry::new("session_activity", format_cb_session_activity),
     format_table_entry::new("session_activity_flag", format_cb_session_activity_flag),
@@ -4144,7 +4176,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("session_attached_list", format_cb_session_attached_list),
     format_table_entry::new("session_bell_flag", format_cb_session_bell_flag),
     format_table_entry::new("session_created", format_cb_session_created),
-    format_table_entry::new("session_format", format_cb_session_format),
+    format_table_entry::safe("session_format", format_cb_session_format),
     format_table_entry::new("session_group", format_cb_session_group),
     format_table_entry::new("session_group_attached", format_cb_session_group_attached),
     format_table_entry::new(
@@ -4167,17 +4199,17 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("session_silence_flag", format_cb_session_silence_flag),
     format_table_entry::new("session_stack", format_cb_session_stack),
     format_table_entry::new("session_windows", format_cb_session_windows),
-    format_table_entry::new("sixel_support", format_cb_sixel_support),
-    format_table_entry::new("socket_path", format_cb_socket_path),
-    format_table_entry::new("start_time", format_cb_start_time),
+    format_table_entry::safe("sixel_support", format_cb_sixel_support),
+    format_table_entry::safe("socket_path", format_cb_socket_path),
+    format_table_entry::safe("start_time", format_cb_start_time),
     format_table_entry::new(
         "synchronized_output_flag",
         format_cb_synchronized_output_flag,
     ),
-    format_table_entry::new("tree_mode_format", format_cb_tree_mode_format),
-    format_table_entry::new("uid", format_cb_uid),
-    format_table_entry::new("user", format_cb_user),
-    format_table_entry::new("version", format_cb_version),
+    format_table_entry::safe("tree_mode_format", format_cb_tree_mode_format),
+    format_table_entry::safe("uid", format_cb_uid),
+    format_table_entry::safe("user", format_cb_user),
+    format_table_entry::safe("version", format_cb_version),
     format_table_entry::new("window_active", format_cb_window_active),
     format_table_entry::new("window_active_clients", format_cb_window_active_clients),
     format_table_entry::new(
@@ -4198,7 +4230,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("window_cell_width", format_cb_window_cell_width),
     format_table_entry::new("window_end_flag", format_cb_window_end_flag),
     format_table_entry::new("window_flags", format_cb_window_flags),
-    format_table_entry::new("window_format", format_cb_window_format),
+    format_table_entry::safe("window_format", format_cb_window_format),
     format_table_entry::new("window_height", format_cb_window_height),
     format_table_entry::new("window_id", format_cb_window_id),
     format_table_entry::new("window_index", format_cb_window_index),
@@ -4363,7 +4395,7 @@ pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])
     unsafe {
         for fte in FORMAT_TABLE {
             let key = fte.key.as_bytes();
-            match (fte.cb)(ft) {
+            match fte.cb.call(ft) {
                 format_table_type::None => {}
                 format_table_type::Time(tv) => cb(key, tv.tv_sec.to_string().as_bytes()),
                 format_table_type::String(string) => cb(key, string.as_bytes()),
@@ -4390,7 +4422,7 @@ pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])
             } else {
                 let value = match (value, fe_cb) {
                     (Some(value), _) => value,
-                    (None, Some(fe_cb)) => format_entry_value(ft, &key, fe_cb(ft)),
+                    (None, Some(fe_cb)) => format_entry_value(ft, &key, fe_cb.call(ft)),
                     (None, None) => Vec::new(),
                 };
                 cb(&key, &value);
@@ -4463,7 +4495,7 @@ pub unsafe fn format_add_tv(ft: *mut format_tree, key: *const u8, tv: *const tim
 pub unsafe fn format_add_cb(ft: *mut format_tree, key: *const u8, cb: format_cb) {
     unsafe {
         let key = CStr::from_ptr(key.cast()).to_bytes();
-        format_set_entry(ft, key, format_entry::from_cb(cb));
+        format_set_entry(ft, key, format_entry::from_cb(FormatCb::Raw(cb)));
     }
 }
 
@@ -4683,7 +4715,7 @@ fn format_find(
             }
 
             if let Some(fte) = format_table_get(key) {
-                match (fte.cb)(ft) {
+                match fte.cb.call(ft) {
                     format_table_type::Time(tv) => t = tv.tv_sec,
                     value @ (format_table_type::String(_) | format_table_type::Bytes(_)) => {
                         found = value.into_c_string();
@@ -4704,7 +4736,7 @@ fn format_find(
                     break 'found;
                 }
                 if !has_value && let Some(cb) = cb {
-                    format_entry_value(ft, key_bytes, cb(ft));
+                    format_entry_value(ft, key_bytes, cb.call(ft));
                 }
                 let value = (*ft).tree.get(key_bytes).and_then(|fe| fe.value.get());
                 found = xstrdup_bytes(value.map_or(&[][..], Vec::as_slice)).as_ptr();
