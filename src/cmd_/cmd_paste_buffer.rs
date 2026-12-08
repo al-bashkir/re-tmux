@@ -54,20 +54,17 @@ fn cmd_paste_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_ERROR;
     }
 
-    // The lookup uses a lossy copy of the name.
     let name = if args.has(b'b') {
         let bufname = args
             .flag_values(b'b')
             .last()
             .and_then(args_value::as_bytes)
-            .map_or_else(String::new, |name| {
-                String::from_utf8_lossy(name).into_owned()
-            });
-        if !paste_has_name(&bufname) {
-            cmdq_error_id!(item, "no buffer {}", bufname);
+            .unwrap_or_default();
+        let Some(found) = paste_find_name(bufname) else {
+            cmdq_error_bytes_id(item, &[b"no buffer ", bufname].concat());
             return cmd_retval::CMD_RETURN_ERROR;
-        }
-        Some(bufname)
+        };
+        Some(found)
     } else {
         paste_top_name()
     };
@@ -80,7 +77,7 @@ fn cmd_paste_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if let Some(name) = &name
         && !input_off
     {
-        let data = paste_data_by_name(name).unwrap_or_default();
+        let data = paste_data_by_name(name.as_bytes()).unwrap_or_default();
         let sepstr = args
             .flag_values(b's')
             .last()

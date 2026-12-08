@@ -48,17 +48,17 @@ fn cmd_set_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let tc = cmdq_get_target_client_id(item);
 
     let bufname_bytes = args.flag_values(b'b').last().and_then(args_value::as_bytes);
-    // The lookup uses a lossy copy of the name.
-    let bufname = bufname_bytes.map(|name| String::from_utf8_lossy(name).into_owned());
 
     let is_delete = std::ptr::eq(self_.entry, &CMD_DELETE_BUFFER_ENTRY);
     if is_delete || args.has(b'n') {
         // The buffer that -b names, or the newest automatic buffer when there is no -b.
-        let name = match bufname.as_deref() {
-            Some(name) if paste_has_name(name) => name.to_owned(),
+        let name = match bufname_bytes {
             Some(name) => {
-                cmdq_error_id!(item, "unknown buffer: {}", name);
-                return cmd_retval::CMD_RETURN_ERROR;
+                let Some(found) = paste_find_name(name) else {
+                    cmdq_error_bytes_id(item, &[b"unknown buffer: ", name].concat());
+                    return cmd_retval::CMD_RETURN_ERROR;
+                };
+                found
             }
             None => {
                 let Some(top) = paste_top_name() else {
@@ -91,7 +91,7 @@ fn cmd_set_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     let mut data = Vec::new();
     if args.has(b'a')
-        && let Some(name) = bufname.as_deref()
+        && let Some(name) = bufname_bytes
     {
         data = paste_data_by_name(name).unwrap_or_default();
     }

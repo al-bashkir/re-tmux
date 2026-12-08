@@ -272,17 +272,19 @@ pub fn paste_top_name() -> Option<String> {
     with_paste(|store| store.top().map(|pb| pb.name.clone()))
 }
 
-/// Is there a buffer with this name? An empty name is no buffer.
-pub fn paste_has_name(name: &str) -> bool {
-    !name.is_empty() && with_paste(|store| store.get(name).is_some())
+/// The name of the buffer that has exactly these bytes as its name. An empty name is no buffer,
+/// and a name that is not valid UTF-8 is no buffer (the names of the store are text).
+pub fn paste_find_name(name: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(name)
+        .ok()
+        .filter(|name| !name.is_empty())?;
+    with_paste(|store| store.get(name).map(|pb| pb.name.clone()))
 }
 
 /// A copy of the data of the buffer with this name. An empty name is no buffer.
-pub fn paste_data_by_name(name: &str) -> Option<Vec<u8>> {
-    if name.is_empty() {
-        return None;
-    }
-    with_paste(|store| store.get(name).map(|pb| pb.data.clone()))
+pub fn paste_data_by_name(name: &[u8]) -> Option<Vec<u8>> {
+    let name = paste_find_name(name)?;
+    with_paste(|store| store.get(&name).map(|pb| pb.data.clone()))
 }
 
 /// Ask the terminal of a client to set its selection to `data`.

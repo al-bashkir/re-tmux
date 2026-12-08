@@ -46,17 +46,14 @@ fn cmd_save_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     let c = cmdq_get_client_id(item);
 
-    // The lookup uses a lossy copy of the name.
-    let bufname = args
-        .flag_values(b'b')
-        .last()
-        .and_then(args_value::as_bytes)
-        .map(|name| String::from_utf8_lossy(name).into_owned());
+    let bufname = args.flag_values(b'b').last().and_then(args_value::as_bytes);
     let name = match bufname {
-        Some(name) if paste_has_name(&name) => name,
         Some(name) => {
-            cmdq_error_id!(item, "no buffer {}", name);
-            return cmd_retval::CMD_RETURN_ERROR;
+            let Some(found) = paste_find_name(name) else {
+                cmdq_error_bytes_id(item, &[b"no buffer ", name].concat());
+                return cmd_retval::CMD_RETURN_ERROR;
+            };
+            found
         }
         None => {
             let Some(top) = paste_top_name() else {
@@ -66,7 +63,7 @@ fn cmd_save_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             top
         }
     };
-    let data = paste_data_by_name(&name).unwrap_or_default();
+    let data = paste_data_by_name(name.as_bytes()).unwrap_or_default();
 
     let path = if std::ptr::eq(self_.entry, &CMD_SHOW_BUFFER_ENTRY) {
         let Some(c) = c else {
