@@ -246,9 +246,9 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
             if why == OptionsMatchError::Ambiguous {
-                cmdq_error_id!(item, "ambiguous option: {}", _b(&argument));
+                cmdq_error_bytes_id(item, &[b"ambiguous option: ", argument.as_slice()].concat());
             } else {
-                cmdq_error_id!(item, "invalid option: {}", _b(&argument));
+                cmdq_error_bytes_id(item, &[b"invalid option: ", argument.as_slice()].concat());
             }
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -280,7 +280,7 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     // Check that array options and keys match up.
     if array_key.is_some() && (name.starts_with('@') || !set.is_array(&name)) {
-        cmdq_error_id!(item, "not an array: {}", _b(&argument));
+        cmdq_error_bytes_id(item, &[b"not an array: ", argument.as_slice()].concat());
         return cmd_retval::CMD_RETURN_ERROR;
     }
 
@@ -294,7 +294,7 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             if args.has(b'q') {
                 return cmd_retval::CMD_RETURN_NORMAL;
             }
-            cmdq_error_id!(item, "already set: {}", _b(&argument));
+            cmdq_error_bytes_id(item, &[b"already set: ", argument.as_slice()].concat());
             return cmd_retval::CMD_RETURN_ERROR;
         }
     }

@@ -1549,7 +1549,7 @@ impl OptionsScopeFlags {
 /// is not found, or there is no current one.
 fn options_scope_missing(what: &str, target: Option<&[u8]>) -> Vec<u8> {
     match target {
-        Some(target) => format!("no such {what}: {}", _b(target)).into_bytes(),
+        Some(target) => [format!("no such {what}: ").as_bytes(), until_nul(target)].concat(),
         None => format!("no current {what}").into_bytes(),
     }
 }
@@ -2805,6 +2805,15 @@ mod tests {
         assert_eq!(
             text(options_scope_from_flags_state(&f, false, &none)),
             err("no such session: x")
+        );
+        // A target that is not UTF-8 is in the text as it is.
+        let f = OptionsScopeFlags {
+            target: Some(b"x\x80\xe9y".to_vec()),
+            ..flags(false, false, false, false, None)
+        };
+        assert_eq!(
+            text(options_scope_from_flags_state(&f, false, &none)),
+            Err(b"no such session: x\x80\xe9y".to_vec())
         );
         // The global options need no state; -s needs none either.
         let f = flags(true, false, false, false, None);
