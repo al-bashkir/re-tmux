@@ -81,7 +81,7 @@ unsafe fn cmd_source_file_complete_cb(item: *mut cmdq_item, data: *mut c_void) -
             );
         }
 
-        cfg_print_causes(item);
+        cfg_print_causes(cmdq_item_id_of(item));
         cmd_source_file_free_data(cdata);
         cmd_retval::CMD_RETURN_NORMAL
     }
@@ -119,7 +119,6 @@ unsafe fn cmd_source_file_done(
         let c = (*cdata).client;
         let bdata = EVBUFFER_DATA(buffer);
         let bsize = EVBUFFER_LENGTH(buffer);
-        let mut new_item: *mut cmdq_item = null_mut();
         let target = cmdq_get_target(item);
 
         if closed == 0 {
@@ -129,19 +128,17 @@ unsafe fn cmd_source_file_done(
         if error != 0 {
             cmdq_error!(item, "{}: {}", strerror(error), _s(path));
         } else if bsize != 0 {
-            if load_cfg_from_buffer(
+            match load_cfg_from_buffer(
                 std::slice::from_raw_parts(bdata, bsize),
-                &cstr_to_str(path),
-                c,
-                (*cdata).after,
-                target,
+                cstr_to_str(path).as_bytes(),
+                (!c.is_null()).then(|| client_id_of(c)),
+                Some(cmdq_item_id_of((*cdata).after)),
+                target.as_ref(),
                 (*cdata).flags,
-                &raw mut new_item,
-            ) < 0
-            {
-                (*cdata).retval = cmd_retval::CMD_RETURN_ERROR;
-            } else if !new_item.is_null() {
-                (*cdata).after = new_item;
+            ) {
+                Err(_) => (*cdata).retval = cmd_retval::CMD_RETURN_ERROR,
+                Ok(Some(new_item)) => (*cdata).after = cmdq_item_ptr(new_item),
+                Ok(None) => {}
             }
         }
 

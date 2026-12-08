@@ -454,14 +454,6 @@ fn cmd_parse_raw_result(result: Result<Rc<cmd_list>, Vec<u8>>) -> cmd_parse_resu
     }
 }
 
-/// Parse a file (adapter for the callers that hold raw pointers; see `cmd_parse_file`).
-pub unsafe fn cmd_parse_from_file<'a>(
-    f: &'a mut std::io::BufReader<std::fs::File>,
-    pi: Option<&'a cmd_parse_input<'a>>,
-) -> cmd_parse_result {
-    cmd_parse_raw_result(cmd_parse_file(f, pi))
-}
-
 /// Parse a command string (adapter for the callers that have text and hold raw pointers; see
 /// `cmd_parse_bytes`).
 pub unsafe fn cmd_parse_from_string(s: &str, pi: Option<&cmd_parse_input>) -> cmd_parse_result {
@@ -472,11 +464,6 @@ pub unsafe fn cmd_parse_from_string(s: &str, pi: Option<&cmd_parse_input>) -> cm
 /// callers that hold raw pointers; see `cmd_parse_bytes`).
 pub fn cmd_parse_from_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
     cmd_parse_raw_result(cmd_parse_bytes(s, pi))
-}
-
-/// Parse a buffer (adapter for the callers that hold raw pointers; see `cmd_parse_buffer`).
-pub unsafe fn cmd_parse_from_buffer(buf: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
-    cmd_parse_raw_result(cmd_parse_buffer(buf, pi))
 }
 
 /// Parse the arguments of a command line (adapter for the callers that hold `*mut args_value`; see

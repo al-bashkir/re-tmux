@@ -11,46 +11,52 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::cmd_::cmd_queue::cmdq_get_callback;
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use std::cell::Cell;
+use std::os::unix::ffi::OsStrExt;
+use std::rc::Rc;
+
+use crate::server_state::{ClientId, SessionId};
 use crate::*;
 
+/// The client that waits for the configuration files (the old code in `server_client.rs` reads
+/// the pointer).
 pub static mut CFG_CLIENT: *mut client = null_mut();
 
 pub static CFG_FINISHED: AtomicBool = AtomicBool::new(false);
 
-static CFG_CAUSES: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+/// The causes of the errors of the configuration (the text for the user), until they are shown.
+static CFG_CAUSES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
-static mut CFG_ITEM: *mut cmdq_item = null_mut();
+thread_local! {
+    /// The item that holds the queue of the first client until the configuration is loaded.
+    static CFG_ITEM: Cell<Option<CmdqItemId>> = const { Cell::new(None) };
+}
 
 pub static CFG_QUIET: AtomicBool = AtomicBool::new(true);
 
 pub static CFG_FILES: Mutex<Vec<CString>> = Mutex::new(Vec::new());
 
-fn cfg_client_done(_item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
-        cmd_retval::CMD_RETURN_WAIT
-    } else {
-        cmd_retval::CMD_RETURN_NORMAL
+/// A load that gave an error: its cause is in the list of the causes.
+#[derive(Debug)]
+pub struct CfgLoadFailed;
+
+fn cfg_done() -> cmd_retval {
+    if CFG_FINISHED.load(atomic::Ordering::Acquire) {
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
-}
+    CFG_FINISHED.store(true, atomic::Ordering::Release);
 
-unsafe fn cfg_done(_item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    unsafe {
-        if CFG_FINISHED.load(atomic::Ordering::Acquire) {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        CFG_FINISHED.store(true, atomic::Ordering::Release);
+    cfg_show_causes_id(None);
 
-        cfg_show_causes(null_mut());
-
-        if !CFG_ITEM.is_null() {
-            cmdq_continue(CFG_ITEM);
-        }
-
-        prompt_load_history();
-
-        cmd_retval::CMD_RETURN_NORMAL
+    if let Some(item) = CFG_ITEM.get() {
+        cmdq_continue_id(item);
     }
+
+    prompt_load_history();
+
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 pub fn start_cfg() {
@@ -63,250 +69,227 @@ pub fn start_cfg() {
     // command queue is currently empty and our callback will be at the
     // front - we need to get in before MSG_COMMAND.
 
-    unsafe {
-        let c = with_state(|s| s.clients.first_live()).map_or(null_mut(), NonNull::as_ptr);
-        CFG_CLIENT = c;
-        if !c.is_null() {
-            CFG_ITEM = cmdq_get_callback!(cfg_client_done, null_mut()).as_ptr();
-            cmdq_append(c, CFG_ITEM);
-        }
-
-        let flags: cmd_parse_input_flags = if CFG_QUIET.load(atomic::Ordering::Relaxed) {
-            cmd_parse_input_flags::CMD_PARSE_QUIET
-        } else {
-            cmd_parse_input_flags::empty()
-        };
-
-        for file in CFG_FILES.lock().unwrap().iter() {
-            load_cfg(
-                &file.to_string_lossy(),
-                c,
-                null_mut(),
-                null_mut(),
-                flags,
-                null_mut(),
-            );
-        }
-
-        cmdq_append(
-            null_mut(),
-            cmdq_get_callback!(cfg_done, null_mut()).as_ptr(),
-        );
+    let c = all_client_ids().next();
+    // SAFETY: the server runs on one thread, and `server_client.rs` reads the pointer only on
+    // that thread. The pointer is the one of the entry of a live client.
+    unsafe { CFG_CLIENT = c.map_or(null_mut(), client_ptr_any) };
+    if let Some(c) = c {
+        let item = cmdq_new_callback("cfg_client_done", |_| {
+            if !CFG_FINISHED.load(atomic::Ordering::Acquire) {
+                cmd_retval::CMD_RETURN_WAIT
+            } else {
+                cmd_retval::CMD_RETURN_NORMAL
+            }
+        });
+        CFG_ITEM.set(Some(item));
+        cmdq_append_id(Some(c), item);
     }
+
+    let flags: cmd_parse_input_flags = if CFG_QUIET.load(atomic::Ordering::Relaxed) {
+        cmd_parse_input_flags::CMD_PARSE_QUIET
+    } else {
+        cmd_parse_input_flags::empty()
+    };
+
+    let files = CFG_FILES.lock().unwrap().clone();
+    for file in &files {
+        // A path that is not valid UTF-8 has its bytes replaced (as it always had).
+        let path = file.to_string_lossy();
+        let _ = load_cfg(path.as_bytes(), c, None, None, flags);
+    }
+
+    cmdq_append_id(None, cmdq_new_callback("cfg_done", |_| cfg_done()));
 }
 
-/// Where the text of a file comes from (adapter for the callers that hold `*mut cmdq_item` and
-/// `*mut client`).
-///
-/// # Safety
-///
-/// `c` and `item` are null or valid.
-unsafe fn cfg_parse_input<'a>(
-    path: &'a str,
+/// Where the text of a file comes from.
+fn cfg_parse_input(
+    path: &[u8],
     flags: cmd_parse_input_flags,
-    item: *mut cmdq_item,
-    c: *mut client,
-) -> cmd_parse_input<'a> {
+    item: Option<CmdqItemId>,
+    c: Option<ClientId>,
+) -> cmd_parse_input<'_> {
     cmd_parse_input {
-        flags: std::cell::Cell::new(flags),
-        file: Some(path.as_bytes()),
-        line: std::cell::Cell::new(1),
-        // SAFETY: the caller gives null or valid pointers.
-        item: (!item.is_null()).then(|| unsafe { cmdq_item_id_of(item) }),
-        // SAFETY: as above.
-        c: (!c.is_null()).then(|| unsafe { client_id_of(c) }),
+        flags: Cell::new(flags),
+        file: Some(path),
+        line: Cell::new(1),
+        item,
+        c,
         ..Default::default()
     }
 }
 
-pub unsafe fn load_cfg(
-    path: &str,
-    c: *mut client,
-    item: *mut cmdq_item,
-    current: *mut cmd_find_state,
+/// Queue the commands of a file after `item` (at the end of the global queue if there is none).
+/// It gives the last item that it queued. A file that is only parsed queues nothing.
+fn cfg_queue(
+    cmdlist: &Rc<cmd_list>,
+    path: &[u8],
+    item: Option<CmdqItemId>,
+    current: Option<&cmd_find_state>,
     flags: cmd_parse_input_flags,
-    new_item: *mut *mut cmdq_item,
-) -> c_int {
-    unsafe {
-        if !new_item.is_null() {
-            *new_item = null_mut();
-        }
-
-        log_debug!("loading {}", path);
-        let mut f = match std::fs::OpenOptions::new().read(true).open(path) {
-            Ok(f) => std::io::BufReader::new(f),
-            Err(err) => {
-                if matches!(err.kind(), std::io::ErrorKind::NotFound)
-                    && flags.intersects(cmd_parse_input_flags::CMD_PARSE_QUIET)
-                {
-                    return 0;
-                }
-                cfg_add_cause!("{path}: {err}");
-                return -1;
-            }
-        };
-
-        let pi = cfg_parse_input(path, flags, item, c);
-
-        let pr = cmd_parse_from_file(&mut f, Some(&pi));
-        drop(f);
-        let cmdlist = match pr {
-            Err(error) => {
-                cfg_add_cause_bytes(cstr_bytes(error).unwrap_or_default());
-                free_(error);
-                return -1;
-            }
-            Ok(cmdlist) => cmdlist,
-        };
-        if flags.intersects(cmd_parse_input_flags::CMD_PARSE_PARSEONLY) {
-            cmd_list_free(cmdlist);
-            return 0;
-        }
-
-        let state = if !item.is_null() {
-            cmdq_copy_state(cmdq_get_state(item), current)
-        } else {
-            cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::empty())
-        };
-        cmdq_add_format!(state, c!("current_file"), "{}", path);
-
-        let mut new_item0 = cmdq_get_command(cmdlist, state);
-        if !item.is_null() {
-            new_item0 = cmdq_insert_after(item, new_item0);
-        } else {
-            new_item0 = cmdq_append(null_mut(), new_item0);
-        }
-        cmd_list_free(cmdlist);
-        cmdq_free_state(state);
-
-        if !new_item.is_null() {
-            *new_item = new_item0;
-        }
-
-        0
+) -> Option<CmdqItemId> {
+    if flags.intersects(cmd_parse_input_flags::CMD_PARSE_PARSEONLY) {
+        return None;
     }
-}
 
-pub unsafe fn load_cfg_from_buffer(
-    buf: &[u8],
-    path: &str,
-    c: *mut client,
-    item: *mut cmdq_item,
-    current: *mut cmd_find_state,
-    flags: cmd_parse_input_flags,
-    new_item: *mut *mut cmdq_item,
-) -> c_int {
-    unsafe {
-        if !new_item.is_null() {
-            *new_item = null_mut();
-        }
-
-        log_debug!("loading {}", path);
-
-        let pi = cfg_parse_input(path, flags, item, c);
-
-        let cmdlist = match cmd_parse_from_buffer(buf, Some(&pi)) {
-            Err(error) => {
-                cfg_add_cause_bytes(cstr_bytes(error).unwrap_or_default());
-                free_(error);
-                return -1;
-            }
-            Ok(cmdlist) => cmdlist,
-        };
-
-        if flags.intersects(cmd_parse_input_flags::CMD_PARSE_PARSEONLY) {
-            cmd_list_free(cmdlist);
-            return 0;
-        }
-
-        let state = if !item.is_null() {
-            cmdq_copy_state(cmdq_get_state(item), current)
-        } else {
-            cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::empty())
-        };
-        cmdq_add_format!(state, c!("current_file"), "{}", path);
-
-        let mut new_item0 = cmdq_get_command(cmdlist, state);
-        if !item.is_null() {
-            new_item0 = cmdq_insert_after(item, new_item0);
-        } else {
-            new_item0 = cmdq_append(null_mut(), new_item0);
-        }
-        cmd_list_free(cmdlist);
-        cmdq_free_state(state);
-
-        if !new_item.is_null() {
-            *new_item = new_item0;
-        }
-        0
-    }
-}
-
-macro_rules! cfg_add_cause {
-   ($fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cfg_::cfg_add_cause_(format_args!($fmt $(, $args)*))
+    let mut state = match item.and_then(cmdq_get_state_id) {
+        Some(state) => state.copy(current),
+        None => cmdq_state::new(None, None, cmdq_state_flags::empty()),
     };
-}
-pub(crate) use cfg_add_cause;
+    state.add_format("current_file", _b(path));
+    let state = Rc::new(state);
 
-/// Add the cause of a config error (adapter for the callers that have text).
-pub fn cfg_add_cause_(args: std::fmt::Arguments) {
-    cfg_add_cause_bytes(args.to_string().as_bytes());
+    let first = cmdq_new_commands(cmdlist, Some(&state));
+    match item {
+        Some(item) => cmdq_insert_after_id(item, first),
+        None => cmdq_append_id(None, first),
+    }
+}
+
+/// Load a configuration file: parse it and queue its commands after `item`. The result is the last
+/// item that it queued. A file that does not exist is not an error with `CMD_PARSE_QUIET`.
+pub fn load_cfg(
+    path: &[u8],
+    c: Option<ClientId>,
+    item: Option<CmdqItemId>,
+    current: Option<&cmd_find_state>,
+    flags: cmd_parse_input_flags,
+) -> Result<Option<CmdqItemId>, CfgLoadFailed> {
+    log_debug!("loading {}", _b(path));
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
+        .open(std::ffi::OsStr::from_bytes(path))
+    {
+        Ok(f) => std::io::BufReader::new(f),
+        Err(err) => {
+            if matches!(err.kind(), std::io::ErrorKind::NotFound)
+                && flags.intersects(cmd_parse_input_flags::CMD_PARSE_QUIET)
+            {
+                return Ok(None);
+            }
+            cfg_add_cause_bytes(&[path, b": ", err.to_string().as_bytes()].concat());
+            return Err(CfgLoadFailed);
+        }
+    };
+
+    let pi = cfg_parse_input(path, flags, item, c);
+    let cmdlist = cmd_parse_file(&mut f, Some(&pi)).map_err(|error| {
+        cfg_add_cause_bytes(&error);
+        CfgLoadFailed
+    })?;
+    drop(f);
+
+    Ok(cfg_queue(&cmdlist, path, item, current, flags))
+}
+
+/// Load the text of a configuration file that the caller has read (the bytes of the file `path`).
+/// The result is the last item that it queued.
+pub fn load_cfg_from_buffer(
+    buf: &[u8],
+    path: &[u8],
+    c: Option<ClientId>,
+    item: Option<CmdqItemId>,
+    current: Option<&cmd_find_state>,
+    flags: cmd_parse_input_flags,
+) -> Result<Option<CmdqItemId>, CfgLoadFailed> {
+    log_debug!("loading {}", _b(path));
+
+    let pi = cfg_parse_input(path, flags, item, c);
+    let cmdlist = cmd_parse_buffer(buf, Some(&pi)).map_err(|error| {
+        cfg_add_cause_bytes(&error);
+        CfgLoadFailed
+    })?;
+
+    Ok(cfg_queue(&cmdlist, path, item, current, flags))
 }
 
 /// Add the cause of a config error. The bytes that are not valid UTF-8 stay as they are.
 pub fn cfg_add_cause_bytes(cause: &[u8]) {
-    CFG_CAUSES
-        .lock()
-        .unwrap()
-        .push(CString::new(cause).unwrap());
+    CFG_CAUSES.lock().unwrap().push(cause.to_vec());
 }
 
-pub unsafe fn cfg_print_causes(item: *mut cmdq_item) {
-    unsafe {
-        let c = cmdq_get_client(item);
+/// Take the causes that are waiting.
+fn cfg_take_causes() -> Vec<Vec<u8>> {
+    std::mem::take(&mut *CFG_CAUSES.lock().unwrap())
+}
 
-        for cause in CFG_CAUSES.lock().unwrap().drain(..) {
-            if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
-                control_notify_write_bytes(c, &[b"%config-error ", cause.to_bytes()].concat());
-            } else {
-                cmdq_print_bytes(item, cause.to_bytes());
-            }
+/// Write a cause to a control client, as a notification.
+fn cfg_notify_control(c: ClientId, cause: &[u8]) {
+    let cp = client_ptr_any(c);
+    if cp.is_null() {
+        return;
+    }
+    // SAFETY: `cp` is the pointer of a client entry, which lives until the client is freed.
+    unsafe { control_notify_write_bytes(cp, &[b"%config-error ", cause].concat()) };
+}
+
+/// Is this a control client?
+fn cfg_is_control(c: ClientId) -> bool {
+    with_state(|st| {
+        st.clients
+            .with_any(c, |c| c.flags.intersects(client_flag::CONTROL))
+    }) == Some(true)
+}
+
+/// Print the causes that are waiting to the client of an item (a control client gets
+/// notifications).
+pub fn cfg_print_causes(item: CmdqItemId) {
+    let c = cmdq_get_client_id(item);
+
+    for cause in cfg_take_causes() {
+        match c {
+            Some(c) if cfg_is_control(c) => cfg_notify_control(c, &cause),
+            _ => cmdq_print_bytes_id(item, &cause),
         }
     }
 }
 
-pub unsafe fn cfg_show_causes(mut s: *mut session) {
-    unsafe {
-        let c = with_state(|st| st.clients.first_live()).map_or(null_mut(), NonNull::as_ptr);
+/// Show the causes that are waiting: to the first client if it is a control client, else in the
+/// view mode of the active pane of the session `s` (or of the session of the first client, or of
+/// the first session). Nothing is shown, and the causes stay, if there is no session that a client
+/// has attached.
+pub fn cfg_show_causes_id(s: Option<SessionId>) {
+    let c = all_client_ids().next();
 
-        if CFG_CAUSES.lock().unwrap().is_empty() {
-            return;
-        }
+    if CFG_CAUSES.lock().unwrap().is_empty() {
+        return;
+    }
 
-        if !c.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
-            for cause in CFG_CAUSES.lock().unwrap().drain(..) {
-                control_notify_write_bytes(c, &[b"%config-error ", cause.to_bytes()].concat());
+    let c_session = match c.and_then(client_flags_and_session) {
+        Some((flags, _)) if flags.intersects(client_flag::CONTROL) => {
+            for cause in cfg_take_causes() {
+                if let Some(c) = c {
+                    cfg_notify_control(c, &cause);
+                }
             }
             return;
         }
+        Some((_, session)) => session,
+        None => None,
+    };
 
-        if s.is_null() {
-            if !c.is_null() && !(*c).session.is_null() {
-                s = (*c).session;
-            } else {
-                s = all_sessions().next().map_or(null_mut(), NonNull::as_ptr);
-            }
-        }
-        if s.is_null() || (*s).attached == 0 {
-            return;
-        }
-        let wp = (*(*(*s).curw).window).active;
+    let Some(s) = s.or(c_session).or_else(|| all_session_ids().next()) else {
+        return;
+    };
+    if with_state(|st| st.sessions.with_any(s, |s| s.attached)).unwrap_or(0) == 0 {
+        return;
+    }
+    let Some(wp) = session_curw(s)
+        .and_then(winlink_window)
+        .and_then(window_active_id)
+    else {
+        return;
+    };
 
-        let wme: *mut window_mode_entry = tailq_first(&raw mut (*wp).modes);
-        if wme.is_null() || (*wme).mode != &raw const WINDOW_VIEW_MODE {
+    let wp_ptr = pane_ptr_any(wp);
+    if wp_ptr.is_null() {
+        return;
+    }
+    if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE {
+        // SAFETY: `wp_ptr` is the pointer of a pane entry, which lives until the pane is freed,
+        // and the mode is a static.
+        unsafe {
             window_pane_set_mode(
-                wp,
+                wp_ptr,
                 null_mut(),
                 &raw const WINDOW_VIEW_MODE,
                 null_mut(),
@@ -314,8 +297,9 @@ pub unsafe fn cfg_show_causes(mut s: *mut session) {
                 null_mut(),
             );
         }
-        for cause in CFG_CAUSES.lock().unwrap().drain(..) {
-            window_copy_add!(wp, 0, "{}", cause.to_string_lossy());
-        }
+    }
+    for cause in cfg_take_causes() {
+        // SAFETY: as above. The view mode is the first mode of the pane now.
+        unsafe { window_copy_add!(wp_ptr, 0, "{}", String::from_utf8_lossy(&cause)) };
     }
 }

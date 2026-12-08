@@ -175,7 +175,7 @@ pub fn cmd_attach_session(
         });
 
         if CFG_FINISHED.load(atomic::Ordering::Acquire) {
-            cfg_show_causes_id(s);
+            cfg_show_causes_id(Some(s));
         }
     }
     cmd_retval::CMD_RETURN_NORMAL

@@ -546,15 +546,6 @@ pub fn server_client_get_cwd_id(c: Option<ClientId>, s: Option<SessionId>) -> CS
     unsafe { CStr::from_ptr(server_client_get_cwd(c, s).cast()) }.to_owned()
 }
 
-/// Show the config errors in the first client (adapter for the config code).
-pub fn cfg_show_causes_id(s: SessionId) {
-    let s = session_ptr(s);
-    if !s.is_null() {
-        // SAFETY: the table gave the pointer of a live session just now.
-        unsafe { cfg_show_causes(s) };
-    }
-}
-
 /// Kill a pane. The last pane of a window kills the window.
 pub fn server_kill_pane_id(wp: PaneId) {
     let Some((w, flags)) = with_state(|st| st.panes.with_any(wp, |p| (p.window_id, p.flags)))

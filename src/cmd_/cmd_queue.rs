@@ -490,19 +490,6 @@ pub unsafe fn cmdq_new_state(
     Rc::into_raw(Rc::new(state)).cast_mut()
 }
 
-/// A new state from the state of an item (see `cmdq_state::copy`).
-///
-/// # Safety
-/// `state` is a pointer that holds a reference, and `current` is null or valid.
-pub unsafe fn cmdq_copy_state(
-    state: *mut cmdq_state,
-    current: *mut cmd_find_state,
-) -> *mut cmdq_state {
-    // SAFETY: as the caller says.
-    let copy = unsafe { (*state).copy(current.as_ref()) };
-    Rc::into_raw(Rc::new(copy)).cast_mut()
-}
-
 /// Give a reference of a state back. The last one frees the state and its formats.
 ///
 /// # Safety
@@ -527,31 +514,8 @@ unsafe fn cmdq_state_unshared<'a>(state: *mut cmdq_state) -> Option<&'a mut cmdq
     }
 }
 
-macro_rules! cmdq_add_format {
-   ($state:expr, $key:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_queue::cmdq_add_format_($state, $key, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmdq_add_format;
-
-/// Add a format to a state that nobody else holds a reference of (adapter for the callers that
-/// hold `*mut cmdq_state`). The state is shared after the callers add their formats, and a
-/// shared state does not change.
-///
-/// # Safety
-/// `state` is a pointer that holds a reference, and `key` is a C string.
-pub unsafe fn cmdq_add_format_(state: *mut cmdq_state, key: *const u8, args: std::fmt::Arguments) {
-    // SAFETY: as the caller says.
-    unsafe {
-        match cmdq_state_unshared(state) {
-            Some(state) => state.add_format(&cstr_to_str(key), args),
-            None => debug_assert!(false, "cmdq_add_format: the state is shared"),
-        }
-    }
-}
-
-/// Add the formats of a tree to a state that nobody else holds a reference of (see
-/// `cmdq_add_format_`).
+/// Add the formats of a tree to a state that nobody else holds a reference of: a shared state
+/// does not change, and the callers add their formats before they share it.
 ///
 /// # Safety
 /// `state` is a pointer that holds a reference, and `ft` points to a valid format tree.
@@ -1710,9 +1674,8 @@ mod tests {
             let raw = cmdq_new_state(null(), null(), flags);
             let item = cmdq_get_callback_raw("state", record, null_mut());
             assert!(cmdq_get_flags(item.as_ptr()).is_empty());
-            let second = cmdq_copy_state(raw, null_mut());
-            assert!((*second).flags == flags);
-            cmdq_free_state(second);
+            let second = (*raw).copy(None);
+            assert!(second.flags == flags);
             cmdq_free_state(raw);
             cmdq_remove_id(cmdq_item_id_of(item.as_ptr()));
         }
