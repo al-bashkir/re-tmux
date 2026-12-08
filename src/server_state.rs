@@ -1195,6 +1195,29 @@ pub fn client_last_session_id(c: &client) -> Option<SessionId> {
     c.last_session_id.map(|n| SessionId((n.get() - 1) as u32))
 }
 
+/// The name of a client as bytes: "(null)" for a client with no name or that is not in the table,
+/// as `%s` of C prints a null pointer (adapter for the code that reads the name through the ID).
+pub fn client_name_bytes(c: ClientId) -> Vec<u8> {
+    with_state(|st| {
+        st.clients.with_any(c, |c| {
+            if c.name.is_null() {
+                None
+            } else {
+                // SAFETY: the name of a client is a C string that server_client.rs makes when it
+                // makes the client and frees when it frees the client. The entry is in the table,
+                // so the client is not freed, and nothing writes the name while this runs.
+                Some(
+                    unsafe { std::ffi::CStr::from_ptr(c.name.cast()) }
+                        .to_bytes()
+                        .to_vec(),
+                )
+            }
+        })
+    })
+    .flatten()
+    .unwrap_or_else(|| b"(null)".to_vec())
+}
+
 /// The flags and the session of a client, or none if the client is not in the table.
 pub fn client_flags_and_session(c: ClientId) -> Option<(crate::client_flag, Option<SessionId>)> {
     with_state(|st| st.clients.with_any(c, |c| (c.flags, client_session_id(c))))

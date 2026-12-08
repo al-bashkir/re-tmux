@@ -1255,6 +1255,94 @@ pub unsafe fn control_remove_sub(c: *mut client, name: *mut u8) {
     }
 }
 
+/// The pointer of a client and whether it has a control state. A client that is gone gives null and
+/// false.
+fn control_state_of(c: ClientId) -> (*mut client, bool) {
+    let c = client_ptr_any(c);
+    // SAFETY: the table gave the pointer of a client just now (or it is null), and nothing frees
+    // the client while this reads one field.
+    let has_state = !c.is_null() && unsafe { !(*c).control_state.is_null() };
+    (c, has_state)
+}
+
+/// Add a subscription to a control client (adapter for the commands that have a client ID). A
+/// client that is gone or has no control state is left as it is.
+pub fn control_add_sub_id(c: ClientId, name: &CStr, type_: monitor_type, id: i32, format: &CStr) {
+    let (c, has_state) = control_state_of(c);
+    if has_state {
+        // SAFETY: the client is in the table and has a control state. `name` and `format` are C
+        // strings, and `monitor_add` copies both and does not write through them.
+        unsafe {
+            control_add_sub(
+                c,
+                name.as_ptr().cast_mut().cast(),
+                type_,
+                id,
+                format.as_ptr().cast(),
+            );
+        }
+    }
+}
+
+/// Remove a subscription of a control client (adapter for the commands that have a client ID). A
+/// client that is gone or has no control state is left as it is.
+pub fn control_remove_sub_id(c: ClientId, name: &CStr) {
+    let (c, has_state) = control_state_of(c);
+    if has_state {
+        // SAFETY: the client is in the table and has a control state. `name` is a C string, and
+        // `monitor_remove` only reads it.
+        unsafe { control_remove_sub(c, name.as_ptr().cast_mut().cast()) };
+    }
+}
+
+/// Set the size of a window for a control client (adapter for the commands that have a client
+/// ID). A client that is gone or has no control state is left as it is.
+pub fn control_set_window_size_id(c: ClientId, window: u32, sx: u32, sy: u32) {
+    let (c, has_state) = control_state_of(c);
+    if has_state {
+        // SAFETY: the client is in the table and has a control state.
+        unsafe { control_set_window_size(c, window, sx, sy) };
+    }
+}
+
+/// Clear the size of a window for a control client (adapter for the commands that have a client
+/// ID). A client that is gone or has no control state is left as it is.
+pub fn control_clear_window_size_id(c: ClientId, window: u32) {
+    let (c, has_state) = control_state_of(c);
+    if has_state {
+        // SAFETY: the client is in the table and has a control state.
+        unsafe { control_clear_window_size(c, window) };
+    }
+}
+
+/// What `refresh-client -A` does to a pane of a control client.
+#[derive(Clone, Copy)]
+pub enum ControlPaneState {
+    On,
+    Off,
+    Continue,
+    Pause,
+}
+
+/// Set the state of a pane for a control client (adapter for the commands that have IDs). A
+/// client or pane that is gone, or a client with no control state, is left as it is.
+pub fn control_set_pane_state_id(c: ClientId, wp: PaneId, state: ControlPaneState) {
+    let (c, has_state) = control_state_of(c);
+    let wp = pane_ptr(wp);
+    if !has_state || wp.is_null() {
+        return;
+    }
+    // SAFETY: the client and the live pane are in the tables, and the client has a control state.
+    unsafe {
+        match state {
+            ControlPaneState::On => control_set_pane_on(c, wp),
+            ControlPaneState::Off => control_set_pane_off(c, wp),
+            ControlPaneState::Continue => control_continue_pane(c, wp),
+            ControlPaneState::Pause => control_pause_pane(c, wp),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

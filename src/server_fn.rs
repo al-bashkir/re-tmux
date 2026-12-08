@@ -71,7 +71,7 @@ fn server_pop_zoom(w: WindowId) {
 }
 
 /// Set flags on a client, if it is in the table.
-fn server_set_client_flags(c: ClientId, flags: client_flag) {
+pub fn server_set_client_flags(c: ClientId, flags: client_flag) {
     with_state(|st| st.clients.with_mut_any(c, |c| c.flags |= flags));
 }
 
@@ -398,6 +398,61 @@ pub fn server_client_set_flags_id(c: ClientId, flags: &CStr) {
     if !c.is_null() {
         // SAFETY: the table gave the pointer of a client just now, and `flags` is a C string.
         unsafe { server_client_set_flags(c, flags.as_ptr().cast()) };
+    }
+}
+
+/// Set the size of the terminal of a client (adapter for the commands that have a client ID).
+pub fn tty_set_size_id(c: ClientId, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
+    let c = client_ptr_any(c);
+    if !c.is_null() {
+        // SAFETY: the table gave the pointer of a client just now, so its terminal is valid.
+        unsafe { tty_set_size(&raw mut (*c).tty, sx, sy, xpixel, ypixel) };
+    }
+}
+
+/// Update the offsets of a client for its window (adapter for the commands that have a client ID).
+/// The client has a session with a current window.
+pub fn tty_update_client_offset_id(c: ClientId) {
+    let c = client_ptr_any(c);
+    if !c.is_null() {
+        // SAFETY: the table gave the pointer of a client just now.
+        unsafe { tty_update_client_offset(c) };
+    }
+}
+
+/// Ask the terminal of a client for its clipboard (adapter for the commands that have a client ID).
+pub fn tty_clipboard_query_id(c: ClientId) {
+    let c = client_ptr_any(c);
+    if !c.is_null() {
+        // SAFETY: the table gave the pointer of a client just now, so its terminal is valid.
+        unsafe { tty_clipboard_query(&raw mut (*c).tty) };
+    }
+}
+
+/// Read a reply with the foreground or background colour of a terminal (adapter for the commands
+/// that have a client ID). It gives the result of `tty_keys_colours` (0, -1 or 1), and sets `fg`
+/// or `bg` when the colour is valid. A client that is gone gives -1.
+pub fn tty_keys_colours_id(c: ClientId, text: &[u8], fg: &mut i32, bg: &mut i32) -> i32 {
+    let c = client_ptr_any(c);
+    // C reads the first byte of a string that is empty: it is NUL, not an escape. A slice that is
+    // empty has no byte to read.
+    if c.is_null() || text.is_empty() {
+        return -1;
+    }
+    let mut size = 0usize;
+    // SAFETY: the table gave the pointer of a client just now, so its terminal is valid. `text`
+    // is valid for reads of its length, and the function reads a byte only after it checked that
+    // the length reaches it (the first byte is there, as the text is not empty). `size`, `fg` and
+    // `bg` are valid for a write.
+    unsafe {
+        tty_keys_colours(
+            &raw mut (*c).tty,
+            text.as_ptr(),
+            text.len(),
+            &raw mut size,
+            fg,
+            bg,
+        )
     }
 }
 

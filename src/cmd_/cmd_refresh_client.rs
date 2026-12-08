@@ -11,7 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::libc::{sscanf, strchr};
+#![forbid(unsafe_code)]
+
+use crate::libc::{sscanf_pane, sscanf_size, sscanf_size_comma, sscanf_window, sscanf_window_size};
 use crate::*;
 
 pub static CMD_REFRESH_CLIENT_ENTRY: cmd_entry = cmd_entry {
@@ -22,304 +24,274 @@ pub static CMD_REFRESH_CLIENT_ENTRY: cmd_entry = cmd_entry {
     usage: "[-cDlLRSU] [-A pane:state] [-B name:what:format] [-C XxY] [-f flags] [-r pane:report] [-t target-client] [adjustment]",
 
     flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_CLIENT_TFLAG),
-    exec: CmdExec::Raw(cmd_refresh_client_exec),
+    exec: CmdExec::Safe(cmd_refresh_client_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-pub unsafe fn cmd_refresh_client_update_subscription(tc: *mut client, value: *const u8) {
-    unsafe {
-        let Some((name, type_, id, format)) = monitor_parse(&cstr_to_str(value)) else {
-            control_remove_sub(tc, value.cast_mut());
-            return;
-        };
-        // A name or a format has no NUL: it came from a C string.
-        let (Ok(name), Ok(format)) = (CString::new(name), CString::new(format)) else {
-            return;
-        };
-        control_add_sub(
-            tc,
-            name.as_ptr().cast_mut().cast(),
-            type_,
-            id,
-            format.as_ptr().cast(),
-        );
-    }
+fn cmd_refresh_client_update_subscription(tc: ClientId, value: &CStr) {
+    let Some((name, type_, id, format)) = monitor_parse(&String::from_utf8_lossy(value.to_bytes()))
+    else {
+        control_remove_sub_id(tc, value);
+        return;
+    };
+    // A name or a format has no NUL: it came from a C string.
+    let (Ok(name), Ok(format)) = (CString::new(name), CString::new(format)) else {
+        return;
+    };
+    control_add_sub_id(tc, &name, type_, id, &format);
 }
 
-pub unsafe fn cmd_refresh_client_control_client_size(
-    self_: *mut cmd,
-    item: *mut cmdq_item,
+/// The name of a client as text for the log.
+fn client_name_lossy(tc: ClientId) -> String {
+    String::from_utf8_lossy(&client_name_bytes(tc)).into_owned()
+}
+
+fn cmd_refresh_client_control_client_size(
+    args: &args,
+    item: CmdqItemId,
+    tc: ClientId,
 ) -> cmd_retval {
     let __func__ = "cmd_refresh_client_control_client_size";
-    unsafe {
-        let args = cmd_get_args(self_);
-        let tc = cmdq_get_target_client(item);
-        let size = args_get(args, b'C');
-        let mut w: u32 = 0;
-        let mut x: u32 = 0;
-        let mut y: u32 = 0;
+    let size = args
+        .flag_values(b'C')
+        .last()
+        .and_then(args_value::as_c_str)
+        .unwrap_or_default();
 
-        if sscanf(
-            size.cast(),
-            c"@%u:%ux%u".as_ptr(),
-            &raw mut w,
-            &raw mut x,
-            &raw mut y,
-        ) == 3
-        {
-            if !(WINDOW_MINIMUM..=WINDOW_MAXIMUM).contains(&x)
-                || !(WINDOW_MINIMUM..=WINDOW_MAXIMUM).contains(&y)
-            {
-                cmdq_error!(item, "size too small or too big");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            log_debug!(
-                "{}: client {} window @{}: size {}x{}",
-                __func__,
-                _s((*tc).name),
-                w,
-                x,
-                y
-            );
-            control_set_window_size(tc, w, x, y);
-            (*tc).flags |= client_flag::WINDOWSIZECHANGED;
-            recalculate_sizes_now(true);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        if sscanf(size.cast(), c"@%u:".as_ptr(), &w) == 1 {
-            log_debug!(
-                "{}: client {} window @{}: no size",
-                __func__,
-                _s((*tc).name),
-                w
-            );
-            control_clear_window_size(tc, w);
-            recalculate_sizes_now(true);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if sscanf(size.cast(), c"%u,%u".as_ptr(), &x, &y) != 2
-            && sscanf(size.cast(), c"%ux%u".as_ptr(), &x, &y) != 2
-        {
-            cmdq_error!(item, "bad size argument");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
+    if let Some([w, x, y]) = sscanf_window_size(size) {
         if !(WINDOW_MINIMUM..=WINDOW_MAXIMUM).contains(&x)
             || !(WINDOW_MINIMUM..=WINDOW_MAXIMUM).contains(&y)
         {
-            cmdq_error!(item, "size too small or too big");
+            cmdq_error_id!(item, "size too small or too big");
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        tty_set_size(&raw mut (*tc).tty, x, y, 0, 0);
-        (*tc).flags |= client_flag::SIZECHANGED;
+        log_debug!(
+            "{}: client {} window @{}: size {}x{}",
+            __func__,
+            client_name_lossy(tc),
+            w,
+            x,
+            y
+        );
+        control_set_window_size_id(tc, w, x, y);
+        server_set_client_flags(tc, client_flag::WINDOWSIZECHANGED);
         recalculate_sizes_now(true);
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+    if let Some(w) = sscanf_window(size) {
+        log_debug!(
+            "{}: client {} window @{}: no size",
+            __func__,
+            client_name_lossy(tc),
+            w
+        );
+        control_clear_window_size_id(tc, w);
+        recalculate_sizes_now(true);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    let Some([x, y]) = sscanf_size_comma(size).or_else(|| sscanf_size(size)) else {
+        cmdq_error_id!(item, "bad size argument");
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    if !(WINDOW_MINIMUM..=WINDOW_MAXIMUM).contains(&x)
+        || !(WINDOW_MINIMUM..=WINDOW_MAXIMUM).contains(&y)
+    {
+        cmdq_error_id!(item, "size too small or too big");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    tty_set_size_id(tc, x, y, 0, 0);
+    server_set_client_flags(tc, client_flag::SIZECHANGED);
+    recalculate_sizes_now(true);
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-pub unsafe fn cmd_refresh_client_update_offset(tc: *mut client, value: *const u8) {
-    unsafe {
-        let mut pane: u32 = 0;
+/// The live pane and the text after the colon in a value of the form `%N:text` (a pane is the
+/// number after the percent sign), or none.
+fn cmd_refresh_client_pane_value(value: &[u8]) -> Option<(PaneId, &[u8])> {
+    if value.first() != Some(&b'%') {
+        return None;
+    }
+    let colon = value.iter().position(|&b| b == b':')?;
+    let pane = CString::new(&value[..colon]).ok()?;
+    let wp = PaneId(sscanf_pane(&pane)?);
+    with_state(|st| st.panes.find(wp))?;
+    Some((wp, &value[colon + 1..]))
+}
 
-        if *value != b'%' {
-            return;
-        }
-        let copy = xstrdup(value).as_ptr();
-        'out: {
-            let mut split = strchr(copy, ':' as i32);
-            if split.is_null() {
-                break 'out;
-            }
-            *split = b'\0';
-            split = split.add(1);
-
-            if sscanf(copy.cast(), c"%%%u".as_ptr(), &raw mut pane) != 1 {
-                break 'out;
-            }
-            let wp = window_pane_find_by_id(pane);
-            if wp.is_null() {
-                break 'out;
-            }
-
-            if streq_(split, "on") {
-                control_set_pane_on(tc, wp);
-            } else if streq_(split, "off") {
-                control_set_pane_off(tc, wp);
-            } else if streq_(split, "continue") {
-                control_continue_pane(tc, wp);
-            } else if streq_(split, "pause") {
-                control_pause_pane(tc, wp);
-            }
-        }
-
-        // out:
-        free_(copy);
+fn cmd_refresh_client_update_offset(tc: ClientId, value: &[u8]) {
+    let Some((wp, state)) = cmd_refresh_client_pane_value(value) else {
+        return;
+    };
+    match state {
+        b"on" => control_set_pane_state_id(tc, wp, ControlPaneState::On),
+        b"off" => control_set_pane_state_id(tc, wp, ControlPaneState::Off),
+        b"continue" => control_set_pane_state_id(tc, wp, ControlPaneState::Continue),
+        b"pause" => control_set_pane_state_id(tc, wp, ControlPaneState::Pause),
+        _ => (),
     }
 }
 
-pub unsafe fn cmd_refresh_report(tty: *mut tty, value: *const u8) {
-    unsafe {
-        let pane: u32 = 0;
-        let mut size: usize = 0;
-
-        if *value != b'%' {
-            return;
-        }
-        let copy = xstrdup(value).as_ptr();
-        'out: {
-            let mut split = strchr(copy, ':' as i32);
-            if split.is_null() {
-                break 'out;
-            }
-            *split = b'\0' as _;
-            split = split.add(1);
-
-            if sscanf(copy.cast(), c"%%%u".as_ptr(), &pane) != 1 {
-                break 'out;
-            }
-            let wp = window_pane_find_by_id(pane);
-            if wp.is_null() {
-                break 'out;
-            }
-
-            let mut fg = (*wp).control_fg;
-            let mut bg = (*wp).control_bg;
-            if tty_keys_colours(
-                tty,
-                split,
-                strlen(split),
-                &raw mut size,
-                &raw mut fg,
-                &raw mut bg,
-            ) == 0
-            {
-                if bg != (*wp).control_bg {
-                    (*wp).flags |= window_pane_flags::PANE_THEMECHANGED;
+fn cmd_refresh_report(tc: ClientId, value: &[u8]) {
+    let Some((wp, report)) = cmd_refresh_client_pane_value(value) else {
+        return;
+    };
+    let Some((mut fg, mut bg)) =
+        with_state(|st| st.panes.with(wp, |wp| (wp.control_fg, wp.control_bg)))
+    else {
+        return;
+    };
+    if tty_keys_colours_id(tc, report, &mut fg, &mut bg) == 0 {
+        with_state(|st| {
+            st.panes.with_mut(wp, |wp| {
+                if bg != wp.control_bg {
+                    wp.flags |= window_pane_flags::PANE_THEMECHANGED;
                 }
-                (*wp).control_fg = fg;
-                (*wp).control_bg = bg;
-            }
-        }
-        // out:
-        free_(copy);
+                wp.control_fg = fg;
+                wp.control_bg = bg;
+            })
+        });
     }
 }
 
-pub unsafe fn cmd_refresh_client_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let tc = cmdq_get_target_client(item);
-        let tty = &raw mut (*tc).tty;
+/// The current window of the session of a client and its size, or none for a client that has no
+/// session (C reads through the null pointer: a client with no session is not found as a target).
+fn cmd_refresh_client_window(tc: ClientId) -> Option<(WindowId, u32, u32)> {
+    with_state(|st| {
+        let s = st.clients.with_any(tc, client_session_id).flatten()?;
+        let wl = st.sessions.with_any(s, |s| s.curw_id).flatten()?;
+        let w = st
+            .winlinks
+            .with(wl, |wl| wl.window_ref.as_ref().map(Held::id))
+            .flatten()?;
+        let (sx, sy) = st.windows.with(w, |w| (w.sx, w.sy))?;
+        Some((w, sx, sy))
+    })
+}
 
-        'not_control_client: {
-            if args_has(args, 'c')
-                || args_has(args, 'L')
-                || args_has(args, 'R')
-                || args_has(args, 'U')
-                || args_has(args, 'D')
-            {
-                let adjust = if args_count(args) == 0 {
-                    1
-                } else {
-                    match strtonum(args_string(args, 0), 1, i32::MAX) {
-                        Ok(n) => n as u32,
-                        Err(errstr) => {
-                            cmdq_error!(item, "adjustment {}", _s(errstr.as_ptr()));
-                            return cmd_retval::CMD_RETURN_ERROR;
-                        }
-                    }
-                };
+fn cmd_refresh_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let Some(tc) = cmdq_get_target_client_id(item) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let is_control = || {
+        client_flags_and_session(tc)
+            .is_some_and(|(flags, _)| flags.intersects(client_flag::CONTROL))
+    };
 
-                if args_has(args, 'c') {
-                    (*tc).pan_window = null_mut();
-                } else {
-                    let w = (*(*(*tc).session).curw).window;
-                    if (*tc).pan_window != w.cast() {
-                        (*tc).pan_window = w.cast();
-                        (*tc).pan_ox = (*tty).oox;
-                        (*tc).pan_oy = (*tty).ooy;
-                    }
-                    if args_has(args, 'L') {
-                        if (*tc).pan_ox > adjust {
-                            (*tc).pan_ox -= adjust;
-                        } else {
-                            (*tc).pan_ox = 0;
-                        }
-                    } else if args_has(args, 'R') {
-                        (*tc).pan_ox += adjust;
-                        if (*tc).pan_ox > (*w).sx - (*tty).osx {
-                            (*tc).pan_ox = (*w).sx - (*tty).osx;
-                        }
-                    } else if args_has(args, 'U') {
-                        if (*tc).pan_oy > adjust {
-                            (*tc).pan_oy -= adjust;
-                        } else {
-                            (*tc).pan_oy = 0;
-                        }
-                    } else if args_has(args, 'D') {
-                        (*tc).pan_oy += adjust;
-                        if (*tc).pan_oy > (*w).sy - (*tty).osy {
-                            (*tc).pan_oy = (*w).sy - (*tty).osy;
-                        }
-                    }
-                }
-                tty_update_client_offset(tc);
-                server_redraw_client(tc);
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-
-            if args_has(args, 'l') {
-                tty_clipboard_query(&raw mut (*tc).tty);
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-
-            if args_has(args, 'F') {
-                server_client_set_flags(tc, args_get(args, b'F'));
-            } // -F is an alias for -f
-            if args_has(args, 'f') {
-                server_client_set_flags(tc, args_get(args, b'f'));
-            }
-            if args_has(args, 'r') {
-                cmd_refresh_report(tty, args_get(args, b'r'));
-            }
-
-            if args_has(args, 'A') {
-                if !(*tc).flags.intersects(client_flag::CONTROL) {
-                    break 'not_control_client;
-                }
-                for av in (*args).flag_values(b'A') {
-                    cmd_refresh_client_update_offset(tc, av.string_ptr());
-                }
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            if args_has(args, 'B') {
-                if !(*tc).flags.intersects(client_flag::CONTROL) {
-                    break 'not_control_client;
-                }
-                for av in (*args).flag_values(b'B') {
-                    cmd_refresh_client_update_subscription(tc, av.string_ptr());
-                }
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            if args_has(args, 'C') {
-                if !(*tc).flags.intersects(client_flag::CONTROL) {
-                    break 'not_control_client;
-                }
-                return cmd_refresh_client_control_client_size(self_, item);
-            }
-
-            if args_has(args, 'S') {
-                (*tc).flags |= client_flag::STATUSFORCE;
-                server_status_client(tc);
+    'not_control_client: {
+        if args.has(b'c') || args.has(b'L') || args.has(b'R') || args.has(b'U') || args.has(b'D') {
+            let adjust = if args.count() == 0 {
+                1
             } else {
-                (*tc).flags |= client_flag::STATUSFORCE;
-                server_redraw_client(tc);
+                let text = args.string(0).map_or(&[][..], CStr::to_bytes);
+                match std::str::from_utf8(text)
+                    .map_err(|_| c"invalid")
+                    .and_then(|text| strtonum_(text, 1, i32::MAX))
+                {
+                    Ok(n) => n as u32,
+                    Err(errstr) => {
+                        cmdq_error_id!(item, "adjustment {}", errstr.to_string_lossy());
+                        return cmd_retval::CMD_RETURN_ERROR;
+                    }
+                }
+            };
+
+            if args.has(b'c') {
+                with_state(|st| {
+                    st.clients
+                        .with_mut(tc, |c| c.pan_window = std::ptr::null_mut())
+                });
+            } else {
+                let Some((w, wsx, wsy)) = cmd_refresh_client_window(tc) else {
+                    return cmd_retval::CMD_RETURN_NORMAL;
+                };
+                let w = window_ptr_any(w);
+                with_state(|st| {
+                    st.clients.with_mut(tc, |c| {
+                        if c.pan_window != w.cast() {
+                            c.pan_window = w.cast();
+                            c.pan_ox = c.tty.oox;
+                            c.pan_oy = c.tty.ooy;
+                        }
+                        if args.has(b'L') {
+                            c.pan_ox = c.pan_ox.saturating_sub(adjust);
+                        } else if args.has(b'R') {
+                            c.pan_ox = c.pan_ox.wrapping_add(adjust);
+                            if c.pan_ox > wsx.wrapping_sub(c.tty.osx) {
+                                c.pan_ox = wsx.wrapping_sub(c.tty.osx);
+                            }
+                        } else if args.has(b'U') {
+                            c.pan_oy = c.pan_oy.saturating_sub(adjust);
+                        } else if args.has(b'D') {
+                            c.pan_oy = c.pan_oy.wrapping_add(adjust);
+                            if c.pan_oy > wsy.wrapping_sub(c.tty.osy) {
+                                c.pan_oy = wsy.wrapping_sub(c.tty.osy);
+                            }
+                        }
+                    })
+                });
+            }
+            tty_update_client_offset_id(tc);
+            server_redraw_client_id(tc);
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        if args.has(b'l') {
+            tty_clipboard_query_id(tc);
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+
+        if let Some(flags) = args.flag_values(b'F').last().and_then(args_value::as_c_str) {
+            server_client_set_flags_id(tc, flags);
+        } // -F is an alias for -f
+        if let Some(flags) = args.flag_values(b'f').last().and_then(args_value::as_c_str) {
+            server_client_set_flags_id(tc, flags);
+        }
+        if let Some(report) = args.flag_values(b'r').last().and_then(args_value::as_bytes) {
+            cmd_refresh_report(tc, report);
+        }
+
+        if args.has(b'A') {
+            if !is_control() {
+                break 'not_control_client;
+            }
+            for av in args.flag_values(b'A') {
+                if let Some(value) = av.as_bytes() {
+                    cmd_refresh_client_update_offset(tc, value);
+                }
             }
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        // not_control_client:
-        cmdq_error!(item, "not a control client");
-        cmd_retval::CMD_RETURN_ERROR
+        if args.has(b'B') {
+            if !is_control() {
+                break 'not_control_client;
+            }
+            for av in args.flag_values(b'B') {
+                if let Some(value) = av.as_c_str() {
+                    cmd_refresh_client_update_subscription(tc, value);
+                }
+            }
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        if args.has(b'C') {
+            if !is_control() {
+                break 'not_control_client;
+            }
+            return cmd_refresh_client_control_client_size(args, item, tc);
+        }
+
+        if args.has(b'S') {
+            server_set_client_flags(tc, client_flag::STATUSFORCE);
+            server_status_client_id(tc);
+        } else {
+            server_set_client_flags(tc, client_flag::STATUSFORCE);
+            server_redraw_client_id(tc);
+        }
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+    // not_control_client:
+    cmdq_error_id!(item, "not a control client");
+    cmd_retval::CMD_RETURN_ERROR
 }

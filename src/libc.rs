@@ -424,6 +424,53 @@ pub fn sscanf_size(s: &std::ffi::CStr) -> Option<[u32; 2]> {
     (n == 2).then_some(v)
 }
 
+/// Read `%u,%u` from the start of `s` with `sscanf`, as [`sscanf_size`] does for `%ux%u`.
+pub fn sscanf_size_comma(s: &std::ffi::CStr) -> Option<[u32; 2]> {
+    let mut v = [0u32; 2];
+    let [a, b] = &mut v;
+    let (a, b) = (std::ptr::from_mut(a), std::ptr::from_mut(b));
+    // SAFETY: s and the format are NUL-terminated. The format has two %u conversions, and a and
+    // b are valid for a write of an unsigned int.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"%u,%u".as_ptr(), a, b) };
+    (n == 2).then_some(v)
+}
+
+/// Read `@%u:%ux%u` from the start of `s` with `sscanf`: the window and the size. None unless
+/// all three numbers match.
+pub fn sscanf_window_size(s: &std::ffi::CStr) -> Option<[u32; 3]> {
+    let mut v = [0u32; 3];
+    let [a, b, c] = &mut v;
+    let (a, b, c) = (
+        std::ptr::from_mut(a),
+        std::ptr::from_mut(b),
+        std::ptr::from_mut(c),
+    );
+    // SAFETY: s and the format are NUL-terminated. The format has three %u conversions, and a, b
+    // and c are valid for a write of an unsigned int.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"@%u:%ux%u".as_ptr(), a, b, c) };
+    (n == 3).then_some(v)
+}
+
+/// Read `@%u:` from the start of `s` with `sscanf`: the number counts when the colon is
+/// missing. None if there is no number.
+pub fn sscanf_window(s: &std::ffi::CStr) -> Option<u32> {
+    let mut v = 0u32;
+    // SAFETY: s and the format are NUL-terminated. The format has one %u conversion and
+    // &mut v is valid for a write of an unsigned int.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"@%u:".as_ptr(), &raw mut v) };
+    (n == 1).then_some(v)
+}
+
+/// Read `%%%u` (a percent sign and a number) from the start of `s` with `sscanf`: white space and
+/// a sign are allowed before the number, and text after it is ignored. None if there is no number.
+pub fn sscanf_pane(s: &std::ffi::CStr) -> Option<u32> {
+    let mut v = 0u32;
+    // SAFETY: s and the format are NUL-terminated. The format has one %u conversion and
+    // &mut v is valid for a write of an unsigned int.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"%%%u".as_ptr(), &raw mut v) };
+    (n == 1).then_some(v)
+}
+
 /// The terminal settings of a file descriptor, or None if the call fails (`tcgetattr`).
 pub fn tcgetattr_fd(fd: i32) -> Option<::libc::termios> {
     // SAFETY: a `termios` is plain data, and all zero is a valid value of it.
