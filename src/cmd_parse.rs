@@ -1332,6 +1332,48 @@ mod tests {
         assert_eq!(parse(b"a \0 d"), "0:a  d");
     }
 
+    /// The tokens of a string as text: `t()` a word, `e()` an assignment, `f()` a format. The
+    /// bytes of a word are escaped.
+    fn lex(input: &[u8]) -> String {
+        let pi = cmd_parse_input::default();
+        let mut ps = cmd_parse_state {
+            input: Some(&pi),
+            buf: Some(input),
+            ..Default::default()
+        };
+        let mut tokens = Vec::new();
+        while let Some(tok) = yylex_(&mut ps) {
+            tokens.push(match tok {
+                Tok::Token(text) => format!("t({})", text.escape_ascii()),
+                Tok::Equals(text) => format!("e({})", text.escape_ascii()),
+                Tok::Format(text) => format!("f({})", text.escape_ascii()),
+                other => other.to_string(),
+            });
+        }
+        tokens.join(" ")
+    }
+
+    #[test]
+    fn a_nul_byte_ends_a_percent_word_a_user_name_and_a_comment() {
+        // The NUL byte ends the word that starts with %, and is a word by itself.
+        assert_eq!(lex(b"%1\0 b"), "t(%1) t() t(b) \\n");
+        assert_eq!(lex(b"%if\0x"), "%if t() \\n");
+        // The NUL byte ends the name of a user (no user has that name).
+        assert_eq!(lex(b"a ~nosuchuser12345\0 b"), "t(a) %error t() t(b) \\n");
+        // After the # in a quote at the start of a line, a NUL byte is one of the bytes that keep
+        // the line: it is not skipped as a comment. The text of the word ends at it.
+        assert_eq!(lex(b"\"a\n #\0x\" y"), "t(a\\n#) t(y) \\n");
+        assert_eq!(lex(b"\"a\n #,x\" y"), "t(a\\n#,x) t(y) \\n");
+        // Any other byte after the # makes it a comment, and the newline of the comment stays.
+        assert_eq!(lex(b"\"a\n #x\nb\" y"), "t(a\\n\\nb) t(y) \\n");
+    }
+
+    #[test]
+    fn a_byte_over_0x7f_is_data() {
+        assert_eq!(lex(b"a\xffb \xff"), "t(a\\xffb) t(\\xff) \\n");
+        assert_eq!(lex(b"\"\xff\" '\xc3\xa9'"), "t(\\xff) t(\\xc3\\xa9) \\n");
+    }
+
     #[test]
     fn the_tree_has_the_words_in_order_and_the_lines() {
         assert_eq!(parse(b""), "");
