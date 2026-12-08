@@ -161,14 +161,14 @@ impl OptionsValue {
 
 impl options_entry {
     /// The entry of the options table that this option has, None for a user option.
-    fn table(&self) -> Option<&'static options_table_entry> {
+    pub fn table(&self) -> Option<&'static options_table_entry> {
         // SAFETY: `tableentry` is null or points to an entry of the options table, which lives
         // as long as the process (see `options_empty`).
         unsafe { self.tableentry.as_ref() }
     }
 
     /// A string option; a user option is a string option.
-    fn is_string(&self) -> bool {
+    pub fn is_string(&self) -> bool {
         self.table()
             .is_none_or(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_STRING)
     }
@@ -193,9 +193,31 @@ impl options_entry {
     }
 
     /// An array option.
-    fn is_array(&self) -> bool {
+    pub fn is_array(&self) -> bool {
         self.table()
             .is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The keys of the items of an array option, in the order of the keys.
+    pub fn array_keys(&self) -> Vec<&str> {
+        self.array.values().map(|item| item.key.as_str()).collect()
+    }
+
+    /// This option holds the subscription of a hook.
+    pub fn has_monitor(&self) -> bool {
+        !self.monitor_data.is_null()
+    }
+
+    pub fn fire_count(&self) -> u32 {
+        self.fire_count
+    }
+
+    pub fn fire_time(&self) -> time_t {
+        self.fire_time
     }
 }
 
@@ -448,9 +470,14 @@ pub unsafe fn options_get_only(oo: *mut options, name: &str) -> *mut options_ent
 }
 
 impl options {
+    /// The entries of these options only, in the order of the names.
+    pub fn entries(&self) -> impl Iterator<Item = &options_entry> {
+        self.tree.values().map(|o| &**o)
+    }
+
     /// The entry of this name in these options only, or of the name that the table of other names
     /// has for it.
-    fn find_only(&self, name: &str) -> Option<&options_entry> {
+    pub fn find_only(&self, name: &str) -> Option<&options_entry> {
         let found = self
             .tree
             .get(name)
@@ -459,7 +486,7 @@ impl options {
     }
 
     /// The entry of this name in these options or in the options of their parents.
-    fn find(&self, name: &str) -> Option<&options_entry> {
+    pub fn find(&self, name: &str) -> Option<&options_entry> {
         let mut oo = self;
         loop {
             if let Some(o) = oo.find_only(name) {
@@ -1000,10 +1027,6 @@ pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut Optio
 
 pub unsafe fn options_is_array(o: *mut options_entry) -> bool {
     unsafe { OPTIONS_IS_ARRAY(o) }
-}
-
-pub unsafe fn options_is_string(o: *mut options_entry) -> bool {
-    unsafe { OPTIONS_IS_STRING(o) }
 }
 
 /// The text of an option as a new C string (adapter for old callers; see
@@ -1647,75 +1670,6 @@ pub fn options_scope_from_flags_state(
             Some(oo) => Ok((OPTIONS_TABLE_SESSION, oo)),
             None => Err(options_scope_missing("session", flags.target.as_deref())),
         }
-    }
-}
-
-/// Give the result of a scope function to a caller with out-parameters: the options go to `oo`
-/// and the scope is the result, or the cause goes to `cause` as a new C string and the result is
-/// `OPTIONS_TABLE_NONE` (adapter for the commands).
-///
-/// # Safety
-/// `oo` and `cause` point to a pointer each.
-unsafe fn options_scope_to_out(
-    result: Result<(i32, *mut options), Vec<u8>>,
-    oo: *mut *mut options,
-    cause: *mut *mut u8,
-) -> i32 {
-    // SAFETY: the caller gives valid places.
-    unsafe {
-        match result {
-            Ok((scope, options)) => {
-                *oo = options;
-                scope
-            }
-            Err(text) => {
-                if !text.is_empty() {
-                    *cause = xstrdup_bytes(&text).as_ptr();
-                }
-                OPTIONS_TABLE_NONE
-            }
-        }
-    }
-}
-
-/// The scope and the options for an option of a name (adapter for set-option and show-options; see
-/// `options_scope_from_name_state`).
-///
-/// # Safety
-/// `args` and `fs` are valid, and `oo` and `cause` point to a pointer each.
-pub unsafe fn options_scope_from_name(
-    args: *mut args,
-    window: i32,
-    name: &str,
-    fs: *mut cmd_find_state,
-    oo: *mut *mut options,
-    cause: *mut *mut u8,
-) -> i32 {
-    // SAFETY: the caller gives valid arguments, state and places.
-    unsafe {
-        let flags = OptionsScopeFlags::from_args(&*args);
-        let result = options_scope_from_name_state(&flags, window != 0, name, &*fs);
-        options_scope_to_out(result, oo, cause)
-    }
-}
-
-/// The scope and the options for the flags of a command (adapter for show-options; see
-/// `options_scope_from_flags_state`).
-///
-/// # Safety
-/// `args` and `fs` are valid, and `oo` and `cause` point to a pointer each.
-pub unsafe fn options_scope_from_flags(
-    args: *mut args,
-    window: i32,
-    fs: *mut cmd_find_state,
-    oo: *mut *mut options,
-    cause: *mut *mut u8,
-) -> i32 {
-    // SAFETY: the caller gives valid arguments, state and places.
-    unsafe {
-        let flags = OptionsScopeFlags::from_args(&*args);
-        let result = options_scope_from_flags_state(&flags, window != 0, &*fs);
-        options_scope_to_out(result, oo, cause)
     }
 }
 
@@ -2984,6 +2938,32 @@ mod tests {
 
             options_free(oo);
             options_free(parent);
+        }
+    }
+
+    #[test]
+    fn the_entries_and_the_keys_of_a_set_come_in_order() {
+        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
+        unsafe {
+            let oo = options_create(null_mut());
+            options_empty(oo, options_search("status-format").unwrap());
+            let set = &mut *oo;
+            set.set_string("@b", false, b"1");
+            set.set_string("@a", false, b"2");
+            set.set_array("status-format", Some("10"), b"x", false)
+                .unwrap();
+            set.set_array("status-format", Some("2"), b"y", false)
+                .unwrap();
+            let names: Vec<_> = set.entries().map(options_entry::name).collect();
+            assert_eq!(names, ["@a", "@b", "status-format"]);
+            let o = set.find_only("status-format").unwrap();
+            assert_eq!(o.array_keys(), ["2", "10"]);
+            assert!(o.is_array() && o.is_string() && o.table().is_some());
+            assert!(!o.has_monitor());
+            assert_eq!((o.fire_count(), o.fire_time()), (0, 0));
+            let user = set.find_only("@a").unwrap();
+            assert!(user.is_string() && user.table().is_none() && user.array_keys().is_empty());
+            options_free(oo);
         }
     }
 }

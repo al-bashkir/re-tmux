@@ -2912,7 +2912,6 @@ enum options_table_type {
     OPTIONS_TABLE_COMMAND,
 }
 
-const OPTIONS_TABLE_NONE: i32 = 0;
 const OPTIONS_TABLE_SERVER: i32 = 0x1;
 const OPTIONS_TABLE_SESSION: i32 = 0x2;
 const OPTIONS_TABLE_WINDOW: i32 = 0x4;
