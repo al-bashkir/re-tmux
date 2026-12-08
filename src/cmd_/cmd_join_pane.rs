@@ -172,11 +172,7 @@ fn cmd_join_pane_place(item: CmdqItemId, w: WindowId, wp: PaneId, position: &[u8
             }
         }
         _ => {
-            cmdq_error_id!(
-                item,
-                "unknown position: {}",
-                String::from_utf8_lossy(position)
-            );
+            cmdq_error_bytes_id(item, &[b"unknown position: ", position].concat());
             return cmd_retval::CMD_RETURN_ERROR;
         }
     }
