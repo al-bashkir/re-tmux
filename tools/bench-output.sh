@@ -1,7 +1,7 @@
 #!/bin/sh
 # usage: sh tools/bench-output.sh ROUNDS NAME=BIN...
 # Speed test for the output path: server CPU milliseconds (utime + stime) to
-# show an input in a pane. Eight inputs are made in a temp dir. Six are output
+# show an input in a pane. Eleven inputs are made in a temp dir. Six are output
 # of a program in a pane (plain, utf8, colour, sgr, alt, region). The seventh,
 # layout, is a command file for source-file: a window with 8 panes, then 3000
 # cycles of 6 commands that change the layout, resize the window and zoom a
@@ -9,8 +9,17 @@
 # a window with 4 panes, then 8000 cycles of 6 commands that do little work (set
 # and unset an option, if-shell with a command list, select the next pane,
 # rename the window, has-session), so the cost of the parser, the queue and
-# the target search shows (about 0.5-1 s of server CPU). Each input runs with
-# no client attached (INPUT) and with one attached client (INPUT+client).
+# the target search shows (about 0.5-1 s of server CPU). The ninth, fmts, is a
+# command file too: a window with 4 panes, then 3000 cycles of 4 commands that
+# expand formats (the status line, the window and pane loops, truncation,
+# substitution, arithmetic) into options, so the format engine shows with no
+# drawing. The tenth, title, is output of a program that sets the pane title
+# (OSC 2) on every line, in a window with pane-border-status top: with a client
+# each title redraws the pane border and the status line. The eleventh, copy,
+# fills 100000 lines of history (not counted), then runs 20 times a copy-mode
+# search that finds nothing, so the search loop of copy mode shows. Each input
+# runs with no client attached (INPUT) and with one attached client
+# (INPUT+client).
 # The inputs run on tmux 3.8 too, with the same results.
 # The client's terminal is a pane of the tmux binary BENCH_HOST (default: tmux
 # in PATH) on its own socket; its speed changes the result, so compare only
@@ -77,8 +86,40 @@ awk 'BEGIN {
 		print "has-session"
 	}
 }' > "$D/cmds"
+# The end check of fmts reads @h and @i: a fixed title and window name make
+# them the same on every binary.
+awk 'BEGIN {
+	print "select-pane -T abcdefghijklmnop"
+	print "rename-window banana"
+	for (i = 0; i < 3; i++) print "split-window -d \"sleep 1000\""
+	for (i = 0; i < 3000; i++) {
+		print "set -gF @f \"#{E:status-format[0]}\""
+		print "set -gF @g \"#{W:#{window_index}:#{window_name}#{window_flags} }\""
+		print "set -gF @h \"#{P:#{pane_index}#{?pane_active,*,} }\""
+		print "set -gF @i \"#{=/10/...:pane_title}#{s/a/b/:window_name}#{e|+:1,2}#{n:window_name}\""
+	}
+}' > "$D/fmts"
+awk 'BEGIN { for (i = 0; i < 100000; i++)
+	printf "\033]2;title %06d\033\\ some plain text here %d\n", i, i }' > "$D/title"
+seq 1 100000 > "$D/hist"
+# @n counts the cycles, so the end check sees that every one ran.
+awk 'BEGIN {
+	print "set -g @n 0"
+	for (i = 0; i < 20; i++) {
+		print "copy-mode"
+		print "send -X search-backward zzz"
+		print "send -X cancel"
+		print "set -gF @n \"#{e|+:#{@n},1}\""
+	}
+}' > "$D/copy"
 
 ticks() { sed 's/.*) //' /proc/$1/stat | awk '{print $12 + $13}'; }
+
+# quiet: wait until the server P uses no CPU for 0.3 s; b is its ticks then.
+quiet() {
+	a=$(ticks $P); sleep 0.3; b=$(ticks $P)
+	while [ "$a" != "$b" ]; do a=$b; sleep 0.3; b=$(ticks $P); done
+}
 
 # bench_one NAME BIN MODE: print "NAME INPUT MS" for each input; MODE client
 # attaches one client first and adds "+client" to the input names.
@@ -99,27 +140,58 @@ bench_one() {
 			sleep 0.05
 		done
 	fi
-	for f in plain utf8 colour sgr alt region layout cmds; do
+	for f in plain utf8 colour sgr alt region layout cmds fmts title copy; do
 		t0=$(ticks $P)
-		if [ $f = layout ] || [ $f = cmds ]; then
+		if [ $f = layout ] || [ $f = cmds ] || [ $f = fmts ]; then
 			# The commands act on the current window, the new one.
 			$T new-window "sleep 1000" || exit 1
 			err=$($T source-file "$D/$f" 2>&1)
 			[ -z "$err" ] || { echo "bench-output: $f of $1 failed: $err" >&2; exit 1; }
 			if [ $f = layout ]; then
 				[ "$($T list-panes | wc -l)" -eq 8 ] || { echo "bench-output: layout of $1 has not 8 panes" >&2; exit 1; }
-			else
+			elif [ $f = cmds ]; then
 				# The window name, the active pane (8000 steps in 4 panes), the
 				# option and the number of panes.
 				got=$($T display -p '#{window_name} #{pane_index} #{@c} #{window_panes}')
 				[ "$got" = "x 0 1 4" ] || { echo "bench-output: cmds of $1 gives '$got'" >&2; exit 1; }
+			else
+				# The panes in loop order (a split goes after pane 0), the
+				# truncated title, the substituted name, the sum and the length.
+				got=$($T display -p '[#{@h}] [#{@i}]')
+				[ "$got" = "[0* 3 2 1 ] [abcdefghij...bbnbnb36]" ] || { echo "bench-output: fmts of $1 gives '$got'" >&2; exit 1; }
 			fi
+		elif [ $f = title ]; then
+			# The pane waits for the channel g: the border status must be on
+			# before its output starts.
+			$T new-window "$T wait-for g; cat $D/title; $T wait-for -S w; sleep 1000"
+			$T set -w pane-border-status top || exit 1
+			$T wait-for -S g
+			$T wait-for w || exit 1
+			quiet
+			# The last title, and the border status of the window.
+			got=$($T display -p '#{pane_title} #{pane-border-status}')
+			[ "$got" = "title 099999 top" ] || { echo "bench-output: title of $1 gives '$got'" >&2; exit 1; }
+		elif [ $f = copy ]; then
+			$T new-window "cat $D/hist; $T wait-for -S w; sleep 1000"
+			$T wait-for w || exit 1
+			# The fill is not counted.
+			quiet
+			t0=$b
+			err=$($T source-file "$D/copy" 2>&1)
+			[ -z "$err" ] || { echo "bench-output: $f of $1 failed: $err" >&2; exit 1; }
+			quiet
+			# 20 cycles ran and left copy mode; a search that has a match works.
+			got=$($T display -p '#{pane_in_mode} #{@n}')
+			[ "$got" = "0 20" ] || { echo "bench-output: copy of $1 gives '$got'" >&2; exit 1; }
+			$T copy-mode && $T send -X search-backward 5000 || exit 1
+			got=$($T display -p '#{pane_in_mode} #{search_present} #{search_match}')
+			$T send -X cancel
+			[ "$got" = "1 1 5000" ] || { echo "bench-output: copy search of $1 gives '$got'" >&2; exit 1; }
 		else
 			$T new-window "cat $D/$f; $T wait-for -S w; sleep 1000"
 			$T wait-for w || exit 1
 		fi
-		a=$(ticks $P); sleep 0.3; b=$(ticks $P)
-		while [ "$a" != "$b" ]; do a=$b; sleep 0.3; b=$(ticks $P); done
+		quiet
 		[ -n "$t0" ] && [ -n "$b" ] || { echo "bench-output: server of $1 is gone" >&2; exit 1; }
 		echo "$1 $f$sfx $(((b - t0) * 1000 / HZ))" | tee -a "$D/results"
 	done
@@ -145,7 +217,7 @@ while [ $i -lt $N ]; do
 	i=$((i + 1))
 done
 nm=$(echo $MODES | wc -w)
-[ "$(wc -l < "$D/results")" -eq $((N * $# * 8 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
+[ "$(wc -l < "$D/results")" -eq $((N * $# * 11 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
 
 # Median per NAME and INPUT (mean of the two middle values for an even count).
 sort -k1,1 -k2,2 -k3,3n "$D/results" | awk '
