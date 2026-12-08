@@ -46,7 +46,7 @@ fn cmd_unbind_key_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let tablename = tflag.unwrap_or(if args.has(b'n') { b"root" } else { b"prefix" });
         if key_tables_find(tablename).is_none() {
             if !quiet {
-                cmdq_error_id!(item, "table {} doesn't exist", _b(tablename));
+                cmdq_error_bytes_id(item, &[b"table ", tablename, b" doesn't exist"].concat());
             }
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -65,7 +65,7 @@ fn cmd_unbind_key_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let key = key_string_lookup_string(keystr);
     if key == KEYC_NONE || key == KEYC_UNKNOWN {
         if !quiet {
-            cmdq_error_id!(item, "unknown key: {}", _b(keystr));
+            cmdq_error_bytes_id(item, &[b"unknown key: ", keystr].concat());
         }
         return cmd_retval::CMD_RETURN_ERROR;
     }
@@ -74,7 +74,7 @@ fn cmd_unbind_key_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let tablename = tflag.unwrap_or_default();
         if key_tables_find(tablename).is_none() {
             if !quiet {
-                cmdq_error_id!(item, "table {} doesn't exist", _b(tablename));
+                cmdq_error_bytes_id(item, &[b"table ", tablename, b" doesn't exist"].concat());
             }
             return cmd_retval::CMD_RETURN_ERROR;
         }
