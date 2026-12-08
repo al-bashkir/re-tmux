@@ -78,15 +78,17 @@ fn cmd_new_session_expand(item: CmdqItemId, c: Option<ClientId>, template: &[u8]
 }
 
 /// The width or the height from -x or -y: a number from 1, or "-" for the size of the client
-/// (`client_size`, or `none` if there is no client).
-fn cmd_new_session_size(value: &[u8], client_size: Option<u32>, none: u32) -> Result<u32, ()> {
+/// (`client_size`, or `none` if there is no client). The error is the text of `strtonum`.
+fn cmd_new_session_size(
+    value: &[u8],
+    client_size: Option<u32>,
+    none: u32,
+) -> Result<u32, &'static CStr> {
     if value == b"-" {
         return Ok(client_size.unwrap_or(none));
     }
-    let number = std::str::from_utf8(value)
-        .ok()
-        .and_then(|value| strtonum_(value, 1, u16::MAX).ok());
-    number.map(u32::from).ok_or(())
+    let value = std::str::from_utf8(value).map_err(|_| c"invalid")?;
+    strtonum_(value, 1, u16::MAX).map(u32::from)
 }
 
 fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
@@ -247,24 +249,23 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let (client_sx, client_sy) =
         client.map_or((None, None), |(_, _, sx, sy, _)| (Some(sx), Some(sy)));
     let mut dsx = match value(b'x').and_then(args_value::as_bytes) {
-        Some(tmp) => {
-            let Ok(dsx) = cmd_new_session_size(tmp, client_sx, 80) else {
-                // The cause of the error is not part of the text (the old text).
-                cmdq_error_id!(item, "width (null)");
+        Some(tmp) => match cmd_new_session_size(tmp, client_sx, 80) {
+            Ok(dsx) => dsx,
+            Err(cause) => {
+                cmdq_error_id!(item, "width {}", cause.to_string_lossy());
                 return cmd_retval::CMD_RETURN_ERROR;
-            };
-            dsx
-        }
+            }
+        },
         None => 80,
     };
     let mut dsy = match value(b'y').and_then(args_value::as_bytes) {
-        Some(tmp) => {
-            let Ok(dsy) = cmd_new_session_size(tmp, client_sy, 24) else {
-                cmdq_error_id!(item, "height (null)");
+        Some(tmp) => match cmd_new_session_size(tmp, client_sy, 24) {
+            Ok(dsy) => dsy,
+            Err(cause) => {
+                cmdq_error_id!(item, "height {}", cause.to_string_lossy());
                 return cmd_retval::CMD_RETURN_ERROR;
-            };
-            dsy
-        }
+            }
+        },
         None => 24,
     };
 
