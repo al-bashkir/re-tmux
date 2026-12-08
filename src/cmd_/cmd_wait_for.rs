@@ -227,11 +227,12 @@ fn cmd_wait_for_event_items() -> Vec<u64> {
 /// Wait for an event, or list or wake the waiters for it.
 fn cmd_wait_for_event(self_: &cmd, item: CmdqItemId, name: &[u8]) -> cmd_retval {
     let args = &self_.args;
+    let raw_name = name;
     let name = String::from_utf8_lossy(name);
     let filter = args.flag_values(b'F').last().and_then(args_value::as_bytes);
 
     if !hooks_valid_event_name(&name) {
-        cmdq_error_id!(item, "invalid event: {}", name);
+        cmdq_error_bytes_id(item, &[b"invalid event: ", raw_name].concat());
         return cmd_retval::CMD_RETURN_ERROR;
     }
     if args.has(b'l') {
