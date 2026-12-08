@@ -615,11 +615,8 @@ pub fn job_still_running() -> bool {
     })
 }
 
-/// Print the list of jobs, the newest first, preceded by an empty line if `blank` is not 0.
-///
-/// # Safety
-/// `item` is a valid queue item.
-pub unsafe fn job_print_summary(item: *mut cmdq_item, mut blank: i32) {
+/// Print the list of jobs, the newest first, preceded by an empty line if `blank` is set.
+pub fn job_print_summary(item: CmdqItemId, mut blank: bool) {
     let jobs: Vec<_> = job_ids_newest_first()
         .into_iter()
         .filter_map(|id| {
@@ -630,22 +627,19 @@ pub unsafe fn job_print_summary(item: *mut cmdq_item, mut blank: i32) {
         })
         .collect();
     for (n, (cmd, fd, pid, status)) in jobs.iter().enumerate() {
-        // SAFETY: as the caller says.
-        unsafe {
-            if blank != 0 {
-                cmdq_print!(item, "");
-                blank = 0;
-            }
-            cmdq_print!(
-                item,
-                "Job {}: {} [fd={}, pid={}, status={}]",
-                n,
-                _b(cmd),
-                fd,
-                pid,
-                status,
-            );
+        if blank {
+            cmdq_print_id!(item, "");
+            blank = false;
         }
+        cmdq_print_id!(
+            item,
+            "Job {}: {} [fd={}, pid={}, status={}]",
+            n,
+            _b(cmd),
+            fd,
+            pid,
+            status,
+        );
     }
 }
 
