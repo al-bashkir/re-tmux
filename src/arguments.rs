@@ -876,17 +876,6 @@ pub unsafe fn args_make_commands_free(state: *mut args_command_state) {
     drop(unsafe { Box::from_raw(state) });
 }
 
-/// Get prepared command (adapter for the callers that hold raw pointers). The text is a C string
-/// that the caller frees.
-///
-/// # Safety
-///
-/// `state` is a state from `args_make_commands_prepare` that is not freed.
-pub unsafe fn args_make_commands_get_command(state: *mut args_command_state) -> *mut u8 {
-    // SAFETY: the caller gives a state that is not freed.
-    xstrdup_bytes(&unsafe { &*state }.command_name()).as_ptr()
-}
-
 /// The number in a text, or why it is not one ("invalid", "too small" or "too large").
 fn args_text_to_num(text: &[u8], minval: i64, maxval: i64) -> Result<i64, &'static CStr> {
     strtonum_(

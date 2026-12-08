@@ -127,14 +127,8 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let prompts: Vec<u8> = match args.flag_values(b'p').last().and_then(args_value::as_bytes) {
         Some(prompts) => prompts.to_vec(),
         None if count != 0 => {
-            // SAFETY: `state` is the state that was made above and is not freed. The text is a C
-            // string that this function frees.
-            let name = unsafe {
-                let name = args_make_commands_get_command(state);
-                let bytes = CStr::from_ptr(name.cast()).to_bytes().to_vec();
-                free_(name);
-                bytes
-            };
+            // SAFETY: `state` is the state that was made above and is not freed.
+            let name = unsafe { &*state }.command_name();
             format!("({})", _b(&name)).into_bytes()
         }
         None => {
