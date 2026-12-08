@@ -639,7 +639,7 @@ pub fn cmd_find(name: &[u8]) -> Result<&'static cmd_entry, Vec<u8>> {
 /// Make a command from its arguments (the first is its name), or the text of why it is not one.
 pub fn cmd_parse(
     values: &[args_value],
-    file: Option<&str>,
+    file: Option<&[u8]>,
     line: c_uint,
     parse_flags: cmd_parse_input_flags,
 ) -> Result<cmd, Vec<u8>> {
@@ -662,7 +662,7 @@ pub fn cmd_parse(
         entry,
         args,
         group: 0,
-        file: file.map(|file| Rc::from(file.as_bytes())),
+        file: file.map(Rc::from),
         line,
         parse_flags,
     })

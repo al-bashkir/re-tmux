@@ -294,9 +294,7 @@ pub fn cmd_parse_build_command(
         }
     }
 
-    // (adapter for cmd_parse: it takes the file name as text)
-    let file = pi.file.map(String::from_utf8_lossy);
-    match cmd_parse(&values, file.as_deref(), pi.line.get(), pi.flags.get()) {
+    match cmd_parse(&values, pi.file, pi.line.get(), pi.flags.get()) {
         Ok(add) => {
             let mut cmdlist = cmd_list_new();
             cmdlist.append(add);
