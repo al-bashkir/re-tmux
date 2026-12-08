@@ -1965,6 +1965,64 @@ fn window_links(w: WindowId) -> Option<(Option<PaneId>, Option<PaneId>)> {
     with_state(|st| st.windows.with_any(w, |w| (w.active_id, w.modal_id)))
 }
 
+/// The active pane of a window.
+pub fn window_active_id(w: WindowId) -> Option<PaneId> {
+    window_links(w).and_then(|(active, _)| active)
+}
+
+/// The modal pane of a window.
+pub fn window_modal_id(w: WindowId) -> Option<PaneId> {
+    window_links(w).and_then(|(_, modal)| modal)
+}
+
+/// Set flags on a pane (nothing if the pane is gone).
+pub fn window_pane_set_flags_id(wp: PaneId, flags: window_pane_flags) {
+    with_state(|st| st.panes.with_mut_any(wp, |p| p.flags |= flags));
+}
+
+/// Clear flags on a pane (nothing if the pane is gone).
+pub fn window_pane_clear_flags_id(wp: PaneId, flags: window_pane_flags) {
+    with_state(|st| st.panes.with_mut_any(wp, |p| p.flags &= !flags));
+}
+
+/// The bytes of a string option of a pane, here or in a parent. None if the pane or its options
+/// are gone. It stops the process for a name that is not a string option, as C does.
+pub fn window_pane_string_option_id(wp: PaneId, name: &str) -> Option<Vec<u8>> {
+    with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            p.options.as_ref().map(|o| o.get().string(name).to_vec())
+        })
+    })
+    .flatten()
+}
+
+/// Set a string option of a pane. False if the pane or its options are gone, or the option cannot
+/// be made.
+pub fn window_pane_set_string_option_id(wp: PaneId, name: &str, value: &[u8]) -> bool {
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            p.options
+                .as_mut()
+                .is_some_and(|o| o.get_mut().set_string(name, false, value).is_some())
+        })
+    }) == Some(true)
+}
+
+/// Set the title of a pane. False if the pane is gone or the title is not valid.
+pub fn window_pane_set_title_id(wp: PaneId, title: &[u8]) -> bool {
+    with_state(|st| {
+        st.panes
+            .with_mut_any(wp, |p| screen_set_title(&mut p.base, title, false))
+    }) == Some(true)
+}
+
+/// Fire the event for a new title of a pane.
+pub fn window_pane_fire_title_changed_id(wp: PaneId, title: &[u8]) {
+    let mut ep = events_pane_payload(wp);
+    event_payload_set_string(&mut ep, "new_title", title);
+    events_fire("pane-title-changed", ep);
+}
+
 pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
     // SAFETY: the caller gives a valid window and pane.
     unsafe { window_lost_pane_id(window_id_of(w), pane_id_of(wp)) }
@@ -3261,7 +3319,7 @@ fn pane_synchronizes(p: &window_pane) -> bool {
 
 /// Is a pane seen? Always when its window is not zoomed, else only if it has a cell. False if the
 /// pane or its window is gone.
-fn window_pane_is_visible_id(id: PaneId) -> bool {
+pub fn window_pane_is_visible_id(id: PaneId) -> bool {
     let Some((has_cell, w)) = with_state(|st| {
         st.panes
             .with_any(id, |p| (p.layout_cell.is_some(), p.window_id))
@@ -4056,60 +4114,6 @@ pub fn window_pane_find_left_id(wp: PaneId) -> Option<PaneId> {
 /// Find the pane directly to the right of another.
 pub fn window_pane_find_right_id(wp: PaneId) -> Option<PaneId> {
     window_pane_find_next_to(wp, find_right)
-}
-
-/// Find a pane next to another (null if `wp` is null), with one of the ID functions above
-/// (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `wp` is null, or a live or closed pane.
-unsafe fn window_pane_find_ptr(
-    wp: *mut window_pane,
-    find: fn(PaneId) -> Option<PaneId>,
-) -> *mut window_pane {
-    if wp.is_null() {
-        return null_mut();
-    }
-    // SAFETY: the caller gives a valid pane.
-    find(unsafe { pane_id_of(wp) }).map_or(null_mut(), pane_ptr_any)
-}
-
-/// Find the pane directly above another (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `wp` is null, or a live or closed pane.
-pub unsafe fn window_pane_find_up(wp: *mut window_pane) -> *mut window_pane {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { window_pane_find_ptr(wp, window_pane_find_up_id) }
-}
-
-/// Find the pane directly below another (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `wp` is null, or a live or closed pane.
-pub unsafe fn window_pane_find_down(wp: *mut window_pane) -> *mut window_pane {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { window_pane_find_ptr(wp, window_pane_find_down_id) }
-}
-
-/// Find the pane directly to the left of another (adapter for the old callers that have
-/// pointers).
-///
-/// # Safety
-/// `wp` is null, or a live or closed pane.
-pub unsafe fn window_pane_find_left(wp: *mut window_pane) -> *mut window_pane {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { window_pane_find_ptr(wp, window_pane_find_left_id) }
-}
-
-/// Find the pane directly to the right of another (adapter for the old callers that have
-/// pointers).
-///
-/// # Safety
-/// `wp` is null, or a live or closed pane.
-pub unsafe fn window_pane_find_right(wp: *mut window_pane) -> *mut window_pane {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { window_pane_find_ptr(wp, window_pane_find_right_id) }
 }
 
 /// One of the three lists of panes of a window.

@@ -1118,16 +1118,6 @@ pub unsafe fn tty_repeat_space(tty: *mut tty, mut n: u32) {
     }
 }
 
-/// Is this window bigger than the terminal?
-pub unsafe fn tty_window_bigger(tty: *mut tty) -> bool {
-    unsafe {
-        let c = (*tty).client;
-        let w = (*(*(*c).session).curw).window;
-
-        (*tty).sx < (*w).sx || (*tty).sy - status_line_size(c) < (*w).sy
-    }
-}
-
 /// What offset should this window be drawn at?
 pub unsafe fn tty_window_offset(
     tty: *mut tty,

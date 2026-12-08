@@ -91,7 +91,7 @@ fn server_set_flags_where(shows: impl Fn(&ServerState, &client) -> bool, flags: 
 }
 
 /// True if the session of a client has this window as its current window.
-fn client_shows_window(st: &ServerState, c: &client, w: WindowId) -> bool {
+pub fn client_shows_window(st: &ServerState, c: &client, w: WindowId) -> bool {
     let Some(s) = client_session_id(c) else {
         return false;
     };
@@ -376,7 +376,7 @@ pub unsafe fn server_lock_client_id(c: ClientId) {
 }
 
 /// Remove the pointer of a pane from the clients that use it (adapter for the client code).
-fn server_client_remove_pane_id(wp: PaneId) {
+pub fn server_client_remove_pane_id(wp: PaneId) {
     let wp = pane_ptr_any(wp);
     if !wp.is_null() {
         // SAFETY: the table gave the pointer of a live or closed pane just now. The function only
