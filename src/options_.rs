@@ -20,6 +20,64 @@ use crate::*;
 
 // Option handling; each option has a name, type and value and is stored in a red-black tree.
 
+/// The name of an option, a hook or an event: bytes. The names of the options table are text, and
+/// the names that a user types can have bytes that are not valid UTF-8, so the functions that find
+/// or set an option by name take a `&str`, a `String`, a `&Cow<str>`, a `&[u8]` or a `Vec<u8>`.
+pub trait ByteName {
+    /// The bytes of the name.
+    fn byte_name(&self) -> &[u8];
+}
+
+impl ByteName for str {
+    fn byte_name(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl ByteName for String {
+    fn byte_name(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+// A `&Cow<str>` and not a `Cow<str>`: the text that comes from a C string is a `Cow`, and callers
+// pass a reference to it.
+impl ByteName for &Cow<'_, str> {
+    fn byte_name(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl ByteName for [u8] {
+    fn byte_name(&self) -> &[u8] {
+        self
+    }
+}
+
+impl<const N: usize> ByteName for [u8; N] {
+    fn byte_name(&self) -> &[u8] {
+        self
+    }
+}
+
+impl ByteName for Vec<u8> {
+    fn byte_name(&self) -> &[u8] {
+        self
+    }
+}
+
+impl ByteName for Box<[u8]> {
+    fn byte_name(&self) -> &[u8] {
+        self
+    }
+}
+
+impl<T: ByteName + ?Sized> ByteName for &T {
+    fn byte_name(&self) -> &[u8] {
+        (**self).byte_name()
+    }
+}
+
 /// An item of an array option. The key is a string; a key that is a number is kept in its
 /// plain form ("007" is "7"), sorts before the other keys and by its value.
 pub struct options_array_item {
@@ -89,7 +147,9 @@ type options_array = BTreeMap<ArrayKey, Box<options_array_item>>;
 
 pub struct options_entry {
     owner: *mut options,
-    name: String,
+    /// The name, which is the key of the entry in the map of its options. It is bytes: the name
+    /// of a user option can have bytes that are not valid UTF-8.
+    name: Box<[u8]>,
     tableentry: *const options_table_entry,
     value: OptionsValue,
     /// The items of an array option, which has no other value.
@@ -104,7 +164,7 @@ pub struct options_entry {
 /// A set of options. Its entries are in a map by name; the names sort by their bytes, as
 /// `strcmp` does.
 pub struct options {
-    tree: BTreeMap<String, Box<options_entry>>,
+    tree: BTreeMap<Box<[u8]>, Box<options_entry>>,
     /// The options that have the entries that this set has not. They have to stay valid as long
     /// as this set (see `options_create`).
     parent: *mut options,
@@ -198,7 +258,8 @@ impl options_entry {
             .is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0)
     }
 
-    pub fn name(&self) -> &str {
+    /// The bytes of the name.
+    pub fn name(&self) -> &[u8] {
         &self.name
     }
 
@@ -328,24 +389,29 @@ unsafe fn OPTIONS_IS_ARRAY(o: *const options_entry) -> bool {
     unsafe { (*o).is_array() }
 }
 
-fn options_map_name(name: &str) -> Option<&'static str> {
+/// If a name is the name of a user option: it starts with `@`.
+pub fn is_user_option_name(name: &[u8]) -> bool {
+    name.first() == Some(&b'@')
+}
+
+fn options_map_name(name: &[u8]) -> Option<&'static str> {
     for &options_name_map { from, to } in &OPTIONS_OTHER_NAMES {
-        if from == name {
+        if from.as_bytes() == name {
             return Some(to);
         }
     }
     None
 }
 
-unsafe fn options_parent_table_entry(oo: *mut options, s: &str) -> *const options_table_entry {
+unsafe fn options_parent_table_entry(oo: *mut options, s: &[u8]) -> *const options_table_entry {
     unsafe {
         if (*oo).parent.is_null() {
-            fatalx_!("no parent options for {s}");
+            fatalx_!("no parent options for {}", _b(s));
         }
 
         let o = options_get(&mut *(*oo).parent, s);
         if o.is_null() {
-            fatalx_!("{s} not in parent options");
+            fatalx_!("{} not in parent options", _b(s));
         }
 
         (*o).tableentry
@@ -457,22 +523,25 @@ pub unsafe fn options_first(oo: *mut options) -> *mut options_entry {
 /// options.
 pub unsafe fn options_next(o: *mut options_entry) -> *mut options_entry {
     unsafe {
-        let name: &str = &(*o).name;
+        let name: &[u8] = &(*o).name;
         let range = (Bound::Excluded(name), Bound::Unbounded);
-        match (*(*o).owner).tree.range_mut::<str, _>(range).next() {
+        match (*(*o).owner).tree.range_mut::<[u8], _>(range).next() {
             Some((_, o)) => &raw mut **o,
             None => null_mut(),
         }
     }
 }
 
-pub unsafe fn options_get_only(oo: *mut options, name: &str) -> *mut options_entry {
+/// The entry of this name in these options only, or of the name that the table of other names has
+/// for it, or null. The name is bytes (a `&str` or a `String` is bytes too).
+pub unsafe fn options_get_only(oo: *mut options, name: impl ByteName) -> *mut options_entry {
+    let name = name.byte_name();
     unsafe {
         let tree = &mut (*oo).tree;
         if let Some(o) = tree.get_mut(name) {
             return &raw mut **o;
         }
-        match options_map_name(name).and_then(|name| tree.get_mut(name)) {
+        match options_map_name(name).and_then(|name| tree.get_mut(name.as_bytes())) {
             Some(o) => &raw mut **o,
             None => null_mut(),
         }
@@ -486,17 +555,19 @@ impl options {
     }
 
     /// The entry of this name in these options only, or of the name that the table of other names
-    /// has for it.
-    pub fn find_only(&self, name: &str) -> Option<&options_entry> {
+    /// has for it. The name is bytes (a `&str` or a `String` is bytes too).
+    pub fn find_only(&self, name: impl ByteName) -> Option<&options_entry> {
+        let name = name.byte_name();
         let found = self
             .tree
             .get(name)
-            .or_else(|| options_map_name(name).and_then(|name| self.tree.get(name)));
+            .or_else(|| options_map_name(name).and_then(|name| self.tree.get(name.as_bytes())));
         found.map(|o| &**o)
     }
 
     /// The entry of this name in these options or in the options of their parents.
-    pub fn find(&self, name: &str) -> Option<&options_entry> {
+    pub fn find(&self, name: impl ByteName) -> Option<&options_entry> {
+        let name = name.byte_name();
         let mut oo = self;
         loop {
             if let Some(o) = oo.find_only(name) {
@@ -510,19 +581,25 @@ impl options {
 
     /// The entry of this name, which has to be there and to be of the kind that `is` tests. It
     /// stops the process if it is not, as C does.
-    fn expect(&self, name: &str, is: fn(&options_entry) -> bool, kind: &str) -> &options_entry {
+    fn expect(
+        &self,
+        name: impl ByteName,
+        is: fn(&options_entry) -> bool,
+        kind: &str,
+    ) -> &options_entry {
+        let name = name.byte_name();
         let Some(o) = self.find(name) else {
-            fatalx_!("missing option {name}");
+            fatalx_!("missing option {}", _b(name));
         };
         if !is(o) {
-            fatalx_!("option {name} is not a {kind}");
+            fatalx_!("option {} is not a {kind}", _b(name));
         }
         o
     }
 
     /// The value of a number option here or in a parent. It stops the process for a name that is
     /// not an option or not a number.
-    pub fn number(&self, name: &str) -> i64 {
+    pub fn number(&self, name: impl ByteName) -> i64 {
         self.expect(name, options_entry::is_number, "number")
             .value
             .number()
@@ -530,7 +607,7 @@ impl options {
 
     /// The bytes of a string option here or in a parent, up to the first NUL. It stops the
     /// process for a name that is not an option or not a string.
-    pub fn string(&self, name: &str) -> &[u8] {
+    pub fn string(&self, name: impl ByteName) -> &[u8] {
         match &self.expect(name, options_entry::is_string, "string").value {
             OptionsValue::String(string) => string.to_bytes(),
             _ => b"",
@@ -547,31 +624,31 @@ impl options {
 
     /// The command list of a command option here or in a parent, or None. The option keeps its
     /// reference. It stops the process for a name that is not an option or not a command.
-    pub fn command(&self, name: &str) -> Option<&Rc<cmd_list>> {
+    pub fn command(&self, name: impl ByteName) -> Option<&Rc<cmd_list>> {
         self.expect(name, options_entry::is_command, "command")
             .value
             .cmdlist()
     }
 
     /// If an option of this name is set here, not in a parent.
-    pub fn is_set(&self, name: &str) -> bool {
+    pub fn is_set(&self, name: impl ByteName) -> bool {
         self.find_only(name).is_some()
     }
 
     /// If the option of this name, here or in a parent, is an array option.
-    pub fn is_array(&self, name: &str) -> bool {
+    pub fn is_array(&self, name: impl ByteName) -> bool {
         self.find(name).is_some_and(options_entry::is_array)
     }
 
     /// The table entry of the option of this name, here or in a parent. None for a user option
     /// and for a name that is not an option.
-    pub fn table_entry(&self, name: &str) -> Option<&'static options_table_entry> {
+    pub fn table_entry(&self, name: impl ByteName) -> Option<&'static options_table_entry> {
         self.find(name).and_then(options_entry::table)
     }
 
     /// If the array option of this name, set here, has an item with this key (a key may be a
     /// number with leading zeros).
-    pub fn has_array_key(&self, name: &str, key: &str) -> bool {
+    pub fn has_array_key(&self, name: impl ByteName, key: &str) -> bool {
         let found = self.find_only(name).filter(|o| o.is_array());
         found.is_some_and(|o| {
             options_array_correct_key(key)
@@ -581,9 +658,10 @@ impl options {
     }
 }
 
-pub fn options_get(oo: &mut options, name: &str) -> *mut options_entry {
+pub fn options_get(oo: &mut options, name: impl ByteName) -> *mut options_entry {
     #[expect(clippy::shadow_same)]
     let mut oo: *mut options = oo;
+    let name = name.byte_name();
 
     unsafe {
         let mut o = options_get_only(oo, name);
@@ -602,7 +680,7 @@ pub unsafe fn options_empty(
     oe: *const options_table_entry,
 ) -> *mut options_entry {
     unsafe {
-        let o = options_add(oo, (*oe).name);
+        let o = options_add(oo, (*oe).name.as_bytes());
         (*o).tableentry = oe;
         o
     }
@@ -673,7 +751,7 @@ pub fn options_default_to_string(oe: &options_table_entry) -> Vec<u8> {
     }
 }
 
-unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
+unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
     unsafe {
         let mut o = options_get_only(oo, name);
         if !o.is_null() {
@@ -682,7 +760,7 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
 
         let mut entry = Box::new(options_entry {
             owner: oo,
-            name: name.to_string(),
+            name: name.into(),
             tableentry: null(),
             value: OptionsValue::Unset,
             array: BTreeMap::new(),
@@ -694,7 +772,7 @@ unsafe fn options_add(oo: *mut options, name: &str) -> *mut options_entry {
         });
         o = &raw mut *entry;
 
-        (*oo).tree.insert(name.to_string(), entry);
+        (*oo).tree.insert(name.into(), entry);
         o
     }
 }
@@ -714,12 +792,14 @@ unsafe fn options_remove(o: *mut options_entry) {
         }
         // The entry goes with its box, which is its only owner.
         let name = (*o).name.clone();
-        drop((*oo).tree.remove(&name));
+        drop((*oo).tree.remove(&*name));
     }
 }
 
+/// The name of an option as text (adapter for the formats and the modes, which have no bytes
+/// yet). It is empty for a name that is not valid UTF-8.
 pub unsafe fn options_name<'a>(o: *mut options_entry) -> &'a str {
-    unsafe { &(*o).name }
+    unsafe { std::str::from_utf8(&(*o).name).unwrap_or_default() }
 }
 
 pub unsafe fn options_owner(o: *mut options_entry) -> *mut options {
@@ -1051,24 +1131,29 @@ pub unsafe fn options_to_string(o: *mut options_entry, key: Option<&str>, numeri
 
 /// Split an option name into the name and the key of an array item: `name[key]`. The key is in
 /// its stored form (see `options_array_correct_key`). None if the name is empty or the brackets
-/// or the key are not valid.
-pub fn options_parse(name: &str) -> Option<(String, Option<String>)> {
+/// or the key are not valid. The name is bytes; the key is text, and a byte of it that is not
+/// valid UTF-8 is U+FFFD.
+pub fn options_parse(name: impl ByteName) -> Option<(Vec<u8>, Option<String>)> {
+    let name = name.byte_name();
     if name.is_empty() {
         return None;
     }
 
-    let Some(cp) = name.find('[') else {
-        return Some((name.to_string(), None));
+    let Some(cp) = name.iter().position(|&b| b == b'[') else {
+        return Some((name.to_vec(), None));
     };
 
-    let end = name[cp + 1..].find(']').map(|end| end + cp + 1)?;
+    let end = name[cp + 1..]
+        .iter()
+        .position(|&b| b == b']')
+        .map(|end| end + cp + 1)?;
 
     if end != name.len() - 1 || end == cp + 1 {
         return None;
     }
 
-    let key = options_array_correct_key(&name[cp + 1..end])?;
-    Some((name[..cp].to_string(), Some(key)))
+    let key = options_array_correct_key(&String::from_utf8_lossy(&name[cp + 1..end]))?;
+    Some((name[..cp].to_vec(), Some(key)))
 }
 
 /// Get the option of a name with a key, in these options only if `only` is set, else also in the
@@ -1076,7 +1161,7 @@ pub fn options_parse(name: &str) -> Option<(String, Option<String>)> {
 /// not valid or there is no option.
 pub fn options_find_with_key(
     oo: &mut options,
-    s: &str,
+    s: impl ByteName,
     only: bool,
 ) -> Option<(NonNull<options_entry>, Option<String>)> {
     let (name, key) = options_parse(s)?;
@@ -1124,23 +1209,25 @@ pub enum OptionsMatchError {
 
 /// Find the option that a name stands for: a user option (it starts with `@`), the exact name of
 /// an option or its other name, or the start of the name of one option. Give the name of the
-/// option and the key, which is None if the name has none.
-pub fn options_match_name(s: &str) -> Result<(String, Option<String>), OptionsMatchError> {
+/// option and the key, which is None if the name has none. The name is bytes.
+pub fn options_match_name(
+    s: impl ByteName,
+) -> Result<(Vec<u8>, Option<String>), OptionsMatchError> {
     let (parsed, key) = options_parse(s).ok_or(OptionsMatchError::Invalid)?;
 
-    if parsed.starts_with('@') {
+    if is_user_option_name(&parsed) {
         return Ok((parsed, key));
     }
 
-    let name = options_map_name(&parsed).unwrap_or(&parsed);
+    let name = options_map_name(&parsed).map_or(parsed.as_slice(), str::as_bytes);
 
     let mut found: Option<&options_table_entry> = None;
     for oe in &OPTIONS_TABLE {
-        if oe.name == name {
+        if oe.name.as_bytes() == name {
             found = Some(oe);
             break;
         }
-        if oe.name.starts_with(name) {
+        if oe.name.as_bytes().starts_with(name) {
             if found.is_some() {
                 return Err(OptionsMatchError::Ambiguous);
             }
@@ -1149,7 +1236,7 @@ pub fn options_match_name(s: &str) -> Result<(String, Option<String>), OptionsMa
     }
 
     found
-        .map(|oe| (oe.name.to_string(), key))
+        .map(|oe| (oe.name.as_bytes().to_vec(), key))
         .ok_or(OptionsMatchError::Unknown)
 }
 
@@ -1179,12 +1266,13 @@ pub unsafe fn options_match(
             return None;
         }
     };
-    if name.starts_with('@') {
+    if is_user_option_name(&name) {
         // SAFETY: as above.
         unsafe { *ambiguous = 0 };
     }
     *array_key = key;
-    Some(name)
+    // The name is text because the argument is.
+    String::from_utf8(name).ok()
 }
 
 /// The string option `name` (adapter for old callers; see `options::string`).
@@ -1351,7 +1439,7 @@ pub fn options_get_number___<T: TryFrom<i64>>(oo: &options, name: &str) -> T {
 
 /// The entry of this name in these options only. If there is none, make it with the default of the
 /// entry of the parent (it stops the process if the parent has none). Null if it cannot be made.
-unsafe fn options_entry_to_set(oo: *mut options, name: &str) -> *mut options_entry {
+unsafe fn options_entry_to_set(oo: *mut options, name: &[u8]) -> *mut options_entry {
     unsafe {
         let mut o = options_get_only(oo, name);
         if o.is_null() {
@@ -1368,10 +1456,11 @@ impl options {
     /// It stops the process or panics, as C does, for a name that is not a string option.
     pub fn set_string(
         &mut self,
-        name: &str,
+        name: impl ByteName,
         append: bool,
         new: &[u8],
     ) -> Option<NonNull<options_entry>> {
+        let name = name.byte_name();
         let oo: *mut options = self;
         // SAFETY: `oo` is valid as it comes from a reference, the entries are boxes in its map, and
         // its parent is valid (see `options_create`).
@@ -1379,7 +1468,7 @@ impl options {
             let new = until_nul(new);
             let mut o = options_get_only(oo, name);
             let value = if !o.is_null() && append && (*o).is_string() {
-                let separator = if name.starts_with('@') {
+                let separator = if is_user_option_name(name) {
                     ""
                 } else {
                     (*o).table().and_then(|oe| oe.separator).unwrap_or("")
@@ -1395,7 +1484,7 @@ impl options {
                 OptionsValue::string(new)
             };
 
-            if o.is_null() && name.starts_with('@') {
+            if o.is_null() && is_user_option_name(name) {
                 o = options_add(oo, name);
             } else if o.is_null() {
                 o = options_entry_to_set(oo, name);
@@ -1405,7 +1494,7 @@ impl options {
             }
 
             if !(*o).is_string() {
-                panic!("option {name} is not a string");
+                panic!("option {} is not a string", _b(name));
             }
             (*o).value = value;
             (*o).cached = 0;
@@ -1415,12 +1504,17 @@ impl options {
 
     /// Set a number option. Give the entry, or None if it cannot be made. It panics, as C stops,
     /// for a user option and for a name that is not a number option.
-    pub fn set_number(&mut self, name: &str, value: i64) -> Option<NonNull<options_entry>> {
+    pub fn set_number(
+        &mut self,
+        name: impl ByteName,
+        value: i64,
+    ) -> Option<NonNull<options_entry>> {
+        let name = name.byte_name();
         let oo: *mut options = self;
         // SAFETY: as for `set_string`.
         unsafe {
-            if name.starts_with('@') {
-                panic!("user option {name} must be a string");
+            if is_user_option_name(name) {
+                panic!("user option {} must be a string", _b(name));
             }
 
             let o = options_entry_to_set(oo, name);
@@ -1429,7 +1523,7 @@ impl options {
             }
 
             if !(*o).is_number() {
-                panic!("option {name} is not a number");
+                panic!("option {} is not a number", _b(name));
             }
             (*o).value = OptionsValue::Number(value);
             NonNull::new(o)
@@ -1441,14 +1535,15 @@ impl options {
     /// command option.
     pub fn set_command(
         &mut self,
-        name: &str,
+        name: impl ByteName,
         value: Rc<cmd_list>,
     ) -> Option<NonNull<options_entry>> {
+        let name = name.byte_name();
         let oo: *mut options = self;
         // SAFETY: as for `set_string`.
         unsafe {
-            if name.starts_with('@') {
-                panic!("user option {name} must be a string");
+            if is_user_option_name(name) {
+                panic!("user option {} must be a string", _b(name));
             }
 
             let o = options_entry_to_set(oo, name);
@@ -1457,7 +1552,7 @@ impl options {
             }
 
             if !(*o).is_command() {
-                panic!("option {name} is not a command");
+                panic!("option {} is not a command", _b(name));
             }
             // The old list is dropped here, before the new one is set, as C does.
             (*o).value = OptionsValue::Command(value);
@@ -1471,11 +1566,12 @@ impl options {
     /// key is not right.
     pub fn set_array(
         &mut self,
-        name: &str,
+        name: impl ByteName,
         key: Option<&str>,
         value: &[u8],
         append: bool,
     ) -> Result<(), CString> {
+        let name = name.byte_name();
         let Some(oe) = self.table_entry(name) else {
             return Err(CString::new("not an array").unwrap_or_default());
         };
@@ -1648,15 +1744,16 @@ fn options_scope_of_window(
 pub fn options_scope_from_name_state(
     flags: &OptionsScopeFlags,
     window: bool,
-    name: &str,
+    name: impl ByteName,
     fs: &cmd_find_state,
 ) -> Result<(i32, *mut options), Vec<u8>> {
-    if name.starts_with('@') {
+    let name = name.byte_name();
+    if is_user_option_name(name) {
         return options_scope_from_flags_state(flags, window, fs);
     }
 
-    let Some(oe) = OPTIONS_TABLE.iter().find(|oe| oe.name == name) else {
-        return Err(format!("unknown option: {name}").into_bytes());
+    let Some(oe) = OPTIONS_TABLE.iter().find(|oe| oe.name.as_bytes() == name) else {
+        return Err([b"unknown option: ", name].concat());
     };
 
     const OPTIONS_TABLE_WINDOW_AND_PANE: i32 = OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE;
@@ -1828,7 +1925,7 @@ fn options_parse_flag(value: Option<&[u8]>) -> Result<Option<bool>, CString> {
 /// Set a flag option from the text of a value; no value toggles it.
 fn options_from_string_flag(
     oo: &mut options,
-    name: &str,
+    name: &[u8],
     value: Option<&[u8]>,
 ) -> Result<(), CString> {
     let flag = match options_parse_flag(value)? {
@@ -1865,7 +1962,7 @@ pub fn options_find_choice(oe: &options_table_entry, value: &[u8]) -> Result<i32
 fn options_from_string_choice(
     oe: &options_table_entry,
     oo: &mut options,
-    name: &str,
+    name: &[u8],
     value: Option<&[u8]>,
 ) -> Result<(), CString> {
     let choice = match value {
@@ -1895,14 +1992,15 @@ fn options_from_string_choice(
 pub fn options_from_string_bytes(
     oo: &mut options,
     oe: Option<&options_table_entry>,
-    name: &str,
+    name: impl ByteName,
     value: Option<&[u8]>,
     append: bool,
 ) -> Result<(), Vec<u8>> {
+    let name = name.byte_name();
     let value = value.map(until_nul);
     let type_ = match oe {
         Some(oe) => oe.type_,
-        None if name.starts_with('@') => options_table_type::OPTIONS_TABLE_STRING,
+        None if is_user_option_name(name) => options_table_type::OPTIONS_TABLE_STRING,
         None => return Err(b"bad option name".to_vec()),
     };
     let empty = || Err(b"empty value".to_vec());
@@ -1999,10 +2097,14 @@ pub unsafe fn options_from_string(
     result.map_err(|text| CString::new(text).unwrap_or_default())
 }
 
-pub unsafe fn options_push_changes(name: &str) {
+pub unsafe fn options_push_changes(name: impl ByteName) {
     let __func__ = c!("options_push_changes");
+    let bytes = name.byte_name();
+    // The names of the options of the table are ASCII, so a name that is not valid UTF-8 is the
+    // name of a user option, and "@" does the same as it.
+    let name = std::str::from_utf8(bytes).unwrap_or("@");
     unsafe {
-        log_debug!("{}: {}", _s(__func__), name);
+        log_debug!("{}: {}", _s(__func__), _b(bytes));
 
         if name == "theme" || name.starts_with("dark-theme-") || name.starts_with("light-theme-") {
             for loop_ in all_clients().map(NonNull::as_ptr) {
@@ -2161,9 +2263,10 @@ pub unsafe fn options_push_changes(name: &str) {
 /// the entry. The cause is the text of the error of the array.
 pub fn options_remove_or_default_name(
     set: &mut options,
-    name: &str,
+    name: impl ByteName,
     key: Option<&str>,
 ) -> Result<(), Vec<u8>> {
+    let name = name.byte_name();
     let oo: *mut options = set;
     // SAFETY: `oo` is valid as it comes from a reference. The entry is a box in its map, and it is
     // not used after it is removed or set again.
@@ -2196,7 +2299,7 @@ pub unsafe fn options_remove_or_default(
     // SAFETY: the caller gives a valid entry, and its owner has it.
     unsafe {
         let name = (*o).name.clone();
-        options_remove_or_default_name(&mut *(*o).owner, &name, key)
+        options_remove_or_default_name(&mut *(*o).owner, name, key)
             .map_err(|text| CString::new(text).unwrap_or_default())
     }
 }
@@ -2300,7 +2403,7 @@ mod tests {
             let parent = options_create(null_mut());
             let oo = options_create(parent);
             for name in ["status", "@b", "Zed", "exit-empty", "@a"] {
-                options_add(oo, name);
+                options_add(oo, name.as_bytes());
             }
             assert_eq!(names(oo), ["@a", "@b", "Zed", "exit-empty", "status"]);
             assert!(names(parent).is_empty());
@@ -2323,8 +2426,8 @@ mod tests {
             assert!(!options_get(&mut *oo, "status").is_null());
 
             // A new entry of a name takes the place of the old one.
-            options_add(oo, "@a");
-            let o = options_add(oo, "@a");
+            options_add(oo, b"@a");
+            let o = options_add(oo, b"@a");
             assert_eq!(options_get_only(oo, "@a"), o);
             assert_eq!(options_owner(o), oo);
             assert_eq!(
@@ -2518,14 +2621,19 @@ mod tests {
 
     #[test]
     fn name_and_key_are_split() {
-        assert_eq!(options_parse("status"), Some(("status".to_string(), None)));
+        assert_eq!(options_parse("status"), Some((b"status".to_vec(), None)));
         assert_eq!(
             options_parse("command-alias[zoom]"),
-            Some(("command-alias".to_string(), Some("zoom".to_string())))
+            Some((b"command-alias".to_vec(), Some("zoom".to_string())))
         );
         assert_eq!(
             options_parse("status-format[007]"),
-            Some(("status-format".to_string(), Some("7".to_string())))
+            Some((b"status-format".to_vec(), Some("7".to_string())))
+        );
+        // The bytes of a name are kept, and a byte of a key that is not UTF-8 is U+FFFD.
+        assert_eq!(
+            options_parse(b"@x\x80y[a\xe9]"),
+            Some((b"@x\x80y".to_vec(), Some("a\u{fffd}".to_string())))
         );
         assert_eq!(options_parse("a[]"), None);
         assert_eq!(options_parse("a[b"), None);
@@ -2731,7 +2839,8 @@ mod tests {
     #[test]
     fn a_name_matches_an_option_by_its_start() {
         let found = |s: &str| options_match_name(s);
-        let name = |name: &str, key: Option<&str>| Ok((name.to_string(), key.map(String::from)));
+        let name =
+            |name: &str, key: Option<&str>| Ok((name.as_bytes().to_vec(), key.map(String::from)));
         // The whole name, the start of one name, and the key of an item.
         assert_eq!(found("status"), name("status", None));
         assert_eq!(found("history-l"), name("history-limit", None));
@@ -3000,7 +3109,7 @@ mod tests {
             set.set_array("status-format", Some("2"), b"y", false)
                 .unwrap();
             let names: Vec<_> = set.entries().map(options_entry::name).collect();
-            assert_eq!(names, ["@a", "@b", "status-format"]);
+            assert_eq!(names, [&b"@a"[..], b"@b", b"status-format"]);
             let o = set.find_only("status-format").unwrap();
             assert_eq!(o.array_keys(), ["2", "10"]);
             assert!(o.is_array() && o.is_string() && o.table().is_some());
@@ -3008,6 +3117,43 @@ mod tests {
             assert_eq!((o.fire_count(), o.fire_time()), (0, 0));
             let user = set.find_only("@a").unwrap();
             assert!(user.is_string() && user.table().is_none() && user.array_keys().is_empty());
+            options_free(oo);
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_valid_utf8_is_a_name_of_its_own() {
+        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
+        unsafe {
+            let oo = options_create(null_mut());
+            let set = &mut *oo;
+            // The two names do not meet at U+FFFD, and they sort by their bytes, as strcmp does.
+            set.set_string(b"@x\xe9y", false, b"e");
+            set.set_string(b"@x\x80y", false, b"a");
+            set.set_string(b"@x~", false, b"t");
+            set.set_string("@xz", false, b"z");
+            let names: Vec<_> = set.entries().map(options_entry::name).collect();
+            assert_eq!(names, [&b"@xz"[..], b"@x~", b"@x\x80y", b"@x\xe9y"]);
+            assert_eq!(set.string(b"@x\x80y"), b"a");
+            assert_eq!(set.string(b"@x\xe9y"), b"e");
+            assert!(set.find("@x\u{fffd}y").is_none());
+            // The walk with the pointers goes in the same order.
+            let mut o = options_first(oo);
+            let mut walk = Vec::new();
+            while !o.is_null() {
+                walk.push((*o).name());
+                o = options_next(o);
+            }
+            assert_eq!(walk, names);
+            // The name that is found has its bytes.
+            assert_eq!(
+                options_match_name(b"@x\x80y[3]"),
+                Ok((b"@x\x80y".to_vec(), Some("3".to_string())))
+            );
+            // An option of such a name is unset by its name.
+            assert!(options_remove_or_default_name(set, b"@x\x80y", None).is_ok());
+            assert!(!set.is_set(b"@x\x80y"));
+            assert!(set.is_set(b"@x\xe9y"));
             options_free(oo);
         }
     }

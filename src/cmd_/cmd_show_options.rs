@@ -119,7 +119,8 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let argument =
         format_single_from_target_bytes(item, args.string(0).map_or(&[][..], CStr::to_bytes));
 
-    let (name, array_key) = match options_match_name(&String::from_utf8_lossy(&argument)) {
+    let (name, array_key) = match options_match_name(String::from_utf8_lossy(&argument).as_bytes())
+    {
         Ok(found) => found,
         Err(why) => {
             if args.has(b'q') {
@@ -160,7 +161,7 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             let print_parent = parent && !empty_array;
             cmd_show_options_print(args, item, hooks, o, array_key.as_deref(), print_parent);
         }
-    } else if name.starts_with('@') {
+    } else if is_user_option_name(&name) {
         if args.has(b'q') {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
@@ -197,7 +198,7 @@ fn cmd_show_hooks_print_monitor(args: &args, item: CmdqItemId, o: &options_entry
     };
 
     let mut ft = FormatTree::from_target(item);
-    ft.add("option_name", o.name());
+    ft.add_bytes("option_name", o.name());
     ft.add_bytes("option_value", &value);
     ft.add("option_value_only", 0);
     ft.add("option_is_parent", 0);
@@ -267,7 +268,7 @@ fn cmd_show_options_print(
     }
 
     let mut ft = FormatTree::from_target(item);
-    ft.add("option_name", name);
+    ft.add_bytes("option_name", name);
     ft.add_bytes("option_value", &value);
     ft.add("option_value_only", args.has_count(b'v'));
     ft.add("option_is_parent", u32::from(parent));
@@ -311,7 +312,8 @@ fn cmd_show_options_all(
     for o in set.entries() {
         if o.table().is_none() {
             let name = o.name();
-            let is_user_hook = name.starts_with('@') && (hooks_is_event(name) || o.has_monitor());
+            let is_user_hook = is_user_option_name(name)
+                && (hooks_is_event(&String::from_utf8_lossy(name)) || o.has_monitor());
             if !hooks {
                 if !is_user_hook || args.has(b'H') {
                     cmd_show_options_print(args, item, hooks, o, None, false);

@@ -238,7 +238,8 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     // Parse option name and array key.
-    let (name, array_key) = match options_match_name(&String::from_utf8_lossy(&argument)) {
+    let (name, array_key) = match options_match_name(String::from_utf8_lossy(&argument).as_bytes())
+    {
         Ok(found) => found,
         Err(why) => {
             if args.has(b'q') {
@@ -278,7 +279,7 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let array_key = array_key.as_deref();
 
     // Check that array options and keys match up.
-    if array_key.is_some() && (name.starts_with('@') || !set.is_array(&name)) {
+    if array_key.is_some() && (is_user_option_name(&name) || !set.is_array(&name)) {
         cmdq_error_bytes_id(item, &[b"not an array: ", argument.as_slice()].concat());
         return cmd_retval::CMD_RETURN_ERROR;
     }
@@ -327,18 +328,18 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             cmdq_error_bytes_id(item, &cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
-    } else if name.starts_with('@') {
+    } else if is_user_option_name(&name) {
         let Some(value) = &value else {
             cmdq_error_id!(item, "empty value");
             return cmd_retval::CMD_RETURN_ERROR;
         };
         set.set_string(&name, append, value);
         if hook {
-            hooks_add_event(&name);
+            hooks_add_event(&String::from_utf8_lossy(&name));
         }
     } else if array_key.is_none() && !set.is_array(&name) {
         let oe = set.table_entry(&name);
-        let oname = oe.map_or(name.as_str(), |oe| oe.name);
+        let oname = oe.map_or(name.as_slice(), |oe| oe.name.as_bytes());
         if let Err(cause) = options_from_string_bytes(set, oe, oname, value.as_deref(), append) {
             cmdq_error_bytes_id(item, &cause);
             return cmd_retval::CMD_RETURN_ERROR;
