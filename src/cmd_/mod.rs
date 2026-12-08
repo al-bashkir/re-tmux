@@ -306,7 +306,7 @@ impl cmd {
 }
 
 /// List of commands. A list is built as an owned value, then shared as an `Rc` that holds the
-/// references (see `cmd_list_to_raw`); nobody changes it after it is shared.
+/// references; nobody changes it after it is shared.
 pub struct cmd_list {
     pub group: u32,
     pub cmds: Vec<cmd>,
@@ -656,45 +656,15 @@ pub fn cmd_list_new() -> cmd_list {
     }
 }
 
-/// Take one more reference of a shared list and give it as a raw pointer (adapter for the
-/// callers that hold `*mut cmd_list`).
-pub fn cmd_list_to_raw(cmdlist: &Rc<cmd_list>) -> *mut cmd_list {
-    Rc::into_raw(Rc::clone(cmdlist)).cast_mut()
-}
-
-/// Take one more reference of a list.
-///
-/// # Safety
-///
-/// `cmdlist` is a list from `cmd_list_to_raw` that is live.
-pub unsafe fn cmd_list_ref(cmdlist: *mut cmd_list) {
-    // SAFETY: the caller gives a live shared list.
-    unsafe { Rc::increment_strong_count(cmdlist.cast_const()) }
-}
-
 /// Give a reference of a list back. The last one frees the list and its commands.
 ///
 /// # Safety
 ///
-/// `cmdlist` is a list from `cmd_list_to_raw` that the caller holds a
-/// reference of, and does not use after the call.
+/// `cmdlist` is a list from `Rc::into_raw` that the caller holds a reference of, and does not use
+/// after the call.
 pub unsafe fn cmd_list_free(cmdlist: *mut cmd_list) {
     // SAFETY: the caller holds a reference.
     drop(unsafe { Rc::from_raw(cmdlist.cast_const()) });
-}
-
-/// The number of references of a shared list.
-///
-/// # Safety
-///
-/// `cmdlist` is a live shared list.
-#[cfg(test)]
-pub unsafe fn cmd_list_references(cmdlist: *mut cmd_list) -> usize {
-    // SAFETY: the caller gives a live shared list; the reference made here is given back.
-    unsafe {
-        let rc = std::mem::ManuallyDrop::new(Rc::from_raw(cmdlist.cast_const()));
-        Rc::strong_count(&rc)
-    }
 }
 
 pub const CMD_LIST_PRINT_ESCAPED: c_int = 0x1;

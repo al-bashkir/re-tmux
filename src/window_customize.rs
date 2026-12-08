@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::rc::Rc;
+
 use crate::options_::*;
 use crate::*;
 
@@ -449,15 +451,12 @@ unsafe fn window_customize_key_is_changed(kt: *mut key_table, bd: *mut key_bindi
         if (*bd).flags != (*default_bd).flags {
             return true;
         }
-        if (*bd).note.is_null() != (*default_bd).note.is_null() {
-            return true;
-        }
-        if !(*bd).note.is_null() && libc::strcmp((*bd).note, (*default_bd).note) != 0 {
+        if (*bd).note != (*default_bd).note {
             return true;
         }
 
-        let cmd = cmd_list_print_c(&*(*bd).cmdlist, 0);
-        let default_cmd = cmd_list_print_c(&*(*default_bd).cmdlist, 0);
+        let cmd = cmd_list_print_c(&(*bd).cmdlist, 0);
+        let default_cmd = cmd_list_print_c(&(*default_bd).cmdlist, 0);
         let changed = libc::strcmp(cmd, default_cmd) != 0;
         free_(cmd);
         free_(default_cmd);
@@ -775,8 +774,8 @@ unsafe fn window_customize_build_keys(
             }
 
             format_add!(ft, "key", "{}", _b(&key_string_lookup_key((*bd).key, 0)),);
-            if !(*bd).note.is_null() {
-                format_add!(ft, "key_note", "{}", _s((*bd).note));
+            if let Some(note) = &(*bd).note {
+                format_add!(ft, "key_note", "{}", _b(note));
             }
             if !filter.is_null() {
                 let expanded = format_expand(ft, filter);
@@ -808,7 +807,7 @@ unsafe fn window_customize_build_keys(
             );
             free_(expanded);
 
-            let tmp = cmd_list_print_c(&*(*bd).cmdlist, 0);
+            let tmp = cmd_list_print_c(&(*bd).cmdlist, 0);
             let mut text = format_nul!("#[fg=themelightgrey]#[ignore]{}", _s(tmp));
             free_(tmp);
             let mut mti = mode_tree_add(
@@ -824,8 +823,8 @@ unsafe fn window_customize_build_keys(
             mode_tree_no_tag(mti);
             free_(text);
 
-            if !(*bd).note.is_null() {
-                text = format_nul!("#[fg=themelightgrey]#[ignore]{}", _s((*bd).note));
+            if let Some(note) = &(*bd).note {
+                text = format_nul!("#[fg=themelightgrey]#[ignore]{}", _b(note));
             } else {
                 text = xstrdup(c!("")).as_ptr();
             }
@@ -1121,11 +1120,11 @@ unsafe fn window_customize_draw_key(
             return;
         }
 
-        let mut note: *const u8 = (*bd).note;
-        if note.is_null() {
-            note = c!("There is no note for this key.");
-        }
-        if *note != b'\0' && *note.add(libc::strlen(note) - 1) != b'.' {
+        let note: &[u8] = (*bd)
+            .note
+            .as_deref()
+            .unwrap_or(b"There is no note for this key.");
+        if note.last().is_some_and(|&last| last != b'.') {
             period = c!(".");
         }
         if !screen_write_text!(
@@ -1136,7 +1135,7 @@ unsafe fn window_customize_draw_key(
             0,
             &GRID_DEFAULT_CELL,
             "{}{}",
-            _s(note),
+            _b(note),
             _s(period),
         ) {
             return;
@@ -1178,7 +1177,7 @@ unsafe fn window_customize_draw_key(
             return;
         }
 
-        let cmd = cmd_list_print_c(&*(*bd).cmdlist, 0);
+        let cmd = cmd_list_print_c(&(*bd).cmdlist, 0);
         if !window_customize_write_value(ctx, cx, sx, sy - ((*s).cy - cy), 0, "Command: ", _s(cmd))
         {
             free_(cmd);
@@ -1186,7 +1185,7 @@ unsafe fn window_customize_draw_key(
         }
         let default_bd = key_bindings_get_default(key_table_id_of(kt), (*bd).key);
         if !default_bd.is_null() {
-            let default_cmd = cmd_list_print_c(&*(*default_bd).cmdlist, 0);
+            let default_cmd = cmd_list_print_c(&(*default_bd).cmdlist, 0);
             if libc::strcmp(cmd, default_cmd) != 0
                 && !window_customize_write_value(
                     ctx,
@@ -2074,8 +2073,8 @@ unsafe fn window_customize_set_command_value(
                 Err(())
             }
             Ok(cmdlist) => {
-                cmd_list_free((*bd).cmdlist);
-                (*bd).cmdlist = cmdlist;
+                // The binding takes the reference of the new list and gives up the one of the old.
+                (*bd).cmdlist = Rc::from_raw(cmdlist.cast_const());
                 Ok(())
             }
         }
@@ -2094,12 +2093,7 @@ unsafe fn window_customize_set_note_value(
             return Err(());
         }
 
-        free_((*bd).note);
-        if *s == b'\0' {
-            (*bd).note = null_mut();
-        } else {
-            (*bd).note = xstrdup(s).as_ptr();
-        }
+        (*bd).note = (*s != b'\0').then(|| CStr::from_ptr(s.cast()).to_bytes().to_vec());
         Ok(())
     }
 }
@@ -2222,14 +2216,10 @@ unsafe fn window_customize_start_edit(
                     return;
                 }
                 if streq_(name, "Command") {
-                    value = cmd_list_print_c(&*(*bd).cmdlist, 0);
+                    value = cmd_list_print_c(&(*bd).cmdlist, 0);
                     edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_COMMAND;
                 } else if streq_(name, "Note") {
-                    value = if (*bd).note.is_null() {
-                        xstrdup(c!("")).as_ptr()
-                    } else {
-                        xstrdup((*bd).note).as_ptr()
-                    };
+                    value = xstrdup_bytes((*bd).note.as_deref().unwrap_or_default()).as_ptr();
                     edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_NOTE;
                 } else {
                     return;
@@ -2956,8 +2946,8 @@ pub unsafe fn window_customize_set_command_callback(
                     break 'fail;
                 }
             };
-            cmd_list_free((*bd).cmdlist);
-            (*bd).cmdlist = cmdlist;
+            // The binding takes the reference of the new list and gives up the one of the old.
+            (*bd).cmdlist = Rc::from_raw(cmdlist.cast_const());
 
             mode_tree_build((*data).data);
             mode_tree_draw(&mut *(*data).data);
@@ -2991,8 +2981,7 @@ pub unsafe fn window_customize_set_note_callback(
             return prompt_result::PROMPT_CLOSE;
         }
 
-        free_((*bd).note);
-        (*bd).note = xstrdup(s).as_ptr();
+        (*bd).note = Some(CStr::from_ptr(s.cast()).to_bytes().to_vec());
 
         mode_tree_build((*data).data);
         mode_tree_draw(&mut *(*data).data);
@@ -3022,7 +3011,7 @@ pub unsafe fn window_customize_set_key(
             (*bd).flags ^= KEY_BINDING_REPEAT;
         } else if streq_(s, "Command") {
             prompt = format_nul!("({}) ", _b(&key_string_lookup_key(key, 0)));
-            value = cmd_list_print_c(&*(*bd).cmdlist, 0);
+            value = cmd_list_print_c(&(*bd).cmdlist, 0);
 
             let new_item = Box::new(window_customize_itemdata {
                 data,
@@ -3070,15 +3059,13 @@ pub unsafe fn window_customize_set_key(
             });
 
             (*data).references += 1;
+            // A note has no NUL, so the C string is made.
+            let note = CString::new((*bd).note.clone().unwrap_or_default()).unwrap_or_default();
             mode_tree_set_prompt(
                 (*data).data,
                 c,
                 prompt,
-                if (*bd).note.is_null() {
-                    c!("")
-                } else {
-                    (*bd).note
-                },
+                note.as_ptr().cast(),
                 prompt_type::PROMPT_TYPE_COMMAND,
                 prompt_flags::PROMPT_NOFORMAT,
                 window_customize_set_note_callback,
@@ -3212,7 +3199,7 @@ pub unsafe fn window_customize_reset_key(
         }
 
         let dd: *mut key_binding = key_bindings_get_default(key_table_id_of(kt), (*bd).key);
-        if !dd.is_null() && (*bd).cmdlist == (*dd).cmdlist {
+        if !dd.is_null() && Rc::ptr_eq(&(*bd).cmdlist, &(*dd).cmdlist) {
             return;
         }
         if dd.is_null() && item == mode_tree_get_current_ptr((*data).data).cast() {

@@ -129,7 +129,7 @@ pub fn cmd_send_keys_inject_key(
     args: &args,
     key: key_code,
 ) -> Option<CmdqItemId> {
-    let mut target = cmdq_get_target_id(item);
+    let target = cmdq_get_target_id(item);
     let tc = cmdq_get_target_client_id(item);
     let wp = target.wp?;
 
@@ -184,18 +184,11 @@ pub fn cmd_send_keys_inject_key(
             let ptr = key_table_ptr(table);
             // SAFETY: `ptr` is the pointer of a table that the index holds. The reference that
             // this takes keeps the table (and so the binding `bd`, which only a remove of the
-            // key or of the table frees) while the binding runs, and it is given back after.
-            // `after` is null or the pointer of an item, and the client pointer is the one of a
-            // client in the table or null. The target is a local copy that the call copies.
+            // key or of the table frees) while the binding runs, and it is given back after. The
+            // dispatch queues the commands and does not change a table.
             unsafe {
                 key_bindings_ref_table(ptr);
-                after = item_id_of(key_bindings_dispatch(
-                    bd,
-                    after.map_or(null_mut(), cmdq_item_ptr),
-                    client_ptr(tc),
-                    null_mut(),
-                    &raw mut target,
-                ));
+                after = key_bindings_dispatch(&*bd, after, tc, None, Some(&target));
                 key_bindings_unref_table(ptr);
             }
         }

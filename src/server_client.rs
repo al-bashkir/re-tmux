@@ -1778,7 +1778,16 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                                 server_status_client(c);
 
                                 // Execute the key binding.
-                                key_bindings_dispatch(bd, item, c, event, &raw mut fs);
+                                // `bd` is in a table that this function holds a reference of,
+                                // `item` is null or an item in the queue, `c` is a live client
+                                // (used above), and `event` is valid.
+                                key_bindings_dispatch(
+                                    &*bd,
+                                    (!item.is_null()).then(|| cmdq_item_id_of(item)),
+                                    Some(client_id_of(c)),
+                                    event.as_ref(),
+                                    Some(&fs),
+                                );
                                 key_bindings_unref_table(table);
                                 break 'out;
                             }

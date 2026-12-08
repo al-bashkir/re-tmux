@@ -2861,14 +2861,11 @@ const KEY_BINDING_REPEAT: i32 = 0x1;
 
 /// A key binding. It is in a table of bindings as a `Box`, so the pointer that old code keeps
 /// stays valid until the binding is removed from the table (see `key_bindings_.rs`). A binding
-/// owns one reference of its command list and its note (a string from `xstrdup`, or null).
+/// holds one reference of its command list. The note has no NUL.
 struct key_binding {
     key: key_code,
-    cmdlist: *mut cmd_list,
-    note: *mut u8,
-    /// The name of the table which has the binding: it points into the name of the table (the
-    /// table owns it, and a binding does not live longer than its table).
-    tablename: *const u8,
+    cmdlist: std::rc::Rc<cmd_list>,
+    note: Option<Vec<u8>>,
 
     flags: i32,
 }
