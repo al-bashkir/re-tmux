@@ -74,7 +74,10 @@ fn cmd_switch_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     if let Some(tablename) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
         let Some(table) = key_tables_get(tablename, false) else {
-            cmdq_error_id!(item, "table {} doesn't exist", _b(tablename));
+            let mut msg = b"table ".to_vec();
+            msg.extend_from_slice(tablename);
+            msg.extend_from_slice(b" doesn't exist");
+            cmdq_error_bytes_id(item, &msg);
             return cmd_retval::CMD_RETURN_ERROR;
         };
         server_client_replace_key_table_id(tc, table);
