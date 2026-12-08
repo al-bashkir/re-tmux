@@ -643,6 +643,32 @@ pub fn job_print_summary(item: CmdqItemId, mut blank: bool) {
     }
 }
 
+/// The exit status of a job, 0 if the job is gone.
+pub fn job_status_id(id: JobId) -> i32 {
+    with_state(|s| s.jobs.with(id, |job| job.status)).unwrap_or_default()
+}
+
+/// A copy of what the job has written that nobody read yet (the input of its buffered event), or
+/// nothing if the job is gone. The buffer is not changed.
+#[expect(dead_code, reason = "no command uses it yet")]
+pub fn job_output_id(id: JobId) -> Vec<u8> {
+    let event = with_state(|s| s.jobs.with(id, |job| job.event)).unwrap_or(null_mut());
+    if event.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `event` is the buffered event of a job that is in the table, so it is alive, and its
+    // input is an evbuffer. `evbuffer_pullup` makes the data one block of `size` bytes, which is
+    // valid until the next change of the buffer, and the copy is made before that.
+    unsafe {
+        let input = (*event).input;
+        let size = EVBUFFER_LENGTH(input);
+        if size == 0 {
+            return Vec::new();
+        }
+        std::slice::from_raw_parts(EVBUFFER_DATA(input), size).to_vec()
+    }
+}
+
 // The adapters for the code that holds a pointer to a job.
 
 struct RawJobHandler {
@@ -762,9 +788,7 @@ pub fn job_resize(job: *mut job, sx: c_uint, sy: c_uint) {
 /// The exit status of a job, 0 if no job is at the pointer (adapter for the callers that have a
 /// pointer).
 pub fn job_get_status(job: *mut job) -> i32 {
-    job_id_of(job)
-        .and_then(|id| with_state(|s| s.jobs.with(id, |job| job.status)))
-        .unwrap_or_default()
+    job_id_of(job).map_or(0, job_status_id)
 }
 
 /// The data pointer of the callbacks of a job, null if no job is at the pointer (adapter for the
