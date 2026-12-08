@@ -1392,7 +1392,7 @@ unsafe fn redraw_draw_scrollbar_span(
             slider_h = (f64::from(sb_h) * pct_view) as u32;
             slider_y = sb_h.saturating_sub(slider_h);
         } else {
-            if tailq_first(&raw mut (*wp).modes).is_null() {
+            if window_pane_mode_first(wp).is_null() {
                 return;
             }
             let Some((cm_y, cm_size)) = window_copy_get_current_offset(wp) else {

@@ -268,7 +268,7 @@ pub unsafe fn window_buffer_menu(modedata: NonNull<c_void>, c: *mut client, key:
         let data: NonNull<window_buffer_modedata> = modedata.cast();
         let wp: *mut window_pane = (*data.as_ptr()).wp;
 
-        if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
+        if let Some(wme) = NonNull::new(window_pane_mode_first(wp))
             && (*wme.as_ptr()).data == modedata.as_ptr()
         {
             window_buffer_key(wme, c, null_mut(), null_mut(), key, null_mut());
@@ -497,8 +497,8 @@ pub unsafe fn window_buffer_edit_close_cb(buf: *mut u8, mut len: usize, arg: *mu
         // The mode does not wait for this editor any more.
         let wp = window_pane_find_by_id((*ed).wp_id);
         if !wp.is_null() {
-            let wme = tailq_first(&raw mut (*wp).modes);
-            if !wme.is_null() && (*wme).mode == &raw const WINDOW_BUFFER_MODE {
+            let wme = window_pane_mode_first_of(wp, &raw const WINDOW_BUFFER_MODE);
+            if !wme.is_null() {
                 let data = (*wme).data as *mut window_buffer_modedata;
                 if (*data).editor == (*ed).editor {
                     (*data).editor = null_mut();
@@ -530,8 +530,8 @@ pub unsafe fn window_buffer_edit_close_cb(buf: *mut u8, mut len: usize, arg: *mu
 
         let wp = window_pane_find_by_id((*ed).wp_id);
         if !wp.is_null() {
-            let wme = tailq_first(&raw mut (*wp).modes);
-            if !wme.is_null() && (*wme).mode == &raw const WINDOW_BUFFER_MODE {
+            let wme = window_pane_mode_first_of(wp, &raw const WINDOW_BUFFER_MODE);
+            if !wme.is_null() {
                 let data = (*wme).data as *mut window_buffer_modedata;
                 mode_tree_build((*data).data);
                 mode_tree_draw(&mut *(*data).data);

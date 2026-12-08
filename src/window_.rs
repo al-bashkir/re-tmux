@@ -5468,6 +5468,153 @@ pub unsafe fn window_pane_mode(wp: *mut window_pane) -> i32 {
     window_pane_mode_id(unsafe { pane_id_of(wp) })
 }
 
+/// The first mode of a pane (the head of its list of modes), or null if it has none. The mode
+/// code and the code that calls it read the list of modes only through this function and the ones
+/// that follow it.
+///
+/// # Safety
+/// `wp` is a live or closed pane. The entry is valid until the mode leaves the pane.
+#[inline]
+pub unsafe fn window_pane_mode_first(wp: *mut window_pane) -> *mut window_mode_entry {
+    // SAFETY: the caller gives a valid pane, and `modes` is its list of modes.
+    unsafe { tailq_first(&raw mut (*wp).modes) }
+}
+
+/// The first mode of a pane if its mode is `mode` (one of the mode statics), else null.
+///
+/// # Safety
+/// `wp` is a live or closed pane, and `mode` is a mode static.
+pub unsafe fn window_pane_mode_first_of(
+    wp: *mut window_pane,
+    mode: *const window_mode,
+) -> *mut window_mode_entry {
+    // SAFETY: the caller gives a valid pane.
+    let wme = unsafe { window_pane_mode_first(wp) };
+    // SAFETY: `wme` is null or the first entry of the list of modes of the pane.
+    if wme.is_null() || !std::ptr::eq(unsafe { (*wme).mode }, mode) {
+        return null_mut();
+    }
+    wme
+}
+
+/// The number of modes of a pane.
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_mode_count(wp: *mut window_pane) -> u32 {
+    // SAFETY: the caller gives a valid pane, and `modes` is its list of modes.
+    unsafe { tailq_foreach(&raw mut (*wp).modes).count() as u32 }
+}
+
+/// The name of the first mode of a pane, or none if it has no mode.
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_mode_name(wp: *mut window_pane) -> Option<&'static str> {
+    // SAFETY: the caller gives a valid pane. `mode` of an entry is a mode static, which is valid
+    // for the whole run.
+    unsafe {
+        let wme = window_pane_mode_first(wp);
+        if wme.is_null() {
+            return None;
+        }
+        Some((*(*wme).mode).name)
+    }
+}
+
+/// Add the format keys of the first mode of a pane to a format tree, if the mode has any.
+///
+/// # Safety
+/// `wp` is a live or closed pane, and `ft` is a valid format tree.
+pub unsafe fn window_pane_mode_formats(wp: *mut window_pane, ft: *mut format_tree) {
+    // SAFETY: the caller gives a valid pane and tree. The entry is the first of the list, and its
+    // mode is a mode static.
+    unsafe {
+        let wme = window_pane_mode_first(wp);
+        if !wme.is_null()
+            && let Some(formats) = (*(*wme).mode).formats
+        {
+            formats(wme, ft);
+        }
+    }
+}
+
+/// Tell the first mode of a pane that the styles of the pane changed, if the mode wants to know.
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_mode_style_changed(wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid pane. The entry is the first of the list, and its mode is
+    // a mode static.
+    unsafe {
+        if let Some(wme) = NonNull::new(window_pane_mode_first(wp))
+            && let Some(style_changed) = (*(*wme.as_ptr()).mode).style_changed
+        {
+            style_changed(wme);
+        }
+    }
+}
+
+/// Let the first mode of a pane update itself (before a redraw), if the mode has an update
+/// function.
+///
+/// # Safety
+/// `wp` is a live or closed pane.
+pub unsafe fn window_pane_mode_update(wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid pane. The entry is the first of the list, and its mode is
+    // a mode static.
+    unsafe {
+        if let Some(wme) = NonNull::new(window_pane_mode_first(wp))
+            && let Some(update) = (*(*wme.as_ptr()).mode).update
+        {
+            update(wme);
+        }
+    }
+}
+
+/// The name of the key table of the mode of an entry, a C string that stays valid, or none if the
+/// mode has no key table.
+///
+/// # Safety
+/// `wme` is an entry of the list of modes of a pane.
+pub unsafe fn window_pane_mode_key_table(wme: NonNull<window_mode_entry>) -> Option<*const u8> {
+    // SAFETY: the caller gives a valid entry, and its mode is a mode static.
+    unsafe {
+        let key_table = (*(*wme.as_ptr()).mode).key_table?;
+        Some(key_table(wme.as_ptr()))
+    }
+}
+
+/// Does the mode of an entry take commands (`send-keys -X`)?
+///
+/// # Safety
+/// `wme` is an entry of the list of modes of a pane.
+pub unsafe fn window_pane_mode_has_command(wme: NonNull<window_mode_entry>) -> bool {
+    // SAFETY: the caller gives a valid entry, and its mode is a mode static.
+    unsafe { (*(*wme.as_ptr()).mode).command.is_some() }
+}
+
+/// Run a command of the mode of an entry. Do nothing if the mode takes no commands.
+///
+/// # Safety
+/// `wme` is an entry of the list of modes of a pane. `c`, `s`, `wl`, `args` and `m` are null or
+/// valid for the mode `command` function.
+pub unsafe fn window_pane_mode_command(
+    wme: NonNull<window_mode_entry>,
+    c: *mut client,
+    s: *mut session,
+    wl: *mut winlink,
+    args: *mut args,
+    m: *mut mouse_event,
+) {
+    // SAFETY: the caller gives a valid entry and valid arguments. The mode is a mode static.
+    unsafe {
+        if let Some(command) = (*(*wme.as_ptr()).mode).command {
+            command(wme, c, s, wl, args, m);
+        }
+    }
+}
+
 /// What a client reports (its background, its foreground and its theme), if it is attached and
 /// shows the window.
 fn client_colours_for(c: ClientId, w: WindowId) -> Option<(i32, i32, client_theme)> {

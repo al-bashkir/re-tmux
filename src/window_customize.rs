@@ -1738,7 +1738,7 @@ unsafe fn window_customize_menu(modedata: NonNull<c_void>, c: *mut client, key: 
         let data: NonNull<window_customize_modedata> = modedata.cast();
         let wp: *mut window_pane = (*data.as_ptr()).wp;
 
-        let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes)) else {
+        let Some(wme) = NonNull::new(window_pane_mode_first(wp)) else {
             return;
         };
 
@@ -2125,8 +2125,8 @@ unsafe fn window_customize_edit_close_cb(buf: *mut u8, mut len: usize, arg: *mut
         // The mode does not wait for this editor any more.
         let wp = window_pane_find_by_id((*ed).wp_id);
         if !wp.is_null() {
-            let wme = tailq_first(&raw mut (*wp).modes);
-            if !wme.is_null() && (*wme).mode == &raw const WINDOW_CUSTOMIZE_MODE {
+            let wme = window_pane_mode_first_of(wp, &raw const WINDOW_CUSTOMIZE_MODE);
+            if !wme.is_null() {
                 data = (*wme).data.cast();
                 if (*data).editor == (*ed).editor {
                     (*data).editor = null_mut();

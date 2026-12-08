@@ -13,7 +13,6 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use crate::compat::queue::tailq_first;
 use crate::libc::strtol;
 use crate::*;
 
@@ -56,24 +55,22 @@ fn pane_first_mode(wp: PaneId) -> Option<NonNull<window_mode_entry>> {
         return None;
     }
     // SAFETY: `wp` is the pointer of a pane that the table holds, so it stays valid while this
-    // runs. `modes` is the list that the mode functions change, and an entry is valid until it
-    // leaves the list.
-    unsafe { NonNull::new(tailq_first(&raw mut (*wp).modes)) }
+    // runs. An entry is valid until it leaves the list of modes.
+    unsafe { NonNull::new(window_pane_mode_first(wp)) }
 }
 
 /// True if the mode of the entry takes commands (send-keys -X).
 fn mode_has_command(wme: NonNull<window_mode_entry>) -> bool {
-    // SAFETY: the caller gives an entry of the list of modes, and its mode is a mode static.
-    unsafe { (*(*wme.as_ptr()).mode).command.is_some() }
+    // SAFETY: the caller gives an entry of the list of modes.
+    unsafe { window_pane_mode_has_command(wme) }
 }
 
 /// The name of the key table of the mode of the entry, or none if the mode has no key table.
 fn mode_key_table(wme: NonNull<window_mode_entry>) -> Option<Vec<u8>> {
-    // SAFETY: the caller gives an entry of the list of modes, and its mode is a mode static. The
-    // function of the mode gives a C string that stays valid, and the bytes are copied here.
+    // SAFETY: the caller gives an entry of the list of modes. The function of the mode gives a C
+    // string that stays valid, and the bytes are copied here.
     unsafe {
-        let key_table = (*(*wme.as_ptr()).mode).key_table?;
-        let name = key_table(wme.as_ptr());
+        let name = window_pane_mode_key_table(wme)?;
         Some(CStr::from_ptr(name.cast()).to_bytes().to_vec())
     }
 }
@@ -318,16 +315,14 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         // is only read by the mode, and the mouse event is null or the local copy, which the mode
         // reads for this call only.
         unsafe {
-            if let Some(command) = (*(*wme.as_ptr()).mode).command {
-                command(
-                    wme,
-                    c,
-                    target.s_ptr(),
-                    target.wl_ptr(),
-                    std::ptr::from_ref(args).cast_mut(),
-                    if m.valid { &raw mut m } else { null_mut() },
-                );
-            }
+            window_pane_mode_command(
+                wme,
+                c,
+                target.s_ptr(),
+                target.wl_ptr(),
+                std::ptr::from_ref(args).cast_mut(),
+                if m.valid { &raw mut m } else { null_mut() },
+            );
         }
         return cmd_retval::CMD_RETURN_NORMAL;
     }

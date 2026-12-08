@@ -1581,7 +1581,6 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
         let mut bd: *mut key_binding;
         let mut table: *mut key_table;
         let mut first: *mut key_table;
-        let wme: *mut window_mode_entry;
         let mut fs = cmd_find_state::default();
         let wl: *mut winlink;
         let wp: *mut window_pane;
@@ -1667,7 +1666,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                             .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
                         && !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
                         && !KEYC_IS_MOUSE(key)
-                        && tailq_empty(&raw mut (*wp).modes)
+                        && window_pane_mode_first(wp).is_null()
                     {
                         break 'forward_key;
                     }
@@ -1687,13 +1686,10 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                     // the mode table instead of the default key table.
                     table = if server_client_is_default_key_table(c, (*c).keytable)
                         && !wp.is_null()
-                        && ({
-                            wme = tailq_first(&raw mut (*wp).modes);
-                            !wme.is_null()
-                        })
-                        && (*(*wme).mode).key_table.is_some()
+                        && let Some(wme) = NonNull::new(window_pane_mode_first(wp))
+                        && let Some(name) = window_pane_mode_key_table(wme)
                     {
-                        key_bindings_get_table((*(*wme).mode).key_table.unwrap()(wme), true)
+                        key_bindings_get_table(name, true)
                     } else {
                         (*c).keytable
                     };
@@ -2019,7 +2015,7 @@ unsafe fn server_client_handle_key0(
                 && (*capture)
                     .flags
                     .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
-                && tailq_empty(&raw mut (*capture).modes)
+                && window_pane_mode_first(capture).is_null()
                 && !KEYC_IS_MOUSE((*event).key)
                 && !(*capture).flags.intersects(window_pane_flags::PANE_EXITED)
             {
@@ -2106,11 +2102,8 @@ pub unsafe fn server_client_loop() {
         // Notify modes that pane styles may have changed.
         for w in all_windows().map(NonNull::as_ptr) {
             for wp in window_panes(w).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED)
-                    && let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
-                    && let Some(style_changed) = (*(*wme.as_ptr()).mode).style_changed
-                {
-                    style_changed(wme);
+                if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
+                    window_pane_mode_style_changed(wp);
                 }
             }
         }
@@ -2786,11 +2779,7 @@ pub unsafe fn server_client_check_modes(c: *mut client) {
             return;
         }
         for wp in window_panes(w).map(NonNull::as_ptr) {
-            if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
-                && let Some(update) = (*(*wme.as_ptr()).mode).update
-            {
-                update(wme);
-            }
+            window_pane_mode_update(wp);
         }
     }
 }
@@ -3731,8 +3720,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
             }
 
             let wp = (*(*(*(*c).session).curw).window).active;
-            let wme = tailq_first(&raw mut (*wp).modes);
-            if wme.is_null() || !std::ptr::eq((*wme).mode, &raw const WINDOW_VIEW_MODE) {
+            if window_pane_mode_first_of(wp, &raw const WINDOW_VIEW_MODE).is_null() {
                 window_pane_set_mode(
                     wp,
                     null_mut(),

@@ -1242,7 +1242,7 @@ pub unsafe fn format_cb_pane_in_mode(ft: *mut format_tree) -> format_table_type 
             return format_table_type::None;
         }
 
-        let n = tailq_foreach(&raw mut (*wp).modes).count() as u32;
+        let n = window_pane_mode_count(wp);
 
         format!("{n}").into()
     }
@@ -1328,7 +1328,7 @@ pub unsafe fn format_cb_mouse_word(ft: *mut format_tree) -> format_table_type {
             return format_table_type::None;
         }
 
-        if !tailq_empty(&raw mut (*wp.as_ptr()).modes) {
+        if !window_pane_mode_first(wp.as_ptr()).is_null() {
             if window_pane_mode(wp.as_ptr()) != WINDOW_PANE_NO_MODE {
                 return window_copy_get_word(wp.as_ptr(), x, y).into();
             }
@@ -1354,7 +1354,7 @@ pub unsafe fn format_cb_mouse_hyperlink(ft: *mut format_tree) -> format_table_ty
             return format_table_type::None;
         }
 
-        if !tailq_empty(&raw mut (*wp.as_ptr()).modes) {
+        if !window_pane_mode_first(wp.as_ptr()).is_null() {
             if window_pane_mode(wp.as_ptr()) != WINDOW_PANE_NO_MODE {
                 return window_copy_get_hyperlink(wp.as_ptr(), x, y).map_or_default(Into::into);
             }
@@ -1381,7 +1381,7 @@ pub unsafe fn format_cb_mouse_line(ft: *mut format_tree) -> format_table_type {
             return format_table_type::None;
         }
 
-        if !tailq_empty(&raw mut (*wp.as_ptr()).modes) {
+        if !window_pane_mode_first(wp.as_ptr()).is_null() {
             if window_pane_mode(wp.as_ptr()) != WINDOW_PANE_NO_MODE {
                 return window_copy_get_line(wp.as_ptr(), y).into();
             }
@@ -2656,9 +2656,8 @@ pub unsafe fn format_cb_pane_marked_set(ft: *mut format_tree) -> format_table_ty
 pub unsafe fn format_cb_pane_mode(ft: *mut format_tree) -> format_table_type {
     unsafe {
         if !(*ft).wp.is_null() {
-            let wme = tailq_first(&raw mut (*(*ft).wp).modes);
-            if !wme.is_null() {
-                return (*(*wme).mode).name.into();
+            if let Some(name) = window_pane_mode_name((*ft).wp) {
+                return name.into();
             }
             return format_table_type::None;
         }
@@ -7456,11 +7455,7 @@ pub unsafe fn format_defaults_pane(ft: *mut format_tree, wp: *mut window_pane) {
         }
         (*ft).wp = wp;
 
-        if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
-            && let Some(formats) = (*(*wme.as_ptr()).mode).formats
-        {
-            formats(wme.as_ptr(), ft);
-        }
+        window_pane_mode_formats(wp, ft);
     }
 }
 
