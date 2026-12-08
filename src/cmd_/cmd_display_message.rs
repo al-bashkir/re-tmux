@@ -155,7 +155,7 @@ fn cmd_display_message_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         .and_then(client_flags_and_session)
         .is_some_and(|(flags, _)| flags.intersects(client_flag::CONTROL));
     if cmdq_get_client_id(item).is_none() {
-        cmdq_error_id!(item, "{}", _b(&msg));
+        cmdq_error_bytes_id(item, &msg);
     } else if args.has(b'p') {
         cmdq_print_bytes_id(item, &msg);
     } else if let Some(tc) = tc
@@ -167,7 +167,8 @@ fn cmd_display_message_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             if evb.is_null() {
                 fatalx("out of memory");
             }
-            evbuffer_add_printf!(evb, "%message {}", _b(&msg));
+            let line = [b"%message ", msg.as_slice()].concat();
+            evbuffer_add(evb, line.as_ptr().cast(), line.len());
             server_client_print(client_ptr_any(tc), 0, evb);
             evbuffer_free(evb);
         }
