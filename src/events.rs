@@ -15,6 +15,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use crate::options_::ByteName;
 use crate::*;
 
 /// The callback of an event sink: the name of the event, its payload and the data of the sink.
@@ -26,7 +27,8 @@ pub type events_cb = fn(&str, &event_payload, *mut c_void);
 /// Event sink.
 struct events_sink {
     id: EventsSinkId,
-    name: String,
+    /// The name of the events that the sink sees, as bytes.
+    name: Vec<u8>,
     cb: events_cb,
     data: *mut c_void,
     dead: bool,
@@ -70,7 +72,7 @@ impl EventSinks {
     }
 
     /// What event `name` of `generation` does with the sink at `index`.
-    fn step(&self, index: usize, name: &str, generation: u32) -> SinkStep {
+    fn step(&self, index: usize, name: &[u8], generation: u32) -> SinkStep {
         match self.sinks.borrow().get(index) {
             None => SinkStep::End,
             Some(es) if es.dead || es.generation > generation || es.name != name => SinkStep::Skip,
@@ -87,7 +89,8 @@ impl EventSinks {
 }
 
 /// Add an event sink. The sink sees the events that start after it was added.
-pub fn events_add_sink(name: &str, cb: events_cb, data: *mut c_void) -> EventsSinkId {
+pub fn events_add_sink(name: impl ByteName, cb: events_cb, data: *mut c_void) -> EventsSinkId {
+    let name = name.byte_name();
     with_state(|st| {
         let ev = &st.events;
         let generation = ev.generation.get().wrapping_add(1);
@@ -97,7 +100,7 @@ pub fn events_add_sink(name: &str, cb: events_cb, data: *mut c_void) -> EventsSi
 
         ev.sinks.borrow_mut().push(events_sink {
             id,
-            name: name.to_string(),
+            name: name.to_vec(),
             cb,
             data,
             dead: false,
@@ -129,16 +132,20 @@ pub fn events_remove_sink(id: EventsSinkId) {
 
 /// Fire an event. The sinks that were added before the event started and are not removed see it
 /// in the order they were added. The payload is freed at the end.
-pub fn events_fire(name: &str, mut ep: event_payload) {
+pub fn events_fire(name: impl ByteName, mut ep: event_payload) {
+    let name = name.byte_name();
     // A sink can run a hook or take any object: not inside a with or with_mut scope.
     assert_no_scope("events_fire");
     let generation = with_state(|st| st.events.generation.get());
 
-    event_payload_set_string(&mut ep, "event", name.as_bytes());
+    event_payload_set_string(&mut ep, "event", name);
 
     if log_get_level() != 0 {
-        event_payload_log(&ep, &format!("events_fire: {name}: "));
+        event_payload_log(&ep, &format!("events_fire: {}: ", _b(name)));
     }
+    // The callbacks get the name as text. A callback that needs the bytes of a name that is not
+    // valid UTF-8 reads the "event" string of the payload.
+    let text = String::from_utf8_lossy(name);
 
     // One access of the state for the whole walk: a callback can use the state, too (the list is
     // borrowed only inside `step`).
@@ -152,7 +159,7 @@ pub fn events_fire(name: &str, mut ep: event_payload) {
             match step {
                 SinkStep::End => break,
                 SinkStep::Skip => (),
-                SinkStep::Run(cb, data) => cb(name, &ep, data),
+                SinkStep::Run(cb, data) => cb(&text, &ep, data),
             }
         }
         ev.dispatching.set(ev.dispatching.get() - 1);
@@ -453,6 +460,29 @@ mod tests {
     fn cb_nested(_name: &str, _ep: &event_payload, _data: *mut c_void) {
         say("nested".to_string());
         fire("y");
+    }
+
+    /// Logs the bytes of the "event" string of the payload, and the text that the callback gets.
+    fn cb_say_bytes(name: &str, ep: &event_payload, _data: *mut c_void) {
+        let event = event_payload_get_string(ep, "event").unwrap().to_bytes();
+        say(format!("{name}/{event:?}"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_valid_utf8_is_the_name_of_its_own_sinks() {
+        let a = events_add_sink(b"@x\x80y", cb_say_bytes, null_mut());
+        let b = events_add_sink(b"@x\xe9y", cb_say_bytes, null_mut());
+        events_fire(b"@x\x80y", event_payload_create());
+        // The text has U+FFFD, and the payload has the bytes.
+        assert_eq!(log(), ["@x\u{fffd}y/[64, 120, 128, 121]"]);
+        events_fire(b"@x\xe9y", event_payload_create());
+        assert_eq!(log(), ["@x\u{fffd}y/[64, 120, 233, 121]"]);
+        // The text of a name that is not valid UTF-8 is not the name of a sink.
+        events_fire("@x\u{fffd}y", event_payload_create());
+        assert!(log().is_empty());
+        events_remove_sink(a);
+        events_remove_sink(b);
+        assert_eq!(sink_count(), 0);
     }
 
     #[test]

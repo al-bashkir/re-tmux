@@ -89,7 +89,8 @@ impl MonitorData {
 
 /// Hook command data built from an event payload.
 struct hooks_data<'a> {
-    name: &'a str,
+    /// The name of the hook, as bytes.
+    name: &'a [u8],
     fs: cmd_find_state,
     formats: FormatTree,
     oo: *mut options,
@@ -120,7 +121,7 @@ fn winlink_window_options(wl: WinlinkId) -> *mut options {
 /// # Safety
 /// `oo` is null or points to the options of a session, pane or window, or the global session
 /// options.
-unsafe fn hooks_get(oo: *mut options, name: &str) -> *mut options_entry {
+unsafe fn hooks_get(oo: *mut options, name: &[u8]) -> *mut options_entry {
     if oo.is_null() {
         return null_mut();
     }
@@ -188,7 +189,12 @@ fn hooks_insert_one(
     };
     if log_get_level() != 0 {
         let s = cmd_list_print(cmdlist, 0);
-        log_debug!("{}: hook {} is: {}", "hooks_insert_one", hd.name, _b(&s));
+        log_debug!(
+            "{}: hook {} is: {}",
+            "hooks_insert_one",
+            _b(hd.name),
+            _b(&s)
+        );
     }
     let new_item = cmdq_new_commands(cmdlist, Some(state));
     match item {
@@ -220,7 +226,7 @@ fn hooks_parse(
 /// `hd.oo` is null or valid options.
 unsafe fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
     let __func__ = "hooks_insert";
-    log_debug!("{}: inserting hook {}", __func__, hd.name);
+    log_debug!("{}: inserting hook {}", __func__, _b(hd.name));
 
     let flags = cmd_find_flags::empty();
     let fs = if hd.fs.is_empty() || !hd.fs.is_valid() {
@@ -234,7 +240,7 @@ unsafe fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
     // SAFETY: the caller gives valid options.
     let (oo, o) = unsafe { hooks_find(hd, &fs) };
     if o.is_null() {
-        log_debug!("{}: hook {} not found", __func__, hd.name);
+        log_debug!("{}: hook {} not found", __func__, _b(hd.name));
         return;
     }
     // SAFETY: `o` is an entry of the options that were just searched.
@@ -249,12 +255,17 @@ unsafe fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
     state.add_formats(&hd.formats);
     let state = Rc::new(state);
 
-    if hd.name.starts_with('@') {
+    if is_user_option_name(hd.name) {
         // SAFETY: `oo` is the options that have the entry `o`. The copy ends the borrow.
         let value = unsafe { &*oo }.string(hd.name).to_vec();
         match hooks_parse(hd, &fs, &value) {
             Err(error) => {
-                log_debug!("{}: can't parse hook {}: {}", __func__, hd.name, _b(&error));
+                log_debug!(
+                    "{}: can't parse hook {}: {}",
+                    __func__,
+                    _b(hd.name),
+                    _b(&error)
+                );
             }
             Ok(cmdlist) => {
                 hooks_insert_one(item, hd, Some(&cmdlist), &state);
@@ -276,7 +287,7 @@ unsafe fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
 /// `oo` is null or valid options.
 unsafe fn hooks_insert_event(
     item: Option<CmdqItemId>,
-    name: &str,
+    name: &[u8],
     ep: &event_payload,
     oo: *mut options,
     expand: bool,
@@ -291,7 +302,7 @@ unsafe fn hooks_insert_event(
     let c = event_payload_get_client(ep, "client");
     let mut ft = FormatTree::new(c, item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
     event_payload_add_formats(ep, &mut ft, Some("hook_"));
-    ft.add("hook", name);
+    ft.add_bytes("hook", name);
     // SAFETY: the tree is valid until `ft` drops it.
     unsafe { format_log_debug(ft.as_ptr(), c!("hooks_insert_event")) };
 
@@ -310,11 +321,18 @@ unsafe fn hooks_insert_event(
     unsafe { hooks_insert(item, &hd) };
 }
 
+/// The name of an event as bytes: the payload has the bytes of the name that was fired, and the
+/// text that a callback gets has U+FFFD in place of the bytes that are not valid UTF-8.
+fn hooks_event_name<'a>(name: &'a str, ep: &'a event_payload) -> &'a [u8] {
+    event_payload_get_string(ep, "event").map_or(name.as_bytes(), CStr::to_bytes)
+}
+
 /// Handle an event for hooks.
 fn hooks_event_cb(name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     if event_payload_get_sink(ep, "_hooks_monitor").is_some() {
         return;
     }
+    let name = hooks_event_name(name, ep);
 
     if let Some(item) = event_payload_get_cmdq_item_id(ep, "_cmdq_item") {
         // SAFETY: the options are null.
@@ -331,18 +349,20 @@ fn hooks_event_cb(name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     }
 }
 
-/// Add a hook event sink.
-pub fn hooks_add_event(name: &str) {
+/// Add a hook event sink. The name is bytes (a `&str` is bytes too).
+pub fn hooks_add_event(name: impl ByteName) {
+    let name = name.byte_name();
     if hooks_is_event(name) {
         return;
     }
 
     events_add_sink(name, hooks_event_cb, null_mut());
-    with_state(|st| st.hook_events.borrow_mut().push(name.to_string()));
+    with_state(|st| st.hook_events.borrow_mut().push(name.to_vec()));
 }
 
 /// Return if a hook event sink exists.
-pub fn hooks_is_event(name: &str) -> bool {
+pub fn hooks_is_event(name: impl ByteName) -> bool {
+    let name = name.byte_name();
     with_state(|st| st.hook_events.borrow().iter().any(|n| n == name))
 }
 
@@ -363,9 +383,10 @@ pub fn hooks_build_events() {
 
 /// Run a hook immediately.
 /// The commands go after `item`.
-pub fn hooks_run(item: CmdqItemId, name: &str) {
+pub fn hooks_run(item: CmdqItemId, name: impl ByteName) {
+    let name = name.byte_name();
     let mut formats = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
-    formats.add("hook", name);
+    formats.add_bytes("hook", name);
     // SAFETY: the tree is valid until `formats` drops it.
     unsafe { format_log_debug(formats.as_ptr(), c!("hooks_run")) };
 
@@ -401,7 +422,7 @@ pub fn hooks_monitor_free(id: HooksMonitorId) {
 ///
 /// # Safety
 /// `oo` points to valid options.
-pub unsafe fn hooks_monitor_remove(oo: *mut options, name: &str) {
+pub unsafe fn hooks_monitor_remove(oo: *mut options, name: impl ByteName) {
     // SAFETY: the caller gives valid options.
     let o = unsafe { options_get_only(oo, name) };
     if o.is_null() {
@@ -421,6 +442,7 @@ pub unsafe fn hooks_monitor_remove(oo: *mut options, name: &str) {
 /// the options of the monitor. The data of the sink is the ID of the monitor in its bits.
 fn hooks_monitor_hook_cb(name: &str, ep: &event_payload, sink_data: *mut c_void) {
     let hm: HooksMonitorId = id_from_bits(sink_data);
+    let name = hooks_event_name(name, ep);
 
     let Some((sink, oo)) = hooks_monitor_with(hm, |hm| (hm.sink, hm.oo)) else {
         return;
@@ -544,8 +566,8 @@ unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change, data: *mut c_void) {
     }
 
     // SAFETY: the name of a change is a C string.
-    let name = unsafe { cstr_to_str(change.name) };
-    events_fire(&name, ep);
+    let name = unsafe { hooks_bytes(change.name) };
+    events_fire(name, ep);
 }
 
 /// Add a subscription to a hook: when the value of the format changes, the hook runs.
@@ -554,7 +576,7 @@ unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change, data: *mut c_void) {
 /// `oo` points to valid options.
 pub unsafe fn hooks_monitor_add(
     oo: *mut options,
-    name: &str,
+    name: impl ByteName,
     type_: monitor_type,
     id: i32,
     format: &[u8],
@@ -562,6 +584,7 @@ pub unsafe fn hooks_monitor_add(
     fs: &cmd_find_state,
     s: Option<SessionId>,
 ) {
+    let name = name.byte_name();
     let (Ok(cname), Ok(cformat)) = (CString::new(name), CString::new(format)) else {
         return;
     };
@@ -572,7 +595,7 @@ pub unsafe fn hooks_monitor_add(
     let mut o = unsafe { options_get_only(oo, name) };
     if o.is_null() {
         // SAFETY: as above.
-        o = unsafe { options_set_string!(oo, name, false, "") };
+        o = unsafe { (*oo).set_string(name, false, b"") }.map_or(null_mut(), NonNull::as_ptr);
     }
 
     let mut monitor_fs = cmd_find_state::default();
@@ -645,7 +668,7 @@ pub unsafe fn hooks_monitor_get_fire_count(o: *mut options_entry) -> u32 {
         return 0;
     };
     // SAFETY: as above.
-    let Ok(name) = CString::new(unsafe { options_name(o) }) else {
+    let Ok(name) = CString::new(unsafe { options_name_bytes(o) }) else {
         return 0;
     };
     // SAFETY: the entry holds the monitor, so its set is valid.
@@ -662,7 +685,7 @@ pub unsafe fn hooks_monitor_get_fire_time(o: *mut options_entry) -> time_t {
         return 0;
     };
     // SAFETY: as above.
-    let Ok(name) = CString::new(unsafe { options_name(o) }) else {
+    let Ok(name) = CString::new(unsafe { options_name_bytes(o) }) else {
         return 0;
     };
     // SAFETY: the entry holds the monitor, so its set is valid.
@@ -688,7 +711,7 @@ pub unsafe fn hooks_monitor_to_bytes(o: *mut options_entry) -> Option<Vec<u8>> {
     // SAFETY: the caller gives a valid entry.
     let hm = unsafe { options_get_monitor_data(o) }.0?;
     // SAFETY: as above.
-    let name = unsafe { options_name(o) };
+    let name = unsafe { options_name_bytes(o) };
     let (type_, id, format) = hooks_monitor_with(hm, |hm| (hm.type_, hm.id, hm.format.clone()))?;
 
     let what = match type_ {
@@ -698,16 +721,7 @@ pub unsafe fn hooks_monitor_to_bytes(o: *mut options_entry) -> Option<Vec<u8>> {
         monitor_type::MONITOR_WINDOW => format!("@{id}"),
         monitor_type::MONITOR_ALL_WINDOWS => "@*".to_string(),
     };
-    Some(
-        [
-            name.as_bytes(),
-            b":",
-            what.as_bytes(),
-            b":",
-            format.to_bytes(),
-        ]
-        .concat(),
-    )
+    Some([name, b":", what.as_bytes(), b":", format.to_bytes()].concat())
 }
 
 /// As `hooks_monitor_to_bytes`, with the bytes that are not UTF-8 changed to U+FFFD (for the

@@ -312,8 +312,8 @@ fn cmd_show_options_all(
     for o in set.entries() {
         if o.table().is_none() {
             let name = o.name();
-            let is_user_hook = is_user_option_name(name)
-                && (hooks_is_event(&String::from_utf8_lossy(name)) || o.has_monitor());
+            let is_user_hook =
+                is_user_option_name(name) && (hooks_is_event(name) || o.has_monitor());
             if !hooks {
                 if !is_user_hook || args.has(b'H') {
                     cmd_show_options_print(args, item, hooks, o, None, false);

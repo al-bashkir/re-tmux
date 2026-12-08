@@ -759,7 +759,7 @@ pub struct ServerState {
     pub events: EventSinks,
     /// The names of the events that have a hook sink, in the order the sinks were added. The
     /// sink of a name is added once.
-    pub hook_events: RefCell<Vec<String>>,
+    pub hook_events: RefCell<Vec<Vec<u8>>>,
     /// The hook monitors of set-hook -B (see `hooks.rs`).
     pub hook_monitors: HookMonitors,
     /// The access list of the server (see `server_acl.rs`): the key is `(is_group, id)`, so the

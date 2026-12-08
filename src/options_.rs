@@ -797,9 +797,14 @@ unsafe fn options_remove(o: *mut options_entry) {
 }
 
 /// The name of an option as text (adapter for the formats and the modes, which have no bytes
-/// yet). It is empty for a name that is not valid UTF-8.
+/// yet; see `options_name_bytes`). It is empty for a name that is not valid UTF-8.
 pub unsafe fn options_name<'a>(o: *mut options_entry) -> &'a str {
     unsafe { std::str::from_utf8(&(*o).name).unwrap_or_default() }
+}
+
+/// The name of an option as bytes. The entry has to live as long as the name is used.
+pub unsafe fn options_name_bytes<'a>(o: *mut options_entry) -> &'a [u8] {
+    unsafe { &(*o).name }
 }
 
 pub unsafe fn options_owner(o: *mut options_entry) -> *mut options {

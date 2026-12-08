@@ -335,7 +335,7 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         };
         set.set_string(&name, append, value);
         if hook {
-            hooks_add_event(&String::from_utf8_lossy(&name));
+            hooks_add_event(&name);
         }
     } else if array_key.is_none() && !set.is_array(&name) {
         let oe = set.table_entry(&name);
