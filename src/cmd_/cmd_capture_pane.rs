@@ -406,7 +406,7 @@ fn cmd_capture_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let control = with_state(|st| st.clients.with_any(c, |c| c.flags))
             .is_some_and(|flags| flags.intersects(client_flag::CONTROL));
         if control {
-            control_write_bytes_id(c, format!("{}", _b(&buf)).as_bytes());
+            control_write_bytes_id(c, &buf);
         } else {
             if !file_can_print_id(c) {
                 cmdq_error_id!(item, "can't write to client");
