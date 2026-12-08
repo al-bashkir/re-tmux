@@ -479,32 +479,50 @@ pub fn sort_order_to_string(order: sort_order) -> Option<&'static str> {
         .map(|&(_, name)| name)
 }
 
-/// The sort criteria of a command: the order is the argument of -O, reversed is -r.
-pub unsafe fn sort_criteria_from_args(args: *mut args) -> sort_criteria {
-    // SAFETY: args is valid.
-    unsafe {
-        sort_criteria {
-            order: sort_order_from_string(cstr_to_str_(args_get(args, b'O')).as_deref()),
-            reversed: args_has(args, 'r'),
-            order_seq: None,
-        }
+/// The sort criteria of a command: the order is the argument of -O, reversed is -r. An argument
+/// that is not UTF-8 is no order.
+pub fn sort_criteria_of_args(args: &args) -> sort_criteria {
+    let order = args
+        .flag_values(b'O')
+        .last()
+        .and_then(args_value::as_bytes)
+        .and_then(|order| std::str::from_utf8(order).ok());
+    sort_criteria {
+        order: sort_order_from_string(order),
+        reversed: args.has(b'r'),
+        order_seq: None,
     }
 }
 
 /// The sort criteria of a command, or `None` after an error for an unknown -O.
+pub fn sort_criteria_of_args_checked(args: &args, item: CmdqItemId) -> Option<sort_criteria> {
+    let sort_crit = sort_criteria_of_args(args);
+    if sort_crit.order == SORT_END && args.has(b'O') {
+        cmdq_error_id!(item, "invalid sort order");
+        return None;
+    }
+    Some(sort_crit)
+}
+
+/// `sort_criteria_of_args` (adapter for the commands and the modes that have pointers).
+///
+/// # Safety
+/// `args` is a valid pointer.
+pub unsafe fn sort_criteria_from_args(args: *mut args) -> sort_criteria {
+    // SAFETY: the caller gives a valid pointer.
+    sort_criteria_of_args(unsafe { &*args })
+}
+
+/// `sort_criteria_of_args_checked` (adapter for the commands that have pointers).
+///
+/// # Safety
+/// `args` is a valid pointer, and `item` points to an item that is in a queue.
 pub unsafe fn sort_criteria_from_args_checked(
     args: *mut args,
     item: *mut cmdq_item,
 ) -> Option<sort_criteria> {
-    // SAFETY: args and item are valid.
-    unsafe {
-        let sort_crit = sort_criteria_from_args(args);
-        if sort_crit.order == SORT_END && args_has(args, 'O') {
-            cmdq_error!(item, "invalid sort order");
-            return None;
-        }
-        Some(sort_crit)
-    }
+    // SAFETY: the caller gives a valid pointer and a valid item.
+    unsafe { sort_criteria_of_args_checked(&*args, cmdq_item_id_of(item)) }
 }
 
 /// Would swapping two windows of the window tree look different? Swapping indexes does not change

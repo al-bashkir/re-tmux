@@ -4749,6 +4749,11 @@ pub unsafe fn format_true(s: *const u8) -> bool {
     unsafe { !s.is_null() && *s != b'\0' && (*s != b'0' || *s.add(1) != b'\0') }
 }
 
+/// `format_true` for the bytes of an expanded text: not empty and not "0".
+pub fn format_true_bytes(s: &[u8]) -> bool {
+    !s.is_empty() && s != b"0"
+}
+
 /// Check if modifier end.
 pub fn format_is_end(c: u8) -> bool {
     c == b';' || c == b':'
@@ -7223,6 +7228,16 @@ impl FormatTree {
         // SAFETY: the tree is valid until the owner drops it. The pointers are null or the
         // pointers of objects that are in their tables.
         unsafe { format_defaults(self.ft.as_ptr(), c, s, wl, wp) }
+    }
+
+    /// Add the defaults of the paste buffer of a name, if there is one
+    /// (`format_defaults_paste_buffer`). The tree holds the pointer of the buffer, as it does for
+    /// the other objects (a known gap): the buffer must stay until the owner drops the tree.
+    pub fn defaults_paste_buffer(&mut self, name: &str) {
+        let pb = paste_get_name(Some(name));
+        // SAFETY: the tree is valid until the owner drops it. The pointer is null or the pointer
+        // of a buffer in the store.
+        unsafe { format_defaults_paste_buffer(self.ft.as_ptr(), pb) }
     }
 
     /// Expand the keys of a template. The template ends at its first NUL byte, as a C string.
