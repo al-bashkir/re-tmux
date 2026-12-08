@@ -609,36 +609,58 @@ pub unsafe fn monitor_destroy(ms: *mut monitor_set) {
 /// Parse a subscription of the form name:what:format. What is %*, %N, @* or @N; anything else
 /// is a session subscription.
 pub fn monitor_parse(value: &str) -> Option<(String, monitor_type, i32, String)> {
-    let (name, rest) = value.split_once(':')?;
-    let (what, format) = rest.split_once(':')?;
+    let (name, type_, id, format) = monitor_parse_bytes(value.as_bytes())?;
+    // The name and the format are parts of a text that is valid UTF-8, cut at colons.
+    Some((
+        String::from_utf8_lossy(&name).into_owned(),
+        type_,
+        id,
+        String::from_utf8_lossy(&format).into_owned(),
+    ))
+}
+
+/// Parse a subscription as `monitor_parse` does, with the bytes of the name and the format as
+/// they are.
+pub fn monitor_parse_bytes(value: &[u8]) -> Option<(Vec<u8>, monitor_type, i32, Vec<u8>)> {
+    // The text before the first colon and the text after it.
+    fn split_colon(text: &[u8]) -> Option<(&[u8], &[u8])> {
+        let colon = text.iter().position(|&b| b == b':')?;
+        Some((&text[..colon], &text[colon + 1..]))
+    }
+    let (name, rest) = split_colon(value)?;
+    let (what, format) = split_colon(rest)?;
 
     // Like sscanf "%d" and a test for an id of 0 or more: the digits may follow white space and
     // a sign (so "-0" is 0), and text after them is ignored.
-    let number = |text: &str| {
-        let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        let (negative, text) = match text.strip_prefix('-') {
+    let number = |text: &[u8]| {
+        let start = text.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        let text = &text[start..];
+        let (negative, text) = match text.strip_prefix(b"-") {
             Some(text) => (true, text),
-            None => (false, text.strip_prefix('+').unwrap_or(text)),
+            None => (false, text.strip_prefix(b"+").unwrap_or(text)),
         };
-        let end = text.bytes().take_while(u8::is_ascii_digit).count();
-        let id = text[..end].parse::<i32>().ok()?;
+        let end = text.iter().take_while(|b| b.is_ascii_digit()).count();
+        let id = std::str::from_utf8(&text[..end])
+            .ok()?
+            .parse::<i32>()
+            .ok()?;
         (!negative || id == 0).then_some(id)
     };
 
-    let (type_, id) = if what == "%*" {
+    let (type_, id) = if what == b"%*" {
         (monitor_type::MONITOR_ALL_PANES, -1)
-    } else if let Some(id) = what.strip_prefix('%').and_then(number) {
+    } else if let Some(id) = what.strip_prefix(b"%").and_then(number) {
         (monitor_type::MONITOR_PANE, id)
-    } else if what == "@*" {
+    } else if what == b"@*" {
         (monitor_type::MONITOR_ALL_WINDOWS, -1)
-    } else if let Some(id) = what.strip_prefix('@').and_then(number) {
+    } else if let Some(id) = what.strip_prefix(b"@").and_then(number) {
         (monitor_type::MONITOR_WINDOW, id)
     } else if what.is_empty() {
         (monitor_type::MONITOR_SESSION, -1)
     } else {
         return None;
     };
-    Some((name.to_string(), type_, id, format.to_string()))
+    Some((name.to_vec(), type_, id, format.to_vec()))
 }
 
 /// Add a subscription.
@@ -766,6 +788,12 @@ mod tests {
     fn format_keeps_colons_and_name_may_be_empty() {
         let (name, _, _, format) = monitor_parse(":%*:a:b").unwrap();
         assert_eq!((name.as_str(), format.as_str()), ("", "a:b"));
+    }
+
+    #[test]
+    fn name_and_format_keep_bytes_that_are_not_utf8() {
+        let (name, _, _, format) = monitor_parse_bytes(b"x\x80y:%*:a\xe9b").unwrap();
+        assert_eq!((&name[..], &format[..]), (&b"x\x80y"[..], &b"a\xe9b"[..]));
     }
 
     #[test]

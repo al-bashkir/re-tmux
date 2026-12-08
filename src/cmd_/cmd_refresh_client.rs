@@ -30,8 +30,7 @@ pub static CMD_REFRESH_CLIENT_ENTRY: cmd_entry = cmd_entry {
 };
 
 fn cmd_refresh_client_update_subscription(tc: ClientId, value: &CStr) {
-    let Some((name, type_, id, format)) = monitor_parse(&String::from_utf8_lossy(value.to_bytes()))
-    else {
+    let Some((name, type_, id, format)) = monitor_parse_bytes(value.to_bytes()) else {
         control_remove_sub_id(tc, value);
         return;
     };

@@ -1076,38 +1076,23 @@ unsafe fn control_sub_change(change: *mut monitor_change, _data: *mut c_void) {
         let wl = (*change).wl;
         let wp = (*change).wp;
 
-        if !wp.is_null() {
+        let place = if !wp.is_null() {
             let w = (*wp).window;
-            control_notify_write!(
-                c,
-                "%subscription-changed {} ${} @{} {} %{} : {}",
-                _s((*change).name),
-                (*s).id,
-                (*w).id,
-                (*wl).idx,
-                (*wp).id,
-                _s((*change).value),
-            );
+            format!("${} @{} {} %{}", (*s).id, (*w).id, (*wl).idx, (*wp).id)
         } else if !wl.is_null() {
             let w = (*wl).window;
-            control_notify_write!(
-                c,
-                "%subscription-changed {} ${} @{} {} - : {}",
-                _s((*change).name),
-                (*s).id,
-                (*w).id,
-                (*wl).idx,
-                _s((*change).value),
-            );
+            format!("${} @{} {} -", (*s).id, (*w).id, (*wl).idx)
         } else {
-            control_notify_write!(
-                c,
-                "%subscription-changed {} ${} - - - : {}",
-                _s((*change).name),
-                (*s).id,
-                _s((*change).value),
-            );
-        }
+            format!("${} - - -", (*s).id)
+        };
+        // The name and the value are written as they are, also when they are not valid UTF-8.
+        let mut text = b"%subscription-changed ".to_vec();
+        text.extend_from_slice(cstr_bytes((*change).name).unwrap_or(b"(null)"));
+        text.push(b' ');
+        text.extend_from_slice(place.as_bytes());
+        text.extend_from_slice(b" : ");
+        text.extend_from_slice(cstr_bytes((*change).value).unwrap_or(b"(null)"));
+        control_notify_write_bytes(c, &text);
     }
 }
 
