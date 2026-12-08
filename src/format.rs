@@ -675,6 +675,49 @@ impl format_tree {
     fn client_text(&self, which: ClientText) -> Option<Option<Vec<u8>>> {
         client_fields::client_text(self.c?, which)
     }
+
+    /// Run `f` on the session of the tree (see `with_pane`).
+    fn with_session<R>(&self, f: impl FnOnce(&session) -> R) -> Option<R> {
+        let s = self.s?;
+        with_state(|st| st.sessions.with_any(s, f))
+    }
+
+    /// The session of the tree, if it is not gone.
+    fn session_id(&self) -> Option<SessionId> {
+        self.with_session(|s| SessionId(s.id))
+    }
+}
+
+/// Names or numbers that a format lists, separated by commas.
+#[derive(Default)]
+struct FormatList(String);
+
+impl FormatList {
+    /// Add an item. A list that has no text yet gets no comma (as C checks the length of its
+    /// buffer).
+    fn push(&mut self, item: impl std::fmt::Display) {
+        if !self.0.is_empty() {
+            self.0.push(',');
+        }
+        self.0.push_str(&item.to_string());
+    }
+
+    /// The value of the list: none if it has no text.
+    fn into_value(self) -> format_table_type {
+        if self.0.is_empty() {
+            format_table_type::None
+        } else {
+            self.0.into()
+        }
+    }
+}
+
+/// The name of a client for a list: "(null)" if it has none, as `%s` of C prints.
+fn format_client_list_name(c: ClientId) -> String {
+    let name = client_fields::client_text(c, ClientText::Name)
+        .flatten()
+        .unwrap_or_else(|| b"(null)".to_vec());
+    format!("{}", _b(&name))
 }
 
 /// The name of this host, or none if the system gives none.
@@ -711,133 +754,106 @@ pub fn format_cb_pid(_ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `session_attached_list`.
-pub unsafe fn format_cb_session_attached_list(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let s = (*ft).s_ptr();
+pub fn format_cb_session_attached_list(ft: &format_tree) -> format_table_type {
+    let Some(s) = ft.session_id() else {
+        return format_table_type::None;
+    };
 
-        if s.is_null() {
-            return format_table_type::None;
+    let mut list = FormatList::default();
+    for c in all_client_ids() {
+        if client_fields::with_client(c, client_session_id) == Some(Some(s)) {
+            list.push(format_client_list_name(c));
         }
-
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
-        }
-
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            if (*loop_).session == s {
-                if EVBUFFER_LENGTH(buffer) > 0 {
-                    evbuffer_add(buffer, c!(",").cast(), 1);
-                }
-                evbuffer_add_printf!(buffer, "{}", _s((*loop_).name));
-            }
-        }
-
-        let size = EVBUFFER_LENGTH(buffer);
-        let result = if size != 0 {
-            evbuffer_to_string(buffer).into()
-        } else {
-            format_table_type::None
-        };
-        evbuffer_free(buffer);
-        result
     }
+    list.into_value()
 }
 
 /// Callback for `session_alert`.
-pub unsafe fn format_cb_session_alert(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let s: *mut session = (*ft).s_ptr();
-        if s.is_null() {
-            return format_table_type::None;
-        }
+pub fn format_cb_session_alert(ft: &format_tree) -> format_table_type {
+    let Some(s) = ft.session_id() else {
+        return format_table_type::None;
+    };
 
-        // One character for each kind of alert, once.
-        let mut alerted = winlink_flags::empty();
-        let mut alerts = String::new();
-        for wl in session_winlinks(s).map(NonNull::as_ptr) {
-            for (flag, ch) in [
-                (winlink_flags::WINLINK_ACTIVITY, '#'),
-                (winlink_flags::WINLINK_BELL, '!'),
-                (winlink_flags::WINLINK_SILENCE, '~'),
-            ] {
-                if !alerted.intersects(flag) && (*wl).flags.intersects(flag) {
-                    alerts.push(ch);
-                    alerted |= flag;
-                }
+    // One character for each kind of alert, once.
+    let mut alerted = winlink_flags::empty();
+    let mut alerts = String::new();
+    for wl in session_winlink_ids(s) {
+        let flags = winlink_flags_of(wl);
+        for (flag, ch) in [
+            (winlink_flags::WINLINK_ACTIVITY, '#'),
+            (winlink_flags::WINLINK_BELL, '!'),
+            (winlink_flags::WINLINK_SILENCE, '~'),
+        ] {
+            if !alerted.intersects(flag) && flags.intersects(flag) {
+                alerts.push(ch);
+                alerted |= flag;
             }
         }
-        alerts.into()
     }
+    alerts.into()
 }
 
+/// The longest text that `session_alerts` and `session_stack` give, as the buffers of C are 1024
+/// bytes (the last byte is the NUL).
+const FORMAT_SESSION_LIST_MAX: usize = 1023;
+
 /// Callback for `session_alerts`.
-pub unsafe fn format_cb_session_alerts(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let s: *mut session = (*ft).s_ptr();
-        const SIZEOF_ALERTS: usize = 1024;
-        const SIZEOF_TMP: usize = 16;
-        let mut alerts = MaybeUninit::<[u8; 1024]>::uninit();
-        let alerts: *mut u8 = alerts.as_mut_ptr().cast();
-        let mut tmp = MaybeUninit::<[u8; 16]>::uninit();
-        let tmp: *mut u8 = tmp.as_mut_ptr().cast();
+pub fn format_cb_session_alerts(ft: &format_tree) -> format_table_type {
+    let Some(s) = ft.session_id() else {
+        return format_table_type::None;
+    };
 
-        if s.is_null() {
-            return format_table_type::None;
+    let mut alerts = String::new();
+    for wl in session_winlink_ids(s) {
+        let flags = winlink_flags_of(wl);
+        if !flags.intersects(WINLINK_ALERTFLAGS) {
+            continue;
         }
+        let Some(idx) = winlink_idx(wl) else {
+            continue;
+        };
 
-        *alerts = b'\0';
-        for wl in session_winlinks(s).map(NonNull::as_ptr) {
-            if !(*wl).flags.intersects(WINLINK_ALERTFLAGS) {
-                continue;
-            }
-            _ = xsnprintf_!(tmp, SIZEOF_TMP, "{}", (*wl).idx);
-
-            if *alerts != b'\0' {
-                strlcat(alerts, c!(","), SIZEOF_ALERTS);
-            }
-            strlcat(alerts, tmp, SIZEOF_ALERTS);
-            if (*wl).flags.intersects(winlink_flags::WINLINK_ACTIVITY) {
-                strlcat(alerts, c!("#"), SIZEOF_ALERTS);
-            }
-            if (*wl).flags.intersects(winlink_flags::WINLINK_BELL) {
-                strlcat(alerts, c!("!"), SIZEOF_ALERTS);
-            }
-            if (*wl).flags.intersects(winlink_flags::WINLINK_SILENCE) {
-                strlcat(alerts, c!("~"), SIZEOF_ALERTS);
-            }
+        if !alerts.is_empty() {
+            alerts.push(',');
         }
-        format!("{}", _s(alerts)).into()
+        alerts.push_str(&idx.to_string());
+        if flags.intersects(winlink_flags::WINLINK_ACTIVITY) {
+            alerts.push('#');
+        }
+        if flags.intersects(winlink_flags::WINLINK_BELL) {
+            alerts.push('!');
+        }
+        if flags.intersects(winlink_flags::WINLINK_SILENCE) {
+            alerts.push('~');
+        }
     }
+    // The text is ASCII, and C stops copying when its buffer is full.
+    alerts.truncate(FORMAT_SESSION_LIST_MAX);
+    alerts.into()
 }
 
 /// Callback for `session_stack`.
-pub unsafe fn format_cb_session_stack(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        let s = (*ft).s_ptr();
-        const SIZEOF_RESULT: usize = 1024;
-        const SIZEOF_TMP: usize = 16;
+pub fn format_cb_session_stack(ft: &format_tree) -> format_table_type {
+    let Some(s) = ft.session_id() else {
+        return format_table_type::None;
+    };
 
-        let mut result = MaybeUninit::<[u8; 1024]>::uninit();
-        let result: *mut u8 = result.as_mut_ptr().cast();
-        let mut tmp = MaybeUninit::<[u8; 16]>::uninit();
-        let tmp: *mut u8 = tmp.as_mut_ptr().cast();
-
-        if s.is_null() {
-            return format_table_type::None;
+    // C reads the current winlink without a check: a session has one while it has windows.
+    let mut result = session_curw(s)
+        .and_then(winlink_idx)
+        .map_or_else(String::new, |idx| idx.to_string());
+    for wl in session_lastw_ids(s) {
+        let Some(idx) = winlink_idx(wl) else {
+            continue;
+        };
+        if !result.is_empty() {
+            result.push(',');
         }
-
-        _ = xsnprintf_!(result, SIZEOF_RESULT, "{}", (*(*s).curw).idx);
-        for wl in session_lastw(s).map(NonNull::as_ptr) {
-            _ = xsnprintf_!(tmp, SIZEOF_TMP, "{}", (*wl).idx);
-
-            if *result != b'\0' {
-                strlcat(result, c!(","), SIZEOF_RESULT);
-            }
-            strlcat(result, tmp, SIZEOF_RESULT);
-        }
-        format!("{}", _s(result)).into()
+        result.push_str(&idx.to_string());
     }
+    // The text is ASCII, and C stops copying when its buffer is full.
+    result.truncate(FORMAT_SESSION_LIST_MAX);
+    result.into()
 }
 
 /// Callback for `window_stack_index`.
@@ -3060,57 +3076,41 @@ pub fn format_cb_server_sessions(_ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `session_active`.
-pub unsafe fn format_cb_session_active(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if (*ft).s_ptr().is_null() || (*ft).c_ptr().is_null() {
-            return format_table_type::None;
-        }
-        if (*(*ft).c_ptr()).session == (*ft).s_ptr() {
-            return "1".into();
-        }
-        "0".into()
-    }
+pub fn format_cb_session_active(ft: &format_tree) -> format_table_type {
+    let Some(s) = ft.session_id() else {
+        return format_table_type::None;
+    };
+    ft.with_client(|c| format_flag(client_session_id(c) == Some(s)))
+        .unwrap_or_default()
 }
 
 /// Is any window of the session of `ft` flagged with `flag`? (None without a session.)
-unsafe fn format_session_alert_flag(
-    ft: *mut format_tree,
-    flag: winlink_flags,
-) -> format_table_type {
-    unsafe {
-        if (*ft).s_ptr().is_null() {
-            return format_table_type::None;
-        }
-        if session_winlinks((*ft).s_ptr()).any(|wl| (*wl.as_ptr()).flags.intersects(flag)) {
-            return "1".into();
-        }
-        "0".into()
-    }
+fn format_session_alert_flag(ft: &format_tree, flag: winlink_flags) -> format_table_type {
+    let Some(s) = ft.session_id() else {
+        return format_table_type::None;
+    };
+    format_flag(session_winlink_ids(s).any(|wl| winlink_flags_of(wl).intersects(flag)))
 }
 
 /// Callback for `session_activity_flag`.
-pub unsafe fn format_cb_session_activity_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe { format_session_alert_flag(ft, winlink_flags::WINLINK_ACTIVITY) }
+pub fn format_cb_session_activity_flag(ft: &format_tree) -> format_table_type {
+    format_session_alert_flag(ft, winlink_flags::WINLINK_ACTIVITY)
 }
 
 /// Callback for `session_bell_flag`.
-pub unsafe fn format_cb_session_bell_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe { format_session_alert_flag(ft, winlink_flags::WINLINK_BELL) }
+pub fn format_cb_session_bell_flag(ft: &format_tree) -> format_table_type {
+    format_session_alert_flag(ft, winlink_flags::WINLINK_BELL)
 }
 
 /// Callback for `session_silence_flag`.
-pub unsafe fn format_cb_session_silence_flag(ft: *mut format_tree) -> format_table_type {
-    unsafe { format_session_alert_flag(ft, winlink_flags::WINLINK_SILENCE) }
+pub fn format_cb_session_silence_flag(ft: &format_tree) -> format_table_type {
+    format_session_alert_flag(ft, winlink_flags::WINLINK_SILENCE)
 }
 
 /// Callback for `session_attached`.
-pub unsafe fn format_cb_session_attached(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            return format!("{}", (*(*ft).s_ptr()).attached).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_attached(ft: &format_tree) -> format_table_type {
+    ft.with_session(|s| format!("{}", s.attached).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `session_format`.
@@ -3119,16 +3119,10 @@ pub fn format_cb_session_format(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `session_group`.
-pub unsafe fn format_cb_session_group(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            let sg = session_group_contains((*ft).s_ptr());
-            if !sg.is_null() {
-                return format!("{}", (*sg).name).into();
-            }
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_group(ft: &format_tree) -> format_table_type {
+    ft.session_id()
+        .and_then(session_group_of)
+        .map_or_default(|name| format!("{name}").into())
 }
 
 /// Callback for `session_group_attached`.
@@ -3174,87 +3168,56 @@ pub unsafe fn format_cb_session_group_size(ft: *mut format_tree) -> format_table
 }
 
 /// Callback for `session_grouped`.
-pub unsafe fn format_cb_session_grouped(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            if !session_group_contains((*ft).s_ptr()).is_null() {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
+pub fn format_cb_session_grouped(ft: &format_tree) -> format_table_type {
+    match ft.session_id() {
+        Some(s) => format_flag(session_group_of(s).is_some()),
+        None => format_table_type::None,
     }
 }
 
 /// Callback for `session_id`.
-pub unsafe fn format_cb_session_id(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            return format!("${}", (*(*ft).s_ptr()).id).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_id(ft: &format_tree) -> format_table_type {
+    ft.with_session(|s| format!("${}", s.id).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `session_many_attached`.
-pub unsafe fn format_cb_session_many_attached(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            if (*(*ft).s_ptr()).attached > 1 {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_many_attached(ft: &format_tree) -> format_table_type {
+    ft.with_session(|s| format_flag(s.attached > 1))
+        .unwrap_or_default()
 }
 
 /// Callback for `session_marked`.
-pub unsafe fn format_cb_session_marked(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            if server_check_marked() && marked_s() == (*ft).s_ptr() {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_marked(ft: &format_tree) -> format_table_type {
+    let Some(s) = ft.session_id() else {
+        return format_table_type::None;
+    };
+    let marked = marked_state();
+    format_flag(marked.is_valid() && marked.s == Some(s))
 }
 
 /// Callback for `session_name`.
-pub unsafe fn format_cb_session_name(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            return format!("{}", (*(*ft).s_ptr()).name).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_name(ft: &format_tree) -> format_table_type {
+    ft.with_session(|s| format!("{}", s.name).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `session_path`.
-pub unsafe fn format_cb_session_path(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            return format_table_type::Bytes(
-                (*(*ft).s_ptr())
-                    .cwd
-                    .as_ref()
-                    .map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
-            );
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_path(ft: &format_tree) -> format_table_type {
+    ft.with_session(|s| {
+        format_table_type::Bytes(
+            s.cwd
+                .as_ref()
+                .map_or_else(Vec::new, |c| c.to_bytes().to_vec()),
+        )
+    })
+    .unwrap_or_default()
 }
 
 /// Callback for `session_windows`.
-pub unsafe fn format_cb_session_windows(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            return format!("{}", winlink_count(&raw mut (*(*ft).s_ptr()).windows)).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_windows(ft: &format_tree) -> format_table_type {
+    ft.with_session(|s| format!("{}", s.windows.len() as u32).into())
+        .unwrap_or_default()
 }
 
 /// Callback for `socket_path`.
@@ -3281,24 +3244,23 @@ pub fn format_cb_sixel_support(_ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `active_window_index`.
-pub unsafe fn format_cb_active_window_index(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            return format!("{}", (*(*(*ft).s_ptr()).curw).idx).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_active_window_index(ft: &format_tree) -> format_table_type {
+    // C reads the current winlink without a check: a live session has one.
+    ft.session_id().map_or_default(|s| {
+        session_curw(s)
+            .and_then(winlink_idx)
+            .map_or_default(|idx| format!("{idx}").into())
+    })
 }
 
 /// Callback for `last_window_index`.
-pub unsafe fn format_cb_last_window_index(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            let wl = session_winlink_last((*ft).s_ptr());
-            return format!("{}", (*wl).idx).into();
-        }
-        format_table_type::None
-    }
+pub fn format_cb_last_window_index(ft: &format_tree) -> format_table_type {
+    // C reads the last winlink without a check: a live session has one.
+    ft.session_id().map_or_default(|s| {
+        session_last_winlink(s)
+            .and_then(winlink_idx)
+            .map_or_default(|idx| format!("{idx}").into())
+    })
 }
 
 /// Callback for `window_active`.
@@ -3682,33 +3644,21 @@ pub fn format_cb_client_created(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `session_activity`.
-pub unsafe fn format_cb_session_activity(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            return format_table_type::Time((*(*ft).s_ptr()).activity_time);
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_activity(ft: &format_tree) -> format_table_type {
+    ft.with_session(|s| format_table_type::Time(s.activity_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `session_created`.
-pub unsafe fn format_cb_session_created(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            return format_table_type::Time((*(*ft).s_ptr()).creation_time);
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_created(ft: &format_tree) -> format_table_type {
+    ft.with_session(|s| format_table_type::Time(s.creation_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `session_last_attached`.
-pub unsafe fn format_cb_session_last_attached(ft: *mut format_tree) -> format_table_type {
-    unsafe {
-        if !(*ft).s_ptr().is_null() {
-            return format_table_type::Time((*(*ft).s_ptr()).last_attached_time);
-        }
-        format_table_type::None
-    }
+pub fn format_cb_session_last_attached(ft: &format_tree) -> format_table_type {
+    ft.with_session(|s| format_table_type::Time(s.last_attached_time))
+        .unwrap_or_default()
 }
 
 /// Callback for `start_time`.
@@ -3862,7 +3812,7 @@ impl format_table_entry {
 // and where the value is expanded by a callback in this file) are listed
 // here. Only variables which are added by the caller go into the tree.
 static FORMAT_TABLE: &[format_table_entry] = &[
-    format_table_entry::new("active_window_index", format_cb_active_window_index),
+    format_table_entry::safe("active_window_index", format_cb_active_window_index),
     format_table_entry::new("alternate_on", format_cb_alternate_on),
     format_table_entry::new("alternate_saved_x", format_cb_alternate_saved_x),
     format_table_entry::new("alternate_saved_y", format_cb_alternate_saved_y),
@@ -3921,7 +3871,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("insert_flag", format_cb_insert_flag),
     format_table_entry::new("keypad_cursor_flag", format_cb_keypad_cursor_flag),
     format_table_entry::new("keypad_flag", format_cb_keypad_flag),
-    format_table_entry::new("last_window_index", format_cb_last_window_index),
+    format_table_entry::safe("last_window_index", format_cb_last_window_index),
     format_table_entry::new("mouse_all_flag", format_cb_mouse_all_flag),
     format_table_entry::new("mouse_any_flag", format_cb_mouse_any_flag),
     format_table_entry::new("mouse_button_flag", format_cb_mouse_button_flag),
@@ -4007,17 +3957,17 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::new("scroll_region_lower", format_cb_scroll_region_lower),
     format_table_entry::new("scroll_region_upper", format_cb_scroll_region_upper),
     format_table_entry::safe("server_sessions", format_cb_server_sessions),
-    format_table_entry::new("session_active", format_cb_session_active),
-    format_table_entry::new("session_activity", format_cb_session_activity),
-    format_table_entry::new("session_activity_flag", format_cb_session_activity_flag),
-    format_table_entry::new("session_alert", format_cb_session_alert),
-    format_table_entry::new("session_alerts", format_cb_session_alerts),
-    format_table_entry::new("session_attached", format_cb_session_attached),
-    format_table_entry::new("session_attached_list", format_cb_session_attached_list),
-    format_table_entry::new("session_bell_flag", format_cb_session_bell_flag),
-    format_table_entry::new("session_created", format_cb_session_created),
+    format_table_entry::safe("session_active", format_cb_session_active),
+    format_table_entry::safe("session_activity", format_cb_session_activity),
+    format_table_entry::safe("session_activity_flag", format_cb_session_activity_flag),
+    format_table_entry::safe("session_alert", format_cb_session_alert),
+    format_table_entry::safe("session_alerts", format_cb_session_alerts),
+    format_table_entry::safe("session_attached", format_cb_session_attached),
+    format_table_entry::safe("session_attached_list", format_cb_session_attached_list),
+    format_table_entry::safe("session_bell_flag", format_cb_session_bell_flag),
+    format_table_entry::safe("session_created", format_cb_session_created),
     format_table_entry::safe("session_format", format_cb_session_format),
-    format_table_entry::new("session_group", format_cb_session_group),
+    format_table_entry::safe("session_group", format_cb_session_group),
     format_table_entry::new("session_group_attached", format_cb_session_group_attached),
     format_table_entry::new(
         "session_group_attached_list",
@@ -4029,16 +3979,16 @@ static FORMAT_TABLE: &[format_table_entry] = &[
         format_cb_session_group_many_attached,
     ),
     format_table_entry::new("session_group_size", format_cb_session_group_size),
-    format_table_entry::new("session_grouped", format_cb_session_grouped),
-    format_table_entry::new("session_id", format_cb_session_id),
-    format_table_entry::new("session_last_attached", format_cb_session_last_attached),
-    format_table_entry::new("session_many_attached", format_cb_session_many_attached),
-    format_table_entry::new("session_marked", format_cb_session_marked),
-    format_table_entry::new("session_name", format_cb_session_name),
-    format_table_entry::new("session_path", format_cb_session_path),
-    format_table_entry::new("session_silence_flag", format_cb_session_silence_flag),
-    format_table_entry::new("session_stack", format_cb_session_stack),
-    format_table_entry::new("session_windows", format_cb_session_windows),
+    format_table_entry::safe("session_grouped", format_cb_session_grouped),
+    format_table_entry::safe("session_id", format_cb_session_id),
+    format_table_entry::safe("session_last_attached", format_cb_session_last_attached),
+    format_table_entry::safe("session_many_attached", format_cb_session_many_attached),
+    format_table_entry::safe("session_marked", format_cb_session_marked),
+    format_table_entry::safe("session_name", format_cb_session_name),
+    format_table_entry::safe("session_path", format_cb_session_path),
+    format_table_entry::safe("session_silence_flag", format_cb_session_silence_flag),
+    format_table_entry::safe("session_stack", format_cb_session_stack),
+    format_table_entry::safe("session_windows", format_cb_session_windows),
     format_table_entry::safe("sixel_support", format_cb_sixel_support),
     format_table_entry::safe("socket_path", format_cb_socket_path),
     format_table_entry::safe("start_time", format_cb_start_time),
