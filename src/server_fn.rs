@@ -140,15 +140,6 @@ pub fn server_redraw_session_id(s: SessionId) {
     );
 }
 
-/// Redraw the clients of a session (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn server_redraw_session(s: *mut session) {
-    // SAFETY: the caller gives a valid session.
-    server_redraw_session_id(unsafe { session_id_of(s) });
-}
-
 /// Redraw the clients of the sessions of the group of a session, or of the session if it has no
 /// group.
 pub fn server_redraw_session_group_id(s: SessionId) {
@@ -178,16 +169,6 @@ pub fn server_status_session_id(s: SessionId) {
         |_, c| client_session_id(c) == Some(s),
         client_flag::REDRAWSTATUS,
     );
-}
-
-/// Redraw the status line of the clients of a session (adapter for the old callers that have a
-/// pointer).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn server_status_session(s: *mut session) {
-    // SAFETY: the caller gives a valid session.
-    server_status_session_id(unsafe { session_id_of(s) });
 }
 
 /// Redraw the status line of the clients of the sessions of the group of a session, or of the

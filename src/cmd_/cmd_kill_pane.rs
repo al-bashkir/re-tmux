@@ -106,27 +106,3 @@ pub fn cmd_kill_filter_id(
     let expanded = ft.expand(filter);
     !expanded.is_empty() && expanded != b"0"
 }
-
-/// `cmd_kill_filter_id` (adapter for the commands that have pointers).
-///
-/// # Safety
-/// `item` points to an item in the table, `s`, `wl` and `wp` are null or point to live objects,
-/// and `filter` is null or a C string.
-pub unsafe fn cmd_kill_filter(
-    item: *mut cmdq_item,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-    filter: *const u8,
-) -> bool {
-    // SAFETY: as the caller says.
-    unsafe {
-        cmd_kill_filter_id(
-            cmdq_item_id_of(item),
-            (!s.is_null()).then(|| session_id_of(s)),
-            (!wl.is_null()).then(|| winlink_id_of(wl)),
-            (!wp.is_null()).then(|| pane_id_of(wp)),
-            (!filter.is_null()).then(|| CStr::from_ptr(filter.cast()).to_bytes()),
-        )
-    }
-}
