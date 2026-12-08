@@ -267,6 +267,35 @@ pub fn paste_get_name(name: Option<&str>) -> *mut paste_buffer {
     with_paste(|store| buffer_ptr(store.get(name)))
 }
 
+/// The name of the newest automatic buffer.
+pub fn paste_top_name() -> Option<String> {
+    with_paste(|store| store.top().map(|pb| pb.name.clone()))
+}
+
+/// Is there a buffer with this name? An empty name is no buffer.
+pub fn paste_has_name(name: &str) -> bool {
+    !name.is_empty() && with_paste(|store| store.get(name).is_some())
+}
+
+/// A copy of the data of the buffer with this name. An empty name is no buffer.
+pub fn paste_data_by_name(name: &str) -> Option<Vec<u8>> {
+    if name.is_empty() {
+        return None;
+    }
+    with_paste(|store| store.get(name).map(|pb| pb.data.clone()))
+}
+
+/// Ask the terminal of a client to set its selection to `data`.
+pub fn paste_set_selection(c: ClientId, data: &[u8]) {
+    let cp = client_ptr_any(c);
+    if cp.is_null() {
+        return;
+    }
+    // SAFETY: `cp` is the pointer of a client entry, which lives until the client is freed, and
+    // `data` is valid for its length.
+    unsafe { tty_set_selection(&raw mut (*cp).tty, c!(""), data.as_ptr(), data.len()) };
+}
+
 /// Delete the buffer of a name. The event comes first, so a handler still sees the buffer.
 pub fn paste_free_name(name: &str) {
     paste_fire_event("paste-buffer-deleted", name);

@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_SET_BUFFER_ENTRY: cmd_entry = cmd_entry {
@@ -23,7 +25,7 @@ pub static CMD_SET_BUFFER_ENTRY: cmd_entry = cmd_entry {
     flags: cmd_flag::CMD_AFTERHOOK
         .union(cmd_flag::CMD_CLIENT_TFLAG)
         .union(cmd_flag::CMD_CLIENT_CANFAIL),
-    exec: CmdExec::Raw(cmd_set_buffer_exec),
+    exec: CmdExec::Safe(cmd_set_buffer_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
@@ -36,103 +38,75 @@ pub static CMD_DELETE_BUFFER_ENTRY: cmd_entry = cmd_entry {
     usage: "[-b buffer-name]",
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: CmdExec::Raw(cmd_set_buffer_exec),
+    exec: CmdExec::Safe(cmd_set_buffer_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_set_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let tc = cmdq_get_target_client(item);
-        let mut pb;
-        let olddata;
+fn cmd_set_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let tc = cmdq_get_target_client_id(item);
 
-        let mut bufname = cstr_to_str_(args_get_(args, 'b'));
-        if bufname.is_none() {
-            pb = null_mut();
-        } else {
-            pb = paste_get_name(bufname.as_deref());
-        }
+    let bufname_bytes = args.flag_values(b'b').last().and_then(args_value::as_bytes);
+    // The lookup uses a lossy copy of the name.
+    let bufname = bufname_bytes.map(|name| String::from_utf8_lossy(name).into_owned());
 
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_DELETE_BUFFER_ENTRY) {
-            if pb.is_null() {
-                if let Some(bufname) = bufname {
-                    cmdq_error!(item, "unknown buffer: {}", bufname);
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-                pb = paste_get_top(null_mut());
-            }
-            if pb.is_null() {
-                cmdq_error!(item, "no buffer");
+    let is_delete = std::ptr::eq(self_.entry, &CMD_DELETE_BUFFER_ENTRY);
+    if is_delete || args.has(b'n') {
+        // The buffer that -b names, or the newest automatic buffer when there is no -b.
+        let name = match bufname.as_deref() {
+            Some(name) if paste_has_name(name) => name.to_owned(),
+            Some(name) => {
+                cmdq_error_id!(item, "unknown buffer: {}", name);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            paste_free(NonNull::new_unchecked(pb));
+            None => {
+                let Some(top) = paste_top_name() else {
+                    cmdq_error_id!(item, "no buffer");
+                    return cmd_retval::CMD_RETURN_ERROR;
+                };
+                top
+            }
+        };
+        if is_delete {
+            paste_free_name(&name);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-
-        if args_has(args, 'n') {
-            if pb.is_null() {
-                if let Some(bufname) = bufname {
-                    cmdq_error!(item, "unknown buffer: {}", bufname);
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-                let mut top = None;
-                pb = paste_get_top(&raw mut top);
-                bufname = top.map(Cow::Owned);
-            }
-            if pb.is_null() {
-                cmdq_error!(item, "no buffer");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            if let Err(cause) =
-                paste_rename_bytes(bufname.as_deref(), cstr_bytes(args_get_(args, 'n')))
-            {
-                cmdq_error_bytes(item, &cause);
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if args_count(args) != 1 {
-            cmdq_error!(item, "no data specified");
+        let newname = args.flag_values(b'n').last().and_then(args_value::as_bytes);
+        if let Err(cause) = paste_rename_bytes(Some(&name), newname) {
+            cmdq_error_bytes_id(item, &cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        let newsize = strlen(args_string(args, 0));
-        if newsize == 0 {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let mut bufsize = 0;
-        let mut bufdata = null_mut();
-
-        if let Some(pb_non_null) = NonNull::new(pb)
-            && args_has(args, 'a')
-        {
-            olddata = paste_buffer_data_(pb_non_null, &mut bufsize);
-            bufdata = xmalloc(bufsize).as_ptr().cast();
-            memcpy_(bufdata, olddata, bufsize);
-        }
-
-        bufdata = xrealloc_(bufdata, bufsize + newsize).as_ptr();
-        memcpy_(bufdata.add(bufsize), args_string(args, 0), newsize);
-        bufsize += newsize;
-
-        // The name of a new buffer is checked on its bytes as they are.
-        // The buffer keeps its own copy of the bytes.
-        if let Err(cause) = paste_set_bytes(
-            std::slice::from_raw_parts(bufdata, bufsize),
-            cstr_bytes(args_get_(args, 'b')),
-        ) {
-            cmdq_error_bytes(item, &cause);
-            free_(bufdata);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-        if args_has(args, 'w') && !tc.is_null() {
-            tty_set_selection(&raw mut (*tc).tty, c!(""), bufdata, bufsize);
-        }
-        free_(bufdata);
-
-        cmd_retval::CMD_RETURN_NORMAL
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    if args.count() != 1 {
+        cmdq_error_id!(item, "no data specified");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    let text = args.string(0).map_or(&[][..], CStr::to_bytes);
+    if text.is_empty() {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    let mut data = Vec::new();
+    if args.has(b'a')
+        && let Some(name) = bufname.as_deref()
+    {
+        data = paste_data_by_name(name).unwrap_or_default();
+    }
+    data.extend_from_slice(text);
+
+    // The name of a new buffer is checked on its bytes as they are.
+    if let Err(cause) = paste_set_bytes(&data, bufname_bytes) {
+        cmdq_error_bytes_id(item, &cause);
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    if args.has(b'w')
+        && let Some(tc) = tc
+    {
+        paste_set_selection(tc, &data);
+    }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

@@ -41,10 +41,6 @@ pub unsafe fn gethostname(name: *mut u8, len: size_t) -> c_int {
     unsafe { ::libc::gethostname(name.cast(), len) }
 }
 
-pub unsafe fn memcpy_<T>(dest: *mut T, src: *const T, n: usize) -> *mut T {
-    unsafe { ::libc::memcpy(dest as *mut c_void, src as *const c_void, n).cast() }
-}
-
 pub unsafe fn memcpy__<T>(dest: *mut T, src: *const T) -> *mut T {
     unsafe { ::libc::memcpy(dest as *mut c_void, src as *const c_void, size_of::<T>()).cast() }
 }
