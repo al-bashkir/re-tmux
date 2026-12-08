@@ -1818,6 +1818,30 @@ pub unsafe fn window_active_pane_is_over_zoom(w: *mut window) -> bool {
     }
 }
 
+/// Unzoom a window and note that it was zoomed (adapter for `window_push_zoom`). False if the
+/// window is gone.
+pub fn window_push_zoom_id(w: WindowId, always: bool, flag: bool) -> bool {
+    let w = window_ptr(w);
+    if w.is_null() {
+        return false;
+    }
+    // SAFETY: the table gave the pointer of a live window just now, and nothing removes it before
+    // this call ends.
+    unsafe { window_push_zoom(w, always, flag) }
+}
+
+/// Zoom the pane again, if `window_push_zoom_id` noted a zoom (adapter for `window_pop_zoom`).
+/// False if the window is gone.
+pub fn window_pop_zoom_id(w: WindowId) -> bool {
+    let w = window_ptr(w);
+    if w.is_null() {
+        return false;
+    }
+    // SAFETY: the table gave the pointer of a live window just now, and nothing removes it before
+    // this call ends.
+    unsafe { window_pop_zoom(w) }
+}
+
 pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool {
     // SAFETY: the caller gives a live window `w`. The pane that `window_zoomed_pane` returns is
     // null or a live pane of `w`, and only its ID is kept.

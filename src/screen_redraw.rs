@@ -1108,6 +1108,15 @@ unsafe fn redraw_make_scene(c: *mut client) -> Option<Box<redraw_scene>> {
     }
 }
 
+/// Mark the cached redraw scenes of a window as out of date (nothing happens if it is gone).
+pub fn redraw_invalidate_scene_id(w: WindowId) {
+    with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            w.redraw_scene_generation = w.redraw_scene_generation.wrapping_add(1);
+        })
+    });
+}
+
 /// Mark a window's cached redraw scenes as out of date.
 pub unsafe fn redraw_invalidate_scene(w: *mut window) {
     unsafe {

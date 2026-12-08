@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_ROTATE_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -27,98 +29,118 @@ pub static CMD_ROTATE_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: CmdExec::Raw(cmd_rotate_window_exec),
+    exec: CmdExec::Safe(cmd_rotate_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_rotate_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let current = cmdq_get_current(item);
-        let target = cmdq_get_target(item);
-        let wl = (*target).wl_ptr();
-        let w = (*wl).window;
-        let mut wp: *mut window_pane;
-        let lc: Option<LayoutCellId>;
-        let sx: u32;
-        let sy: u32;
-        let xoff: i32;
-        let yoff: i32;
+/// The place of a pane in a window: its layout cell, its offset and its size.
+#[derive(Clone, Copy)]
+struct Place {
+    cell: Option<LayoutCellId>,
+    xoff: i32,
+    yoff: i32,
+    sx: u32,
+    sy: u32,
+}
 
-        window_push_zoom(w, false, args_has(args, 'Z'));
+/// The place of a pane (none if the pane is gone).
+fn pane_place(wp: PaneId) -> Option<Place> {
+    with_state(|st| {
+        st.panes.with_any(wp, |p| Place {
+            cell: p.layout_cell,
+            xoff: p.xoff,
+            yoff: p.yoff,
+            sx: p.sx,
+            sy: p.sy,
+        })
+    })
+}
 
-        if args_has(args, 'D') {
-            wp = window_pane_last(w);
-            window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Head);
+/// Move a pane to a place: the cell names the pane, and the pane takes the size of the place.
+fn set_pane_place(wp: PaneId, place: Place) {
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            p.layout_cell = place.cell;
+            p.xoff = place.xoff;
+            p.yoff = place.yoff;
+        })
+    });
+    layout_pane_claim_cell(wp);
+    window_pane_resize_id(wp, place.sx, place.sy);
+}
 
-            lc = (*wp).layout_cell;
-            xoff = (*wp).xoff;
-            yoff = (*wp).yoff;
-
-            sx = (*wp).sx;
-            sy = (*wp).sy;
-
-            for wp_ in window_panes(w).map(NonNull::as_ptr) {
-                wp = wp_;
-                let wp2 = window_pane_next(w, wp);
-                if wp2.is_null() {
-                    break;
-                }
-                (*wp).layout_cell = (*wp2).layout_cell;
-                layout_pane_claim_cell(pane_id_of(wp));
-                (*wp).xoff = (*wp2).xoff;
-                (*wp).yoff = (*wp2).yoff;
-                window_pane_resize(wp, (*wp2).sx, (*wp2).sy);
-            }
-            (*wp).layout_cell = lc;
-            layout_pane_claim_cell(pane_id_of(wp));
-            (*wp).xoff = xoff;
-            (*wp).yoff = yoff;
-            window_pane_resize(wp, sx, sy);
-
-            wp = window_pane_prev(w, (*w).active);
-            if wp.is_null() {
-                wp = window_pane_last(w);
-            }
-        } else {
-            wp = window_pane_first(w);
-            window_pane_list_insert(w, PaneList::Panes, wp, PaneListPos::Tail);
-
-            lc = (*wp).layout_cell;
-            xoff = (*wp).xoff;
-            yoff = (*wp).yoff;
-            sx = (*wp).sx;
-            sy = (*wp).sy;
-            for wp_ in window_panes(w).rev().map(NonNull::as_ptr) {
-                wp = wp_;
-                let wp2 = window_pane_prev(w, wp);
-                if wp2.is_null() {
-                    break;
-                }
-                (*wp).layout_cell = (*wp2).layout_cell;
-                layout_pane_claim_cell(pane_id_of(wp));
-                (*wp).xoff = (*wp2).xoff;
-                (*wp).yoff = (*wp2).yoff;
-                window_pane_resize(wp, (*wp2).sx, (*wp2).sy);
-            }
-            (*wp).layout_cell = lc;
-            layout_pane_claim_cell(pane_id_of(wp));
-            (*wp).xoff = xoff;
-            (*wp).yoff = yoff;
-            window_pane_resize(wp, sx, sy);
-
-            wp = window_pane_next(w, (*w).active);
-            if wp.is_null() {
-                wp = window_pane_first(w);
-            }
+/// Each pane of `order` takes the place of the next one, and the last takes `saved`.
+fn rotate_places(order: &[PaneId], saved: Place) {
+    for pair in order.windows(2) {
+        if let Some(place) = pane_place(pair[1]) {
+            set_pane_place(pair[0], place);
         }
-
-        window_set_active_pane(w, wp, 1);
-        cmd_find_from_winlink_pane(current, wl, wp, cmd_find_flags::empty());
-        window_pop_zoom(w);
-        redraw_invalidate_scene(w);
-        server_redraw_window(w);
-
-        cmd_retval::CMD_RETURN_NORMAL
     }
+    if let Some(&last) = order.last() {
+        set_pane_place(last, saved);
+    }
+}
+
+fn cmd_rotate_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let (Some(wl), Some(w)) = (target.wl, target.wl.and_then(winlink_window)) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+
+    window_push_zoom_id(w, false, args.has(b'Z'));
+
+    let down = args.has(b'D');
+    let moved = if down {
+        pane_list_last(w, PaneList::Panes)
+    } else {
+        pane_list_first(w, PaneList::Panes)
+    };
+    let Some(moved) = moved else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    // -D moves the last pane to the front and each pane to the place before it; the default moves
+    // the first pane to the end and each pane to the place after it.
+    pane_list_insert(
+        w,
+        PaneList::Panes,
+        if down {
+            PaneListPos::Head
+        } else {
+            PaneListPos::Tail
+        },
+        moved.id,
+    );
+    let saved = pane_place(moved.id);
+
+    let mut order = window_pane_ids_of(w, PaneList::Panes);
+    if !down {
+        order.reverse();
+    }
+    if let Some(saved) = saved {
+        rotate_places(&order, saved);
+    }
+
+    let active = with_state(|st| st.windows.with_any(w, |win| win.active_id)).flatten();
+    let next = active
+        .and_then(|active| pane_list_neighbour(w, PaneList::Panes, active, !down))
+        .or_else(|| {
+            if down {
+                pane_list_last(w, PaneList::Panes)
+            } else {
+                pane_list_first(w, PaneList::Panes)
+            }
+        });
+    if let Some(wp) = next.map(|i| i.id) {
+        window_set_active_pane_id(w, wp, true);
+        cmdq_set_current_id(
+            item,
+            cmd_find_state::from_winlink_pane(wl, wp, cmd_find_flags::empty()),
+        );
+    }
+    window_pop_zoom_id(w);
+    redraw_invalidate_scene_id(w);
+    server_redraw_window_id(w);
+
+    cmd_retval::CMD_RETURN_NORMAL
 }
