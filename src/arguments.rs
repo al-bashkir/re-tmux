@@ -931,6 +931,40 @@ impl args {
         args_string_percentage_bytes(self.percentage_value(flag)?, minval, maxval, curval)
     }
 
+    /// The last value of the flag as a number, after the formats in it are expanded for the target
+    /// of the item.
+    pub fn strtonum_expand(
+        &self,
+        item: CmdqItemId,
+        flag: u8,
+        minval: i64,
+        maxval: i64,
+    ) -> Result<i64, &'static CStr> {
+        let value = self.flag_values(flag).last().and_then(args_value::as_bytes);
+        let value = value.ok_or(c"missing")?;
+        args_text_to_num(
+            &format_single_from_target_bytes(item, value),
+            minval,
+            maxval,
+        )
+    }
+
+    /// The last value of the flag as a number or a percentage, after the formats in it are
+    /// expanded for the target of the item.
+    pub fn percentage_expand(
+        &self,
+        item: CmdqItemId,
+        flag: u8,
+        minval: i64,
+        maxval: i64,
+        curval: i64,
+    ) -> Result<i64, &'static CStr> {
+        let value = self.percentage_value(flag)?;
+        args_percentage_expanded(value, minval, maxval, curval, |text| {
+            format_single_from_target_bytes(item, text)
+        })
+    }
+
     /// The last value of a flag that is a number or a percentage, or why there is none.
     fn percentage_value(&self, flag: u8) -> Result<&[u8], &'static CStr> {
         let entry = self.entries.get(&flag).ok_or(c"missing")?;
@@ -1063,12 +1097,26 @@ unsafe fn args_percentage_expand_bytes(
 ) -> i64 {
     // SAFETY: the caller gives a valid item and a valid `cause` out pointer.
     unsafe {
-        // C reads value[-1] for an empty value; here it is a number like any other (invalid).
-        let result = match value {
-            [number @ .., b'%'] => args_text_to_num(&args_expand(item, number), 0, 1000)
-                .and_then(|ll| args_percent_of(ll, minval, maxval, curval)),
-            _ => args_text_to_num(&args_expand(item, value), minval, maxval),
-        };
+        let result = args_percentage_expanded(value, minval, maxval, curval, |text| {
+            args_expand(item, text)
+        });
         args_result(result, cause)
+    }
+}
+
+/// A text as a number which may be a percentage, after `expand` has expanded the text (the number
+/// before the percent sign).
+fn args_percentage_expanded(
+    value: &[u8],
+    minval: i64,
+    maxval: i64,
+    curval: i64,
+    expand: impl Fn(&[u8]) -> Vec<u8>,
+) -> Result<i64, &'static CStr> {
+    // C reads value[-1] for an empty value; here it is a number like any other (invalid).
+    match value {
+        [number @ .., b'%'] => args_text_to_num(&expand(number), 0, 1000)
+            .and_then(|ll| args_percent_of(ll, minval, maxval, curval)),
+        _ => args_text_to_num(&expand(value), minval, maxval),
     }
 }

@@ -1867,25 +1867,29 @@ pub unsafe fn window_zoomed_pane(w: *mut window) -> *mut window_pane {
     }
 }
 
-/// Is the active pane a floating pane that stays above the zoom?
-pub unsafe fn window_active_pane_is_over_zoom(w: *mut window) -> bool {
-    // SAFETY: the caller gives a live window `w`. `active` is the mirror of `active_id`: null
-    // (checked) or a valid live pane.
-    unsafe {
-        if !(*w).flags.intersects(window_flag::ZOOMED) {
-            return false;
-        }
-        if (*w).active.is_null() {
-            return false;
-        }
-        if !(*(*w).active)
-            .flags
-            .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
-        {
-            return false;
-        }
-        window_pane_is_floating((*w).active)
+/// Is the window zoomed? False if the window is gone.
+pub fn window_is_zoomed_id(w: WindowId) -> bool {
+    with_state(|st| {
+        st.windows
+            .with_any(w, |win| win.flags.intersects(window_flag::ZOOMED))
+    }) == Some(true)
+}
+
+/// Is the active pane a floating pane that stays above the zoom? False if the window is gone.
+pub fn window_active_pane_is_over_zoom_id(w: WindowId) -> bool {
+    if !window_is_zoomed_id(w) {
+        return false;
     }
+    let Some(active) = with_state(|st| st.windows.with_any(w, |win| win.active_id)).flatten()
+    else {
+        return false;
+    };
+    let over = with_state(|st| {
+        st.panes.with_any(active, |p| {
+            p.flags.intersects(window_pane_flags::PANE_FLOATOVERZOOM)
+        })
+    });
+    over == Some(true) && layout_pane_is_floating(active)
 }
 
 /// Unzoom a window and note that it was zoomed (adapter for `window_push_zoom`). False if the
@@ -2078,6 +2082,49 @@ pub fn window_pane_set_string_option_id(wp: PaneId, name: &str, value: &[u8]) ->
     }) == Some(true)
 }
 
+/// Set a number option of a pane (nothing if the pane or its options are gone).
+pub fn window_pane_set_number_option_id(wp: PaneId, name: &str, value: i64) {
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            if let Some(o) = p.options.as_mut() {
+                o.get_mut().set_number(name, value);
+            }
+        })
+    });
+}
+
+/// Make a command queue item wait until the command of a pane exits (nothing if the pane is
+/// gone); `window_pane_wait_finish_id` continues it.
+pub fn window_pane_set_wait_item_id(wp: PaneId, item: CmdqItemId) {
+    let item = cmdq_item_ptr(item);
+    with_state(|st| st.panes.with_mut_any(wp, |p| p.wait_item = item));
+}
+
+/// Start to read the input of an empty pane from the client of the item (adapter for
+/// `window_pane_start_input`). True if the item waits for the input; false if there is no input
+/// to read (no client, or one that is attached) or the pane or the item is gone. The error is the
+/// text of the message (the pane is not empty).
+pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, String> {
+    let (wp, item) = (pane_ptr(wp), cmdq_item_ptr(item));
+    if wp.is_null() || item.is_null() {
+        return Ok(false);
+    }
+    let mut cause: *mut u8 = null_mut();
+    // SAFETY: the table gave the pointers of a live pane and a live item just now, and `cause`
+    // is a pointer to write. The text of the cause is a C string that is freed here.
+    unsafe {
+        match window_pane_start_input(wp, item, &raw mut cause) {
+            -1 => {
+                let text = _s(cause).to_string();
+                free_(cause);
+                Err(text)
+            }
+            1 => Ok(false),
+            _ => Ok(true),
+        }
+    }
+}
+
 /// Set the title of a pane. False if the pane is gone or the title is not valid.
 pub fn window_pane_set_title_id(wp: PaneId, title: &[u8]) -> bool {
     with_state(|st| {
@@ -2210,11 +2257,6 @@ pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<P
     }
     // SAFETY: the table gives a pointer to a live window.
     unsafe { redraw_invalidate_scene(wptr) };
-}
-
-pub unsafe fn window_remove_pane(w: *mut window, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid window and pane.
-    unsafe { window_remove_pane_id(window_id_of(w), pane_id_of(wp)) }
 }
 
 /// Take a pane out of a window and destroy it.

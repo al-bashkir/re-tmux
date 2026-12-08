@@ -54,7 +54,7 @@ fn cmd_resize_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if args.has(b'Z') {
-        if window_is_zoomed(w) {
+        if window_is_zoomed_id(w) {
             window_unzoom_id(w, true);
         } else {
             window_zoom_id(wp);
@@ -184,14 +184,6 @@ fn cmd_resize_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-/// Is the window zoomed? False if the window is gone.
-fn window_is_zoomed(w: WindowId) -> bool {
-    with_state(|st| {
-        st.windows
-            .with_any(w, |win| win.flags.intersects(window_flag::ZOOMED))
-    }) == Some(true)
-}
-
 /// The mouse event of the key event of an item (a copy), or none if the item is gone.
 pub fn cmd_resize_pane_item_mouse(item: CmdqItemId) -> Option<mouse_event> {
     let item = cmdq_item_ptr(item);
@@ -204,7 +196,10 @@ pub fn cmd_resize_pane_item_mouse(item: CmdqItemId) -> Option<mouse_event> {
 }
 
 /// Set the function that a mouse drag of a client calls, or clear it.
-fn cmd_resize_pane_set_drag(c: ClientId, update: Option<unsafe fn(*mut client, *mut mouse_event)>) {
+pub fn cmd_resize_pane_set_drag(
+    c: ClientId,
+    update: Option<unsafe fn(*mut client, *mut mouse_event)>,
+) {
     with_state(|st| {
         st.clients
             .with_mut_any(c, |c| c.tty.mouse_drag_update = update)

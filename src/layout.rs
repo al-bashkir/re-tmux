@@ -956,6 +956,37 @@ impl LayoutArgs for CommandArgs {
     }
 }
 
+/// The arguments of a command that run in a queue item: the values are expanded as formats for
+/// the target of the item.
+pub struct ItemArgs<'a> {
+    item: CmdqItemId,
+    args: &'a args,
+}
+
+impl<'a> ItemArgs<'a> {
+    pub fn new(item: CmdqItemId, args: &'a args) -> Self {
+        Self { item, args }
+    }
+}
+
+impl LayoutArgs for ItemArgs<'_> {
+    fn has(&self, flag: u8) -> bool {
+        self.args.has(flag)
+    }
+
+    fn percentage(&mut self, flag: u8, min: i64, max: i64, curval: i64) -> Result<i64, String> {
+        self.args
+            .percentage_expand(self.item, flag, min, max, curval)
+            .map_err(|cause| cause.to_string_lossy().into_owned())
+    }
+
+    fn number(&mut self, flag: u8, min: i64, max: i64) -> Result<i64, String> {
+        self.args
+            .strtonum_expand(self.item, flag, min, max)
+            .map_err(|cause| cause.to_string_lossy().into_owned())
+    }
+}
+
 /// The text of an error of the arguments (null for none), and free it.
 fn take_args_error(error: *mut u8) -> Option<String> {
     if error.is_null() {
@@ -969,20 +1000,13 @@ fn take_args_error(error: *mut u8) -> Option<String> {
     }
 }
 
-/// Push the zoom of the window before a new pane (adapter for `window_push_zoom`, which takes a
-/// pointer). `over` says that a floating pane over the zoom is wanted.
+/// Push the zoom of the window before a new pane. `over` says that a floating pane over the zoom is
+/// wanted.
 fn layout_push_zoom(w: WindowId, over: bool, zoom: bool) {
-    let w = window_ptr_any(w);
-    // SAFETY: the table gives the pointer of a window (null if there is none: nothing is done).
-    unsafe {
-        if w.is_null() {
-            return;
-        }
-        if over || window_active_pane_is_over_zoom(w) {
-            window_push_zoom(w, false, true);
-        } else {
-            window_push_zoom(w, true, zoom);
-        }
+    if over || window_active_pane_is_over_zoom_id(w) {
+        window_push_zoom_id(w, false, true);
+    } else {
+        window_push_zoom_id(w, true, zoom);
     }
 }
 
@@ -997,14 +1021,27 @@ pub fn layout_pane_is_floating(wp: PaneId) -> bool {
     }) == Some(true)
 }
 
-/// Get a new tiled cell by splitting the pane `wp` as the arguments of new-pane and split-window
-/// say. The error is the text of the message.
+/// Get a new tiled cell by splitting the pane `wp` as the arguments of join-pane say (adapter for
+/// the code that has pointers). The error is the text of the message.
 ///
 /// # Safety
 /// `item` and `args` are valid.
 pub unsafe fn layout_get_tiled_cell(
     item: *mut cmdq_item,
     args: *mut args,
+    w: WindowId,
+    wp: PaneId,
+    flags: spawn_flags,
+) -> Result<LayoutCellId, String> {
+    // SAFETY: the caller gives a valid `item` and `args`.
+    let mut args = unsafe { CommandArgs::new(item, args) };
+    layout_get_tiled_cell_args(&mut args, w, wp, flags)
+}
+
+/// Get a new tiled cell by splitting the pane `wp` as the arguments of new-pane and split-window
+/// say. The error is the text of the message.
+pub fn layout_get_tiled_cell_args(
+    args: &mut dyn LayoutArgs,
     w: WindowId,
     wp: PaneId,
     flags: spawn_flags,
@@ -1035,9 +1072,7 @@ pub unsafe fn layout_get_tiled_cell(
         (false, layout_type::LAYOUT_TOPBOTTOM) => psy,
         (false, _) => psx,
     };
-    // SAFETY: the caller gives a valid `item` and `args`.
-    let mut args = unsafe { CommandArgs::new(item, args) };
-    let size = tiled_size(&mut args, curval)?;
+    let size = tiled_size(args, curval)?;
 
     layout_push_zoom(w, false, flags.intersects(SPAWN_ZOOM));
     layout_split_pane(wp, type_, size, flags).ok_or_else(|| "no space for a new pane".to_string())
@@ -1063,12 +1098,8 @@ pub fn layout_floating_pane(
 /// Get a new floating cell, with the size and the position from the arguments of new-pane. The
 /// error is the text of the message if an argument is not valid. The cell is next to the cell of
 /// `wp` in the layout.
-///
-/// # Safety
-/// `item` and `args` are valid.
-pub unsafe fn layout_get_floating_cell(
-    item: *mut cmdq_item,
-    args: *mut args,
+pub fn layout_get_floating_cell(
+    args: &mut dyn LayoutArgs,
     lines: pane_lines,
     wid: WindowId,
     wpid: PaneId,
@@ -1083,9 +1114,7 @@ pub unsafe fn layout_get_floating_cell(
         let wp_cell = wp_cell.ok_or("no space for a new pane")?;
         fg = layout_split_floating_cell(wid, wp_cell, lines, flags)?;
     } else {
-        // SAFETY: the caller gives a valid `item` and `args`.
-        let mut args = unsafe { CommandArgs::new(item, args) };
-        layout_floating_args_parse(&mut args, lines, wid, &mut fg)?;
+        layout_floating_args_parse(args, lines, wid, &mut fg)?;
     }
 
     layout_push_zoom(
