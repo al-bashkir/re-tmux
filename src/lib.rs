@@ -2538,14 +2538,11 @@ struct cmd_entry {
     exec: CmdExec,
 }
 
-/// What a command runs.
+/// What a command runs. Every command has the one form, a function that gets the command and the
+/// ID of its queue item. It is an enum so that the entries of the commands keep their text.
 #[derive(Copy, Clone)]
 enum CmdExec {
-    /// A function that takes the pointers of the command and of its queue item. Each command has
-    /// this form until it is rewritten.
-    #[expect(dead_code, reason = "no command uses it now")]
-    Raw(unsafe fn(*mut cmd, *mut cmdq_item) -> cmd_retval),
-    /// A function of a rewritten command: it gets the command and the ID of its queue item.
+    /// A function of a command: it gets the command and the ID of its queue item.
     Safe(fn(&cmd, CmdqItemId) -> cmd_retval),
 }
 

@@ -1005,15 +1005,8 @@ fn cmdq_fire_command(id: CmdqItemId) -> cmd_retval {
 
         // log_debug_!("entry_name: {}", PercentS((*entry).name));
 
-        retval = match entry.exec {
-            // SAFETY: the pointer of the command is the one of a command that the list holds (the
-            // list is held until the end of this function), and the pointer of the item is the one
-            // of an item that is in the table.
-            CmdExec::Raw(exec) => unsafe {
-                exec(std::ptr::from_ref(cmd).cast_mut(), cmdq_item_ptr(id))
-            },
-            CmdExec::Safe(exec) => exec(cmd, id),
-        };
+        let CmdExec::Safe(exec) = entry.exec;
+        retval = exec(cmd, id);
         if retval == cmd_retval::CMD_RETURN_ERROR {
             break 'out;
         }
