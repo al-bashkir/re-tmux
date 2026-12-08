@@ -6200,7 +6200,7 @@ pub unsafe fn window_copy_write_line(
                         ctx,
                         &raw const gc,
                         content_sx,
-                        &cstr_to_str(expanded),
+                        cstr_to_str(expanded).as_bytes(),
                         null_mut(),
                         0,
                     );

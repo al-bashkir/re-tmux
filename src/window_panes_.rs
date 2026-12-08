@@ -780,7 +780,7 @@ unsafe fn window_panes_draw_format(
         let expanded = format_single_cstr(null_mut(), format, null_mut(), s, wl, wp);
         if *expanded != 0 {
             screen_write_cursormove(ctx, x as i32, y as i32, 0);
-            format_draw(ctx, gc, sx, &cstr_to_str(expanded), null_mut(), 0);
+            format_draw(ctx, gc, sx, cstr_to_str(expanded).as_bytes(), null_mut(), 0);
         }
         free_(expanded);
     }

@@ -326,13 +326,13 @@ unsafe fn window_switch_draw_row(
                 ctx,
                 &raw const GRID_DEFAULT_CELL,
                 sx,
-                &item.text,
+                item.text.as_bytes(),
                 null_mut(),
                 0,
             ),
             Some(sgc) => {
                 screen_write_clearendofline(ctx, sgc.bg as u32);
-                format_draw(ctx, sgc, sx, &item.text, null_mut(), 0);
+                format_draw(ctx, sgc, sx, item.text.as_bytes(), null_mut(), 0);
             }
         }
 

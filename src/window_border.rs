@@ -45,7 +45,7 @@ unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell)
             ctx.as_mut_ptr(),
             &raw const GRID_DEFAULT_CELL,
             1,
-            &cstr_to_str(expanded),
+            cstr_to_str(expanded).as_bytes(),
             null_mut(),
             0,
         );
@@ -259,7 +259,7 @@ pub unsafe fn window_make_pane_status(
             ctx.as_mut_ptr(),
             &raw mut gc,
             width,
-            &cstr_to_str(expanded),
+            cstr_to_str(expanded).as_bytes(),
             &raw mut ranges,
             0,
         );

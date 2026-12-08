@@ -287,7 +287,7 @@ unsafe fn window_client_draw_info(
                 ctx,
                 &GRID_DEFAULT_CELL,
                 sx,
-                &cstr_to_str(expanded),
+                cstr_to_str(expanded).as_bytes(),
                 null_mut(),
                 0,
             );

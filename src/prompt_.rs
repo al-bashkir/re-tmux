@@ -1604,7 +1604,7 @@ unsafe fn prompt_layout(pr: *mut prompt, ax: u32, aw: u32) -> (prompt_layout, St
             return (pl, expanded, sy);
         }
 
-        pl.label_width = format_width(&expanded).min(aw);
+        pl.label_width = format_width(expanded.as_bytes()).min(aw);
 
         let p = &*pr;
         let pcursor = buffer_width(&p.buffer, p.index);
@@ -1696,7 +1696,14 @@ pub unsafe fn prompt_draw(pr: *mut prompt, pd: &mut prompt_draw_data) {
         if pl.content_width != 0 {
             screen_write_cursormove(ctx, pl.content_x as i32, py as i32, 0);
             if pl.label_width != 0 {
-                format_draw(ctx, &raw const gc, pl.label_width, &expanded, null_mut(), 0);
+                format_draw(
+                    ctx,
+                    &raw const gc,
+                    pl.label_width,
+                    expanded.as_bytes(),
+                    null_mut(),
+                    0,
+                );
             }
 
             screen_write_cursormove(ctx, pl.input_x as i32, py as i32, 0);

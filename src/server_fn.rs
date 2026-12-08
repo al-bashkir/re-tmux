@@ -784,7 +784,14 @@ fn server_draw_exit_format(wp: PaneId, format: &str, sx: u32, sy: u32) {
         screen_write_linefeed(ctx, true, 8);
 
         let expanded = format_single(null_mut(), format, null_mut(), null_mut(), null_mut(), wp);
-        format_draw(ctx, &gc, sx, &cstr_to_str(expanded), null_mut(), 0);
+        format_draw(
+            ctx,
+            &gc,
+            sx,
+            cstr_to_str(expanded).as_bytes(),
+            null_mut(),
+            0,
+        );
         free_(expanded);
 
         screen_write_stop(ctx);

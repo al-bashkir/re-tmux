@@ -4967,8 +4967,7 @@ unsafe fn format_match_fuzzy(pattern: *const u8, text: *const u8, positions: boo
 
     // Bytes that are not UTF-8 are not drawn and have no width.
     let drawn: String = text.utf8_chunks().map(|chunk| chunk.valid()).collect();
-    // SAFETY: format_width only reads the string.
-    let width = unsafe { format_width(&drawn) }.max(1);
+    let width = format_width(drawn.as_bytes()).max(1);
 
     let value = match fuzzy_match(pattern, text, width) {
         None if positions => String::new(),
@@ -6674,7 +6673,11 @@ pub unsafe fn format_replace(
 
             // Truncate the value if needed.
             if limit > 0 {
-                new = format_trim_left(value, limit as u32);
+                new = xstrdup_bytes(&format_trim_left(
+                    CStr::from_ptr(value.cast()).to_bytes(),
+                    limit as u32,
+                ))
+                .as_ptr();
                 value = if !marker.is_null() && strcmp(new, value) != 0 {
                     free_(value);
                     let marked = format_nul!("{}{}", _s(new), _s(marker));
@@ -6692,7 +6695,11 @@ pub unsafe fn format_replace(
                     _s(value),
                 );
             } else if limit < 0 {
-                new = format_trim_right(value, (-limit) as u32);
+                new = xstrdup_bytes(&format_trim_right(
+                    CStr::from_ptr(value.cast()).to_bytes(),
+                    (-limit) as u32,
+                ))
+                .as_ptr();
                 value = if !marker.is_null() && strcmp(new, value) != 0 {
                     free_(value);
                     let marked = format_nul!("{}{}", _s(marker), _s(new));
@@ -6752,7 +6759,7 @@ pub unsafe fn format_replace(
                 format_log1!(es, __func__, "replacing with length: {}", _s(new));
             }
             if modifiers.intersects(format_modifiers::FORMAT_WIDTH) {
-                new = format_nul!("{}", format_width(&cstr_to_str(value)));
+                new = format_nul!("{}", format_width(cstr_to_str(value).as_bytes()));
                 free_(value);
                 value = new;
                 format_log1!(es, __func__, "replacing with width: {}", _s(new));

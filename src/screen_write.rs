@@ -1379,12 +1379,12 @@ pub unsafe fn screen_write_menu(
             screen_write_cursormove(ctx, cx as i32 + 2, (cy + 1 + i as u32) as i32, 0);
             if let Some(stripped) = name.strip_prefix('-') {
                 default_gc.attr |= grid_attr::GRID_ATTR_DIM;
-                format_draw(ctx, &default_gc, width, stripped, null_mut(), 0);
+                format_draw(ctx, &default_gc, width, stripped.as_bytes(), null_mut(), 0);
                 default_gc.attr &= !grid_attr::GRID_ATTR_DIM;
                 continue;
             }
 
-            format_draw(ctx, gc, width, name, null_mut(), 0);
+            format_draw(ctx, gc, width, name.as_bytes(), null_mut(), 0);
         }
 
         screen_write_set_cursor(ctx, cx as i32, cy as i32);
@@ -1453,7 +1453,14 @@ pub unsafe fn screen_write_box(
             screen_write_cursormove(ctx, (cx + 2) as i32, cy as i32, 0);
             // C `u_int`: for a box of less than 4 columns the width wraps to a huge one, and the
             // whole title is drawn (the screen cuts it at its edge).
-            format_draw(ctx, &raw const gc, nx.wrapping_sub(4), title, null_mut(), 0);
+            format_draw(
+                ctx,
+                &raw const gc,
+                nx.wrapping_sub(4),
+                title.as_bytes(),
+                null_mut(),
+                0,
+            );
         }
 
         screen_write_set_cursor(ctx, cx as i32, cy as i32);

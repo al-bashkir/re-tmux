@@ -837,19 +837,29 @@ unsafe fn format_draw_many(w: &mut ScreenWriter, sy: *mut style, ch: u8, n: u32)
     }
 }
 
-/// Draw a format to a screen.
+/// The bytes of a text up to the first NUL (all of them if it has none), with a NUL after them: a
+/// C string. The code that walks a text with a pointer reads the NUL to know the end.
+fn format_c_bytes(bytes: &[u8]) -> Vec<u8> {
+    let end = memchr::memchr(0, bytes).unwrap_or(bytes.len());
+    let mut c = Vec::with_capacity(end + 1);
+    c.extend_from_slice(&bytes[..end]);
+    c.push(0);
+    c
+}
+
+/// Draw a format to a screen. The text ends at the first NUL, as a C string does.
 pub unsafe fn format_draw(
     octx: *mut screen_write_ctx,
     base: *const grid_cell,
     available: c_uint,
-    expanded: &str,
+    expanded: &[u8],
     srs: *mut Vec<style_range>,
     default_colours: c_int,
 ) {
-    let size = expanded.len() as u32;
-    let expanded = CString::new(expanded).unwrap(); // TODO FIXME extra allocation to
-    // avoid rewritting rest of
-    // function now
+    // The text ends at the first NUL, as a C string does.
+    // TODO the copy is only for the NUL that the pointer walk below needs.
+    let expanded = format_c_bytes(expanded);
+    let size = (expanded.len() - 1) as u32;
     let func = "format_draw";
     let mut __func__ = c!("format_draw");
     unsafe {
@@ -1409,12 +1419,13 @@ pub unsafe fn format_draw(
 }
 
 /// Get width, taking #[] into account.
-pub unsafe fn format_width(expanded: &str) -> u32 {
+/// The text ends at the first NUL, as a C string does.
+pub fn format_width(expanded: &[u8]) -> u32 {
+    let expanded = format_c_bytes(expanded);
+    // SAFETY: `expanded` is a C string: the walk stops at its NUL, and it reads a byte ahead only
+    // after a `#` or a lead byte, which are not the NUL, so a read is at the NUL at most.
     unsafe {
-        let expanded = CString::new(expanded).unwrap(); // TODO FIXME extra allocation to
-        // avoid rewritting rest of
-        // function now
-        let mut cp: *const u8 = expanded.as_ptr().cast();
+        let mut cp: *const u8 = expanded.as_ptr();
 
         let mut n: u32 = 0;
         let mut leading_width: u32 = 0;
@@ -1462,9 +1473,14 @@ pub unsafe fn format_width(expanded: &str) -> u32 {
 ///
 /// Note, we copy the whole set of unescaped #s, but only add their escaped size to width.
 /// This is because the `format_draw` function will actually do the escaping when it runs
-pub unsafe fn format_trim_left(expanded: *const u8, limit: u32) -> *mut u8 {
+///
+/// The text ends at the first NUL, as a C string does.
+pub fn format_trim_left(expanded: &[u8], limit: u32) -> Vec<u8> {
+    let expanded = format_c_bytes(expanded);
+    // SAFETY: as for `format_width`: `expanded` is a C string, and the walk stops at its NUL. A
+    // copy of a range is of bytes that the walk read (from `cp` to the `]` that it found).
     unsafe {
-        let mut cp = expanded;
+        let mut cp = expanded.as_ptr();
 
         let mut n: u32 = 0;
         let mut width: u32 = 0;
@@ -1472,8 +1488,7 @@ pub unsafe fn format_trim_left(expanded: *const u8, limit: u32) -> *mut u8 {
 
         let mut ud: utf8_data = zeroed();
 
-        let mut out: *mut u8 = xcalloc(2, strlen(expanded) + 1).as_ptr().cast();
-        let copy = out;
+        let mut out: Vec<u8> = Vec::with_capacity(expanded.len());
 
         while *cp != b'\0' {
             if width >= limit {
@@ -1486,11 +1501,9 @@ pub unsafe fn format_trim_left(expanded: *const u8, limit: u32) -> *mut u8 {
                 }
                 if leading_width != 0 {
                     if n == 1 {
-                        *out = b'#';
-                        out = out.add(1);
+                        out.push(b'#');
                     } else {
-                        libc::memset(out.cast(), b'#' as i32, 2 * leading_width as usize);
-                        out = out.add(2 * leading_width as usize);
+                        out.resize(out.len() + 2 * leading_width as usize, b'#');
                     }
                     width += leading_width;
                 }
@@ -1500,8 +1513,8 @@ pub unsafe fn format_trim_left(expanded: *const u8, limit: u32) -> *mut u8 {
                     if end.is_null() {
                         break;
                     }
-                    libc::memcpy(out.cast(), cp.cast(), end.add(1).offset_from(cp) as usize);
-                    out = out.offset(end.add(1).offset_from(cp));
+                    let len = end.add(1).offset_from(cp) as usize;
+                    out.extend_from_slice(std::slice::from_raw_parts(cp, len));
                     cp = end.add(1);
                 }
             } else if let mut more = utf8_open(&mut ud, *cp)
@@ -1516,8 +1529,7 @@ pub unsafe fn format_trim_left(expanded: *const u8, limit: u32) -> *mut u8 {
                 }
                 if more == utf8_state::UTF8_DONE {
                     if width + ud.width as u32 <= limit {
-                        libc::memcpy(out.cast(), ud.data.as_ptr().cast(), ud.size as usize);
-                        out = out.add(ud.size as usize);
+                        out.extend_from_slice(ud.data.get(..ud.size as usize).unwrap_or_default());
                     }
                     width += ud.width as u32;
                 } else {
@@ -1525,8 +1537,7 @@ pub unsafe fn format_trim_left(expanded: *const u8, limit: u32) -> *mut u8 {
                 }
             } else if *cp > 0x1f && *cp < 0x7f {
                 if width < limit {
-                    *out = *cp;
-                    out = out.add(1);
+                    out.push(*cp);
                 }
                 width += 1;
                 cp = cp.add(1);
@@ -1534,13 +1545,26 @@ pub unsafe fn format_trim_left(expanded: *const u8, limit: u32) -> *mut u8 {
                 cp = cp.add(1);
             }
         }
-        *out = b'\0';
-        copy
+        out
     }
 }
 
 /// Trim on the right, taking #[] into account.
-pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
+///
+/// The text ends at the first NUL, as a C string does.
+pub fn format_trim_right(expanded: &[u8], limit: u32) -> Vec<u8> {
+    let expanded = format_c_bytes(expanded);
+    // The width counts a byte that is not a character as the replacement character (as the
+    // text did when it was made a `str`), but the walk below does not copy such a byte.
+    let text = &expanded[..expanded.len() - 1];
+    let total_width: u32 = format_width(String::from_utf8_lossy(text).as_bytes());
+    if total_width <= limit {
+        return text.to_vec();
+    }
+    let skip: u32 = total_width - limit;
+
+    // SAFETY: as for `format_width`: `expanded` is a C string, and the walk stops at its NUL. A
+    // copy of a range is of bytes that the walk read (from `cp` to the `]` that it found).
     unsafe {
         let mut ud: utf8_data = std::mem::zeroed();
 
@@ -1550,16 +1574,9 @@ pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
         let mut leading_width: u32 = 0;
         let mut copy_width: u32;
 
-        let mut cp = expanded;
+        let mut cp = expanded.as_ptr();
 
-        let total_width: u32 = format_width(&cstr_to_str(expanded));
-        if total_width <= limit {
-            return xstrdup(expanded).as_ptr();
-        }
-        let skip: u32 = total_width - limit;
-
-        let mut out: *mut u8 = xcalloc(2, strlen(expanded) + 1).as_ptr().cast();
-        let copy: *mut u8 = out;
+        let mut out: Vec<u8> = Vec::with_capacity(expanded.len());
         while *cp != b'\0' {
             if *cp == b'#' {
                 let mut end: *const u8 =
@@ -1574,11 +1591,9 @@ pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
                 }
                 if copy_width != 0 {
                     if n == 1 {
-                        *out = b'#';
-                        out = out.add(1);
+                        out.push(b'#');
                     } else {
-                        libc::memset(out.cast(), b'#' as i32, 2 * copy_width as usize);
-                        out = out.add(2 * copy_width as usize);
+                        out.resize(out.len() + 2 * copy_width as usize, b'#');
                     }
                 }
                 width += leading_width;
@@ -1588,8 +1603,8 @@ pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
                     if end.is_null() {
                         break;
                     }
-                    libc::memcpy(out.cast(), cp.cast(), end.add(1).offset_from(cp) as usize);
-                    out = out.offset(end.add(1).offset_from(cp));
+                    let len = end.add(1).offset_from(cp) as usize;
+                    out.extend_from_slice(std::slice::from_raw_parts(cp, len));
                     cp = end.add(1);
                 }
             } else if let mut more = utf8_open(&mut ud, *cp)
@@ -1604,8 +1619,7 @@ pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
                 }
                 if more == utf8_state::UTF8_DONE {
                     if width >= skip {
-                        libc::memcpy(out.cast(), ud.data.as_ptr().cast(), ud.size as usize);
-                        out = out.add(ud.size as usize);
+                        out.extend_from_slice(ud.data.get(..ud.size as usize).unwrap_or_default());
                     }
                     width += ud.width as u32;
                 } else {
@@ -1613,8 +1627,7 @@ pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
                 }
             } else if *cp > 0x1f && *cp < 0x7f {
                 if width >= skip {
-                    *out = *cp;
-                    out = out.add(1);
+                    out.push(*cp);
                 }
                 width += 1;
                 cp = cp.add(1);
@@ -1622,7 +1635,202 @@ pub unsafe fn format_trim_right(expanded: *const u8, limit: u32) -> *mut u8 {
                 cp = cp.add(1);
             }
         }
-        *out = b'\0';
-        copy
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options_::{options_create, options_default};
+
+    fn width(text: &[u8]) -> u32 {
+        format_width(text)
+    }
+    fn left(text: &[u8], limit: u32) -> Vec<u8> {
+        format_trim_left(text, limit)
+    }
+    fn right(text: &[u8], limit: u32) -> Vec<u8> {
+        format_trim_right(text, limit)
+    }
+
+    /// What `format_draw` draws on a line of `sx` cells: the first byte of each cell.
+    fn drawn(text: &[u8], sx: u32, available: u32) -> Vec<u8> {
+        // `format_draw` makes screens, and a new screen reads the global server options.
+        static OPTIONS: std::sync::Once = std::sync::Once::new();
+        OPTIONS.call_once(|| {
+            // SAFETY: nothing else sets the global options in the tests; `options_default` gets
+            // entries of the table, which lives as long as the process.
+            unsafe {
+                GLOBAL_OPTIONS = options_create(null_mut());
+                for oe in &OPTIONS_TABLE {
+                    if oe.scope & OPTIONS_TABLE_SERVER != 0 {
+                        options_default(GLOBAL_OPTIONS, oe);
+                    }
+                }
+            }
+        });
+        // SAFETY: all zero bytes are a valid screen (as in screen_write.rs), and its grid is set
+        // before it is read; the context has no pane, so nothing is written to a terminal.
+        unsafe {
+            let mut s: screen = zeroed();
+            s.grid = Some(grid_create(sx, 1, 0));
+            let mut ctx: screen_write_ctx = zeroed();
+            ctx.s = &raw mut s;
+            format_draw(
+                &raw mut ctx,
+                &GRID_DEFAULT_CELL,
+                available,
+                text,
+                null_mut(),
+                0,
+            );
+            (0..sx)
+                .map(|x| grid_get_cell(&*screen_grid(&raw const s), x, 0).data.data[0])
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_text_is_drawn_to_the_width_that_is_given() {
+        assert_eq!(drawn(b"abc", 6, 6), b"abc   ");
+        assert_eq!(drawn(b"abc", 6, 2), b"ab    ");
+        assert_eq!(drawn(b"#[fg=red]ab#[default]c", 6, 6), b"abc   ");
+        assert_eq!(drawn(b"a##b", 6, 6), b"a#b   ");
+    }
+
+    #[test]
+    fn a_text_is_drawn_to_the_first_nul() {
+        assert_eq!(drawn(b"ab\0cd", 6, 6), b"ab    ");
+        assert_eq!(drawn(b"\0ab", 6, 6), b"      ");
+    }
+
+    #[test]
+    fn a_text_ends_at_the_first_nul() {
+        assert_eq!(width(b"ab\0cd"), 2);
+        assert_eq!(width(b"\0ab"), 0);
+        assert_eq!(left(b"ab\0cd", 5), b"ab");
+        assert_eq!(left(b"ab\0cd", 1), b"a");
+        assert_eq!(right(b"ab\0cd", 5), b"ab");
+        assert_eq!(right(b"ab\0cd", 1), b"b");
+        assert_eq!(right(b"\0ab", 1), b"");
+        assert_eq!(format_c_bytes(b"ab\0cd"), b"ab\0");
+        assert_eq!(format_c_bytes(b""), b"\0");
+    }
+
+    /// (text, width): the values that the C-shaped code gave.
+    const WIDTHS: &[(&[u8], u32)] = &[
+        (b"", 0),
+        (b"abc", 3),
+        (b"#[fg=red]ab#[default]cd", 4),
+        (b"##", 1),
+        (b"###", 2),
+        (b"####", 2),
+        (b"##[x]", 4),
+        (b"###[x]ab", 3),
+        // A style with no end: the width is 0.
+        (b"#[unterminated", 0),
+        (b"a#[fg=red", 0),
+        // A control character has no width. (The width of a character that is not ASCII comes
+        // from the locale, so it is not here.)
+        (b"a\x01b\tc", 3),
+        (b"#", 1),
+        (b"a#", 2),
+        (b"#x", 2),
+        (b"##x###y", 5),
+        (b"a#[b]#[c]d", 2),
+    ];
+
+    /// A text, a limit, and the text after a trim on the left and after a trim on the right.
+    type Trim = (&'static [u8], u32, &'static [u8], &'static [u8]);
+
+    /// The values that the C-shaped code gave, also for the texts that are not UTF-8 and for the
+    /// styles with no end.
+    const TRIMS: &[Trim] = &[
+        (b"", 1, b"", b""),
+        (b"abc", 1, b"a", b"c"),
+        (b"abc", 2, b"ab", b"bc"),
+        (b"abc", 5, b"abc", b"abc"),
+        (
+            b"#[fg=red]ab#[default]cd",
+            1,
+            b"#[fg=red]a",
+            b"#[fg=red]#[default]d",
+        ),
+        (
+            b"#[fg=red]ab#[default]cd",
+            2,
+            b"#[fg=red]ab",
+            b"#[fg=red]#[default]cd",
+        ),
+        (
+            b"#[fg=red]ab#[default]cd",
+            5,
+            b"#[fg=red]ab#[default]cd",
+            b"#[fg=red]ab#[default]cd",
+        ),
+        (b"##", 1, b"##", b"##"),
+        (b"##", 2, b"##", b"##"),
+        (b"###", 1, b"##", b"##"),
+        (b"###", 2, b"####", b"###"),
+        (b"###", 5, b"####", b"###"),
+        (b"####", 1, b"##", b"##"),
+        (b"####", 2, b"####", b"####"),
+        (b"##[x]", 1, b"##", b"]"),
+        (b"##[x]", 2, b"##[", b"x]"),
+        (b"##[x]", 5, b"##[x]", b"##[x]"),
+        (b"###[x]ab", 1, b"###[x]", b"#[x]b"),
+        (b"###[x]ab", 2, b"###[x]a", b"#[x]ab"),
+        (b"###[x]ab", 5, b"###[x]ab", b"###[x]ab"),
+        (b"#[unterminated", 1, b"", b"#[unterminated"),
+        (b"#[unterminated", 5, b"", b"#[unterminated"),
+        (b"a#[fg=red", 1, b"a", b"a#[fg=red"),
+        (b"a#[fg=red", 5, b"a", b"a#[fg=red"),
+        (b"a\x01b\tc", 1, b"a", b"c"),
+        (b"a\x01b\tc", 2, b"ab", b"bc"),
+        (b"a\x01b\tc", 5, b"abc", b"a\x01b\tc"),
+        (b"#", 1, b"#", b"#"),
+        (b"a#", 1, b"a", b"#"),
+        (b"a#", 2, b"a#", b"a#"),
+        (b"#x", 1, b"#", b"x"),
+        (b"#x", 5, b"#x", b"#x"),
+        (b"##x###y", 1, b"##", b"y"),
+        (b"##x###y", 2, b"##x", b"##y"),
+        (b"##x###y", 5, b"##x####y", b"##x###y"),
+        (b"a#[b]#[c]d", 1, b"a", b"#[b]#[c]d"),
+        (b"a#[b]#[c]d", 2, b"a#[b]#[c]d", b"a#[b]#[c]d"),
+        // Not UTF-8: a byte that is not a character is skipped, and a character that is cut
+        // off is dropped.
+        (b"\xc3(\xe6\xbc", 1, b"(", b"\xc3(\xe6\xbc"),
+        (b"\xc3(\xe6\xbc", 5, b"(", b"\xc3(\xe6\xbc"),
+        (b"ab\xc3", 1, b"a", b"b"),
+        (b"ab\xc3", 2, b"ab", b"ab\xc3"),
+        (b"\xff\xfeab", 1, b"a", b"b"),
+        (b"\xff\xfeab", 2, b"ab", b"\xff\xfeab"),
+    ];
+
+    #[test]
+    fn the_width_of_a_text_is_what_the_c_code_gave() {
+        for &(text, want) in WIDTHS {
+            assert_eq!(width(text), want, "{}", text.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn a_text_is_trimmed_as_the_c_code_did() {
+        for &(text, limit, want_left, want_right) in TRIMS {
+            assert_eq!(
+                left(text, limit),
+                want_left,
+                "left {} {limit}",
+                text.escape_ascii()
+            );
+            assert_eq!(
+                right(text, limit),
+                want_right,
+                "right {} {limit}",
+                text.escape_ascii()
+            );
+        }
     }
 }

@@ -282,7 +282,14 @@ pub unsafe fn status_draw_line(
         screen_write_cursormove(ctx, 0, line as i32, 0);
 
         let mut ranges = Vec::new();
-        format_draw(ctx, base, width, &cstr_to_str(expanded), &raw mut ranges, 0);
+        format_draw(
+            ctx,
+            base,
+            width,
+            cstr_to_str(expanded).as_bytes(),
+            &raw mut ranges,
+            0,
+        );
         style_ranges_set(&mut entry.ranges, ranges);
 
         free_(entry.expanded);
@@ -638,7 +645,7 @@ pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
             &raw mut ctx,
             &raw const gc,
             aw,
-            &cstr_to_str(expanded),
+            cstr_to_str(expanded).as_bytes(),
             null_mut(),
             0,
         );

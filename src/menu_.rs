@@ -139,18 +139,17 @@ pub unsafe fn menu_add_item(
         } else {
             c!("")
         };
-        let trimmed = format_trim_right(s0, max_width);
+        let trimmed = format_trim_right(CStr::from_ptr(s0.cast()).to_bytes(), max_width);
         let name: String = if let Some(key) = &key {
             format!(
                 "{}{}#[default] #[align=right]({})",
-                _s(trimmed),
+                _b(&trimmed),
                 _s(suffix),
                 _b(key),
             )
         } else {
-            format!("{}{}", _s(trimmed), _s(suffix))
+            format!("{}{}", _b(&trimmed), _s(suffix))
         };
-        free_(trimmed);
 
         let new_item = (*menu).items.last_mut().unwrap();
 
@@ -171,7 +170,7 @@ pub unsafe fn menu_add_item(
         new_item.command = SyncCharPtr::from_ptr(s1);
         new_item.key = item.as_ref().unwrap().key;
 
-        let mut width = format_width(&new_item.name);
+        let mut width = format_width(new_item.name.as_bytes());
         if new_item.name.starts_with('-') {
             width -= 1;
         }
@@ -185,7 +184,7 @@ pub fn menu_create(title: &str) -> Box<menu> {
     Box::new(menu {
         title: title.to_string(),
         items: Vec::new(),
-        width: unsafe { format_width(title) },
+        width: format_width(title.as_bytes()),
     })
 }
 

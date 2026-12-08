@@ -986,7 +986,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 format_add!(ft, "mode_tree_expanded", "{}", (*mti).expanded as i32);
                 format_add!(ft, "mode_tree_flat", "{}", mtd.line_list[i].flat);
                 let prefix = mode_tree_prefix(ft);
-                let prefix_width = format_width(&prefix).min(w);
+                let prefix_width = format_width(prefix.as_bytes()).min(w);
 
                 let tag = if (*mti).tagged != 0 { "*" } else { "" };
                 // Like "%*s": padded on the left for a positive align, on the right for a
@@ -1014,7 +1014,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                     " ".repeat(pad_right),
                 );
                 let left = w.saturating_sub(prefix_width);
-                let text_width = format_width(&text).min(left);
+                let text_width = format_width(text.as_bytes()).min(left);
                 let width = prefix_width + text_width;
 
                 if (*mti).tagged != 0 {
@@ -1036,7 +1036,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                     &raw mut ctx,
                     prefix_gc,
                     prefix_width,
-                    &prefix,
+                    prefix.as_bytes(),
                     null_mut(),
                     default_colours,
                 );
@@ -1046,7 +1046,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                         &raw mut ctx,
                         line_gc,
                         left,
-                        &text,
+                        text.as_bytes(),
                         null_mut(),
                         default_colours,
                     );
@@ -1058,7 +1058,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                             &raw mut ctx,
                             line_gc,
                             w - width,
-                            &item_text,
+                            item_text.as_bytes(),
                             null_mut(),
                             default_colours,
                         );
@@ -1615,7 +1615,7 @@ unsafe fn mode_tree_draw_help_line(
         screen_write_cursormove(ctx, x as i32, y as i32, 0);
         screen_write_clearcharacter(ctx, w, (*gc).bg as u32);
         screen_write_cursormove(ctx, x as i32, y as i32, 0);
-        format_draw(ctx, gc, w, &cstr_to_str(expanded), null_mut(), 0);
+        format_draw(ctx, gc, w, cstr_to_str(expanded).as_bytes(), null_mut(), 0);
         free_(expanded);
     }
 }

@@ -477,12 +477,11 @@ unsafe fn window_tree_draw_label(
         }
         let orig_label = label;
         let mut label = cstr_to_str(orig_label).into_owned();
-        let mut width = format_width(&label);
+        let mut width = format_width(label.as_bytes());
         if width > sx - 4 {
-            let new_label = format_trim_left(orig_label, sx - 4);
-            label = cstr_to_str(new_label).into_owned();
-            free_(new_label);
-            width = format_width(&label);
+            let new_label = format_trim_left(CStr::from_ptr(orig_label.cast()).to_bytes(), sx - 4);
+            label = String::from_utf8_lossy(&new_label).into_owned();
+            width = format_width(label.as_bytes());
         }
         if width == 0 || width > sx - 4 {
             return;
@@ -502,7 +501,7 @@ unsafe fn window_tree_draw_label(
         screen_write_cursormove(ctx, (px + ox - 1) as i32, (py + oy) as i32, 0);
         screen_write_clearcharacter(ctx, width + 2, (*border_gc).bg as u32);
         screen_write_cursormove(ctx, (px + ox) as i32, (py + oy) as i32, 0);
-        format_draw(ctx, label_gc, width, &label, null_mut(), 0);
+        format_draw(ctx, label_gc, width, label.as_bytes(), null_mut(), 0);
     }
 }
 
@@ -1069,7 +1068,7 @@ unsafe fn window_tree_draw_info(
                     ctx,
                     &GRID_DEFAULT_CELL,
                     sx,
-                    &cstr_to_str(expanded),
+                    cstr_to_str(expanded).as_bytes(),
                     null_mut(),
                     0,
                 );
