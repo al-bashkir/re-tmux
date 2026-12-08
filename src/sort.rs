@@ -15,6 +15,9 @@
 //! Sorting of buffers, clients, sessions, windows and panes, shared by the formats, the list
 //! commands and the modes. Each `sort_get_*` function collects the objects, builds a small key
 //! for each one, and sorts the keys; only the key builders read the core structures.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cmp::Ordering;
 use std::rc::Rc;
 

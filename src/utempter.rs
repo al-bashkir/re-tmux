@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use core::ffi::{c_char, c_int};
 unsafe extern "C" {
     pub unsafe fn utempter_add_record(master_fd: c_int, hostname: *const c_char) -> c_int;

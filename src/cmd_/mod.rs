@@ -11,6 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+// Not `forbid`: this file is the parent of every command file, and a `forbid` here would reach
+// the files that keep adapters with `unsafe`.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::rc::Rc;
 
 use crate::options_::*;
@@ -1113,6 +1118,8 @@ mod test {
     // <https://github.com/richardscollin/tmux-rs/issues/50>
     #[test]
     fn test_template_replace() {
+        // SAFETY: the template is a C string, and `out` is the buffer that the function gives:
+        // a NUL-terminated string that is freed once, at the end.
         unsafe {
             let out = cmd_template_replace(c"%1".as_ptr().cast(), Some("resize-pane -D 3"), 1);
 
