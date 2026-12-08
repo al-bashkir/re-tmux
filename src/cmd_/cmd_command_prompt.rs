@@ -168,7 +168,7 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if let Some(type_) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
         cdata.prompt_type = prompt_type(&_b(type_).to_string());
         if cdata.prompt_type == prompt_type::PROMPT_TYPE_INVALID {
-            cmdq_error_id!(item, "unknown type: {}", _b(type_));
+            cmdq_error_bytes_id(item, &[b"unknown type: ", type_].concat());
             cmd_command_prompt_free_data(&cdata);
             return cmd_retval::CMD_RETURN_ERROR;
         }
