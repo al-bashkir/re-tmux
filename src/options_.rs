@@ -837,8 +837,9 @@ pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut O
 }
 
 /// Set the item of an array option from the bytes of a value (no value removes the item). A string
-/// keeps the bytes as they are, also with `append`. A command is parsed from the value with the
-/// bytes that are not valid UTF-8 replaced, and a colour is read from it the same way.
+/// keeps the bytes as they are, also with `append`, and so does a command that is parsed from the
+/// value. A colour is read from the value with the bytes that are not valid UTF-8 replaced (no
+/// colour has such a byte).
 ///
 /// # Safety
 /// `o` points to a valid entry.
@@ -867,8 +868,7 @@ pub unsafe fn options_array_set_bytes(
         };
 
         if OPTIONS_IS_COMMAND(o) {
-            let text = String::from_utf8_lossy(value);
-            let cmdlist = match cmd_parse_bytes(text.as_bytes(), None) {
+            let cmdlist = match cmd_parse_bytes(value, None) {
                 Err(error) => return Err(CString::new(until_nul(&error)).unwrap_or_default()),
                 Ok(cmdlist) => cmdlist,
             };
@@ -1928,14 +1928,8 @@ pub fn options_from_string_bytes(
         }
 
         (options_table_type::OPTIONS_TABLE_COMMAND, _, Some(value)) => {
-            let text = String::from_utf8_lossy(value);
-            match cmd_parse_bytes(text.as_bytes(), None) {
-                Err(error) => {
-                    // C tmux has the text as a string: a lossy text is as it was.
-                    Err(String::from_utf8_lossy(until_nul(&error))
-                        .into_owned()
-                        .into_bytes())
-                }
+            match cmd_parse_bytes(value, None) {
+                Err(error) => Err(until_nul(&error).to_vec()),
                 Ok(cmdlist) => {
                     oo.set_command(name, cmdlist);
                     Ok(())

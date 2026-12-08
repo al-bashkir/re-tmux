@@ -167,9 +167,8 @@ unsafe fn hooks_parse(
 ) -> Result<*mut cmd_list, *mut u8> {
     if !hd.expand {
         // SAFETY: the caller gives a C string.
-        let text = unsafe { cstr_to_str(value) };
-        // SAFETY: the parser only reads the text.
-        return unsafe { cmd_parse_from_string(&text, None) };
+        let text = unsafe { CStr::from_ptr(value.cast()) };
+        return cmd_parse_from_bytes(text.to_bytes(), None);
     }
 
     // SAFETY: the caller gives a valid client, and live objects in the state.
@@ -186,11 +185,9 @@ unsafe fn hooks_parse(
     unsafe { format_free(ft) };
 
     // SAFETY: `expanded` is the C string that the expand made.
-    let text = unsafe { cstr_to_str(expanded) };
-    // SAFETY: the parser only reads the text.
-    let pr = unsafe { cmd_parse_from_string(&text, None) };
-    drop(text);
-    // SAFETY: `expanded` was made by the expand, and the text of it is dropped.
+    let text = unsafe { CStr::from_ptr(expanded.cast()) };
+    let pr = cmd_parse_from_bytes(text.to_bytes(), None);
+    // SAFETY: `expanded` was made by the expand, and the parse made its own copy of the text.
     unsafe { free_(expanded) };
     pr
 }

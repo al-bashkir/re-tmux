@@ -465,7 +465,13 @@ pub unsafe fn cmd_parse_from_file<'a>(
 /// Parse a command string (adapter for the callers that have text and hold raw pointers; see
 /// `cmd_parse_bytes`).
 pub unsafe fn cmd_parse_from_string(s: &str, pi: Option<&cmd_parse_input>) -> cmd_parse_result {
-    cmd_parse_raw_result(cmd_parse_bytes(s.as_bytes(), pi))
+    cmd_parse_from_bytes(s.as_bytes(), pi)
+}
+
+/// Parse a command string, with the bytes that are not valid UTF-8 as they are (adapter for the
+/// callers that hold raw pointers; see `cmd_parse_bytes`).
+pub fn cmd_parse_from_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
+    cmd_parse_raw_result(cmd_parse_bytes(s, pi))
 }
 
 /// Parse a buffer (adapter for the callers that hold raw pointers; see `cmd_parse_buffer`).

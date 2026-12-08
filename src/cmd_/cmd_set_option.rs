@@ -183,13 +183,13 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
     }
 
     if args.count() != 0 {
-        let mut command = String::from_utf8_lossy(cmd_set_option_argument(args, 0)).into_owned();
+        let mut command = cmd_set_option_argument(args, 0).to_vec();
         // SAFETY: as above. The reference ends before the next server call.
         let set = unsafe { &mut *oo };
         if args.has(b'a') && set.is_set(&name) {
-            command = format!("{}{command}", _b(set.string(&name)));
+            command = [set.string(&name), command.as_slice()].concat();
         }
-        set.set_string(&name, false, command.as_bytes());
+        set.set_string(&name, false, &command);
         // SAFETY: no reference to options is live here.
         unsafe { options_push_changes(&name) };
     }
