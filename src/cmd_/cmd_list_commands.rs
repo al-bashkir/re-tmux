@@ -71,10 +71,10 @@ fn cmd_list_commands(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 cmd_list_single_command(entry, &mut ft, template, item);
             }
         }
-        Some(command) => match cmd_find(&command.to_string_lossy()) {
+        Some(command) => match cmd_find(command.to_bytes()) {
             Ok(entry) => cmd_list_single_command(entry, &mut ft, template, item),
             Err(cause) => {
-                cmdq_error_id!(item, "{}", cause);
+                cmdq_error_bytes_id(item, &cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         },

@@ -594,24 +594,26 @@ pub fn cmd_get_alias(name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-pub fn cmd_find(name: &str) -> Result<&'static cmd_entry, String> {
+/// The command that a name stands for (its name, a prefix of it that no other command has, or its
+/// alias), or the text of why there is none. The text has the bytes of the name as they are.
+pub fn cmd_find(name: &[u8]) -> Result<&'static cmd_entry, Vec<u8>> {
     let mut found = None;
     let mut ambiguous: bool = false;
 
     for entry in CMD_TABLE {
-        if entry.alias.is_some_and(|alias| alias == name) {
+        if entry.alias.is_some_and(|alias| alias.as_bytes() == name) {
             ambiguous = false;
             found = Some(entry);
             break;
         }
 
-        if entry.name.starts_with(name) {
+        if entry.name.as_bytes().starts_with(name) {
             if found.is_some() {
                 ambiguous = true;
             }
             found = Some(entry);
 
-            if entry.name == name {
+            if entry.name.as_bytes() == name {
                 break;
             }
         }
@@ -620,19 +622,19 @@ pub fn cmd_find(name: &str) -> Result<&'static cmd_entry, String> {
     if !ambiguous {
         match found {
             Some(value) => {
-                log_debug!("cmd_find: {name} found");
+                log_debug!("cmd_find: {} found", _b(name));
                 Ok(value)
             }
-            None => Err(format!("unknown command: {name}")),
+            None => Err([b"unknown command: ", name].concat()),
         }
     } else {
-        let mut msg = format!("ambiguous command: {name}, could be: ");
+        let mut msg = [b"ambiguous command: ", name, b", could be: "].concat();
 
         // TODO, once https://github.com/rust-lang/rust/issues/79524 is stabilized rewrite
         for entry in CMD_TABLE {
-            if entry.name.starts_with(name) {
-                msg.push_str(entry.name);
-                msg.push_str(", ");
+            if entry.name.as_bytes().starts_with(name) {
+                msg.extend_from_slice(entry.name.as_bytes());
+                msg.extend_from_slice(b", ");
             }
         }
 
@@ -653,7 +655,7 @@ pub fn cmd_parse(
     let Some(name) = values.first().and_then(args_value::as_c_str) else {
         return Err(b"no command".to_vec());
     };
-    let entry = cmd_find(&name.to_string_lossy()).map_err(String::into_bytes)?;
+    let entry = cmd_find(name.to_bytes())?;
 
     let args = match args_parse(&entry.args, values) {
         Ok(args) => args,
