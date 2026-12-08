@@ -15,7 +15,6 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::cmd_::cmd_command_prompt::c_string;
-use crate::compat::queue::tailq_foreach;
 use crate::options_::{
     options_find_choice, options_get, options_get_number___, options_get_string_,
     options_table_entry,
@@ -161,14 +160,16 @@ fn place_view(tc: ClientId, target: &cmd_find_state) -> Option<PlaceView> {
             let Some(entry) = (*c).status.entries.get_mut(line as usize) else {
                 break;
             };
-            let found = tailq_foreach(&raw mut entry.ranges)
-                .map(std::ptr::NonNull::as_ptr)
-                .find(|&sr| {
-                    (*sr).type_ == style_range_type::STYLE_RANGE_WINDOW
-                        && (*sr).argument == wl_idx as u32
+            let found = entry
+                .ranges
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|sr| {
+                    sr.type_ == style_range_type::STYLE_RANGE_WINDOW && sr.argument == wl_idx as u32
                 });
             if let Some(sr) = found {
-                window_range = Some((line, (*sr).start));
+                window_range = Some((line, sr.start));
                 break;
             }
         }

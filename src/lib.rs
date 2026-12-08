@@ -1059,9 +1059,7 @@ enum style_range_type {
     STYLE_RANGE_CONTROL,
 }
 
-impl_tailq_entry!(style_range, entry, tailq_entry<style_range>);
-// #[derive(crate::compat::TailQEntry)]
-#[repr(C)]
+#[derive(Copy, Clone)]
 struct style_range {
     type_: style_range_type,
     argument: u32,
@@ -1069,11 +1067,10 @@ struct style_range {
     start: u32,
     /// not included
     end: u32,
-
-    // #[entry]
-    entry: tailq_entry<style_range>,
 }
-type style_ranges = tailq_head<style_range>;
+/// The ranges of a line, in the order of the text. All zero bytes is the empty list: the memory
+/// of a client is zeroed, and a `Vec` of zero bytes is not valid.
+type style_ranges = Option<Box<[style_range]>>;
 
 /// Ranges connected with a status line.
 #[repr(C)]

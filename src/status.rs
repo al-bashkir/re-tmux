@@ -164,15 +164,10 @@ pub unsafe fn status_prompt_line_at(c: *mut client) -> u32 {
 }
 
 /// Get window at window list position.
-pub unsafe fn status_get_range(c: *mut client, x: u32, y: u32) -> *mut style_range {
-    unsafe {
-        let sl = &raw mut (*c).status;
-
-        if y >= (*sl).entries.len() as u32 {
-            return null_mut();
-        }
-        style_ranges_get_range(&raw mut (*sl).entries[y as usize].ranges, x)
-    }
+pub unsafe fn status_get_range(c: *mut client, x: u32, y: u32) -> Option<style_range> {
+    // SAFETY: the caller gives a valid client.
+    let sl = unsafe { &(*c).status };
+    style_ranges_get_range(&sl.entries.get(y as usize)?.ranges, x)
 }
 
 /// Save old status line.
@@ -207,10 +202,6 @@ pub unsafe fn status_init(c: *mut client) {
     unsafe {
         let sl = &raw mut (*c).status;
 
-        for i in 0..(*sl).entries.len() {
-            style_ranges_init(&raw mut (*sl).entries[i].ranges);
-        }
-
         screen_init(&raw mut (*sl).screen, (*c).tty.sx, 1, 0);
         (*sl).active = &raw mut (*sl).screen;
     }
@@ -222,7 +213,7 @@ pub unsafe fn status_free(c: *mut client) {
         let sl = &raw mut (*c).status;
 
         for i in 0..(*sl).entries.len() {
-            style_ranges_free(&raw mut (*sl).entries[i].ranges);
+            style_ranges_free(&mut (*sl).entries[i].ranges);
             free_((*sl).entries[i].expanded);
         }
 
@@ -290,15 +281,9 @@ pub unsafe fn status_draw_line(
         }
         screen_write_cursormove(ctx, 0, line as i32, 0);
 
-        style_ranges_free(&raw mut entry.ranges);
-        format_draw(
-            ctx,
-            base,
-            width,
-            &cstr_to_str(expanded),
-            &raw mut entry.ranges,
-            0,
-        );
+        let mut ranges = Vec::new();
+        format_draw(ctx, base, width, &cstr_to_str(expanded), &raw mut ranges, 0);
+        style_ranges_set(&mut entry.ranges, ranges);
 
         free_(entry.expanded);
         entry.expanded = expanded;

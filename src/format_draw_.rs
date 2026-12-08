@@ -849,7 +849,7 @@ pub unsafe fn format_draw(
     base: *const grid_cell,
     available: c_uint,
     expanded: &str,
-    srs: *mut style_ranges,
+    srs: *mut Vec<style_range>,
     default_colours: c_int,
 ) {
     let size = expanded.len() as u32;
@@ -1324,17 +1324,21 @@ pub unsafe fn format_draw(
 
             // Create ranges to return.
             for fr in tailq_foreach(&mut frs).map(NonNull::as_ptr) {
-                let sr = xcalloc1::<style_range>();
-                sr.type_ = (*fr).type_;
-                sr.argument = (*fr).argument;
+                // The string of the range is a C string of 15 bytes at most, and the rest is zero.
+                let mut string = [0u8; 16];
                 strlcpy(
-                    sr.string.as_mut_ptr(),
+                    string.as_mut_ptr(),
                     (*fr).string.as_ptr(),
                     size_of::<[u8; 16]>(),
                 );
-                sr.start = (*fr).start;
-                sr.end = (*fr).end;
-                tailq_insert_tail(srs, sr);
+                let sr = style_range {
+                    type_: (*fr).type_,
+                    argument: (*fr).argument,
+                    string,
+                    start: (*fr).start,
+                    end: (*fr).end,
+                };
+                (*srs).push(sr);
 
                 match sr.type_ {
                     style_range_type::STYLE_RANGE_NONE => (),

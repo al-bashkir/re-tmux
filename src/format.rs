@@ -1432,19 +1432,18 @@ pub unsafe fn format_cb_mouse_status_range(ft: *mut format_tree) -> format_table
             return format_table_type::None;
         };
 
-        let sr = status_get_range((*ft).c, x, y);
-        if sr.is_null() {
+        let Some(sr) = status_get_range((*ft).c, x, y) else {
             return format_table_type::None;
-        }
+        };
 
-        match (*sr).type_ {
+        match sr.type_ {
             style_range_type::STYLE_RANGE_NONE => format_table_type::None,
             style_range_type::STYLE_RANGE_LEFT => "left".into(),
             style_range_type::STYLE_RANGE_RIGHT => "right".into(),
             style_range_type::STYLE_RANGE_PANE => "pane".into(),
             style_range_type::STYLE_RANGE_WINDOW => "window".into(),
             style_range_type::STYLE_RANGE_SESSION => "session".into(),
-            style_range_type::STYLE_RANGE_USER => format!("{}", _s((*sr).string.as_ptr())).into(),
+            style_range_type::STYLE_RANGE_USER => format!("{}", _s(sr.string.as_ptr())).into(),
             style_range_type::STYLE_RANGE_CONTROL => "control".into(),
         }
     }

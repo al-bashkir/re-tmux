@@ -946,7 +946,6 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
 
         let mut key: key_code;
         let mut tv: libc::timeval = zeroed();
-        let sr: *mut style_range;
 
         let mut type_ = key_code_type::KEYC_TYPE_NOTYPE;
         let mut loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE;
@@ -1085,11 +1084,8 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && (*c).tty.mouse_drag_flag == 0 {
                 (*c).tty.mouse_drag_status = 1;
             }
-            sr = status_get_range(c, x, y - (*m).statusat as u32);
-            if sr.is_null() {
-                loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_DEFAULT;
-            } else {
-                match (*sr).type_ {
+            if let Some(sr) = status_get_range(c, x, y - (*m).statusat as u32) {
+                match sr.type_ {
                     style_range_type::STYLE_RANGE_NONE => return KEYC_UNKNOWN,
                     style_range_type::STYLE_RANGE_LEFT => {
                         log_debug!("mouse range: left");
@@ -1100,17 +1096,17 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_RIGHT;
                     }
                     style_range_type::STYLE_RANGE_PANE => {
-                        fwp = window_pane_find_by_id((*sr).argument);
+                        fwp = window_pane_find_by_id(sr.argument);
                         if fwp.is_null() {
                             return KEYC_UNKNOWN;
                         }
-                        (*m).wp = (*sr).argument as i32;
+                        (*m).wp = sr.argument as i32;
 
                         log_debug!("mouse range: pane %%{}", (*m).wp);
                         loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                     }
                     style_range_type::STYLE_RANGE_WINDOW => {
-                        fwl = winlink_find_by_index(&raw mut (*s).windows, (*sr).argument as i32);
+                        fwl = winlink_find_by_index(&raw mut (*s).windows, sr.argument as i32);
                         if fwl.is_null() {
                             return KEYC_UNKNOWN;
                         }
@@ -1120,11 +1116,11 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                     }
                     style_range_type::STYLE_RANGE_SESSION => {
-                        fs = transmute_ptr(session_find_by_id((*sr).argument));
+                        fs = transmute_ptr(session_find_by_id(sr.argument));
                         if fs.is_null() {
                             return KEYC_UNKNOWN;
                         }
-                        (*m).s = (*sr).argument as i32;
+                        (*m).s = sr.argument as i32;
 
                         log_debug!("mouse range: session ${}", (*m).s);
                         loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
@@ -1134,11 +1130,13 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                     }
                     style_range_type::STYLE_RANGE_CONTROL => {
-                        let n = (*sr).argument; // parsing keeps this < 10
+                        let n = sr.argument; // parsing keeps this < 10
                         log_debug!("mouse range: control {}", n);
                         loc = keyc_mouse_location_control(n);
                     }
                 }
+            } else {
+                loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_DEFAULT;
             }
         }
 
@@ -1258,9 +1256,8 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
                         log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
                     } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
-                        let sr = window_pane_status_get_range(wp, px, py);
-                        if !sr.is_null() {
-                            loc = keyc_mouse_location_control((*sr).argument);
+                        if let Some(sr) = window_pane_status_get_range(wp, px, py) {
+                            loc = keyc_mouse_location_control(sr.argument);
                         }
                         log_debug!("mouse on pane %%{} border", (*wp).id);
                     } else if matches!(

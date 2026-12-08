@@ -2657,10 +2657,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         last_theme: client_theme::THEME_UNKNOWN,
         border_status_line: style_line_entry {
             expanded: null_mut(),
-            ranges: style_ranges {
-                tqh_first: null_mut(),
-                tqh_last: null_mut(),
-            },
+            ranges: None,
         },
         pipe_fd: -1,
         pipe_pid: 0,
@@ -2709,7 +2706,6 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         s.panes.with_mut_any(wp, |p| {
             tailq_init_(&mut p.modes);
             p.screen = &raw mut p.base;
-            tailq_init_(&mut p.border_status_line.ranges);
         })
     });
     Some(wp)
@@ -2915,9 +2911,7 @@ unsafe fn window_pane_free_id(id: PaneId) {
     let expanded = with_state(|s| {
         s.panes.with_mut_any(id, |wp| {
             colour_palette_free(Some(&mut wp.palette));
-            // SAFETY: the list is the list of the pane, and its entries are made by the pane code
-            // with the allocator of the crate.
-            unsafe { style_ranges_free(&raw mut wp.border_status_line.ranges) };
+            style_ranges_free(&mut wp.border_status_line.ranges);
             std::mem::replace(&mut wp.border_status_line.expanded, null_mut())
         })
     });
@@ -5849,32 +5843,28 @@ pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
 /// Get the range at a position of the pane border status line, if there is one there.
 ///
 /// # Safety
-/// `wp` is null, or a live or closed pane. The result points into the list of ranges of the pane
-/// (the format code owns it): it is valid until the next draw of the status line of the pane.
+/// `wp` is null, or a live or closed pane.
 pub unsafe fn window_pane_status_get_range(
     wp: *mut window_pane,
     x: u32,
     y: u32,
-) -> *mut style_range {
+) -> Option<style_range> {
     if wp.is_null() {
-        return null_mut();
+        return None;
     }
     // SAFETY: the caller gives a valid pane, and `wp` is not null here.
     let id = unsafe { pane_id_of(wp) };
     let pane_status = window_pane_get_pane_status_id(id);
-    let Some((xoff, yoff, sy)) = with_state(|st| st.panes.with_any(id, |p| (p.xoff, p.yoff, p.sy)))
-    else {
-        return null_mut();
-    };
+    let (xoff, yoff, sy) = with_state(|st| st.panes.with_any(id, |p| (p.xoff, p.yoff, p.sy)))?;
     let line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
         (yoff as u32).wrapping_sub(1)
     } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
         (yoff as u32).wrapping_add(sy)
     } else {
-        return null_mut();
+        return None;
     };
     if line != y {
-        return null_mut();
+        return None;
     }
 
     // The border formats start 2 off but that isn't reflected in the stored bounds of the
@@ -5883,7 +5873,7 @@ pub unsafe fn window_pane_status_get_range(
     // is the list of the border status line, which the format code fills and clears.
     unsafe {
         style_ranges_get_range(
-            &raw mut (*wp).border_status_line.ranges,
+            &(*wp).border_status_line.ranges,
             x.wrapping_sub(xoff as u32).wrapping_sub(2),
         )
     }

@@ -254,15 +254,16 @@ pub unsafe fn window_make_pane_status(
         gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
 
         screen_write_cursormove(ctx.as_mut_ptr(), 0, 0, 0);
-        style_ranges_free(&raw mut (*sle).ranges);
+        let mut ranges = Vec::new();
         format_draw(
             ctx.as_mut_ptr(),
             &raw mut gc,
             width,
             &cstr_to_str(expanded),
-            &raw mut (*sle).ranges,
+            &raw mut ranges,
             0,
         );
+        style_ranges_set(&mut (*sle).ranges, ranges);
 
         screen_write_stop(ctx.as_mut_ptr());
         format_free(ft);

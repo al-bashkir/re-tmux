@@ -599,36 +599,22 @@ pub unsafe fn style_set_scrollbar_style_from_option(sb_style: *mut style, oo: *m
     }
 }
 
-/// Initialize style ranges.
-pub unsafe fn style_ranges_init(srs: *mut style_ranges) {
-    unsafe {
-        tailq_init(srs);
-    }
+/// Free style ranges.
+pub fn style_ranges_free(srs: &mut style_ranges) {
+    *srs = None;
 }
 
-/// Free style ranges.
-pub unsafe fn style_ranges_free(srs: *mut style_ranges) {
-    unsafe {
-        for sr in tailq_foreach(srs).map(NonNull::as_ptr) {
-            tailq_remove(srs, sr);
-            free_(sr);
-        }
-    }
+/// Set style ranges to the ranges that `format_draw` made.
+pub fn style_ranges_set(srs: &mut style_ranges, ranges: Vec<style_range>) {
+    *srs = Some(ranges.into_boxed_slice());
 }
 
 /// Get range for position from style ranges.
-pub unsafe fn style_ranges_get_range(srs: *mut style_ranges, x: u32) -> *mut style_range {
-    unsafe {
-        if srs.is_null() {
-            return null_mut();
-        }
-        for sr in tailq_foreach(srs).map(NonNull::as_ptr) {
-            if x >= (*sr).start && x < (*sr).end {
-                return sr;
-            }
-        }
-        null_mut()
-    }
+pub fn style_ranges_get_range(srs: &style_ranges, x: u32) -> Option<style_range> {
+    srs.as_deref()?
+        .iter()
+        .find(|sr| x >= sr.start && x < sr.end)
+        .copied()
 }
 
 #[cfg(test)]
