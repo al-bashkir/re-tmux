@@ -1327,16 +1327,6 @@ pub fn cmdq_guard_id(item: CmdqItemId, guard: &CStr, flags: bool) {
     }
 }
 
-/// Print an evbuffer to the client of an item (adapter for the callers that hold an item
-/// pointer).
-///
-/// # Safety
-/// `item` is an item in the table, and `evb` is a valid evbuffer.
-pub unsafe fn cmdq_print_data(item: *mut cmdq_item, evb: *mut evbuffer) {
-    // SAFETY: as the caller says.
-    unsafe { cmdq_print_data_id(cmdq_item_id_of(item), evb) }
-}
-
 /// Print an evbuffer to the client of an item (to its standard output, its control output, or
 /// the view mode of its pane).
 ///

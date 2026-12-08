@@ -681,6 +681,16 @@ pub unsafe fn strerror<'a>(n: c_int) -> std::borrow::Cow<'a, str> {
     unsafe { crate::cstr_to_str(::libc::strerror(n).cast()) }
 }
 
+/// The text of an errno, as `strerror` gives it (the text of `std::io::Error` has the number of
+/// the error after it).
+pub fn strerror_text(n: c_int) -> String {
+    let text = std::io::Error::from_raw_os_error(n).to_string();
+    match text.strip_suffix(&format!(" (os error {n})")) {
+        Some(text) => text.to_owned(),
+        None => text,
+    }
+}
+
 pub unsafe fn ttyname(fd: i32) -> *mut u8 {
     unsafe { ::libc::ttyname(fd).cast() }
 }
@@ -765,6 +775,22 @@ mod errno_tests {
         let fd = unsafe { ::libc::open(c"/nonexistent/retmux".as_ptr(), ::libc::O_RDONLY) };
         assert_eq!(fd, -1);
         assert_eq!(get_errno(), ::libc::ENOENT);
+    }
+
+    #[test]
+    fn the_text_of_an_errno_is_the_one_of_strerror() {
+        for n in [
+            ::libc::ENOENT,
+            ::libc::EACCES,
+            ::libc::EISDIR,
+            ::libc::EIO,
+            9999,
+        ] {
+            // SAFETY: strerror gives a string that is valid until the next call.
+            let text = unsafe { strerror(n) };
+            assert_eq!(strerror_text(n), text);
+        }
+        assert_eq!(strerror_text(::libc::ENOENT), "No such file or directory");
     }
 }
 

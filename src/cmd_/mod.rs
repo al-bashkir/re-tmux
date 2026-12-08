@@ -551,10 +551,6 @@ pub unsafe fn cmd_stringify_argv(argc: c_int, argv: *mut *mut u8) -> String {
     String::from_utf8_lossy(&argv_stringify(&argv)).into_owned()
 }
 
-pub unsafe fn cmd_get_entry(cmd: *const cmd) -> &'static cmd_entry {
-    unsafe { (*cmd).entry }
-}
-
 pub unsafe fn cmd_get_args(cmd: *mut cmd) -> *mut args {
     // SAFETY: the caller gives a valid command; `args` is a field of it.
     unsafe { &raw mut (*cmd).args }

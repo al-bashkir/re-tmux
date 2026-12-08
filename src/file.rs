@@ -724,33 +724,6 @@ unsafe fn file_id_of(cf: *const client_file) -> FileId {
     }
 }
 
-/// Write a file (adapter for the old callers that have C strings and a callback with a data
-/// pointer).
-///
-/// # Safety
-/// `c` is null or points to a live or closed client, `path` is a NUL-terminated string, `bdata`
-/// is valid for `bsize` bytes, and `cb` is valid to call with `cbdata` until the file ends.
-pub unsafe fn file_write(
-    c: *mut client,
-    path: *const u8,
-    flags: c_int,
-    bdata: *const c_void,
-    bsize: usize,
-    cb: client_file_cb,
-    cbdata: *mut c_void,
-) {
-    // SAFETY: the caller gives the values that the safe code needs.
-    unsafe {
-        file_write_path(
-            client_owner(c),
-            CStr::from_ptr(path.cast()).to_bytes(),
-            flags,
-            raw_bytes(bdata.cast_mut(), bsize),
-            file_handler_raw(cb, cbdata),
-        );
-    }
-}
-
 /// Read a file (adapter for the old callers that have C strings and a callback with a data
 /// pointer). The result is null if the file is done already.
 ///
