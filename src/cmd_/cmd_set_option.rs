@@ -157,10 +157,7 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
             return cmd_retval::CMD_RETURN_ERROR;
         }
     };
-    // The name of an option is text: a byte that is not UTF-8 in it stays a known gap.
-    let name = String::from_utf8_lossy(&name).into_owned();
-
-    if !name.starts_with('@') {
+    if !is_user_option_name(&name) {
         cmdq_error_id!(item, "monitor hook name must start with @");
         return cmd_retval::CMD_RETURN_ERROR;
     }
