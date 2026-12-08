@@ -674,7 +674,7 @@ pub unsafe fn args_make_commands_now(
         let state = args_make_commands_prepare(self_, item, idx, null_mut(), false, expand);
         let cmdlist = args_make_commands(state, 0, null_mut(), &raw mut error);
         if cmdlist.is_null() {
-            cmdq_error!(item, "{}", _s(error));
+            cmdq_error_bytes(item, CStr::from_ptr(error.cast()).to_bytes());
             free_(error);
         }
         args_make_commands_free(state);

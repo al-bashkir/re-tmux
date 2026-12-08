@@ -246,11 +246,14 @@ pub unsafe extern "C-unwind" fn cmd_run_shell_timer(
 
         let cmdlist = args_make_commands((*cdata).state, 0, null_mut(), &raw mut error);
         if cmdlist.is_null() {
+            let mut text = CStr::from_ptr(error.cast()).to_bytes().to_vec();
             if (*cdata).item.is_null() {
-                *error = (*error).to_ascii_uppercase();
-                status_message_set!(c, -1, 1, false, false, "{}", _s(error));
+                if let Some(first) = text.first_mut() {
+                    first.make_ascii_uppercase();
+                }
+                status_message_set_bytes(c, -1, 1, false, false, &text);
             } else {
-                cmdq_error!((*cdata).item, "{}", _s(error));
+                cmdq_error_bytes((*cdata).item, &text);
             }
             free_(error);
         } else if item.is_null() {
