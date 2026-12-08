@@ -975,18 +975,20 @@ pub fn format_cb_session_stack(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_stack_index`.
-pub unsafe fn format_cb_window_stack_index(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_window_stack_index(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if (*ft).wl_ptr().is_null() {
+        if ft.wl_ptr().is_null() {
             return format_table_type::None;
         }
-        let s = (*(*ft).wl_ptr()).session;
+        let s = (*ft.wl_ptr()).session;
 
         let mut idx: u32 = 0;
         let mut found = false;
         for wl in session_lastw(s).map(NonNull::as_ptr) {
             idx += 1;
-            if wl == (*ft).wl_ptr() {
+            if wl == ft.wl_ptr() {
                 found = true;
                 break;
             }
@@ -1073,10 +1075,12 @@ pub fn format_cb_window_active_clients_list(ft: &format_tree) -> format_table_ty
 }
 
 /// Callback for `window_layout`.
-pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_window_layout(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        let c = (*ft).client_ptr();
-        let w = (*ft).w_ptr();
+        let c = ft.client_ptr();
+        let w = ft.w_ptr();
 
         if w.is_null() {
             return format_table_type::None;
@@ -1087,10 +1091,12 @@ pub unsafe fn format_cb_window_layout(ft: *mut format_tree) -> format_table_type
 }
 
 /// Callback for `window_visible_layout`.
-pub unsafe fn format_cb_window_visible_layout(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_window_visible_layout(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        let c = (*ft).client_ptr();
-        let w = (*ft).w_ptr();
+        let c = ft.client_ptr();
+        let w = ft.w_ptr();
 
         if w.is_null() {
             return format_table_type::None;
@@ -1272,10 +1278,12 @@ pub fn format_cb_pane_fg(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_flags`.
-pub unsafe fn format_cb_pane_flags(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_pane_flags(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            return window_pane_printable_flags((*ft).wp_ptr()).into();
+        if !ft.wp_ptr().is_null() {
+            return window_pane_printable_flags(ft.wp_ptr()).into();
         }
         format_table_type::None
     }
@@ -1299,9 +1307,11 @@ pub fn format_cb_pane_bg(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `session_group_list`.
-pub unsafe fn format_cb_session_group_list(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_session_group_list(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        let s = (*ft).s_ptr();
+        let s = ft.s_ptr();
         if s.is_null() {
             return format_table_type::None;
         }
@@ -1335,9 +1345,11 @@ pub unsafe fn format_cb_session_group_list(ft: *mut format_tree) -> format_table
 }
 
 /// Callback for `session_group_attached_list`.
-pub unsafe fn format_cb_session_group_attached_list(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_session_group_attached_list(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        let s = (*ft).s_ptr();
+        let s = ft.s_ptr();
         if s.is_null() {
             return format_table_type::None;
         }
@@ -1380,9 +1392,11 @@ pub unsafe fn format_cb_session_group_attached_list(ft: *mut format_tree) -> for
 }
 
 /// Callback for `pane_in_mode`.
-pub unsafe fn format_cb_pane_in_mode(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_pane_in_mode(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        let wp = (*ft).wp_ptr();
+        let wp = ft.wp_ptr();
         if wp.is_null() {
             return format_table_type::None;
         }
@@ -1582,10 +1596,12 @@ pub fn format_cb_buffer_name(ft: &format_tree) -> format_table_type {
         .unwrap_or_default()
 }
 
-pub unsafe fn format_cb_buffer_sample(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_buffer_sample(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).pb_ptr().is_null() {
-            return paste_make_sample((*ft).pb_ptr()).into();
+        if !ft.pb_ptr().is_null() {
+            return paste_make_sample(ft.pb_ptr()).into();
         }
         format_table_type::None
     }
@@ -2310,10 +2326,12 @@ pub fn format_cb_pane_marked_set(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_mode`.
-pub unsafe fn format_cb_pane_mode(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_pane_mode(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).wp_ptr().is_null() {
-            if let Some(name) = window_pane_mode_name((*ft).wp_ptr()) {
+        if !ft.wp_ptr().is_null() {
+            if let Some(name) = window_pane_mode_name(ft.wp_ptr()) {
                 return name.into();
             }
             return format_table_type::None;
@@ -2512,11 +2530,13 @@ pub fn format_cb_pane_y(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `pane_z`.
-pub unsafe fn format_cb_pane_z(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_pane_z(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
         let mut idx = 0;
 
-        if !(*ft).wp_ptr().is_null() && window_pane_zindex((*ft).wp_ptr(), &raw mut idx) == 0 {
+        if !ft.wp_ptr().is_null() && window_pane_zindex(ft.wp_ptr(), &raw mut idx) == 0 {
             return format!("{idx}").into();
         }
         format_table_type::None
@@ -2598,10 +2618,12 @@ pub fn format_cb_session_group(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `session_group_attached`.
-pub unsafe fn format_cb_session_group_attached(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_session_group_attached(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).s_ptr().is_null() {
-            let sg = session_group_contains((*ft).s_ptr());
+        if !ft.s_ptr().is_null() {
+            let sg = session_group_contains(ft.s_ptr());
             if !sg.is_null() {
                 return format!("{}", session_group_attached_count(sg)).into();
             }
@@ -2611,10 +2633,12 @@ pub unsafe fn format_cb_session_group_attached(ft: *mut format_tree) -> format_t
 }
 
 /// Callback for `session_group_many_attached`.
-pub unsafe fn format_cb_session_group_many_attached(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_session_group_many_attached(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).s_ptr().is_null() {
-            let sg = session_group_contains((*ft).s_ptr());
+        if !ft.s_ptr().is_null() {
+            let sg = session_group_contains(ft.s_ptr());
             if !sg.is_null() {
                 if session_group_attached_count(sg) > 1 {
                     return "1".into();
@@ -2627,10 +2651,12 @@ pub unsafe fn format_cb_session_group_many_attached(ft: *mut format_tree) -> for
 }
 
 /// Callback for `session_group_size`.
-pub unsafe fn format_cb_session_group_size(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_session_group_size(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).s_ptr().is_null() {
-            let sg = session_group_contains((*ft).s_ptr());
+        if !ft.s_ptr().is_null() {
+            let sg = session_group_contains(ft.s_ptr());
             if !sg.is_null() {
                 return format!("{}", session_group_count(sg)).into();
             }
@@ -2774,10 +2800,12 @@ pub fn format_cb_window_cell_width(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_end_flag`.
-pub unsafe fn format_cb_window_end_flag(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_window_end_flag(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            if (*ft).wl_ptr() == session_winlink_last((*(*ft).wl_ptr()).session) {
+        if !ft.wl_ptr().is_null() {
+            if ft.wl_ptr() == session_winlink_last((*ft.wl_ptr()).session) {
                 return "1".into();
             }
             return "0".into();
@@ -2787,10 +2815,12 @@ pub unsafe fn format_cb_window_end_flag(ft: *mut format_tree) -> format_table_ty
 }
 
 /// Callback for `window_flags`.
-pub unsafe fn format_cb_window_flags(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_window_flags(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            return window_printable_flags((*ft).wl_ptr(), 1).into();
+        if !ft.wl_ptr().is_null() {
+            return window_printable_flags(ft.wl_ptr(), 1).into();
         }
         format_table_type::None
     }
@@ -2843,12 +2873,14 @@ pub fn format_cb_window_linked(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_linked_sessions`.
-pub unsafe fn format_cb_window_linked_sessions(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_window_linked_sessions(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if (*ft).wl_ptr().is_null() {
+        if ft.wl_ptr().is_null() {
             return format_table_type::None;
         }
-        let w = (*(*ft).wl_ptr()).window;
+        let w = (*ft.wl_ptr()).window;
         let mut n: u32 = 0;
 
         for sg in all_session_groups().map(NonNull::as_ptr) {
@@ -2911,10 +2943,12 @@ pub fn format_cb_window_panes(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_raw_flags`.
-pub unsafe fn format_cb_window_raw_flags(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_window_raw_flags(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            return window_printable_flags((*ft).wl_ptr(), 0).into();
+        if !ft.wl_ptr().is_null() {
+            return window_printable_flags(ft.wl_ptr(), 0).into();
         }
         format_table_type::None
     }
@@ -2928,10 +2962,12 @@ pub fn format_cb_window_silence_flag(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `window_start_flag`.
-pub unsafe fn format_cb_window_start_flag(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_window_start_flag(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if !(*ft).wl_ptr().is_null() {
-            if (*ft).wl_ptr() == session_winlink_first((*(*ft).wl_ptr()).session) {
+        if !ft.wl_ptr().is_null() {
+            if ft.wl_ptr() == session_winlink_first((*ft.wl_ptr()).session) {
                 return "1".into();
             }
             return "0".into();
@@ -2985,9 +3021,11 @@ pub fn format_cb_wrap_flag(ft: &format_tree) -> format_table_type {
 }
 
 /// Callback for `buffer_created`.
-pub unsafe fn format_cb_buffer_created(ft: *mut format_tree) -> format_table_type {
+pub fn format_cb_buffer_created(ft: &format_tree) -> format_table_type {
+    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
+    // old pointer adapter reads them), and nothing in this callback frees an object.
     unsafe {
-        if let Some(pb) = NonNull::new((*ft).pb_ptr()) {
+        if let Some(pb) = NonNull::new(ft.pb_ptr()) {
             format_table_type::Time(timeval {
                 tv_sec: paste_buffer_created(pb),
                 tv_usec: 0,
@@ -3154,14 +3192,6 @@ pub struct format_table_entry {
 }
 
 impl format_table_entry {
-    /// An entry with a raw function.
-    pub const fn new(key: &'static str, cb: format_cb) -> Self {
-        Self {
-            key,
-            cb: FormatCb::Raw(cb),
-        }
-    }
-
     /// An entry with a safe function.
     pub const fn safe(key: &'static str, cb: fn(&format_tree) -> format_table_type) -> Self {
         Self {
@@ -3180,11 +3210,11 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("alternate_saved_x", format_cb_alternate_saved_x),
     format_table_entry::safe("alternate_saved_y", format_cb_alternate_saved_y),
     format_table_entry::safe("bracket_paste_flag", format_cb_bracket_paste_flag),
-    format_table_entry::new("buffer_created", format_cb_buffer_created),
+    format_table_entry::safe("buffer_created", format_cb_buffer_created),
     format_table_entry::safe("buffer_full", format_cb_buffer_full),
     format_table_entry::safe("buffer_mode_format", format_cb_buffer_mode_format),
     format_table_entry::safe("buffer_name", format_cb_buffer_name),
-    format_table_entry::new("buffer_sample", format_cb_buffer_sample),
+    format_table_entry::safe("buffer_sample", format_cb_buffer_sample),
     format_table_entry::safe("buffer_size", format_cb_buffer_size),
     format_table_entry::safe("client_activity", format_cb_client_activity),
     format_table_entry::safe("client_cell_height", format_cb_client_cell_height),
@@ -3272,12 +3302,12 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_dead_status", format_cb_pane_dead_status),
     format_table_entry::safe("pane_dead_time", format_cb_pane_dead_time),
     format_table_entry::safe("pane_fg", format_cb_pane_fg),
-    format_table_entry::new("pane_flags", format_cb_pane_flags),
+    format_table_entry::safe("pane_flags", format_cb_pane_flags),
     format_table_entry::safe("pane_floating_flag", format_cb_pane_floating_flag),
     format_table_entry::safe("pane_format", format_cb_pane_format),
     format_table_entry::safe("pane_height", format_cb_pane_height),
     format_table_entry::safe("pane_id", format_cb_pane_id),
-    format_table_entry::new("pane_in_mode", format_cb_pane_in_mode),
+    format_table_entry::safe("pane_in_mode", format_cb_pane_in_mode),
     format_table_entry::safe("pane_index", format_cb_pane_index),
     format_table_entry::safe("pane_input_off", format_cb_pane_input_off),
     format_table_entry::safe("pane_key_mode", format_cb_pane_key_mode),
@@ -3288,7 +3318,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_marked", format_cb_pane_marked),
     format_table_entry::safe("pane_marked_set", format_cb_pane_marked_set),
     format_table_entry::safe("pane_modal_flag", format_cb_pane_modal_flag),
-    format_table_entry::new("pane_mode", format_cb_pane_mode),
+    format_table_entry::safe("pane_mode", format_cb_pane_mode),
     format_table_entry::safe("pane_output_generation", format_cb_pane_output_generation),
     format_table_entry::safe("pane_path", format_cb_pane_path),
     format_table_entry::safe("pane_pb_progress", format_cb_pane_pb_progress),
@@ -3313,7 +3343,7 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("pane_width", format_cb_pane_width),
     format_table_entry::safe("pane_x", format_cb_pane_x),
     format_table_entry::safe("pane_y", format_cb_pane_y),
-    format_table_entry::new("pane_z", format_cb_pane_z),
+    format_table_entry::safe("pane_z", format_cb_pane_z),
     format_table_entry::safe("pane_zoomed_flag", format_cb_pane_zoomed_flag),
     format_table_entry::safe("pid", format_cb_pid),
     format_table_entry::safe("retmux_version", format_cb_retmux_version),
@@ -3331,17 +3361,17 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("session_created", format_cb_session_created),
     format_table_entry::safe("session_format", format_cb_session_format),
     format_table_entry::safe("session_group", format_cb_session_group),
-    format_table_entry::new("session_group_attached", format_cb_session_group_attached),
-    format_table_entry::new(
+    format_table_entry::safe("session_group_attached", format_cb_session_group_attached),
+    format_table_entry::safe(
         "session_group_attached_list",
         format_cb_session_group_attached_list,
     ),
-    format_table_entry::new("session_group_list", format_cb_session_group_list),
-    format_table_entry::new(
+    format_table_entry::safe("session_group_list", format_cb_session_group_list),
+    format_table_entry::safe(
         "session_group_many_attached",
         format_cb_session_group_many_attached,
     ),
-    format_table_entry::new("session_group_size", format_cb_session_group_size),
+    format_table_entry::safe("session_group_size", format_cb_session_group_size),
     format_table_entry::safe("session_grouped", format_cb_session_grouped),
     format_table_entry::safe("session_id", format_cb_session_id),
     format_table_entry::safe("session_last_attached", format_cb_session_last_attached),
@@ -3381,16 +3411,16 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("window_bigger", format_cb_window_bigger),
     format_table_entry::safe("window_cell_height", format_cb_window_cell_height),
     format_table_entry::safe("window_cell_width", format_cb_window_cell_width),
-    format_table_entry::new("window_end_flag", format_cb_window_end_flag),
-    format_table_entry::new("window_flags", format_cb_window_flags),
+    format_table_entry::safe("window_end_flag", format_cb_window_end_flag),
+    format_table_entry::safe("window_flags", format_cb_window_flags),
     format_table_entry::safe("window_format", format_cb_window_format),
     format_table_entry::safe("window_height", format_cb_window_height),
     format_table_entry::safe("window_id", format_cb_window_id),
     format_table_entry::safe("window_index", format_cb_window_index),
     format_table_entry::safe("window_last_flag", format_cb_window_last_flag),
-    format_table_entry::new("window_layout", format_cb_window_layout),
+    format_table_entry::safe("window_layout", format_cb_window_layout),
     format_table_entry::safe("window_linked", format_cb_window_linked),
-    format_table_entry::new("window_linked_sessions", format_cb_window_linked_sessions),
+    format_table_entry::safe("window_linked_sessions", format_cb_window_linked_sessions),
     format_table_entry::safe(
         "window_linked_sessions_list",
         format_cb_window_linked_sessions_list,
@@ -3403,11 +3433,11 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("window_offset_x", format_cb_window_offset_x),
     format_table_entry::safe("window_offset_y", format_cb_window_offset_y),
     format_table_entry::safe("window_panes", format_cb_window_panes),
-    format_table_entry::new("window_raw_flags", format_cb_window_raw_flags),
+    format_table_entry::safe("window_raw_flags", format_cb_window_raw_flags),
     format_table_entry::safe("window_silence_flag", format_cb_window_silence_flag),
-    format_table_entry::new("window_stack_index", format_cb_window_stack_index),
-    format_table_entry::new("window_start_flag", format_cb_window_start_flag),
-    format_table_entry::new("window_visible_layout", format_cb_window_visible_layout),
+    format_table_entry::safe("window_stack_index", format_cb_window_stack_index),
+    format_table_entry::safe("window_start_flag", format_cb_window_start_flag),
+    format_table_entry::safe("window_visible_layout", format_cb_window_visible_layout),
     format_table_entry::safe("window_width", format_cb_window_width),
     format_table_entry::safe("window_zoomed_flag", format_cb_window_zoomed_flag),
     format_table_entry::safe("wrap_flag", format_cb_wrap_flag),
