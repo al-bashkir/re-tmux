@@ -905,7 +905,7 @@ pub unsafe fn options_array_set_bytes(
         {
             let number = colour_fromstring(&String::from_utf8_lossy(value));
             if number == -1 {
-                return Err(options_error(format!("bad colour: {}", _b(value))));
+                return Err(options_value_error("bad colour: ", until_nul(value)));
             }
             let mut a = options_array_item(o, key);
             if a.is_null() {
@@ -2551,6 +2551,11 @@ mod tests {
             assert_eq!((*o).to_bytes(None, 0), b"zy");
             let err = options_array_set_bytes(o, "", Some(b"v"), false).unwrap_err();
             assert_eq!(err.to_bytes(), b"bad array key: ");
+
+            // The error for a colour of an array has the bytes of the value.
+            let colours = options_empty(oo, options_search("pane-colours").unwrap());
+            let err = options_array_set_bytes(colours, "0", Some(b"x\x80\xe9"), false).unwrap_err();
+            assert_eq!(err.to_bytes(), b"bad colour: x\x80\xe9");
 
             // A list is cut at the separators, and the empty pieces are left out.
             let o = options_empty(oo, options_search("command-alias").unwrap());

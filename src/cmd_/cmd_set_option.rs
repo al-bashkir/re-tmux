@@ -349,9 +349,7 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             cmdq_error_id!(item, "empty value");
             return cmd_retval::CMD_RETURN_ERROR;
         };
-        // The value of an item is text: a byte that is not UTF-8 is lost here.
-        let text = String::from_utf8_lossy(until_nul(value));
-        if let Err(cause) = set.set_array(&name, array_key, text.as_bytes(), append) {
+        if let Err(cause) = set.set_array(&name, array_key, until_nul(value), append) {
             cmdq_error_bytes_id(item, cause.to_bytes());
             return cmd_retval::CMD_RETURN_ERROR;
         }
