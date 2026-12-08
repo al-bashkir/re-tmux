@@ -126,7 +126,10 @@ fn cmd_if_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         data: Rc::clone(&data),
     });
     if job_start(&spec, handler).is_none() {
-        cmdq_error_id!(item, "failed to run command: {}", _b(&shellcmd));
+        cmdq_error_bytes_id(
+            item,
+            &[b"failed to run command: ", shellcmd.as_slice()].concat(),
+        );
         return cmd_retval::CMD_RETURN_ERROR;
     }
 

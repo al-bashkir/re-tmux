@@ -190,7 +190,7 @@ fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         match cmd_run_shell_delay(delay) {
             Some(delay) => d = delay,
             None => {
-                cmdq_error_id!(item, "invalid delay time: {}", _b(delay));
+                cmdq_error_bytes_id(item, &[b"invalid delay time: ", delay].concat());
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
@@ -206,7 +206,7 @@ fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             let mut ft = FormatTree::from_target(item);
             for i in 1..args.count() {
                 let arg = args.string(i).map_or(&b"(null)"[..], CStr::to_bytes);
-                ft.add(&i.to_string(), _b(arg));
+                ft.add_bytes(&i.to_string(), arg);
             }
             cmd = Some(ft.expand(text.to_bytes()));
         }
@@ -301,14 +301,17 @@ fn cmd_run_shell_fire(data: &Rc<RunShell>) {
         if job_start(&spec, handler).is_none() {
             match data.item {
                 None => {
-                    let text = format!("failed to run command: {}", _b(cmd));
+                    let text = [b"failed to run command: ", cmd.as_slice()].concat();
                     let cp = c.map_or(null_mut(), client_ptr_any);
                     // SAFETY: `cp` is null or the pointer of a client entry that data holds a
                     // reference of, so it lives until the data is freed.
-                    unsafe { status_message_set_bytes(cp, -1, 1, false, false, text.as_bytes()) };
+                    unsafe { status_message_set_bytes(cp, -1, 1, false, false, &text) };
                 }
                 Some(item) => {
-                    cmdq_error_id!(item, "failed to run command: {}", _b(cmd));
+                    cmdq_error_bytes_id(
+                        item,
+                        &[b"failed to run command: ", cmd.as_slice()].concat(),
+                    );
                     cmdq_continue_id(item);
                 }
             }
@@ -392,17 +395,25 @@ fn cmd_run_shell_callback(data: &RunShell, job: JobId) {
     if WIFEXITED(status) {
         retcode = WEXITSTATUS(status);
         if retcode != 0 {
-            msg = Some(format!("'{}' returned {}", _b(cmd), retcode));
+            msg = Some([b"'", cmd, b"' returned ", retcode.to_string().as_bytes()].concat());
         }
     } else if WIFSIGNALED(status) {
         retcode = WTERMSIG(status);
-        msg = Some(format!("'{}' terminated by signal {}", _b(cmd), retcode));
+        msg = Some(
+            [
+                b"'",
+                cmd,
+                b"' terminated by signal ",
+                retcode.to_string().as_bytes(),
+            ]
+            .concat(),
+        );
         retcode += 128;
     } else {
         retcode = 0;
     }
     if let Some(msg) = msg {
-        cmd_run_shell_print(data, msg.as_bytes());
+        cmd_run_shell_print(data, &msg);
     }
 
     if let Some(item) = data.item {
