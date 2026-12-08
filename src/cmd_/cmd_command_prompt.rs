@@ -56,7 +56,7 @@ struct cmd_command_prompt_cdata {
     prompt_type: prompt_type,
 
     /// The id of the pane that has the prompt (-P): the pane is looked up when it is used.
-    wp_id: Option<u32>,
+    wp_id: Option<PaneId>,
 
     prompts: Vec<cmd_command_prompt_prompt>,
     current: Cell<usize>,
@@ -83,12 +83,11 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let count = args.count();
     let mut wait = !args.has(b'b');
     let mut space = true;
-    let wp = target.wp.map_or(null_mut(), pane_ptr_any);
+    let wp = target.wp.filter(|&wp| !pane_ptr_any(wp).is_null());
     let pane = args.has(b'P');
 
     if pane {
-        // SAFETY: a pane that the table gave just now is live, and the function reads its prompt.
-        if wp.is_null() || unsafe { window_pane_has_prompt(wp) } {
+        if wp.is_none_or(window_pane_has_prompt_id) {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
     } else if status_prompt_has(tc) {
@@ -112,7 +111,7 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         state: RefCell::new(state),
         flags: prompt_flags::empty(),
         prompt_type: prompt_type::PROMPT_TYPE_COMMAND,
-        wp_id: pane.then(|| target.wp.map_or(0, |wp| wp.0)),
+        wp_id: if pane { wp } else { None },
         prompts: Vec::new(),
         current: Cell::new(0),
         argv: RefCell::new(Vec::new()),
@@ -175,21 +174,19 @@ fn cmd_command_prompt_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cdata.prompts[0].prompt.clone(),
         cdata.prompts[0].input.clone().unwrap_or_default(),
     );
+    let cdata_pane = cdata.wp_id;
     let handler = Rc::new(cdata);
-    if pane {
-        // SAFETY: `wp` is the pointer of a live pane that the table gave above.
-        unsafe {
-            window_pane_set_prompt(
-                wp,
-                Some(tc),
-                Some(target),
-                &prompt,
-                &input,
-                handler,
-                flags,
-                prompt_type,
-            );
-        }
+    if let Some(wp) = cdata_pane {
+        window_pane_set_prompt(
+            wp,
+            Some(tc),
+            Some(target),
+            &prompt,
+            &input,
+            handler,
+            flags,
+            prompt_type,
+        );
     } else {
         status_prompt_set(
             tc,
@@ -223,10 +220,8 @@ impl cmd_command_prompt_cdata {
         let input = prompt.input.as_deref().unwrap_or_default();
         match self.wp_id {
             Some(wp_id) => {
-                let wp = window_pane_find_by_id(wp_id);
-                if !wp.is_null() {
-                    // SAFETY: `wp` is the pointer of a live pane that the table gave just now.
-                    unsafe { window_pane_update_prompt(wp, &prompt.prompt, input) };
+                if !window_pane_find_by_id(wp_id.0).is_null() {
+                    window_pane_update_prompt(wp_id, &prompt.prompt, input);
                 }
             }
             None => {
