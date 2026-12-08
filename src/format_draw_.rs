@@ -275,7 +275,6 @@ unsafe fn format_draw_left(
         let mut width_abs_centre: u32 = (*abs_centre).cx;
         let mut width_list: u32 = (*list).cx;
         let mut width_after: u32 = (*after).cx;
-        let mut ctx: screen_write_ctx = std::mem::zeroed(); // TODO use uninit
 
         // Trim first the centre, then the list, then the right, then after the
         // list, then the left.
@@ -295,9 +294,8 @@ unsafe fn format_draw_left(
 
         // If there is no list left, pass off to the no list function.
         if width_list == 0 {
-            screen_write_start(&raw mut ctx, left);
-            screen_write_fast_copy(&raw mut ctx, after, 0, 0, width_after, 1);
-            screen_write_stop(&raw mut ctx);
+            // `left` and `after` are two screens of `format_draw`, and no one else uses them now.
+            ScreenWriter::start(&mut *left).fast_copy(&mut *after, 0, 0, width_after, 1);
 
             format_draw_none(
                 octx, available, ocx, ocy, left, centre, right, abs_centre, frs,
@@ -414,7 +412,6 @@ unsafe fn format_draw_centre(
         let mut width_list: u32 = (*list).cx;
         let mut width_after: u32 = (*after).cx;
         let mut width_abs_centre: u32 = (*abs_centre).cx;
-        let mut ctx: screen_write_ctx = std::mem::zeroed(); // TODO use uninit
 
         // Trim first the list, then after the list, then the centre, then the
         // right, then the left.
@@ -434,9 +431,8 @@ unsafe fn format_draw_centre(
 
         // If there is no list left, pass off to the no list function.
         if width_list == 0 {
-            screen_write_start(&raw mut ctx, centre);
-            screen_write_fast_copy(&raw mut ctx, after, 0, 0, width_after, 1);
-            screen_write_stop(&raw mut ctx);
+            // `centre` and `after` are two screens of `format_draw`, and no one else uses them now.
+            ScreenWriter::start(&mut *centre).fast_copy(&mut *after, 0, 0, width_after, 1);
 
             format_draw_none(
                 octx, available, ocx, ocy, left, centre, right, abs_centre, frs,
@@ -554,7 +550,6 @@ unsafe fn format_draw_right(
         let mut width_list: u32 = (*list).cx;
         let mut width_after: u32 = (*after).cx;
         let mut width_abs_centre: u32 = (*abs_centre).cx;
-        let mut ctx: screen_write_ctx = std::mem::zeroed(); // TODO use uninit
 
         // Trim first the centre, then the list, then the right, then
         // after the list, then the left.
@@ -574,9 +569,8 @@ unsafe fn format_draw_right(
 
         // If there is no list left, pass off to the no list function.
         if width_list == 0 {
-            screen_write_start(&raw mut ctx, right);
-            screen_write_fast_copy(&raw mut ctx, after, 0, 0, width_after, 1);
-            screen_write_stop(&raw mut ctx);
+            // `right` and `after` are two screens of `format_draw`, and no one else uses them now.
+            ScreenWriter::start(&mut *right).fast_copy(&mut *after, 0, 0, width_after, 1);
 
             format_draw_none(
                 octx, available, ocx, ocy, left, centre, right, abs_centre, frs,
@@ -834,11 +828,11 @@ unsafe fn format_leading_hashes(cp: *const u8, n: *mut u32, width: *mut u32) -> 
 }
 
 /// Draw multiple characters.
-unsafe fn format_draw_many(ctx: *mut screen_write_ctx, sy: *mut style, ch: u8, n: u32) {
+unsafe fn format_draw_many(w: &mut ScreenWriter, sy: *mut style, ch: u8, n: u32) {
     unsafe {
         utf8_set(&mut (*sy).gc.data, ch);
         for _ in 0..n {
-            screen_write_cell(ctx, &raw mut (*sy).gc);
+            w.cell(&(*sy).gc);
         }
     }
 }
@@ -890,7 +884,6 @@ pub unsafe fn format_draw(
         let os: *mut screen = (*octx).s;
         let mut s: [screen; TOTAL] = zeroed();
 
-        let mut ctx: [screen_write_ctx; TOTAL] = zeroed();
         let ocx: u32 = (*os).cx;
         let ocy: u32 = (*os).cy;
         let mut width: [u32; TOTAL] = [0; TOTAL];
@@ -933,12 +926,17 @@ pub unsafe fn format_draw(
         // and right markers.
         for i in 0..TOTAL {
             screen_init(&raw mut s[i], size, 1, 0);
-            screen_write_start(&raw mut ctx[i], &raw mut s[i]);
-            screen_write_clearendofline(&raw mut ctx[i], current_default.bg as u32);
             width[i] = 0;
         }
 
         'out: {
+            // The writers have no pane and no callback: they write to these screens only, and
+            // they keep them borrowed until the stop below (or the end of this block).
+            let mut w: [ScreenWriter; TOTAL] = s.each_mut().map(ScreenWriter::start);
+            for wi in &mut w {
+                wi.clearendofline(current_default.bg as u32);
+            }
+
             // Walk the string and add to the corresponding screens,
             // parsing styles as we go.
             let mut cp: *const u8 = expanded.as_ptr().cast();
@@ -954,18 +952,18 @@ pub unsafe fn format_draw(
                         cp = cp.add(n as usize);
                         n = n.div_ceil(2);
                         width[current as usize] += n;
-                        format_draw_many(&raw mut ctx[current as usize], &raw mut sy, b'#', n);
+                        format_draw_many(&mut w[current as usize], &raw mut sy, b'#', n);
                         continue;
                     }
                     cp = cp.add(if even { n as usize + 1 } else { n as usize - 1 });
                     if sy.ignore != 0 {
                         continue;
                     }
-                    format_draw_many(&raw mut ctx[current as usize], &raw mut sy, b'#', n / 2);
+                    format_draw_many(&mut w[current as usize], &raw mut sy, b'#', n / 2);
                     width[current as usize] += n / 2;
                     if even {
                         utf8_set(&mut *ud, b'[');
-                        screen_write_cell(&raw mut ctx[current as usize], &raw mut sy.gc);
+                        w[current as usize].cell(&sy.gc);
                         width[current as usize] += 1;
                     }
                     continue;
@@ -1000,7 +998,7 @@ pub unsafe fn format_draw(
                     }
 
                     // Draw the cell to the current screen.
-                    screen_write_cell(&raw mut ctx[current as u32 as usize], &raw mut sy.gc);
+                    w[current as usize].cell(&sy.gc);
                     width[current as usize] += (*ud).width as u32;
                     continue;
                 }
@@ -1092,7 +1090,7 @@ pub unsafe fn format_draw(
 
                         // End the focus if started.
                         if focus_start != -1 && focus_end == -1 {
-                            focus_end = s[Current::List as usize].cx as i32;
+                            focus_end = w[Current::List as usize].screen().cx as i32;
                         }
 
                         current = Current::List;
@@ -1103,7 +1101,7 @@ pub unsafe fn format_draw(
                             break;
                         } // not inside the list
                         if focus_start == -1 {
-                            focus_start = s[Current::List as usize].cx as i32;
+                            focus_start = w[Current::List as usize].screen().cx as i32;
                         } /* focus already started */
                     }
                     style_list::STYLE_LIST_OFF => {
@@ -1115,7 +1113,7 @@ pub unsafe fn format_draw(
                                 fr = null_mut();
                             }
                             if focus_start != -1 && focus_end == -1 {
-                                focus_end = s[Current::List as usize].cx as i32;
+                                focus_end = w[Current::List as usize].screen().cx as i32;
                             }
 
                             map[list_align as usize] = Current::After;
@@ -1131,7 +1129,7 @@ pub unsafe fn format_draw(
                         if list_state != 0 {
                             break;
                         } // not inside the list
-                        if s[Current::ListLeft as usize].cx != 0 {
+                        if w[Current::ListLeft as usize].screen().cx != 0 {
                             break;
                         } // already have marker
                         if !fr.is_null() {
@@ -1148,7 +1146,7 @@ pub unsafe fn format_draw(
                     style_list::STYLE_LIST_RIGHT_MARKER => {
                         // note conditions are flipped from original c source because of break
 
-                        if list_state == 0 && s[Current::ListRight as usize].cx == 0 {
+                        if list_state == 0 && w[Current::ListRight as usize].screen().cx == 0 {
                             if !fr.is_null() {
                                 // abort any region
                                 free_(fr);
@@ -1177,8 +1175,8 @@ pub unsafe fn format_draw(
                 // current range and start a new one if needed.
                 if !srs.is_null() {
                     if !fr.is_null() && !format_is_type(&*fr, &sy) {
-                        if s[current as usize].cx != (*fr).start {
-                            (*fr).end = s[current as usize].cx;
+                        if w[current as usize].screen().cx != (*fr).start {
+                            (*fr).end = w[current as usize].screen().cx;
                             tailq_insert_tail(&raw mut frs, fr);
                         } else {
                             free_(fr);
@@ -1189,8 +1187,9 @@ pub unsafe fn format_draw(
                         fr = xcalloc_(1).as_ptr();
                         (*fr).index = current as u32;
 
-                        (*fr).s = &raw mut s[current as usize];
-                        (*fr).start = s[current as usize].cx;
+                        // The address only tells the screens apart (`format_update_ranges`).
+                        (*fr).s = std::ptr::from_ref(w[current as usize].screen()).cast_mut();
+                        (*fr).start = w[current as usize].screen().cx;
 
                         (*fr).type_ = sy.range_type;
                         (*fr).argument = sy.range_argument;
@@ -1206,8 +1205,9 @@ pub unsafe fn format_draw(
             }
             free_(fr);
 
-            for i in 0..TOTAL {
-                screen_write_stop(&raw mut ctx[i]);
+            // The stop of each writer is its drop.
+            for (i, wi) in w.into_iter().enumerate() {
+                drop(wi);
                 log_debug!("{}: width {} is {}", func, NAMES[i], width[i]);
             }
             if focus_start != -1 && focus_end != -1 {

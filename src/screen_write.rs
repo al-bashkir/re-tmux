@@ -33,6 +33,8 @@
 //! pointer.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::marker::PhantomData;
+
 use crate::options_::options_get_number_;
 use crate::*;
 
@@ -763,6 +765,82 @@ pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
     unsafe {
         screen_write_collect_end(ctx);
         screen_write_collect_flush(ctx, 0, "screen_write_stop");
+    }
+}
+
+/// A writer for a screen that is not the screen of a pane: the context has no pane and no
+/// callback, and the writer holds the screen for its whole life (the borrow). The writer stops
+/// the context when it is dropped.
+///
+/// Such a context never reaches a terminal or another object: a write that goes to the terminals
+/// goes through `tty_write`, and that does nothing when the `tty_ctx` has no `set_client_cb`.
+/// `screen_write_initctx` sets that callback only from the callback of the context or from its
+/// pane, and the writer has neither. The functions that the writer calls (`screen_write_start`,
+/// `screen_write_cell`, `screen_write_clearendofline`, `screen_write_fast_copy` and
+/// `screen_write_stop`, with `screen_write_init`, `screen_write_combine`, `screen_write_linefeed`,
+/// `screen_write_set_cursor`, `screen_write_initctx`, `screen_write_visible_ranges`,
+/// `screen_write_collect_add`, `_insert`, `_insert_clear`, `_clear`, `_end`, `_scroll`,
+/// `_flush`, `_flush_scrolled` and `_flush_line`) read or change the pane only behind a check
+/// that `ctx.wp` is not null. They change the screen and its grid, write list, hyperlinks and
+/// images. They read the global option `variation-selector-always-wide` and write to the log.
+pub struct ScreenWriter<'a> {
+    ctx: screen_write_ctx,
+    screen: PhantomData<&'a mut screen>,
+}
+
+impl<'a> ScreenWriter<'a> {
+    /// Start writing to a screen. This panics if the screen has no grid (it is not initialised).
+    pub fn start(s: &'a mut screen) -> Self {
+        // The panic is the one of `screen::grid`: every screen of the callers comes from
+        // `screen_init`.
+        s.grid();
+        // SAFETY: all zero bytes are a valid context (`screen_write_init` sets it to zero bytes
+        // too).
+        let mut ctx: screen_write_ctx = unsafe { zeroed() };
+        // SAFETY: `ctx` is valid for writes, and `s` is a screen with a grid (checked above) that
+        // the writer keeps borrowed until it is dropped, so nothing else changes or frees it.
+        unsafe { screen_write_start(&raw mut ctx, s) };
+        Self {
+            ctx,
+            screen: PhantomData,
+        }
+    }
+
+    /// The screen that the writer writes to.
+    pub fn screen(&self) -> &screen {
+        // SAFETY: `ctx.s` is the screen that the writer borrows for `'a` (set by `start`).
+        unsafe { &*self.ctx.s }
+    }
+
+    /// Write a cell at the cursor.
+    #[inline]
+    pub fn cell(&mut self, gc: &grid_cell) {
+        // SAFETY: the context is one that `start` made: its screen has a grid, and it has no pane
+        // (see the type).
+        unsafe { screen_write_cell(&raw mut self.ctx, gc) };
+    }
+
+    /// Clear from the cursor to the end of the line.
+    #[inline]
+    pub fn clearendofline(&mut self, bg: u32) {
+        // SAFETY: as for `cell`.
+        unsafe { screen_write_clearendofline(&raw mut self.ctx, bg) };
+    }
+
+    /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.
+    #[inline]
+    pub fn fast_copy(&mut self, src: &mut screen, px: u32, py: u32, nx: u32, ny: u32) {
+        src.grid();
+        // SAFETY: as for `cell`. `src` has a grid (checked above), and it is not the screen of
+        // the writer (the writer borrows that one).
+        unsafe { screen_write_fast_copy(&raw mut self.ctx, src, px, py, nx, ny) };
+    }
+}
+
+impl Drop for ScreenWriter<'_> {
+    fn drop(&mut self) {
+        // SAFETY: as for `cell`.
+        unsafe { screen_write_stop(&raw mut self.ctx) };
     }
 }
 
@@ -3808,6 +3886,25 @@ mod tests {
         let mut gc = GRID_DEFAULT_CELL;
         utf8_set(&mut gc.data, ch);
         gc
+    }
+
+    #[test]
+    fn a_writer_writes_cells_and_copies_from_a_screen() {
+        // SAFETY: `line_screen` gives screens with a grid of one line, and `line_text` reads
+        // cells of it.
+        unsafe {
+            let mut s = line_screen(8, b"");
+            let mut src = line_screen(8, b"xyz");
+            {
+                let mut w = ScreenWriter::start(&mut s);
+                w.cell(&byte_cell(b'a'));
+                w.cell(&byte_cell(b'b'));
+                assert_eq!(w.screen().cx, 2);
+                w.fast_copy(&mut src, 0, 0, 3, 1);
+                assert_eq!(w.screen().cx, 2);
+            }
+            assert_eq!(line_text(&s, 6), b"abxyz ");
+        }
     }
 
     #[test]
