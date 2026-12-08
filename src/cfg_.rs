@@ -166,7 +166,11 @@ pub fn load_cfg(
             {
                 return Ok(None);
             }
-            cfg_add_cause_bytes(&[path, b": ", err.to_string().as_bytes()].concat());
+            // The text of strerror, as in C (the text of std adds " (os error N)").
+            let why = err
+                .raw_os_error()
+                .map_or_else(|| err.to_string(), strerror_text);
+            cfg_add_cause_bytes(&[path, b": ", why.as_bytes()].concat());
             return Err(CfgLoadFailed);
         }
     };
