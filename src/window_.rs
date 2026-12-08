@@ -3579,8 +3579,22 @@ fn synchronized_panes(id: PaneId) -> Vec<PaneId> {
         .collect()
 }
 
+/// Does the screen that the pane shows (its base screen, or the screen of its first mode) have
+/// the bracketed paste mode? A pane that is gone has not.
+pub fn window_pane_bracket_paste_id(id: PaneId) -> bool {
+    with_state(|st| {
+        st.panes.with_any(id, |p| {
+            // SAFETY: `screen` of a pane is null, or points to its base screen or to the screen of
+            // its first mode, which live as long as the pane entry does.
+            unsafe { p.screen.as_ref() }
+                .is_some_and(|screen| screen.mode.intersects(mode_flag::MODE_BRACKETPASTE))
+        })
+    })
+    .unwrap_or(false)
+}
+
 /// Write bytes to the pty of a pane. Nothing if the pane is gone.
-fn window_pane_write_id(id: PaneId, buf: &[u8]) {
+pub fn window_pane_write_id(id: PaneId, buf: &[u8]) {
     let Some(event) = with_state(|st| st.panes.with_any(id, |p| p.event)) else {
         return;
     };
@@ -3760,15 +3774,6 @@ pub fn window_pane_exited_id(id: PaneId) -> bool {
         })
     })
     .unwrap_or(true)
-}
-
-/// Has the program in the pane exited? (adapter for the old callers that have a pointer)
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_exited(wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_exited_id(unsafe { pane_id_of(wp) })
 }
 
 /// Search the screen of a pane for a text (a glob pattern `*term*`, or a regular expression if
