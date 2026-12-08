@@ -93,9 +93,7 @@ pub fn start_cfg() {
 
     let files = CFG_FILES.lock().unwrap().clone();
     for file in &files {
-        // A path that is not valid UTF-8 has its bytes replaced (as it always had).
-        let path = file.to_string_lossy();
-        let _ = load_cfg(path.as_bytes(), c, None, None, flags);
+        let _ = load_cfg(file.to_bytes(), c, None, None, flags);
     }
 
     cmdq_append_id(None, cmdq_new_callback("cfg_done", |_| cfg_done()));
