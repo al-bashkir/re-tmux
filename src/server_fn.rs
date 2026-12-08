@@ -203,16 +203,6 @@ pub fn server_status_session_group_id(s: SessionId) {
     }
 }
 
-/// Redraw the status line of the clients of the group of a session (adapter for the old callers
-/// that have a pointer).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn server_status_session_group(s: *mut session) {
-    // SAFETY: the caller gives a valid session.
-    server_status_session_group_id(unsafe { session_id_of(s) });
-}
-
 /// Redraw the clients that show a window as the current window of their session.
 pub fn server_redraw_window_id(w: WindowId) {
     server_set_flags_where(|st, c| client_shows_window(st, c, w), CLIENT_ALLREDRAWFLAGS);
@@ -538,39 +528,6 @@ pub fn server_link_window_id(
     Ok(())
 }
 
-/// Link a window (adapter for the old callers that have pointers). The cause is set for an error.
-///
-/// # Safety
-/// `src` and `dst` point to live sessions, `srcwl` to a live winlink, and `cause` to a pointer
-/// that this function can write.
-pub unsafe fn server_link_window(
-    src: *mut session,
-    srcwl: *mut winlink,
-    dst: *mut session,
-    dstidx: i32,
-    killflag: bool,
-    selectflag: bool,
-    cause: *mut *mut u8,
-) -> i32 {
-    // SAFETY: the caller gives valid sessions and winlink, and a writable cause.
-    unsafe {
-        match server_link_window_id(
-            session_id_of(src),
-            (*srcwl).id,
-            session_id_of(dst),
-            dstidx,
-            killflag,
-            selectflag,
-        ) {
-            Ok(()) => 0,
-            Err(text) => {
-                *cause = xstrdup_bytes(&text).as_ptr();
-                -1
-            }
-        }
-    }
-}
-
 /// Take a winlink out of a session. A session that has only this window is destroyed, with its
 /// group.
 pub fn server_unlink_window_id(s: SessionId, wl: WinlinkId) {
@@ -579,15 +536,6 @@ pub fn server_unlink_window_id(s: SessionId, wl: WinlinkId) {
     } else {
         server_redraw_session_group_id(s);
     }
-}
-
-/// Take a winlink out of a session (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `s` points to a live session, and `wl` to a live winlink.
-pub unsafe fn server_unlink_window(s: *mut session, wl: *mut winlink) {
-    // SAFETY: the caller gives a valid session and winlink.
-    server_unlink_window_id(unsafe { session_id_of(s) }, unsafe { (*wl).id });
 }
 
 /// Close the pty and the pipe of a pane, if it has them: the output of the pane ends here.

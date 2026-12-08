@@ -674,6 +674,28 @@ pub fn window_set_number_option_id(id: WindowId, name: &str, value: i64) {
     });
 }
 
+/// The size of a window in cells (x, y) and in pixels of a cell (x, y), or none if it is gone.
+pub fn window_size_id(id: WindowId) -> Option<(u32, u32, u32, u32)> {
+    with_state(|st| {
+        st.windows
+            .with_any(id, |win| (win.sx, win.sy, win.xpixel, win.ypixel))
+    })
+}
+
+/// Make a window of a size in cells and in pixels of a cell (0 pixels: the default).
+pub fn window_create_id(sx: u32, sy: u32, xpixel: u32, ypixel: u32) -> WindowId {
+    // SAFETY: a new window has no precondition: the pointer is its own.
+    let w = unsafe { window_create(sx, sy, xpixel, ypixel) };
+    // SAFETY: `window_create` gave the pointer of the new window, which is in the table.
+    WindowId(unsafe { (*w).id })
+}
+
+/// Set the name of a window as it is (the name ends at its first NUL byte), with no event and no
+/// check: for the code that makes a window and gives it a name that it has cleaned.
+pub fn window_store_name_id(id: WindowId, name: &[u8]) {
+    with_state(|st| st.windows.with_mut_any(id, |win| win.set_name_bytes(name)));
+}
+
 /// Set the client that used a window last (the size of the window follows it with the option
 /// `window-size latest`). A client that is gone from its table is kept as none.
 pub fn window_set_latest_id(id: WindowId, c: ClientId) {
@@ -905,18 +927,6 @@ impl Counted for WindowId {
     fn remove_ref(self, from: &'static str) {
         window_remove_ref_id(self, from);
     }
-}
-
-/// Add a reference to a window (adapter for the callers that have a window pointer).
-pub unsafe fn window_add_ref(w: *mut window, from: *const u8) {
-    // SAFETY: the caller gives a live or closed window and a C string.
-    unsafe { window_add_ref_id(WindowId((*w).id), _s(from)) };
-}
-
-/// Remove a reference from a window (adapter for the callers that have a window pointer).
-pub unsafe fn window_remove_ref(w: *mut window, from: *const u8) {
-    // SAFETY: the caller gives a live or closed window and a C string.
-    unsafe { window_remove_ref_id(WindowId((*w).id), _s(from)) };
 }
 
 /// The references to a pane, live or closed (0 if the pane is gone).
@@ -1326,6 +1336,10 @@ pub fn window_link_active_id(w: WindowId, wp: Option<PaneId>) {
 ///
 /// # Safety
 /// `w` points to a live or closed window, and `wp` is null or points to a live or closed pane.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the unit tests of the pane lists use it")
+)]
 pub unsafe fn window_link_active(w: *mut window, wp: *mut window_pane) {
     // SAFETY: the caller gives a valid window, and a valid pane if it is not null.
     unsafe { window_link_active_id(window_id_of(w), pane_id_opt(wp)) }
@@ -2174,19 +2188,6 @@ pub unsafe fn window_lost_pane(w: *mut window, wp: *mut window_pane) {
 /// A pane is gone from a window: forget it in the links, and choose a new active pane.
 pub fn window_lost_pane_id(w: WindowId, wp: PaneId) {
     window_lost_pane_after_remove_id(w, wp, None);
-}
-
-/// `window_lost_pane_after_remove_id` for the old code that has pointers.
-///
-/// # Safety
-/// `w` points to a live window and `wp` to a live pane.
-pub unsafe fn window_lost_pane_after_remove(
-    w: *mut window,
-    wp: *mut window_pane,
-    stale: Option<PaneNeighbours>,
-) {
-    // SAFETY: the caller gives a valid window and pane.
-    unsafe { window_lost_pane_after_remove_id(window_id_of(w), pane_id_of(wp), stale) }
 }
 
 /// `window_lost_pane_id` for a pane that already left the list of panes of its window. `stale` is
@@ -4976,6 +4977,10 @@ pub fn winlink_shuffle_up_id(s: SessionId, wl: Option<WinlinkId>, before: bool) 
 ///
 /// # Safety
 /// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the unit tests of the winlinks use it")
+)]
 pub unsafe fn winlink_shuffle_up(s: *mut session, wl: *mut winlink, before: bool) -> i32 {
     // SAFETY: the caller gives a valid session, and a valid winlink if `wl` is not null.
     let (s, wl) = unsafe { (SessionId((*s).id), (!wl.is_null()).then(|| (*wl).id)) };
@@ -5672,16 +5677,6 @@ pub fn window_get_pane_lines_id(w: WindowId) -> pane_lines {
     })
     .flatten()
     .unwrap_or_default()
-}
-
-/// Get the pane-border-lines setting of a window (adapter for the old callers that have a
-/// pointer).
-///
-/// # Safety
-/// `w` is a live or closed window.
-pub unsafe fn window_get_pane_lines(w: *mut window) -> pane_lines {
-    // SAFETY: the caller gives a valid window.
-    window_get_pane_lines_id(unsafe { window_id_of(w) })
 }
 
 /// Get the pane-border-lines setting of a pane: a floating pane has its own.

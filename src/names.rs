@@ -154,6 +154,13 @@ pub unsafe fn default_window_name(w: WindowId) -> String {
     }
 }
 
+/// `default_window_name` for a window in the table (adapter for the commands that have an ID).
+pub fn default_window_name_id(w: WindowId) -> String {
+    // SAFETY: the arguments and the shell of the active pane belong to the pane, which is in the
+    // table, and nothing writes them while this runs.
+    unsafe { default_window_name(w) }
+}
+
 /// The name for a command: the name of the command, or the name of the shell if the command is
 /// empty.
 fn window_name_of_command(cmd: &[u8], shell: &[u8]) -> String {

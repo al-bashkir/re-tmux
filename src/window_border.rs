@@ -60,6 +60,17 @@ unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell)
     }
 }
 
+/// Set the window fill cells of a window by ID (nothing if the window is gone).
+pub fn window_set_fill_cells_id(w: WindowId) {
+    let wp = window_ptr(w);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: the table gave the pointer of a live window just now, and nothing removes it while
+    // this call runs.
+    unsafe { window_set_fill_cells(wp) };
+}
+
 /// Set the window fill cells.
 pub unsafe fn window_set_fill_cells(w: *mut window) {
     unsafe {
