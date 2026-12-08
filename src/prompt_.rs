@@ -20,6 +20,8 @@
 //! reference to the prompt over a callback and writes to it after a callback only if the prompt
 //! is still in the table (`prompt_is_open`).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::CString;
 use std::rc::Rc;
 
@@ -1463,6 +1465,9 @@ pub fn prompt_get_type(id: PromptId) -> Option<prompt_type> {
 }
 
 /// Redraw character. Return true if can continue redrawing, false otherwise.
+///
+/// # Safety
+/// `ctx` is a valid screen write context.
 unsafe fn prompt_redraw_character(
     ctx: *mut screen_write_ctx,
     offset: u32,
@@ -1471,6 +1476,7 @@ unsafe fn prompt_redraw_character(
     gc: &mut grid_cell,
     ud: &utf8_data,
 ) -> bool {
+    // SAFETY: the caller gives a valid context.
     unsafe {
         if *width < offset {
             *width += u32::from(ud.width);
@@ -1501,6 +1507,9 @@ unsafe fn prompt_redraw_character(
 
 /// Redraw quote indicator '^' if necessary. Return true if can continue redrawing, false
 /// otherwise.
+///
+/// # Safety
+/// `ctx` is a valid screen write context.
 unsafe fn prompt_redraw_quote(
     pr: &prompt,
     pcursor: u32,
@@ -1511,6 +1520,7 @@ unsafe fn prompt_redraw_quote(
     width: &mut u32,
     gc: &mut grid_cell,
 ) -> bool {
+    // SAFETY: the caller gives a valid context, and its screen is valid.
     unsafe {
         if pr.flags.intersects(prompt_flags::PROMPT_QUOTENEXT)
             && pcursor >= offset
@@ -1523,6 +1533,9 @@ unsafe fn prompt_redraw_quote(
 }
 
 /// Draw the stored completion matches.
+///
+/// # Safety
+/// `ctx` is a valid screen write context.
 unsafe fn prompt_draw_complete(
     pr: &prompt,
     ctx: *mut screen_write_ctx,
@@ -1532,6 +1545,7 @@ unsafe fn prompt_draw_complete(
     py: u32,
     base: &grid_cell,
 ) {
+    // SAFETY: the caller gives a valid context.
     unsafe {
         let Some(display) = &pr.complete_display else {
             return;
