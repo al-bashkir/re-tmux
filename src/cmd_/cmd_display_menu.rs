@@ -11,8 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use crate::cmd_::cmd_command_prompt::c_string;
 use crate::compat::queue::tailq_foreach;
-use crate::libc::strtol;
 use crate::options_::{
     options_find_choice, options_get, options_get_number___, options_get_string_,
     options_table_entry,
@@ -33,7 +36,7 @@ pub static CMD_DISPLAY_MENU_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_CLIENT_CFLAG),
-    exec: CmdExec::Raw(cmd_display_menu_exec),
+    exec: CmdExec::Safe(cmd_display_menu_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -46,7 +49,7 @@ pub static CMD_DISPLAY_POPUP_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_CLIENT_CFLAG),
-    exec: CmdExec::Raw(cmd_display_popup_exec),
+    exec: CmdExec::Safe(cmd_display_popup_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -81,635 +84,625 @@ fn cmd_display_menu_args_parse(args: &args, idx: u32) -> args_parse_type {
     type_
 }
 
-unsafe fn cmd_display_menu_get_popup_pos(
-    tc: *mut client,
-    item: *mut cmdq_item,
-    args: *mut args,
-    px: *mut u32,
-    py: *mut u32,
-    w: u32,
-    h: u32,
-) -> i32 {
-    unsafe {
-        let tty = &raw mut (*tc).tty;
-        let target = cmdq_get_target(item);
-        let event = cmdq_get_event(item);
-        let s = (*tc).session;
-        let wl = (*target).wl_ptr();
-        let wp = (*target).wp_ptr();
-        let mut sr = null_mut();
-        let mut line: u32 = 0;
-        let mut ox: u32 = 0;
-        let mut oy: u32 = 0;
-        let mut sx: u32 = 0;
-        let mut sy: u32 = 0;
+/// What the place of a popup or a menu depends on: the client (its screen, the offset of the
+/// window on it and its status line), the window, and the pane of the target. It is read once, so
+/// the code that works out the place has no pointer.
+struct PlaceView {
+    /// The size of the screen of the client.
+    sx: u32,
+    sy: u32,
+    /// The offset and the size of the window on the screen (`tty_window_offset`).
+    ox: u32,
+    oy: u32,
+    osy: u32,
+    /// The line of the screen where the status lines start (`status_at_line`): -1 if there is none.
+    status_at: i32,
+    /// The number of status lines.
+    lines: u32,
+    /// The option `status-position` of the session of the client, or none if the client has no
+    /// session. tmux 3.8 reads a null pointer then: see `position_of`.
+    position: Option<i64>,
+    /// The line and the start of the first range of the window of the target in the status
+    /// lines.
+    window_range: Option<(u32, u32)>,
+    /// The size of the window of the target, and the place of its last menu.
+    win_sx: u32,
+    win_sy: u32,
+    menu_last_px: u32,
+    menu_last_py: u32,
+    /// The place and the size of the pane of the target in the window.
+    wp_xoff: i32,
+    wp_yoff: i32,
+    wp_sx: u32,
+    wp_sy: u32,
+}
 
-        // Work out the position from the -x and -y arguments. This is the
-        // bottom-left position.
-
-        // If the popup is too big, stop now.
-        if w > (*tty).sx || h > (*tty).sy {
-            return 0;
-        }
-
-        // Create format with mouse position if any.
-        let ft = format_create_from_target(item);
-        if (*event).m.valid {
-            format_add!(ft, "popup_mouse_x", "{}", (*event).m.x);
-            format_add!(ft, "popup_mouse_y", "{}", (*event).m.y);
-        }
-
-        // Position of the previous menu, for -x/-y L.
-        format_add!(ft, "popup_last_x", "{}", (*(*target).w_ptr()).menu_last_px);
-        format_add!(
-            ft,
-            "popup_last_y",
-            "{}",
-            (*(*target).w_ptr()).menu_last_py.wrapping_add(h)
-        );
-
-        // If there are any status lines, add this window position and the
-        // status line position.
-        let mut top = status_at_line(tc);
-        if top != -1 {
-            let lines = status_line_size(tc);
-            if top == 0 {
-                top = lines as i32;
-            } else {
-                top = 0;
-            }
-            let position = options_get_number___::<i64>(&*(*s).options_ptr(), "status-position");
-
-            for line_ in 0..lines {
-                line = line_;
-                let ranges = &raw mut (*tc).status.entries[line as usize].ranges;
-                sr = tailq_foreach(ranges)
-                    .map(std::ptr::NonNull::as_ptr)
-                    .find(|&sr| {
-                        (*sr).type_ == style_range_type::STYLE_RANGE_WINDOW
-                            && (*sr).argument == (*wl).idx as u32
-                    })
-                    .unwrap_or(null_mut());
-                if !sr.is_null() {
-                    break;
-                }
-            }
-
-            if !sr.is_null() {
-                format_add!(ft, "popup_window_status_line_x", "{}", (*sr).start,);
-                if position == 0 {
-                    format_add!(ft, "popup_window_status_line_y", "{}", line + 1 + h,);
-                } else {
-                    format_add!(
-                        ft,
-                        "popup_window_status_line_y",
-                        "{}",
-                        (*tty).sy - lines + line,
-                    );
-                }
-            }
-
-            if position == 0 {
-                format_add!(ft, "popup_status_line_y", "{}", lines + h,);
-            } else {
-                format_add!(ft, "popup_status_line_y", "{}", (*tty).sy - lines,);
-            }
-        } else {
-            top = 0;
-        }
-
-        // Popup width and height.
-        format_add!(ft, "popup_width", "{w}");
-        format_add!(ft, "popup_height", "{h}");
-
-        // Position so popup is in the centre.
-        let mut n: c_long = ((*tty).sx - 1) as c_long / 2 - w as c_long / 2;
-        if n < 0 {
-            format_add!(ft, "popup_centre_x", "0");
-        } else {
-            format_add!(ft, "popup_centre_x", "{n}");
-        }
-        n = (((*tty).sy - 1) / 2 + h / 2) as i64;
-        if n >= (*tty).sy as i64 {
-            format_add!(ft, "popup_centre_y", "{}", (*tty).sy - h,);
-        } else {
-            format_add!(ft, "popup_centre_y", "{n}");
-        }
-
-        // Position of popup relative to mouse.
-        if (*event).m.valid {
-            n = (*event).m.x as c_long - w as c_long / 2;
-            if n < 0 {
-                format_add!(ft, "popup_mouse_centre_x", "0");
-            } else {
-                format_add!(ft, "popup_mouse_centre_x", "{n}");
-            }
-            // C does these two sums with u_int, so they wrap.
-            n = (*event).m.y.wrapping_sub(h / 2) as i64;
-            if n + h as c_long >= (*tty).sy as i64 {
-                format_add!(ft, "popup_mouse_centre_y", "{}", (*tty).sy - h,);
-            } else {
-                format_add!(ft, "popup_mouse_centre_y", "{n}");
-            }
-            n = (*event).m.y as c_long + h as c_long;
-            if n >= (*tty).sy as c_long {
-                format_add!(ft, "popup_mouse_top", "{}", (*tty).sy - 1,);
-            } else {
-                format_add!(ft, "popup_mouse_top", "{n}");
-            }
-            n = (*event).m.y.wrapping_sub(h) as c_long;
-            if n < 0 {
-                format_add!(ft, "popup_mouse_bottom", "0");
-            } else {
-                format_add!(ft, "popup_mouse_bottom", "{n}");
-            }
-        }
-
-        // Position in pane.
-        tty_window_offset(
-            &raw mut (*tc).tty,
-            &raw mut ox,
-            &raw mut oy,
-            &raw mut sx,
-            &raw mut sy,
-        );
-        n = top as i64 + (*wp).yoff as i64 - oy as i64 + h as i64;
-        if n >= (*tty).sy as i64 {
-            format_add!(ft, "popup_pane_top", "{}", (*tty).sy - h,);
-        } else {
-            format_add!(ft, "popup_pane_top", "{n}");
-        }
-        format_add!(
-            ft,
-            "popup_pane_bottom",
-            "{}",
-            top + (*wp).yoff + (*wp).sy as i32 - oy as i32,
-        );
-        format_add!(
-            ft,
-            "popup_pane_left",
-            "{}",
-            ((*wp).xoff as u32).wrapping_sub(ox),
-        );
-        n = (*wp).xoff as c_long + (*wp).sx as i64 - ox as i64 - w as i64;
-        if n < 0 {
-            format_add!(ft, "popup_pane_right", "0");
-        } else {
-            format_add!(ft, "popup_pane_right", "{n}");
-        }
-
-        // Expand horizontal position.
-        let mut xp = args_get_(args, 'x');
-        if xp.is_null() || streq_(xp, "C") {
-            xp = c!("#{popup_centre_x}");
-        } else if streq_(xp, "R") {
-            xp = c!("#{popup_pane_right}");
-        } else if streq_(xp, "P") {
-            xp = c!("#{popup_pane_left}");
-        } else if streq_(xp, "M") {
-            xp = c!("#{popup_mouse_centre_x}");
-        } else if streq_(xp, "L") {
-            xp = c!("#{popup_last_x}");
-        } else if streq_(xp, "W") {
-            xp = c!("#{popup_window_status_line_x}");
-        }
-        let p = format_expand(ft, xp);
-        n = strtol(p, null_mut(), 10);
-        if n + w as i64 >= (*tty).sx as i64 {
-            n = (*tty).sx as i64 - w as i64;
-        } else if n < 0 {
-            n = 0;
-        }
-        *px = n as u32;
-        log_debug!(
-            "{}: -x: {} = {} = {} (-w {})",
-            "cmd_display_menu_get_popup_pos",
-            _s(xp),
-            _s(p),
-            *px,
-            w,
-        );
-        free_(p);
-
-        // Expand vertical position
-        let mut yp = args_get_(args, 'y');
-        if yp.is_null() || streq_(yp, "C") {
-            yp = c!("#{popup_centre_y}");
-        } else if streq_(yp, "P") {
-            yp = c!("#{popup_pane_bottom}");
-        } else if streq_(yp, "M") {
-            yp = c!("#{popup_mouse_top}");
-        } else if streq_(yp, "L") {
-            yp = c!("#{popup_last_y}");
-        } else if streq_(yp, "S") {
-            yp = c!("#{popup_status_line_y}");
-        } else if streq_(yp, "W") {
-            yp = c!("#{popup_window_status_line_y}");
-        }
-        let p = format_expand(ft, yp);
-        n = strtol(p, null_mut(), 10);
-        if n < h as i64 {
-            n = 0;
-        } else {
-            n -= h as i64;
-        }
-        if n + h as i64 >= (*tty).sy as i64 {
-            n = (*tty).sy as i64 - h as i64;
-        } else if n < 0 {
-            n = 0;
-        }
-        *py = n as u32;
-        log_debug!(
-            "{}: -y: {} = {} = {} (-h {})",
-            "cmd_display_menu_get_popup_pos",
-            _s(yp),
-            _s(p),
-            *py,
-            h,
-        );
-        free_(p);
-
-        format_free(ft);
-        1
+impl PlaceView {
+    /// The option `status-position`. A client with no session has none: tmux 3.8 reads a null
+    /// pointer there and the server stops, and so does this (kept on purpose).
+    fn position_of(&self) -> i64 {
+        self.position.expect(
+            "display-menu or display-popup on a client with no session (tmux 3.8 reads a null pointer here)",
+        )
     }
 }
 
-/// Work out the position of a menu in its window from the -x and -y arguments. The sums are done as
-/// in C: `long` is i64, `u_int` wraps.
-unsafe fn cmd_display_menu_get_menu_pos(
-    tc: *mut client,
-    item: *mut cmdq_item,
-    args: *mut args,
-    px: *mut u32,
-    py: *mut u32,
+/// Read the view for a client and a target. It is none if the client or the target is gone.
+fn place_view(tc: ClientId, target: &cmd_find_state) -> Option<PlaceView> {
+    let (wl_idx, win) = with_state(|st| {
+        let idx = st.winlinks.with_any(target.wl?, |wl| wl.idx)?;
+        let win = st
+            .windows
+            .with_any(target.w?, |w| (w.sx, w.sy, w.menu_last_px, w.menu_last_py))?;
+        Some((idx, win))
+    })?;
+    let (wp_xoff, wp_yoff, wp_sx, wp_sy) = with_state(|st| {
+        st.panes
+            .with_any(target.wp?, |wp| (wp.xoff, wp.yoff, wp.sx, wp.sy))
+    })?;
+
+    let c = client_ptr_any(tc);
+    if c.is_null() {
+        return None;
+    }
+    // SAFETY: `c` is the pointer of a client that the table holds, and nothing here changes a
+    // client or runs other server code. The session of the client is read as it is: it is
+    // checked to be not null. The ranges of a status line are a list that the status code
+    // owns, and the list is only read.
+    unsafe {
+        let s = (*c).session;
+        let (mut ox, mut oy, mut osx, mut osy) = (0, 0, 0, 0);
+        tty_window_offset(&raw mut (*c).tty, &mut ox, &mut oy, &mut osx, &mut osy);
+        let lines = status_line_size(c);
+        let mut window_range = None;
+        for line in 0..lines {
+            let Some(entry) = (*c).status.entries.get_mut(line as usize) else {
+                break;
+            };
+            let found = tailq_foreach(&raw mut entry.ranges)
+                .map(std::ptr::NonNull::as_ptr)
+                .find(|&sr| {
+                    (*sr).type_ == style_range_type::STYLE_RANGE_WINDOW
+                        && (*sr).argument == wl_idx as u32
+                });
+            if let Some(sr) = found {
+                window_range = Some((line, (*sr).start));
+                break;
+            }
+        }
+        Some(PlaceView {
+            sx: (*c).tty.sx,
+            sy: (*c).tty.sy,
+            ox,
+            oy,
+            osy,
+            status_at: status_at_line(c),
+            lines,
+            position: (!s.is_null())
+                .then(|| options_get_number___::<i64>(&*(*s).options_ptr(), "status-position")),
+            window_range,
+            win_sx: win.0,
+            win_sy: win.1,
+            menu_last_px: win.2,
+            menu_last_py: win.3,
+            wp_xoff,
+            wp_yoff,
+            wp_sx,
+            wp_sy,
+        })
+    }
+}
+
+/// The number at the start of a text as `strtol` with base 10 reads it: white space and a sign
+/// first, and then digits up to the first byte that is not one. A text with no number gives 0, and
+/// a number that is too large or too small gives the limit.
+fn strtol10(s: &[u8]) -> i64 {
+    let mut i = 0;
+    while s.get(i).is_some_and(|b| matches!(b, b' ' | b'\t'..=b'\r')) {
+        i += 1;
+    }
+    let negative = match s.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let mut n: i128 = 0;
+    while let Some(digit) = s.get(i).filter(|b| b.is_ascii_digit()) {
+        // Past this the number is out of range whatever follows.
+        if n < 1 << 100 {
+            n = n * 10 + i128::from(digit - b'0');
+        }
+        i += 1;
+    }
+    let n = if negative { -n } else { n };
+    n.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// The template for a horizontal position: the argument of -x, or the format of its letter.
+fn place_x_template(args: &args) -> &[u8] {
+    match args.flag_values(b'x').last().and_then(args_value::as_bytes) {
+        None | Some(b"C") => b"#{popup_centre_x}",
+        Some(b"R") => b"#{popup_pane_right}",
+        Some(b"P") => b"#{popup_pane_left}",
+        Some(b"M") => b"#{popup_mouse_centre_x}",
+        Some(b"L") => b"#{popup_last_x}",
+        Some(b"W") => b"#{popup_window_status_line_x}",
+        Some(other) => other,
+    }
+}
+
+/// The template for a vertical position: the argument of -y, or the format of its letter.
+fn place_y_template(args: &args) -> &[u8] {
+    match args.flag_values(b'y').last().and_then(args_value::as_bytes) {
+        None | Some(b"C") => b"#{popup_centre_y}",
+        Some(b"P") => b"#{popup_pane_bottom}",
+        Some(b"M") => b"#{popup_mouse_top}",
+        Some(b"L") => b"#{popup_last_y}",
+        Some(b"S") => b"#{popup_status_line_y}",
+        Some(b"W") => b"#{popup_window_status_line_y}",
+        Some(other) => other,
+    }
+}
+
+/// The place of a popup of the size `w` by `h` on the screen of the client, from -x and -y (the
+/// bottom-left corner), or none if the popup is too large for the screen. The sums are done as in
+/// C: `long` is i64, and `u_int` wraps.
+fn cmd_display_menu_get_popup_pos(
+    tc: ClientId,
+    item: CmdqItemId,
+    args: &args,
     w: u32,
     h: u32,
-) -> i32 {
-    unsafe {
-        let target = cmdq_get_target(item);
-        let event = cmdq_get_event(item);
-        let s = (*tc).session;
-        let wl = (*target).wl_ptr();
-        let window = (*target).w_ptr();
-        let wp = (*target).wp_ptr();
-        let mut sr = null_mut();
-        let mut ox: u32 = 0;
-        let mut oy: u32 = 0;
-        let mut sx: u32 = 0;
-        let mut sy: u32 = 0;
-        let mut mouse_x: i64 = 0;
-        let mut mouse_y: i64 = 0;
+) -> Option<(u32, u32)> {
+    let target = cmdq_get_target_id(item);
+    let m = cmdq_get_event_id(item).map_or_else(mouse_event::default, |event| event.m);
+    let view = place_view(tc, &target)?;
 
-        let max_x = if (*window).sx > w {
-            ((*window).sx - w) as i64
-        } else {
-            0
-        };
-        let max_y = if (*window).sy > h {
-            ((*window).sy - h) as i64
-        } else {
-            0
-        };
+    // If the popup is too big, stop now.
+    if w > view.sx || h > view.sy {
+        return None;
+    }
 
-        tty_window_offset(
-            &raw mut (*tc).tty,
-            &raw mut ox,
-            &raw mut oy,
-            &raw mut sx,
-            &raw mut sy,
-        );
+    // Create format with mouse position if any.
+    let mut ft = FormatTree::from_target(item);
+    if m.valid {
+        ft.add("popup_mouse_x", m.x);
+        ft.add("popup_mouse_y", m.y);
+    }
 
-        let ft = format_create_from_target(item);
-        if (*event).m.valid {
-            let m = &(*event).m;
-            mouse_x = m.x.wrapping_add(ox) as i64;
-            if m.statusat == 0 {
-                if m.y >= m.statuslines {
-                    mouse_y = m.y.wrapping_sub(m.statuslines).wrapping_add(oy) as i64;
-                } else {
-                    mouse_y = oy as i64;
-                }
-            } else if m.statusat > 0 && m.y >= m.statusat as u32 {
-                mouse_y = oy.wrapping_add(sy).wrapping_sub(1) as i64;
-            } else {
-                mouse_y = m.y.wrapping_add(oy) as i64;
-            }
-            format_add!(ft, "popup_mouse_x", "{mouse_x}");
-            format_add!(ft, "popup_mouse_y", "{mouse_y}");
-        }
+    // Position of the previous menu, for -x/-y L.
+    ft.add("popup_last_x", view.menu_last_px);
+    ft.add("popup_last_y", view.menu_last_py.wrapping_add(h));
 
-        // Position of the previous menu, for -x/-y L.
-        format_add!(ft, "popup_last_x", "{}", (*window).menu_last_px);
-        format_add!(
-            ft,
-            "popup_last_y",
-            "{}",
-            (*window).menu_last_py.wrapping_add(h)
-        );
+    // If there are any status lines, add this window position and the status line position.
+    let mut top = view.status_at;
+    if top != -1 {
+        let lines = view.lines;
+        top = if top == 0 { lines as i32 } else { 0 };
+        let position = view.position_of();
 
-        // If there are any status lines, add this window position and the status line position.
-        let lines = status_line_size(tc);
-        let position = options_get_number___::<i64>(&*(*s).options_ptr(), "status-position");
-        if status_at_line(tc) != -1 && lines != 0 {
-            for line in 0..lines {
-                let ranges = &raw mut (*tc).status.entries[line as usize].ranges;
-                sr = tailq_foreach(ranges)
-                    .map(std::ptr::NonNull::as_ptr)
-                    .find(|&sr| {
-                        (*sr).type_ == style_range_type::STYLE_RANGE_WINDOW
-                            && (*sr).argument == (*wl).idx as u32
-                    })
-                    .unwrap_or(null_mut());
-                if !sr.is_null() {
-                    break;
-                }
-            }
-            if !sr.is_null() {
-                format_add!(
-                    ft,
-                    "popup_window_status_line_x",
-                    "{}",
-                    (*sr).start.wrapping_add(ox)
+        if let Some((line, start)) = view.window_range {
+            ft.add("popup_window_status_line_x", start);
+            if position == 0 {
+                ft.add(
+                    "popup_window_status_line_y",
+                    line.wrapping_add(1).wrapping_add(h),
                 );
-                if position == 0 {
-                    format_add!(ft, "popup_window_status_line_y", "{h}");
-                } else {
-                    format_add!(ft, "popup_window_status_line_y", "{}", (*window).sy);
-                }
+            } else {
+                ft.add(
+                    "popup_window_status_line_y",
+                    view.sy.wrapping_sub(lines).wrapping_add(line),
+                );
             }
+        }
+
+        if position == 0 {
+            ft.add("popup_status_line_y", lines.wrapping_add(h));
+        } else {
+            ft.add("popup_status_line_y", view.sy.wrapping_sub(lines));
+        }
+    } else {
+        top = 0;
+    }
+
+    // Popup width and height.
+    ft.add("popup_width", w);
+    ft.add("popup_height", h);
+
+    // Position so popup is in the centre.
+    let mut n: i64 = i64::from(view.sx.wrapping_sub(1)) / 2 - i64::from(w) / 2;
+    ft.add("popup_centre_x", n.max(0));
+    n = i64::from((view.sy.wrapping_sub(1) / 2).wrapping_add(h / 2));
+    if n >= i64::from(view.sy) {
+        ft.add("popup_centre_y", view.sy.wrapping_sub(h));
+    } else {
+        ft.add("popup_centre_y", n);
+    }
+
+    // Position of popup relative to mouse.
+    if m.valid {
+        n = i64::from(m.x) - i64::from(w) / 2;
+        ft.add("popup_mouse_centre_x", n.max(0));
+        // C does these two sums with u_int, so they wrap.
+        n = i64::from(m.y.wrapping_sub(h / 2));
+        if n + i64::from(h) >= i64::from(view.sy) {
+            ft.add("popup_mouse_centre_y", view.sy.wrapping_sub(h));
+        } else {
+            ft.add("popup_mouse_centre_y", n);
+        }
+        n = i64::from(m.y) + i64::from(h);
+        if n >= i64::from(view.sy) {
+            ft.add("popup_mouse_top", view.sy.wrapping_sub(1));
+        } else {
+            ft.add("popup_mouse_top", n);
+        }
+        n = i64::from(m.y.wrapping_sub(h));
+        ft.add("popup_mouse_bottom", n.max(0));
+    }
+
+    // Position in pane.
+    n = i64::from(top) + i64::from(view.wp_yoff) - i64::from(view.oy) + i64::from(h);
+    if n >= i64::from(view.sy) {
+        ft.add("popup_pane_top", view.sy.wrapping_sub(h));
+    } else {
+        ft.add("popup_pane_top", n);
+    }
+    ft.add(
+        "popup_pane_bottom",
+        top.wrapping_add(view.wp_yoff)
+            .wrapping_add(view.wp_sy as i32)
+            .wrapping_sub(view.oy as i32),
+    );
+    ft.add(
+        "popup_pane_left",
+        (view.wp_xoff as u32).wrapping_sub(view.ox),
+    );
+    n = i64::from(view.wp_xoff) + i64::from(view.wp_sx) - i64::from(view.ox) - i64::from(w);
+    ft.add("popup_pane_right", n.max(0));
+
+    // Expand horizontal position.
+    let xp = place_x_template(args);
+    let p = ft.expand(xp);
+    n = strtol10(&p);
+    if n.wrapping_add(i64::from(w)) >= i64::from(view.sx) {
+        n = i64::from(view.sx) - i64::from(w);
+    } else if n < 0 {
+        n = 0;
+    }
+    let px = n as u32;
+    log_debug!(
+        "{}: -x: {} = {} = {} (-w {})",
+        "cmd_display_menu_get_popup_pos",
+        _b(xp),
+        _b(&p),
+        px,
+        w,
+    );
+
+    // Expand vertical position
+    let yp = place_y_template(args);
+    let p = ft.expand(yp);
+    n = strtol10(&p);
+    if n < i64::from(h) {
+        n = 0;
+    } else {
+        n -= i64::from(h);
+    }
+    if n.wrapping_add(i64::from(h)) >= i64::from(view.sy) {
+        n = i64::from(view.sy) - i64::from(h);
+    } else if n < 0 {
+        n = 0;
+    }
+    let py = n as u32;
+    log_debug!(
+        "{}: -y: {} = {} = {} (-h {})",
+        "cmd_display_menu_get_popup_pos",
+        _b(yp),
+        _b(&p),
+        py,
+        h,
+    );
+
+    Some((px, py))
+}
+
+/// The place of a menu of the size `w` by `h` in its window, from -x and -y, or none if the
+/// target is gone. The sums are done as in C: `long` is i64, and `u_int` wraps.
+fn cmd_display_menu_get_menu_pos(
+    tc: ClientId,
+    item: CmdqItemId,
+    args: &args,
+    w: u32,
+    h: u32,
+) -> Option<(u32, u32)> {
+    let target = cmdq_get_target_id(item);
+    let m = cmdq_get_event_id(item).map_or_else(mouse_event::default, |event| event.m);
+    let view = place_view(tc, &target)?;
+    let (mut mouse_x, mut mouse_y) = (0i64, 0i64);
+
+    let max_x = if view.win_sx > w {
+        i64::from(view.win_sx - w)
+    } else {
+        0
+    };
+    let max_y = if view.win_sy > h {
+        i64::from(view.win_sy - h)
+    } else {
+        0
+    };
+    let (ox, oy) = (view.ox, view.oy);
+
+    let mut ft = FormatTree::from_target(item);
+    if m.valid {
+        mouse_x = i64::from(m.x.wrapping_add(ox));
+        if m.statusat == 0 {
+            if m.y >= m.statuslines {
+                mouse_y = i64::from(m.y.wrapping_sub(m.statuslines).wrapping_add(oy));
+            } else {
+                mouse_y = i64::from(oy);
+            }
+        } else if m.statusat > 0 && m.y >= m.statusat as u32 {
+            mouse_y = i64::from(oy.wrapping_add(view.osy).wrapping_sub(1));
+        } else {
+            mouse_y = i64::from(m.y.wrapping_add(oy));
+        }
+        ft.add("popup_mouse_x", mouse_x);
+        ft.add("popup_mouse_y", mouse_y);
+    }
+
+    // Position of the previous menu, for -x/-y L.
+    ft.add("popup_last_x", view.menu_last_px);
+    ft.add("popup_last_y", view.menu_last_py.wrapping_add(h));
+
+    // If there are any status lines, add this window position and the status line position.
+    let position = view.position_of();
+    if view.status_at != -1 && view.lines != 0 {
+        if let Some((_, start)) = view.window_range {
+            ft.add("popup_window_status_line_x", start.wrapping_add(ox));
             if position == 0 {
-                format_add!(ft, "popup_status_line_y", "{h}");
+                ft.add("popup_window_status_line_y", h);
             } else {
-                format_add!(ft, "popup_status_line_y", "{}", (*window).sy);
+                ft.add("popup_window_status_line_y", view.win_sy);
             }
         }
-
-        format_add!(ft, "popup_width", "{w}");
-        format_add!(ft, "popup_height", "{h}");
-
-        let mut n: i64 = ((*window).sx as i64 - 1) / 2 - (w / 2) as i64;
-        if n < 0 {
-            format_add!(ft, "popup_centre_x", "0");
+        if position == 0 {
+            ft.add("popup_status_line_y", h);
         } else {
-            format_add!(ft, "popup_centre_x", "{n}");
+            ft.add("popup_status_line_y", view.win_sy);
         }
-        n = ((*window).sy as i64 - 1) / 2 + (h / 2) as i64;
-        if n >= (*window).sy as i64 {
-            format_add!(ft, "popup_centre_y", "{max_y}");
+    }
+
+    ft.add("popup_width", w);
+    ft.add("popup_height", h);
+
+    let mut n: i64 = (i64::from(view.win_sx) - 1) / 2 - i64::from(w / 2);
+    ft.add("popup_centre_x", n.max(0));
+    n = (i64::from(view.win_sy) - 1) / 2 + i64::from(h / 2);
+    if n >= i64::from(view.win_sy) {
+        ft.add("popup_centre_y", max_y);
+    } else {
+        ft.add("popup_centre_y", n);
+    }
+
+    if m.valid {
+        n = mouse_x - i64::from(w / 2);
+        ft.add("popup_mouse_centre_x", n.max(0));
+        n = mouse_y - i64::from(h / 2);
+        if n + i64::from(h) >= i64::from(view.win_sy) {
+            ft.add("popup_mouse_centre_y", max_y);
         } else {
-            format_add!(ft, "popup_centre_y", "{n}");
+            ft.add("popup_mouse_centre_y", n);
         }
-
-        if (*event).m.valid {
-            n = mouse_x - (w / 2) as i64;
-            if n < 0 {
-                format_add!(ft, "popup_mouse_centre_x", "0");
-            } else {
-                format_add!(ft, "popup_mouse_centre_x", "{n}");
-            }
-            n = mouse_y - (h / 2) as i64;
-            if n + h as i64 >= (*window).sy as i64 {
-                format_add!(ft, "popup_mouse_centre_y", "{max_y}");
-            } else {
-                format_add!(ft, "popup_mouse_centre_y", "{n}");
-            }
-            n = mouse_y + h as i64;
-            if n >= (*window).sy as i64 {
-                format_add!(ft, "popup_mouse_top", "{}", (*window).sy.wrapping_sub(1));
-            } else {
-                format_add!(ft, "popup_mouse_top", "{n}");
-            }
-            n = mouse_y - h as i64;
-            if n < 0 {
-                format_add!(ft, "popup_mouse_bottom", "0");
-            } else {
-                format_add!(ft, "popup_mouse_bottom", "{n}");
-            }
-        }
-
-        n = ((*wp).yoff as u32).wrapping_add(h) as i64;
-        if n >= (*window).sy as i64 {
-            format_add!(ft, "popup_pane_top", "{max_y}");
+        n = mouse_y + i64::from(h);
+        if n >= i64::from(view.win_sy) {
+            ft.add("popup_mouse_top", view.win_sy.wrapping_sub(1));
         } else {
-            format_add!(ft, "popup_pane_top", "{n}");
+            ft.add("popup_mouse_top", n);
         }
-        format_add!(
-            ft,
-            "popup_pane_bottom",
-            "{}",
-            ((*wp).yoff as u32).wrapping_add((*wp).sy)
-        );
-        format_add!(ft, "popup_pane_left", "{}", (*wp).xoff as u32);
-        n = (*wp).xoff as i64 + (*wp).sx as i64 - w as i64;
-        if n < 0 {
-            format_add!(ft, "popup_pane_right", "0");
-        } else {
-            format_add!(ft, "popup_pane_right", "{n}");
-        }
+        n = mouse_y - i64::from(h);
+        ft.add("popup_mouse_bottom", n.max(0));
+    }
 
-        // Expand horizontal position.
-        let mut xp = args_get_(args, 'x');
-        if xp.is_null() || streq_(xp, "C") {
-            xp = c!("#{popup_centre_x}");
-        } else if streq_(xp, "R") {
-            xp = c!("#{popup_pane_right}");
-        } else if streq_(xp, "P") {
-            xp = c!("#{popup_pane_left}");
-        } else if streq_(xp, "M") {
-            xp = c!("#{popup_mouse_centre_x}");
-        } else if streq_(xp, "L") {
-            xp = c!("#{popup_last_x}");
-        } else if streq_(xp, "W") {
-            xp = c!("#{popup_window_status_line_x}");
-        }
-        let p = format_expand(ft, xp);
-        n = strtol(p, null_mut(), 10);
-        if n < 0 {
-            n = 0;
-        }
-        if n > max_x {
-            n = max_x;
-        }
-        *px = n as u32;
-        log_debug!(
-            "{}: -x: {} = {} = {} (-w {})",
-            "cmd_display_menu_get_menu_pos",
-            _s(xp),
-            _s(p),
-            *px,
-            w,
-        );
-        free_(p);
+    n = i64::from((view.wp_yoff as u32).wrapping_add(h));
+    if n >= i64::from(view.win_sy) {
+        ft.add("popup_pane_top", max_y);
+    } else {
+        ft.add("popup_pane_top", n);
+    }
+    ft.add(
+        "popup_pane_bottom",
+        (view.wp_yoff as u32).wrapping_add(view.wp_sy),
+    );
+    ft.add("popup_pane_left", view.wp_xoff as u32);
+    n = i64::from(view.wp_xoff) + i64::from(view.wp_sx) - i64::from(w);
+    ft.add("popup_pane_right", n.max(0));
 
-        // Expand vertical position.
-        let mut yp = args_get_(args, 'y');
-        if yp.is_null() || streq_(yp, "C") {
-            yp = c!("#{popup_centre_y}");
-        } else if streq_(yp, "P") {
-            yp = c!("#{popup_pane_bottom}");
-        } else if streq_(yp, "M") {
-            yp = c!("#{popup_mouse_top}");
-        } else if streq_(yp, "L") {
-            yp = c!("#{popup_last_y}");
-        } else if streq_(yp, "S") {
-            yp = c!("#{popup_status_line_y}");
-        } else if streq_(yp, "W") {
-            yp = c!("#{popup_window_status_line_y}");
-        }
-        let p = format_expand(ft, yp);
-        n = strtol(p, null_mut(), 10);
-        if n < h as i64 {
-            n = 0;
-        } else {
-            n -= h as i64;
-        }
-        if n < 0 {
-            n = 0;
-        }
-        if n > max_y {
-            n = max_y;
-        }
-        *py = n as u32;
-        log_debug!(
-            "{}: -y: {} = {} = {} (-h {})",
-            "cmd_display_menu_get_menu_pos",
-            _s(yp),
-            _s(p),
-            *py,
-            h,
-        );
-        free_(p);
+    // Expand horizontal position.
+    let xp = place_x_template(args);
+    let p = ft.expand(xp);
+    n = strtol10(&p).clamp(0, max_x.max(0));
+    let px = n as u32;
+    log_debug!(
+        "{}: -x: {} = {} = {} (-w {})",
+        "cmd_display_menu_get_menu_pos",
+        _b(xp),
+        _b(&p),
+        px,
+        w,
+    );
 
-        format_free(ft);
-        1
+    // Expand vertical position.
+    let yp = place_y_template(args);
+    let p = ft.expand(yp);
+    n = strtol10(&p);
+    if n < i64::from(h) {
+        n = 0;
+    } else {
+        n -= i64::from(h);
+    }
+    n = n.clamp(0, max_y.max(0));
+    let py = n as u32;
+    log_debug!(
+        "{}: -y: {} = {} = {} (-h {})",
+        "cmd_display_menu_get_menu_pos",
+        _b(yp),
+        _b(&p),
+        py,
+        h,
+    );
+
+    Some((px, py))
+}
+
+/// The pointer of the last value of a flag as a C string, or null (for the functions that take
+/// the style strings as C strings). The arguments own the string.
+fn flag_c_ptr(args: &args, flag: u8) -> *const u8 {
+    args.flag_values(flag)
+        .last()
+        .map_or(null(), args_value::string_ptr)
+}
+
+/// The border lines that the value (of -b) names, by the choices of an option of the current
+/// window of the session, or the text of the error.
+fn find_border_lines(s: SessionId, option: &str, value: &[u8]) -> Result<i32, String> {
+    // SAFETY: the session is live (the command runs on it), and so are its current winlink and
+    // window. The options of the window are used here only.
+    unsafe {
+        let o = (*(*(*session_ptr_any(s)).curw).window).options_ptr();
+        let oe = options_get(&mut *o, option);
+        options_find_choice(&*options_table_entry(oe), value)
+            .map_err(|cause| cause.to_str().unwrap().to_string())
     }
 }
 
-unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let event = cmdq_get_event(item);
-        let tc = cmdq_get_target_client(item);
+fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let mut target = cmdq_get_target_id(item);
+    let event = cmdq_get_event_id(item);
+    let Some(tc) = cmdq_get_target_client_id(item) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let tc_ptr = client_ptr_any(tc);
+    let item_ptr = cmdq_item_ptr(item);
 
-        let style = args_get_(args, 's');
-        let border_style = args_get_(args, 'S');
-        let selected_style = args_get_(args, 'H');
-        let mut lines = box_lines::BOX_LINES_DEFAULT;
+    let style = flag_c_ptr(args, b's');
+    let border_style = flag_c_ptr(args, b'S');
+    let selected_style = flag_c_ptr(args, b'H');
+    let mut lines = box_lines::BOX_LINES_DEFAULT;
+    let mut flags = menu_flags::empty();
+    let mut starting_choice: i32 = 0;
+    let count = args.count();
 
-        let mut cause = null_mut();
-        let mut flags = menu_flags::empty();
-        let mut starting_choice: i32 = 0;
-        let mut px: u32 = 0;
-        let mut py: u32 = 0;
-        let count = args_count(args);
-        let o = (*(*(*(*target).s_ptr()).curw).window).options_ptr();
-
-        if args_has(args, 'C') {
-            if streq_(args_get(args, b'C'), "-") {
-                starting_choice = -1;
-            } else {
-                starting_choice =
-                    args_strtonum(args, b'C', 0, u32::MAX as i64, &raw mut cause) as i32;
-                if !cause.is_null() {
-                    cmdq_error!(item, "starting choice {}", _s(cause));
-                    free_(cause);
+    if args.has(b'C') {
+        if args.flag_values(b'C').last().and_then(args_value::as_bytes) == Some(b"-") {
+            starting_choice = -1;
+        } else {
+            match args.strtonum(b'C', 0, i64::from(u32::MAX)) {
+                Ok(n) => starting_choice = n as i32,
+                Err(cause) => {
+                    cmdq_error_id!(item, "starting choice {}", _b(cause.to_bytes()));
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             }
         }
+    }
 
-        let title = if args_has(args, 'T') {
-            format_single_from_target(item, args_get(args, b'T'))
-        } else {
-            xstrdup__("")
+    let title = args
+        .flag_values(b'T')
+        .last()
+        .and_then(args_value::as_bytes)
+        .map_or_else(Vec::new, |title| {
+            FormatTree::from_target(item).expand(title)
+        });
+    let menu = Box::leak(menu_create(&String::from_utf8_lossy(&title)));
+
+    let mut i: u32 = 0;
+    while i != count {
+        let name = args.string(i).unwrap_or_default();
+        i += 1;
+        if name.is_empty() {
+            // SAFETY: `menu` is the menu that this function owns; the item, the client and the
+            // target are the ones of the command, which the function only reads.
+            unsafe { menu_add_item(menu, None, item_ptr, tc_ptr, &raw mut target) };
+            continue;
+        }
+
+        if count - i < 2 {
+            cmdq_error_id!(item, "not enough arguments");
+            // SAFETY: `menu` is the menu that this function owns, and nothing uses it after this.
+            unsafe { menu_free(menu) };
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        let key = args.string(i).unwrap_or_default();
+        i += 1;
+        let command = args.string(i).unwrap_or_default();
+        i += 1;
+
+        let menu_item = menu_item {
+            name: std::borrow::Cow::Owned(String::from_utf8_lossy(name.to_bytes()).into_owned()),
+            key: key_string_lookup_string(key.to_bytes()),
+            command: SyncCharPtr::from_ptr(command.as_ptr().cast()),
         };
-        let menu = Box::leak(menu_create(&cstr_to_str(title)));
-        free_(title);
+        // SAFETY: as above. The function copies what it needs of the item, whose strings the
+        // arguments own.
+        unsafe { menu_add_item(menu, Some(&menu_item), item_ptr, tc_ptr, &raw mut target) };
+    }
+    if menu.items.is_empty() {
+        // SAFETY: `menu` is the menu that this function owns, and nothing uses it after this.
+        unsafe { menu_free(menu) };
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    let Some((px, py)) =
+        cmd_display_menu_get_menu_pos(tc, item, args, menu.width + 4, menu.items.len() as u32 + 2)
+    else {
+        // SAFETY: as above.
+        unsafe { menu_free(menu) };
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        let mut i: u32 = 0;
-        while i != count {
-            let name = args_string(args, i);
-            i += 1;
-            if *name == b'\0' {
-                menu_add_item(menu, None, item, tc, target);
-                continue;
-            }
-
-            if count - i < 2 {
-                cmdq_error!(item, "not enough arguments");
-                menu_free(menu);
+    if let Some(value) = args.flag_values(b'b').last().and_then(args_value::as_bytes)
+        && let Some(sid) = target.s
+    {
+        match find_border_lines(sid, "menu-border-lines", value) {
+            Ok(ok) => lines = box_lines::try_from(ok).unwrap(),
+            Err(cause) => {
+                cmdq_error_id!(item, "menu-border-lines {}", cause);
+                // SAFETY: as above.
+                unsafe { menu_free(menu) };
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            let key = args_string(args, i);
-            i += 1;
+        }
+    }
 
-            let menu_item: menu_item = menu_item {
-                name: cstr_to_str::<'static>(name),
-                key: key_string_lookup_string(cstr_bytes(key).unwrap_or_default()),
-                command: SyncCharPtr::from_ptr(args_string(args, i)),
-            };
-            i += 1;
-
-            menu_add_item(menu, Some(&menu_item), item, tc, target);
-        }
-        // if menu.is_null() {
-        //     cmdq_error!(item, "invalid menu arguments");
-        //     return cmd_retval::CMD_RETURN_ERROR;
-        // }
-        if menu.items.is_empty() {
-            menu_free(menu);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        if cmd_display_menu_get_menu_pos(
-            tc,
-            item,
-            args,
-            &raw mut px,
-            &raw mut py,
-            menu.width + 4,
-            menu.items.len() as u32 + 2,
-        ) == 0
-        {
-            menu_free(menu);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let value = args_get_(args, 'b');
-        if !value.is_null() {
-            let oe = options_get(&mut *o, "menu-border-lines");
-            match options_find_choice(
-                &*options_table_entry(oe),
-                cstr_bytes(value).unwrap_or_default(),
-            ) {
-                Ok(ok) => lines = box_lines::try_from(ok).unwrap(),
-                Err(cause) => {
-                    cmdq_error!(item, "menu-border-lines {}", cause.to_str().unwrap());
-                    menu_free(menu);
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-            }
-        }
-
-        if args_has(args, 'O') {
-            flags |= menu_flags::MENU_STAYOPEN;
-        }
-        if !(*event).m.valid && !args_has(args, 'M') {
-            flags |= menu_flags::MENU_NOMOUSE;
-        }
+    if args.has(b'O') {
+        flags |= menu_flags::MENU_STAYOPEN;
+    }
+    if !event.is_some_and(|event| event.m.valid) && !args.has(b'M') {
+        flags |= menu_flags::MENU_NOMOUSE;
+    }
+    // SAFETY: the pointers are the ones of the item, the client and the target that the tables
+    // hold, the strings are owned by the arguments, and the menu is the one made above; on
+    // failure this function frees it, on success the display owns it.
+    unsafe {
         if menu_display(
             menu,
             flags,
             starting_choice,
-            item,
+            item_ptr,
             px,
             py,
-            tc,
+            tc_ptr,
             lines,
             style,
             selected_style,
             border_style,
-            target,
+            &raw mut target,
             None,
             null_mut(),
         ) != 0
@@ -717,212 +710,263 @@ unsafe fn cmd_display_menu_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_re
             menu_free(menu);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        cmd_retval::CMD_RETURN_NORMAL
+    }
+    cmd_retval::CMD_RETURN_NORMAL
+}
+
+/// An argument vector of C strings that `cmd_append_argv` and `args_to_vector` make. They are
+/// freed with it.
+struct RawArgv {
+    argc: i32,
+    argv: *mut *mut u8,
+}
+
+impl Drop for RawArgv {
+    fn drop(&mut self) {
+        // SAFETY: the vector is empty, or it was made by `cmd_append_argv` or `args_to_vector`,
+        // and nothing else frees it.
+        unsafe { cmd_free_argv(self.argc, self.argv) };
     }
 }
 
-unsafe fn cmd_display_popup_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
+/// What a new popup runs.
+struct PopupLaunch {
+    env: Option<Environ>,
+    shellcmd: Option<CString>,
+    argv: RawArgv,
+    cwd: CString,
+}
+
+/// The last value of the flag as a number of cells or a percentage of `max`, or the text of the
+/// error (the text that tmux 3.8 gives).
+fn size_flag(args: &args, flag: u8, max: u32) -> Result<u32, Vec<u8>> {
+    let mut cause: *mut u8 = null_mut();
+    // SAFETY: `args` is a valid arguments value that the function only reads, and `cause` is a
+    // valid out pointer.
+    let n = unsafe {
+        args_percentage(
+            std::ptr::from_ref(args).cast_mut(),
+            flag,
+            1,
+            i64::from(max),
+            i64::from(max),
+            &raw mut cause,
+        )
+    };
+    if cause.is_null() {
+        return Ok(n as u32);
+    }
+    // SAFETY: `args_percentage` gives a C string that this function frees.
     unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let s = (*target).s_ptr();
-        let tc = cmdq_get_target_client(item);
-        let tty = &raw mut (*tc).tty;
-        let style = args_get(args, b's');
-        let border_style = args_get(args, b'S');
-        let mut cause: *mut u8 = null_mut();
-        let mut argc = 0;
-        let mut lines = box_lines::BOX_LINES_DEFAULT as i32;
-        let mut px = 0;
-        let mut py = 0;
-        let count = args_count(args);
-        let mut env = null_mut();
-        let o = (*(*(*s).curw).window).options_ptr();
-        let modify = popup_present(tc);
-        let mut cwd = null_mut();
-        let mut argv = null_mut();
-        let mut shellcmd = null();
-        let mut h: u32 = 0;
-        let mut w: u32 = 0;
+        let text = CStr::from_ptr(cause.cast()).to_bytes().to_vec();
+        free_(cause);
+        Err(text)
+    }
+}
 
-        if args_has(args, 'C') {
-            server_client_clear_overlay(tc);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        if (*tc).flags.intersects(client_flag::CONTROL) {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        if !modify && (*tc).overlay_draw.is_some() {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
+fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let (Some(sid), Some(tc)) = (target.s, cmdq_get_target_client_id(item)) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let s = session_ptr_any(sid);
+    let tc_ptr = client_ptr_any(tc);
+    let item_ptr = cmdq_item_ptr(item);
+    let style = flag_c_ptr(args, b's');
+    let border_style = flag_c_ptr(args, b'S');
+    let mut lines = box_lines::BOX_LINES_DEFAULT as i32;
+    let (mut px, mut py) = (0, 0);
+    let count = args.count();
+    let mut h: u32 = 0;
+    let mut w: u32 = 0;
+    let mut launch = None;
 
-        if !modify {
-            h = (*tty).sy / 2;
-            if args_has(args, 'h') {
-                h = args_percentage(
-                    args,
-                    b'h',
-                    1,
-                    (*tty).sy as i64,
-                    (*tty).sy as i64,
-                    &raw mut cause,
-                ) as u32;
-                if !cause.is_null() {
-                    cmdq_error!(item, "height {}", _s(cause));
-                    free_(cause);
+    // SAFETY: `tc_ptr` is the pointer of the target client, which the table holds; the fields
+    // are only read.
+    let (tty_sx, tty_sy, control, overlay, modify) = unsafe {
+        (
+            (*tc_ptr).tty.sx,
+            (*tc_ptr).tty.sy,
+            (*tc_ptr).flags.intersects(client_flag::CONTROL),
+            (*tc_ptr).overlay_draw.is_some(),
+            popup_present(tc_ptr),
+        )
+    };
+
+    if args.has(b'C') {
+        // SAFETY: `tc_ptr` is the pointer of the target client, which the table holds.
+        unsafe { server_client_clear_overlay(tc_ptr) };
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    if control {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    if !modify && overlay {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    if !modify {
+        h = tty_sy / 2;
+        if args.has(b'h') {
+            match size_flag(args, b'h', tty_sy) {
+                Ok(n) => h = n,
+                Err(cause) => {
+                    cmdq_error_id!(item, "height {}", _b(&cause));
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             }
+        }
 
-            w = (*tty).sx / 2;
-            if args_has(args, 'w') {
-                w = args_percentage(
-                    args,
-                    b'w',
-                    1,
-                    (*tty).sx as i64,
-                    (*tty).sx as i64,
-                    &raw mut cause,
-                ) as u32;
-                if !cause.is_null() {
-                    cmdq_error!(item, "width {}", _s(cause));
-                    free_(cause);
+        w = tty_sx / 2;
+        if args.has(b'w') {
+            match size_flag(args, b'w', tty_sx) {
+                Ok(n) => w = n,
+                Err(cause) => {
+                    cmdq_error_id!(item, "width {}", _b(&cause));
                     return cmd_retval::CMD_RETURN_ERROR;
                 }
             }
+        }
 
-            if w > (*tty).sx {
-                w = (*tty).sx;
-            }
-            if h > (*tty).sy {
-                h = (*tty).sy;
-            }
-            if cmd_display_menu_get_popup_pos(tc, item, args, &raw mut px, &raw mut py, w, h) == 0 {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
+        w = w.min(tty_sx);
+        h = h.min(tty_sy);
+        let Some((x, y)) = cmd_display_menu_get_popup_pos(tc, item, args, w, h) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        (px, py) = (x, y);
 
-            let value = args_get(args, b'd');
-            cwd = if !value.is_null() {
-                format_single_from_target(item, value)
-            } else {
-                xstrdup(server_client_get_cwd(tc, s)).as_ptr()
+        let cwd = match args.flag_values(b'd').last().and_then(args_value::as_bytes) {
+            Some(value) => c_string(&FormatTree::from_target(item).expand(value)),
+            None => server_client_get_cwd_id(Some(tc), Some(sid)),
+        };
+
+        let mut argv = RawArgv {
+            argc: 0,
+            argv: null_mut(),
+        };
+        // SAFETY: `s` is the pointer of the target session, which the table holds; the options
+        // give C strings that live until the options change, and they are copied here. The
+        // vector is the empty one above, and `args` is only read.
+        let shellcmd = unsafe {
+            let oo = (*s).options_ptr();
+            let mut shellcmd = match count {
+                0 => options_get_string_(oo, "default-command"),
+                1 => args
+                    .string(0)
+                    .map_or(null(), |command| command.as_ptr().cast()),
+                _ => null(),
             };
-            if count == 0 {
-                shellcmd = options_get_string_((*s).options_ptr(), "default-command");
-            } else if count == 1 {
-                shellcmd = args_string(args, 0);
-            }
-
             if count <= 1 && (shellcmd.is_null() || *shellcmd == b'\0') {
-                shellcmd = null_mut();
-                let mut shell = options_get_string_((*s).options_ptr(), "default-shell");
+                shellcmd = null();
+                let mut shell = options_get_string_(oo, "default-shell");
                 if !checkshell_(shell) {
                     shell = _PATH_BSHELL;
                 }
-                cmd_append_argv(&raw mut argc, &raw mut argv, shell);
+                cmd_append_argv(&raw mut argv.argc, &raw mut argv.argv, shell);
             } else {
-                args_to_vector(args, &raw mut argc, &raw mut argv);
+                args_to_vector(args, &raw mut argv.argc, &raw mut argv.argv);
             }
-
-            if args_has(args, 'e') {
-                env = environ_create().as_ptr();
-                for av in (*args).flag_values(b'e') {
-                    environ_put(env, av.string_ptr(), environ_flags::empty());
-                }
-            }
-        }
-
-        let value = args_get(args, b'b');
-        if args_has(args, 'B') {
-            lines = box_lines::BOX_LINES_NONE as i32;
-        } else if !value.is_null() {
-            let oe = options_get(&mut *o, "popup-border-lines");
-            lines = match options_find_choice(
-                &*options_table_entry(oe),
-                cstr_bytes(value).unwrap_or_default(),
-            ) {
-                Ok(ok) => ok,
-                Err(cause) => {
-                    cmdq_error!(item, "popup-border-lines {}", cause.to_str().unwrap());
-                    cmd_free_argv(argc, argv);
-                    if !env.is_null() {
-                        environ_free(env);
-                    }
-                    free_(cwd);
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-            };
-        }
-
-        let title = if args_has(args, 'T') {
-            format_single_from_target(item, args_get(args, b'T'))
-        } else {
-            xstrdup_(c"").as_ptr()
+            (!shellcmd.is_null()).then(|| CStr::from_ptr(shellcmd.cast()).to_owned())
         };
 
-        // None leaves the flags of the popup as they are, when it is modified.
-        let mut flags = None;
-        if args_has(args, 'N') || !modify {
-            flags = Some(popup_flag::empty());
-        }
-        if args_has_count(args, b'E') > 1 {
-            *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEEXITZERO;
-        } else if args_has(args, 'E') {
-            *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEEXIT;
-        }
-        if args_has(args, 'k') {
-            *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEANYKEY;
-        }
+        let env = args.has(b'e').then(|| {
+            let mut env = Environ::new();
+            for av in args.flag_values(b'e') {
+                env.put(av.as_bytes().unwrap_or_default(), environ_flags::empty());
+            }
+            env
+        });
+        launch = Some(PopupLaunch {
+            env,
+            shellcmd,
+            argv,
+            cwd,
+        });
+    }
 
-        if modify {
+    if args.has(b'B') {
+        lines = box_lines::BOX_LINES_NONE as i32;
+    } else if let Some(value) = args.flag_values(b'b').last().and_then(args_value::as_bytes) {
+        match find_border_lines(sid, "popup-border-lines", value) {
+            Ok(ok) => lines = ok,
+            Err(cause) => {
+                cmdq_error_id!(item, "popup-border-lines {}", cause);
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        }
+    }
+
+    let title = match args.flag_values(b'T').last().and_then(args_value::as_bytes) {
+        Some(title) => c_string(&FormatTree::from_target(item).expand(title)),
+        None => CString::default(),
+    };
+
+    // None leaves the flags of the popup as they are, when it is modified.
+    let mut flags = None;
+    if args.has(b'N') || !modify {
+        flags = Some(popup_flag::empty());
+    }
+    if args.has_count(b'E') > 1 {
+        *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEEXITZERO;
+    } else if args.has(b'E') {
+        *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEEXIT;
+    }
+    if args.has(b'k') {
+        *flags.get_or_insert(popup_flag::empty()) |= popup_flag::POPUP_CLOSEANYKEY;
+    }
+
+    if modify {
+        // SAFETY: `tc_ptr` is the pointer of the target client, which has a popup; the function
+        // copies the strings.
+        unsafe {
             popup_modify(
-                tc,
-                title,
+                tc_ptr,
+                title.as_ptr().cast(),
                 style,
                 border_style,
                 box_lines::try_from(lines).unwrap(),
                 flags,
             );
-            free_(title);
-            return cmd_retval::CMD_RETURN_NORMAL;
         }
-        if popup_display(
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    let Some(mut launch) = launch else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+
+    // SAFETY: the pointers are the ones of the item, the client and the session that the tables
+    // hold, and the strings of `launch`, `title` and the arguments, which live for the call; the
+    // function copies them. The vector of `launch` has `argc` C strings.
+    let failed = unsafe {
+        popup_display(
             flags.unwrap_or_else(popup_flag::empty),
             box_lines::try_from(lines).unwrap(),
-            item,
+            item_ptr,
             px,
             py,
             w,
             h,
-            env,
-            shellcmd,
-            argc,
-            argv,
-            cwd,
-            title,
-            tc,
+            launch.env.as_mut().map_or(null_mut(), std::ptr::from_mut),
+            launch
+                .shellcmd
+                .as_ref()
+                .map_or(null(), |command| command.as_ptr().cast()),
+            launch.argv.argc,
+            launch.argv.argv,
+            launch.cwd.as_ptr().cast(),
+            title.as_ptr().cast(),
+            tc_ptr,
             s,
             style,
             border_style,
             None,
             null_mut(),
-        ) != 0
-        {
-            cmd_free_argv(argc, argv);
-            if !env.is_null() {
-                environ_free(env);
-            }
-            free_(cwd);
-            free_(title);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        if !env.is_null() {
-            environ_free(env);
-        }
-        free_(cwd);
-        free_(title);
-        cmd_free_argv(argc, argv);
-
-        cmd_retval::CMD_RETURN_WAIT
+        )
+    } != 0;
+    if failed {
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    cmd_retval::CMD_RETURN_WAIT
 }
