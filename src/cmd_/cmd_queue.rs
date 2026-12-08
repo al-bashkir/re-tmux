@@ -488,19 +488,18 @@ pub unsafe fn cmdq_free_state(state: *mut cmdq_state) {
 
 /// Add the name of the command of an item and the formats of its state to a format tree.
 ///
-/// # Safety
-/// `item` is a valid item, and `ft` points to a valid format tree.
-pub unsafe fn cmdq_merge_formats(item: *mut cmdq_item, ft: *mut format_tree) {
-    // SAFETY: as the caller says. The command of the item is valid while the item is.
-    unsafe {
-        if let Some(cmd) = (*item).cmd().as_ref() {
-            format_add!(ft, "command", "{}", cmd.entry.name);
+/// An item that is gone adds nothing.
+pub fn cmdq_merge_formats(item: CmdqItemId, ft: &mut format_tree) {
+    with_item(item, |item| {
+        // SAFETY: the command of the item is valid while the item is.
+        if let Some(cmd) = unsafe { item.cmd().as_ref() } {
+            ft.add_value("command", cmd.entry.name.to_string().into_bytes());
         }
 
-        if let Some(formats) = &(*Rc::as_ptr(&(*item).state)).formats {
-            formats.merge_into_ptr(ft);
+        if let Some(formats) = &item.state.formats {
+            ft.merge(formats.tree());
         }
-    }
+    });
 }
 
 /// Append an item and the items that follow it in its chain to the queue of a client (adapter for

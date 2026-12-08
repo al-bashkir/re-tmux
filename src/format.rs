@@ -4244,19 +4244,24 @@ pub unsafe fn format_table_get(key: *const u8) -> Option<&'static format_table_e
     }
 }
 
-pub unsafe fn format_merge(ft: *mut format_tree, from: *mut format_tree) {
-    unsafe {
-        if ft == from {
-            return;
-        }
-        // Only the keys that have a value now: not a time, and not a function that has not run.
-        for (key, fe) in &(*from).tree {
+impl format_tree {
+    /// Add the keys of another tree (`format_merge`). Only the keys that have a value now are
+    /// added: not a time, and not a function that has not run.
+    pub fn merge(&mut self, from: &format_tree) {
+        for (key, fe) in &from.tree {
             if let Some(value) = fe.value.get() {
-                (*ft)
-                    .tree
+                self.tree
                     .insert(key.clone(), format_entry::from_vec(value.clone()));
             }
         }
+    }
+
+    /// Add a key with a value (`format_add`). The key and the value end at their first NUL byte.
+    pub fn add_value(&mut self, key: &str, value: Vec<u8>) {
+        self.tree.insert(
+            until_nul(key.as_bytes()).to_vec(),
+            format_entry::from_vec(value),
+        );
     }
 }
 
@@ -4266,12 +4271,8 @@ pub unsafe fn format_get_pane(ft: *mut format_tree) -> *mut window_pane {
 
 /// Add the formats of the state of an item and the mouse event of its key to a tree.
 fn format_create_add_item(ft: &mut format_tree, item: CmdqItemId) {
-    let item_ptr = cmdq_item_ptr(item);
-    if item_ptr.is_null() {
-        return;
-    }
-    // SAFETY: the pointer is the one of an item in the table, and the tree is valid.
-    unsafe { cmdq_merge_formats(item_ptr, ft) };
+    // An item that is gone has no formats and no key.
+    cmdq_merge_formats(item, ft);
     if let Some(event) = cmdq_get_event_id(item) {
         ft.m = event.m;
     }
@@ -7553,18 +7554,13 @@ impl FormatTree {
 
     /// Add the keys of another tree (`format_merge`).
     pub fn merge(&mut self, from: &FormatTree) {
-        // SAFETY: both trees are valid until their owners drop them.
-        unsafe { format_merge(self.ft.as_ptr(), from.ft.as_ptr()) }
+        self.tree_mut().merge(from.tree());
     }
 
-    /// Add the keys of this tree to a tree that old code holds (adapter for the callers of the
-    /// format functions).
-    ///
-    /// # Safety
-    /// `to` points to a valid format tree.
-    pub unsafe fn merge_into_ptr(&self, to: *mut format_tree) {
-        // SAFETY: the tree is valid until the owner drops it, and the caller gives `to`.
-        unsafe { format_merge(to, self.ft.as_ptr()) }
+    /// The tree, to read.
+    pub fn tree(&self) -> &format_tree {
+        // SAFETY: the owner holds the only pointer of the tree, and it is valid until the drop.
+        unsafe { self.ft.as_ref() }
     }
 
     /// Add the defaults of a client, a session, a winlink and a pane, for those that are given
@@ -8293,6 +8289,24 @@ mod format_tree_tests {
         );
         to.merge(&from);
         assert_eq!(prefixed(&to, "ztest_c"), [("ztest_c".into(), "v1".into())]);
+    }
+
+    /// A tree that is not in an owner takes a value and the keys of another tree.
+    #[test]
+    fn a_tree_takes_a_value_and_a_merge_without_an_owner() {
+        let mut from = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        from.add("ztest_m", "from");
+        let mut to = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+        let tree = to.tree_mut();
+        tree.add_value("ztest_k\0x", b"v\0w".to_vec());
+        tree.merge(from.tree());
+        assert_eq!(
+            prefixed(&to, "ztest"),
+            [
+                ("ztest_k".into(), "v".into()),
+                ("ztest_m".into(), "from".into())
+            ]
+        );
     }
 
     /// A value and a key end at their first NUL byte, as C strings do.
