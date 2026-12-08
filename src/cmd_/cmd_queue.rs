@@ -1415,8 +1415,7 @@ pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
             unsafe { control_write_bytes(cp, &line) };
         } else {
             line.push(b'\n');
-            // SAFETY: `cp` is the pointer of a client entry, and `line` is valid for its length.
-            unsafe { file_error_buffer(cp, line.as_mut_ptr().cast(), line.len()) };
+            file_error_bytes(c, &line);
         }
         with_state(|st| st.clients.with_mut_any(c, |client| client.retval = 1));
     } else {

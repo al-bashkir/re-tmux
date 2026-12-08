@@ -538,19 +538,6 @@ pub unsafe fn file_print_buffer(c: *mut client, data: *mut c_void, size: usize) 
     }
 }
 
-/// Write bytes to the standard error of a client (adapter for the old callers).
-///
-/// # Safety
-/// `c` is null or points to a live or closed client, and `data` is valid for `size` bytes.
-pub unsafe fn file_error_buffer(c: *mut client, data: *mut c_void, size: usize) {
-    // SAFETY: the caller gives a valid client if it is not null, and `size` valid bytes.
-    unsafe {
-        if let Some(c) = client_owner(c) {
-            file_error_bytes(c, raw_bytes(data, size));
-        }
-    }
-}
-
 /// Write `data` to the file `path` as the server does for a client that has no terminal to
 /// send to: `fopen`, `fwrite` and `fclose` (an error of the last one is not seen). The error is
 /// an errno, or 0.
