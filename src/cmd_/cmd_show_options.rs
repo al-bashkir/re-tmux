@@ -177,7 +177,7 @@ fn cmd_show_hooks_print_monitor(args: &args, item: CmdqItemId, o: &options_entry
     // SAFETY: `o_ptr` is the pointer of a valid entry, which the calls only read.
     let (value, monitor, fire_count, fire_time) = unsafe {
         (
-            hooks_monitor_to_string(o_ptr),
+            hooks_monitor_to_bytes(o_ptr),
             hooks_monitor_get(o_ptr),
             hooks_monitor_get_fire_count(o_ptr),
             hooks_monitor_get_fire_time(o_ptr),
@@ -198,7 +198,7 @@ fn cmd_show_hooks_print_monitor(args: &args, item: CmdqItemId, o: &options_entry
 
     let mut ft = FormatTree::from_target(item);
     ft.add("option_name", o.name());
-    ft.add("option_value", &value);
+    ft.add_bytes("option_value", &value);
     ft.add("option_value_only", 0);
     ft.add("option_is_parent", 0);
     ft.add("option_is_array", 0);

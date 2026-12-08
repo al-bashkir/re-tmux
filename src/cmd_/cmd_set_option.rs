@@ -143,21 +143,22 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
         .last()
         .and_then(args_value::as_bytes)
         .unwrap_or_default();
-    let value = String::from_utf8_lossy(value).into_owned();
-    let (name, type_, id, format) = match monitor_parse(&value) {
+    let (name, type_, id, format) = match monitor_parse_bytes(value) {
         Some((name, type_, id, format)) if !args.has(b'u') => (name, type_, id, format),
-        Some((name, type_, id, _)) => (name, type_, id, String::new()),
+        Some((name, type_, id, _)) => (name, type_, id, Vec::new()),
         None if args.has(b'u') => (
-            value.clone(),
+            value.to_vec(),
             monitor_type::MONITOR_SESSION,
             -1,
-            String::new(),
+            Vec::new(),
         ),
         None => {
-            cmdq_error_id!(item, "invalid subscription: {}", value);
+            cmdq_error_bytes_id(item, &[b"invalid subscription: ", value].concat());
             return cmd_retval::CMD_RETURN_ERROR;
         }
     };
+    // The name of an option is text: a byte that is not UTF-8 in it stays a known gap.
+    let name = String::from_utf8_lossy(&name).into_owned();
 
     if !name.starts_with('@') {
         cmdq_error_id!(item, "monitor hook name must start with @");

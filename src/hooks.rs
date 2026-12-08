@@ -557,7 +557,7 @@ pub unsafe fn hooks_monitor_add(
     name: &str,
     type_: monitor_type,
     id: i32,
-    format: &str,
+    format: &[u8],
     flags: u32,
     fs: &cmd_find_state,
     s: Option<SessionId>,
@@ -679,24 +679,43 @@ pub unsafe fn hooks_monitor_get(o: *mut options_entry) -> Option<(monitor_type, 
     hooks_monitor_with(hm, |hm| (hm.type_, hm.id, hm.format.clone()))
 }
 
-/// Convert the subscription of a hook to the text that sets it, or None if it has none.
+/// Convert the subscription of a hook to the bytes of the text that sets it, or None if it has
+/// none.
 ///
 /// # Safety
 /// `o` points to a valid options entry.
-pub unsafe fn hooks_monitor_to_string(o: *mut options_entry) -> Option<String> {
+pub unsafe fn hooks_monitor_to_bytes(o: *mut options_entry) -> Option<Vec<u8>> {
     // SAFETY: the caller gives a valid entry.
     let hm = unsafe { options_get_monitor_data(o) }.0?;
     // SAFETY: as above.
     let name = unsafe { options_name(o) };
-    let (type_, id, format) = hooks_monitor_with(hm, |hm| {
-        (hm.type_, hm.id, hm.format.to_string_lossy().into_owned())
-    })?;
+    let (type_, id, format) = hooks_monitor_with(hm, |hm| (hm.type_, hm.id, hm.format.clone()))?;
 
-    Some(match type_ {
-        monitor_type::MONITOR_SESSION => format!("{name}::{format}"),
-        monitor_type::MONITOR_PANE => format!("{name}:%{id}:{format}"),
-        monitor_type::MONITOR_ALL_PANES => format!("{name}:%*:{format}"),
-        monitor_type::MONITOR_WINDOW => format!("{name}:@{id}:{format}"),
-        monitor_type::MONITOR_ALL_WINDOWS => format!("{name}:@*:{format}"),
-    })
+    let what = match type_ {
+        monitor_type::MONITOR_SESSION => String::new(),
+        monitor_type::MONITOR_PANE => format!("%{id}"),
+        monitor_type::MONITOR_ALL_PANES => "%*".to_string(),
+        monitor_type::MONITOR_WINDOW => format!("@{id}"),
+        monitor_type::MONITOR_ALL_WINDOWS => "@*".to_string(),
+    };
+    Some(
+        [
+            name.as_bytes(),
+            b":",
+            what.as_bytes(),
+            b":",
+            format.to_bytes(),
+        ]
+        .concat(),
+    )
+}
+
+/// As `hooks_monitor_to_bytes`, with the bytes that are not UTF-8 changed to U+FFFD (for the
+/// callers that have text).
+///
+/// # Safety
+/// `o` points to a valid options entry.
+pub unsafe fn hooks_monitor_to_string(o: *mut options_entry) -> Option<String> {
+    // SAFETY: as the caller says.
+    unsafe { hooks_monitor_to_bytes(o) }.map(|text| String::from_utf8_lossy(&text).into_owned())
 }

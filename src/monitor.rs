@@ -608,6 +608,7 @@ pub unsafe fn monitor_destroy(ms: *mut monitor_set) {
 
 /// Parse a subscription of the form name:what:format. What is %*, %N, @* or @N; anything else
 /// is a session subscription.
+#[cfg(test)]
 pub fn monitor_parse(value: &str) -> Option<(String, monitor_type, i32, String)> {
     let (name, type_, id, format) = monitor_parse_bytes(value.as_bytes())?;
     // The name and the format are parts of a text that is valid UTF-8, cut at colons.
