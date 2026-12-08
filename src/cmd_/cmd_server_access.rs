@@ -58,7 +58,6 @@ fn cmd_server_access_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_ERROR;
     };
 
-    // The argument is changed to UTF-8 with replacement characters before it is expanded.
     let mut ft = FormatTree::new(
         cmdq_get_client_id(item),
         Some(item),
@@ -66,7 +65,7 @@ fn cmd_server_access_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         format_flags::empty(),
     );
     ft.defaults(c, None, None, None);
-    let arg = ft.expand(arg.to_string_lossy().as_bytes());
+    let arg = ft.expand(arg.to_bytes());
     let arg_c = CString::new(until_nul(&arg)).unwrap_or_default();
 
     // The name is None until the user or group is found (the type is for the errors).
@@ -83,7 +82,9 @@ fn cmd_server_access_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         server_acl_user_by_name(&arg_c)
     };
     let Some((id, name)) = found else {
-        cmdq_error_id!(item, "unknown {}: {}", type_, _b(&arg));
+        let mut msg = format!("unknown {type_}: ").into_bytes();
+        msg.extend_from_slice(until_nul(&arg));
+        cmdq_error_bytes_id(item, &msg);
         return cmd_retval::CMD_RETURN_ERROR;
     };
 
