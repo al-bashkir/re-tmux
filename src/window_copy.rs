@@ -1381,6 +1381,236 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
     }
 }
 
+/// How many lines a page moves on a screen of `sy` lines: the screen less 2 lines, or half of it
+/// with `half`; 1 on a screen of 2 lines or less.
+fn window_copy_page_lines(sy: u32, half: bool) -> u32 {
+    if sy <= 2 {
+        1
+    } else if half {
+        sy / 2
+    } else {
+        sy - 2
+    }
+}
+
+/// How many lines a drag of the slider of the scrollbar moves the view (up if it is positive).
+/// `sl_mpos` is where in the slider the mouse drags, `my` the line of the mouse on the terminal
+/// (`tty_oy` is the offset of the window on it), `yoff` the first line of the pane, `sb_height` the
+/// height of the scrollbar, `slider_height` the height of the slider, `offset` the lines above the
+/// view and `size` the lines of history.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the values are the inputs of the C function that this is the core of"
+)]
+fn window_copy_slider_delta(
+    sl_mpos: i32,
+    my: u32,
+    tty_oy: u32,
+    yoff: u32,
+    sb_height: u32,
+    slider_height: u32,
+    offset: u32,
+    size: u32,
+) -> i32 {
+    let sb_top = yoff;
+
+    // sl_mpos is where in the slider the user is dragging, mouse is dragging this y point relative
+    // to top of slider.
+    //
+    // my is a raw tty y coordinate; sb_top (= wp->yoff) is a window coordinate. Convert my to
+    // window coordinates by adding tty_oy (the window pan offset). sl_mpos already has the status
+    // lines adjustment baked in (see server_client_check_mouse), so no further status lines
+    // correction is needed here.
+    let my_w = my.wrapping_add(tty_oy);
+    let new_slider_y: i32 = if my_w <= sb_top.wrapping_add(sl_mpos as u32) {
+        // Slider banged into top.
+        sb_top.wrapping_sub(yoff) as i32
+    } else if my_w.wrapping_sub(sl_mpos as u32)
+        > sb_top.wrapping_add(sb_height).wrapping_sub(slider_height)
+    {
+        // Slider banged into bottom.
+        sb_top
+            .wrapping_sub(yoff)
+            .wrapping_add(sb_height.wrapping_sub(slider_height)) as i32
+    } else {
+        // Slider is somewhere in the middle.
+        my_w.wrapping_sub(yoff).wrapping_sub(sl_mpos as u32) as i32
+    };
+
+    // See redraw_draw_pane_scrollbar - this is the inverse of the formula used there.
+    let new_offset =
+        (new_slider_y as f32 * ((size.wrapping_add(sb_height)) as f32 / sb_height as f32)) as u32;
+    (offset as i32).wrapping_sub(new_offset as i32)
+}
+
+impl window_copy_mode_data {
+    /// Remember the column of the cursor if the cursor is not at the end of its line, with the
+    /// length of the line (`lastcx`, `lastsx`): a move to other lines goes back to that column.
+    fn note_column(&mut self, gd: &grid) {
+        let ox = grid_line_length(gd, self.cursor_line(gd));
+
+        if self.cx != ox {
+            self.lastcx = self.cx;
+            self.lastsx = ox;
+        }
+    }
+
+    /// After a move of the view or of the cursor: is the cursor past the end of its line, or past
+    /// the column that it had before (it must go to the end of the line then)? A rectangle
+    /// selection may have the cursor anywhere.
+    fn cursor_past_end(&self, gd: &grid) -> bool {
+        if self.screen.sel.is_some() && self.rectflag {
+            return false;
+        }
+        let px = grid_line_length(gd, self.cursor_line(gd));
+        (self.cx >= self.lastsx && self.cx != px) || self.cx > px
+    }
+
+    /// Scroll the view `n` lines up, to the older lines. The cursor stays with its text; at the
+    /// top of the history the cursor goes up instead.
+    fn view_up(&mut self, gd: &grid, n: u32) {
+        if self.oy.saturating_add(n) > gd.hsize {
+            self.oy = gd.hsize;
+            self.cy = self.cy.saturating_sub(n);
+        } else {
+            self.oy += n;
+        }
+    }
+
+    /// Scroll the view `n` lines down, to the newer lines, on a screen of `sy` lines. At the
+    /// bottom the cursor goes down instead.
+    fn view_down(&mut self, sy: u32, n: u32) {
+        if self.oy < n {
+            self.oy = 0;
+            // The offset is 0 now: the cursor goes down by `n`, as in C.
+            if self.cy.wrapping_add(n) >= sy {
+                self.cy = sy.saturating_sub(1);
+            } else {
+                self.cy += n;
+            }
+        } else {
+            self.oy -= n;
+        }
+    }
+
+    /// Put the cursor at px,py (a position of the backing grid). If the position is not on the
+    /// screen, the view scrolls: to the start or the end of the history, or to a place with a
+    /// quarter of the screen above the position.
+    fn goto_position(&mut self, gd: &grid, px: u32, py: u32) {
+        self.cx = px;
+
+        if py >= gd.hsize - self.oy && py < gd.hsize - self.oy + gd.sy {
+            self.cy = py - (gd.hsize - self.oy);
+        } else {
+            let gap = gd.sy / 4;
+            let offset;
+            if py < gd.sy {
+                offset = 0;
+                self.cy = py;
+            } else if py > gd.hsize + gd.sy - gap {
+                offset = gd.hsize;
+                self.cy = py - gd.hsize;
+            } else {
+                offset = py + gap - gd.sy;
+                self.cy = py - offset;
+            }
+            self.oy = gd.hsize - offset;
+        }
+    }
+
+    /// Scroll the view to a line number, with `hsize` lines of history: with `absolute` it counts
+    /// from the first line of the history (1), otherwise from the bottom (0).
+    fn goto_line(&mut self, hsize: u32, absolute: bool, lineno: i32) {
+        if absolute {
+            let line = if lineno <= 0 {
+                1
+            } else if lineno as u32 > hsize + 1 {
+                hsize + 1
+            } else {
+                lineno as u32
+            };
+            self.oy = hsize - (line - 1);
+        } else if lineno < 0 || lineno as u32 > hsize {
+            self.oy = hsize;
+        } else {
+            self.oy = lineno as u32;
+        }
+    }
+
+    /// Scroll the view `ny` lines to the newer lines, no more than to the bottom. It gives the
+    /// number of lines that it moved.
+    fn scroll_view_up(&mut self, ny: u32) -> u32 {
+        let ny = ny.min(self.oy);
+        self.oy -= ny;
+        ny
+    }
+
+    /// Scroll the view `ny` lines to the older lines, no more than to the top, with `hsize` lines
+    /// of history. It gives the number of lines that it moved.
+    fn scroll_view_down(&mut self, hsize: u32, ny: u32) -> u32 {
+        if ny > hsize {
+            return 0;
+        }
+        let ny = if self.oy > hsize - ny {
+            hsize - self.oy
+        } else {
+            ny
+        };
+        self.oy += ny;
+        ny
+    }
+
+    /// Does the refresh of the copy of the pane follow the output? It does if the view is at the
+    /// bottom, with the cursor on the last line.
+    fn refresh_follows(&self) -> bool {
+        self.oy == 0 && self.cy == self.screen.grid().sy - 1
+    }
+
+    /// Is a refresh due? It is if the pane has changes that nobody saw, and no selection is being
+    /// made: the refresh would move it.
+    fn refresh_due(&self, unseen_changes: bool) -> bool {
+        unseen_changes
+            && self.screen.sel.is_none()
+            && self.cursordrag == cursordrag::CURSORDRAG_NONE
+    }
+
+    /// May the copy of the pane refresh? Not a view of another pane (`other_pane`): the source may
+    /// disappear and changes are not tracked on this pane.
+    fn refresh_allowed(&self, other_pane: bool) -> bool {
+        !(self.viewmode != 0 || other_pane)
+    }
+}
+
+/// The lines of the screen that are written again after the view scrolled `ny` lines, on a screen
+/// of `sy` lines (`up`: the view went to the newer lines). `selecting` says that there is a
+/// selection.
+fn window_copy_scrolled_lines(up: bool, sy: u32, ny: u32, selecting: bool) -> Vec<u32> {
+    let mut lines = Vec::new();
+
+    if up {
+        // C counts in u_int: a count that wraps the end gives no lines.
+        lines.extend(sy.wrapping_sub(ny)..sy);
+        lines.push(0);
+        if sy > 1 {
+            lines.push(1);
+        }
+        if sy > 3 {
+            lines.push(sy - 2);
+        }
+        if selecting && sy > ny {
+            lines.push(sy - ny - 1);
+        }
+    } else {
+        lines.extend(0..ny);
+        if selecting && sy > ny {
+            lines.push(ny);
+        } else if ny == 1 {
+            lines.push(1);
+        } // nuke position
+    }
+    lines
+}
+
 pub unsafe fn window_copy_scroll(
     wp: *mut window_pane,
     sl_mpos: i32,
@@ -1408,35 +1638,7 @@ unsafe fn window_copy_scroll1(
 ) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let slider_height = (*wp).sb_slider_h;
-        let sb_height = (*wp).sy;
-        let yoff = (*wp).yoff as u32;
-        let sb_top = yoff;
-        let sy = screen_size_y((*data).backing);
-
-        // sl_mpos is where in the slider the user is dragging, mouse is dragging
-        // this y point relative to top of slider.
-        //
-        // my is a raw tty y coordinate; sb_top (= wp->yoff) is a window
-        // coordinate. Convert my to window coordinates by adding tty_oy (the
-        // window pan offset). sl_mpos already has the status lines adjustment
-        // baked in (see server_client_check_mouse), so no further status lines
-        // correction is needed here.
-        let my_w = my.wrapping_add(tty_oy);
-        let new_slider_y: i32 = if my_w <= sb_top.wrapping_add(sl_mpos as u32) {
-            // Slider banged into top.
-            sb_top.wrapping_sub(yoff) as i32
-        } else if my_w.wrapping_sub(sl_mpos as u32)
-            > sb_top.wrapping_add(sb_height).wrapping_sub(slider_height)
-        {
-            // Slider banged into bottom.
-            sb_top
-                .wrapping_sub(yoff)
-                .wrapping_add(sb_height.wrapping_sub(slider_height)) as i32
-        } else {
-            // Slider is somewhere in the middle.
-            my_w.wrapping_sub(yoff).wrapping_sub(sl_mpos as u32) as i32
-        };
+        let gd = &*screen_grid((*data).backing);
 
         if window_pane_mode_first(wp).is_null() {
             return;
@@ -1444,60 +1646,32 @@ unsafe fn window_copy_scroll1(
         let Some((offset, size)) = window_copy_get_current_offset(wp) else {
             return;
         };
+        let delta = window_copy_slider_delta(
+            sl_mpos,
+            my,
+            tty_oy,
+            (*wp).yoff as u32,
+            (*wp).sy,
+            (*wp).sb_slider_h,
+            offset,
+            size,
+        );
 
-        // See redraw_draw_pane_scrollbar - this is the inverse of the
-        // formula used there.
-        let new_offset = (new_slider_y as f32
-            * ((size.wrapping_add(sb_height)) as f32 / sb_height as f32))
-            as u32;
-        let delta = (offset as i32).wrapping_sub(new_offset as i32);
-
-        // Move pane view around based on delta relative to the cursor,
-        // maintaining the selection.
-        let oy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        let ox = window_copy_find_length(wme, oy);
-
-        if (*data).cx != ox {
-            (*data).lastcx = (*data).cx;
-            (*data).lastsx = ox;
-        }
+        // Move pane view around based on delta relative to the cursor, maintaining the selection.
+        (*data).note_column(gd);
         (*data).cx = (*data).lastcx;
 
         if delta >= 0 {
-            let n = delta as u32;
-            if (*data).oy + n > screen_hsize((*data).backing) {
-                (*data).oy = screen_hsize((*data).backing);
-                if (*data).cy < n {
-                    (*data).cy = 0;
-                } else {
-                    (*data).cy -= n;
-                }
-            } else {
-                (*data).oy += n;
-            }
+            (*data).view_up(gd, delta as u32);
         } else {
-            let n = delta.wrapping_neg() as u32;
-            if (*data).oy < n {
-                (*data).oy = 0;
-                if (*data).cy.wrapping_add(n - (*data).oy) >= sy {
-                    (*data).cy = sy.saturating_sub(1);
-                } else {
-                    (*data).cy += n - (*data).oy;
-                }
-            } else {
-                (*data).oy -= n;
-            }
+            (*data).view_down(gd.sy, delta.wrapping_neg() as u32);
         }
 
         // Don't also drag tail when dragging a scrollbar, it looks weird.
         (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
 
-        if (*data).screen.sel.is_none() || !(*data).rectflag {
-            let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-            let px = window_copy_find_length(wme, py);
-            if ((*data).cx >= (*data).lastsx && (*data).cx != px) || (*data).cx > px {
-                window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
-            }
+        if (*data).cursor_past_end(gd) {
+            window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
         }
 
         if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_none() {
@@ -1523,44 +1697,16 @@ pub unsafe fn window_copy_pageup(wp: *mut window_pane, half_page: i32) {
 pub unsafe fn window_copy_pageup1(wme: *mut window_mode_entry, half_page: i32) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
-        // u_int n, ox, oy, px, py;
+        let gd = &*screen_grid((*data).backing);
 
-        let oy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        let ox = window_copy_find_length(wme, oy);
-
-        if (*data).cx != ox {
-            (*data).lastcx = (*data).cx;
-            (*data).lastsx = ox;
-        }
+        (*data).note_column(gd);
         (*data).cx = (*data).lastcx;
 
-        let mut n = 1;
-        if screen_size_y(s) > 2 {
-            if half_page != 0 {
-                n = screen_size_y(s) / 2;
-            } else {
-                n = screen_size_y(s) - 2;
-            }
-        }
+        let n = window_copy_page_lines(screen_size_y(&raw mut (*data).screen), half_page != 0);
+        (*data).view_up(gd, n);
 
-        if (*data).oy + n > screen_hsize((*data).backing) {
-            (*data).oy = screen_hsize((*data).backing);
-            if (*data).cy < n {
-                (*data).cy = 0;
-            } else {
-                (*data).cy -= n;
-            }
-        } else {
-            (*data).oy += n;
-        }
-
-        if (*data).screen.sel.is_none() || !(*data).rectflag {
-            let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-            let px = window_copy_find_length(wme, py);
-            if ((*data).cx >= (*data).lastsx && (*data).cx != px) || (*data).cx > px {
-                window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
-            }
+        if (*data).cursor_past_end(gd) {
+            window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
         }
 
         if (*data).searchmark.is_some() && (*data).timeout == 0 {
@@ -1587,43 +1733,16 @@ pub unsafe fn window_copy_pagedown1(
 ) -> bool {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
+        let gd = &*screen_grid((*data).backing);
 
-        let oy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        let ox = window_copy_find_length(wme, oy);
-
-        if (*data).cx != ox {
-            (*data).lastcx = (*data).cx;
-            (*data).lastsx = ox;
-        }
+        (*data).note_column(gd);
         (*data).cx = (*data).lastcx;
 
-        let mut n = 1;
-        if screen_size_y(s) > 2 {
-            if half_page != 0 {
-                n = screen_size_y(s) / 2;
-            } else {
-                n = screen_size_y(s) - 2;
-            }
-        }
+        let n = window_copy_page_lines(screen_size_y(&raw mut (*data).screen), half_page != 0);
+        (*data).view_down(gd.sy, n);
 
-        if (*data).oy < n {
-            (*data).oy = 0;
-            if (*data).cy + (n - (*data).oy) >= screen_size_y((*data).backing) {
-                (*data).cy = screen_size_y((*data).backing) - 1;
-            } else {
-                (*data).cy += n - (*data).oy;
-            }
-        } else {
-            (*data).oy -= n;
-        }
-
-        if (*data).screen.sel.is_none() || !(*data).rectflag {
-            let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-            let px = window_copy_find_length(wme, py);
-            if ((*data).cx >= (*data).lastsx && (*data).cx != px) || (*data).cx > px {
-                window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
-            }
+        if (*data).cursor_past_end(gd) {
+            window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
         }
 
         if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_none() {
@@ -4111,15 +4230,12 @@ extern "C-unwind" fn window_copy_refresh_timer(_fd: c_int, _events: c_short, arg
 
         // Skip the refresh while a selection is being made, otherwise it would move; only follow
         // new output if the cursor is still at the bottom.
-        if (*wp)
-            .flags
-            .intersects(window_pane_flags::PANE_UNSEENCHANGES)
-            && (*data).screen.sel.is_none()
-            && (*data).cursordrag == cursordrag::CURSORDRAG_NONE
-        {
-            let follow =
-                (*data).oy == 0 && (*data).cy == screen_size_y(&raw mut (*data).screen) - 1;
-            window_copy_do_refresh(wme, follow);
+        if (*data).refresh_due(
+            (*wp)
+                .flags
+                .intersects(window_pane_flags::PANE_UNSEENCHANGES),
+        ) {
+            window_copy_do_refresh(wme, (*data).refresh_follows());
             window_copy_redraw_screen(wme);
             // The timer runs outside key handling, so force a repaint.
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
@@ -4136,7 +4252,7 @@ unsafe fn window_copy_refresh_allowed(wme: *mut window_mode_entry) -> bool {
 
         // Do not refresh a view of another pane (copy-mode -s): the source may disappear and
         // changes are not tracked on this pane.
-        !((*data).viewmode != 0 || (*wme).swp != (*wme).wp)
+        (*data).refresh_allowed((*wme).swp != (*wme).wp)
     }
 }
 
@@ -4173,8 +4289,7 @@ pub unsafe fn window_copy_cmd_refresh_now(
             return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
         }
 
-        let follow = (*data).oy == 0 && (*data).cy == screen_size_y(&raw mut (*data).screen) - 1;
-        window_copy_do_refresh(wme, follow);
+        window_copy_do_refresh(wme, (*data).refresh_follows());
         (*wp).flags &= !window_pane_flags::PANE_UNSEENCHANGES;
 
         window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
@@ -5035,28 +5150,9 @@ pub unsafe fn window_copy_scroll_to(
 ) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let gd: *mut grid = screen_grid((*data).backing);
         let old_oy = (*data).oy;
 
-        (*data).cx = px;
-
-        if py >= (*gd).hsize - (*data).oy && py < (*gd).hsize - (*data).oy + (*gd).sy {
-            (*data).cy = py - ((*gd).hsize - (*data).oy);
-        } else {
-            let gap = (*gd).sy / 4;
-            let offset;
-            if py < (*gd).sy {
-                offset = 0;
-                (*data).cy = py;
-            } else if py > (*gd).hsize + (*gd).sy - gap {
-                offset = (*gd).hsize;
-                (*data).cy = py - (*gd).hsize;
-            } else {
-                offset = py + gap - (*gd).sy;
-                (*data).cy = py - offset;
-            }
-            (*data).oy = (*gd).hsize - offset;
-        }
+        (*data).goto_position(&*screen_grid((*data).backing), px, py);
 
         if !no_redraw && (*data).searchmark.is_some() && (*data).timeout == 0 {
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
@@ -6237,26 +6333,15 @@ pub unsafe fn window_copy_goto_line(wme: *mut window_mode_entry, linestr: *const
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        let Ok(mut lineno) = strtonum(linestr, -1, i32::MAX) else {
+        let Ok(lineno) = strtonum(linestr, -1, i32::MAX) else {
             return;
         };
-        let hsize = screen_hsize((*data).backing);
 
-        if window_copy_line_number_is_absolute(wme) {
-            let line = if lineno <= 0 {
-                1
-            } else if lineno as u32 > hsize + 1 {
-                hsize + 1
-            } else {
-                lineno as u32
-            };
-            (*data).oy = hsize - (line - 1);
-        } else {
-            if lineno < 0 || lineno as u32 > hsize {
-                lineno = hsize as i32;
-            }
-            (*data).oy = lineno as u32;
-        }
+        (*data).goto_line(
+            screen_hsize((*data).backing),
+            window_copy_line_number_is_absolute(wme),
+            lineno,
+        );
 
         window_copy_update_selection(wme, 1, 0);
         window_copy_redraw_screen(wme);
@@ -7750,31 +7835,23 @@ pub unsafe fn window_copy_cursor_prompt(
     }
 }
 
-pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
+/// Draw the screen again after the view scrolled `ny` lines (`up`: to the newer lines): the lines
+/// of the screen move, and only the lines that changed are written. A style for the line of the
+/// cursor, and line numbers that are not absolute, change the lines that did not move: all of them
+/// are drawn again then.
+unsafe fn window_copy_scrolled_redraw(wme: *mut window_mode_entry, up: bool, ny: u32) {
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = &raw mut (*data).screen;
         let mut ctx: screen_write_ctx = zeroed();
 
-        if (*data).oy < ny {
-            ny = (*data).oy;
-        }
-        if ny == 0 {
-            return;
-        }
-        (*data).oy -= ny;
-        window_pane_scrollbar_show(wp, true);
-
-        if (*data).searchmark.is_some() && (*data).timeout == 0 {
-            window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
-        }
-        window_copy_update_selection_view(wme, 0, 0);
         if window_copy_cursor_line_active(wme) {
             window_copy_redraw_screen(wme);
             return;
         }
-        if window_copy_line_numbers_active(wme) {
+        let numbers = window_copy_line_numbers_active(wme);
+        if numbers {
             if window_copy_line_number_mode(wme)
                 != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
             {
@@ -7782,47 +7859,19 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
                 return;
             }
             screen_write_start(&raw mut ctx, &raw mut (*data).screen);
-            screen_write_cursormove(&raw mut ctx, 0, 0, 0);
-            screen_write_deleteline(&raw mut ctx, ny, 8);
-            window_copy_write_lines(wme, &raw mut ctx, screen_size_y(s).wrapping_sub(ny), ny);
-            window_copy_write_line(wme, &raw mut ctx, 0);
-            if screen_size_y(s) > 1 {
-                window_copy_write_line(wme, &raw mut ctx, 1);
-            }
-            if screen_size_y(s) > 3 {
-                window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - 2);
-            }
-            if (*s).sel.is_some() && screen_size_y(s) > ny {
-                window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - ny - 1);
-            }
-            screen_write_cursormove(
-                &raw mut ctx,
-                window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
-                (*data).cy as i32,
-                0,
-            );
-            screen_write_stop(&raw mut ctx);
-            (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
-            return;
-        }
-
-        if window_pane_scrollbar_overlay_visible(wp) {
+        } else if window_pane_scrollbar_overlay_visible(wp) {
             screen_write_start(&raw mut ctx, &raw mut (*data).screen);
         } else {
             screen_write_start_pane(&raw mut ctx, wp, null_mut());
         }
         screen_write_cursormove(&raw mut ctx, 0, 0, 0);
-        screen_write_deleteline(&raw mut ctx, ny, 8);
-        window_copy_write_lines(wme, &raw mut ctx, screen_size_y(s).wrapping_sub(ny), ny);
-        window_copy_write_line(wme, &raw mut ctx, 0);
-        if screen_size_y(s) > 1 {
-            window_copy_write_line(wme, &raw mut ctx, 1);
+        if up {
+            screen_write_deleteline(&raw mut ctx, ny, 8);
+        } else {
+            screen_write_insertline(&raw mut ctx, ny, 8);
         }
-        if screen_size_y(s) > 3 {
-            window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - 2);
-        }
-        if (*s).sel.is_some() && screen_size_y(s) > ny {
-            window_copy_write_line(wme, &raw mut ctx, screen_size_y(s) - ny - 1);
+        for line in window_copy_scrolled_lines(up, screen_size_y(s), ny, (*s).sel.is_some()) {
+            window_copy_write_line(wme, &raw mut ctx, line);
         }
         screen_write_cursormove(
             &raw mut ctx,
@@ -7831,86 +7880,49 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, mut ny: u32) {
             0,
         );
         screen_write_stop(&raw mut ctx);
-        window_pane_scrollbar_redraw(wp);
+        if numbers {
+            (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
+        } else {
+            window_pane_scrollbar_redraw(wp);
+        }
     }
 }
 
-pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, mut ny: u32) {
+pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, ny: u32) {
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
-        let mut ctx: screen_write_ctx = zeroed();
 
-        if ny > screen_hsize((*data).backing) {
-            return;
-        }
-
-        if (*data).oy > screen_hsize((*data).backing) - ny {
-            ny = screen_hsize((*data).backing) - (*data).oy;
-        }
+        let ny = (*data).scroll_view_up(ny);
         if ny == 0 {
             return;
         }
-        (*data).oy += ny;
         window_pane_scrollbar_show(wp, true);
 
         if (*data).searchmark.is_some() && (*data).timeout == 0 {
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection_view(wme, 0, 0);
-        if window_copy_cursor_line_active(wme) {
-            window_copy_redraw_screen(wme);
-            return;
-        }
-        if window_copy_line_numbers_active(wme) {
-            if window_copy_line_number_mode(wme)
-                != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
-            {
-                window_copy_redraw_screen(wme);
-                return;
-            }
-            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
-            screen_write_cursormove(&raw mut ctx, 0, 0, 0);
-            screen_write_insertline(&raw mut ctx, ny, 8);
-            window_copy_write_lines(wme, &raw mut ctx, 0, ny);
-            if (*s).sel.is_some() && screen_size_y(s) > ny {
-                window_copy_write_line(wme, &raw mut ctx, ny);
-            } else if ny == 1 {
-                window_copy_write_line(wme, &raw mut ctx, 1);
-            }
-            screen_write_cursormove(
-                &raw mut ctx,
-                window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
-                (*data).cy as i32,
-                0,
-            );
-            screen_write_stop(&raw mut ctx);
-            (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
-            return;
-        }
+        window_copy_scrolled_redraw(wme, true, ny);
+    }
+}
 
-        if window_pane_scrollbar_overlay_visible(wp) {
-            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
-        } else {
-            screen_write_start_pane(&raw mut ctx, wp, null_mut());
+pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, ny: u32) {
+    unsafe {
+        let wp: *mut window_pane = (*wme).wp;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        let ny = (*data).scroll_view_down(screen_hsize((*data).backing), ny);
+        if ny == 0 {
+            return;
         }
-        screen_write_cursormove(&raw mut ctx, 0, 0, 0);
-        screen_write_insertline(&raw mut ctx, ny, 8);
-        window_copy_write_lines(wme, &raw mut ctx, 0, ny);
-        if (*s).sel.is_some() && screen_size_y(s) > ny {
-            window_copy_write_line(wme, &raw mut ctx, ny);
-        } else if ny == 1 {
-            window_copy_write_line(wme, &raw mut ctx, 1);
-        } // nuke position
-        screen_write_cursormove(
-            &raw mut ctx,
-            window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
-            (*data).cy as i32,
-            0,
-        );
-        screen_write_stop(&raw mut ctx);
-        window_pane_scrollbar_redraw(wp);
+        window_pane_scrollbar_show(wp, true);
+
+        if (*data).searchmark.is_some() && (*data).timeout == 0 {
+            window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
+        }
+        window_copy_update_selection_view(wme, 0, 0);
+        window_copy_scrolled_redraw(wme, false, ny);
     }
 }
 
@@ -9252,5 +9264,192 @@ mod tests {
         d.rectflag = true;
         d.set_cursor(&gd, true, 9, 0);
         assert_eq!((d.cx, d.cy), (9, 0));
+    }
+
+    #[test]
+    fn a_page_is_the_screen_less_two_lines_or_half_of_it() {
+        assert_eq!(window_copy_page_lines(24, false), 22);
+        assert_eq!(window_copy_page_lines(24, true), 12);
+        assert_eq!(window_copy_page_lines(4, false), 2);
+        // A small screen moves one line.
+        assert_eq!(window_copy_page_lines(3, true), 1);
+        assert_eq!(window_copy_page_lines(2, false), 1);
+        assert_eq!(window_copy_page_lines(1, true), 1);
+    }
+
+    #[test]
+    fn a_drag_of_the_slider_gives_the_lines_to_move() {
+        // A scrollbar of 20 lines with a slider of 4 lines, 100 lines of history, and the view
+        // 100 lines from the top (at the bottom of the history).
+        let delta =
+            |sl_mpos, my, tty_oy| window_copy_slider_delta(sl_mpos, my, tty_oy, 0, 20, 4, 100, 100);
+        // In the middle: the slider is at the line 10, which is 60 lines from the top.
+        assert_eq!(delta(1, 11, 0), 40);
+        // The terminal is panned: the same.
+        assert_eq!(delta(1, 5, 6), 40);
+        // At the top of the scrollbar: the view goes to the top.
+        assert_eq!(delta(1, 0, 0), 100);
+        // At the bottom of it: the slider is at the line 16, which is 96 lines from the top.
+        assert_eq!(delta(1, 30, 0), 4);
+    }
+
+    /// A grid of five lines on the screen, with 10 lines of history (the history has no cells in
+    /// the tests: only its size counts).
+    fn history_grid() -> Box<grid> {
+        let mut gd = text_grid(10, &[b"a", b"b", b"c", b"d", b"e"]);
+        gd.hsize = 10;
+        gd
+    }
+
+    #[test]
+    fn the_view_scrolls_up_and_down_with_the_cursor_at_the_ends() {
+        let gd = history_grid();
+        let mut d = copy_data(&gd);
+        d.cy = 3;
+        d.view_up(&gd, 4);
+        assert_eq!((d.oy, d.cy), (4, 3));
+        d.view_up(&gd, 4);
+        assert_eq!((d.oy, d.cy), (8, 3));
+        // The top of the history: the cursor goes up.
+        d.view_up(&gd, 4);
+        assert_eq!((d.oy, d.cy), (10, 0));
+        d.oy = 3;
+        d.cy = 1;
+        d.view_down(5, 2);
+        assert_eq!((d.oy, d.cy), (1, 1));
+        // The bottom of the history: the cursor goes down, and stops on the last line.
+        d.view_down(5, 2);
+        assert_eq!((d.oy, d.cy), (0, 3));
+        d.view_down(5, 4);
+        assert_eq!((d.oy, d.cy), (0, 4));
+    }
+
+    #[test]
+    fn a_position_that_is_not_on_the_screen_scrolls_the_view() {
+        let rows: [&[u8]; 10] = [b"a"; 10];
+        let mut gd = text_grid(10, &rows);
+        gd.hsize = 100;
+        let mut d = copy_data(&gd);
+        // On the screen (the lines 100 to 109): the cursor goes there.
+        d.goto_position(&gd, 3, 105);
+        assert_eq!((d.cx, d.cy, d.oy), (3, 5, 0));
+        // In the first screen of the history: the view goes to the top.
+        d.goto_position(&gd, 0, 4);
+        assert_eq!((d.cx, d.cy, d.oy), (0, 4, 100));
+        // Near the end: the view goes to the bottom.
+        d.goto_position(&gd, 0, 109);
+        assert_eq!((d.cx, d.cy, d.oy), (0, 9, 0));
+        // Elsewhere: the position is a quarter of the screen below the top of the view.
+        d.goto_position(&gd, 0, 50);
+        assert_eq!((d.cx, d.cy, d.oy), (0, 8, 58));
+    }
+
+    #[test]
+    fn a_line_number_gives_the_offset_of_the_view() {
+        let gd = history_grid();
+        let mut d = copy_data(&gd);
+        let mut at = |absolute, lineno| {
+            d.goto_line(100, absolute, lineno);
+            d.oy
+        };
+        // Absolute numbers count from the first line of the history, and stop at both ends.
+        assert_eq!(at(true, 1), 100);
+        assert_eq!(at(true, 0), 100);
+        assert_eq!(at(true, 50), 51);
+        assert_eq!(at(true, 101), 0);
+        assert_eq!(at(true, 500), 0);
+        // The others count the lines from the bottom.
+        assert_eq!(at(false, 0), 0);
+        assert_eq!(at(false, 30), 30);
+        assert_eq!(at(false, 500), 100);
+        assert_eq!(at(false, -1), 100);
+    }
+
+    #[test]
+    fn the_view_scrolls_by_lines_to_the_ends_of_the_history() {
+        let gd = history_grid();
+        let mut d = copy_data(&gd);
+        d.oy = 3;
+        assert_eq!(d.scroll_view_up(5), 3);
+        assert_eq!(d.oy, 0);
+        assert_eq!(d.scroll_view_up(1), 0);
+        d.oy = 8;
+        assert_eq!(d.scroll_view_down(10, 5), 2);
+        assert_eq!(d.oy, 10);
+        // More lines than the history has: nothing moves.
+        d.oy = 4;
+        assert_eq!(d.scroll_view_down(10, 20), 0);
+        assert_eq!(d.oy, 4);
+        assert_eq!(d.scroll_view_down(10, 3), 3);
+        assert_eq!(d.oy, 7);
+    }
+
+    #[test]
+    fn the_lines_to_write_after_a_scroll() {
+        // The lines that scrolled in, the first lines (the position is there), the one before the
+        // last (an effect of the position), and the line next to the old selection.
+        assert_eq!(window_copy_scrolled_lines(true, 10, 1, false), [9, 0, 1, 8]);
+        assert_eq!(
+            window_copy_scrolled_lines(true, 10, 2, true),
+            [8, 9, 0, 1, 8, 7]
+        );
+        assert_eq!(window_copy_scrolled_lines(true, 3, 1, false), [2, 0, 1]);
+        // More lines than the screen has: none scrolled in.
+        assert_eq!(window_copy_scrolled_lines(true, 10, 20, false), [0, 1, 8]);
+        assert_eq!(window_copy_scrolled_lines(false, 10, 1, false), [0, 1]);
+        assert_eq!(window_copy_scrolled_lines(false, 10, 3, false), [0, 1, 2]);
+        assert_eq!(window_copy_scrolled_lines(false, 10, 3, true), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_column_of_the_cursor_is_kept_over_lines_that_are_shorter() {
+        let gd = text_grid(10, &[b"abcdef", b"ab"]);
+        let mut d = copy_data(&gd);
+        // Not at the end of the line: its column and the length are remembered.
+        d.cx = 3;
+        d.note_column(&gd);
+        assert_eq!((d.lastcx, d.lastsx), (3, 6));
+        // At the end of the line: the old column stays.
+        d.cx = 6;
+        d.note_column(&gd);
+        assert_eq!((d.lastcx, d.lastsx), (3, 6));
+        // On the short line: past its end, or at the column after the end of the line before.
+        d.cy = 1;
+        d.cx = 5;
+        assert!(d.cursor_past_end(&gd));
+        d.cx = 1;
+        assert!(!d.cursor_past_end(&gd));
+        d.cx = 6;
+        assert!(d.cursor_past_end(&gd));
+        // A rectangle selection lets the cursor stay.
+        d.rectflag = true;
+        select(&mut d, 0, 0, 1, 1);
+        assert!(!d.cursor_past_end(&gd));
+    }
+
+    #[test]
+    fn the_refresh_follows_the_output_at_the_bottom() {
+        let gd = history_grid();
+        let mut d = copy_data(&gd);
+        d.cy = 4;
+        assert!(d.refresh_follows());
+        d.cy = 3;
+        assert!(!d.refresh_follows());
+        d.cy = 4;
+        d.oy = 1;
+        assert!(!d.refresh_follows());
+        // Due with changes that nobody saw, and no selection; not while the cursor drags.
+        assert!(d.refresh_due(true));
+        assert!(!d.refresh_due(false));
+        d.cursordrag = cursordrag::CURSORDRAG_SEL;
+        assert!(!d.refresh_due(true));
+        d.cursordrag = cursordrag::CURSORDRAG_NONE;
+        select(&mut d, 0, 0, 1, 1);
+        assert!(!d.refresh_due(true));
+        // A view of another pane, or the view mode, has no refresh.
+        assert!(d.refresh_allowed(false));
+        assert!(!d.refresh_allowed(true));
+        d.viewmode = 1;
+        assert!(!d.refresh_allowed(false));
     }
 }
