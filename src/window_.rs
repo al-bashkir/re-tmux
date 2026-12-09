@@ -3979,27 +3979,6 @@ pub fn window_pane_search_id(id: PaneId, term: &CStr, regex: bool, ignore: bool)
     found.map_or(0, |i| i + 1)
 }
 
-/// Search the screen of a pane for a text (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane. `term` is a C string.
-pub unsafe fn window_pane_search(
-    wp: *mut window_pane,
-    term: *const u8,
-    regex: i32,
-    ignore: i32,
-) -> u32 {
-    // SAFETY: the caller gives a valid pane and a C string.
-    unsafe {
-        window_pane_search_id(
-            pane_id_of(wp),
-            CStr::from_ptr(term.cast()),
-            regex != 0,
-            ignore != 0,
-        )
-    }
-}
-
 /// What the functions that find a pane by its place know of a window, read in one scope by
 /// `window_facts`.
 #[derive(Clone, Copy)]

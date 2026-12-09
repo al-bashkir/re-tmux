@@ -638,12 +638,6 @@ pub fn args_escape_bytes(s: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Escape an argument (adapter for the callers that hold C strings).
-pub unsafe fn args_escape(s: *const u8) -> *mut u8 {
-    // SAFETY: the caller gives a valid C string.
-    unsafe { xstrdup_bytes(&args_escape_bytes(CStr::from_ptr(s.cast()).to_bytes())).as_ptr() }
-}
-
 /// Save bits to make a command later (adapter for the callers that hold raw pointers; see
 /// `args_command_state::new`). The state is freed with `args_make_commands_free`.
 pub unsafe fn args_make_commands_prepare<'a>(

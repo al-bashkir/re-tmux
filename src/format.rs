@@ -18,9 +18,9 @@ use std::ops::Bound;
 
 use crate::client_fields::{self, ClientText};
 use crate::libc::{
-    FNM_CASEFOLD, REG_NOSUB, ctime_bytes, dirname_bytes, fnmatch_bytes, getuid, host_name, ispunct,
-    local_time, localtime_r, memcpy, regcomp, regex_t, regexec, regfree, strchr, strcmp, strftime,
-    strftime_bytes, strstr, strtod_prefix, tm, user_name,
+    FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, getuid, host_name,
+    ispunct, local_time, localtime_r, memcpy, strchr, strcmp, strftime, strftime_bytes, strstr,
+    strtod_prefix, tm, user_name,
 };
 use crate::options_::*;
 use crate::*;
@@ -53,16 +53,13 @@ pub enum FormatCb {
 }
 
 impl FormatCb {
-    /// Call the function.
-    ///
-    /// # Safety
-    /// `ft` points to a valid tree, and no reference to it that can change it is live.
-    unsafe fn call(self, ft: *mut format_tree) -> format_table_type {
+    /// Call the function. A raw function gets the pointer of the reference: the raw functions
+    /// that exist (the ones of copy mode) only read the objects of the tree.
+    fn call(self, ft: &format_tree) -> format_table_type {
         match self {
-            // SAFETY: as the caller says.
-            FormatCb::Raw(cb) => unsafe { cb(ft) },
-            // SAFETY: as the caller says. A safe function only reads the tree.
-            FormatCb::Safe(cb) => cb(unsafe { &*ft }),
+            // SAFETY: the function only reads the tree, as the comment of the function says.
+            FormatCb::Raw(cb) => unsafe { cb(std::ptr::from_ref(ft).cast_mut()) },
+            FormatCb::Safe(cb) => cb(ft),
         }
     }
 }
@@ -3159,21 +3156,6 @@ impl format_table_type {
         bytes.truncate(until_nul(&bytes).len());
         bytes
     }
-
-    /// The value as a C string for the format tree. A time has no text.
-    fn into_c_string(self) -> *mut u8 {
-        match self {
-            format_table_type::None => CString::default().into_raw().cast(),
-            format_table_type::String(cow) => {
-                CString::new(cow.into_owned()).unwrap().into_raw().cast()
-            }
-            // SAFETY: the pointer and the length are those of the vector, which lives for the call.
-            format_table_type::Bytes(bytes) => unsafe {
-                xstrndup(bytes.as_ptr(), bytes.len()).as_ptr()
-            },
-            format_table_type::Time(_timeval) => unreachable!("unreachable?"),
-        }
-    }
 }
 
 impl From<Cow<'static, str>> for format_table_type {
@@ -3459,20 +3441,12 @@ static FORMAT_TABLE: &[format_table_entry] = &[
     format_table_entry::safe("wrap_flag", format_cb_wrap_flag),
 ];
 
-pub unsafe fn format_table_compare(
-    key: *const u8,
-    entry: *const format_table_entry,
-) -> std::cmp::Ordering {
-    unsafe { strcmp_(key, (*entry).key) }
-}
-
-pub unsafe fn format_table_get(key: *const u8) -> Option<&'static format_table_entry> {
-    unsafe {
-        match FORMAT_TABLE.binary_search_by(|e| format_table_compare(key, e).reverse()) {
-            Ok(idx) => Some(&FORMAT_TABLE[idx]),
-            Err(_) => None,
-        }
-    }
+/// The entry of the table for a key. The table is sorted by the keys as bytes, as `strcmp` sorts.
+fn format_table_get(key: &[u8]) -> Option<&'static format_table_entry> {
+    FORMAT_TABLE
+        .binary_search_by(|e| e.key.as_bytes().cmp(key))
+        .ok()
+        .map(|idx| &FORMAT_TABLE[idx])
 }
 
 impl format_tree {
@@ -3594,7 +3568,7 @@ pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])
     unsafe {
         for fte in FORMAT_TABLE {
             let key = fte.key.as_bytes();
-            match fte.cb.call(ft) {
+            match fte.cb.call(&*ft) {
                 format_table_type::None => {}
                 format_table_type::Time(tv) => cb(key, tv.tv_sec.to_string().as_bytes()),
                 format_table_type::String(string) => cb(key, string.as_bytes()),
@@ -3621,7 +3595,7 @@ pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])
             } else {
                 let value = match (value, fe_cb) {
                     (Some(value), _) => value,
-                    (None, Some(fe_cb)) => format_entry_value(ft, &key, fe_cb.call(ft)),
+                    (None, Some(fe_cb)) => format_entry_value(&*ft, &key, fe_cb.call(&*ft)),
                     (None, None) => Vec::new(),
                 };
                 cb(&key, &value);
@@ -3633,20 +3607,14 @@ pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])
 
 /// Keep the value that a function gave for a key, unless the value was set while the function
 /// ran (get then set: the first value stays), and give the value of the key.
-unsafe fn format_entry_value(
-    ft: *mut format_tree,
-    key: &[u8],
-    value: format_table_type,
-) -> Vec<u8> {
-    unsafe {
-        match (*ft).tree.get(key) {
-            Some(fe) => {
-                // The cell is not in use now, and `set` fails if it has a value.
-                _ = fe.value.set(value.into_bytes());
-                fe.value.get().cloned().unwrap_or_default()
-            }
-            None => value.into_bytes(),
+fn format_entry_value(ft: &format_tree, key: &[u8], value: format_table_type) -> Vec<u8> {
+    match ft.tree.get(key) {
+        Some(fe) => {
+            // The cell is not in use now, and `set` fails if it has a value.
+            _ = fe.value.set(value.into_bytes());
+            fe.value.get().cloned().unwrap_or_default()
         }
+        None => value.into_bytes(),
     }
 }
 
@@ -3812,179 +3780,193 @@ fn format_relative_text(now: time_t, t: time_t) -> Option<String> {
     })
 }
 
-/// Make a relative time, null for a time in the future.
-fn format_relative_time(t: time_t) -> *mut u8 {
-    match format_relative_text(libc::time(null_mut()), t) {
-        Some(text) => xstrdup__(&text),
-        None => null_mut(),
+/// The text of the option that a key names, from the options of the pane, the window and the
+/// session of the tree, and then the global ones (`options_parse_get`).
+fn format_find_option(ft: &format_tree, key: &[u8]) -> Option<Vec<u8>> {
+    // The options of an object that is gone are not looked at.
+    let wp = ft.with_pane(window_pane::options_ptr);
+    let w = ft.with_window(window::options_ptr);
+    let s = ft.with_session(session::options_ptr);
+    // SAFETY: each pointer is the options of an object that is in its table, or the global options,
+    // and nothing changes them until the text is copied.
+    let trees = unsafe {
+        [
+            Some(GLOBAL_OPTIONS),
+            wp,
+            w,
+            Some(GLOBAL_W_OPTIONS),
+            s,
+            Some(GLOBAL_S_OPTIONS),
+        ]
+    };
+    for oo in trees.into_iter().flatten().filter(|oo| !oo.is_null()) {
+        let mut array_key = None;
+        // SAFETY: as above.
+        let o = unsafe { options_parse_get(oo, key, &mut array_key, 0) };
+        if !o.is_null() {
+            // SAFETY: the entry is valid, and the text is a new C string that is freed after the copy.
+            return Some(unsafe {
+                let text = options_to_string(o, array_key.as_deref(), 1);
+                let bytes = CStr::from_ptr(text.cast()).to_bytes().to_vec();
+                free_(text);
+                bytes
+            });
+        }
     }
+    None
 }
 
-/// Make a time difference in seconds.
-fn format_time_difference(t: time_t) -> *mut u8 {
-    xstrdup__(&format!("{}", libc::time(null_mut()).wrapping_sub(t)))
+/// The value of an environment variable that a format reads: from the environment of the session
+/// of the tree, or the global one if the session has no variable of the name. A variable that was
+/// removed (it has no value) hides the global one, and gives no value.
+fn format_find_environ(ft: &format_tree, key: &[u8]) -> Option<Vec<u8>> {
+    let of = |env: &mut Environ| {
+        env.find(key)
+            .map(|entry| entry.value().map(|value| until_nul(value).to_vec()))
+    };
+    ft.s.and_then(|s| with_session_environ(s, of))
+        .flatten()
+        .or_else(|| with_global_environ(of).flatten())
+        .flatten()
 }
 
-/// Find a format entry.
+/// Find a format entry: the option of the name, the key of the table of the formats, the key of
+/// the tree and last (not for a time) the environment. The key and the time format end at their
+/// first NUL byte. None if there is no value.
 fn format_find(
-    ft: *mut format_tree,
+    ft: &format_tree,
+    key: &[u8],
+    modifiers: format_modifiers,
+    time_format: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    // The key is bytes: the name of a user option can have bytes that are not UTF-8.
+    let key = until_nul(key);
+    let mut t: time_t = 0;
+    let mut found = None;
+
+    'found: {
+        if let Some(text) = format_find_option(ft, key) {
+            found = Some(text);
+            break 'found;
+        }
+
+        if let Some(fte) = format_table_get(key) {
+            match fte.cb.call(ft) {
+                format_table_type::Time(tv) => t = tv.tv_sec,
+                format_table_type::None => {}
+                value => found = Some(value.into_bytes()),
+            }
+            break 'found;
+        }
+
+        // The function runs with no borrow of the tree: it can read the tree again.
+        let fe = ft
+            .tree
+            .get(key)
+            .map(|fe| (fe.time, fe.cb, fe.value.get().is_some()));
+        if let Some((time, cb, has_value)) = fe {
+            if time != 0 {
+                t = time;
+                break 'found;
+            }
+            if !has_value && let Some(cb) = cb {
+                format_entry_value(ft, key, cb.call(ft));
+            }
+            let value = ft.tree.get(key).and_then(|fe| fe.value.get());
+            found = Some(value.cloned().unwrap_or_default());
+            break 'found;
+        }
+
+        if !modifiers.intersects(format_modifiers::FORMAT_TIMESTRING)
+            && let Some(value) = format_find_environ(ft, key)
+        {
+            found = Some(value);
+            break 'found;
+        }
+
+        return None;
+    }
+
+    if modifiers.intersects(format_modifiers::FORMAT_TIMESTRING) {
+        if t == 0
+            && let Some(text) = &found
+        {
+            t = std::str::from_utf8(text)
+                .ok()
+                .and_then(|text| strtonum_(text, 0, i64::MAX).ok())
+                .unwrap_or_default();
+        }
+        if t == 0 {
+            return None;
+        }
+        if modifiers.intersects(format_modifiers::FORMAT_RELATIVE) {
+            // None for a time in the future.
+            return format_relative_text(libc::time(null_mut()), t).map(String::into_bytes);
+        } else if modifiers.intersects(format_modifiers::FORMAT_DIFFERENCE) {
+            return Some(
+                libc::time(null_mut())
+                    .wrapping_sub(t)
+                    .to_string()
+                    .into_bytes(),
+            );
+        } else if modifiers.intersects(format_modifiers::FORMAT_PRETTY) {
+            return Some(pretty_time(t, false));
+        }
+        return if let Some(time_format) = time_format {
+            let tm = local_time(t)?;
+            // The buffer of C has 512 bytes.
+            Some(strftime_bytes(time_format, &tm, 512).unwrap_or_default())
+        } else {
+            ctime_bytes(t)
+        };
+    }
+
+    let mut found = if t != 0 {
+        t.to_string().into_bytes()
+    } else {
+        found?
+    };
+    if modifiers.intersects(format_modifiers::FORMAT_BASENAME) {
+        // The name is made from the text with U+FFFD for bytes that are not UTF-8.
+        found = basename(&String::from_utf8_lossy(&found))
+            .as_bytes()
+            .to_vec();
+    }
+    if modifiers.intersects(format_modifiers::FORMAT_DIRNAME) {
+        found = dirname_bytes(&found);
+    }
+    if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL) {
+        found = quote_shell(&found);
+    }
+    if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL_SQ) {
+        found = quote_shell_single(&found);
+    }
+    if modifiers.intersects(format_modifiers::FORMAT_QUOTE_STYLE) {
+        found = quote_style(&found);
+    }
+    if modifiers.intersects(format_modifiers::FORMAT_QUOTE_ARGUMENTS) {
+        found = args_escape_bytes(&found);
+    }
+    Some(found)
+}
+
+/// Find a format entry (adapter for the expansion code that holds C strings; see `format_find`).
+/// The new string is freed by the caller.
+///
+/// # Safety
+/// `key` is a C string, and `time_format` is null or a C string.
+unsafe fn format_find_c(
+    ft: &format_tree,
     key: *const u8,
     modifiers: format_modifiers,
     time_format: *const u8,
 ) -> *mut u8 {
-    unsafe {
-        let mut t: time_t = 0;
-        let mut array_key = None;
-        let mut found = null_mut();
-
-        'found: {
-            // The key is bytes: the name of a user option can have bytes that are not UTF-8.
-            let key_bytes = cstr_bytes(key).unwrap_or_default();
-            let mut o = options_parse_get(GLOBAL_OPTIONS, key_bytes, &mut array_key, 0);
-            if o.is_null() && !(*ft).wp_ptr().is_null() {
-                o = options_parse_get(
-                    (*(*ft).wp_ptr()).options_ptr(),
-                    key_bytes,
-                    &mut array_key,
-                    0,
-                );
-            }
-            if o.is_null() && !(*ft).w_ptr().is_null() {
-                o = options_parse_get((*(*ft).w_ptr()).options_ptr(), key_bytes, &mut array_key, 0);
-            }
-            if o.is_null() {
-                o = options_parse_get(GLOBAL_W_OPTIONS, key_bytes, &mut array_key, 0);
-            }
-            if o.is_null() && !(*ft).s_ptr().is_null() {
-                o = options_parse_get((*(*ft).s_ptr()).options_ptr(), key_bytes, &mut array_key, 0);
-            }
-            if o.is_null() {
-                o = options_parse_get(GLOBAL_S_OPTIONS, key_bytes, &mut array_key, 0);
-            }
-            if !o.is_null() {
-                found = options_to_string(o, array_key.as_deref(), 1);
-                break 'found;
-            }
-
-            if let Some(fte) = format_table_get(key) {
-                match fte.cb.call(ft) {
-                    format_table_type::Time(tv) => t = tv.tv_sec,
-                    value @ (format_table_type::String(_) | format_table_type::Bytes(_)) => {
-                        found = value.into_c_string();
-                    }
-                    format_table_type::None => found = null_mut(),
-                }
-                break 'found;
-            }
-
-            // The function runs with no borrow of the tree: it can read the tree again.
-            let fe = (*ft)
-                .tree
-                .get(key_bytes)
-                .map(|fe| (fe.time, fe.cb, fe.value.get().is_some()));
-            if let Some((time, cb, has_value)) = fe {
-                if time != 0 {
-                    t = time;
-                    break 'found;
-                }
-                if !has_value && let Some(cb) = cb {
-                    format_entry_value(ft, key_bytes, cb.call(ft));
-                }
-                let value = (*ft).tree.get(key_bytes).and_then(|fe| fe.value.get());
-                found = xstrdup_bytes(value.map_or(&[][..], Vec::as_slice)).as_ptr();
-                break 'found;
-            }
-
-            if !modifiers.intersects(format_modifiers::FORMAT_TIMESTRING) {
-                let mut envent = null();
-                if !(*ft).s_ptr().is_null() {
-                    envent = environ_find((*(*ft).s_ptr()).environ, key);
-                }
-                if envent.is_null() {
-                    envent = environ_find(GLOBAL_ENVIRON, key);
-                }
-                if !envent.is_null()
-                    && let Some(value) = (*envent).value()
-                {
-                    found = xstrdup_bytes(value).as_ptr();
-                    break 'found;
-                }
-            }
-
-            return null_mut();
-        }
-        // found
-        if modifiers.intersects(format_modifiers::FORMAT_TIMESTRING) {
-            if t == 0 && !found.is_null() {
-                t = strtonum(found, 0, i64::MAX).unwrap_or_default();
-                free_(found);
-            }
-            if t == 0 {
-                return null_mut();
-            }
-            if modifiers.intersects(format_modifiers::FORMAT_RELATIVE) {
-                found = format_relative_time(t);
-            } else if modifiers.intersects(format_modifiers::FORMAT_DIFFERENCE) {
-                found = format_time_difference(t);
-            } else if modifiers.intersects(format_modifiers::FORMAT_PRETTY) {
-                found = format_pretty_time(t, 0);
-            } else {
-                let text = if !time_format.is_null() {
-                    let Some(tm) = local_time(t) else {
-                        return null_mut();
-                    };
-                    // The buffer of C has 512 bytes.
-                    strftime_bytes(CStr::from_ptr(time_format.cast()).to_bytes(), &tm, 512)
-                        .unwrap_or_default()
-                } else {
-                    let Some(text) = ctime_bytes(t) else {
-                        return null_mut();
-                    };
-                    text
-                };
-                found = xstrdup_bytes(&text).as_ptr();
-            }
-            return found;
-        }
-
-        if t != 0 {
-            found = format_nul!("{t}");
-        } else if found.is_null() {
-            return null_mut();
-        }
-        let mut saved: *mut u8;
-        if modifiers.intersects(format_modifiers::FORMAT_BASENAME) {
-            saved = found;
-            found = xstrdup__(basename(&cstr_to_str(saved)));
-            free_(saved);
-        }
-        if modifiers.intersects(format_modifiers::FORMAT_DIRNAME) {
-            saved = found;
-            found = xstrdup_bytes(&dirname_bytes(CStr::from_ptr(saved.cast()).to_bytes())).as_ptr();
-            free_(saved);
-        }
-        if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL) {
-            saved = found;
-            found = xstrdup_bytes(&quote_shell(CStr::from_ptr(saved.cast()).to_bytes())).as_ptr();
-            free_(saved);
-        }
-        if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL_SQ) {
-            saved = found;
-            found = xstrdup_bytes(&quote_shell_single(CStr::from_ptr(saved.cast()).to_bytes()))
-                .as_ptr();
-            free_(saved);
-        }
-        if modifiers.intersects(format_modifiers::FORMAT_QUOTE_STYLE) {
-            saved = found;
-            found = xstrdup_bytes(&quote_style(CStr::from_ptr(saved.cast()).to_bytes())).as_ptr();
-            free_(saved);
-        }
-        if modifiers.intersects(format_modifiers::FORMAT_QUOTE_ARGUMENTS) {
-            saved = found;
-            found = args_escape(saved);
-            free_(saved);
-        }
-        found
+    // SAFETY: as the caller says.
+    let (key, time_format) =
+        unsafe { (cstr_bytes(key).unwrap_or_default(), cstr_bytes(time_format)) };
+    match format_find(ft, key, modifiers, time_format) {
+        Some(found) => xstrdup_bytes(&found).as_ptr(),
+        None => null_mut(),
     }
 }
 
@@ -4410,15 +4392,7 @@ pub unsafe fn format_build_modifiers(
 
 /// Match using the fuzzy matcher: "1" or "0", or with positions the comma separated columns of the
 /// matched characters ("" for no match).
-unsafe fn format_match_fuzzy(pattern: *const u8, text: *const u8, positions: bool) -> *mut u8 {
-    // SAFETY: both are C strings.
-    let (pattern, text) = unsafe {
-        (
-            CStr::from_ptr(pattern.cast()).to_bytes(),
-            CStr::from_ptr(text.cast()).to_bytes(),
-        )
-    };
-
+fn format_match_fuzzy(pattern: &[u8], text: &[u8], positions: bool) -> Vec<u8> {
     // Bytes that are not UTF-8 are not drawn and have no width.
     let drawn: String = text.utf8_chunks().map(|chunk| chunk.valid()).collect();
     let width = format_width(drawn.as_bytes()).max(1);
@@ -4434,166 +4408,203 @@ unsafe fn format_match_fuzzy(pattern: *const u8, text: *const u8, positions: boo
             .collect::<Vec<_>>()
             .join(","),
     };
-    xstrdup__(&value)
+    value.into_bytes()
 }
 
-pub unsafe fn format_match(
-    fm: *mut format_modifier,
-    pattern: *const u8,
-    text: *const u8,
-) -> *mut u8 {
-    unsafe {
-        let mut s = c!("");
-        let mut r = MaybeUninit::<regex_t>::uninit();
-        let r = r.as_mut_ptr();
-        let mut flags: i32 = 0;
+/// The text of a truth value for a format: "1" or "0".
+fn format_bool_text(value: bool) -> Vec<u8> {
+    vec![if value { b'1' } else { b'0' }]
+}
 
-        if (*fm).argc >= 1 {
-            s = *(*fm).argv;
+/// The argument of a modifier that has a number (`index`), as bytes to its first NUL, or none if it
+/// has not so many.
+fn format_modifier_arg(fm: &format_modifier, index: usize) -> Option<&[u8]> {
+    if index >= usize::try_from(fm.argc).unwrap_or_default() {
+        return None;
+    }
+    // SAFETY: `argv` has `argc` pointers to C strings, which live as long as the modifier.
+    unsafe { cstr_bytes(*fm.argv.add(index)) }
+}
+
+/// The `m` modifier: does the text match the pattern? The flags are the first argument of the
+/// modifier: `p` and `z` for the fuzzy match (with `p` the result is the columns of the matched
+/// characters, "" for no match), `r` for a regular expression, otherwise a glob, and `i` to ignore
+/// case. The result is "1" or "0" with no `p`. The pattern and the text end at their first NUL byte.
+fn format_match(flags: &[u8], pattern: &[u8], text: &[u8]) -> Vec<u8> {
+    let (flags, pattern, text) = (until_nul(flags), until_nul(pattern), until_nul(text));
+    let has = |c: u8| flags.contains(&c);
+
+    if has(b'p') {
+        return format_match_fuzzy(pattern, text, true);
+    }
+    if has(b'z') {
+        return format_match_fuzzy(pattern, text, false);
+    }
+    let matched = if !has(b'r') {
+        let flags = if has(b'i') { FNM_CASEFOLD } else { 0 };
+        fnmatch_bytes(pattern, text, flags)
+    } else {
+        let mut flags = REG_EXTENDED | REG_NOSUB;
+        if has(b'i') {
+            flags |= REG_ICASE;
         }
-        if !strchr(s, b'p' as i32).is_null() {
-            return format_match_fuzzy(pattern, text, true);
-        }
-        if !strchr(s, b'z' as i32).is_null() {
-            return format_match_fuzzy(pattern, text, false);
-        }
-        if strchr(s, b'r' as i32).is_null() {
-            if !strchr(s, b'i' as i32).is_null() {
-                flags |= FNM_CASEFOLD;
-            }
-            let (pattern, text) = (
-                CStr::from_ptr(pattern.cast()).to_bytes(),
-                CStr::from_ptr(text.cast()).to_bytes(),
-            );
-            if !fnmatch_bytes(pattern, text, flags) {
-                return xstrdup(c!("0")).as_ptr();
-            }
-        } else {
-            flags = REG_EXTENDED | REG_NOSUB;
-            if !strchr(s, b'i' as i32).is_null() {
-                flags |= REG_ICASE;
-            }
-            if regcomp(r, pattern, flags) != 0 {
-                return xstrdup(c!("0")).as_ptr();
-            }
-            if regexec(r, text, 0, null_mut(), 0) != 0 {
-                regfree(r);
-                return xstrdup(c!("0")).as_ptr();
-            }
-            regfree(r);
-        }
-        xstrdup(c!("1")).as_ptr()
+        // The text as a C string for the search.
+        let mut c_text = text.to_vec();
+        c_text.push(b'\0');
+        CString::new(pattern)
+            .ok()
+            .and_then(|pattern| Regex::new(&pattern, flags))
+            .is_some_and(|re| re.exec(&c_text).is_some())
+    };
+    format_bool_text(matched)
+}
+
+/// The `m` modifier (adapter for `format_replace`, which holds C strings; see `format_match`).
+///
+/// # Safety
+/// `fm` is a valid modifier, and `pattern` and `text` are C strings.
+unsafe fn format_match_c(fm: *mut format_modifier, pattern: *const u8, text: *const u8) -> *mut u8 {
+    // SAFETY: as the caller says.
+    unsafe {
+        let flags = format_modifier_arg(&*fm, 0).unwrap_or_default();
+        let value = format_match(
+            flags,
+            cstr_bytes(pattern).unwrap_or_default(),
+            cstr_bytes(text).unwrap_or_default(),
+        );
+        xstrdup_bytes(&value).as_ptr()
     }
 }
 
-pub unsafe fn format_sub(
+/// The `s` modifier: replace the matches of an expression in a text. `flags` is the third argument
+/// of the modifier: `i` ignores case. The text is not changed if the expression is not valid.
+fn format_sub(flags: Option<&[u8]>, text: &[u8], pattern: &[u8], with: &[u8]) -> Vec<u8> {
+    let mut cflags = REG_EXTENDED;
+    if flags.is_some_and(|flags| until_nul(flags).contains(&b'i')) {
+        cflags |= REG_ICASE;
+    }
+    regsub(pattern, with, text, cflags).unwrap_or_else(|| until_nul(text).to_vec())
+}
+
+/// The `s` modifier (adapter for `format_replace`, which holds C strings; see `format_sub`).
+///
+/// # Safety
+/// `fm` is a valid modifier, and `text`, `pattern` and `with` are C strings.
+unsafe fn format_sub_c(
     fm: *mut format_modifier,
     text: *const u8,
     pattern: *const u8,
     with: *const u8,
 ) -> *mut u8 {
+    // SAFETY: as the caller says.
     unsafe {
-        let mut flags: i32 = REG_EXTENDED;
-
-        if (*fm).argc >= 3 && !strchr(*(*fm).argv.add(2), b'i' as i32).is_null() {
-            flags |= REG_ICASE;
-        }
-        let value = regsub(
+        let value = format_sub(
+            format_modifier_arg(&*fm, 2),
+            cstr_bytes(text).unwrap_or_default(),
             cstr_bytes(pattern).unwrap_or_default(),
             cstr_bytes(with).unwrap_or_default(),
-            cstr_bytes(text).unwrap_or_default(),
-            flags,
         );
-        match value {
-            Some(value) => xstrdup_bytes(&value).as_ptr(),
-            None => xstrdup(text).as_ptr(),
-        }
+        xstrdup_bytes(&value).as_ptr()
     }
 }
 
-pub unsafe fn format_search(
-    fm: *mut format_modifier,
-    wp: *mut window_pane,
-    s: *const u8,
-) -> *mut u8 {
-    unsafe {
-        let mut ignore = 0;
-        let mut regex = 0;
+/// The `C` modifier: the number of the first line of a pane that has the text. `flags` is the first
+/// argument of the modifier: `r` for a regular expression and `i` to ignore case.
+fn format_search(flags: &[u8], wp: PaneId, text: &[u8]) -> Vec<u8> {
+    let flags = until_nul(flags);
+    let term = CString::new(until_nul(text)).unwrap_or_default();
+    let line = window_pane_search_id(wp, &term, flags.contains(&b'r'), flags.contains(&b'i'));
+    line.to_string().into_bytes()
+}
 
-        if (*fm).argc >= 1 {
-            if !strchr(*(*fm).argv, b'i' as i32).is_null() {
-                ignore = 1;
-            }
-            if !strchr(*(*fm).argv, b'r' as i32).is_null() {
-                regex = 1;
-            }
-        }
-        format_nul!("{}", window_pane_search(wp, s, regex, ignore))
+/// The `C` modifier (adapter for `format_replace`, which holds C strings; see `format_search`).
+///
+/// # Safety
+/// `fm` is a valid modifier, `wp` is a valid pane and `s` is a C string.
+unsafe fn format_search_c(fm: *mut format_modifier, wp: *mut window_pane, s: *const u8) -> *mut u8 {
+    // SAFETY: as the caller says.
+    unsafe {
+        let flags = format_modifier_arg(&*fm, 0).unwrap_or_default();
+        let value = format_search(flags, pane_id_of(wp), cstr_bytes(s).unwrap_or_default());
+        xstrdup_bytes(&value).as_ptr()
     }
 }
 
 /// Handle unary boolean operators, "!" and "!!".
-unsafe fn format_bool_op_1(es: *mut format_expand_state, fmt: *const u8, not: bool) -> *mut u8 {
-    unsafe {
-        let expanded = format_expand1(es, fmt);
-        let result = format_true(expanded) != not;
-        free_(expanded);
-
-        xstrdup(if result { c!("1") } else { c!("0") }).as_ptr()
-    }
+fn format_bool_op_1(es: &mut format_expand_state, fmt: &[u8], not: bool) -> Vec<u8> {
+    let expanded = format_expand_bytes(es, fmt);
+    format_bool_text(format_true_bytes(&expanded) != not)
 }
 
 /// Handle n-ary boolean operators, "&&" and "||".
-unsafe fn format_bool_op_n(es: *mut format_expand_state, fmt: *const u8, and: bool) -> *mut u8 {
+fn format_bool_op_n(es: &mut format_expand_state, fmt: &[u8], and: bool) -> Vec<u8> {
+    let mut result = and;
+    let mut rest = until_nul(fmt);
+
+    // Stop at the first operand that decides the result.
+    while result == and {
+        let end = format_skip1(Some(es), rest, b",");
+        let operand = &rest[..end.unwrap_or(rest.len())];
+        let expanded = format_expand_bytes(es, operand);
+        format_log!(
+            es,
+            "format_bool_op_n",
+            "operator {} has operand: {}",
+            if and { "&&" } else { "||" },
+            _b(&expanded),
+        );
+
+        result = format_true_bytes(&expanded);
+
+        let Some(end) = end else {
+            break;
+        };
+        rest = &rest[end + 1..];
+    }
+
+    format_bool_text(result)
+}
+
+/// Handle the unary and n-ary boolean operators (adapter for `format_replace`, which holds C
+/// strings; see `format_bool_op_1` and `format_bool_op_n`). `op` is 0 for "!", 1 for "!!", 2 for "||"
+/// and 3 for "&&".
+///
+/// # Safety
+/// `es` is valid, and `fmt` is a C string.
+unsafe fn format_bool_op_c(es: *mut format_expand_state, fmt: *const u8, op: u8) -> *mut u8 {
+    // SAFETY: as the caller says.
     unsafe {
-        let mut result = and;
-        let mut cp1 = fmt;
-
-        // Stop at the first operand that decides the result.
-        while result == and {
-            let cp2 = format_skip1_c(es, cp1, c!(","));
-
-            let raw = if cp2.is_null() {
-                xstrdup(cp1).as_ptr()
-            } else {
-                xstrndup(cp1, cp2.offset_from(cp1) as usize).as_ptr()
-            };
-            let expanded = format_expand1(es, raw);
-            free_(raw);
-            format_log1!(
-                es,
-                c!("format_bool_op_n"),
-                "operator {} has operand: {}",
-                if and { "&&" } else { "||" },
-                _s(expanded),
-            );
-
-            result = format_true(expanded);
-            free_(expanded);
-
-            if cp2.is_null() {
-                break;
-            }
-            cp1 = cp2.add(1);
-        }
-
-        xstrdup(if result { c!("1") } else { c!("0") }).as_ptr()
+        let (es, fmt) = (&mut *es, cstr_bytes(fmt).unwrap_or_default());
+        let value = match op {
+            0 => format_bool_op_1(es, fmt, true),
+            1 => format_bool_op_1(es, fmt, false),
+            2 => format_bool_op_n(es, fmt, false),
+            _ => format_bool_op_n(es, fmt, true),
+        };
+        xstrdup_bytes(&value).as_ptr()
     }
 }
 
-pub unsafe fn format_session_name(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
+/// The `N/s` modifier: is there a session with the expanded name?
+fn format_session_name(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
+    let name = format_expand_bytes(es, fmt);
+    // The names of the sessions are valid UTF-8.
+    let found = std::str::from_utf8(&name)
+        .ok()
+        .and_then(find_session_id_by_name)
+        .is_some();
+    format_bool_text(found)
+}
+
+/// The `N/s` modifier (adapter for `format_replace`, which holds C strings).
+///
+/// # Safety
+/// `es` is valid, and `fmt` is a C string.
+unsafe fn format_session_name_c(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
+    // SAFETY: as the caller says.
     unsafe {
-        let name = format_expand1(es, fmt);
-
-        for s in all_sessions().map(NonNull::as_ptr) {
-            if streq_(name, &(*s).name) {
-                free_(name);
-                return xstrdup(c!("1")).as_ptr();
-            }
-        }
-
-        free_(name);
-        xstrdup(c!("0")).as_ptr()
+        let value = format_session_name(&mut *es, cstr_bytes(fmt).unwrap_or_default());
+        xstrdup_bytes(&value).as_ptr()
     }
 }
 
@@ -4711,23 +4722,38 @@ pub unsafe fn format_loop_sessions(
     }
 }
 
-pub unsafe fn format_window_name(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
-    unsafe {
-        let ft = (*es).ft;
-        if (*ft).s_ptr().is_null() {
-            format_log1!(es, c!("format_window_name"), "window name but no session",);
-            return null_mut();
-        }
+// The last caller of `window::name_ptr` is gone. lib.rs is not edited here, so this use keeps the
+// method from being dead code. Delete both when lib.rs can be edited.
+const _: fn(&window) -> *const u8 = window::name_ptr;
 
-        let name = format_expand1(es, fmt);
-        for wl in session_winlinks((*ft).s_ptr()).map(NonNull::as_ptr) {
-            if strcmp((*(*wl).window).name_ptr(), name) == 0 {
-                free_(name);
-                return xstrdup(c!("1")).as_ptr();
-            }
+/// The `N/w` modifier: is there a window with the expanded name in the session of the tree? None if
+/// the tree has no session.
+fn format_window_name(es: &mut format_expand_state, fmt: &[u8]) -> Option<Vec<u8>> {
+    // A session that is not in the table any more is no session.
+    let Some(s) = es.ft.s.filter(|_| es.ft.with_session(|_| ()).is_some()) else {
+        format_log!(es, "format_window_name", "window name but no session");
+        return None;
+    };
+
+    let name = format_expand_bytes(es, fmt);
+    let found = session_winlink_ids(s)
+        .filter_map(winlink_window)
+        .any(|w| with_state(|st| st.windows.with_any(w, |w| w.name_bytes() == name)) == Some(true));
+    Some(format_bool_text(found))
+}
+
+/// The `N/w` modifier (adapter for `format_replace`, which holds C strings). Null if the tree has no
+/// session.
+///
+/// # Safety
+/// `es` is valid, and `fmt` is a C string.
+unsafe fn format_window_name_c(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
+    // SAFETY: as the caller says.
+    unsafe {
+        match format_window_name(&mut *es, cstr_bytes(fmt).unwrap_or_default()) {
+            Some(value) => xstrdup_bytes(&value).as_ptr(),
+            None => null_mut(),
         }
-        free_(name);
-        xstrdup(c!("0")).as_ptr()
     }
 }
 
@@ -5867,12 +5893,12 @@ pub unsafe fn format_replace(
                 } else if modifiers.intersects(format_modifiers::FORMAT_ENVIRON) {
                     value = format_loop_environ(es, copy, loop_flags);
                 } else if modifiers.intersects(format_modifiers::FORMAT_WINDOW_NAME) {
-                    value = format_window_name(es, copy);
+                    value = format_window_name_c(es, copy);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_SESSION_NAME) {
-                    value = format_session_name(es, copy);
+                    value = format_session_name_c(es, copy);
                     if value.is_null() {
                         break 'fail;
                     }
@@ -5884,7 +5910,7 @@ pub unsafe fn format_replace(
                         value = xstrdup(c!("0")).as_ptr();
                     } else {
                         format_log1!(es, __func__, "search '{}' pane %{}", _s(new), (*wp).id,);
-                        value = format_search(search, wp, new);
+                        value = format_search_c(search, wp, new);
                     }
                     free_(new);
                 } else if modifiers.intersects(format_modifiers::FORMAT_REPEAT) {
@@ -5910,15 +5936,15 @@ pub unsafe fn format_replace(
                     free_(right);
                     free_(left);
                 } else if modifiers.intersects(format_modifiers::FORMAT_NOT) {
-                    value = format_bool_op_1(es, copy, true);
+                    value = format_bool_op_c(es, copy, 0);
                 } else if modifiers.intersects(format_modifiers::FORMAT_NOT_NOT) {
-                    value = format_bool_op_1(es, copy, false);
+                    value = format_bool_op_c(es, copy, 1);
                 } else if !bool_op_n.is_null() {
                     // n-ary boolean operator.
                     if streq_((*bool_op_n).modifier.as_ptr(), "||") {
-                        value = format_bool_op_n(es, copy, false);
+                        value = format_bool_op_c(es, copy, 2);
                     } else if streq_((*bool_op_n).modifier.as_ptr(), "&&") {
-                        value = format_bool_op_n(es, copy, true);
+                        value = format_bool_op_c(es, copy, 3);
                     }
                 } else if !cmp.is_null() {
                     // Comparison of left and right.
@@ -5984,7 +6010,7 @@ pub unsafe fn format_replace(
                             value = xstrdup(c!("0")).as_ptr();
                         }
                     } else if streq_((*cmp).modifier.as_ptr(), "m") {
-                        value = format_match(cmp, left, right);
+                        value = format_match_c(cmp, left, right);
                     }
 
                     free_(right);
@@ -6011,12 +6037,7 @@ pub unsafe fn format_replace(
                         let condition = xstrndup(cp, cp2.offset_from(cp) as usize).as_ptr();
                         format_log1!(es, __func__, "condition is: {}", _s(condition));
 
-                        found = format_find(
-                            std::ptr::from_ref(ft).cast_mut(),
-                            condition,
-                            modifiers,
-                            time_format,
-                        );
+                        found = format_find_c(ft, condition, modifiers, time_format);
                         if found.is_null() {
                             // If the condition not found, try to expand it. If
                             // the expansion doesn't have any effect, then assume
@@ -6085,12 +6106,7 @@ pub unsafe fn format_replace(
                     format_log1!(es, __func__, "expanding inner format '{}'", _s(copy));
                     value = format_expand1(es, copy);
                 } else {
-                    value = format_find(
-                        std::ptr::from_ref(ft).cast_mut(),
-                        copy,
-                        modifiers,
-                        time_format,
-                    );
+                    value = format_find_c(ft, copy, modifiers, time_format);
                     if value.is_null() {
                         format_log1!(es, __func__, "format '{}' not found", _s(copy));
                         value = xstrdup(c!("")).as_ptr();
@@ -6117,7 +6133,7 @@ pub unsafe fn format_replace(
             for i in 0..nsub {
                 left = format_expand1(es, *(**sub.add(i as usize)).argv);
                 right = format_expand1(es, *(**sub.add(i as usize)).argv.add(1));
-                new = format_sub(*sub.add(i as usize), value, left, right);
+                new = format_sub_c(*sub.add(i as usize), value, left, right);
                 format_log1!(
                     es,
                     __func__,
@@ -7432,6 +7448,164 @@ mod expand_helper_tests {
             choose(b"#{x,y},z"),
             Some((b"#{x,y}".to_vec(), b"z".to_vec()))
         );
+    }
+
+    #[test]
+    fn match_gives_one_or_zero_for_a_glob_and_a_regular_expression() {
+        assert_eq!(format_match(b"", b"a*c", b"abc"), b"1");
+        assert_eq!(format_match(b"", b"a*c", b"abd"), b"0");
+        assert_eq!(format_match(b"", b"ABC", b"abc"), b"0");
+        assert_eq!(format_match(b"i", b"ABC", b"abc"), b"1");
+        assert_eq!(format_match(b"r", b"^a.c$", b"abc"), b"1");
+        assert_eq!(format_match(b"r", b"^a.c$", b"abcd"), b"0");
+        assert_eq!(format_match(b"ri", b"B", b"abc"), b"1");
+        assert_eq!(format_match(b"r", b"B", b"abc"), b"0");
+        // An expression that is not valid does not match.
+        assert_eq!(format_match(b"r", b"(", b"abc"), b"0");
+        // The text, the pattern and the flags end at their first NUL byte.
+        assert_eq!(format_match(b"\0r", b"a\0b", b"a\0c"), b"1");
+        assert_eq!(format_match(b"r", b"a\0b", b"a\0c"), b"1");
+        // Bytes that are not UTF-8 are matched as they are.
+        assert_eq!(format_match(b"", b"\xe9*", b"\xe9a"), b"1");
+        assert_eq!(format_match(b"r", b"\xe9", b"a\xe9"), b"1");
+    }
+
+    #[test]
+    fn match_with_p_and_z_is_the_fuzzy_match() {
+        assert_eq!(format_match(b"z", b"abc", b"a-b-c"), b"1");
+        assert_eq!(format_match(b"z", b"xyz", b"a-b-c"), b"0");
+        assert_eq!(format_match(b"p", b"xyz", b"a-b-c"), b"");
+        let columns = format_match(b"p", b"abc", b"a-b-c");
+        assert!(columns.split(|&c| c == b',').count() >= 3);
+    }
+
+    #[test]
+    fn sub_replaces_the_matches_and_keeps_the_text_for_a_bad_expression() {
+        assert_eq!(format_sub(None, b"a-b-c", b"-", b"+"), b"a+b+c");
+        assert_eq!(format_sub(None, b"aBc", b"b", b"+"), b"aBc");
+        assert_eq!(format_sub(Some(b"i"), b"aBc", b"b", b"+"), b"a+c");
+        assert_eq!(format_sub(Some(b"x"), b"aBc", b"b", b"+"), b"aBc");
+        assert_eq!(format_sub(None, b"abc", b"(", b"+"), b"abc");
+        assert_eq!(format_sub(None, b"ab\0c", b"b", b"+"), b"a+");
+        assert_eq!(format_sub(None, b"a\xe9b", b"\xe9", b"+"), b"a+b");
+    }
+
+    #[test]
+    fn modifier_argument_is_none_past_the_arguments() {
+        let mut one = [b'x', 0];
+        let mut argv = [one.as_mut_ptr(), null_mut()];
+        let mut fm: format_modifier = unsafe { zeroed() };
+        fm.argv = argv.as_mut_ptr();
+        fm.argc = 1;
+        assert_eq!(format_modifier_arg(&fm, 0), Some(&b"x"[..]));
+        assert_eq!(format_modifier_arg(&fm, 1), None);
+        fm.argc = 0;
+        assert_eq!(format_modifier_arg(&fm, 0), None);
+    }
+
+    fn find(ft: &FormatTree, key: &[u8], modifiers: format_modifiers) -> Option<Vec<u8>> {
+        format_find(ft.tree(), key, modifiers, None)
+    }
+
+    #[test]
+    fn find_gives_the_value_of_a_key_of_the_tree_or_of_the_table() {
+        let mut ft = tree();
+        ft.add("k", "a/b c.txt");
+        let none = format_modifiers::empty();
+        assert_eq!(find(&ft, b"k", none).as_deref(), Some(&b"a/b c.txt"[..]));
+        assert_eq!(find(&ft, b"nokey", none), None);
+        // The key ends at its first NUL byte.
+        assert_eq!(find(&ft, b"k\0x", none).as_deref(), Some(&b"a/b c.txt"[..]));
+        // A key of the table of the formats comes first.
+        assert_eq!(
+            find(&ft, b"pid", none),
+            Some(std::process::id().to_string().into_bytes())
+        );
+    }
+
+    #[test]
+    fn find_applies_the_modifiers_of_a_text() {
+        let mut ft = tree();
+        ft.add("k", "/a/b c#.txt");
+        let get = |modifiers| find(&ft, b"k", modifiers);
+        assert_eq!(
+            get(format_modifiers::FORMAT_BASENAME).as_deref(),
+            Some(&b"b c#.txt"[..])
+        );
+        assert_eq!(
+            get(format_modifiers::FORMAT_DIRNAME).as_deref(),
+            Some(&b"/a"[..])
+        );
+        assert_eq!(
+            get(format_modifiers::FORMAT_QUOTE_SHELL).as_deref(),
+            Some(&b"/a/b\\ c\\#.txt"[..])
+        );
+        assert_eq!(
+            get(format_modifiers::FORMAT_QUOTE_SHELL_SQ).as_deref(),
+            Some(&b"'/a/b c#.txt'"[..])
+        );
+        assert_eq!(
+            get(format_modifiers::FORMAT_QUOTE_STYLE).as_deref(),
+            Some(&b"/a/b c##.txt"[..])
+        );
+        assert_eq!(
+            get(format_modifiers::FORMAT_QUOTE_ARGUMENTS),
+            Some(args_escape_bytes(b"/a/b c#.txt"))
+        );
+        // The modifiers go in order: the name of the file, then the quotes.
+        assert_eq!(
+            get(format_modifiers::FORMAT_BASENAME | format_modifiers::FORMAT_QUOTE_STYLE)
+                .as_deref(),
+            Some(&b"b c##.txt"[..])
+        );
+    }
+
+    #[test]
+    fn find_formats_a_time() {
+        let mut ft = tree();
+        let now = libc::time(null_mut());
+        ft.add_tv(
+            "past",
+            &timeval {
+                tv_sec: now - 3 * 86400,
+                tv_usec: 0,
+            },
+        );
+        ft.add_tv(
+            "future",
+            &timeval {
+                tv_sec: now + 86400,
+                tv_usec: 0,
+            },
+        );
+        ft.add("text", "100");
+        ft.add("word", "abc");
+        ft.add("zero", "0");
+        let time = format_modifiers::FORMAT_TIMESTRING;
+        let at = |key: &[u8], modifiers, format: Option<&[u8]>| {
+            format_find(ft.tree(), key, modifiers, format)
+        };
+        // A time is its number of seconds without the modifier of a time.
+        assert_eq!(
+            at(b"past", format_modifiers::empty(), None),
+            Some((now - 3 * 86400).to_string().into_bytes())
+        );
+        assert_eq!(at(b"text", time, Some(b"%s")), Some(b"100".to_vec()));
+        assert_eq!(at(b"word", time, Some(b"%s")), None);
+        assert_eq!(at(b"nokey", time, Some(b"%s")), None);
+        // A text of 0 is not a time.
+        assert_eq!(at(b"zero", time, None), None);
+        let relative = time | format_modifiers::FORMAT_RELATIVE;
+        assert_eq!(at(b"past", relative, None), Some(b"3d".to_vec()));
+        assert_eq!(at(b"future", relative, None), None);
+        let difference = time | format_modifiers::FORMAT_DIFFERENCE;
+        let age: i64 = String::from_utf8(at(b"past", difference, None).unwrap())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((3 * 86400..3 * 86400 + 5).contains(&age));
+        // With no time format the text is that of `ctime`.
+        assert_eq!(at(b"past", time, None).map(|text| text.len()), Some(24));
     }
 
     #[test]
