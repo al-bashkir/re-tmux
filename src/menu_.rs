@@ -63,18 +63,6 @@ pub struct menu_data {
     pub cb: Option<MenuChoiceCb>,
 }
 
-/// The text as a `String` of the menu had it: the text, or a marker if it is not UTF-8. The menu
-/// kept a `String` of each name before it kept bytes, and this is what the `Display` of bytes
-/// gives.
-fn as_utf8_text(bytes: &[u8]) -> &[u8] {
-    let bytes = until_nul(bytes);
-    if std::str::from_utf8(bytes).is_ok() {
-        bytes
-    } else {
-        b"%s-invalid-utf8"
-    }
-}
-
 /// An item for `menu_add_item`: the name and the command are templates that the menu expands.
 pub struct MenuItem<'a> {
     pub name: &'a [u8],
@@ -165,11 +153,11 @@ pub fn menu_add_item(
         b""
     };
     let trimmed = format_trim_right(expanded, max_width);
-    let mut name = as_utf8_text(&trimmed).to_vec();
+    let mut name = trimmed.to_vec();
     name.extend_from_slice(suffix);
     if let Some(key) = &key {
         name.extend_from_slice(b"#[default] #[align=right](");
-        name.extend_from_slice(as_utf8_text(key));
+        name.extend_from_slice(key);
         name.push(b')');
     }
 
