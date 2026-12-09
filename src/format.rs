@@ -300,6 +300,31 @@ impl format_tree {
         self.pb.map_or(null_mut(), paste_buffer_ptr_by_order)
     }
 
+    /// The client of the defaults, or none if it is not in the table any more (`c_ptr` is not null).
+    fn c_live(&self) -> Option<ClientId> {
+        self.c.filter(|&c| !client_ptr_any(c).is_null())
+    }
+
+    /// The session, or none if it is not in the table any more (`s_ptr` is not null).
+    fn s_live(&self) -> Option<SessionId> {
+        self.s.filter(|&s| !session_ptr_any(s).is_null())
+    }
+
+    /// The winlink, or none if it is not live any more (`wl_ptr` is not null).
+    fn wl_live(&self) -> Option<WinlinkId> {
+        self.wl.filter(|&wl| !winlink_ptr(wl).is_null())
+    }
+
+    /// The window, or none if it is not in the table any more (`w_ptr` is not null).
+    fn w_live(&self) -> Option<WindowId> {
+        self.w.filter(|&w| !window_ptr_any(w).is_null())
+    }
+
+    /// The pane, or none if it is not in the table any more (`wp_ptr` is not null).
+    fn wp_live(&self) -> Option<PaneId> {
+        self.wp.filter(|&wp| !pane_ptr_any(wp).is_null())
+    }
+
     /// The client that the tree holds a reference of, or none.
     pub fn client_id(&self) -> Option<ClientId> {
         self.client.as_ref().map(Held::id)
@@ -3804,13 +3829,8 @@ fn format_find_option(ft: &format_tree, key: &[u8]) -> Option<Vec<u8>> {
         // SAFETY: as above.
         let o = unsafe { options_parse_get(oo, key, &mut array_key, 0) };
         if !o.is_null() {
-            // SAFETY: the entry is valid, and the text is a new C string that is freed after the copy.
-            return Some(unsafe {
-                let text = options_to_string(o, array_key.as_deref(), 1);
-                let bytes = CStr::from_ptr(text.cast()).to_bytes().to_vec();
-                free_(text);
-                bytes
-            });
+            // SAFETY: the entry is valid.
+            return Some(unsafe { format_option_text(o, array_key.as_deref(), 1) });
         }
     }
     None
@@ -4646,15 +4666,81 @@ unsafe fn format_loop_sort_arg(
     }
 }
 
-/// Add `loop_index` and `loop_last_flag` to the format of item `i` of `n` in a loop.
-unsafe fn format_loop_add(nft: *mut format_tree, i: usize, n: usize) {
-    unsafe {
-        format_add!(nft, "loop_index", "{}", i);
-        format_add!(nft, "loop_last_flag", "{}", (i + 1 == n) as i32);
+/// The templates of a loop: the one for all the items, and the one for the active item if the
+/// format has two (`all,active`).
+fn format_loop_templates(es: &mut format_expand_state, fmt: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    match format_choose(es, fmt, false) {
+        Some((all, active)) => (all, Some(active)),
+        None => (fmt.to_vec(), None),
     }
 }
 
-/// Loop over sessions.
+/// Expand the template for item `i` of `n` in a loop, in a new tree of the client and the item of
+/// the tree of the loop. The tree has `loop_index` and `loop_last_flag`, and then the keys that
+/// `build` adds.
+fn format_loop_item(
+    es: &format_expand_state,
+    template: &[u8],
+    (tag, client): (i32, Option<ClientId>),
+    (i, n): (usize, usize),
+    build: impl FnOnce(&mut FormatTree),
+) -> Vec<u8> {
+    let ft = es.ft;
+    let mut nft = FormatTree::new(client, ft.item, tag, ft.flags);
+    nft.add("loop_index", i);
+    nft.add("loop_last_flag", (i + 1 == n) as i32);
+    build(&mut nft);
+
+    let mut next = es.copy_for(nft.tree(), format_expand_flags::empty());
+    format_expand_bytes(&mut next, template)
+}
+
+/// Loop over sessions: the text of the template for each session, in the order of the criteria.
+fn format_loop_sessions(es: &mut format_expand_state, fmt: &[u8], sc: &sort_criteria) -> Vec<u8> {
+    let ft = es.ft;
+    let (all, active) = format_loop_templates(es, fmt);
+    // The session of the client, if there is one.
+    let client_session = ft
+        .c_live()
+        .and_then(client_flags_and_session)
+        .and_then(|(_, s)| s);
+
+    let sessions = sort_get_session_ids(sc);
+    let n = sessions.len();
+    let mut out = Vec::new();
+    for (i, s) in sessions.into_iter().enumerate() {
+        format_log!(es, "format_loop_sessions", "session loop: ${}", s.0);
+        let template = match &active {
+            Some(active) if client_session == Some(s) => active,
+            _ => &all,
+        };
+        out.extend(format_loop_item(
+            es,
+            template,
+            (FORMAT_NONE, ft.client_id()),
+            (i, n),
+            |nft| nft.defaults(ft.c_live(), Some(s), None, None),
+        ));
+    }
+    out
+}
+
+/// Loop over sessions (adapter for `format_replace`, which holds C strings).
+///
+/// # Safety
+/// `es` is valid, and `fmt` is a C string.
+unsafe fn format_loop_sessions_c(
+    es: *mut format_expand_state,
+    fmt: *const u8,
+    sc: &sort_criteria,
+) -> *mut u8 {
+    // SAFETY: as the caller says.
+    unsafe {
+        let value = format_loop_sessions(&mut *es, cstr_bytes(fmt).unwrap_or_default(), sc);
+        xstrdup_bytes(&value).as_ptr()
+    }
+}
+
 /// Copy the text of the buffer of a loop to a new string and free the buffer.
 unsafe fn format_loop_value(buffer: *mut evbuffer) -> *mut u8 {
     unsafe {
@@ -4666,59 +4752,6 @@ unsafe fn format_loop_value(buffer: *mut evbuffer) -> *mut u8 {
         };
         evbuffer_free(buffer);
         value
-    }
-}
-
-pub unsafe fn format_loop_sessions(
-    es: *mut format_expand_state,
-    fmt: *const u8,
-    sc: &sort_criteria,
-) -> *mut u8 {
-    unsafe {
-        let ft = (*es).ft;
-        let c = (*ft).client_id();
-        let item = ft.item;
-        let mut all: *mut u8 = null_mut();
-        let mut active: *mut u8 = null_mut();
-
-        if format_choose_c(es, fmt, &mut all, &mut active, 0) != 0 {
-            all = xstrdup(fmt).as_ptr();
-            active = null_mut();
-        }
-
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
-        }
-
-        let l = sort_get_sessions(sc);
-        let n = l.len();
-        for (i, s) in l.into_iter().enumerate() {
-            format_log1!(es, c!("format_loop_sessions"), "session loop: ${}", (*s).id,);
-            // The session of the client, if there is one.
-            let use_ = if !active.is_null()
-                && !(*ft).c_ptr().is_null()
-                && !(*(*ft).c_ptr()).session.is_null()
-                && (*s).id == (*(*(*ft).c_ptr()).session).id
-            {
-                active
-            } else {
-                all
-            };
-            let nft = format_create_ids(c, item, FORMAT_NONE, ft.flags);
-            format_loop_add(nft, i, n);
-            format_defaults(nft, (*ft).c_ptr(), NonNull::new(s), None, None);
-            let mut next = (*es).copy_for(&*nft, format_expand_flags::empty());
-            let expanded = format_expand1(&mut next, use_);
-            format_free(nft);
-
-            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
-            free_(expanded);
-        }
-
-        free_(active);
-        free_(all);
-        format_loop_value(buffer)
     }
 }
 
@@ -4757,182 +4790,184 @@ unsafe fn format_window_name_c(es: *mut format_expand_state, fmt: *const u8) -> 
     }
 }
 
-/// Add neighbour window variables to the format tree.
-unsafe fn format_add_window_neighbour(
-    nft: *mut format_tree,
-    wl: *mut winlink,
-    s: *mut session,
-    prefix: &str,
-) {
+/// The text of an option as a format shows it: the key is the key of an array item or none. The
+/// bytes are those of the text, which is not changed to UTF-8.
+///
+/// # Safety
+/// `o` points to a valid option.
+unsafe fn format_option_text(o: *mut options_entry, key: Option<&str>, numeric: i32) -> Vec<u8> {
+    // SAFETY: as the caller says. The text is a new C string that is freed after the copy.
     unsafe {
-        format_add!(nft, &format!("{prefix}_window_index"), "{}", (*wl).idx);
-        format_add!(
-            nft,
-            &format!("{prefix}_window_active"),
-            "{}",
-            (wl == (*s).curw) as i32
-        );
+        let text = options_to_string(o, key, numeric);
+        let bytes = CStr::from_ptr(text.cast()).to_bytes().to_vec();
+        free_(text);
+        bytes
+    }
+}
 
-        let mut o = options_first((*(*wl).window).options_ptr());
+/// Add neighbour window variables to the format tree: the index and the active flag of the
+/// window, and its user options, with the prefix in front of each name.
+fn format_add_window_neighbour(nft: &mut FormatTree, wl: WinlinkId, s: SessionId, prefix: &str) {
+    nft.add(
+        &format!("{prefix}_window_index"),
+        winlink_idx(wl).unwrap_or_default(),
+    );
+    nft.add(
+        &format!("{prefix}_window_active"),
+        (session_curw(s) == Some(wl)) as i32,
+    );
+
+    let Some(oo) = winlink_window(wl)
+        .and_then(|w| with_state(|st| st.windows.with_any(w, window::options_ptr)))
+        .filter(|oo| !oo.is_null())
+    else {
+        return;
+    };
+    // SAFETY: the options belong to a window that is in the table, and nothing changes them while
+    // the loop runs.
+    unsafe {
+        let mut o = options_first(oo);
         while !o.is_null() {
             let oname = options_name_bytes(o);
             if is_user_option_name(oname) {
-                let oval = options_to_string(o, None, 1);
-                format_add_cstr(nft, [prefix.as_bytes(), b"_", oname].concat(), oval);
-                free_(oval);
+                let oval = format_option_text(o, None, 1);
+                nft.put(&[prefix.as_bytes(), b"_", oname].concat(), &oval);
             }
             o = options_next(o);
         }
     }
 }
 
-pub unsafe fn format_loop_windows(
+/// Loop over windows: the text of the template for each window of the session of the tree, in the
+/// order of the criteria. None if the tree has no session.
+fn format_loop_windows(
+    es: &mut format_expand_state,
+    fmt: &[u8],
+    sc: &sort_criteria,
+) -> Option<Vec<u8>> {
+    let ft = es.ft;
+    let Some(s) = ft.s_live() else {
+        format_log!(es, "format_loop_windows", "window loop but no session");
+        return None;
+    };
+    let (all, active) = format_loop_templates(es, fmt);
+
+    let winlinks = sort_get_winlink_ids_session(s, sc);
+    let n = winlinks.len();
+    let mut out = Vec::new();
+    for (i, &wl) in winlinks.iter().enumerate() {
+        let w = winlink_window(wl).map_or(0, |w| w.0);
+        format_log!(
+            es,
+            "format_loop_windows",
+            "window loop: {} @{}",
+            winlink_idx(wl).unwrap_or_default(),
+            w,
+        );
+        let template = match &active {
+            Some(active) if session_curw(s) == Some(wl) => active,
+            _ => &all,
+        };
+
+        out.extend(format_loop_item(
+            es,
+            template,
+            (FORMAT_WINDOW as i32 | w as i32, ft.client_id()),
+            (i, n),
+            |nft| {
+                nft.defaults(ft.c_live(), ft.s_live(), Some(wl), None);
+
+                // Add neighbour window data to the format tree.
+                let curw = session_curw(s);
+                nft.add(
+                    "window_after_active",
+                    (i > 0 && Some(winlinks[i - 1]) == curw) as i32,
+                );
+                nft.add(
+                    "window_before_active",
+                    (i + 1 < n && Some(winlinks[i + 1]) == curw) as i32,
+                );
+                if i + 1 < n {
+                    format_add_window_neighbour(nft, winlinks[i + 1], s, "next");
+                }
+                if i > 0 {
+                    format_add_window_neighbour(nft, winlinks[i - 1], s, "prev");
+                }
+            },
+        ));
+    }
+    Some(out)
+}
+
+/// Loop over windows (adapter for `format_replace`, which holds C strings). Null if the tree has
+/// no session.
+///
+/// # Safety
+/// `es` is valid, and `fmt` is a C string.
+unsafe fn format_loop_windows_c(
     es: *mut format_expand_state,
     fmt: *const u8,
     sc: &sort_criteria,
 ) -> *mut u8 {
+    // SAFETY: as the caller says.
     unsafe {
-        let ft = (*es).ft;
-        let c = (*ft).client_id();
-        let item = ft.item;
-        let mut all: *mut u8 = null_mut();
-        let mut active: *mut u8 = null_mut();
-
-        if (*ft).s_ptr().is_null() {
-            format_log1!(es, c!("format_loop_windows"), "window loop but no session",);
-            return null_mut();
+        match format_loop_windows(&mut *es, cstr_bytes(fmt).unwrap_or_default(), sc) {
+            Some(value) => xstrdup_bytes(&value).as_ptr(),
+            None => null_mut(),
         }
-
-        if format_choose_c(es, fmt, &mut all, &mut active, 0) != 0 {
-            all = xstrdup(fmt).as_ptr();
-            active = null_mut();
-        }
-
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
-        }
-
-        let l = sort_get_winlinks_session((*ft).s_ptr(), sc);
-        let n = l.len();
-        for (i, wl) in l.iter().copied().enumerate() {
-            let w = (*wl).window;
-            format_log1!(
-                es,
-                c!("format_loop_windows"),
-                "window loop: {} @{}",
-                (*wl).idx,
-                (*w).id,
-            );
-            let use_ = if !active.is_null() && wl == (*(*ft).s_ptr()).curw {
-                active
-            } else {
-                all
-            };
-
-            let nft = format_create_ids(c, item, FORMAT_WINDOW as i32 | (*w).id as i32, ft.flags);
-            format_loop_add(nft, i, n);
-            format_defaults(
-                nft,
-                (*ft).c_ptr(),
-                NonNull::new((*ft).s_ptr()),
-                NonNull::new(wl),
-                None,
-            );
-
-            // Add neighbour window data to the format tree.
-            let curw = (*(*ft).s_ptr()).curw;
-            format_add!(
-                nft,
-                "window_after_active",
-                "{}",
-                (i > 0 && l[i - 1] == curw) as i32
-            );
-            format_add!(
-                nft,
-                "window_before_active",
-                "{}",
-                (i + 1 < n && l[i + 1] == curw) as i32
-            );
-            if i + 1 < n {
-                format_add_window_neighbour(nft, l[i + 1], (*ft).s_ptr(), "next");
-            }
-            if i > 0 {
-                format_add_window_neighbour(nft, l[i - 1], (*ft).s_ptr(), "prev");
-            }
-
-            let mut next = (*es).copy_for(&*nft, format_expand_flags::empty());
-            let expanded = format_expand1(&mut next, use_);
-            format_free(nft);
-
-            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
-            free_(expanded);
-        }
-
-        free_(active);
-        free_(all);
-        format_loop_value(buffer)
     }
 }
 
-/// Loop over panes.
-pub unsafe fn format_loop_panes(
+/// Loop over panes: the text of the template for each pane of the window of the tree, in the order
+/// of the criteria. None if the tree has no window.
+fn format_loop_panes(
+    es: &mut format_expand_state,
+    fmt: &[u8],
+    sc: &sort_criteria,
+) -> Option<Vec<u8>> {
+    let ft = es.ft;
+    let Some(w) = ft.w_live() else {
+        format_log!(es, "format_loop_panes", "pane loop but no window");
+        return None;
+    };
+    let (all, active) = format_loop_templates(es, fmt);
+
+    let panes = sort_get_pane_ids_window(w, sc);
+    let n = panes.len();
+    let mut out = Vec::new();
+    for (i, wp) in panes.into_iter().enumerate() {
+        format_log!(es, "format_loop_panes", "pane loop: %{}", wp.0);
+        let template = match &active {
+            Some(active) if window_active_id(w) == Some(wp) => active,
+            _ => &all,
+        };
+        out.extend(format_loop_item(
+            es,
+            template,
+            (FORMAT_PANE as i32 | wp.0 as i32, ft.client_id()),
+            (i, n),
+            |nft| nft.defaults(ft.c_live(), ft.s_live(), ft.wl_live(), Some(wp)),
+        ));
+    }
+    Some(out)
+}
+
+/// Loop over panes (adapter for `format_replace`, which holds C strings). Null if the tree has no
+/// window.
+///
+/// # Safety
+/// `es` is valid, and `fmt` is a C string.
+unsafe fn format_loop_panes_c(
     es: *mut format_expand_state,
     fmt: *const u8,
     sc: &sort_criteria,
 ) -> *mut u8 {
+    // SAFETY: as the caller says.
     unsafe {
-        let ft = (*es).ft;
-        let c = (*ft).client_id();
-        let item = ft.item;
-
-        if (*ft).w_ptr().is_null() {
-            format_log1!(es, c!("format_loop_panes"), "pane loop but no window");
-            return null_mut();
+        match format_loop_panes(&mut *es, cstr_bytes(fmt).unwrap_or_default(), sc) {
+            Some(value) => xstrdup_bytes(&value).as_ptr(),
+            None => null_mut(),
         }
-
-        let mut all: *mut u8 = null_mut();
-        let mut active: *mut u8 = null_mut();
-        if format_choose_c(es, fmt, &raw mut all, &raw mut active, 0) != 0 {
-            all = xstrdup(fmt).as_ptr();
-            active = null_mut();
-        }
-
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
-        }
-
-        let l = sort_get_panes_window((*ft).w_ptr(), sc);
-        let n = l.len();
-        for (i, wp) in l.into_iter().enumerate() {
-            format_log1!(es, c!("format_loop_panes"), "pane loop: %{}", (*wp).id,);
-            let use_ = if !active.is_null() && wp == (*(*ft).w_ptr()).active {
-                active
-            } else {
-                all
-            };
-            let nft = format_create_ids(c, item, FORMAT_PANE as i32 | (*wp).id as i32, ft.flags);
-            format_loop_add(nft, i, n);
-            format_defaults(
-                nft,
-                (*ft).c_ptr(),
-                NonNull::new((*ft).s_ptr()),
-                NonNull::new((*ft).wl_ptr()),
-                NonNull::new(wp),
-            );
-            let mut next = (*es).copy_for(&*nft, format_expand_flags::empty());
-            let expanded = format_expand1(&mut next, use_);
-            format_free(nft);
-
-            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
-            free_(expanded);
-        }
-
-        free_(active);
-        free_(all);
-
-        format_loop_value(buffer)
     }
 }
 
@@ -5225,48 +5260,45 @@ unsafe fn format_loop_environ(
     }
 }
 
-/// Loop over clients.
-pub unsafe fn format_loop_clients(
+/// Loop over clients: the text of the template for each client, in the order of the criteria.
+fn format_loop_clients(es: &mut format_expand_state, fmt: &[u8], sc: &sort_criteria) -> Vec<u8> {
+    let ft = es.ft;
+
+    let clients = sort_get_client_ids(sc);
+    let n = clients.len();
+    let mut out = Vec::new();
+    for (i, c) in clients.into_iter().enumerate() {
+        if format_logging(ft) {
+            // The name is a C string, or null if the client has not sent it yet.
+            let name = client_fields::client_text(c, ClientText::Name).flatten();
+            format_log!(
+                es,
+                "format_loop_clients",
+                "client loop: {}",
+                name.as_deref()
+                    .map_or_else(|| "(null)".to_string(), |name| _b(name).to_string()),
+            );
+        }
+        out.extend(format_loop_item(es, fmt, (0, Some(c)), (i, n), |nft| {
+            nft.defaults(Some(c), ft.s_live(), ft.wl_live(), ft.wp_live());
+        }));
+    }
+    out
+}
+
+/// Loop over clients (adapter for `format_replace`, which holds C strings).
+///
+/// # Safety
+/// `es` is valid, and `fmt` is a C string.
+unsafe fn format_loop_clients_c(
     es: *mut format_expand_state,
     fmt: *const u8,
     sc: &sort_criteria,
 ) -> *mut u8 {
+    // SAFETY: as the caller says.
     unsafe {
-        let ft = (*es).ft;
-        let item = ft.item;
-
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
-        }
-
-        let l = sort_get_clients(sc);
-        let n = l.len();
-        for (i, c) in l.into_iter().enumerate() {
-            format_log1!(
-                es,
-                c!("format_loop_clients"),
-                "client loop: {}",
-                _s((*c).name),
-            );
-            let nft = format_create_ids(Some(client_id_of(c)), item, 0, ft.flags);
-            format_loop_add(nft, i, n);
-            format_defaults(
-                nft,
-                c,
-                NonNull::new((*ft).s_ptr()),
-                NonNull::new((*ft).wl_ptr()),
-                NonNull::new((*ft).wp_ptr()),
-            );
-            let mut next = (*es).copy_for(&*nft, format_expand_flags::empty());
-            let expanded = format_expand1(&mut next, fmt);
-            format_free(nft);
-
-            evbuffer_add(buffer, expanded.cast(), strlen(expanded));
-            free_(expanded);
-        }
-
-        format_loop_value(buffer)
+        let value = format_loop_clients(&mut *es, cstr_bytes(fmt).unwrap_or_default(), sc);
+        xstrdup_bytes(&value).as_ptr()
     }
 }
 
@@ -5869,22 +5901,22 @@ pub unsafe fn format_replace(
 
                 // Is this a loop, comparison or condition?
                 if modifiers.intersects(format_modifiers::FORMAT_SESSIONS) {
-                    value = format_loop_sessions(es, copy, &sort_crit);
+                    value = format_loop_sessions_c(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_WINDOWS) {
-                    value = format_loop_windows(es, copy, &sort_crit);
+                    value = format_loop_windows_c(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_PANES) {
-                    value = format_loop_panes(es, copy, &sort_crit);
+                    value = format_loop_panes_c(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
                 } else if modifiers.intersects(format_modifiers::FORMAT_CLIENTS) {
-                    value = format_loop_clients(es, copy, &sort_crit);
+                    value = format_loop_clients_c(es, copy, &sort_crit);
                     if value.is_null() {
                         break 'fail;
                     }
@@ -6747,6 +6779,15 @@ impl FormatTree {
     pub fn add(&mut self, key: &str, value: impl std::fmt::Display) {
         // SAFETY: the tree is valid until the owner drops it.
         unsafe { format_add_(self.ft.as_ptr(), key, format_args!("{value}")) }
+    }
+
+    /// Add a key of bytes with a value of bytes: the key can have bytes that are not UTF-8 (the
+    /// name of a user option). The key and the value end at their first NUL byte.
+    fn put(&mut self, key: &[u8], value: &[u8]) {
+        let value = until_nul(value).to_vec();
+        self.tree_mut()
+            .tree
+            .insert(until_nul(key).to_vec(), format_entry::from_vec(value));
     }
 
     /// Add a key with a value of bytes (`format_add_cstr`): the bytes that are not UTF-8 stay as
