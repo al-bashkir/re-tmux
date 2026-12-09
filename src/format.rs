@@ -6117,6 +6117,12 @@ mod format_tree_tests {
         format_table_type::String(format!("v{calls}").into())
     }
 
+    /// Add a key whose value `test_cb` gives when the key is first read.
+    fn add_cb_fn(ft: &mut FormatTree, key: &str, cb: fn(&format_tree) -> format_table_type) {
+        ft.tree_mut()
+            .set_entry(key.as_bytes(), format_entry::from_cb(FormatCb::Safe(cb)));
+    }
+
     /// The value of a key (a table key too), in the order that `format_each` gives.
     fn value(ft: &FormatTree, key: &str) -> Option<Vec<u8>> {
         let mut found = None;
@@ -6142,7 +6148,7 @@ mod format_tree_tests {
     #[test]
     fn a_function_of_a_key_runs_once() {
         let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
-        ft.add_cb_fn("k", test_cb);
+        add_cb_fn(&mut ft, "k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
     }
@@ -6212,7 +6218,7 @@ mod format_tree_tests {
                 tv_usec: 0,
             },
         );
-        from.add_cb_fn("ztest_c", test_cb);
+        add_cb_fn(&mut from, "ztest_c", test_cb);
         let mut to = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
         to.add("ztest_v", "old");
         to.add("ztest_w", "kept");
@@ -6284,14 +6290,14 @@ mod format_tree_tests {
         ft.add_tv("k", &time(300));
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"300"[..]));
         ft.add("k", "again");
-        ft.add_cb_fn("k", test_cb);
+        add_cb_fn(&mut ft, "k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
         ft.add("k", "last");
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"last"[..]));
         // A function that has a value cached is replaced too.
-        ft.add_cb_fn("k", test_cb);
+        add_cb_fn(&mut ft, "k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v2"[..]));
-        ft.add_cb_fn("k", test_cb);
+        add_cb_fn(&mut ft, "k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v3"[..]));
     }
 
@@ -6299,8 +6305,8 @@ mod format_tree_tests {
     #[test]
     fn defaults_of_objects_that_are_gone() {
         let mut ft = FormatTree::from_state(None, None, &cmd_find_state::EMPTY);
-        ft.defaults_window(WindowId(4_000_000));
-        ft.defaults_pane(PaneId(4_000_000));
+        ft.tree_mut().defaults_window(WindowId(4_000_000));
+        ft.tree_mut().defaults_pane(PaneId(4_000_000));
         assert_eq!(value(&ft, "window_id"), None);
         assert_eq!(value(&ft, "pane_id"), None);
     }

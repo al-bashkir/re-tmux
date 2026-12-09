@@ -1046,17 +1046,6 @@ impl FormatTree {
         self.ft.as_ptr()
     }
 
-    /// Add a key whose value a safe function gives when the key is first read (`format_add_cb`).
-    /// The function runs once for the tree.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the callers of the old function move to it")
-    )]
-    pub fn add_cb_fn(&mut self, key: &str, cb: fn(&format_tree) -> format_table_type) {
-        self.tree_mut()
-            .set_entry(key.as_bytes(), format_entry::from_cb(FormatCb::Safe(cb)));
-    }
-
     /// Add a key with a value (`format_add`).
     pub fn add(&mut self, key: &str, value: impl std::fmt::Display) {
         let value = format!("{value}").into_bytes();
@@ -1110,24 +1099,6 @@ impl FormatTree {
         pane: Option<PaneId>,
     ) {
         self.tree_mut().defaults(client, session, winlink, pane);
-    }
-
-    /// Add the defaults of a window (`format_defaults_window`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the callers of the old function move to it")
-    )]
-    pub fn defaults_window(&mut self, window: WindowId) {
-        self.tree_mut().defaults_window(window);
-    }
-
-    /// Add the defaults of a pane (`format_defaults_pane`), with the keys of its first mode.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the callers of the old function move to it")
-    )]
-    pub fn defaults_pane(&mut self, pane: PaneId) {
-        self.tree_mut().defaults_pane(pane);
     }
 
     /// Add the defaults of the paste buffer of a name (`format_defaults_paste_buffer`): the tree
