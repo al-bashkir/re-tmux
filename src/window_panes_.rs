@@ -21,17 +21,19 @@ pub static WINDOW_PANES_MODE: window_mode = window_mode {
         | WINDOW_MODE_FILL_WINDOW
         | WINDOW_MODE_HIDE_SCROLLBARS,
 
-    init: window_panes_init,
-    free: window_panes_free,
-    resize: window_panes_resize,
-    key: Some(window_panes_key),
     default_format: None,
-    update: None,
-    style_changed: None,
-    key_table: None,
-    command: None,
-    formats: None,
-    get_screen: None,
+    ops: ModeOps::Raw(RawModeOps {
+        init: window_panes_init,
+        free: window_panes_free,
+        resize: window_panes_resize,
+        key: Some(window_panes_key),
+        update: None,
+        style_changed: None,
+        key_table: None,
+        command: None,
+        formats: None,
+        get_screen: None,
+    }),
 };
 
 /// Where a pane is in the preview. Only the id of the pane is kept: the pane can be gone when

@@ -64,16 +64,18 @@ pub static WINDOW_TREE_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_TREE_DEFAULT_FORMAT),
 
-    init: window_tree_init,
-    free: window_tree_free,
-    resize: window_tree_resize,
-    update: Some(window_tree_update),
-    style_changed: None,
-    key: Some(window_tree_key),
-    key_table: None,
-    command: None,
-    formats: None,
-    get_screen: None,
+    ops: ModeOps::Raw(RawModeOps {
+        init: window_tree_init,
+        free: window_tree_free,
+        resize: window_tree_resize,
+        update: Some(window_tree_update),
+        style_changed: None,
+        key: Some(window_tree_key),
+        key_table: None,
+        command: None,
+        formats: None,
+        get_screen: None,
+    }),
 };
 
 static WINDOW_TREE_ORDER_SEQ: [sort_order; 4] = [SORT_INDEX, SORT_NAME, SORT_ACTIVITY, SORT_Z];

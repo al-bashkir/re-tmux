@@ -49,16 +49,18 @@ pub static WINDOW_CUSTOMIZE_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_CUSTOMIZE_DEFAULT_FORMAT),
 
-    init: window_customize_init,
-    free: window_customize_free,
-    resize: window_customize_resize,
-    key: Some(window_customize_key),
-    update: Some(window_customize_update),
-    style_changed: None,
-    key_table: None,
-    command: None,
-    formats: None,
-    get_screen: None,
+    ops: ModeOps::Raw(RawModeOps {
+        init: window_customize_init,
+        free: window_customize_free,
+        resize: window_customize_resize,
+        key: Some(window_customize_key),
+        update: Some(window_customize_update),
+        style_changed: None,
+        key_table: None,
+        command: None,
+        formats: None,
+        get_screen: None,
+    }),
 };
 
 #[repr(i32)]

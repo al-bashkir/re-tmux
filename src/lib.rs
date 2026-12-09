@@ -1356,7 +1356,6 @@ const WINDOW_MODE_FILL_WINDOW: i32 = 0x4;
 /// Window mode flag: the scrollbars are hidden while the window is zoomed with this mode active.
 const WINDOW_MODE_HIDE_SCROLLBARS: i32 = 0x8;
 
-#[expect(clippy::type_complexity)]
 /// Window mode. Windows can be in several modes and this is used to call the
 /// right function to handle input and output.
 #[repr(C)]
@@ -1367,6 +1366,23 @@ struct window_mode {
     /// `WINDOW_MODE_*`.
     flags: i32,
 
+    /// The functions of the mode. Call them through the functions of `window_.rs` (for example
+    /// `window_pane_mode_key`), not directly.
+    ops: ModeOps,
+}
+
+/// The functions of a mode.
+enum ModeOps {
+    /// Functions on raw pointers (the modes that are not rewritten).
+    Raw(RawModeOps),
+    /// Functions that find the mode by its ID and get IDs and values.
+    #[expect(dead_code, reason = "no mode has these functions yet")]
+    Safe(SafeModeOps),
+}
+
+/// The functions of a mode on raw pointers.
+#[expect(clippy::type_complexity)]
+struct RawModeOps {
     init: unsafe fn(
         NonNull<window_mode_entry>,
         *mut cmdq_item,
@@ -1403,6 +1419,47 @@ struct window_mode {
     get_screen: Option<unsafe fn(*mut window_mode_entry) -> *mut screen>,
 }
 
+/// The functions of a mode that get the ID of the mode. Each one finds the data of the mode in a
+/// short scope and calls no server code inside it.
+#[expect(clippy::type_complexity)]
+struct SafeModeOps {
+    /// Start the mode. The screen is the one that the pane shows while the mode is the first one;
+    /// none if the mode cannot start.
+    init: fn(
+        ModeId,
+        Option<CmdqItemId>,
+        Option<cmd_find_state>,
+        Option<&args>,
+    ) -> Option<NonNull<screen>>,
+    free: fn(ModeId),
+    resize: fn(ModeId, u32, u32),
+    update: Option<fn(ModeId)>,
+    style_changed: Option<fn(ModeId)>,
+    key: Option<
+        fn(
+            ModeId,
+            Option<ClientId>,
+            Option<SessionId>,
+            Option<WinlinkId>,
+            key_code,
+            Option<&mouse_event>,
+        ),
+    >,
+    key_table: Option<fn(ModeId) -> &'static CStr>,
+    command: Option<
+        fn(
+            ModeId,
+            Option<ClientId>,
+            Option<SessionId>,
+            Option<WinlinkId>,
+            &args,
+            Option<&mouse_event>,
+        ),
+    >,
+    formats: Option<fn(ModeId, &mut format_tree)>,
+    get_screen: Option<fn(ModeId) -> Option<NonNull<screen>>>,
+}
+
 /// Active window mode. The table `modes` of the server state owns it (see `ModeId`): the entry
 /// stays at one address from `window_pane_set_mode` until the mode leaves the pane.
 #[repr(C)]
@@ -1414,7 +1471,7 @@ struct window_mode_entry {
     wp: *mut window_pane,
     swp: *mut window_pane,
 
-    mode: *const window_mode,
+    mode: &'static window_mode,
     data: *mut c_void,
 
     screen: *mut screen,

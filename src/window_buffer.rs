@@ -43,16 +43,18 @@ pub static WINDOW_BUFFER_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_BUFFER_DEFAULT_FORMAT),
 
-    init: window_buffer_init,
-    free: window_buffer_free,
-    resize: window_buffer_resize,
-    update: Some(window_buffer_update),
-    style_changed: None,
-    key: Some(window_buffer_key),
-    key_table: None,
-    command: None,
-    formats: None,
-    get_screen: None,
+    ops: ModeOps::Raw(RawModeOps {
+        init: window_buffer_init,
+        free: window_buffer_free,
+        resize: window_buffer_resize,
+        update: Some(window_buffer_update),
+        style_changed: None,
+        key: Some(window_buffer_key),
+        key_table: None,
+        command: None,
+        formats: None,
+        get_screen: None,
+    }),
 };
 
 static WINDOW_BUFFER_ORDER_SEQ: [sort_order; 3] = [SORT_CREATION, SORT_NAME, SORT_SIZE];

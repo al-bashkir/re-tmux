@@ -34,16 +34,18 @@ pub static WINDOW_SWITCH_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_SWITCH_DEFAULT_FORMAT),
 
-    init: window_switch_init,
-    free: window_switch_free,
-    resize: window_switch_resize,
-    update: None,
-    style_changed: None,
-    key: Some(window_switch_key),
-    key_table: None,
-    command: None,
-    formats: None,
-    get_screen: None,
+    ops: ModeOps::Raw(RawModeOps {
+        init: window_switch_init,
+        free: window_switch_free,
+        resize: window_switch_resize,
+        update: None,
+        style_changed: None,
+        key: Some(window_switch_key),
+        key_table: None,
+        command: None,
+        formats: None,
+        get_screen: None,
+    }),
 };
 
 #[derive(Copy, Clone, Eq, PartialEq)]

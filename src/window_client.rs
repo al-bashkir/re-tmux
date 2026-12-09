@@ -125,16 +125,18 @@ pub static WINDOW_CLIENT_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_CLIENT_DEFAULT_FORMAT),
 
-    init: window_client_init,
-    free: window_client_free,
-    resize: window_client_resize,
-    update: Some(window_client_update),
-    style_changed: None,
-    key: Some(window_client_key),
-    key_table: None,
-    command: None,
-    formats: None,
-    get_screen: None,
+    ops: ModeOps::Raw(RawModeOps {
+        init: window_client_init,
+        free: window_client_free,
+        resize: window_client_resize,
+        update: Some(window_client_update),
+        style_changed: None,
+        key: Some(window_client_key),
+        key_table: None,
+        command: None,
+        formats: None,
+        get_screen: None,
+    }),
 };
 
 static WINDOW_CLIENT_ORDER_SEQ: [sort_order; 4] =

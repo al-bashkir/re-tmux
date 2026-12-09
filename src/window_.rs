@@ -2803,13 +2803,59 @@ fn window_mode_entry_remove(mode: ModeId) {
     drop(with_state(|st| st.modes.remove(mode)));
 }
 
+/// Start the mode of an entry. The result is the screen of the mode, null if the mode cannot start.
+///
+/// # Safety
+/// `wme` is an entry of the table. `item`, `fs` and `args` are null or valid for the `init` function
+/// of the mode.
+unsafe fn window_mode_init(
+    wme: NonNull<window_mode_entry>,
+    item: *mut cmdq_item,
+    fs: *mut cmd_find_state,
+    args: *mut args,
+) -> *mut screen {
+    // SAFETY: the caller gives a valid entry, and its mode is a mode static.
+    let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
+    match &mode.ops {
+        // SAFETY: the caller gives valid arguments for the mode.
+        ModeOps::Raw(ops) => unsafe { (ops.init)(wme, item, fs, args) },
+        ModeOps::Safe(ops) => {
+            let item = (!item.is_null())
+                // SAFETY: the caller gives a valid item if it is not null.
+                .then(|| unsafe { cmdq_item_id_of(item) });
+            // SAFETY: the caller gives a valid state and valid arguments if they are not null.
+            let (fs, args) = unsafe { (fs.as_ref().copied(), args.as_ref()) };
+            (ops.init)(id, item, fs, args).map_or(null_mut(), NonNull::as_ptr)
+        }
+    }
+}
+
 /// Run the `free` function of the mode of an entry.
 ///
 /// # Safety
 /// `wme` is an entry of the table that has left the list of its pane.
 unsafe fn window_mode_free(wme: NonNull<window_mode_entry>) {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
-    unsafe { ((*(*wme.as_ptr()).mode).free)(wme) };
+    let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
+    match &mode.ops {
+        // SAFETY: the caller gives a valid entry.
+        ModeOps::Raw(ops) => unsafe { (ops.free)(wme) },
+        ModeOps::Safe(ops) => (ops.free)(id),
+    }
+}
+
+/// Tell the mode of an entry that the pane has a new size.
+///
+/// # Safety
+/// `wme` is an entry of the table.
+unsafe fn window_mode_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32) {
+    // SAFETY: the caller gives a valid entry, and its mode is a mode static.
+    let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
+    match &mode.ops {
+        // SAFETY: the caller gives a valid entry.
+        ModeOps::Raw(ops) => unsafe { (ops.resize)(wme, sx, sy) },
+        ModeOps::Safe(ops) => (ops.resize)(id, sx, sy),
+    }
 }
 
 /// Close a pane: run what is waiting for it, free its modes, its pty, its input and its timers,
@@ -3108,7 +3154,7 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
     if let Some(wme) = mode.and_then(window_mode_entry_find) {
         // SAFETY: the entry is the first of the modes of the pane, and it is in the table. Only
         // the mode functions change the list, and none runs here.
-        unsafe { ((*(*wme.as_ptr()).mode).resize)(wme, sx, sy) };
+        unsafe { window_mode_resize(wme, sx, sy) };
     }
 
     let mut ep = events_pane_payload(id);
@@ -3128,6 +3174,12 @@ pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
     window_pane_resize_id(unsafe { pane_id_of(wp) }, sx, sy);
 }
 
+/// Put a pane in a mode (adapter for the old callers that have pointers; see
+/// `window_pane_set_mode_id`).
+///
+/// # Safety
+/// `wp` is a live pane. `mode` is a mode static. `swp`, `item`, `fs` and `args` are null or valid
+/// for the `init` function of the mode.
 pub unsafe fn window_pane_set_mode(
     wp: *mut window_pane,
     swp: *mut window_pane,
@@ -3136,20 +3188,54 @@ pub unsafe fn window_pane_set_mode(
     fs: *mut cmd_find_state,
     args: *mut args,
 ) -> i32 {
-    // SAFETY: the caller gives a live pane `wp` (it stays valid for the whole call: only a
-    // later free of the pane would end it, and none runs here), a mode static `mode`, and `swp`,
-    // `item`, `fs` and `args` that are null or valid for the mode `init` function. An entry is
+    // SAFETY: the caller gives valid pointers (see above); a mode static lives for the whole run.
+    unsafe {
+        window_pane_set_mode_id(
+            pane_id_of(wp),
+            (!swp.is_null()).then(|| pane_id_of(swp)),
+            &*mode,
+            (!item.is_null()).then(|| cmdq_item_id_of(item)),
+            fs.as_ref(),
+            args.as_ref(),
+        )
+    }
+}
+
+/// Put a pane in a mode, or make a mode of the pane the first one. The result is 0 if the pane is
+/// in the mode now, and 1 if it was in the mode already (the first one), or the mode cannot start,
+/// or the pane is gone. A mode that does not stack (`WINDOW_MODE_NO_STACK`) first leaves the mode
+/// that shows. `item`, `fs` and `args` are for the `init` function of the mode, which reads them
+/// and keeps none of them; `-k` in `args` kills the pane when the mode ends.
+pub fn window_pane_set_mode_id(
+    id: PaneId,
+    swp: Option<PaneId>,
+    mode: &'static window_mode,
+    item: Option<CmdqItemId>,
+    fs: Option<&cmd_find_state>,
+    args: Option<&args>,
+) -> i32 {
+    let wp = pane_ptr_any(id);
+    if wp.is_null() {
+        return 1;
+    }
+    let swp = swp.map_or(null_mut(), pane_ptr_any);
+    let name = mode.name;
+    let item = item.map_or(null_mut(), cmdq_item_ptr);
+    let mut fs = fs.copied();
+    let fs = fs.as_mut().map_or(null_mut(), std::ptr::from_mut);
+    let args_ptr = args.map_or(null_mut(), |a| std::ptr::from_ref(a).cast_mut());
+
+    // SAFETY: `wp` is the pointer of a pane that the table holds (it stays valid for the whole
+    // call: only a later free of the pane would end it, and none runs here). `item`, `fs` and
+    // `args_ptr` are null or valid for the `init` function of the mode, for this call. An entry is
     // valid from its insert in the table to its remove, and only the mode functions (this one and
     // `window_pane_reset_mode_id`) change the list of the pane.
     unsafe {
-        let id = pane_id_of(wp);
-        let name = (*mode).name;
-
         if let Some(head) = window_pane_mode_first_id(id).and_then(window_mode_entry_find) {
-            if (*head.as_ptr()).mode == mode {
+            if std::ptr::eq((*head.as_ptr()).mode, mode) {
                 return 1;
             }
-            if (*(*head.as_ptr()).mode).flags & WINDOW_MODE_NO_STACK != 0 {
+            if (*head.as_ptr()).mode.flags & WINDOW_MODE_NO_STACK != 0 {
                 // C kills the pane here (display-panes -k) and goes on to use it.
                 (*head.as_ptr()).kill = false;
                 window_pane_reset_mode_id(id);
@@ -3157,12 +3243,12 @@ pub unsafe fn window_pane_set_mode(
         }
         let p = window_pane_mode_first_id(id)
             .and_then(window_mode_entry_find)
-            .map(|first| (*(*first.as_ptr()).mode).name);
+            .map(|first| (*first.as_ptr()).mode.name);
 
         let same = window_pane_mode_ids(id)
             .into_iter()
             .filter_map(window_mode_entry_find)
-            .find(|wme| (*wme.as_ptr()).mode == mode);
+            .find(|wme| std::ptr::eq((*wme.as_ptr()).mode, mode));
 
         let wme = if let Some(wme) = same {
             let found = (*wme.as_ptr()).id;
@@ -3194,7 +3280,7 @@ pub unsafe fn window_pane_set_mode(
                 st.panes.with_mut_any(id, |p| p.modes.insert(0, mode_id));
                 wme
             });
-            (*wme.as_ptr()).screen = ((*(*wme.as_ptr()).mode).init)(wme, item, fs, args);
+            (*wme.as_ptr()).screen = window_mode_init(wme, item, fs, args_ptr);
             if (*wme.as_ptr()).screen.is_null() {
                 with_state(|st| {
                     st.panes
@@ -3205,7 +3291,7 @@ pub unsafe fn window_pane_set_mode(
             }
             wme
         };
-        (*wme.as_ptr()).kill = !args.is_null() && args_has(args, 'k');
+        (*wme.as_ptr()).kill = args.is_some_and(|a| a.has(b'k'));
         (*wp).screen = (*wme.as_ptr()).screen;
 
         window_pane_mode_redraw(id);
@@ -3253,7 +3339,7 @@ pub fn window_pane_reset_mode_id(id: PaneId) {
         let Some(wme) = window_pane_mode_take_first(id) else {
             return;
         };
-        let p = (*(*wme.as_ptr()).mode).name;
+        let p = (*wme.as_ptr()).mode.name;
         let kill = (*wme.as_ptr()).kill;
         window_mode_free(wme);
         window_mode_entry_remove((*wme.as_ptr()).id);
@@ -3265,11 +3351,10 @@ pub fn window_pane_reset_mode_id(id: PaneId) {
     };
 
     let name = if let Some(next) = next {
-        // SAFETY: `next` is the first entry of the list of modes (see above), and its mode is a
-        // mode static.
+        // SAFETY: `next` is the first entry of the modes of the pane (see above), and its mode
+        // is a mode static.
         let (screen, mode) = unsafe { ((*next.as_ptr()).screen, (*next.as_ptr()).mode) };
-        // SAFETY: `mode` is a mode static (see above).
-        let name = unsafe { (*mode).name };
+        let name = mode.name;
         log_debug!("{}: next mode is {}", func, name);
         let size = with_state(|st| {
             st.panes.with_mut_any(id, |p| {
@@ -3280,7 +3365,7 @@ pub fn window_pane_reset_mode_id(id: PaneId) {
         if let Some((sx, sy)) = size {
             // SAFETY: `next` is a valid entry (see above), and `sx` and `sy` are the size of the
             // pane.
-            unsafe { ((*mode).resize)(next, sx, sy) };
+            unsafe { window_mode_resize(next, sx, sy) };
         }
         Some(name)
     } else {
@@ -3372,13 +3457,11 @@ pub fn window_pane_with_screen_id<R>(
                     // while the pane is in the table and nothing changes the modes (`f` calls no
                     // server code).
                     let mode_screen = unsafe {
-                        match p.modes.first().and_then(|&m| st.modes.find(m)) {
-                            None => None,
-                            Some(wme) => (*(*wme.as_ptr()).mode)
-                                .get_screen
-                                .map(|get_screen| get_screen(wme.as_ptr()))
-                                .and_then(|s| s.as_ref()),
-                        }
+                        p.modes
+                            .first()
+                            .and_then(|&m| st.modes.find(m))
+                            .and_then(|wme| window_mode_get_screen(wme))
+                            .and_then(|s| s.as_ptr().as_ref())
                     };
                     match mode_screen {
                         Some(s) => Some(f(s, s.grid(), sx)),
@@ -3801,12 +3884,12 @@ pub unsafe fn window_pane_key_id(
     if let Some(wme) = wme
         // SAFETY: `wme` is the first entry of the modes of the pane, read a moment ago, and its
         // mode is a mode static. No mode function has run since.
-        && let Some(key_fn) = unsafe { (*(*wme.as_ptr()).mode).key }
+        && unsafe { window_mode_has_key(wme) }
         && !c.is_null()
     {
         key &= !KEYC_MASK_FLAGS;
         // SAFETY: the caller gives valid `c`, `s`, `wl` and `m` for the mode function.
-        unsafe { key_fn(wme, c, s, wl, key, m) };
+        unsafe { window_mode_key(wme, c, s, wl, key, m) };
         return 0;
     }
 
@@ -4012,7 +4095,7 @@ fn pane_first_mode(id: PaneId) -> Option<(*const window_mode, i32)> {
     // got, a mode static, which is valid for the whole run.
     unsafe {
         let mode = (*wme.as_ptr()).mode;
-        Some((mode, (*mode).flags))
+        Some((std::ptr::from_ref(mode), mode.flags))
     }
 }
 
@@ -5584,7 +5667,7 @@ pub unsafe fn window_pane_mode_first_of(
 ) -> *mut window_mode_entry {
     // SAFETY: the caller gives a valid pane.
     let wme = unsafe { window_pane_mode_first(wp) };
-    // SAFETY: `wme` is null or the first entry of the list of modes of the pane.
+    // SAFETY: `wme` is null or the first entry of the modes of the pane.
     if wme.is_null() || !std::ptr::eq(unsafe { (*wme).mode }, mode) {
         return null_mut();
     }
@@ -5613,7 +5696,7 @@ pub unsafe fn window_pane_mode_name(wp: *mut window_pane) -> Option<&'static str
         if wme.is_null() {
             return None;
         }
-        Some((*(*wme).mode).name)
+        Some((*wme).mode.name)
     }
 }
 
@@ -5622,14 +5705,25 @@ pub unsafe fn window_pane_mode_name(wp: *mut window_pane) -> Option<&'static str
 /// # Safety
 /// `wp` is a live or closed pane, and `ft` is a valid format tree.
 pub unsafe fn window_pane_mode_formats(wp: *mut window_pane, ft: *mut format_tree) {
-    // SAFETY: the caller gives a valid pane and tree. The entry is the first of the list, and its
-    // mode is a mode static.
+    // SAFETY: the caller gives a valid pane and tree. The entry is the first of the modes of the
+    // pane, and its mode is a mode static.
     unsafe {
         let wme = window_pane_mode_first(wp);
-        if !wme.is_null()
-            && let Some(formats) = (*(*wme).mode).formats
-        {
-            formats(wme, ft);
+        let Some(wme) = NonNull::new(wme) else {
+            return;
+        };
+        let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
+        match &mode.ops {
+            ModeOps::Raw(ops) => {
+                if let Some(formats) = ops.formats {
+                    formats(wme.as_ptr(), ft);
+                }
+            }
+            ModeOps::Safe(ops) => {
+                if let Some(formats) = ops.formats {
+                    formats(id, &mut *ft);
+                }
+            }
         }
     }
 }
@@ -5639,13 +5733,24 @@ pub unsafe fn window_pane_mode_formats(wp: *mut window_pane, ft: *mut format_tre
 /// # Safety
 /// `wp` is a live or closed pane.
 pub unsafe fn window_pane_mode_style_changed(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane. The entry is the first of the list, and its mode is
-    // a mode static.
+    // SAFETY: the caller gives a valid pane. The entry is the first of the modes of the pane, and
+    // its mode is a mode static.
     unsafe {
-        if let Some(wme) = NonNull::new(window_pane_mode_first(wp))
-            && let Some(style_changed) = (*(*wme.as_ptr()).mode).style_changed
-        {
-            style_changed(wme);
+        let Some(wme) = NonNull::new(window_pane_mode_first(wp)) else {
+            return;
+        };
+        let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
+        match &mode.ops {
+            ModeOps::Raw(ops) => {
+                if let Some(style_changed) = ops.style_changed {
+                    style_changed(wme);
+                }
+            }
+            ModeOps::Safe(ops) => {
+                if let Some(style_changed) = ops.style_changed {
+                    style_changed(id);
+                }
+            }
         }
     }
 }
@@ -5656,13 +5761,24 @@ pub unsafe fn window_pane_mode_style_changed(wp: *mut window_pane) {
 /// # Safety
 /// `wp` is a live or closed pane.
 pub unsafe fn window_pane_mode_update(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane. The entry is the first of the list, and its mode is
-    // a mode static.
+    // SAFETY: the caller gives a valid pane. The entry is the first of the modes of the pane, and
+    // its mode is a mode static.
     unsafe {
-        if let Some(wme) = NonNull::new(window_pane_mode_first(wp))
-            && let Some(update) = (*(*wme.as_ptr()).mode).update
-        {
-            update(wme);
+        let Some(wme) = NonNull::new(window_pane_mode_first(wp)) else {
+            return;
+        };
+        let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
+        match &mode.ops {
+            ModeOps::Raw(ops) => {
+                if let Some(update) = ops.update {
+                    update(wme);
+                }
+            }
+            ModeOps::Safe(ops) => {
+                if let Some(update) = ops.update {
+                    update(id);
+                }
+            }
         }
     }
 }
@@ -5675,8 +5791,11 @@ pub unsafe fn window_pane_mode_update(wp: *mut window_pane) {
 pub unsafe fn window_pane_mode_key_table(wme: NonNull<window_mode_entry>) -> Option<*const u8> {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
     unsafe {
-        let key_table = (*(*wme.as_ptr()).mode).key_table?;
-        Some(key_table(wme.as_ptr()))
+        let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
+        match &mode.ops {
+            ModeOps::Raw(ops) => Some((ops.key_table?)(wme.as_ptr())),
+            ModeOps::Safe(ops) => Some((ops.key_table?)(id).as_ptr().cast()),
+        }
     }
 }
 
@@ -5686,7 +5805,76 @@ pub unsafe fn window_pane_mode_key_table(wme: NonNull<window_mode_entry>) -> Opt
 /// `wme` is an entry of the list of modes of a pane.
 pub unsafe fn window_pane_mode_has_command(wme: NonNull<window_mode_entry>) -> bool {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
-    unsafe { (*(*wme.as_ptr()).mode).command.is_some() }
+    match unsafe { &(*wme.as_ptr()).mode.ops } {
+        ModeOps::Raw(ops) => ops.command.is_some(),
+        ModeOps::Safe(ops) => ops.command.is_some(),
+    }
+}
+
+/// Does the mode of an entry take keys?
+///
+/// # Safety
+/// `wme` is an entry of the table.
+unsafe fn window_mode_has_key(wme: NonNull<window_mode_entry>) -> bool {
+    // SAFETY: the caller gives a valid entry, and its mode is a mode static.
+    match unsafe { &(*wme.as_ptr()).mode.ops } {
+        ModeOps::Raw(ops) => ops.key.is_some(),
+        ModeOps::Safe(ops) => ops.key.is_some(),
+    }
+}
+
+/// Send a key to the mode of an entry. Do nothing if the mode takes no keys.
+///
+/// # Safety
+/// `wme` is an entry of the table. `c`, `s`, `wl` and `m` are null or valid for the `key` function
+/// of the mode.
+unsafe fn window_mode_key(
+    wme: NonNull<window_mode_entry>,
+    c: *mut client,
+    s: *mut session,
+    wl: *mut winlink,
+    key: key_code,
+    m: *mut mouse_event,
+) {
+    // SAFETY: the caller gives a valid entry, and its mode is a mode static.
+    let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
+    match &mode.ops {
+        ModeOps::Raw(ops) => {
+            if let Some(key_fn) = ops.key {
+                // SAFETY: the caller gives valid arguments for the mode function.
+                unsafe { key_fn(wme, c, s, wl, key, m) };
+            }
+        }
+        ModeOps::Safe(ops) => {
+            if let Some(key_fn) = ops.key {
+                // SAFETY: the caller gives null or valid pointers for `c`, `s`, `wl` and `m`.
+                let (c, s, wl, m) = unsafe {
+                    (
+                        (!c.is_null()).then(|| client_id_of(c)),
+                        (!s.is_null()).then(|| session_id_of(s)),
+                        (!wl.is_null()).then(|| winlink_id_of(wl)),
+                        m.as_ref(),
+                    )
+                };
+                key_fn(id, c, s, wl, key, m);
+            }
+        }
+    }
+}
+
+/// The screen of the mode of an entry, if the mode has one that differs from the screen of the
+/// pane (the mode has `get_screen` and it gives one).
+///
+/// # Safety
+/// `wme` is an entry of the table.
+unsafe fn window_mode_get_screen(wme: NonNull<window_mode_entry>) -> Option<NonNull<screen>> {
+    // SAFETY: the caller gives a valid entry, and its mode is a mode static.
+    let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
+    match &mode.ops {
+        // SAFETY: the caller gives a valid entry.
+        ModeOps::Raw(ops) => NonNull::new(unsafe { (ops.get_screen?)(wme.as_ptr()) }),
+        ModeOps::Safe(ops) => (ops.get_screen?)(id),
+    }
 }
 
 /// Run a command of the mode of an entry. Do nothing if the mode takes no commands.
@@ -5704,8 +5892,27 @@ pub unsafe fn window_pane_mode_command(
 ) {
     // SAFETY: the caller gives a valid entry and valid arguments. The mode is a mode static.
     unsafe {
-        if let Some(command) = (*(*wme.as_ptr()).mode).command {
-            command(wme, c, s, wl, args, m);
+        let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
+        match &mode.ops {
+            ModeOps::Raw(ops) => {
+                if let Some(command) = ops.command {
+                    command(wme, c, s, wl, args, m);
+                }
+            }
+            ModeOps::Safe(ops) => {
+                if let Some(command) = ops.command
+                    && let Some(args) = args.as_ref()
+                {
+                    command(
+                        id,
+                        (!c.is_null()).then(|| client_id_of(c)),
+                        (!s.is_null()).then(|| session_id_of(s)),
+                        (!wl.is_null()).then(|| winlink_id_of(wl)),
+                        args,
+                        m.as_ref(),
+                    );
+                }
+            }
         }
     }
 }
