@@ -751,8 +751,15 @@ fn status_message_area(c: ClientId) -> (u32, u32) {
 }
 
 /// Escape # characters in a string so `format_draw` treats them as literal.
-fn status_message_escape(s: &str) -> String {
-    s.replace('#', "##")
+fn status_message_escape(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for &b in s {
+        out.push(b);
+        if b == b'#' {
+            out.push(b'#');
+        }
+    }
+    out
 }
 
 /// Give a screen an empty content of a new size, and return the old content.
@@ -846,23 +853,19 @@ pub fn status_message_redraw(c: ClientId) -> i32 {
     // content, escape # characters so format_draw treats them as literal text.
     let message = until_nul(&message);
     if ignore_styles != 0 {
-        ft.add(
-            "message",
-            status_message_escape(&String::from_utf8_lossy(message)),
-        );
+        ft.add_bytes("message", &status_message_escape(message));
     } else {
-        ft.add("message", _b(message));
+        ft.add_bytes("message", message);
     }
     ft.add("command_prompt", 0);
 
     // SAFETY: as above. The text of the option is copied before any other code runs.
     let msgfmt = unsafe { (*oo).string("message-format") }.to_vec();
     let expanded = ft.expand_time(&msgfmt);
-    let text = String::from_utf8_lossy(until_nul(&expanded)).into_owned();
 
     let redraw = with_state(|st| {
         st.clients.with_mut_any(c, |cl| {
-            status_draw_over(cl, lines, messageline, ax, aw, &gc, text.as_bytes())
+            status_draw_over(cl, lines, messageline, ax, aw, &gc, until_nul(&expanded))
         })
     });
     i32::from(redraw.unwrap_or(false))
