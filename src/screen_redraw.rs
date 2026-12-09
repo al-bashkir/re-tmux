@@ -208,9 +208,8 @@ struct redraw_line {
 
 /// A scene representing all the spans on the client.
 pub struct redraw_scene {
-    w: *mut window,
-    /// The window id: a new window can be at the address of a window that was freed.
-    w_id: u32,
+    /// The window. An ID is not used again, so a new window is never taken for an old one.
+    w: WindowId,
     lines: Vec<redraw_line>,
 
     generation: u64,
@@ -221,21 +220,21 @@ pub struct redraw_scene {
 }
 
 impl redraw_scene {
-    /// Why the scene cannot be drawn for the window `w` (id `w_id`, at this generation) with this
-    /// offset and size (ox, oy, sx, sy), if it cannot.
+    /// The window of the scene, if it is still there.
+    fn window(&self) -> *mut window {
+        window_ptr(self.w)
+    }
+
+    /// Why the scene cannot be drawn for the window `w` (at this generation) with this offset and
+    /// size (ox, oy, sx, sy), if it cannot.
     fn invalid_reason(
         &self,
-        w: *mut window,
-        w_id: u32,
+        w: WindowId,
         generation: u64,
         (ox, oy, sx, sy): (u32, u32, u32, u32),
     ) -> Option<&'static str> {
         if self.w != w {
             Some("window changed")
-        } else if self.w_id != w_id {
-            // A new window can be at the address of a window that was freed, with the same
-            // generation, and then the panes of the scene are freed.
-            Some("window id changed")
         } else if self.generation != generation {
             Some("generation changed")
         } else if self.ox != ox || self.oy != oy {
@@ -1137,8 +1136,7 @@ unsafe fn redraw_make_scene(c: *mut client) -> Option<Box<redraw_scene>> {
 
         log_debug!("{}: finished building @{} scene", _s((*c).name), (*w).id);
         Some(Box::new(redraw_scene {
-            w,
-            w_id: (*w).id,
+            w: bctx.w,
             lines,
             generation: (*w).redraw_scene_generation,
             sx: bctx.sx,
@@ -1185,9 +1183,11 @@ unsafe fn redraw_get_scene(c: *mut client) -> Option<Box<redraw_scene>> {
 
         let reason = match &scene {
             None => Some("missing"),
-            Some(scene) => {
-                scene.invalid_reason(w, (*w).id, (*w).redraw_scene_generation, (ox, oy, sx, sy))
-            }
+            Some(scene) => scene.invalid_reason(
+                window_id_of(w),
+                (*w).redraw_scene_generation,
+                (ox, oy, sx, sy),
+            ),
         };
         let Some(reason) = reason else {
             return scene;
@@ -1244,7 +1244,7 @@ unsafe fn redraw_get_default_border_style(
     unsafe {
         let c = dctx.c;
         let s = (*c).session;
-        let oo = (*dctx.scene.w).options_ptr();
+        let oo = (*dctx.scene.window()).options_ptr();
 
         if !dctx.default_set {
             let ft = format_create_defaults(null_mut(), c, s, (*s).curw, null_mut());
@@ -1330,7 +1330,7 @@ unsafe fn redraw_draw_border_span(
     unsafe {
         let c = dctx.c;
         let tty = &raw mut (*c).tty;
-        let w = dctx.scene.w;
+        let w = dctx.scene.window();
         let mut gc: grid_cell = zeroed();
 
         let (wp, cell_type) = match &span.data {
@@ -1850,14 +1850,14 @@ unsafe fn redraw_draw_scene(
     unsafe {
         let tty = &raw mut (*c).tty;
         let mut dctx = redraw_set_draw_context(c, scene);
-        let menu = (*scene.w).menu;
+        let menu = (*scene.window()).menu;
 
         if let Some(menu) = menu {
             menu_update(menu);
         }
 
         if flags & (REDRAW_PANE_BORDER | REDRAW_PANE_STATUS) != 0 {
-            for pane in window_panes(scene.w).map(NonNull::as_ptr) {
+            for pane in window_panes(scene.window()).map(NonNull::as_ptr) {
                 (*pane).border_gc_set = 0;
                 (*pane).active_border_gc_set = 0;
             }
@@ -1865,7 +1865,7 @@ unsafe fn redraw_draw_scene(
 
         if flags & REDRAW_PANE_STATUS != 0 {
             let mut redraw = false;
-            for pane in window_panes(scene.w).map(NonNull::as_ptr) {
+            for pane in window_panes(scene.window()).map(NonNull::as_ptr) {
                 if flags == REDRAW_ALL {
                     (*pane).flags |= window_pane_flags::PANE_NEWSTATUS;
                 } else {
@@ -1897,7 +1897,7 @@ unsafe fn redraw_draw_scene(
                 }
                 screen_write_clear_dirty(wp);
             } else {
-                for pane in window_panes(scene.w).map(NonNull::as_ptr) {
+                for pane in window_panes(scene.window()).map(NonNull::as_ptr) {
                     if !window_pane_is_visible(pane) {
                         continue;
                     }
@@ -1921,7 +1921,7 @@ unsafe fn redraw_draw_scene(
             if !wp.is_null() {
                 redraw_draw_pane_prompt(&dctx, wp);
             } else {
-                for pane in window_panes(scene.w).map(NonNull::as_ptr) {
+                for pane in window_panes(scene.window()).map(NonNull::as_ptr) {
                     if window_pane_is_visible(pane) {
                         redraw_draw_pane_prompt(&dctx, pane);
                     }
@@ -1969,7 +1969,7 @@ unsafe fn redraw_draw_scene(
                         tty_draw_images(c, wp);
                     }
                 } else {
-                    for pane in window_panes(scene.w).map(NonNull::as_ptr) {
+                    for pane in window_panes(scene.window()).map(NonNull::as_ptr) {
                         if window_pane_is_visible(pane) {
                             tty_draw_images(c, pane);
                         }
@@ -1978,7 +1978,7 @@ unsafe fn redraw_draw_scene(
             }
         }
 
-        log_debug!("{}: finished @{} redraw", _s((*c).name), (*scene.w).id);
+        log_debug!("{}: finished @{} redraw", _s((*c).name), scene.w.0);
     }
 }
 
@@ -2399,8 +2399,7 @@ mod tests {
 
     fn scene() -> redraw_scene {
         redraw_scene {
-            w: NonNull::<window>::dangling().as_ptr(),
-            w_id: 7,
+            w: WindowId(7),
             lines: Vec::new(),
             generation: 3,
             sx: 80,
@@ -2414,48 +2413,37 @@ mod tests {
     fn scene_is_valid_for_the_same_window_generation_offset_and_size() {
         let scene = scene();
 
-        assert_eq!(scene.invalid_reason(scene.w, 7, 3, (5, 6, 80, 23)), None);
+        assert_eq!(scene.invalid_reason(scene.w, 3, (5, 6, 80, 23)), None);
     }
 
     #[test]
     fn scene_is_invalid_when_anything_changes() {
         let scene = scene();
-        let other = NonNull::<window>::dangling().as_ptr().wrapping_add(1);
+        let other = WindowId(8);
 
         assert_eq!(
-            scene.invalid_reason(other, 7, 3, (5, 6, 80, 23)),
+            scene.invalid_reason(other, 3, (5, 6, 80, 23)),
             Some("window changed")
         );
         assert_eq!(
-            scene.invalid_reason(scene.w, 7, 4, (5, 6, 80, 23)),
+            scene.invalid_reason(scene.w, 4, (5, 6, 80, 23)),
             Some("generation changed")
         );
         assert_eq!(
-            scene.invalid_reason(scene.w, 7, 3, (4, 6, 80, 23)),
+            scene.invalid_reason(scene.w, 3, (4, 6, 80, 23)),
             Some("offset changed")
         );
         assert_eq!(
-            scene.invalid_reason(scene.w, 7, 3, (5, 7, 80, 23)),
+            scene.invalid_reason(scene.w, 3, (5, 7, 80, 23)),
             Some("offset changed")
         );
         assert_eq!(
-            scene.invalid_reason(scene.w, 7, 3, (5, 6, 81, 23)),
+            scene.invalid_reason(scene.w, 3, (5, 6, 81, 23)),
             Some("size changed")
         );
         assert_eq!(
-            scene.invalid_reason(scene.w, 7, 3, (5, 6, 80, 24)),
+            scene.invalid_reason(scene.w, 3, (5, 6, 80, 24)),
             Some("size changed")
-        );
-    }
-
-    #[test]
-    fn scene_is_invalid_for_a_new_window_at_the_address_of_the_old_one() {
-        let scene = scene();
-
-        // The same address and the same generation, but another window.
-        assert_eq!(
-            scene.invalid_reason(scene.w, 8, 3, (5, 6, 80, 23)),
-            Some("window id changed")
         );
     }
 
