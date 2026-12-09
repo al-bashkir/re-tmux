@@ -191,20 +191,6 @@ fn paste_fire_event(name: &str, pbname: &str) {
 
 /// # Safety
 /// `pb` is a valid buffer of the store.
-pub unsafe fn paste_buffer_name<'a>(pb: NonNull<paste_buffer>) -> &'a str {
-    // SAFETY: as the caller says.
-    unsafe { &(*pb.as_ptr()).name }
-}
-
-/// # Safety
-/// `pb` is a valid buffer of the store.
-pub unsafe fn paste_buffer_order(pb: NonNull<paste_buffer>) -> u32 {
-    // SAFETY: as the caller says.
-    unsafe { (*pb.as_ptr()).order }
-}
-
-/// # Safety
-/// `pb` is a valid buffer of the store.
 pub unsafe fn paste_buffer_created(pb: NonNull<paste_buffer>) -> time_t {
     // SAFETY: as the caller says.
     unsafe { (*pb.as_ptr()).created }
@@ -221,17 +207,6 @@ pub unsafe fn paste_buffer_data(pb: *mut paste_buffer, size: *mut usize) -> *con
             *size = (*pb).data.len();
         }
         (*pb).data.as_ptr()
-    }
-}
-
-// all usages seen pass in a param and don't use null, so we can remove the check
-/// # Safety
-/// `pb` is a valid buffer of the store.
-pub unsafe fn paste_buffer_data_(pb: NonNull<paste_buffer>, size: &mut usize) -> *const u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        *size = (*pb.as_ptr()).data.len();
-        (*pb.as_ptr()).data.as_ptr()
     }
 }
 
@@ -255,16 +230,6 @@ pub unsafe fn paste_get_top(name: *mut Option<String>) -> *mut paste_buffer {
         }
         buffer_ptr(pb)
     })
-}
-
-pub fn paste_get_name(name: Option<&str>) -> *mut paste_buffer {
-    let Some(name) = name else {
-        return null_mut();
-    };
-    if name.is_empty() {
-        return null_mut();
-    }
-    with_paste(|store| buffer_ptr(store.get(name)))
 }
 
 /// The name of the newest automatic buffer.
@@ -303,17 +268,6 @@ pub fn paste_free_name(name: &str) {
     paste_fire_event("paste-buffer-deleted", name);
 
     with_paste_mut(|store| store.remove(name));
-}
-
-/// Delete a buffer (adapter for old callers).
-///
-/// # Safety
-/// `pb` is a valid buffer of the store; nothing uses it after this.
-pub unsafe fn paste_free(pb: NonNull<paste_buffer>) {
-    // The name is copied: the buffer is freed below.
-    // SAFETY: as the caller says.
-    let name = unsafe { (*pb.as_ptr()).name.clone() };
-    paste_free_name(&name);
 }
 
 /// Add an automatic buffer, with a name that is the prefix and a number. Data with no bytes adds

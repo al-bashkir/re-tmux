@@ -51,6 +51,16 @@ pub type mode_tree_each_cb =
 pub struct ItemData(u64);
 
 impl ItemData {
+    /// The data of an item that a mode finds by a number (its place in a list, or an ID).
+    pub fn new(number: u64) -> Self {
+        Self(number)
+    }
+
+    /// The number of data that `new` made.
+    pub fn number(self) -> u64 {
+        self.0
+    }
+
     /// The data of a mode that has a pointer for the item (adapter for those modes).
     pub fn from_ptr(ptr: *mut c_void) -> Self {
         Self(ptr.expose_provenance() as u64)
@@ -74,6 +84,26 @@ fn mode_tree_cstring(bytes: &[u8]) -> CString {
 }
 
 impl TreeCtx<'_> {
+    /// The column and the line of the cursor of the screen.
+    pub fn cursor(&self) -> (u32, u32) {
+        // SAFETY: the context and its screen are valid while the tree draws.
+        unsafe { ((*(*self.ctx).s).cx, (*(*self.ctx).s).cy) }
+    }
+
+    /// Move the cursor to a column and a line of the screen.
+    pub fn cursor_move(&mut self, x: i32, y: i32) {
+        // SAFETY: the context is valid while the tree draws.
+        unsafe { screen_write_cursormove(self.ctx, x, y, 0) };
+    }
+
+    /// Write text at the cursor with the default cell, and stop after `max` cells.
+    pub fn put(&mut self, max: isize, text: &[u8]) {
+        // SAFETY: the context is valid while the tree draws.
+        unsafe {
+            screen_write_nputs!(self.ctx, max, &raw const GRID_DEFAULT_CELL, "{}", _b(text));
+        }
+    }
+
     /// The context for a mode that draws with raw pointers (adapter for those modes).
     pub fn as_ptr(&self) -> *mut screen_write_ctx {
         self.ctx
@@ -826,6 +856,31 @@ pub unsafe fn mode_tree_each_tagged(
     key: key_code,
     current: i32,
 ) {
+    // SAFETY: the caller gives a valid tree. The function of the mode is valid for the data of the
+    // mode and of its items, as for `mode_tree_start`.
+    unsafe {
+        let modedata = (*mtd).modedata;
+        mode_tree_each_tagged_with(mtd, current != 0, &mut |item| {
+            cb.unwrap()(
+                NonNull::new(modedata).unwrap(),
+                NonNull::new(item.to_ptr()).unwrap(),
+                c,
+                key,
+            );
+        });
+    }
+}
+
+/// Call a function with the data of each tagged item, or with the data of the current one if no
+/// item is tagged and `current` is true.
+///
+/// # Safety
+/// `mtd` is a valid tree.
+unsafe fn mode_tree_each_tagged_with(
+    mtd: *mut mode_tree_data,
+    current: bool,
+    f: &mut dyn FnMut(ItemData),
+) {
     unsafe {
         let mut fired = false;
         // A callback can kill the window of the mode itself: mode_tree_free then
@@ -842,22 +897,11 @@ pub unsafe fn mode_tree_each_tagged(
             };
             if mti.tagged != 0 {
                 fired = true;
-                cb.unwrap()(
-                    NonNull::new((*mtd).modedata).unwrap(),
-                    NonNull::new(mti.itemdata.to_ptr()).unwrap(),
-                    c,
-                    key,
-                );
+                f(mti.itemdata);
             }
         }
-        if mode_tree_is_live((*mtd).id) && !fired && current != 0 {
-            let mti = (*mtd).line_item((*mtd).current as usize);
-            cb.unwrap()(
-                NonNull::new((*mtd).modedata).unwrap(),
-                NonNull::new(mti.itemdata.to_ptr()).unwrap(),
-                c,
-                key,
-            );
+        if mode_tree_is_live((*mtd).id) && !fired && current {
+            f((*mtd).line_item((*mtd).current as usize).itemdata);
         }
         mode_tree_remove_ref(mtd);
     }
@@ -1163,15 +1207,42 @@ pub unsafe fn mode_tree_add(
 ) -> mode_tree_item_id {
     // SAFETY: the caller gives a valid tree, and `text` is null or a C string.
     unsafe {
+        let text = (!text.is_null()).then(|| CStr::from_ptr(text.cast()).to_owned());
+        mode_tree_add_data(
+            mtd,
+            parent,
+            ItemData::from_ptr(itemdata),
+            tag,
+            name,
+            text,
+            expanded,
+        )
+    }
+}
+
+/// Add an item with data and text that are already made (`mode_tree_add` and `mode_tree_add_id`).
+///
+/// # Safety
+/// `mtd` is a valid tree.
+unsafe fn mode_tree_add_data(
+    mtd: *mut mode_tree_data,
+    parent: Option<mode_tree_item_id>,
+    itemdata: ItemData,
+    tag: u64,
+    name: &str,
+    text: Option<CString>,
+    expanded: Option<bool>,
+) -> mode_tree_item_id {
+    // SAFETY: the caller gives a valid tree.
+    unsafe {
         // log_debug("%s: %llu, %s %s", __func__, (unsigned long long)tag, name, (text == NULL ? "" : text));
 
         // A name that has a NUL byte ends there, as the C string of the item did.
         let name = CString::new(name.split('\0').next().unwrap_or_default()).unwrap_or_default();
-        let text = (!text.is_null()).then(|| CStr::from_ptr(text.cast()).to_owned());
 
         let mut item = mode_tree_item {
             parent,
-            itemdata: ItemData::from_ptr(itemdata),
+            itemdata,
             line: 0,
             key: KEYC_NONE,
             keystr: None,
@@ -2570,6 +2641,139 @@ unsafe fn mode_tree_key_run(
         }
         0
     }
+}
+
+/// Make the tree of a mode that has a set of functions (`ModeTreeOps`) in place of raw pointers.
+/// The result is the screen of the tree, which the mode gives to its pane. A pane that is gone
+/// has no tree: the result is none.
+pub fn mode_tree_start_ops(
+    mode: ModeId,
+    pane: PaneId,
+    args: Option<&args>,
+    ops: Rc<dyn ModeTreeOps>,
+    menu: &'static [menu_item],
+) -> Option<NonNull<screen>> {
+    let wp = pane_ptr_any(pane);
+    if wp.is_null() {
+        return None;
+    }
+    // A mode that has no arguments gets the defaults of none.
+    let none = args::default();
+    let args = std::ptr::from_ref(args.unwrap_or(&none)).cast_mut();
+    // SAFETY: the pane is in the table and the arguments are valid for the call.
+    let mtd = unsafe { mode_tree_make(mode, wp, args, ops, null_mut(), menu) };
+    // SAFETY: the tree is in the table, so its pointer is valid.
+    Some(unsafe { NonNull::from(&mut (*mtd.as_ptr()).screen) })
+}
+
+/// Run a function on the pointer of the live tree of a mode (adapter for the ID forms below). It
+/// is not run if the tree is gone. No scope of the table is open while it runs.
+fn mode_tree_with<R>(mode: ModeId, f: impl FnOnce(*mut mode_tree_data) -> R) -> Option<R> {
+    mode_tree_live(mode).map(|mtd| f(mtd.as_ptr()))
+}
+
+/// Zoom the pane of the tree of a mode if the arguments have `-Z`.
+pub fn mode_tree_zoom_id(mode: ModeId, args: Option<&args>) {
+    let zoom = args.is_some_and(|args| args.has(b'Z'));
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_zoom_flag(mtd, zoom) });
+}
+
+/// Build the tree of a mode again.
+pub fn mode_tree_build_id(mode: ModeId) {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_build(mtd) });
+}
+
+/// Draw the tree of a mode.
+pub fn mode_tree_draw_id(mode: ModeId) {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_draw(&mut *mtd) });
+}
+
+/// Give the tree of a mode a new size.
+pub fn mode_tree_resize_id(mode: ModeId, sx: u32, sy: u32) {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_resize(mtd, sx, sy) });
+}
+
+/// Free the tree of a mode: it stays in the table while a reference to it remains.
+pub fn mode_tree_free_id(mode: ModeId) {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_free(mtd) });
+}
+
+/// Add an item at the end of the children of `parent` (or of the roots) of the tree of a mode (see
+/// `mode_tree_add`). The result is none if the tree is gone.
+pub fn mode_tree_add_id(
+    mode: ModeId,
+    parent: Option<mode_tree_item_id>,
+    itemdata: ItemData,
+    tag: u64,
+    name: &str,
+    text: Option<&[u8]>,
+    expanded: Option<bool>,
+) -> Option<mode_tree_item_id> {
+    // The text ends at its first NUL byte, as a C string.
+    let text = text.map(mode_tree_cstring);
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe {
+        mode_tree_add_data(mtd, parent, itemdata, tag, name, text, expanded)
+    })
+}
+
+/// The data of the item on the current line of the tree of a mode (none if the tree has no lines).
+pub fn mode_tree_current_item(mode: ModeId) -> Option<ItemData> {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe {
+        let line_list = &(*mtd).line_list;
+        line_list
+            .get((*mtd).current as usize)
+            .map(|line| (*mtd).children.get(line.item).itemdata)
+    })
+    .flatten()
+}
+
+/// Move the current line down (see `mode_tree_down`).
+pub fn mode_tree_down_id(mode: ModeId, wrap: bool) -> bool {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_down(mtd, wrap as i32) }).unwrap_or(false)
+}
+
+/// Move the current line up (see `mode_tree_up`).
+pub fn mode_tree_up_id(mode: ModeId, wrap: bool) {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_up(mtd, wrap as i32) });
+}
+
+/// Call a function with the data of each tagged item of the tree of a mode, or with the data of
+/// the current item if no item is tagged and `current` is true. The function can end the mode: the
+/// walk stops when the tree is freed.
+pub fn mode_tree_each_tagged_id(mode: ModeId, current: bool, mut f: impl FnMut(ItemData)) {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe {
+        mode_tree_each_tagged_with(mtd, current, &mut f);
+    });
+}
+
+/// Give a key (or a mouse event) to the tree of a mode. The key becomes `KEYC_NONE` if the tree
+/// used it, or `\r` for a choice that the mode must act on. The result is true if the mode must
+/// end. For a mouse event in the pane `position` gets the column and the line of the pane (and
+/// keeps its value for the other keys). A mode that calls has its tree in the table: for a tree
+/// that is gone the key is used and the mode does not end.
+pub fn mode_tree_key_id(
+    mode: ModeId,
+    client: Option<ClientId>,
+    key: &mut key_code,
+    mouse: Option<&mouse_event>,
+    position: Option<&mut (u32, u32)>,
+) -> bool {
+    let Some(mtd) = mode_tree_live(mode) else {
+        *key = KEYC_NONE;
+        return false;
+    };
+    // SAFETY: the tree is live, so its pointer is valid.
+    unsafe { mode_tree_key_run(mtd.as_ptr(), client, key, mouse, position) != 0 }
 }
 
 /// Run a command from a template: `%1` in it is the name (if there is one). The command keeps its

@@ -33,7 +33,8 @@ struct EditShared {
 }
 
 /// An editor that is open for a mode. The editor runs in a pane, and the mode keeps this until the
-/// closure has run or it cancels the edit.
+/// closure has run or it cancels the edit. A copy is another handle of the same editor.
+#[derive(Clone)]
 pub struct ModeEditor {
     shared: Rc<EditShared>,
 }

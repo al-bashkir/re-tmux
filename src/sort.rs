@@ -570,17 +570,6 @@ pub fn sort_get_buffer_names(sort_crit: &sort_criteria) -> Vec<String> {
     })
 }
 
-/// The buffers, sorted (adapter for the commands and the modes that use buffer pointers).
-///
-/// # Safety
-/// The buffers are valid until one is deleted or replaced.
-pub unsafe fn sort_get_buffers(sort_crit: &sort_criteria) -> Vec<*mut paste_buffer> {
-    sort_get_buffer_names(sort_crit)
-        .iter()
-        .map(|name| paste_get_name(Some(name)))
-        .collect()
-}
-
 /// The IDs of the attached clients, sorted.
 pub fn sort_get_client_ids(sort_crit: &sort_criteria) -> Vec<ClientId> {
     let l = all_client_ids()

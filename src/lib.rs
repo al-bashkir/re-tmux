@@ -266,7 +266,7 @@ use crate::{
     utf8_combined::*,
     window_::*,
     window_border::*,
-    window_buffer::WINDOW_BUFFER_MODE,
+    window_buffer::{BufferMode, WINDOW_BUFFER_MODE},
     window_client::{WINDOW_CLIENT_MODE, window_client_how_many},
     window_clock::{WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
     window_copy::{window_copy_add, *},
@@ -1378,7 +1378,6 @@ enum ModeOps {
     /// Functions on raw pointers (the modes that are not rewritten).
     Raw(RawModeOps),
     /// Functions that find the mode by its ID and get IDs and values.
-    #[expect(dead_code, reason = "no mode has these functions yet")]
     Safe(SafeModeOps),
 }
 
@@ -1474,12 +1473,23 @@ struct window_mode_entry {
     swp: *mut window_pane,
 
     mode: &'static window_mode,
+    /// The data of a mode that has raw pointers (null for the others).
     data: *mut c_void,
+    /// The data of a mode that has `SafeModeOps`: the functions of the mode get it by the ID of the
+    /// mode, in a short scope of the table.
+    mode_data: ModeData,
 
     screen: *mut screen,
     prefix: u32,
 
     kill: bool,
+}
+
+/// The data of a mode that is not written with raw pointers.
+enum ModeData {
+    /// A mode that has raw pointers keeps its data in `data` and has none here.
+    None,
+    Buffer(Box<BufferMode>),
 }
 
 /// Offsets into pane buffer.

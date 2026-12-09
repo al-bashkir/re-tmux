@@ -3238,6 +3238,7 @@ pub fn window_pane_set_mode_id(
                         swp,
                         mode,
                         data: null_mut(),
+                        mode_data: ModeData::None,
                         screen: null_mut(),
                         prefix: 1,
                         kill: false,

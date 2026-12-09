@@ -6521,15 +6521,6 @@ pub unsafe fn format_defaults_pane(ft: *mut format_tree, wp: *mut window_pane) {
     unsafe { (*ft).defaults_pane(pane_id_of(wp)) }
 }
 
-/// Set default format keys for paste buffer (adapter for the callers that hold pointers).
-///
-/// # Safety
-/// `ft` is a valid tree, and `pb` points to a buffer of the store.
-pub unsafe fn format_defaults_paste_buffer(ft: *mut format_tree, pb: *mut paste_buffer) {
-    // SAFETY: as the caller says.
-    unsafe { (*ft).pb = NonNull::new(pb).map(|pb| paste_buffer_order(pb)) }
-}
-
 /// True if a cell separates words: one of the word separators, a tab or a space.
 fn format_is_word_separator(ws: &[u8], gc: &grid_cell) -> bool {
     if utf8_cstrhas(ws, &gc.data) {
