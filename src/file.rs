@@ -704,49 +704,6 @@ pub fn file_read_path(
     Some(id)
 }
 
-/// The file at `id` as a pointer (adapter for the old callers that keep one), null if it is
-/// not there. The pointer is valid until the file is freed.
-fn file_ptr(id: FileId) -> *mut client_file {
-    with_file(id, |cf| cf as *mut client_file).unwrap_or(null_mut())
-}
-
-/// The key of a file (adapter for the old callers that keep a pointer).
-///
-/// # Safety
-/// `cf` points to a file that is not freed.
-unsafe fn file_id_of(cf: *const client_file) -> FileId {
-    // SAFETY: the caller gives a valid file.
-    unsafe {
-        FileId {
-            client: (*cf).client.as_ref().map(Held::id),
-            stream: (*cf).stream,
-        }
-    }
-}
-
-/// Read a file (adapter for the old callers that have C strings and a callback with a data
-/// pointer). The result is null if the file is done already.
-///
-/// # Safety
-/// `c` is null or points to a live or closed client, `path` is a NUL-terminated string, and `cb`
-/// is valid to call with `cbdata` until the file ends.
-pub unsafe fn file_read(
-    c: *mut client,
-    path: *const u8,
-    cb: client_file_cb,
-    cbdata: *mut c_void,
-) -> *mut client_file {
-    // SAFETY: the caller gives the values that the safe code needs.
-    let id = unsafe {
-        file_read_path(
-            client_owner(c),
-            CStr::from_ptr(path.cast()).to_bytes(),
-            file_handler_raw(cb, cbdata),
-        )
-    };
-    id.map_or(null_mut(), file_ptr)
-}
-
 /// Tell the client process to stop reading a file, and do not run the handler for it any more.
 pub fn file_cancel_id(id: FileId) {
     log_debug!("read cancel file {}", id.stream);
@@ -768,15 +725,6 @@ pub fn file_cancel_id(id: FileId) {
             &msg_bytes(&[id.stream], b""),
         );
     }
-}
-
-/// Cancel a read (adapter for the old callers that keep a pointer).
-///
-/// # Safety
-/// `cf` points to a file that is not freed.
-pub unsafe fn file_cancel(cf: *mut client_file) {
-    // SAFETY: the caller gives a valid file.
-    file_cancel_id(unsafe { file_id_of(cf) });
 }
 
 unsafe extern "C-unwind" fn file_push_cb(_fd: i32, _events: i16, arg: *mut c_void) {

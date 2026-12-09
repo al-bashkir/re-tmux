@@ -30,14 +30,6 @@ use crate::*;
 pub const DEFAULT_XPIXEL: u32 = 16;
 pub const DEFAULT_YPIXEL: u32 = 32;
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct window_pane_input_data {
-    item: *mut cmdq_item,
-    wp: u32,
-    file: *mut client_file,
-}
-
 impl winlink {
     /// A winlink with an index and no session or window, in no index and in no list.
     fn new(id: WinlinkId, idx: i32) -> Self {
@@ -2115,31 +2107,6 @@ pub fn window_pane_set_number_option_id(wp: PaneId, name: &str, value: i64) {
 pub fn window_pane_set_wait_item_id(wp: PaneId, item: CmdqItemId) {
     let item = cmdq_item_ptr(item);
     with_state(|st| st.panes.with_mut_any(wp, |p| p.wait_item = item));
-}
-
-/// Start to read the input of an empty pane from the client of the item (adapter for
-/// `window_pane_start_input`). True if the item waits for the input; false if there is no input
-/// to read (no client, or one that is attached) or the pane or the item is gone. The error is the
-/// text of the message (the pane is not empty).
-pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, String> {
-    let (wp, item) = (pane_ptr(wp), cmdq_item_ptr(item));
-    if wp.is_null() || item.is_null() {
-        return Ok(false);
-    }
-    let mut cause: *mut u8 = null_mut();
-    // SAFETY: the table gave the pointers of a live pane and a live item just now, and `cause`
-    // is a pointer to write. The text of the cause is a C string that is freed here.
-    unsafe {
-        match window_pane_start_input(wp, item, &raw mut cause) {
-            -1 => {
-                let text = _s(cause).to_string();
-                free_(cause);
-                Err(text)
-            }
-            1 => Ok(false),
-            _ => Ok(true),
-        }
-    }
 }
 
 /// Set the title of a pane. False if the pane is gone or the title is not valid.
@@ -5242,81 +5209,67 @@ pub unsafe fn winlink_shuffle_up(s: *mut session, wl: *mut winlink, before: bool
     winlink_shuffle_up_id(s, wl, before)
 }
 
-unsafe fn window_pane_input_callback(
-    c: *mut client,
-    _path: *mut u8,
-    error: i32,
-    closed: i32,
-    buffer: *mut evbuffer,
-    data: *mut c_void,
-) {
-    // SAFETY: libevent runs this callback with the `data` that `window_pane_start_input` gave
-    // to `file_read`: the leaked `window_pane_input_data`, valid until the branch below that
-    // frees it (the file code calls the callback no more after that one), the client `c` that
-    // holds a reference (taken in `window_pane_start_input`, dropped in the same branch), and
-    // `buffer` of that client's file. `wp` comes from a lookup by ID and is null or a live pane.
-    unsafe {
-        let cdata: *mut window_pane_input_data = data as *mut window_pane_input_data;
-        let buf: *mut c_uchar = EVBUFFER_DATA(buffer);
-        let len: usize = EVBUFFER_LENGTH(buffer);
-
-        let wp = window_pane_find_by_id((*cdata).wp);
-        if !(*cdata).file.is_null() && (wp.is_null() || (*c).flags.intersects(client_flag::DEAD)) {
-            if wp.is_null() {
-                (*c).retval = 1;
-                (*c).flags |= client_flag::EXIT;
-            }
-            file_cancel((*cdata).file);
-        } else if (*cdata).file.is_null() || closed != 0 || error != 0 {
-            cmdq_continue((*cdata).item);
-            server_client_unref(c);
-            free(cdata as _);
-        } else {
-            input_parse_buffer(wp, buf, len);
-            evbuffer_drain(buffer, len);
-        }
+/// Start to read the standard input of the client of an item into a pane (`split-window -I`,
+/// `display-message -I`). Err is a cause for the user. False means nothing is read (the client has
+/// no terminal to read from, or the item has no client), and the caller goes on. True means the
+/// read has started, and the item continues when it ends.
+pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, String> {
+    let Some(empty) = with_state(|st| {
+        st.panes
+            .with(wp, |p| p.flags.intersects(window_pane_flags::PANE_EMPTY))
+    }) else {
+        return Ok(false);
+    };
+    if !empty {
+        return Err("pane is not empty".to_string());
     }
-}
+    // From the configuration file there is no client to read from (C dereferences it).
+    let Some(c) = cmdq_get_client_id(item) else {
+        return Ok(false);
+    };
+    match client_flags_and_session(c) {
+        Some((flags, None)) if !flags.intersects(client_flag::DEAD | client_flag::EXITED) => (),
+        _ => return Ok(false),
+    }
 
-pub unsafe fn window_pane_start_input(
-    wp: *mut window_pane,
-    item: *mut cmdq_item,
-    cause: *mut *mut u8,
-) -> i32 {
-    // SAFETY: the caller gives a live pane `wp`, a queue item `item` that is valid, and `cause`
-    // that points to a pointer to write. `c` is null or the live client of the item (checked
-    // before each use). `cdata` is a new leaked allocation that the callback frees, and
-    // `file_read` keeps the pointer for the callback; the reference that this function adds to
-    // the client is dropped by the callback.
-    unsafe {
-        let c: *mut client = cmdq_get_client(item);
-
-        if !(*wp).flags.intersects(window_pane_flags::PANE_EMPTY) {
-            *cause = xstrdup(c!("pane is not empty")).cast().as_ptr();
-            return -1;
-        }
-        // From the configuration file there is no client to read from (C dereferences it).
-        if c.is_null()
-            || (*c)
-                .flags
-                .intersects(client_flag::DEAD | client_flag::EXITED)
+    let file: Rc<std::cell::Cell<Option<FileId>>> = Rc::new(std::cell::Cell::new(None));
+    let handler_file = Rc::clone(&file);
+    let mut held = Some(Held::new(c, "window_pane_start_input_id"));
+    let handler: FileHandler = Box::new(move |event| {
+        let (call, done) = match event {
+            FileEvent::Read(call) => (call, false),
+            FileEvent::Done(call) => (call, true),
+            FileEvent::Check => return,
+        };
+        let alive = with_state(|st| st.panes.find(wp).is_some());
+        let dead = client_flags_and_session(c)
+            .is_none_or(|(flags, _)| flags.intersects(client_flag::DEAD));
+        if let Some(id) = handler_file.get()
+            && (!alive || dead)
         {
-            return 1;
+            if !alive {
+                with_state(|st| {
+                    st.clients.with_mut_any(c, |c| {
+                        c.retval = 1;
+                        c.flags |= client_flag::EXIT;
+                    })
+                });
+            }
+            file_cancel_id(id);
+        } else if handler_file.get().is_none() || done || call.error != 0 {
+            cmdq_continue_id(item);
+            drop(held.take());
+        } else {
+            let len = call.buffer.len();
+            let data = call.buffer.data();
+            // SAFETY: the pane is live (checked above) and nothing frees it in the parse. `data`
+            // is valid for `len` bytes until the buffer changes, which is after the call.
+            unsafe { input_parse_buffer(pane_ptr(wp), data.as_ptr(), len) };
+            call.buffer.drain(len);
         }
-        if !(*c).session.is_null() {
-            return 1;
-        }
-
-        let cdata = Box::leak(Box::new(window_pane_input_data {
-            item,
-            wp: (*wp).id,
-            file: null_mut(),
-        })) as *mut window_pane_input_data;
-        (*cdata).file = file_read(c, c!("-"), Some(window_pane_input_callback), cdata as _);
-        (*c).references += 1;
-
-        0
-    }
+    });
+    file.set(file_read_path(Some(c), b"-", Some(handler)));
+    Ok(true)
 }
 
 pub unsafe fn window_pane_get_new_data(

@@ -53,29 +53,13 @@ fn cmd_display_message_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let Some(wp) = wp else {
             return cmd_retval::CMD_RETURN_NORMAL;
         };
-        let mut cause: *mut u8 = null_mut();
-        // SAFETY: the pane is the pane of the target and the item is the item that runs, both in
-        // their tables; `cause` points to a pointer to write.
-        let started = unsafe {
-            window_pane_start_input(pane_ptr_any(wp), cmdq_item_ptr(item), &raw mut cause)
-        };
-        match started {
-            -1 => {
-                // SAFETY: the call gave a cause (a string from `xstrdup`) with -1, and nothing
-                // uses it after this.
-                unsafe {
-                    cmdq_error_id!(item, "{}", _s(cause));
-                    free_(cause);
-                }
+        match window_pane_start_input_id(wp, item) {
+            Err(cause) => {
+                cmdq_error_id!(item, "{}", cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            1 => {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            0 => {
-                return cmd_retval::CMD_RETURN_WAIT;
-            }
-            _ => (),
+            Ok(false) => return cmd_retval::CMD_RETURN_NORMAL,
+            Ok(true) => return cmd_retval::CMD_RETURN_WAIT,
         }
     }
 
