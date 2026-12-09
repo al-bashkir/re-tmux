@@ -80,6 +80,8 @@ pub struct PanesMode {
     zoomed: Option<bool>,
 
     areas: Vec<window_panes_area>,
+    /// The reference to the session of the target: it goes when the data goes, after the rest.
+    _session: Held<SessionId>,
 }
 
 /// Run a function on the data of a display-panes mode. It gets no call if the mode is gone. The
@@ -1242,17 +1244,19 @@ fn window_panes_init(
         ignore_keys: args.has(b'N'),
         zoomed: None,
         areas: Vec::new(),
+        _session: Held::with_drop_from(session, "window_panes_init", "window_panes_free"),
     };
-    session_add_ref_id(session, "window_panes_init");
+    // If the mode is gone, the data drops here, outside the scope (the reference goes with it).
+    let mut slot = Some(data);
     let kept = with_state(|st| {
         st.modes.with_mut_any(mode, |wme| {
-            wme.mode_data = ModeData::Panes(Box::new(data));
+            wme.mode_data = ModeData::Panes(Box::new(slot.take()?));
+            Some(())
         })
-    });
-    if kept.is_none() {
-        session_remove_ref_id(session, "window_panes_init");
-        return None;
-    }
+    })
+    .flatten();
+    drop(slot);
+    kept?;
 
     if !args.has(b'Z') {
         let zoomed = with_state(|st| {
@@ -1305,7 +1309,7 @@ fn window_panes_free(mode: ModeId) {
     if let Some(mut s) = data.screen.take() {
         screen_free(&mut s);
     }
-    session_remove_ref_id(data.target.session, "window_panes_free");
+    // The reference to the session goes with the data.
 }
 
 fn window_panes_resize(mode: ModeId, sx: u32, sy: u32) {
