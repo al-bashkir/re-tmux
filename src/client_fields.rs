@@ -181,3 +181,14 @@ pub(crate) fn pane_foreground_name(wp: PaneId) -> Option<Vec<u8>> {
         name
     }
 }
+
+/// A time as the formats show it (see `format_pretty_time`), as bytes.
+pub(crate) fn pretty_time_bytes(t: time_t) -> Vec<u8> {
+    let p = format_pretty_time(t, 0);
+    // SAFETY: the function gives a string that it allocated, and that is freed here.
+    unsafe {
+        let text = CStr::from_ptr(p.cast()).to_bytes().to_vec();
+        free_(p);
+        text
+    }
+}

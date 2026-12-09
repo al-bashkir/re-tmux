@@ -80,13 +80,6 @@ fn hooks_monitor_with<R>(id: HooksMonitorId, f: impl FnOnce(&hooks_monitor) -> R
 #[derive(Clone, Copy)]
 pub struct MonitorData(pub Option<HooksMonitorId>);
 
-impl MonitorData {
-    /// True if the entry holds no monitor.
-    pub fn is_null(self) -> bool {
-        self.0.is_none()
-    }
-}
-
 /// Hook command data built from an event payload.
 struct hooks_data<'a> {
     /// The name of the hook, as bytes.
@@ -722,14 +715,4 @@ pub unsafe fn hooks_monitor_to_bytes(o: *mut options_entry) -> Option<Vec<u8>> {
         monitor_type::MONITOR_ALL_WINDOWS => "@*".to_string(),
     };
     Some([name, b":", what.as_bytes(), b":", format.to_bytes()].concat())
-}
-
-/// As `hooks_monitor_to_bytes`, with the bytes that are not UTF-8 changed to U+FFFD (for the
-/// callers that have text).
-///
-/// # Safety
-/// `o` points to a valid options entry.
-pub unsafe fn hooks_monitor_to_string(o: *mut options_entry) -> Option<String> {
-    // SAFETY: as the caller says.
-    unsafe { hooks_monitor_to_bytes(o) }.map(|text| String::from_utf8_lossy(&text).into_owned())
 }

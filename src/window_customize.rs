@@ -13,6 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::rc::Rc;
 
+use crate::client_fields::pretty_time_bytes;
 use crate::options_::*;
 use crate::*;
 
@@ -486,94 +487,6 @@ unsafe fn window_customize_store_item(
             (*raw).array_key = xstrdup_bytes(key.as_bytes()).as_ptr();
         }
         ItemData::from_ptr(raw.cast())
-    }
-}
-
-/// Write a label in the default style and then its value in light grey.
-unsafe fn window_customize_write_value(
-    ctx: *mut screen_write_ctx,
-    cx: u32,
-    sx: u32,
-    mut sy: u32,
-    more: i32,
-    label: &str,
-    value: impl std::fmt::Display,
-) -> bool {
-    unsafe {
-        let s = (*ctx).s;
-        let cy = (*s).cy;
-
-        if sy == 0 {
-            return false;
-        }
-        if !screen_write_text!(
-            ctx,
-            cx,
-            sx,
-            sy,
-            1,
-            &raw const GRID_DEFAULT_CELL,
-            "{}",
-            label
-        ) {
-            return false;
-        }
-        if (*s).cy - cy >= sy {
-            return false;
-        }
-        sy -= (*s).cy - cy;
-
-        let mut gc: grid_cell = zeroed();
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        gc.fg = COLOUR_THEME_LIGHT_GREY | COLOUR_FLAG_THEME;
-
-        screen_write_text!(ctx, cx, sx, sy, more, &raw const gc, "{}", value)
-    }
-}
-
-/// Write how often a hook has fired and when it last fired.
-unsafe fn window_customize_write_hook_fire(
-    ctx: *mut screen_write_ctx,
-    cx: u32,
-    sx: u32,
-    sy: u32,
-    o: *mut options_entry,
-) -> bool {
-    unsafe {
-        let (fire_count, fire_time) = if !options_get_monitor_data(o).is_null() {
-            (
-                hooks_monitor_get_fire_count(o),
-                hooks_monitor_get_fire_time(o),
-            )
-        } else {
-            (options_get_fire_count(o), options_get_fire_time(o))
-        };
-        if fire_time != 0 {
-            let fire_time_string = format_pretty_time(fire_time, 0);
-            let ok = screen_write_text!(
-                ctx,
-                cx,
-                sx,
-                sy,
-                0,
-                &raw const GRID_DEFAULT_CELL,
-                "This hook has been fired {} times, last {}.",
-                fire_count,
-                _s(fire_time_string),
-            );
-            free_(fire_time_string);
-            return ok;
-        }
-        screen_write_text!(
-            ctx,
-            cx,
-            sx,
-            sy,
-            0,
-            &raw const GRID_DEFAULT_CELL,
-            "This hook has been fired {} times.",
-            fire_count,
-        )
     }
 }
 
@@ -1259,634 +1172,670 @@ unsafe fn window_customize_build(
     }
 }
 
-unsafe fn window_customize_draw_key(
-    _: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-    ctx: *mut screen_write_ctx,
+/// The target of the mode: its state if it is valid, else the pane (a copy).
+///
+/// # Safety
+/// `data` is the data of a mode that is alive.
+unsafe fn window_customize_target(data: *mut window_customize_modedata) -> cmd_find_state {
+    // SAFETY: as the caller says.
+    unsafe {
+        let mut fs = cmd_find_state::default();
+        if cmd_find_valid_state(&raw mut (*data).fs) {
+            cmd_find_copy_state(&raw mut fs, &raw mut (*data).fs);
+        } else {
+            cmd_find_from_pane(&raw mut fs, (*data).wp, cmd_find_flags::empty());
+        }
+        fs
+    }
+}
+
+/// What the draw functions read of a line of the tree: a copy of its item.
+struct ItemView {
+    type_: window_customize_item_type,
+    scope: window_customize_scope,
+    table: Vec<u8>,
+    key: key_code,
+    /// The set of options and the environment that the item was made for. They are only compared
+    /// with those that the target has now.
+    oo: *mut options,
+    environ: *mut Environ,
+    name: Vec<u8>,
+    array_key: Option<String>,
+}
+
+/// Copy an item (adapter: the mode keeps its items as raw items until its data is safe).
+///
+/// # Safety
+/// `item` is an item that a build of the mode made, and the mode has not built again since.
+unsafe fn window_customize_view(item: *const window_customize_itemdata) -> ItemView {
+    // SAFETY: as the caller says.
+    unsafe {
+        ItemView {
+            type_: (*item).type_,
+            scope: (*item).scope,
+            table: cstr_bytes((*item).table).unwrap_or_default().to_vec(),
+            key: (*item).key,
+            oo: (*item).oo,
+            environ: (*item).environ,
+            name: cstr_bytes((*item).name).unwrap_or_default().to_vec(),
+            array_key: cstr_to_str_((*item).array_key).map(Cow::into_owned),
+        }
+    }
+}
+
+/// The environment of an item for a target (none for a scope that has none).
+fn window_customize_environ_owner(
+    scope: window_customize_scope,
+    fs: &cmd_find_state,
+) -> Option<EnvOwner> {
+    match scope {
+        window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT => Some(EnvOwner::Global),
+        window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => fs.s.map(EnvOwner::Session),
+        _ => None,
+    }
+}
+
+/// Does the item belong to the target that the mode has now? (An item of a session or a window
+/// that is not the target any more does not.)
+fn window_customize_check_view(view: &ItemView, fs: &cmd_find_state) -> bool {
+    if view.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT {
+        let env = window_customize_environ_owner(view.scope, fs)
+            .map_or(null_mut(), window_customize_environ_ptr);
+        return view.environ == env;
+    }
+    let oo = window_customize_get_owner(view.scope, fs)
+        .and_then(options_owner_ptr)
+        .unwrap_or(null_mut());
+    view.oo == oo
+}
+
+/// The area that a preview writes to: the column and the line of its start, and its size. The
+/// functions write below what the preview has written, and the area is left when it is full.
+#[derive(Clone, Copy)]
+struct Preview {
+    cx: u32,
+    cy: u32,
+    sx: u32,
+    sy: u32,
+}
+
+impl Preview {
+    /// The area at the cursor of the context.
+    fn new(ctx: &TreeCtx<'_>, sx: u32, sy: u32) -> Self {
+        let (cx, cy) = ctx.cursor();
+        Self { cx, cy, sx, sy }
+    }
+
+    /// The same area, with the column of the cursor.
+    fn at_cursor(self, ctx: &TreeCtx<'_>) -> Self {
+        Self {
+            cx: ctx.cursor().0,
+            ..self
+        }
+    }
+
+    /// The number of lines that are left.
+    fn left(self, ctx: &TreeCtx<'_>) -> u32 {
+        self.sy - (ctx.cursor().1 - self.cy)
+    }
+
+    /// Write text in the default style, in all the area (`all`) or in what is left of it.
+    fn text(self, ctx: &mut TreeCtx<'_>, all: bool, more: bool, text: &str) -> bool {
+        self.text_with(ctx, all, more, &GRID_DEFAULT_CELL, text)
+    }
+
+    /// Write text with a cell.
+    fn text_with(
+        self,
+        ctx: &mut TreeCtx<'_>,
+        all: bool,
+        more: bool,
+        gc: &grid_cell,
+        text: &str,
+    ) -> bool {
+        let lines = if all { self.sy } else { self.left(ctx) };
+        ctx.text(self.cx, self.sx, lines, more, gc, text)
+    }
+
+    /// Leave an empty line. The result is false if the area is full.
+    fn skip_line(self, ctx: &mut TreeCtx<'_>) -> bool {
+        let y = ctx.cursor().1;
+        ctx.cursor_move(self.cx as i32, y as i32 + 1);
+        ctx.cursor().1 < self.cy + self.sy - 1
+    }
+
+    /// Write a label in the default style and then its value in light grey.
+    fn value(self, ctx: &mut TreeCtx<'_>, more: bool, label: &str, value: &str) -> bool {
+        let cy = ctx.cursor().1;
+        let mut sy = self.left(ctx);
+
+        if sy == 0 {
+            return false;
+        }
+        if !ctx.text(self.cx, self.sx, sy, true, &GRID_DEFAULT_CELL, label) {
+            return false;
+        }
+        if ctx.cursor().1 - cy >= sy {
+            return false;
+        }
+        sy -= ctx.cursor().1 - cy;
+
+        let mut gc = GRID_DEFAULT_CELL;
+        gc.fg = COLOUR_THEME_LIGHT_GREY | COLOUR_FLAG_THEME;
+
+        ctx.text(self.cx, self.sx, sy, more, &gc, value)
+    }
+
+    /// Write how often a hook has fired and when it last fired.
+    fn hook_fire(self, ctx: &mut TreeCtx<'_>, (fire_count, fire_time): (u32, time_t)) -> bool {
+        if fire_time != 0 {
+            let fire_time_string = pretty_time_bytes(fire_time);
+            return self.text(
+                ctx,
+                false,
+                false,
+                &format!(
+                    "This hook has been fired {fire_count} times, last {}.",
+                    _b(&fire_time_string)
+                ),
+            );
+        }
+        self.text(
+            ctx,
+            false,
+            false,
+            &format!("This hook has been fired {fire_count} times."),
+        )
+    }
+}
+
+fn window_customize_draw_key(view: &ItemView, ctx: &mut TreeCtx<'_>, sx: u32, sy: u32) {
+    let p = Preview::new(ctx, sx, sy);
+
+    let Some(table) = key_tables_find(&view.table) else {
+        return;
+    };
+    let Some(row) = key_table_row(table, view.key) else {
+        return;
+    };
+
+    let note: &[u8] = row
+        .note
+        .as_deref()
+        .unwrap_or(b"There is no note for this key.");
+    let period = if note.last().is_some_and(|&last| last != b'.') {
+        "."
+    } else {
+        ""
+    };
+    if !p.text(ctx, true, false, &format!("{}{period}", _b(note))) || !p.skip_line(ctx) {
+        return;
+    }
+
+    if !p.text(
+        ctx,
+        false,
+        false,
+        &format!("This key is in the {} table.", _b(&view.table)),
+    ) {
+        return;
+    }
+    if !p.value(
+        ctx,
+        false,
+        "Repeat: ",
+        if row.repeat { "on" } else { "off" },
+    ) || !p.skip_line(ctx)
+    {
+        return;
+    }
+
+    if !p.value(ctx, false, "Command: ", &_b(&row.command).to_string()) {
+        return;
+    }
+    if let Some(default_command) = &row.default_command
+        && *default_command != row.command
+    {
+        p.value(
+            ctx,
+            false,
+            "The default is: ",
+            &_b(default_command).to_string(),
+        );
+    }
+}
+
+/// The variable of an item in the environment that it belongs to.
+fn window_customize_find_variable(owner: EnvOwner, name: &[u8]) -> Option<EnvRow> {
+    window_customize_env_rows(owner)
+        .into_iter()
+        .find(|row| row.name == name)
+}
+
+fn window_customize_draw_environment(
+    view: &ItemView,
+    fs: &cmd_find_state,
+    ctx: &mut TreeCtx<'_>,
     sx: u32,
     sy: u32,
 ) {
-    unsafe {
-        let s = (*ctx).s;
-        let cx = (*s).cx;
-        let cy = (*s).cy;
+    let p = Preview::new(ctx, sx, sy);
 
-        let mut kt: *mut key_table = null_mut();
-        let mut bd: *mut key_binding = null_mut();
-        let mut period = c!("");
+    let Some(owner) = window_customize_environ_owner(view.scope, fs) else {
+        return;
+    };
+    let Some(envent) = window_customize_find_variable(owner, &view.name) else {
+        return;
+    };
 
-        if item.is_null() || window_customize_get_key(item, &raw mut kt, &raw mut bd) == 0 {
-            return;
-        }
+    let text = if view.scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT {
+        "global"
+    } else {
+        "session"
+    };
+    if !p.text(
+        ctx,
+        true,
+        false,
+        &format!("This is a {text} environment variable."),
+    ) {
+        return;
+    }
+    if envent.flags.intersects(ENVIRON_HIDDEN)
+        && !p.text(ctx, false, false, "This variable is hidden.")
+    {
+        return;
+    }
 
-        let note: &[u8] = (*bd)
-            .note
-            .as_deref()
-            .unwrap_or(b"There is no note for this key.");
-        if note.last().is_some_and(|&last| last != b'.') {
-            period = c!(".");
-        }
-        if !screen_write_text!(
-            ctx,
-            cx,
-            sx,
-            sy,
-            0,
-            &GRID_DEFAULT_CELL,
-            "{}{}",
-            _b(note),
-            _s(period),
-        ) {
-            return;
-        }
-        screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
-        if (*s).cy >= cy + sy - 1 {
-            return;
-        }
+    if !p.skip_line(ctx) {
+        return;
+    }
 
-        if !screen_write_text!(
-            ctx,
-            cx,
-            sx,
-            sy - ((*s).cy - cy),
-            0,
-            &raw const GRID_DEFAULT_CELL,
-            "This key is in the {} table.",
-            _s((*kt).name_ptr()),
-        ) {
-            return;
+    match &envent.value {
+        None => {
+            if !p.text(ctx, false, false, "Variable is removed.") {
+                return;
+            }
         }
-        if !window_customize_write_value(
-            ctx,
-            cx,
-            sx,
-            sy - ((*s).cy - cy),
-            0,
-            "Repeat: ",
-            if (*bd).flags & KEY_BINDING_REPEAT != 0 {
-                "on"
+        Some(value) => {
+            if !p.value(ctx, false, "Variable value: ", &_b(value).to_string()) {
+                return;
+            }
+        }
+    }
+
+    if view.scope != window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT {
+        return;
+    }
+
+    let Some(parent) = window_customize_find_variable(EnvOwner::Global, &view.name) else {
+        return;
+    };
+    match &parent.value {
+        None => {
+            p.text(ctx, false, false, "Global variable is removed.");
+        }
+        Some(value) => {
+            p.value(ctx, false, "Global value: ", &_b(value).to_string());
+        }
+    }
+}
+
+/// What the preview of an option shows of it, copied out of the options.
+struct OptionInfo {
+    oe: Option<&'static options_table_entry>,
+    is_hook: bool,
+    is_monitor: bool,
+    monitor: Option<Vec<u8>>,
+    fired: (u32, time_t),
+    /// The value of the option, or of its item (the item with the key of the array).
+    value: Vec<u8>,
+    /// The value of a colour option.
+    number: i64,
+    /// The value in the set of the window, for a pane that has its own.
+    window_value: Option<Vec<u8>>,
+    /// The value in the global set, for a pane, a window or a session that has its own.
+    global_value: Option<Vec<u8>>,
+}
+
+/// Copy what the preview of an option shows from the set of an owner. It gives none if the option
+/// is not there.
+fn window_customize_option_info(
+    owner: OptionsOwner,
+    scope: window_customize_scope,
+    name: &str,
+    array_key: Option<&str>,
+) -> Option<OptionInfo> {
+    options_read(&[owner], |sets| {
+        let oo = sets[0];
+        let o = oo.find(name)?;
+        let oe = o.table();
+        let array = oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0);
+
+        // The sets that the option takes its value from: the one of the window for a pane, and the
+        // global one for the others. A set shows its value only if it has one of its own and the
+        // option is not that value.
+        let (wo, go) = if array {
+            (None, None)
+        } else {
+            match scope {
+                window_customize_scope::WINDOW_CUSTOMIZE_PANE => {
+                    let wo = oo.parent();
+                    (wo, wo.and_then(options::parent))
+                }
+                window_customize_scope::WINDOW_CUSTOMIZE_WINDOW
+                | window_customize_scope::WINDOW_CUSTOMIZE_SESSION => (None, oo.parent()),
+                _ => (None, None),
+            }
+        };
+        let other = |set: Option<&options>| {
+            set.and_then(|set| set.find_only(name))
+                .filter(|parent| !std::ptr::eq(*parent, o))
+                .map(|parent| parent.to_bytes(None, 0))
+        };
+
+        Some(OptionInfo {
+            oe,
+            is_hook: oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0),
+            is_monitor: o.has_monitor(),
+            monitor: o.monitor_text(),
+            fired: o.fired(),
+            value: o.to_bytes(array_key, 0),
+            number: if oe.is_some_and(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_COLOUR) {
+                oo.number(name)
             } else {
-                "off"
+                0
             },
-        ) {
-            return;
-        }
-        screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
-        if (*s).cy >= cy + sy - 1 {
-            return;
-        }
+            window_value: other(wo),
+            global_value: other(go),
+        })
+    })?
+}
 
-        let cmd = cmd_list_print_c(&(*bd).cmdlist, 0);
-        if !window_customize_write_value(ctx, cx, sx, sy - ((*s).cy - cy), 0, "Command: ", _s(cmd))
+/// The words that say which kind of option an option is (for "This is a ... option.").
+fn window_customize_option_kind(oe: Option<&options_table_entry>) -> &'static str {
+    match oe {
+        None => "user",
+        Some(oe)
+            if (oe.scope & (OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE))
+                == (OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE) =>
         {
-            free_(cmd);
-            return;
+            "window and pane"
         }
-        let default_bd = key_bindings_get_default(key_table_id_of(kt), (*bd).key);
-        if !default_bd.is_null() {
-            let default_cmd = cmd_list_print_c(&(*default_bd).cmdlist, 0);
-            if libc::strcmp(cmd, default_cmd) != 0
-                && !window_customize_write_value(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    0,
-                    "The default is: ",
-                    _s(default_cmd),
-                )
-            {
-                free_(default_cmd);
-                free_(cmd);
-                return;
-            }
-            free_(default_cmd);
-        }
-        free_(cmd);
+        Some(oe) if oe.scope & OPTIONS_TABLE_WINDOW != 0 => "window",
+        Some(oe) if oe.scope & OPTIONS_TABLE_SESSION != 0 => "session",
+        Some(_) => "server",
     }
 }
 
-unsafe fn window_customize_draw_option(
-    data: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-    ctx: *mut screen_write_ctx,
+fn window_customize_draw_option(
+    view: &ItemView,
+    fs: &cmd_find_state,
+    ctx: &mut TreeCtx<'_>,
     sx: u32,
     sy: u32,
 ) {
-    unsafe {
-        let s = (*ctx).s;
-        let cx = (*s).cx;
-        let cy = (*s).cy;
+    let p = Preview::new(ctx, sx, sy);
 
-        let mut gc: grid_cell = zeroed();
-        let mut space = "";
-        let mut unit = "";
+    let name = window_customize_text(&view.name);
+    let array_key = view.array_key.as_deref();
+    let Some(owner) = window_customize_get_owner(view.scope, fs) else {
+        return;
+    };
+    let Some(info) = window_customize_option_info(owner, view.scope, &name, array_key) else {
+        return;
+    };
+    let oe = info.oe;
+    let (is_hook, is_monitor) = (info.is_hook, info.is_monitor);
+    let is_user_hook = name.starts_with('@') && hooks_is_event(&name);
+    let (space, unit) = match oe.and_then(|oe| oe.unit) {
+        Some(unit) => (" ", unit),
+        None => ("", ""),
+    };
 
-        let expanded: *mut u8;
-        let mut value: *mut u8 = null_mut();
-        let mut default_value: *mut u8 = null_mut();
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, fs.s, fs.wl, fs.wp);
 
-        let mut fs = cmd_find_state::default();
-        let ft;
+    let text = match oe.and_then(|oe| oe.text) {
+        Some(text) => text,
+        None if is_monitor => "This hook runs when a monitor changes.",
+        None if is_user_hook => "This hook doesn't have a description.",
+        None => "This option doesn't have a description.",
+    };
 
-        'out: {
-            if !window_customize_check_item(data, item, &raw mut fs) {
+    if !p.text(ctx, true, false, text) || !p.skip_line(ctx) {
+        return;
+    }
+
+    let shown = if is_monitor {
+        "This is a monitor hook.".to_string()
+    } else if is_user_hook {
+        "This is a user hook.".to_string()
+    } else {
+        format!(
+            "This is a {} {}.",
+            window_customize_option_kind(oe),
+            if is_hook { "hook" } else { "option" }
+        )
+    };
+    if !p.text(ctx, false, false, &shown) {
+        return;
+    }
+
+    if let Some(monitor) = &info.monitor
+        && !p.value(ctx, false, "Monitor: ", &_b(monitor).to_string())
+    {
+        return;
+    }
+    if oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0) {
+        if is_hook {
+            if array_key.is_none() {
+                if !p.text(ctx, false, false, "This is an array hook.") {
+                    return;
+                }
+                p.hook_fire(ctx, info.fired);
                 return;
             }
-            let name = (*item).name;
-            let name_str = cstr_to_str(name);
-            let array_key = cstr_to_str_((*item).array_key);
-
-            let o = options_get(&mut *(*item).oo, &name_str);
-            if o.is_null() {
-                return;
-            }
-            let oe = options_table_entry(o);
-            let is_hook = !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_HOOK != 0;
-            let is_monitor = !options_get_monitor_data(o).is_null();
-            let is_user_hook = name_str.starts_with('@') && hooks_is_event(&name_str);
-
-            if !oe.is_null()
-                && let Some(entry_unit) = (*oe).unit
-            {
-                space = " ";
-                unit = entry_unit;
-            }
-            ft = format_create_from_state(null_mut(), null_mut(), &raw mut fs);
-
-            let mut text = match if oe.is_null() { None } else { (*oe).text } {
-                Some(text) => text,
-                None if is_monitor => "This hook runs when a monitor changes.",
-                None if is_user_hook => "This hook doesn't have a description.",
-                None => "This option doesn't have a description.",
-            };
-
-            if !screen_write_text!(ctx, cx, sx, sy, 0, &raw const GRID_DEFAULT_CELL, "{}", text,) {
-                break 'out;
-            }
-            screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
-            if (*s).cy >= cy + sy - 1 {
-                break 'out;
-            }
-
-            if is_monitor {
-                if !screen_write_text!(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    0,
-                    &raw const GRID_DEFAULT_CELL,
-                    "This is a monitor hook.",
-                ) {
-                    break 'out;
-                }
-            } else {
-                if oe.is_null() {
-                    text = "user";
-                } else if ((*oe).scope & (OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE))
-                    == (OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE)
-                {
-                    text = "window and pane";
-                } else if (*oe).scope & OPTIONS_TABLE_WINDOW != 0 {
-                    text = "window";
-                } else if (*oe).scope & OPTIONS_TABLE_SESSION != 0 {
-                    text = "session";
-                } else {
-                    text = "server";
-                }
-                if is_user_hook {
-                    if !screen_write_text!(
-                        ctx,
-                        cx,
-                        sx,
-                        sy - ((*s).cy - cy),
-                        0,
-                        &raw const GRID_DEFAULT_CELL,
-                        "This is a user hook.",
-                    ) {
-                        break 'out;
-                    }
-                } else if !screen_write_text!(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    0,
-                    &raw const GRID_DEFAULT_CELL,
-                    "This is a {} {}.",
-                    text,
-                    if is_hook { "hook" } else { "option" },
-                ) {
-                    break 'out;
-                }
-            }
-
-            if let Some(monitor) = hooks_monitor_to_string(o)
-                && !window_customize_write_value(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    0,
-                    "Monitor: ",
-                    monitor,
-                )
-            {
-                break 'out;
-            }
-            if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-                if is_hook {
-                    if array_key.is_none() {
-                        if !screen_write_text!(
-                            ctx,
-                            cx,
-                            sx,
-                            sy - ((*s).cy - cy),
-                            0,
-                            &raw const GRID_DEFAULT_CELL,
-                            "This is an array hook.",
-                        ) {
-                            break 'out;
-                        }
-                        window_customize_write_hook_fire(ctx, cx, sx, sy - ((*s).cy - cy), o);
-                        break 'out;
-                    }
-                } else if let Some(array_key) = &array_key {
-                    if !screen_write_text!(
-                        ctx,
-                        cx,
-                        sx,
-                        sy - ((*s).cy - cy),
-                        0,
-                        &raw const GRID_DEFAULT_CELL,
-                        "This is an array option, key {array_key}."
-                    ) {
-                        break 'out;
-                    }
-                } else if !screen_write_text!(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    0,
-                    &raw const GRID_DEFAULT_CELL,
-                    "This is an array option.",
-                ) {
-                    break 'out;
-                }
-                if array_key.is_none() {
-                    break 'out;
-                }
-            }
-            screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
-            if (*s).cy >= cy + sy - 1 {
-                break 'out;
-            }
-
-            value = options_to_string(o, array_key.as_deref(), 0);
-            if !oe.is_null() && array_key.is_none() {
-                default_value = xstrdup_bytes(&options_default_to_string(&*oe)).as_ptr();
-                if libc::strcmp(default_value, value) == 0 {
-                    free_(default_value);
-                    default_value = null_mut();
-                }
-            }
-            if !window_customize_write_value(
+        } else if let Some(array_key) = array_key {
+            if !p.text(
                 ctx,
-                cx,
-                sx,
-                sy - ((*s).cy - cy),
-                0,
-                if is_hook || is_monitor || is_user_hook {
-                    "Hook command: "
-                } else {
-                    "Option value: "
-                },
-                format_args!("{}{}{}", _s(value), space, unit),
+                false,
+                false,
+                &format!("This is an array option, key {array_key}."),
             ) {
-                break 'out;
+                return;
             }
-            if (is_hook || is_monitor || is_user_hook)
-                && !window_customize_write_hook_fire(ctx, cx, sx, sy - ((*s).cy - cy), o)
-            {
-                break 'out;
-            }
-            if oe.is_null() || (*oe).type_ == options_table_type::OPTIONS_TABLE_STRING {
-                expanded = format_expand(ft, value);
-                if libc::strcmp(expanded, value) != 0
-                    && !window_customize_write_value(
-                        ctx,
-                        cx,
-                        sx,
-                        sy - ((*s).cy - cy),
-                        0,
-                        "This expands to: ",
-                        _s(expanded),
-                    )
-                {
-                    free_(expanded);
-                    break 'out;
-                }
-                free_(expanded);
-            }
-
-            let mut choices = String::with_capacity(256);
-            if !oe.is_null() && (*oe).type_ == options_table_type::OPTIONS_TABLE_CHOICE {
-                for &choice in (*oe).choices {
-                    choices.push_str(choice);
-                    choices.push_str(", ");
-                }
-                let choices = choices.strip_suffix(", ").unwrap();
-                if !window_customize_write_value(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    0,
-                    "Available values are: ",
-                    choices,
-                ) {
-                    break 'out;
-                }
-            }
-            if !oe.is_null() && (*oe).type_ == options_table_type::OPTIONS_TABLE_COLOUR {
-                if !screen_write_text!(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    1,
-                    &raw const GRID_DEFAULT_CELL,
-                    "This is a colour option: ",
-                ) {
-                    break 'out;
-                }
-                memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-                gc.fg = options_get_number___(&*(*item).oo, &cstr_to_str(name));
-                if !screen_write_text!(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    0,
-                    &raw const gc,
-                    "EXAMPLE",
-                ) {
-                    break 'out;
-                }
-            }
-            if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_COLOUR != 0 {
-                if !screen_write_text!(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    1,
-                    &raw const GRID_DEFAULT_CELL,
-                    "This is a colour option: ",
-                ) {
-                    break 'out;
-                }
-                style_apply(&raw mut gc, (*item).oo, name, ft);
-                if !screen_write_text!(ctx, cx, sx, sy - ((*s).cy - cy), 0, &raw mut gc, "EXAMPLE")
-                {
-                    break 'out;
-                }
-            }
-            if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_STYLE != 0 {
-                if !screen_write_text!(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    1,
-                    &raw const GRID_DEFAULT_CELL,
-                    "This is a style option: "
-                ) {
-                    break 'out;
-                }
-                style_apply(&raw mut gc, (*item).oo, name, ft);
-                if !screen_write_text!(ctx, cx, sx, sy - ((*s).cy - cy), 0, &raw mut gc, "EXAMPLE")
-                {
-                    break 'out;
-                }
-            }
-            if !default_value.is_null()
-                && !window_customize_write_value(
-                    ctx,
-                    cx,
-                    sx,
-                    sy - ((*s).cy - cy),
-                    0,
-                    "The default is: ",
-                    format_args!("{}{}{}", _s(default_value), space, unit),
-                )
-            {
-                break 'out;
-            }
-
-            screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
-            if (*s).cy > cy + sy - 1 {
-                break 'out;
-            }
-            let (wo, go) = if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-                (null_mut(), null_mut())
-            } else {
-                match (*item).scope {
-                    window_customize_scope::WINDOW_CUSTOMIZE_PANE => {
-                        let wo = options_get_parent((*item).oo);
-                        (wo, options_get_parent(wo))
-                    }
-                    window_customize_scope::WINDOW_CUSTOMIZE_WINDOW
-                    | window_customize_scope::WINDOW_CUSTOMIZE_SESSION => {
-                        (null_mut(), options_get_parent((*item).oo))
-                    }
-                    _ => (null_mut(), null_mut()),
-                }
-            };
-            if !wo.is_null() && options_owner(o) != wo {
-                let parent = options_get_only(wo, &cstr_to_str(name));
-                if !parent.is_null() {
-                    value = options_to_string(parent, None, 0);
-                    if !window_customize_write_value(
-                        ctx,
-                        (*s).cx,
-                        sx,
-                        sy - ((*s).cy - cy),
-                        0,
-                        &format!("Window value (from window {}): ", (*fs.wl_ptr()).idx),
-                        format_args!("{}{}{}", _s(value), space, unit),
-                    ) {
-                        break 'out;
-                    }
-                }
-            }
-            if !go.is_null() && options_owner(o) != go {
-                let parent = options_get_only(go, &cstr_to_str(name));
-                if !parent.is_null() {
-                    value = options_to_string(parent, None, 0);
-                    if !window_customize_write_value(
-                        ctx,
-                        (*s).cx,
-                        sx,
-                        sy - ((*s).cy - cy),
-                        0,
-                        "Global value: ",
-                        format_args!("{}{}{}", _s(value), space, unit),
-                    ) {
-                        break 'out;
-                    }
-                }
-            }
-        } // 'out:
-        free_(value);
-        free_(default_value);
-        format_free(ft);
+        } else if !p.text(ctx, false, false, "This is an array option.") {
+            return;
+        }
+        if array_key.is_none() {
+            return;
+        }
     }
-}
+    if !p.skip_line(ctx) {
+        return;
+    }
 
-unsafe fn window_customize_draw_environment(
-    data: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-    ctx: *mut screen_write_ctx,
-    sx: u32,
-    sy: u32,
-) {
-    unsafe {
-        let s = (*ctx).s;
-        let cx = (*s).cx;
-        let cy = (*s).cy;
-        let mut fs = cmd_find_state::default();
-
-        if !window_customize_check_item(data, item, &raw mut fs) {
+    let value = &info.value;
+    let default_value = match oe {
+        Some(oe) if array_key.is_none() => {
+            Some(options_default_to_string(oe)).filter(|default| default != value)
+        }
+        _ => None,
+    };
+    let label = if is_hook || is_monitor || is_user_hook {
+        "Hook command: "
+    } else {
+        "Option value: "
+    };
+    if !p.value(ctx, false, label, &format!("{}{space}{unit}", _b(value))) {
+        return;
+    }
+    if (is_hook || is_monitor || is_user_hook) && !p.hook_fire(ctx, info.fired) {
+        return;
+    }
+    if oe.is_none_or(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_STRING) {
+        let expanded = ft.expand(value);
+        if expanded != *value
+            && !p.value(ctx, false, "This expands to: ", &_b(&expanded).to_string())
+        {
             return;
         }
-        let envent = environ_find((*item).environ, (*item).name);
-        if envent.is_null() {
+    }
+
+    if let Some(oe) = oe
+        && oe.type_ == options_table_type::OPTIONS_TABLE_CHOICE
+        && !p.value(ctx, false, "Available values are: ", &oe.choices.join(", "))
+    {
+        return;
+    }
+    if oe.is_some_and(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_COLOUR) {
+        if !p.text(ctx, false, true, "This is a colour option: ") {
             return;
         }
-        let envvalue: *const u8 = (*envent).value_ptr();
-
-        let text = if (*item).scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT {
-            "global"
-        } else {
-            "session"
-        };
-        if !screen_write_text!(
+        let mut gc = GRID_DEFAULT_CELL;
+        gc.fg = info.number as i32;
+        if !p.text_with(ctx, false, false, &gc, "EXAMPLE") {
+            return;
+        }
+    }
+    let is_colour = oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_COLOUR != 0);
+    let is_style = oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_STYLE != 0);
+    for (shown, kind) in [(is_colour, "colour"), (is_style, "style")] {
+        if !shown {
+            continue;
+        }
+        if !p.text(ctx, false, true, &format!("This is a {kind} option: ")) {
+            return;
+        }
+        let gc = options_style_cell(owner, &view.name, Some(&ft));
+        if !p.text_with(ctx, false, false, &gc, "EXAMPLE") {
+            return;
+        }
+    }
+    if let Some(default_value) = &default_value
+        && !p.value(
             ctx,
-            cx,
-            sx,
-            sy,
-            0,
-            &raw const GRID_DEFAULT_CELL,
-            "This is a {} environment variable.",
-            text,
+            false,
+            "The default is: ",
+            &format!("{}{space}{unit}", _b(default_value)),
+        )
+    {
+        return;
+    }
+
+    // This line is left empty even if it is the last one.
+    let y = ctx.cursor().1;
+    ctx.cursor_move(p.cx as i32, y as i32 + 1);
+    if ctx.cursor().1 > p.cy + p.sy - 1 {
+        return;
+    }
+    if let Some(window_value) = &info.window_value {
+        let idx = fs
+            .wl
+            .and_then(|wl| with_state(|st| st.winlinks.with_any(wl, |wl| wl.idx)))
+            .unwrap_or_default();
+        if !p.at_cursor(ctx).value(
+            ctx,
+            false,
+            &format!("Window value (from window {idx}): "),
+            &format!("{}{space}{unit}", _b(window_value)),
         ) {
             return;
         }
-        if (*envent).flags.intersects(ENVIRON_HIDDEN)
-            && !screen_write_text!(
-                ctx,
-                cx,
-                sx,
-                sy - ((*s).cy - cy),
-                0,
-                &raw const GRID_DEFAULT_CELL,
-                "This variable is hidden.",
+    }
+    if let Some(global_value) = &info.global_value {
+        p.at_cursor(ctx).value(
+            ctx,
+            false,
+            "Global value: ",
+            &format!("{}{space}{unit}", _b(global_value)),
+        );
+    }
+}
+
+/// Draw the preview of an item.
+fn window_customize_draw(
+    view: &ItemView,
+    fs: &cmd_find_state,
+    ctx: &mut TreeCtx<'_>,
+    sx: u32,
+    sy: u32,
+) {
+    match view.type_ {
+        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
+            window_customize_draw_key(view, ctx, sx, sy);
+        }
+        // The item of an environment or an option is for the target that the build had.
+        _ if !window_customize_check_view(view, fs) => {}
+        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
+            window_customize_draw_environment(view, fs, ctx, sx, sy);
+        }
+        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
+            window_customize_draw_option(view, fs, ctx, sx, sy);
+        }
+    }
+}
+
+/// The functions of the tree of the mode (adapter: the build, the menu and the keys still use the
+/// raw data of the mode).
+struct CustomizeOps {
+    /// The data of the mode. It is valid while the tree is live: the mode frees the tree before it
+    /// gives up the data.
+    data: *mut window_customize_modedata,
+}
+
+impl ModeTreeOps for CustomizeOps {
+    fn build(
+        &self,
+        _mode: ModeId,
+        _crit: &mut sort_criteria,
+        _tag: &mut u64,
+        filter: Option<&[u8]>,
+    ) {
+        let filter = filter.map(|filter| CString::new(until_nul(filter)).unwrap_or_default());
+        // SAFETY: see `data`. The filter is a C string that lives to the end of the call.
+        unsafe {
+            window_customize_build(
+                NonNull::new(self.data).unwrap().cast(),
+                null_mut(),
+                null_mut(),
+                filter.as_ref().map_or(null(), |f| f.as_ptr().cast()),
+            );
+        }
+    }
+
+    fn has_draw(&self) -> bool {
+        true
+    }
+
+    fn draw(&self, _mode: ModeId, item: ItemData, ctx: &mut TreeCtx<'_>, sx: u32, sy: u32) {
+        if item.to_ptr().is_null() {
+            return;
+        }
+        // SAFETY: see `data`. The item is one that the last build made, and the tree draws only
+        // between builds.
+        let (view, fs) = unsafe {
+            (
+                window_customize_view(item.to_ptr().cast()),
+                window_customize_target(self.data),
             )
-        {
-            return;
-        }
-
-        screen_write_cursormove(ctx, cx as i32, (*s).cy as i32 + 1, 0); // skip line
-        if (*s).cy >= cy + sy - 1 {
-            return;
-        }
-
-        if envvalue.is_null() {
-            if !screen_write_text!(
-                ctx,
-                cx,
-                sx,
-                sy - ((*s).cy - cy),
-                0,
-                &raw const GRID_DEFAULT_CELL,
-                "Variable is removed.",
-            ) {
-                return;
-            }
-        } else if !window_customize_write_value(
-            ctx,
-            cx,
-            sx,
-            sy - ((*s).cy - cy),
-            0,
-            "Variable value: ",
-            _s(envvalue),
-        ) {
-            return;
-        }
-
-        if (*item).scope != window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT {
-            return;
-        }
-
-        let parent = environ_find(GLOBAL_ENVIRON, (*item).name);
-        if parent.is_null() {
-            return;
-        }
-        let parent_value: *const u8 = (*parent).value_ptr();
-        if parent_value.is_null() {
-            screen_write_text!(
-                ctx,
-                cx,
-                sx,
-                sy - ((*s).cy - cy),
-                0,
-                &raw const GRID_DEFAULT_CELL,
-                "Global variable is removed.",
-            );
-        } else {
-            window_customize_write_value(
-                ctx,
-                cx,
-                sx,
-                sy - ((*s).cy - cy),
-                0,
-                "Global value: ",
-                _s(parent_value),
-            );
-        }
-    }
-}
-
-unsafe fn window_customize_draw(
-    modedata: *mut c_void,
-    itemdata: Option<NonNull<c_void>>,
-    ctx: *mut screen_write_ctx,
-    sx: u32,
-    sy: u32,
-) {
-    unsafe {
-        let data = modedata as *mut window_customize_modedata;
-        let item: Option<NonNull<window_customize_itemdata>> = itemdata.map(NonNull::cast);
-
-        let Some(item) = item else {
-            return;
         };
+        window_customize_draw(&view, &fs, ctx, sx, sy);
+    }
 
-        match (*item.as_ptr()).type_ {
-            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
-                window_customize_draw_key(data, item.as_ptr(), ctx, sx, sy);
-            }
-            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
-                window_customize_draw_environment(data, item.as_ptr(), ctx, sx, sy);
-            }
-            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
-                window_customize_draw_option(data, item.as_ptr(), ctx, sx, sy);
-            }
-        }
+    fn menu(&self, _mode: ModeId, client: Option<ClientId>, key: key_code) {
+        let c = client.map_or(null_mut(), client_ptr_any);
+        // SAFETY: see `data`. The client is a client of the table or null.
+        unsafe { window_customize_menu(NonNull::new(self.data).unwrap().cast(), c, key) }
+    }
+
+    fn height(&self, _mode: ModeId, _sy: u32) -> Option<u32> {
+        Some(12)
+    }
+
+    fn help(&self) -> Option<(u32, &'static str, &'static [&'static str])> {
+        Some(window_customize_help())
     }
 }
 
@@ -1905,10 +1854,6 @@ unsafe fn window_customize_menu(modedata: NonNull<c_void>, c: *mut client, key: 
 
         window_customize_key(wme, c, null_mut(), null_mut(), key, null_mut());
     }
-}
-
-unsafe fn window_customize_height(_modedata: *mut c_void, _height: u32) -> u32 {
-    12
 }
 
 const WINDOW_CUSTOMIZE_HELP_LINES: [&str; 12] = [
@@ -1957,19 +1902,11 @@ pub unsafe fn window_customize_init(
             (*data).prompt_flags = prompt_flags::PROMPT_ACCEPT;
         }
 
-        (*data).data = mode_tree_start(
+        (*data).data = mode_tree_start_with_ops(
             (*wme.as_ptr()).id,
             wp,
             args,
-            Some(window_customize_build),
-            Some(window_customize_draw),
-            None,
-            Some(window_customize_menu),
-            Some(window_customize_height),
-            None,
-            None,
-            None,
-            Some(window_customize_help),
+            Rc::new(CustomizeOps { data }),
             data.cast(),
             WINDOW_CUSTOMIZE_MENU_ITEMS.as_slice(),
             &raw mut s,

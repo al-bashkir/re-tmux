@@ -966,13 +966,6 @@ fn screen_write_text_width(msg: &[u8]) -> usize {
     size
 }
 
-macro_rules! screen_write_text {
-   ($ctx:expr, $cx:expr, $width: expr, $lines: expr, $more: expr, $gcp: expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::screen_write::screen_write_text_($ctx, $cx, $width, $lines, $more, $gcp, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use screen_write_text;
-
 /// Write string wrapped over lines.
 pub unsafe fn screen_write_text_(
     ctx: *mut screen_write_ctx,

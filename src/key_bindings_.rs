@@ -356,6 +356,8 @@ pub struct KeyRow {
     pub repeat: bool,
     /// The commands as the mode shows them (not escaped, no flags).
     pub command: Vec<u8>,
+    /// The commands of the default binding of the key, if it has one.
+    pub default_command: Option<Vec<u8>>,
     /// True if the binding has no default, or differs from it in the flags, the note or the commands.
     pub changed: bool,
 }
@@ -367,11 +369,22 @@ pub fn key_table_name_of(table: KeyTableId) -> Option<Vec<u8>> {
 
 /// The bindings of a table in key order (none if the table is gone).
 pub fn key_table_rows(table: KeyTableId) -> Vec<KeyRow> {
+    key_table_rows_of(table, None)
+}
+
+/// The binding of a key in a table, or none.
+pub fn key_table_row(table: KeyTableId, key: key_code) -> Option<KeyRow> {
+    key_table_rows_of(table, Some(key)).pop()
+}
+
+/// The bindings of a table in key order, or only the one of a key.
+fn key_table_rows_of(table: KeyTableId, only: Option<key_code>) -> Vec<KeyRow> {
     // The values are copied out, and the lists are printed after the scope of the state.
     let rows = with_state(|st| {
         st.key_tables.with(table, |t| {
             t.key_bindings
                 .values()
+                .filter(|bd| only.is_none_or(|key| key == bd.key))
                 .map(|bd| {
                     let default = t.default_key_bindings.get(&bd.key);
                     (
@@ -389,10 +402,12 @@ pub fn key_table_rows(table: KeyTableId) -> Vec<KeyRow> {
     rows.into_iter()
         .map(|(key, note, flags, cmdlist, default)| {
             let command = cmd_list_print(&cmdlist, 0);
-            let changed = match default {
-                None => true,
+            let (changed, default_command) = match default {
+                None => (true, None),
                 Some((dflags, dnote, dcmdlist)) => {
-                    flags != dflags || note != dnote || command != cmd_list_print(&dcmdlist, 0)
+                    let default_command = cmd_list_print(&dcmdlist, 0);
+                    let changed = flags != dflags || note != dnote || command != default_command;
+                    (changed, Some(default_command))
                 }
             };
             KeyRow {
@@ -400,6 +415,7 @@ pub fn key_table_rows(table: KeyTableId) -> Vec<KeyRow> {
                 note,
                 repeat: flags & KEY_BINDING_REPEAT != 0,
                 command,
+                default_command,
                 changed,
             }
         })

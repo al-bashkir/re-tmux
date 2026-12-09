@@ -13,34 +13,9 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::rc::Rc;
 
+use crate::options_::{OptionsOwner, options_owner_ptr};
 use crate::*;
 
-pub type mode_tree_build_cb =
-    Option<unsafe fn(_: NonNull<c_void>, _: *mut sort_criteria, _: *mut u64, _: *const u8)>;
-pub type mode_tree_draw_cb = Option<
-    unsafe fn(
-        _: *mut c_void,
-        _: Option<NonNull<c_void>>,
-        _: *mut screen_write_ctx,
-        _: c_uint,
-        _: c_uint,
-    ),
->;
-/// Search an item for a string, ignoring the case if the last argument is true.
-pub type mode_tree_search_cb =
-    Option<unsafe fn(_: *mut c_void, _: NonNull<c_void>, _: *const u8, _: bool) -> bool>;
-pub type mode_tree_menu_cb = Option<unsafe fn(_: NonNull<c_void>, _: *mut client, _: key_code)>;
-pub type mode_tree_height_cb = Option<unsafe fn(_: *mut c_void, _: c_uint) -> c_uint>;
-pub type mode_tree_key_cb =
-    Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: c_uint) -> key_code>;
-/// Swap two items of the tree, the sort order is passed because windows keep no sort state.
-pub type mode_tree_swap_cb =
-    Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut sort_criteria) -> bool>;
-/// Set the list of sort orders of a mode, and the order if there is none.
-pub type mode_tree_sort_cb = Option<fn(_: &mut sort_criteria)>;
-/// The help of a mode: the width it needs (0 for the default), the name of an item (for %1 in the
-/// lines) and the lines.
-pub type mode_tree_help_cb = Option<fn() -> (u32, &'static str, &'static [&'static str])>;
 pub type mode_tree_each_cb =
     Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut client, _: key_code)>;
 
@@ -169,6 +144,31 @@ impl<'a> TreeCtx<'a> {
         // SAFETY: as for `cursor_move`.
         unsafe {
             screen_write_puts!(&raw mut self.ctx, gc, "{}", text);
+        }
+    }
+
+    /// Write text that wraps over lines, `width` cells wide from the column `cx`, for at most
+    /// `lines` lines (see `screen_write_text_`). The result is false if the text did not fit.
+    pub fn text(
+        &mut self,
+        cx: u32,
+        width: u32,
+        lines: u32,
+        more: bool,
+        gc: &grid_cell,
+        text: &str,
+    ) -> bool {
+        // SAFETY: as for `cursor_move`. The cell is valid for the call.
+        unsafe {
+            screen_write_text_(
+                &raw mut self.ctx,
+                cx,
+                width,
+                lines,
+                more.into(),
+                gc,
+                format_args!("{text}"),
+            )
         }
     }
 
@@ -334,6 +334,27 @@ pub fn tree_style_cell_of(owner: StyleOwner, name: &str, ft: Option<&FormatTree>
     gc
 }
 
+/// The cell with a style (or colour) option of the options of an owner (the default cell if the
+/// owner is gone). `ft` expands the formats in the style.
+pub fn options_style_cell(owner: OptionsOwner, name: &[u8], ft: Option<&FormatTree>) -> grid_cell {
+    let mut gc = GRID_DEFAULT_CELL;
+    let (Some(oo), Ok(name)) = (options_owner_ptr(owner), CString::new(name)) else {
+        return gc;
+    };
+    // SAFETY: the options are those of an owner that is in the table (or a global set), which
+    // stays while this runs, and the name is a C string. The format tree is valid as long as `ft`
+    // is borrowed.
+    unsafe {
+        style_apply(
+            &raw mut gc,
+            oo,
+            name.as_ptr().cast(),
+            ft.map_or(null_mut(), FormatTree::as_ptr),
+        );
+    }
+    gc
+}
+
 /// The value of a flag as bytes (the last one if it is given more than once), or the default.
 pub fn mode_tree_flag_or_default(args: Option<&args>, flag: u8, default: &str) -> Vec<u8> {
     args.filter(|args| args.has(flag))
@@ -422,122 +443,6 @@ pub trait ModeTreeOps {
     /// in the lines) and the lines.
     fn help(&self) -> Option<(u32, &'static str, &'static [&'static str])> {
         None
-    }
-}
-
-/// The functions of a mode that has raw pointers (adapter for the modes that are not rewritten).
-struct RawModeTreeOps {
-    /// The data of the mode: the first argument of its functions.
-    modedata: *mut c_void,
-    buildcb: mode_tree_build_cb,
-    drawcb: mode_tree_draw_cb,
-    searchcb: mode_tree_search_cb,
-    menucb: mode_tree_menu_cb,
-    heightcb: mode_tree_height_cb,
-    keycb: mode_tree_key_cb,
-    swapcb: mode_tree_swap_cb,
-    sortcb: mode_tree_sort_cb,
-    helpcb: mode_tree_help_cb,
-}
-
-// SAFETY (for every call of a function of `RawModeTreeOps`): the struct is made by
-// `mode_tree_start`, whose caller promises that the functions can be called with `modedata` for as
-// long as the tree is live. The tree calls them only from the mode functions of the server.
-impl ModeTreeOps for RawModeTreeOps {
-    fn build(&self, _mode: ModeId, crit: &mut sort_criteria, tag: &mut u64, filter: Option<&[u8]>) {
-        let filter = filter.map(mode_tree_cstring);
-        // SAFETY: see above. The filter is a C string that lives to the end of the call.
-        unsafe {
-            (self.buildcb.unwrap())(
-                NonNull::new(self.modedata).unwrap(),
-                crit,
-                tag,
-                filter.as_ref().map_or(null(), |f| f.as_ptr().cast()),
-            );
-        }
-    }
-
-    fn has_draw(&self) -> bool {
-        self.drawcb.is_some()
-    }
-
-    fn draw(&self, _mode: ModeId, item: ItemData, ctx: &mut TreeCtx<'_>, sx: u32, sy: u32) {
-        if let Some(drawcb) = self.drawcb {
-            // SAFETY: see above. The context is valid for the call.
-            unsafe {
-                drawcb(
-                    self.modedata,
-                    NonNull::new(item.to_ptr()),
-                    ctx.as_ptr(),
-                    sx,
-                    sy,
-                );
-            }
-        }
-    }
-
-    fn search(&self, _mode: ModeId, item: ItemData, text: &[u8], icase: bool) -> Option<bool> {
-        let searchcb = self.searchcb?;
-        let text = mode_tree_cstring(text);
-        // SAFETY: see above. The text is a C string that lives to the end of the call.
-        Some(unsafe {
-            searchcb(
-                self.modedata,
-                NonNull::new(item.to_ptr()).unwrap(),
-                text.as_ptr().cast(),
-                icase,
-            )
-        })
-    }
-
-    fn menu(&self, _mode: ModeId, client: Option<ClientId>, key: key_code) {
-        if let Some(menucb) = self.menucb {
-            let c = client.map_or(null_mut(), client_ptr_any);
-            // SAFETY: see above. The client is a client of the table or null.
-            unsafe { menucb(NonNull::new(self.modedata).unwrap(), c, key) }
-        }
-    }
-
-    fn height(&self, mode: ModeId, sy: u32) -> Option<u32> {
-        let heightcb = self.heightcb?;
-        let mtd = with_state(|st| st.mode_trees.get(mode)).map_or(null_mut(), NonNull::as_ptr);
-        // SAFETY: see above. The first argument is the tree, as in C.
-        Some(unsafe { heightcb(mtd.cast(), sy) })
-    }
-
-    fn key(&self, _mode: ModeId, item: ItemData, line: u32) -> Option<key_code> {
-        let keycb = self.keycb?;
-        // SAFETY: see above.
-        Some(unsafe {
-            keycb(
-                NonNull::new(self.modedata).unwrap(),
-                NonNull::new(item.to_ptr()).unwrap(),
-                line,
-            )
-        })
-    }
-
-    fn swap(
-        &self,
-        _mode: ModeId,
-        a: ItemData,
-        b: ItemData,
-        crit: &mut sort_criteria,
-    ) -> Option<bool> {
-        let swapcb = self.swapcb?;
-        let (a, b) = (NonNull::new(a.to_ptr())?, NonNull::new(b.to_ptr())?);
-        // SAFETY: see above.
-        Some(unsafe { swapcb(a, b, crit) })
-    }
-
-    fn sort(&self, crit: &mut sort_criteria) {
-        if let Some(sortcb) = self.sortcb {
-            sortcb(crit);
-        }
-    }
-
-    fn help(&self) -> Option<(u32, &'static str, &'static [&'static str])> {
-        self.helpcb.map(|helpcb| helpcb())
     }
 }
 
@@ -1161,39 +1066,23 @@ unsafe fn mode_tree_each_tagged_with(
     }
 }
 
-/// Make the tree of a mode (adapter for the modes that have raw pointers): the tree has one
-/// reference, and it is in the table until the last one goes. `mode` is the ID of the entry of the
-/// mode.
-pub unsafe fn mode_tree_start(
+/// Make the tree of a mode that has a set of functions and a mode that keeps the pointer of the
+/// tree (adapter for a mode that is rewritten in steps: `modedata` is the data that the old code
+/// of the mode keeps in the tree, and the result is the tree).
+///
+/// # Safety
+/// `wp` is a valid pane, `args` are valid arguments and `s` is valid for a write.
+pub unsafe fn mode_tree_start_with_ops(
     mode: ModeId,
     wp: *mut window_pane,
     args: *mut args,
-    buildcb: mode_tree_build_cb,
-    drawcb: mode_tree_draw_cb,
-    searchcb: mode_tree_search_cb,
-    menucb: mode_tree_menu_cb,
-    heightcb: mode_tree_height_cb,
-    keycb: mode_tree_key_cb,
-    swapcb: mode_tree_swap_cb,
-    sortcb: mode_tree_sort_cb,
-    helpcb: mode_tree_help_cb,
+    ops: Rc<dyn ModeTreeOps>,
     modedata: *mut c_void,
     menu: &'static [menu_item],
     s: *mut *mut screen,
 ) -> *mut mode_tree_data {
+    // SAFETY: as the caller says.
     unsafe {
-        let ops = Rc::new(RawModeTreeOps {
-            modedata,
-            buildcb,
-            drawcb,
-            searchcb,
-            menucb,
-            heightcb,
-            keycb,
-            swapcb,
-            sortcb,
-            helpcb,
-        });
         let mtd = mode_tree_make(mode, wp, args, ops, modedata, menu);
         *s = &raw mut (*mtd.as_ptr()).screen;
         mtd.as_ptr()

@@ -746,17 +746,6 @@ pub unsafe fn format_create_defaults(
     }
 }
 
-/// Create and add defaults using state.
-pub unsafe fn format_create_from_state(
-    item: *mut cmdq_item,
-    c: *mut client,
-    fs: *mut cmd_find_state,
-) -> *mut format_tree {
-    // SAFETY: as the caller says: `fs` is a valid state, and the other pointers are null or those
-    // of live objects.
-    unsafe { format_create_defaults(item, c, (*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr()) }
-}
-
 /// Set defaults for any of arguments that are not NULL (adapter for the callers that hold
 /// pointers).
 ///

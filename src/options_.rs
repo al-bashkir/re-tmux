@@ -801,10 +801,6 @@ pub unsafe fn options_name_bytes<'a>(o: *mut options_entry) -> &'a [u8] {
     unsafe { &(*o).name }
 }
 
-pub unsafe fn options_owner(o: *mut options_entry) -> *mut options {
-    unsafe { (*o).owner }
-}
-
 pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> MonitorData {
     unsafe { MonitorData((*o).monitor_data) }
 }
@@ -821,14 +817,6 @@ pub unsafe fn options_hook_fired(o: *mut options_entry) {
         (*o).fire_count = (*o).fire_count.wrapping_add(1);
         (*o).fire_time = current_time();
     }
-}
-
-pub unsafe fn options_get_fire_count(o: *mut options_entry) -> u32 {
-    unsafe { (*o).fire_count }
-}
-
-pub unsafe fn options_get_fire_time(o: *mut options_entry) -> time_t {
-    unsafe { (*o).fire_time }
 }
 
 pub unsafe fn options_table_entry(o: *mut options_entry) -> *const options_table_entry {
@@ -1662,7 +1650,33 @@ pub fn options_read<R>(owners: &[OptionsOwner], f: impl FnOnce(&[&options]) -> R
     Some(f(&sets))
 }
 
+impl options {
+    /// The options that this set uses for the entries that it has not (see `options_create`).
+    pub fn parent(&self) -> Option<&options> {
+        // SAFETY: a parent is null or valid as long as its children (see `options_create` and
+        // `options_set_parent`).
+        unsafe { self.parent.as_ref() }
+    }
+}
+
 impl options_entry {
+    /// How often a hook has fired and when it fired last: the numbers of its subscription if it
+    /// has one, else those of the option.
+    pub fn fired(&self) -> (u32, time_t) {
+        if self.has_monitor() {
+            let o = std::ptr::from_ref(self).cast_mut();
+            // SAFETY: the entry is valid for the call, and the functions only read it.
+            unsafe {
+                (
+                    hooks_monitor_get_fire_count(o),
+                    hooks_monitor_get_fire_time(o),
+                )
+            }
+        } else {
+            (self.fire_count, self.fire_time)
+        }
+    }
+
     /// The text of the subscription of a hook that watches a monitor, or none for any other
     /// option.
     pub fn monitor_text(&self) -> Option<Vec<u8>> {
@@ -2581,7 +2595,7 @@ mod tests {
             options_add(oo, b"@a");
             let o = options_add(oo, b"@a");
             assert_eq!(options_get_only(oo, "@a"), o);
-            assert_eq!(options_owner(o), oo);
+            assert_eq!((*o).owner, oo);
             assert_eq!(
                 names(oo),
                 ["@a", "@b", "Zed", "cursor-colour", "exit-empty"]
