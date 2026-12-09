@@ -275,16 +275,6 @@ const WINDOW_BUFFER_HELP_LINES: [&str; 7] = [
     "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a filter",
 ];
 
-/// The value of a flag as bytes (the last one if it is given more than once), or the default.
-fn flag_or_default(args: Option<&args>, flag: u8, default: &str) -> Vec<u8> {
-    args.filter(|args| args.has(flag))
-        .and_then(|args| args.flag_values(flag).last())
-        .map_or_else(
-            || default.as_bytes().to_vec(),
-            |value| value.as_string().to_bytes().to_vec(),
-        )
-}
-
 fn window_buffer_init(
     mode: ModeId,
     _item: Option<CmdqItemId>,
@@ -309,8 +299,8 @@ fn window_buffer_init(
         fs: state,
         editor: None,
         command,
-        format: flag_or_default(args, b'F', WINDOW_BUFFER_DEFAULT_FORMAT),
-        key_format: flag_or_default(args, b'K', WINDOW_BUFFER_DEFAULT_KEY_FORMAT),
+        format: mode_tree_flag_or_default(args, b'F', WINDOW_BUFFER_DEFAULT_FORMAT),
+        key_format: mode_tree_flag_or_default(args, b'K', WINDOW_BUFFER_DEFAULT_KEY_FORMAT),
         names: Vec::new(),
     };
     with_state(|st| {

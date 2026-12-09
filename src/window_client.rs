@@ -395,16 +395,6 @@ const WINDOW_CLIENT_HELP_LINES: [&str; 9] = [
     "#[fg=themelightgrey]          f #[#{E:tree-mode-border-style},acs]x#[default] Enter a filter",
 ];
 
-/// The value of a flag as bytes (the last one if it is given more than once), or the default.
-fn flag_or_default(args: Option<&args>, flag: u8, default: &str) -> Vec<u8> {
-    args.filter(|args| args.has(flag))
-        .and_then(|args| args.flag_values(flag).last())
-        .map_or_else(
-            || default.as_bytes().to_vec(),
-            |value| value.as_string().to_bytes().to_vec(),
-        )
-}
-
 /// The name of the view that the tree shows in the title of its box.
 fn window_client_view_name(preview_is_info: bool) -> &'static str {
     if preview_is_info { "info" } else { "preview" }
@@ -428,8 +418,8 @@ fn window_client_init(
     let preview_is_info = args.is_some_and(|args| args.has(b'i'));
     let data = ClientMode {
         pane,
-        format: flag_or_default(args, b'F', WINDOW_CLIENT_DEFAULT_FORMAT),
-        key_format: flag_or_default(args, b'K', WINDOW_CLIENT_DEFAULT_KEY_FORMAT),
+        format: mode_tree_flag_or_default(args, b'F', WINDOW_CLIENT_DEFAULT_FORMAT),
+        key_format: mode_tree_flag_or_default(args, b'K', WINDOW_CLIENT_DEFAULT_KEY_FORMAT),
         command,
         hide_preview_this_pane: args.is_some_and(|args| args.has(b'h')),
         preview_is_info,
