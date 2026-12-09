@@ -638,25 +638,6 @@ pub unsafe fn format_true(s: *const u8) -> bool {
     unsafe { !s.is_null() && *s != b'\0' && (*s != b'0' || *s.add(1) != b'\0') }
 }
 
-/// Skip until end. (adapter for the callers that hold a C string; see `format_skip_bytes`)
-///
-/// # Safety
-/// `s` and `end` are NUL-terminated strings.
-pub unsafe fn format_skip(s: *const u8, end: *const u8) -> *const u8 {
-    // SAFETY: as the caller says.
-    let (text, end) = unsafe {
-        (
-            CStr::from_ptr(s.cast()).to_bytes(),
-            CStr::from_ptr(end.cast()).to_bytes(),
-        )
-    };
-    match format_skip_bytes(text, end) {
-        // SAFETY: i is a position in the string that s points to.
-        Some(i) => unsafe { s.add(i) },
-        None => null(),
-    }
-}
-
 /// Expand the keys in a template, passing through `strftime` first (adapter for the callers that
 /// hold C strings).
 ///
@@ -905,6 +886,32 @@ impl DrawCtx {
         // SAFETY: the context is started (see `new`), and `gc` is a cell.
         unsafe { screen_write_putc(self.ctx.as_ptr(), gc, ch) };
     }
+}
+
+/// Draw a format to a screen (adapter for the callers that hold the pointer of a context). The
+/// text ends at the first NUL, as a C string does. `srs` is null or gets the ranges.
+///
+/// # Safety
+/// `octx` is a context that was started (see `DrawCtx::new`), `base` points to a cell, and `srs`
+/// is null or points to a vector. Nothing else uses them during the call.
+pub unsafe fn format_draw(
+    octx: *mut screen_write_ctx,
+    base: *const grid_cell,
+    available: c_uint,
+    expanded: &[u8],
+    srs: *mut Vec<style_range>,
+    default_colours: c_int,
+) {
+    // SAFETY: as the caller says.
+    let (mut out, base, ranges) = unsafe { (DrawCtx::new(octx), &*base, srs.as_mut()) };
+    format_draw_to(
+        &mut out,
+        base,
+        available,
+        expanded,
+        ranges,
+        default_colours != 0,
+    );
 }
 
 /// A format tree with an owner: it is freed when the owner drops it (`format_free`). The tree
@@ -1161,15 +1168,6 @@ mod skip_tests {
     use super::*;
 
     fn skip(s: &[u8], end: &[u8]) -> Option<usize> {
-        // The C string adapter gives the same position.
-        let (cs, cend) = (
-            std::ffi::CString::new(s).unwrap(),
-            std::ffi::CString::new(end).unwrap(),
-        );
-        // SAFETY: both are NUL terminated strings.
-        let found = unsafe { format_skip(cs.as_ptr().cast(), cend.as_ptr().cast()) };
-        let found = (!found.is_null()).then(|| found as usize - cs.as_ptr() as usize);
-        assert_eq!(found, format_skip_bytes(s, end));
         format_skip_bytes(s, end)
     }
 
@@ -1201,5 +1199,62 @@ mod skip_tests {
         assert_eq!(skip(b"#{a,b", b","), None);
         // A } with no #{ before it keeps the count below zero: the end is not found.
         assert_eq!(skip(b"}x,", b","), None);
+    }
+}
+
+#[cfg(test)]
+mod draw_tests {
+    use super::*;
+    use crate::options_::{options_create, options_default};
+
+    /// What `format_draw` draws on a line of `sx` cells: the first byte of each cell.
+    fn drawn(text: &[u8], sx: u32, available: u32) -> Vec<u8> {
+        // `format_draw` makes screens, and a new screen reads the global server options.
+        static OPTIONS: std::sync::Once = std::sync::Once::new();
+        OPTIONS.call_once(|| {
+            // SAFETY: nothing else sets the global options in the tests; `options_default` gets
+            // entries of the table, which lives as long as the process.
+            unsafe {
+                GLOBAL_OPTIONS = options_create(null_mut());
+                for oe in &OPTIONS_TABLE {
+                    if oe.scope & OPTIONS_TABLE_SERVER != 0 {
+                        options_default(GLOBAL_OPTIONS, oe);
+                    }
+                }
+            }
+        });
+        // SAFETY: all zero bytes are a valid screen (as in screen_write.rs), and its grid is set
+        // before it is read; the context has no pane, so nothing is written to a terminal.
+        unsafe {
+            let mut s: screen = zeroed();
+            s.grid = Some(grid_create(sx, 1, 0));
+            let mut ctx: screen_write_ctx = zeroed();
+            ctx.s = &raw mut s;
+            format_draw(
+                &raw mut ctx,
+                &GRID_DEFAULT_CELL,
+                available,
+                text,
+                null_mut(),
+                0,
+            );
+            (0..sx)
+                .map(|x| grid_get_cell(&*screen_grid(&raw const s), x, 0).data.data[0])
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_text_is_drawn_to_the_width_that_is_given() {
+        assert_eq!(drawn(b"abc", 6, 6), b"abc   ");
+        assert_eq!(drawn(b"abc", 6, 2), b"ab    ");
+        assert_eq!(drawn(b"#[fg=red]ab#[default]c", 6, 6), b"abc   ");
+        assert_eq!(drawn(b"a##b", 6, 6), b"a#b   ");
+    }
+
+    #[test]
+    fn a_text_is_drawn_to_the_first_nul() {
+        assert_eq!(drawn(b"ab\0cd", 6, 6), b"ab    ");
+        assert_eq!(drawn(b"\0ab", 6, 6), b"      ");
     }
 }

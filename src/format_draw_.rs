@@ -11,7 +11,10 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::format_ptr::DrawCtx;
+pub use crate::format_ptr::format_draw;
 use crate::*;
 
 /// The screens that a format is drawn to, one for each part of it. The index of a part in the
@@ -589,35 +592,24 @@ fn format_draw_many(w: &mut ScreenWriter, sy: &mut style, ch: u8, n: u32) {
     }
 }
 
-/// The bytes of a text up to the first NUL (all of them if it has none), with a NUL after them: a
-/// C string. The code that walks a text with a pointer reads the NUL to know the end.
-fn format_c_bytes(bytes: &[u8]) -> Vec<u8> {
-    let end = memchr::memchr(0, bytes).unwrap_or(bytes.len());
-    let mut c = Vec::with_capacity(end + 1);
-    c.extend_from_slice(&bytes[..end]);
-    c.push(0);
-    c
-}
-
-/// Draw a format to a screen. The text ends at the first NUL, as a C string does.
-pub unsafe fn format_draw(
-    octx: *mut screen_write_ctx,
-    base: *const grid_cell,
-    available: c_uint,
+/// Draw a format to a screen: the text, with its styles, in `available` columns from the cursor of
+/// `out`. `ranges` gets the ranges of the styles, in the order of the text. The text ends at the
+/// first NUL, as a C string does.
+pub fn format_draw_to(
+    out: &mut DrawCtx,
+    base: &grid_cell,
+    available: u32,
     expanded: &[u8],
-    srs: *mut Vec<style_range>,
-    default_colours: c_int,
+    mut ranges: Option<&mut Vec<style_range>>,
+    default_colours: bool,
 ) {
-    // The text ends at the first NUL, as a C string does.
-    // TODO the copy is only for the NUL that the pointer walk below needs.
-    let expanded = format_c_bytes(expanded);
-    let size = (expanded.len() - 1) as u32;
+    let text = format_cut_nul(expanded);
+    // The byte at a position, and a NUL after the end, as the end of a C string.
+    let at = |i: usize| text.get(i).copied().unwrap_or(0);
+    let size = text.len() as u32;
     let func = "format_draw";
-    // SAFETY: the caller gives a started context.
-    let mut out = unsafe { DrawCtx::new(octx) };
-    // SAFETY: the caller gives a cell.
-    let base_cell = unsafe { *base };
-    unsafe {
+    {
+        let base_cell = *base;
         let mut current = Part::Left;
         let mut last = Part::Left;
 
@@ -645,8 +637,6 @@ pub unsafe fn format_draw(
         let mut sy: style = style::ZERO;
         let mut saved_sy: style = style::ZERO;
 
-        let ud: *mut utf8_data = &raw mut sy.gc.data;
-
         let mut fr: Option<FormatRange> = None;
         let mut frs: Vec<FormatRange> = Vec::new();
 
@@ -667,30 +657,30 @@ pub unsafe fn format_draw(
 
             // Walk the string and add to the corresponding screens,
             // parsing styles as we go.
-            let mut cp: *const u8 = expanded.as_ptr().cast();
-            while *cp != b'\0' {
+            let mut i: usize = 0;
+            while i < text.len() {
                 // Handle sequences of #.
-                if *cp == b'#' && *cp.add(1) != b'[' && *cp.add(1) != b'\0' {
+                if at(i) == b'#' && at(i + 1) != b'[' && at(i + 1) != b'\0' {
                     let mut n: u32 = 1;
-                    while *cp.add(n as usize) == b'#' {
+                    while at(i + n as usize) == b'#' {
                         n += 1;
                     }
                     let even = n.is_multiple_of(2);
-                    if *cp.add(n as usize) != b'[' {
-                        cp = cp.add(n as usize);
+                    if at(i + n as usize) != b'[' {
+                        i += n as usize;
                         n = n.div_ceil(2);
                         width[current as usize] += n;
                         format_draw_many(&mut w[current as usize], &mut sy, b'#', n);
                         continue;
                     }
-                    cp = cp.add(if even { n as usize + 1 } else { n as usize - 1 });
+                    i += if even { n as usize + 1 } else { n as usize - 1 };
                     if sy.ignore != 0 {
                         continue;
                     }
                     format_draw_many(&mut w[current as usize], &mut sy, b'#', n / 2);
                     width[current as usize] += n / 2;
                     if even {
-                        utf8_set(&mut *ud, b'[');
+                        utf8_set(&mut sy.gc.data, b'[');
                         w[current as usize].cell(&sy.gc);
                         width[current as usize] += 1;
                     }
@@ -698,60 +688,50 @@ pub unsafe fn format_draw(
                 }
 
                 // Is this not a style?
-                if *cp != b'#' || *cp.add(1) != b'[' || sy.ignore != 0 {
+                if at(i) != b'#' || at(i + 1) != b'[' || sy.ignore != 0 {
                     // See if this is a UTF-8 character.
-                    let mut more = utf8_open(&mut *ud, *cp);
+                    let mut more = utf8_open(&mut sy.gc.data, at(i));
                     if more == utf8_state::UTF8_MORE {
                         while ({
-                            cp = cp.add(1);
-                            *cp != b'\0'
+                            i += 1;
+                            at(i) != b'\0'
                         }) && more == utf8_state::UTF8_MORE
                         {
-                            more = utf8_append(&mut *ud, *cp);
+                            more = utf8_append(&mut sy.gc.data, at(i));
                         }
                         if more != utf8_state::UTF8_DONE {
-                            cp = cp.wrapping_sub((*ud).have as usize);
+                            i = i.wrapping_sub(sy.gc.data.have as usize);
                         }
                     }
 
                     // Not a UTF-8 character - ASCII or not valid.
                     if more != utf8_state::UTF8_DONE {
-                        if *cp < 0x20 || *cp > 0x7e {
+                        if at(i) < 0x20 || at(i) > 0x7e {
                             // Ignore nonprintable characters.
-                            cp = cp.add(1);
+                            i += 1;
                             continue;
                         }
-                        utf8_set(&mut *ud, *cp);
-                        cp = cp.add(1);
+                        utf8_set(&mut sy.gc.data, at(i));
+                        i += 1;
                     }
 
                     // Draw the cell to the current screen.
                     w[current as usize].cell(&sy.gc);
-                    width[current as usize] += (*ud).width as u32;
+                    width[current as usize] += sy.gc.data.width as u32;
                     continue;
                 }
 
                 // This is a style. Work out where the end is and parse it.
-                let end = format_skip(cp.add(2), c!("]"));
-                if end.is_null() {
+                let Some(end) = format_style_end(text, i) else {
                     // log_debug("%s: no terminating ] at '%s'", __func__, cp + 2);
                     frs.clear();
                     break 'out;
-                }
-                let tmp: *mut u8 = xstrndup(cp.add(2), end.offset_from(cp.add(2)) as usize)
-                    .as_ptr()
-                    .cast();
+                };
+                let tmp = &text[i + 2..end];
                 style_copy(&mut saved_sy, &sy);
-                if style_parse(
-                    &mut sy,
-                    &current_default,
-                    cstr_bytes(tmp).unwrap_or_default(),
-                )
-                .is_err()
-                {
-                    log_debug!("{}: invalid style '{}'", func, _s(tmp));
-                    free_(tmp);
-                    cp = end.add(1);
+                if style_parse(&mut sy, &current_default, tmp).is_err() {
+                    log_debug!("{}: invalid style '{}'", func, _b(tmp));
+                    i = end + 1;
                     continue;
                 }
                 // The string of the style is made only for the log.
@@ -759,12 +739,11 @@ pub unsafe fn format_draw(
                     log_debug!(
                         "{}: style '{}' -> '{}'",
                         func,
-                        _s(tmp),
+                        _b(tmp),
                         _b(&style_tostring(&sy))
                     );
                 }
-                free_(tmp);
-                if default_colours != 0 {
+                if default_colours {
                     sy.gc.bg = base_default.bg;
                     sy.gc.fg = base_default.fg;
                 }
@@ -881,7 +860,7 @@ pub unsafe fn format_draw(
 
                 // Check if the range style has changed and if so end the
                 // current range and start a new one if needed.
-                if !srs.is_null() {
+                if ranges.is_some() {
                     if let Some(mut done) = fr.take_if(|fr| !format_is_type(fr, &sy)) {
                         let cx = w[current as usize].screen().cx;
                         if cx != done.start {
@@ -907,7 +886,7 @@ pub unsafe fn format_draw(
                     }
                 }
 
-                cp = end.add(1);
+                i = end + 1;
             }
 
             // The stop of each writer is its drop.
@@ -941,7 +920,7 @@ pub unsafe fn format_draw(
 
             // Draw the screens. How they are arranged depends on where the list appears.
             let mut layout = FormatLayout {
-                out: &mut out,
+                out: &mut *out,
                 ocx,
                 ocy,
                 available,
@@ -972,7 +951,9 @@ pub unsafe fn format_draw(
                     start: fr.start,
                     end: fr.end,
                 };
-                (*srs).push(sr);
+                if let Some(ranges) = ranges.as_deref_mut() {
+                    ranges.push(sr);
+                }
 
                 match sr.type_ {
                     style_range_type::STYLE_RANGE_NONE => (),
@@ -1272,7 +1253,6 @@ pub fn format_trim_right(expanded: &[u8], limit: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::options_::{options_create, options_default};
 
     fn width(text: &[u8]) -> u32 {
         format_width(text)
@@ -1284,57 +1264,6 @@ mod tests {
         format_trim_right(text, limit)
     }
 
-    /// What `format_draw` draws on a line of `sx` cells: the first byte of each cell.
-    fn drawn(text: &[u8], sx: u32, available: u32) -> Vec<u8> {
-        // `format_draw` makes screens, and a new screen reads the global server options.
-        static OPTIONS: std::sync::Once = std::sync::Once::new();
-        OPTIONS.call_once(|| {
-            // SAFETY: nothing else sets the global options in the tests; `options_default` gets
-            // entries of the table, which lives as long as the process.
-            unsafe {
-                GLOBAL_OPTIONS = options_create(null_mut());
-                for oe in &OPTIONS_TABLE {
-                    if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                        options_default(GLOBAL_OPTIONS, oe);
-                    }
-                }
-            }
-        });
-        // SAFETY: all zero bytes are a valid screen (as in screen_write.rs), and its grid is set
-        // before it is read; the context has no pane, so nothing is written to a terminal.
-        unsafe {
-            let mut s: screen = zeroed();
-            s.grid = Some(grid_create(sx, 1, 0));
-            let mut ctx: screen_write_ctx = zeroed();
-            ctx.s = &raw mut s;
-            format_draw(
-                &raw mut ctx,
-                &GRID_DEFAULT_CELL,
-                available,
-                text,
-                null_mut(),
-                0,
-            );
-            (0..sx)
-                .map(|x| grid_get_cell(&*screen_grid(&raw const s), x, 0).data.data[0])
-                .collect()
-        }
-    }
-
-    #[test]
-    fn a_text_is_drawn_to_the_width_that_is_given() {
-        assert_eq!(drawn(b"abc", 6, 6), b"abc   ");
-        assert_eq!(drawn(b"abc", 6, 2), b"ab    ");
-        assert_eq!(drawn(b"#[fg=red]ab#[default]c", 6, 6), b"abc   ");
-        assert_eq!(drawn(b"a##b", 6, 6), b"a#b   ");
-    }
-
-    #[test]
-    fn a_text_is_drawn_to_the_first_nul() {
-        assert_eq!(drawn(b"ab\0cd", 6, 6), b"ab    ");
-        assert_eq!(drawn(b"\0ab", 6, 6), b"      ");
-    }
-
     #[test]
     fn a_text_ends_at_the_first_nul() {
         assert_eq!(width(b"ab\0cd"), 2);
@@ -1344,8 +1273,8 @@ mod tests {
         assert_eq!(right(b"ab\0cd", 5), b"ab");
         assert_eq!(right(b"ab\0cd", 1), b"b");
         assert_eq!(right(b"\0ab", 1), b"");
-        assert_eq!(format_c_bytes(b"ab\0cd"), b"ab\0");
-        assert_eq!(format_c_bytes(b""), b"\0");
+        assert_eq!(format_cut_nul(b"ab\0cd"), b"ab");
+        assert_eq!(format_cut_nul(b""), b"");
     }
 
     /// (text, width): the values that the C-shaped code gave.
