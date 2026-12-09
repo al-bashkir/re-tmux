@@ -867,7 +867,7 @@ fn window_copy_offset(width: u32, cx: u32, sx: u32) -> u32 {
     if width == 0 {
         return cx;
     }
-    let content = if width >= sx { 1 } else { sx - width };
+    let content = window_copy_content_sx(width, sx);
     if cx >= content {
         return sx.saturating_sub(1);
     }
@@ -879,7 +879,7 @@ fn window_copy_unoffset(width: u32, mut vx: u32, sx: u32) -> u32 {
     if width == 0 {
         return vx;
     }
-    let content = if width >= sx { 1 } else { sx - width };
+    let content = window_copy_content_sx(width, sx);
     if vx < width {
         return 0;
     }
@@ -6275,192 +6275,343 @@ pub unsafe fn window_copy_match_at_cursor(data: *mut window_copy_mode_data) -> O
     }
 }
 
-pub unsafe fn window_copy_update_style(
-    wme: *mut window_mode_entry,
-    fx: u32,
-    fy: u32,
-    gc: *mut grid_cell,
-    mgc: *const grid_cell,
-    cgc: *const grid_cell,
-    mkgc: *const grid_cell,
-    clgc: *const grid_cell,
-) {
-    unsafe {
-        let wp: *mut window_pane = (*wme).wp;
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let mut inv = 0;
-        let mut found = 0;
+/// The styles that copy mode draws with (the options copy-mode-*-style).
+struct CopyStyles {
+    /// The position at the top right.
+    position: grid_cell,
+    /// A match of a search.
+    matched: grid_cell,
+    /// The match that the cursor is on.
+    current: grid_cell,
+    /// The mark.
+    mark: grid_cell,
+    /// The line of the cursor.
+    line: grid_cell,
+    /// The line numbers.
+    number: grid_cell,
+    /// The line number of the line of the cursor.
+    current_number: grid_cell,
+}
 
-        let cy = screen_hsize((*data).backing) - (*data).oy + (*data).cy;
+impl CopyStyles {
+    /// Read the styles of the options of `oo`, with the formats of `ft`; the styles of the line
+    /// numbers only if `numbers`.
+    ///
+    /// # Safety
+    /// `oo` and `ft` are valid.
+    unsafe fn new(oo: *mut options, ft: *mut format_tree, numbers: bool) -> Self {
+        let mut st = Self {
+            position: GRID_DEFAULT_CELL,
+            matched: GRID_DEFAULT_CELL,
+            current: GRID_DEFAULT_CELL,
+            mark: GRID_DEFAULT_CELL,
+            line: GRID_DEFAULT_CELL,
+            number: GRID_DEFAULT_CELL,
+            current_number: GRID_DEFAULT_CELL,
+        };
+        // SAFETY: as the caller says; each cell is valid for writes.
+        unsafe {
+            style_apply(&raw mut st.position, oo, c!("copy-mode-position-style"), ft);
+            style_apply(&raw mut st.matched, oo, c!("copy-mode-match-style"), ft);
+            style_apply(
+                &raw mut st.current,
+                oo,
+                c!("copy-mode-current-match-style"),
+                ft,
+            );
+            style_apply(&raw mut st.mark, oo, c!("copy-mode-mark-style"), ft);
+            style_apply(&raw mut st.line, oo, c!("copy-mode-current-line-style"), ft);
+            if numbers {
+                style_apply(
+                    &raw mut st.number,
+                    oo,
+                    c!("copy-mode-line-number-style"),
+                    ft,
+                );
+                style_apply(
+                    &raw mut st.current_number,
+                    oo,
+                    c!("copy-mode-current-line-number-style"),
+                    ft,
+                );
+            }
+        }
+        for gc in [
+            &mut st.position,
+            &mut st.matched,
+            &mut st.current,
+            &mut st.mark,
+            &mut st.line,
+        ] {
+            gc.flags |= grid_flag::NOPALETTE;
+        }
+        if numbers {
+            st.number.flags |= grid_flag::NOPALETTE;
+            st.current_number.flags |= grid_flag::NOPALETTE;
+        }
+        st
+    }
+}
+
+/// Take the colours of a style for a cell, swapped if `inv`.
+fn window_copy_style_colours(gc: &mut grid_cell, style: &grid_cell, inv: bool) {
+    gc.attr = style.attr;
+    if inv {
+        gc.fg = style.bg;
+        gc.bg = style.fg;
+    } else {
+        gc.fg = style.fg;
+        gc.bg = style.bg;
+    }
+}
+
+impl window_copy_mode_data {
+    /// Set the style of the cell fx,fy of the backing grid: the line of the cursor, the mark, a
+    /// match of the search and the match that the cursor is on. `emacs` is true with mode-keys
+    /// emacs.
+    fn update_style(
+        &self,
+        gd: &grid,
+        fx: u32,
+        fy: u32,
+        gc: &mut grid_cell,
+        st: &CopyStyles,
+        emacs: bool,
+    ) {
+        let mut inv = false;
+        let mut found = false;
+
+        let cy = gd.hsize - self.oy + self.cy;
         if fy == cy {
-            if (*clgc).fg != 8 {
-                (*gc).fg = (*clgc).fg;
+            if st.line.fg != 8 {
+                gc.fg = st.line.fg;
             }
-            if (*clgc).bg != 8 {
-                (*gc).bg = (*clgc).bg;
+            if st.line.bg != 8 {
+                gc.bg = st.line.bg;
             }
-            (*gc).attr |= (*clgc).attr;
+            gc.attr |= st.line.attr;
         }
 
-        if (*data).showmark != 0 && fy == (*data).my {
-            (*gc).attr = (*mkgc).attr;
-            if fx == (*data).mx {
-                inv = 1;
+        if self.showmark != 0 && fy == self.my {
+            if fx == self.mx {
+                inv = true;
             }
-            if inv != 0 {
-                (*gc).fg = (*mkgc).bg;
-                (*gc).bg = (*mkgc).fg;
-            } else {
-                (*gc).fg = (*mkgc).fg;
-                (*gc).bg = (*mkgc).bg;
-            }
+            window_copy_style_colours(gc, &st.mark, inv);
         }
 
-        if (*data).searchmark.is_none() {
+        if self.searchmark.is_none() {
             return;
         }
 
-        let gd = &*screen_grid((*data).backing);
-        let Some(current) = (*data).search_mark_at(gd, fx, fy) else {
+        let Some(current) = self.search_mark_at(gd, fx, fy) else {
             return;
         };
 
-        let mark = (*data).mark_at(current as usize) as u32;
+        let mark = u32::from(self.mark_at(current as usize));
         if mark == 0 {
             return;
         }
 
-        if let Some(mut cursor) = (*data).search_mark_at(gd, (*data).cx, cy) {
-            let keys = modekey::try_from(options_get_number_(
-                (*(*wp).window).options_ptr(),
-                "mode-keys",
-            ) as i32);
-            if cursor != 0 && keys == Ok(modekey::MODEKEY_EMACS) && (*data).searchdirection != 0 {
-                if (*data).mark_at(cursor as usize - 1) as u32 == mark {
+        if let Some(mut cursor) = self.search_mark_at(gd, self.cx, cy) {
+            if cursor != 0 && emacs && self.searchdirection != 0 {
+                if u32::from(self.mark_at(cursor as usize - 1)) == mark {
                     cursor -= 1;
-                    found = 1;
+                    found = true;
                 }
-            } else if (*data).mark_at(cursor as usize) as u32 == mark {
-                found = 1;
+            } else if u32::from(self.mark_at(cursor as usize)) == mark {
+                found = true;
             }
-            if found != 0 {
-                let (start, end) = (*data).match_start_end(gd, cursor);
+            if found {
+                let (start, end) = self.match_start_end(gd, cursor);
                 if current >= start && current <= end {
-                    (*gc).attr = (*cgc).attr;
-                    if inv != 0 {
-                        (*gc).fg = (*cgc).bg;
-                        (*gc).bg = (*cgc).fg;
-                    } else {
-                        (*gc).fg = (*cgc).fg;
-                        (*gc).bg = (*cgc).bg;
-                    }
+                    window_copy_style_colours(gc, &st.current, inv);
                     return;
                 }
             }
         }
 
-        (*gc).attr = (*mgc).attr;
-        if inv != 0 {
-            (*gc).fg = (*mgc).bg;
-            (*gc).bg = (*mgc).fg;
-        } else {
-            (*gc).fg = (*mgc).fg;
-            (*gc).bg = (*mgc).bg;
-        }
+        window_copy_style_colours(gc, &st.matched, inv);
     }
 }
 
-pub unsafe fn window_copy_write_one(
+/// How copy mode draws a cell of the grid, on a line that is `nx` columns wide.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum CellDraw {
+    /// The cell does not fit: a space, so no text of an old line stays.
+    Blank,
+    /// The padding of a wide character: a space, if the character before it did not move the
+    /// cursor past it.
+    Padding,
+    /// A tab: as many spaces as it is wide.
+    Tab(u8),
+    /// The cell.
+    Cell,
+}
+
+/// How to draw the cell `gc` that is at the column `fx` of a line that is `nx` columns wide.
+fn window_copy_cell_draw(gc: &grid_cell, fx: u32, nx: u32) -> CellDraw {
+    if fx + u32::from(gc.data.width) > nx {
+        CellDraw::Blank
+    } else if gc.flags.intersects(grid_flag::PADDING) {
+        CellDraw::Padding
+    } else if gc.flags.intersects(grid_flag::TAB) {
+        CellDraw::Tab(gc.data.width)
+    } else {
+        CellDraw::Cell
+    }
+}
+
+/// Is the option mode-keys of the window of the mode emacs?
+unsafe fn window_copy_emacs(wme: *mut window_mode_entry) -> bool {
+    unsafe {
+        let oo = (*(*(*wme).wp).window).options_ptr();
+        modekey::try_from(options_get_number_(oo, "mode-keys") as i32) == Ok(modekey::MODEKEY_EMACS)
+    }
+}
+
+/// Draw the line `fy` of the backing grid, `nx` columns of it, at the column `px` of the line `py`
+/// of the context.
+unsafe fn window_copy_write_one(
     wme: *mut window_mode_entry,
     ctx: *mut screen_write_ctx,
     px: u32,
     py: u32,
     fy: u32,
     nx: u32,
-    mgc: *const grid_cell,
-    cgc: *const grid_cell,
-    mkgc: *const grid_cell,
-    clgc: *const grid_cell,
+    st: &CopyStyles,
 ) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let gd: *mut grid = screen_grid((*data).backing);
-        let mut gc: grid_cell;
+        let gd = &*screen_grid((*data).backing);
+        let emacs = window_copy_emacs(wme);
 
         screen_write_cursormove(ctx, px as i32, py as i32, 0);
         for fx in 0..nx {
-            gc = grid_get_cell(&*gd, fx, fy);
-            if fx + gc.data.width as u32 <= nx {
-                window_copy_update_style(wme, fx, fy, &raw mut gc, mgc, cgc, mkgc, clgc);
-                if gc.flags.intersects(grid_flag::PADDING) {
+            let mut gc = grid_get_cell(gd, fx, fy);
+            let draw = window_copy_cell_draw(&gc, fx, nx);
+            if draw == CellDraw::Blank {
+                screen_write_putc(ctx, &GRID_DEFAULT_CELL, b' ');
+                continue;
+            }
+            (*data).update_style(gd, fx, fy, &mut gc, st, emacs);
+            match draw {
+                CellDraw::Blank => (),
+                CellDraw::Padding => {
                     // The padding cell is drawn as a space only if the character before it did
                     // not move the cursor past it.
-                    if (*(*ctx).s).cy == py && (*(*ctx).s).cx <= px + fx {
+                    let (cx, cy) = ((*(*ctx).s).cx, (*(*ctx).s).cy);
+                    if cy == py && cx <= px + fx {
                         gc.flags &= !grid_flag::PADDING;
                         screen_write_cursormove(ctx, (px + fx) as i32, py as i32, 0);
                         screen_write_putc(ctx, &raw const gc, b' ');
                     }
-                } else if gc.flags.intersects(grid_flag::TAB) {
-                    let width = gc.data.width;
+                }
+                CellDraw::Tab(width) => {
                     gc.flags &= !grid_flag::TAB;
                     for _ in 0..width {
                         screen_write_putc(ctx, &raw const gc, b' ');
                     }
-                } else {
-                    screen_write_cell(ctx, &raw mut gc);
                 }
-            } else {
-                // A character that does not fit is a space, so no text of an old line stays.
-                screen_write_putc(ctx, &GRID_DEFAULT_CELL, b' ');
+                CellDraw::Cell => screen_write_cell(ctx, &raw mut gc),
             }
         }
     }
 }
 
-/// The mode of the line numbers, off if they are turned off for this copy mode.
-unsafe fn window_copy_line_number_mode(wme: *mut window_mode_entry) -> window_copy_line_numbers {
-    use window_copy_line_numbers::*;
+impl window_copy_line_numbers {
+    /// The mode of the line numbers for the state of the data (0: off, 1: as the option says, 2:
+    /// on even if the option is off) and the value of the option copy-mode-line-numbers.
+    fn of_state(state: i32, option: i64) -> Self {
+        use window_copy_line_numbers::*;
 
-    unsafe {
-        let wp: *mut window_pane = (*wme).wp;
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*wp).window).options_ptr();
-
-        if (*data).line_numbers == 0 {
+        if state == 0 {
             return WINDOW_COPY_LINE_NUMBERS_OFF;
         }
-        let mode = match options_get_number_(oo, "copy-mode-line-numbers") {
+        let mode = match option {
             1 => WINDOW_COPY_LINE_NUMBERS_DEFAULT,
             2 => WINDOW_COPY_LINE_NUMBERS_ABSOLUTE,
             3 => WINDOW_COPY_LINE_NUMBERS_RELATIVE,
             4 => WINDOW_COPY_LINE_NUMBERS_HYBRID,
             _ => WINDOW_COPY_LINE_NUMBERS_OFF,
         };
-        if (*data).line_numbers == 2 && mode == WINDOW_COPY_LINE_NUMBERS_OFF {
+        if state == 2 && mode == WINDOW_COPY_LINE_NUMBERS_OFF {
             return WINDOW_COPY_LINE_NUMBERS_DEFAULT;
         }
         mode
     }
-}
 
-/// Do the line numbers start at the first line of history?
-unsafe fn window_copy_line_number_is_absolute(wme: *mut window_mode_entry) -> bool {
-    use window_copy_line_numbers::*;
+    /// Do the line numbers start at the first line of history?
+    fn is_absolute(self) -> bool {
+        use window_copy_line_numbers::*;
 
-    unsafe {
         matches!(
-            window_copy_line_number_mode(wme),
+            self,
             WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
                 | WINDOW_COPY_LINE_NUMBERS_RELATIVE
                 | WINDOW_COPY_LINE_NUMBERS_HYBRID
         )
     }
+
+    fn is_active(self) -> bool {
+        self != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_OFF
+    }
+
+    /// Width of the line numbers and the space after them for a backing grid with `hsize` lines
+    /// of history and `sy` lines on the screen, 0 if there are none.
+    fn width(self, hsize: u32, sy: u32) -> u32 {
+        if !self.is_active() {
+            return 0;
+        }
+
+        let mut lines = hsize.saturating_add(sy).saturating_add(1);
+        let mut digits = 1;
+        while lines >= 10 {
+            lines /= 10;
+            digits += 1;
+        }
+        digits.max(3) + 1
+    }
+
+    /// The number that line `py` of the screen shows. `cy` is the line of the cursor, `oy` the
+    /// offset of the view and `hsize` the lines of history.
+    fn number(self, py: u32, cy: u32, oy: u32, hsize: u32) -> u32 {
+        use window_copy_line_numbers::*;
+
+        let current = py == cy;
+        let absolute = hsize - oy + py + 1;
+        if self == WINDOW_COPY_LINE_NUMBERS_DEFAULT {
+            py.abs_diff(oy)
+        } else if self == WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
+            || (self == WINDOW_COPY_LINE_NUMBERS_HYBRID && current)
+        {
+            absolute
+        } else {
+            py.abs_diff(cy)
+        }
+    }
+}
+
+/// The mode of the line numbers, off if they are turned off for this copy mode.
+unsafe fn window_copy_line_number_mode(wme: *mut window_mode_entry) -> window_copy_line_numbers {
+    unsafe {
+        let wp: *mut window_pane = (*wme).wp;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let oo: *mut options = (*(*wp).window).options_ptr();
+
+        window_copy_line_numbers::of_state(
+            (*data).line_numbers,
+            options_get_number_(oo, "copy-mode-line-numbers"),
+        )
+    }
+}
+
+/// Do the line numbers start at the first line of history?
+unsafe fn window_copy_line_number_is_absolute(wme: *mut window_mode_entry) -> bool {
+    unsafe { window_copy_line_number_mode(wme).is_absolute() }
 }
 
 unsafe fn window_copy_line_numbers_active(wme: *mut window_mode_entry) -> bool {
-    unsafe {
-        window_copy_line_number_mode(wme) != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_OFF
-    }
+    unsafe { window_copy_line_number_mode(wme).is_active() }
 }
 
 /// Does copy mode style the line with the cursor?
@@ -6476,20 +6627,21 @@ unsafe fn window_copy_cursor_line_active(wme: *mut window_mode_entry) -> bool {
 unsafe fn window_copy_line_number_width(wme: *mut window_mode_entry) -> u32 {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let gd = &*screen_grid((*data).backing);
 
-        if !window_copy_line_numbers_active(wme) {
-            return 0;
-        }
+        window_copy_line_number_mode(wme).width(gd.hsize, gd.sy)
+    }
+}
 
-        let mut lines = screen_hsize((*data).backing)
-            .saturating_add(screen_size_y((*data).backing))
-            .saturating_add(1);
-        let mut digits = 1;
-        while lines >= 10 {
-            lines /= 10;
-            digits += 1;
-        }
-        digits.max(3) + 1
+/// The columns of the text on a screen that is `sx` wide, with line numbers that are `width` wide
+/// (0: there are none).
+fn window_copy_content_sx(width: u32, sx: u32) -> u32 {
+    if width >= sx {
+        1
+    } else if width != 0 {
+        sx - width
+    } else {
+        sx
     }
 }
 
@@ -6581,69 +6733,27 @@ pub unsafe fn window_copy_write_line(
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = &raw mut (*data).screen;
         let oo: *mut options = (*(*wp).window).options_ptr();
-        let mut gc: grid_cell = zeroed();
-        let mut mgc: grid_cell = zeroed();
-        let mut cgc: grid_cell = zeroed();
-        let mut mkgc: grid_cell = zeroed();
-        let mut clgc: grid_cell = zeroed();
-        let mut ln_gc: grid_cell = zeroed();
-        let mut cur_ln_gc: grid_cell = zeroed();
         let sx = screen_size_x(s);
         let hsize = screen_hsize((*data).backing);
 
-        let width = window_copy_line_number_width(wme);
-        let content_sx = if width >= sx {
-            1
-        } else if width != 0 {
-            sx - width
-        } else {
-            sx
-        };
+        let mode = window_copy_line_number_mode(wme);
+        let width = mode.width(hsize, screen_size_y((*data).backing));
+        let content_sx = window_copy_content_sx(width, sx);
 
         let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
+        let st = CopyStyles::new(oo, ft, width != 0);
 
-        style_apply(&raw mut gc, oo, c!("copy-mode-position-style"), ft);
-        gc.flags |= grid_flag::NOPALETTE;
-        style_apply(&raw mut mgc, oo, c!("copy-mode-match-style"), ft);
-        mgc.flags |= grid_flag::NOPALETTE;
-        style_apply(&raw mut cgc, oo, c!("copy-mode-current-match-style"), ft);
-        cgc.flags |= grid_flag::NOPALETTE;
-        style_apply(&raw mut mkgc, oo, c!("copy-mode-mark-style"), ft);
-        mkgc.flags |= grid_flag::NOPALETTE;
-        style_apply(&raw mut clgc, oo, c!("copy-mode-current-line-style"), ft);
-        clgc.flags |= grid_flag::NOPALETTE;
         if width != 0 {
-            use window_copy_line_numbers::*;
-
-            style_apply(&raw mut ln_gc, oo, c!("copy-mode-line-number-style"), ft);
-            ln_gc.flags |= grid_flag::NOPALETTE;
-            style_apply(
-                &raw mut cur_ln_gc,
-                oo,
-                c!("copy-mode-current-line-number-style"),
-                ft,
-            );
-            cur_ln_gc.flags |= grid_flag::NOPALETTE;
             let current = py == (*data).cy;
-            let absolute = hsize - (*data).oy + py + 1;
-            let mode = window_copy_line_number_mode(wme);
-            let line_number = if mode == WINDOW_COPY_LINE_NUMBERS_DEFAULT {
-                py.abs_diff((*data).oy)
-            } else if mode == WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
-                || (mode == WINDOW_COPY_LINE_NUMBERS_HYBRID && current)
-            {
-                absolute
-            } else {
-                py.abs_diff((*data).cy)
-            };
+            let line_number = mode.number(py, (*data).cy, (*data).oy, hsize);
             screen_write_cursormove(ctx, 0, py as i32, 0);
             screen_write_nputs!(
                 ctx,
                 width as isize,
                 if current {
-                    &raw const cur_ln_gc
+                    &raw const st.current_number
                 } else {
-                    &raw const ln_gc
+                    &raw const st.number
                 },
                 "{:>1$} ",
                 line_number,
@@ -6658,10 +6768,7 @@ pub unsafe fn window_copy_write_line(
             py,
             hsize - (*data).oy + py,
             content_sx,
-            &raw mut mgc,
-            &raw mut cgc,
-            &raw mut mkgc,
-            &raw mut clgc,
+            &st,
         );
 
         if py == 0 && (*s).rupper < (*s).rlower && !(*data).hide_position {
@@ -6672,7 +6779,7 @@ pub unsafe fn window_copy_write_line(
                     screen_write_cursormove(ctx, width as i32, 0, 0);
                     format_draw(
                         ctx,
-                        &raw const gc,
+                        &raw const st.position,
                         content_sx,
                         cstr_to_str(expanded).as_bytes(),
                         null_mut(),
@@ -6711,24 +6818,67 @@ pub unsafe fn window_copy_write_lines(
     }
 }
 
+/// The first line and the number of lines to draw again when the cursor goes from the line `old_y`
+/// to the line `new_y` of the screen, with a selection of the kind `sel` on a screen of `sy` lines
+/// that the view moved by `oy` lines.
+fn window_copy_redraw_selection_lines(
+    old_y: u32,
+    new_y: u32,
+    sel: selflag,
+    sy: u32,
+    oy: u32,
+) -> (u32, u32) {
+    let (start, mut end) = if old_y <= new_y {
+        (old_y, new_y)
+    } else {
+        (new_y, old_y)
+    };
+
+    // In word selection mode the first word on the line below the cursor might be selected, so
+    // add this line to the redraw area.
+    if sel == selflag::SEL_WORD && end < sy + oy - 1 {
+        end += 1;
+    } // Last grid line in data coordinates.
+    (start, end - start + 1)
+}
+
 pub unsafe fn window_copy_redraw_selection(wme: *mut window_mode_entry, old_y: u32) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let gd: *mut grid = screen_grid((*data).backing);
+        let gd = &*screen_grid((*data).backing);
 
-        let new_y = (*data).cy;
-        let (start, mut end) = if old_y <= new_y {
-            (old_y, new_y)
-        } else {
-            (new_y, old_y)
-        };
+        let (start, n) = window_copy_redraw_selection_lines(
+            old_y,
+            (*data).cy,
+            (*data).selflag,
+            gd.sy,
+            (*data).oy,
+        );
+        window_copy_redraw_lines(wme, start, n);
+    }
+}
 
-        // In word selection mode the first word on the line below the cursor
-        // might be selected, so add this line to the redraw area.
-        if (*data).selflag == selflag::SEL_WORD && end < (*gd).sy + (*data).oy - 1 {
-            end += 1;
-        } // Last grid line in data coordinates.
-        window_copy_redraw_lines(wme, start, end - start + 1);
+/// Write the lines `py` to `py + ny` of the screen of the mode to a context, and put the cursor of
+/// the context where the cursor of the mode is.
+unsafe fn window_copy_write_lines_and_cursor(
+    wme: *mut window_mode_entry,
+    ctx: *mut screen_write_ctx,
+    py: u32,
+    ny: u32,
+) {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        for i in py..(py + ny) {
+            window_copy_write_line(wme, ctx, i);
+        }
+        screen_write_cursormove(
+            ctx,
+            window_copy_cursor_offset(wme, (*data).cx, screen_size_x(&raw mut (*data).screen))
+                as i32,
+            (*data).cy as i32,
+            0,
+        );
     }
 }
 
@@ -6736,20 +6886,11 @@ pub unsafe fn window_copy_redraw_lines(wme: *mut window_mode_entry, py: u32, ny:
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
         let mut ctx: screen_write_ctx = zeroed();
 
         if window_copy_line_number_width(wme) != 0 {
             screen_write_start(&raw mut ctx, &raw mut (*data).screen);
-            for i in py..(py + ny) {
-                window_copy_write_line(wme, &raw mut ctx, i);
-            }
-            screen_write_cursormove(
-                &raw mut ctx,
-                window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
-                (*data).cy as i32,
-                0,
-            );
+            window_copy_write_lines_and_cursor(wme, &raw mut ctx, py, ny);
             screen_write_stop(&raw mut ctx);
             (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
             return;
@@ -6761,15 +6902,7 @@ pub unsafe fn window_copy_redraw_lines(wme: *mut window_mode_entry, py: u32, ny:
         } else {
             screen_write_start_pane(&raw mut ctx, wp, null_mut());
         }
-        for i in py..(py + ny) {
-            window_copy_write_line(wme, &raw mut ctx, i);
-        }
-        screen_write_cursormove(
-            &raw mut ctx,
-            window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
-            (*data).cy as i32,
-            0,
-        );
+        window_copy_write_lines_and_cursor(wme, &raw mut ctx, py, ny);
         screen_write_stop(&raw mut ctx);
 
         window_pane_scrollbar_redraw(wp);
@@ -6796,74 +6929,118 @@ unsafe fn window_copy_style_changed(wme: NonNull<window_mode_entry>) {
     }
 }
 
-pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, mut cx: u32, cy: u32) {
-    unsafe {
-        let wp: *mut window_pane = (*wme).wp;
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
-        let mut ctx: screen_write_ctx = zeroed();
+/// A step of what to draw again after the cursor moved.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum CursorRedraw {
+    /// All the lines.
+    Screen,
+    /// The line `y` of the screen.
+    Line(u32),
+    /// No line: only the cursor of the pane moves.
+    CursorOnly,
+}
 
-        // Allow rectangle selection to extend past end of current line to behave the same as vi
-        // with virtualedit=block set: the cursor is not limited to the line then.
-        if !(*data).rectflag && cy < screen_size_y(s) {
-            let py = (screen_hsize((*data).backing) + cy).wrapping_sub((*data).oy);
+/// What to draw again after the cursor moved from `old_cx`,`old_cy` to `cx`,`cy` on a screen that
+/// is `sx` wide. `numbers` is the width of the line numbers (0: there are none), `selecting` says
+/// that there is a selection, and `cursor_line` that the line of the cursor has a style.
+fn window_copy_cursor_redraw(
+    numbers: u32,
+    selecting: bool,
+    cursor_line: bool,
+    old: (u32, u32),
+    new: (u32, u32),
+    sx: u32,
+) -> [Option<CursorRedraw>; 2] {
+    let ((old_cx, old_cy), (cx, cy)) = (old, new);
+
+    if numbers != 0 {
+        if selecting || old_cy != cy {
+            return [Some(CursorRedraw::Screen), None];
+        }
+        let content_sx = window_copy_content_sx(numbers, sx);
+        if old_cx >= content_sx || cx >= content_sx {
+            return [Some(CursorRedraw::Screen), None];
+        }
+        return [Some(CursorRedraw::CursorOnly), None];
+    }
+    if old_cy != cy && cursor_line {
+        return [
+            Some(CursorRedraw::Line(old_cy)),
+            Some(CursorRedraw::Line(cy)),
+        ];
+    }
+    let first = (old_cx == sx).then_some(CursorRedraw::Line(old_cy));
+    if cx == sx {
+        // The first one is the old line, if there is one; it is the only line then.
+        if first.is_none() {
+            return [Some(CursorRedraw::Line(cy)), None];
+        }
+        return [first, Some(CursorRedraw::Line(cy))];
+    }
+    [first, Some(CursorRedraw::CursorOnly)]
+}
+
+impl window_copy_mode_data {
+    /// Put the cursor at cx,cy. The column is cut to the line, unless a rectangle selection is on:
+    /// it may go past the end of the line then, as in vi with virtualedit=block set. `vi` is true
+    /// with mode-keys vi. It gives the old position of the cursor.
+    fn set_cursor(&mut self, gd: &grid, vi: bool, mut cx: u32, cy: u32) -> (u32, u32) {
+        if !self.rectflag && cy < self.screen.grid().sy {
+            let py = (gd.hsize + cy).wrapping_sub(self.oy);
             // C 3.7 still sets allow_onemore from "a rectangle with a selection" here, which is
             // never true: the rectangle case is excluded above.
-            let maxx = window_copy_cursor_limit(wme, py, false);
+            let maxx = window_copy_line_limit(gd, py, !vi);
             if cx > maxx {
                 cx = maxx;
             }
         }
 
-        let old_cx = (*data).cx;
-        let old_cy = (*data).cy;
-        (*data).cx = cx;
-        (*data).cy = cy;
-        if window_copy_line_numbers_active(wme) {
-            let width = window_copy_line_number_width(wme);
+        let old = (self.cx, self.cy);
+        self.cx = cx;
+        self.cy = cy;
+        old
+    }
+}
 
-            if (*s).sel.is_some() || (*data).lineflag != line_sel::LINE_SEL_NONE || old_cy != cy {
-                window_copy_redraw_screen(wme);
-                return;
+/// Put the cursor of the pane at the cursor of the mode, with no other change.
+unsafe fn window_copy_move_pane_cursor(wme: *mut window_mode_entry) {
+    unsafe {
+        let wp: *mut window_pane = (*wme).wp;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let mut ctx: screen_write_ctx = zeroed();
+
+        screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        screen_write_cursormove(
+            &raw mut ctx,
+            window_copy_cursor_offset(wme, (*data).cx, screen_size_x(&raw mut (*data).screen))
+                as i32,
+            (*data).cy as i32,
+            0,
+        );
+        screen_write_stop(&raw mut ctx);
+    }
+}
+
+pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, cx: u32, cy: u32) {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let gd = &*screen_grid((*data).backing);
+
+        let old = (*data).set_cursor(gd, window_copy_vi(wme), cx, cy);
+        let steps = window_copy_cursor_redraw(
+            window_copy_line_number_width(wme),
+            (*data).selection_active(),
+            window_copy_cursor_line_active(wme),
+            old,
+            ((*data).cx, (*data).cy),
+            screen_size_x(&raw mut (*data).screen),
+        );
+        for step in steps.into_iter().flatten() {
+            match step {
+                CursorRedraw::Screen => window_copy_redraw_screen(wme),
+                CursorRedraw::Line(y) => window_copy_redraw_lines(wme, y, 1),
+                CursorRedraw::CursorOnly => window_copy_move_pane_cursor(wme),
             }
-            let content_sx = if width >= screen_size_x(s) {
-                1
-            } else {
-                screen_size_x(s) - width
-            };
-            if old_cx >= content_sx || cx >= content_sx {
-                window_copy_redraw_screen(wme);
-                return;
-            }
-            screen_write_start_pane(&raw mut ctx, wp, null_mut());
-            screen_write_cursormove(
-                &raw mut ctx,
-                window_copy_cursor_offset(wme, cx, screen_size_x(s)) as i32,
-                cy as i32,
-                0,
-            );
-            screen_write_stop(&raw mut ctx);
-            return;
-        }
-        if old_cy != (*data).cy && window_copy_cursor_line_active(wme) {
-            window_copy_redraw_lines(wme, old_cy, 1);
-            window_copy_redraw_lines(wme, (*data).cy, 1);
-            return;
-        }
-        if old_cx == screen_size_x(s) {
-            window_copy_redraw_lines(wme, old_cy, 1);
-        }
-        if (*data).cx == screen_size_x(s) {
-            window_copy_redraw_lines(wme, (*data).cy, 1);
-        } else {
-            screen_write_start_pane(&raw mut ctx, wp, null_mut());
-            screen_write_cursormove(
-                &raw mut ctx,
-                window_copy_cursor_offset(wme, (*data).cx, screen_size_x(s)) as i32,
-                (*data).cy as i32,
-                0,
-            );
-            screen_write_stop(&raw mut ctx);
         }
     }
 }
@@ -8857,5 +9034,223 @@ mod tests {
         // The text is a C string.
         assert_eq!(screen_write_valid_text(b"ab\0cd"), "ab");
         assert_eq!(screen_write_valid_text(b"a\tb"), "a\tb");
+    }
+
+    #[test]
+    fn the_mode_of_the_line_numbers_follows_the_state_and_the_option() {
+        use window_copy_line_numbers::*;
+
+        let off = WINDOW_COPY_LINE_NUMBERS_OFF;
+        let default = WINDOW_COPY_LINE_NUMBERS_DEFAULT;
+        // The state 0 is off, whatever the option says.
+        assert!(window_copy_line_numbers::of_state(0, 3) == off);
+        assert!(window_copy_line_numbers::of_state(1, 0) == off);
+        assert!(window_copy_line_numbers::of_state(1, 1) == default);
+        assert!(window_copy_line_numbers::of_state(1, 2) == WINDOW_COPY_LINE_NUMBERS_ABSOLUTE);
+        assert!(window_copy_line_numbers::of_state(1, 3) == WINDOW_COPY_LINE_NUMBERS_RELATIVE);
+        assert!(window_copy_line_numbers::of_state(1, 4) == WINDOW_COPY_LINE_NUMBERS_HYBRID);
+        assert!(window_copy_line_numbers::of_state(1, 9) == off);
+        // The state 2 turns them on with the default numbering if the option is off.
+        assert!(window_copy_line_numbers::of_state(2, 0) == default);
+        assert!(window_copy_line_numbers::of_state(2, 3) == WINDOW_COPY_LINE_NUMBERS_RELATIVE);
+        assert!(!off.is_active() && default.is_active());
+        assert!(!default.is_absolute() && !off.is_absolute());
+        assert!(WINDOW_COPY_LINE_NUMBERS_ABSOLUTE.is_absolute());
+        assert!(WINDOW_COPY_LINE_NUMBERS_RELATIVE.is_absolute());
+        assert!(WINDOW_COPY_LINE_NUMBERS_HYBRID.is_absolute());
+    }
+
+    #[test]
+    fn the_line_numbers_are_as_wide_as_the_biggest_number_and_a_space() {
+        use window_copy_line_numbers::*;
+
+        assert_eq!(WINDOW_COPY_LINE_NUMBERS_OFF.width(100, 24), 0);
+        // At least 3 digits.
+        assert_eq!(WINDOW_COPY_LINE_NUMBERS_DEFAULT.width(0, 24), 4);
+        assert_eq!(WINDOW_COPY_LINE_NUMBERS_DEFAULT.width(975, 24), 5);
+        assert_eq!(WINDOW_COPY_LINE_NUMBERS_ABSOLUTE.width(9998, 1), 6);
+        assert_eq!(WINDOW_COPY_LINE_NUMBERS_ABSOLUTE.width(u32::MAX, 24), 11);
+        assert_eq!(window_copy_content_sx(0, 80), 80);
+        assert_eq!(window_copy_content_sx(4, 80), 76);
+        assert_eq!(window_copy_content_sx(80, 80), 1);
+        assert_eq!(window_copy_content_sx(90, 80), 1);
+    }
+
+    #[test]
+    fn a_line_number_is_the_distance_or_the_line() {
+        use window_copy_line_numbers::*;
+
+        // The cursor is on the line 5 of the screen, the view is 10 lines up, 100 lines of history.
+        let (cy, oy, hsize) = (5, 10, 100);
+        assert_eq!(
+            WINDOW_COPY_LINE_NUMBERS_ABSOLUTE.number(3, cy, oy, hsize),
+            94
+        );
+        assert_eq!(
+            WINDOW_COPY_LINE_NUMBERS_RELATIVE.number(3, cy, oy, hsize),
+            2
+        );
+        assert_eq!(
+            WINDOW_COPY_LINE_NUMBERS_RELATIVE.number(5, cy, oy, hsize),
+            0
+        );
+        // Hybrid: the line of the cursor has its line number, the others the distance.
+        assert_eq!(WINDOW_COPY_LINE_NUMBERS_HYBRID.number(5, cy, oy, hsize), 96);
+        assert_eq!(WINDOW_COPY_LINE_NUMBERS_HYBRID.number(8, cy, oy, hsize), 3);
+        // The default numbering counts from the view.
+        assert_eq!(WINDOW_COPY_LINE_NUMBERS_DEFAULT.number(3, cy, oy, hsize), 7);
+    }
+
+    #[test]
+    fn a_cell_is_drawn_blank_padded_as_a_tab_or_as_it_is() {
+        let mut gc = GRID_DEFAULT_CELL;
+        gc.data.width = 1;
+        assert_eq!(window_copy_cell_draw(&gc, 9, 10), CellDraw::Cell);
+        gc.data.width = 2;
+        assert_eq!(window_copy_cell_draw(&gc, 8, 10), CellDraw::Cell);
+        // A wide character that does not fit is blank.
+        assert_eq!(window_copy_cell_draw(&gc, 9, 10), CellDraw::Blank);
+        gc.data.width = 0;
+        gc.flags = grid_flag::PADDING;
+        assert_eq!(window_copy_cell_draw(&gc, 9, 10), CellDraw::Padding);
+        gc.data.width = 4;
+        gc.flags = grid_flag::TAB;
+        assert_eq!(window_copy_cell_draw(&gc, 6, 10), CellDraw::Tab(4));
+        assert_eq!(window_copy_cell_draw(&gc, 7, 10), CellDraw::Blank);
+    }
+
+    /// The styles of the tests: each one has colours of its own, and the line of the cursor has
+    /// colours that are not the default ones (8).
+    fn test_styles() -> CopyStyles {
+        let style = |fg, bg, attr| {
+            let mut gc = GRID_DEFAULT_CELL;
+            (gc.fg, gc.bg, gc.attr) = (fg, bg, attr);
+            gc
+        };
+        let none = grid_attr::empty();
+        CopyStyles {
+            position: style(1, 1, none),
+            matched: style(3, 4, grid_attr::GRID_ATTR_BRIGHT),
+            current: style(5, 6, grid_attr::GRID_ATTR_ITALICS),
+            mark: style(7, 8, grid_attr::GRID_ATTR_UNDERSCORE),
+            line: style(9, 10, none),
+            number: style(1, 1, none),
+            current_number: style(1, 1, none),
+        }
+    }
+
+    #[test]
+    fn the_style_of_a_cell_follows_the_line_the_mark_and_the_matches() {
+        let gd = text_grid(10, &[b"ab ab"]);
+        let sgd = text_grid(2, &[b"ab"]);
+        let st = test_styles();
+        let mut d = marked_data(&gd, &sgd);
+        let style_of = |d: &window_copy_mode_data, fx: u32, emacs: bool| {
+            let mut gc = GRID_DEFAULT_CELL;
+            d.update_style(&gd, fx, 0, &mut gc, &st, emacs);
+            (gc.fg, gc.bg, gc.attr.bits())
+        };
+        let (line, matched, current) = ((9, 10), (3, 4), (5, 6));
+        let none = grid_attr::empty().bits();
+        let (italics, bright, underscore) = (
+            grid_attr::GRID_ATTR_ITALICS.bits(),
+            grid_attr::GRID_ATTR_BRIGHT.bits(),
+            grid_attr::GRID_ATTR_UNDERSCORE.bits(),
+        );
+        // The line of the cursor, and a cell that is not in a match.
+        d.cx = 3;
+        assert_eq!(style_of(&d, 2, false), (line.0, line.1, none));
+        // The match that has the cursor, and another match.
+        assert_eq!(style_of(&d, 3, false), (current.0, current.1, italics));
+        assert_eq!(style_of(&d, 0, false), (matched.0, matched.1, bright));
+        // After a search down with emacs keys the cursor is just after the match: that one has the
+        // current style. With the cursor on its first cell it is not the current one.
+        d.searchdirection = 1;
+        assert_eq!(style_of(&d, 3, true).0, matched.0);
+        d.cx = 5;
+        assert_eq!(style_of(&d, 3, true).0, current.0);
+        assert_eq!(style_of(&d, 3, false).0, matched.0);
+        // No marks: the line only.
+        d.searchmark = None;
+        assert_eq!(style_of(&d, 3, false), (line.0, line.1, none));
+        // The mark: its colours, swapped on the cell of the mark.
+        d.showmark = 1;
+        d.my = 0;
+        d.mx = 1;
+        assert_eq!(style_of(&d, 0, false), (7, 8, underscore));
+        assert_eq!(style_of(&d, 1, false), (8, 7, underscore));
+    }
+
+    #[test]
+    fn the_lines_to_draw_again_for_a_selection_include_the_line_under_a_word() {
+        let (c, w) = (selflag::SEL_CHAR, selflag::SEL_WORD);
+        assert_eq!(window_copy_redraw_selection_lines(2, 5, c, 24, 0), (2, 4));
+        assert_eq!(window_copy_redraw_selection_lines(5, 2, c, 24, 0), (2, 4));
+        assert_eq!(window_copy_redraw_selection_lines(4, 4, c, 24, 0), (4, 1));
+        // A selection by words: the line below the cursor too, unless it is the last one.
+        assert_eq!(window_copy_redraw_selection_lines(2, 5, w, 24, 0), (2, 5));
+        assert_eq!(window_copy_redraw_selection_lines(2, 22, w, 24, 0), (2, 22));
+        assert_eq!(window_copy_redraw_selection_lines(2, 23, w, 24, 0), (2, 22));
+        assert_eq!(window_copy_redraw_selection_lines(2, 23, w, 24, 3), (2, 23));
+    }
+
+    #[test]
+    fn what_to_draw_again_after_the_cursor_moves() {
+        use CursorRedraw::*;
+
+        let plan = |numbers, selecting, cursor_line, old, new| {
+            window_copy_cursor_redraw(numbers, selecting, cursor_line, old, new, 80)
+        };
+        // With line numbers: the cursor only, if it stays on its line and in the text.
+        assert_eq!(
+            plan(4, false, false, (2, 3), (5, 3)),
+            [Some(CursorOnly), None]
+        );
+        assert_eq!(plan(4, true, false, (2, 3), (5, 3)), [Some(Screen), None]);
+        assert_eq!(plan(4, false, false, (2, 3), (2, 4)), [Some(Screen), None]);
+        assert_eq!(plan(4, false, false, (2, 3), (76, 3)), [Some(Screen), None]);
+        assert_eq!(plan(4, false, false, (76, 3), (2, 3)), [Some(Screen), None]);
+        // With no line numbers: the lines with a style for the cursor line.
+        assert_eq!(
+            plan(0, false, true, (2, 3), (2, 4)),
+            [Some(Line(3)), Some(Line(4))]
+        );
+        assert_eq!(
+            plan(0, false, false, (2, 3), (2, 4)),
+            [None, Some(CursorOnly)]
+        );
+        // The extra column after the end of the line is a column of the line.
+        assert_eq!(
+            plan(0, false, false, (80, 3), (2, 3)),
+            [Some(Line(3)), Some(CursorOnly)]
+        );
+        assert_eq!(
+            plan(0, false, false, (2, 3), (80, 4)),
+            [Some(Line(4)), None]
+        );
+        assert_eq!(
+            plan(0, false, false, (80, 3), (80, 4)),
+            [Some(Line(3)), Some(Line(4))]
+        );
+    }
+
+    #[test]
+    fn the_cursor_is_cut_to_the_line_unless_a_rectangle_is_selected() {
+        let gd = text_grid(10, &[b"abc", b"de"]);
+        let mut d = copy_data(&gd);
+        d.cx = 1;
+        d.cy = 1;
+        // With vi keys the cursor stays on the last character, with emacs keys it may be after it.
+        assert_eq!(d.set_cursor(&gd, true, 9, 0), (1, 1));
+        assert_eq!((d.cx, d.cy), (2, 0));
+        d.set_cursor(&gd, false, 9, 0);
+        assert_eq!((d.cx, d.cy), (3, 0));
+        // A line that is not on the screen is not cut.
+        d.set_cursor(&gd, true, 9, 5);
+        assert_eq!((d.cx, d.cy), (9, 5));
+        // A rectangle may go past the end of the line.
+        d.rectflag = true;
+        d.set_cursor(&gd, true, 9, 0);
+        assert_eq!((d.cx, d.cy), (9, 0));
     }
 }
