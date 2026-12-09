@@ -19,8 +19,7 @@ use std::ops::Bound;
 use crate::client_fields::{self, ClientText};
 use crate::libc::{
     FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, getuid, host_name,
-    ispunct, local_time, localtime_r, memcpy, strchr, strcmp, strftime, strftime_bytes,
-    strtod_prefix, tm, user_name,
+    ispunct, local_time, memcpy, strcmp, strftime_bytes, strtod_prefix, tm, user_name,
 };
 use crate::options_::*;
 use crate::*;
@@ -406,73 +405,37 @@ impl FormatModifier {
 }
 
 /// Single-character uppercase aliases.
-static FORMAT_UPPER: [SyncCharPtr; 26] = const {
+static FORMAT_UPPER: [Option<&str>; 26] = const {
     const fn idx(c: char) -> usize {
         (c as u8 - b'A') as usize
     }
-    let mut tmp = [SyncCharPtr::null(); 26];
+    let mut tmp = [None; 26];
 
-    tmp[idx('D')] = SyncCharPtr::new(c"pane_id");
-    tmp[idx('F')] = SyncCharPtr::new(c"window_flags");
-    tmp[idx('H')] = SyncCharPtr::new(c"host");
-    tmp[idx('I')] = SyncCharPtr::new(c"window_index");
-    tmp[idx('P')] = SyncCharPtr::new(c"pane_index");
-    tmp[idx('S')] = SyncCharPtr::new(c"session_name");
-    tmp[idx('T')] = SyncCharPtr::new(c"pane_title");
-    tmp[idx('W')] = SyncCharPtr::new(c"window_name");
+    tmp[idx('D')] = Some("pane_id");
+    tmp[idx('F')] = Some("window_flags");
+    tmp[idx('H')] = Some("host");
+    tmp[idx('I')] = Some("window_index");
+    tmp[idx('P')] = Some("pane_index");
+    tmp[idx('S')] = Some("session_name");
+    tmp[idx('T')] = Some("pane_title");
+    tmp[idx('W')] = Some("window_name");
 
     tmp
 };
 
 /// Single-character lowercase aliases.
-static FORMAT_LOWER: [SyncCharPtr; 26] = const {
+static FORMAT_LOWER: [Option<&str>; 26] = const {
     const fn idx(c: char) -> usize {
         (c as u8 - b'a') as usize
     }
-    let mut tmp = [SyncCharPtr::null(); 26];
-    tmp[idx('h')] = SyncCharPtr::new(c"host_short");
+    let mut tmp = [None; 26];
+    tmp[idx('h')] = Some("host_short");
     tmp
 };
 
 /// Is logging enabled?
 pub fn format_logging(ft: &format_tree) -> bool {
     log_get_level() != 0 || ft.flags.intersects(format_flags::FORMAT_VERBOSE)
-}
-
-macro_rules! format_log1 {
-   ($es:expr, $from:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        format_log1_($es, $from, format_args!($fmt $(, $args)*))
-    };
-}
-
-/// Log a message if verbose.
-pub unsafe fn format_log1_(
-    es: *mut format_expand_state,
-    from: *const u8,
-    args: std::fmt::Arguments,
-) {
-    unsafe {
-        let ft = (*es).ft;
-
-        if !format_logging(ft) {
-            return;
-        }
-
-        let s = args.to_string();
-
-        log_debug!("{}: {}", _s(from), s);
-        if let Some(item) = ft.item
-            && ft.flags.intersects(format_flags::FORMAT_VERBOSE)
-        {
-            cmdq_print_id!(
-                item,
-                "#{1:0$}{2}",
-                (*es).loop_ as usize,
-                _s(c"          ".as_ptr()),
-                s
-            );
-        }
-    }
 }
 
 macro_rules! format_log {
@@ -616,7 +579,7 @@ pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut
         );
         next.flags &= !format_expand_flags::FORMAT_EXPAND_TIME;
 
-        let expanded = format_expand1(&mut next, cmd);
+        let expanded = format_expand1_c(&mut next, cmd);
 
         let force = if (*fj).expanded.is_null() || strcmp(expanded, (*fj).expanded) != 0 {
             free((*fj).expanded.cast());
@@ -664,7 +627,7 @@ pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut
             return xstrdup_(c"").as_ptr();
         }
 
-        format_expand1(&mut next, (*fj).out)
+        format_expand1_c(&mut next, (*fj).out)
     }
 }
 
@@ -4092,23 +4055,6 @@ pub fn format_skip_bytes(s: &[u8], end: &[u8]) -> Option<usize> {
     format_skip1(None, s, end)
 }
 
-/// Skip until end, giving up (NULL) if es is not NULL and the format has run out of time (adapter
-/// for the expansion code that holds C strings).
-///
-/// # Safety
-/// `es` is null or valid, and `s` and `end` are C strings.
-unsafe fn format_skip1_c(es: *mut format_expand_state, s: *const u8, end: *const u8) -> *const u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let text = CStr::from_ptr(s.cast()).to_bytes();
-        let end = CStr::from_ptr(end.cast()).to_bytes();
-        match format_skip1(es.as_ref(), text, end) {
-            Some(i) => s.add(i),
-            None => null(),
-        }
-    }
-}
-
 /// Skip until end. (adapter for the callers that hold a C string; see `format_skip_bytes`)
 ///
 /// # Safety
@@ -4148,17 +4094,203 @@ fn format_choose(
     }
 }
 
-/// Expand a template to bytes (adapter for the expansion code that works on bytes, while
-/// `format_expand1` works on C strings).
-fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
-    let fmt = CString::new(until_nul(fmt)).unwrap_or_default();
-    // SAFETY: the template is a C string, and the state is valid.
+/// The text of a job for `#(command)` (adapter for the job code, which holds C strings).
+fn format_job_text(es: &mut format_expand_state, command: &[u8]) -> Vec<u8> {
+    let mut command = until_nul(command).to_vec();
+    command.push(b'\0');
+    // SAFETY: the state is valid for the call, and the command is a C string that the job copies.
     unsafe {
-        let expanded = format_expand1(es, fmt.as_ptr().cast());
-        let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
-        free_(expanded);
+        let out = format_job_get(es, command.as_mut_ptr());
+        let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
+        free_(out);
         bytes
     }
+}
+
+/// The text of the time of a template: the `%` formats of `strftime` are replaced, if the state
+/// asks for it. None if the text is too long.
+fn format_expand_strftime(es: &mut format_expand_state, fmt: &[u8]) -> Option<Vec<u8>> {
+    if es.time == 0 {
+        es.time = libc::time(null_mut());
+        if let Some(tm) = local_time(es.time) {
+            es.tm = tm;
+        }
+    }
+    // The buffer of C has 8192 bytes.
+    let Some(expanded) = strftime_bytes(fmt, &es.tm, 8192) else {
+        format_log!(es, "format_expand1", "format is too long");
+        return None;
+    };
+    if format_logging(es.ft) && expanded != fmt {
+        format_log!(
+            es,
+            "format_expand1",
+            "after time expanded: {}",
+            _b(&expanded)
+        );
+    }
+    Some(expanded)
+}
+
+/// Expand the keys in a template (`format_expand1`). The template ends at its first NUL byte. The
+/// result is empty if the format has run out of time or of loops. A style (`#[`, `##[` and the like)
+/// is left for `format_draw`.
+fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
+    let fmt = until_nul(fmt);
+    if fmt.is_empty() || !format_check_time(es, None) {
+        return Vec::new();
+    }
+    if es.loop_ == FORMAT_LOOP_LIMIT as u32 {
+        format_log!(
+            es,
+            "format_expand1",
+            "reached loop limit ({})",
+            FORMAT_LOOP_LIMIT
+        );
+        return Vec::new();
+    }
+    es.loop_ += 1;
+
+    format_log!(es, "format_expand1", "expanding format: {}", _b(fmt));
+
+    let expanded;
+    let mut s = fmt;
+    if es.flags.intersects(format_expand_flags::FORMAT_EXPAND_TIME) && fmt.contains(&b'%') {
+        match format_expand_strftime(es, fmt) {
+            Some(text) => expanded = text,
+            None => return Vec::new(),
+        }
+        s = until_nul(&expanded);
+    }
+
+    let mut out = Vec::with_capacity(64.max(s.len()));
+    let mut style_end: Option<usize> = None;
+    // A position past the end is a NUL byte, as it is in a C string.
+    let at = |i: usize| s.get(i).copied().unwrap_or(0);
+    let mut i = 0;
+
+    while at(i) != 0 {
+        if at(i) != b'#' {
+            out.push(at(i));
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if at(i) == 0 {
+            break;
+        }
+
+        let ch = at(i);
+        i += 1;
+        match ch {
+            b'(' => {
+                let mut brackets = 1;
+                let mut ptr = i;
+                while at(ptr) != 0 {
+                    if at(ptr) == b'(' {
+                        brackets += 1;
+                    }
+                    if at(ptr) == b')' {
+                        brackets -= 1;
+                        if brackets == 0 {
+                            break;
+                        }
+                    }
+                    ptr += 1;
+                }
+                if at(ptr) != b')' || brackets != 0 {
+                    break;
+                }
+                let command = &s[i..ptr];
+                format_log!(es, "format_expand1", "found #(): {}", _b(command));
+
+                let job = if es.ft.flags.intersects(format_flags::FORMAT_NOJOBS)
+                    || es
+                        .flags
+                        .intersects(format_expand_flags::FORMAT_EXPAND_NOJOBS)
+                {
+                    format_log!(es, "format_expand1", "#() is disabled");
+                    Vec::new()
+                } else {
+                    let text = format_job_text(es, command);
+                    format_log!(es, "format_expand1", "#() result: {}", _b(&text));
+                    text
+                };
+                out.extend_from_slice(&job);
+
+                i = ptr + 1;
+            }
+            b'{' => {
+                let Some(rel) = format_skip1(Some(es), &s[i - 2..], b"}") else {
+                    break;
+                };
+                let n = rel - 2;
+
+                format_log!(es, "format_expand1", "found #{}: {1:0$}", n, _b(&s[i..]));
+                let Some(value) = format_replace(es, &s[i..i + n]) else {
+                    break;
+                };
+                out.extend_from_slice(until_nul(&value));
+                i += n + 1;
+            }
+            b'[' | b'#' => {
+                // If ##[ (with two or more #s), then it is a style and can be left for
+                // format_draw to handle.
+                let mut ptr = i - (ch == b'[') as usize;
+                let mut n = 2 - (ch == b'[') as usize;
+                while at(ptr) == b'#' {
+                    ptr += 1;
+                    n += 1;
+                }
+                if at(ptr) == b'[' {
+                    style_end = format_skip1(Some(es), &s[i - 2..], b"]").map(|rel| i - 2 + rel);
+                    format_log!(es, "format_expand1", "found #*{}[", n);
+                    out.extend_from_slice(&s[i - 2..i - 2 + n + 1]);
+                    i = ptr + 1;
+                    continue;
+                }
+                if ch == b'#' {
+                    out.resize(out.len() + n / 2, b'#');
+                    i = if n.is_multiple_of(2) { ptr } else { ptr - 1 };
+                    continue;
+                }
+                format_log!(es, "format_expand1", "found #{}", ch as char);
+                out.push(ch);
+            }
+            b'}' | b',' => {
+                format_log!(es, "format_expand1", "found #{}", ch as char);
+                out.push(ch);
+            }
+            _ => {
+                // The aliases are not replaced inside a style.
+                let alias = if style_end.is_none_or(|end| i > end) {
+                    if ch.is_ascii_uppercase() {
+                        FORMAT_UPPER[(ch - b'A') as usize]
+                    } else if ch.is_ascii_lowercase() {
+                        FORMAT_LOWER[(ch - b'a') as usize]
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let Some(alias) = alias else {
+                    out.push(b'#');
+                    out.push(ch);
+                    continue;
+                };
+                format_log!(es, "format_expand1", "found #{}: {}", ch as char, alias);
+                let Some(value) = format_replace(es, alias.as_bytes()) else {
+                    break;
+                };
+                out.extend_from_slice(until_nul(&value));
+            }
+        }
+    }
+
+    format_log!(es, "format_expand1", "result is: {}", _b(&out));
+    es.loop_ -= 1;
+    out
 }
 
 /// Check format has not taken too long. With a loop counter, the time is read only once in
@@ -4530,9 +4662,11 @@ fn format_loop_sessions(es: &mut format_expand_state, fmt: &[u8], sc: &sort_crit
     out
 }
 
-// The last caller of `window::name_ptr` is gone. lib.rs is not edited here, so this use keeps the
-// method from being dead code. Delete both when lib.rs can be edited.
+// The last callers of `window::name_ptr` and `SyncCharPtr::null` are gone. lib.rs is not edited
+// here, so these uses keep the two items from being dead code. Delete them, and the two items,
+// when lib.rs can be edited.
 const _: fn(&window) -> *const u8 = window::name_ptr;
+const _: SyncCharPtr = SyncCharPtr::null();
 
 /// The `N/w` modifier: is there a window with the expanded name in the session of the tree? None if
 /// the tree has no session.
@@ -5228,38 +5362,6 @@ fn format_replace(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8>> {
     value
 }
 
-/// Replace a key (adapter for `format_expand1`, which holds a C buffer): the value is added at the
-/// end of the buffer. It gives -1 for a key that fails.
-///
-/// # Safety
-/// `es` is valid, `key` points to `keylen` bytes, and `buf`, `len` and `off` are the buffer of
-/// `format_expand1`, which has `len` bytes of which `off` are used.
-unsafe fn format_replace_c(
-    es: *mut format_expand_state,
-    key: *const u8,
-    keylen: usize,
-    buf: *mut *mut u8,
-    len: *mut usize,
-    off: *mut usize,
-) -> i32 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let Some(value) = format_replace(&mut *es, std::slice::from_raw_parts(key, keylen)) else {
-            return -1;
-        };
-        let value = until_nul(&value);
-
-        // Expand the buffer and copy in the value.
-        while *len - *off < value.len() + 1 {
-            *buf = xreallocarray((*buf).cast(), 2, *len).as_ptr().cast();
-            *len *= 2;
-        }
-        memcpy((*buf).add(*off).cast(), value.as_ptr().cast(), value.len());
-        *off += value.len();
-        0
-    }
-}
-
 /// The flags that the modifiers of a key set, and the values that some of them give.
 struct FormatKeyModifiers<'a> {
     flags: format_modifiers,
@@ -5885,264 +5987,53 @@ fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8
     Some(value)
 }
 
-/// Expand keys in a template.
-pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -> *mut u8 {
+/// Expand the keys in a template with a tree, passing through `strftime` first if `time` is true.
+/// The template ends at its first NUL byte.
+fn format_expand_tree(ft: &format_tree, fmt: &[u8], time: bool) -> Vec<u8> {
+    let flags = if time {
+        format_expand_flags::FORMAT_EXPAND_TIME
+    } else {
+        format_expand_flags::empty()
+    };
+    let mut es = format_expand_state::new(ft, flags);
+    format_expand_bytes(&mut es, fmt)
+}
+
+/// Expand the keys in a template with a state (adapter for the job code, which holds C strings; see
+/// `format_expand_bytes`). The new string is freed by the caller.
+///
+/// # Safety
+/// `es` is valid, and `fmt` is null or a C string.
+unsafe fn format_expand1_c(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
+    // SAFETY: as the caller says.
     unsafe {
-        let ft = (*es).ft;
-        let mut out: *mut u8;
-
-        let mut s: *const u8;
-        let mut style_end: *const u8 = null();
-
-        const SIZEOF_EXPANDED: usize = 8192;
-        let mut expanded = MaybeUninit::<[u8; SIZEOF_EXPANDED]>::uninit();
-        let expanded = expanded.as_mut_ptr() as *mut u8;
-
-        if fmt.is_null() || *fmt == b'\0' || !format_check_time(&*es, None) {
-            return xstrdup(c!("")).as_ptr();
-        }
-        if (*es).loop_ == FORMAT_LOOP_LIMIT as u32 {
-            format_log1!(
-                es,
-                c!("format_expand1"),
-                "reached loop limit ({})",
-                FORMAT_LOOP_LIMIT,
-            );
-            return xstrdup(c!("")).as_ptr();
-        }
-        (*es).loop_ += 1;
-
-        format_log1!(es, c!("format_expand1"), "expanding format: {}", _s(fmt),);
-
-        if ((*es)
-            .flags
-            .intersects(format_expand_flags::FORMAT_EXPAND_TIME))
-            && !strchr(fmt, b'%' as i32).is_null()
-        {
-            if (*es).time == 0 {
-                (*es).time = libc::time(null_mut());
-                localtime_r(&raw mut (*es).time, &raw mut (*es).tm);
-            }
-            if strftime(expanded, SIZEOF_EXPANDED, fmt, &raw mut (*es).tm) == 0 {
-                format_log1!(es, c!("format_expand1"), "format is too long",);
-                return xstrdup(c!("")).as_ptr();
-            }
-            if format_logging(ft) && strcmp(expanded, fmt) != 0 {
-                format_log1!(
-                    es,
-                    c!("format_expand1"),
-                    "after time expanded: {}",
-                    _s(expanded),
-                );
-            }
-            fmt = expanded;
-        }
-
-        let mut len = 64;
-        let mut buf: *mut u8 = xmalloc(len).as_ptr().cast();
-        let mut off = 0;
-        let mut n;
-
-        while *fmt != b'\0' {
-            if *fmt != b'#' {
-                while len - off < 2 {
-                    buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
-                    len *= 2;
-                }
-                *buf.add(off) = *fmt;
-                off += 1;
-                fmt = fmt.add(1);
-                continue;
-            }
-            fmt = fmt.add(1);
-            if *fmt == b'\0' {
-                break;
-            }
-
-            let ch: u8 = *fmt;
-            fmt = fmt.add(1);
-            let mut brackets;
-
-            let mut ptr: *const u8;
-            match ch {
-                b'(' => {
-                    brackets = 1;
-                    ptr = fmt;
-                    while *ptr != b'\0' {
-                        if *ptr == b'(' {
-                            brackets += 1;
-                        }
-                        if *ptr == b')'
-                            && ({
-                                brackets -= 1;
-                                brackets == 0
-                            })
-                        {
-                            break;
-                        }
-                        ptr = ptr.add(1);
-                    }
-                    if *ptr != b')' || brackets != 0 {
-                        break;
-                    }
-                    n = ptr.offset_from(fmt) as usize;
-
-                    let name = xstrndup(fmt, n).as_ptr();
-                    format_log1!(es, c!("format_expand1"), "found #(): {}", _s(name),);
-
-                    if (ft.flags.intersects(format_flags::FORMAT_NOJOBS))
-                        || ((*es)
-                            .flags
-                            .intersects(format_expand_flags::FORMAT_EXPAND_NOJOBS))
-                    {
-                        out = xstrdup(c!("")).as_ptr();
-                        format_log1!(es, c!("format_expand1"), "#() is disabled");
-                    } else {
-                        out = format_job_get(es, name);
-                        format_log1!(es, c!("format_expand1"), "#() result: {}", _s(out),);
-                    }
-                    free_(name);
-
-                    let outlen = strlen(out);
-                    while len - off < outlen + 1 {
-                        buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
-                        len *= 2;
-                    }
-                    memcpy(buf.add(off).cast(), out.cast(), outlen);
-                    off += outlen;
-
-                    free_(out);
-
-                    fmt = fmt.add(n + 1);
-                    continue;
-                }
-                b'{' => {
-                    ptr = format_skip1_c(es, fmt.sub(2), c!("}"));
-                    if ptr.is_null() {
-                        break;
-                    }
-                    n = ptr.offset_from(fmt) as usize;
-
-                    format_log1!(es, c!("format_expand1"), "found #{}: {1:0$}", n, _s(fmt),);
-                    if format_replace_c(es, fmt, n, &raw mut buf, &raw mut len, &raw mut off) != 0 {
-                        break;
-                    }
-                    fmt = fmt.add(n + 1);
-                    continue;
-                }
-                b'[' | b'#' => {
-                    // If ##[ (with two or more #s), then it is a style and
-                    // can be left for format_draw to handle.
-                    ptr = fmt.sub((ch == b'[') as usize);
-                    n = 2 - (ch == b'[') as usize;
-                    while *ptr == b'#' {
-                        ptr = ptr.add(1);
-                        n += 1;
-                    }
-                    if *ptr == b'[' {
-                        style_end = format_skip1_c(es, fmt.sub(2), c!("]"));
-                        format_log1!(es, c!("format_expand1"), "found #*{}[", n);
-                        while len - off < n + 2 {
-                            buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
-                            len *= 2;
-                        }
-                        memcpy(buf.add(off).cast(), fmt.sub(2).cast(), n + 1);
-                        off += n + 1;
-                        fmt = ptr.add(1);
-                        continue;
-                    }
-                    if ch == b'#' {
-                        while len - off < (n / 2) + 1 {
-                            buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
-                            len *= 2;
-                        }
-                        memset(buf.add(off).cast(), b'#' as i32, n / 2);
-                        off += n / 2;
-                        if n % 2 != 0 {
-                            fmt = ptr.sub(1);
-                        } else {
-                            fmt = ptr;
-                        }
-                        continue;
-                    }
-                    // FALLTHROUGH
-                    format_log1!(es, c!("format_expand1"), "found #{}", ch as char);
-                    while len - off < 2 {
-                        buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
-                        len *= 2;
-                    }
-                    *buf.add(off) = ch;
-                    off += 1;
-                    continue;
-                }
-                // FALLTHROUGH
-                b'}' | b',' => {
-                    format_log1!(es, c!("format_expand1"), "found #{}", ch as char,);
-                    while len - off < 2 {
-                        buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
-                        len *= 2;
-                    }
-                    *buf.add(off) = ch;
-                    off += 1;
-                    continue;
-                }
-                _ => {
-                    s = null_mut();
-                    if fmt > style_end {
-                        if ch.is_ascii_uppercase() {
-                            s = FORMAT_UPPER[(ch - b'A') as usize].as_ptr();
-                        } else if ch.is_ascii_lowercase() {
-                            s = FORMAT_LOWER[(ch - b'a') as usize].as_ptr();
-                        }
-                    } // skip inside #[]
-                    if s.is_null() {
-                        while len - off < 3 {
-                            buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
-                            len *= 2;
-                        }
-                        *buf.add(off) = b'#';
-                        off += 1;
-                        *buf.add(off) = ch;
-                        off += 1;
-
-                        continue;
-                    }
-                    n = strlen(s);
-                    format_log1!(es, c!("format_expand1"), "found #{}: {}", ch as char, _s(s),);
-                    if format_replace_c(es, s, n, &raw mut buf, &raw mut len, &raw mut off) != 0 {
-                        break;
-                    }
-                    continue;
-                }
-            }
-
-            #[expect(unreachable_code)]
-            {
-                break;
-            }
-        }
-        *buf.add(off) = b'\0';
-
-        format_log1!(es, c!("format_expand1"), "result is: {}", _s(buf),);
-        (*es).loop_ -= 1;
-
-        buf
+        let text = format_expand_bytes(&mut *es, cstr_bytes(fmt).unwrap_or_default());
+        xstrdup_bytes(&text).as_ptr()
     }
 }
 
-/// Expand keys in a template, passing through strftime first.
+/// Expand keys in a template, passing through strftime first (adapter for the callers that hold
+/// C strings).
+///
+/// # Safety
+/// `ft` is a valid tree, and `fmt` is a C string.
 pub unsafe fn format_expand_time(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
+    // SAFETY: as the caller says.
     unsafe {
-        let mut es = format_expand_state::new(&*ft, format_expand_flags::FORMAT_EXPAND_TIME);
-        format_expand1(&mut es, fmt)
+        let text = format_expand_tree(&*ft, cstr_bytes(fmt).unwrap_or_default(), true);
+        xstrdup_bytes(&text).as_ptr()
     }
 }
 
-/// Expand keys in a template.
+/// Expand keys in a template (adapter for the callers that hold C strings).
+///
+/// # Safety
+/// `ft` is a valid tree, and `fmt` is a C string.
 pub unsafe fn format_expand(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
+    // SAFETY: as the caller says.
     unsafe {
-        let mut es = format_expand_state::new(&*ft, format_expand_flags::empty());
-        format_expand1(&mut es, fmt)
+        let text = format_expand_tree(&*ft, cstr_bytes(fmt).unwrap_or_default(), false);
+        xstrdup_bytes(&text).as_ptr()
     }
 }
 
@@ -6436,27 +6327,13 @@ impl FormatTree {
 
     /// Expand the keys of a template. The template ends at its first NUL byte, as a C string.
     pub fn expand(&self, template: &[u8]) -> Vec<u8> {
-        let template = CString::new(until_nul(template)).unwrap_or_default();
-        // SAFETY: the tree is valid until the owner drops it, and the template is a C string.
-        unsafe {
-            let expanded = format_expand(self.ft.as_ptr(), template.as_ptr().cast());
-            let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
-            free_(expanded);
-            bytes
-        }
+        format_expand_tree(self.tree(), template, false)
     }
 
     /// Expand the keys of a template, and then the time formats of the result
     /// (`format_expand_time`). The template ends at its first NUL byte, as a C string.
     pub fn expand_time(&self, template: &[u8]) -> Vec<u8> {
-        let template = CString::new(until_nul(template)).unwrap_or_default();
-        // SAFETY: the tree is valid until the owner drops it, and the template is a C string.
-        unsafe {
-            let expanded = format_expand_time(self.ft.as_ptr(), template.as_ptr().cast());
-            let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
-            free_(expanded);
-            bytes
-        }
+        format_expand_tree(self.tree(), template, true)
     }
 }
 
