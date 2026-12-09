@@ -521,26 +521,6 @@ pub fn paste_replace_bytes(name: &str, data: &[u8]) {
     paste_fire_event("paste-buffer-changed", name);
 }
 
-/// Give a buffer new data and free the data (adapter for old callers).
-///
-/// # Safety
-/// `pb` is a valid buffer of the store; `data` is malloc memory of `size` bytes, which nothing
-/// uses after this.
-pub unsafe fn paste_replace(pb: NonNull<paste_buffer>, data: *mut u8, size: usize) {
-    // The name is copied: the buffer changes through the store.
-    // SAFETY: as the caller says.
-    unsafe {
-        let name = (*pb.as_ptr()).name.clone();
-        let slice = if size == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(data, size)
-        };
-        paste_replace_bytes(&name, slice);
-        free_(data);
-    }
-}
-
 /// The start of the data of a buffer, for a list.
 ///
 /// # Safety

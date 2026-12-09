@@ -70,22 +70,14 @@ struct window_buffer_modedata {
     fs: cmd_find_state,
 
     data: *mut mode_tree_data,
-    /// The editor that is open for a buffer, with the data for its callback.
-    editor: *mut spawn_editor_state,
-    edit: *mut window_buffer_editdata,
+    /// The editor that is open for a buffer.
+    editor: Option<ModeEditor>,
     command: *mut u8,
     format: *mut u8,
     key_format: *mut u8,
 
     item_list: *mut *mut window_buffer_itemdata,
     item_size: u32,
-}
-
-pub struct window_buffer_editdata {
-    pub wp_id: u32,
-    pub name: String,
-    pub pb: *mut paste_buffer,
-    pub editor: *mut spawn_editor_state,
 }
 
 unsafe fn window_buffer_add_item(data: *mut window_buffer_modedata) -> *mut window_buffer_itemdata {
@@ -340,10 +332,20 @@ pub unsafe fn window_buffer_init(
     unsafe {
         let mut s = null_mut();
         let wp = (*wme.as_ptr()).wp;
-        let data = xcalloc1::<window_buffer_modedata>();
+        let mut state = cmd_find_state::default();
+        cmd_find_copy_state(&raw mut state, fs);
+        let data = Box::leak(Box::new(window_buffer_modedata {
+            wp,
+            fs: state,
+            data: null_mut(),
+            editor: None,
+            command: null_mut(),
+            format: null_mut(),
+            key_format: null_mut(),
+            item_list: null_mut(),
+            item_size: 0,
+        }));
         (*wme.as_ptr()).data = data as *mut window_buffer_modedata as *mut c_void;
-        data.wp = wp;
-        cmd_find_copy_state(&raw mut data.fs, fs);
 
         if args.is_null() || !args_has(args, 'F') {
             data.format = xstrdup__(WINDOW_BUFFER_DEFAULT_FORMAT);
@@ -396,9 +398,8 @@ pub unsafe fn window_buffer_free(wme: NonNull<window_mode_entry>) {
         }
 
         // The editor goes on in its pane, but nobody wants the text any more.
-        if !(*data).editor.is_null() {
-            spawn_cancel_editor((*data).editor);
-            window_buffer_finish_edit((*data).edit);
+        if let Some(editor) = (*data).editor.take() {
+            editor.cancel();
         }
 
         mode_tree_free((*data).data);
@@ -412,7 +413,7 @@ pub unsafe fn window_buffer_free(wme: NonNull<window_mode_entry>) {
         free_((*data).key_format);
         free_((*data).command);
 
-        free_(data);
+        drop(Box::from_raw(data));
     }
 }
 
@@ -481,57 +482,52 @@ pub unsafe fn window_buffer_do_paste(
     }
 }
 
-pub unsafe fn window_buffer_finish_edit(ed: *mut window_buffer_editdata) {
-    unsafe {
-        drop(Box::from_raw(ed));
-    }
-}
-
 unsafe fn window_buffer_draw_waiting(data: *mut window_buffer_modedata) {
     unsafe {
-        spawn_editor_draw_waiting((*data).wp, (*data).editor);
+        if let Some(editor) = &(*data).editor {
+            editor.draw_waiting(pane_id_of((*data).wp));
+        }
     }
 }
 
-pub unsafe fn window_buffer_edit_close_cb(buf: *mut u8, mut len: usize, arg: *mut c_void) {
+/// The editor of the buffer `name` (its order is `order`) in the pane `pane` has ended. `text` is
+/// the new text, or none if the editor failed.
+fn window_buffer_edit_done(pane: PaneId, name: &str, order: u32, text: Option<Vec<u8>>) {
+    // SAFETY: the pane and its first mode are found just now and nothing runs between the lookup
+    // and the use. The data of the mode is a `window_buffer_modedata` of this file.
     unsafe {
-        let ed = arg as *mut window_buffer_editdata;
-
         // The mode does not wait for this editor any more.
-        let wp = window_pane_find_by_id((*ed).wp_id);
+        let wp = window_pane_find_by_id(pane.0);
         if !wp.is_null() {
             let wme = window_pane_mode_first_of(wp, &raw const WINDOW_BUFFER_MODE);
             if !wme.is_null() {
                 let data = (*wme).data as *mut window_buffer_modedata;
-                if (*data).editor == (*ed).editor {
-                    (*data).editor = null_mut();
-                    (*data).edit = null_mut();
-                }
+                (*data).editor = None;
             }
         }
 
-        if buf.is_null() || len == 0 {
-            window_buffer_finish_edit(ed);
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
             return;
-        }
-
-        let pb = paste_get_name(Some(&(*ed).name));
-        if pb.is_null() || pb != (*ed).pb {
-            window_buffer_finish_edit(ed);
+        };
+        // The buffer must be the one that was edited, not a new one with the same name.
+        let Some(last) = with_paste(|store| {
+            store
+                .get(name)
+                .filter(|pb| pb.order == order)
+                .map(|pb| pb.data.last().copied())
+        }) else {
             return;
-        }
-        let pb = NonNull::new(pb).expect("just checked");
+        };
 
-        let mut oldlen = 0;
-        let oldbuf = paste_buffer_data_(pb, &mut oldlen);
-        if oldlen != 0 && *oldbuf.add(oldlen - 1) != b'\n' && *buf.add(len - 1) == b'\n' {
+        let mut len = text.len();
+        if last.is_some_and(|last| last != b'\n') && text[len - 1] == b'\n' {
             len -= 1;
         }
         if len != 0 {
-            paste_replace(pb, buf, len);
+            paste_replace_bytes(name, &text[..len]);
         }
 
-        let wp = window_pane_find_by_id((*ed).wp_id);
+        let wp = window_pane_find_by_id(pane.0);
         if !wp.is_null() {
             let wme = window_pane_mode_first_of(wp, &raw const WINDOW_BUFFER_MODE);
             if !wme.is_null() {
@@ -542,7 +538,6 @@ pub unsafe fn window_buffer_edit_close_cb(buf: *mut u8, mut len: usize, arg: *mu
             }
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
-        window_buffer_finish_edit(ed);
     }
 }
 
@@ -552,7 +547,7 @@ unsafe fn window_buffer_start_edit(
     c: *mut client,
 ) {
     unsafe {
-        if !(*data).editor.is_null() {
+        if (*data).editor.is_some() {
             return;
         }
         let Some(pb) = NonNull::new(paste_get_name(Some(&(*item).name))) else {
@@ -560,22 +555,15 @@ unsafe fn window_buffer_start_edit(
         };
         let mut len = 0;
         let buf = paste_buffer_data_(pb, &mut len);
-
-        let ed = Box::leak(Box::new(window_buffer_editdata {
-            wp_id: (*(*data).wp).id,
-            name: paste_buffer_name(pb).to_string(),
-            pb: pb.as_ptr(),
-            editor: null_mut(),
-        })) as *mut window_buffer_editdata;
-
         let buf = std::slice::from_raw_parts(buf, len);
-        (*ed).editor = spawn_editor(c, buf, Some(window_buffer_edit_close_cb), ed.cast());
-        if (*ed).editor.is_null() {
-            window_buffer_finish_edit(ed);
-        } else {
-            (*data).editor = (*ed).editor;
-            (*data).edit = ed;
-        }
+
+        let pane = pane_id_of((*data).wp);
+        let name = paste_buffer_name(pb).to_string();
+        let order = paste_buffer_order(pb);
+        (*data).editor =
+            ModeEditor::start((!c.is_null()).then(|| client_id_of(c)), buf, move |text| {
+                window_buffer_edit_done(pane, &name, order, text);
+            });
     }
 }
 
@@ -599,7 +587,7 @@ pub unsafe fn window_buffer_key(
                 break 'out;
             }
             // While an editor is open, only the keys that end the mode are used.
-            if !(*data).editor.is_null() {
+            if (*data).editor.is_some() {
                 finished = key == b'q' as u64 || key == b'\x1b' as u64 || key == b'\x03' as u64;
                 break 'out;
             }
