@@ -458,7 +458,7 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             (*(*s).curw).flags &= !WINLINK_ALERTFLAGS;
             alerts_check_session(session_id_of(s));
             tty_update_client_offset(c);
-            status_timer_start(NonNull::new_unchecked(c));
+            status_timer_start(client_id_of(c));
             server_client_fire_session_changed(c, old);
             server_redraw_client(c);
         }
@@ -524,16 +524,12 @@ pub unsafe fn server_client_lost(c: *mut client) {
         evtimer_del(&raw mut (*c).repeat_timer);
         evtimer_del(&raw mut (*c).click_timer);
         evtimer_del(&raw mut (*c).exit_timer);
-        if event_initialized(&raw const (*c).cycle_timer) != 0 {
-            evtimer_del(&raw mut (*c).cycle_timer);
-        }
+        (*c).cycle_timer.del();
 
         key_bindings_unref_table((*c).keytable);
 
         free_((*c).message_string);
-        if event_initialized(&raw mut (*c).message_timer) != 0 {
-            evtimer_del(&raw mut (*c).message_timer);
-        }
+        (*c).message_timer.del();
 
         format_lost_client(client_id_of(c));
         environ_free((*c).environ);
@@ -611,6 +607,10 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
             drop((*c).redraw_scene.take());
             // The files hold a reference to the client, so none is left.
             drop(std::mem::take(&mut (*c).files));
+            // The timers are deleted when they drop.
+            drop(std::mem::take(&mut (*c).status.timer));
+            drop(std::mem::take(&mut (*c).cycle_timer));
+            drop(std::mem::take(&mut (*c).message_timer));
             cmdq_free(id);
             free_((*c).name.cast_mut());
             free_((*c).user.cast_mut());

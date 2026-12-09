@@ -18,60 +18,81 @@ use crate::format_ptr::{DrawCtx, ScreenDraw};
 use crate::options_::*;
 use crate::*;
 
-/// Status timer callback.
-unsafe extern "C-unwind" fn status_timer_callback(_fd: i32, _events: i16, c: NonNull<client>) {
-    unsafe {
-        let c = c.as_ptr();
-        let s: *mut session = (*c).session;
+/// Status timer callback (`arg` has the ID of the client in the bits, see `id_bits`). A client
+/// that is gone is not changed.
+extern "C-unwind" fn status_timer_callback(_fd: i32, _events: i16, arg: *mut c_void) {
+    status_timer_fire(id_from_bits(arg));
+}
 
-        evtimer_del(&raw mut (*c).status.timer);
+/// Ask for a redraw of the status line of a client that shows neither a message nor a prompt, and
+/// set the timer again if `status-interval` is not 0.
+fn status_timer_fire(c: ClientId) {
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            cl.status.timer.del();
 
-        if s.is_null() {
-            return;
-        }
+            let Some(s) = client_session_id(cl) else {
+                return;
+            };
 
-        if (*c).message_string.is_null() && (*c).prompt.is_null() {
-            (*c).flags |= client_flag::REDRAWSTATUS;
-        }
+            if cl.message_string.is_null() && cl.prompt.is_null() {
+                cl.flags |= client_flag::REDRAWSTATUS;
+            }
 
-        let mut tv: timeval = zeroed();
-        timerclear(&raw mut tv);
-        tv.tv_sec = options_get_number_((*s).options_ptr(), "status-interval");
+            let Some(interval) = st
+                .sessions
+                .with_any(s, |s| {
+                    s.options
+                        .as_ref()
+                        .map(|oo| oo.get().number("status-interval"))
+                })
+                .flatten()
+            else {
+                return;
+            };
+            let tv = timeval {
+                tv_sec: interval,
+                tv_usec: 0,
+            };
 
-        if tv.tv_sec != 0 {
-            evtimer_add(&raw mut (*c).status.timer, &raw const tv);
-        }
-        log_debug!("client {:p}, status interval {}", c, tv.tv_sec);
-    }
+            if tv.tv_sec != 0 {
+                cl.status.timer.add(Some(&tv));
+            }
+            log_debug!("client {:p}, status interval {}", cl, tv.tv_sec);
+        })
+    });
 }
 
 /// Start status timer for client.
-pub unsafe fn status_timer_start(c: NonNull<client>) {
-    unsafe {
-        let s: *mut session = (*c.as_ptr()).session;
+pub fn status_timer_start(c: ClientId) {
+    let status = with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            if cl.status.timer.initialized() {
+                cl.status.timer.del();
+            } else {
+                cl.status.timer.set(status_timer_callback, id_bits(c));
+            }
 
-        if event_initialized(&raw mut (*c.as_ptr()).status.timer) != 0 {
-            evtimer_del(&raw mut (*c.as_ptr()).status.timer);
-        } else {
-            evtimer_set(
-                &raw mut (*c.as_ptr()).status.timer,
-                status_timer_callback,
-                c,
-            );
-        }
+            client_session_id(cl).and_then(|s| {
+                st.sessions
+                    .with_any(s, |s| {
+                        s.options.as_ref().map(|oo| oo.get().number("status"))
+                    })
+                    .flatten()
+            })
+        })
+    })
+    .flatten();
 
-        if !s.is_null() && options_get_number_((*s).options_ptr(), "status") != 0 {
-            status_timer_callback(-1, 0, c);
-        }
+    if status.is_some_and(|n| n != 0) {
+        status_timer_fire(c);
     }
 }
 
 /// Start status timer for all clients.
-pub unsafe fn status_timer_start_all() {
-    unsafe {
-        for c in all_clients() {
-            status_timer_start(c);
-        }
+pub fn status_timer_start_all() {
+    for c in all_client_ids() {
+        status_timer_start(c);
     }
 }
 
@@ -241,9 +262,7 @@ pub unsafe fn status_free(c: *mut client) {
             free_((*sl).entries[i].expanded);
         }
 
-        if event_initialized(&raw mut (*sl).timer) != 0 {
-            evtimer_del(&raw mut (*sl).timer);
-        }
+        (*sl).timer.del();
 
         if (*sl).active != &raw mut (*sl).screen {
             screen_free(&mut *(*sl).active);
@@ -581,16 +600,9 @@ pub unsafe fn status_message_set_bytes(
             tv.tv_sec = (delay / 1000) as libc::time_t;
             tv.tv_usec = (delay as libc::suseconds_t % 1000) * (1000 as libc::suseconds_t);
 
-            if event_initialized(&raw mut (*c).message_timer) != 0 {
-                evtimer_del(&raw mut (*c).message_timer);
-            }
-            evtimer_set(
-                &raw mut (*c).message_timer,
-                status_message_callback,
-                NonNull::new_unchecked(c),
-            );
-
-            evtimer_add(&raw mut (*c).message_timer, &raw mut tv);
+            (*c).message_timer
+                .set(status_message_callback, id_bits(client_id_of(c)));
+            (*c).message_timer.add(Some(&tv));
         }
 
         if delay != 0 {
@@ -627,9 +639,12 @@ pub unsafe fn status_message_clear(c: NonNull<client>) {
 }
 
 /// Clear status line message after timer expires.
-unsafe extern "C-unwind" fn status_message_callback(_fd: i32, _event: i16, data: NonNull<client>) {
-    unsafe {
-        status_message_clear(data);
+/// `arg` has the ID of the client in the bits (see `id_bits`). A client that is gone is not
+/// changed.
+extern "C-unwind" fn status_message_callback(_fd: i32, _event: i16, arg: *mut c_void) {
+    if let Some(c) = NonNull::new(client_ptr_any(id_from_bits(arg))) {
+        // SAFETY: the pointer is the one of a client that the table holds.
+        unsafe { status_message_clear(c) };
     }
 }
 

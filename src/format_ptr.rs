@@ -503,46 +503,35 @@ pub(crate) fn colour_escape(c: Option<ClientId>, colour: i32, bg: bool) -> Optio
     unsafe { colour_toescape(c, colour, bg) }
 }
 
-/// Callback for the cycle timer: redraw the status line.
-unsafe extern "C-unwind" fn format_cycle_callback(_fd: i32, _events: i16, c: NonNull<client>) {
-    // SAFETY: libevent gives the pointer of the client that set the timer, and the client frees
-    // the timer when it is freed.
-    unsafe {
-        let c = c.as_ptr();
-
-        if (*c).message_string.is_null() && (*c).prompt.is_null() {
-            (*c).flags |= client_flag::REDRAWSTATUS;
-        }
-    }
+/// Callback for the cycle timer: redraw the status line (`arg` has the ID of the client in the
+/// bits, see `id_bits`). A client that is gone is not changed.
+extern "C-unwind" fn format_cycle_callback(_fd: i32, _events: i16, arg: *mut c_void) {
+    with_state(|st| {
+        st.clients.with_mut_any(id_from_bits(arg), |c| {
+            if c.message_string.is_null() && c.prompt.is_null() {
+                c.flags |= client_flag::REDRAWSTATUS;
+            }
+        })
+    });
 }
 
-/// Arm the cycle timer of a client to redraw the status line if it is not already. The timer is
-/// an event in the client, and its callback gets the pointer of the client, so the timer stays raw
-/// until the field of the client is a `Timer`.
+/// Arm the cycle timer of a client to redraw the status line if it is not already.
 pub(crate) fn cycle_start_timer(c: ClientId) {
-    let c = client_ptr_any(c);
-    if c.is_null() {
-        return;
-    }
     let tv = libc::timeval {
         tv_sec: (FORMAT_CYCLE_PERIOD / 1000) as libc::time_t,
         tv_usec: ((FORMAT_CYCLE_PERIOD % 1000) * 1000) as libc::suseconds_t,
     };
 
-    // SAFETY: the pointer is the one of a client in the table, and the client frees its timer when
-    // it is freed. The server runs in one thread, so nothing else uses the timer now.
-    unsafe {
-        if event_initialized(&raw const (*c).cycle_timer) == 0 {
-            evtimer_set(
-                &raw mut (*c).cycle_timer,
-                format_cycle_callback,
-                NonNull::new_unchecked(c),
-            );
-        }
-        if evtimer_pending(&raw const (*c).cycle_timer, null_mut()) == 0 {
-            evtimer_add(&raw mut (*c).cycle_timer, &raw const tv);
-        }
-    }
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            if !cl.cycle_timer.initialized() {
+                cl.cycle_timer.set(format_cycle_callback, id_bits(c));
+            }
+            if !cl.cycle_timer.pending() {
+                cl.cycle_timer.add(Some(&tv));
+            }
+        })
+    });
 }
 
 /// Return the pane of a tree (adapter for the old code that has a tree pointer).

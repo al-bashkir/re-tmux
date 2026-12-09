@@ -2658,7 +2658,9 @@ enum CmdExec {
 const STATUS_LINES_LIMIT: usize = 5;
 #[repr(C)]
 struct status_line {
-    timer: event,
+    /// The timer that redraws the status line (`status-interval`). Its callback gets the ID of the
+    /// client in the bits. All zero bytes are a timer that was not set.
+    timer: Timer,
 
     screen: screen,
     active: *mut screen,
@@ -2876,7 +2878,8 @@ struct client {
     click_event: mouse_event,
 
     status: status_line,
-    cycle_timer: event,
+    /// The timer that redraws the status line for an animation of a format (see `format_ptr.rs`).
+    cycle_timer: Timer,
     theme: client_theme,
     /// The terminal colour for each theme colour, 8 (default) if none.
     theme_colours: [i32; COLOUR_THEME_COUNT],
@@ -2897,7 +2900,9 @@ struct client {
     message_ignore_keys: c_int,
     message_ignore_styles: c_int,
     message_string: *mut u8,
-    message_timer: event,
+    /// The timer that clears the message (`display-time`). Its callback gets the ID of the client
+    /// in the bits.
+    message_timer: Timer,
 
     /// The open prompt of the status line, or none: the ID (the truth) and a mirror pointer that
     /// the readers in other files compare with null. Write both with `status_store_prompt`.
