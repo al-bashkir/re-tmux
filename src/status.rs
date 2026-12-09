@@ -196,17 +196,6 @@ fn status_prompt_line_at_in(st: &ServerState, c: &client) -> u32 {
     line
 }
 
-/// Get the prompt line number for client's session (adapter for the code that has a client
-/// pointer).
-///
-/// # Safety
-/// `c` points to a live client, and no reference to it is live that a read through this pointer
-/// breaks.
-unsafe fn status_prompt_line_at(c: *mut client) -> u32 {
-    // SAFETY: the caller gives a valid client. Only the table of sessions is read.
-    with_state(|st| status_prompt_line_at_in(st, unsafe { &*c }))
-}
-
 /// Get the range at a position of the status lines of a client.
 pub fn status_get_range(c: ClientId, x: u32, y: u32) -> Option<style_range> {
     client_fields::with_client(c, |c| {
@@ -978,15 +967,6 @@ pub fn status_prompt_clear_id(c: ClientId) {
     status_pop_screen(c);
 }
 
-/// Remove status line prompt (adapter for the code that has a client pointer).
-///
-/// # Safety
-/// `c` points to a live client.
-pub unsafe fn status_prompt_clear(c: *mut client) {
-    // SAFETY: the caller gives a live client.
-    status_prompt_clear_id(unsafe { client_id_of(c) });
-}
-
 /// Update status line prompt with a new prompt string.
 pub fn status_prompt_update(c: ClientId, msg: &[u8], input: &[u8]) {
     let Some(id) = status_prompt_id(c) else {
@@ -996,84 +976,120 @@ pub fn status_prompt_update(c: ClientId, msg: &[u8], input: &[u8]) {
     server_set_client_flags(c, client_flag::REDRAWSTATUS);
 }
 
-/// Get the screen line on which the prompt is drawn.
-unsafe fn status_prompt_screen_line(c: *mut client) -> u32 {
-    unsafe {
-        let tty = &raw mut (*c).tty;
+/// Get the screen line on which the prompt is drawn, for a client in a scope of the client table.
+fn status_prompt_screen_line_in(st: &ServerState, cl: &client) -> u32 {
+    let sy = cl.tty.sy;
 
-        if options_get_number_((*(*c).session).options_ptr(), "status-position") == 0 {
-            return status_prompt_line_at(c);
-        }
-        let n = status_line_size(c) - status_prompt_line_at(c);
-        if n <= (*tty).sy {
-            return (*tty).sy - n;
-        }
-        (*tty).sy.saturating_sub(1)
+    if status_session_number(st, cl, "status-position") == 0 {
+        return status_prompt_line_at_in(st, cl);
     }
+    let n = status_line_size_in(st, cl) - status_prompt_line_at_in(st, cl);
+    if n <= sy {
+        return sy - n;
+    }
+    sy.saturating_sub(1)
+}
+
+/// Get the screen line on which the prompt is drawn.
+fn status_prompt_screen_line(c: ClientId) -> u32 {
+    with_state(|st| {
+        st.clients
+            .with_any(c, |cl| status_prompt_screen_line_in(st, cl))
+    })
+    .unwrap_or(0)
+}
+
+/// Begin the redraw of the prompt, for a client in a scope of the client table: the active screen
+/// gets an empty content that has a copy of the status lines. It gives the active screen and its
+/// old content, or none if the active screen is the own screen (no prompt is shown then).
+fn status_redraw_begin(cl: &mut client, lines: u32) -> Option<(NonNull<screen>, screen)> {
+    let sx = cl.tty.sx;
+    let sl = &mut cl.status;
+    if std::ptr::eq(sl.active, &raw const sl.screen) {
+        return None;
+    }
+    // SAFETY: the active screen is not the own screen, so it is the one that
+    // `status_push_screen_in` made. Nothing else uses it while the client is borrowed.
+    let active = unsafe { &mut *sl.active };
+    let old = status_screen_replace(active, sx, lines);
+
+    let mut sd = ScreenDraw::start(active);
+    sd.draw().fast_copy(&mut sl.screen, 0, 0, sx, lines);
+    drop(sd);
+    Some((NonNull::from(active), old))
 }
 
 /// Draw client prompt on status line of present else on last line.
-pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
-    unsafe {
-        let sl = &raw mut (*c).status;
-        let mut ctx: screen_write_ctx = zeroed();
-
-        if (*c).tty.sx == 0 || (*c).tty.sy == 0 {
-            return 0;
-        }
-        let mut old_screen = screen_take((*sl).active);
-
-        let mut lines = status_line_size(c);
-        if lines <= 1 {
-            lines = 1;
-        }
-        screen_init((*sl).active, (*c).tty.sx, lines, 0);
-
-        let mut promptline = status_prompt_line_at(c);
-        if promptline > lines - 1 {
-            promptline = lines - 1;
-        }
-
-        let (ax, aw) = status_message_area(client_id_of(c));
-
-        screen_write_start(&raw mut ctx, (*sl).active);
-        screen_write_fast_copy(
-            &raw mut ctx,
-            &raw mut (*sl).screen,
-            0,
-            0,
-            (*c).tty.sx,
-            lines,
-        );
-
-        let mut pdd = prompt_draw_data {
-            ctx: &raw mut ctx,
-            area_x: ax,
-            area_width: aw,
-            prompt_line: promptline,
-            cursor_x: &raw mut (*sl).prompt_cx,
-        };
-        if let Some(id) = (*c).prompt_id {
-            prompt_draw_id(id, &mut pdd);
-        }
-
-        screen_write_stop(&raw mut ctx);
-
-        if grid_compare(
-            &*screen_grid((*sl).active),
-            &*screen_grid(&raw const old_screen),
-        ) {
-            screen_free(&mut old_screen);
-            return 0;
-        }
-        screen_free(&mut old_screen);
-        1
+pub fn status_prompt_redraw(c: ClientId) -> i32 {
+    let Some((sx, sy, lines, prompt, mut cursor)) = with_state(|st| {
+        st.clients.with_any(c, |cl| {
+            (
+                cl.tty.sx,
+                cl.tty.sy,
+                status_line_size_in(st, cl),
+                cl.prompt_id,
+                cl.status.prompt_cx,
+            )
+        })
+    }) else {
+        return 0;
+    };
+    if sx == 0 || sy == 0 {
+        return 0;
     }
+
+    let lines = lines.max(1);
+    let promptline = with_state(|st| {
+        st.clients
+            .with_any(c, |cl| status_prompt_line_at_in(st, cl))
+    })
+    .unwrap_or(0)
+    .min(lines - 1);
+
+    let (ax, aw) = status_message_area(c);
+
+    let Some(Some((active, mut old))) = with_state(|st| {
+        st.clients
+            .with_mut_any(c, |cl| status_redraw_begin(cl, lines))
+    }) else {
+        return 0;
+    };
+
+    // The prompt code expands formats, so the client is not held while it draws.
+    {
+        // SAFETY: the active screen is the one that `status_push_screen_in` made, and it stays
+        // until the prompt is removed. The prompt code draws to the context only, and nothing
+        // else uses the screen during the draw.
+        let sd = ScreenDraw::start(unsafe { &mut *active.as_ptr() });
+        if let Some(id) = prompt {
+            let mut pdd = prompt_draw_data {
+                ctx: sd.ctx_ptr(),
+                area_x: ax,
+                area_width: aw,
+                prompt_line: promptline,
+                cursor_x: &raw mut cursor,
+            };
+            // SAFETY: the context is started, and the cursor is a local.
+            unsafe { prompt_draw_id(id, &mut pdd) };
+        }
+    }
+
+    let same = with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            cl.status.prompt_cx = cursor;
+            // SAFETY: as above.
+            grid_compare(unsafe { active.as_ref() }.grid(), old.grid())
+        })
+    })
+    .unwrap_or(true);
+    screen_free(&mut old);
+    i32::from(!same)
 }
 
 /// Work out the tty cursor position for the prompt: the column and the line.
-pub unsafe fn status_prompt_cursor(c: *mut client) -> (u32, u32) {
-    unsafe { ((*c).status.prompt_cx, status_prompt_screen_line(c)) }
+pub fn status_prompt_cursor(c: ClientId) -> (u32, u32) {
+    let cx = client_fields::with_client(c, |cl| cl.status.prompt_cx).unwrap_or(0);
+    (cx, status_prompt_screen_line(c))
 }
 
 /// Handle keys in prompt. `m` is the mouse event of a mouse key: a click of the first button on
@@ -1086,18 +1102,15 @@ pub fn status_prompt_key_id(
     let Some(id) = status_prompt_id(c) else {
         return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
     };
-    let cp = client_ptr_any(c);
 
     // The callback can set another prompt: this one is then freed and the host leaves it.
     let mut redraw = false;
     let result = if KEYC_IS_MOUSE(key) {
-        // SAFETY: `cp` is the pointer of a client that the table holds; the functions read it.
-        let line = || unsafe { status_prompt_screen_line(cp) };
         let Some(m) = m.filter(|m| {
             MOUSE_BUTTONS(m.b) == MOUSE_BUTTON_1
                 && !MOUSE_DRAG(m.b)
                 && !MOUSE_RELEASE(m.b)
-                && m.y == line()
+                && m.y == status_prompt_screen_line(c)
         }) else {
             return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
         };
@@ -1113,18 +1126,4 @@ pub fn status_prompt_key_id(
         status_prompt_clear_id(c);
     }
     result
-}
-
-/// Handle keys in prompt (adapter for the code that has a client pointer and a pointer to the
-/// mouse event: `m` is null for a key that is not a mouse key).
-///
-/// # Safety
-/// `c` points to a live client. `m` is null or points to a valid mouse event.
-pub unsafe fn status_prompt_key(
-    c: *mut client,
-    key: key_code,
-    m: *mut mouse_event,
-) -> prompt_key_result {
-    // SAFETY: the caller gives a live client and a null or valid event.
-    unsafe { status_prompt_key_id(client_id_of(c), key, (!m.is_null()).then(|| *m)) }
 }

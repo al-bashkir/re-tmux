@@ -477,7 +477,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
         (*c).flags |= client_flag::DEAD;
 
         server_client_clear_overlay(c);
-        status_prompt_clear(c);
+        status_prompt_clear_id(client_id_of(c));
         status_message_clear_id(client_id_of(c));
 
         file_lost_client(client_id_of(c), libc::EINTR);
@@ -2012,7 +2012,7 @@ unsafe fn server_client_handle_key0(
                 return 0;
             }
             if !(*c).prompt.is_null() {
-                match status_prompt_key(c, (*event).key, &raw mut (*event).m) {
+                match status_prompt_key_id(client_id_of(c), (*event).key, Some((*event).m)) {
                     prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
                         return 0;
                     }
@@ -2467,7 +2467,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         // Move cursor to pane cursor and offset.
         if !(*c).prompt.is_null() {
             prompt = true;
-            (cx, cy) = status_prompt_cursor(c);
+            (cx, cy) = status_prompt_cursor(client_id_of(c));
         } else if !wp.is_null() && (*c).overlay_draw.is_none() {
             if !(*w).menu.is_null() {
                 tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);

@@ -1684,7 +1684,7 @@ unsafe fn redraw_draw(c: *mut client, wp: *mut window_pane, mut flags: i32) {
             let redraw = if (*c).message_string.is_some() {
                 status_message_redraw(client_id_of(c))
             } else if !(*c).prompt.is_null() {
-                status_prompt_redraw(c)
+                status_prompt_redraw(client_id_of(c))
             } else {
                 status_redraw(client_id_of(c))
             };

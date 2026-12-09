@@ -911,6 +911,12 @@ impl<'a> ScreenDraw<'a> {
     pub fn draw(&mut self) -> &mut DrawCtx {
         &mut self.draw
     }
+
+    /// The context, for the code that draws through a pointer of it (a prompt). The pointer is
+    /// valid until the value drops.
+    pub fn ctx_ptr(&self) -> *mut screen_write_ctx {
+        self.ctx.as_ptr()
+    }
 }
 
 impl Drop for ScreenDraw<'_> {
