@@ -1894,10 +1894,10 @@ unsafe fn redraw_draw_scene(
                 tty_draw_line_visible(tty, sl, 0, i, (*tty).sx, 0, y.saturating_add(i), null());
             }
         }
-        if let Some(overlay_draw) = (*c).overlay_draw
+        if let Some((ops, id)) = (*c).overlay
             && flags & REDRAW_OVERLAY != 0
         {
-            overlay_draw(c, (*c).overlay_data);
+            (ops.draw)(client_id_of(c), id);
         }
 
         tty_reset(tty);

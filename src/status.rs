@@ -907,13 +907,10 @@ pub fn status_prompt_set(
     flags: prompt_flags,
     prompt_type: prompt_type,
 ) {
-    let cp = client_ptr_any(c);
-    let Some(cp) = NonNull::new(cp) else {
+    if client_ptr_any(c).is_null() {
         return;
-    };
-    // SAFETY: `cp` is the pointer of a client that the table holds, and nothing frees the client
-    // in this call.
-    unsafe { server_client_clear_overlay(cp.as_ptr()) };
+    }
+    server_client_clear_overlay(c);
     status_message_clear_id(c);
     status_prompt_clear_id(c);
     status_push_screen(c);

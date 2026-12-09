@@ -206,7 +206,7 @@ pub unsafe fn menu_free(menu: *mut menu) {
 
 /// The cell for a style option of a menu or a popup: the default cell with the style option on it,
 /// and then the colours of the style string of the command (if any).
-fn menu_style_cell(
+pub(crate) fn menu_style_cell(
     source: OptionsSource,
     ft: &mut FormatTree,
     style: Option<&[u8]>,
@@ -759,30 +759,6 @@ pub fn menu_key(c: ClientId, id: MenuId, event: &key_event) -> bool {
             };
             cmdq_append_id(Some(c), item);
             true
-        }
-    }
-}
-
-/// Set `gc` from the style option `option`, then the fg and bg of the style string `style` (if
-/// any) of the command on top of it.
-pub unsafe fn menu_set_style(
-    o: *mut options,
-    ft: *mut format_tree,
-    gc: *mut grid_cell,
-    style: *const u8,
-    option: *const u8,
-) {
-    unsafe {
-        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        style_apply(gc, o, option, ft);
-        if !style.is_null() {
-            let mut sytmp = STYLE_DEFAULT;
-
-            style_set(&mut sytmp, &GRID_DEFAULT_CELL);
-            if style_parse(&mut sytmp, &*gc, cstr_bytes(style).unwrap_or_default()).is_ok() {
-                (*gc).fg = sytmp.gc.fg;
-                (*gc).bg = sytmp.gc.bg;
-            }
         }
     }
 }

@@ -41,7 +41,7 @@ unsafe fn tty_draw_line_clear(
         }
 
         // If genuine BCE is available, can try escape sequences.
-        if (*(*tty).client).overlay_check.is_none()
+        if !(*(*tty).client).overlay_clip
             && !wrapped
             && nx >= 10
             && !tty_fake_bce(tty, defaults, bg)

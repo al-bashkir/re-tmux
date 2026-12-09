@@ -571,14 +571,6 @@ fn cmd_display_menu_get_menu_pos(
     Some((px, py))
 }
 
-/// The pointer of the last value of a flag as a C string, or null (for the functions that take
-/// the style strings as C strings). The arguments own the string.
-fn flag_c_ptr(args: &args, flag: u8) -> *const u8 {
-    args.flag_values(flag)
-        .last()
-        .map_or(null(), args_value::string_ptr)
-}
-
 /// The border lines that the value (of -b) names, by the choices of an option of the current
 /// window of the session, or the text of the error.
 fn find_border_lines(s: SessionId, option: &str, value: &[u8]) -> Result<i32, String> {
@@ -725,8 +717,8 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let s = session_ptr_any(sid);
     let tc_ptr = client_ptr_any(tc);
     let item_ptr = cmdq_item_ptr(item);
-    let style = flag_c_ptr(args, b's');
-    let border_style = flag_c_ptr(args, b'S');
+    let style = args.flag_values(b's').last().and_then(args_value::as_bytes);
+    let border_style = args.flag_values(b'S').last().and_then(args_value::as_bytes);
     let mut lines = box_lines::BOX_LINES_DEFAULT as i32;
     let (mut px, mut py) = (0, 0);
     let count = args.count();
@@ -736,19 +728,18 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     // SAFETY: `tc_ptr` is the pointer of the target client, which the table holds; the fields
     // are only read.
-    let (tty_sx, tty_sy, control, overlay, modify) = unsafe {
+    let (tty_sx, tty_sy, control, overlay) = unsafe {
         (
             (*tc_ptr).tty.sx,
             (*tc_ptr).tty.sy,
             (*tc_ptr).flags.intersects(client_flag::CONTROL),
-            (*tc_ptr).overlay_draw.is_some(),
-            popup_present(tc_ptr),
+            (*tc_ptr).overlay.is_some(),
         )
     };
+    let modify = popup_present(tc);
 
     if args.has(b'C') {
-        // SAFETY: `tc_ptr` is the pointer of the target client, which the table holds.
-        unsafe { server_client_clear_overlay(tc_ptr) };
+        server_client_clear_overlay(tc);
         return cmd_retval::CMD_RETURN_NORMAL;
     }
     if control {
@@ -865,18 +856,14 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if modify {
-        // SAFETY: `tc_ptr` is the pointer of the target client, which has a popup; the function
-        // copies the strings.
-        unsafe {
-            popup_modify(
-                tc_ptr,
-                title.as_ptr().cast(),
-                style,
-                border_style,
-                box_lines::try_from(lines).unwrap(),
-                flags,
-            );
-        }
+        popup_modify(
+            tc,
+            Some(title.to_bytes()),
+            style,
+            border_style,
+            box_lines::try_from(lines).unwrap(),
+            flags,
+        );
         return cmd_retval::CMD_RETURN_NORMAL;
     }
     let Some(mut launch) = launch else {
@@ -909,13 +896,12 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             argv.len() as i32,
             argv.as_mut_ptr(),
             launch.cwd.as_ptr().cast(),
-            title.as_ptr().cast(),
+            Some(title.to_bytes()),
             tc_ptr,
             s,
             style,
             border_style,
             None,
-            null_mut(),
         )
     } != 0;
     if failed {

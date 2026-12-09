@@ -1427,7 +1427,7 @@ pub unsafe fn tty_clear_line(
         }
 
         // If genuine BCE is available, can try escape sequences.
-        if (*c).overlay_check.is_none() && !tty_fake_bce(tty, defaults, bg) {
+        if !(*c).overlay_clip && !tty_fake_bce(tty, defaults, bg) {
             // Off the end of the line, use EL if available.
             if px + nx >= (*tty).sx && tty_term_has((*tty).term, tty_code_code::TTYC_EL) {
                 tty_cursor(tty, px, py);
@@ -1610,7 +1610,7 @@ pub unsafe fn tty_clear_area(
         }
 
         // If genuine BCE is available, can try escape sequences.
-        if (*c).overlay_check.is_none() && !tty_fake_bce(tty, defaults, bg) {
+        if !(*c).overlay_clip && !tty_fake_bce(tty, defaults, bg) {
             // Use ED if clearing off the bottom of the terminal.
             if px == 0
                 && px + nx >= (*tty).sx
@@ -1814,14 +1814,16 @@ pub unsafe fn tty_check_overlay_range(
     nx: u32,
 ) -> *mut visible_ranges {
     unsafe {
-        let c = (*tty).client;
-
-        if let Some(overlay_check) = (*c).overlay_check {
-            return overlay_check(c, (*c).overlay_data, px, py, nx);
-        }
+        let overlay = (*(*tty).client)
+            .overlay
+            .filter(|_| (*(*tty).client).overlay_clip);
         let r = &mut **(*tty).r.get_or_insert_default();
-        r.ranges.clear();
-        r.ranges.push(visible_range { px, nx });
+        if let Some((ops, id)) = overlay {
+            (ops.check)(id, px, py, nx, r);
+        } else {
+            r.ranges.clear();
+            r.ranges.push(visible_range { px, nx });
+        }
         r
     }
 }
@@ -2016,7 +2018,7 @@ pub unsafe fn tty_cmd_insertcharacter(tty: *mut tty, ctx: *const tty_ctx) {
             || tty_fake_bce(tty, &(*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_ICH)
                 && !tty_term_has((*tty).term, tty_code_code::TTYC_ICH1))
-            || (*c).overlay_check.is_some()
+            || (*c).overlay_clip
         {
             tty_draw_pane(tty, ctx, (*ctx).ocy);
             return;
@@ -2046,7 +2048,7 @@ pub unsafe fn tty_cmd_deletecharacter(tty: *mut tty, ctx: *const tty_ctx) {
             || tty_fake_bce(tty, &raw const (*ctx).defaults, (*ctx).bg)
             || (!tty_term_has((*tty).term, tty_code_code::TTYC_DCH)
                 && !tty_term_has((*tty).term, tty_code_code::TTYC_DCH1))
-            || (*c).overlay_check.is_some()
+            || (*c).overlay_clip
         {
             tty_draw_pane(tty, ctx, (*ctx).ocy);
             return;
@@ -2086,7 +2088,7 @@ pub unsafe fn tty_cmd_insertline(tty: *mut tty, ctx: *const tty_ctx) {
             || !tty_term_has((*tty).term, tty_code_code::TTYC_IL1)
             || (*ctx).sx == 1
             || (*ctx).sy == 1
-            || (*c).overlay_check.is_some()
+            || (*c).overlay_clip
         {
             tty_redraw_region(tty, ctx);
             return;
@@ -2122,7 +2124,7 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
             || !tty_term_has((*tty).term, tty_code_code::TTYC_DL1)
             || (*ctx).sx == 1
             || (*ctx).sy == 1
-            || (*c).overlay_check.is_some()
+            || (*c).overlay_clip
         {
             tty_redraw_region(tty, ctx);
             return;
@@ -2192,7 +2194,7 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
                 && !tty_term_has((*tty).term, tty_code_code::TTYC_RIN))
             || (*ctx).sx == 1
             || (*ctx).sy == 1
-            || (*c).overlay_check.is_some()
+            || (*c).overlay_clip
         {
             tty_redraw_region(tty, ctx);
             return;
@@ -2229,7 +2231,7 @@ unsafe fn tty_cmd_linefeed(tty: *mut tty, ctx: *const tty_ctx) {
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
             || (*ctx).sx == 1
             || (*ctx).sy == 1
-            || (*c).overlay_check.is_some()
+            || (*c).overlay_clip
         {
             tty_redraw_region(tty, ctx);
             return;
@@ -2271,7 +2273,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
             || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
             || (*ctx).sx == 1
             || (*ctx).sy == 1
-            || (*c).overlay_check.is_some()
+            || (*c).overlay_clip
         {
             tty_redraw_region(tty, ctx);
             return;
@@ -2316,7 +2318,7 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
                 && !tty_term_has((*tty).term, tty_code_code::TTYC_RIN))
             || (*ctx).sx == 1
             || (*ctx).sy == 1
-            || (*c).overlay_check.is_some()
+            || (*c).overlay_clip
         {
             tty_redraw_region(tty, ctx);
             return;
@@ -2405,7 +2407,7 @@ pub unsafe fn tty_cmd_alignmenttest(tty: *mut tty, ctx: *const tty_ctx) {
         if (*ctx)
             .flags
             .intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
-            || (*c).overlay_check.is_some()
+            || (*c).overlay_clip
         {
             (*ctx).redraw_cb.unwrap()(ctx);
             return;
@@ -2724,7 +2726,7 @@ pub unsafe fn tty_cmd_syncstart(tty: *mut tty, ctx: *const tty_ctx) {
             tty_sync_start(tty);
         } else if !flags.intersects(tty_ctx_flags::TTY_CTX_OVERLAY_SYNC) {
             // This is a pane. If there is an overlay, always start; otherwise, only if requested.
-            if flags.intersects(tty_ctx_flags::TTY_CTX_SYNC) || (*c).overlay_draw.is_some() {
+            if flags.intersects(tty_ctx_flags::TTY_CTX_SYNC) || (*c).overlay.is_some() {
                 tty_sync_start(tty);
             }
         }

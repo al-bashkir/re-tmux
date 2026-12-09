@@ -2733,15 +2733,6 @@ enum prompt_key_result {
     PROMPT_KEY_MOVE,
 }
 
-type overlay_check_cb =
-    Option<unsafe fn(*mut client, *mut c_void, u32, u32, u32) -> *mut visible_ranges>;
-type overlay_mode_cb =
-    Option<unsafe fn(*mut client, *mut c_void, *mut u32, *mut u32) -> *mut screen>;
-type overlay_draw_cb = Option<unsafe fn(*mut client, *mut c_void)>;
-type overlay_key_cb = Option<unsafe fn(*mut client, *mut c_void, *mut key_event) -> i32>;
-type overlay_free_cb = Option<unsafe fn(*mut client, *mut c_void)>;
-type overlay_resize_cb = Option<unsafe fn(*mut client, *mut c_void)>;
-
 bitflags::bitflags! {
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq)]
@@ -2929,14 +2920,12 @@ struct client {
     pan_ox: c_uint,
     pan_oy: c_uint,
 
-    overlay_check: overlay_check_cb,
-    overlay_mode: overlay_mode_cb,
-    overlay_draw: overlay_draw_cb,
-    overlay_key: overlay_key_cb,
-    overlay_free: overlay_free_cb,
-    overlay_resize: overlay_resize_cb,
-    overlay_data: *mut c_void,
-    overlay_timer: event,
+    /// The overlay that the client shows: what it does and the ID of its popup. Zero bytes are
+    /// none.
+    overlay: Option<(&'static overlay_ops, PopupId)>,
+    /// True while the overlay hides cells: the tty asks it which cells it may draw. The popup
+    /// turns it off while it draws its own cells, and while it parses the output of its job.
+    overlay_clip: bool,
 
     files: client_files,
     source_file_depth: c_uint,

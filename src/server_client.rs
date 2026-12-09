@@ -18,101 +18,61 @@ use crate::{
     options_::options_get_number_,
 };
 
-/// Overlay timer callback.
-pub unsafe extern "C-unwind" fn server_client_overlay_timer(
-    _fd: i32,
-    _events: i16,
-    c: NonNull<client>,
-) {
-    unsafe {
-        server_client_clear_overlay(c.as_ptr());
-    }
+/// What an overlay does for a client. Each function gets the ID of the data of the overlay (a
+/// popup): the overlay finds it in the table when it runs.
+pub struct overlay_ops {
+    /// The parts of the cells `px` to `px + nx` of the line `py` that the overlay does not hide.
+    pub check: fn(PopupId, u32, u32, u32, &mut visible_ranges),
+    /// The screen that sets the mode of the terminal, and the place of the cursor.
+    pub mode: fn(PopupId) -> Option<(*mut screen, u32, u32)>,
+    /// Draw the overlay on the client.
+    pub draw: fn(ClientId, PopupId),
+    /// Handle a key or a mouse event. It gives true when the overlay is to be cleared.
+    pub key: fn(ClientId, PopupId, &key_event) -> bool,
+    /// Free the data of the overlay.
+    pub free: fn(ClientId, PopupId),
+    /// The client has a new size.
+    pub resize: fn(PopupId),
 }
 
 /// Set an overlay on client.
-pub unsafe fn server_client_set_overlay(
-    c: *mut client,
-    delay: u32,
-    checkcb: overlay_check_cb,
-    modecb: overlay_mode_cb,
-    drawcb: overlay_draw_cb,
-    keycb: overlay_key_cb,
-    freecb: overlay_free_cb,
-    resizecb: overlay_resize_cb,
-    data: *mut c_void,
-) {
-    unsafe {
-        if (*c).overlay_draw.is_some() {
-            server_client_clear_overlay(c);
-        }
-
-        let tv: libc::timeval = libc::timeval {
-            tv_sec: delay as i64 / 1000,
-            tv_usec: ((delay % 1000) * 1000) as libc::suseconds_t,
-        };
-
-        if event_initialized(&raw mut (*c).overlay_timer) != 0 {
-            evtimer_del(&raw mut (*c).overlay_timer);
-        }
-        evtimer_set(
-            &raw mut (*c).overlay_timer,
-            server_client_overlay_timer,
-            NonNull::new_unchecked(c),
-        );
-        if delay != 0 {
-            evtimer_add(&raw mut (*c).overlay_timer, &tv);
-        }
-
-        (*c).overlay_check = checkcb;
-        (*c).overlay_mode = modecb;
-        (*c).overlay_draw = drawcb;
-        (*c).overlay_key = keycb;
-        (*c).overlay_free = freecb;
-        (*c).overlay_resize = resizecb;
-        (*c).overlay_data = data;
-
-        if (*c).overlay_check.is_none() {
-            (*c).tty.flags |= tty_flags::TTY_FREEZE;
-        }
-        if (*c).overlay_mode.is_none() {
-            (*c).tty.flags |= tty_flags::TTY_NOCURSOR;
-        }
-        if !(*c).session.is_null() {
-            window_update_focus((*(*(*c).session).curw).window);
-        }
-        server_redraw_client(c);
+pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: PopupId) {
+    if client_fields::with_client(c, |cl| cl.overlay.is_some()).unwrap_or(false) {
+        server_client_clear_overlay(c);
     }
+
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            cl.overlay = Some((ops, id));
+            cl.overlay_clip = true;
+        })
+    });
+
+    if let Some(w) = client_fields::client_window(c) {
+        window_update_focus_id(w);
+    }
+    server_redraw_client_id(c);
 }
 
 /// Clear overlay mode on client.
-pub unsafe fn server_client_clear_overlay(c: *mut client) {
-    unsafe {
-        if (*c).overlay_draw.is_none() {
-            return;
-        }
+pub fn server_client_clear_overlay(c: ClientId) {
+    let Some((ops, id)) = client_fields::with_client(c, |cl| cl.overlay).flatten() else {
+        return;
+    };
 
-        if event_initialized(&raw mut (*c).overlay_timer) != 0 {
-            evtimer_del(&raw mut (*c).overlay_timer);
-        }
+    (ops.free)(c, id);
 
-        if let Some(overlay_free) = (*c).overlay_free {
-            overlay_free(c, (*c).overlay_data);
-        }
-
-        (*c).overlay_check = None;
-        (*c).overlay_mode = None;
-        (*c).overlay_draw = None;
-        (*c).overlay_key = None;
-        (*c).overlay_free = None;
-        (*c).overlay_resize = None;
-        (*c).overlay_data = null_mut();
-
-        (*c).tty.flags &= !(tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
-        if !(*c).session.is_null() {
-            window_update_focus((*(*(*c).session).curw).window);
-        }
-        server_redraw_client(c);
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            cl.overlay = None;
+            cl.overlay_clip = false;
+            cl.tty.flags &= !(tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
+        })
+    });
+    if let Some(w) = client_fields::client_window(c) {
+        window_update_focus_id(w);
     }
+    server_redraw_client_id(c);
 }
 
 /// Are these ranges empty? That is, nothing is visible.
@@ -476,7 +436,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
         }
         (*c).flags |= client_flag::DEAD;
 
-        server_client_clear_overlay(c);
+        server_client_clear_overlay(client_id_of(c));
         status_prompt_clear_id(client_id_of(c));
         status_message_clear_id(client_id_of(c));
 
@@ -1967,17 +1927,13 @@ unsafe fn server_client_handle_key0(
                 }
                 status_message_clear_id(client_id_of(c));
             }
-            if let Some(overlay_key) = (*c).overlay_key {
-                match overlay_key(c, (*c).overlay_data, event) {
-                    0 => return 0,
-                    1 => {
-                        server_client_clear_overlay(c);
-                        return 0;
-                    }
-                    _ => (),
+            if let Some((ops, id)) = (*c).overlay {
+                let close = (ops.key)(client_id_of(c), id, &*event);
+                if close {
+                    server_client_clear_overlay(client_id_of(c));
                 }
+                return 0;
             }
-            server_client_clear_overlay(c);
 
             // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
             // captures all keys get them at once, not through the queue.
@@ -2441,9 +2397,9 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         (*tty).flags &= !tty_flags::TTY_BLOCK;
 
         // Get mode from overlay if any, else from screen.
-        if (*c).overlay_draw.is_some() {
-            if let Some(overlay_mode) = (*c).overlay_mode {
-                s = overlay_mode(c, (*c).overlay_data, &raw mut cx, &raw mut cy);
+        if let Some((ops, id)) = (*c).overlay {
+            if let Some((overlay_s, overlay_cx, overlay_cy)) = (ops.mode)(id) {
+                (s, cx, cy) = (overlay_s, overlay_cx, overlay_cy);
             }
         } else if let Some(menu) = (*w).menu {
             if let Some(cursor) = menu_get_cursor(menu) {
@@ -2470,7 +2426,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         if !(*c).prompt.is_null() {
             prompt = true;
             (cx, cy) = status_prompt_cursor(client_id_of(c));
-        } else if !wp.is_null() && (*c).overlay_draw.is_none() {
+        } else if !wp.is_null() && (*c).overlay.is_none() {
             if (*w).menu.is_some() {
                 tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
                 if cx < ox || cx >= ox.wrapping_add(sx) || cy < oy || cy >= oy.wrapping_add(sy) {
@@ -2531,7 +2487,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                     mode &= !mode_flag::MODE_CURSOR;
                 }
             }
-        } else if (*c).overlay_mode.is_none() || s.is_null() {
+        } else if (*c).overlay.is_none() || s.is_null() {
             mode &= !mode_flag::MODE_CURSOR;
         }
         if !pane_mode.intersects(mode_flag::MODE_SYNC) {
@@ -2548,7 +2504,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         // For focus-follows-mouse, we need all-motion mode to receive
         // movement events.
         if options_get_number_(oo, "mouse") != 0 {
-            if (*c).overlay_draw.is_none() && (*w).menu.is_none() {
+            if (*c).overlay.is_none() && (*w).menu.is_none() {
                 mode &= !ALL_MOUSE_MODES;
                 for loop_ in window_panes(w).map(NonNull::as_ptr) {
                     if (*(*loop_).screen)
@@ -2570,7 +2526,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         }
 
         // Clear bracketed paste mode if at the prompt.
-        if (*c).overlay_draw.is_none() && prompt {
+        if (*c).overlay.is_none() && prompt {
             mode &= !mode_flag::MODE_BRACKETPASTE;
         }
 
@@ -3060,10 +3016,8 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                         tty_resize(&raw mut (*c).tty);
                         tty_repeat_requests(&raw mut (*c).tty, false);
                         recalculate_sizes();
-                        if let Some(overlay_resize) = (*c).overlay_resize {
-                            overlay_resize(c, (*c).overlay_data);
-                        } else {
-                            server_client_clear_overlay(c);
+                        if let Some((ops, id)) = (*c).overlay {
+                            (ops.resize)(id);
                         }
                         server_redraw_client(c);
                         if !(*c).session.is_null() {

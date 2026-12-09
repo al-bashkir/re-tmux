@@ -21,8 +21,8 @@ use crate::job_::job;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
-    client, cmd_find_state, cmdq_item, cmdq_list, key_table, menu_data, mode_tree_data, prompt,
-    session, session_group, window, window_mode_entry, window_pane, winlink,
+    client, cmd_find_state, cmdq_item, cmdq_list, key_table, menu_data, mode_tree_data, popup_data,
+    prompt, session, session_group, window, window_mode_entry, window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -97,6 +97,11 @@ pub struct ModeId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MenuId(pub u64);
 
+/// Internal ID of the popup of a client, from a counter that never repeats (never shown to a
+/// user). A popup that is gone has no entry, so its ID finds nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PopupId(pub u64);
+
 /// An ID that fits in the bits of a pointer, for the argument of a libevent callback (see
 /// `id_bits`).
 pub trait IdBits: Copy {
@@ -129,7 +134,8 @@ impl_id_bits!(
     EventsSinkId(u64),
     CmdqItemId(u64),
     JobId(u64),
-    ModeId(u64)
+    ModeId(u64),
+    PopupId(u64)
 );
 
 // An ID of 64 bits has to fit in a pointer.
@@ -775,6 +781,11 @@ pub struct ServerState {
     pub menus: Table<MenuId, menu_data>,
     /// The ID of the next menu. It is 64-bit, so it does not wrap in practice.
     pub next_menu: Cell<u64>,
+    /// The popups that clients show. The overlay of a client holds the ID of its popup; the popup
+    /// stays in the table until its overlay is cleared (`popup_free_cb`) or it does not start.
+    pub popups: Table<PopupId, popup_data>,
+    /// The ID of the next popup. It is 64-bit, so it does not wrap in practice.
+    pub next_popup: Cell<u64>,
     /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
     pub next_winlink: Cell<u64>,
     /// The ID of the next layout cell. It is 64-bit, so it does not wrap in practice.
@@ -857,6 +868,8 @@ impl ServerState {
             next_mode: Cell::new(0),
             menus: Table::new(),
             next_menu: Cell::new(0),
+            popups: Table::new(),
+            next_popup: Cell::new(0),
             next_winlink: Cell::new(0),
             next_layout_cell: Cell::new(0),
             next_session: Cell::new(0),
@@ -1113,6 +1126,15 @@ pub fn take_next_menu_id() -> MenuId {
         let id = st.next_menu.get();
         st.next_menu.set(id + 1);
         MenuId(id)
+    })
+}
+
+/// Take the ID of a new popup. Each call gives the next ID, and an ID is never used twice.
+pub fn take_next_popup_id() -> PopupId {
+    with_state(|st| {
+        let id = st.next_popup.get();
+        st.next_popup.set(id + 1);
+        PopupId(id)
     })
 }
 
