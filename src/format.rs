@@ -1817,14 +1817,14 @@ pub fn format_cb_client_written(ft: &format_tree) -> format_table_type {
 
 /// Callback for `config_files`.
 pub fn format_cb_config_files(_ft: &format_tree) -> format_table_type {
-    CFG_FILES
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|file| file.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(",")
-        .into()
+    let files = CFG_FILES.lock().unwrap();
+    format_table_type::Bytes(
+        files
+            .iter()
+            .map(CString::as_bytes)
+            .collect::<Vec<_>>()
+            .join(&b','),
+    )
 }
 
 /// Callback for `cursor_colour`.
