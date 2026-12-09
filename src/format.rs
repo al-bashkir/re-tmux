@@ -5975,8 +5975,7 @@ fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8
         );
     }
     if modifiers.intersects(format_modifiers::FORMAT_WIDTH) {
-        let text = String::from_utf8_lossy(&value);
-        value = format_width(text.as_bytes()).to_string().into_bytes();
+        value = format_width(&value).to_string().into_bytes();
         format_log!(es, "format_replace", "replacing with width: {}", _b(&value));
     }
     Some(value)
