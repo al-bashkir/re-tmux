@@ -233,8 +233,16 @@ pub unsafe fn popup_draw_cb(c: *mut client, data: *mut c_void) {
                 (*pd).sy,
                 (*pd).border_lines,
                 &(*pd).border_cell,
-                cstr_to_str_((*pd).title).as_deref(),
+                None,
             );
+            if let Some(title) = cstr_bytes((*pd).title) {
+                crate::format_ptr::screen_write_box_title(
+                    ctx.as_mut_ptr(),
+                    (*pd).sx,
+                    Some(&(*pd).border_cell),
+                    title,
+                );
+            }
             screen_write_cursormove(ctx.as_mut_ptr(), 1, 1, 0);
             screen_write_fast_copy(
                 ctx.as_mut_ptr(),

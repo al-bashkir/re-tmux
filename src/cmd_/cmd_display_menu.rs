@@ -628,7 +628,7 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         .map_or_else(Vec::new, |title| {
             FormatTree::from_target(item).expand(title)
         });
-    let mut menu = menu_new(String::from_utf8_lossy(&title).as_bytes());
+    let mut menu = menu_new(&title);
 
     let mut i: u32 = 0;
     while i != count {
@@ -648,9 +648,8 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let command = args.string(i).unwrap_or_default();
         i += 1;
 
-        let name = String::from_utf8_lossy(name.to_bytes());
         let menu_item = MenuItem {
-            name: name.as_bytes(),
+            name: name.to_bytes(),
             key: key_string_lookup_string(key.to_bytes()),
             command: Some(command.to_bytes()),
         };

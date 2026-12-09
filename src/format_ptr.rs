@@ -837,6 +837,32 @@ pub struct DrawCtx {
     ctx: NonNull<screen_write_ctx>,
 }
 
+/// Draw the title of a box of `nx` cells that `screen_write_box` drew at the cursor. It takes the
+/// title as bytes: `screen_write_box` takes a `str`, and the bytes of a title that are not UTF-8
+/// are data. The cursor stays where it was.
+///
+/// # Safety
+/// `ctx` is a started context, and the box is the one that was drawn at its cursor.
+pub unsafe fn screen_write_box_title(
+    ctx: *mut screen_write_ctx,
+    nx: u32,
+    gc: Option<&grid_cell>,
+    title: &[u8],
+) {
+    let mut gc = gc.copied().unwrap_or(GRID_DEFAULT_CELL);
+    gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+    gc.flags |= grid_flag::NOPALETTE;
+    // SAFETY: as the caller says, the screen of the context is valid.
+    unsafe {
+        let (cx, cy) = ((*(*ctx).s).cx as i32, (*(*ctx).s).cy as i32);
+        screen_write_cursormove(ctx, cx + 2, cy, 0);
+        // C `u_int`: for a box of less than 4 columns the width wraps to a huge one, and the whole
+        // title is drawn (the screen cuts it at its edge).
+        format_draw(ctx, &raw const gc, nx.wrapping_sub(4), title, null_mut(), 0);
+        screen_write_cursormove(ctx, cx, cy, 0);
+    }
+}
+
 impl DrawCtx {
     /// Wrap a context.
     ///
@@ -896,24 +922,28 @@ impl DrawCtx {
     /// default cell) and a title in its top line (`screen_write_box`). The cursor stays where it
     /// was.
     pub fn box_(
-        &mut self,
+        &self,
         nx: u32,
         ny: u32,
         lines: box_lines,
         gc: Option<&grid_cell>,
         title: Option<&[u8]>,
     ) {
-        let title = title.map(String::from_utf8_lossy);
+        let ctx = self.ctx.as_ptr();
         // SAFETY: the context is started (see `new`), and `gc` is null or a cell.
         unsafe {
             screen_write_box(
-                self.ctx.as_ptr(),
+                ctx,
                 nx,
                 ny,
                 lines,
                 gc.map_or(null(), std::ptr::from_ref),
-                title.as_deref(),
+                None,
             );
+        }
+        if let Some(title) = title {
+            // SAFETY: the context is started (see `new`), and `gc` is null or a cell.
+            unsafe { screen_write_box_title(ctx, nx, gc, title) };
         }
     }
 
