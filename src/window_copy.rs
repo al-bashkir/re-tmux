@@ -262,6 +262,68 @@ pub struct window_copy_mode_data {
 }
 
 impl window_copy_mode_data {
+    /// The data of a mode with a screen of the size of the pane: the cursor is at the top left,
+    /// there is no selection and no search.
+    fn new(screen: screen, modekeys: modekey) -> Self {
+        window_copy_mode_data {
+            screen,
+            backing: null_mut(),
+            backing_written: 0,
+            ictx: null_mut(),
+            sync_added: 0,
+            sync_collected: 0,
+            sync_generation: 0,
+            viewmode: 0,
+            oy: 0,
+            selx: 0,
+            sely: 0,
+            endselx: 0,
+            endsely: 0,
+            cursordrag: cursordrag::CURSORDRAG_NONE,
+            modekeys,
+            lineflag: line_sel::LINE_SEL_NONE,
+            rectflag: false,
+            scroll_exit: false,
+            hide_position: false,
+            line_numbers: 1,
+            selflag: selflag::SEL_CHAR,
+            recentre_state: recentre_state::RECENTRE_TOP,
+            recentre_line: 0,
+            separators: None,
+            dx: 0,
+            dy: 0,
+            selrx: 0,
+            selry: 0,
+            endselrx: 0,
+            endselry: 0,
+            cx: 0,
+            cy: 0,
+            lastcx: 0,
+            lastsx: 0,
+            mx: 0,
+            my: 0,
+            showmark: 0,
+            searchtype: window_copy::WINDOW_COPY_OFF,
+            searchdirection: 0,
+            searchregex: 0,
+            searchstr: None,
+            searchmark: None,
+            searchcount: 0,
+            searchmore: 0,
+            searchall: 1,
+            searchx: -1,
+            searchy: -1,
+            searcho: -1,
+            searchgen: 0,
+            timeout: 0,
+            jumptype: window_copy::WINDOW_COPY_OFF,
+            jumpchar: None,
+            dragtimer: Timer::new(),
+            refresh_timer: Timer::new(),
+            refresh_active: false,
+        }
+    }
+
     /// The search string as a C string, null if there is none.
     fn searchstr_ptr(&self) -> *const u8 {
         self.searchstr
@@ -283,6 +345,11 @@ impl window_copy_mode_data {
         self.separators
             .as_deref()
             .map_or(null(), |s| s.as_ptr().cast())
+    }
+
+    /// The word separators as bytes (none if there are none).
+    fn separators_bytes(&self) -> &[u8] {
+        self.separators.as_deref().map_or(b"", CStr::to_bytes)
     }
 
     /// Keep a copy of a C string as the word separators.
@@ -317,6 +384,125 @@ impl window_copy_mode_data {
             .and_then(|m| m.get(i))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// The line of the backing grid where the cursor is.
+    fn cursor_line(&self, gd: &grid) -> u32 {
+        (gd.hsize + self.cy).wrapping_sub(self.oy)
+    }
+
+    /// Where a move takes the cursor: a position of the backing grid (the line counts from the
+    /// top of the history). There is no position if a jump finds no character. `vi` is true with
+    /// mode-keys vi.
+    fn cursor_target(&self, gd: &grid, vi: bool, mv: CursorMove) -> Option<(u32, u32)> {
+        let rect = self.screen.sel.is_some() && self.rectflag;
+        let mut px = self.cx;
+        match mv {
+            CursorMove::Jump => px += 1,
+            CursorMove::JumpTo => px += 2,
+            _ => (),
+        }
+        let jc = self.jumpchar_first();
+        let mut gr = grid_reader::new(gd, px, self.cursor_line(gd));
+        match mv {
+            CursorMove::StartOfLine => gr.cursor_start_of_line(1),
+            CursorMove::BackToIndentation => gr.cursor_back_to_indentation(),
+            CursorMove::EndOfLine => gr.cursor_end_of_line(1, rect as i32),
+            CursorMove::Left => gr.cursor_left(1),
+            CursorMove::Right => gr.cursor_right(1, rect as i32, !vi as i32),
+            CursorMove::Jump => {
+                if !gr.cursor_jump(&jc) {
+                    return None;
+                }
+            }
+            CursorMove::JumpBack => {
+                gr.cursor_left(0);
+                if !gr.cursor_jump_back(&jc) {
+                    return None;
+                }
+            }
+            CursorMove::JumpTo => {
+                if !gr.cursor_jump(&jc) {
+                    return None;
+                }
+                gr.cursor_left(1);
+            }
+            CursorMove::JumpToBack => {
+                gr.cursor_left(0);
+                gr.cursor_left(0);
+                if !gr.cursor_jump_back(&jc) {
+                    return None;
+                }
+                gr.cursor_right(1, 0, !vi as i32);
+            }
+            CursorMove::NextWord(separators) => gr.cursor_next_word(separators),
+            CursorMove::NextWordEnd(separators) => {
+                if vi {
+                    if !gr.in_set(WHITESPACE) {
+                        gr.cursor_right(0, 0, 0);
+                    }
+                    gr.cursor_next_word_end(separators);
+                    gr.cursor_left(1);
+                } else {
+                    gr.cursor_next_word_end(separators);
+                }
+            }
+            CursorMove::PreviousWord {
+                separators,
+                already,
+            } => {
+                gr.cursor_previous_word(separators, already as i32, !vi);
+            }
+            CursorMove::PreviousWordStart(separators) => {
+                gr.cursor_previous_word(separators, 0, true);
+            }
+        }
+        let (mut px, py) = gr.get_cursor();
+        if matches!(mv, CursorMove::EndOfLine) && !rect {
+            px = window_copy_line_limit(gd, py, !vi);
+        }
+        Some((px, py))
+    }
+}
+
+/// A move of the cursor of copy mode over the cells of the backing grid.
+#[derive(Copy, Clone)]
+enum CursorMove<'a> {
+    StartOfLine,
+    BackToIndentation,
+    EndOfLine,
+    /// One cell left, and to the end of the line above at the start of a line.
+    Left,
+    /// One cell right (to the extra cell at the end of a line with a rectangle selection).
+    Right,
+    Jump,
+    JumpBack,
+    JumpTo,
+    JumpToBack,
+    NextWord(&'a [u8]),
+    NextWordEnd(&'a [u8]),
+    /// The start of the previous word; with `already` the cursor is in a word at its start.
+    PreviousWord {
+        separators: &'a [u8],
+        already: bool,
+    },
+    /// The start of the previous word, stopping at the end of a line, as the selection of a word
+    /// wants.
+    PreviousWordStart(&'a [u8]),
+}
+
+impl CursorMove<'_> {
+    /// Does the cursor go down (the view scrolls down if it leaves the screen)?
+    fn goes_down(self) -> bool {
+        matches!(
+            self,
+            CursorMove::EndOfLine
+                | CursorMove::Right
+                | CursorMove::Jump
+                | CursorMove::JumpTo
+                | CursorMove::NextWord(_)
+                | CursorMove::NextWordEnd(_)
+        )
     }
 }
 
@@ -516,16 +702,6 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
         let wp = (*wme).wp;
         let base = &raw mut (*wp).base;
 
-        let (searchtype, searchregex, searchstr) = if !(*wp).searchstr_ptr().is_null() {
-            (
-                window_copy::WINDOW_COPY_SEARCHUP,
-                (*wp).searchregex,
-                Some(CStr::from_ptr((*wp).searchstr_ptr().cast()).to_owned()),
-            )
-        } else {
-            (window_copy::WINDOW_COPY_OFF, 0, None)
-        };
-
         let mut screen = screen_new(screen_size_x(base), screen_size_y(base), 0);
         screen_set_default_cursor(&mut screen, GLOBAL_W_OPTIONS);
         let modekeys = modekey::try_from(options_get_number_(
@@ -534,63 +710,12 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
         ) as i32)
         .expect("invalid modekey");
 
-        let mut data = Box::new(window_copy_mode_data {
-            screen,
-            backing: null_mut(),
-            backing_written: 0,
-            ictx: null_mut(),
-            sync_added: 0,
-            sync_collected: 0,
-            sync_generation: 0,
-            viewmode: 0,
-            oy: 0,
-            selx: 0,
-            sely: 0,
-            endselx: 0,
-            endsely: 0,
-            cursordrag: cursordrag::CURSORDRAG_NONE,
-            modekeys,
-            lineflag: line_sel::LINE_SEL_NONE,
-            rectflag: false,
-            scroll_exit: false,
-            hide_position: false,
-            line_numbers: 1,
-            selflag: selflag::SEL_CHAR,
-            recentre_state: recentre_state::RECENTRE_TOP,
-            recentre_line: 0,
-            separators: None,
-            dx: 0,
-            dy: 0,
-            selrx: 0,
-            selry: 0,
-            endselrx: 0,
-            endselry: 0,
-            cx: 0,
-            cy: 0,
-            lastcx: 0,
-            lastsx: 0,
-            mx: 0,
-            my: 0,
-            showmark: 0,
-            searchtype,
-            searchdirection: 0,
-            searchregex,
-            searchstr,
-            searchmark: None,
-            searchcount: 0,
-            searchmore: 0,
-            searchall: 1,
-            searchx: -1,
-            searchy: -1,
-            searcho: -1,
-            searchgen: 0,
-            timeout: 0,
-            jumptype: window_copy::WINDOW_COPY_OFF,
-            jumpchar: None,
-            dragtimer: Timer::new(),
-            refresh_timer: Timer::new(),
-            refresh_active: false,
-        });
+        let mut data = Box::new(window_copy_mode_data::new(screen, modekeys));
+        if !(*wp).searchstr_ptr().is_null() {
+            data.searchtype = window_copy::WINDOW_COPY_SEARCHUP;
+            data.searchregex = (*wp).searchregex;
+            data.searchstr = Some(CStr::from_ptr((*wp).searchstr_ptr().cast()).to_owned());
+        }
         data.dragtimer
             .set(window_copy_scroll_timer, id_bits((*wme).id));
         data.refresh_timer
@@ -946,7 +1071,7 @@ unsafe fn window_copy_scroll1(
             let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
             let px = window_copy_find_length(wme, py);
             if ((*data).cx >= (*data).lastsx && (*data).cx != px) || (*data).cx > px {
-                window_copy_cursor_end_of_line(wme);
+                window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
             }
         }
 
@@ -1009,7 +1134,7 @@ pub unsafe fn window_copy_pageup1(wme: *mut window_mode_entry, half_page: i32) {
             let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
             let px = window_copy_find_length(wme, py);
             if ((*data).cx >= (*data).lastsx && (*data).cx != px) || (*data).cx > px {
-                window_copy_cursor_end_of_line(wme);
+                window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
             }
         }
 
@@ -1072,7 +1197,7 @@ pub unsafe fn window_copy_pagedown1(
             let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
             let px = window_copy_find_length(wme, py);
             if ((*data).cx >= (*data).lastsx && (*data).cx != px) || (*data).cx > px {
-                window_copy_cursor_end_of_line(wme);
+                window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
             }
         }
 
@@ -1456,7 +1581,7 @@ pub unsafe fn window_copy_cmd_back_to_indentation(
     cs: *mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        window_copy_cursor_back_to_indentation((*cs).wme);
+        window_copy_cursor_move((*cs).wme, CursorMove::BackToIndentation, 0);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
@@ -1586,7 +1711,7 @@ pub unsafe fn window_copy_do_copy_end_of_line(
             window_copy_cursor_down(wme, 0);
             np -= 1;
         }
-        window_copy_cursor_end_of_line(wme);
+        window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
 
         if !s.is_null() {
             if pipe != 0 {
@@ -1657,13 +1782,13 @@ pub unsafe fn window_copy_do_copy_line(
         let ooy = (*data).oy;
 
         (*data).selflag = selflag::SEL_CHAR;
-        window_copy_cursor_start_of_line(wme);
+        window_copy_cursor_move(wme, CursorMove::StartOfLine, 0);
         window_copy_start_selection(wme);
         while np > 1 {
             window_copy_cursor_down(wme, 0);
             np -= 1;
         }
-        window_copy_cursor_end_of_line(wme);
+        window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
 
         if !s.is_null() {
             if pipe != 0 {
@@ -1805,7 +1930,7 @@ pub unsafe fn window_copy_cmd_cursor_left(
         let mut np = (*wme).prefix;
 
         while np != 0 {
-            window_copy_cursor_left(wme);
+            window_copy_cursor_move(wme, CursorMove::Left, 0);
             np -= 1;
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -1817,14 +1942,10 @@ pub unsafe fn window_copy_cmd_cursor_right(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = (*cs).wme;
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
         while np != 0 {
-            window_copy_cursor_right(
-                wme,
-                ((*data).screen.sel.is_some() && (*data).rectflag) as i32,
-            );
+            window_copy_cursor_move(wme, CursorMove::Right, 0);
             np -= 1;
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -1963,7 +2084,7 @@ pub unsafe fn window_copy_cmd_end_of_line(
     unsafe {
         let wme = (*cs).wme;
 
-        window_copy_cursor_end_of_line(wme);
+        window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
@@ -2096,25 +2217,25 @@ pub unsafe fn window_copy_cmd_jump_again(cs: *mut window_copy_cmd_state) -> wind
         match (*data).jumptype {
             window_copy::WINDOW_COPY_JUMPFORWARD => {
                 while np != 0 {
-                    window_copy_cursor_jump(wme);
+                    window_copy_cursor_move(wme, CursorMove::Jump, 0);
                     np -= 1;
                 }
             }
             window_copy::WINDOW_COPY_JUMPBACKWARD => {
                 while np != 0 {
-                    window_copy_cursor_jump_back(wme);
+                    window_copy_cursor_move(wme, CursorMove::JumpBack, 0);
                     np -= 1;
                 }
             }
             window_copy::WINDOW_COPY_JUMPTOFORWARD => {
                 while np != 0 {
-                    window_copy_cursor_jump_to(wme);
+                    window_copy_cursor_move(wme, CursorMove::JumpTo, 0);
                     np -= 1;
                 }
             }
             window_copy::WINDOW_COPY_JUMPTOBACKWARD => {
                 while np != 0 {
-                    window_copy_cursor_jump_to_back(wme);
+                    window_copy_cursor_move(wme, CursorMove::JumpToBack, 0);
                     np -= 1;
                 }
             }
@@ -2135,25 +2256,25 @@ pub unsafe fn window_copy_cmd_jump_reverse(
         match (*data).jumptype {
             window_copy::WINDOW_COPY_JUMPFORWARD => {
                 while np != 0 {
-                    window_copy_cursor_jump_back(wme);
+                    window_copy_cursor_move(wme, CursorMove::JumpBack, 0);
                     np -= 1;
                 }
             }
             window_copy::WINDOW_COPY_JUMPBACKWARD => {
                 while np != 0 {
-                    window_copy_cursor_jump(wme);
+                    window_copy_cursor_move(wme, CursorMove::Jump, 0);
                     np -= 1;
                 }
             }
             window_copy::WINDOW_COPY_JUMPTOFORWARD => {
                 while np != 0 {
-                    window_copy_cursor_jump_to_back(wme);
+                    window_copy_cursor_move(wme, CursorMove::JumpToBack, 0);
                     np -= 1;
                 }
             }
             window_copy::WINDOW_COPY_JUMPTOBACKWARD => {
                 while np != 0 {
-                    window_copy_cursor_jump_to(wme);
+                    window_copy_cursor_move(wme, CursorMove::JumpTo, 0);
                     np -= 1;
                 }
             }
@@ -2220,7 +2341,14 @@ pub unsafe fn window_copy_cmd_previous_matching_bracket(
                             tried = true;
                             continue 'retry;
                         }
-                        window_copy_cursor_previous_word(wme, (&raw const close).cast(), 1);
+                        window_copy_cursor_move(
+                            wme,
+                            CursorMove::PreviousWord {
+                                separators: &close[..3],
+                                already: true,
+                            },
+                            0,
+                        );
                     }
 
                     np -= 1;
@@ -2347,7 +2475,7 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
                             tried = true;
                             continue 'retry;
                         }
-                        window_copy_cursor_next_word_end(wme, (&raw const open).cast(), 0);
+                        window_copy_cursor_move(wme, CursorMove::NextWordEnd(&open[..3]), 0);
                         np -= 1;
                         continue 'outer;
                     }
@@ -2439,7 +2567,7 @@ pub unsafe fn window_copy_cmd_next_space(cs: *mut window_copy_cmd_state) -> wind
         let mut np = (*wme).prefix;
 
         while np != 0 {
-            window_copy_cursor_next_word(wme, c!(""));
+            window_copy_cursor_move(wme, CursorMove::NextWord(b""), 0);
             np -= 1;
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -2454,7 +2582,7 @@ pub unsafe fn window_copy_cmd_next_space_end(
         let mut np: u32 = (*wme).prefix;
 
         while np != 0 {
-            window_copy_cursor_next_word_end(wme, c!(""), 0);
+            window_copy_cursor_move(wme, CursorMove::NextWordEnd(b""), 0);
             np -= 1;
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -2467,9 +2595,10 @@ pub unsafe fn window_copy_cmd_next_word(cs: *mut window_copy_cmd_state) -> windo
         let mut np = (*wme).prefix;
 
         let separators = options_get_string_((*(*cs).s).options_ptr(), "word-separators");
+        let separators = CStr::from_ptr(separators.cast()).to_bytes();
 
         while np != 0 {
-            window_copy_cursor_next_word(wme, separators);
+            window_copy_cursor_move(wme, CursorMove::NextWord(separators), 0);
             np -= 1;
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -2484,9 +2613,10 @@ pub unsafe fn window_copy_cmd_next_word_end(
         let mut np = (*wme).prefix;
 
         let separators = options_get_string_((*(*cs).s).options_ptr(), "word-separators");
+        let separators = CStr::from_ptr(separators.cast()).to_bytes();
 
         while np != 0 {
-            window_copy_cursor_next_word_end(wme, separators, 0);
+            window_copy_cursor_move(wme, CursorMove::NextWordEnd(separators), 0);
             np -= 1;
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -2657,7 +2787,14 @@ pub unsafe fn window_copy_cmd_previous_space(
         let mut np = (*wme).prefix;
 
         while np != 0 {
-            window_copy_cursor_previous_word(wme, c!(""), 1);
+            window_copy_cursor_move(
+                wme,
+                CursorMove::PreviousWord {
+                    separators: b"",
+                    already: true,
+                },
+                0,
+            );
             np -= 1;
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -2672,9 +2809,17 @@ pub unsafe fn window_copy_cmd_previous_word(
         let mut np = (*wme).prefix;
 
         let separators = options_get_string_((*(*cs).s).options_ptr(), "word-separators");
+        let separators = CStr::from_ptr(separators.cast()).to_bytes();
 
         while np != 0 {
-            window_copy_cursor_previous_word(wme, separators, 1);
+            window_copy_cursor_move(
+                wme,
+                CursorMove::PreviousWord {
+                    separators,
+                    already: true,
+                },
+                0,
+            );
             np -= 1;
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -2918,17 +3063,17 @@ pub unsafe fn window_copy_cmd_select_line(
         (*data).dx = (*data).cx;
         (*data).dy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
 
-        window_copy_cursor_start_of_line(wme);
+        window_copy_cursor_move(wme, CursorMove::StartOfLine, 0);
         (*data).selrx = (*data).cx;
         (*data).selry = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         (*data).endselry = (*data).selry;
         window_copy_start_selection(wme);
-        window_copy_cursor_end_of_line(wme);
+        window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
         (*data).endselry = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         (*data).endselrx = window_copy_find_length(wme, (*data).endselry);
         while np > 1 {
             window_copy_cursor_down(wme, 0);
-            window_copy_cursor_end_of_line(wme);
+            window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
             np -= 1;
         }
 
@@ -2952,7 +3097,14 @@ pub unsafe fn window_copy_cmd_select_word(
         (*data).dy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
 
         (*data).set_separators(options_get_string_(session_options, "word-separators"));
-        window_copy_cursor_previous_word(wme, (*data).separators_ptr(), 0);
+        window_copy_cursor_move(
+            wme,
+            CursorMove::PreviousWord {
+                separators: (*data).separators_bytes(),
+                already: false,
+            },
+            0,
+        );
         let px = (*data).cx;
         let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         (*data).selrx = px;
@@ -2973,7 +3125,7 @@ pub unsafe fn window_copy_cmd_select_word(
         if px >= window_copy_find_length(wme, py)
             || !window_copy_in_set(wme, nextx, nexty, WHITESPACE)
         {
-            window_copy_cursor_next_word_end(wme, (*data).separators_ptr(), 1);
+            window_copy_cursor_move(wme, CursorMove::NextWordEnd((*data).separators_bytes()), 1);
         } else {
             window_copy_update_cursor(wme, px, (*data).cy);
             if window_copy_update_selection(wme, 1, 1) != 0 {
@@ -3008,7 +3160,7 @@ pub unsafe fn window_copy_cmd_start_of_line(
     cs: *mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        window_copy_cursor_start_of_line((*cs).wme);
+        window_copy_cursor_move((*cs).wme, CursorMove::StartOfLine, 0);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
@@ -3153,7 +3305,7 @@ pub unsafe fn window_copy_cmd_jump_backward(
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPBACKWARD;
             (*data).jumpchar = window_copy_jumpchar(arg0);
             while np != 0 {
-                window_copy_cursor_jump_back(wme);
+                window_copy_cursor_move(wme, CursorMove::JumpBack, 0);
                 np -= 1;
             }
         }
@@ -3174,7 +3326,7 @@ pub unsafe fn window_copy_cmd_jump_forward(
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPFORWARD;
             (*data).jumpchar = window_copy_jumpchar(arg0);
             while np != 0 {
-                window_copy_cursor_jump(wme);
+                window_copy_cursor_move(wme, CursorMove::Jump, 0);
                 np -= 1;
             }
         }
@@ -3195,7 +3347,7 @@ pub unsafe fn window_copy_cmd_jump_to_backward(
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOBACKWARD;
             (*data).jumpchar = window_copy_jumpchar(arg0);
             while np != 0 {
-                window_copy_cursor_jump_to_back(wme);
+                window_copy_cursor_move(wme, CursorMove::JumpToBack, 0);
                 np -= 1;
             }
         }
@@ -3216,7 +3368,7 @@ pub unsafe fn window_copy_cmd_jump_to_forward(
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOFORWARD;
             (*data).jumpchar = window_copy_jumpchar(arg0);
             while np != 0 {
-                window_copy_cursor_jump_to(wme);
+                window_copy_cursor_move(wme, CursorMove::JumpTo, 0);
                 np -= 1;
             }
         }
@@ -6252,11 +6404,9 @@ pub unsafe fn window_copy_synchronize_cursor_end(
                     begin = 0;
                     if (*data).dy > yy || ((*data).dy == yy && (*data).dx > xx) {
                         // Right to left selection.
-                        window_copy_cursor_previous_word_pos(
+                        (xx, yy) = window_copy_cursor_peek(
                             wme,
-                            (*data).separators_ptr(),
-                            &raw mut xx,
-                            &raw mut yy,
+                            CursorMove::PreviousWordStart((*data).separators_bytes()),
                         );
                         begin = 1;
 
@@ -6268,11 +6418,9 @@ pub unsafe fn window_copy_synchronize_cursor_end(
                         if xx >= window_copy_find_length(wme, yy)
                             || !window_copy_in_set(wme, xx + 1, yy, WHITESPACE)
                         {
-                            window_copy_cursor_next_word_end_pos(
+                            (xx, yy) = window_copy_cursor_peek(
                                 wme,
-                                (*data).separators_ptr(),
-                                &raw mut xx,
-                                &raw mut yy,
+                                CursorMove::NextWordEnd((*data).separators_bytes()),
                             );
                         }
 
@@ -7021,11 +7169,22 @@ pub unsafe fn window_copy_find_length(wme: *mut window_mode_entry, py: u32) -> u
     }
 }
 
-/// Can the cursor move into the extra cell after the text? Not with mode-keys vi.
-unsafe fn window_copy_onemore(oo: *mut options) -> i32 {
+/// Is the option mode-keys of the window of the mode vi? (The cursor cannot move into the extra
+/// cell after the text with vi.)
+unsafe fn window_copy_vi(wme: *mut window_mode_entry) -> bool {
     unsafe {
-        let keys = modekey::try_from(options_get_number_(oo, "mode-keys") as i32);
-        (keys != Ok(modekey::MODEKEY_VI)) as i32
+        let oo = (*(*(*wme).wp).window).options_ptr();
+        modekey::try_from(options_get_number_(oo, "mode-keys") as i32) == Ok(modekey::MODEKEY_VI)
+    }
+}
+
+/// The last x position the cursor may have on a line: the length of the line if the cursor can
+/// move into the extra cell after the text (`onemore`), else the position of its last cell.
+fn window_copy_line_limit(gd: &grid, py: u32, onemore: bool) -> u32 {
+    if onemore {
+        grid_line_length(gd, py)
+    } else {
+        grid_line_limit(gd, py)
     }
 }
 
@@ -7037,83 +7196,51 @@ pub unsafe fn window_copy_cursor_limit(
     allow_onemore: bool,
 ) -> u32 {
     unsafe {
-        let oo = (*(*(*wme).wp).window).options_ptr();
-
-        if allow_onemore || window_copy_onemore(oo) != 0 {
-            return window_copy_find_length(wme, py);
-        }
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        grid_line_limit(&*screen_grid((*data).backing), py)
+        let gd = &*screen_grid((*data).backing);
+        window_copy_line_limit(gd, py, allow_onemore || !window_copy_vi(wme))
     }
 }
 
-pub unsafe fn window_copy_cursor_start_of_line(wme: *mut window_mode_entry) {
+/// Where a move would take the cursor, a position of the backing grid. The cursor does not move.
+unsafe fn window_copy_cursor_peek(wme: *mut window_mode_entry, mv: CursorMove) -> (u32, u32) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let back_s: *mut screen = (*data).backing;
+        let gd = &*screen_grid((*data).backing);
 
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        gr.cursor_start_of_line(1);
-        (px, py) = gr.get_cursor();
-        window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
+        (*data)
+            .cursor_target(gd, window_copy_vi(wme), mv)
+            .unwrap_or(((*data).cx, (*data).cursor_line(gd)))
     }
 }
 
-pub unsafe fn window_copy_cursor_back_to_indentation(wme: *mut window_mode_entry) {
+/// Move the cursor, and scroll the view if the cursor leaves the screen (`no_reset` is for the
+/// selection of a word with the mouse).
+unsafe fn window_copy_cursor_move(wme: *mut window_mode_entry, mv: CursorMove, no_reset: i32) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
         let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
         let oldy = (*data).cy;
 
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        gr.cursor_back_to_indentation();
-        (px, py) = gr.get_cursor();
-        window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
-    }
-}
-
-pub unsafe fn window_copy_cursor_end_of_line(wme: *mut window_mode_entry) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        if (*data).screen.sel.is_some() && (*data).rectflag {
-            gr.cursor_end_of_line(1, 1);
+        let Some((px, py)) = (*data).cursor_target(&*screen_grid(back_s), window_copy_vi(wme), mv)
+        else {
+            return;
+        };
+        if mv.goes_down() {
+            window_copy_acquire_cursor_down(
+                wme,
+                hsize,
+                screen_size_y(back_s),
+                (*data).oy,
+                oldy,
+                px,
+                py,
+                no_reset,
+            );
         } else {
-            gr.cursor_end_of_line(1, 0);
+            window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
         }
-        (px, py) = gr.get_cursor();
-        if (*data).screen.sel.is_none() || !(*data).rectflag {
-            px = window_copy_cursor_limit(wme, py, false);
-        }
-        window_copy_acquire_cursor_down(
-            wme,
-            hsize,
-            screen_size_y(back_s),
-            (*data).oy,
-            oldy,
-            px,
-            py,
-            0,
-        );
     }
 }
 
@@ -7172,54 +7299,6 @@ pub unsafe fn window_copy_other_end(wme: *mut window_mode_entry) {
 
         window_copy_update_selection(wme, 1, 1);
         window_copy_redraw_screen(wme);
-    }
-}
-
-pub unsafe fn window_copy_cursor_left(wme: *mut window_mode_entry) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        gr.cursor_left(1);
-        (px, py) = gr.get_cursor();
-        window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
-    }
-}
-
-pub unsafe fn window_copy_cursor_right(wme: *mut window_mode_entry, all: i32) {
-    unsafe {
-        let wp: *mut window_pane = (*wme).wp;
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*wp).window).options_ptr();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-        let onemore = window_copy_onemore(oo);
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        gr.cursor_right(1, all, onemore);
-        (px, py) = gr.get_cursor();
-        window_copy_acquire_cursor_down(
-            wme,
-            hsize,
-            screen_size_y(back_s),
-            (*data).oy,
-            oldy,
-            px,
-            py,
-            0,
-        );
     }
 }
 
@@ -7384,275 +7463,6 @@ pub unsafe fn window_copy_cursor_down(wme: *mut window_mode_entry, scroll_only: 
                 window_copy_redraw_lines(wme, (*data).cy, 1);
             }
         }
-    }
-}
-
-pub unsafe fn window_copy_cursor_jump(wme: *mut window_mode_entry) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx + 1;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        if gr.cursor_jump(&(*data).jumpchar_first()) {
-            (px, py) = gr.get_cursor();
-            window_copy_acquire_cursor_down(
-                wme,
-                hsize,
-                screen_size_y(back_s),
-                (*data).oy,
-                oldy,
-                px,
-                py,
-                0,
-            );
-        }
-    }
-}
-
-pub unsafe fn window_copy_cursor_jump_back(wme: *mut window_mode_entry) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        gr.cursor_left(0);
-        if gr.cursor_jump_back(&(*data).jumpchar_first()) {
-            (px, py) = gr.get_cursor();
-            window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
-        }
-    }
-}
-
-pub unsafe fn window_copy_cursor_jump_to(wme: *mut window_mode_entry) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx + 2;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        if gr.cursor_jump(&(*data).jumpchar_first()) {
-            gr.cursor_left(1);
-            (px, py) = gr.get_cursor();
-            window_copy_acquire_cursor_down(
-                wme,
-                hsize,
-                screen_size_y(back_s),
-                (*data).oy,
-                oldy,
-                px,
-                py,
-                0,
-            );
-        }
-    }
-}
-
-pub unsafe fn window_copy_cursor_jump_to_back(wme: *mut window_mode_entry) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*(*wme).wp).window).options_ptr();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-        let onemore = window_copy_onemore(oo);
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        gr.cursor_left(0);
-        gr.cursor_left(0);
-        if gr.cursor_jump_back(&(*data).jumpchar_first()) {
-            gr.cursor_right(1, 0, onemore);
-            (px, py) = gr.get_cursor();
-            window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
-        }
-    }
-}
-
-pub unsafe fn window_copy_cursor_next_word(wme: *mut window_mode_entry, separators: *const u8) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        gr.cursor_next_word(CStr::from_ptr(separators.cast()).to_bytes());
-        (px, py) = gr.get_cursor();
-        window_copy_acquire_cursor_down(
-            wme,
-            hsize,
-            screen_size_y(back_s),
-            (*data).oy,
-            oldy,
-            px,
-            py,
-            0,
-        );
-    }
-}
-
-/// Compute the next place where a word ends.
-pub unsafe fn window_copy_cursor_next_word_end_pos(
-    wme: *mut window_mode_entry,
-    separators: *const u8,
-    ppx: *mut u32,
-    ppy: *mut u32,
-) {
-    unsafe {
-        let wp: *mut window_pane = (*wme).wp;
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*wp).window).options_ptr();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        if modekey::try_from(options_get_number_(oo, "mode-keys") as i32) == Ok(modekey::MODEKEY_VI)
-        {
-            if !gr.in_set(WHITESPACE) {
-                gr.cursor_right(0, 0, 0);
-            }
-            gr.cursor_next_word_end(CStr::from_ptr(separators.cast()).to_bytes());
-            gr.cursor_left(1);
-        } else {
-            gr.cursor_next_word_end(CStr::from_ptr(separators.cast()).to_bytes());
-        }
-        (px, py) = gr.get_cursor();
-        *ppx = px;
-        *ppy = py;
-    }
-}
-
-/// Move to the next place where a word ends.
-pub unsafe fn window_copy_cursor_next_word_end(
-    wme: *mut window_mode_entry,
-    separators: *const u8,
-    no_reset: i32,
-) {
-    unsafe {
-        let wp: *mut window_pane = (*wme).wp;
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let oo: *mut options = (*(*wp).window).options_ptr();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        if modekey::try_from(options_get_number_(oo, "mode-keys") as i32) == Ok(modekey::MODEKEY_VI)
-        {
-            if !gr.in_set(WHITESPACE) {
-                gr.cursor_right(0, 0, 0);
-            }
-            gr.cursor_next_word_end(CStr::from_ptr(separators.cast()).to_bytes());
-            gr.cursor_left(1);
-        } else {
-            gr.cursor_next_word_end(CStr::from_ptr(separators.cast()).to_bytes());
-        }
-        (px, py) = gr.get_cursor();
-        window_copy_acquire_cursor_down(
-            wme,
-            hsize,
-            screen_size_y(back_s),
-            (*data).oy,
-            oldy,
-            px,
-            py,
-            no_reset,
-        );
-    }
-}
-
-/// Compute the previous place where a word begins.
-pub unsafe fn window_copy_cursor_previous_word_pos(
-    wme: *mut window_mode_entry,
-    separators: *const u8,
-    ppx: *mut u32,
-    ppy: *mut u32,
-) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let back_s: *mut screen = (*data).backing;
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        gr.cursor_previous_word(
-            CStr::from_ptr(separators.cast()).to_bytes(),
-            // already=
-            0,
-            // stop_at_eol=
-            true,
-        );
-        (px, py) = gr.get_cursor();
-        *ppx = px;
-        *ppy = py;
-    }
-}
-
-/// Move to the previous place where a word begins.
-pub unsafe fn window_copy_cursor_previous_word(
-    wme: *mut window_mode_entry,
-    separators: *const u8,
-    already: i32,
-) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let w: *mut window = (*(*wme).wp).window;
-        let back_s: *mut screen = (*data).backing;
-
-        let stop_at_eol = matches!(
-            modekey::try_from(options_get_number_((*w).options_ptr(), "mode-keys") as i32),
-            Ok(modekey::MODEKEY_EMACS)
-        );
-
-        let mut px = (*data).cx;
-        let hsize = screen_hsize(back_s);
-        let mut py = hsize + (*data).cy - (*data).oy;
-        let oldy = (*data).cy;
-
-        // SAFETY: nothing changes the backing grid while the reader lives.
-        let mut gr = grid_reader::new(&*screen_grid(back_s), px, py);
-        gr.cursor_previous_word(
-            CStr::from_ptr(separators.cast()).to_bytes(),
-            already,
-            stop_at_eol,
-        );
-        (px, py) = gr.get_cursor();
-        window_copy_acquire_cursor_up(wme, hsize, (*data).oy, oldy, px, py);
     }
 }
 
@@ -7959,11 +7769,9 @@ pub unsafe fn window_copy_start_drag(c: *mut client, m: *mut mouse_event) {
             selflag::SEL_WORD => {
                 if !(*data).separators_ptr().is_null() {
                     window_copy_update_cursor(wme, x, y);
-                    window_copy_cursor_previous_word_pos(
+                    (x, y) = window_copy_cursor_peek(
                         wme,
-                        (*data).separators_ptr(),
-                        &raw mut x,
-                        &raw mut y,
+                        CursorMove::PreviousWordStart((*data).separators_bytes()),
                     );
                     y -= screen_hsize((*data).backing) - (*data).oy;
                 }
@@ -8330,5 +8138,107 @@ mod tests {
         assert!(window_copy_is_lowercase(b"abc 12 \xc3\x84"));
         assert!(window_copy_is_lowercase(b""));
         assert!(!window_copy_is_lowercase(b"abC"));
+    }
+
+    /// The data of a mode with the screen of a grid (the cursor is at the top left).
+    fn copy_data(gd: &grid) -> window_copy_mode_data {
+        // SAFETY: all zero bytes are a valid screen (as in screen_.rs), and its grid is set before
+        // it is read. (`screen_new` reads the global options, which a test has not.)
+        let mut s: screen = unsafe { zeroed() };
+        s.grid = Some(grid_create(gd.sx, gd.sy, 0));
+        window_copy_mode_data::new(s, modekey::MODEKEY_VI)
+    }
+
+    #[test]
+    fn cursor_target_gives_the_cell_that_a_move_reaches() {
+        let gd = text_grid(20, &[b"hello world-foo", b"", b"bar"]);
+        let mut d = copy_data(&gd);
+        d.cx = 6;
+        assert_eq!(
+            d.cursor_target(&gd, true, CursorMove::StartOfLine),
+            Some((0, 0))
+        );
+        // The extra cell after the text is for the keys of emacs only.
+        assert_eq!(
+            d.cursor_target(&gd, false, CursorMove::EndOfLine),
+            Some((15, 0))
+        );
+        assert_eq!(
+            d.cursor_target(&gd, true, CursorMove::EndOfLine),
+            Some((14, 0))
+        );
+        assert_eq!(d.cursor_target(&gd, true, CursorMove::Left), Some((5, 0)));
+        assert_eq!(d.cursor_target(&gd, true, CursorMove::Right), Some((7, 0)));
+        // The end of the text: the move goes to the next line, or on the extra cell.
+        d.cx = 14;
+        assert_eq!(d.cursor_target(&gd, true, CursorMove::Right), Some((0, 1)));
+        assert_eq!(
+            d.cursor_target(&gd, false, CursorMove::Right),
+            Some((15, 0))
+        );
+        // Words: the separators of the option, then the white space.
+        d.cx = 6;
+        assert_eq!(
+            d.cursor_target(&gd, true, CursorMove::NextWord(b"-")),
+            Some((11, 0))
+        );
+        assert_eq!(
+            d.cursor_target(&gd, true, CursorMove::NextWord(b"")),
+            Some((0, 2))
+        );
+        assert_eq!(
+            d.cursor_target(&gd, true, CursorMove::NextWordEnd(b"-")),
+            Some((10, 0))
+        );
+        assert_eq!(
+            d.cursor_target(&gd, false, CursorMove::NextWordEnd(b"-")),
+            Some((11, 0))
+        );
+        d.cx = 8;
+        let back = CursorMove::PreviousWord {
+            separators: b"-",
+            already: false,
+        };
+        assert_eq!(d.cursor_target(&gd, true, back), Some((6, 0)));
+        // In a word, the start of the word; at its start, the cursor stays.
+        d.cx = 13;
+        assert_eq!(
+            d.cursor_target(&gd, true, CursorMove::PreviousWordStart(b"-")),
+            Some((12, 0))
+        );
+        d.cx = 12;
+        assert_eq!(
+            d.cursor_target(&gd, true, CursorMove::PreviousWordStart(b"-")),
+            Some((12, 0))
+        );
+        let again = CursorMove::PreviousWord {
+            separators: b"-",
+            already: true,
+        };
+        assert_eq!(d.cursor_target(&gd, true, again), Some((11, 0)));
+    }
+
+    #[test]
+    fn cursor_target_jumps_to_the_character_of_the_last_jump() {
+        let gd = text_grid(20, &[b"a.b.c.d"]);
+        let mut d = copy_data(&gd);
+        d.jumpchar = Some(utf8_from_bytes(b"."));
+        d.cx = 1;
+        // The jump looks right of the cursor.
+        assert_eq!(d.cursor_target(&gd, true, CursorMove::Jump), Some((3, 0)));
+        assert_eq!(d.cursor_target(&gd, true, CursorMove::JumpTo), Some((2, 0)));
+        d.cx = 4;
+        assert_eq!(
+            d.cursor_target(&gd, true, CursorMove::JumpBack),
+            Some((3, 0))
+        );
+        assert_eq!(
+            d.cursor_target(&gd, true, CursorMove::JumpToBack),
+            Some((2, 0))
+        );
+        // No such character: the cursor does not move.
+        d.jumpchar = Some(utf8_from_bytes(b"z"));
+        assert_eq!(d.cursor_target(&gd, true, CursorMove::Jump), None);
+        assert_eq!(d.cursor_target(&gd, true, CursorMove::JumpBack), None);
     }
 }
