@@ -11,9 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::rc::Rc;
 
-use crate::format_ptr::OptionsSource;
+use crate::format_ptr::{OptionsSource, ScreenDraw};
 use crate::menu_::menu_style_cell;
 use crate::*;
 
@@ -233,96 +235,77 @@ fn popup_reapply_styles(id: PopupId) {
 fn popup_draw_cb(c: ClientId, id: PopupId) {
     popup_reapply_styles(id);
 
+    // Compose the popup (its border, its title and its screen) on a temporary screen, with the
+    // popup in a scope of the table. The drawing to the tty is after the scope, because it asks
+    // the overlay of the client for the ranges that are visible.
+    let composed = popup_with_mut(id, |pd| {
+        let mut s = screen_new(pd.sx, pd.sy, 0);
+        if let Some(pd_hl) = pd.s.hyperlinks {
+            if let Some(old) = s.hyperlinks {
+                hyperlinks_free(old);
+            }
+            s.hyperlinks = Some(hyperlinks_copy(pd_hl));
+        }
+        {
+            let mut draw = ScreenDraw::start(&mut s);
+            let out = draw.draw();
+            out.clearscreen(8);
+
+            if pd.border_lines == box_lines::BOX_LINES_NONE {
+                out.cursormove(0, 0);
+                out.fast_copy(&mut pd.s, 0, 0, pd.sx, pd.sy);
+            } else if pd.sx > 2 && pd.sy > 2 {
+                out.box_(
+                    pd.sx,
+                    pd.sy,
+                    pd.border_lines,
+                    Some(&pd.border_cell),
+                    pd.title.as_deref(),
+                );
+                out.cursormove(1, 1);
+                out.fast_copy(&mut pd.s, 0, 0, pd.sx - 2, pd.sy - 2);
+            }
+        }
+
+        let mut defaults = pd.defaults;
+        if defaults.fg == 8 {
+            defaults.fg = pd.palette.fg;
+        }
+        if defaults.bg == 8 {
+            defaults.bg = pd.palette.bg;
+        }
+        (s, defaults, pd.px, pd.py, pd.sx, pd.sy)
+    });
+    let Some((mut s, defaults, px, py, sx, sy)) = composed else {
+        return;
+    };
+
     let pd = popup_ptr(id);
     let c = client_ptr_any(c);
     if pd.is_null() || c.is_null() {
+        screen_free(&mut s);
         return;
     }
     // SAFETY: `pd` is the popup in the table and `c` is its client. Nothing here frees either:
-    // the code that draws and the writes of the screen reach no other server code, and the
-    // popup is not in a scope of the table. The temporary screen is made, used and freed here.
+    // the draw of the lines reaches no other server code than the overlay check of the popup,
+    // which finds the popup by its ID, and the popup is not in a scope of the table. The palette
+    // is in the box of the popup.
     unsafe {
-        let tty = &mut (*c).tty;
-        let mut s = MaybeUninit::<screen>::uninit();
-        let mut ctx = MaybeUninit::<screen_write_ctx>::uninit();
-        let (px, py) = ((*pd).px, (*pd).py);
-        let mut defaults = MaybeUninit::<grid_cell>::uninit();
-        let defaults = defaults.as_mut_ptr();
-
-        screen_init(s.as_mut_ptr(), (*pd).sx, (*pd).sy, 0);
-        if let Some(pd_hl) = (*pd).s.hyperlinks {
-            if let Some(old) = (*s.as_ptr()).hyperlinks {
-                hyperlinks_free(old);
-            }
-            (*s.as_mut_ptr()).hyperlinks = Some(hyperlinks_copy(pd_hl));
-        }
-        screen_write_start(ctx.as_mut_ptr(), s.as_mut_ptr());
-        screen_write_clearscreen(ctx.as_mut_ptr(), 8);
-
-        if (*pd).border_lines == box_lines::BOX_LINES_NONE {
-            screen_write_cursormove(ctx.as_mut_ptr(), 0, 0, 0);
-            screen_write_fast_copy(ctx.as_mut_ptr(), &raw mut (*pd).s, 0, 0, (*pd).sx, (*pd).sy);
-        } else if (*pd).sx > 2 && (*pd).sy > 2 {
-            screen_write_box(
-                ctx.as_mut_ptr(),
-                (*pd).sx,
-                (*pd).sy,
-                (*pd).border_lines,
-                &(*pd).border_cell,
-                None,
-            );
-            if let Some(title) = (*pd).title.as_deref() {
-                crate::format_ptr::screen_write_box_title(
-                    ctx.as_mut_ptr(),
-                    (*pd).sx,
-                    Some(&(*pd).border_cell),
-                    title,
-                );
-            }
-            screen_write_cursormove(ctx.as_mut_ptr(), 1, 1, 0);
-            screen_write_fast_copy(
-                ctx.as_mut_ptr(),
-                &raw mut (*pd).s,
-                0,
-                0,
-                (*pd).sx - 2,
-                (*pd).sy - 2,
-            );
-        }
-        screen_write_stop(ctx.as_mut_ptr());
-
-        memcpy__(defaults, &raw const (*pd).defaults);
-        if (*defaults).fg == 8 {
-            (*defaults).fg = (*pd).palette.fg;
-        }
-        if (*defaults).bg == 8 {
-            (*defaults).bg = (*pd).palette.bg;
-        }
         let style_ctx = tty_style_ctx {
-            defaults,
+            defaults: &raw const defaults,
             palette: &raw const (*pd).palette,
             dim: 0,
-            hyperlinks: (*s.as_ptr()).hyperlinks,
+            hyperlinks: s.hyperlinks,
         };
 
         // The popup draws its own cells: nothing hides them.
         (*c).overlay_clip = false;
-        for i in 0..(*pd).sy {
-            tty_draw_line_visible(
-                tty,
-                s.as_mut_ptr(),
-                0,
-                i,
-                (*pd).sx,
-                px,
-                py + i,
-                &raw const style_ctx,
-            );
+        for i in 0..sy {
+            tty_draw_line_visible(&raw mut (*c).tty, &mut s, 0, i, sx, px, py + i, &style_ctx);
         }
-
-        screen_free(&mut *s.as_mut_ptr());
         (*c).overlay_clip = true;
     }
+    screen_free(&mut s);
 }
 
 fn popup_free_cb(_c: ClientId, id: PopupId) {
@@ -787,31 +770,25 @@ pub struct PopupLaunch {
     pub cwd: Vec<u8>,
 }
 
-pub unsafe fn popup_display(
+/// Show a popup on a client that runs a program in it. It gives false, and shows nothing, if the
+/// popup does not fit on the client or the program does not start. `item` waits for the popup to
+/// close, and `cb` runs with the status of the program when it does.
+pub fn popup_display(
     flags: popup_flag,
     mut lines: box_lines,
-    item: *mut cmdq_item,
+    item: Option<CmdqItemId>,
     px: c_uint,
     py: c_uint,
     sx: c_uint,
     sy: c_uint,
     launch: &PopupLaunch,
     title: Option<&[u8]>,
-    c: *mut client,
-    s: *mut session,
+    cid: ClientId,
+    sid: Option<SessionId>,
     style: Option<&[u8]>,
     border_style: Option<&[u8]>,
     cb: Option<PopupCloseCb>,
-) -> c_int {
-    // SAFETY: the caller gives a client and a session of the tables (`s` can be null), and an
-    // item that is null or in the table.
-    let (cid, sid, item) = unsafe {
-        (
-            client_id_of(c),
-            (!s.is_null()).then(|| session_id_of(s)),
-            (!item.is_null()).then(|| cmdq_item_id_of(item)),
-        )
-    };
+) -> bool {
     let w = match sid {
         Some(sid) => session_curw(sid),
         None => client_fields::with_client(cid, client_session_id)
@@ -820,7 +797,7 @@ pub unsafe fn popup_display(
     }
     .and_then(winlink_window);
     let Some(w) = w else {
-        return -1;
+        return false;
     };
     let source = OptionsSource::Window(w);
 
@@ -835,19 +812,19 @@ pub unsafe fn popup_display(
 
     let (jx, jy) = if lines == box_lines::BOX_LINES_NONE {
         if sx < 1 || sy < 1 {
-            return -1;
+            return false;
         }
         (sx, sy)
     } else {
         if sx < 3 || sy < 3 {
-            return -1;
+            return false;
         }
         (sx - 2, sy - 2)
     };
 
     match client_fields::with_client(cid, |cl| (cl.tty.sx, cl.tty.sy)) {
         Some((tsx, tsy)) if tsx >= sx && tsy >= sy => (),
-        _ => return -1,
+        _ => return false,
     }
 
     // The styles are not expanded: there is no format tree for the target.
@@ -912,14 +889,22 @@ pub unsafe fn popup_display(
     };
     let Some(job) = job_start(&spec, Rc::new(PopupJobHandler { popup: id })) else {
         popup_free_data(pd);
-        return -1;
+        return false;
     };
     pd.job = Some(job);
-    // SAFETY: the event is the one of the job, and the palette is in the box of the popup, which
-    // stays where it is until `popup_free_data` frees the context first.
-    pd.ictx = unsafe { input_init(null_mut(), job_event_ptr(job), &raw mut pd.palette, c) };
+    // SAFETY: the event is the one of the job, the client is in the table (the popup holds a
+    // reference to it), and the palette is in the box of the popup, which stays where it is until
+    // `popup_free_data` frees the context first.
+    pd.ictx = unsafe {
+        input_init(
+            null_mut(),
+            job_event_ptr(job),
+            &raw mut pd.palette,
+            client_ptr_any(cid),
+        )
+    };
 
     with_state(|st| st.popups.insert(id, pd, 0));
     server_client_set_overlay(cid, &POPUP_OVERLAY, id);
-    0
+    true
 }

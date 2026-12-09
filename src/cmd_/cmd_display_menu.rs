@@ -707,8 +707,6 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_ERROR;
     };
     let s = session_ptr_any(sid);
-    let tc_ptr = client_ptr_any(tc);
-    let item_ptr = cmdq_item_ptr(item);
     let style = args.flag_values(b's').last().and_then(args_value::as_bytes);
     let border_style = args.flag_values(b'S').last().and_then(args_value::as_bytes);
     let mut lines = box_lines::BOX_LINES_DEFAULT as i32;
@@ -718,15 +716,15 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let mut w: u32 = 0;
     let mut launch = None;
 
-    // SAFETY: `tc_ptr` is the pointer of the target client, which the table holds; the fields
-    // are only read.
-    let (tty_sx, tty_sy, control, overlay) = unsafe {
+    let Some((tty_sx, tty_sy, control, overlay)) = client_fields::with_client(tc, |c| {
         (
-            (*tc_ptr).tty.sx,
-            (*tc_ptr).tty.sy,
-            (*tc_ptr).flags.intersects(client_flag::CONTROL),
-            (*tc_ptr).overlay.is_some(),
+            c.tty.sx,
+            c.tty.sy,
+            c.flags.intersects(client_flag::CONTROL),
+            c.overlay.is_some(),
         )
+    }) else {
+        return cmd_retval::CMD_RETURN_ERROR;
     };
     let modify = popup_present(tc);
 
@@ -862,27 +860,23 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_ERROR;
     };
 
-    // SAFETY: the pointers are the ones of the item, the client and the session that the tables
-    // hold.
-    let failed = unsafe {
-        popup_display(
-            flags.unwrap_or_else(popup_flag::empty),
-            box_lines::try_from(lines).unwrap(),
-            item_ptr,
-            px,
-            py,
-            w,
-            h,
-            &launch,
-            Some(title.to_bytes()),
-            tc_ptr,
-            s,
-            style,
-            border_style,
-            None,
-        )
-    } != 0;
-    if failed {
+    let shown = popup_display(
+        flags.unwrap_or_else(popup_flag::empty),
+        box_lines::try_from(lines).unwrap(),
+        Some(item),
+        px,
+        py,
+        w,
+        h,
+        &launch,
+        Some(title.to_bytes()),
+        tc,
+        Some(sid),
+        style,
+        border_style,
+        None,
+    );
+    if !shown {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
