@@ -16,9 +16,8 @@ use std::rc::Rc;
 use crate::options_::{OptionsOwner, options_owner_ptr};
 use crate::*;
 
-/// The data that a mode keeps for an item of its tree: a pointer for the modes that have raw
-/// pointers (zero for none), a place in a list or an ID for the others. The tree only keeps it
-/// and gives it back to the mode.
+/// The data that a mode keeps for an item of its tree: a place in a list or an ID. The tree only
+/// keeps it and gives it back to the mode.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ItemData(u64);
 
@@ -31,16 +30,6 @@ impl ItemData {
     /// The number of data that `new` made.
     pub fn number(self) -> u64 {
         self.0
-    }
-
-    /// The data of a mode that has a pointer for the item (adapter for those modes).
-    pub fn from_ptr(ptr: *mut c_void) -> Self {
-        Self(ptr.expose_provenance() as u64)
-    }
-
-    /// The pointer of data that `from_ptr` made (null for none).
-    pub fn to_ptr(self) -> *mut c_void {
-        std::ptr::with_exposed_provenance_mut(self.0 as usize)
     }
 }
 
@@ -912,18 +901,6 @@ unsafe fn mode_tree_swap(mtd: *mut mode_tree_data, direction: isize) {
             (*mtd).current = swap_with as u32;
             mode_tree_build(mtd);
         }
-    }
-}
-
-// As C: NULL for customize-mode top-level lines (and, as master, for no lines).
-pub unsafe fn mode_tree_get_current_ptr(mtd: *mut mode_tree_data) -> *mut c_void {
-    unsafe {
-        let line_list = &(*mtd).line_list;
-        line_list
-            .get((*mtd).current as usize)
-            .map_or(null_mut(), |l| {
-                (*mtd).children.get(l.item).itemdata.to_ptr()
-            })
     }
 }
 

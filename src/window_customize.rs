@@ -109,26 +109,10 @@ enum window_customize_edit_type {
     WINDOW_CUSTOMIZE_EDIT_ENVIRONMENT,
 }
 
-#[repr(C)]
-pub struct window_customize_itemdata {
-    data: *mut window_customize_modedata,
-    type_: window_customize_item_type,
-    option_type: window_customize_option_type,
-    scope: window_customize_scope,
-
-    table: *mut u8,
-    key: key_code,
-
-    oo: *mut options,
-    environ: *mut Environ,
-    environ_flags: environ_flags,
-    name: *mut u8,
-    /// The key of the array item, null for anything that is not an item of an array.
-    array_key: *mut u8,
-}
-
-/// What a line of the tree stands for, as a value (the form of `window_customize_itemdata` that
-/// the build makes, with no pointers).
+/// What a line of the tree stands for. The mode keeps the items of its last build in a list, and
+/// the data of a line of the tree is the place of its item in the list, plus one (a line that has
+/// no item, a title, has the data 0).
+#[derive(Clone)]
 struct CustomizeItem {
     type_: window_customize_item_type,
     option_type: window_customize_option_type,
@@ -173,16 +157,6 @@ enum EnvOwner {
     Session(SessionId),
 }
 
-/// The pointer of an environment (adapter: the items of the mode still hold pointers), or null if
-/// the environment is gone.
-fn window_customize_environ_ptr(owner: EnvOwner) -> *mut Environ {
-    match owner {
-        EnvOwner::Global => with_global_environ(std::ptr::from_mut),
-        EnvOwner::Session(s) => with_session_environ(s, std::ptr::from_mut),
-    }
-    .unwrap_or(null_mut())
-}
-
 /// A variable of an environment, copied out of it.
 struct EnvRow {
     name: Vec<u8>,
@@ -224,8 +198,8 @@ pub struct window_customize_modedata {
     hide_default: bool,
     prompt_flags: prompt_flags,
 
-    item_list: *mut *mut window_customize_itemdata,
-    item_size: u32,
+    /// The items of the last build.
+    items: Vec<CustomizeItem>,
 
     fs: cmd_find_state,
     change: window_customize_change,
@@ -344,65 +318,16 @@ fn window_customize_scope_text_of(scope: window_customize_scope, fs: &cmd_find_s
     }
 }
 
-unsafe fn window_customize_add_item(
-    data: *mut window_customize_modedata,
-) -> *mut window_customize_itemdata {
-    unsafe {
-        (*data).item_list =
-            xreallocarray_((*data).item_list, (*data).item_size as usize + 1).as_ptr();
-        let item = xcalloc1() as *mut window_customize_itemdata;
-        *(*data).item_list.add((*data).item_size as usize) = item;
-        (*data).item_size += 1;
-
-        item
-    }
-}
-
-/// Make the item of a line from a value and give its place in the list of the mode (adapter: the
-/// mode keeps its items as raw items until its data is safe).
-///
-/// # Safety
-/// `data` is the data of a mode that is alive.
-unsafe fn window_customize_store_item(
-    data: *mut window_customize_modedata,
-    item: &CustomizeItem,
-) -> ItemData {
-    unsafe {
-        let raw = window_customize_add_item(data);
-        (*raw).type_ = item.type_;
-        (*raw).option_type = item.option_type;
-        (*raw).scope = item.scope;
-        (*raw).oo = item.owner.and_then(options_owner_ptr).unwrap_or(null_mut());
-        (*raw).name = xstrdup_bytes(&item.name).as_ptr();
-        if let Some(table) = &item.table {
-            (*raw).table = xstrdup_bytes(table).as_ptr();
-        }
-        (*raw).key = item.key;
-        if let Some(owner) = item.environ {
-            (*raw).environ = window_customize_environ_ptr(owner);
-            (*raw).environ_flags = item.environ_flags;
-        }
-        if let Some(key) = &item.array_key {
-            (*raw).array_key = xstrdup_bytes(key.as_bytes()).as_ptr();
-        }
-        ItemData::from_ptr(raw.cast())
-    }
-}
-
-unsafe fn window_customize_free_item(item: *mut window_customize_itemdata) {
-    unsafe {
-        free_((*item).table);
-        free_((*item).name);
-        free_((*item).array_key);
-        free_(item);
-    }
+/// The data of a line that has no item (a title).
+fn window_customize_title() -> ItemData {
+    ItemData::new(0)
 }
 
 /// The values of the mode that the build reads (copies), and the place of its data.
 struct Build {
     mode: ModeId,
-    /// The data of the mode (adapter: the mode keeps its items as raw items until its data is
-    /// safe). It is valid while the build runs.
+    /// The data of the mode (adapter: the data of the mode is still raw). It is valid while the
+    /// build runs.
     data: *mut window_customize_modedata,
     format: Vec<u8>,
     hide_global: bool,
@@ -411,11 +336,13 @@ struct Build {
 }
 
 impl Build {
-    /// Make the item of a line from a value.
-    fn store(&self, item: &CustomizeItem) -> ItemData {
+    /// Add the item of a line to the list of the mode, and give the data of the line.
+    fn store(&self, item: CustomizeItem) -> ItemData {
         // SAFETY: `data` is the data of the mode that builds, which is alive while the build runs,
         // and nothing else holds a reference of it.
-        unsafe { window_customize_store_item(self.data, item) }
+        let items = unsafe { &mut (*self.data).items };
+        items.push(item);
+        ItemData::new(items.len() as u64)
     }
 }
 
@@ -550,7 +477,7 @@ fn window_customize_build_array(
         ft.add_bytes("option_name", &name);
         ft.add_bytes("option_value", &array.value);
 
-        let data = build.store(&CustomizeItem {
+        let data = build.store(CustomizeItem {
             option_type: if is_hook {
                 window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS
             } else {
@@ -643,7 +570,7 @@ fn window_customize_build_option(
     {
         return 0;
     }
-    let data = build.store(&CustomizeItem {
+    let data = build.store(CustomizeItem {
         option_type: type_,
         owner: Some(row.owner),
         ..CustomizeItem::new(
@@ -690,7 +617,7 @@ fn window_customize_build_options(
     let top = mode_tree_add_id(
         build.mode,
         None,
-        ItemData::from_ptr(null_mut()),
+        window_customize_title(),
         part.tag,
         part.title.as_bytes(),
         None,
@@ -716,6 +643,12 @@ fn window_customize_build_options(
 /// byte that is not valid UTF-8 (as `cstr_to_str`).
 fn window_customize_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(until_nul(bytes)).into_owned()
+}
+
+/// The text of a name or a value in a prompt or a variable: the bytes up to the first NUL, or
+/// `%s-invalid-utf8` if they are not valid UTF-8 (as a C string that is printed with `_s`).
+fn window_customize_cstr_text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(until_nul(bytes)).unwrap_or("%s-invalid-utf8")
 }
 
 /// The tag of a key table (`key` is none) or of a key binding and of its parts (numbered 1 to 3).
@@ -763,7 +696,7 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
     let top = mode_tree_add_id(
         build.mode,
         None,
-        ItemData::from_ptr(null_mut()),
+        window_customize_title(),
         window_customize_key_tag(&table_name, None, 0),
         format!("Key Table - {}", _b(&table_name)).as_bytes(),
         None,
@@ -795,7 +728,7 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
             continue;
         }
 
-        let data = build.store(&CustomizeItem {
+        let data = build.store(CustomizeItem {
             table: Some(table_name.clone()),
             key: row.key,
             ..CustomizeItem::new(
@@ -872,7 +805,7 @@ fn window_customize_build_environment(
     let top = mode_tree_add_id(
         build.mode,
         None,
-        ItemData::from_ptr(null_mut()),
+        window_customize_title(),
         tag,
         title.as_bytes(),
         None,
@@ -907,7 +840,7 @@ fn window_customize_build_environment(
             continue;
         }
 
-        let data = build.store(&CustomizeItem {
+        let data = build.store(CustomizeItem {
             environ: Some(owner),
             environ_flags: row.flags,
             ..CustomizeItem::new(
@@ -945,12 +878,7 @@ unsafe fn window_customize_build(
         let data = data.as_ptr();
         let mut fs = cmd_find_state::default();
 
-        for i in 0..(*data).item_size {
-            window_customize_free_item(*(*data).item_list.add(i as usize));
-        }
-        free_((*data).item_list);
-        (*data).item_list = null_mut();
-        (*data).item_size = 0;
+        (*data).items.clear();
 
         if cmd_find_valid_state(&raw mut (*data).fs) {
             cmd_find_copy_state(&raw mut fs, &raw mut (*data).fs);
@@ -1086,40 +1014,6 @@ unsafe fn window_customize_target(data: *mut window_customize_modedata) -> cmd_f
     }
 }
 
-/// What the draw functions read of a line of the tree: a copy of its item.
-struct ItemView {
-    type_: window_customize_item_type,
-    scope: window_customize_scope,
-    table: Vec<u8>,
-    key: key_code,
-    /// The set of options and the environment that the item was made for. They are only compared
-    /// with those that the target has now.
-    oo: *mut options,
-    environ: *mut Environ,
-    name: Vec<u8>,
-    array_key: Option<String>,
-}
-
-/// Copy an item (adapter: the mode keeps its items as raw items until its data is safe).
-///
-/// # Safety
-/// `item` is an item that a build of the mode made, and the mode has not built again since.
-unsafe fn window_customize_view(item: *const window_customize_itemdata) -> ItemView {
-    // SAFETY: as the caller says.
-    unsafe {
-        ItemView {
-            type_: (*item).type_,
-            scope: (*item).scope,
-            table: cstr_bytes((*item).table).unwrap_or_default().to_vec(),
-            key: (*item).key,
-            oo: (*item).oo,
-            environ: (*item).environ,
-            name: cstr_bytes((*item).name).unwrap_or_default().to_vec(),
-            array_key: cstr_to_str_((*item).array_key).map(Cow::into_owned),
-        }
-    }
-}
-
 /// The environment of an item for a target (none for a scope that has none).
 fn window_customize_environ_owner(
     scope: window_customize_scope,
@@ -1130,20 +1024,6 @@ fn window_customize_environ_owner(
         window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => fs.s.map(EnvOwner::Session),
         _ => None,
     }
-}
-
-/// Does the item belong to the target that the mode has now? (An item of a session or a window
-/// that is not the target any more does not.)
-fn window_customize_check_view(view: &ItemView, fs: &cmd_find_state) -> bool {
-    if view.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT {
-        let env = window_customize_environ_owner(view.scope, fs)
-            .map_or(null_mut(), window_customize_environ_ptr);
-        return view.environ == env;
-    }
-    let oo = window_customize_get_owner(view.scope, fs)
-        .and_then(options_owner_ptr)
-        .unwrap_or(null_mut());
-    view.oo == oo
 }
 
 /// The area that a preview writes to: the column and the line of its start, and its size. The
@@ -1246,10 +1126,11 @@ impl Preview {
     }
 }
 
-fn window_customize_draw_key(view: &ItemView, ctx: &mut TreeCtx<'_>, sx: u32, sy: u32) {
+fn window_customize_draw_key(view: &CustomizeItem, ctx: &mut TreeCtx<'_>, sx: u32, sy: u32) {
     let p = Preview::new(ctx, sx, sy);
 
-    let Some(table) = key_tables_find(&view.table) else {
+    let table_name = view.table.as_deref().unwrap_or_default();
+    let Some(table) = key_tables_find(table_name) else {
         return;
     };
     let Some(row) = key_table_row(table, view.key) else {
@@ -1273,7 +1154,7 @@ fn window_customize_draw_key(view: &ItemView, ctx: &mut TreeCtx<'_>, sx: u32, sy
         ctx,
         false,
         false,
-        &format!("This key is in the {} table.", _b(&view.table)),
+        &format!("This key is in the {} table.", _b(table_name)),
     ) {
         return;
     }
@@ -1310,7 +1191,7 @@ fn window_customize_find_variable(owner: EnvOwner, name: &[u8]) -> Option<EnvRow
 }
 
 fn window_customize_draw_environment(
-    view: &ItemView,
+    view: &CustomizeItem,
     fs: &cmd_find_state,
     ctx: &mut TreeCtx<'_>,
     sx: u32,
@@ -1466,7 +1347,7 @@ fn window_customize_option_kind(oe: Option<&options_table_entry>) -> &'static st
 }
 
 fn window_customize_draw_option(
-    view: &ItemView,
+    view: &CustomizeItem,
     fs: &cmd_find_state,
     ctx: &mut TreeCtx<'_>,
     sx: u32,
@@ -1653,7 +1534,7 @@ fn window_customize_draw_option(
 
 /// Draw the preview of an item.
 fn window_customize_draw(
-    view: &ItemView,
+    view: &CustomizeItem,
     fs: &cmd_find_state,
     ctx: &mut TreeCtx<'_>,
     sx: u32,
@@ -1664,7 +1545,7 @@ fn window_customize_draw(
             window_customize_draw_key(view, ctx, sx, sy);
         }
         // The item of an environment or an option is for the target that the build had.
-        _ if !window_customize_check_view(view, fs) => {}
+        _ if !window_customize_item_is_for(view, fs) => {}
         window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
             window_customize_draw_environment(view, fs, ctx, sx, sy);
         }
@@ -1707,18 +1588,13 @@ impl ModeTreeOps for CustomizeOps {
     }
 
     fn draw(&self, _mode: ModeId, item: ItemData, ctx: &mut TreeCtx<'_>, sx: u32, sy: u32) {
-        if item.to_ptr().is_null() {
+        // SAFETY: see `data`.
+        let host = unsafe { Host::new(self.data) };
+        // A title has no item.
+        let Some(view) = host.copy(item) else {
             return;
-        }
-        // SAFETY: see `data`. The item is one that the last build made, and the tree draws only
-        // between builds.
-        let (view, fs) = unsafe {
-            (
-                window_customize_view(item.to_ptr().cast()),
-                window_customize_target(self.data),
-            )
         };
-        window_customize_draw(&view, &fs, ctx, sx, sy);
+        window_customize_draw(&view, &host.target(), ctx, sx, sy);
     }
 
     fn menu(&self, _mode: ModeId, client: Option<ClientId>, key: key_code) {
@@ -1782,13 +1658,22 @@ pub unsafe fn window_customize_init(
         let wp = (*wme.as_ptr()).wp;
         let mut s: *mut screen = null_mut();
 
-        let data: *mut window_customize_modedata = xcalloc1() as *mut window_customize_modedata;
+        let data = Box::into_raw(Box::new(window_customize_modedata {
+            mode: (*wme.as_ptr()).id,
+            wp,
+            dead: 0,
+            references: 1,
+            data: null_mut(),
+            editor: None,
+            format: null_mut(),
+            hide_global: false,
+            hide_default: false,
+            prompt_flags: prompt_flags::empty(),
+            items: Vec::new(),
+            fs: *fs,
+            change: window_customize_change::WINDOW_CUSTOMIZE_UNSET,
+        }));
         (*wme.as_ptr()).data = data.cast();
-        (*data).mode = (*wme.as_ptr()).id;
-        (*data).wp = wp;
-        (*data).references = 1;
-
-        memcpy__(&raw mut (*data).fs, fs);
 
         if args.is_null() || !args_has(args, 'F') {
             (*data).format = xstrdup__(WINDOW_CUSTOMIZE_DEFAULT_FORMAT);
@@ -1824,14 +1709,9 @@ pub unsafe fn window_customize_destroy(data: *mut window_customize_modedata) {
             return;
         }
 
-        for i in 0..(*data).item_size {
-            window_customize_free_item(*(*data).item_list.add(i as usize));
-        }
-        free_((*data).item_list);
-
         free_((*data).format);
 
-        free_(data);
+        drop(Box::from_raw(data));
     }
 }
 
@@ -1944,7 +1824,7 @@ fn window_customize_set_environment_value(item: &CustomizeItem, value: &[u8]) {
     let Some(env) = item.environ else {
         return;
     };
-    let value = std::str::from_utf8(value).unwrap_or("%s-invalid-utf8");
+    let value = window_customize_cstr_text(value);
     window_customize_with_environ(env, |env| {
         let flags = env.find(&item.name).map_or(item.environ_flags, |e| e.flags);
         env.set(&item.name, flags, value.as_bytes());
@@ -2646,7 +2526,7 @@ impl PromptHandler for SetEnvironmentPrompt {
         }
 
         // The value is text: a value that is not valid UTF-8 is shown as `%s-invalid-utf8`.
-        let value = std::str::from_utf8(until_nul(text)).unwrap_or("%s-invalid-utf8");
+        let value = window_customize_cstr_text(text);
         window_customize_with_environ(env, |env| {
             let flags = env.find(&item.name).map_or(item.environ_flags, |e| e.flags);
             env.set(&item.name, flags, value.as_bytes());
@@ -2807,40 +2687,30 @@ impl Host {
 
     /// The data of the current line, or none for a line that is a title (it has no item).
     fn current(&self) -> Option<ItemData> {
-        mode_tree_current_item(self.mode).filter(|data| !data.to_ptr().is_null())
+        mode_tree_current_item(self.mode).filter(|data| data.number() != 0)
+    }
+
+    /// A copy of the item with this data, from the last build. It is none for a line that is a
+    /// title.
+    fn copy(&self, data: ItemData) -> Option<CustomizeItem> {
+        let place = usize::try_from(data.number().checked_sub(1)?).ok()?;
+        // SAFETY: see `data`. The data is one that the last build made (a build gives new data to
+        // all the lines), and `get` finds nothing for one that is not in the list.
+        let items = unsafe { &(*self.data).items };
+        items.get(place).cloned()
     }
 
     /// The item with this data, from the last build, with the target. It is none for a line that
-    /// is a title.
+    /// is a title. An item that does not belong to the target has no owner of options and no
+    /// environment.
     fn item(&self, data: ItemData) -> Option<Located> {
         let fs = self.target();
-        // SAFETY: the data is one that the last build made, and the mode has not built again since
-        // (a build gives new data and frees the old).
-        let raw = unsafe { data.to_ptr().cast::<window_customize_itemdata>().as_ref()? };
-        let mut item = CustomizeItem::new(
-            raw.type_,
-            raw.scope,
-            // SAFETY: the name is a C string that the build made.
-            unsafe { cstr_bytes(raw.name) }.unwrap_or_default().to_vec(),
-        );
-        item.option_type = raw.option_type;
-        // SAFETY: the table and the key of an item are C strings, or null.
-        item.table = unsafe { cstr_bytes(raw.table) }.map(<[u8]>::to_vec);
-        item.key = raw.key;
-        // SAFETY: as above.
-        item.array_key = unsafe { cstr_to_str_(raw.array_key) }.map(Cow::into_owned);
-        item.environ_flags = raw.environ_flags;
-        let valid = if raw.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT {
-            let owner = window_customize_environ_owner(raw.scope, &fs);
-            let valid = owner.map_or(null_mut(), window_customize_environ_ptr) == raw.environ;
-            item.environ = owner.filter(|_| valid);
-            valid
-        } else {
-            let owner = window_customize_get_owner(raw.scope, &fs);
-            let valid = owner.and_then(options_owner_ptr).unwrap_or(null_mut()) == raw.oo;
-            item.owner = owner.filter(|_| valid);
-            valid
-        };
+        let mut item = self.copy(data)?;
+        let valid = window_customize_item_is_for(&item, &fs);
+        if !valid {
+            item.owner = None;
+            item.environ = None;
+        }
         Some(Located { item, fs, valid })
     }
 
@@ -3228,7 +3098,7 @@ impl PromptHandler for ChangePrompt {
 
         if self.tagged {
             mode_tree_each_tagged_id(host.mode, false, |data| {
-                if !data.to_ptr().is_null() {
+                if data.number() != 0 {
                     window_customize_change_item(host, data);
                 }
             });
@@ -3349,8 +3219,6 @@ pub unsafe fn window_customize_key(
     unsafe {
         let wp: *mut window_pane = (*wme.as_ptr()).wp;
         let data: *mut window_customize_modedata = (*wme.as_ptr()).data.cast();
-        let mut item: *mut window_customize_itemdata =
-            mode_tree_get_current_ptr((*data).data).cast();
         let finished: i32;
         let host = Host::new(data);
         let client = prompt_client(c);
@@ -3365,86 +3233,85 @@ pub unsafe fn window_customize_key(
 
             finished = mode_tree_key((*data).data, c, &raw mut key, m, null_mut(), null_mut());
 
-            let new_item: *mut window_customize_itemdata =
-                mode_tree_get_current_ptr((*data).data).cast();
-            if item != new_item {
-                item = new_item;
-            }
+            // The line that is current now: its data and its item (none for a title).
+            let current = host
+                .current()
+                .and_then(|data| Some((data, host.copy(data)?)));
+            // The option of an item changed.
+            let changed = |item: &CustomizeItem| {
+                options_changed(window_customize_text(&item.name).as_bytes());
+            };
 
             match u8::try_from(key).ok() {
                 Some(b'e') => {
-                    window_customize_start_edit(&host, ItemData::from_ptr(item.cast()), client);
+                    if let Some((data, _)) = &current {
+                        window_customize_start_edit(&host, *data, client);
+                    }
                 }
                 Some(b'a') => {
-                    if !(item.is_null()
-                        || (*item).type_
-                            != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
+                    if let Some((data, item)) = &current
+                        && item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
                     {
-                        window_customize_set_array_key(
-                            &host,
-                            client,
-                            ItemData::from_ptr(item.cast()),
-                        );
+                        window_customize_set_array_key(&host, client, *data);
                     }
                 }
-                Some(b'\r' | b's') => {
-                    if item.is_null() {
+                Some(b'\r' | b's') => match &current {
+                    None => {
                         if window_customize_add_current(&host, client) {
-                            mode_tree_build((*data).data);
+                            mode_tree_build_id(host.mode);
                         }
-                    } else {
-                        let item_data = ItemData::from_ptr(item.cast());
-                        match (*item).type_ {
+                    }
+                    Some((data, item)) => {
+                        match item.type_ {
                             window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
-                                window_customize_set_key(&host, client, item_data);
+                                window_customize_set_key(&host, client, *data);
                             }
                             window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
-                                window_customize_set_environment(&host, client, item_data, false);
+                                window_customize_set_environment(&host, client, *data, false);
                             }
                             window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
-                                window_customize_set_option(&host, client, item_data, false, true);
-                                options_push_changes(&cstr_to_str((*item).name));
+                                window_customize_set_option(&host, client, *data, false, true);
+                                changed(item);
                             }
                         }
-                        mode_tree_build((*data).data);
+                        mode_tree_build_id(host.mode);
                     }
-                }
+                },
                 Some(b'w') => {
-                    if !(item.is_null()
-                        || (*item).type_
-                            != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
+                    if let Some((data, item)) = &current
+                        && item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
                     {
-                        let item_data = ItemData::from_ptr(item.cast());
-                        window_customize_set_option(&host, client, item_data, false, false);
-                        options_push_changes(&cstr_to_str((*item).name));
-                        mode_tree_build((*data).data);
+                        window_customize_set_option(&host, client, *data, false, false);
+                        changed(item);
+                        mode_tree_build_id(host.mode);
                     }
                 }
                 Some(b'S' | b'W') => {
-                    if !(item.is_null()
-                        || (*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY)
+                    if let Some((data, item)) = &current
+                        && item.type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY
                     {
-                        let item_data = ItemData::from_ptr(item.cast());
-                        if (*item).type_
+                        if item.type_
                             == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT
                         {
-                            window_customize_set_environment(&host, client, item_data, true);
+                            window_customize_set_environment(&host, client, *data, true);
                         } else {
-                            window_customize_set_option(&host, client, item_data, true, false);
-                            options_push_changes(&cstr_to_str((*item).name));
+                            window_customize_set_option(&host, client, *data, true, false);
+                            changed(item);
                         }
-                        mode_tree_build((*data).data);
+                        mode_tree_build_id(host.mode);
                     }
                 }
                 Some(b'd') => {
-                    if !(item.is_null()
-                        || ((*item).type_
-                            == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
-                            && !(*item).array_key.is_null())
-                        || (*item).type_
-                            == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT)
+                    if let Some((_, item)) = &current
+                        && !(item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
+                            && item.array_key.is_some())
+                        && item.type_
+                            != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT
                     {
-                        let prompt = format!("Reset {} to default? ", _s((*item).name));
+                        let prompt = format!(
+                            "Reset {} to default? ",
+                            window_customize_cstr_text(&item.name)
+                        );
                         window_customize_open_change(
                             &host,
                             client,
@@ -3468,11 +3335,11 @@ pub unsafe fn window_customize_key(
                     }
                 }
                 Some(b'u') => {
-                    if !item.is_null() {
-                        let prompt = if !(*item).array_key.is_null() {
-                            format!("Unset {}[{}]? ", _s((*item).name), _s((*item).array_key))
-                        } else {
-                            format!("Unset {}? ", _s((*item).name))
+                    if let Some((_, item)) = &current {
+                        let name = window_customize_cstr_text(&item.name);
+                        let prompt = match &item.array_key {
+                            Some(key) => format!("Unset {name}[{key}]? "),
+                            None => format!("Unset {name}? "),
                         };
                         window_customize_open_change(
                             &host,
@@ -3498,11 +3365,11 @@ pub unsafe fn window_customize_key(
                 }
                 Some(b'H') => {
                     (*data).hide_global = !(*data).hide_global;
-                    mode_tree_build((*data).data);
+                    mode_tree_build_id(host.mode);
                 }
                 Some(b'C') => {
                     (*data).hide_default = !(*data).hide_default;
-                    mode_tree_build((*data).data);
+                    mode_tree_build_id(host.mode);
                 }
                 _ => (),
             }
@@ -3511,7 +3378,7 @@ pub unsafe fn window_customize_key(
         if finished != 0 {
             window_pane_reset_mode(wp);
         } else {
-            mode_tree_draw(&mut *(*data).data);
+            mode_tree_draw_id(host.mode);
             host.draw_waiting();
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
