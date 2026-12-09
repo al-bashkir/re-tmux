@@ -1456,7 +1456,7 @@ fn window_tree_mouse(mode: ModeId, key: key_code, mut x: u32, item: Option<ItemD
 
 /// Open the prompt that asks if the current item should be killed. It is not opened if the item
 /// names nothing now.
-fn window_tree_prompt_kill(mode: ModeId, client: Option<ClientId>, item: &TreeItem) -> bool {
+fn window_tree_prompt_kill(mode: ModeId, client: Option<ClientId>, item: &TreeItem) {
     let p = window_tree_pull_item(item);
     let prompt = match item.type_ {
         TreeType::None => None,
@@ -1475,10 +1475,9 @@ fn window_tree_prompt_kill(mode: ModeId, client: Option<ClientId>, item: &TreeIt
         }
     };
     let Some(prompt) = prompt else {
-        return false;
+        return;
     };
     window_tree_open_kill_prompt(mode, client, &prompt, false);
-    true
 }
 
 /// Open the prompt of a kill: one key answers it, and `-y` of the command accepts it.
@@ -1606,25 +1605,21 @@ fn window_tree_key(
                 }
             }
             Some(b'x') => {
-                // A key that opens no prompt leaves without a redraw.
-                let opened = current
-                    .as_ref()
-                    .is_some_and(|current| window_tree_prompt_kill(mode, client, current));
-                if !opened {
-                    break;
+                // A key that opens no prompt still draws, as C does.
+                if let Some(current) = current.as_ref() {
+                    window_tree_prompt_kill(mode, client, current);
                 }
             }
             Some(b'X') => {
                 let tagged = mode_tree_count_tagged_id(mode);
-                if tagged == 0 {
-                    break;
+                if tagged != 0 {
+                    window_tree_open_kill_prompt(
+                        mode,
+                        client,
+                        &format!("Kill {tagged} tagged? "),
+                        true,
+                    );
                 }
-                window_tree_open_kill_prompt(
-                    mode,
-                    client,
-                    &format!("Kill {tagged} tagged? "),
-                    true,
-                );
             }
             Some(b':') => {
                 let tagged = mode_tree_count_tagged_id(mode);
