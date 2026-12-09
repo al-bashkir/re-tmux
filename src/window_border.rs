@@ -249,10 +249,6 @@ pub fn window_make_pane_status(wp: PaneId, c: ClientId, width: u32, spans: &[red
     window_pane_get_border_style(wp, c, &mut gc);
     let pane_lines = window_pane_get_pane_lines_id(wp);
     let number = pane_number(wp);
-
-    // The text is the one that the screen took before, a string: a byte that is not UTF-8 is not
-    // kept.
-    let drawn = String::from_utf8_lossy(&expanded);
     // The screen of the line is drawn with the pane in a scope of the table: the drawing reaches
     // no other server code.
     with_state(|st| {
@@ -272,7 +268,7 @@ pub fn window_make_pane_status(wp: PaneId, c: ClientId, width: u32, spans: &[red
                 gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
 
                 out.cursormove(0, 0);
-                format_draw_to(out, &gc, width, drawn.as_bytes(), Some(&mut ranges), false);
+                format_draw_to(out, &gc, width, &expanded, Some(&mut ranges), false);
             }
             style_ranges_set(&mut p.border_status_line.ranges, ranges);
             p.border_status_line.set_expanded(&expanded);
