@@ -896,6 +896,27 @@ pub unsafe fn mode_tree_start(
             sortcb,
             helpcb,
         });
+        let mtd = mode_tree_make(mode, wp, args, ops, modedata, menu);
+        *s = &raw mut (*mtd.as_ptr()).screen;
+        mtd.as_ptr()
+    }
+}
+
+/// Make a tree and put it in the table, with one reference.
+///
+/// # Safety
+/// `wp` is a valid pane and `args` are valid arguments.
+unsafe fn mode_tree_make(
+    mode: ModeId,
+    wp: *mut window_pane,
+    args: *mut args,
+    ops: Rc<dyn ModeTreeOps>,
+    modedata: *mut c_void,
+    menu: &'static [menu_item],
+) -> NonNull<mode_tree_data> {
+    // SAFETY: the caller gives a valid pane. A zeroed `screen` is made valid by `screen_init`, and
+    // a zeroed direction is `MODE_TREE_SEARCH_FORWARD`.
+    unsafe {
         let mut mtd = Box::new(mode_tree_data {
             id: mode,
             wp,
@@ -936,25 +957,34 @@ pub unsafe fn mode_tree_start(
             help: false,
         });
 
-        *s = &raw mut mtd.screen;
+        let s = &raw mut mtd.screen;
         screen_init(
-            *s,
+            s,
             screen_size_x(&raw mut (*wp).base),
             screen_size_y(&raw mut (*wp).base),
             0,
         );
-        (*(*s)).mode &= !mode_flag::MODE_CURSOR;
+        (*s).mode &= !mode_flag::MODE_CURSOR;
 
         // The table owns the tree. The pointer stays valid until the last reference goes.
-        with_state(|st| st.mode_trees.insert(mode, mtd, 1)).as_ptr()
+        with_state(|st| st.mode_trees.insert(mode, mtd, 1))
     }
 }
 
 pub unsafe fn mode_tree_zoom(mtd: *mut mode_tree_data, args: *mut args) {
+    // SAFETY: the caller gives a valid tree and valid arguments.
+    unsafe { mode_tree_zoom_flag(mtd, (*args).has(b'Z')) }
+}
+
+/// Zoom the pane of the tree if the flag is set, and keep what the zoom was.
+///
+/// # Safety
+/// `mtd` is a valid tree.
+unsafe fn mode_tree_zoom_flag(mtd: *mut mode_tree_data, zoom: bool) {
     unsafe {
         let wp: *mut window_pane = (*mtd).wp;
 
-        if args_has(args, 'Z') {
+        if zoom {
             (*mtd).zoomed = ((*(*wp).window).flags & window_flag::ZOOMED).bits();
             if (*mtd).zoomed == 0 && window_zoom(wp) == 0 {
                 server_redraw_window((*wp).window);
@@ -1521,20 +1551,19 @@ unsafe fn mode_tree_draw_prompt(mtd: &mut mode_tree_data, ctx: *mut screen_write
 /// prompt is for it.
 unsafe fn mode_tree_prompt_mouse(
     mtd: *mut mode_tree_data,
-    m: *mut mouse_event,
+    m: Option<&mouse_event>,
     redraw: &mut bool,
 ) -> prompt_key_result {
     unsafe {
-        let (mut x, mut y) = (0, 0);
-
-        if m.is_null()
-            || MOUSE_BUTTONS((*m).b) != MOUSE_BUTTON_1
-            || MOUSE_DRAG((*m).b)
-            || MOUSE_RELEASE((*m).b)
-            || cmd_mouse_at((*mtd).wp, m, &raw mut x, &raw mut y, 0) != 0
-        {
+        let Some(m) = m else {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        };
+        if MOUSE_BUTTONS(m.b) != MOUSE_BUTTON_1 || MOUSE_DRAG(m.b) || MOUSE_RELEASE(m.b) {
             return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
         }
+        let Some((x, y)) = mouse_at(PaneId((*(*mtd).wp).id), m, false) else {
+            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+        };
         let sx = screen_size_x(&raw mut (*mtd).screen);
         let py = if (*mtd).prompt_top {
             Some(0)
@@ -2132,6 +2161,8 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
     }
 }
 
+/// Give a key to a tree (adapter for the modes that have a pointer to their tree, a client
+/// pointer and a mouse pointer).
 pub unsafe fn mode_tree_key(
     mtd: *mut mode_tree_data,
     c: *mut client,
@@ -2140,10 +2171,43 @@ pub unsafe fn mode_tree_key(
     xp: *mut u32,
     yp: *mut u32,
 ) -> i32 {
+    // SAFETY: the caller gives a valid tree, a valid or null client and mouse event, a valid key,
+    // and valid or null places for the position.
     unsafe {
-        let mut x: u32 = 0;
-        let mut y: u32 = 0;
+        // The places keep their value for a key that is not a mouse event in the pane.
+        let mut position = (
+            if xp.is_null() { 0 } else { *xp },
+            if yp.is_null() { 0 } else { *yp },
+        );
+        let result = mode_tree_key_run(
+            mtd,
+            prompt_client(c),
+            &mut *key,
+            m.as_ref(),
+            Some(&mut position),
+        );
+        if !xp.is_null() {
+            *xp = position.0;
+        }
+        if !yp.is_null() {
+            *yp = position.1;
+        }
+        result
+    }
+}
 
+/// Give a key (or a mouse event) to a tree. The key becomes `KEYC_NONE` if the tree used it, or
+/// `\r` for a choice that the mode must act on. The result is 1 if the mode must end. For a mouse
+/// event in the pane `position` gets the column and the line of the pane (and keeps its value for
+/// the other keys).
+unsafe fn mode_tree_key_run(
+    mtd: *mut mode_tree_data,
+    client: Option<ClientId>,
+    key: &mut key_code,
+    mouse: Option<&mouse_event>,
+    position: Option<&mut (u32, u32)>,
+) -> i32 {
+    unsafe {
         if (*mtd).line_list.is_empty() {
             *key = KEYC_NONE;
             return 1;
@@ -2155,9 +2219,9 @@ pub unsafe fn mode_tree_key(
             mode_tree_add_ref((*mtd).id);
             let mut redraw = false;
             let result = if KEYC_IS_MOUSE(*key) {
-                mode_tree_prompt_mouse(mtd, m, &mut redraw)
+                mode_tree_prompt_mouse(mtd, mouse, &mut redraw)
             } else {
-                prompt_key(prompt, prompt_client(c), *key, &mut redraw)
+                prompt_key(prompt, client, *key, &mut redraw)
             };
 
             // Only an explicit close or the prompt marking itself closed ends it; cursor
@@ -2193,22 +2257,20 @@ pub unsafe fn mode_tree_key(
             return 0;
         }
 
-        if KEYC_IS_MOUSE(*key) && !m.is_null() {
-            if cmd_mouse_at((*mtd).wp, m, &raw mut x, &raw mut y, 0) != 0 {
+        if let (true, Some(mouse)) = (KEYC_IS_MOUSE(*key), mouse) {
+            let Some(at) = mouse_at(PaneId((*(*mtd).wp).id), mouse, false) else {
                 *key = KEYC_NONE;
                 return 0;
-            }
-            if !xp.is_null() {
-                *xp = x;
-            }
-            if !yp.is_null() {
-                *yp = y;
+            };
+            let (x, y) = at;
+            if let Some(position) = position {
+                *position = at;
             }
             if x > (*mtd).width || y > (*mtd).height {
                 // The menu can end the mode and free mtd: read what is needed first.
                 let preview = (*mtd).preview;
-                if *key == KEYC_MOUSEDOWN3_PANE {
-                    mode_tree_display_menu((*mtd).id, client_id_of(c), x, y, 1);
+                if let (true, Some(client)) = (*key == KEYC_MOUSEDOWN3_PANE, client) {
+                    mode_tree_display_menu((*mtd).id, client, x, y, 1);
                 }
                 if preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
                     *key = KEYC_NONE;
@@ -2225,14 +2287,14 @@ pub unsafe fn mode_tree_key(
                 if *key == KEYC_DOUBLECLICK1_PANE {
                     *key = b'\r' as u64;
                 } else {
-                    if *key == KEYC_MOUSEDOWN3_PANE {
-                        mode_tree_display_menu((*mtd).id, client_id_of(c), x, y, 0);
+                    if let (true, Some(client)) = (*key == KEYC_MOUSEDOWN3_PANE, client) {
+                        mode_tree_display_menu((*mtd).id, client, x, y, 0);
                     }
                     *key = KEYC_NONE;
                 }
             } else {
-                if *key == KEYC_MOUSEDOWN3_PANE {
-                    mode_tree_display_menu((*mtd).id, client_id_of(c), x, y, 0);
+                if let (true, Some(client)) = (*key == KEYC_MOUSEDOWN3_PANE, client) {
+                    mode_tree_display_menu((*mtd).id, client, x, y, 0);
                 }
                 *key = KEYC_NONE;
             }
@@ -2387,7 +2449,7 @@ pub unsafe fn mode_tree_key(
                     } else {
                         list.get_mut(current).tagged = 0;
                     }
-                    if !m.is_null() {
+                    if mouse.is_some() {
                         mode_tree_down(mtd, 0);
                     }
                 }
@@ -2455,7 +2517,7 @@ pub unsafe fn mode_tree_key(
                 (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
                 mode_tree_set_prompt_id(
                     (*mtd).id,
-                    prompt_client(c),
+                    client,
                     b"(search) ",
                     b"",
                     prompt_type::PROMPT_TYPE_SEARCH,
@@ -2475,7 +2537,7 @@ pub unsafe fn mode_tree_key(
                 let filter = (*mtd).filter.clone().unwrap_or_default();
                 mode_tree_set_prompt_id(
                     (*mtd).id,
-                    prompt_client(c),
+                    client,
                     b"(filter) ",
                     &filter,
                     prompt_type::PROMPT_TYPE_SEARCH,
