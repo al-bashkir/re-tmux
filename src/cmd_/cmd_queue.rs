@@ -306,15 +306,6 @@ pub unsafe fn cmdq_get_target(item: *mut cmdq_item) -> *mut cmd_find_state {
     unsafe { &raw mut (*item).target }
 }
 
-/// The source of the command of an item.
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_get_source(item: *mut cmdq_item) -> *mut cmd_find_state {
-    // SAFETY: as the caller says.
-    unsafe { &raw mut (*item).source }
-}
-
 /// The key event of the state of an item. The items of a group share the state, so a write is
 /// seen by all of them, as in C.
 ///

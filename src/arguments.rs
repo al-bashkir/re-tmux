@@ -638,29 +638,6 @@ pub fn args_escape_bytes(s: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Save bits to make a command later (adapter for the callers that hold raw pointers; see
-/// `args_command_state::new`). The state is freed with `args_make_commands_free`.
-pub unsafe fn args_make_commands_prepare<'a>(
-    self_: *mut cmd,
-    item: *mut cmdq_item,
-    idx: u32,
-    default_command: *const u8,
-    wait: bool,
-    expand: bool,
-) -> *mut args_command_state<'a> {
-    // SAFETY: the caller gives a valid command, a valid queue item and a C string or null.
-    let (self_, item, default_command) =
-        unsafe { (&*self_, cmdq_item_id_of(item), cstr_bytes(default_command)) };
-    Box::into_raw(Box::new(args_command_state::new(
-        self_,
-        item,
-        idx,
-        default_command,
-        wait,
-        expand,
-    )))
-}
-
 impl args_command_state<'_> {
     /// Save bits to make a command later: the argument `idx` of the command (a list of commands
     /// is kept as it is, and a text is expanded for the target of the item if `expand` is set),
@@ -802,45 +779,6 @@ impl args_command_state<'_> {
     }
 }
 
-/// Return argument as command (adapter for the callers that hold raw pointers; see
-/// `args_command_state::make_commands`). The list has one reference that the caller gives back
-/// with `cmd_list_free`, and the error is a C string that the caller frees.
-///
-/// # Safety
-///
-/// `state` is a state from `args_make_commands_prepare` that is not freed. `argv` has `argc` valid
-/// C strings. `error` is a valid pointer.
-pub unsafe fn args_make_commands(
-    state: *mut args_command_state,
-    argc: i32,
-    argv: *mut *mut u8,
-    error: *mut *mut u8,
-) -> *mut cmd_list {
-    // SAFETY: the caller gives `argc` valid C strings.
-    let argv: Vec<&[u8]> = (0..argc.max(0) as usize)
-        .map(|i| unsafe { cstr_bytes(*argv.add(i)) }.unwrap_or_default())
-        .collect();
-    // SAFETY: the caller gives a state that is not freed.
-    match unsafe { &mut *state }.make_commands(&argv) {
-        Ok(cmdlist) => Rc::into_raw(cmdlist).cast_mut(),
-        Err(err) => {
-            // SAFETY: the caller gives a valid `error`.
-            unsafe { *error = xstrdup_bytes(&err).as_ptr() };
-            null_mut()
-        }
-    }
-}
-
-/// Free commands state (adapter for the callers that hold raw pointers).
-///
-/// # Safety
-///
-/// `state` is a state from `args_make_commands_prepare`, and nothing uses it after this.
-pub unsafe fn args_make_commands_free(state: *mut args_command_state) {
-    // SAFETY: the caller gives a state from `args_make_commands_prepare` (a `Box`), freed once.
-    drop(unsafe { Box::from_raw(state) });
-}
-
 /// The number in a text, or why it is not one ("invalid", "too small" or "too large").
 fn args_text_to_num(text: &[u8], minval: i64, maxval: i64) -> Result<i64, &'static CStr> {
     strtonum_(
@@ -975,18 +913,6 @@ pub fn args_string_percentage_bytes(
         }
         _ => args_text_to_num(value, minval, maxval),
     }
-}
-
-/// Convert an argument value to a number (adapter: the cause is a C string for the caller to free).
-pub unsafe fn args_strtonum(
-    args: *mut args,
-    flag: u8,
-    minval: i64,
-    maxval: i64,
-    cause: *mut *mut u8,
-) -> i64 {
-    // SAFETY: the caller gives a valid `args` and a valid `cause` out pointer.
-    unsafe { args_result((*args).strtonum(flag, minval, maxval), cause) }
 }
 
 /// Convert an argument value to a number, and expand formats.

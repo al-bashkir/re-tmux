@@ -778,8 +778,8 @@ pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
 /// pane, and the writer has neither. The functions that the writer calls (`screen_write_start`,
 /// `screen_write_cell`, `screen_write_clearendofline`, `screen_write_clearscreen`,
 /// `screen_write_cursormove`, `screen_write_putc`, `screen_write_vnputs_`,
-/// `screen_write_fast_copy` and `screen_write_stop`, with `screen_write_init`,
-/// `screen_write_combine`, `screen_write_linefeed`, `screen_write_carriagereturn`,
+/// `screen_write_fast_copy`, `screen_write_preview` and `screen_write_stop`, with
+/// `screen_write_init`, `screen_write_combine`, `screen_write_linefeed`, `screen_write_carriagereturn`,
 /// `screen_write_set_cursor`, `screen_write_initctx`, `screen_write_should_draw_lines`,
 /// `screen_write_visible_ranges`, `screen_write_collect_add`, `_insert`, `_insert_clear`,
 /// `_clear`, `_end`, `_scroll`, `_flush`, `_flush_scrolled` and `_flush_line`) read or change the
@@ -912,6 +912,15 @@ impl<'a> ScreenWriter<'a> {
         // SAFETY: as for `cell`. `src` has a grid (checked above), and it is not the screen of
         // the writer (the writer borrows that one).
         unsafe { screen_write_fast_copy(&raw mut self.ctx, src, px, py, nx, ny) };
+    }
+
+    /// Copy a preview of `src`, `nx` by `ny` cells, to the cursor (the area around the cursor of
+    /// `src` if it shows one, else the top left). `src` is only read.
+    #[inline]
+    pub fn preview(&mut self, src: &mut screen, nx: u32, ny: u32) {
+        src.grid();
+        // SAFETY: as for `fast_copy`.
+        unsafe { screen_write_preview(&raw mut self.ctx, src, nx, ny) };
     }
 }
 

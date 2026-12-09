@@ -2227,11 +2227,6 @@ pub fn window_pane_at_index_id(w: WindowId, idx: u32) -> Option<PaneId> {
     with_pane_list(w, PaneList::Panes, |v| v.get(at as usize).map(|i| i.id)).flatten()
 }
 
-pub unsafe fn window_pane_at_index(w: *mut window, idx: u32) -> *mut window_pane {
-    // SAFETY: the caller gives a valid window.
-    window_pane_at_index_id(unsafe { window_id_of(w) }, idx).map_or(null_mut(), pane_ptr_any)
-}
-
 /// The pane `n` places after a pane in the list of panes, and round to the first.
 pub fn window_pane_next_by_number_id(w: WindowId, wp: Option<PaneId>, n: u32) -> Option<PaneId> {
     let mut cur = wp;
