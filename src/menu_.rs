@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use crate::format_ptr::{DrawCtx, OptionsSource, ScreenDraw};
@@ -70,35 +72,19 @@ pub struct MenuItem<'a> {
     pub command: Option<&'a [u8]>,
 }
 
-/// Add the items of a list to a menu (adapter for the modes that hold pointers and static
-/// lists). `qitem` and `fs` are null or valid, and `c` is a client in the table.
-///
-/// # Safety
-/// `menu` is a valid menu that nothing else uses, `qitem` is null or an item in the table, `c` is
-/// a client in the table, and `fs` is null or a valid state.
-pub unsafe fn menu_add_items(
-    menu: *mut menu,
+/// Add the items of a list to a menu (for the modes that have static lists).
+pub fn menu_add_items(
+    menu: &mut menu,
     items: &[menu_item],
-    qitem: *mut cmdq_item,
-    c: *mut client,
-    fs: *mut cmd_find_state,
+    qitem: Option<CmdqItemId>,
+    c: ClientId,
+    fs: Option<&cmd_find_state>,
 ) {
-    // SAFETY: as the caller says.
-    let (menu, qitem, c, fs) = unsafe {
-        (
-            &mut *menu,
-            (!qitem.is_null()).then(|| cmdq_item_id_of(qitem)),
-            client_id_of(c),
-            fs.as_ref(),
-        )
-    };
     for loop_ in items {
-        // SAFETY: the command of a static item is null or a C string.
-        let command = unsafe { cstr_bytes(loop_.command.as_ptr()) };
         let item = MenuItem {
             name: loop_.name.as_bytes(),
             key: loop_.key,
-            command,
+            command: loop_.command_bytes(),
         };
         menu_add_item(menu, Some(item), qitem, c, fs);
     }
@@ -179,11 +165,6 @@ pub fn menu_add_item(
     }
 }
 
-/// Make a menu with a title (adapter for the modes that hold pointers and a `String`).
-pub fn menu_create(title: &str) -> Box<menu> {
-    Box::new(menu_new(title.as_bytes()))
-}
-
 /// Make a menu with a title.
 pub fn menu_new(title: &[u8]) -> menu {
     menu {
@@ -191,17 +172,6 @@ pub fn menu_new(title: &[u8]) -> menu {
         items: Vec::new(),
         width: format_width(title),
     }
-}
-
-/// Free a menu that `menu_create` made, and that no window shows (adapter for the modes that
-/// hold pointers).
-///
-/// # Safety
-/// `menu` is the pointer of a `Box<menu>` that `Box::leak` or `Box::into_raw` gave, and nothing
-/// uses it after the call.
-pub unsafe fn menu_free(menu: *mut menu) {
-    // SAFETY: as the caller says.
-    drop(unsafe { Box::from_raw(menu) });
 }
 
 /// The cell for a style option of a menu or a popup: the default cell with the style option on it,
@@ -939,55 +909,4 @@ pub fn menu_open(
     redraw_invalidate_scene_id(w);
     window_update_focus_id(w);
     server_redraw_window_id(w);
-}
-
-/// Show a menu (adapter for the mode trees, which hold pointers and a callback with a data
-/// pointer). The menu is shown or freed, so the caller does not use it after the call. It gives 0.
-///
-/// # Safety
-/// `menu` is the pointer of a `Box<menu>` that `Box::leak` or `Box::into_raw` gave. `item` is null or
-/// an item in the table. `c` is a client in the table. `style`, `selected_style` and
-/// `border_style` are null or C strings. `fs` is null or a valid state. `cb` can be called with a
-/// menu that it does not change and with `data`, once, until the menu closes.
-pub unsafe fn menu_display(
-    menu: *mut menu,
-    flags: menu_flags,
-    starting_choice: i32,
-    item: *mut cmdq_item,
-    px: u32,
-    py: u32,
-    c: *mut client,
-    lines: box_lines,
-    style: *const u8,
-    selected_style: *const u8,
-    border_style: *const u8,
-    fs: *mut cmd_find_state,
-    cb: menu_choice_cb,
-    data: *mut c_void,
-) -> i32 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let cb = cb.map(|cb| -> MenuChoiceCb {
-            // The callback does not change the menu.
-            Box::new(move |menu, choice, key| {
-                cb(std::ptr::from_ref(menu).cast_mut(), choice, key, data);
-            })
-        });
-        menu_open(
-            *Box::from_raw(menu),
-            flags,
-            starting_choice,
-            (!item.is_null()).then(|| cmdq_item_id_of(item)),
-            px,
-            py,
-            client_id_of(c),
-            lines,
-            cstr_bytes(style),
-            cstr_bytes(selected_style),
-            cstr_bytes(border_style),
-            fs.as_ref(),
-            cb,
-        );
-    }
-    0
 }

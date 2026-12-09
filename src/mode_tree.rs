@@ -2012,15 +2012,10 @@ unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
 }
 
 /// The function of the menu of a tree: a key was chosen (`KEYC_NONE` if the menu ended without
-/// one). It sets the current line to the one of the menu and gives the key to the mode.
-///
-/// # Safety
-/// `data` is the `TreeMenu` that `mode_tree_display_menu` gave to the menu with `Box::into_raw`.
-/// The menu calls this function once, and nothing uses `data` after it.
-unsafe fn mode_tree_menu_callback(_menu: *mut menu, _idx: u32, key: key_code, data: *mut c_void) {
-    // SAFETY: as the caller says. The data drops at the end of this function: the client reference
-    // goes first, then the one of the tree.
-    let tm = unsafe { Box::from_raw(data.cast::<TreeMenu>()) };
+/// one). It sets the current line to the one of the menu and gives the key to the mode. The menu
+/// calls it once, and `tm` drops at its end: the client reference goes first, then the one of the
+/// tree.
+fn mode_tree_menu_callback(tm: TreeMenu, key: key_code) {
     let mode = tm.tree.id().0;
     let client = tm.client.id();
     let client_dead = with_state(|st| {
@@ -2161,13 +2156,11 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
         return;
     };
     let mtd = mtd.as_ptr();
-    let c = client_ptr_any(client);
-    if c.is_null() {
+    if client_ptr_any(client).is_null() {
         return;
     }
-    // SAFETY: the tree is live and the client is in the table, so both pointers are valid. The
-    // menu gets the data of `TreeMenu`, which it gives back to `mode_tree_menu_callback`.
-    unsafe {
+    // SAFETY: the tree is live, so the pointer is valid, and so is the pane of the tree.
+    let (line, items, title, xoff, yoff) = unsafe {
         let line = if (*mtd).offset + y > (*mtd).line_list.len() as u32 - 1 {
             (*mtd).current
         } else {
@@ -2180,49 +2173,52 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
         } else {
             (MODE_TREE_MENU_ITEMS.as_slice(), String::new())
         };
-        let menu = Box::leak(menu_create(&title));
-        menu_add_items(menu, items, null_mut(), c, null_mut());
-
-        let tm = Box::into_raw(Box::new(TreeMenu {
-            client: Held::new(client, "mode_tree_display_menu"),
-            tree: Held::new(TreeRef(mode), "mode_tree_display_menu"),
+        (
             line,
-        }));
+            items,
+            title,
+            (*(*mtd).wp).xoff as u32,
+            (*(*mtd).wp).yoff as u32,
+        )
+    };
+    let mut menu = menu_new(title.as_bytes());
+    menu_add_items(&mut menu, items, None, client, None);
 
-        #[expect(
-            clippy::manual_midpoint,
-            reason = "not really being used as midpoint calculation"
-        )]
-        if x >= (menu.width + 4) / 2 {
-            x -= (menu.width + 4) / 2;
-        } else {
-            x = 0;
-        }
-        // The menu is in window positions: the position is relative to the pane.
-        x = x.wrapping_add((*(*mtd).wp).xoff as u32);
-        let y = y.wrapping_add((*(*mtd).wp).yoff as u32);
-        if menu_display(
-            menu,
-            menu_flags::empty(),
-            0,
-            null_mut(),
-            x,
-            y,
-            c,
-            box_lines::BOX_LINES_DEFAULT,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            Some(mode_tree_menu_callback),
-            tm.cast(),
-        ) != 0
-        {
-            // The menu did not take the data: the client reference goes, then the tree one.
-            drop(Box::from_raw(tm));
-            menu_free(menu);
-        }
+    let tm = TreeMenu {
+        client: Held::new(client, "mode_tree_display_menu"),
+        tree: Held::new(TreeRef(mode), "mode_tree_display_menu"),
+        line,
+    };
+
+    #[expect(
+        clippy::manual_midpoint,
+        reason = "not really being used as midpoint calculation"
+    )]
+    if x >= (menu.width + 4) / 2 {
+        x -= (menu.width + 4) / 2;
+    } else {
+        x = 0;
     }
+    // The menu is in window positions: the position is relative to the pane.
+    x = x.wrapping_add(xoff);
+    let y = y.wrapping_add(yoff);
+    menu_open(
+        menu,
+        menu_flags::empty(),
+        0,
+        None,
+        x,
+        y,
+        client,
+        box_lines::BOX_LINES_DEFAULT,
+        None,
+        None,
+        None,
+        None,
+        Some(Box::new(move |_menu, _choice, key| {
+            mode_tree_menu_callback(tm, key);
+        })),
+    );
 }
 
 /// Give a key to a tree (adapter for the modes that have a pointer to their tree, a client

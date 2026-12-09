@@ -1336,6 +1336,12 @@ impl menu_item {
             command: SyncCharPtr(command),
         }
     }
+
+    /// The command of the item: none for a line or an item with no command.
+    fn command_bytes(&self) -> Option<&[u8]> {
+        // SAFETY: the command of a static item is null or a C string that lives for ever.
+        unsafe { cstr_bytes(self.command.as_ptr()) }
+    }
 }
 
 /// An item of a menu, with its name and command expanded. A line (no name) has no key and no
@@ -1352,7 +1358,6 @@ struct menu {
     items: Vec<MenuEntry>,
     width: u32,
 }
-type menu_choice_cb = Option<unsafe fn(*mut menu, u32, key_code, *mut c_void)>;
 
 /// Window mode flag: the pane status line is hidden while the pane is zoomed.
 const WINDOW_MODE_HIDE_PANE_STATUS: i32 = 0x1;
