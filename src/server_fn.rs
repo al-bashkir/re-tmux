@@ -153,16 +153,6 @@ pub fn server_redraw_session_group_id(s: SessionId) {
     }
 }
 
-/// Redraw the clients of the group of a session (adapter for the old callers that have a
-/// pointer).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn server_redraw_session_group(s: *mut session) {
-    // SAFETY: the caller gives a valid session.
-    server_redraw_session_group_id(unsafe { session_id_of(s) });
-}
-
 /// Redraw the status line of the clients of a session.
 pub fn server_status_session_id(s: SessionId) {
     server_set_flags_where(
@@ -596,15 +586,6 @@ pub fn server_kill_window_id(w: WindowId, renumber: bool) {
     recalculate_sizes();
 }
 
-/// Kill a window (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-pub unsafe fn server_kill_window(w: *mut window, renumber: i32) {
-    // SAFETY: the caller gives a valid window.
-    server_kill_window_id(unsafe { window_id_of(w) }, renumber != 0);
-}
-
 /// Renumber the windows of a session, and of its group, if the option `renumber-windows` is set.
 pub fn server_renumber_session_id(s: SessionId) {
     if session_number_option(s, "renumber-windows").is_some_and(|n| n != 0) {
@@ -1015,16 +996,6 @@ pub fn server_client_set_session_id(c: ClientId, s: Option<SessionId>) {
         // live session or null. The client code owns the rest of the client.
         unsafe { server_client_set_session(c, s) };
     }
-}
-
-/// Give the clients of a session another session (adapter for the old callers that have a
-/// pointer).
-///
-/// # Safety
-/// `s` points to a live session.
-pub unsafe fn server_destroy_session(s: *mut session) {
-    // SAFETY: the caller gives a valid session.
-    server_destroy_session_id(unsafe { session_id_of(s) });
 }
 
 /// Destroy the sessions that are not attached and have `destroy-unattached` set (`keep-last`

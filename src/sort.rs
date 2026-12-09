@@ -530,21 +530,7 @@ pub fn sort_would_window_tree_swap_ids(
     would_swap(sort_crit.order, &a.key(), &b.key())
 }
 
-/// `sort_would_window_tree_swap_ids` for two winlink pointers (adapter for the window tree).
-///
-/// # Safety
-/// `wla` and `wlb` are valid winlinks.
-pub unsafe fn sort_would_window_tree_swap(
-    sort_crit: &sort_criteria,
-    wla: *mut winlink,
-    wlb: *mut winlink,
-) -> bool {
-    // SAFETY: the caller gives valid winlinks.
-    let (a, b) = unsafe { (winlink_id_of(wla), winlink_id_of(wlb)) };
-    sort_would_window_tree_swap_ids(sort_crit, a, b)
-}
-
-/// The test of `sort_would_window_tree_swap` for two keys.
+/// The test of `sort_would_window_tree_swap_ids` for two keys.
 fn would_swap(order: sort_order, a: &winlink_key<'_>, b: &winlink_key<'_>) -> bool {
     order != SORT_INDEX && sort_winlink_cmp(order, a, b) != Ordering::Equal
 }
@@ -610,22 +596,6 @@ pub fn sort_get_pane_ids_window(w: WindowId, sort_crit: &sort_criteria) -> Vec<P
     sort_qsort(l, sort_crit, |o, a, b| sort_pane_cmp(o, &a.key(), &b.key()))
 }
 
-/// The panes of a window, sorted (adapter for the modes, the formats and list-panes).
-///
-/// # Safety
-/// `w` is a valid window, and its panes are valid until one is destroyed.
-pub unsafe fn sort_get_panes_window(
-    w: *mut window,
-    sort_crit: &sort_criteria,
-) -> Vec<*mut window_pane> {
-    // SAFETY: the caller gives a valid window.
-    let w = unsafe { window_id_of(w) };
-    sort_get_pane_ids_window(w, sort_crit)
-        .into_iter()
-        .map(pane_ptr_any)
-        .collect()
-}
-
 /// Sort winlinks (IDs) by their windows.
 fn sort_winlink_ids(
     winlinks: impl Iterator<Item = WinlinkId>,
@@ -658,22 +628,6 @@ pub unsafe fn sort_get_winlinks(sort_crit: &sort_criteria) -> Vec<*mut winlink> 
 /// The IDs of the winlinks of a session, sorted.
 pub fn sort_get_winlink_ids_session(s: SessionId, sort_crit: &sort_criteria) -> Vec<WinlinkId> {
     sort_winlink_ids(session_winlink_ids(s), sort_crit)
-}
-
-/// The winlinks of a session, sorted (adapter for the commands, the modes and the formats).
-///
-/// # Safety
-/// `s` is a valid session, and its winlinks are valid until one is removed.
-pub unsafe fn sort_get_winlinks_session(
-    s: *mut session,
-    sort_crit: &sort_criteria,
-) -> Vec<*mut winlink> {
-    // SAFETY: the caller gives a valid session.
-    let s = unsafe { session_id_of(s) };
-    sort_get_winlink_ids_session(s, sort_crit)
-        .into_iter()
-        .map(winlink_ptr)
-        .collect()
 }
 
 /// The key bindings of a table (the table and the key of each), with their values for a sort.

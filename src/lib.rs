@@ -274,7 +274,7 @@ use crate::{
     window_customize::WINDOW_CUSTOMIZE_MODE,
     window_panes_::WINDOW_PANES_MODE,
     window_switch::{WINDOW_SWITCH_MODE, window_switch_zoom},
-    window_tree::WINDOW_TREE_MODE,
+    window_tree::{TreeMode, WINDOW_TREE_MODE},
     window_visible::*,
     xmalloc::*,
 };
@@ -1501,6 +1501,7 @@ enum ModeData {
     None,
     Buffer(Box<BufferMode>),
     Client(Box<ClientMode>),
+    Tree(Box<TreeMode>),
 }
 
 /// Offsets into pane buffer.
@@ -2486,15 +2487,6 @@ impl cmd_find_state {
     unsafe fn set_wl_ptr(&mut self, wl: *mut winlink) {
         // SAFETY: the caller gives a valid winlink if it is not null.
         self.wl = (!wl.is_null()).then(|| unsafe { winlink_id_of(wl) });
-    }
-
-    /// Set the window of the state (adapter for old code that has a pointer).
-    ///
-    /// # Safety
-    /// `w` is null or points to a live or closed window.
-    unsafe fn set_w_ptr(&mut self, w: *mut window) {
-        // SAFETY: the caller gives a valid window if it is not null.
-        self.w = (!w.is_null()).then(|| unsafe { window_id_of(w) });
     }
 
     /// Set the pane of the state (adapter for old code that has a pointer).

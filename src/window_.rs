@@ -134,16 +134,6 @@ pub unsafe fn winlink_find_by_index(wwl: *mut winlinks, idx: i32) -> *mut winlin
     index_at(unsafe { &*wwl }, idx).map_or(null_mut(), winlink_ptr)
 }
 
-/// The number of winlinks in an index (adapter for the old callers that have the index as a
-/// pointer).
-///
-/// # Safety
-/// `wwl` points to an index that stays valid for this call.
-pub unsafe fn winlink_count(wwl: *mut winlinks) -> u32 {
-    // SAFETY: the caller gives a valid index. The reference lives for this call only.
-    unsafe { (*wwl).len() as u32 }
-}
-
 /// Add a winlink to an index at `idx` (a negative `idx` asks for the first free index from `!idx`
 /// on), or null if the index is in use (adapter for the old callers that have the index as a
 /// pointer). The winlink has no session and no window yet.
@@ -555,15 +545,6 @@ pub fn winlink_swap_windows_id(a: WinlinkId, b: WinlinkId) {
     with_state(|st| st.winlinks.with_mut(a, |x| x.window_ref = held_b));
     with_state(|st| st.windows.with_mut_any(wb, |w| w.winlinks.push(a)));
     with_state(|st| st.windows.with_mut_any(wa, |w| w.winlinks.push(b)));
-}
-
-/// Swap the windows of two winlinks (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `a` and `b` point to two different winlinks that have a window.
-pub unsafe fn winlink_swap_windows(a: *mut winlink, b: *mut winlink) {
-    // SAFETY: the caller gives valid winlinks.
-    winlink_swap_windows_id(unsafe { (*a).id }, unsafe { (*b).id });
 }
 
 /// The owner of a list of winlink IDs that a walk reads: the winlinks that show a window, or the
@@ -6437,6 +6418,12 @@ mod tests {
         unsafe { session_winlinks(s).map(|wl| (*wl.as_ptr()).idx).collect() }
     }
 
+    /// The number of winlinks in an index.
+    unsafe fn winlink_count(wwl: *mut winlinks) -> u32 {
+        // SAFETY: the callers give the index of a session from `new_session`.
+        unsafe { (*wwl).len() as u32 }
+    }
+
     #[test]
     fn winlinks_are_in_index_order_and_an_index_in_use_is_refused() {
         new_window(920, 1);
@@ -6659,7 +6646,7 @@ mod tests {
             let (wa, wb) = (window_find_by_id(930), window_find_by_id(931));
             let (a1, b1, a2) = (link(s, 0, 930), link(s, 1, 931), link(s, 2, 930));
             assert_eq!((*wa).winlinks, [(*a1).id, (*a2).id]);
-            winlink_swap_windows(a1, b1);
+            winlink_swap_windows_id((*a1).id, (*b1).id);
             assert_eq!(((*a1).window, (*b1).window), (wb, wa));
             assert_eq!((*wa).winlinks, [(*a2).id, (*b1).id]);
             assert_eq!((*wb).winlinks, [(*a1).id]);

@@ -144,13 +144,13 @@ impl<'a> TreeCtx<'a> {
     }
 
     /// Clear `nx` cells from the cursor.
-    fn clear_characters(&mut self, nx: u32, bg: u32) {
+    pub fn clear_characters(&mut self, nx: u32, bg: u32) {
         // SAFETY: as for `cursor_move`.
         unsafe { screen_write_clearcharacter(&raw mut self.ctx, nx, bg) };
     }
 
     /// Draw a box of `nx` by `ny` cells with the cursor at its corner.
-    fn draw_box(&mut self, nx: u32, ny: u32, gc: &grid_cell) {
+    pub fn draw_box(&mut self, nx: u32, ny: u32, gc: &grid_cell) {
         // SAFETY: as for `cursor_move`.
         unsafe {
             screen_write_box(
@@ -165,16 +165,28 @@ impl<'a> TreeCtx<'a> {
     }
 
     /// Write text at the cursor with a cell.
-    fn puts(&mut self, gc: &grid_cell, text: &str) {
+    pub fn puts(&mut self, gc: &grid_cell, text: &str) {
         // SAFETY: as for `cursor_move`.
         unsafe {
             screen_write_puts!(&raw mut self.ctx, gc, "{}", text);
         }
     }
 
+    /// Write one byte at the cursor with a cell.
+    pub fn putc(&mut self, gc: &grid_cell, ch: u8) {
+        // SAFETY: as for `cursor_move`.
+        unsafe { screen_write_putc(&raw mut self.ctx, gc, ch) };
+    }
+
     /// Draw a format that is expanded already, `available` cells wide, at the cursor, with a cell
     /// as the base.
-    fn draw_format(&mut self, base: &grid_cell, available: u32, text: &[u8], default_colours: i32) {
+    pub fn draw_format(
+        &mut self,
+        base: &grid_cell,
+        available: u32,
+        text: &[u8],
+        default_colours: i32,
+    ) {
         // SAFETY: as for `cursor_move`.
         unsafe {
             format_draw(
@@ -219,7 +231,11 @@ impl<'a> TreeCtx<'a> {
 
     /// Draw a line of `nx` cells to the right of the cursor, in the border style of a window.
     pub fn hline(&mut self, nx: u32, window: WindowId) {
-        let gc = tree_border_cell(window);
+        self.hline_cell(nx, &tree_border_cell(window));
+    }
+
+    /// Draw a line of `nx` cells to the right of the cursor with a cell.
+    pub fn hline_cell(&mut self, nx: u32, gc: &grid_cell) {
         // SAFETY: as for `cursor_move`.
         unsafe {
             screen_write_hline(
@@ -228,16 +244,20 @@ impl<'a> TreeCtx<'a> {
                 0,
                 0,
                 box_lines::BOX_LINES_DEFAULT,
-                &raw const gc,
+                gc,
             );
         }
     }
 
     /// Draw a line of `ny` cells below the cursor, in the border style of a window.
     pub fn vline(&mut self, ny: u32, window: WindowId) {
-        let gc = tree_border_cell(window);
+        self.vline_cell(ny, &tree_border_cell(window));
+    }
+
+    /// Draw a line of `ny` cells below the cursor with a cell.
+    pub fn vline_cell(&mut self, ny: u32, gc: &grid_cell) {
         // SAFETY: as for `cursor_move`.
-        unsafe { screen_write_vline(&raw mut self.ctx, ny, 0, 0, &raw const gc) };
+        unsafe { screen_write_vline(&raw mut self.ctx, ny, 0, 0, gc) };
     }
 
     /// Copy `ny` lines of the status line of a client to the cursor, `nx` cells wide.
@@ -280,6 +300,48 @@ fn tree_style_cell(window: Option<WindowId>, name: *const u8) -> grid_cell {
 /// The cell with the style `tree-mode-border-style` of a window.
 fn tree_border_cell(window: WindowId) -> grid_cell {
     tree_style_cell(Some(window), c!("tree-mode-border-style"))
+}
+
+/// The object whose options give a style or a format to a preview.
+#[derive(Clone, Copy)]
+pub enum StyleOwner {
+    Window(WindowId),
+    Pane(PaneId),
+}
+
+/// The cell with a style option of a window or of a pane (the default cell if the object is gone).
+/// `ft` expands the formats in the style.
+pub fn tree_style_cell_of(owner: StyleOwner, name: &str, ft: Option<&FormatTree>) -> grid_cell {
+    let mut gc = GRID_DEFAULT_CELL;
+    let oo = with_state(|st| match owner {
+        StyleOwner::Window(w) => st.windows.with_any(w, window::options_ptr),
+        StyleOwner::Pane(wp) => st.panes.with_any(wp, window_pane::options_ptr),
+    })
+    .filter(|oo| !oo.is_null());
+    let (Some(oo), Ok(name)) = (oo, CString::new(name)) else {
+        return gc;
+    };
+    // SAFETY: the options are those of an object of the table, which stays while this runs, and
+    // the name is a C string. The format tree is valid as long as `ft` is borrowed.
+    unsafe {
+        style_apply(
+            &raw mut gc,
+            oo,
+            name.as_ptr().cast(),
+            ft.map_or(null_mut(), FormatTree::as_ptr),
+        );
+    }
+    gc
+}
+
+/// The value of a flag as bytes (the last one if it is given more than once), or the default.
+pub fn mode_tree_flag_or_default(args: Option<&args>, flag: u8, default: &str) -> Vec<u8> {
+    args.filter(|args| args.has(flag))
+        .and_then(|args| args.flag_values(flag).last())
+        .map_or_else(
+            || default.as_bytes().to_vec(),
+            |value| value.as_string().to_bytes().to_vec(),
+        )
 }
 
 /// Set the name of the view of the tree of a mode (see `mode_tree_view_name`).
@@ -340,8 +402,14 @@ pub trait ModeTreeOps {
 
     /// Swap two items that are next to each other (the sort order is passed because windows keep
     /// no sort state). None: the mode does not swap items.
-    fn swap(&self, a: ItemData, b: ItemData, crit: &mut sort_criteria) -> Option<bool> {
-        _ = (a, b, crit);
+    fn swap(
+        &self,
+        mode: ModeId,
+        a: ItemData,
+        b: ItemData,
+        crit: &mut sort_criteria,
+    ) -> Option<bool> {
+        _ = (mode, a, b, crit);
         None
     }
 
@@ -449,7 +517,13 @@ impl ModeTreeOps for RawModeTreeOps {
         })
     }
 
-    fn swap(&self, a: ItemData, b: ItemData, crit: &mut sort_criteria) -> Option<bool> {
+    fn swap(
+        &self,
+        _mode: ModeId,
+        a: ItemData,
+        b: ItemData,
+        crit: &mut sort_criteria,
+    ) -> Option<bool> {
         let swapcb = self.swapcb?;
         let (a, b) = (NonNull::new(a.to_ptr())?, NonNull::new(b.to_ptr())?);
         // SAFETY: see above.
@@ -931,7 +1005,8 @@ unsafe fn mode_tree_swap(mtd: *mut mode_tree_data, direction: isize) {
         let cur_itemdata = (*mtd).children.get(current.item).itemdata;
         let other_itemdata = (*mtd).children.get(line_list[swap_with].item).itemdata;
         let ops = (*mtd).ops.clone();
-        if ops.swap(cur_itemdata, other_itemdata, &mut (*mtd).sort_crit) == Some(true) {
+        let mode = (*mtd).id;
+        if ops.swap(mode, cur_itemdata, other_itemdata, &mut (*mtd).sort_crit) == Some(true) {
             (*mtd).current = swap_with as u32;
             mode_tree_build(mtd);
         }
@@ -948,10 +1023,6 @@ pub unsafe fn mode_tree_get_current_ptr(mtd: *mut mode_tree_data) -> *mut c_void
                 (*mtd).children.get(l.item).itemdata.to_ptr()
             })
     }
-}
-
-pub unsafe fn mode_tree_get_current(mtd: *mut mode_tree_data) -> NonNull<c_void> {
-    NonNull::new(unsafe { mode_tree_get_current_ptr(mtd) }).unwrap()
 }
 
 /// The name of the current line; null if there are no lines (C reads it through a null pointer).
@@ -2826,6 +2897,50 @@ pub fn mode_tree_add_id(
     mode_tree_with(mode, |mtd| unsafe {
         mode_tree_add_data(mtd, parent, itemdata, tag, name, text, expanded)
     })
+}
+
+/// Set the alignment of the name of an item of the tree of a mode (see `mode_tree_align`). The item
+/// is one that `mode_tree_add_id` gave for the build that runs.
+pub fn mode_tree_align_id(mode: ModeId, mti: mode_tree_item_id, align: i32) {
+    // SAFETY: the tree is live, so its pointer is valid, and the item is an item of it.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_align(mtd, mti, align) });
+}
+
+/// Take an item out of the tree of a mode (see `mode_tree_remove`). The item is one that
+/// `mode_tree_add_id` gave for the build that runs.
+pub fn mode_tree_remove_id(mode: ModeId, mti: mode_tree_item_id) {
+    // SAFETY: as for `mode_tree_align_id`.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_remove(mtd, mti) });
+}
+
+/// Expand the item with a tag, if the tree shows it (see `mode_tree_expand`).
+pub fn mode_tree_expand_id(mode: ModeId, tag: u64) {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_expand(mtd, tag) });
+}
+
+/// Expand the item on the current line (see `mode_tree_expand_current`). A tree with no lines has
+/// no item to expand: nothing happens.
+pub fn mode_tree_expand_current_id(mode: ModeId) {
+    // SAFETY: the tree is live, so its pointer is valid, and it has a current line.
+    mode_tree_with(mode, |mtd| unsafe {
+        if !(*mtd).line_list.is_empty() {
+            mode_tree_expand_current(mtd);
+        }
+    });
+}
+
+/// Make the item with a tag the current one (see `mode_tree_set_current`). The result is true if
+/// the tree shows the item.
+pub fn mode_tree_set_current_id(mode: ModeId, tag: u64) -> bool {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_set_current(mtd, tag) }).unwrap_or(false)
+}
+
+/// The number of tagged items (see `mode_tree_count_tagged`).
+pub fn mode_tree_count_tagged_id(mode: ModeId) -> u32 {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_count_tagged(mtd) }).unwrap_or(0)
 }
 
 /// The data of the item on the current line of the tree of a mode (none if the tree has no lines).

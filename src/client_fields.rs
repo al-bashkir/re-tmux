@@ -168,3 +168,16 @@ pub(crate) fn window_last_pane_first_id(w: WindowId) -> Option<PaneId> {
     // SAFETY: the pane is null or a pane of the table.
     (!pane.is_null()).then(|| unsafe { pane_id_of(pane) })
 }
+
+/// The name of the foreground process of the terminal of a pane, as the system gives it (the
+/// command line up to its first NUL byte): none if the pane is gone or the system has no name.
+pub(crate) fn pane_foreground_name(wp: PaneId) -> Option<Vec<u8>> {
+    let (fd, tty) = with_state(|st| st.panes.with_any(wp, |wp| (wp.fd, wp.tty)))?;
+    // SAFETY: the function gives null or a string that it allocated, and that is freed here.
+    unsafe {
+        let p = osdep_get_name(fd, tty.as_ptr());
+        let name = (!p.is_null()).then(|| CStr::from_ptr(p.cast()).to_bytes().to_vec());
+        free_(p);
+        name
+    }
+}

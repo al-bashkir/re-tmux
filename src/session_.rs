@@ -574,17 +574,6 @@ pub enum WindowMove {
     Unchanged,
 }
 
-impl WindowMove {
-    /// The result as the old callers have it: -1, 0 or 1.
-    pub fn code(self) -> i32 {
-        match self {
-            Self::Failed => -1,
-            Self::Moved => 0,
-            Self::Unchanged => 1,
-        }
-    }
-}
-
 /// Move session to next window.
 pub fn session_next_id(s: SessionId, alert: bool) -> WindowMove {
     let Some(curw) = session_curw(s) else {
@@ -716,16 +705,6 @@ fn session_fire_window_changed(s: SessionId, wl: WinlinkId, old: Option<WinlinkI
         }
     }
     events_fire("session-window-changed", ep);
-}
-
-/// Set current winlink to wl (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
-pub unsafe fn session_set_current(s: *mut session, wl: *mut winlink) -> i32 {
-    // SAFETY: the caller gives a valid session, and a valid winlink if `wl` is not null.
-    let (s, wl) = unsafe { (SessionId((*s).id), (!wl.is_null()).then(|| (*wl).id)) };
-    session_set_current_id(s, wl).code()
 }
 
 /// The sessions of a session group, as a list for `IdWalk`. Each step asks the group again, so the

@@ -128,23 +128,6 @@ pub fn marked_s() -> *mut session {
     marked_state().s_ptr()
 }
 
-pub unsafe fn server_set_marked(s: *mut session, wl: *mut winlink, wp: *mut window_pane) {
-    let mut marked = cmd_find_state {
-        idx: -1,
-        ..cmd_find_state::default()
-    };
-    // SAFETY: the caller gives a live session, winlink and pane, or null.
-    unsafe {
-        marked.set_s_ptr(s);
-        marked.set_wl_ptr(wl);
-        if !wl.is_null() {
-            marked.set_w_ptr((*wl).window);
-        }
-        marked.set_wp_ptr(wp);
-    }
-    set_marked_state(marked);
-}
-
 pub unsafe fn server_clear_marked() {
     set_marked_state(cmd_find_state {
         idx: -1,
