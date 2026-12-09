@@ -154,20 +154,6 @@ where
     unsafe { (*Entry::entry(elm)).tqe_next }
 }
 
-pub unsafe fn tailq_last<T>(head: *mut tailq_head<T>) -> *mut T {
-    unsafe { *(*(*head).tqh_last.cast::<tailq_head<T>>()).tqh_last }
-}
-
-pub unsafe fn tailq_prev<T, Q, D>(elm: *mut T) -> *mut Q
-where
-    T: Entry<Q, D>,
-{
-    unsafe {
-        let head: *mut tailq_head<Q> = (*Entry::entry(elm)).tqe_prev.cast();
-        *(*head).tqh_last
-    }
-}
-
 pub unsafe fn tailq_empty<T>(head: *const tailq_head<T>) -> bool {
     unsafe { (*head).tqh_first.is_null() }
 }
@@ -225,21 +211,6 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         let curr = self.curr?.as_ptr();
         std::mem::replace(&mut self.curr, NonNull::new(unsafe { tailq_next(curr) }))
-    }
-}
-
-#[inline]
-pub unsafe fn tailq_concat<T, D>(head1: *mut tailq_head<T>, head2: *mut tailq_head<T>)
-where
-    T: Entry<T, D>,
-{
-    unsafe {
-        if !tailq_empty::<T>(head2) {
-            *(*head1).tqh_last = (*head2).tqh_first;
-            (*Entry::entry((*head2).tqh_first)).tqe_prev = (*head1).tqh_last;
-            (*head1).tqh_last = (*head2).tqh_last;
-            tailq_init(head2);
-        }
     }
 }
 

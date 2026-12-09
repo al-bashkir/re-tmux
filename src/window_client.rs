@@ -257,7 +257,7 @@ pub unsafe fn window_client_build(
             );
             mode_tree_add(
                 (*data).data,
-                null_mut(),
+                None,
                 item.cast(),
                 c as u64,
                 &cstr_to_str((*c).name),

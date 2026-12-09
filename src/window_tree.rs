@@ -236,7 +236,7 @@ unsafe fn window_tree_build_pane(
     wl: *mut winlink,
     wp: *mut window_pane,
     modedata: NonNull<c_void>,
-    parent: *mut mode_tree_item,
+    parent: Option<mode_tree_item_id>,
 ) {
     unsafe {
         let data: NonNull<window_tree_modedata> = modedata.cast();
@@ -264,7 +264,7 @@ unsafe fn window_tree_build_pane(
         );
         free_(text);
         free_(name);
-        mode_tree_align(mti, 1);
+        mode_tree_align((*data.as_ptr()).data, mti, 1);
     }
 }
 
@@ -292,14 +292,14 @@ unsafe fn window_tree_build_window(
     wl: *mut winlink,
     modedata: NonNull<c_void>,
     sort_crit: *mut sort_criteria,
-    parent: *mut mode_tree_item,
+    parent: Option<mode_tree_item_id>,
     filter: *const u8,
 ) -> i32 {
     unsafe {
         let data: NonNull<window_tree_modedata> = modedata.cast();
         let item: *mut window_tree_itemdata;
 
-        let mti: *mut mode_tree_item;
+        let mti: mode_tree_item_id;
         let name: *mut u8;
         let text: *mut u8;
 
@@ -335,7 +335,7 @@ unsafe fn window_tree_build_window(
             );
             free_(text);
             free_(name);
-            mode_tree_align(mti, 1);
+            mode_tree_align((*data.as_ptr()).data, mti, 1);
 
             let filter = cstr_to_str_(filter);
             let panes: Vec<_> = sort_get_panes_window((*wl).window, &*sort_crit)
@@ -350,7 +350,7 @@ unsafe fn window_tree_build_window(
                 if (*data.as_ptr()).hide_preview_this_pane && wp == (*data.as_ptr()).wp {
                     continue;
                 }
-                window_tree_build_pane(s, wl, wp, modedata, mti);
+                window_tree_build_pane(s, wl, wp, modedata, Some(mti));
             }
             return 1;
         }
@@ -388,7 +388,7 @@ unsafe fn window_tree_build_session(
         let expanded = (*data).type_ != window_tree_type::WINDOW_TREE_SESSION;
         let mti = mode_tree_add(
             (*data).data,
-            null_mut(),
+            None,
             item.cast(),
             s as u64,
             &(*s).name,
@@ -400,7 +400,7 @@ unsafe fn window_tree_build_session(
         let l = sort_get_winlinks_session(s, &*sort_crit);
         let mut empty = 0;
         for &wl in &l {
-            if window_tree_build_window(s, wl, modedata, sort_crit, mti, filter) == 0 {
+            if window_tree_build_window(s, wl, modedata, sort_crit, Some(mti), filter) == 0 {
                 empty += 1;
             }
         }

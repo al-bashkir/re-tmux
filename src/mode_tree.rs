@@ -57,7 +57,117 @@ enum mode_tree_preview {
     MODE_TREE_PREVIEW_BIG,
 }
 
-pub type mode_tree_list = tailq_head<mode_tree_item>;
+/// The place of an item in the items of a tree (the handle that the mode code keeps for the
+/// parent of the items that it adds). It is valid until the item is removed, or until the next
+/// build of the tree.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct mode_tree_item_id(u32);
+
+/// The items of a tree: a table with the items in the order of their adding, and the roots in the
+/// order of the tree. An item keeps its children in order. A removed item leaves an empty place.
+#[derive(Default)]
+pub struct mode_tree_list {
+    items: Vec<Option<mode_tree_item>>,
+    roots: Vec<mode_tree_item_id>,
+}
+
+impl mode_tree_list {
+    fn get(&self, id: mode_tree_item_id) -> &mode_tree_item {
+        self.items[id.0 as usize]
+            .as_ref()
+            .expect("the item is in the tree")
+    }
+
+    fn try_get(&self, id: mode_tree_item_id) -> Option<&mode_tree_item> {
+        self.items.get(id.0 as usize)?.as_ref()
+    }
+
+    fn get_mut(&mut self, id: mode_tree_item_id) -> &mut mode_tree_item {
+        self.items[id.0 as usize]
+            .as_mut()
+            .expect("the item is in the tree")
+    }
+
+    /// The siblings of an item, and the item itself (the children of its parent, or the roots).
+    fn siblings(&self, id: mode_tree_item_id) -> &[mode_tree_item_id] {
+        match self.get(id).parent {
+            Some(parent) => &self.get(parent).children,
+            None => &self.roots,
+        }
+    }
+
+    /// The first item with a tag (the parent before its children, in tree order).
+    fn find(&self, tag: u64) -> Option<mode_tree_item_id> {
+        self.find_in(&self.roots, tag)
+    }
+
+    fn find_in(&self, list: &[mode_tree_item_id], tag: u64) -> Option<mode_tree_item_id> {
+        list.iter().copied().find_map(|id| {
+            let item = self.get(id);
+            if item.tag == tag {
+                return Some(id);
+            }
+            self.find_in(&item.children, tag)
+        })
+    }
+
+    /// Add an item at the end of the children of `parent`, or of the roots.
+    fn add(
+        &mut self,
+        parent: Option<mode_tree_item_id>,
+        item: mode_tree_item,
+    ) -> mode_tree_item_id {
+        let id = mode_tree_item_id(self.items.len() as u32);
+        self.items.push(Some(item));
+        match parent {
+            Some(parent) => self.get_mut(parent).children.push(id),
+            None => self.roots.push(id),
+        }
+        id
+    }
+
+    /// Take an item and its children out of the tree.
+    fn remove(&mut self, id: mode_tree_item_id) {
+        let siblings = match self.get(id).parent {
+            Some(parent) => &mut self.get_mut(parent).children,
+            None => &mut self.roots,
+        };
+        siblings.retain(|&sibling| sibling != id);
+        self.free(id);
+    }
+
+    fn free(&mut self, id: mode_tree_item_id) {
+        if let Some(item) = self.items[id.0 as usize].take() {
+            for child in item.children {
+                self.free(child);
+            }
+        }
+    }
+
+    /// The item after this one in its siblings.
+    fn next(&self, id: mode_tree_item_id) -> Option<mode_tree_item_id> {
+        let siblings = self.siblings(id);
+        let at = siblings.iter().position(|&sibling| sibling == id)?;
+        siblings.get(at + 1).copied()
+    }
+
+    /// The item before this one in its siblings.
+    fn prev(&self, id: mode_tree_item_id) -> Option<mode_tree_item_id> {
+        let siblings = self.siblings(id);
+        let at = siblings.iter().position(|&sibling| sibling == id)?;
+        at.checked_sub(1).map(|at| siblings[at])
+    }
+
+    /// The last item of the subtree of the last of `list` (the last line that a fully expanded
+    /// tree shows), or none if `list` is empty.
+    fn last_leaf(&self, list: &[mode_tree_item_id]) -> Option<mode_tree_item_id> {
+        let mut last = *list.last()?;
+        while let Some(&child) = self.get(last).children.last() {
+            last = child;
+        }
+        Some(last)
+    }
+}
 
 #[repr(C)]
 pub struct mode_tree_data {
@@ -115,19 +225,30 @@ pub struct mode_tree_data {
     help: bool,
 }
 
-#[repr(C)]
+impl mode_tree_data {
+    /// The item of a line.
+    fn line_item(&self, line: usize) -> &mode_tree_item {
+        self.children.get(self.line_list[line].item)
+    }
+
+    fn line_item_mut(&mut self, line: usize) -> &mut mode_tree_item {
+        let id = self.line_list[line].item;
+        self.children.get_mut(id)
+    }
+}
+
 pub struct mode_tree_item {
-    parent: *mut mode_tree_item,
+    parent: Option<mode_tree_item_id>,
     itemdata: *mut c_void,
     line: u32,
 
     key: key_code,
-    keystr: *mut u8,
-    keylen: usize,
+    /// The name of the key, if there is a key.
+    keystr: Option<CString>,
 
     tag: u64,
-    name: *mut u8,
-    text: *mut u8,
+    name: CString,
+    text: Option<CString>,
 
     expanded: bool,
     tagged: i32,
@@ -136,14 +257,11 @@ pub struct mode_tree_item {
     no_tag: i32,
     align: i32,
 
-    children: mode_tree_list,
-    entry: tailq_entry<mode_tree_item>,
+    children: Vec<mode_tree_item_id>,
 }
-impl_tailq_entry!(mode_tree_item, entry, tailq_entry<mode_tree_item>);
 
-#[repr(C)]
 struct mode_tree_line {
-    item: *mut mode_tree_item,
+    item: mode_tree_item_id,
     depth: u32,
     last: i32,
     flat: i32,
@@ -207,42 +325,6 @@ static MODE_TREE_MENU_ITEMS: [menu_item; 4] = [
     menu_item::new("Cancel", 'q' as u64, null_mut()),
 ];
 
-unsafe fn mode_tree_find_item(mtl: *mut mode_tree_list, tag: u64) -> *mut mode_tree_item {
-    unsafe {
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
-            if (*mti).tag == tag {
-                return mti;
-            }
-
-            if let Some(child) = NonNull::new(mode_tree_find_item(&raw mut (*mti).children, tag)) {
-                return child.as_ptr();
-            }
-        }
-        null_mut()
-    }
-}
-
-unsafe fn mode_tree_free_item(mti: *mut mode_tree_item) {
-    unsafe {
-        mode_tree_free_items(&raw mut (*mti).children);
-
-        free_((*mti).name);
-        free_((*mti).text);
-        free_((*mti).keystr);
-
-        free_(mti);
-    }
-}
-
-unsafe fn mode_tree_free_items(mtl: *mut mode_tree_list) {
-    unsafe {
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
-            tailq_remove(mtl, mti);
-            mode_tree_free_item(mti);
-        }
-    }
-}
-
 unsafe fn mode_tree_check_selected(mtd: *mut mode_tree_data) {
     unsafe {
         let line_size = (*mtd).line_list.len() as u32;
@@ -274,7 +356,9 @@ unsafe fn mode_tree_clear_lines(mtd: *mut mode_tree_data) {
     }
 }
 
-unsafe fn mode_tree_build_lines(mtd: *mut mode_tree_data, mtl: *mut mode_tree_list, depth: u32) {
+unsafe fn mode_tree_build_lines(mtd: *mut mode_tree_data, ids: &[mode_tree_item_id], depth: u32) {
+    // SAFETY: the caller gives a valid tree. The mode callback gets the data of the mode and the
+    // data of an item, and does not touch the tree.
     unsafe {
         let mut flat = 1;
 
@@ -282,49 +366,47 @@ unsafe fn mode_tree_build_lines(mtd: *mut mode_tree_data, mtl: *mut mode_tree_li
         if depth > (*mtd).maxdepth {
             (*mtd).maxdepth = depth;
         }
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
+        for &id in ids {
             (*mtd).line_list.push(mode_tree_line {
-                item: mti,
+                item: id,
                 depth,
-                last: (mti == tailq_last(mtl)) as i32,
+                last: (Some(&id) == ids.last()) as i32,
                 flat: 0,
             });
 
-            (*mti).line = (*mtd).line_list.len() as u32 - 1;
-            if !tailq_empty(&raw const (*mti).children) {
+            let line = (*mtd).line_list.len() as u32 - 1;
+            let item = (*mtd).children.get_mut(id);
+            item.line = line;
+            if !item.children.is_empty() {
                 flat = 0;
             }
-            if (*mti).expanded {
-                mode_tree_build_lines(mtd, &raw mut (*mti).children, depth + 1);
+            if item.expanded {
+                let children = item.children.clone();
+                mode_tree_build_lines(mtd, &children, depth + 1);
             }
 
-            if let Some(keycb) = (*mtd).keycb {
-                (*mti).key = keycb(
+            let item = (*mtd).children.get_mut(id);
+            let key = if let Some(keycb) = (*mtd).keycb {
+                let key = keycb(
                     NonNull::new((*mtd).modedata).unwrap(),
-                    NonNull::new((*mti).itemdata).unwrap(),
-                    (*mti).line,
+                    NonNull::new(item.itemdata).unwrap(),
+                    line,
                 );
-                if (*mti).key == KEYC_UNKNOWN {
-                    (*mti).key = KEYC_NONE;
-                }
-            } else if (*mti).line < 10 {
-                (*mti).key = (b'0' as u32 + (*mti).line) as u64;
-            } else if (*mti).line < 36 {
-                (*mti).key = KEYC_META | (b'a' as u32 + (*mti).line - 10) as u64;
+                if key == KEYC_UNKNOWN { KEYC_NONE } else { key }
+            } else if line < 10 {
+                (b'0' as u32 + line) as u64
+            } else if line < 36 {
+                KEYC_META | (b'a' as u32 + line - 10) as u64
             } else {
-                (*mti).key = KEYC_NONE;
-            }
-            if (*mti).key != KEYC_NONE {
-                (*mti).keystr = xstrdup_bytes(&key_string_lookup_key((*mti).key, 0)).as_ptr();
-                (*mti).keylen = strlen((*mti).keystr);
-            } else {
-                (*mti).keystr = null_mut();
-                (*mti).keylen = 0;
-            }
+                KEYC_NONE
+            };
+            item.key = key;
+            item.keystr = (key != KEYC_NONE)
+                .then(|| CString::new(key_string_lookup_key(key, 0)).unwrap_or_default());
         }
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
+        for &id in ids {
             for line in &mut (*mtd).line_list {
-                if line.item == mti {
+                if line.item == id {
                     line.flat = flat;
                 }
             }
@@ -332,12 +414,12 @@ unsafe fn mode_tree_build_lines(mtd: *mut mode_tree_data, mtl: *mut mode_tree_li
     }
 }
 
-unsafe fn mode_tree_clear_tagged(mtl: *mut mode_tree_list) {
-    unsafe {
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
-            (*mti).tagged = 0;
-            mode_tree_clear_tagged(&raw mut (*mti).children);
-        }
+fn mode_tree_clear_tagged(list: &mut mode_tree_list, ids: &[mode_tree_item_id]) {
+    for &id in ids {
+        let item = list.get_mut(id);
+        item.tagged = 0;
+        let children = item.children.clone();
+        mode_tree_clear_tagged(list, &children);
     }
 }
 
@@ -414,8 +496,8 @@ unsafe fn mode_tree_swap(mtd: *mut mode_tree_data, direction: isize) {
             return;
         }
 
-        let cur_itemdata = (*current.item).itemdata;
-        let other_itemdata = (*line_list[swap_with].item).itemdata;
+        let cur_itemdata = (*mtd).children.get(current.item).itemdata;
+        let other_itemdata = (*mtd).children.get(line_list[swap_with].item).itemdata;
         let (Some(cur_itemdata), Some(other_itemdata)) =
             (NonNull::new(cur_itemdata), NonNull::new(other_itemdata))
         else {
@@ -434,7 +516,7 @@ pub unsafe fn mode_tree_get_current_ptr(mtd: *mut mode_tree_data) -> *mut c_void
         let line_list = &(*mtd).line_list;
         line_list
             .get((*mtd).current as usize)
-            .map_or(null_mut(), |l| (*l.item).itemdata)
+            .map_or(null_mut(), |l| (*mtd).children.get(l.item).itemdata)
     }
 }
 
@@ -448,14 +530,16 @@ pub unsafe fn mode_tree_get_current_name(mtd: *mut mode_tree_data) -> *const u8 
         let line_list = &(*mtd).line_list;
         line_list
             .get((*mtd).current as usize)
-            .map_or(null(), |line| (*line.item).name)
+            .map_or(null(), |line| {
+                (*mtd).children.get(line.item).name.as_ptr().cast()
+            })
     }
 }
 
 pub unsafe fn mode_tree_expand_current(mtd: *mut mode_tree_data) {
     unsafe {
-        if !(*(&(*mtd).line_list)[(*mtd).current as usize].item).expanded {
-            (*(&mut (*mtd).line_list)[(*mtd).current as usize].item).expanded = true;
+        if !(*mtd).line_item((*mtd).current as usize).expanded {
+            (*mtd).line_item_mut((*mtd).current as usize).expanded = true;
             mode_tree_build(mtd);
         }
     }
@@ -464,19 +548,17 @@ pub unsafe fn mode_tree_expand_current(mtd: *mut mode_tree_data) {
 #[expect(dead_code, reason = "no mode collapses the current item any more")]
 pub unsafe fn mode_tree_collapse_current(mtd: *mut mode_tree_data) {
     unsafe {
-        if (*(&(*mtd).line_list)[(*mtd).current as usize].item).expanded {
-            (*(&mut (*mtd).line_list)[(*mtd).current as usize].item).expanded = false;
+        if (*mtd).line_item((*mtd).current as usize).expanded {
+            (*mtd).line_item_mut((*mtd).current as usize).expanded = false;
             mode_tree_build(mtd);
         }
     }
 }
 
-pub unsafe fn mode_tree_get_tag(mtd: &mode_tree_data, tag: u64) -> Option<usize> {
-    unsafe {
-        mtd.line_list
-            .iter()
-            .position(|line| (*line.item).tag == tag)
-    }
+pub fn mode_tree_get_tag(mtd: &mode_tree_data, tag: u64) -> Option<usize> {
+    mtd.line_list
+        .iter()
+        .position(|line| mtd.children.get(line.item).tag == tag)
 }
 
 pub unsafe fn mode_tree_expand(mtd: *mut mode_tree_data, tag: u64) {
@@ -484,8 +566,8 @@ pub unsafe fn mode_tree_expand(mtd: *mut mode_tree_data, tag: u64) {
         let Some(found) = mode_tree_get_tag(&*mtd, tag) else {
             return;
         };
-        if !(*(&(*mtd).line_list)[found].item).expanded {
-            (*(&mut (*mtd).line_list)[found].item).expanded = true;
+        if !(*mtd).line_item(found).expanded {
+            (*mtd).line_item_mut(found).expanded = true;
             mode_tree_build(mtd);
         }
     }
@@ -515,7 +597,7 @@ pub unsafe fn mode_tree_count_tagged(mtd: *mut mode_tree_data) -> u32 {
         (*mtd)
             .line_list
             .iter()
-            .filter(|line| (*line.item).tagged != 0)
+            .filter(|line| (*mtd).children.get(line.item).tagged != 0)
             .count() as u32
     }
 }
@@ -535,23 +617,27 @@ pub unsafe fn mode_tree_each_tagged(
         (*mtd).references += 1;
         let mut i = 0;
         while (*mtd).dead == 0 && i < (*mtd).line_list.len() {
-            let mti = (&(*mtd).line_list)[i].item;
+            let id = (&(*mtd).line_list)[i].item;
             i += 1;
-            if (*mti).tagged != 0 {
+            // A callback can build the tree again: an item that is gone has no data.
+            let Some(mti) = (*mtd).children.try_get(id) else {
+                continue;
+            };
+            if mti.tagged != 0 {
                 fired = true;
                 cb.unwrap()(
                     NonNull::new((*mtd).modedata).unwrap(),
-                    NonNull::new((*mti).itemdata).unwrap(),
+                    NonNull::new(mti.itemdata).unwrap(),
                     c,
                     key,
                 );
             }
         }
         if (*mtd).dead == 0 && !fired && current != 0 {
-            let mti = (&(*mtd).line_list)[(*mtd).current as usize].item;
+            let mti = (*mtd).line_item((*mtd).current as usize);
             cb.unwrap()(
                 NonNull::new((*mtd).modedata).unwrap(),
-                NonNull::new((*mti).itemdata).unwrap(),
+                NonNull::new(mti.itemdata).unwrap(),
                 c,
                 key,
             );
@@ -602,8 +688,8 @@ pub unsafe fn mode_tree_start(
             zoomed: 0,
             sort_crit: sort_criteria_from_args(args),
             view_name: None,
-            children: zeroed(),
-            saved: zeroed(),
+            children: mode_tree_list::default(),
+            saved: mode_tree_list::default(),
             line_list: Vec::default(),
             depth: Default::default(),
             maxdepth: Default::default(),
@@ -626,8 +712,6 @@ pub unsafe fn mode_tree_start(
             search_icase: false,
             help: false,
         });
-
-        tailq_init(&mut mtd.children);
 
         *s = &raw mut mtd.screen;
         screen_init(
@@ -696,13 +780,12 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
         let s = &raw mut (*mtd).screen;
 
         let mut tag = if !(*mtd).line_list.is_empty() {
-            (*(&(*mtd).line_list)[(*mtd).current as usize].item).tag
+            (*mtd).line_item((*mtd).current as usize).tag
         } else {
             u64::MAX
         };
 
-        tailq_concat(&raw mut (*mtd).saved, &raw mut (*mtd).children);
-        tailq_init(&raw mut (*mtd).children);
+        (*mtd).saved = std::mem::take(&mut (*mtd).children);
 
         if let Some(sortcb) = (*mtd).sortcb {
             sortcb(&mut (*mtd).sort_crit);
@@ -713,7 +796,7 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
             &raw mut tag,
             (*mtd).filter,
         );
-        (*mtd).no_matches = tailq_empty(&raw mut (*mtd).children) as i32;
+        (*mtd).no_matches = (*mtd).children.roots.is_empty() as i32;
         if (*mtd).no_matches != 0 {
             (*mtd).buildcb.unwrap()(
                 NonNull::new((*mtd).modedata).unwrap(),
@@ -723,15 +806,15 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
             );
         }
 
-        mode_tree_free_items(&raw mut (*mtd).saved);
-        tailq_init(&raw mut (*mtd).saved);
+        (*mtd).saved = mode_tree_list::default();
 
         mode_tree_clear_lines(mtd);
         (*mtd).maxdepth = 0;
-        mode_tree_build_lines(mtd, &raw mut (*mtd).children, 0);
+        let roots = (*mtd).children.roots.clone();
+        mode_tree_build_lines(mtd, &roots, 0);
 
         if !(*mtd).line_list.is_empty() && tag == u64::MAX {
-            tag = (*(&(*mtd).line_list)[(*mtd).current as usize].item).tag;
+            tag = (*mtd).line_item((*mtd).current as usize).tag;
         }
 
         (*mtd).width = screen_size_x(s);
@@ -763,7 +846,7 @@ pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
         }
 
         mode_tree_clear_prompt(mtd);
-        mode_tree_free_items(&raw mut (*mtd).children);
+        (*mtd).children = mode_tree_list::default();
         mode_tree_clear_lines(mtd);
         screen_free(&mut (*mtd).screen);
 
@@ -795,81 +878,77 @@ pub unsafe fn mode_tree_view_name(mtd: *mut mode_tree_data, name: &'static str) 
     }
 }
 
+/// Add an item at the end of the children of `parent` (or of the roots). The item keeps the
+/// expanded state and the tag mark that the item with the same tag had before the build.
 pub unsafe fn mode_tree_add(
     mtd: *mut mode_tree_data,
-    parent: *mut mode_tree_item,
+    parent: Option<mode_tree_item_id>,
     itemdata: *mut c_void,
     tag: u64,
     name: &str,
     text: *const u8,
     expanded: Option<bool>,
-) -> *mut mode_tree_item {
+) -> mode_tree_item_id {
+    // SAFETY: the caller gives a valid tree, and `text` is null or a C string.
     unsafe {
         // log_debug("%s: %llu, %s %s", __func__, (unsigned long long)tag, name, (text == NULL ? "" : text));
 
-        let mti: *mut mode_tree_item = xcalloc1::<mode_tree_item>() as *mut mode_tree_item;
-        (*mti).parent = parent;
-        (*mti).itemdata = itemdata;
+        // A name that has a NUL byte ends there, as the C string of the item did.
+        let name = CString::new(name.split('\0').next().unwrap_or_default()).unwrap_or_default();
+        let text = (!text.is_null()).then(|| CStr::from_ptr(text.cast()).to_owned());
 
-        (*mti).tag = tag;
-        (*mti).name = xstrdup__(name);
-        if !text.is_null() {
-            (*mti).text = xstrdup(text).as_ptr();
-        }
+        let mut item = mode_tree_item {
+            parent,
+            itemdata,
+            line: 0,
+            key: KEYC_NONE,
+            keystr: None,
+            tag,
+            name,
+            text,
+            expanded: false,
+            tagged: 0,
+            draw_as_parent: 0,
+            no_tag: 0,
+            align: 0,
+            children: Vec::new(),
+        };
 
-        let saved = mode_tree_find_item(&raw mut (*mtd).saved, tag);
-        if !saved.is_null() {
-            if parent.is_null() || (*parent).expanded {
-                (*mti).tagged = (*saved).tagged;
+        let list = &mut (*mtd).children;
+        if let Some(saved) = (*mtd).saved.find(tag) {
+            let saved = (*mtd).saved.get(saved);
+            if parent.is_none_or(|parent| list.get(parent).expanded) {
+                item.tagged = saved.tagged;
             }
-            (*mti).expanded = (*saved).expanded;
+            item.expanded = saved.expanded;
         } else {
-            (*mti).expanded = expanded.unwrap_or(true);
+            item.expanded = expanded.unwrap_or(true);
         }
 
-        tailq_init(&raw mut (*mti).children);
-
-        if !parent.is_null() {
-            tailq_insert_tail(&raw mut (*parent).children, mti);
-        } else {
-            tailq_insert_tail(&raw mut (*mtd).children, mti);
-        }
-
-        mti
+        list.add(parent, item)
     }
 }
 
-pub unsafe fn mode_tree_draw_as_parent(mti: *mut mode_tree_item) {
-    unsafe {
-        (*mti).draw_as_parent = 1;
-    }
+pub unsafe fn mode_tree_draw_as_parent(mtd: *mut mode_tree_data, mti: mode_tree_item_id) {
+    // SAFETY: the caller gives a valid tree and an item of it.
+    unsafe { (*mtd).children.get_mut(mti).draw_as_parent = 1 };
 }
 
-pub unsafe fn mode_tree_no_tag(mti: *mut mode_tree_item) {
-    unsafe {
-        (*mti).no_tag = 1;
-    }
+pub unsafe fn mode_tree_no_tag(mtd: *mut mode_tree_data, mti: mode_tree_item_id) {
+    // SAFETY: the caller gives a valid tree and an item of it.
+    unsafe { (*mtd).children.get_mut(mti).no_tag = 1 };
 }
 
 /// Set the alignment of the name of an item: -1 to align left, 0 (default) to not align, or 1 to
 /// align right.
-pub unsafe fn mode_tree_align(mti: *mut mode_tree_item, align: i32) {
-    unsafe {
-        (*mti).align = align;
-    }
+pub unsafe fn mode_tree_align(mtd: *mut mode_tree_data, mti: mode_tree_item_id, align: i32) {
+    // SAFETY: the caller gives a valid tree and an item of it.
+    unsafe { (*mtd).children.get_mut(mti).align = align };
 }
 
-pub unsafe fn mode_tree_remove(mtd: *mut mode_tree_data, mti: *mut mode_tree_item) {
-    unsafe {
-        let parent: *mut mode_tree_item = (*mti).parent;
-
-        if !parent.is_null() {
-            tailq_remove(&raw mut (*parent).children, mti);
-        } else {
-            tailq_remove(&raw mut (*mtd).children, mti);
-        }
-        mode_tree_free_item(mti);
-    }
+pub unsafe fn mode_tree_remove(mtd: *mut mode_tree_data, mti: mode_tree_item_id) {
+    // SAFETY: the caller gives a valid tree and an item of it.
+    unsafe { (*mtd).children.remove(mti) };
 }
 
 pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
@@ -912,22 +991,24 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
             screen_write_clearscreen(&raw mut ctx, 8);
             let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
 
+            let items = &mtd.children;
             let mut keylen: i32 = 0;
             for line in &mtd.line_list {
-                let mti = line.item;
-                if (*mti).key == KEYC_NONE {
+                let mti = items.get(line.item);
+                if mti.key == KEYC_NONE {
                     continue;
                 }
-                if (*mti).keylen as i32 + 3 > keylen {
-                    keylen = (*mti).keylen as i32 + 3;
+                let len = mti.keystr.as_ref().map_or(0, |key| key.as_bytes().len());
+                if len as i32 + 3 > keylen {
+                    keylen = len as i32 + 3;
                 }
             }
 
             // Width in bytes (like strlen) of the longest aligned name at each depth.
             let mut alignlen = vec![0usize; mtd.maxdepth as usize + 1];
             for line in &mtd.line_list {
-                let len = strlen((*line.item).name);
-                if (*line.item).align != 0
+                let len = items.get(line.item).name.as_bytes().len();
+                if items.get(line.item).align != 0
                     && let Some(max) = alignlen.get_mut(line.depth as usize)
                     && len > *max
                 {
@@ -943,14 +1024,14 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 if i as u32 > (mtd.offset + h).wrapping_sub(1) {
                     break;
                 }
-                let mti = mtd.line_list[i].item;
+                let mti = items.get(mtd.line_list[i].item);
 
                 screen_write_cursormove(&raw mut ctx, 0, i as i32 - mtd.offset as i32, 0);
 
                 // The prefix (the key, the lines of the tree and the + or -) is a format with the
                 // values of the line; only the text of the program is expanded.
-                if (*mti).key != KEYC_NONE {
-                    format_add!(ft, "mode_tree_key", "{}", _s((*mti).keystr));
+                if let Some(keystr) = &mti.keystr {
+                    format_add!(ft, "mode_tree_key", "{}", keystr.to_string_lossy());
                 } else {
                     format_add!(ft, "mode_tree_key", "");
                 }
@@ -969,40 +1050,40 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 } else {
                     format_add!(ft, "mode_tree_repeat", "{}", depth - 1);
                     format_add!(ft, "mode_tree_branch", "1");
-                    if !(*mti).parent.is_null()
-                        && mtd.line_list[(*(*mti).parent).line as usize].last != 0
+                    if let Some(parent) = mti.parent
+                        && mtd.line_list[items.get(parent).line as usize].last != 0
                     {
                         format_add!(ft, "mode_tree_parent_last", "1");
                     } else {
                         format_add!(ft, "mode_tree_parent_last", "0");
                     }
                 }
-                if tailq_empty(&raw const (*mti).children) {
+                if mti.children.is_empty() {
                     format_add!(ft, "mode_tree_has_children", "0");
                 } else {
                     format_add!(ft, "mode_tree_has_children", "1");
                 }
                 format_add!(ft, "mode_tree_last", "{}", mtd.line_list[i].last);
-                format_add!(ft, "mode_tree_expanded", "{}", (*mti).expanded as i32);
+                format_add!(ft, "mode_tree_expanded", "{}", mti.expanded as i32);
                 format_add!(ft, "mode_tree_flat", "{}", mtd.line_list[i].flat);
                 let prefix = mode_tree_prefix(ft);
                 let prefix_width = format_width(prefix.as_bytes()).min(w);
 
-                let tag = if (*mti).tagged != 0 { "*" } else { "" };
+                let tag = if mti.tagged != 0 { "*" } else { "" };
                 // Like "%*s": padded on the left for a positive align, on the right for a
                 // negative one.
-                let name_pad = match (*mti).align {
+                let name_pad = match mti.align {
                     0 => 0,
                     _ => alignlen
                         .get(mtd.line_list[i].depth as usize)
-                        .map_or(0, |len| len.saturating_sub(strlen((*mti).name))),
+                        .map_or(0, |len| len.saturating_sub(mti.name.as_bytes().len())),
                 };
-                let (pad_left, pad_right) = if (*mti).align < 0 {
+                let (pad_left, pad_right) = if mti.align < 0 {
                     (0, name_pad)
                 } else {
                     (name_pad, 0)
                 };
-                let separator = if (*mti).text.is_null() {
+                let separator = if mti.text.is_none() {
                     ""
                 } else {
                     "#[fg=themelightgrey]: #[default]"
@@ -1010,14 +1091,14 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 let text = format!(
                     "{}{}{}{tag}{separator}",
                     " ".repeat(pad_left),
-                    cstr_to_str((*mti).name),
+                    mti.name.to_string_lossy(),
                     " ".repeat(pad_right),
                 );
                 let left = w.saturating_sub(prefix_width);
                 let text_width = format_width(text.as_bytes()).min(left);
                 let width = prefix_width + text_width;
 
-                if (*mti).tagged != 0 {
+                if mti.tagged != 0 {
                     gc.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
                     gc0.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
                 }
@@ -1050,7 +1131,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                         null_mut(),
                         default_colours,
                     );
-                    if let Some(item_text) = cstr_to_str_((*mti).text)
+                    if let Some(item_text) = mti.text.as_ref().map(|text| text.to_string_lossy())
                         && width < w
                     {
                         screen_write_cursormove(&raw mut ctx, width as i32, row, 0);
@@ -1065,7 +1146,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                     }
                 }
 
-                if (*mti).tagged != 0 {
+                if mti.tagged != 0 {
                     gc.fg = dfg;
                     gc0.fg = dfg0;
                 }
@@ -1082,9 +1163,10 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
             }
 
             let line = &mtd.line_list[mtd.current as usize];
-            let mut mti = line.item;
-            if (*mti).draw_as_parent != 0 {
-                mti = (*mti).parent;
+            let mut mti = items.get(line.item);
+            if mti.draw_as_parent != 0 {
+                // C reads the parent of a root through a null pointer; a root draws itself.
+                mti = mti.parent.map_or(mti, |parent| items.get(parent));
             }
 
             screen_write_cursormove(&raw mut ctx, 0, h as i32, 0);
@@ -1100,7 +1182,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
             let text = if mtd.sort_crit.order_seq.is_some() {
                 format_nul!(
                     " {} (sort: {}{}){}",
-                    _s((*mti).name),
+                    mti.name.to_string_lossy(),
                     sort_order_to_string(mtd.sort_crit.order).unwrap_or_default(),
                     if mtd.sort_crit.reversed {
                         ", reversed"
@@ -1111,7 +1193,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                         .map_or_else(String::new, |name| format!(" (view: {name})")),
                 )
             } else {
-                format_nul!(" {}", _s((*mti).name))
+                format_nul!(" {}", mti.name.to_string_lossy())
             };
             if w - 2 >= strlen(text) as u32 {
                 screen_write_cursormove(&raw mut ctx, 1, h as i32, 0);
@@ -1148,7 +1230,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                 screen_write_cursormove(&raw mut ctx, 2, h as i32 + 1, 0);
                 drawcb(
                     mtd.modedata,
-                    NonNull::new((*mti).itemdata),
+                    NonNull::new(mti.itemdata),
                     &raw mut ctx,
                     box_x,
                     box_y,
@@ -1333,136 +1415,120 @@ pub fn mode_tree_find(haystack: &[u8], needle: &[u8], icase: bool) -> bool {
     }
 }
 
-pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> *mut mode_tree_item {
+/// Does an item match the search string of the tree? The mode can have its own test.
+unsafe fn mode_tree_search_match(mtd: *mut mode_tree_data, id: mode_tree_item_id) -> bool {
+    // SAFETY: the caller gives a valid tree that has a search string, and an item of it.
     unsafe {
-        if (*mtd).search.is_null() {
-            return null_mut();
-        }
         let icase = (*mtd).search_icase;
-
-        let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
-        let mut mti = last;
-
-        loop {
-            let mut prev = tailq_prev(mti);
-            if !prev.is_null() {
-                // Point to the last child in the previous subtree.
-                while !tailq_empty(&raw mut (*prev).children) {
-                    prev = tailq_last(&raw mut (*prev).children);
-                }
-                mti = prev;
-            } else {
-                // If prev is NULL, jump to the parent.
-                mti = (*mti).parent;
-            }
-
-            if mti.is_null() {
-                // Point to the last child in the last root subtree.
-                prev = tailq_last(&raw mut (*mtd).children);
-                while !tailq_empty(&raw mut (*prev).children) {
-                    prev = tailq_last(&raw mut (*prev).children);
-                }
-                mti = prev;
-            }
-            if mti == last {
-                break;
-            }
-
-            let Some(searchcb) = (*mtd).searchcb else {
-                if mode_tree_find(
-                    CStr::from_ptr((*mti).name.cast()).to_bytes(),
-                    CStr::from_ptr((*mtd).search.cast()).to_bytes(),
-                    icase,
-                ) {
-                    return mti;
-                }
-                continue;
-            };
-            if searchcb(
+        let item = (*mtd).children.get(id);
+        match (*mtd).searchcb {
+            None => mode_tree_find(
+                item.name.as_bytes(),
+                CStr::from_ptr((*mtd).search.cast()).to_bytes(),
+                icase,
+            ),
+            Some(searchcb) => searchcb(
                 (*mtd).modedata,
-                NonNull::new((*mti).itemdata).unwrap(),
+                NonNull::new(item.itemdata).unwrap(),
                 (*mtd).search,
                 icase,
-            ) {
-                return mti;
-            }
+            ),
         }
-        null_mut()
     }
 }
 
-pub unsafe fn mode_tree_search_forward(mtd: *mut mode_tree_data) -> *mut mode_tree_item {
+pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> Option<mode_tree_item_id> {
+    // SAFETY: the caller gives a valid tree.
     unsafe {
         if (*mtd).search.is_null() {
-            return null_mut();
+            return None;
         }
-        let icase = (*mtd).search_icase;
+
+        let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
+        let mut mti = last;
+
+        loop {
+            let list = &(*mtd).children;
+            mti = match list.prev(mti) {
+                // Point to the last child in the previous subtree.
+                Some(prev) => list.last_leaf(&[prev])?,
+                // If there is no previous item, jump to the parent, or to the last child in the
+                // last root subtree.
+                None => match list.get(mti).parent {
+                    Some(parent) => parent,
+                    None => list.last_leaf(&list.roots)?,
+                },
+            };
+            if mti == last {
+                break;
+            }
+            if mode_tree_search_match(mtd, mti) {
+                return Some(mti);
+            }
+        }
+        None
+    }
+}
+
+pub unsafe fn mode_tree_search_forward(mtd: *mut mode_tree_data) -> Option<mode_tree_item_id> {
+    // SAFETY: the caller gives a valid tree.
+    unsafe {
+        if (*mtd).search.is_null() {
+            return None;
+        }
 
         let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
         let mut mti = last;
         loop {
-            if !tailq_empty(&raw mut (*mti).children) {
-                mti = tailq_first(&raw mut (*mti).children);
-            } else if let Some(next) = NonNull::new(tailq_next(mti)) {
-                mti = next.as_ptr();
+            let list = &(*mtd).children;
+            let next = if let Some(&child) = list.get(mti).children.first() {
+                Some(child)
+            } else if let Some(next) = list.next(mti) {
+                Some(next)
             } else {
-                loop {
-                    mti = (*mti).parent;
-                    if mti.is_null() {
+                let mut up = list.get(mti).parent;
+                let mut next = None;
+                while let Some(parent) = up {
+                    next = list.next(parent);
+                    if next.is_some() {
                         break;
                     }
-
-                    if let Some(next) = NonNull::new(tailq_next(mti)) {
-                        mti = next.as_ptr();
-                        break;
-                    }
+                    up = list.get(parent).parent;
                 }
-            }
-            if mti.is_null() {
-                mti = tailq_first(&raw mut (*mtd).children);
-            }
+                next
+            };
+            mti = match next.or_else(|| list.roots.first().copied()) {
+                Some(next) => next,
+                None => break,
+            };
             if mti == last {
                 break;
             }
-
-            let Some(searchcb) = (*mtd).searchcb else {
-                if mode_tree_find(
-                    CStr::from_ptr((*mti).name.cast()).to_bytes(),
-                    CStr::from_ptr((*mtd).search.cast()).to_bytes(),
-                    icase,
-                ) {
-                    return mti;
-                }
-                continue;
-            };
-            if searchcb(
-                (*mtd).modedata,
-                NonNull::new((*mti).itemdata).unwrap(),
-                (*mtd).search,
-                icase,
-            ) {
-                return mti;
+            if mode_tree_search_match(mtd, mti) {
+                return Some(mti);
             }
         }
-        null_mut()
+        None
     }
 }
 
 pub unsafe fn mode_tree_search_set(mtd: *mut mode_tree_data) {
+    // SAFETY: the caller gives a valid tree.
     unsafe {
-        let mti = match (*mtd).search_dir {
+        let found = match (*mtd).search_dir {
             mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD => mode_tree_search_forward(mtd),
             mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD => mode_tree_search_backward(mtd),
         };
-        if mti.is_null() {
+        let Some(mti) = found else {
             return;
-        }
-        let tag = (*mti).tag;
+        };
+        let tag = (*mtd).children.get(mti).tag;
 
-        let mut loop_ = (*mti).parent;
-        while !loop_.is_null() {
-            (*loop_).expanded = true;
-            loop_ = (*loop_).parent;
+        let mut up = (*mtd).children.get(mti).parent;
+        while let Some(parent) = up {
+            let item = (*mtd).children.get_mut(parent);
+            item.expanded = true;
+            up = item.parent;
         }
 
         mode_tree_build(mtd);
@@ -1703,10 +1769,13 @@ pub unsafe fn mode_tree_display_menu(
         } else {
             (*mtd).offset + y
         };
-        let mti = (&(*mtd).line_list)[line as usize].item;
+        let mti = (*mtd).line_item(line as usize);
 
         let (items, title) = if outside == 0 {
-            ((*mtd).menu, format!("#[align=centre]{}", _s((*mti).name)))
+            (
+                (*mtd).menu,
+                format!("#[align=centre]{}", mti.name.to_string_lossy()),
+            )
         } else {
             (MODE_TREE_MENU_ITEMS.as_slice(), String::new())
         };
@@ -1862,12 +1931,12 @@ pub unsafe fn mode_tree_key(
         }
 
         let line = &((&(*mtd).line_list)[(*mtd).current as usize]);
-        let mut current = line.item;
+        let mut current = Some(line.item);
 
         if let Some(choice) = (*mtd)
             .line_list
             .iter()
-            .position(|line| *key == (*line.item).key)
+            .position(|line| *key == (*mtd).children.get(line.item).key)
         {
             if (choice as u32) > (*mtd).line_list.len() as u32 - 1 {
                 *key = KEYC_NONE;
@@ -1994,17 +2063,20 @@ pub unsafe fn mode_tree_key(
             code::T => {
                 // Do not allow parents and children to both be tagged: untag
                 // all parents and children of current.
-                if (*current).no_tag == 0 {
-                    if (*current).tagged == 0 {
-                        let mut parent = (*current).parent;
-                        while !parent.is_null() {
-                            (*parent).tagged = 0;
-                            parent = (*parent).parent;
+                let current = current.unwrap();
+                let list = &mut (*mtd).children;
+                if list.get(current).no_tag == 0 {
+                    if list.get(current).tagged == 0 {
+                        let mut parent = list.get(current).parent;
+                        while let Some(id) = parent {
+                            list.get_mut(id).tagged = 0;
+                            parent = list.get(id).parent;
                         }
-                        mode_tree_clear_tagged(&raw mut (*current).children);
-                        (*current).tagged = 1;
+                        let children = list.get(current).children.clone();
+                        mode_tree_clear_tagged(list, &children);
+                        list.get_mut(current).tagged = 1;
                     } else {
-                        (*current).tagged = 0;
+                        list.get_mut(current).tagged = 0;
                     }
                     if !m.is_null() {
                         mode_tree_down(mtd, 0);
@@ -2012,19 +2084,19 @@ pub unsafe fn mode_tree_key(
                 }
             }
             code::T_UPPER => {
-                for line in &mut (*mtd).line_list {
-                    (*line.item).tagged = 0;
+                for line in &(*mtd).line_list {
+                    (*mtd).children.get_mut(line.item).tagged = 0;
                 }
             }
             code::T_CTRL => {
-                for line in &mut (*mtd).line_list {
-                    if ((*line.item).parent.is_null() && (*line.item).no_tag == 0)
-                        || (!(*line.item).parent.is_null() && (*(*line.item).parent).no_tag != 0)
-                    {
-                        (*line.item).tagged = 1;
-                    } else {
-                        (*line.item).tagged = 0;
-                    }
+                for line in &(*mtd).line_list {
+                    let list = &mut (*mtd).children;
+                    let item = list.get(line.item);
+                    let tagged = match item.parent {
+                        None => item.no_tag == 0,
+                        Some(parent) => list.get(parent).no_tag != 0,
+                    };
+                    list.get_mut(line.item).tagged = tagged as i32;
                 }
             }
             code::O_UPPER => {
@@ -2036,34 +2108,37 @@ pub unsafe fn mode_tree_key(
                 mode_tree_build(mtd);
             }
             code::KEYC_LEFT | code::H | code::MINUS => {
-                if line.flat != 0 || !(*current).expanded {
-                    current = (*current).parent;
+                let list = &mut (*mtd).children;
+                if line.flat != 0 || !list.get(current.unwrap()).expanded {
+                    current = list.get(current.unwrap()).parent;
                 }
-                if current.is_null() {
-                    mode_tree_up(mtd, 0);
-                } else {
-                    (*current).expanded = false;
-                    (*mtd).current = (*current).line;
+                if let Some(current) = current {
+                    let item = list.get_mut(current);
+                    item.expanded = false;
+                    (*mtd).current = item.line;
                     mode_tree_build(mtd);
+                } else {
+                    mode_tree_up(mtd, 0);
                 }
             }
             code::KEYC_RIGHT | code::L | code::PLUS => {
-                if line.flat != 0 || (*current).expanded {
+                let current = current.unwrap();
+                if line.flat != 0 || (*mtd).children.get(current).expanded {
                     mode_tree_down(mtd, 0);
                 } else if line.flat == 0 {
-                    (*current).expanded = true;
+                    (*mtd).children.get_mut(current).expanded = true;
                     mode_tree_build(mtd);
                 }
             }
             code::MINUS_META => {
-                for mti in tailq_foreach(&raw mut (*mtd).children).map(NonNull::as_ptr) {
-                    (*mti).expanded = false;
+                for id in (*mtd).children.roots.clone() {
+                    (*mtd).children.get_mut(id).expanded = false;
                 }
                 mode_tree_build(mtd);
             }
             code::PLUS_META => {
-                for mti in tailq_foreach(&raw mut (*mtd).children).map(NonNull::as_ptr) {
-                    (*mti).expanded = true;
+                for id in (*mtd).children.roots.clone() {
+                    (*mtd).children.get_mut(id).expanded = true;
                 }
                 mode_tree_build(mtd);
             }

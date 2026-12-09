@@ -468,7 +468,7 @@ unsafe fn window_customize_key_is_changed(kt: *mut key_table, bd: *mut key_bindi
 
 unsafe fn window_customize_build_array(
     data: *mut window_customize_modedata,
-    top: *mut mode_tree_item,
+    top: Option<mode_tree_item_id>,
     scope: window_customize_scope,
     o: *mut options_entry,
     ft: *mut format_tree,
@@ -518,7 +518,7 @@ unsafe fn window_customize_build_array(
 
 unsafe fn window_customize_build_option(
     data: *mut window_customize_modedata,
-    top: *mut mode_tree_item,
+    top: Option<mode_tree_item_id>,
     scope: window_customize_scope,
     o: *mut options_entry,
     ft: *mut format_tree,
@@ -619,7 +619,7 @@ unsafe fn window_customize_build_option(
         if array == 0 {
             return 1;
         }
-        1 + window_customize_build_array(data, top, scope, o, ft)
+        1 + window_customize_build_array(data, Some(top), scope, o, ft)
     }
 }
 
@@ -661,14 +661,14 @@ unsafe fn window_customize_build_options(
 
         let top = mode_tree_add(
             (*data).data,
-            null_mut(),
+            None,
             null_mut(),
             tag,
             &cstr_to_str(title),
             null_mut(),
             Some(false),
         );
-        mode_tree_no_tag(top);
+        mode_tree_no_tag((*data).data, top);
 
         // We get the options from the first tree, but build it using the
         // values from the other two. Any tree can have user options so we need
@@ -700,7 +700,8 @@ unsafe fn window_customize_build_options(
             } else {
                 scope0
             };
-            count += window_customize_build_option(data, top, scope, o, ft, filter, fs, type_);
+            count +=
+                window_customize_build_option(data, Some(top), scope, o, ft, filter, fs, type_);
         }
 
         let mut loop_ = options_first(oo0);
@@ -726,7 +727,8 @@ unsafe fn window_customize_build_options(
             } else {
                 scope0
             };
-            count += window_customize_build_option(data, top, scope, o, ft, filter, fs, type_);
+            count +=
+                window_customize_build_option(data, Some(top), scope, o, ft, filter, fs, type_);
             loop_ = options_next(loop_);
         }
         if (*data).hide_default && count == 0 {
@@ -754,14 +756,14 @@ unsafe fn window_customize_build_keys(
         let title: *mut u8 = format_nul!("Key Table - {}", _s((*kt).name_ptr()));
         let top = mode_tree_add(
             (*data).data,
-            null_mut(),
+            None,
             null_mut(),
             window_customize_key_tag(kt.cast(), 0),
             &cstr_to_str(title),
             null_mut(),
             Some(false),
         );
-        mode_tree_no_tag(top);
+        mode_tree_no_tag((*data).data, top);
         free_(title);
 
         let ft = format_create_from_state(null_mut(), null_mut(), fs);
@@ -802,7 +804,7 @@ unsafe fn window_customize_build_keys(
             let expanded = format_expand(ft, (*data).format);
             let child = mode_tree_add(
                 (*data).data,
-                top,
+                Some(top),
                 item.cast(),
                 window_customize_key_tag(bd.cast(), 0),
                 &cstr_to_str(expanded),
@@ -816,15 +818,15 @@ unsafe fn window_customize_build_keys(
             free_(tmp);
             let mut mti = mode_tree_add(
                 (*data).data,
-                child,
+                Some(child),
                 item.cast(),
                 window_customize_key_tag(bd.cast(), 1),
                 "Command",
                 text,
                 None,
             );
-            mode_tree_draw_as_parent(mti);
-            mode_tree_no_tag(mti);
+            mode_tree_draw_as_parent((*data).data, mti);
+            mode_tree_no_tag((*data).data, mti);
             free_(text);
 
             if let Some(note) = &(*bd).note {
@@ -834,15 +836,15 @@ unsafe fn window_customize_build_keys(
             }
             mti = mode_tree_add(
                 (*data).data,
-                child,
+                Some(child),
                 item.cast(),
                 window_customize_key_tag(bd.cast(), 2),
                 "Note",
                 text,
                 None,
             );
-            mode_tree_draw_as_parent(mti);
-            mode_tree_no_tag(mti);
+            mode_tree_draw_as_parent((*data).data, mti);
+            mode_tree_no_tag((*data).data, mti);
             free_(text);
 
             let flag = if (*bd).flags & KEY_BINDING_REPEAT != 0 {
@@ -853,15 +855,15 @@ unsafe fn window_customize_build_keys(
             text = format_nul!("#[fg=themelightgrey]#[ignore]{}", _s(flag));
             mti = mode_tree_add(
                 (*data).data,
-                child,
+                Some(child),
                 item.cast(),
                 window_customize_key_tag(bd.cast(), 3),
                 "Repeat",
                 text,
                 None,
             );
-            mode_tree_draw_as_parent(mti);
-            mode_tree_no_tag(mti);
+            mode_tree_draw_as_parent((*data).data, mti);
+            mode_tree_no_tag((*data).data, mti);
             free_(text);
 
             count += 1;
@@ -892,14 +894,14 @@ unsafe fn window_customize_build_environment(
 
         let top = mode_tree_add(
             (*data).data,
-            null_mut(),
+            None,
             null_mut(),
             tag,
             title,
             null_mut(),
             Some(false),
         );
-        mode_tree_no_tag(top);
+        mode_tree_no_tag((*data).data, top);
 
         let global = scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT;
         format_add!(ft, "is_option", "0");
@@ -951,7 +953,7 @@ unsafe fn window_customize_build_environment(
             let item_tag = (2u64 << 62) | (std::ptr::from_ref(envent).addr() as u64);
             mode_tree_add(
                 (*data).data,
-                top,
+                Some(top),
                 item.cast(),
                 item_tag,
                 &name,

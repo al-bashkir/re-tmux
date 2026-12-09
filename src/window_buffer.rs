@@ -169,7 +169,7 @@ pub unsafe fn window_buffer_build(
             let text = format_expand(ft, (*data).format);
             mode_tree_add(
                 (*data).data.cast(),
-                null_mut(),
+                None,
                 item.cast(),
                 (*item).order as u64,
                 &(*item).name,
