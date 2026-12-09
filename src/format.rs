@@ -532,7 +532,7 @@ fn format_job_get(es: &mut format_expand_state, cmd: &[u8]) -> Vec<u8> {
             Some(if force { fj.job.take() } else { None })
         } else {
             if fj.job.is_some() && (t - fj.last) > 1 && fj.out.is_none() {
-                fj.out = Some(format!("<'{}' not ready>", _b(&key.2)).into_bytes());
+                fj.out = Some([b"<'", key.2.as_slice(), b"' not ready>"].concat());
             }
             None
         }
@@ -558,7 +558,7 @@ fn format_job_get(es: &mut format_expand_state, cmd: &[u8]) -> Vec<u8> {
             if let Some(fj) = jobs.get_mut(&key) {
                 fj.job = started;
                 if started.is_none() {
-                    fj.out = Some(format!("<'{}' didn't start>", _b(&key.2)).into_bytes());
+                    fj.out = Some([b"<'", key.2.as_slice(), b"' didn't start>"].concat());
                 }
                 fj.last = t;
                 fj.updated = false;
