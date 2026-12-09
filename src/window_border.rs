@@ -41,14 +41,7 @@ fn window_fill_cell(w: WindowId, inside: bool) -> Option<grid_cell> {
     drop(ft);
 
     let mut s = screen_new(1, 1, 0);
-    // The text is the one that the screen took before, a string: a byte that is not UTF-8 is not
-    // kept.
-    ScreenWriter::start(&mut s).draw_format(
-        &GRID_DEFAULT_CELL,
-        1,
-        String::from_utf8_lossy(&expanded).as_bytes(),
-        0,
-    );
+    ScreenWriter::start(&mut s).draw_format(&GRID_DEFAULT_CELL, 1, &expanded, 0);
     let new_gc = grid_view_get_cell(s.grid(), 0, 0);
     if new_gc.data.width == 1 {
         gc = new_gc;
