@@ -18,18 +18,6 @@ use crate::{
     options_::options_get_number_,
 };
 
-/// Number of attached clients.
-pub unsafe fn server_client_how_many() -> u32 {
-    unsafe {
-        all_clients()
-            .filter(|c| {
-                !(*c.as_ptr()).session.is_null()
-                    && !(*c.as_ptr()).flags.intersects(CLIENT_UNATTACHEDFLAGS)
-            })
-            .count() as u32
-    }
-}
-
 /// Overlay timer callback.
 pub unsafe extern "C-unwind" fn server_client_overlay_timer(
     _fd: i32,

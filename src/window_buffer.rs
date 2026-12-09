@@ -87,7 +87,7 @@ fn with_data<R>(mode: ModeId, f: impl FnOnce(&mut BufferMode) -> R) -> Option<R>
     with_state(|st| {
         st.modes.with_mut_any(mode, |wme| match &mut wme.mode_data {
             ModeData::Buffer(data) => Some(f(data)),
-            ModeData::None => None,
+            _ => None,
         })
     })
     .flatten()
@@ -101,14 +101,6 @@ fn item_name(mode: ModeId, item: ItemData) -> Option<String> {
 /// Is there a buffer with this name?
 fn buffer_exists(name: &str) -> bool {
     with_paste(|store| store.get(name).is_some())
-}
-
-/// Ask for a redraw of the pane of a mode.
-fn window_buffer_redraw_pane(pane: PaneId) {
-    with_state(|st| {
-        st.panes
-            .with_mut(pane, |wp| wp.flags |= window_pane_flags::PANE_REDRAW)
-    });
 }
 
 /// The set of functions that the tree of the buffer mode calls.
@@ -369,7 +361,7 @@ fn window_buffer_update(mode: ModeId) {
     mode_tree_draw_id(mode);
     window_buffer_draw_waiting(mode);
     if let Some(pane) = with_data(mode, |data| data.pane) {
-        window_buffer_redraw_pane(pane);
+        mode_tree_redraw_pane(pane);
     }
 }
 
@@ -444,7 +436,7 @@ fn window_buffer_edit_done(mode: ModeId, name: &str, order: u32, text: Option<Ve
             mode_tree_draw_id(mode);
             window_buffer_draw_waiting(mode);
         }
-        window_buffer_redraw_pane(pane);
+        mode_tree_redraw_pane(pane);
     }
 }
 
@@ -529,6 +521,6 @@ fn window_buffer_key(
     } else {
         mode_tree_draw_id(mode);
         window_buffer_draw_waiting(mode);
-        window_buffer_redraw_pane(pane);
+        mode_tree_redraw_pane(pane);
     }
 }

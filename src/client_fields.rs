@@ -118,3 +118,53 @@ pub(crate) fn client_default_key_table(c: ClientId) -> Option<Vec<u8>> {
     // is copied at once.
     Some(unsafe { cstr_bytes(server_client_get_key_table(c)) }?.to_vec())
 }
+
+/// Is the client attached to a session and able to show a mode (`choose-client` lists these)? It
+/// is false if the client is gone.
+pub(crate) fn client_attached(c: ClientId) -> bool {
+    with_client(c, |c| {
+        !c.session.is_null() && !c.flags.intersects(CLIENT_UNATTACHEDFLAGS)
+    })
+    .unwrap_or(false)
+}
+
+/// The window that a client shows: the current window of its session.
+pub(crate) fn client_window(c: ClientId) -> Option<WindowId> {
+    let session = with_client(c, client_session_id)??;
+    winlink_window(session_curw(session)?)
+}
+
+/// Does the terminal of a client lack the `Ms` capability in a valid form (`TERM_INVALIDMS`)? It
+/// is false if the client is gone or has no terminal description.
+pub(crate) fn client_term_invalid_ms(c: ClientId) -> bool {
+    with_client(c, |c| {
+        let term = c.tty.term;
+        // SAFETY: the terminal description of a client is valid while the client is in the table
+        // (`tty_term_free` frees it when the terminal stops, and nothing runs in this scope).
+        !term.is_null() && unsafe { (*term).flags.intersects(term_flags::TERM_INVALIDMS) }
+    })
+    .unwrap_or(false)
+}
+
+/// The number of lines of the status line of a client (0 for off) and the line of the terminal
+/// where it is (-1 for off): none if the client is gone or has no session.
+pub(crate) fn client_status_lines(c: ClientId) -> Option<(u32, i32)> {
+    let cp = client_ptr_any(c);
+    if cp.is_null() || with_client(c, |c| c.session.is_null())? {
+        return None;
+    }
+    // SAFETY: the client is in the table and has a session, which the functions read.
+    Some(unsafe { (status_line_size(cp), status_at_line(cp)) })
+}
+
+/// The pane that was the active one before the active pane of a window: none if there is none.
+pub(crate) fn window_last_pane_first_id(w: WindowId) -> Option<PaneId> {
+    let wp = window_ptr_any(w);
+    if wp.is_null() {
+        return None;
+    }
+    // SAFETY: the window is in the table, so its pointer is valid.
+    let pane = unsafe { window_last_pane_first(wp) };
+    // SAFETY: the pane is null or a pane of the table.
+    (!pane.is_null()).then(|| unsafe { pane_id_of(pane) })
+}

@@ -580,17 +580,6 @@ pub fn sort_get_client_ids(sort_crit: &sort_criteria) -> Vec<ClientId> {
     })
 }
 
-/// The clients, sorted (adapter for the commands and the modes that use client pointers).
-///
-/// # Safety
-/// The clients are valid until one is freed.
-pub unsafe fn sort_get_clients(sort_crit: &sort_criteria) -> Vec<*mut client> {
-    sort_get_client_ids(sort_crit)
-        .into_iter()
-        .map(client_ptr_any)
-        .collect()
-}
-
 /// The IDs of the sessions, sorted.
 pub fn sort_get_session_ids(sort_crit: &sort_criteria) -> Vec<SessionId> {
     let l = all_session_ids()

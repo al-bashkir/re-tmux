@@ -104,10 +104,91 @@ impl TreeCtx<'_> {
         }
     }
 
+    /// Draw a format that is expanded already, `sx` cells wide, at the cursor.
+    pub fn format_line(&mut self, sx: u32, text: &[u8]) {
+        // SAFETY: the context is valid while the tree draws.
+        unsafe { format_draw(self.ctx, &GRID_DEFAULT_CELL, sx, text, null_mut(), 0) };
+    }
+
+    /// Draw a preview of a pane, `nx` by `ny` cells, at the cursor.
+    pub fn preview(&mut self, pane: PaneId, nx: u32, ny: u32) {
+        let wp = pane_ptr_any(pane);
+        if wp.is_null() {
+            return;
+        }
+        // SAFETY: the context is valid while the tree draws, and the pane is in the table.
+        unsafe { screen_write_preview(self.ctx, &raw mut (*wp).base, nx, ny) };
+    }
+
+    /// Draw a line of `nx` cells to the right of the cursor, in the border style of a window.
+    pub fn hline(&mut self, nx: u32, window: WindowId) {
+        let gc = tree_border_cell(window);
+        // SAFETY: the context is valid while the tree draws.
+        unsafe {
+            screen_write_hline(
+                self.ctx,
+                nx,
+                0,
+                0,
+                box_lines::BOX_LINES_DEFAULT,
+                &raw const gc,
+            );
+        }
+    }
+
+    /// Draw a line of `ny` cells below the cursor, in the border style of a window.
+    pub fn vline(&mut self, ny: u32, window: WindowId) {
+        let gc = tree_border_cell(window);
+        // SAFETY: the context is valid while the tree draws.
+        unsafe { screen_write_vline(self.ctx, ny, 0, 0, &raw const gc) };
+    }
+
+    /// Copy `ny` lines of the status line of a client to the cursor, `nx` cells wide.
+    pub fn copy_status(&mut self, client: ClientId, nx: u32, ny: u32) {
+        let c = client_ptr_any(client);
+        if c.is_null() {
+            return;
+        }
+        // SAFETY: the context is valid while the tree draws, and the client is in the table.
+        unsafe { screen_write_fast_copy(self.ctx, &raw mut (*c).status.screen, 0, 0, nx, ny) };
+    }
+
     /// The context for a mode that draws with raw pointers (adapter for those modes).
     pub fn as_ptr(&self) -> *mut screen_write_ctx {
         self.ctx
     }
+}
+
+/// The cell with the style `tree-mode-border-style` of a window.
+fn tree_border_cell(window: WindowId) -> grid_cell {
+    let mut gc = GRID_DEFAULT_CELL;
+    let w = window_ptr_any(window);
+    if !w.is_null() {
+        // SAFETY: the window is in the table, so its pointer and its options are valid.
+        unsafe {
+            style_apply(
+                &raw mut gc,
+                (*w).options_ptr(),
+                c!("tree-mode-border-style"),
+                null_mut(),
+            );
+        }
+    }
+    gc
+}
+
+/// Set the name of the view of the tree of a mode (see `mode_tree_view_name`).
+pub fn mode_tree_view_name_id(mode: ModeId, name: &'static str) {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_view_name(mtd, name) });
+}
+
+/// Ask for a redraw of a pane.
+pub fn mode_tree_redraw_pane(pane: PaneId) {
+    with_state(|st| {
+        st.panes
+            .with_mut(pane, |wp| wp.flags |= window_pane_flags::PANE_REDRAW)
+    });
 }
 
 /// What a mode gives to its tree: the items, the preview and the answers that the keys need. A
