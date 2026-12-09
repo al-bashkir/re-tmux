@@ -5440,12 +5440,10 @@ fn format_read_modifiers<'a>(
                 }
             }
             b"p" => {
-                let Some(arg) = fm.arg() else {
-                    // The C code leaves the switch here, and this loop is left: kept as it is.
-                    break;
-                };
-                m.width =
-                    format_number(arg, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH).unwrap_or_default();
+                if let Some(arg) = fm.arg() {
+                    m.width =
+                        format_number(arg, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH).unwrap_or_default();
+                }
             }
             b"A" => {
                 m.flags |= format_modifiers::FORMAT_CYCLE;
