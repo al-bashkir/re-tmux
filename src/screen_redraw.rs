@@ -1681,8 +1681,8 @@ unsafe fn redraw_draw(c: *mut client, wp: *mut window_pane, mut flags: i32) {
         }
 
         if flags & REDRAW_STATUS != 0 {
-            let redraw = if !(*c).message_string.is_null() {
-                status_message_redraw(c)
+            let redraw = if (*c).message_string.is_some() {
+                status_message_redraw(client_id_of(c))
             } else if !(*c).prompt.is_null() {
                 status_prompt_redraw(c)
             } else {
@@ -1884,7 +1884,7 @@ unsafe fn redraw_draw_scene(
 
         if flags & REDRAW_STATUS != 0 {
             let mut lines = dctx.status_lines;
-            if !(*c).message_string.is_null() || !(*c).prompt.is_null() {
+            if (*c).message_string.is_some() || !(*c).prompt.is_null() {
                 lines = max(lines, 1);
             }
             let y = if dctx.status_top {

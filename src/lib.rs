@@ -2899,7 +2899,8 @@ struct client {
 
     message_ignore_keys: c_int,
     message_ignore_styles: c_int,
-    message_string: *mut u8,
+    /// The text of the message of the status line (no NUL), or none. All zero bytes are none.
+    message_string: Option<Box<[u8]>>,
     /// The timer that clears the message (`display-time`). Its callback gets the ID of the client
     /// in the bits.
     message_timer: Timer,

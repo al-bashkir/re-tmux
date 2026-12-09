@@ -478,7 +478,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
 
         server_client_clear_overlay(c);
         status_prompt_clear(c);
-        status_message_clear(NonNull::new_unchecked(c));
+        status_message_clear_id(client_id_of(c));
 
         file_lost_client(client_id_of(c), libc::EINTR);
 
@@ -528,7 +528,6 @@ pub unsafe fn server_client_lost(c: *mut client) {
 
         key_bindings_unref_table((*c).keytable);
 
-        free_((*c).message_string);
         (*c).message_timer.del();
 
         format_lost_client(client_id_of(c));
@@ -608,6 +607,7 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
             // The files hold a reference to the client, so none is left.
             drop(std::mem::take(&mut (*c).files));
             // The timers are deleted when they drop.
+            drop((*c).message_string.take());
             drop(std::mem::take(&mut (*c).status.timer));
             drop(std::mem::take(&mut (*c).cycle_timer));
             drop(std::mem::take(&mut (*c).message_timer));
@@ -1961,11 +1961,11 @@ unsafe fn server_client_handle_key0(
         // The queue might be blocked so they need to be processed immediately
         // rather than queued.
         if !(*c).flags.intersects(client_flag::READONLY) {
-            if !(*c).message_string.is_null() {
+            if (*c).message_string.is_some() {
                 if (*c).message_ignore_keys != 0 {
                     return 0;
                 }
-                status_message_clear(NonNull::new_unchecked(c));
+                status_message_clear_id(client_id_of(c));
             }
             if let Some(overlay_key) = (*c).overlay_key {
                 match overlay_key(c, (*c).overlay_data, event) {

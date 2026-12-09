@@ -292,10 +292,7 @@ fn cmd_run_shell_fire(data: &Rc<RunShell>) {
             match data.item {
                 None => {
                     let text = [b"failed to run command: ", cmd.as_slice()].concat();
-                    let cp = c.map_or(null_mut(), client_ptr_any);
-                    // SAFETY: `cp` is null or the pointer of a client entry that data holds a
-                    // reference of, so it lives until the data is freed.
-                    unsafe { status_message_set_bytes(cp, -1, 1, false, false, &text) };
+                    status_message_set_id(c, -1, 1, false, false, &text);
                 }
                 Some(item) => {
                     cmdq_error_bytes_id(
@@ -338,10 +335,7 @@ pub fn cmd_run_shell_queue(
                 if let Some(first) = text.first_mut() {
                     first.make_ascii_uppercase();
                 }
-                let cp = c.map_or(null_mut(), client_ptr_any);
-                // SAFETY: `cp` is null or the pointer of a client entry that the caller holds a
-                // reference of, so it lives until the caller frees its data.
-                unsafe { status_message_set_bytes(cp, -1, 1, false, false, &text) };
+                status_message_set_id(c, -1, 1, false, false, &text);
             }
             Some(item) => cmdq_error_bytes_id(item, &text),
         },

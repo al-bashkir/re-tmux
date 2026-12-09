@@ -196,11 +196,7 @@ fn cmd_list_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
         let line = ft.expand(template);
         if single && let Some(tc) = status_client {
-            // SAFETY: the pointer is the one of a client that is in the table, and the call is
-            // the last use of it here.
-            unsafe {
-                status_message_set_bytes(client_ptr_any(tc), -1, 1, false, false, &line);
-            }
+            status_message_set_id(Some(tc), -1, 1, false, false, &line);
         } else if !line.is_empty() {
             cmdq_print_bytes_id(item, &line);
         }

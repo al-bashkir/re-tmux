@@ -1422,8 +1422,7 @@ pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
         if let Some(first) = upper.first_mut() {
             first.make_ascii_uppercase();
         }
-        // SAFETY: `cp` is the pointer of a client entry.
-        unsafe { status_message_set_bytes(cp, -1, 1, false, false, &upper) };
+        status_message_set_id(Some(c), -1, 1, false, false, &upper);
     }
 }
 

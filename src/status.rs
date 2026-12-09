@@ -35,7 +35,7 @@ fn status_timer_fire(c: ClientId) {
                 return;
             };
 
-            if cl.message_string.is_null() && cl.prompt.is_null() {
+            if cl.message_string.is_none() && cl.prompt.is_null() {
                 cl.flags |= client_flag::REDRAWSTATUS;
             }
 
@@ -215,31 +215,43 @@ pub fn status_get_range(c: ClientId, x: u32, y: u32) -> Option<style_range> {
     .flatten()
 }
 
-/// Save old status line.
-unsafe fn status_push_screen(c: *mut client) {
-    unsafe {
-        let sl = &raw mut (*c).status;
+/// Save old status line, for a client in a scope of the client table.
+fn status_push_screen_in(st: &ServerState, cl: &mut client) {
+    let sx = cl.tty.sx;
+    let lines = status_line_size_in(st, cl);
+    let sl = &mut cl.status;
 
-        if (*sl).active == &raw mut (*sl).screen {
-            (*sl).active = Box::leak(Box::new(zeroed())) as *mut screen;
-            screen_init((*sl).active, (*c).tty.sx, status_line_size(c), 0);
-        }
-        (*sl).references += 1;
+    if std::ptr::eq(sl.active, &raw const sl.screen) {
+        sl.active = Box::leak(Box::new(screen_new(sx, lines, 0)));
+    }
+    sl.references += 1;
+}
+
+/// Save old status line.
+fn status_push_screen(c: ClientId) {
+    with_state(|st| {
+        st.clients
+            .with_mut_any(c, |cl| status_push_screen_in(st, cl))
+    });
+}
+
+/// Restore old status line, for a client in a scope of the client table.
+fn status_pop_screen_in(cl: &mut client) {
+    let sl = &mut cl.status;
+
+    sl.references -= 1;
+    if sl.references == 0 && !std::ptr::eq(sl.active, &raw const sl.screen) {
+        // SAFETY: the active screen is not the own screen, so `status_push_screen_in` made it with
+        // `Box::leak`, and nothing else frees it. The pointer is not used after this.
+        let mut active = unsafe { Box::from_raw(sl.active) };
+        screen_free(&mut active);
+        sl.active = &raw mut sl.screen;
     }
 }
 
 /// Restore old status line.
-unsafe fn status_pop_screen(c: *mut client) {
-    unsafe {
-        let sl = &raw mut (*c).status;
-
-        (*sl).references -= 1;
-        if (*sl).references == 0 {
-            screen_free(&mut *(*sl).active);
-            free_((*sl).active);
-            (*sl).active = &raw mut (*sl).screen;
-        }
-    }
+fn status_pop_screen(c: ClientId) {
+    with_state(|st| st.clients.with_mut_any(c, status_pop_screen_in));
 }
 
 /// Initialize status line.
@@ -563,128 +575,179 @@ pub unsafe fn status_message_set_(
     }
 }
 
-/// Set a status line message. The bytes that are not valid UTF-8 stay as they are.
+/// Set a status line message (adapter for the callers that have a client pointer). The bytes
+/// that are not valid UTF-8 stay as they are.
+///
+/// # Safety
+/// `c` is null or points to a live or closed client.
 pub unsafe fn status_message_set_bytes(
     c: *mut client,
+    delay: i32,
+    ignore_styles: i32,
+    ignore_keys: bool,
+    no_freeze: bool,
+    text: &[u8],
+) {
+    // SAFETY: the caller gives null or a valid client.
+    let c = (!c.is_null()).then(|| unsafe { client_id_of(c) });
+    status_message_set_id(c, delay, ignore_styles, ignore_keys, no_freeze, text);
+}
+
+/// The number of an option of the session of a client, for code that has a reference to the client
+/// in a scope of the client table. A client with no session reads the global option.
+fn status_session_number(st: &ServerState, cl: &client, name: &str) -> i64 {
+    client_session_id(cl)
+        .and_then(|s| {
+            st.sessions
+                .with_any(s, |s| s.options.as_ref().map(|oo| oo.get().number(name)))
+        })
+        .flatten()
+        .unwrap_or_else(|| options_global_s_number(name))
+}
+
+/// Set a status line message. The bytes that are not valid UTF-8 stay as they are. A message with
+/// no client goes to the log of messages.
+pub fn status_message_set_id(
+    c: Option<ClientId>,
     mut delay: i32,
     ignore_styles: i32,
     ignore_keys: bool,
     no_freeze: bool,
     text: &[u8],
 ) {
-    unsafe {
-        let mut tv: timeval = zeroed();
+    let Some(c) = c else {
+        // SAFETY: the global options are valid.
+        unsafe { server_add_message_bytes(&[b"message: ", text].concat()) };
+        return;
+    };
 
-        // log_debug("%s: %s", __func__, s);
+    status_message_clear_id(c);
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            status_push_screen_in(st, cl);
+            cl.message_string = Some(text.into());
+        })
+    });
+    let line = [client_name_bytes(c).as_slice(), b" message: ", text].concat();
+    // SAFETY: the global options are valid.
+    unsafe { server_add_message_bytes(&line) };
 
-        if c.is_null() {
-            server_add_message_bytes(&[b"message: ", text].concat());
-            return;
-        }
+    // With delay -1, the display-time option is used; zero means wait for
+    // key press; more than zero is the actual delay time in milliseconds.
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            if delay == -1 {
+                delay = status_session_number(st, cl, "display-time") as i32;
+            }
+            if delay > 0 {
+                let tv = timeval {
+                    tv_sec: (delay / 1000) as libc::time_t,
+                    tv_usec: (delay as libc::suseconds_t % 1000) * (1000 as libc::suseconds_t),
+                };
 
-        status_message_clear(NonNull::new_unchecked(c));
-        status_push_screen(c);
-        let mut s = Vec::with_capacity(text.len() + 1);
-        s.extend_from_slice(text);
-        s.push(b'\0');
-        (*c).message_string = s.leak().as_mut_ptr();
-        let name = cstr_bytes((*c).name).unwrap_or(b"(null)");
-        server_add_message_bytes(&[name, b" message: ", text].concat());
+                cl.message_timer.set(status_message_callback, id_bits(c));
+                cl.message_timer.add(Some(&tv));
+            }
 
-        // With delay -1, the display-time option is used; zero means wait for
-        // key press; more than zero is the actual delay time in milliseconds.
-        if delay == -1 {
-            delay = options_get_number_((*(*c).session).options_ptr(), "display-time") as i32;
-        }
-        if delay > 0 {
-            tv.tv_sec = (delay / 1000) as libc::time_t;
-            tv.tv_usec = (delay as libc::suseconds_t % 1000) * (1000 as libc::suseconds_t);
+            if delay != 0 {
+                cl.message_ignore_keys = ignore_keys as i32;
+            }
+            cl.message_ignore_styles = ignore_styles;
 
-            (*c).message_timer
-                .set(status_message_callback, id_bits(client_id_of(c)));
-            (*c).message_timer.add(Some(&tv));
-        }
-
-        if delay != 0 {
-            (*c).message_ignore_keys = ignore_keys as i32;
-        }
-        (*c).message_ignore_styles = ignore_styles;
-
-        if !no_freeze {
-            (*c).tty.flags |= tty_flags::TTY_FREEZE;
-        }
-        (*c).tty.flags |= tty_flags::TTY_NOCURSOR;
-        (*c).flags |= client_flag::REDRAWSTATUS;
-    }
+            if !no_freeze {
+                cl.tty.flags |= tty_flags::TTY_FREEZE;
+            }
+            cl.tty.flags |= tty_flags::TTY_NOCURSOR;
+            cl.flags |= client_flag::REDRAWSTATUS;
+        })
+    });
 }
 
 /// Clear status line message.
-pub unsafe fn status_message_clear(c: NonNull<client>) {
-    unsafe {
-        let c = c.as_ptr();
-        if (*c).message_string.is_null() {
-            return;
-        }
+pub fn status_message_clear_id(c: ClientId) {
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            if cl.message_string.is_none() {
+                return;
+            }
 
-        free_((*c).message_string);
-        (*c).message_string = null_mut();
+            cl.message_string = None;
 
-        if (*c).prompt.is_null() {
-            (*c).tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
-        }
-        (*c).flags |= CLIENT_ALLREDRAWFLAGS; // was frozen and may have changed
+            if cl.prompt.is_null() {
+                cl.tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
+            }
+            cl.flags |= CLIENT_ALLREDRAWFLAGS; // was frozen and may have changed
 
-        status_pop_screen(c);
-    }
+            status_pop_screen_in(cl);
+        })
+    });
 }
 
-/// Clear status line message after timer expires.
-/// `arg` has the ID of the client in the bits (see `id_bits`). A client that is gone is not
-/// changed.
+/// Clear status line message after timer expires (`arg` has the ID of the client in the bits, see
+/// `id_bits`). A client that is gone is not changed.
 extern "C-unwind" fn status_message_callback(_fd: i32, _event: i16, arg: *mut c_void) {
-    if let Some(c) = NonNull::new(client_ptr_any(id_from_bits(arg))) {
-        // SAFETY: the pointer is the one of a client that the table holds.
-        unsafe { status_message_clear(c) };
-    }
+    status_message_clear_id(id_from_bits(arg));
+}
+
+/// The options of the session of a client, or none if the client has no session or its session
+/// has no options (adapter for the style and format code, which read the options through a
+/// pointer). The pointer is valid as long as the options are in the session.
+fn status_session_options(c: ClientId) -> Option<*mut options> {
+    with_state(|st| {
+        st.clients.with_any(c, |cl| {
+            client_session_id(cl).and_then(|s| {
+                st.sessions
+                    .with_any(s, |s| s.options.as_ref().map(OwnedOptions::as_ptr))
+                    .flatten()
+            })
+        })
+    })
+    .flatten()
 }
 
 /// Calculate prompt/message area geometry from the style's width and align directives: x offset
-/// and available width within the status line.
-unsafe fn status_message_area(c: *mut client) -> (u32, u32) {
-    unsafe {
-        let s = (*c).session;
-        let sx = (*c).tty.sx;
+/// and available width within the status line. A client with no session has no style: the area is
+/// the whole line.
+fn status_message_area(c: ClientId) -> (u32, u32) {
+    let sx = client_fields::with_client(c, |cl| cl.tty.sx).unwrap_or(0);
 
-        // Get width from message-style's width directive.
-        let sy = options_string_to_style((*s).options_ptr(), "message-style", null_mut());
-        let mut w = if !sy.is_null() && (*sy).width >= 0 {
-            if (*sy).width_percentage != 0 {
-                ((sx as u64 * (*sy).width as u32 as u64) / 100) as u32
+    // Get the width and the align of message-style.
+    let style = status_session_options(c).and_then(|oo| {
+        // SAFETY: `oo` is the options of the session of the client, and nothing in this function
+        // frees them. The style is cached in the option, and it is copied before any other code
+        // runs.
+        let sy = unsafe { options_string_to_style(oo, "message-style", null_mut()) };
+        // SAFETY: the result is null or the style in the option, which is valid.
+        unsafe { sy.as_ref() }.map(|sy| (sy.width, sy.width_percentage, sy.align))
+    });
+
+    // Get width from message-style's width directive.
+    let mut w = match style {
+        Some((width, percentage, _)) if width >= 0 => {
+            if percentage != 0 {
+                ((sx as u64 * width as u32 as u64) / 100) as u32
             } else {
-                (*sy).width as u32
+                width as u32
             }
-        } else {
-            sx
-        };
-        if w == 0 || w > sx {
-            w = sx;
         }
-
-        // Get horizontal position from message-style's align directive.
-        let ax = if sy.is_null() {
-            0
-        } else {
-            match (*sy).align {
-                style_align::STYLE_ALIGN_CENTRE | style_align::STYLE_ALIGN_ABSOLUTE_CENTRE => {
-                    (sx - w) / 2
-                }
-                style_align::STYLE_ALIGN_RIGHT => sx - w,
-                _ => 0,
-            }
-        };
-
-        (ax, w)
+        _ => sx,
+    };
+    if w == 0 || w > sx {
+        w = sx;
     }
+
+    // Get horizontal position from message-style's align directive.
+    let ax = match style {
+        Some((
+            _,
+            _,
+            style_align::STYLE_ALIGN_CENTRE | style_align::STYLE_ALIGN_ABSOLUTE_CENTRE,
+        )) => (sx - w) / 2,
+        Some((_, _, style_align::STYLE_ALIGN_RIGHT)) => sx - w,
+        _ => 0,
+    };
+
+    (ax, w)
 }
 
 /// Escape # characters in a string so `format_draw` treats them as literal.
@@ -692,87 +755,117 @@ fn status_message_escape(s: &str) -> String {
     s.replace('#', "##")
 }
 
-/// Draw client message on status line of present else on last line.
-pub unsafe fn status_message_redraw(c: *mut client) -> i32 {
+/// Give a screen an empty content of a new size, and return the old content.
+fn status_screen_replace(s: &mut screen, sx: u32, sy: u32) -> screen {
+    let p = std::ptr::from_mut(s);
+    // SAFETY: `p` is valid for reads and writes, as it comes from a reference. `screen_take` moves
+    // the owners out and leaves zero bytes, and `screen_init` writes a new screen over them with no
+    // drop, so nothing is owned twice.
     unsafe {
-        let sl = &raw mut (*c).status;
-        let mut ctx: screen_write_ctx = zeroed();
-        let s = (*c).session;
-        // size_t len;
-        // u_int lines, offset, messageline;
-        let mut gc: grid_cell = zeroed();
-
-        if (*c).tty.sx == 0 || (*c).tty.sy == 0 {
-            return 0;
-        }
-        let mut old_screen = screen_take((*sl).active);
-
-        let mut lines = status_line_size(c);
-        if lines <= 1 {
-            lines = 1;
-        }
-        screen_init((*sl).active, (*c).tty.sx, lines, 0);
-
-        let mut messageline = status_prompt_line_at(c);
-        if messageline > lines - 1 {
-            messageline = lines - 1;
-        }
-
-        let (ax, aw) = status_message_area(c);
-
-        let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
-        style_apply(&raw mut gc, (*s).options_ptr(), c!("message-style"), ft);
-
-        // Set #{message} in the format tree. If styles should be ignored in the message
-        // content, escape # characters so format_draw treats them as literal text.
-        if (*c).message_ignore_styles != 0 {
-            format_add!(
-                ft,
-                "message",
-                "{}",
-                status_message_escape(&cstr_to_str((*c).message_string))
-            );
-        } else {
-            format_add!(ft, "message", "{}", _s((*c).message_string));
-        }
-        format_add!(ft, "command_prompt", "{}", 0);
-
-        let msgfmt = options_get_string((*s).options_ptr(), "message-format");
-        let expanded = format_expand_time(ft, msgfmt);
-        format_free(ft);
-
-        screen_write_start(&raw mut ctx, (*sl).active);
-        screen_write_fast_copy(
-            &raw mut ctx,
-            &raw mut (*sl).screen,
-            0,
-            0,
-            (*c).tty.sx,
-            lines,
-        );
-        screen_write_cursormove(&raw mut ctx, ax as i32, messageline as i32, 0);
-        format_draw(
-            &raw mut ctx,
-            &raw const gc,
-            aw,
-            cstr_to_str(expanded).as_bytes(),
-            null_mut(),
-            0,
-        );
-        screen_write_stop(&raw mut ctx);
-
-        free_(expanded);
-
-        if grid_compare(
-            &*screen_grid((*sl).active),
-            &*screen_grid(&raw const old_screen),
-        ) {
-            screen_free(&mut old_screen);
-            return 0;
-        }
-        screen_free(&mut old_screen);
-        1
+        let old = screen_take(p);
+        screen_init(p, sx, sy, 0);
+        old
     }
+}
+
+/// Draw a text on the status screen of a client over the copy of its lines, at the position that
+/// the message or the prompt uses, for a client in a scope of the client table. It gives true if
+/// the screen is not the same as it was.
+fn status_draw_over(
+    cl: &mut client,
+    lines: u32,
+    line: u32,
+    ax: u32,
+    aw: u32,
+    gc: &grid_cell,
+    text: &[u8],
+) -> bool {
+    let sx = cl.tty.sx;
+    let sl = &mut cl.status;
+    // The own screen is the one that the lines are copied from: it is never the one that is drawn.
+    if std::ptr::eq(sl.active, &raw const sl.screen) {
+        return false;
+    }
+    // SAFETY: the active screen is not the own screen, so it is the one that
+    // `status_push_screen_in` made. Nothing else uses it while the client is borrowed.
+    let active = unsafe { &mut *sl.active };
+    let mut old = status_screen_replace(active, sx, lines);
+
+    let mut sd = ScreenDraw::start(active);
+    let w = sd.draw();
+    w.fast_copy(&mut sl.screen, 0, 0, sx, lines);
+    w.cursormove(ax as i32, line as i32);
+    format_draw_to(w, gc, aw, text, None, false);
+    drop(sd);
+
+    let same = grid_compare(active.grid(), old.grid());
+    screen_free(&mut old);
+    !same
+}
+
+/// Draw client message on status line of present else on last line.
+pub fn status_message_redraw(c: ClientId) -> i32 {
+    let Some((sx, sy, lines, message, ignore_styles)) = with_state(|st| {
+        st.clients.with_any(c, |cl| {
+            (
+                cl.tty.sx,
+                cl.tty.sy,
+                status_line_size_in(st, cl),
+                cl.message_string.clone(),
+                cl.message_ignore_styles,
+            )
+        })
+    }) else {
+        return 0;
+    };
+    if sx == 0 || sy == 0 {
+        return 0;
+    }
+    let (Some(message), Some(oo)) = (message, status_session_options(c)) else {
+        return 0;
+    };
+
+    let lines = lines.max(1);
+    let messageline = with_state(|st| {
+        st.clients
+            .with_any(c, |cl| status_prompt_line_at_in(st, cl))
+    })
+    .unwrap_or(0)
+    .min(lines - 1);
+
+    let (ax, aw) = status_message_area(c);
+
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(Some(c), None, None, None);
+    let mut gc: grid_cell = GRID_DEFAULT_CELL;
+    // SAFETY: `oo` is the options of the session of the client, and nothing in this function frees
+    // them. The tree is valid, and nothing else uses it during the call.
+    unsafe { style_apply(&raw mut gc, oo, c!("message-style"), ft.as_ptr()) };
+
+    // Set #{message} in the format tree. If styles should be ignored in the message
+    // content, escape # characters so format_draw treats them as literal text.
+    let message = until_nul(&message);
+    if ignore_styles != 0 {
+        ft.add(
+            "message",
+            status_message_escape(&String::from_utf8_lossy(message)),
+        );
+    } else {
+        ft.add("message", _b(message));
+    }
+    ft.add("command_prompt", 0);
+
+    // SAFETY: as above. The text of the option is copied before any other code runs.
+    let msgfmt = unsafe { (*oo).string("message-format") }.to_vec();
+    let expanded = ft.expand_time(&msgfmt);
+    let text = String::from_utf8_lossy(until_nul(&expanded)).into_owned();
+
+    let redraw = with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            status_draw_over(cl, lines, messageline, ax, aw, &gc, text.as_bytes())
+        })
+    });
+    i32::from(redraw.unwrap_or(false))
 }
 
 /// Set the prompt of a client: the ID and the mirror pointer that other files read (the only
@@ -821,14 +914,11 @@ pub fn status_prompt_set(
         return;
     };
     // SAFETY: `cp` is the pointer of a client that the table holds, and nothing frees the client
-    // in these calls.
-    unsafe {
-        server_client_clear_overlay(cp.as_ptr());
-        status_message_clear(cp);
-    }
+    // in this call.
+    unsafe { server_client_clear_overlay(cp.as_ptr()) };
+    status_message_clear_id(c);
     status_prompt_clear_id(c);
-    // SAFETY: as above.
-    unsafe { status_push_screen(cp.as_ptr()) };
+    status_push_screen(c);
 
     let mut pd = prompt_create_data::new();
     prompt_set_options_id(&mut pd, client_flags_and_session(c).and_then(|(_, s)| s));
@@ -882,11 +972,7 @@ pub fn status_prompt_clear_id(c: ClientId) {
         })
     });
 
-    let cp = client_ptr_any(c);
-    if !cp.is_null() {
-        // SAFETY: `cp` is the pointer of a client that the table holds.
-        unsafe { status_pop_screen(cp) };
-    }
+    status_pop_screen(c);
 }
 
 /// Remove status line prompt (adapter for the code that has a client pointer).
@@ -945,7 +1031,7 @@ pub unsafe fn status_prompt_redraw(c: *mut client) -> i32 {
             promptline = lines - 1;
         }
 
-        let (ax, aw) = status_message_area(c);
+        let (ax, aw) = status_message_area(client_id_of(c));
 
         screen_write_start(&raw mut ctx, (*sl).active);
         screen_write_fast_copy(
@@ -1012,8 +1098,7 @@ pub fn status_prompt_key_id(
         }) else {
             return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
         };
-        // SAFETY: as above.
-        let (ax, aw) = unsafe { status_message_area(cp) };
+        let (ax, aw) = status_message_area(c);
         prompt_mouse(id, m.x, ax, aw, &mut redraw)
     } else {
         prompt_key(id, Some(c), key, &mut redraw)

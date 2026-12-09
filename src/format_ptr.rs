@@ -508,7 +508,7 @@ pub(crate) fn colour_escape(c: Option<ClientId>, colour: i32, bg: bool) -> Optio
 extern "C-unwind" fn format_cycle_callback(_fd: i32, _events: i16, arg: *mut c_void) {
     with_state(|st| {
         st.clients.with_mut_any(id_from_bits(arg), |c| {
-            if c.message_string.is_null() && c.prompt.is_null() {
+            if c.message_string.is_none() && c.prompt.is_null() {
                 c.flags |= client_flag::REDRAWSTATUS;
             }
         })

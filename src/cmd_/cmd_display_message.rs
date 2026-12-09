@@ -157,10 +157,7 @@ fn cmd_display_message_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             evbuffer_free(evb);
         }
     } else if let Some(tc) = tc {
-        // SAFETY: the client is in the table.
-        unsafe {
-            status_message_set_bytes(client_ptr_any(tc), delay as i32, 0, nflag, cflag, &msg);
-        }
+        status_message_set_id(Some(tc), delay as i32, 0, nflag, cflag, &msg);
     }
 
     cmd_retval::CMD_RETURN_NORMAL
