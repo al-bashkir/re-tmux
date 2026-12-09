@@ -882,23 +882,6 @@ pub unsafe fn options_array_clear(o: *mut options_entry) {
     }
 }
 
-/// The value of the item with this key (a key may be a number with leading zeros), or null.
-pub unsafe fn options_array_get(o: *mut options_entry, key: &str) -> *mut OptionsValue {
-    unsafe {
-        if !options_is_array(o) {
-            return null_mut();
-        }
-        let Some(key) = options_array_correct_key(key) else {
-            return null_mut();
-        };
-        let a = options_array_item(o, &key);
-        if a.is_null() {
-            return null_mut();
-        }
-        &raw mut (*a).value
-    }
-}
-
 /// The value of the item with a numeric key, or null.
 pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut OptionsValue {
     unsafe {
@@ -1227,13 +1210,14 @@ pub fn options_match_name(
         .ok_or(OptionsMatchError::Unknown)
 }
 
-/// Find the option that a name stands for (adapter for the commands and the modes; see
-/// `options_match_name`). `ambiguous` is set to 1 for an ambiguous name and to 0 for an unknown
-/// one and for a user option, and it stays as it is for a name that is not valid.
+/// Find the option that a name stands for (the old form of `options_match_name`, which only a
+/// test uses now). `ambiguous` is set to 1 for an ambiguous name and to 0 for an unknown one and
+/// for a user option, and it stays as it is for a name that is not valid.
 ///
 /// # Safety
 /// `ambiguous` points to an int.
-pub unsafe fn options_match(
+#[cfg(test)]
+unsafe fn options_match(
     s: &str,
     array_key: &mut Option<String>,
     ambiguous: *mut i32,
@@ -1648,6 +1632,39 @@ pub fn options_read<R>(owners: &[OptionsOwner], f: impl FnOnce(&[&options]) -> R
         sets.push(unsafe { &*oo });
     }
     Some(f(&sets))
+}
+
+impl options {
+    /// The set that has the entry which `options_get` finds for a name: this set, or the first of its
+    /// parents that has the name.
+    pub fn holder(&self, name: impl ByteName) -> Option<&options> {
+        let name = name.byte_name();
+        let mut oo = self;
+        loop {
+            if oo.find_only(name).is_some() {
+                return Some(oo);
+            }
+            oo = oo.parent()?;
+        }
+    }
+
+    /// The set that has the entry which `options_get` finds for a name (see `holder`), to change it.
+    pub fn holder_mut(&mut self, name: impl ByteName) -> Option<&mut options> {
+        let name = name.byte_name();
+        let mut oo: *mut options = self;
+        while !oo.is_null() {
+            // SAFETY: `oo` is valid: it is the reference at the start, or a parent, which is valid as
+            // long as its children (see `options_create` and `options_set_parent`). The set that is
+            // returned is the only reference that this function gives out.
+            unsafe {
+                if (*oo).find_only(name).is_some() {
+                    return Some(&mut *oo);
+                }
+                oo = (*oo).parent;
+            }
+        }
+        None
+    }
 }
 
 /// Run a function on the set of options of an owner, to change it. The function gets no call if
@@ -2506,6 +2523,31 @@ mod tests {
         };
         assert_eq!(child.get().parent, parent.as_ptr());
         assert!(parent.get_mut().tree.is_empty());
+        drop(child);
+        drop(parent);
+    }
+
+    #[test]
+    fn the_holder_of_a_name_is_the_first_set_that_has_it() {
+        // SAFETY: the sets come from `options_create` and nothing else owns them. The parent
+        // lives longer than the child.
+        let (mut parent, mut child) = unsafe {
+            let parent = OwnedOptions::from_raw(options_create(null_mut())).unwrap();
+            let child = OwnedOptions::from_raw(options_create(parent.as_ptr())).unwrap();
+            (parent, child)
+        };
+        let (parent_ptr, child_ptr) = (parent.as_ptr(), child.as_ptr());
+        assert!(child.get().holder("@x").is_none());
+        parent.get_mut().set_string("@x", false, b"p");
+        let at = |set: Option<&options>| set.map(|set| std::ptr::from_ref(set).cast_mut());
+        assert_eq!(at(child.get().holder("@x")), Some(parent_ptr));
+        assert_eq!(
+            child.get_mut().holder_mut("@x").map(|set| &raw mut *set),
+            Some(parent_ptr)
+        );
+        child.get_mut().set_string("@x", false, b"c");
+        assert_eq!(at(child.get().holder("@x")), Some(child_ptr));
+        assert_eq!(at(parent.get().holder("@x")), Some(parent_ptr));
         drop(child);
         drop(parent);
     }

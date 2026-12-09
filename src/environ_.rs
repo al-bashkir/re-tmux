@@ -295,15 +295,6 @@ pub unsafe fn environ_set_cstr(
     }
 }
 
-/// Mark a variable as removed (adapter for old callers).
-///
-/// # Safety
-/// `env` is a valid pointer to an `Environ`; `name` is a valid C string.
-pub unsafe fn environ_clear(env: *mut Environ, name: *const u8) {
-    // SAFETY: as the caller says.
-    unsafe { (*env).clear(CStr::from_ptr(name.cast()).to_bytes()) };
-}
-
 /// Set a variable from `NAME=value` (adapter for old callers).
 ///
 /// # Safety

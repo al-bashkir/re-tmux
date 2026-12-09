@@ -368,6 +368,45 @@ pub fn key_binding_default_state(table: KeyTableId, key: key_code) -> Option<(bo
     .flatten()
 }
 
+/// Give the binding of a key a new list of commands. The old list is dropped here, outside the
+/// scope of the state. The result is false if the key has no binding.
+pub fn key_bindings_set_command(table: KeyTableId, key: key_code, cmdlist: Rc<cmd_list>) -> bool {
+    let old = with_state(|st| {
+        st.key_tables.with_mut(table, |t| {
+            t.key_bindings
+                .get_mut(&key)
+                .map(|bd| std::mem::replace(&mut bd.cmdlist, cmdlist))
+        })
+    })
+    .flatten();
+    old.is_some()
+}
+
+/// Give the binding of a key a note (none for no note). The result is false if the key has no
+/// binding.
+pub fn key_bindings_set_note(table: KeyTableId, key: key_code, note: Option<Vec<u8>>) -> bool {
+    with_state(|st| {
+        st.key_tables.with_mut(table, |t| {
+            t.key_bindings.get_mut(&key).map(|bd| bd.note = note)
+        })
+    })
+    .flatten()
+    .is_some()
+}
+
+/// Flip the repeat flag of the binding of a key. The result is false if the key has no binding.
+pub fn key_bindings_toggle_repeat(table: KeyTableId, key: key_code) -> bool {
+    with_state(|st| {
+        st.key_tables.with_mut(table, |t| {
+            t.key_bindings
+                .get_mut(&key)
+                .map(|bd| bd.flags ^= KEY_BINDING_REPEAT)
+        })
+    })
+    .flatten()
+    .is_some()
+}
+
 /// What customize-mode shows of a key binding, copied out of the table.
 pub struct KeyRow {
     pub key: key_code,
@@ -531,31 +570,6 @@ pub fn key_bindings_bind(
         _b(&key_string_lookup_key(key, 1)),
         _b(&s),
     );
-}
-
-/// Bind a key in a table (adapter for old code that holds a raw list and C strings; see
-/// `key_bindings_bind`).
-///
-/// # Safety
-/// `name` points to a NUL-terminated string. `note` is null or a NUL-terminated string. `cmdlist`
-/// is null or a list from `Rc::into_raw` that is live, and the binding takes one reference of it.
-pub unsafe fn key_bindings_add(
-    name: *const u8,
-    key: key_code,
-    note: *const u8,
-    repeat: bool,
-    cmdlist: *mut cmd_list,
-) {
-    // SAFETY: the caller gives C strings, and a list that is live with one reference to give.
-    unsafe {
-        key_bindings_bind(
-            CStr::from_ptr(name.cast()).to_bytes(),
-            key,
-            cstr_bytes(note),
-            repeat,
-            (!cmdlist.is_null()).then(|| Rc::from_raw(cmdlist.cast_const())),
-        );
-    }
 }
 
 /// Remove a binding. A table with no binding and no default binding is taken out of the index
@@ -1285,6 +1299,29 @@ mod tests {
         bind_with(c"x", 97, Some(b"a\0b"), false);
         let table = key_tables_find(b"x").unwrap();
         assert_eq!(note_of(table, 97), Some(b"a".to_vec()));
+    }
+
+    #[test]
+    fn the_setters_of_a_binding_change_one_part_and_say_if_the_key_is_bound() {
+        bind(c"x", 97);
+        let table = key_tables_find(b"x").unwrap();
+        assert!(key_bindings_set_note(table, 97, Some(b"n".to_vec())));
+        assert!(key_bindings_toggle_repeat(table, 97));
+        let new = Rc::new(cmd_list_new());
+        assert!(key_bindings_set_command(table, 97, Rc::clone(&new)));
+        let row = key_table_row(table, 97).unwrap();
+        assert_eq!(row.note, Some(b"n".to_vec()));
+        assert!(row.repeat);
+        assert!(Rc::ptr_eq(
+            // SAFETY: the binding is live, and nothing changes the table here.
+            &unsafe { &*key_bindings_get(table, 97) }.cmdlist,
+            &new
+        ));
+        assert!(key_bindings_toggle_repeat(table, 97));
+        assert!(!key_table_row(table, 97).unwrap().repeat);
+        assert!(!key_bindings_set_note(table, 98, None));
+        assert!(!key_bindings_toggle_repeat(table, 98));
+        assert!(!key_bindings_set_command(table, 98, new));
     }
 
     #[test]

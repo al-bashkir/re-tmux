@@ -1804,40 +1804,6 @@ pub fn mode_tree_set_prompt_id(
     }
 }
 
-/// Open a prompt for the mode, with C functions (adapter for the modes that have raw pointers):
-/// the callbacks get `c`, the client that types. `freecb` is called when the prompt goes (None for
-/// no call).
-///
-/// # Safety
-/// `mtd` is a tree of the table, and `c` is null or a valid client. `prompt` and `input` are C
-/// strings. `inputcb` and `freecb` can be called with `data` until the prompt goes.
-pub unsafe fn mode_tree_set_prompt<T: 'static>(
-    mtd: *mut mode_tree_data,
-    c: *mut client,
-    prompt: *const u8,
-    input: *const u8,
-    type_: prompt_type,
-    flags: prompt_flags,
-    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
-    freecb: Option<unsafe fn(NonNull<T>)>,
-    data: *mut T,
-) {
-    unsafe fn no_free<T>(_: NonNull<T>) {}
-
-    // SAFETY: as the caller says.
-    unsafe {
-        mode_tree_set_prompt_id(
-            (*mtd).id,
-            prompt_client(c),
-            cstr_bytes(prompt).unwrap_or_default(),
-            cstr_bytes(input).unwrap_or_default(),
-            type_,
-            flags,
-            RawPromptHandler::wrap(inputcb, freecb.unwrap_or(no_free::<T>), data),
-        );
-    }
-}
-
 /// A search text with no capital letter ignores the case, as in copy mode.
 fn mode_tree_is_lowercase(s: &[u8]) -> bool {
     s.iter().all(|b| !b.is_ascii_uppercase())
@@ -2807,6 +2773,24 @@ pub fn mode_tree_current_item(mode: ModeId) -> Option<ItemData> {
             .map(|line| (*mtd).children.get(line.item).itemdata)
     })
     .flatten()
+}
+
+/// The name of the current line of the tree of a mode (none if the tree has no lines).
+pub fn mode_tree_current_name_id(mode: ModeId) -> Option<Vec<u8>> {
+    // SAFETY: the tree is live, so its pointer is valid.
+    mode_tree_with(mode, |mtd| unsafe {
+        let name = mode_tree_get_current_name(mtd);
+        (!name.is_null()).then(|| CStr::from_ptr(name.cast()).to_bytes().to_vec())
+    })
+    .flatten()
+}
+
+/// Show a message in the status line of a client, for a prompt of a mode (in the log if there is
+/// no client).
+pub fn mode_tree_message(client: Option<ClientId>, text: &[u8]) {
+    let c = client.map_or(null_mut(), client_ptr_any);
+    // SAFETY: `c` is null or a client of the table.
+    unsafe { status_message_set_bytes(c, -1, 1, false, false, text) }
 }
 
 /// Move the current line down (see `mode_tree_down`).

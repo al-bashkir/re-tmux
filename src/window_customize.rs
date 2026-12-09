@@ -436,15 +436,6 @@ fn window_customize_scope_text_of(scope: window_customize_scope, fs: &cmd_find_s
     }
 }
 
-/// The text of `window_customize_scope_text_of` as a C string (adapter for the callers that have
-/// a pointer).
-unsafe fn window_customize_scope_text(
-    scope: window_customize_scope,
-    fs: *mut cmd_find_state,
-) -> *mut u8 {
-    unsafe { xstrdup_bytes(window_customize_scope_text_of(scope, &*fs).as_bytes()).as_ptr() }
-}
-
 unsafe fn window_customize_add_item(
     data: *mut window_customize_modedata,
 ) -> *mut window_customize_itemdata {
@@ -1973,78 +1964,6 @@ pub unsafe fn window_customize_update(wme: NonNull<window_mode_entry>) {
     }
 }
 
-pub unsafe fn window_customize_free_item_callback(item: NonNull<window_customize_itemdata>) {
-    unsafe {
-        let data: *mut window_customize_modedata = (*item.as_ptr()).data;
-
-        window_customize_free_item(item.as_ptr());
-        window_customize_destroy(data);
-    }
-}
-
-pub unsafe fn window_customize_set_option_callback(
-    c: *mut client,
-    item: NonNull<window_customize_itemdata>,
-    s: *const u8,
-    _key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let item = item.as_ptr();
-        let data: *mut window_customize_modedata = (*item).data.cast();
-
-        let oo: *mut options = (*item).oo;
-        let name = cstr_to_str((*item).name);
-
-        let array_key = cstr_to_str_((*item).array_key);
-
-        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
-            return prompt_result::PROMPT_CLOSE;
-        }
-        if item.is_null() || !window_customize_check_item(data, item, null_mut()) {
-            return prompt_result::PROMPT_CLOSE;
-        }
-        let o = options_get(&mut *oo, &name);
-        if o.is_null() {
-            return prompt_result::PROMPT_CLOSE;
-        }
-        let oe = options_table_entry(o);
-
-        if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-            // A new item has the first number that is not a key.
-            let array_key = match array_key {
-                Some(array_key) => array_key.into_owned(),
-                None => (0..i32::MAX)
-                    .find(|idx| options_array_get_index(o, *idx as u32).is_null())
-                    .unwrap_or(i32::MAX)
-                    .to_string(),
-            };
-            if let Err(err) = options_array_set(o, &array_key, Some(&cstr_to_str(s)), false) {
-                let mut err_msg = err.into_string().unwrap();
-                err_msg[0..=0].make_ascii_uppercase();
-                status_message_set!(c, -1, 1, false, false, "{err_msg}");
-            }
-        } else if let Err(err) = options_from_string(oo, oe, &name, s, false) {
-            // The text has the bytes of the value, which need not be valid UTF-8.
-            let mut err_msg = String::from_utf8_lossy(err.to_bytes()).into_owned();
-            err_msg[0..=0].make_ascii_uppercase();
-            status_message_set!(c, -1, 1, false, false, "{err_msg}");
-        }
-
-        if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS
-            && name.starts_with('@')
-        {
-            hooks_add_event(&name);
-        }
-
-        options_push_changes(&name);
-        mode_tree_build((*data).data);
-        mode_tree_draw(&mut *(*data).data);
-        (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
-
-        prompt_result::PROMPT_CLOSE
-    }
-}
-
 /// Make a copy of an item that an editor can keep after the mode has built its items again.
 unsafe fn window_customize_copy_item(
     item: *mut window_customize_itemdata,
@@ -2367,585 +2286,618 @@ fn window_customize_split_word(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..end], &rest[skip..]))
 }
 
-unsafe fn window_customize_add_option_callback(
-    c: *mut client,
-    item: NonNull<window_customize_itemdata>,
-    s: *const u8,
-    _key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let item = item.as_ptr();
-        let data: *mut window_customize_modedata = (*item).data;
+/// The prompt for a new user option or hook.
+struct AddOptionPrompt {
+    host: PromptHost,
+    item: CustomizeItem,
+}
 
-        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
+impl PromptHandler for AddOptionPrompt {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let (host, item) = (&*self.host, &self.item);
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        let (true, Some(owner)) = (host.alive(), item.owner) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if !window_customize_item_is_for(item, &host.target()) {
             return prompt_result::PROMPT_CLOSE;
         }
-        if !window_customize_check_item(data, item, null_mut()) {
-            return prompt_result::PROMPT_CLOSE;
-        }
 
-        let Some((word, value)) = window_customize_split_word(CStr::from_ptr(s.cast()).to_bytes())
-        else {
-            status_message_set!(c, -1, 1, false, false, "User option must be @name value");
+        let Some((word, value)) = window_customize_split_word(until_nul(text)) else {
+            mode_tree_message(client, b"User option must be @name value");
             return prompt_result::PROMPT_CLOSE;
         };
 
-        let mut array_key = None;
-        let mut ambiguous = 0;
-        let name = options_match(
-            &String::from_utf8_lossy(word),
-            &mut array_key,
-            &mut ambiguous,
-        );
-        let Some(name) = name.filter(|name| name.starts_with('@') && array_key.is_none()) else {
-            let what =
-                if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
-                    "hook"
-                } else {
-                    "option"
-                };
-            status_message_set!(
-                c,
-                -1,
-                1,
-                false,
-                false,
-                "User {} name must start with @",
-                what
+        let hook = item.option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS;
+        // The name is text: the bytes that are not valid UTF-8 become U+FFFD.
+        let name = options_match_name(String::from_utf8_lossy(word).as_ref())
+            .ok()
+            .filter(|(name, key)| name.starts_with(b"@") && key.is_none());
+        let Some((name, _)) = name else {
+            let what = if hook { "hook" } else { "option" };
+            mode_tree_message(
+                client,
+                format!("User {what} name must start with @").as_bytes(),
             );
             return prompt_result::PROMPT_CLOSE;
         };
 
-        options_set_string!(
-            (*item).oo,
-            &name,
-            false,
-            "{}",
-            String::from_utf8_lossy(value)
-        );
-        if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
+        let value = String::from_utf8_lossy(value);
+        options_write(owner, |set| {
+            set.set_string(&name, false, value.as_bytes());
+        });
+        if hook {
             hooks_add_event(&name);
         }
-        options_push_changes(&name);
+        options_changed(&name);
 
-        mode_tree_build((*data).data);
-        mode_tree_draw(&mut *(*data).data);
-        (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
+        host.refresh();
 
         prompt_result::PROMPT_CLOSE
     }
 }
 
-/// Ask for a new user option or hook in the options `oo`.
-unsafe fn window_customize_add_option(
-    c: *mut client,
-    data: *mut window_customize_modedata,
+/// Ask for a new user option or hook in the options of an owner.
+fn window_customize_add_option(
+    host: &Host,
+    client: Option<ClientId>,
     scope: window_customize_scope,
-    oo: *mut options,
+    owner: Option<OptionsOwner>,
     type_: window_customize_option_type,
 ) {
-    unsafe {
-        let what = if type_ == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
-            "hook"
-        } else {
-            "option"
-        };
-        let prompt = format_nul!("New user {}: ", what);
+    let what = if type_ == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS {
+        "hook"
+    } else {
+        "option"
+    };
+    let prompt = format!("New user {what}: ");
 
-        // The prompt has its own item, which frees what it holds.
-        let new_item = Box::new(window_customize_itemdata {
-            data,
-            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
-            option_type: type_,
+    // The prompt has its own item.
+    let new_item = CustomizeItem {
+        option_type: type_,
+        owner,
+        ..CustomizeItem::new(
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
             scope,
-            oo,
-            environ: null_mut(),
-            environ_flags: environ_flags::empty(),
-            name: null_mut(),
-            array_key: null_mut(),
-            table: null_mut(),
-            key: 0,
-        });
-
-        (*data).references += 1;
-        mode_tree_set_prompt(
-            (*data).data,
-            c,
-            prompt,
-            c!("@"),
-            prompt_type::PROMPT_TYPE_COMMAND,
-            prompt_flags::PROMPT_NOFORMAT,
-            window_customize_add_option_callback,
-            Some(window_customize_free_item_callback),
-            Box::into_raw(new_item),
-        );
-
-        free_(prompt);
-    }
+            Vec::new(),
+        )
+    };
+    mode_tree_set_prompt_id(
+        host.mode,
+        client,
+        prompt.as_bytes(),
+        b"@",
+        prompt_type::PROMPT_TYPE_COMMAND,
+        prompt_flags::PROMPT_NOFORMAT,
+        Rc::new(AddOptionPrompt {
+            host: host.hold(),
+            item: new_item,
+        }),
+    );
 }
 
-unsafe fn window_customize_add_environment_callback(
-    c: *mut client,
-    item: NonNull<window_customize_itemdata>,
-    s: *const u8,
-    _key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let item = item.as_ptr();
-        let data: *mut window_customize_modedata = (*item).data;
+/// The prompt for a new variable of the environment, or a variable to clear (`-NAME`).
+struct AddEnvironmentPrompt {
+    host: PromptHost,
+    item: CustomizeItem,
+}
 
-        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
+impl PromptHandler for AddEnvironmentPrompt {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let (host, item) = (&*self.host, &self.item);
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        let (true, Some(env)) = (host.alive(), item.environ) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if !window_customize_item_is_for(item, &host.target()) {
             return prompt_result::PROMPT_CLOSE;
         }
-        if !window_customize_check_item(data, item, null_mut()) {
-            return prompt_result::PROMPT_CLOSE;
-        }
 
-        let bytes = CStr::from_ptr(s.cast()).to_bytes();
-        if bytes[0] == b'-' {
+        let bytes = until_nul(text);
+        if bytes.first() == Some(&b'-') {
             if bytes.len() == 1 || bytes[1..].contains(&b'=') {
-                status_message_set!(
-                    c,
-                    -1,
-                    1,
-                    false,
-                    false,
-                    "Bad environment variable: {}",
-                    cstr_to_str(s)
-                );
+                let text = format!("Bad environment variable: {}", window_customize_text(bytes));
+                mode_tree_message(client, text.as_bytes());
                 return prompt_result::PROMPT_CLOSE;
             }
-            environ_clear((*item).environ, s.add(1));
+            window_customize_with_environ(env, |env| env.clear(&bytes[1..]));
         } else {
             let Some(eq) = bytes.iter().position(|&b| b == b'=').filter(|&eq| eq != 0) else {
-                status_message_set!(
-                    c,
-                    -1,
-                    1,
-                    false,
-                    false,
-                    "Environment variable must be NAME=value"
-                );
+                mode_tree_message(client, b"Environment variable must be NAME=value");
                 return prompt_result::PROMPT_CLOSE;
             };
 
-            let name = xstrndup(s, eq).as_ptr();
-            environ_set!(
-                (*item).environ,
-                name,
-                environ_flags::empty(),
-                "{}",
-                cstr_to_str(s.add(eq + 1))
-            );
-            free_(name);
+            // The value is text: the bytes that are not valid UTF-8 become U+FFFD.
+            let value = window_customize_text(&bytes[eq + 1..]);
+            window_customize_with_environ(env, |env| {
+                env.set(&bytes[..eq], environ_flags::empty(), value.as_bytes());
+            });
         }
 
-        mode_tree_build((*data).data);
-        mode_tree_draw(&mut *(*data).data);
-        (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
+        host.refresh();
 
         prompt_result::PROMPT_CLOSE
     }
 }
 
-/// Ask for a new environment variable in `env`.
-unsafe fn window_customize_add_environment(
-    c: *mut client,
-    data: *mut window_customize_modedata,
+/// Ask for a new environment variable in the environment of an owner.
+fn window_customize_add_environment(
+    host: &Host,
+    client: Option<ClientId>,
     scope: window_customize_scope,
-    env: *mut Environ,
+    env: EnvOwner,
 ) {
-    unsafe {
-        // The prompt has its own item, which frees what it holds.
-        let new_item = Box::new(window_customize_itemdata {
-            data,
-            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT,
-            option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
+    // The prompt has its own item.
+    let new_item = CustomizeItem {
+        environ: Some(env),
+        ..CustomizeItem::new(
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT,
             scope,
-            oo: null_mut(),
-            environ: env,
-            environ_flags: environ_flags::empty(),
-            name: null_mut(),
-            array_key: null_mut(),
-            table: null_mut(),
-            key: 0,
-        });
+            Vec::new(),
+        )
+    };
+    mode_tree_set_prompt_id(
+        host.mode,
+        client,
+        b"New environment: ",
+        b"",
+        prompt_type::PROMPT_TYPE_COMMAND,
+        prompt_flags::PROMPT_NOFORMAT,
+        Rc::new(AddEnvironmentPrompt {
+            host: host.hold(),
+            item: new_item,
+        }),
+    );
+}
 
-        (*data).references += 1;
-        mode_tree_set_prompt(
-            (*data).data,
-            c,
-            c!("New environment: "),
-            c!(""),
+/// Does the item of a prompt still belong to the target (see `window_customize_check_item`)?
+fn window_customize_item_is_for(item: &CustomizeItem, fs: &cmd_find_state) -> bool {
+    if item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT {
+        item.environ == window_customize_environ_owner(item.scope, fs)
+    } else {
+        item.owner == window_customize_get_owner(item.scope, fs)
+    }
+}
+
+/// Change the option of an item: a flag or a choice changes at once, and any other kind asks for a
+/// new value in a prompt. `global` sets the global option, and `pane` sets the option of the pane
+/// in place of the one of the window.
+fn window_customize_set_option(
+    host: &Host,
+    client: Option<ClientId>,
+    data: ItemData,
+    global: bool,
+    mut pane: bool,
+) {
+    let Some(loc) = host.item(data) else {
+        return;
+    };
+    let (item, fs) = (&loc.item, &loc.fs);
+    let (true, Some(owner)) = (loc.valid, item.owner) else {
+        return;
+    };
+    let name = &item.name;
+    let Some(oe) = options_read(&[owner], |sets| {
+        sets[0].find(name).map(options_entry::table)
+    })
+    .flatten() else {
+        return;
+    };
+
+    if oe.is_some_and(|oe| oe.scope & OPTIONS_TABLE_PANE == 0) {
+        pane = false;
+    }
+    let is_array = oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0);
+    use window_customize_scope as scope_;
+    let (scope, target) = if is_array {
+        (item.scope, owner)
+    } else {
+        let scope = if global {
+            match item.scope {
+                scope_::WINDOW_CUSTOMIZE_SESSION => scope_::WINDOW_CUSTOMIZE_GLOBAL_SESSION,
+                scope_::WINDOW_CUSTOMIZE_WINDOW | scope_::WINDOW_CUSTOMIZE_PANE => {
+                    scope_::WINDOW_CUSTOMIZE_GLOBAL_WINDOW
+                }
+                scope => scope,
+            }
+        } else {
+            match item.scope {
+                scope_::WINDOW_CUSTOMIZE_WINDOW
+                | scope_::WINDOW_CUSTOMIZE_PANE
+                | scope_::WINDOW_CUSTOMIZE_GLOBAL_WINDOW => {
+                    if pane {
+                        scope_::WINDOW_CUSTOMIZE_PANE
+                    } else {
+                        scope_::WINDOW_CUSTOMIZE_WINDOW
+                    }
+                }
+                scope_::WINDOW_CUSTOMIZE_GLOBAL_SESSION => scope_::WINDOW_CUSTOMIZE_SESSION,
+                scope => scope,
+            }
+        };
+        let target = if scope == item.scope {
+            owner
+        } else {
+            match window_customize_get_owner(scope, fs) {
+                Some(target) => target,
+                None => return,
+            }
+        };
+        (scope, target)
+    };
+
+    if let Some(oe) = oe.filter(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_FLAG) {
+        let _ = oe;
+        let Some(flag) = options_read(&[target], |sets| sets[0].number(name)) else {
+            return;
+        };
+        options_write(target, |set| set.set_number(name, i64::from(flag == 0)));
+    } else if let Some(oe) = oe.filter(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_CHOICE) {
+        let Some(choice) = options_read(&[target], |sets| sets[0].number(name)) else {
+            return;
+        };
+        let choice = if choice as usize + 1 >= oe.choices.len() {
+            0
+        } else {
+            choice + 1
+        };
+        options_write(target, |set| set.set_number(name, choice));
+    } else {
+        let text = window_customize_scope_text_of(scope, fs);
+        let space = if !text.is_empty() {
+            ", for "
+        } else if scope != scope_::WINDOW_CUSTOMIZE_SERVER {
+            ", global"
+        } else {
+            ""
+        };
+        let name_text = window_customize_text(name);
+        let prompt = if is_array {
+            match &item.array_key {
+                None => format!("({name_text}[+]{space}{text}) "),
+                Some(key) => format!("({name_text}[{key}]{space}{text}) "),
+            }
+        } else {
+            format!("({name_text}{space}{text}) ")
+        };
+        let Some(value) = options_read(&[owner], |sets| {
+            sets[0]
+                .find(name)
+                .map(|o| o.to_bytes(item.array_key.as_deref(), 0))
+        })
+        .flatten() else {
+            return;
+        };
+
+        // The prompt has its own item.
+        let new_item = CustomizeItem {
+            option_type: item.option_type,
+            owner: Some(target),
+            array_key: item.array_key.clone(),
+            ..CustomizeItem::new(
+                window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
+                scope,
+                name.clone(),
+            )
+        };
+        mode_tree_set_prompt_id(
+            host.mode,
+            client,
+            prompt.as_bytes(),
+            until_nul(&value),
             prompt_type::PROMPT_TYPE_COMMAND,
             prompt_flags::PROMPT_NOFORMAT,
-            window_customize_add_environment_callback,
-            Some(window_customize_free_item_callback),
-            Box::into_raw(new_item),
+            Rc::new(SetOptionPrompt {
+                host: host.hold(),
+                item: new_item,
+            }),
         );
     }
 }
 
-pub unsafe fn window_customize_set_option(
-    c: *mut client,
-    data: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-    global: i32,
-    mut pane: i32,
-) {
-    unsafe {
-        let array_key = cstr_to_str_((*item).array_key);
+/// The key of a new item of an array option: the first number that no item has (in the set that
+/// has the option).
+fn window_customize_new_array_key(set: &options, name: &[u8]) -> String {
+    let holder = set.holder(name);
+    (0..i32::MAX)
+        .find(|idx| !holder.is_some_and(|set| set.has_array_key(name, &idx.to_string())))
+        .unwrap_or(i32::MAX)
+        .to_string()
+}
 
-        let name_ptr = (*item).name;
-        let name = cstr_to_str((*item).name);
-        let mut space = c!("");
-        let mut fs = cmd_find_state::default();
+/// The message for an error of an option: the text of the cause, with a capital letter.
+fn window_customize_error_text(cause: &[u8]) -> Vec<u8> {
+    let mut text = String::from_utf8_lossy(cause).into_owned();
+    if let Some(first) = text.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    text.into_bytes()
+}
 
-        if item.is_null() || !window_customize_check_item(data, item, &raw mut fs) {
-            return;
-        }
-        let o = options_get(&mut *(*item).oo, &name);
-        if o.is_null() {
-            return;
-        }
-
-        let oe = options_table_entry(o);
-        if !oe.is_null() && !(*oe).scope & OPTIONS_TABLE_PANE != 0 {
-            pane = 0;
-        }
-        let scope: window_customize_scope;
-        let oo: *mut options;
-        if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-            scope = (*item).scope;
-            oo = (*item).oo;
-        } else {
-            if global != 0 {
-                match (*item).scope {
-                    window_customize_scope::WINDOW_CUSTOMIZE_KEY
-                    | window_customize_scope::WINDOW_CUSTOMIZE_SERVER
-                    | window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION
-                    | window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW
-                    | window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT
-                    | window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => {
-                        scope = (*item).scope;
-                    }
-                    window_customize_scope::WINDOW_CUSTOMIZE_SESSION => {
-                        scope = window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION;
-                    }
-                    window_customize_scope::WINDOW_CUSTOMIZE_WINDOW
-                    | window_customize_scope::WINDOW_CUSTOMIZE_PANE => {
-                        scope = window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW;
-                    }
-                }
-            } else {
-                match (*item).scope {
-                    window_customize_scope::WINDOW_CUSTOMIZE_KEY
-                    | window_customize_scope::WINDOW_CUSTOMIZE_SERVER
-                    | window_customize_scope::WINDOW_CUSTOMIZE_SESSION => scope = (*item).scope,
-                    window_customize_scope::WINDOW_CUSTOMIZE_WINDOW
-                    | window_customize_scope::WINDOW_CUSTOMIZE_PANE => {
-                        if pane != 0 {
-                            scope = window_customize_scope::WINDOW_CUSTOMIZE_PANE;
-                        } else {
-                            scope = window_customize_scope::WINDOW_CUSTOMIZE_WINDOW;
-                        }
-                    }
-                    window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION => {
-                        scope = window_customize_scope::WINDOW_CUSTOMIZE_SESSION;
-                    }
-                    window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW => {
-                        if pane != 0 {
-                            scope = window_customize_scope::WINDOW_CUSTOMIZE_PANE;
-                        } else {
-                            scope = window_customize_scope::WINDOW_CUSTOMIZE_WINDOW;
-                        }
-                    }
-                    window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT
-                    | window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => {
-                        scope = (*item).scope;
-                    }
-                }
+/// Set the option of an item to a value, or the item of an array option (a new item if the item
+/// has no key). The result is the text of the cause if the value is not right.
+fn window_customize_set_option_text(
+    item: &CustomizeItem,
+    oe: Option<&'static options_table_entry>,
+    value: &[u8],
+) -> Option<Result<(), Vec<u8>>> {
+    let owner = item.owner?;
+    let name = &item.name;
+    if oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0) {
+        // The text of an array item is text: the bytes that are not valid UTF-8 become U+FFFD.
+        let value = String::from_utf8_lossy(value);
+        options_write(owner, |set| {
+            let key = item
+                .array_key
+                .clone()
+                .unwrap_or_else(|| window_customize_new_array_key(set, name));
+            match set.holder_mut(name) {
+                Some(holder) => holder
+                    .set_array(name, Some(&key), value.as_bytes(), false)
+                    .map_err(CString::into_bytes),
+                None => Ok(()),
             }
-
-            if scope == (*item).scope {
-                oo = (*item).oo;
-            } else {
-                oo = window_customize_get_tree(scope, &raw mut fs);
-            }
-        }
-
-        if !oe.is_null() && (*oe).type_ == options_table_type::OPTIONS_TABLE_FLAG {
-            let flag: i32 = options_get_number___(&*oo, &name);
-            options_set_number(oo, &name, (flag == 0) as i64);
-        } else if !oe.is_null() && (*oe).type_ == options_table_type::OPTIONS_TABLE_CHOICE {
-            let mut choice: u32 = options_get_number___(&*oo, &name);
-            #[expect(clippy::needless_borrow, reason = "false positive")]
-            if choice as usize + 1 >= (&(*oe).choices).len() {
-                choice = 0;
-            } else {
-                choice += 1;
-            }
-            options_set_number(oo, &name, choice as i64);
-        } else {
-            let text = window_customize_scope_text(scope, &raw mut fs);
-            if *text != b'\0' {
-                space = c!(", for ");
-            } else if scope != window_customize_scope::WINDOW_CUSTOMIZE_SERVER {
-                space = c!(", global");
-            }
-            let prompt = if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-                match &array_key {
-                    None => format_nul!("({}[+]{}{}) ", name, _s(space), _s(text)),
-                    Some(array_key) => {
-                        format_nul!("({}[{}]{}{}) ", name, array_key, _s(space), _s(text))
-                    }
-                }
-            } else {
-                format_nul!("({}{}{}) ", name, _s(space), _s(text))
-            };
-            free_(text);
-
-            let value = options_to_string(o, array_key.as_deref(), 0);
-
-            // The prompt has its own item, which frees what it holds.
-            let new_item = Box::new(window_customize_itemdata {
-                data,
-                type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
-                option_type: (*item).option_type,
-                scope,
-                oo,
-                environ: null_mut(),
-                environ_flags: environ_flags::empty(),
-                name: xstrdup(name_ptr).as_ptr(),
-                array_key: if array_key.is_some() {
-                    xstrdup((*item).array_key).as_ptr()
-                } else {
-                    null_mut()
-                },
-                table: null_mut(),
-                key: 0,
-            });
-
-            (*data).references += 1;
-            mode_tree_set_prompt(
-                (*data).data,
-                c,
-                prompt,
-                value,
-                prompt_type::PROMPT_TYPE_COMMAND,
-                prompt_flags::PROMPT_NOFORMAT,
-                window_customize_set_option_callback,
-                Some(window_customize_free_item_callback),
-                Box::into_raw(new_item),
-            );
-
-            free_(prompt);
-            free_(value);
-        }
+        })
+    } else {
+        options_write(owner, |set| {
+            options_from_string_bytes(set, oe, name, Some(value), false)
+        })
     }
 }
 
-pub unsafe fn window_customize_set_array_key_callback(
-    c: *mut client,
-    item: NonNull<window_customize_itemdata>,
-    s: *const u8,
-    _key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let item = item.as_ptr();
-        let data: *mut window_customize_modedata = (*item).data;
+/// The prompt for the new value of an option, or of an item of an array option.
+struct SetOptionPrompt {
+    host: PromptHost,
+    item: CustomizeItem,
+}
 
-        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
-            return prompt_result::PROMPT_CLOSE;
-        }
-        let name = cstr_to_str((*item).name);
-        let Some(array_key) = cstr_to_str_((*item).array_key) else {
+impl PromptHandler for SetOptionPrompt {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let (host, item) = (&*self.host, &self.item);
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
             return prompt_result::PROMPT_CLOSE;
         };
-        if !window_customize_check_item(data, item, null_mut()) {
+        let (true, Some(owner)) = (host.alive(), item.owner) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if !window_customize_item_is_for(item, &host.target()) {
+            return prompt_result::PROMPT_CLOSE;
+        }
+        let name = &item.name;
+        let Some(oe) = options_read(&[owner], |sets| {
+            sets[0].find(name).map(options_entry::table)
+        })
+        .flatten() else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+
+        if let Some(Err(cause)) = window_customize_set_option_text(item, oe, text) {
+            mode_tree_message(client, &window_customize_error_text(&cause));
+        }
+
+        if item.option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS
+            && name.starts_with(b"@")
+        {
+            hooks_add_event(name);
+        }
+
+        options_changed(name);
+        host.refresh();
+
+        prompt_result::PROMPT_CLOSE
+    }
+}
+
+/// The prompt for a new key of an item of an array option.
+struct SetArrayKeyPrompt {
+    host: PromptHost,
+    item: CustomizeItem,
+}
+
+impl PromptHandler for SetArrayKeyPrompt {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let (host, item) = (&*self.host, &self.item);
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        let (true, Some(owner), Some(array_key)) = (host.alive(), item.owner, &item.array_key)
+        else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if !window_customize_item_is_for(item, &host.target()) {
             return prompt_result::PROMPT_CLOSE;
         }
 
-        let o = options_get(&mut *(*item).oo, &name);
-        if o.is_null() {
-            return prompt_result::PROMPT_CLOSE;
-        }
-        let new_key = cstr_to_str(s);
-        if !options_array_get(o, &new_key).is_null() {
-            return prompt_result::PROMPT_CLOSE;
-        }
-
-        let value = options_to_string(o, Some(&array_key), 0);
-        let result = options_array_set(o, &new_key, Some(&cstr_to_str(value)), false);
-        free_(value);
-        if let Err(err) = result {
-            let mut err_msg = err.to_string_lossy().into_owned();
-            if let Some(first) = err_msg.get_mut(0..1) {
-                first.make_ascii_uppercase();
+        let name = &item.name;
+        let new_key = window_customize_text(text);
+        let moved = options_write(owner, |set| {
+            let holder = set.holder_mut(name)?;
+            if holder.has_array_key(name, &new_key) {
+                return None;
             }
-            status_message_set!(c, -1, 1, false, false, "{err_msg}");
-            return prompt_result::PROMPT_CLOSE;
+            let value = holder.find(name)?.to_bytes(Some(array_key), 0);
+            let value = window_customize_text(&value);
+            Some(
+                holder
+                    .set_array(name, Some(&new_key), value.as_bytes(), false)
+                    .map_err(CString::into_bytes),
+            )
+        })
+        .flatten();
+        match moved {
+            None => return prompt_result::PROMPT_CLOSE,
+            Some(Err(cause)) => {
+                mode_tree_message(client, &window_customize_error_text(&cause));
+                return prompt_result::PROMPT_CLOSE;
+            }
+            Some(Ok(())) => (),
         }
 
-        _ = options_array_set(o, &array_key, None, false);
-        options_push_changes(&name);
-        mode_tree_build((*data).data);
-        mode_tree_draw(&mut *(*data).data);
-        (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
+        options_write(owner, |set| {
+            _ = options_unset_found(set, name, Some(array_key));
+        });
+        options_changed(name);
+        host.refresh();
 
         prompt_result::PROMPT_CLOSE
     }
 }
 
 /// Ask for a new key for the item of an array option.
-pub unsafe fn window_customize_set_array_key(
-    c: *mut client,
-    data: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-) {
-    unsafe {
-        if item.is_null()
-            || (*item).array_key.is_null()
-            || !window_customize_check_item(data, item, null_mut())
-        {
-            return;
-        }
+fn window_customize_set_array_key(host: &Host, client: Option<ClientId>, data: ItemData) {
+    let Some(loc) = host.item(data) else {
+        return;
+    };
+    let item = &loc.item;
+    let (true, Some(owner), Some(array_key)) = (loc.valid, item.owner, &item.array_key) else {
+        return;
+    };
 
-        let prompt = format_nul!("({}[{}]) ", _s((*item).name), _s((*item).array_key));
-
-        let new_item = Box::new(window_customize_itemdata {
-            data,
-            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
-            option_type: (*item).option_type,
-            scope: (*item).scope,
-            oo: (*item).oo,
-            environ: null_mut(),
-            environ_flags: environ_flags::empty(),
-            name: xstrdup((*item).name).as_ptr(),
-            array_key: xstrdup((*item).array_key).as_ptr(),
-            table: null_mut(),
-            key: 0,
-        });
-
-        (*data).references += 1;
-        mode_tree_set_prompt(
-            (*data).data,
-            c,
-            prompt,
-            (*item).array_key,
-            prompt_type::PROMPT_TYPE_COMMAND,
-            prompt_flags::PROMPT_NOFORMAT,
-            window_customize_set_array_key_callback,
-            Some(window_customize_free_item_callback),
-            Box::into_raw(new_item),
-        );
-
-        free_(prompt);
-    }
+    let prompt = format!("({}[{}]) ", _b(&item.name), array_key);
+    let new_item = CustomizeItem {
+        option_type: item.option_type,
+        owner: Some(owner),
+        array_key: item.array_key.clone(),
+        ..CustomizeItem::new(
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
+            item.scope,
+            item.name.clone(),
+        )
+    };
+    mode_tree_set_prompt_id(
+        host.mode,
+        client,
+        prompt.as_bytes(),
+        array_key.as_bytes(),
+        prompt_type::PROMPT_TYPE_COMMAND,
+        prompt_flags::PROMPT_NOFORMAT,
+        Rc::new(SetArrayKeyPrompt {
+            host: host.hold(),
+            item: new_item,
+        }),
+    );
 }
 
-pub unsafe fn window_customize_set_environment_callback(
-    _c: *mut client,
-    item: NonNull<window_customize_itemdata>,
-    s: *const u8,
-    _key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let item = item.as_ptr();
-        let data: *mut window_customize_modedata = (*item).data;
+/// The prompt for the new value of a variable of the environment.
+struct SetEnvironmentPrompt {
+    host: PromptHost,
+    item: CustomizeItem,
+}
 
-        if s.is_null() || (*data).dead != 0 {
+impl PromptHandler for SetEnvironmentPrompt {
+    fn input(
+        &self,
+        _client: Option<ClientId>,
+        text: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let (host, item) = (&*self.host, &self.item);
+        // An empty text is a value here.
+        let (Some(text), true, Some(env)) = (text, host.alive(), item.environ) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if !window_customize_item_is_for(item, &host.target()) {
             return prompt_result::PROMPT_CLOSE;
         }
-        if !window_customize_check_item(data, item, null_mut()) {
-            return prompt_result::PROMPT_CLOSE;
-        }
 
-        let mut flags = (*item).environ_flags;
-        let envent = environ_find((*item).environ, (*item).name);
-        if !envent.is_null() {
-            flags = (*envent).flags;
-        }
-        environ_set!((*item).environ, (*item).name, flags, "{}", _s(s));
-
-        mode_tree_build((*data).data);
-        mode_tree_draw(&mut *(*data).data);
-        (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
+        // The value is text: a value that is not valid UTF-8 is shown as `%s-invalid-utf8`.
+        let value = std::str::from_utf8(until_nul(text)).unwrap_or("%s-invalid-utf8");
+        window_customize_with_environ(env, |env| {
+            let flags = env.find(&item.name).map_or(item.environ_flags, |e| e.flags);
+            env.set(&item.name, flags, value.as_bytes());
+        });
+        host.refresh();
 
         prompt_result::PROMPT_CLOSE
     }
 }
 
-pub unsafe fn window_customize_set_environment(
-    c: *mut client,
-    data: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-    global: i32,
+fn window_customize_set_environment(
+    host: &Host,
+    client: Option<ClientId>,
+    data: ItemData,
+    global: bool,
 ) {
-    unsafe {
-        let mut fs = cmd_find_state::default();
-        let mut space = c!("");
+    let Some(loc) = host.item(data) else {
+        return;
+    };
+    let item = &loc.item;
+    let (true, Some(owner)) = (loc.valid, item.environ) else {
+        return;
+    };
+    let Some((flags, value)) = window_customize_with_environ(owner, |env| {
+        env.find(&item.name)
+            .map(|e| (e.flags, e.value().unwrap_or_default().to_vec()))
+    })
+    .flatten() else {
+        return;
+    };
 
-        if item.is_null() || !window_customize_check_item(data, item, &raw mut fs) {
-            return;
-        }
-        let envent = environ_find((*item).environ, (*item).name);
-        if envent.is_null() {
-            return;
-        }
+    let (scope, env) = if global {
+        (
+            window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
+            EnvOwner::Global,
+        )
+    } else {
+        (item.scope, owner)
+    };
 
-        let (scope, env) = if global != 0 {
-            (
-                window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
-                GLOBAL_ENVIRON,
-            )
-        } else {
-            ((*item).scope, (*item).environ)
-        };
+    let text = window_customize_scope_text_of(scope, &loc.fs);
+    let space = if !text.is_empty() {
+        ", for "
+    } else if scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT {
+        ", global"
+    } else {
+        ""
+    };
+    let prompt = format!("({}{space}{text}) ", _b(&item.name));
 
-        let text = window_customize_scope_text(scope, &raw mut fs);
-        if *text != b'\0' {
-            space = c!(", for ");
-        } else if scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT {
-            space = c!(", global");
-        }
-        let prompt = format_nul!("({}{}{}) ", _s((*item).name), _s(space), _s(text));
-        free_(text);
-
-        // The prompt has its own item, which frees what it holds.
-        let new_item = Box::new(window_customize_itemdata {
-            data,
-            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT,
-            option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
+    // The prompt has its own item.
+    let new_item = CustomizeItem {
+        environ: Some(env),
+        environ_flags: flags,
+        ..CustomizeItem::new(
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT,
             scope,
-            oo: null_mut(),
-            environ: env,
-            environ_flags: (*envent).flags,
-            name: xstrdup((*item).name).as_ptr(),
-            array_key: null_mut(),
-            table: null_mut(),
-            key: 0,
-        });
-
-        (*data).references += 1;
-        mode_tree_set_prompt(
-            (*data).data,
-            c,
-            prompt,
-            if (*envent).value().is_none() {
-                c!("")
-            } else {
-                (*envent).value_ptr()
-            },
-            prompt_type::PROMPT_TYPE_COMMAND,
-            prompt_flags::PROMPT_NOFORMAT,
-            window_customize_set_environment_callback,
-            Some(window_customize_free_item_callback),
-            Box::into_raw(new_item),
-        );
-
-        free_(prompt);
-    }
+            item.name.clone(),
+        )
+    };
+    mode_tree_set_prompt_id(
+        host.mode,
+        client,
+        prompt.as_bytes(),
+        until_nul(&value),
+        prompt_type::PROMPT_TYPE_COMMAND,
+        prompt_flags::PROMPT_NOFORMAT,
+        Rc::new(SetEnvironmentPrompt {
+            host: host.hold(),
+            item: new_item,
+        }),
+    );
 }
 
 /// The mode that a command of customize-mode works for (adapter: the data of the mode is still
@@ -2957,10 +2909,13 @@ struct Host {
     data: *mut window_customize_modedata,
 }
 
-/// An item of the last build. An item that does not belong to the target that the mode has now has
-/// no owner of options and no environment.
+/// An item of the last build, with the target that it was checked against. An item that does not
+/// belong to the target has no owner of options and no environment.
 struct Located {
     item: CustomizeItem,
+    fs: cmd_find_state,
+    /// Does the item belong to the target that the mode has now?
+    valid: bool,
 }
 
 impl Host {
@@ -3033,16 +2988,18 @@ impl Host {
         // SAFETY: as above.
         item.array_key = unsafe { cstr_to_str_(raw.array_key) }.map(Cow::into_owned);
         item.environ_flags = raw.environ_flags;
-        if raw.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT {
+        let valid = if raw.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT {
             let owner = window_customize_environ_owner(raw.scope, &fs);
             let valid = owner.map_or(null_mut(), window_customize_environ_ptr) == raw.environ;
             item.environ = owner.filter(|_| valid);
+            valid
         } else {
             let owner = window_customize_get_owner(raw.scope, &fs);
             let valid = owner.and_then(options_owner_ptr).unwrap_or(null_mut()) == raw.oo;
             item.owner = owner.filter(|_| valid);
-        }
-        Some(Located { item })
+            valid
+        };
+        Some(Located { item, fs, valid })
     }
 
     /// Build the tree again, draw it and redraw the pane.
@@ -3136,206 +3093,169 @@ fn window_customize_reset_option(loc: &Located) {
     options_write(owner, |set| options_unset_chain(set, &item.name));
 }
 
-pub unsafe fn window_customize_set_command_callback(
-    c: *mut client,
-    item: NonNull<window_customize_itemdata>,
-    s: *const u8,
-    _key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let item = item.as_ptr();
-        let data: *mut window_customize_modedata = (*item).data;
-        let mut bd: *mut key_binding = null_mut();
-        let error: *mut u8;
-
-        'fail: {
-            if s.is_null() || *s == b'\0' || (*data).dead != 0 {
-                return prompt_result::PROMPT_CLOSE;
-            }
-            if item.is_null() || window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
-                return prompt_result::PROMPT_CLOSE;
-            }
-
-            let cmdlist = match cmd_parse_from_string(&cstr_to_str(s), None) {
-                Ok(cmdlist) => cmdlist,
-                Err(pr_error) => {
-                    error = pr_error;
-                    break 'fail;
-                }
-            };
-            // The binding takes the reference of the new list and gives up the one of the old.
-            (*bd).cmdlist = Rc::from_raw(cmdlist.cast_const());
-
-            mode_tree_build((*data).data);
-            mode_tree_draw(&mut *(*data).data);
-            (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
-
-            return prompt_result::PROMPT_CLOSE;
-        }
-        // 'fail:
-        *error = (*error).to_ascii_uppercase();
-        status_message_set!(c, -1, 1, false, false, "{}", _s(error));
-        free_(error);
-        prompt_result::PROMPT_CLOSE
-    }
+/// What a prompt of a key binding changes.
+#[derive(Copy, Clone)]
+enum KeyEdit {
+    Command,
+    Note,
 }
 
-pub unsafe fn window_customize_set_note_callback(
-    _c: *mut client,
-    item: NonNull<window_customize_itemdata>,
-    s: *const u8,
-    _key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let item = item.as_ptr();
-        let data: *mut window_customize_modedata = (*item).data;
-        let mut bd = null_mut();
-
-        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
-            return prompt_result::PROMPT_CLOSE;
-        }
-        if item.is_null() || window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
-            return prompt_result::PROMPT_CLOSE;
-        }
-
-        (*bd).note = Some(CStr::from_ptr(s.cast()).to_bytes().to_vec());
-
-        mode_tree_build((*data).data);
-        mode_tree_draw(&mut *(*data).data);
-        (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
-
-        prompt_result::PROMPT_CLOSE
-    }
+/// The prompt for the new commands, or the new note, of a key binding.
+struct SetKeyPrompt {
+    host: PromptHost,
+    item: CustomizeItem,
+    edit: KeyEdit,
 }
 
-pub unsafe fn window_customize_set_key(
-    c: *mut client,
-    data: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-) {
-    unsafe {
-        let key = (*item).key;
-        let mut bd: *mut key_binding = null_mut();
-
-        if item.is_null() || window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
-            return;
-        }
-
-        let prompt: *mut u8;
-        let value: *mut u8;
-        let s = mode_tree_get_current_name((*data).data);
-        if streq_(s, "Repeat") {
-            (*bd).flags ^= KEY_BINDING_REPEAT;
-        } else if streq_(s, "Command") {
-            prompt = format_nul!("({}) ", _b(&key_string_lookup_key(key, 0)));
-            value = cmd_list_print_c(&(*bd).cmdlist, 0);
-
-            let new_item = Box::new(window_customize_itemdata {
-                data,
-                type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY,
-                option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
-                scope: (*item).scope,
-                table: xstrdup((*item).table).as_ptr(),
-                key,
-                oo: null_mut(),
-                environ: null_mut(),
-                environ_flags: environ_flags::empty(),
-                name: null_mut(),
-                array_key: null_mut(),
-            });
-
-            (*data).references += 1;
-            mode_tree_set_prompt(
-                (*data).data,
-                c,
-                prompt,
-                value,
-                prompt_type::PROMPT_TYPE_COMMAND,
-                prompt_flags::PROMPT_NOFORMAT,
-                window_customize_set_command_callback,
-                Some(window_customize_free_item_callback),
-                Box::into_raw(new_item),
-            );
-            free_(prompt);
-            free_(value);
-        } else if streq_(s, "Note") {
-            prompt = format_nul!("({}) ", _b(&key_string_lookup_key(key, 0)));
-
-            let new_item = Box::new(window_customize_itemdata {
-                data,
-                type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY,
-                option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
-                scope: (*item).scope,
-                table: xstrdup((*item).table).as_ptr(),
-                key,
-                oo: null_mut(),
-                environ: null_mut(),
-                environ_flags: environ_flags::empty(),
-                name: null_mut(),
-                array_key: null_mut(),
-            });
-
-            (*data).references += 1;
-            // A note has no NUL, so the C string is made.
-            let note = CString::new((*bd).note.clone().unwrap_or_default()).unwrap_or_default();
-            mode_tree_set_prompt(
-                (*data).data,
-                c,
-                prompt,
-                note.as_ptr().cast(),
-                prompt_type::PROMPT_TYPE_COMMAND,
-                prompt_flags::PROMPT_NOFORMAT,
-                window_customize_set_note_callback,
-                Some(window_customize_free_item_callback),
-                Box::leak(new_item),
-            );
-            free_(prompt);
-        }
-    }
-}
-
-unsafe fn window_customize_add_key_callback(
-    c: *mut client,
-    item: NonNull<window_customize_itemdata>,
-    s: *const u8,
-    _key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let item = item.as_ptr();
-        let data: *mut window_customize_modedata = (*item).data;
-
-        if s.is_null() || *s == b'\0' || (*data).dead != 0 {
+impl PromptHandler for SetKeyPrompt {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let (host, item) = (&*self.host, &self.item);
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if !host.alive() {
             return prompt_result::PROMPT_CLOSE;
         }
-
-        let Some((word, command)) =
-            window_customize_split_word(CStr::from_ptr(s.cast()).to_bytes())
-        else {
-            status_message_set!(c, -1, 1, false, false, "Key binding must be key command");
+        let Some(table) = window_customize_find_key(item) else {
             return prompt_result::PROMPT_CLOSE;
         };
 
-        let keystr = xstrndup(s, word.len()).as_ptr();
-        let key = key_string_lookup_string(cstr_bytes(keystr).unwrap_or_default());
-        if key == KEYC_NONE || key == KEYC_UNKNOWN {
-            status_message_set!(c, -1, 1, false, false, "Unknown key: {}", _s(keystr));
-            free_(keystr);
+        match self.edit {
+            KeyEdit::Command => {
+                // The text of the commands is text: bytes that are not valid UTF-8 become U+FFFD.
+                let command = window_customize_text(text);
+                match cmd_parse_bytes(command.as_bytes(), None) {
+                    Ok(cmdlist) => {
+                        key_bindings_set_command(table, item.key, cmdlist);
+                    }
+                    Err(mut cause) => {
+                        if let Some(first) = cause.first_mut() {
+                            first.make_ascii_uppercase();
+                        }
+                        mode_tree_message(client, &cause);
+                        return prompt_result::PROMPT_CLOSE;
+                    }
+                }
+            }
+            KeyEdit::Note => {
+                key_bindings_set_note(table, item.key, Some(until_nul(text).to_vec()));
+            }
+        }
+        host.refresh();
+
+        prompt_result::PROMPT_CLOSE
+    }
+}
+
+fn window_customize_set_key(host: &Host, client: Option<ClientId>, data: ItemData) {
+    let Some(loc) = host.item(data) else {
+        return;
+    };
+    let item = &loc.item;
+    let Some(table) = window_customize_find_key(item) else {
+        return;
+    };
+    let key = item.key;
+
+    let (edit, value) = match mode_tree_current_name_id(host.mode).as_deref() {
+        Some(b"Repeat") => {
+            key_bindings_toggle_repeat(table, key);
+            return;
+        }
+        Some(b"Command") => (
+            KeyEdit::Command,
+            key_table_row(table, key).map(|row| row.command),
+        ),
+        Some(b"Note") => (
+            KeyEdit::Note,
+            key_table_row(table, key).map(|row| row.note.unwrap_or_default()),
+        ),
+        _ => return,
+    };
+    let Some(value) = value else {
+        return;
+    };
+
+    let prompt = format!("({}) ", _b(&key_string_lookup_key(key, 0)));
+    let new_item = CustomizeItem {
+        table: item.table.clone(),
+        key,
+        ..CustomizeItem::new(
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY,
+            item.scope,
+            Vec::new(),
+        )
+    };
+    mode_tree_set_prompt_id(
+        host.mode,
+        client,
+        prompt.as_bytes(),
+        until_nul(&value),
+        prompt_type::PROMPT_TYPE_COMMAND,
+        prompt_flags::PROMPT_NOFORMAT,
+        Rc::new(SetKeyPrompt {
+            host: host.hold(),
+            item: new_item,
+            edit,
+        }),
+    );
+}
+
+/// The prompt for a new key binding: the key and the commands.
+struct AddKeyPrompt {
+    host: PromptHost,
+    item: CustomizeItem,
+}
+
+impl PromptHandler for AddKeyPrompt {
+    fn input(
+        &self,
+        client: Option<ClientId>,
+        text: Option<&[u8]>,
+        _key: prompt_key_result,
+    ) -> prompt_result {
+        let (host, item) = (&*self.host, &self.item);
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if !host.alive() {
             return prompt_result::PROMPT_CLOSE;
         }
-        free_(keystr);
 
-        match cmd_parse_from_string(&String::from_utf8_lossy(command), None) {
-            Err(error) => {
-                *error = (*error).to_ascii_uppercase();
-                status_message_set!(c, -1, 1, false, false, "{}", _s(error));
-                free_(error);
+        let Some((word, command)) = window_customize_split_word(until_nul(text)) else {
+            mode_tree_message(client, b"Key binding must be key command");
+            return prompt_result::PROMPT_CLOSE;
+        };
+
+        let key = key_string_lookup_string(word);
+        if key == KEYC_NONE || key == KEYC_UNKNOWN {
+            mode_tree_message(client, format!("Unknown key: {}", _b(word)).as_bytes());
+            return prompt_result::PROMPT_CLOSE;
+        }
+
+        // The text of the commands is text: bytes that are not valid UTF-8 become U+FFFD.
+        let command = String::from_utf8_lossy(command);
+        match cmd_parse_bytes(command.as_bytes(), None) {
+            Err(mut cause) => {
+                if let Some(first) = cause.first_mut() {
+                    first.make_ascii_uppercase();
+                }
+                mode_tree_message(client, &cause);
             }
             Ok(cmdlist) => {
-                key_bindings_add((*item).table, key, null_mut(), false, cmdlist);
-
-                mode_tree_build((*data).data);
-                mode_tree_draw(&mut *(*data).data);
-                (*(*data).wp).flags |= window_pane_flags::PANE_REDRAW;
+                key_bindings_bind(
+                    item.table.as_deref().unwrap_or_default(),
+                    key,
+                    None,
+                    false,
+                    Some(cmdlist),
+                );
+                host.refresh();
             }
         }
 
@@ -3343,45 +3263,31 @@ unsafe fn window_customize_add_key_callback(
     }
 }
 
-/// Ask for a new key binding in the table `table`.
-unsafe fn window_customize_add_key(
-    c: *mut client,
-    data: *mut window_customize_modedata,
-    table: *const u8,
-) {
-    unsafe {
-        let prompt = format_nul!("New key in {}: ", _s(table));
+/// Ask for a new key binding in a table.
+fn window_customize_add_key(host: &Host, client: Option<ClientId>, table: Vec<u8>) {
+    let prompt = format!("New key in {}: ", _b(&table));
 
-        // The prompt has its own item, which frees what it holds.
-        let new_item = Box::new(window_customize_itemdata {
-            data,
-            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY,
-            option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
-            scope: window_customize_scope::WINDOW_CUSTOMIZE_KEY,
-            oo: null_mut(),
-            environ: null_mut(),
-            environ_flags: environ_flags::empty(),
-            name: null_mut(),
-            array_key: null_mut(),
-            table: xstrdup(table).as_ptr(),
-            key: 0,
-        });
-
-        (*data).references += 1;
-        mode_tree_set_prompt(
-            (*data).data,
-            c,
-            prompt,
-            c!(""),
-            prompt_type::PROMPT_TYPE_COMMAND,
-            prompt_flags::PROMPT_NOFORMAT,
-            window_customize_add_key_callback,
-            Some(window_customize_free_item_callback),
-            Box::into_raw(new_item),
-        );
-
-        free_(prompt);
-    }
+    // The prompt has its own item.
+    let new_item = CustomizeItem {
+        table: Some(table),
+        ..CustomizeItem::new(
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY,
+            window_customize_scope::WINDOW_CUSTOMIZE_KEY,
+            Vec::new(),
+        )
+    };
+    mode_tree_set_prompt_id(
+        host.mode,
+        client,
+        prompt.as_bytes(),
+        b"",
+        prompt_type::PROMPT_TYPE_COMMAND,
+        prompt_flags::PROMPT_NOFORMAT,
+        Rc::new(AddKeyPrompt {
+            host: host.hold(),
+            item: new_item,
+        }),
+    );
 }
 
 fn window_customize_unset_key(host: &Host, data: ItemData, item: &CustomizeItem) {
@@ -3512,84 +3418,73 @@ fn window_customize_open_change(
 }
 
 /// Ask for a new item in the tree that is the current line, if it is a title. Return if it is.
-unsafe fn window_customize_add_current(
-    c: *mut client,
-    data: *mut window_customize_modedata,
-) -> bool {
-    unsafe {
-        let mut fs = cmd_find_state::default();
+fn window_customize_add_current(host: &Host, client: Option<ClientId>) -> bool {
+    use window_customize_option_type as kind;
+    use window_customize_scope as scope_;
 
-        // C reads the name of a line of an empty list (a null pointer); there is nothing to add.
-        let name = mode_tree_get_current_name((*data).data);
-        if name.is_null() {
-            return false;
-        }
-        let name = cstr_to_str(name);
-        if cmd_find_valid_state(&raw mut (*data).fs) {
-            cmd_find_copy_state(&raw mut fs, &raw mut (*data).fs);
-        } else {
-            cmd_find_from_pane(&raw mut fs, (*data).wp, cmd_find_flags::empty());
-        }
+    // C reads the name of a line of an empty list (a null pointer); there is nothing to add.
+    let Some(name) = mode_tree_current_name_id(host.mode) else {
+        return false;
+    };
+    // The name is text: the bytes that are not valid UTF-8 become U+FFFD.
+    let name = window_customize_text(&name);
+    let fs = host.target();
 
-        match &*name {
-            "Server Options" => window_customize_add_option(
-                c,
-                data,
-                window_customize_scope::WINDOW_CUSTOMIZE_SERVER,
-                GLOBAL_OPTIONS,
-                window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
-            ),
-            "Session Options" => window_customize_add_option(
-                c,
-                data,
-                window_customize_scope::WINDOW_CUSTOMIZE_SESSION,
-                (*fs.s_ptr()).options_ptr(),
-                window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
-            ),
-            "Window & Pane Options" => window_customize_add_option(
-                c,
-                data,
-                window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-                (*fs.wp_ptr()).options_ptr(),
-                window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
-            ),
-            "Session Hooks" => window_customize_add_option(
-                c,
-                data,
-                window_customize_scope::WINDOW_CUSTOMIZE_SESSION,
-                (*fs.s_ptr()).options_ptr(),
-                window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS,
-            ),
-            "Window & Pane Hooks" => window_customize_add_option(
-                c,
-                data,
-                window_customize_scope::WINDOW_CUSTOMIZE_PANE,
-                (*fs.wp_ptr()).options_ptr(),
-                window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS,
-            ),
-            "Global Environment" => window_customize_add_environment(
-                c,
-                data,
-                window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
-                GLOBAL_ENVIRON,
-            ),
-            "Session Environment" => window_customize_add_environment(
-                c,
-                data,
-                window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT,
-                (*fs.s_ptr()).environ,
-            ),
-            _ => {
-                let Some(table) = name.strip_prefix("Key Table - ") else {
-                    return false;
-                };
-                let table = format_nul!("{}", table);
-                window_customize_add_key(c, data, table);
-                free_(table);
+    let option = |scope, type_| {
+        window_customize_add_option(
+            host,
+            client,
+            scope,
+            window_customize_get_owner(scope, &fs),
+            type_,
+        );
+    };
+    match &*name {
+        "Server Options" => option(
+            scope_::WINDOW_CUSTOMIZE_SERVER,
+            kind::WINDOW_CUSTOMIZE_OPTIONS,
+        ),
+        "Session Options" => option(
+            scope_::WINDOW_CUSTOMIZE_SESSION,
+            kind::WINDOW_CUSTOMIZE_OPTIONS,
+        ),
+        "Window & Pane Options" => {
+            option(
+                scope_::WINDOW_CUSTOMIZE_PANE,
+                kind::WINDOW_CUSTOMIZE_OPTIONS,
+            );
+        }
+        "Session Hooks" => option(
+            scope_::WINDOW_CUSTOMIZE_SESSION,
+            kind::WINDOW_CUSTOMIZE_HOOKS,
+        ),
+        "Window & Pane Hooks" => {
+            option(scope_::WINDOW_CUSTOMIZE_PANE, kind::WINDOW_CUSTOMIZE_HOOKS);
+        }
+        "Global Environment" => window_customize_add_environment(
+            host,
+            client,
+            scope_::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
+            EnvOwner::Global,
+        ),
+        "Session Environment" => {
+            if let Some(s) = fs.s {
+                window_customize_add_environment(
+                    host,
+                    client,
+                    scope_::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT,
+                    EnvOwner::Session(s),
+                );
             }
         }
-        true
+        _ => {
+            let Some(table) = name.strip_prefix("Key Table - ") else {
+                return false;
+            };
+            window_customize_add_key(host, client, table.as_bytes().to_vec());
+        }
     }
+    true
 }
 
 pub unsafe fn window_customize_key(
@@ -3632,24 +3527,29 @@ pub unsafe fn window_customize_key(
                         || (*item).type_
                             != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
                     {
-                        window_customize_set_array_key(c, data, item);
+                        window_customize_set_array_key(
+                            &host,
+                            client,
+                            ItemData::from_ptr(item.cast()),
+                        );
                     }
                 }
                 Some(b'\r' | b's') => {
                     if item.is_null() {
-                        if window_customize_add_current(c, data) {
+                        if window_customize_add_current(&host, client) {
                             mode_tree_build((*data).data);
                         }
                     } else {
+                        let item_data = ItemData::from_ptr(item.cast());
                         match (*item).type_ {
                             window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
-                                window_customize_set_key(c, data, item);
+                                window_customize_set_key(&host, client, item_data);
                             }
                             window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
-                                window_customize_set_environment(c, data, item, 0);
+                                window_customize_set_environment(&host, client, item_data, false);
                             }
                             window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
-                                window_customize_set_option(c, data, item, 0, 1);
+                                window_customize_set_option(&host, client, item_data, false, true);
                                 options_push_changes(&cstr_to_str((*item).name));
                             }
                         }
@@ -3661,7 +3561,8 @@ pub unsafe fn window_customize_key(
                         || (*item).type_
                             != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION)
                     {
-                        window_customize_set_option(c, data, item, 0, 0);
+                        let item_data = ItemData::from_ptr(item.cast());
+                        window_customize_set_option(&host, client, item_data, false, false);
                         options_push_changes(&cstr_to_str((*item).name));
                         mode_tree_build((*data).data);
                     }
@@ -3670,12 +3571,13 @@ pub unsafe fn window_customize_key(
                     if !(item.is_null()
                         || (*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY)
                     {
+                        let item_data = ItemData::from_ptr(item.cast());
                         if (*item).type_
                             == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT
                         {
-                            window_customize_set_environment(c, data, item, 1);
+                            window_customize_set_environment(&host, client, item_data, true);
                         } else {
-                            window_customize_set_option(c, data, item, 1, 0);
+                            window_customize_set_option(&host, client, item_data, true, false);
                             options_push_changes(&cstr_to_str((*item).name));
                         }
                         mode_tree_build((*data).data);
