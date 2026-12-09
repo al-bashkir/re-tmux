@@ -2737,7 +2737,8 @@ pub fn format_cb_session_windows(ft: &format_tree) -> format_table_type {
 pub fn format_cb_socket_path(_ft: &format_tree) -> format_table_type {
     // SAFETY: SOCKET_PATH is set once at start, before the server runs any format, and then
     // it is a C string that is never freed.
-    unsafe { format!("{}", _s(SOCKET_PATH)).into() }
+    let path = unsafe { cstr_bytes(SOCKET_PATH) };
+    format_table_type::Bytes(path.unwrap_or(b"(null)").to_vec())
 }
 
 /// Callback for version.
