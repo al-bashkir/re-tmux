@@ -2224,26 +2224,6 @@ pub fn options_from_string_bytes(
     }
 }
 
-/// Set the option `name` from a C string (adapter for set-option and the customize mode; see
-/// `options_from_string_bytes`). `oe` is null for a user option, and `value` for no value.
-///
-/// # Safety
-/// `oo` points to valid options, `oe` is null or points to a table entry, and `value` is null or a
-/// C string.
-pub unsafe fn options_from_string(
-    oo: *mut options,
-    oe: *const options_table_entry,
-    name: &str,
-    value: *const u8,
-    append: bool,
-) -> Result<(), CString> {
-    // SAFETY: as the caller says.
-    let result = unsafe {
-        options_from_string_bytes(&mut *oo, oe.as_ref(), name, cstr_bytes(value), append)
-    };
-    result.map_err(|text| CString::new(text).unwrap_or_default())
-}
-
 pub unsafe fn options_push_changes(name: impl ByteName) {
     let __func__ = c!("options_push_changes");
     let bytes = name.byte_name();

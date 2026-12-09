@@ -747,12 +747,6 @@ pub fn cmd_list_print(cmdlist: &cmd_list, flags: c_int) -> Vec<u8> {
     cmdlist.print(flags)
 }
 
-/// The text of the list as a C string for the caller to free (adapter for the mode that keeps C
-/// strings).
-pub fn cmd_list_print_c(cmdlist: &cmd_list, flags: c_int) -> *mut u8 {
-    xstrdup_bytes(&cmdlist.print(flags)).as_ptr()
-}
-
 /// Copy a list, and put the arguments of the command in the strings of its commands.
 pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8) -> cmd_list {
     let mut group: u32 = cmdlist.group;

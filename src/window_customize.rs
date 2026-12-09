@@ -217,9 +217,8 @@ pub struct window_customize_modedata {
     references: i32,
 
     data: *mut mode_tree_data,
-    /// The editor that is open for an item, with the data for its callback.
-    editor: *mut spawn_editor_state,
-    edit: *mut window_customize_editdata,
+    /// The editor that is open for an item.
+    editor: Option<ModeEditor>,
     format: *mut u8,
     hide_global: bool,
     hide_default: bool,
@@ -230,13 +229,6 @@ pub struct window_customize_modedata {
 
     fs: cmd_find_state,
     change: window_customize_change,
-}
-
-pub struct window_customize_editdata {
-    wp_id: u32,
-    edit_type: window_customize_edit_type,
-    item: *mut window_customize_itemdata,
-    editor: *mut spawn_editor_state,
 }
 
 /// A tag for what has no entry of the options table: a hash of what it is, with bit 62 set (the
@@ -295,26 +287,7 @@ fn window_customize_get_tag(
     }
 }
 
-unsafe fn window_customize_get_tree(
-    scope: window_customize_scope,
-    fs: *mut cmd_find_state,
-) -> *mut options {
-    unsafe {
-        match scope {
-            window_customize_scope::WINDOW_CUSTOMIZE_KEY
-            | window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT
-            | window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => null_mut(),
-            window_customize_scope::WINDOW_CUSTOMIZE_SERVER => GLOBAL_OPTIONS,
-            window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION => GLOBAL_S_OPTIONS,
-            window_customize_scope::WINDOW_CUSTOMIZE_SESSION => (*(*fs).s_ptr()).options_ptr(),
-            window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW => GLOBAL_W_OPTIONS,
-            window_customize_scope::WINDOW_CUSTOMIZE_WINDOW => (*(*fs).w_ptr()).options_ptr(),
-            window_customize_scope::WINDOW_CUSTOMIZE_PANE => (*(*fs).wp_ptr()).options_ptr(),
-        }
-    }
-}
-
-/// The owner of the options that a scope has for a target (the owner of `window_customize_get_tree`).
+/// The owner of the options that a scope has for a target.
 fn window_customize_get_owner(
     scope: window_customize_scope,
     fs: &cmd_find_state,
@@ -348,71 +321,6 @@ fn window_customize_levels(
             Some((scope, owner))
         })
         .collect()
-}
-
-unsafe fn window_customize_get_environment(
-    scope: window_customize_scope,
-    fs: *mut cmd_find_state,
-) -> *mut Environ {
-    unsafe {
-        match scope {
-            window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT => GLOBAL_ENVIRON,
-            window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT => {
-                (*(*fs).s_ptr()).environ
-            }
-            _ => null_mut(),
-        }
-    }
-}
-
-unsafe fn window_customize_check_item(
-    data: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-    mut fsp: *mut cmd_find_state,
-) -> bool {
-    unsafe {
-        let mut fs = cmd_find_state::default();
-
-        if fsp.is_null() {
-            fsp = &raw mut fs;
-        }
-
-        if cmd_find_valid_state(&raw mut (*data).fs) {
-            cmd_find_copy_state(fsp, &raw mut (*data).fs);
-        } else {
-            cmd_find_from_pane(fsp, (*data).wp, cmd_find_flags::empty());
-        }
-        if (*item).type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT {
-            return (*item).environ == window_customize_get_environment((*item).scope, fsp);
-        }
-
-        (*item).oo == window_customize_get_tree((*item).scope, fsp)
-    }
-}
-
-unsafe fn window_customize_get_key(
-    item: *const window_customize_itemdata,
-    ktp: *mut *mut key_table,
-    bdp: *mut *mut key_binding,
-) -> i32 {
-    unsafe {
-        let Some(kt) = NonNull::new(key_bindings_get_table((*item).table, false)) else {
-            return 0;
-        };
-
-        let Some(bd) = NonNull::new(key_bindings_get(key_table_id_of(kt.as_ptr()), (*item).key))
-        else {
-            return 0;
-        };
-
-        if !ktp.is_null() {
-            *ktp = kt.as_ptr();
-        }
-        if !bdp.is_null() {
-            *bdp = bd.as_ptr();
-        }
-        1
-    }
 }
 
 /// The text that says which pane, session or window a scope is for ("" for a global scope).
@@ -1937,11 +1845,12 @@ pub unsafe fn window_customize_free(wme: NonNull<window_mode_entry>) {
 
         (*data).dead = 1;
         // The editor goes on in its pane, but nobody wants the text any more.
-        if !(*data).editor.is_null() {
-            spawn_cancel_editor((*data).editor);
-            window_customize_finish_edit((*data).edit);
+        if let Some(editor) = (*data).editor.take() {
+            editor.cancel();
         }
         mode_tree_free((*data).data);
+        // A closure of the mode that runs later finds no data.
+        (*wme.as_ptr()).data = null_mut();
         window_customize_destroy(data);
     }
 }
@@ -1958,315 +1867,229 @@ pub unsafe fn window_customize_update(wme: NonNull<window_mode_entry>) {
     unsafe {
         let data: *mut window_customize_modedata = (*wme.as_ptr()).data.cast();
 
-        spawn_editor_draw_waiting((*data).wp, (*data).editor);
+        Host::new(data).draw_waiting();
     }
 }
 
-/// Make a copy of an item that an editor can keep after the mode has built its items again.
-unsafe fn window_customize_copy_item(
-    item: *mut window_customize_itemdata,
-) -> *mut window_customize_itemdata {
-    unsafe {
-        let copy = |p: *mut u8| {
-            if p.is_null() {
-                null_mut()
-            } else {
-                xstrdup(p).as_ptr()
-            }
-        };
-
-        Box::into_raw(Box::new(window_customize_itemdata {
-            data: (*item).data,
-            type_: (*item).type_,
-            option_type: (*item).option_type,
-            scope: (*item).scope,
-            table: copy((*item).table),
-            key: (*item).key,
-            oo: (*item).oo,
-            environ: (*item).environ,
-            environ_flags: (*item).environ_flags,
-            name: copy((*item).name),
-            array_key: copy((*item).array_key),
-        }))
+/// Return if the value of the option of an item can be edited as text. The editor looks the option
+/// up by the text of its name.
+fn window_customize_option_editable(item: &CustomizeItem, fs: &cmd_find_state) -> bool {
+    if item.type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
+        || !window_customize_item_is_for(item, fs)
+    {
+        return false;
     }
-}
+    let Some(owner) = item.owner else {
+        return false;
+    };
 
-unsafe fn window_customize_finish_edit(ed: *mut window_customize_editdata) {
-    unsafe {
-        window_customize_free_item((*ed).item);
-        drop(Box::from_raw(ed));
-    }
-}
-
-/// Set an option, or an item of an array option, to a value from the editor.
-unsafe fn window_customize_set_option_value(
-    item: *mut window_customize_itemdata,
-    s: *const u8,
-) -> Result<(), ()> {
-    unsafe {
-        let oo = (*item).oo;
-        let name = cstr_to_str((*item).name);
-
-        let o = options_get(&mut *oo, &name);
-        if o.is_null() {
-            return Err(());
-        }
-        let oe = options_table_entry(o);
-
-        if !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-            let array_key = match cstr_to_str_((*item).array_key) {
-                Some(array_key) => array_key.into_owned(),
-                // A new item has the first number that is not a key.
-                None => (0..i32::MAX)
-                    .find(|idx| options_array_get_index(o, *idx as u32).is_null())
-                    .unwrap_or(i32::MAX)
-                    .to_string(),
-            };
-            options_array_set(o, &array_key, Some(&cstr_to_str(s)), false).map_err(|_| ())?;
-        } else {
-            options_from_string(oo, oe, &name, s, false).map_err(|_| ())?;
-        }
-        if (*item).option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS
-            && name.starts_with('@')
-        {
-            hooks_add_event(&name);
-        }
-
-        options_push_changes(&name);
-        Ok(())
-    }
-}
-
-/// Return if the value of the option of an item can be edited as text.
-unsafe fn window_customize_option_editable(
-    data: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-) -> bool {
-    unsafe {
-        if (*item).type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
-            || !window_customize_check_item(data, item, null_mut())
-        {
-            return false;
-        }
-
-        let o = options_get(&mut *(*item).oo, &cstr_to_str((*item).name));
-        if o.is_null() {
-            return false;
-        }
-        let oe = options_table_entry(o);
-        if oe.is_null() {
-            return true;
-        }
+    let name = window_customize_text(&item.name).into_bytes();
+    let Some(oe) = options_read(&[owner], |sets| {
+        sets[0].find(&name).map(options_entry::table)
+    })
+    .flatten() else {
+        return false;
+    };
+    oe.is_none_or(|oe| {
         !matches!(
-            (*oe).type_,
+            oe.type_,
             options_table_type::OPTIONS_TABLE_FLAG | options_table_type::OPTIONS_TABLE_CHOICE
         )
-    }
+    })
 }
 
-/// Set the command of a key binding to a value from the editor.
-unsafe fn window_customize_set_command_value(
-    item: *mut window_customize_itemdata,
-    s: *const u8,
-) -> Result<(), ()> {
-    unsafe {
-        let mut bd: *mut key_binding = null_mut();
+/// Set an option, or an item of an array option, to a value from the editor. The result is an error
+/// if the option is not there or the value is not right.
+fn window_customize_set_option_value(item: &CustomizeItem, value: &[u8]) -> Result<(), ()> {
+    let owner = item.owner.ok_or(())?;
+    let name = window_customize_text(&item.name).into_bytes();
+    let oe = options_read(&[owner], |sets| {
+        sets[0].find(&name).map(options_entry::table)
+    })
+    .flatten()
+    .ok_or(())?;
 
-        if window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
-            return Err(());
-        }
-
-        match cmd_parse_from_string(&cstr_to_str(s), None) {
-            Err(error) => {
-                free_(error);
-                Err(())
-            }
-            Ok(cmdlist) => {
-                // The binding takes the reference of the new list and gives up the one of the old.
-                (*bd).cmdlist = Rc::from_raw(cmdlist.cast_const());
-                Ok(())
-            }
-        }
+    window_customize_set_option_text(item, &name, oe, value)
+        .ok_or(())?
+        .map_err(|_| ())?;
+    if item.option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS
+        && name.starts_with(b"@")
+    {
+        hooks_add_event(&name);
     }
+
+    options_changed(&name);
+    Ok(())
+}
+
+/// Set the command of a key binding to a value from the editor. The text of the commands is text:
+/// the bytes that are not valid UTF-8 become U+FFFD.
+fn window_customize_set_command_value(item: &CustomizeItem, value: &[u8]) -> Result<(), ()> {
+    let table = window_customize_find_key(item).ok_or(())?;
+    let cmdlist = cmd_parse_bytes(window_customize_text(value).as_bytes(), None).map_err(|_| ())?;
+    key_bindings_set_command(table, item.key, cmdlist);
+    Ok(())
 }
 
 /// Set the note of a key binding to a value from the editor.
-unsafe fn window_customize_set_note_value(
-    item: *mut window_customize_itemdata,
-    s: *const u8,
-) -> Result<(), ()> {
-    unsafe {
-        let mut bd: *mut key_binding = null_mut();
-
-        if window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
-            return Err(());
-        }
-
-        (*bd).note = (*s != b'\0').then(|| CStr::from_ptr(s.cast()).to_bytes().to_vec());
-        Ok(())
-    }
+fn window_customize_set_note_value(item: &CustomizeItem, value: &[u8]) -> Result<(), ()> {
+    let table = window_customize_find_key(item).ok_or(())?;
+    key_bindings_set_note(table, item.key, (!value.is_empty()).then(|| value.to_vec()));
+    Ok(())
 }
 
-/// Set an environment variable to a value from the editor.
-unsafe fn window_customize_set_environment_value(
-    item: *mut window_customize_itemdata,
-    s: *const u8,
+/// Set an environment variable to a value from the editor. The value is text: a value that is not
+/// valid UTF-8 is shown as `%s-invalid-utf8`.
+fn window_customize_set_environment_value(item: &CustomizeItem, value: &[u8]) {
+    let Some(env) = item.environ else {
+        return;
+    };
+    let value = std::str::from_utf8(value).unwrap_or("%s-invalid-utf8");
+    window_customize_with_environ(env, |env| {
+        let flags = env.find(&item.name).map_or(item.environ_flags, |e| e.flags);
+        env.set(&item.name, flags, value.as_bytes());
+    });
+}
+
+/// The editor has ended: set the value of the item that was edited, if it is still there. `text` is
+/// the new text, or none if the editor failed.
+fn window_customize_edit_done(
+    mode: ModeId,
+    edit_type: window_customize_edit_type,
+    item: CustomizeItem,
+    text: Option<Vec<u8>>,
 ) {
-    unsafe {
-        let mut flags = (*item).environ_flags;
-        let envent = environ_find((*item).environ, (*item).name);
-        if !envent.is_null() {
-            flags = (*envent).flags;
-        }
-        environ_set!((*item).environ, (*item).name, flags, "{}", _s(s));
+    // The mode does not wait for this editor any more, if it is the first mode of its pane.
+    let Some(host) = window_customize_host(mode).filter(|host| {
+        host.pane()
+            .is_some_and(|pane| window_pane_mode_first_id(pane) == Some(mode))
+    }) else {
+        return;
+    };
+    host.set_editor(None);
+
+    // An editor that failed, or an empty file, changes nothing.
+    let Some(mut text) = text.filter(|text| !text.is_empty()) else {
+        return;
+    };
+    if text.last() == Some(&b'\n') {
+        text.pop();
     }
-}
+    // The value is a C string: a NUL in the text ends it.
+    let value = until_nul(&text);
+    let fs = host.target();
 
-/// The editor has exited: set the value of the item that was edited, if it is still there.
-unsafe fn window_customize_edit_close_cb(buf: *mut u8, mut len: usize, arg: *mut c_void) {
-    unsafe {
-        let ed = arg as *mut window_customize_editdata;
-        let item = (*ed).item;
-        let mut data: *mut window_customize_modedata = null_mut();
-
-        // The mode does not wait for this editor any more.
-        let wp = window_pane_find_by_id((*ed).wp_id);
-        if !wp.is_null() {
-            let wme = window_pane_mode_first_of(wp, &raw const WINDOW_CUSTOMIZE_MODE);
-            if !wme.is_null() {
-                data = (*wme).data.cast();
-                if (*data).editor == (*ed).editor {
-                    (*data).editor = null_mut();
-                    (*data).edit = null_mut();
-                }
+    let set = match edit_type {
+        window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_OPTION => {
+            !window_customize_option_editable(&item, &fs)
+                || window_customize_set_option_value(&item, value).is_ok()
+        }
+        window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_COMMAND => {
+            window_customize_set_command_value(&item, value).is_ok()
+        }
+        window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_NOTE => {
+            window_customize_set_note_value(&item, value).is_ok()
+        }
+        window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_ENVIRONMENT => {
+            window_customize_item_is_for(&item, &fs) && {
+                window_customize_set_environment_value(&item, value);
+                true
             }
         }
-
-        if buf.is_null() || len == 0 || data.is_null() || (*data).dead != 0 {
-            free_(buf);
-            window_customize_finish_edit(ed);
-            return;
-        }
-        if *buf.add(len - 1) == b'\n' {
-            len -= 1;
-        }
-        // The value is a C string: a NUL in the text ends it.
-        let value = xmalloc(len + 1).as_ptr().cast::<u8>();
-        std::ptr::copy_nonoverlapping(buf, value, len);
-        *value.add(len) = b'\0';
-        free_(buf);
-
-        'out: {
-            match (*ed).edit_type {
-                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_OPTION => {
-                    if window_customize_option_editable(data, item)
-                        && window_customize_set_option_value(item, value).is_err()
-                    {
-                        break 'out;
-                    }
-                }
-                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_COMMAND => {
-                    if window_customize_set_command_value(item, value).is_err() {
-                        break 'out;
-                    }
-                }
-                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_NOTE => {
-                    if window_customize_set_note_value(item, value).is_err() {
-                        break 'out;
-                    }
-                }
-                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_ENVIRONMENT => {
-                    if !window_customize_check_item(data, item, null_mut()) {
-                        break 'out;
-                    }
-                    window_customize_set_environment_value(item, value);
-                }
-            }
-
-            mode_tree_build((*data).data);
-            mode_tree_draw(&mut *(*data).data);
-            (*wp).flags |= window_pane_flags::PANE_REDRAW;
-        }
-        free_(value);
-        window_customize_finish_edit(ed);
+    };
+    if set {
+        host.refresh();
     }
 }
 
 /// Open the value of an item in the editor.
-unsafe fn window_customize_start_edit(
-    data: *mut window_customize_modedata,
-    item: *mut window_customize_itemdata,
-    c: *mut client,
-) {
-    unsafe {
-        let mut bd: *mut key_binding = null_mut();
-
-        if !(*data).editor.is_null() || item.is_null() {
-            return;
-        }
-
-        let value: *mut u8;
-        let edit_type;
-        match (*item).type_ {
-            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
-                if !window_customize_option_editable(data, item) {
-                    return;
-                }
-                let o = options_get(&mut *(*item).oo, &cstr_to_str((*item).name));
-                if o.is_null() {
-                    return;
-                }
-                value = options_to_string(o, cstr_to_str_((*item).array_key).as_deref(), 0);
-                edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_OPTION;
-            }
-            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
-                let name = mode_tree_get_current_name((*data).data);
-                if window_customize_get_key(item, null_mut(), &raw mut bd) == 0 {
-                    return;
-                }
-                if streq_(name, "Command") {
-                    value = cmd_list_print_c(&(*bd).cmdlist, 0);
-                    edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_COMMAND;
-                } else if streq_(name, "Note") {
-                    value = xstrdup_bytes((*bd).note.as_deref().unwrap_or_default()).as_ptr();
-                    edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_NOTE;
-                } else {
-                    return;
-                }
-            }
-            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
-                if !window_customize_check_item(data, item, null_mut()) {
-                    return;
-                }
-                let envent = environ_find((*item).environ, (*item).name);
-                if envent.is_null() || (*envent).value().is_none() {
-                    return;
-                }
-                value = xstrdup((*envent).value_ptr()).as_ptr();
-                edit_type = window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_ENVIRONMENT;
-            }
-        }
-
-        let ed = Box::into_raw(Box::new(window_customize_editdata {
-            wp_id: (*(*data).wp).id,
-            edit_type,
-            item: window_customize_copy_item(item),
-            editor: null_mut(),
-        }));
-
-        let mut buf = CStr::from_ptr(value.cast()).to_bytes();
-        if buf.is_empty() {
-            buf = b"\n";
-        }
-        (*ed).editor = spawn_editor(c, buf, Some(window_customize_edit_close_cb), ed.cast());
-        free_(value);
-        if (*ed).editor.is_null() {
-            window_customize_finish_edit(ed);
-        } else {
-            (*data).editor = (*ed).editor;
-            (*data).edit = ed;
-        }
+fn window_customize_start_edit(host: &Host, data: ItemData, client: Option<ClientId>) {
+    if host.editing() {
+        return;
     }
+    let Some(loc) = host.item(data) else {
+        return;
+    };
+    let item = &loc.item;
+
+    let (edit_type, value) = match item.type_ {
+        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
+            if !window_customize_option_editable(item, &loc.fs) {
+                return;
+            }
+            let name = window_customize_text(&item.name).into_bytes();
+            let Some(value) = item
+                .owner
+                .and_then(|owner| {
+                    options_read(&[owner], |sets| {
+                        sets[0]
+                            .find(&name)
+                            .map(|o| o.to_bytes(item.array_key.as_deref(), 0))
+                    })
+                })
+                .flatten()
+            else {
+                return;
+            };
+            (
+                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_OPTION,
+                value,
+            )
+        }
+        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
+            let name = mode_tree_current_name_id(host.mode);
+            let Some(table) = window_customize_find_key(item) else {
+                return;
+            };
+            let (edit_type, value) = match name.as_deref() {
+                Some(b"Command") => (
+                    window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_COMMAND,
+                    key_table_row(table, item.key).map(|row| row.command),
+                ),
+                Some(b"Note") => (
+                    window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_KEY_NOTE,
+                    key_table_row(table, item.key).map(|row| row.note.unwrap_or_default()),
+                ),
+                _ => return,
+            };
+            let Some(value) = value else {
+                return;
+            };
+            (edit_type, value)
+        }
+        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
+            if !window_customize_item_is_for(item, &loc.fs) {
+                return;
+            }
+            let Some(value) = item
+                .environ
+                .and_then(|env| {
+                    window_customize_with_environ(env, |env| {
+                        env.find(&item.name)
+                            .and_then(|e| e.value().map(<[u8]>::to_vec))
+                    })
+                })
+                .flatten()
+            else {
+                return;
+            };
+            (
+                window_customize_edit_type::WINDOW_CUSTOMIZE_EDIT_ENVIRONMENT,
+                value,
+            )
+        }
+    };
+
+    let mode = host.mode;
+    let mut buf = until_nul(&value);
+    if buf.is_empty() {
+        buf = b"\n";
+    }
+    let item = loc.item;
+    let editor = ModeEditor::start(client, buf, move |text| {
+        window_customize_edit_done(mode, edit_type, item, text);
+    });
+    host.set_editor(editor);
 }
 
 /// Split the answer of an add prompt into the first word and what follows the blanks after it.
@@ -2462,7 +2285,7 @@ fn window_customize_add_environment(
     );
 }
 
-/// Does the item of a prompt still belong to the target (see `window_customize_check_item`)?
+/// Does the item of a prompt or an editor still belong to the target that the mode has now?
 fn window_customize_item_is_for(item: &CustomizeItem, fs: &cmd_find_state) -> bool {
     if item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT {
         item.environ == window_customize_environ_owner(item.scope, fs)
@@ -2630,11 +2453,11 @@ fn window_customize_error_text(cause: &[u8]) -> Vec<u8> {
 /// has no key). The result is the text of the cause if the value is not right.
 fn window_customize_set_option_text(
     item: &CustomizeItem,
+    name: &[u8],
     oe: Option<&'static options_table_entry>,
     value: &[u8],
 ) -> Option<Result<(), Vec<u8>>> {
     let owner = item.owner?;
-    let name = &item.name;
     if oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0) {
         // The text of an array item is text: the bytes that are not valid UTF-8 become U+FFFD.
         let value = String::from_utf8_lossy(value);
@@ -2688,7 +2511,7 @@ impl PromptHandler for SetOptionPrompt {
             return prompt_result::PROMPT_CLOSE;
         };
 
-        if let Some(Err(cause)) = window_customize_set_option_text(item, oe, text) {
+        if let Some(Err(cause)) = window_customize_set_option_text(item, name, oe, text) {
             mode_tree_message(client, &window_customize_error_text(&cause));
         }
 
@@ -2961,6 +2784,27 @@ impl Host {
         unsafe { (*self.data).change = change }
     }
 
+    /// Is an editor open for an item?
+    fn editing(&self) -> bool {
+        // SAFETY: see `data`.
+        unsafe { (*self.data).editor.is_some() }
+    }
+
+    /// Keep the editor that is open (none for none).
+    fn set_editor(&self, editor: Option<ModeEditor>) {
+        // SAFETY: see `data`. The old editor is dropped here, and its drop calls no mode code.
+        unsafe { (*self.data).editor = editor }
+    }
+
+    /// While an editor is open, say so in the middle of the screen of the pane.
+    fn draw_waiting(&self) {
+        // SAFETY: see `data`. The editor is copied: the drawing is server code.
+        let editor = unsafe { (*self.data).editor.clone() };
+        if let (Some(editor), Some(pane)) = (editor, self.pane()) {
+            editor.draw_waiting(pane);
+        }
+    }
+
     /// The data of the current line, or none for a line that is a title (it has no item).
     fn current(&self) -> Option<ItemData> {
         mode_tree_current_item(self.mode).filter(|data| !data.to_ptr().is_null())
@@ -3015,6 +2859,15 @@ impl Host {
         unsafe { (*self.data).references += 1 };
         PromptHost(*self)
     }
+}
+
+/// The host of a mode by its ID, or none if the mode is gone (adapter for a closure of the mode,
+/// which keeps the ID: the data of the mode is still raw).
+fn window_customize_host(mode: ModeId) -> Option<Host> {
+    let data = with_state(|st| st.modes.with(mode, |wme| wme.data))?;
+    // SAFETY: the mode is in the table and has not been freed: its free function clears the
+    // pointer before it gives up the data.
+    NonNull::new(data).map(|data| unsafe { Host::new(data.as_ptr().cast()) })
 }
 
 /// A host that a prompt keeps. It holds a reference of the data of the mode, which the drop of the
@@ -3504,7 +3357,7 @@ pub unsafe fn window_customize_key(
 
         'out: {
             // While an editor is open, only the keys that end the mode are used.
-            if !(*data).editor.is_null() {
+            if host.editing() {
                 finished =
                     (key == b'q' as u64 || key == b'\x1b' as u64 || key == b'\x03' as u64) as i32;
                 break 'out;
@@ -3519,7 +3372,9 @@ pub unsafe fn window_customize_key(
             }
 
             match u8::try_from(key).ok() {
-                Some(b'e') => window_customize_start_edit(data, item, c),
+                Some(b'e') => {
+                    window_customize_start_edit(&host, ItemData::from_ptr(item.cast()), client);
+                }
                 Some(b'a') => {
                     if !(item.is_null()
                         || (*item).type_
@@ -3657,7 +3512,7 @@ pub unsafe fn window_customize_key(
             window_pane_reset_mode(wp);
         } else {
             mode_tree_draw(&mut *(*data).data);
-            spawn_editor_draw_waiting(wp, (*data).editor);
+            host.draw_waiting();
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
     }
