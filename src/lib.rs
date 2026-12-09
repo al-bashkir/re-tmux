@@ -1847,7 +1847,7 @@ struct winlink {
     session_id: Option<SessionId>,
     session: *mut session,
     /// The pointer of the window that `window_ref` holds, or null while there is none (a mirror
-    /// for the old readers: only `winlink_set_window` and `winlink_swap_windows` write it).
+    /// for the old readers: only `winlink_set_window` and `winlink_swap_windows_id` write it).
     window: *mut window,
     /// The reference to the window. `winlink_remove` takes it out before the winlink leaves the
     /// index of its session, as C removes the reference there: the last reference destroys the
