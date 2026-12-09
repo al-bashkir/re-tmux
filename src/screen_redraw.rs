@@ -2001,6 +2001,41 @@ pub unsafe fn redraw_screen(c: *mut client) {
     }
 }
 
+/// The ranges of a line of a pane that no pane in front of it covers (adapter for the caller that
+/// has the pointer of the pane). A null pane has no pane in front of it.
+///
+/// # Safety
+/// `base_wp` is null, or points to a live or closed pane.
+pub unsafe fn window_visible_ranges(
+    base_wp: *mut window_pane,
+    px: u32,
+    py: u32,
+    width: u32,
+    r: Option<&visible_ranges>,
+) -> visible_ranges {
+    if base_wp.is_null() {
+        return r.cloned().unwrap_or_else(|| visible_ranges {
+            ranges: vec![visible_range { px, nx: width }],
+        });
+    }
+    // This runs for each line of output of a pane, so the common case has no lookup: a pane that
+    // is the top pane of its window has no pane in front of it.
+    // SAFETY: the caller gives a valid pane, and its window is valid.
+    let (id, size, is_top) = unsafe {
+        let (id, w) = (pane_id_of(base_wp), (*base_wp).window);
+        if w.is_null() {
+            (id, (0, 0), false)
+        } else {
+            let top = (*w).z_index.first().is_some_and(|item| item.id == id);
+            (id, ((*w).sx, (*w).sy), top)
+        }
+    };
+    if is_top {
+        return window_visible_start(size, px, py, width, r);
+    }
+    window_visible_ranges_id(id, px, py, width, r)
+}
+
 /// Draw a single pane.
 pub unsafe fn redraw_pane(c: *mut client, wp: *mut window_pane) {
     unsafe {

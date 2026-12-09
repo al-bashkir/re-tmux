@@ -2348,7 +2348,7 @@ unsafe fn server_client_prompt_cursor(
         *cy = (py - oy) as u32;
 
         // The cursor must not be under a floating pane (the ranges are in window positions).
-        let r = window_visible_ranges(wp, px as u32, py as u32, 1, None);
+        let r = window_visible_ranges_id(pane_id_of(wp), px as u32, py as u32, 1, None);
         if window_position_is_visible(Some(&r), px as u32) {
             if status_at_line(c) == 0 {
                 *cy += status_line_size(c);
@@ -2466,7 +2466,8 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
 
                     // The cursor must not be under a floating pane. The ranges are in window
                     // positions (differences.md).
-                    let r = window_visible_ranges(wp, wcx as u32, wcy as u32, 1, None);
+                    let r =
+                        window_visible_ranges_id(pane_id_of(wp), wcx as u32, wcy as u32, 1, None);
                     if !window_position_is_visible(Some(&r), wcx as u32) {
                         cursor = 0;
                     }

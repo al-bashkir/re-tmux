@@ -4793,13 +4793,14 @@ pub unsafe fn window_z_panes(w: *mut window) -> PaneWalk {
 }
 
 /// The panes of a window in z order, the bottom pane first, read from the list of the window with
-/// no table lookup (adapter for the loop of `window_visible_ranges`, which runs for each cell of
-/// output). The walk reads the list again at each step, by position.
+/// no table lookup. The walk reads the list again at each step, by position. No code uses it
+/// now except the test of the lists.
 ///
 /// # Safety
 /// `w` points to a live or closed window while the walk runs, and the body of the loop changes no
 /// list of panes of `w` (the walk does not have the next pane before the body runs, as
 /// `window_z_panes` does).
+#[cfg(test)]
 pub unsafe fn window_z_panes_bottom_up(
     w: *const window,
 ) -> impl Iterator<Item = NonNull<window_pane>> {
