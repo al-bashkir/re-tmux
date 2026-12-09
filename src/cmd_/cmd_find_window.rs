@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -31,8 +31,11 @@ pub static CMD_FIND_WINDOW_ENTRY: cmd_entry = cmd_entry {
 
 fn cmd_find_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
-    let mut target = cmdq_get_target_id(item);
-    let Some(wp) = target.wp.map(pane_ptr).filter(|wp| !wp.is_null()) else {
+    let target = cmdq_get_target_id(item);
+    let Some(wp) = target
+        .wp
+        .filter(|&wp| with_state(|st| st.panes.find(wp).is_some()))
+    else {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
     // The match string goes into the filter with its bytes as they are.
@@ -92,19 +95,15 @@ fn cmd_find_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
     new_args.set(b'f', Some(args_value::string(&filter)), 0);
 
-    // SAFETY: `wp` is the pointer of a live pane that the table gave just now. The item pointer is
-    // null or the pointer of an item in the table, and the mode copies the state and reads the
-    // arguments in its `init` (it keeps neither), so both locals live long enough.
-    unsafe {
-        window_pane_set_mode(
-            wp,
-            null_mut(),
-            &raw const WINDOW_TREE_MODE,
-            cmdq_item_ptr(item),
-            &raw mut target,
-            &raw mut new_args,
-        );
-    }
+    // The mode copies the state and reads the arguments in its `init` (it keeps neither).
+    window_pane_set_mode_id(
+        wp,
+        None,
+        &WINDOW_TREE_MODE,
+        Some(item),
+        Some(&target),
+        Some(&new_args),
+    );
 
     cmd_retval::CMD_RETURN_NORMAL
 }

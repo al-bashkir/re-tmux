@@ -142,6 +142,20 @@ pub static WINDOW_CLIENT_MODE: window_mode = window_mode {
 static WINDOW_CLIENT_ORDER_SEQ: [sort_order; 4] =
     [SORT_NAME, SORT_SIZE, SORT_CREATION, SORT_ACTIVITY];
 
+/// The number of clients that are attached to a session and can show a mode (the clients that
+/// `choose-client` lists).
+pub fn window_client_how_many() -> u32 {
+    all_client_ids()
+        .filter(|&c| {
+            with_state(|st| {
+                st.clients.with(c, |c| {
+                    !c.session.is_null() && !c.flags.intersects(CLIENT_UNATTACHEDFLAGS)
+                })
+            }) == Some(true)
+        })
+        .count() as u32
+}
+
 #[repr(C)]
 pub struct window_client_itemdata {
     c: *mut client,

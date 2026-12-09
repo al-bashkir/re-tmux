@@ -147,20 +147,10 @@ fn cmd_run_shell_print(data: &RunShell, msg: &[u8]) {
     }
 
     if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE {
-        // SAFETY: `wp_ptr` is the pointer of a pane entry, which lives until the pane is freed,
-        // and the mode is a static.
-        unsafe {
-            window_pane_set_mode(
-                wp_ptr,
-                null_mut(),
-                &raw const WINDOW_VIEW_MODE,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            );
-        }
+        window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None);
     }
-    // SAFETY: as above. The view mode is the first mode of the pane now.
+    // SAFETY: `wp_ptr` is the pointer of a pane entry, which lives until the pane is freed. The
+    // view mode is the first mode of the pane now.
     unsafe { window_copy_add_bytes(wp_ptr, msg) };
 }
 

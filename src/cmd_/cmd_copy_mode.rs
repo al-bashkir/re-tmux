@@ -83,41 +83,19 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let c_ptr = c.map_or(null_mut(), client_ptr_any);
 
     if std::ptr::eq(self_.entry, &CMD_CLOCK_MODE_ENTRY) {
-        // SAFETY: `wp_ptr` is the pointer of a live pane that the table gave just now. The item
-        // pointer is the one of the item that runs, and the mode does not keep it.
-        unsafe {
-            window_pane_set_mode(
-                wp_ptr,
-                null_mut(),
-                &raw const WINDOW_CLOCK_MODE,
-                cmdq_item_ptr(item),
-                null_mut(),
-                null_mut(),
-            );
-        }
+        window_pane_set_mode_id(wp, None, &WINDOW_CLOCK_MODE, Some(item), None, None);
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
-    let swp = if args.has(b's') {
-        source.wp.map_or(null_mut(), pane_ptr_any)
-    } else {
-        wp_ptr
-    };
+    let swp = if args.has(b's') { source.wp } else { Some(wp) };
     let line_numbers = event.is_none_or(|event| !KEYC_IS_MOUSE(event.key));
-    // SAFETY: the pane pointers are the ones that the table gave just now, and the pointers of
-    // the item and of the arguments (which only the mode reads) live for this call. The mode
-    // functions that follow take the pane and the client pointers and the local copy of the mouse
-    // event, and use them for the call only.
+    // The mode reads the arguments in its `init` and keeps none of them.
+    let set = window_pane_set_mode_id(wp, swp, &WINDOW_COPY_MODE, Some(item), None, Some(args));
+    // SAFETY: the pane pointers are the ones that the table gave just now. The mode functions that
+    // follow take the pane and the client pointers and the local copy of the mouse event, and use
+    // them for the call only.
     unsafe {
-        if window_pane_set_mode(
-            wp_ptr,
-            swp,
-            &raw const WINDOW_COPY_MODE,
-            cmdq_item_ptr(item),
-            null_mut(),
-            std::ptr::from_ref(args).cast_mut(),
-        ) == 0
-        {
+        if set == 0 {
             window_copy_set_line_numbers(wp_ptr, line_numbers);
             if args.has(b'M') {
                 window_copy_start_drag(c_ptr, &raw mut m);

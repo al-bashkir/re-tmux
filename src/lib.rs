@@ -265,7 +265,7 @@ use crate::{
     window_::*,
     window_border::*,
     window_buffer::WINDOW_BUFFER_MODE,
-    window_client::WINDOW_CLIENT_MODE,
+    window_client::{WINDOW_CLIENT_MODE, window_client_how_many},
     window_clock::{WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
     window_copy::{window_copy_add, *},
     window_customize::WINDOW_CUSTOMIZE_MODE,

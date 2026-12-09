@@ -12,7 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -115,7 +115,7 @@ fn cmd_choose_tree_args_parse(_args: &args, _idx: u32) -> args_parse_type {
 
 fn cmd_choose_tree_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
-    let mut target = cmdq_get_target_id(item);
+    let target = cmdq_get_target_id(item);
     let Some(wp) = target.wp else {
         return cmd_retval::CMD_RETURN_ERROR;
     };
@@ -129,36 +129,23 @@ fn cmd_choose_tree_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         if paste_is_empty() {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        &raw const WINDOW_BUFFER_MODE
+        &WINDOW_BUFFER_MODE
     } else if std::ptr::eq(entry, &CMD_CHOOSE_CLIENT_ENTRY) {
-        // SAFETY: the function reads the clients in the table and changes nothing.
-        if unsafe { server_client_how_many() } == 0 {
+        if window_client_how_many() == 0 {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        &raw const WINDOW_CLIENT_MODE
+        &WINDOW_CLIENT_MODE
     } else if std::ptr::eq(entry, &CMD_CUSTOMIZE_MODE_ENTRY) {
-        &raw const WINDOW_CUSTOMIZE_MODE
+        &WINDOW_CUSTOMIZE_MODE
     } else if std::ptr::eq(entry, &CMD_SWITCH_MODE_ENTRY) {
-        &raw const WINDOW_SWITCH_MODE
+        &WINDOW_SWITCH_MODE
     } else if std::ptr::eq(entry, &CMD_DISPLAY_PANES_ENTRY) {
-        &raw const WINDOW_PANES_MODE
+        &WINDOW_PANES_MODE
     } else {
-        &raw const WINDOW_TREE_MODE
+        &WINDOW_TREE_MODE
     };
 
-    // SAFETY: `wp` is the pointer of a live pane that the table gave just now. `mode` is a mode
-    // static. The item pointer is the one of the item that runs, and the state is a local copy.
-    // The arguments live for this call, and the mode copies the state and reads the arguments in
-    // its `init` (it keeps neither).
-    unsafe {
-        window_pane_set_mode(
-            pane_ptr_any(wp),
-            null_mut(),
-            mode,
-            cmdq_item_ptr(item),
-            &raw mut target,
-            std::ptr::from_ref(args).cast_mut(),
-        );
-    }
+    // The mode copies the state and reads the arguments in its `init` (it keeps neither).
+    window_pane_set_mode_id(wp, None, mode, Some(item), Some(&target), Some(args));
     cmd_retval::CMD_RETURN_NORMAL
 }
