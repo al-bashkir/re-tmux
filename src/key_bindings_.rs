@@ -309,13 +309,6 @@ pub fn key_bindings_get(table: KeyTableId, key: key_code) -> *mut key_binding {
     key_bindings_with(table, false, |b| b.get_mut(&key).map(|bd| &raw mut **bd))
 }
 
-/// The default binding of a key in a table, or null (see `key_bindings_get`). The tests read the
-/// defaults with it.
-#[cfg(test)]
-pub fn key_bindings_get_default(table: KeyTableId, key: key_code) -> *mut key_binding {
-    key_bindings_with(table, true, |b| b.get_mut(&key).map(|bd| &raw mut **bd))
-}
-
 /// What list-keys shows of a key binding, copied out of the table.
 pub struct KeyBindingInfo {
     pub key: key_code,
@@ -1258,7 +1251,7 @@ mod tests {
         assert_eq!(unsafe { (*first).key }, 97);
         let second = key_bindings_get(table, 98);
         assert!(key_bindings_get(table, 100).is_null());
-        assert!(key_bindings_get_default(table, 97).is_null());
+        assert!(key_binding_default_state(table, 97).is_some_and(|(has_default, _)| !has_default));
 
         // Other bindings come and go, and the pointers of the ones that stay do not change.
         for key in 100..160 {
@@ -1358,7 +1351,7 @@ mod tests {
             2,
             "the default has a reference"
         );
-        assert!(!key_bindings_get_default(table, 97).is_null());
+        assert!(key_binding_default_state(table, 97).is_some_and(|(has_default, _)| has_default));
 
         // Change both (the list of the old binding is freed), then reset.
         bind_with(c"x", 97, None, false);
@@ -1382,7 +1375,7 @@ mod tests {
         );
         // A binding with a default stays in the table after a reset, and so does the default.
         assert_eq!(keys(table), [97, 98]);
-        assert!(!key_bindings_get_default(table, 98).is_null());
+        assert!(key_binding_default_state(table, 98).is_some_and(|(has_default, _)| has_default));
     }
 
     #[test]
