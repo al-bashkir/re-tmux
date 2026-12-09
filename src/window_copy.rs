@@ -5595,128 +5595,488 @@ fn window_copy_search_regex(sgd: &grid, cis: bool) -> Option<Regex> {
     Regex::new(CStr::from_bytes_until_nul(&sbuf).ok()?, cflags)
 }
 
-// Search for text stored in sgd starting from position fx,fy up to endline. If
-// found, jump to it. If cis then ignore case. The direction is 0 for searching
-// up, down otherwise. If wrap then go to begin/end of grid and try again if
-// not found.
-pub unsafe fn window_copy_search_jump(
-    wme: *mut window_mode_entry,
-    gd: *mut grid,
-    sgd: *mut grid,
+/// What a search looks for and how: the text in the cells of `sgd`, and the rules.
+#[derive(Copy, Clone)]
+struct SearchFor<'a> {
+    /// The cells of the search string.
+    sgd: &'a grid,
+    /// Ignore the case.
+    cis: bool,
+    /// Search down (up if false).
+    down: bool,
+    /// The search string is a regular expression.
+    regex: bool,
+}
+
+// Search for text stored in sgd starting from position fx,fy up to endline. It gives the position
+// of the match (the column, and the line of the grid) if there is one. If wrap then go to
+// begin/end of grid and try again if not found. A regular expression that is not valid finds
+// nothing.
+fn window_copy_search_find(
+    gd: &grid,
+    what: SearchFor,
     mut fx: u32,
     fy: u32,
     endline: u32,
-    cis: i32,
-    wrap: i32,
-    direction: i32,
-    regex: i32,
-) -> bool {
-    unsafe {
-        let mut px = 0;
-        let mut sx;
-        let mut found = false;
-        let mut reg = None;
+    wrap: bool,
+) -> Option<(u32, u32)> {
+    let sgd = what.sgd;
+    let reg = if what.regex {
+        Some(window_copy_search_regex(sgd, what.cis)?)
+    } else {
+        None
+    };
 
-        if regex != 0 {
-            let Some(compiled) = window_copy_search_regex(&*sgd, cis != 0) else {
-                return false;
-            };
-            reg = Some(compiled);
-        }
+    let mut px = 0;
+    let mut found = false;
+    let mut i = 0;
+    if what.down {
+        for i_ in fy..=endline {
+            i = i_;
 
-        let mut i = 0;
-        if direction != 0 {
-            for i_ in fy..=endline {
-                i = i_;
-
-                if let Some(reg) = &reg {
-                    let at = window_copy_search_lr_regex(&*gd, i, fx, (*gd).sx, reg);
-                    found = at.is_some();
-                    px = at.map_or(px, |(x, _)| x);
-                } else {
-                    let at = window_copy_search_lr(&*gd, &*sgd, i, fx, (*gd).sx, cis != 0);
-                    found = at.is_some();
-                    px = at.unwrap_or(px);
-                }
-                if found {
-                    break;
-                }
-                fx = 0;
+            if let Some(reg) = &reg {
+                let at = window_copy_search_lr_regex(gd, i, fx, gd.sx, reg);
+                found = at.is_some();
+                px = at.map_or(px, |(x, _)| x);
+            } else {
+                let at = window_copy_search_lr(gd, sgd, i, fx, gd.sx, what.cis);
+                found = at.is_some();
+                px = at.unwrap_or(px);
             }
-        } else {
-            i = fy + 1;
-            while endline < i {
-                if let Some(reg) = &reg {
-                    let at = window_copy_search_rl_regex(&*gd, i - 1, 0, fx + 1, reg);
-                    found = at.is_some();
-                    (px, sx) = at.unwrap_or((0, 0));
-                    if found {
-                        window_copy_search_back_overlap(&*gd, reg, &mut px, sx, &mut i, endline);
-                    }
-                } else {
-                    let at = window_copy_search_rl(&*gd, &*sgd, i - 1, 0, fx + 1, cis != 0);
-                    found = at.is_some();
-                    px = at.unwrap_or(px);
-                }
+            if found {
+                break;
+            }
+            fx = 0;
+        }
+    } else {
+        i = fy + 1;
+        while endline < i {
+            if let Some(reg) = &reg {
+                let at = window_copy_search_rl_regex(gd, i - 1, 0, fx + 1, reg);
+                found = at.is_some();
+                let (x, sx) = at.unwrap_or((0, 0));
+                px = x;
                 if found {
-                    i -= 1;
-                    break;
+                    window_copy_search_back_overlap(gd, reg, &mut px, sx, &mut i, endline);
                 }
-                fx = (*gd).sx - 1;
+            } else {
+                let at = window_copy_search_rl(gd, sgd, i - 1, 0, fx + 1, what.cis);
+                found = at.is_some();
+                px = at.unwrap_or(px);
+            }
+            if found {
                 i -= 1;
+                break;
             }
+            fx = gd.sx - 1;
+            i -= 1;
         }
-        if found {
-            window_copy_scroll_to(wme, px, i, true);
-            return true;
-        }
-        if wrap != 0 {
-            return window_copy_search_jump(
-                wme,
-                gd,
-                sgd,
-                if direction != 0 { 0 } else { (*gd).sx - 1 },
-                if direction != 0 {
-                    0
-                } else {
-                    (*gd).hsize + (*gd).sy - 1
-                },
-                fy,
-                cis,
-                0,
-                direction,
-                regex,
-            );
-        }
-        false
     }
+    if found {
+        return Some((px, i));
+    }
+    if wrap {
+        let (wx, wy) = if what.down {
+            (0, 0)
+        } else {
+            (gd.sx - 1, gd.hsize + gd.sy - 1)
+        };
+        return window_copy_search_find(gd, what, wx, wy, fy, false);
+    }
+    None
 }
 
-pub unsafe fn window_copy_move_after_search_mark(
-    data: *mut window_copy_mode_data,
-    fx: *mut u32,
-    fy: *mut u32,
-    wrapflag: i32,
-) {
-    unsafe {
-        let s = (*data).backing;
+// Search for text stored in sgd starting from position fx,fy up to endline. If found, jump to it.
+// If wrap then go to begin/end of grid and try again if not found.
+fn window_copy_search_jump(
+    wme: *mut window_mode_entry,
+    what: SearchFor,
+    fx: u32,
+    fy: u32,
+    endline: u32,
+    wrap: bool,
+) -> bool {
+    // SAFETY: the entry is a copy mode entry that is alive (the callers hold it), so its data and
+    // its backing screen are valid. The grid is borrowed for the search only; the jump comes after.
+    let found = unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        window_copy_search_find(&*screen_grid((*data).backing), what, fx, fy, endline, wrap)
+    };
+    let Some((px, py)) = found else {
+        return false;
+    };
+    // SAFETY: as above.
+    unsafe { window_copy_scroll_to(wme, px, py, true) };
+    true
+}
 
-        if let Ok(start) = window_copy_search_mark_at(data, *fx, *fy)
-            && (*data).mark_at(start as usize) != 0
+/// How a run of the search marks ended.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum MarksEnd {
+    /// The regular expression is not valid: there are no marks.
+    BadRegex,
+    /// The search took more than `WINDOW_COPY_SEARCH_TIMEOUT`: the marks are cleared.
+    Timeout,
+    /// The marks are set.
+    Done,
+}
+
+impl window_copy_mode_data {
+    /// The index in the marks of a position of the backing grid; none if the line is not on the
+    /// screen of the mode (the marks are of the lines on the screen).
+    fn search_mark_at(&self, gd: &grid, px: u32, py: u32) -> Option<u32> {
+        if py < gd.hsize - self.oy {
+            return None;
+        }
+        if py > gd.hsize - self.oy + gd.sy - 1 {
+            return None;
+        }
+        Some(((py - (gd.hsize - self.oy)) * gd.sx) + px)
+    }
+
+    /// Go right, after the match that has the mark of the cell at fx,fy (nothing moves if the
+    /// cell has no mark). The move stops at the end of the grid, or goes to the start of it with
+    /// `wrapflag`.
+    fn move_after_search_mark(&self, gd: &grid, fx: &mut u32, fy: &mut u32, wrapflag: bool) {
+        if let Some(start) = self.search_mark_at(gd, *fx, *fy)
+            && self.mark_at(start as usize) != 0
         {
-            while let Ok(at) = window_copy_search_mark_at(data, *fx, *fy) {
-                if (*data).mark_at(at as usize) != (*data).mark_at(start as usize) {
+            while let Some(at) = self.search_mark_at(gd, *fx, *fy) {
+                if self.mark_at(at as usize) != self.mark_at(start as usize) {
                     break;
                 }
                 // Stop if not wrapping and at the end of the grid.
-                if wrapflag == 0
-                    && *fx == screen_size_x(s) - 1
-                    && *fy == screen_hsize(s) + screen_size_y(s) - 1
-                {
+                if !wrapflag && *fx == gd.sx - 1 && *fy == gd.hsize + gd.sy - 1 {
                     break;
                 }
 
-                window_copy_move_right(&*screen_grid(s), &mut *fx, &mut *fy, wrapflag != 0);
+                window_copy_move_right(gd, fx, fy, wrapflag);
+            }
+        }
+    }
+
+    /// The first and the last line of the lines on the screen (the first one is the line where
+    /// the wrapped line that the screen starts in starts; the last one is after the screen).
+    fn visible_lines(&self, gd: &grid) -> (u32, u32) {
+        let mut start = gd.hsize - self.oy;
+
+        while start > 0 {
+            let gl = grid_peek_line(gd, start - 1);
+            if gl.is_none_or(|gl| !gl.flags.intersects(grid_line_flag::WRAPPED)) {
+                break;
+            }
+            start -= 1;
+        }
+        (start, gd.hsize - self.oy + gd.sy)
+    }
+
+    /// Mark the cells of a match at px,py that is `width` wide (a regular expression has the
+    /// width of the cells, otherwise a tab takes the cells that it covers). It gives the width of
+    /// the match on the screen (the cells it covers, to the end of the marks).
+    fn mark_match(&mut self, gd: &grid, px: u32, py: u32, mut width: u32, regex: bool) -> u32 {
+        let (sx, sy) = (gd.sx, gd.sy);
+        let mut w = width;
+
+        if let Some(b) = self.search_mark_at(gd, px, py) {
+            width = window_copy_clip_width(width, b, sx, sy);
+            w = width;
+            let mut i = b;
+            while i < b + w {
+                if !regex {
+                    let gc = grid_get_cell(gd, px + (i - b), py);
+                    if gc.flags.intersects(grid_flag::TAB) {
+                        w += u32::from(gc.data.width).saturating_sub(1);
+                    }
+                    w = window_copy_clip_width(w, b, sx, sy);
+                }
+                if self.mark_at(i as usize) == 0 {
+                    self.set_mark(i as usize, self.searchgen);
+                }
+                i += 1;
+            }
+            if self.searchgen == u8::MAX {
+                self.searchgen = 1;
+            } else {
+                self.searchgen += 1;
+            }
+        }
+
+        w
+    }
+
+    /// Forget the marks and the count of the search.
+    fn clear_marks(&mut self) {
+        self.searchcount = -1;
+        self.searchmore = 0;
+
+        self.searchmark = None;
+    }
+
+    /// Mark the matches of the search (`what`) on the screen (`visible_only`) or in the whole
+    /// grid, and count them. A search of the whole grid that takes more than
+    /// `WINDOW_COPY_SEARCH_ALL_TIMEOUT` goes on with the screen only; one that takes more than
+    /// `WINDOW_COPY_SEARCH_TIMEOUT` stops, and sets `timeout`. `now` gives the time in
+    /// milliseconds.
+    fn search_marks(
+        &mut self,
+        gd: &grid,
+        what: SearchFor,
+        visible_only: bool,
+        now: &mut dyn FnMut() -> u64,
+    ) -> MarksEnd {
+        let mut nfound: u32 = 0;
+        let mut stopped = false;
+
+        let reg = if what.regex {
+            let Some(compiled) = window_copy_search_regex(what.sgd, what.cis) else {
+                self.searchmark = None;
+                return MarksEnd::BadRegex;
+            };
+            Some(compiled)
+        } else {
+            None
+        };
+        let tstart = now();
+
+        let (mut start, mut end);
+        let mut stop = 0;
+        if visible_only {
+            (start, end) = self.visible_lines(gd);
+        } else {
+            start = 0;
+            end = gd.hsize + gd.sy;
+            stop = now() + WINDOW_COPY_SEARCH_ALL_TIMEOUT;
+        }
+
+        loop {
+            self.searchmark = Some(vec![0; gd.sx as usize * gd.sy as usize]);
+            self.searchgen = 1;
+
+            for py in start..end {
+                let mut px = 0;
+                loop {
+                    let width;
+                    if let Some(reg) = &reg {
+                        let Some((x, mut w)) = window_copy_search_lr_regex(gd, py, px, gd.sx, reg)
+                        else {
+                            break;
+                        };
+                        px = x;
+                        // A tab at the end of the match is part of it.
+                        let gc = grid_get_cell(gd, px.wrapping_add(w).wrapping_sub(1), py);
+                        if gc.data.width > 2 {
+                            w += u32::from(gc.data.width) - 1;
+                        }
+                        width = w;
+                    } else {
+                        let Some(at) = window_copy_search_lr(gd, what.sgd, py, px, gd.sx, what.cis)
+                        else {
+                            break;
+                        };
+                        px = at;
+                        width = what.sgd.sx;
+                    }
+                    nfound += 1;
+
+                    px += self.mark_match(gd, px, py, width, what.regex);
+                }
+
+                let t = now();
+                if t - tstart > WINDOW_COPY_SEARCH_TIMEOUT {
+                    self.timeout = 1;
+                    break;
+                }
+                if stop != 0 && t > stop {
+                    stopped = true;
+                    break;
+                }
+            }
+            if self.timeout != 0 {
+                self.clear_marks();
+                return MarksEnd::Timeout;
+            }
+
+            if stopped && stop != 0 {
+                // Try again but just the visible context.
+                (start, end) = self.visible_lines(gd);
+                stop = 0;
+                continue;
+            }
+
+            if !visible_only {
+                if stopped {
+                    self.searchcount = match nfound {
+                        1001.. => 1000,
+                        101.. => 100,
+                        11.. => 10,
+                        _ => -1,
+                    };
+                    self.searchmore = 1;
+                } else {
+                    self.searchcount = nfound as i32;
+                    self.searchmore = 0;
+                }
+            }
+
+            return MarksEnd::Done;
+        }
+    }
+
+    /// The first and the last cell (an index in the marks) of the match that has the mark of the
+    /// cell `at`.
+    fn match_start_end(&self, gd: &grid, at: u32) -> (u32, u32) {
+        let last = (gd.sy * gd.sx) - 1;
+        let mark = self.mark_at(at as usize);
+
+        let (mut start, mut end) = (at, at);
+        while start != 0 && self.mark_at(start as usize) == mark {
+            start -= 1;
+        }
+        if self.mark_at(start as usize) != mark {
+            start += 1;
+        }
+        while end != last && self.mark_at(end as usize) == mark {
+            end += 1;
+        }
+        if self.mark_at(end as usize) != mark {
+            end -= 1;
+        }
+        (start, end)
+    }
+
+    /// The text of the match that the cursor is on, or just after: none if there are no marks, or
+    /// no match there.
+    fn match_at_cursor(&self, gd: &grid) -> Option<Vec<u8>> {
+        self.searchmark.as_ref()?;
+
+        let cy = gd.hsize - self.oy + self.cy;
+
+        let mut at = self.search_mark_at(gd, self.cx, cy)?;
+
+        if self.mark_at(at as usize) == 0
+            && (at == 0
+                || ({
+                    at -= 1;
+                    self.mark_at(at as usize) == 0
+                }))
+        {
+            return None;
+        } // Allow one position after the match.
+        let (start, end) = self.match_start_end(gd, at);
+
+        let mut buf: Vec<u8> = Vec::new();
+        // Cells will not be set in the marked array unless they are valid text and wrapping will
+        // be taken care of, so we can just copy.
+        for at in start..=end {
+            let py = at / gd.sx;
+            let px = at - (py * gd.sx);
+
+            let gc = grid_get_cell(gd, px, gd.hsize + py - self.oy);
+            if gc.flags.intersects(grid_flag::TAB) {
+                buf.push(b'\t');
+            } else if gc.flags.intersects(grid_flag::PADDING) {
+                // nothing to do
+            } else {
+                buf.extend(gc.data.initialized_slice());
+            }
+        }
+        Some(buf)
+    }
+}
+
+/// A screen with the cells of the text of a search: one line, as wide as the text. None if the
+/// text takes no cell.
+fn window_copy_search_screen(text: &[u8]) -> Option<screen> {
+    let width = screen_write_strlen!("{}", _b(text)) as u32;
+    if width == 0 {
+        return None;
+    }
+    let mut ss = screen_new(width, 1, 0);
+    ScreenWriter::start(&mut ss).puts(&GRID_DEFAULT_CELL, &_b(text).to_string());
+    Some(ss)
+}
+
+fn window_copy_clip_width(width: u32, b: u32, sx: u32, sy: u32) -> u32 {
+    if b + width > sx * sy {
+        (sx * sy) - b
+    } else {
+        width
+    }
+}
+
+impl window_copy_mode_data {
+    /// Where a search starts, and its last line: (column, line, last line). `vi` is true with
+    /// mode-keys vi.
+    fn search_start(&self, gd: &grid, down: bool, vi: bool, wrapflag: bool) -> (u32, u32, u32) {
+        let mut fx = self.cx;
+        let mut fy = gd.hsize - self.oy + self.cy;
+
+        let endline = if down {
+            // Behave according to mode-keys. If it is emacs, search forward leaves the cursor
+            // after the match. If it is vi, the cursor remains at the beginning of the match,
+            // regardless of direction, which means that we need to start the next search after
+            // the term the cursor is currently on when searching forward.
+            if vi {
+                if self.searchmark.is_some() {
+                    self.move_after_search_mark(gd, &mut fx, &mut fy, wrapflag);
+                } else {
+                    // When there are no search marks, start the search after the current cursor
+                    // position.
+                    window_copy_move_right(gd, &mut fx, &mut fy, wrapflag);
+                }
+            }
+            gd.hsize + gd.sy - 1
+        } else {
+            window_copy_move_left(gd, &mut fx, &mut fy, wrapflag);
+            0
+        };
+        (fx, fy, endline)
+    }
+
+    /// When searching forward, if the cursor is not at the beginning of the mark, search again:
+    /// where the search starts then (none if the cursor is at the beginning).
+    fn search_again_from(&self, gd: &grid, wrapflag: bool) -> Option<(u32, u32)> {
+        let mut fx = self.cx;
+        let mut fy = gd.hsize - self.oy + self.cy;
+
+        let at = self.search_mark_at(gd, fx, fy)?;
+        if at > 0
+            && self.searchmark.is_some()
+            && self.mark_at(at as usize) == self.mark_at(at as usize - 1)
+        {
+            self.move_after_search_mark(gd, &mut fx, &mut fy, wrapflag);
+            return Some((fx, fy));
+        }
+        None
+    }
+
+    /// Place the cursor after a search found a match (the cursor is on it): with emacs keys the
+    /// search down puts it just after the mark; the search up puts it at the beginning of the
+    /// mark.
+    fn search_place_cursor(&mut self, gd: &grid, down: bool, emacs: bool, wrapflag: bool) {
+        let mut fx = self.cx;
+        let mut fy = gd.hsize - self.oy + self.cy;
+
+        if down {
+            // When in Emacs mode, position the cursor just after the mark.
+            if emacs {
+                self.move_after_search_mark(gd, &mut fx, &mut fy, wrapflag);
+                self.cx = fx;
+                self.cy = fy + self.oy - gd.hsize;
+            }
+        } else if let Some(start) = self.search_mark_at(gd, fx, fy) {
+            // When searching backward, position the cursor at the beginning of the mark.
+            while let Some(at) = self.search_mark_at(gd, fx, fy)
+                && self.searchmark.is_some()
+                && self.mark_at(at as usize) == self.mark_at(start as usize)
+            {
+                self.cx = fx;
+                self.cy = fy + self.oy - gd.hsize;
+                if at == 0 {
+                    break;
+                }
+
+                window_copy_move_left(gd, &mut fx, &mut fy, false);
             }
         }
     }
@@ -5733,14 +6093,13 @@ pub unsafe fn window_copy_search(
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = (*data).backing;
-        let mut ss: screen = zeroed();
-        let mut ctx: screen_write_ctx = zeroed();
-        let gd: *mut grid = screen_grid(s);
-        let str: *const u8 = (*data).searchstr_ptr();
-        let visible_only: i32;
+        let gd: &grid = &*screen_grid((*data).backing);
+        let text: Vec<u8> = (*data)
+            .searchstr
+            .as_deref()
+            .map_or_default(|s| s.to_bytes().to_vec());
 
-        if regex != 0 && *str.add(libc::strcspn(str, c!("^$*+()?[].\\"))) == b'\0' {
+        if regex != 0 && !text.iter().any(|c| b"^$*+()?[].\\".contains(c)) {
             regex = 0;
         }
 
@@ -5750,132 +6109,48 @@ pub unsafe fn window_copy_search(
             return false;
         }
 
+        let visible_only;
         if (*data).searchall != 0 || (*wp).searchstr_ptr().is_null() || (*wp).searchregex != regex {
-            visible_only = 0;
+            visible_only = false;
             (*data).searchall = 0;
         } else {
-            visible_only = (libc::strcmp((*wp).searchstr_ptr(), str) == 0) as i32;
+            visible_only = CStr::from_ptr((*wp).searchstr_ptr().cast()).to_bytes() == text;
         }
-        if visible_only == 0 && (*data).searchmark.is_some() {
-            window_copy_clear_marks(wme);
+        if !visible_only && (*data).searchmark.is_some() {
+            (*data).clear_marks();
         }
-        (*wp).set_searchstr(CStr::from_ptr(str.cast()).to_bytes());
+        (*wp).set_searchstr(&text);
         (*wp).searchregex = regex;
 
-        let mut fx = (*data).cx;
-        let mut fy = screen_hsize((*data).backing) - (*data).oy + (*data).cy;
-
-        let ssx = screen_write_strlen!("{}", _s(str)) as u32;
-        if ssx == 0 {
+        let Some(mut ss) = window_copy_search_screen(&text) else {
             return false;
-        }
-        screen_init(&raw mut ss, ssx, 1, 0);
-        screen_write_start(&raw mut ctx, &raw mut ss);
-        screen_write_nputs!(
-            &raw mut ctx,
-            -1,
-            &raw const GRID_DEFAULT_CELL,
-            "{}",
-            _s(str),
-        );
-        screen_write_stop(&raw mut ctx);
+        };
 
-        let wrapflag = options_get_number_((*(*wp).window).options_ptr(), "wrap-search") as i32;
-        let cis = window_copy_is_lowercase(CStr::from_ptr(str.cast()).to_bytes()) as i32;
-
+        let wrapflag = options_get_number_((*(*wp).window).options_ptr(), "wrap-search") != 0;
+        let cis = window_copy_is_lowercase(&text);
         let keys = modekey::try_from(
             options_get_number_((*(*wp).window).options_ptr(), "mode-keys") as i32,
         );
+        let down = direction != 0;
 
-        let endline = if direction != 0 {
-            // Behave according to mode-keys. If it is emacs, search forward
-            // leaves the cursor after the match. If it is vi, the cursor
-            // remains at the beginning of the match, regardless of
-            // direction, which means that we need to start the next search
-            // after the term the cursor is currently on when searching
-            // forward.
-            if keys == Ok(modekey::MODEKEY_VI) {
-                if (*data).searchmark.is_some() {
-                    window_copy_move_after_search_mark(data, &raw mut fx, &raw mut fy, wrapflag);
-                } else {
-                    // When there are no search marks, start the
-                    // search after the current cursor position.
-                    window_copy_move_right(&*gd, &mut fx, &mut fy, wrapflag != 0);
-                }
-            }
-            (*gd).hsize + (*gd).sy - 1
-        } else {
-            window_copy_move_left(&*gd, &mut fx, &mut fy, wrapflag != 0);
-            0
-        };
-
-        let found = window_copy_search_jump(
-            wme,
-            gd,
-            screen_grid(&raw const ss),
-            fx,
-            fy,
-            endline,
+        let what = SearchFor {
+            sgd: ss.grid(),
             cis,
-            wrapflag,
-            direction,
-            regex,
-        );
+            down,
+            regex: regex != 0,
+        };
+        let (fx, fy, endline) =
+            (*data).search_start(gd, down, keys == Ok(modekey::MODEKEY_VI), wrapflag);
+
+        let found = window_copy_search_jump(wme, what, fx, fy, endline, wrapflag);
         if found {
-            window_copy_search_marks(wme, &raw mut ss, regex, visible_only);
-            fx = (*data).cx;
-            fy = screen_hsize((*data).backing) - (*data).oy + (*data).cy;
+            window_copy_search_marks_for(wme, what, visible_only);
 
-            // When searching forward, if the cursor is not at the beginning
-            // of the mark, search again.
-            if direction != 0
-                && let Ok(at) = window_copy_search_mark_at(data, fx, fy)
-                && at > 0
-                && (*data).searchmark.is_some()
-                && (*data).mark_at(at as usize) == (*data).mark_at(at as usize - 1)
-            {
-                window_copy_move_after_search_mark(data, &raw mut fx, &raw mut fy, wrapflag);
-                window_copy_search_jump(
-                    wme,
-                    gd,
-                    screen_grid(&raw const ss),
-                    fx,
-                    fy,
-                    endline,
-                    cis,
-                    wrapflag,
-                    direction,
-                    regex,
-                );
-                fx = (*data).cx;
-                fy = screen_hsize((*data).backing) - (*data).oy + (*data).cy;
+            if down && let Some((fx, fy)) = (*data).search_again_from(gd, wrapflag) {
+                window_copy_search_jump(wme, what, fx, fy, endline, wrapflag);
             }
 
-            if direction != 0 {
-                // When in Emacs mode, position the cursor just after the mark.
-                if keys == Ok(modekey::MODEKEY_EMACS) {
-                    window_copy_move_after_search_mark(data, &raw mut fx, &raw mut fy, wrapflag);
-                    (*data).cx = fx;
-                    (*data).cy = fy + (*data).oy - screen_hsize((*data).backing);
-                }
-            } else {
-                // When searching backward, position the cursor at the
-                // beginning of the mark.
-                if let Ok(start) = window_copy_search_mark_at(data, fx, fy) {
-                    while let Ok(at) = window_copy_search_mark_at(data, fx, fy)
-                        && (*data).searchmark.is_some()
-                        && (*data).mark_at(at as usize) == (*data).mark_at(start as usize)
-                    {
-                        (*data).cx = fx;
-                        (*data).cy = fy + (*data).oy - screen_hsize((*data).backing);
-                        if at == 0 {
-                            break;
-                        }
-
-                        window_copy_move_left(&*gd, &mut fx, &mut fy, false);
-                    }
-                }
-            }
+            (*data).search_place_cursor(gd, down, keys == Ok(modekey::MODEKEY_EMACS), wrapflag);
         }
         window_copy_redraw_screen(wme);
 
@@ -5884,241 +6159,59 @@ pub unsafe fn window_copy_search(
     }
 }
 
-pub unsafe fn window_copy_visible_lines(
-    data: *mut window_copy_mode_data,
-    start: *mut u32,
-    end: *mut u32,
-) {
+/// Mark the matches of a search on the data of the entry (see `search_marks`). It is false if the
+/// regular expression is not valid.
+fn window_copy_search_marks_for(
+    wme: *mut window_mode_entry,
+    what: SearchFor,
+    visible_only: bool,
+) -> bool {
+    // SAFETY: the entry is a copy mode entry that is alive (the callers hold it), so its data and
+    // its backing screen are valid. The grid and the data are different objects.
     unsafe {
-        let gd = screen_grid((*data).backing);
-
-        *start = (*gd).hsize - (*data).oy;
-
-        while *start > 0 {
-            let gl = grid_peek_line(&*gd, (*start) - 1);
-            if gl.is_none_or(|gl| !gl.flags.intersects(grid_line_flag::WRAPPED)) {
-                break;
-            }
-            (*start) -= 1;
-        }
-        *end = (*gd).hsize - (*data).oy + (*gd).sy;
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+        let gd = &*screen_grid((*data).backing);
+        // SAFETY: `get_timer` reads the clock into a local.
+        let mut now = || get_timer();
+        (*data).search_marks(gd, what, visible_only, &mut now) != MarksEnd::BadRegex
     }
 }
 
-pub unsafe fn window_copy_search_mark_at(
-    data: *mut window_copy_mode_data,
-    px: u32,
-    py: u32,
-) -> Result<u32, ()> {
-    unsafe {
-        let s: *mut screen = (*data).backing;
-        let gd: *mut grid = screen_grid(s);
-
-        if py < (*gd).hsize - (*data).oy {
-            return Err(());
-        }
-        if py > (*gd).hsize - (*data).oy + (*gd).sy - 1 {
-            return Err(());
-        }
-        Ok(((py - ((*gd).hsize - (*data).oy)) * (*gd).sx) + px)
-    }
-}
-
-fn window_copy_clip_width(width: u32, b: u32, sx: u32, sy: u32) -> u32 {
-    if b + width > sx * sy {
-        (sx * sy) - b
-    } else {
-        width
-    }
-}
-
-unsafe fn window_copy_search_mark_match(
-    data: *mut window_copy_mode_data,
-    px: u32,
-    py: u32,
-    mut width: u32,
-    regex: bool,
-) -> u32 {
-    unsafe {
-        let gd = screen_grid((*data).backing);
-        let sx = (*gd).sx;
-        let sy = (*gd).sy;
-        let mut w = width;
-
-        if let Ok(b) = window_copy_search_mark_at(data, px, py) {
-            width = window_copy_clip_width(width, b, sx, sy);
-            w = width;
-            let mut i = b;
-            while i < b + w {
-                if !regex {
-                    let gc = grid_get_cell(&*gd, px + (i - b), py);
-                    if gc.flags.intersects(grid_flag::TAB) {
-                        w += (gc.data.width as u32).saturating_sub(1);
-                    }
-                    w = window_copy_clip_width(w, b, sx, sy);
-                }
-                if (*data).mark_at(i as usize) == 0 {
-                    (*data).set_mark(i as usize, (*data).searchgen);
-                }
-                i += 1;
-            }
-            if (*data).searchgen == u8::MAX {
-                (*data).searchgen = 1;
-            } else {
-                (*data).searchgen += 1;
-            }
-        }
-
-        w
-    }
-}
-
+/// Mark the matches of the search string of the entry. `ssp` is the screen with the cells of the
+/// string, or null (it is made then).
 pub unsafe fn window_copy_search_marks(
     wme: *mut window_mode_entry,
-    mut ssp: *mut screen,
+    ssp: *mut screen,
     regex: i32,
     visible_only: i32,
 ) -> bool {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = (*data).backing;
-        let mut ss: screen = zeroed();
-        let mut ctx: screen_write_ctx = zeroed();
-        let gd: *mut grid = screen_grid(s);
-        let mut stopped: i32 = 0;
+        let text: Vec<u8> = (*data)
+            .searchstr
+            .as_deref()
+            .map_or_default(|s| s.to_bytes().to_vec());
 
-        let mut px: u32;
-        let mut nfound: u32 = 0;
-        let mut width: u32;
-
-        let mut start: u32 = 0;
-        let mut end: u32 = 0;
-
-        let mut reg = None;
-        let mut stop: u64 = 0;
-        'out: {
-            if ssp.is_null() {
-                width = screen_write_strlen!("{}", _s((*data).searchstr_ptr())) as u32;
-                screen_init(&raw mut ss, width, 1, 0);
-                screen_write_start(&raw mut ctx, &raw mut ss);
-                screen_write_nputs!(
-                    &raw mut ctx,
-                    -1,
-                    &raw const GRID_DEFAULT_CELL,
-                    "{}",
-                    _s((*data).searchstr_ptr()),
-                );
-                screen_write_stop(&raw mut ctx);
-                ssp = &raw mut ss;
-            } else {
-                width = screen_size_x(ssp);
-            }
-
-            let cis =
-                window_copy_is_lowercase(CStr::from_ptr((*data).searchstr_ptr().cast()).to_bytes())
-                    as i32;
-
-            if regex != 0 {
-                let Some(compiled) = window_copy_search_regex(&*screen_grid(ssp), cis != 0) else {
-                    (*data).searchmark = None;
-                    return false;
-                };
-                reg = Some(compiled);
-            }
-            let tstart = get_timer();
-
-            if visible_only != 0 {
-                window_copy_visible_lines(data, &raw mut start, &raw mut end);
-            } else {
-                start = 0;
-                end = (*gd).hsize + (*gd).sy;
-                stop = get_timer() + WINDOW_COPY_SEARCH_ALL_TIMEOUT;
-            }
-
-            'again: loop {
-                (*data).searchmark = Some(vec![0; (*gd).sx as usize * (*gd).sy as usize]);
-                (*data).searchgen = 1;
-
-                for py in start..end {
-                    px = 0;
-                    loop {
-                        if let Some(reg) = &reg {
-                            let Some(at) = window_copy_search_lr_regex(&*gd, py, px, (*gd).sx, reg)
-                            else {
-                                break;
-                            };
-                            (px, width) = at;
-                            // A tab at the end of the match is part of it.
-                            let gc =
-                                grid_get_cell(&*gd, px.wrapping_add(width).wrapping_sub(1), py);
-                            if gc.data.width > 2 {
-                                width += gc.data.width as u32 - 1;
-                            }
-                        } else {
-                            let Some(at) = window_copy_search_lr(
-                                &*gd,
-                                &*screen_grid(ssp),
-                                py,
-                                px,
-                                (*gd).sx,
-                                cis != 0,
-                            ) else {
-                                break;
-                            };
-                            px = at;
-                        }
-                        nfound += 1;
-
-                        px += window_copy_search_mark_match(data, px, py, width, regex != 0);
-                    }
-
-                    let t = get_timer();
-                    if t - tstart > WINDOW_COPY_SEARCH_TIMEOUT {
-                        (*data).timeout = 1;
-                        break;
-                    }
-                    if stop != 0 && t > stop {
-                        stopped = 1;
-                        break;
-                    }
-                }
-                if (*data).timeout != 0 {
-                    window_copy_clear_marks(wme);
-                    break 'out;
-                }
-
-                if stopped != 0 && stop != 0 {
-                    // Try again but just the visible context.
-                    window_copy_visible_lines(data, &raw mut start, &raw mut end);
-                    stop = 0;
-                    continue 'again;
-                }
-
-                if visible_only == 0 {
-                    if stopped != 0 {
-                        if nfound > 1000 {
-                            (*data).searchcount = 1000;
-                        } else if nfound > 100 {
-                            (*data).searchcount = 100;
-                        } else if nfound > 10 {
-                            (*data).searchcount = 10;
-                        } else {
-                            (*data).searchcount = -1;
-                        }
-                        (*data).searchmore = 1;
-                    } else {
-                        (*data).searchcount = nfound as i32;
-                        (*data).searchmore = 0;
-                    }
-                }
-
-                break;
-            }
-        } // out:
-        if ssp == &raw mut ss {
+        let mut owned: Option<screen> = None;
+        let sgd: &grid = if ssp.is_null() {
+            let Some(ss) = window_copy_search_screen(&text) else {
+                return false;
+            };
+            owned.insert(ss).grid()
+        } else {
+            &*screen_grid(ssp)
+        };
+        let what = SearchFor {
+            sgd,
+            cis: window_copy_is_lowercase(&text),
+            down: true,
+            regex: regex != 0,
+        };
+        let ok = window_copy_search_marks_for(wme, what, visible_only != 0);
+        if let Some(mut ss) = owned {
             screen_free(&mut ss);
         }
-        true
+        ok
     }
 }
 
@@ -6126,10 +6219,7 @@ pub unsafe fn window_copy_clear_marks(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        (*data).searchcount = -1;
-        (*data).searchmore = 0;
-
-        (*data).searchmark = None;
+        (*data).clear_marks();
     }
 }
 
@@ -6171,78 +6261,15 @@ pub unsafe fn window_copy_goto_line(wme: *mut window_mode_entry, linestr: *const
     }
 }
 
-pub unsafe fn window_copy_match_start_end(
-    data: *mut window_copy_mode_data,
-    at: u32,
-    start: *mut u32,
-    end: *mut u32,
-) {
-    unsafe {
-        let gd: *mut grid = screen_grid((*data).backing);
-        let last = ((*gd).sy * (*gd).sx) - 1;
-        let mark = (*data).mark_at(at as usize);
-
-        *start = at;
-        *end = at;
-        while *start != 0 && (*data).mark_at(*start as usize) == mark {
-            (*start) -= 1;
-        }
-        if (*data).mark_at(*start as usize) != mark {
-            (*start) += 1;
-        }
-        while *end != last && (*data).mark_at(*end as usize) == mark {
-            (*end) += 1;
-        }
-        if (*data).mark_at(*end as usize) != mark {
-            (*end) -= 1;
-        }
-    }
-}
-
+/// The text of the match that the cursor is on, or just after: none if there are no marks, or no
+/// match there. A byte that is not valid UTF-8 is replaced.
 pub unsafe fn window_copy_match_at_cursor(data: *mut window_copy_mode_data) -> Option<String> {
     unsafe {
-        let gd: *mut grid = screen_grid((*data).backing);
-        let mut gc: grid_cell;
-        let mut start: u32 = 0;
-        let mut end: u32 = 0;
-        let sx = screen_size_x((*data).backing);
+        let gd = &*screen_grid((*data).backing);
 
-        (*data).searchmark.as_ref()?;
-
-        let cy = screen_hsize((*data).backing) - (*data).oy + (*data).cy;
-
-        let Ok(mut at) = window_copy_search_mark_at(data, (*data).cx, cy) else {
-            return None;
-        };
-
-        if (*data).mark_at(at as usize) == 0
-            && (at == 0
-                || ({
-                    at -= 1;
-                    (*data).mark_at(at as usize) == 0
-                }))
-        {
-            return None;
-        } // Allow one position after the match.
-        window_copy_match_start_end(data, at, &raw mut start, &raw mut end);
-
-        let mut buf: Vec<u8> = Vec::new();
-        // Cells will not be set in the marked array unless they are valid text
-        // and wrapping will be taken care of, so we can just copy.
-        for at in start..=end {
-            let py = at / sx;
-            let px = at - (py * sx);
-
-            gc = grid_get_cell(&*gd, px, (*gd).hsize + py - (*data).oy);
-            if gc.flags.intersects(grid_flag::TAB) {
-                buf.push(b'\t');
-            } else if gc.flags.intersects(grid_flag::PADDING) {
-                // nothing to do
-            } else {
-                buf.extend(gc.data.initialized_slice());
-            }
-        }
-        Some(String::from_utf8_lossy(&buf).into_owned())
+        (*data)
+            .match_at_cursor(gd)
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
     }
 }
 
@@ -6259,8 +6286,6 @@ pub unsafe fn window_copy_update_style(
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let mut start: u32 = 0;
-        let mut end: u32 = 0;
         let mut inv = 0;
         let mut found = 0;
 
@@ -6293,7 +6318,8 @@ pub unsafe fn window_copy_update_style(
             return;
         }
 
-        let Ok(current) = window_copy_search_mark_at(data, fx, fy) else {
+        let gd = &*screen_grid((*data).backing);
+        let Some(current) = (*data).search_mark_at(gd, fx, fy) else {
             return;
         };
 
@@ -6302,7 +6328,7 @@ pub unsafe fn window_copy_update_style(
             return;
         }
 
-        if let Ok(mut cursor) = window_copy_search_mark_at(data, (*data).cx, cy) {
+        if let Some(mut cursor) = (*data).search_mark_at(gd, (*data).cx, cy) {
             let keys = modekey::try_from(options_get_number_(
                 (*(*wp).window).options_ptr(),
                 "mode-keys",
@@ -6316,7 +6342,7 @@ pub unsafe fn window_copy_update_style(
                 found = 1;
             }
             if found != 0 {
-                window_copy_match_start_end(data, cursor, &raw mut start, &raw mut end);
+                let (start, end) = (*data).match_start_end(gd, cursor);
                 if current >= start && current <= end {
                     (*gc).attr = (*cgc).attr;
                     if inv != 0 {
@@ -8561,5 +8587,265 @@ mod tests {
         assert!(!d.selection_active());
         d.lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
         assert!(d.selection_active());
+    }
+
+    fn search_for(sgd: &grid, down: bool, regex: bool) -> SearchFor<'_> {
+        SearchFor {
+            sgd,
+            cis: false,
+            down,
+            regex,
+        }
+    }
+
+    #[test]
+    fn search_find_goes_down_and_up_and_wraps() {
+        let gd = text_grid(10, &[b"ab ab", b"xx", b"ab"]);
+        let sgd = text_grid(2, &[b"ab"]);
+        let down = search_for(&sgd, true, false);
+        assert_eq!(
+            window_copy_search_find(&gd, down, 1, 0, 2, false),
+            Some((3, 0))
+        );
+        assert_eq!(
+            window_copy_search_find(&gd, down, 4, 0, 2, false),
+            Some((0, 2))
+        );
+        // At the end of the grid: nothing, or the match at the start with the wrap.
+        assert_eq!(window_copy_search_find(&gd, down, 1, 2, 2, false), None);
+        assert_eq!(
+            window_copy_search_find(&gd, down, 1, 2, 2, true),
+            Some((0, 0))
+        );
+        // Up: the last match before the position.
+        let up = search_for(&sgd, false, false);
+        assert_eq!(
+            window_copy_search_find(&gd, up, 9, 2, 0, false),
+            Some((0, 2))
+        );
+        assert_eq!(
+            window_copy_search_find(&gd, up, 2, 0, 0, false),
+            Some((0, 0))
+        );
+        let xx = text_grid(2, &[b"xx"]);
+        let up = search_for(&xx, false, false);
+        assert_eq!(window_copy_search_find(&gd, up, 2, 0, 0, false), None);
+        assert_eq!(
+            window_copy_search_find(&gd, up, 2, 0, 0, true),
+            Some((0, 1))
+        );
+    }
+
+    #[test]
+    fn search_find_by_regular_expression() {
+        let gd = text_grid(10, &[b"xaab", b"ab"]);
+        let re = text_grid(3, &[b"a+b"]);
+        assert_eq!(
+            window_copy_search_find(&gd, search_for(&re, true, true), 0, 0, 1, false),
+            Some((1, 0))
+        );
+        assert_eq!(
+            window_copy_search_find(&gd, search_for(&re, true, true), 3, 0, 1, false),
+            Some((0, 1))
+        );
+        // A regular expression that is not valid finds nothing.
+        let bad = text_grid(1, &[b"("]);
+        assert_eq!(
+            window_copy_search_find(&gd, search_for(&bad, true, true), 0, 0, 1, true),
+            None
+        );
+    }
+
+    /// The data with the marks of the matches of "ab" in three lines.
+    fn marked_data(gd: &grid, sgd: &grid) -> window_copy_mode_data {
+        let mut d = copy_data(gd);
+        let what = search_for(sgd, true, false);
+        assert_eq!(d.search_marks(gd, what, false, &mut || 0), MarksEnd::Done);
+        d
+    }
+
+    #[test]
+    fn search_marks_mark_each_match_and_count_them() {
+        let gd = text_grid(10, &[b"ab ab", b"xx", b"ab"]);
+        let sgd = text_grid(2, &[b"ab"]);
+        let d = marked_data(&gd, &sgd);
+        let marks: Vec<u8> = (0..30).map(|i| d.mark_at(i)).collect();
+        let mut want = vec![0u8; 30];
+        (want[0], want[1], want[3], want[4], want[20], want[21]) = (1, 1, 2, 2, 3, 3);
+        assert_eq!(marks, want);
+        assert_eq!((d.searchcount, d.searchmore), (3, 0));
+        assert_eq!(d.match_start_end(&gd, 4), (3, 4));
+        assert_eq!(d.match_start_end(&gd, 20), (20, 21));
+    }
+
+    #[test]
+    fn search_marks_of_a_bad_regular_expression_are_none() {
+        let gd = text_grid(10, &[b"ab"]);
+        let bad = text_grid(1, &[b"("]);
+        let mut d = copy_data(&gd);
+        d.searchmark = Some(vec![1; 10]);
+        let end = d.search_marks(&gd, search_for(&bad, true, true), false, &mut || 0);
+        assert_eq!(end, MarksEnd::BadRegex);
+        assert!(d.searchmark.is_none());
+    }
+
+    #[test]
+    fn search_marks_stop_when_the_time_is_over() {
+        let gd = text_grid(10, &[b"ab ab", b"xx", b"ab"]);
+        let sgd = text_grid(2, &[b"ab"]);
+        // 100 ms for each look at the clock: after the limit of the search of all lines, the
+        // search goes on with the lines of the screen, and it says that there are more matches.
+        let mut d = copy_data(&gd);
+        let mut t = 0;
+        let end = d.search_marks(&gd, search_for(&sgd, true, false), false, &mut || {
+            t += 100;
+            t
+        });
+        assert_eq!(end, MarksEnd::Done);
+        assert!(d.searchmark.is_some());
+        assert_eq!((d.searchcount, d.searchmore), (-1, 1));
+        // Over the limit of the whole search: the marks are gone.
+        let mut d = copy_data(&gd);
+        let mut t = 0;
+        let end = d.search_marks(&gd, search_for(&sgd, true, false), false, &mut || {
+            t += 20_000;
+            t
+        });
+        assert_eq!(end, MarksEnd::Timeout);
+        assert!(d.searchmark.is_none());
+        assert_eq!((d.timeout, d.searchcount, d.searchmore), (1, -1, 0));
+    }
+
+    #[test]
+    fn a_match_is_marked_to_the_end_of_the_marks_at_most() {
+        let gd = text_grid(10, &[b"abcdefghij"]);
+        let mut d = copy_data(&gd);
+        d.searchmark = Some(vec![0; 10]);
+        d.searchgen = 1;
+        assert_eq!(window_copy_clip_width(5, 8, 10, 1), 2);
+        assert_eq!(window_copy_clip_width(5, 2, 10, 1), 5);
+        assert_eq!(d.mark_match(&gd, 8, 0, 5, true), 2);
+        assert_eq!((d.mark_at(7), d.mark_at(8), d.mark_at(9)), (0, 1, 1));
+        assert_eq!(d.searchgen, 2);
+        // The generation goes round and never gets to 0.
+        d.searchgen = u8::MAX;
+        d.mark_match(&gd, 0, 0, 1, true);
+        assert_eq!((d.mark_at(0), d.searchgen), (u8::MAX, 1));
+        // A cell with a mark keeps it.
+        d.mark_match(&gd, 0, 0, 1, true);
+        assert_eq!(d.mark_at(0), u8::MAX);
+    }
+
+    #[test]
+    fn the_match_at_the_cursor_is_its_text() {
+        let gd = text_grid(10, &[b"ab ab", b"xx", b"ab"]);
+        let sgd = text_grid(2, &[b"ab"]);
+        let mut d = marked_data(&gd, &sgd);
+        d.cx = 3;
+        assert_eq!(d.match_at_cursor(&gd).as_deref(), Some(&b"ab"[..]));
+        // One cell after the match is part of it, two are not.
+        d.cx = 5;
+        assert_eq!(d.match_at_cursor(&gd).as_deref(), Some(&b"ab"[..]));
+        d.cx = 6;
+        assert_eq!(d.match_at_cursor(&gd), None);
+        // One cell after the first match.
+        d.cx = 2;
+        assert_eq!(d.match_at_cursor(&gd).as_deref(), Some(&b"ab"[..]));
+        d.cy = 1;
+        d.cx = 0;
+        assert_eq!(d.match_at_cursor(&gd), None);
+        // No marks: no match.
+        d.searchmark = None;
+        d.cy = 0;
+        d.cx = 3;
+        assert_eq!(d.match_at_cursor(&gd), None);
+        // A line that is not on the screen has no mark.
+        assert_eq!(d.search_mark_at(&gd, 0, 3), None);
+        assert_eq!(d.search_mark_at(&gd, 4, 2), Some(24));
+    }
+
+    #[test]
+    fn the_cursor_goes_after_a_match_to_the_end_of_the_grid_at_most() {
+        let gd = text_grid(4, &[b"abab"]);
+        let sgd = text_grid(2, &[b"ab"]);
+        let d = marked_data(&gd, &sgd);
+        let (mut fx, mut fy) = (2, 0);
+        d.move_after_search_mark(&gd, &mut fx, &mut fy, false);
+        assert_eq!((fx, fy), (3, 0));
+        // With the wrap it goes on, to the first cell.
+        let (mut fx, mut fy) = (2, 0);
+        d.move_after_search_mark(&gd, &mut fx, &mut fy, true);
+        assert_eq!((fx, fy), (0, 0));
+        // A cell with no mark does not move.
+        let gd = text_grid(10, &[b"ab ab"]);
+        let d = marked_data(&gd, &text_grid(2, &[b"ab"]));
+        let (mut fx, mut fy) = (2, 0);
+        d.move_after_search_mark(&gd, &mut fx, &mut fy, false);
+        assert_eq!((fx, fy), (2, 0));
+        let (mut fx, mut fy) = (3, 0);
+        d.move_after_search_mark(&gd, &mut fx, &mut fy, false);
+        assert_eq!((fx, fy), (5, 0));
+    }
+
+    #[test]
+    fn a_search_starts_after_the_cursor_or_before_it() {
+        let gd = text_grid(10, &[b"ab ab", b"xx", b"ab"]);
+        let mut d = copy_data(&gd);
+        d.cx = 2;
+        // Down with vi keys: after the cell of the cursor; with emacs keys: on it.
+        assert_eq!(d.search_start(&gd, true, true, false), (3, 0, 2));
+        assert_eq!(d.search_start(&gd, true, false, false), (2, 0, 2));
+        // Up: before it.
+        assert_eq!(d.search_start(&gd, false, true, false), (1, 0, 0));
+        // At the start of the grid: it stays, or goes to the end with the wrap.
+        d.cx = 0;
+        assert_eq!(d.search_start(&gd, false, true, false), (0, 0, 0));
+        assert_eq!(d.search_start(&gd, false, true, true), (9, 2, 0));
+        // With marks (vi keys): after the match that the cursor is on.
+        let sgd = text_grid(2, &[b"ab"]);
+        let mut d = marked_data(&gd, &sgd);
+        d.cx = 3;
+        assert_eq!(d.search_start(&gd, true, true, false), (5, 0, 2));
+    }
+
+    #[test]
+    fn the_cursor_is_put_at_the_start_or_after_the_match_that_a_search_found() {
+        let gd = text_grid(10, &[b"ab ab", b"xx", b"ab"]);
+        let sgd = text_grid(2, &[b"ab"]);
+        let mut d = marked_data(&gd, &sgd);
+        // In the middle of a match: a search down looks again from after it.
+        d.cx = 4;
+        assert_eq!(d.search_again_from(&gd, false), Some((5, 0)));
+        // At the start of it: no.
+        d.cx = 3;
+        assert_eq!(d.search_again_from(&gd, false), None);
+        // Down with emacs keys: just after the mark. With vi keys: it stays.
+        d.search_place_cursor(&gd, true, false, false);
+        assert_eq!((d.cx, d.cy), (3, 0));
+        d.search_place_cursor(&gd, true, true, false);
+        assert_eq!((d.cx, d.cy), (5, 0));
+        // Up: the start of the mark.
+        d.cx = 4;
+        d.search_place_cursor(&gd, false, true, false);
+        assert_eq!((d.cx, d.cy), (3, 0));
+        d.cx = 1;
+        d.search_place_cursor(&gd, false, false, false);
+        assert_eq!((d.cx, d.cy), (0, 0));
+    }
+
+    #[test]
+    fn the_visible_lines_start_at_the_first_line_of_a_wrapped_one() {
+        let mut gd = text_grid(4, &[b"abcd", b"efgh", b"ij"]);
+        let mut d = copy_data(&gd);
+        gd.hsize = 0;
+        assert_eq!(d.visible_lines(&gd), (0, 3));
+        // The screen starts in the middle of a wrapped line: the lines before it count.
+        grid_get_line(&mut gd, 0).flags |= grid_line_flag::WRAPPED;
+        grid_get_line(&mut gd, 1).flags |= grid_line_flag::WRAPPED;
+        gd.hsize = 2;
+        d.oy = 0;
+        assert_eq!(d.visible_lines(&gd), (0, 5));
+        d.oy = 1;
+        assert_eq!(d.visible_lines(&gd), (0, 4));
     }
 }
