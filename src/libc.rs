@@ -49,10 +49,6 @@ pub unsafe fn setlocale(category: i32, locale: *const u8) -> *mut u8 {
     unsafe { ::libc::setlocale(category, locale.cast()).cast() }
 }
 
-pub unsafe fn strftime(s: *mut u8, max: usize, format: *const u8, tm: *const tm) -> usize {
-    unsafe { ::libc::strftime(s.cast(), max, format.cast(), tm.cast()) }
-}
-
 pub unsafe fn strdup(cs: *const u8) -> *mut u8 {
     unsafe { ::libc::strdup(cs.cast()).cast() }
 }

@@ -269,7 +269,7 @@ use crate::{
     window_border::*,
     window_buffer::{BufferMode, WINDOW_BUFFER_MODE},
     window_client::{ClientMode, WINDOW_CLIENT_MODE, window_client_how_many},
-    window_clock::{WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
+    window_clock::{ClockMode, WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
     window_copy::{window_copy_add, *},
     window_customize::{CustomizeMode, WINDOW_CUSTOMIZE_MODE},
     window_panes_::WINDOW_PANES_MODE,
@@ -1503,6 +1503,7 @@ enum ModeData {
     Client(Box<ClientMode>),
     Tree(Box<TreeMode>),
     Customize(Box<CustomizeMode>),
+    Clock(Box<ClockMode>),
 }
 
 /// Offsets into pane buffer.

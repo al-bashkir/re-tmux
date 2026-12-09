@@ -776,12 +776,14 @@ pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
 /// goes through `tty_write`, and that does nothing when the `tty_ctx` has no `set_client_cb`.
 /// `screen_write_initctx` sets that callback only from the callback of the context or from its
 /// pane, and the writer has neither. The functions that the writer calls (`screen_write_start`,
-/// `screen_write_cell`, `screen_write_clearendofline`, `screen_write_fast_copy` and
-/// `screen_write_stop`, with `screen_write_init`, `screen_write_combine`, `screen_write_linefeed`,
-/// `screen_write_set_cursor`, `screen_write_initctx`, `screen_write_visible_ranges`,
-/// `screen_write_collect_add`, `_insert`, `_insert_clear`, `_clear`, `_end`, `_scroll`,
-/// `_flush`, `_flush_scrolled` and `_flush_line`) read or change the pane only behind a check
-/// that `ctx.wp` is not null. They change the screen and its grid, write list, hyperlinks and
+/// `screen_write_cell`, `screen_write_clearendofline`, `screen_write_clearscreen`,
+/// `screen_write_cursormove`, `screen_write_putc`, `screen_write_vnputs_`,
+/// `screen_write_fast_copy` and `screen_write_stop`, with `screen_write_init`,
+/// `screen_write_combine`, `screen_write_linefeed`, `screen_write_carriagereturn`,
+/// `screen_write_set_cursor`, `screen_write_initctx`, `screen_write_should_draw_lines`,
+/// `screen_write_visible_ranges`, `screen_write_collect_add`, `_insert`, `_insert_clear`,
+/// `_clear`, `_end`, `_scroll`, `_flush`, `_flush_scrolled` and `_flush_line`) read or change the
+/// pane only behind a check that `ctx.wp` is not null. They change the screen and its grid, write list, hyperlinks and
 /// images. They read the global option `variation-selector-always-wide` and write to the log.
 pub struct ScreenWriter<'a> {
     ctx: screen_write_ctx,
@@ -825,6 +827,35 @@ impl<'a> ScreenWriter<'a> {
     pub fn clearendofline(&mut self, bg: u32) {
         // SAFETY: as for `cell`.
         unsafe { screen_write_clearendofline(&raw mut self.ctx, bg) };
+    }
+
+    /// Clear the whole screen with a background colour.
+    #[inline]
+    pub fn clearscreen(&mut self, bg: u32) {
+        // SAFETY: as for `cell`.
+        unsafe { screen_write_clearscreen(&raw mut self.ctx, bg) };
+    }
+
+    /// Move the cursor to a column and a line of the screen.
+    #[inline]
+    pub fn cursormove(&mut self, px: i32, py: i32) {
+        // SAFETY: as for `cell`.
+        unsafe { screen_write_cursormove(&raw mut self.ctx, px, py, 0) };
+    }
+
+    /// Write one byte at the cursor with a cell.
+    #[inline]
+    pub fn putc(&mut self, gc: &grid_cell, ch: u8) {
+        // SAFETY: as for `cell`.
+        unsafe { screen_write_putc(&raw mut self.ctx, gc, ch) };
+    }
+
+    /// Write a string at the cursor with a cell, as `screen_write_puts` does.
+    pub fn puts(&mut self, gc: &grid_cell, text: &str) {
+        // SAFETY: as for `cell`.
+        unsafe {
+            screen_write_puts!(&raw mut self.ctx, gc, "{}", text);
+        }
     }
 
     /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.

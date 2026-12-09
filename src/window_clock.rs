@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::options_::*;
 use crate::*;
 
@@ -19,7 +21,7 @@ pub static WINDOW_CLOCK_MODE: window_mode = window_mode {
     flags: 0,
     default_format: None,
 
-    ops: ModeOps::Raw(RawModeOps {
+    ops: ModeOps::Safe(SafeModeOps {
         init: window_clock_init,
         free: window_clock_free,
         resize: window_clock_resize,
@@ -33,11 +35,27 @@ pub static WINDOW_CLOCK_MODE: window_mode = window_mode {
     }),
 };
 
-#[repr(C)]
-pub struct window_clock_mode_data {
-    pub screen: screen,
-    pub tim: time_t,
-    pub timer: event,
+/// What the clock mode keeps for a pane (`ModeData::Clock`).
+pub struct ClockMode {
+    pane: PaneId,
+    /// The screen of the mode. It is in a box, so the pointer that the pane keeps stays valid.
+    screen: Box<screen>,
+    /// The time of the last second that was drawn.
+    tim: time_t,
+    /// Fires at the start of the next second (the argument has the ID of the mode in its bits).
+    timer: Timer,
+}
+
+/// Run a function on the data of a clock mode. It gets no call if the mode is gone. The scope of
+/// the table lasts for the function only: it calls no server code.
+fn with_data<R>(mode: ModeId, f: impl FnOnce(&mut ClockMode) -> R) -> Option<R> {
+    with_state(|st| {
+        st.modes.with_mut_any(mode, |wme| match &mut wme.mode_data {
+            ModeData::Clock(data) => Some(f(data)),
+            _ => None,
+        })
+    })
+    .flatten()
 }
 
 #[rustfmt::skip]
@@ -143,232 +161,211 @@ pub static WINDOW_CLOCK_TABLE: [[[u8; 5]; 5]; 14] = [
 ];
 
 /// Start the timer for the next second.
-unsafe fn window_clock_start_timer(wme: NonNull<window_mode_entry>) {
-    unsafe {
-        let data = (*wme.as_ptr()).data as *mut window_clock_mode_data;
-        let mut ts: libc::timespec = zeroed();
+fn window_clock_start_timer(mode: ModeId) {
+    // The microseconds of the time of day: the delay is 1 to 1000000 of them.
+    let usec = crate::event_::now().map_or(0, |tv| tv.tv_usec);
+    let delay = 1_000_000 - usec;
 
-        libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut ts);
-        let delay = 1_000_000 - (ts.tv_nsec as i64 / 1000);
+    let tv = timeval {
+        tv_sec: delay / 1_000_000,
+        tv_usec: (delay % 1_000_000) as libc::suseconds_t,
+    };
+    with_data(mode, |data| data.timer.add(Some(&tv)));
+}
 
-        let mut tv = timeval {
-            tv_sec: delay / 1_000_000,
-            tv_usec: (delay % 1_000_000) as libc::suseconds_t,
-        };
-        if tv.tv_sec < 0 || (tv.tv_sec == 0 && tv.tv_usec <= 0) {
-            tv.tv_sec = 1;
-            tv.tv_usec = 0;
+/// The timer of the clock (`arg` has the ID of the mode in the bits, see `id_bits`). A mode that is
+/// gone does nothing.
+extern "C-unwind" fn window_clock_timer_callback(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    let mode: ModeId = id_from_bits(arg);
+    let t = crate::libc::time(null_mut());
+
+    let Some((pane, changed)) = with_data(mode, |data| {
+        data.timer.del();
+        // The seconds of the time as `gmtime` gives them: the time of the system has no leap
+        // seconds, so they are the rest of a division by 60.
+        let changed = t.rem_euclid(60) != data.tim.rem_euclid(60);
+        if changed {
+            data.tim = t;
         }
-        evtimer_add(&raw mut (*data).timer, &tv);
+        (data.pane, changed)
+    }) else {
+        return;
+    };
+
+    if changed {
+        window_clock_draw_screen(mode);
+        mode_tree_redraw_pane(pane);
     }
+
+    window_clock_start_timer(mode);
 }
 
-pub unsafe extern "C-unwind" fn window_clock_timer_callback(
-    _fd: i32,
-    _events: i16,
-    wme: NonNull<window_mode_entry>,
-) {
-    unsafe {
-        let wp = (*wme.as_ptr()).wp;
-        let data = (*wme.as_ptr()).data as *mut window_clock_mode_data;
-        let mut now: libc::tm = zeroed();
-        let mut then: libc::tm = zeroed();
-        let mut t: time_t;
+fn window_clock_init(
+    mode: ModeId,
+    _item: Option<CmdqItemId>,
+    _fs: Option<cmd_find_state>,
+    _args: Option<&args>,
+) -> Option<NonNull<screen>> {
+    let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
+    let (sx, sy) = with_state(|st| {
+        st.panes.with_any(pane, |wp| {
+            let grid = wp.base.grid();
+            (grid.sx, grid.sy)
+        })
+    })?;
 
-        evtimer_del(&raw mut (*data).timer);
+    let mut timer = Timer::new();
+    timer.set(window_clock_timer_callback, id_bits(mode));
+    let mut s = Box::new(screen_new(sx, sy, 0));
+    s.mode &= !mode_flag::MODE_CURSOR;
+    let data = ClockMode {
+        pane,
+        screen: s,
+        tim: crate::libc::time(null_mut()),
+        timer,
+    };
+    // The pointer is taken after the data is in the table: the screen stays at its place in its
+    // box until the mode is freed.
+    let s = with_state(|st| {
+        st.modes.with_mut_any(mode, |wme| {
+            let mut data = Box::new(data);
+            let s = NonNull::from(&mut *data.screen);
+            wme.mode_data = ModeData::Clock(data);
+            s
+        })
+    })?;
 
-        t = libc::time(null_mut());
-        libc::gmtime_r(&raw mut t, &raw mut now);
-        libc::gmtime_r(&raw mut (*data).tim, &raw mut then);
+    window_clock_start_timer(mode);
+    window_clock_draw_screen(mode);
 
-        if now.tm_sec != then.tm_sec {
-            (*data).tim = t;
-            window_clock_draw_screen(wme);
-            (*wp).flags |= window_pane_flags::PANE_REDRAW;
-        }
-
-        window_clock_start_timer(wme);
-    }
+    Some(s)
 }
 
-pub unsafe fn window_clock_init(
-    wme: NonNull<window_mode_entry>,
-    _item: *mut cmdq_item,
-    _fs: *mut cmd_find_state,
-    _args: *mut args,
-) -> *mut screen {
-    unsafe {
-        let wp: *mut window_pane = (*wme.as_ptr()).wp;
-        let data = Box::leak(Box::new(window_clock_mode_data {
-            screen: zeroed(),
-            tim: libc::time(null_mut()),
-            timer: zeroed(),
-        })) as *mut window_clock_mode_data;
-        (*wme.as_ptr()).data = data.cast();
+fn window_clock_free(mode: ModeId) {
+    let data = with_state(|st| {
+        st.modes.with_mut_any(mode, |wme| {
+            std::mem::replace(&mut wme.mode_data, ModeData::None)
+        })
+    });
+    let Some(ModeData::Clock(mut data)) = data else {
+        return;
+    };
 
-        evtimer_set(&raw mut (*data).timer, window_clock_timer_callback, wme);
-        window_clock_start_timer(wme);
-
-        let s = &raw mut (*data).screen;
-        screen_init(
-            s,
-            screen_size_x(&raw mut (*wp).base),
-            screen_size_y(&raw mut (*wp).base),
-            0,
-        );
-        (*s).mode &= !mode_flag::MODE_CURSOR;
-
-        window_clock_draw_screen(wme);
-
-        s
-    }
+    data.timer.del();
+    screen_free(&mut data.screen);
 }
 
-pub unsafe fn window_clock_free(wme: NonNull<window_mode_entry>) {
-    unsafe {
-        let data = (*wme.as_ptr()).data as *mut window_clock_mode_data;
-
-        evtimer_del(&raw mut (*data).timer);
-        screen_free(&mut (*data).screen);
-        free_(data);
-    }
+fn window_clock_resize(mode: ModeId, sx: u32, sy: u32) {
+    with_data(mode, |data| screen_resize(&mut data.screen, sx, sy, false));
+    window_clock_draw_screen(mode);
 }
 
-pub unsafe fn window_clock_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32) {
-    unsafe {
-        let data = (*wme.as_ptr()).data as *mut window_clock_mode_data;
-        let s = &raw mut (*data).screen;
-
-        screen_resize(&mut *s, sx, sy, false);
-        window_clock_draw_screen(wme);
-    }
-}
-
-pub unsafe fn window_clock_key(
-    wme: NonNull<window_mode_entry>,
-    _c: *mut client,
-    _s: *mut session,
-    _wl: *mut winlink,
+fn window_clock_key(
+    mode: ModeId,
+    _c: Option<ClientId>,
+    _s: Option<SessionId>,
+    _wl: Option<WinlinkId>,
     _key: key_code,
-    _m: *mut mouse_event,
+    _m: Option<&mouse_event>,
 ) {
-    unsafe {
-        window_pane_reset_mode((*wme.as_ptr()).wp);
+    if let Some(pane) = with_data(mode, |data| data.pane) {
+        window_pane_reset_mode_id(pane);
     }
 }
 
-pub unsafe fn window_clock_draw_screen(wme: NonNull<window_mode_entry>) {
-    unsafe {
-        let wp = (*wme.as_ptr()).wp;
-        let data = (*wme.as_ptr()).data as *mut window_clock_mode_data;
-        let mut ctx: screen_write_ctx = zeroed();
-        let s = &raw mut (*data).screen;
-        const SIZEOF_TIM: usize = 64;
-        let mut tim: [u8; 64] = [0; 64];
-        let mut x: u32;
-        let y: u32;
-        let mut idx: u32;
+/// The text of the clock for a style of the option `clock-mode-style` (0 and 2 have the hours of
+/// 12 and the text AM or PM, 2 and 3 have the seconds).
+fn window_clock_text(style: i32, t: time_t) -> Vec<u8> {
+    let Some(tm) = crate::libc::local_time(t) else {
+        return Vec::new();
+    };
+    if style == 0 || style == 2 {
+        let format: &[u8] = if style == 2 { b"%l:%M:%S " } else { b"%l:%M " };
+        let mut tim = crate::libc::strftime_bytes(format, &tm, 64).unwrap_or_default();
+        tim.extend_from_slice(if tm.tm_hour >= 12 { b"PM" } else { b"AM" });
+        tim
+    } else {
+        let format: &[u8] = if style == 3 { b"%H:%M:%S" } else { b"%H:%M" };
+        crate::libc::strftime_bytes(format, &tm, 64).unwrap_or_default()
+    }
+}
 
-        let w = (*wp).window;
-        let mut gc: grid_cell = zeroed();
-        let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
-        style_apply(&raw mut gc, (*w).options_ptr(), c!("clock-mode-colour"), ft);
-        format_free(ft);
-        let colour: i32 = gc.fg;
-        let style: i32 = options_get_number_((*w).options_ptr(), "clock-mode-style") as i32;
+/// Draw the text of the clock on its screen: in big digits if the screen is big enough, else as
+/// text in the middle.
+fn window_clock_paint(s: &mut screen, tim: &[u8], colour: i32) {
+    let mut w = ScreenWriter::start(s);
+    w.clearscreen(8);
 
-        screen_write_start(&raw mut ctx, s);
+    let (sx, sy) = (w.screen().grid().sx, w.screen().grid().sy);
+    let tim_len = tim.len() as u32;
+    let mut gc = GRID_DEFAULT_CELL;
+    gc.flags |= grid_flag::NOPALETTE;
 
-        let mut t = libc::time(null_mut());
-        let tm = libc::localtime(&raw mut t);
-        if style == 0 || style == 2 {
-            let timeformat = if style == 2 {
-                c!("%l:%M:%S ")
-            } else {
-                c!("%l:%M ")
-            };
-            libc::strftime(
-                &raw mut tim as _,
-                SIZEOF_TIM,
-                timeformat,
-                libc::localtime(&raw mut t),
-            );
-            if (*tm).tm_hour >= 12 {
-                strlcat(&raw mut tim as _, c!("PM"), SIZEOF_TIM);
-            } else {
-                strlcat(&raw mut tim as _, c!("AM"), SIZEOF_TIM);
-            }
-        } else {
-            let timeformat = if style == 3 {
-                c!("%H:%M:%S")
-            } else {
-                c!("%H:%M")
-            };
-            libc::strftime(&raw mut tim as _, SIZEOF_TIM, timeformat, tm);
+    if sx < 6 * tim_len || sy < 6 {
+        if sx >= tim_len && sy != 0 {
+            let x = (sx / 2) - (tim_len / 2);
+            let y = sy / 2;
+            w.cursormove(x as i32, y as i32);
+
+            gc.fg = colour;
+            w.puts(&gc, &String::from_utf8_lossy(tim));
         }
+        return;
+    }
 
-        screen_write_clearscreen(&raw mut ctx, 8);
+    let mut x = (sx / 2) - 3 * tim_len;
+    let y = (sy / 2) - 3;
 
-        let mut gc = MaybeUninit::<grid_cell>::uninit();
-        let tim_len = strlen(&raw const tim as _) as u32;
-        if screen_size_x(s) < 6 * tim_len || screen_size_y(s) < 6 {
-            if screen_size_x(s) >= tim_len && screen_size_y(s) != 0 {
-                x = (screen_size_x(s) / 2) - (tim_len / 2);
-                y = screen_size_y(s) / 2;
-                screen_write_cursormove(&raw mut ctx, x as i32, y as i32, 0);
+    gc.bg = colour;
+    gc.fg = colour;
+    for &ch in tim {
+        let idx = match ch {
+            b'0'..=b'9' => Some(usize::from(ch - b'0')),
+            b':' => Some(10),
+            b'A' => Some(11),
+            b'P' => Some(12),
+            b'M' => Some(13),
+            _ => None,
+        };
+        let Some(glyph) = idx.and_then(|idx| WINDOW_CLOCK_TABLE.get(idx)) else {
+            x += 6;
+            continue;
+        };
 
-                gc.write(GRID_DEFAULT_CELL);
-                (*gc.as_mut_ptr()).flags |= grid_flag::NOPALETTE;
-                (*gc.as_mut_ptr()).fg = colour as i32;
-                screen_write_puts!(
-                    &raw mut ctx,
-                    gc.as_mut_ptr(),
-                    "{}",
-                    _s((&raw const tim).cast::<u8>())
-                );
-            }
-
-            screen_write_stop(&raw mut ctx);
-            return;
-        }
-
-        x = (screen_size_x(s) / 2) - 3 * tim_len;
-        y = (screen_size_y(s) / 2) - 3;
-
-        gc.write(GRID_DEFAULT_CELL);
-        (*gc.as_mut_ptr()).flags |= grid_flag::NOPALETTE;
-        (*gc.as_mut_ptr()).bg = colour as i32;
-        (*gc.as_mut_ptr()).fg = colour;
-        let mut ptr = &raw mut tim as *mut u8;
-        while *ptr != b'\0' {
-            if *ptr >= b'0' && *ptr <= b'9' {
-                idx = (*ptr - b'0') as u32;
-            } else if *ptr == b':' {
-                idx = 10;
-            } else if *ptr == b'A' {
-                idx = 11;
-            } else if *ptr == b'P' {
-                idx = 12;
-            } else if *ptr == b'M' {
-                idx = 13;
-            } else {
-                x += 6;
-                ptr = ptr.add(1);
-                continue;
-            }
-
-            for j in 0..5 {
-                for i in 0..5 {
-                    screen_write_cursormove(&raw mut ctx, (x + i) as i32, (y + j) as i32, 0);
-                    if WINDOW_CLOCK_TABLE[idx as usize][j as usize][i as usize] != 0 {
-                        screen_write_putc(&raw mut ctx, gc.as_ptr(), b'#');
-                    }
+        for (j, row) in glyph.iter().enumerate() {
+            for (i, &cell) in row.iter().enumerate() {
+                w.cursormove((x + i as u32) as i32, (y + j as u32) as i32);
+                if cell != 0 {
+                    w.putc(&gc, b'#');
                 }
             }
-            x += 6;
-            ptr = ptr.add(1);
         }
-
-        screen_write_stop(&raw mut ctx);
+        x += 6;
     }
+}
+
+fn window_clock_draw_screen(mode: ModeId) {
+    let Some(pane) = with_data(mode, |data| data.pane) else {
+        return;
+    };
+    let Some(w) = with_state(|st| st.panes.with_any(pane, |wp| wp.window_id)).flatten() else {
+        return;
+    };
+
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, None, None, Some(pane));
+    let colour = tree_style_cell_of(StyleOwner::Window(w), "clock-mode-colour", Some(&ft)).fg;
+    drop(ft);
+    let Some(style) = options_read(&[OptionsOwner::Window(w)], |oo| {
+        oo.first().map_or(0, |oo| oo.number("clock-mode-style")) as i32
+    }) else {
+        return;
+    };
+
+    let tim = window_clock_text(style, crate::libc::time(null_mut()));
+
+    // The writer calls no server code (see `ScreenWriter`), so it can write inside the scope.
+    with_data(mode, |data| {
+        window_clock_paint(&mut data.screen, &tim, colour);
+    });
 }
