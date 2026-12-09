@@ -768,6 +768,38 @@ pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
     }
 }
 
+/// The text that bytes make on a screen: the text that `screen_write_vnputs_` writes and that
+/// `screen_write_strlen` measures for them, as a `String`. The text ends at the first NUL, as a C
+/// string does. A byte that is not part of a character, and a sequence that is not a valid
+/// character, are left out; a character that the end cuts ends the text.
+pub fn screen_write_valid_text(bytes: &[u8]) -> String {
+    let msg = bytes.split(|&b| b == 0).next().unwrap_or_default();
+    let mut text = String::with_capacity(msg.len());
+    let mut i = 0;
+
+    while let Some(&ch) = msg.get(i) {
+        if ch > 0x7f {
+            match screen_write_read_utf8(msg, i) {
+                (screen_write_utf8::Cut, _) => break,
+                (screen_write_utf8::Char(ud), next) => {
+                    if let Ok(c) = std::str::from_utf8(ud.initialized_slice()) {
+                        text.push_str(c);
+                    }
+                    i = next;
+                }
+                (screen_write_utf8::Invalid, next) => i = next,
+                // A byte above 0x7f that begins no character.
+                (screen_write_utf8::Plain, _) => i += 1,
+            }
+            continue;
+        }
+        text.push(char::from(ch));
+        i += 1;
+    }
+
+    text
+}
+
 /// A writer for a screen that is not the screen of a pane: the context has no pane and no
 /// callback, and the writer holds the screen for its whole life (the borrow). The writer stops
 /// the context when it is dropped.

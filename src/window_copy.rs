@@ -5985,14 +5985,16 @@ impl window_copy_mode_data {
 }
 
 /// A screen with the cells of the text of a search: one line, as wide as the text. None if the
-/// text takes no cell.
+/// text takes no cell. A byte that is not part of a character is not in the cells, as tmux 3.8
+/// leaves it out.
 fn window_copy_search_screen(text: &[u8]) -> Option<screen> {
-    let width = screen_write_strlen!("{}", _b(text)) as u32;
+    let text = screen_write_valid_text(text);
+    let width = screen_write_strlen!("{}", text) as u32;
     if width == 0 {
         return None;
     }
     let mut ss = screen_new(width, 1, 0);
-    ScreenWriter::start(&mut ss).puts(&GRID_DEFAULT_CELL, &_b(text).to_string());
+    ScreenWriter::start(&mut ss).puts(&GRID_DEFAULT_CELL, &text);
     Some(ss)
 }
 
@@ -8847,5 +8849,18 @@ mod tests {
         assert_eq!(d.visible_lines(&gd), (0, 5));
         d.oy = 1;
         assert_eq!(d.visible_lines(&gd), (0, 4));
+    }
+
+    #[test]
+    fn the_text_of_a_search_leaves_out_the_bytes_that_are_not_characters() {
+        assert_eq!(screen_write_valid_text(b"xy"), "xy");
+        // A byte above 0x7f that begins no character, or that does not end one, is not there.
+        assert_eq!(screen_write_valid_text(b"x\x80y"), "xy");
+        assert_eq!(screen_write_valid_text(b"x\xffy"), "xy");
+        // A character that the end cuts ends the text (as in tmux 3.8).
+        assert_eq!(screen_write_valid_text(b"x\xe9y"), "x");
+        // The text is a C string.
+        assert_eq!(screen_write_valid_text(b"ab\0cd"), "ab");
+        assert_eq!(screen_write_valid_text(b"a\tb"), "a\tb");
     }
 }
