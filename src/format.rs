@@ -314,16 +314,53 @@ impl format_tree {
     }
 }
 
-/// Format expand state.
-#[repr(C)]
-pub struct format_expand_state {
-    pub ft: *mut format_tree,
+/// Format expand state. A state belongs to one tree: a loop makes a copy for the tree of each of
+/// its items.
+#[derive(Clone)]
+pub struct format_expand_state<'a> {
+    pub ft: &'a format_tree,
     pub loop_: u32,
     pub start_time: u64,
     pub flags: format_expand_flags,
 
     pub time: time_t,
     pub tm: tm,
+}
+
+/// The time of the monotonic clock in milliseconds (the clock of the time limit and of the cycle).
+fn format_clock() -> u64 {
+    // SAFETY: get_timer has no precondition.
+    unsafe { get_timer() }
+}
+
+impl<'a> format_expand_state<'a> {
+    /// A state for a tree. The time limit starts now.
+    pub fn new(ft: &'a format_tree, flags: format_expand_flags) -> Self {
+        Self {
+            ft,
+            loop_: 0,
+            start_time: format_clock(),
+            flags,
+            time: 0,
+            tm: tm_zeroed(),
+        }
+    }
+
+    /// A copy of the state for another tree, with more flags (`format_copy_state`).
+    fn copy_for<'b>(
+        &self,
+        ft: &'b format_tree,
+        flags: format_expand_flags,
+    ) -> format_expand_state<'b> {
+        format_expand_state {
+            ft,
+            loop_: self.loop_,
+            start_time: self.start_time,
+            flags: self.flags | flags,
+            time: self.time,
+            tm: self.tm,
+        }
+    }
 }
 
 /// Format modifier.
@@ -383,43 +420,49 @@ pub unsafe fn format_log1_(
     args: std::fmt::Arguments,
 ) {
     unsafe {
-        let ft: *mut format_tree = (*es).ft;
-        let spaces = c"          ";
+        let ft = (*es).ft;
 
-        if !format_logging(&*ft) {
+        if !format_logging(ft) {
             return;
         }
 
         let s = args.to_string();
 
         log_debug!("{}: {}", _s(from), s);
-        if let Some(item) = (*ft).item
-            && (*ft).flags.intersects(format_flags::FORMAT_VERBOSE)
+        if let Some(item) = ft.item
+            && ft.flags.intersects(format_flags::FORMAT_VERBOSE)
         {
             cmdq_print_id!(
                 item,
                 "#{1:0$}{2}",
                 (*es).loop_ as usize,
-                _s(spaces.as_ptr()),
+                _s(c"          ".as_ptr()),
                 s
             );
         }
     }
 }
 
-/// Copy expand state.
-pub unsafe fn format_copy_state(
-    to: *mut format_expand_state,
-    from: *mut format_expand_state,
-    flags: format_expand_flags,
-) {
-    unsafe {
-        (*to).ft = (*from).ft;
-        (*to).loop_ = (*from).loop_;
-        (*to).time = (*from).time;
-        memcpy__(&raw mut (*to).tm, &raw const (*from).tm);
-        (*to).flags = (*from).flags | flags;
-        (*to).start_time = (*from).start_time;
+macro_rules! format_log {
+   ($es:expr, $from:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
+        format_log_($es, $from, format_args!($fmt $(, $args)*))
+    };
+}
+
+/// Log a message if verbose (the log of the expansion code that holds a reference of the state).
+fn format_log_(es: &format_expand_state, from: &str, args: std::fmt::Arguments) {
+    let ft = es.ft;
+    if !format_logging(ft) {
+        return;
+    }
+
+    let s = args.to_string();
+
+    log_debug!("{}: {}", from, s);
+    if let Some(item) = ft.item
+        && ft.flags.intersects(format_flags::FORMAT_VERBOSE)
+    {
+        cmdq_print_id!(item, "#{1:0$}{2}", es.loop_ as usize, _b(b"          "), s);
     }
 }
 
@@ -508,7 +551,7 @@ pub unsafe fn format_job_complete(job: *mut job) {
 
 pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut u8 {
     unsafe {
-        let ft: *mut format_tree = (*es).ft;
+        let ft = (*es).ft;
         let mut fj0 = MaybeUninit::<format_job>::uninit();
         let fj0 = fj0.as_mut_ptr();
 
@@ -523,35 +566,32 @@ pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut
             (*client).jobs
         };
 
-        (*fj0).tag = (*ft).tag;
+        (*fj0).tag = ft.tag;
         (*fj0).cmd = cmd;
         let mut fj = rb_find(jobs, fj0);
         if fj.is_null() {
             fj = xcalloc1() as *mut format_job;
             (*fj).client = client;
-            (*fj).tag = (*ft).tag;
+            (*fj).tag = ft.tag;
             (*fj).cmd = xstrdup(cmd).as_ptr();
 
             rb_insert(jobs, fj);
         }
 
-        let mut next = MaybeUninit::<format_expand_state>::uninit();
-        let next = next.as_mut_ptr();
-        format_copy_state(
-            next,
-            es,
+        let mut next = (*es).copy_for(
+            ft,
             format_expand_flags::FORMAT_EXPAND_NOJOBS | format_expand_flags::FORMAT_EXPAND_NOCYCLE,
         );
-        (*next).flags &= !format_expand_flags::FORMAT_EXPAND_TIME;
+        next.flags &= !format_expand_flags::FORMAT_EXPAND_TIME;
 
-        let expanded = format_expand1(next, cmd);
+        let expanded = format_expand1(&mut next, cmd);
 
         let force = if (*fj).expanded.is_null() || strcmp(expanded, (*fj).expanded) != 0 {
             free((*fj).expanded.cast());
             (*fj).expanded = xstrdup(expanded).as_ptr();
             true
         } else {
-            (*ft).flags.intersects(format_flags::FORMAT_FORCE)
+            ft.flags.intersects(format_flags::FORMAT_FORCE)
         };
 
         let t = libc::time(null_mut());
@@ -585,14 +625,14 @@ pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut
         }
         free(expanded.cast());
 
-        if (*ft).flags.intersects(format_flags::FORMAT_STATUS) {
+        if ft.flags.intersects(format_flags::FORMAT_STATUS) {
             (*fj).status = 1;
         }
         if (*fj).out.is_null() {
             return xstrdup_(c"").as_ptr();
         }
 
-        format_expand1(next, (*fj).out)
+        format_expand1(&mut next, (*fj).out)
     }
 }
 
@@ -3658,24 +3698,16 @@ pub unsafe fn format_add_cb(ft: *mut format_tree, key: *const u8, cb: format_cb)
     }
 }
 
-/// Quote shell special characters in string.
-pub unsafe fn format_quote_shell(s: *const u8) -> *mut u8 {
-    unsafe {
-        let out: *mut u8 = xmalloc(strlen(s) * 2 + 1).as_ptr().cast();
-        let mut at = out;
-        let mut cp = s;
-        while *cp != b'\0' {
-            if !strchr(c!("|&;<>(){}$`\\\"'*?[# =%\n\t"), *cp as i32).is_null() {
-                *at = b'\\';
-                at = at.add(1);
-            }
-            *at = *cp;
-            at = at.add(1);
-            cp = cp.add(1);
+/// Quote shell special characters in string: a backslash goes before each of them.
+fn quote_shell(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() * 2);
+    for &c in s {
+        if b"|&;<>(){}$`\\\"'*?[# =%\n\t".contains(&c) {
+            out.push(b'\\');
         }
-        *at = b'\0';
-        out
+        out.push(c);
     }
+    out
 }
 
 /// Quote a string with POSIX shell single quotes: the string is in single quotes and each single
@@ -3694,33 +3726,16 @@ fn quote_shell_single(s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Quote string with POSIX shell single quotes.
-pub unsafe fn format_quote_shell_single(s: *const u8) -> *mut u8 {
-    unsafe {
-        let quoted = quote_shell_single(CStr::from_ptr(s.cast()).to_bytes());
-        xstrndup(quoted.as_ptr(), quoted.len()).as_ptr()
-    }
-}
-
-/// Quote #s in string.
-pub unsafe fn format_quote_style(s: *const u8) -> *mut u8 {
-    unsafe {
-        let out: *mut u8 = xmalloc(strlen(s) * 2 + 1).as_ptr().cast();
-        let mut at = out;
-
-        let mut cp = s;
-        while *cp != b'\0' {
-            if *cp == b'#' {
-                *at = b'#';
-                at = at.add(1);
-            }
-            *at = *cp;
-            at = at.add(1);
-            cp = cp.add(1);
+/// Quote #s in string: each one is doubled.
+fn quote_style(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() * 2);
+    for &c in s {
+        if c == b'#' {
+            out.push(b'#');
         }
-        *at = b'\0';
-        out
+        out.push(c);
     }
+    out
 }
 
 /// Make a prettier time, as bytes: the clock time for the last 24 hours, the day for the last
@@ -3950,17 +3965,18 @@ fn format_find(
         }
         if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL) {
             saved = found;
-            found = format_quote_shell(saved);
+            found = xstrdup_bytes(&quote_shell(CStr::from_ptr(saved.cast()).to_bytes())).as_ptr();
             free_(saved);
         }
         if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL_SQ) {
             saved = found;
-            found = format_quote_shell_single(saved);
+            found = xstrdup_bytes(&quote_shell_single(CStr::from_ptr(saved.cast()).to_bytes()))
+                .as_ptr();
             free_(saved);
         }
         if modifiers.intersects(format_modifiers::FORMAT_QUOTE_STYLE) {
             saved = found;
-            found = format_quote_style(saved);
+            found = xstrdup_bytes(&quote_style(CStr::from_ptr(saved.cast()).to_bytes())).as_ptr();
             free_(saved);
         }
         if modifiers.intersects(format_modifiers::FORMAT_QUOTE_ARGUMENTS) {
@@ -3972,131 +3988,94 @@ fn format_find(
     }
 }
 
-/// Unescape escaped characters.
-pub unsafe fn format_unescape(es: *mut format_expand_state, mut s: *const u8, n: usize) -> *mut u8 {
-    unsafe {
-        let end = s.add(n);
-        let mut cp = xmalloc(n + 1).as_ptr().cast();
-        let out = cp;
-        let mut brackets = 0;
-        let mut check = 0;
-        while s != end {
-            if !format_check_time(es, Some(&mut check)) {
-                free_(out);
-                return xstrdup(c!("")).as_ptr();
-            }
-            if *s == b'#' && s.add(1) != end && *s.add(1) == b'{' {
-                brackets += 1;
-            }
-            // strchr also matches the NUL, so the end of the text is tested first.
-            if brackets == 0
-                && *s == b'#'
-                && s.add(1) != end
-                && !strchr(c!(",#{}:"), *s.add(1) as i32).is_null()
-            {
-                s = s.add(1);
-                *cp = *s;
-                cp = cp.add(1);
-                s = s.add(1);
-                continue;
-            }
-            if *s == b'}' {
-                brackets -= 1;
-            }
-            *cp = *s;
-            cp = cp.add(1);
-            s = s.add(1);
+/// Unescape escaped characters. The text is empty if the format has run out of time.
+fn format_unescape(es: &format_expand_state, s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut brackets = 0;
+    let mut check = 0;
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        if !format_check_time(es, Some(&mut check)) {
+            return Vec::new();
         }
-        *cp = b'\0';
-        out
+        let next = s.get(i + 1).copied();
+        if c == b'#' && next == Some(b'{') {
+            brackets += 1;
+        }
+        if brackets == 0
+            && c == b'#'
+            && let Some(escaped) = next.filter(|n| b",#{}:".contains(n))
+        {
+            out.push(escaped);
+            i += 2;
+            continue;
+        }
+        if c == b'}' {
+            brackets -= 1;
+        }
+        out.push(c);
+        i += 1;
     }
+    out
 }
 
-/// Remove escaped characters.
-pub unsafe fn format_strip(es: *mut format_expand_state, mut s: *const u8) -> *mut u8 {
-    unsafe {
-        let out = xmalloc(strlen(s) + 1).as_ptr().cast();
-        let mut cp = out;
-        let mut brackets = 0;
-        let mut check = 0;
-
-        while *s != b'\0' {
-            if !format_check_time(es, Some(&mut check)) {
-                free_(out);
-                return xstrdup(c!("")).as_ptr();
-            }
-            if *s == b'#' && *s.add(1) == b'{' {
-                brackets += 1;
-            }
-            if *s == b'#' && !strchr(c!(",#{}:"), *s.add(1) as i32).is_null() {
-                if brackets != 0 {
-                    *cp = *s;
-                    cp = cp.add(1);
-                }
-                s = s.add(1);
-                continue;
-            }
-            if *s == b'}' {
-                brackets -= 1;
-            }
-            *cp = *s;
-            cp = cp.add(1);
-            s = s.add(1);
+/// Remove escaped characters. The text is empty if the format has run out of time. Like a C
+/// string, the text ends at its first NUL byte, and a `#` at its end counts as an escape.
+fn format_strip(es: &format_expand_state, s: &[u8]) -> Vec<u8> {
+    let s = until_nul(s);
+    let mut out = Vec::with_capacity(s.len());
+    let mut brackets = 0;
+    let mut check = 0;
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        if !format_check_time(es, Some(&mut check)) {
+            return Vec::new();
         }
-        *cp = b'\0';
-        out
+        let next = s.get(i + 1).copied();
+        if c == b'#' && next == Some(b'{') {
+            brackets += 1;
+        }
+        if c == b'#' && next.is_none_or(|n| b",#{}:".contains(&n)) {
+            if brackets != 0 {
+                out.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'}' {
+            brackets -= 1;
+        }
+        out.push(c);
+        i += 1;
     }
-}
-
-/// Skip until end, giving up (NULL) if es is not NULL and the format has run out of time.
-unsafe fn format_skip1(
-    es: *mut format_expand_state,
-    mut s: *const u8,
-    end: *const u8,
-) -> *const u8 {
-    unsafe {
-        let mut brackets = 0;
-        let mut check = 0;
-
-        if !es.is_null() && !format_check_time(es, None) {
-            return null_mut();
-        }
-
-        while *s != b'\0' {
-            if !es.is_null() && !format_check_time(es, Some(&mut check)) {
-                return null_mut();
-            }
-            if *s == b'#' && *s.add(1) == b'{' {
-                brackets += 1;
-            }
-            if *s == b'#' && *s.add(1) != b'\0' && !strchr(c!(",#{}:"), *s.add(1) as i32).is_null()
-            {
-                s = s.add(2);
-                continue;
-            }
-            if *s == b'}' {
-                brackets -= 1;
-            }
-            if !strchr(end, *s as i32).is_null() && brackets == 0 {
-                break;
-            }
-            s = s.add(1);
-        }
-        if *s == b'\0' {
-            return null_mut();
-        }
-        s
-    }
+    out
 }
 
 /// The position of the first byte of `end` in `s` that is not inside `#{...}` and not escaped
-/// with `#` (before one of `,#{}:`). None if there is none before the end of `s`, or its first NUL.
-pub fn format_skip_bytes(s: &[u8], end: &[u8]) -> Option<usize> {
-    let s = until_nul(s);
+/// with `#` (before one of `,#{}:`). None if there is none before the end of `s`, or its first
+/// NUL, and also if `es` is given and the format has run out of time.
+fn format_skip1(es: Option<&format_expand_state>, s: &[u8], end: &[u8]) -> Option<usize> {
     let end = until_nul(end);
     let mut brackets = 0;
+    let mut check = 0;
+
+    if let Some(es) = es
+        && !format_check_time(es, None)
+    {
+        return None;
+    }
+
+    // The walk stops at a NUL byte, as it does in C. It does not look for the NUL first: the
+    // template is long, and the end is usually near.
     let mut i = 0;
-    while let Some(&c) = s.get(i) {
+    while let Some(&c) = s.get(i)
+        && c != 0
+    {
+        if let Some(es) = es
+            && !format_check_time(es, Some(&mut check))
+        {
+            return None;
+        }
         let next = s.get(i + 1).copied();
         if c == b'#' && next == Some(b'{') {
             brackets += 1;
@@ -4114,6 +4093,46 @@ pub fn format_skip_bytes(s: &[u8], end: &[u8]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// `format_skip1` with no state, so with no time limit.
+pub fn format_skip_bytes(s: &[u8], end: &[u8]) -> Option<usize> {
+    format_skip1(None, s, end)
+}
+
+/// Unescape escaped characters (adapter for the expansion code that holds C strings).
+///
+/// # Safety
+/// `es` is valid, and `s` points to `n` bytes.
+unsafe fn format_unescape_c(es: *mut format_expand_state, s: *const u8, n: usize) -> *mut u8 {
+    // SAFETY: as the caller says.
+    unsafe { xstrdup_bytes(&format_unescape(&*es, std::slice::from_raw_parts(s, n))).as_ptr() }
+}
+
+/// Remove escaped characters (adapter for the expansion code that holds C strings).
+///
+/// # Safety
+/// `es` is valid, and `s` is a C string.
+unsafe fn format_strip_c(es: *mut format_expand_state, s: *const u8) -> *mut u8 {
+    // SAFETY: as the caller says.
+    unsafe { xstrdup_bytes(&format_strip(&*es, CStr::from_ptr(s.cast()).to_bytes())).as_ptr() }
+}
+
+/// Skip until end, giving up (NULL) if es is not NULL and the format has run out of time (adapter
+/// for the expansion code that holds C strings).
+///
+/// # Safety
+/// `es` is null or valid, and `s` and `end` are C strings.
+unsafe fn format_skip1_c(es: *mut format_expand_state, s: *const u8, end: *const u8) -> *const u8 {
+    // SAFETY: as the caller says.
+    unsafe {
+        let text = CStr::from_ptr(s.cast()).to_bytes();
+        let end = CStr::from_ptr(end.cast()).to_bytes();
+        match format_skip1(es.as_ref(), text, end) {
+            Some(i) => s.add(i),
+            None => null(),
+        }
+    }
 }
 
 /// Skip until end. (adapter for the callers that hold a C string; see `format_skip_bytes`)
@@ -4135,53 +4154,80 @@ pub unsafe fn format_skip(s: *const u8, end: *const u8) -> *const u8 {
     }
 }
 
-/// Return left and right alternatives separated by commas.
-pub unsafe fn format_choose(
+/// Return left and right alternatives separated by commas, expanded if `expand`. None if there is
+/// no comma (or the format has run out of time).
+fn format_choose(
+    es: &mut format_expand_state,
+    s: &[u8],
+    expand: bool,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let s = until_nul(s);
+    let at = format_skip1(Some(es), s, b",")?;
+    let (left, right) = (&s[..at], &s[at + 1..]);
+
+    if expand {
+        let left = format_expand_bytes(es, left);
+        let right = format_expand_bytes(es, right);
+        Some((left, right))
+    } else {
+        Some((left.to_vec(), right.to_vec()))
+    }
+}
+
+/// Return left and right alternatives separated by commas (adapter for the expansion code that
+/// holds C strings).
+///
+/// # Safety
+/// `es` is valid, `s` is a C string, and `left` and `right` are valid for a write. The two
+/// strings are new memory, which the caller frees.
+unsafe fn format_choose_c(
     es: *mut format_expand_state,
     s: *const u8,
     left: *mut *mut u8,
     right: *mut *mut u8,
     expand: c_int,
 ) -> c_int {
+    // SAFETY: as the caller says.
     unsafe {
-        let cp: *const u8 = format_skip1(es, s, c!(","));
-        if cp.is_null() {
+        let text = CStr::from_ptr(s.cast()).to_bytes();
+        let Some((l, r)) = format_choose(&mut *es, text, expand != 0) else {
             return -1;
-        }
-        let left0 = xstrndup(s, cp.offset_from(s) as usize).as_ptr();
-        let right0 = xstrdup(cp.add(1)).as_ptr();
-
-        if expand != 0 {
-            *left = format_expand1(es, left0);
-            free_(left0);
-            *right = format_expand1(es, right0);
-            free_(right0);
-        } else {
-            *left = left0;
-            *right = right0;
-        }
+        };
+        *left = xstrdup_bytes(&l).as_ptr();
+        *right = xstrdup_bytes(&r).as_ptr();
         0
+    }
+}
+
+/// Expand a template to bytes (adapter for the expansion code that works on bytes, while
+/// `format_expand1` works on C strings).
+fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
+    let fmt = CString::new(until_nul(fmt)).unwrap_or_default();
+    // SAFETY: the template is a C string, and the state is valid.
+    unsafe {
+        let expanded = format_expand1(es, fmt.as_ptr().cast());
+        let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
+        free_(expanded);
+        bytes
     }
 }
 
 /// Check format has not taken too long. With a loop counter, the time is read only once in
 /// `FORMAT_TIME_LOOP_CHECK` calls.
-unsafe fn format_check_time(es: *mut format_expand_state, check: Option<&mut u32>) -> bool {
-    unsafe {
-        if let Some(check) = check {
-            *check = check.wrapping_add(1);
-            if *check % FORMAT_TIME_LOOP_CHECK != 0 {
-                return true;
-            }
-        }
-
-        let t = get_timer().wrapping_sub((*es).start_time);
-        if t < FORMAT_TIME_LIMIT {
+fn format_check_time(es: &format_expand_state, check: Option<&mut u32>) -> bool {
+    if let Some(check) = check {
+        *check = check.wrapping_add(1);
+        if *check % FORMAT_TIME_LOOP_CHECK != 0 {
             return true;
         }
-        format_log1!(es, c!("format_check_time"), "reached time limit ({})", t);
-        false
     }
+
+    let t = format_clock().wrapping_sub(es.start_time);
+    if t < FORMAT_TIME_LIMIT {
+        return true;
+    }
+    format_log!(es, "format_check_time", "reached time limit ({})", t);
+    false
 }
 
 /// Is this true?
@@ -4309,13 +4355,13 @@ pub unsafe fn format_build_modifiers(
 
             // Single argument with no wrapper character.
             if ispunct(*cp.add(1) as i32) == 0 || *cp.add(1) == b'-' {
-                end = format_skip1(es, cp.add(1), c!(":;"));
+                end = format_skip1_c(es, cp.add(1), c!(":;"));
                 if end.is_null() {
                     break;
                 }
 
                 argv = xcalloc1();
-                let value = format_unescape(es, cp.add(1), end.offset_from(cp.add(1)) as usize);
+                let value = format_unescape_c(es, cp.add(1), end.offset_from(cp.add(1)) as usize);
                 *argv = format_expand1(es, value);
                 free_(value);
                 argc = 1;
@@ -4333,14 +4379,14 @@ pub unsafe fn format_build_modifiers(
                     cp = cp.add(1);
                     break;
                 }
-                end = format_skip1(es, cp.add(1), last);
+                end = format_skip1_c(es, cp.add(1), last);
                 if end.is_null() {
                     break;
                 }
                 cp = cp.add(1);
 
                 argv = xreallocarray_(argv, argc as usize + 1).as_ptr();
-                let value = format_unescape(es, cp, end.offset_from(cp) as usize);
+                let value = format_unescape_c(es, cp, end.offset_from(cp) as usize);
                 *argv.add(argc as usize) = format_expand1(es, value);
                 argc += 1;
                 free_(value);
@@ -4505,7 +4551,7 @@ unsafe fn format_bool_op_n(es: *mut format_expand_state, fmt: *const u8, and: bo
 
         // Stop at the first operand that decides the result.
         while result == and {
-            let cp2 = format_skip1(es, cp1, c!(","));
+            let cp2 = format_skip1_c(es, cp1, c!(","));
 
             let raw = if cp2.is_null() {
                 xstrdup(cp1).as_ptr()
@@ -4620,11 +4666,11 @@ pub unsafe fn format_loop_sessions(
     unsafe {
         let ft = (*es).ft;
         let c = (*ft).client_id();
-        let item = (*ft).item;
+        let item = ft.item;
         let mut all: *mut u8 = null_mut();
         let mut active: *mut u8 = null_mut();
 
-        if format_choose(es, fmt, &mut all, &mut active, 0) != 0 {
+        if format_choose_c(es, fmt, &mut all, &mut active, 0) != 0 {
             all = xstrdup(fmt).as_ptr();
             active = null_mut();
         }
@@ -4648,14 +4694,12 @@ pub unsafe fn format_loop_sessions(
             } else {
                 all
             };
-            let nft = format_create_ids(c, item, FORMAT_NONE, (*ft).flags);
+            let nft = format_create_ids(c, item, FORMAT_NONE, ft.flags);
             format_loop_add(nft, i, n);
             format_defaults(nft, (*ft).c_ptr(), NonNull::new(s), None, None);
-            let mut next = zeroed();
-            format_copy_state(&mut next, es, format_expand_flags::empty());
-            next.ft = nft;
+            let mut next = (*es).copy_for(&*nft, format_expand_flags::empty());
             let expanded = format_expand1(&mut next, use_);
-            format_free(next.ft);
+            format_free(nft);
 
             evbuffer_add(buffer, expanded.cast(), strlen(expanded));
             free_(expanded);
@@ -4724,7 +4768,7 @@ pub unsafe fn format_loop_windows(
     unsafe {
         let ft = (*es).ft;
         let c = (*ft).client_id();
-        let item = (*ft).item;
+        let item = ft.item;
         let mut all: *mut u8 = null_mut();
         let mut active: *mut u8 = null_mut();
 
@@ -4733,7 +4777,7 @@ pub unsafe fn format_loop_windows(
             return null_mut();
         }
 
-        if format_choose(es, fmt, &mut all, &mut active, 0) != 0 {
+        if format_choose_c(es, fmt, &mut all, &mut active, 0) != 0 {
             all = xstrdup(fmt).as_ptr();
             active = null_mut();
         }
@@ -4760,8 +4804,7 @@ pub unsafe fn format_loop_windows(
                 all
             };
 
-            let nft =
-                format_create_ids(c, item, FORMAT_WINDOW as i32 | (*w).id as i32, (*ft).flags);
+            let nft = format_create_ids(c, item, FORMAT_WINDOW as i32 | (*w).id as i32, ft.flags);
             format_loop_add(nft, i, n);
             format_defaults(
                 nft,
@@ -4792,9 +4835,7 @@ pub unsafe fn format_loop_windows(
                 format_add_window_neighbour(nft, l[i - 1], (*ft).s_ptr(), "prev");
             }
 
-            let mut next = zeroed();
-            format_copy_state(&raw mut next, es, format_expand_flags::empty());
-            next.ft = nft;
+            let mut next = (*es).copy_for(&*nft, format_expand_flags::empty());
             let expanded = format_expand1(&mut next, use_);
             format_free(nft);
 
@@ -4817,7 +4858,7 @@ pub unsafe fn format_loop_panes(
     unsafe {
         let ft = (*es).ft;
         let c = (*ft).client_id();
-        let item = (*ft).item;
+        let item = ft.item;
 
         if (*ft).w_ptr().is_null() {
             format_log1!(es, c!("format_loop_panes"), "pane loop but no window");
@@ -4826,7 +4867,7 @@ pub unsafe fn format_loop_panes(
 
         let mut all: *mut u8 = null_mut();
         let mut active: *mut u8 = null_mut();
-        if format_choose(es, fmt, &raw mut all, &raw mut active, 0) != 0 {
+        if format_choose_c(es, fmt, &raw mut all, &raw mut active, 0) != 0 {
             all = xstrdup(fmt).as_ptr();
             active = null_mut();
         }
@@ -4836,8 +4877,6 @@ pub unsafe fn format_loop_panes(
             fatalx("out of memory");
         }
 
-        let mut next = MaybeUninit::<format_expand_state>::uninit();
-        let next = next.as_mut_ptr();
         let l = sort_get_panes_window((*ft).w_ptr(), sc);
         let n = l.len();
         for (i, wp) in l.into_iter().enumerate() {
@@ -4847,7 +4886,7 @@ pub unsafe fn format_loop_panes(
             } else {
                 all
             };
-            let nft = format_create_ids(c, item, FORMAT_PANE as i32 | (*wp).id as i32, (*ft).flags);
+            let nft = format_create_ids(c, item, FORMAT_PANE as i32 | (*wp).id as i32, ft.flags);
             format_loop_add(nft, i, n);
             format_defaults(
                 nft,
@@ -4856,9 +4895,8 @@ pub unsafe fn format_loop_panes(
                 NonNull::new((*ft).wl_ptr()),
                 NonNull::new(wp),
             );
-            format_copy_state(next, es, format_expand_flags::empty());
-            (*next).ft = nft;
-            let expanded = format_expand1(next, use_);
+            let mut next = (*es).copy_for(&*nft, format_expand_flags::empty());
+            let expanded = format_expand1(&mut next, use_);
             format_free(nft);
 
             evbuffer_add(buffer, expanded.cast(), strlen(expanded));
@@ -4882,7 +4920,7 @@ unsafe fn format_loop_expand(
 ) {
     unsafe {
         let ft = (*es).ft;
-        let nft = format_create_ids((*ft).client_id(), (*ft).item, FORMAT_NONE, (*ft).flags);
+        let nft = format_create_ids(ft.client_id(), ft.item, FORMAT_NONE, ft.flags);
         add(nft);
         format_defaults(
             nft,
@@ -4892,11 +4930,8 @@ unsafe fn format_loop_expand(
             NonNull::new((*ft).wp_ptr()),
         );
 
-        let mut next = MaybeUninit::<format_expand_state>::uninit();
-        let next = next.as_mut_ptr();
-        format_copy_state(next, es, format_expand_flags::empty());
-        (*next).ft = nft;
-        let expanded = format_expand1(next, fmt);
+        let mut next = (*es).copy_for(&*nft, format_expand_flags::empty());
+        let expanded = format_expand1(&mut next, fmt);
         format_free(nft);
 
         evbuffer_add(buffer, expanded.cast(), strlen(expanded));
@@ -5016,7 +5051,7 @@ unsafe fn format_loop_add_array_item(
 /// The options that a loop over options (O) goes through: `flags` is v for the server options, or
 /// g for the global ones and s, w or p for the session, window or pane options (s is the default).
 /// Null if there are none.
-unsafe fn format_loop_options_tree(ft: *mut format_tree, flags: &[u8]) -> *mut options {
+unsafe fn format_loop_options_tree(ft: &format_tree, flags: &[u8]) -> *mut options {
     unsafe {
         let flags = if flags.is_empty() {
             b"s".as_slice()
@@ -5172,9 +5207,7 @@ pub unsafe fn format_loop_clients(
 ) -> *mut u8 {
     unsafe {
         let ft = (*es).ft;
-        let item = (*ft).item;
-        let mut next = MaybeUninit::<format_expand_state>::uninit();
-        let next = next.as_mut_ptr();
+        let item = ft.item;
 
         let buffer = evbuffer_new();
         if buffer.is_null() {
@@ -5190,7 +5223,7 @@ pub unsafe fn format_loop_clients(
                 "client loop: {}",
                 _s((*c).name),
             );
-            let nft = format_create_ids(Some(client_id_of(c)), item, 0, (*ft).flags);
+            let nft = format_create_ids(Some(client_id_of(c)), item, 0, ft.flags);
             format_loop_add(nft, i, n);
             format_defaults(
                 nft,
@@ -5199,9 +5232,8 @@ pub unsafe fn format_loop_clients(
                 NonNull::new((*ft).wl_ptr()),
                 NonNull::new((*ft).wp_ptr()),
             );
-            format_copy_state(next, es, format_expand_flags::empty());
-            (*next).ft = nft;
-            let expanded = format_expand1(next, fmt);
+            let mut next = (*es).copy_for(&*nft, format_expand_flags::empty());
+            let expanded = format_expand1(&mut next, fmt);
             format_free(nft);
 
             evbuffer_add(buffer, expanded.cast(), strlen(expanded));
@@ -5305,7 +5337,7 @@ pub unsafe fn format_replace_expression(
                 }
             }
 
-            if format_choose(es, copy, &raw mut left, &raw mut right, 1) != 0 {
+            if format_choose_c(es, copy, &raw mut left, &raw mut right, 1) != 0 {
                 format_log1!(
                     es,
                     c!("format_replace_expression"),
@@ -5438,7 +5470,7 @@ unsafe fn format_cycle(es: *mut format_expand_state, frames: *const u8, count: u
 
         // A cycle is only expanded in a status format, and never in the command or output of #()
         // where it would change on every frame and make the job run again.
-        if !(*ft).flags.intersects(format_flags::FORMAT_STATUS)
+        if !ft.flags.intersects(format_flags::FORMAT_STATUS)
             || (*es)
                 .flags
                 .intersects(format_expand_flags::FORMAT_EXPAND_NOCYCLE)
@@ -5522,9 +5554,6 @@ pub unsafe fn format_replace(
         let mut count = 0u32;
         let mut nsub = 0u32;
 
-        let mut next = MaybeUninit::<format_expand_state>::uninit();
-        let next = next.as_mut_ptr();
-
         'fail: {
             'done: {
                 // Make a copy of the key.
@@ -5535,7 +5564,7 @@ pub unsafe fn format_replace(
                 list = format_build_modifiers(es, &raw mut copy, &raw mut count);
                 for i in 0..count {
                     let fm = list.add(i as usize);
-                    if format_logging(&*ft) {
+                    if format_logging(ft) {
                         format_log1!(
                             es,
                             __func__,
@@ -5642,7 +5671,7 @@ pub unsafe fn format_replace(
                                         && !strchr(*(*fm).argv, b'f' as i32).is_null()
                                     {
                                         free_(time_format);
-                                        time_format = format_strip(es, *(*fm).argv.add(1));
+                                        time_format = format_strip_c(es, *(*fm).argv.add(1));
                                     }
                                 }
                             }
@@ -5761,7 +5790,7 @@ pub unsafe fn format_replace(
                 // Is this a literal string?
                 if modifiers.intersects(format_modifiers::FORMAT_LITERAL) {
                     format_log1!(es, __func__, "literal string is '{}'", _s(copy));
-                    value = format_unescape(es, copy, strlen(copy));
+                    value = format_unescape_c(es, copy, strlen(copy));
                     break 'done;
                 }
 
@@ -5860,7 +5889,7 @@ pub unsafe fn format_replace(
                     free_(new);
                 } else if modifiers.intersects(format_modifiers::FORMAT_REPEAT) {
                     // Repeat multiple times.
-                    if format_choose(es, copy, &raw mut left, &raw mut right, 1) != 0 {
+                    if format_choose_c(es, copy, &raw mut left, &raw mut right, 1) != 0 {
                         format_log1!(es, __func__, "repeat syntax error: {}", _s(copy));
                         break 'fail;
                     }
@@ -5893,7 +5922,7 @@ pub unsafe fn format_replace(
                     }
                 } else if !cmp.is_null() {
                     // Comparison of left and right.
-                    if format_choose(es, copy, &raw mut left, &raw mut right, 1) != 0 {
+                    if format_choose_c(es, copy, &raw mut left, &raw mut right, 1) != 0 {
                         format_log1!(
                             es,
                             __func__,
@@ -5967,7 +5996,7 @@ pub unsafe fn format_replace(
                     // empty string if not.
                     let mut cp = copy.add(1);
                     loop {
-                        let mut cp2 = format_skip1(es, cp, c!(","));
+                        let mut cp2 = format_skip1_c(es, cp, c!(","));
                         if cp2.is_null() {
                             format_log1!(
                                 es,
@@ -5982,7 +6011,12 @@ pub unsafe fn format_replace(
                         let condition = xstrndup(cp, cp2.offset_from(cp) as usize).as_ptr();
                         format_log1!(es, __func__, "condition is: {}", _s(condition));
 
-                        found = format_find(ft, condition, modifiers, time_format);
+                        found = format_find(
+                            std::ptr::from_ref(ft).cast_mut(),
+                            condition,
+                            modifiers,
+                            time_format,
+                        );
                         if found.is_null() {
                             // If the condition not found, try to expand it. If
                             // the expansion doesn't have any effect, then assume
@@ -6009,7 +6043,7 @@ pub unsafe fn format_replace(
                         }
 
                         cp = cp2.add(1);
-                        cp2 = format_skip1(es, cp, c!(","));
+                        cp2 = format_skip1_c(es, cp, c!(","));
                         if format_true(found) {
                             format_log1!(es, __func__, "condition '{}' is true", _s(condition));
                             if cp2.is_null() {
@@ -6051,7 +6085,12 @@ pub unsafe fn format_replace(
                     format_log1!(es, __func__, "expanding inner format '{}'", _s(copy));
                     value = format_expand1(es, copy);
                 } else {
-                    value = format_find(ft, copy, modifiers, time_format);
+                    value = format_find(
+                        std::ptr::from_ref(ft).cast_mut(),
+                        copy,
+                        modifiers,
+                        time_format,
+                    );
                     if value.is_null() {
                         format_log1!(es, __func__, "format '{}' not found", _s(copy));
                         value = xstrdup(c!("")).as_ptr();
@@ -6068,8 +6107,8 @@ pub unsafe fn format_replace(
                 free_(value);
                 value = new;
             } else if modifiers.intersects(format_modifiers::FORMAT_EXPANDTIME) {
-                format_copy_state(next, es, format_expand_flags::FORMAT_EXPAND_TIME);
-                new = format_expand1(next, value);
+                let mut next = (*es).copy_for(ft, format_expand_flags::FORMAT_EXPAND_TIME);
+                new = format_expand1(&mut next, value);
                 free_(value);
                 value = new;
             }
@@ -6236,7 +6275,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
         let mut expanded = MaybeUninit::<[u8; SIZEOF_EXPANDED]>::uninit();
         let expanded = expanded.as_mut_ptr() as *mut u8;
 
-        if fmt.is_null() || *fmt == b'\0' || !format_check_time(es, None) {
+        if fmt.is_null() || *fmt == b'\0' || !format_check_time(&*es, None) {
             return xstrdup(c!("")).as_ptr();
         }
         if (*es).loop_ == FORMAT_LOOP_LIMIT as u32 {
@@ -6265,7 +6304,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                 format_log1!(es, c!("format_expand1"), "format is too long",);
                 return xstrdup(c!("")).as_ptr();
             }
-            if format_logging(&*ft) && strcmp(expanded, fmt) != 0 {
+            if format_logging(ft) && strcmp(expanded, fmt) != 0 {
                 format_log1!(
                     es,
                     c!("format_expand1"),
@@ -6328,7 +6367,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                     let name = xstrndup(fmt, n).as_ptr();
                     format_log1!(es, c!("format_expand1"), "found #(): {}", _s(name),);
 
-                    if ((*ft).flags.intersects(format_flags::FORMAT_NOJOBS))
+                    if (ft.flags.intersects(format_flags::FORMAT_NOJOBS))
                         || ((*es)
                             .flags
                             .intersects(format_expand_flags::FORMAT_EXPAND_NOJOBS))
@@ -6355,7 +6394,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                     continue;
                 }
                 b'{' => {
-                    ptr = format_skip1(es, fmt.sub(2), c!("}"));
+                    ptr = format_skip1_c(es, fmt.sub(2), c!("}"));
                     if ptr.is_null() {
                         break;
                     }
@@ -6378,7 +6417,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                         n += 1;
                     }
                     if *ptr == b'[' {
-                        style_end = format_skip1(es, fmt.sub(2), c!("]"));
+                        style_end = format_skip1_c(es, fmt.sub(2), c!("]"));
                         format_log1!(es, c!("format_expand1"), "found #*{}[", n);
                         while len - off < n + 2 {
                             buf = xreallocarray(buf.cast(), 2, len).as_ptr().cast();
@@ -6471,28 +6510,16 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
 /// Expand keys in a template, passing through strftime first.
 pub unsafe fn format_expand_time(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
     unsafe {
-        let mut es = MaybeUninit::<format_expand_state>::uninit();
-        let es = es.as_mut_ptr();
-
-        memset0(es);
-        (*es).ft = ft;
-        (*es).flags = format_expand_flags::FORMAT_EXPAND_TIME;
-        (*es).start_time = get_timer();
-        format_expand1(es, fmt)
+        let mut es = format_expand_state::new(&*ft, format_expand_flags::FORMAT_EXPAND_TIME);
+        format_expand1(&mut es, fmt)
     }
 }
 
 /// Expand keys in a template.
 pub unsafe fn format_expand(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
     unsafe {
-        let mut es = MaybeUninit::<format_expand_state>::uninit();
-        let es = es.as_mut_ptr();
-
-        memset0(es);
-        (*es).ft = ft;
-        (*es).flags = format_expand_flags::empty();
-        (*es).start_time = get_timer();
-        format_expand1(es, fmt)
+        let mut es = format_expand_state::new(&*ft, format_expand_flags::empty());
+        format_expand1(&mut es, fmt)
     }
 }
 
@@ -7332,6 +7359,97 @@ mod skip_tests {
         assert_eq!(skip(b"#{a,b", b","), None);
         // A } with no #{ before it keeps the count below zero: the end is not found.
         assert_eq!(skip(b"}x,", b","), None);
+    }
+}
+
+#[cfg(test)]
+mod expand_helper_tests {
+    use super::*;
+
+    fn tree() -> FormatTree {
+        FormatTree::new(None, None, FORMAT_NONE, format_flags::empty())
+    }
+
+    #[test]
+    fn shell_quoting_puts_a_backslash_before_each_special_byte() {
+        assert_eq!(quote_shell(b""), b"");
+        assert_eq!(quote_shell(b"abc"), b"abc");
+        assert_eq!(quote_shell(b"a b$c\n"), b"a\\ b\\$c\\\n");
+        assert_eq!(quote_shell(b"\xff#\t"), b"\xff\\#\\\t");
+        assert_eq!(quote_shell(b"|&;<>(){}$`\\\"'*?[# =%"), {
+            let mut want = Vec::new();
+            for &c in b"|&;<>(){}$`\\\"'*?[# =%" {
+                want.extend_from_slice(&[b'\\', c]);
+            }
+            want
+        });
+    }
+
+    #[test]
+    fn style_quoting_doubles_each_hash() {
+        assert_eq!(quote_style(b""), b"");
+        assert_eq!(quote_style(b"a#b##"), b"a##b####");
+        assert_eq!(quote_style(b"\xff"), b"\xff");
+    }
+
+    #[test]
+    fn unescape_takes_the_hash_off_an_escape_outside_brackets() {
+        let ft = tree();
+        let es = format_expand_state::new(ft.tree(), format_expand_flags::empty());
+        assert_eq!(format_unescape(&es, b"a#,b#}#:##x"), b"a,b}:#x");
+        // Inside #{...} the escapes stay for the expansion of the inner format.
+        assert_eq!(format_unescape(&es, b"#{a#,b}#,"), b"#{a#,b},");
+        // A # that ends the text, or that is before another byte, stays.
+        assert_eq!(format_unescape(&es, b"#"), b"#");
+        assert_eq!(format_unescape(&es, b"#x"), b"#x");
+        assert_eq!(format_unescape(&es, b"\xff#,\xfe"), b"\xff,\xfe");
+    }
+
+    #[test]
+    fn strip_takes_the_hash_off_an_escape_but_not_inside_brackets() {
+        let ft = tree();
+        let es = format_expand_state::new(ft.tree(), format_expand_flags::empty());
+        assert_eq!(format_strip(&es, b"a#,b#}c"), b"a,b}c");
+        assert_eq!(format_strip(&es, b"#{a#,b}"), b"#{a#,b}");
+        // As in C, a # at the end of the text is an escape, and the text ends at a NUL byte.
+        assert_eq!(format_strip(&es, b"ab#"), b"ab");
+        assert_eq!(format_strip(&es, b"#x"), b"#x");
+        assert_eq!(format_strip(&es, b"a#\0b"), b"a");
+        assert_eq!(format_strip(&es, b"\xff##"), b"\xff");
+    }
+
+    #[test]
+    fn choose_splits_at_the_first_comma_that_is_not_escaped_or_inside_brackets() {
+        let ft = tree();
+        let mut es = format_expand_state::new(ft.tree(), format_expand_flags::empty());
+        let mut choose = |s: &[u8]| format_choose(&mut es, s, false);
+        assert_eq!(choose(b"a,b,c"), Some((b"a".to_vec(), b"b,c".to_vec())));
+        assert_eq!(choose(b",x"), Some((b"".to_vec(), b"x".to_vec())));
+        assert_eq!(choose(b"x,"), Some((b"x".to_vec(), b"".to_vec())));
+        assert_eq!(choose(b"abc"), None);
+        assert_eq!(choose(b"#,a,b"), Some((b"#,a".to_vec(), b"b".to_vec())));
+        assert_eq!(
+            choose(b"#{x,y},z"),
+            Some((b"#{x,y}".to_vec(), b"z".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_format_that_has_run_out_of_time_gives_nothing() {
+        let ft = tree();
+        let mut es = format_expand_state::new(ft.tree(), format_expand_flags::empty());
+        assert_eq!(format_skip1(Some(&es), b"a,b", b","), Some(1));
+        assert_eq!(
+            format_choose(&mut es, b"a,b", false).map(|c| c.0),
+            Some(b"a".to_vec())
+        );
+        // The clock started at the dawn of the monotonic clock: the limit is long past.
+        es.start_time = 0;
+        assert_eq!(format_skip1(Some(&es), b"a,b", b","), None);
+        assert_eq!(format_choose(&mut es, b"a,b", false), None);
+        // Without a state there is no limit. The time of a short text is not read at all.
+        assert_eq!(format_skip1(None, b"a,b", b","), Some(1));
+        assert_eq!(format_unescape(&es, b"a#,b"), b"a,b");
     }
 }
 
