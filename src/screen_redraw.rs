@@ -42,6 +42,7 @@
 use std::cmp::{max, min};
 use std::ops::RangeInclusive;
 
+use crate::format_ptr::OptionsSource;
 use crate::options_::*;
 use crate::*;
 
@@ -101,14 +102,14 @@ const REDRAW_END_ISOLATE: *const u8 = c"\xe2\x81\xa9".as_ptr().cast();
 #[derive(Clone, Copy)]
 struct redraw_border {
     // Adjacent panes on each side.
-    top_wp: *mut window_pane,
-    bottom_wp: *mut window_pane,
-    left_wp: *mut window_pane,
-    right_wp: *mut window_pane,
+    top_wp: Option<PaneId>,
+    bottom_wp: Option<PaneId>,
+    left_wp: Option<PaneId>,
+    right_wp: Option<PaneId>,
 
     // The pane this span belongs if that is known when the scene is built. This is used for the
     // half coloured active pane indicator.
-    style_wp: *mut window_pane,
+    style_wp: Option<PaneId>,
 
     // Cell type for this span.
     cell_type: cell_type,
@@ -127,11 +128,11 @@ struct redraw_border {
 impl redraw_border {
     /// A border with nothing set.
     const EMPTY: Self = Self {
-        top_wp: null_mut(),
-        bottom_wp: null_mut(),
-        left_wp: null_mut(),
-        right_wp: null_mut(),
-        style_wp: null_mut(),
+        top_wp: None,
+        bottom_wp: None,
+        left_wp: None,
+        right_wp: None,
+        style_wp: None,
         cell_type: cell_type::CELL_INSIDE,
         cell_mask: 0,
         top_lines: pane_lines::PANE_LINES_SINGLE,
@@ -142,7 +143,8 @@ impl redraw_border {
     };
 
     /// Return if the border belongs to the pane, that is: is the cell adjacent to this pane?
-    fn has_pane(&self, wp: *mut window_pane) -> bool {
+    fn has_pane(&self, wp: PaneId) -> bool {
+        let wp = Some(wp);
         self.top_wp == wp || self.bottom_wp == wp || self.left_wp == wp || self.right_wp == wp
     }
 }
@@ -151,18 +153,14 @@ impl redraw_border {
 #[derive(Clone, Copy)]
 enum redraw_span_data {
     /// Inside a pane, at the position px,py of the pane.
-    Pane {
-        wp: *mut window_pane,
-        px: u32,
-        py: u32,
-    },
+    Pane { wp: PaneId, px: u32, py: u32 },
     /// Outside the window.
     Outside,
     /// Inside the window but nothing visible.
     Empty,
     /// A pane status line: the pane and the offset into the status line.
     Status {
-        wp: *mut window_pane,
+        wp: PaneId,
         offset: u32,
         cell_type: cell_type,
     },
@@ -171,7 +169,7 @@ enum redraw_span_data {
     /// A pane scrollbar: the pane, the line within the scrollbar and the full height of the
     /// scrollbar.
     Scrollbar {
-        wp: *mut window_pane,
+        wp: PaneId,
         y: u32,
         height: u32,
         flags: i32,
@@ -250,9 +248,33 @@ impl redraw_scene {
     }
 }
 
+/// What the scene needs of a pane, copied once when the scene is built, so that the marking of the
+/// cells reads no object of the server.
+#[derive(Clone, Copy)]
+struct PaneFacts {
+    id: PaneId,
+    xoff: i64,
+    yoff: i64,
+    sx: i64,
+    sy: i64,
+    floating: bool,
+    pane_lines: pane_lines,
+    pane_status: i32,
+    /// Is the scrollbar shown, and is it drawn over the pane? Its width and its padding.
+    scrollbar: bool,
+    overlay: bool,
+    sb_width: i32,
+    sb_pad: i32,
+}
+
 /// Context for building the scene. The cells are one per visible cell of the client, in lines.
 struct redraw_build_ctx {
-    w: *mut window,
+    w: WindowId,
+    /// The size of the window, the side of its scrollbars and its menu.
+    w_sx: u32,
+    w_sy: u32,
+    sb_pos: i32,
+    menu: Option<MenuId>,
 
     ox: u32,
     oy: u32,
@@ -269,8 +291,8 @@ struct redraw_draw_ctx<'a> {
     c: *mut client,
     scene: &'a redraw_scene,
 
-    active: *mut window_pane,
-    marked: *mut window_pane,
+    active: Option<PaneId>,
+    marked: Option<PaneId>,
 
     status_lines: u32,
     /// The columns of the agents sidebar: the window area starts at this column of the tty.
@@ -324,24 +346,99 @@ unsafe fn redraw_get_window_offset(c: &client) -> (u32, u32, u32, u32) {
     }
 }
 
-/// Initialize the context for building scene.
-unsafe fn redraw_set_context(c: *mut client) -> redraw_build_ctx {
-    unsafe {
-        let s = (*c).session;
-        let w = (*(*s).curw).window;
-        let oo = (*w).options_ptr();
-        let (ox, oy, sx, sy) = redraw_get_window_offset(&*c);
+/// Initialize the context for building scene, and copy the facts of the panes of the window that
+/// the client shows, the bottom pane first. None if the client has no window.
+///
+/// # Safety
+/// `client` points to a valid client.
+unsafe fn redraw_set_context(client: *mut client) -> Option<(redraw_build_ctx, Vec<PaneFacts>)> {
+    // SAFETY: the caller gives a valid client.
+    let c = unsafe { &*client };
+    let w = client_session_id(c)
+        .and_then(session_curw)
+        .and_then(winlink_window)?;
+    // SAFETY: `c` is a valid client, and `redraw_get_window_offset` only reads it.
+    let (ox, oy, sx, sy) = unsafe { redraw_get_window_offset(c) };
+    let (w_sx, w_sy, sb_pos, menu) = with_state(|st| {
+        st.windows
+            .with_any(w, |win| (win.sx, win.sy, win.sb_pos, win.menu))
+    })?;
+    let ind = OptionsSource::Window(w).number("pane-border-indicators")? as i32;
 
-        redraw_build_ctx {
-            w,
-            ox,
-            oy,
+    let bctx = redraw_build_ctx {
+        w,
+        w_sx,
+        w_sy,
+        sb_pos,
+        menu,
+        ox,
+        oy,
+        sx,
+        sy,
+        ind,
+        cells: Vec::new(),
+    };
+    Some((bctx, redraw_pane_facts(w)))
+}
+
+/// Whether a pane is floating (the flag is in its layout cell) and whether it has a layout cell.
+/// None if the pane or its window is gone.
+fn redraw_pane_cell(w: WindowId, id: PaneId) -> Option<(bool, bool)> {
+    with_state(|st| {
+        st.windows.with_any(w, |win| {
+            st.panes.with_any(id, |p| {
+                let floating = p
+                    .layout_cell
+                    .and_then(|cell| win.layout.get(cell))
+                    .is_some_and(|lc| lc.flags & LAYOUT_CELL_FLOATING != 0);
+                (floating, p.layout_cell.is_some())
+            })
+        })
+    })
+    .flatten()
+}
+
+/// Copy the facts of the panes of a window that are seen, in z order, the bottom pane first.
+fn redraw_pane_facts(w: WindowId) -> Vec<PaneFacts> {
+    let mut panes = Vec::new();
+    for id in window_pane_ids_of(w, PaneList::ZIndex).into_iter().rev() {
+        if !window_pane_is_visible_id(id) {
+            continue;
+        }
+        let Some((floating, _)) = redraw_pane_cell(w, id) else {
+            continue;
+        };
+        let Some((xoff, yoff, sx, sy, sb_width, sb_pad)) = with_state(|st| {
+            st.panes.with_any(id, |p| {
+                (
+                    i64::from(p.xoff),
+                    i64::from(p.yoff),
+                    i64::from(p.sx),
+                    i64::from(p.sy),
+                    p.scrollbar_style.width,
+                    p.scrollbar_style.pad,
+                )
+            })
+        }) else {
+            continue;
+        };
+        let scrollbar = window_pane_scrollbar_visible_id(id);
+        panes.push(PaneFacts {
+            id,
+            xoff,
+            yoff,
             sx,
             sy,
-            ind: options_get_number_(oo, "pane-border-indicators") as i32,
-            cells: Vec::new(),
-        }
+            floating,
+            pane_lines: window_pane_get_pane_lines_id(id),
+            pane_status: window_pane_get_pane_status_id(id),
+            scrollbar,
+            overlay: scrollbar && window_pane_scrollbar_overlay_id(id),
+            sb_width,
+            sb_pad,
+        });
     }
+    panes
 }
 
 impl redraw_build_ctx {
@@ -355,49 +452,42 @@ impl redraw_build_ctx {
     }
 
     /// Return the cell at a window position, if that is in the scene.
-    unsafe fn get_window_cell(&mut self, wx: i64, wy: i64) -> Option<&mut redraw_span_data> {
-        unsafe {
-            let (x, y) = self.window_to_scene(wx, wy)?;
-            self.get_cell(x, y)
-        }
+    fn get_window_cell(&mut self, wx: i64, wy: i64) -> Option<&mut redraw_span_data> {
+        let (x, y) = self.window_to_scene(wx, wy)?;
+        self.get_cell(x, y)
     }
 
     /// Reset cell to either empty or outside the window.
-    unsafe fn reset_cell(&mut self, x: u32, y: u32) {
-        unsafe {
-            let w = self.w;
-            let inside = u64::from(self.ox) + u64::from(x) < u64::from((*w).sx)
-                && u64::from(self.oy) + u64::from(y) < u64::from((*w).sy);
-            if let Some(cell) = self.get_cell(x, y) {
-                *cell = if inside {
-                    redraw_span_data::Empty
-                } else {
-                    redraw_span_data::Outside
-                };
-            }
+    fn reset_cell(&mut self, x: u32, y: u32) {
+        let inside = u64::from(self.ox) + u64::from(x) < u64::from(self.w_sx)
+            && u64::from(self.oy) + u64::from(y) < u64::from(self.w_sy);
+        if let Some(cell) = self.get_cell(x, y) {
+            *cell = if inside {
+                redraw_span_data::Empty
+            } else {
+                redraw_span_data::Outside
+            };
         }
     }
 
     /// Convert window position to scene position. Return None if outside the scene.
-    unsafe fn window_to_scene(&self, wx: i64, wy: i64) -> Option<(u32, u32)> {
-        unsafe {
-            if wx < 0 || wy < 0 {
-                return None;
-            }
-            if wx > i64::from((*self.w).sx) || wy > i64::from((*self.w).sy) {
-                return None;
-            }
-            if wx < i64::from(self.ox) || wy < i64::from(self.oy) {
-                return None;
-            }
-
-            let x = wx - i64::from(self.ox);
-            let y = wy - i64::from(self.oy);
-            if x >= i64::from(self.sx) || y >= i64::from(self.sy) {
-                return None;
-            }
-            Some((x as u32, y as u32))
+    fn window_to_scene(&self, wx: i64, wy: i64) -> Option<(u32, u32)> {
+        if wx < 0 || wy < 0 {
+            return None;
         }
+        if wx > i64::from(self.w_sx) || wy > i64::from(self.w_sy) {
+            return None;
+        }
+        if wx < i64::from(self.ox) || wy < i64::from(self.oy) {
+            return None;
+        }
+
+        let x = wx - i64::from(self.ox);
+        let y = wy - i64::from(self.oy);
+        if x >= i64::from(self.sx) || y >= i64::from(self.sy) {
+            return None;
+        }
+        Some((x as u32, y as u32))
     }
 
     /// The window columns of the range lo..=hi that are in the scene.
@@ -412,33 +502,31 @@ impl redraw_build_ctx {
 
     /// Convert pane position to scene position. Return None if outside the scene. A floating pane
     /// is clipped to the window edge.
-    unsafe fn pane_to_scene(&self, wp: *mut window_pane, px: i64, py: i64) -> Option<(u32, u32)> {
-        unsafe {
-            let (xoff, yoff) = (i64::from((*wp).xoff), i64::from((*wp).yoff));
-            let (wx, wy) = (xoff + px, yoff + py);
+    fn pane_to_scene(&self, wp: &PaneFacts, px: i64, py: i64) -> Option<(u32, u32)> {
+        let (xoff, yoff) = (wp.xoff, wp.yoff);
+        let (wx, wy) = (xoff + px, yoff + py);
 
-            if window_pane_is_floating(wp) {
-                let (w_sx, w_sy) = (i64::from((*self.w).sx), i64::from((*self.w).sy));
-                let left = xoff - 1;
-                let right = xoff + i64::from((*wp).sx);
-                let top = yoff - 1;
-                let bottom = yoff + i64::from((*wp).sy);
+        if wp.floating {
+            let (w_sx, w_sy) = (i64::from(self.w_sx), i64::from(self.w_sy));
+            let left = xoff - 1;
+            let right = xoff + wp.sx;
+            let top = yoff - 1;
+            let bottom = yoff + wp.sy;
 
-                if left < 0 && wx < 0 {
-                    return None;
-                }
-                if right > w_sx && wx >= w_sx {
-                    return None;
-                }
-                if top < 0 && wy < 0 {
-                    return None;
-                }
-                if bottom > w_sy && wy >= w_sy {
-                    return None;
-                }
+            if left < 0 && wx < 0 {
+                return None;
             }
-            self.window_to_scene(wx, wy)
+            if right > w_sx && wx >= w_sx {
+                return None;
+            }
+            if top < 0 && wy < 0 {
+                return None;
+            }
+            if bottom > w_sy && wy >= w_sy {
+                return None;
+            }
         }
+        self.window_to_scene(wx, wy)
     }
 }
 
@@ -466,105 +554,101 @@ fn redraw_get_cell_type(mask: i32) -> cell_type {
 }
 
 /// Return how the panes are split if there are two panes for the border colour indicator.
-unsafe fn redraw_check_two_pane_colours(w: *mut window) -> Option<layout_type> {
-    unsafe {
-        let mut count = 0;
-        let mut type_ = layout_type::LAYOUT_WINDOWPANE;
+fn redraw_check_two_pane_colours(w: WindowId) -> Option<layout_type> {
+    let mut count = 0;
+    let mut type_ = layout_type::LAYOUT_WINDOWPANE;
 
-        for wp in window_panes(w).map(NonNull::as_ptr) {
-            if window_pane_is_floating(wp) || (*wp).layout_cell.is_none() {
-                continue;
-            }
-            count += 1;
-            let parent =
-                layout_pane_cell(pane_id_of(wp)).and_then(|(w, lc)| layout_parent_type(w, lc));
-            if count > 2 {
-                return None;
-            }
-            type_ = parent?;
+    for wp in window_pane_ids_of(w, PaneList::Panes) {
+        let Some((floating, has_cell)) = redraw_pane_cell(w, wp) else {
+            continue;
+        };
+        if floating || !has_cell {
+            continue;
         }
-        if count == 2 { Some(type_) } else { None }
+        count += 1;
+        let parent = layout_pane_cell(wp).and_then(|(w, lc)| layout_parent_type(w, lc));
+        if count > 2 {
+            return None;
+        }
+        type_ = parent?;
     }
+    if count == 2 { Some(type_) } else { None }
 }
 
 /// Mark pane inside data.
-unsafe fn redraw_mark_pane_inside(bctx: &mut redraw_build_ctx, wp: *mut window_pane) {
-    unsafe {
-        let (xoff, yoff) = (i64::from((*wp).xoff), i64::from((*wp).yoff));
-        let (psx, psy) = (i64::from((*wp).sx), i64::from((*wp).sy));
+fn redraw_mark_pane_inside(bctx: &mut redraw_build_ctx, wp: &PaneFacts) {
+    let (xoff, yoff) = (wp.xoff, wp.yoff);
+    let (psx, psy) = (wp.sx, wp.sy);
 
-        // Only the part of the pane that is in the scene can be marked, so do not loop over the
-        // rest of it.
-        let px0 = max(0, i64::from(bctx.ox) - xoff);
-        let px1 = min(psx, i64::from(bctx.ox) + i64::from(bctx.sx) - xoff);
-        let py0 = max(0, i64::from(bctx.oy) - yoff);
-        let py1 = min(psy, i64::from(bctx.oy) + i64::from(bctx.sy) - yoff);
+    // Only the part of the pane that is in the scene can be marked, so do not loop over the
+    // rest of it.
+    let px0 = max(0, i64::from(bctx.ox) - xoff);
+    let px1 = min(psx, i64::from(bctx.ox) + i64::from(bctx.sx) - xoff);
+    let py0 = max(0, i64::from(bctx.oy) - yoff);
+    let py1 = min(psy, i64::from(bctx.oy) + i64::from(bctx.sy) - yoff);
 
-        for py in py0..py1 {
-            for px in px0..px1 {
-                let Some((x, y)) = bctx.pane_to_scene(wp, px, py) else {
-                    continue;
+    for py in py0..py1 {
+        for px in px0..px1 {
+            let Some((x, y)) = bctx.pane_to_scene(wp, px, py) else {
+                continue;
+            };
+            if let Some(cell) = bctx.get_cell(x, y) {
+                *cell = redraw_span_data::Pane {
+                    wp: wp.id,
+                    px: px as u32,
+                    py: py as u32,
                 };
-                if let Some(cell) = bctx.get_cell(x, y) {
-                    *cell = redraw_span_data::Pane {
-                        wp,
-                        px: px as u32,
-                        py: py as u32,
-                    };
-                }
             }
         }
     }
 }
 
 /// Mark scrollbar data.
-unsafe fn redraw_mark_pane_scrollbar(
+fn redraw_mark_pane_scrollbar(
     bctx: &mut redraw_build_ctx,
-    wp: *mut window_pane,
+    wp: &PaneFacts,
     sb_w: i64,
     sb_left: bool,
     overlay: bool,
 ) {
-    unsafe {
-        if sb_w <= 0 {
-            return;
-        }
-        let (xoff, yoff) = (i64::from((*wp).xoff), i64::from((*wp).yoff));
-        let (psx, psy) = (i64::from((*wp).sx), i64::from((*wp).sy));
+    if sb_w <= 0 {
+        return;
+    }
+    let (xoff, yoff) = (wp.xoff, wp.yoff);
+    let (psx, psy) = (wp.sx, wp.sy);
 
-        // An overlay scrollbar is inside the pane, at its left or right edge.
-        let (sx, ex) = if overlay && sb_left {
-            (xoff, xoff + sb_w - 1)
-        } else if overlay {
-            let ex = xoff + psx - 1;
-            (ex - sb_w + 1, ex)
-        } else if sb_left {
-            (xoff - sb_w, xoff - 1)
-        } else {
-            let sx = xoff + psx;
-            (sx, sx + sb_w - 1)
-        };
-        let mut flags = if sb_left {
-            REDRAW_SCROLLBAR_LEFT
-        } else {
-            REDRAW_SCROLLBAR_RIGHT
-        };
-        if overlay {
-            flags |= REDRAW_SCROLLBAR_OVERLAY;
-        }
+    // An overlay scrollbar is inside the pane, at its left or right edge.
+    let (sx, ex) = if overlay && sb_left {
+        (xoff, xoff + sb_w - 1)
+    } else if overlay {
+        let ex = xoff + psx - 1;
+        (ex - sb_w + 1, ex)
+    } else if sb_left {
+        (xoff - sb_w, xoff - 1)
+    } else {
+        let sx = xoff + psx;
+        (sx, sx + sb_w - 1)
+    };
+    let mut flags = if sb_left {
+        REDRAW_SCROLLBAR_LEFT
+    } else {
+        REDRAW_SCROLLBAR_RIGHT
+    };
+    if overlay {
+        flags |= REDRAW_SCROLLBAR_OVERLAY;
+    }
 
-        // Only the part of the scrollbar that is in the scene can be marked.
-        let columns = bctx.scene_columns(sx, ex);
-        for wy in bctx.scene_lines(yoff, yoff + psy - 1) {
-            for wx in columns.clone() {
-                if let Some(cell) = bctx.get_window_cell(wx, wy) {
-                    *cell = redraw_span_data::Scrollbar {
-                        wp,
-                        y: (wy - yoff) as u32,
-                        height: psy as u32,
-                        flags,
-                    };
-                }
+    // Only the part of the scrollbar that is in the scene can be marked.
+    let columns = bctx.scene_columns(sx, ex);
+    for wy in bctx.scene_lines(yoff, yoff + psy - 1) {
+        for wx in columns.clone() {
+            if let Some(cell) = bctx.get_window_cell(wx, wy) {
+                *cell = redraw_span_data::Scrollbar {
+                    wp: wp.id,
+                    y: (wy - yoff) as u32,
+                    height: psy as u32,
+                    flags,
+                };
             }
         }
     }
@@ -572,356 +656,317 @@ unsafe fn redraw_mark_pane_scrollbar(
 
 /// Mark one border cell. If a non-border cell is marked as a border, replace it. If it is already
 /// a border and this is not a floating pane, merge the border mask and pane ownership.
-#[expect(clippy::too_many_arguments)]
-unsafe fn redraw_mark_border_cell(
+fn redraw_mark_border_cell(
     bctx: &mut redraw_build_ctx,
     wx: i64,
     wy: i64,
-    wp: *mut window_pane,
+    wp: &PaneFacts,
     top_owner: bool,
     bottom_owner: bool,
     mut mask: i32,
-    pane_lines: pane_lines,
-    floating: bool,
 ) {
-    unsafe {
-        let (xoff, psx) = (i64::from((*wp).xoff), i64::from((*wp).sx));
-        let Some(bc) = bctx.get_window_cell(wx, wy) else {
-            return;
-        };
+    let (xoff, psx) = (wp.xoff, wp.sx);
+    let (pane_lines, floating) = (wp.pane_lines, wp.floating);
+    let Some(bc) = bctx.get_window_cell(wx, wy) else {
+        return;
+    };
 
-        // If this is a tiled pane, only empty and border cells may be marked. Border cells are
-        // merged and empty cells are updated.
-        //
-        // Floating panes may mark any existing cell type. All cells are reset except borders that
-        // already belong to this pane, they need to be merged.
-        let mut b = match *bc {
-            redraw_span_data::Empty | redraw_span_data::Outside if !floating => {
-                redraw_border::EMPTY
-            }
-            redraw_span_data::Border(b) if !floating => b,
-            _ if !floating => return,
-            redraw_span_data::Border(b) if b.has_pane(wp) => b,
-            _ => redraw_border::EMPTY,
-        };
+    // If this is a tiled pane, only empty and border cells may be marked. Border cells are
+    // merged and empty cells are updated.
+    //
+    // Floating panes may mark any existing cell type. All cells are reset except borders that
+    // already belong to this pane, they need to be merged.
+    let mut b = match *bc {
+        redraw_span_data::Empty | redraw_span_data::Outside if !floating => redraw_border::EMPTY,
+        redraw_span_data::Border(b) if !floating => b,
+        _ if !floating => return,
+        redraw_span_data::Border(b) if b.has_pane(wp.id) => b,
+        _ => redraw_border::EMPTY,
+    };
 
-        if top_owner {
-            b.top_wp = wp;
-            b.top_lines = pane_lines;
-        }
-        if bottom_owner {
-            b.bottom_wp = wp;
-            b.bottom_lines = pane_lines;
-        }
-
-        if mask & (REDRAW_BORDER_U | REDRAW_BORDER_D) != 0 {
-            if wx < xoff {
-                b.right_wp = wp;
-                b.right_lines = pane_lines;
-            } else if wx >= xoff + psx {
-                b.left_wp = wp;
-                b.left_lines = pane_lines;
-            }
-        }
-
-        mask |= b.cell_mask;
-        b.cell_mask = mask;
-        b.cell_type = redraw_get_cell_type(mask);
-        *bc = redraw_span_data::Border(b);
+    if top_owner {
+        b.top_wp = Some(wp.id);
+        b.top_lines = pane_lines;
     }
+    if bottom_owner {
+        b.bottom_wp = Some(wp.id);
+        b.bottom_lines = pane_lines;
+    }
+
+    if mask & (REDRAW_BORDER_U | REDRAW_BORDER_D) != 0 {
+        if wx < xoff {
+            b.right_wp = Some(wp.id);
+            b.right_lines = pane_lines;
+        } else if wx >= xoff + psx {
+            b.left_wp = Some(wp.id);
+            b.left_lines = pane_lines;
+        }
+    }
+
+    mask |= b.cell_mask;
+    b.cell_mask = mask;
+    b.cell_type = redraw_get_cell_type(mask);
+    *bc = redraw_span_data::Border(b);
 }
 
 /// Mark border cells for a pane status line, keeping the border cell type for drawing.
-unsafe fn redraw_mark_border_status(
+fn redraw_mark_border_status(
     bctx: &mut redraw_build_ctx,
-    wp: *mut window_pane,
+    wp: &PaneFacts,
     right: i64,
     top: i64,
     bottom: i64,
 ) {
-    unsafe {
-        let pane_status = window_pane_get_pane_status(wp);
-        if pane_status == pane_status::PANE_STATUS_OFF as i32 {
-            return;
-        }
-        let wy = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-            top
-        } else {
-            bottom
+    let pane_status = wp.pane_status;
+    if pane_status == pane_status::PANE_STATUS_OFF as i32 {
+        return;
+    }
+    let wy = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+        top
+    } else {
+        bottom
+    };
+
+    let sx = wp.xoff + 2;
+    let ex = right - 1;
+    if sx > ex {
+        return;
+    }
+
+    // The cells outside the scene are not marked, so start at the first one inside it. The
+    // offset is the offset into the whole status line.
+    for wx in bctx.scene_columns(sx, ex) {
+        let Some(bc) = bctx.get_window_cell(wx, wy) else {
+            continue;
         };
-
-        let sx = i64::from((*wp).xoff) + 2;
-        let ex = right - 1;
-        if sx > ex {
-            return;
-        }
-
-        // The cells outside the scene are not marked, so start at the first one inside it. The
-        // offset is the offset into the whole status line.
-        for wx in bctx.scene_columns(sx, ex) {
-            let Some(bc) = bctx.get_window_cell(wx, wy) else {
-                continue;
-            };
-            let redraw_span_data::Border(b) = *bc else {
-                continue;
-            };
-            *bc = redraw_span_data::Status {
-                wp,
-                offset: (wx - sx) as u32,
-                cell_type: b.cell_type,
-            };
-        }
+        let redraw_span_data::Border(b) = *bc else {
+            continue;
+        };
+        *bc = redraw_span_data::Status {
+            wp: wp.id,
+            offset: (wx - sx) as u32,
+            cell_type: b.cell_type,
+        };
     }
 }
 
 /// Mark the cell as the place for an indicator arrow if it is a border.
-unsafe fn redraw_mark_arrow(bctx: &mut redraw_build_ctx, wx: i64, wy: i64) {
-    unsafe {
-        if let Some(redraw_span_data::Border(b)) = bctx.get_window_cell(wx, wy) {
-            b.flags |= REDRAW_BORDER_IS_ARROW;
-        }
+fn redraw_mark_arrow(bctx: &mut redraw_build_ctx, wx: i64, wy: i64) {
+    if let Some(redraw_span_data::Border(b)) = bctx.get_window_cell(wx, wy) {
+        b.flags |= REDRAW_BORDER_IS_ARROW;
     }
 }
 
 /// Mark existing border cells where indicator arrows will be drawn.
-unsafe fn redraw_mark_border_arrows(
+fn redraw_mark_border_arrows(
     bctx: &mut redraw_build_ctx,
-    wp: *mut window_pane,
+    wp: &PaneFacts,
     left: i64,
     right: i64,
     top: i64,
     bottom: i64,
 ) {
-    unsafe {
-        if bctx.ind != pane_border_indicator::PANE_BORDER_ARROWS as i32
-            && bctx.ind != pane_border_indicator::PANE_BORDER_BOTH as i32
-        {
-            return;
-        }
+    if bctx.ind != pane_border_indicator::PANE_BORDER_ARROWS as i32
+        && bctx.ind != pane_border_indicator::PANE_BORDER_BOTH as i32
+    {
+        return;
+    }
 
-        let wx = i64::from((*wp).xoff) + 1;
-        if wx >= left && wx <= right {
-            redraw_mark_arrow(bctx, wx, top);
-            redraw_mark_arrow(bctx, wx, bottom);
-        }
+    let wx = wp.xoff + 1;
+    if wx >= left && wx <= right {
+        redraw_mark_arrow(bctx, wx, top);
+        redraw_mark_arrow(bctx, wx, bottom);
+    }
 
-        let wy = i64::from((*wp).yoff) + 1;
-        if wy >= top && wy <= bottom {
-            redraw_mark_arrow(bctx, left, wy);
-            redraw_mark_arrow(bctx, right, wy);
-        }
+    let wy = wp.yoff + 1;
+    if wy >= top && wy <= bottom {
+        redraw_mark_arrow(bctx, left, wy);
+        redraw_mark_arrow(bctx, right, wy);
     }
 }
 
 /// Mark pane borders.
-unsafe fn redraw_mark_pane_borders(
-    bctx: &mut redraw_build_ctx,
-    wp: *mut window_pane,
-    sb_w: i64,
-    sb_left: bool,
-) {
-    unsafe {
-        let pane_lines = window_pane_get_pane_lines(wp);
-        let floating = window_pane_is_floating(wp);
+fn redraw_mark_pane_borders(bctx: &mut redraw_build_ctx, wp: &PaneFacts, sb_w: i64, sb_left: bool) {
+    let (pane_lines, floating) = (wp.pane_lines, wp.floating);
 
-        if floating && pane_lines == pane_lines::PANE_LINES_NONE {
-            return;
-        }
-        let pane_status = window_pane_get_pane_status(wp);
-        let (w_sx, w_sy) = (i64::from((*bctx.w).sx), i64::from((*bctx.w).sy));
-
-        let mut left = i64::from((*wp).xoff) - 1;
-        let mut right = i64::from((*wp).xoff) + i64::from((*wp).sx);
-        if sb_w != 0 {
-            if sb_left {
-                left -= sb_w;
-            } else {
-                right += sb_w;
-            }
-        }
-        let mut top = i64::from((*wp).yoff) - 1;
-        let mut bottom = i64::from((*wp).yoff) + i64::from((*wp).sy);
-
-        let mark_left = left >= 0;
-        let mut mark_top = top >= 0;
-        let mark_right;
-        let mut mark_bottom;
-
-        if floating {
-            // Clip a floating pane exactly at the window edge.
-            mark_right = right < w_sx;
-            mark_bottom = bottom < w_sy;
-            left = max(left, 0);
-            if right >= w_sx {
-                right = w_sx - 1;
-            }
-            top = max(top, 0);
-            if bottom >= w_sy {
-                bottom = w_sy - 1;
-            }
-        } else {
-            mark_right = right <= w_sx;
-            mark_bottom = bottom <= w_sy;
-            if pane_status == pane_status::PANE_STATUS_TOP as i32 && bottom < w_sy {
-                mark_bottom = false;
-            } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
-                mark_top = false;
-            }
-        }
-
-        // Only the cells that are in the scene can be marked, so loop over those.
-        let columns = bctx.scene_columns(left, right);
-        let lines = bctx.scene_lines(top, bottom);
-        let row_mask = |wx: i64| {
-            let mut mask = 0;
-            if wx > left {
-                mask |= REDRAW_BORDER_L;
-            }
-            if wx < right {
-                mask |= REDRAW_BORDER_R;
-            }
-            mask
-        };
-        let column_mask = |wy: i64| {
-            let mut mask = 0;
-            if wy > top {
-                mask |= REDRAW_BORDER_U;
-            }
-            if wy < bottom {
-                mask |= REDRAW_BORDER_D;
-            }
-            mask
-        };
-
-        if mark_top {
-            for wx in columns.clone() {
-                let mask = row_mask(wx);
-                redraw_mark_border_cell(bctx, wx, top, wp, false, true, mask, pane_lines, floating);
-            }
-        }
-        if mark_bottom {
-            for wx in columns {
-                let mask = row_mask(wx);
-                redraw_mark_border_cell(
-                    bctx, wx, bottom, wp, true, false, mask, pane_lines, floating,
-                );
-            }
-        }
-        if mark_left {
-            for wy in lines.clone() {
-                let mask = column_mask(wy);
-                redraw_mark_border_cell(
-                    bctx, left, wy, wp, false, false, mask, pane_lines, floating,
-                );
-            }
-        }
-        if mark_right {
-            for wy in lines {
-                let mask = column_mask(wy);
-                redraw_mark_border_cell(
-                    bctx, right, wy, wp, false, false, mask, pane_lines, floating,
-                );
-            }
-        }
-
-        redraw_mark_border_status(bctx, wp, right, top, bottom);
-        redraw_mark_border_arrows(bctx, wp, left, right, top, bottom);
+    if floating && pane_lines == pane_lines::PANE_LINES_NONE {
+        return;
     }
+    let pane_status = wp.pane_status;
+    let (w_sx, w_sy) = (i64::from(bctx.w_sx), i64::from(bctx.w_sy));
+
+    let mut left = wp.xoff - 1;
+    let mut right = wp.xoff + wp.sx;
+    if sb_w != 0 {
+        if sb_left {
+            left -= sb_w;
+        } else {
+            right += sb_w;
+        }
+    }
+    let mut top = wp.yoff - 1;
+    let mut bottom = wp.yoff + wp.sy;
+
+    let mark_left = left >= 0;
+    let mut mark_top = top >= 0;
+    let mark_right;
+    let mut mark_bottom;
+
+    if floating {
+        // Clip a floating pane exactly at the window edge.
+        mark_right = right < w_sx;
+        mark_bottom = bottom < w_sy;
+        left = max(left, 0);
+        if right >= w_sx {
+            right = w_sx - 1;
+        }
+        top = max(top, 0);
+        if bottom >= w_sy {
+            bottom = w_sy - 1;
+        }
+    } else {
+        mark_right = right <= w_sx;
+        mark_bottom = bottom <= w_sy;
+        if pane_status == pane_status::PANE_STATUS_TOP as i32 && bottom < w_sy {
+            mark_bottom = false;
+        } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
+            mark_top = false;
+        }
+    }
+
+    // Only the cells that are in the scene can be marked, so loop over those.
+    let columns = bctx.scene_columns(left, right);
+    let lines = bctx.scene_lines(top, bottom);
+    let row_mask = |wx: i64| {
+        let mut mask = 0;
+        if wx > left {
+            mask |= REDRAW_BORDER_L;
+        }
+        if wx < right {
+            mask |= REDRAW_BORDER_R;
+        }
+        mask
+    };
+    let column_mask = |wy: i64| {
+        let mut mask = 0;
+        if wy > top {
+            mask |= REDRAW_BORDER_U;
+        }
+        if wy < bottom {
+            mask |= REDRAW_BORDER_D;
+        }
+        mask
+    };
+
+    if mark_top {
+        for wx in columns.clone() {
+            let mask = row_mask(wx);
+            redraw_mark_border_cell(bctx, wx, top, wp, false, true, mask);
+        }
+    }
+    if mark_bottom {
+        for wx in columns {
+            let mask = row_mask(wx);
+            redraw_mark_border_cell(bctx, wx, bottom, wp, true, false, mask);
+        }
+    }
+    if mark_left {
+        for wy in lines.clone() {
+            let mask = column_mask(wy);
+            redraw_mark_border_cell(bctx, left, wy, wp, false, false, mask);
+        }
+    }
+    if mark_right {
+        for wy in lines {
+            let mask = column_mask(wy);
+            redraw_mark_border_cell(bctx, right, wy, wp, false, false, mask);
+        }
+    }
+
+    redraw_mark_border_status(bctx, wp, right, top, bottom);
+    redraw_mark_border_arrows(bctx, wp, left, right, top, bottom);
 }
 
 /// Mark an entire pane in the build grid. Floating panes overwrite anything already below them.
-unsafe fn redraw_mark_pane(bctx: &mut redraw_build_ctx, wp: *mut window_pane) {
-    unsafe {
-        let mut sb_w = 0;
-        let mut sb_left = false;
-        let mut overlay = false;
+fn redraw_mark_pane(bctx: &mut redraw_build_ctx, wp: &PaneFacts) {
+    let mut sb_w = 0;
+    let mut sb_left = false;
+    let mut overlay = false;
 
-        if !window_pane_is_visible(wp) {
-            return;
+    if wp.scrollbar {
+        overlay = wp.overlay;
+        sb_w = i64::from(wp.sb_width) + i64::from(wp.sb_pad);
+        // An overlay scrollbar is cut to the pane.
+        if overlay && sb_w > wp.sx {
+            sb_w = i64::from(wp.sb_width).min(wp.sx);
         }
-
-        if window_pane_scrollbar_visible(wp) {
-            overlay = window_pane_scrollbar_overlay(wp);
-            sb_w = i64::from((*wp).scrollbar_style.width) + i64::from((*wp).scrollbar_style.pad);
-            // An overlay scrollbar is cut to the pane.
-            if overlay && sb_w > i64::from((*wp).sx) {
-                sb_w = i64::from((*wp).scrollbar_style.width).min(i64::from((*wp).sx));
-            }
-        }
-        if sb_w != 0 && (*bctx.w).sb_pos == PANE_SCROLLBARS_LEFT {
-            sb_left = true;
-        }
-
-        redraw_mark_pane_inside(bctx, wp);
-        redraw_mark_pane_borders(bctx, wp, if overlay { 0 } else { sb_w }, sb_left);
-        redraw_mark_pane_scrollbar(bctx, wp, sb_w, sb_left, overlay);
     }
+    if sb_w != 0 && bctx.sb_pos == PANE_SCROLLBARS_LEFT {
+        sb_left = true;
+    }
+
+    redraw_mark_pane_inside(bctx, wp);
+    redraw_mark_pane_borders(bctx, wp, if overlay { 0 } else { sb_w }, sb_left);
+    redraw_mark_pane_scrollbar(bctx, wp, sb_w, sb_left, overlay);
 }
 
 /// Choose the pane that will provide the border style for two-pane layouts.
-unsafe fn redraw_mark_two_pane_colours(bctx: &mut redraw_build_ctx) {
-    unsafe {
-        if bctx.ind != pane_border_indicator::PANE_BORDER_COLOUR as i32
-            && bctx.ind != pane_border_indicator::PANE_BORDER_BOTH as i32
-        {
-            return;
-        }
-        let Some(type_) = redraw_check_two_pane_colours(bctx.w) else {
-            return;
+fn redraw_mark_two_pane_colours(bctx: &mut redraw_build_ctx) {
+    if bctx.ind != pane_border_indicator::PANE_BORDER_COLOUR as i32
+        && bctx.ind != pane_border_indicator::PANE_BORDER_BOTH as i32
+    {
+        return;
+    }
+    let Some(type_) = redraw_check_two_pane_colours(bctx.w) else {
+        return;
+    };
+    let (w_sx, w_sy) = (u64::from(bctx.w_sx), u64::from(bctx.w_sy));
+    let (ox, oy) = (u64::from(bctx.ox), u64::from(bctx.oy));
+    let sx = bctx.sx as usize;
+    if sx == 0 {
+        return;
+    }
+
+    for (i, cell) in bctx.cells.iter_mut().enumerate() {
+        let redraw_span_data::Border(b) = cell else {
+            continue;
         };
-        let (w_sx, w_sy) = (u64::from((*bctx.w).sx), u64::from((*bctx.w).sy));
-        let (ox, oy) = (u64::from(bctx.ox), u64::from(bctx.oy));
-        let sx = bctx.sx as usize;
-        if sx == 0 {
-            return;
-        }
+        let wx = ox + (i % sx) as u64;
+        let wy = oy + (i / sx) as u64;
 
-        for (i, cell) in bctx.cells.iter_mut().enumerate() {
-            let redraw_span_data::Border(b) = cell else {
-                continue;
+        if type_ == layout_type::LAYOUT_LEFTRIGHT && b.left_wp.is_some() && b.right_wp.is_some() {
+            b.style_wp = if wy <= w_sy / 2 {
+                b.left_wp
+            } else {
+                b.right_wp
             };
-            let wx = ox + (i % sx) as u64;
-            let wy = oy + (i / sx) as u64;
-
-            if type_ == layout_type::LAYOUT_LEFTRIGHT
-                && !b.left_wp.is_null()
-                && !b.right_wp.is_null()
-            {
-                b.style_wp = if wy <= w_sy / 2 {
-                    b.left_wp
-                } else {
-                    b.right_wp
-                };
-            } else if type_ == layout_type::LAYOUT_TOPBOTTOM
-                && !b.top_wp.is_null()
-                && !b.bottom_wp.is_null()
-            {
-                b.style_wp = if wx <= w_sx / 2 {
-                    b.top_wp
-                } else {
-                    b.bottom_wp
-                };
-            }
+        } else if type_ == layout_type::LAYOUT_TOPBOTTOM
+            && b.top_wp.is_some()
+            && b.bottom_wp.is_some()
+        {
+            b.style_wp = if wx <= w_sx / 2 {
+                b.top_wp
+            } else {
+                b.bottom_wp
+            };
         }
     }
 }
 
 /// Mark the window menu above all panes.
-unsafe fn redraw_mark_menu(bctx: &mut redraw_build_ctx) {
-    unsafe {
-        let Some(md) = (*bctx.w).menu else {
-            return;
-        };
-        let Some((mx, my, sx, sy)) = menu_rect(md) else {
-            return;
-        };
-        for py in 0..sy {
-            for px in 0..sx {
-                if let Some(cell) = bctx
-                    .get_window_cell(i64::from(mx) + i64::from(px), i64::from(my) + i64::from(py))
-                {
-                    *cell = redraw_span_data::Menu { md, px, py };
-                }
+fn redraw_mark_menu(bctx: &mut redraw_build_ctx) {
+    let Some(md) = bctx.menu else {
+        return;
+    };
+    let Some((mx, my, sx, sy)) = menu_rect(md) else {
+        return;
+    };
+    for py in 0..sy {
+        for px in 0..sx {
+            if let Some(cell) =
+                bctx.get_window_cell(i64::from(mx) + i64::from(px), i64::from(my) + i64::from(py))
+            {
+                *cell = redraw_span_data::Menu { md, px, py };
             }
         }
     }
@@ -1005,36 +1050,32 @@ fn redraw_compare_data(a: &redraw_span_data, b: &redraw_span_data) -> bool {
 
 /// Build the temporary cells for a redraw scene. Return false if there is not enough memory for
 /// them.
-unsafe fn redraw_build_cells(bctx: &mut redraw_build_ctx) -> bool {
-    unsafe {
-        let w = bctx.w;
-
-        let Some(ncells) = (bctx.sx as usize).checked_mul(bctx.sy as usize) else {
-            log_debug!("redraw_build_cells: too many cells");
-            return false;
-        };
-        if bctx.cells.try_reserve_exact(ncells).is_err() {
-            log_debug!(
-                "redraw_build_cells: no memory for {}x{} cells",
-                bctx.sx,
-                bctx.sy
-            );
-            return false;
-        }
-        bctx.cells.resize(ncells, redraw_span_data::Empty);
-        for y in 0..bctx.sy {
-            for x in 0..bctx.sx {
-                bctx.reset_cell(x, y);
-            }
-        }
-
-        for wp in window_z_panes(w).rev().map(NonNull::as_ptr) {
-            redraw_mark_pane(bctx, wp);
-        }
-        redraw_mark_two_pane_colours(bctx);
-        redraw_mark_menu(bctx);
-        true
+fn redraw_build_cells(bctx: &mut redraw_build_ctx, panes: &[PaneFacts]) -> bool {
+    let Some(ncells) = (bctx.sx as usize).checked_mul(bctx.sy as usize) else {
+        log_debug!("redraw_build_cells: too many cells");
+        return false;
+    };
+    if bctx.cells.try_reserve_exact(ncells).is_err() {
+        log_debug!(
+            "redraw_build_cells: no memory for {}x{} cells",
+            bctx.sx,
+            bctx.sy
+        );
+        return false;
     }
+    bctx.cells.resize(ncells, redraw_span_data::Empty);
+    for y in 0..bctx.sy {
+        for x in 0..bctx.sx {
+            bctx.reset_cell(x, y);
+        }
+    }
+
+    for wp in panes {
+        redraw_mark_pane(bctx, wp);
+    }
+    redraw_mark_two_pane_colours(bctx);
+    redraw_mark_menu(bctx);
+    true
 }
 
 /// Build and return a redraw scene for a client.
@@ -1044,7 +1085,7 @@ unsafe fn redraw_make_scene(c: *mut client) -> Option<Box<redraw_scene>> {
             return None;
         }
         let w = (*(*(*c).session).curw).window;
-        let mut bctx = redraw_set_context(c);
+        let (mut bctx, panes) = redraw_set_context(c)?;
 
         log_debug!(
             "{}: building @{} scene ({}x{} {},{}; generation {})",
@@ -1057,7 +1098,7 @@ unsafe fn redraw_make_scene(c: *mut client) -> Option<Box<redraw_scene>> {
             (*w).redraw_scene_generation,
         );
 
-        if !redraw_build_cells(&mut bctx) {
+        if !redraw_build_cells(&mut bctx, &panes) {
             return None;
         }
 
@@ -1169,6 +1210,10 @@ unsafe fn redraw_draw_pane_span(
         let redraw_span_data::Pane { wp, px, py } = span.data else {
             return;
         };
+        let wp = pane_ptr_any(wp);
+        if wp.is_null() {
+            return;
+        }
         let tty = &raw mut (*dctx.c).tty;
         let s = (*wp).screen;
         let mut defaults: grid_cell = zeroed();
@@ -1221,14 +1266,16 @@ unsafe fn redraw_get_default_border_style(
 fn redraw_get_pane_for_border_style(
     dctx: &redraw_draw_ctx,
     border: &redraw_border,
-) -> *mut window_pane {
+) -> Option<PaneId> {
     let active = dctx.active;
 
-    if !border.style_wp.is_null() {
+    if border.style_wp.is_some() {
         return border.style_wp;
     }
-    if !active.is_null() && border.has_pane(active) {
-        return active;
+    if let Some(active) = active
+        && border.has_pane(active)
+    {
+        return Some(active);
     }
 
     [
@@ -1238,8 +1285,8 @@ fn redraw_get_pane_for_border_style(
         border.right_wp,
     ]
     .into_iter()
-    .find(|wp| !wp.is_null())
-    .unwrap_or(null_mut())
+    .flatten()
+    .next()
 }
 
 /// Draw arrow indicator if this border span is an arrow cell.
@@ -1251,7 +1298,7 @@ unsafe fn redraw_draw_border_arrow(
     unsafe {
         let active = dctx.active;
 
-        if active.is_null() || border.flags & REDRAW_BORDER_IS_ARROW == 0 {
+        if active.is_none() || border.flags & REDRAW_BORDER_IS_ARROW == 0 {
             return;
         }
 
@@ -1288,10 +1335,10 @@ unsafe fn redraw_draw_border_span(
 
         let (wp, cell_type) = match &span.data {
             redraw_span_data::Border(b) => (redraw_get_pane_for_border_style(dctx, b), b.cell_type),
-            _ => (null_mut(), cell_type::CELL_NONE),
+            _ => (None, cell_type::CELL_NONE),
         };
 
-        if wp.is_null() {
+        if wp.is_none() {
             let mut pane_lines = redraw_get_default_border_style(dctx, &raw mut gc);
             match span.data {
                 redraw_span_data::Outside => {
@@ -1305,13 +1352,13 @@ unsafe fn redraw_draw_border_span(
                     window_get_border_cell(None, pane_lines, cell_type, &mut gc);
                 }
             }
-        } else {
-            window_pane_get_border_style(pane_id_of(wp), client_id_of(c), &mut gc);
-            window_pane_get_border_cell(pane_id_of(wp), cell_type, &mut gc);
+        } else if let Some(wp) = wp {
+            window_pane_get_border_style(wp, client_id_of(c), &mut gc);
+            window_pane_get_border_cell(wp, cell_type, &mut gc);
         }
 
         if let redraw_span_data::Border(b) = &span.data {
-            if !dctx.marked.is_null() && b.has_pane(dctx.marked) {
+            if dctx.marked.is_some_and(|marked| b.has_pane(marked)) {
                 gc.attr ^= grid_attr::GRID_ATTR_REVERSE;
             }
             redraw_draw_border_arrow(dctx, b, &raw mut gc);
@@ -1343,6 +1390,10 @@ unsafe fn redraw_draw_status_span(
         let redraw_span_data::Status { wp, offset, .. } = span.data else {
             return;
         };
+        let wp = pane_ptr_any(wp);
+        if wp.is_null() {
+            return;
+        }
         let tty = &raw mut (*dctx.c).tty;
         let s = &raw mut (*wp).status_screen;
         let sx = screen_size_x(s);
@@ -1373,6 +1424,10 @@ unsafe fn redraw_draw_scrollbar_span(
         else {
             return;
         };
+        let wp = pane_ptr_any(wp);
+        if wp.is_null() {
+            return;
+        }
         let s = (*wp).screen;
         let tty = &raw mut (*dctx.c).tty;
         let sb_style = &raw mut (*wp).scrollbar_style;
@@ -1477,10 +1532,11 @@ unsafe fn redraw_draw_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, y: u3
     unsafe {
         let tty = &raw mut (*dctx.c).tty;
 
-        if let redraw_span_data::Status { wp, .. } = span.data
-            && !(*wp).flags.intersects(window_pane_flags::PANE_NEWSTATUS)
-        {
-            return;
+        if let redraw_span_data::Status { wp, .. } = span.data {
+            let wp = pane_ptr_any(wp);
+            if wp.is_null() || !(*wp).flags.intersects(window_pane_flags::PANE_NEWSTATUS) {
+                return;
+            }
         }
 
         // The scene is in columns of the window area; on the tty they start after the sidebar.
@@ -1543,7 +1599,7 @@ unsafe fn redraw_draw_pane_lines(dctx: &mut redraw_draw_ctx, wp: *mut window_pan
             if flags & REDRAW_PANE != 0 {
                 for span in &line.spans[REDRAW_SPAN_PANE] {
                     if let redraw_span_data::Pane { wp: swp, .. } = span.data
-                        && swp == wp
+                        && swp == pane_id_of(wp)
                     {
                         redraw_draw_span(dctx, span, cy);
                     }
@@ -1552,7 +1608,7 @@ unsafe fn redraw_draw_pane_lines(dctx: &mut redraw_draw_ctx, wp: *mut window_pan
             if flags & REDRAW_PANE_SCROLLBAR != 0 {
                 for span in &line.spans[REDRAW_SPAN_SCROLLBAR] {
                     if let redraw_span_data::Scrollbar { wp: swp, .. } = span.data
-                        && swp == wp
+                        && swp == pane_id_of(wp)
                     {
                         redraw_draw_span(dctx, span, cy);
                     }
@@ -1623,7 +1679,7 @@ unsafe fn redraw_pane_status_width(
             if let redraw_span_data::Status {
                 wp: swp, offset, ..
             } = span.data
-                && swp == wp
+                && swp == pane_id_of(wp)
             {
                 first.get_or_insert(i);
                 width = max(width, offset.saturating_add(span.width));
@@ -1647,15 +1703,15 @@ unsafe fn redraw_set_draw_context<'a>(
         let tty = &raw mut (*c).tty;
 
         let marked = if server_is_marked(s, (*s).curw, marked_wp()) {
-            marked_wp()
+            Some(pane_id_of(marked_wp()))
         } else {
-            null_mut()
+            None
         };
 
         redraw_draw_ctx {
             c,
             scene,
-            active: (*(*(*s).curw).window).active,
+            active: NonNull::new((*(*(*s).curw).window).active).map(|wp| pane_id_of(wp.as_ptr())),
             marked,
             status_lines: status_line_size(c),
             sidebar: sidebar_width(&*c),
@@ -2068,22 +2124,22 @@ pub unsafe fn redraw_pane_scrollbar(c: *mut client, wp: *mut window_pane) {
 mod tests {
     use super::*;
 
-    /// A pane pointer that is compared but never read.
-    fn pane(n: usize) -> *mut window_pane {
-        NonNull::<window_pane>::dangling().as_ptr().wrapping_add(n)
+    /// A pane ID that is compared but never looked up.
+    fn pane(n: u32) -> PaneId {
+        PaneId(n)
     }
 
-    fn border(top: *mut window_pane, bottom: *mut window_pane) -> redraw_border {
+    fn border(top: PaneId, bottom: PaneId) -> redraw_border {
         redraw_border {
-            top_wp: top,
-            bottom_wp: bottom,
+            top_wp: Some(top),
+            bottom_wp: Some(bottom),
             cell_type: cell_type::CELL_LR,
             cell_mask: REDRAW_BORDER_L | REDRAW_BORDER_R,
             ..redraw_border::EMPTY
         }
     }
 
-    fn status(wp: *mut window_pane, offset: u32, width: u32, cell_type: cell_type) -> redraw_span {
+    fn status(wp: PaneId, offset: u32, width: u32, cell_type: cell_type) -> redraw_span {
         redraw_span {
             x: 10 + offset,
             width,
@@ -2132,7 +2188,7 @@ mod tests {
         assert!(redraw_compare_data(&Border(one), &Border(one)));
 
         let mut other = one;
-        other.bottom_wp = a;
+        other.bottom_wp = Some(a);
         assert!(!redraw_compare_data(&Border(one), &Border(other)));
         other = one;
         other.cell_type = cell_type::CELL_UD;
@@ -2141,7 +2197,7 @@ mod tests {
         other.right_lines = pane_lines::PANE_LINES_HEAVY;
         assert!(!redraw_compare_data(&Border(one), &Border(other)));
         other = one;
-        other.style_wp = a;
+        other.style_wp = Some(a);
         assert!(!redraw_compare_data(&Border(one), &Border(other)));
 
         // Arrow cells are never joined, not even to themselves.
