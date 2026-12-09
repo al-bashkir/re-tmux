@@ -1595,14 +1595,17 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
             } else {
                 "#[fg=themelightgrey]: #[default]"
             };
-            let text = format!(
-                "{}{}{}{tag}{separator}",
-                " ".repeat(pad_left),
-                mti.name.to_string_lossy(),
-                " ".repeat(pad_right),
-            );
+            // The name keeps its bytes: the screen drops those that are not UTF-8, as in tmux.
+            let text = [
+                " ".repeat(pad_left).as_bytes(),
+                mti.name.as_bytes(),
+                " ".repeat(pad_right).as_bytes(),
+                tag.as_bytes(),
+                separator.as_bytes(),
+            ]
+            .concat();
             let left = w.saturating_sub(prefix_width);
-            let text_width = format_width(text.as_bytes()).min(left);
+            let text_width = format_width(&text).min(left);
             let width = prefix_width + text_width;
 
             if mti.tagged != 0 {
@@ -1623,12 +1626,12 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
             ctx.draw_format(prefix_gc, prefix_width, prefix.as_bytes(), default_colours);
             if left != 0 {
                 ctx.cursor_move(prefix_width as i32, row);
-                ctx.draw_format(line_gc, left, text.as_bytes(), default_colours);
-                if let Some(item_text) = mti.text.as_ref().map(|text| text.to_string_lossy())
+                ctx.draw_format(line_gc, left, &text, default_colours);
+                if let Some(item_text) = &mti.text
                     && width < w
                 {
                     ctx.cursor_move(width as i32, row);
-                    ctx.draw_format(line_gc, w - width, item_text.as_bytes(), default_colours);
+                    ctx.draw_format(line_gc, w - width, item_text.to_bytes(), default_colours);
                 }
             }
 
