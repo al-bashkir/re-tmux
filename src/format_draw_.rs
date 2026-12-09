@@ -796,37 +796,6 @@ unsafe fn format_draw_absolute_centre(
     }
 }
 
-/// Get width and count of any leading #s.
-unsafe fn format_leading_hashes(cp: *const u8, n: *mut u32, width: *mut u32) -> *const u8 {
-    unsafe {
-        *n = 0;
-        while *cp.add(*n as usize) == b'#' {
-            *n += 1;
-        }
-        if *n == 0 {
-            *width = 0;
-            return cp;
-        }
-        if *cp.add(*n as usize) != b'[' {
-            if (*n).is_multiple_of(2) {
-                *width = *n / 2;
-            } else {
-                *width = *n / 2 + 1;
-            }
-            return cp.add(*n as usize);
-        }
-        *width = *n / 2;
-        if (*n).is_multiple_of(2) {
-            // An even number of #s means that all #s are escaped, so not a
-            // style. The caller should not skip this. Return pointing to
-            // the [.
-            return cp.add(*n as usize);
-        }
-        // This is a style, so return pointing to the #.
-        cp.add(*n as usize - 1)
-    }
-}
-
 /// Draw multiple characters.
 unsafe fn format_draw_many(w: &mut ScreenWriter, sy: *mut style, ch: u8, n: u32) {
     unsafe {
@@ -1418,55 +1387,140 @@ pub unsafe fn format_draw(
     }
 }
 
+/// The bytes of a text up to the first NUL (all of them if it has none): the text of a C string.
+fn format_cut_nul(bytes: &[u8]) -> &[u8] {
+    &bytes[..memchr::memchr(0, bytes).unwrap_or(bytes.len())]
+}
+
+/// The leading #s of a text at a position: how many, the width that they take once they are
+/// escaped, and where the walk goes on.
+struct FormatHashes {
+    n: usize,
+    width: u32,
+    /// The position after the #s that are not a style. If an odd number of #s comes before a `[`,
+    /// the last # starts a style, so `end` is the position of that #. If an even number comes
+    /// before a `[`, all of them are escaped, so it is not a style, and `end` is the `[`.
+    end: usize,
+}
+
+/// Get the width and the count of the leading #s of `text[i..]` (`format_leading_hashes`).
+fn format_hashes_at(text: &[u8], i: usize) -> FormatHashes {
+    let n = text[i..].iter().take_while(|&&b| b == b'#').count();
+    if n == 0 {
+        return FormatHashes {
+            n,
+            width: 0,
+            end: i,
+        };
+    }
+    let after = i + n;
+    if text.get(after) != Some(&b'[') {
+        return FormatHashes {
+            n,
+            width: n.div_ceil(2) as u32,
+            end: after,
+        };
+    }
+    FormatHashes {
+        n,
+        width: (n / 2) as u32,
+        end: if n.is_multiple_of(2) {
+            after
+        } else {
+            after - 1
+        },
+    }
+}
+
+/// The position of the `]` that ends the style that starts with the `#` at `text[i]` (the `[` is
+/// at `i + 1`), or none if the style has no end.
+fn format_style_end(text: &[u8], i: usize) -> Option<usize> {
+    let rest = text.get(i + 2..)?;
+    format_skip_bytes(rest, b"]").map(|rel| i + 2 + rel)
+}
+
+/// What a walk over a text reads at a position that is not a `#`.
+enum FormatGlyph {
+    /// A printable ASCII byte: a character of width 1.
+    Ascii(u8),
+    /// A character of UTF-8.
+    Utf8(utf8_data),
+    /// A byte that starts no character (or a control byte): no width, and it is not copied.
+    Skipped,
+}
+
+impl FormatGlyph {
+    fn width(&self) -> u32 {
+        match self {
+            Self::Ascii(_) => 1,
+            Self::Utf8(ud) => u32::from(ud.width),
+            Self::Skipped => 0,
+        }
+    }
+
+    /// Add the bytes of the character to `out`.
+    fn copy_to(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Ascii(b) => out.push(*b),
+            Self::Utf8(ud) => {
+                out.extend_from_slice(ud.data.get(..ud.size as usize).unwrap_or_default());
+            }
+            Self::Skipped => {}
+        }
+    }
+}
+
+/// Read the character at `text[i]` and give the position after it. A character that is cut off
+/// by the end of the text, or has a byte that is not a continuation byte, is no character. Then
+/// the walk of the trims goes on at the byte after its first byte (`rewind`), so that it reads the
+/// other bytes again; the walk of the width goes on after the bytes that it read (as tmux 3.8
+/// does: the two walks differ).
+fn format_glyph_at(text: &[u8], i: usize, rewind: bool) -> (FormatGlyph, usize) {
+    let b = text[i];
+    if b > 0x1f && b < 0x7f {
+        return (FormatGlyph::Ascii(b), i + 1);
+    }
+    let mut ud = utf8_data::default();
+    if utf8_open(&mut ud, b) != utf8_state::UTF8_MORE {
+        return (FormatGlyph::Skipped, i + 1);
+    }
+    let mut more = utf8_state::UTF8_MORE;
+    let mut next = i + 1;
+    while more == utf8_state::UTF8_MORE && next < text.len() {
+        more = utf8_append(&mut ud, text[next]);
+        next += 1;
+    }
+    if more == utf8_state::UTF8_DONE {
+        (FormatGlyph::Utf8(ud), next)
+    } else {
+        (FormatGlyph::Skipped, if rewind { i + 1 } else { next })
+    }
+}
+
 /// Get width, taking #[] into account.
 /// The text ends at the first NUL, as a C string does.
 pub fn format_width(expanded: &[u8]) -> u32 {
-    let expanded = format_c_bytes(expanded);
-    // SAFETY: `expanded` is a C string: the walk stops at its NUL, and it reads a byte ahead only
-    // after a `#` or a lead byte, which are not the NUL, so a read is at the NUL at most.
-    unsafe {
-        let mut cp: *const u8 = expanded.as_ptr();
-
-        let mut n: u32 = 0;
-        let mut leading_width: u32 = 0;
-        let mut width: u32 = 0;
-
-        let mut ud: utf8_data = zeroed();
-
-        while *cp != b'\0' {
-            if *cp == b'#' {
-                let mut end = format_leading_hashes(cp, &raw mut n, &raw mut leading_width);
-                width += leading_width;
-                cp = end;
-                if *cp == b'#' {
-                    end = format_skip(cp.add(2), c!("]"));
-                    if end.is_null() {
-                        return 0;
-                    }
-                    cp = end.add(1);
-                }
-            } else if let mut more = utf8_open(&mut ud, *cp)
-                && more == utf8_state::UTF8_MORE
-            {
-                while ({
-                    cp = cp.add(1);
-                    *cp != b'\0'
-                } && more == utf8_state::UTF8_MORE)
-                {
-                    more = utf8_append(&mut ud, *cp);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    width += ud.width as u32;
-                }
-            } else if *cp > 0x1f && *cp < 0x7f {
-                width += 1;
-                cp = cp.add(1);
-            } else {
-                cp = cp.add(1);
+    let text = format_cut_nul(expanded);
+    let mut i = 0;
+    let mut width: u32 = 0;
+    while i < text.len() {
+        if text[i] == b'#' {
+            let hashes = format_hashes_at(text, i);
+            width += hashes.width;
+            i = hashes.end;
+            if text.get(i) == Some(&b'#') {
+                let Some(end) = format_style_end(text, i) else {
+                    return 0;
+                };
+                i = end + 1;
             }
+        } else {
+            let (glyph, next) = format_glyph_at(text, i, false);
+            width += glyph.width();
+            i = next;
         }
-        width
     }
+    width
 }
 
 /// Trim on the left, taking #[] into account.
@@ -1476,167 +1530,91 @@ pub fn format_width(expanded: &[u8]) -> u32 {
 ///
 /// The text ends at the first NUL, as a C string does.
 pub fn format_trim_left(expanded: &[u8], limit: u32) -> Vec<u8> {
-    let expanded = format_c_bytes(expanded);
-    // SAFETY: as for `format_width`: `expanded` is a C string, and the walk stops at its NUL. A
-    // copy of a range is of bytes that the walk read (from `cp` to the `]` that it found).
-    unsafe {
-        let mut cp = expanded.as_ptr();
-
-        let mut n: u32 = 0;
-        let mut width: u32 = 0;
-        let mut leading_width: u32 = 0;
-
-        let mut ud: utf8_data = zeroed();
-
-        let mut out: Vec<u8> = Vec::with_capacity(expanded.len());
-
-        while *cp != b'\0' {
-            if width >= limit {
-                break;
-            }
-            if *cp == b'#' {
-                let mut end = format_leading_hashes(cp, &raw mut n, &raw mut leading_width);
-                if leading_width > limit - width {
-                    leading_width = limit - width;
-                }
-                if leading_width != 0 {
-                    if n == 1 {
-                        out.push(b'#');
-                    } else {
-                        out.resize(out.len() + 2 * leading_width as usize, b'#');
-                    }
-                    width += leading_width;
-                }
-                cp = end;
-                if *cp == b'#' {
-                    end = format_skip(cp.add(2), c!("]"));
-                    if end.is_null() {
-                        break;
-                    }
-                    let len = end.add(1).offset_from(cp) as usize;
-                    out.extend_from_slice(std::slice::from_raw_parts(cp, len));
-                    cp = end.add(1);
-                }
-            } else if let mut more = utf8_open(&mut ud, *cp)
-                && more == utf8_state::UTF8_MORE
-            {
-                while ({
-                    cp = cp.add(1);
-                    *cp != b'\0'
-                }) && more == utf8_state::UTF8_MORE
-                {
-                    more = utf8_append(&mut ud, *cp);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    if width + ud.width as u32 <= limit {
-                        out.extend_from_slice(ud.data.get(..ud.size as usize).unwrap_or_default());
-                    }
-                    width += ud.width as u32;
+    let text = format_cut_nul(expanded);
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    let mut i = 0;
+    let mut width: u32 = 0;
+    while i < text.len() && width < limit {
+        if text[i] == b'#' {
+            let hashes = format_hashes_at(text, i);
+            let leading_width = hashes.width.min(limit - width);
+            if leading_width != 0 {
+                if hashes.n == 1 {
+                    out.push(b'#');
                 } else {
-                    cp = cp.wrapping_sub(ud.have as usize).add(1);
+                    out.resize(out.len() + 2 * leading_width as usize, b'#');
                 }
-            } else if *cp > 0x1f && *cp < 0x7f {
-                if width < limit {
-                    out.push(*cp);
-                }
-                width += 1;
-                cp = cp.add(1);
-            } else {
-                cp = cp.add(1);
+                width += leading_width;
             }
+            i = hashes.end;
+            if text.get(i) == Some(&b'#') {
+                let Some(end) = format_style_end(text, i) else {
+                    break;
+                };
+                out.extend_from_slice(&text[i..=end]);
+                i = end + 1;
+            }
+        } else {
+            let (glyph, next) = format_glyph_at(text, i, true);
+            if width + glyph.width() <= limit {
+                glyph.copy_to(&mut out);
+            }
+            width += glyph.width();
+            i = next;
         }
-        out
     }
+    out
 }
 
 /// Trim on the right, taking #[] into account.
 ///
 /// The text ends at the first NUL, as a C string does.
 pub fn format_trim_right(expanded: &[u8], limit: u32) -> Vec<u8> {
-    let expanded = format_c_bytes(expanded);
+    let text = format_cut_nul(expanded);
     // The width counts a byte that is not a character as the replacement character (as the
     // text did when it was made a `str`), but the walk below does not copy such a byte.
-    let text = &expanded[..expanded.len() - 1];
     let total_width: u32 = format_width(String::from_utf8_lossy(text).as_bytes());
     if total_width <= limit {
         return text.to_vec();
     }
     let skip: u32 = total_width - limit;
 
-    // SAFETY: as for `format_width`: `expanded` is a C string, and the walk stops at its NUL. A
-    // copy of a range is of bytes that the walk read (from `cp` to the `]` that it found).
-    unsafe {
-        let mut ud: utf8_data = std::mem::zeroed();
-
-        let mut width: u32 = 0;
-        let mut n: u32 = 0;
-
-        let mut leading_width: u32 = 0;
-        let mut copy_width: u32;
-
-        let mut cp = expanded.as_ptr();
-
-        let mut out: Vec<u8> = Vec::with_capacity(expanded.len());
-        while *cp != b'\0' {
-            if *cp == b'#' {
-                let mut end: *const u8 =
-                    format_leading_hashes(cp, &raw mut n, &raw mut leading_width);
-                copy_width = leading_width;
-                if width <= skip {
-                    if skip - width >= copy_width {
-                        copy_width = 0;
-                    } else {
-                        copy_width -= skip - width;
-                    }
-                }
-                if copy_width != 0 {
-                    if n == 1 {
-                        out.push(b'#');
-                    } else {
-                        out.resize(out.len() + 2 * copy_width as usize, b'#');
-                    }
-                }
-                width += leading_width;
-                cp = end;
-                if *cp == b'#' {
-                    end = format_skip(cp.add(2), c!("]"));
-                    if end.is_null() {
-                        break;
-                    }
-                    let len = end.add(1).offset_from(cp) as usize;
-                    out.extend_from_slice(std::slice::from_raw_parts(cp, len));
-                    cp = end.add(1);
-                }
-            } else if let mut more = utf8_open(&mut ud, *cp)
-                && more == utf8_state::UTF8_MORE
-            {
-                while ({
-                    cp = cp.add(1);
-                    *(cp) != b'\0'
-                }) && more == utf8_state::UTF8_MORE
-                {
-                    more = utf8_append(&mut ud, *cp);
-                }
-                if more == utf8_state::UTF8_DONE {
-                    if width >= skip {
-                        out.extend_from_slice(ud.data.get(..ud.size as usize).unwrap_or_default());
-                    }
-                    width += ud.width as u32;
-                } else {
-                    cp = cp.wrapping_sub(ud.have as usize).add(1);
-                }
-            } else if *cp > 0x1f && *cp < 0x7f {
-                if width >= skip {
-                    out.push(*cp);
-                }
-                width += 1;
-                cp = cp.add(1);
-            } else {
-                cp = cp.add(1);
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    let mut i = 0;
+    let mut width: u32 = 0;
+    while i < text.len() {
+        if text[i] == b'#' {
+            let hashes = format_hashes_at(text, i);
+            let mut copy_width = hashes.width;
+            if width <= skip {
+                copy_width = copy_width.saturating_sub(skip - width);
             }
+            if copy_width != 0 {
+                if hashes.n == 1 {
+                    out.push(b'#');
+                } else {
+                    out.resize(out.len() + 2 * copy_width as usize, b'#');
+                }
+            }
+            width += hashes.width;
+            i = hashes.end;
+            if text.get(i) == Some(&b'#') {
+                let Some(end) = format_style_end(text, i) else {
+                    break;
+                };
+                out.extend_from_slice(&text[i..=end]);
+                i = end + 1;
+            }
+        } else {
+            let (glyph, next) = format_glyph_at(text, i, true);
+            if width >= skip {
+                glyph.copy_to(&mut out);
+            }
+            width += glyph.width();
+            i = next;
         }
-        out
     }
+    out
 }
 
 #[cfg(test)]
@@ -1808,6 +1786,56 @@ mod tests {
         (b"\xff\xfeab", 1, b"a", b"b"),
         (b"\xff\xfeab", 2, b"ab", b"\xff\xfeab"),
     ];
+
+    /// A character that has a byte that is not a continuation byte is no character. The trims go
+    /// on at the byte after the lead byte, so they read the bytes after it again. The width goes
+    /// on after the bytes that it read (as tmux 3.8 does).
+    #[test]
+    fn a_broken_character_is_skipped() {
+        assert_eq!(left(b"a\xe6\xbcb", 5), b"ab");
+        assert_eq!(left(b"a\xe6\xbc", 5), b"a");
+        // The third byte is a letter: the trim reads it again, as a letter.
+        assert_eq!(left(b"\xe6b#", 5), b"b#");
+        assert_eq!(width(b"a\xe6\xbcb"), 1);
+        assert_eq!(width(b"a\xe6\xbc"), 1);
+        assert_eq!(width(b"\xe6b#"), 0);
+        assert!(matches!(
+            format_glyph_at(b"\xe6\xbc", 0, true),
+            (FormatGlyph::Skipped, 1)
+        ));
+        assert!(matches!(
+            format_glyph_at(b"\xe6\xbc", 0, false),
+            (FormatGlyph::Skipped, 2)
+        ));
+        assert!(matches!(
+            format_glyph_at(b"x\x01", 1, true),
+            (FormatGlyph::Skipped, 2)
+        ));
+        assert!(matches!(
+            format_glyph_at(b"x~", 1, true),
+            (FormatGlyph::Ascii(b'~'), 2)
+        ));
+    }
+
+    #[test]
+    fn the_leading_hashes_of_a_text() {
+        let hashes = |text: &[u8], i| {
+            let h = format_hashes_at(text, i);
+            (h.n, h.width, h.end)
+        };
+        assert_eq!(hashes(b"abc", 0), (0, 0, 0));
+        assert_eq!(hashes(b"a#b", 1), (1, 1, 2));
+        assert_eq!(hashes(b"###b", 0), (3, 2, 3));
+        assert_eq!(hashes(b"##", 0), (2, 1, 2));
+        // A style: an odd number of #s and then `[`: the last # is the start of the style.
+        assert_eq!(hashes(b"#[x]", 0), (1, 0, 0));
+        assert_eq!(hashes(b"###[x]", 0), (3, 1, 2));
+        // An even number: all escaped, so it is no style, and the walk goes on at the `[`.
+        assert_eq!(hashes(b"##[x]", 0), (2, 1, 2));
+        assert_eq!(format_style_end(b"#[x]y", 0), Some(3));
+        assert_eq!(format_style_end(b"#[x", 0), None);
+        assert_eq!(format_style_end(b"#[", 0), None);
+    }
 
     #[test]
     fn the_width_of_a_text_is_what_the_c_code_gave() {
