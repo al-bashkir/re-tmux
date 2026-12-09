@@ -13,6 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::rc::Rc;
 
+use crate::client_fields;
 use crate::options_::*;
 use crate::*;
 
@@ -98,22 +99,33 @@ pub unsafe fn status_update_cache(s: *mut session) {
     status_update_cache_of(unsafe { &mut *s });
 }
 
-/// Get screen line of status line. -1 means off.
-pub unsafe fn status_at_line(c: *mut client) -> i32 {
-    unsafe {
-        let s: *mut session = (*c).session;
-
-        if (*c)
-            .flags
-            .intersects(client_flag::STATUSOFF | client_flag::CONTROL)
-        {
-            return -1;
-        }
-        if (*s).statusat != 1 {
-            return (*s).statusat;
-        }
-        (*c).tty.sy as i32 - status_line_size(c) as i32
+/// Get screen line of status line, for code that has a reference to the client in a scope of the
+/// client table (the session is read through the session table). -1 means off, also for a client
+/// that has no session (C reads a null session).
+pub fn status_at_line_in(st: &ServerState, c: &client) -> i32 {
+    if c.flags
+        .intersects(client_flag::STATUSOFF | client_flag::CONTROL)
+    {
+        return -1;
     }
+    let Some(statusat) = client_session_id(c).and_then(|s| st.sessions.with_any(s, |s| s.statusat))
+    else {
+        return -1;
+    };
+    if statusat != 1 {
+        return statusat;
+    }
+    c.tty.sy as i32 - status_line_size_in(st, c) as i32
+}
+
+/// Get screen line of status line (adapter for the code that has a client pointer). -1 means off.
+///
+/// # Safety
+/// `c` points to a live client with a session, and no reference to it is live that a read through
+/// this pointer breaks.
+pub unsafe fn status_at_line(c: *mut client) -> i32 {
+    // SAFETY: the caller gives a valid client. Only the table of sessions is read.
+    with_state(|st| status_at_line_in(st, unsafe { &*c }))
 }
 
 /// Get size of status line for a client, as `status_line_size`, for code that has a reference to
@@ -129,46 +141,56 @@ pub fn status_line_size_in(st: &ServerState, c: &client) -> u32 {
         .unwrap_or_else(|| options_global_s_number("status") as u32)
 }
 
-/// Get size of status line for client's session. 0 means off.
+/// Get size of status line for client's session (adapter for the code that has a client pointer).
+/// 0 means off.
+///
+/// # Safety
+/// `c` points to a live client, and no reference to it is live that a read through this pointer
+/// breaks.
 pub unsafe fn status_line_size(c: *mut client) -> u32 {
-    unsafe {
-        let s: *mut session = (*c).session;
-
-        if (*c)
-            .flags
-            .intersects(client_flag::STATUSOFF | client_flag::CONTROL)
-        {
-            return 0;
-        }
-        if s.is_null() {
-            return options_get_number_(GLOBAL_S_OPTIONS, "status") as u32;
-        }
-        (*s).statuslines
-    }
+    // SAFETY: the caller gives a valid client. Only the table of sessions is read.
+    with_state(|st| status_line_size_in(st, unsafe { &*c }))
 }
 
-/// Get the prompt line number for client's session. 1 means at the bottom.
-pub unsafe fn status_prompt_line_at(c: *mut client) -> u32 {
-    unsafe {
-        let s = (*c).session;
-
-        let lines = status_line_size(c);
-        if lines == 0 {
-            return 0;
-        }
-        let line = options_get_number_((*s).options_ptr(), "message-line") as u32;
-        if line >= lines {
-            return lines - 1;
-        }
-        line
+/// Get the prompt line number for client's session, for code that has a reference to the client
+/// in a scope of the client table. 1 means at the bottom.
+fn status_prompt_line_at_in(st: &ServerState, c: &client) -> u32 {
+    let lines = status_line_size_in(st, c);
+    if lines == 0 {
+        return 0;
     }
+    let line = client_session_id(c)
+        .and_then(|s| {
+            st.sessions.with_any(s, |s| {
+                s.options.as_ref().map(|oo| oo.get().number("message-line"))
+            })
+        })
+        .flatten()
+        // A client with no session shows the global option, as it shows the global `status`.
+        .unwrap_or_else(|| options_global_s_number("message-line")) as u32;
+    if line >= lines {
+        return lines - 1;
+    }
+    line
 }
 
-/// Get window at window list position.
-pub unsafe fn status_get_range(c: *mut client, x: u32, y: u32) -> Option<style_range> {
-    // SAFETY: the caller gives a valid client.
-    let sl = unsafe { &(*c).status };
-    style_ranges_get_range(&sl.entries.get(y as usize)?.ranges, x)
+/// Get the prompt line number for client's session (adapter for the code that has a client
+/// pointer).
+///
+/// # Safety
+/// `c` points to a live client, and no reference to it is live that a read through this pointer
+/// breaks.
+unsafe fn status_prompt_line_at(c: *mut client) -> u32 {
+    // SAFETY: the caller gives a valid client. Only the table of sessions is read.
+    with_state(|st| status_prompt_line_at_in(st, unsafe { &*c }))
+}
+
+/// Get the range at a position of the status lines of a client.
+pub fn status_get_range(c: ClientId, x: u32, y: u32) -> Option<style_range> {
+    client_fields::with_client(c, |c| {
+        style_ranges_get_range(&c.status.entries.get(y as usize)?.ranges, x)
+    })
+    .flatten()
 }
 
 /// Save old status line.

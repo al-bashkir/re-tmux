@@ -1072,7 +1072,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && (*c).tty.mouse_drag_flag == 0 {
                 (*c).tty.mouse_drag_status = 1;
             }
-            if let Some(sr) = status_get_range(c, x, y - (*m).statusat as u32) {
+            if let Some(sr) = status_get_range(client_id_of(c), x, y - (*m).statusat as u32) {
                 match sr.type_ {
                     style_range_type::STYLE_RANGE_NONE => return KEYC_UNKNOWN,
                     style_range_type::STYLE_RANGE_LEFT => {
