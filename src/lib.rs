@@ -1504,6 +1504,9 @@ enum ModeData {
     Tree(Box<TreeMode>),
     Customize(Box<CustomizeMode>),
     Clock(Box<ClockMode>),
+    /// The data of the copy mode and the view mode. The raw pointer `data` of the entry points to
+    /// it, for the functions of the modes that are not rewritten.
+    Copy(Box<window_copy_mode_data>),
     Switch(Box<SwitchMode>),
     Panes(Box<PanesMode>),
 }
