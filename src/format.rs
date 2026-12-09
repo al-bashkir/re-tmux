@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -18,9 +20,18 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::client_fields::{self, ClientText};
+use crate::format_ptr::{self, OptionsSource, format_clock};
+// The pointer forms and the owner of a tree (adapters for the callers that hold pointers).
+pub use crate::format_ptr::{
+    FormatTree, format_add_, format_add_cb, format_create, format_create_defaults,
+    format_create_from_state, format_defaults, format_defaults_pane, format_defaults_window,
+    format_expand, format_expand_time, format_free, format_get_pane, format_grid_hyperlink,
+    format_grid_line, format_grid_word, format_log_debug, format_single, format_single_cstr,
+    format_single_from_state, format_single_from_target, format_skip, format_true,
+};
 use crate::libc::{
-    FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, getuid, host_name,
-    ispunct, local_time, strftime_bytes, strtod_prefix, tm, user_name,
+    FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, host_name,
+    local_time, strftime_bytes, strtod_prefix, tm, user_name,
 };
 use crate::options_::*;
 use crate::*;
@@ -57,8 +68,7 @@ impl FormatCb {
     /// that exist (the ones of copy mode) only read the objects of the tree.
     fn call(self, ft: &format_tree) -> format_table_type {
         match self {
-            // SAFETY: the function only reads the tree, as the comment of the function says.
-            FormatCb::Raw(cb) => unsafe { cb(std::ptr::from_ref(ft).cast_mut()) },
+            FormatCb::Raw(cb) => format_ptr::call_raw(cb, ft),
             FormatCb::Safe(cb) => cb(ft),
         }
     }
@@ -168,7 +178,7 @@ const FORMAT_TIME_LIMIT: u64 = 100;
 const FORMAT_TIME_LOOP_CHECK: u32 = 10000;
 
 /// Fixed animation period (ms): redraw interval and shortest frame step.
-const FORMAT_CYCLE_PERIOD: u32 = 100;
+pub(crate) const FORMAT_CYCLE_PERIOD: u32 = 100;
 
 bitflags::bitflags! {
     /// Format expand flags.
@@ -201,7 +211,7 @@ pub struct format_entry {
 
 impl format_entry {
     /// An entry that has a value (it ends at its first NUL byte).
-    fn from_vec(mut value: Vec<u8>) -> Self {
+    pub(crate) fn from_vec(mut value: Vec<u8>) -> Self {
         value.truncate(until_nul(&value).len());
         Self {
             value: OnceCell::from(value),
@@ -211,7 +221,7 @@ impl format_entry {
     }
 
     /// An entry for a time.
-    fn from_time(time: time_t) -> Self {
+    pub(crate) fn from_time(time: time_t) -> Self {
         Self {
             value: OnceCell::new(),
             time,
@@ -220,7 +230,7 @@ impl format_entry {
     }
 
     /// An entry for a function.
-    fn from_cb(cb: FormatCb) -> Self {
+    pub(crate) fn from_cb(cb: FormatCb) -> Self {
         Self {
             value: OnceCell::new(),
             time: 0,
@@ -257,7 +267,7 @@ pub struct format_tree {
 
 /// The pointer of the buffer with an order, or null if there is none (adapter for the callbacks
 /// that read the buffer through the pointer).
-fn paste_buffer_ptr_by_order(order: u32) -> *mut paste_buffer {
+pub(crate) fn paste_buffer_ptr_by_order(order: u32) -> *mut paste_buffer {
     with_paste(|store| {
         let mut buffer = store.walk(None);
         while let Some(pb) = buffer {
@@ -272,38 +282,12 @@ fn paste_buffer_ptr_by_order(order: u32) -> *mut paste_buffer {
 }
 
 impl format_tree {
-    /// The client of the defaults, or null (adapter for the callbacks that read the client
-    /// through the pointer).
-    pub fn c_ptr(&self) -> *mut client {
-        self.c.map_or(null_mut(), client_ptr_any)
-    }
-
-    /// The session, or null.
-    pub fn s_ptr(&self) -> *mut session {
-        self.s.map_or(null_mut(), session_ptr_any)
-    }
-
-    /// The winlink, or null.
-    pub fn wl_ptr(&self) -> *mut winlink {
-        self.wl.map_or(null_mut(), winlink_ptr)
-    }
-
-    /// The window, or null.
-    pub fn w_ptr(&self) -> *mut window {
-        self.w.map_or(null_mut(), window_ptr_any)
-    }
-
     /// The pane, or null.
     pub fn wp_ptr(&self) -> *mut window_pane {
         self.wp.map_or(null_mut(), pane_ptr_any)
     }
 
-    /// The paste buffer, or null.
-    pub fn pb_ptr(&self) -> *mut paste_buffer {
-        self.pb.map_or(null_mut(), paste_buffer_ptr_by_order)
-    }
-
-    /// The client of the defaults, or none if it is not in the table any more (`c_ptr` is not null).
+    /// The client of the defaults, or none if it is not in the table any more.
     fn c_live(&self) -> Option<ClientId> {
         self.c.filter(|&c| !client_ptr_any(c).is_null())
     }
@@ -332,11 +316,6 @@ impl format_tree {
     pub fn client_id(&self) -> Option<ClientId> {
         self.client.as_ref().map(Held::id)
     }
-
-    /// The client that the tree holds a reference of, or null.
-    pub fn client_ptr(&self) -> *mut client {
-        self.client_id().map_or(null_mut(), client_ptr_any)
-    }
 }
 
 /// Format expand state. A state belongs to one tree: a loop makes a copy for the tree of each of
@@ -350,12 +329,6 @@ pub struct format_expand_state<'a> {
 
     pub time: time_t,
     pub tm: tm,
-}
-
-/// The time of the monotonic clock in milliseconds (the clock of the time limit and of the cycle).
-fn format_clock() -> u64 {
-    // SAFETY: get_timer has no precondition.
-    unsafe { get_timer() }
 }
 
 impl<'a> format_expand_state<'a> {
@@ -767,17 +740,13 @@ fn format_client_shows_window(c: ClientId, w: WindowId) -> bool {
 /// The default colour of a pane, from `pick` (the foreground or the background of its default
 /// cell), as text.
 fn format_pane_default_colour(ft: &format_tree, pick: fn(&grid_cell) -> i32) -> format_table_type {
-    let Some(wp) = ft.wp.map(pane_ptr_any).filter(|wp| !wp.is_null()) else {
-        return format_table_type::None;
-    };
-    let mut gc = MaybeUninit::<grid_cell>::uninit();
-    // SAFETY: the pane is in the table, and the call writes the whole cell. It runs outside any
-    // scope of the table, as it can change the pane (a style that has changed).
-    let colour = unsafe {
-        tty_default_colours(gc.as_mut_ptr(), wp, null_mut());
-        pick(gc.assume_init_ref())
-    };
-    colour_tostring(colour).into()
+    match ft
+        .wp
+        .and_then(|wp| format_ptr::pane_default_colour(wp, pick))
+    {
+        Some(colour) => colour_tostring(colour).into(),
+        None => format_table_type::None,
+    }
 }
 
 /// Run `f` on a pane to change it, like `with_pane`. The grid functions that fill a line on
@@ -792,12 +761,7 @@ impl format_tree {
 /// Run `f` on the screen of a pane: its base screen, or the screen of its first mode. It gives
 /// none if the pane has no screen yet.
 fn format_pane_screen<R>(wp: &window_pane, f: impl FnOnce(&screen) -> R) -> Option<R> {
-    if wp.screen.is_null() {
-        return None;
-    }
-    // SAFETY: the screen of a pane is its base screen or the screen of its first mode, and the
-    // pane keeps both while it is in the table.
-    Some(f(unsafe { &*wp.screen }))
+    format_ptr::with_pane_screen(wp, f)
 }
 
 /// A flag of the mode of the screen of a pane (none without a screen).
@@ -975,27 +939,12 @@ pub fn format_cb_session_stack(ft: &format_tree) -> format_table_type {
 
 /// Callback for `window_stack_index`.
 pub fn format_cb_window_stack_index(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if ft.wl_ptr().is_null() {
-            return format_table_type::None;
-        }
-        let s = (*ft.wl_ptr()).session;
-
-        let mut idx: u32 = 0;
-        let mut found = false;
-        for wl in session_lastw(s).map(NonNull::as_ptr) {
-            idx += 1;
-            if wl == ft.wl_ptr() {
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return "0".into();
-        }
-        format!("{idx}").into()
+    let (Some(wl), Some(s)) = (ft.winlink_id(), ft.winlink_session_id()) else {
+        return format_table_type::None;
+    };
+    match session_lastw_ids(s).position(|last| last == wl) {
+        Some(idx) => format!("{}", idx + 1).into(),
+        None => "0".into(),
     }
 }
 
@@ -1075,44 +1024,26 @@ pub fn format_cb_window_active_clients_list(ft: &format_tree) -> format_table_ty
 
 /// Callback for `window_layout`.
 pub fn format_cb_window_layout(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        let c = ft.client_ptr();
-        let w = ft.w_ptr();
+    let Some(w) = ft.w_live() else {
+        return format_table_type::None;
+    };
 
-        if w.is_null() {
-            return format_table_type::None;
-        }
-
-        layout_dump(window_id_of(w), false, layout_client_flags(c)).map_or_default(Into::into)
-    }
+    layout_dump(w, false, format_ptr::layout_flags(ft.client_id())).map_or_default(Into::into)
 }
 
 /// Callback for `window_visible_layout`.
 pub fn format_cb_window_visible_layout(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        let c = ft.client_ptr();
-        let w = ft.w_ptr();
+    let Some(w) = ft.w_live() else {
+        return format_table_type::None;
+    };
 
-        if w.is_null() {
-            return format_table_type::None;
-        }
-
-        layout_dump(window_id_of(w), true, layout_client_flags(c)).map_or_default(Into::into)
-    }
+    layout_dump(w, true, format_ptr::layout_flags(ft.client_id())).map_or_default(Into::into)
 }
 
 /// Callback for `pane_start_command`.
 pub fn format_cb_start_command(ft: &format_tree) -> format_table_type {
-    ft.with_pane(|wp| {
-        // SAFETY: argv has argc strings that each end with a NUL, and the pane keeps them until it
-        // is freed.
-        unsafe { cmd_stringify_argv(wp.argc, wp.argv) }.into()
-    })
-    .unwrap_or_default()
+    ft.with_pane(|wp| format_ptr::pane_start_command(wp).into())
+        .unwrap_or_default()
 }
 
 /// The arguments of a command in single quotes, separated by blanks.
@@ -1124,28 +1055,20 @@ fn quote_command_list<'a>(argv: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
 /// Callback for `pane_start_command_list`.
 pub fn format_cb_start_command_list(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
-        if wp.argc <= 0 || wp.argv.is_null() {
+        let argv = format_ptr::pane_argv(wp);
+        if argv.is_empty() {
             return "".into();
         }
-        // SAFETY: argv has argc strings that each end with a NUL, and the pane keeps them until it
-        // is freed.
-        let argv: Vec<&[u8]> = (0..wp.argc as usize)
-            .map(|i| unsafe { CStr::from_ptr((*wp.argv.add(i)).cast()).to_bytes() })
-            .collect();
-        format_table_type::Bytes(quote_command_list(argv))
+        format_table_type::Bytes(quote_command_list(argv.iter().map(Vec::as_slice)))
     })
     .unwrap_or_default()
 }
 
 /// Callback for `pane_start_path`.
 pub fn format_cb_start_path(ft: &format_tree) -> format_table_type {
-    ft.with_pane(|wp| {
-        if wp.cwd.is_null() {
-            return "".into();
-        }
-        // SAFETY: the working directory of a pane is a C string that the pane keeps until it is
-        // freed.
-        format_table_type::Bytes(unsafe { CStr::from_ptr(wp.cwd.cast()) }.to_bytes().to_vec())
+    ft.with_pane(|wp| match format_ptr::pane_start_path(wp) {
+        Some(cwd) => format_table_type::Bytes(cwd),
+        None => "".into(),
     })
     .unwrap_or_default()
 }
@@ -1156,31 +1079,15 @@ pub fn format_cb_current_command(ft: &format_tree) -> format_table_type {
     // scope of the table.
     let Some((fd, tty, argv, shell)) = ft
         .with_pane(|wp| {
-            if wp.shell.is_null() {
-                return None;
-            }
-            // SAFETY: as in `format_cb_start_command`. The shell of a pane is a C string that the
-            // pane keeps until it is freed.
-            let (argv, shell) = unsafe {
-                (
-                    cmd_stringify_argv(wp.argc, wp.argv),
-                    CStr::from_ptr(wp.shell.cast()).to_bytes().to_vec(),
-                )
-            };
-            Some((wp.fd, wp.tty, argv, shell))
+            let shell = format_ptr::pane_shell(wp)?;
+            Some((wp.fd, wp.tty, format_ptr::pane_start_command(wp), shell))
         })
         .flatten()
     else {
         return format_table_type::None;
     };
 
-    // SAFETY: the function gives null or a string that it allocated, and that is freed here.
-    let mut cmd = unsafe {
-        let p = osdep_get_name(fd, tty.as_ptr());
-        let name = (!p.is_null()).then(|| CStr::from_ptr(p.cast()).to_bytes().to_vec());
-        free_(p);
-        name.unwrap_or_default()
-    };
+    let mut cmd = format_ptr::process_name(fd, tty);
     if cmd.is_empty() {
         // A name with a NUL ends there, as for a C string.
         cmd = until_nul(argv.as_bytes()).to_vec();
@@ -1197,13 +1104,7 @@ pub fn format_cb_current_path(ft: &format_tree) -> format_table_type {
         return format_table_type::None;
     };
 
-    // SAFETY: the function gives null or a C string in a buffer that stays until the next call,
-    // and the string is copied here.
-    let cwd = unsafe {
-        let cwd = osdep_get_cwd(fd);
-        (!cwd.is_null()).then(|| CStr::from_ptr(cwd.cast()).to_bytes().to_vec())
-    };
-    cwd.map_or_default(format_table_type::Bytes)
+    format_ptr::process_cwd(fd).map_or_default(format_table_type::Bytes)
 }
 
 /// The size of a grid line in tmux 3.8. A line of retmux has more bytes, but the formats
@@ -1278,13 +1179,9 @@ pub fn format_cb_pane_fg(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_flags`.
 pub fn format_cb_pane_flags(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.wp_ptr().is_null() {
-            return window_pane_printable_flags(ft.wp_ptr()).into();
-        }
-        format_table_type::None
+    match ft.wp.and_then(format_ptr::pane_printable_flags) {
+        Some(flags) => flags.into(),
+        None => format_table_type::None,
     }
 }
 
@@ -1307,102 +1204,44 @@ pub fn format_cb_pane_bg(ft: &format_tree) -> format_table_type {
 
 /// Callback for `session_group_list`.
 pub fn format_cb_session_group_list(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        let s = ft.s_ptr();
-        if s.is_null() {
-            return format_table_type::None;
-        }
+    let Some(group) = ft.s_live().and_then(session_group_of) else {
+        return format_table_type::None;
+    };
 
-        let sg = session_group_contains(s);
-        if sg.is_null() {
-            return format_table_type::None;
+    let mut list = FormatList::default();
+    for s in session_group_session_ids(&group) {
+        if let Some(name) = with_state(|st| st.sessions.with_any(s, |s| s.name.to_string())) {
+            list.push(name);
         }
-
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
-        }
-
-        for loop_ in session_group_sessions(sg).map(NonNull::as_ptr) {
-            if EVBUFFER_LENGTH(buffer) > 0 {
-                evbuffer_add(buffer, c!(",").cast(), 1);
-            }
-            evbuffer_add_printf!(buffer, "{}", (*loop_).name);
-        }
-
-        let size = EVBUFFER_LENGTH(buffer);
-        let result = if size != 0 {
-            evbuffer_to_string(buffer).into()
-        } else {
-            format_table_type::None
-        };
-        evbuffer_free(buffer);
-        result
     }
+    list.into_value()
 }
 
 /// Callback for `session_group_attached_list`.
 pub fn format_cb_session_group_attached_list(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        let s = ft.s_ptr();
-        if s.is_null() {
-            return format_table_type::None;
-        }
+    let Some(group) = ft.s_live().and_then(session_group_of) else {
+        return format_table_type::None;
+    };
 
-        let sg = session_group_contains(s);
-        if sg.is_null() {
-            return format_table_type::None;
-        }
-
-        let buffer = evbuffer_new();
-        if buffer.is_null() {
-            fatalx("out of memory");
-        }
-
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            let client_session = (*loop_).session;
-            if client_session.is_null() {
-                continue;
-            }
-
-            for session_loop in session_group_sessions(sg).map(NonNull::as_ptr) {
-                if session_loop == client_session {
-                    if EVBUFFER_LENGTH(buffer) > 0 {
-                        evbuffer_add(buffer, c!(",").cast(), 1);
-                    }
-                    evbuffer_add_printf!(buffer, "{}", _s((*loop_).name));
-                }
-            }
-        }
-
-        let size = EVBUFFER_LENGTH(buffer);
-        let result = if size != 0 {
-            evbuffer_to_string(buffer).into()
-        } else {
-            format_table_type::None
+    let mut list = FormatList::default();
+    for c in all_client_ids() {
+        let Some(Some(client_session)) = client_fields::with_client(c, client_session_id) else {
+            continue;
         };
-        evbuffer_free(buffer);
-        result
+        for s in session_group_session_ids(&group) {
+            if s == client_session {
+                list.push(format_client_list_name(c));
+            }
+        }
     }
+    list.into_value()
 }
 
 /// Callback for `pane_in_mode`.
 pub fn format_cb_pane_in_mode(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        let wp = ft.wp_ptr();
-        if wp.is_null() {
-            return format_table_type::None;
-        }
-
-        let n = window_pane_mode_count(wp);
-
-        format!("{n}").into()
+    match ft.wp.and_then(format_ptr::pane_mode_count) {
+        Some(n) => format!("{n}").into(),
+        None => format_table_type::None,
     }
 }
 
@@ -1458,9 +1297,7 @@ pub fn format_cb_mouse_word(ft: &format_tree) -> format_table_type {
     };
     if window_pane_has_mode_id(wp) {
         if window_pane_mode_id(wp) != WINDOW_PANE_NO_MODE {
-            // SAFETY: the pane is live (`format_mouse_place` found it) and has a mode that is not
-            // the plain mode. The copy mode function reads the pane and its mode data only.
-            return unsafe { window_copy_get_word(pane_ptr(wp), x, y) }.into();
+            return format_ptr::copy_word(wp, x, y).map_or_default(Into::into);
         }
         return format_table_type::None;
     }
@@ -1480,9 +1317,7 @@ pub fn format_cb_mouse_hyperlink(ft: &format_tree) -> format_table_type {
     };
     if window_pane_has_mode_id(wp) {
         if window_pane_mode_id(wp) != WINDOW_PANE_NO_MODE {
-            // SAFETY: as in `format_cb_mouse_word`.
-            return unsafe { window_copy_get_hyperlink(pane_ptr(wp), x, y) }
-                .map_or_default(Into::into);
+            return format_ptr::copy_hyperlink(wp, x, y).map_or_default(Into::into);
         }
         return format_table_type::None;
     }
@@ -1506,8 +1341,7 @@ pub fn format_cb_mouse_line(ft: &format_tree) -> format_table_type {
     let _ = x;
     if window_pane_has_mode_id(wp) {
         if window_pane_mode_id(wp) != WINDOW_PANE_NO_MODE {
-            // SAFETY: as in `format_cb_mouse_word`.
-            return unsafe { window_copy_get_line(pane_ptr(wp), y) }.into();
+            return format_ptr::copy_line(wp, y).map_or_default(Into::into);
         }
         return format_table_type::None;
     }
@@ -1596,13 +1430,9 @@ pub fn format_cb_buffer_name(ft: &format_tree) -> format_table_type {
 }
 
 pub fn format_cb_buffer_sample(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.pb_ptr().is_null() {
-            return paste_make_sample(ft.pb_ptr()).into();
-        }
-        format_table_type::None
+    match ft.pb.and_then(format_ptr::paste_sample) {
+        Some(sample) => sample.into(),
+        None => format_table_type::None,
     }
 }
 
@@ -2268,16 +2098,12 @@ pub fn format_cb_pane_unseen_changes(ft: &format_tree) -> format_table_type {
 /// Callback for `pane_key_mode`.
 pub fn format_cb_pane_key_mode(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
-        if wp.screen.is_null() {
-            return format_table_type::None;
-        }
-        // SAFETY: the screen of a pane is its base screen or the screen of its first mode, and the
-        // pane keeps both while it is in the table.
-        match unsafe { (*wp.screen).mode } & EXTENDED_KEY_MODES {
+        format_pane_screen(wp, |screen| match screen.mode & EXTENDED_KEY_MODES {
             mode_flag::MODE_KEYS_EXTENDED => "Ext 1".into(),
             mode_flag::MODE_KEYS_EXTENDED_2 => "Ext 2".into(),
             _ => "VT10x".into(),
-        }
+        })
+        .unwrap_or_default()
     })
     .unwrap_or_default()
 }
@@ -2313,16 +2139,9 @@ pub fn format_cb_pane_marked_set(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_mode`.
 pub fn format_cb_pane_mode(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.wp_ptr().is_null() {
-            if let Some(name) = window_pane_mode_name(ft.wp_ptr()) {
-                return name.into();
-            }
-            return format_table_type::None;
-        }
-        format_table_type::None
+    match ft.wp.and_then(format_ptr::pane_mode_name) {
+        Some(name) => name.into(),
+        None => format_table_type::None,
     }
 }
 
@@ -2517,15 +2336,9 @@ pub fn format_cb_pane_y(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_z`.
 pub fn format_cb_pane_z(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        let mut idx = 0;
-
-        if !ft.wp_ptr().is_null() && window_pane_zindex(ft.wp_ptr(), &raw mut idx) == 0 {
-            return format!("{idx}").into();
-        }
-        format_table_type::None
+    match ft.wp.and_then(format_ptr::pane_zindex) {
+        Some(idx) => format!("{idx}").into(),
+        None => format_table_type::None,
     }
 }
 
@@ -2605,49 +2418,25 @@ pub fn format_cb_session_group(ft: &format_tree) -> format_table_type {
 
 /// Callback for `session_group_attached`.
 pub fn format_cb_session_group_attached(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.s_ptr().is_null() {
-            let sg = session_group_contains(ft.s_ptr());
-            if !sg.is_null() {
-                return format!("{}", session_group_attached_count(sg)).into();
-            }
-        }
-        format_table_type::None
+    match ft.s.and_then(format_ptr::session_group_counts) {
+        Some((_, attached)) => format!("{attached}").into(),
+        None => format_table_type::None,
     }
 }
 
 /// Callback for `session_group_many_attached`.
 pub fn format_cb_session_group_many_attached(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.s_ptr().is_null() {
-            let sg = session_group_contains(ft.s_ptr());
-            if !sg.is_null() {
-                if session_group_attached_count(sg) > 1 {
-                    return "1".into();
-                }
-                return "0".into();
-            }
-        }
-        format_table_type::None
+    match ft.s.and_then(format_ptr::session_group_counts) {
+        Some((_, attached)) => format_flag(attached > 1),
+        None => format_table_type::None,
     }
 }
 
 /// Callback for `session_group_size`.
 pub fn format_cb_session_group_size(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.s_ptr().is_null() {
-            let sg = session_group_contains(ft.s_ptr());
-            if !sg.is_null() {
-                return format!("{}", session_group_count(sg)).into();
-            }
-        }
-        format_table_type::None
+    match ft.s.and_then(format_ptr::session_group_counts) {
+        Some((count, _)) => format!("{count}").into(),
+        None => format_table_type::None,
     }
 }
 
@@ -2706,10 +2495,7 @@ pub fn format_cb_session_windows(ft: &format_tree) -> format_table_type {
 
 /// Callback for `socket_path`.
 pub fn format_cb_socket_path(_ft: &format_tree) -> format_table_type {
-    // SAFETY: SOCKET_PATH is set once at start, before the server runs any format, and then
-    // it is a C string that is never freed.
-    let path = unsafe { cstr_bytes(SOCKET_PATH) };
-    format_table_type::Bytes(path.unwrap_or(b"(null)").to_vec())
+    format_table_type::Bytes(format_ptr::socket_path().unwrap_or_else(|| b"(null)".to_vec()))
 }
 
 /// Callback for version.
@@ -2788,28 +2574,20 @@ pub fn format_cb_window_cell_width(ft: &format_tree) -> format_table_type {
 
 /// Callback for `window_end_flag`.
 pub fn format_cb_window_end_flag(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.wl_ptr().is_null() {
-            if ft.wl_ptr() == session_winlink_last((*ft.wl_ptr()).session) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
+    match ft.wl.and_then(|wl| format_ptr::winlink_is_end(wl, false)) {
+        Some(end) => format_flag(end),
+        None => format_table_type::None,
     }
 }
 
 /// Callback for `window_flags`.
 pub fn format_cb_window_flags(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.wl_ptr().is_null() {
-            return window_printable_flags(ft.wl_ptr(), 1).into();
-        }
-        format_table_type::None
+    match ft
+        .wl
+        .and_then(|wl| format_ptr::winlink_printable_flags(wl, 1))
+    {
+        Some(flags) => flags.into(),
+        None => format_table_type::None,
     }
 }
 
@@ -2861,31 +2639,10 @@ pub fn format_cb_window_linked(ft: &format_tree) -> format_table_type {
 
 /// Callback for `window_linked_sessions`.
 pub fn format_cb_window_linked_sessions(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if ft.wl_ptr().is_null() {
-            return format_table_type::None;
-        }
-        let w = (*ft.wl_ptr()).window;
-        let mut n: u32 = 0;
-
-        for sg in all_session_groups().map(NonNull::as_ptr) {
-            let s = session_group_first(sg);
-            if winlink_find_by_window(&raw mut (*s).windows, w).is_some() {
-                n += 1;
-            }
-        }
-        for s in all_sessions().map(NonNull::as_ptr) {
-            if !session_group_contains(s).is_null() {
-                continue;
-            }
-            if winlink_find_by_window(&raw mut (*s).windows, w).is_some() {
-                n += 1;
-            }
-        }
-        format!("{n}").into()
-    }
+    let Some(w) = ft.winlink_id().and_then(winlink_window) else {
+        return format_table_type::None;
+    };
+    format!("{}", format_ptr::window_linked_sessions_count(w)).into()
 }
 
 /// Callback for `window_marked_flag`.
@@ -2931,13 +2688,12 @@ pub fn format_cb_window_panes(ft: &format_tree) -> format_table_type {
 
 /// Callback for `window_raw_flags`.
 pub fn format_cb_window_raw_flags(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.wl_ptr().is_null() {
-            return window_printable_flags(ft.wl_ptr(), 0).into();
-        }
-        format_table_type::None
+    match ft
+        .wl
+        .and_then(|wl| format_ptr::winlink_printable_flags(wl, 0))
+    {
+        Some(flags) => flags.into(),
+        None => format_table_type::None,
     }
 }
 
@@ -2950,16 +2706,9 @@ pub fn format_cb_window_silence_flag(ft: &format_tree) -> format_table_type {
 
 /// Callback for `window_start_flag`.
 pub fn format_cb_window_start_flag(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if !ft.wl_ptr().is_null() {
-            if ft.wl_ptr() == session_winlink_first((*ft.wl_ptr()).session) {
-                return "1".into();
-            }
-            return "0".into();
-        }
-        format_table_type::None
+    match ft.wl.and_then(|wl| format_ptr::winlink_is_end(wl, true)) {
+        Some(start) => format_flag(start),
+        None => format_table_type::None,
     }
 }
 
@@ -3009,17 +2758,9 @@ pub fn format_cb_wrap_flag(ft: &format_tree) -> format_table_type {
 
 /// Callback for `buffer_created`.
 pub fn format_cb_buffer_created(ft: &format_tree) -> format_table_type {
-    // SAFETY: the pointers are those of objects in the tables (the tree holds their IDs, and an
-    // old pointer adapter reads them), and nothing in this callback frees an object.
-    unsafe {
-        if let Some(pb) = NonNull::new(ft.pb_ptr()) {
-            format_table_type::Time(timeval {
-                tv_sec: paste_buffer_created(pb),
-                tv_usec: 0,
-            })
-        } else {
-            format_table_type::None
-        }
+    match ft.pb.and_then(format_ptr::paste_created) {
+        Some(tv_sec) => format_table_type::Time(timeval { tv_sec, tv_usec: 0 }),
+        None => format_table_type::None,
     }
 }
 
@@ -3081,8 +2822,7 @@ pub fn format_cb_tree_mode_format(_ft: &format_tree) -> format_table_type {
 
 /// Callback for uid.
 pub fn format_cb_uid(_ft: &format_tree) -> format_table_type {
-    // SAFETY: getuid has no precondition and cannot fail.
-    format!("{}", unsafe { getuid() } as i64).into()
+    format!("{}", format_ptr::current_uid() as i64).into()
 }
 
 /// Callback for user.
@@ -3090,12 +2830,10 @@ pub fn format_cb_user(_ft: &format_tree) -> format_table_type {
     // The name is cached because getpwuid can be very expensive on some platforms.
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-    if CACHED.get().is_none() {
-        // SAFETY: getuid has no precondition.
-        let uid = unsafe { getuid() };
-        if let Some(name) = user_name(uid) {
-            let _ = CACHED.set(String::from_utf8_lossy(&name).into_owned());
-        }
+    if CACHED.get().is_none()
+        && let Some(name) = user_name(format_ptr::current_uid())
+    {
+        let _ = CACHED.set(String::from_utf8_lossy(&name).into_owned());
     }
     match CACHED.get() {
         Some(user) => user.clone().into(),
@@ -3440,10 +3178,6 @@ impl format_tree {
     }
 }
 
-pub unsafe fn format_get_pane(ft: *mut format_tree) -> *mut window_pane {
-    unsafe { (*ft).wp_ptr() }
-}
-
 /// Add the formats of the state of an item and the mouse event of its key to a tree.
 fn format_create_add_item(ft: &mut format_tree, item: CmdqItemId) {
     // An item that is gone has no formats and no key.
@@ -3484,61 +3218,14 @@ pub fn format_create_ids(
     Box::into_raw(ft)
 }
 
-/// Make a tree (adapter for the callers that hold pointers).
-///
-/// # Safety
-/// `c` is null or points to a live or closed client, and `item` is null or points to an item in
-/// the table.
-pub unsafe fn format_create(
-    c: *mut client,
-    item: *mut cmdq_item,
-    tag: i32,
-    flags: format_flags,
-) -> *mut format_tree {
-    // SAFETY: as the caller says.
-    let (c, item) = unsafe {
-        (
-            (!c.is_null()).then(|| client_id_of(c)),
-            (!item.is_null()).then(|| cmdq_item_id_of(item)),
-        )
-    };
-    format_create_ids(c, item, tag, flags)
-}
-
-/// Free a tree (adapter for the callers that hold pointers): the drop gives the reference of the
-/// client back.
-///
-/// # Safety
-/// `ft` is a tree that `format_create` gave, and the caller does not use it after the call. The
-/// call is not in a scope of a table.
-pub unsafe fn format_free(ft: *mut format_tree) {
-    // SAFETY: as the caller says.
-    drop(unsafe { Box::from_raw(ft) });
-}
-
-pub unsafe fn format_log_debug(ft: *mut format_tree, prefix: *const u8) {
-    unsafe {
-        if log_get_level() == 0 {
-            return;
-        }
-        format_each(ft, |key, value| {
-            log_debug!(
-                "{}: {}={}",
-                _s(prefix),
-                String::from_utf8_lossy(key),
-                String::from_utf8_lossy(value)
-            );
-        });
-    }
-}
-
-/// Call `cb` with the key and the value of each format of `ft`: the table formats that have a
-/// value, then the formats of the tree. They are bytes: a value need not be valid UTF-8.
-pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])) {
-    unsafe {
+impl format_tree {
+    /// Call `cb` with the key and the value of each format of the tree: the table formats that
+    /// have a value, then the formats of the tree. They are bytes: a value need not be valid
+    /// UTF-8.
+    pub fn each(&self, mut cb: impl FnMut(&[u8], &[u8])) {
         for fte in FORMAT_TABLE {
             let key = fte.key.as_bytes();
-            match fte.cb.call(&*ft) {
+            match fte.cb.call(self) {
                 format_table_type::None => {}
                 format_table_type::Time(tv) => cb(key, tv.tv_sec.to_string().as_bytes()),
                 format_table_type::String(string) => cb(key, string.as_bytes()),
@@ -3551,7 +3238,7 @@ pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])
         let mut after: Option<Vec<u8>> = None;
         loop {
             let from = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-            let Some((key, fe)) = (*ft)
+            let Some((key, fe)) = self
                 .tree
                 .range::<[u8], _>((from, Bound::<&[u8]>::Unbounded))
                 .next()
@@ -3565,13 +3252,19 @@ pub unsafe fn format_each(ft: *mut format_tree, mut cb: impl FnMut(&[u8], &[u8])
             } else {
                 let value = match (value, fe_cb) {
                     (Some(value), _) => value,
-                    (None, Some(fe_cb)) => format_entry_value(&*ft, &key, fe_cb.call(&*ft)),
+                    (None, Some(fe_cb)) => format_entry_value(self, &key, fe_cb.call(self)),
                     (None, None) => Vec::new(),
                 };
                 cb(&key, &value);
             }
             after = Some(key);
         }
+    }
+
+    /// Put an entry in the tree. A key that is there takes the new entry, as in C. The key ends at
+    /// its first NUL byte.
+    pub(crate) fn set_entry(&mut self, key: &[u8], fe: format_entry) {
+        self.tree.insert(until_nul(key).to_vec(), fe);
     }
 }
 
@@ -3594,47 +3287,6 @@ macro_rules! format_add {
     };
 }
 pub(crate) use format_add;
-
-/// Put an entry in the tree. A key that is there takes the new entry, as in C. The key ends at its
-/// first NUL byte.
-unsafe fn format_set_entry(ft: *mut format_tree, key: &[u8], fe: format_entry) {
-    unsafe {
-        (*ft).tree.insert(until_nul(key).to_vec(), fe);
-    }
-}
-
-/// Add a key-value pair.
-pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Arguments) {
-    unsafe {
-        let value = args.to_string().into_bytes();
-        format_set_entry(ft, key.as_bytes(), format_entry::from_vec(value));
-    }
-}
-
-/// Add a value that is a C string, so that bytes that are not UTF-8 stay in it. The key can have
-/// bytes that are not UTF-8 too.
-pub(crate) unsafe fn format_add_cstr(ft: *mut format_tree, key: impl ByteName, value: *const u8) {
-    unsafe {
-        let value = CStr::from_ptr(value.cast()).to_bytes().to_vec();
-        format_set_entry(ft, key.byte_name(), format_entry::from_vec(value));
-    }
-}
-
-/// Add a key and time.
-pub unsafe fn format_add_tv(ft: *mut format_tree, key: *const u8, tv: *const timeval) {
-    unsafe {
-        let key = CStr::from_ptr(key.cast()).to_bytes();
-        format_set_entry(ft, key, format_entry::from_time((*tv).tv_sec));
-    }
-}
-
-/// Add a key and function.
-pub unsafe fn format_add_cb(ft: *mut format_tree, key: *const u8, cb: format_cb) {
-    unsafe {
-        let key = CStr::from_ptr(key.cast()).to_bytes();
-        format_set_entry(ft, key, format_entry::from_cb(FormatCb::Raw(cb)));
-    }
-}
 
 /// Quote shell special characters in string: a backslash goes before each of them.
 fn quote_shell(s: &[u8]) -> Vec<u8> {
@@ -3754,31 +3406,15 @@ fn format_relative_text(now: time_t, t: time_t) -> Option<String> {
 /// session of the tree, and then the global ones (`options_parse_get`).
 fn format_find_option(ft: &format_tree, key: &[u8]) -> Option<Vec<u8>> {
     // The options of an object that is gone are not looked at.
-    let wp = ft.with_pane(window_pane::options_ptr);
-    let w = ft.with_window(window::options_ptr);
-    let s = ft.with_session(session::options_ptr);
-    // SAFETY: each pointer is the options of an object that is in its table, or the global options,
-    // and nothing changes them until the text is copied.
-    let trees = unsafe {
-        [
-            Some(GLOBAL_OPTIONS),
-            wp,
-            w,
-            Some(GLOBAL_W_OPTIONS),
-            s,
-            Some(GLOBAL_S_OPTIONS),
-        ]
-    };
-    for oo in trees.into_iter().flatten().filter(|oo| !oo.is_null()) {
-        let mut array_key = None;
-        // SAFETY: as above.
-        let o = unsafe { options_parse_get(oo, key, &mut array_key, 0) };
-        if !o.is_null() {
-            // SAFETY: the entry is valid.
-            return Some(unsafe { format_option_text(o, array_key.as_deref(), 1) });
-        }
-    }
-    None
+    let sources = [
+        Some(OptionsSource::Global),
+        ft.wp.map(OptionsSource::Pane),
+        ft.w.map(OptionsSource::Window),
+        Some(OptionsSource::GlobalWindow),
+        ft.s.map(OptionsSource::Session),
+        Some(OptionsSource::GlobalSession),
+    ];
+    format_ptr::find_option_text(&sources, key)
 }
 
 /// The value of an environment variable that a format reads: from the environment of the session
@@ -4027,25 +3663,6 @@ pub fn format_skip_bytes(s: &[u8], end: &[u8]) -> Option<usize> {
     format_skip1(None, s, end)
 }
 
-/// Skip until end. (adapter for the callers that hold a C string; see `format_skip_bytes`)
-///
-/// # Safety
-/// `s` and `end` are NUL-terminated strings.
-pub unsafe fn format_skip(s: *const u8, end: *const u8) -> *const u8 {
-    // SAFETY: as the caller says.
-    let (text, end) = unsafe {
-        (
-            CStr::from_ptr(s.cast()).to_bytes(),
-            CStr::from_ptr(end.cast()).to_bytes(),
-        )
-    };
-    match format_skip_bytes(text, end) {
-        // SAFETY: i is a position in the string that s points to.
-        Some(i) => unsafe { s.add(i) },
-        None => null(),
-    }
-}
-
 /// Return left and right alternatives separated by commas, expanded if `expand`. None if there is
 /// no comma (or the format has run out of time).
 fn format_choose(
@@ -4270,11 +3887,6 @@ fn format_check_time(es: &format_expand_state, check: Option<&mut u32>) -> bool 
     false
 }
 
-/// Is this true?
-pub unsafe fn format_true(s: *const u8) -> bool {
-    unsafe { !s.is_null() && *s != b'\0' && (*s != b'0' || *s.add(1) != b'\0') }
-}
-
 /// `format_true` for the bytes of an expanded text: not empty and not "0".
 pub fn format_true_bytes(s: &[u8]) -> bool {
     !s.is_empty() && s != b"0"
@@ -4354,8 +3966,7 @@ fn format_build_modifiers(
         }
 
         // Single argument with no wrapper character.
-        // SAFETY: `ispunct` takes any value of an unsigned char.
-        let punct = unsafe { ispunct(at(cp + 1) as i32) } != 0;
+        let punct = format_ptr::is_punct(at(cp + 1));
         if !punct || at(cp + 1) == b'-' {
             let Some(rel) = format_skip1(Some(es), &s[cp + 1..], b":;") else {
                 break;
@@ -4429,7 +4040,7 @@ fn format_match_fuzzy(pattern: &[u8], text: &[u8], positions: bool) -> Vec<u8> {
 }
 
 /// The text of a truth value for a format: "1" or "0".
-fn format_bool_text(value: bool) -> Vec<u8> {
+pub(crate) fn format_bool_text(value: bool) -> Vec<u8> {
     vec![if value { b'1' } else { b'0' }]
 }
 
@@ -4637,21 +4248,6 @@ fn format_window_name(es: &mut format_expand_state, fmt: &[u8]) -> Option<Vec<u8
     Some(format_bool_text(found))
 }
 
-/// The text of an option as a format shows it: the key is the key of an array item or none. The
-/// bytes are those of the text, which is not changed to UTF-8.
-///
-/// # Safety
-/// `o` points to a valid option.
-unsafe fn format_option_text(o: *mut options_entry, key: Option<&str>, numeric: i32) -> Vec<u8> {
-    // SAFETY: as the caller says. The text is a new C string that is freed after the copy.
-    unsafe {
-        let text = options_to_string(o, key, numeric);
-        let bytes = CStr::from_ptr(text.cast()).to_bytes().to_vec();
-        free_(text);
-        bytes
-    }
-}
-
 /// Add neighbour window variables to the format tree: the index and the active flag of the
 /// window, and its user options, with the prefix in front of each name.
 fn format_add_window_neighbour(nft: &mut FormatTree, wl: WinlinkId, s: SessionId, prefix: &str) {
@@ -4664,24 +4260,11 @@ fn format_add_window_neighbour(nft: &mut FormatTree, wl: WinlinkId, s: SessionId
         (session_curw(s) == Some(wl)) as i32,
     );
 
-    let Some(oo) = winlink_window(wl)
-        .and_then(|w| with_state(|st| st.windows.with_any(w, window::options_ptr)))
-        .filter(|oo| !oo.is_null())
-    else {
+    let Some(w) = winlink_window(wl) else {
         return;
     };
-    // SAFETY: the options belong to a window that is in the table, and nothing changes them while
-    // the loop runs.
-    unsafe {
-        let mut o = options_first(oo);
-        while !o.is_null() {
-            let oname = options_name_bytes(o);
-            if is_user_option_name(oname) {
-                let oval = format_option_text(o, None, 1);
-                nft.put(&[prefix.as_bytes(), b"_", oname].concat(), &oval);
-            }
-            o = options_next(o);
-        }
+    for (oname, oval) in format_ptr::window_user_options(w) {
+        nft.put(&[prefix.as_bytes(), b"_", &oname].concat(), &oval);
     }
 }
 
@@ -4781,93 +4364,28 @@ fn format_loop_panes(
 }
 
 /// An item of a loop over options (O): an option, or an item of an array option.
-struct LoopOption {
-    name: Vec<u8>,
+pub(crate) struct LoopOption {
+    pub(crate) name: Vec<u8>,
     /// The key of the item of an array option, or none for an option that is not an array or an
     /// array with no item.
-    key: Option<String>,
+    pub(crate) key: Option<String>,
     /// The text of the option or of the item.
-    text: Vec<u8>,
-    is_hook: bool,
-    is_user: bool,
-    is_array: bool,
-    first: bool,
-    last: bool,
+    pub(crate) text: Vec<u8>,
+    pub(crate) is_hook: bool,
+    pub(crate) is_user: bool,
+    pub(crate) is_array: bool,
+    pub(crate) first: bool,
+    pub(crate) last: bool,
     /// The number of items of the array of the option.
-    count: u32,
+    pub(crate) count: u32,
     /// Is this the last item of the loop?
-    last_item: bool,
-}
-
-/// The items of a loop over options: an item for each option that is not an array or has no item,
-/// and one for each item of an array option. The texts are copied, so the options can change while
-/// the loop expands.
-///
-/// # Safety
-/// `oo` points to valid options.
-unsafe fn format_loop_option_items(oo: *mut options) -> Vec<LoopOption> {
-    // SAFETY: as the caller says, and the entries and the items are valid until the options change.
-    unsafe {
-        let mut items = Vec::new();
-        let mut o = options_first(oo);
-        while !o.is_null() {
-            let name = until_nul(options_name_bytes(o)).to_vec();
-            let oe = options_table_entry(o);
-            let is_hook = !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_HOOK != 0;
-            let is_user = oe.is_null();
-            let is_array = options_is_array(o);
-            let last_option = options_next(o).is_null();
-
-            let mut count = 0;
-            let mut a = options_array_first(o);
-            while !a.is_null() {
-                count += 1;
-                a = options_array_next(a);
-            }
-
-            if !is_array || count == 0 {
-                items.push(LoopOption {
-                    name,
-                    key: None,
-                    text: format_option_text(o, None, 0),
-                    is_hook,
-                    is_user,
-                    is_array,
-                    first: is_array,
-                    last: is_array,
-                    count,
-                    last_item: last_option,
-                });
-            } else {
-                let mut a = options_array_first(o);
-                while !a.is_null() {
-                    let key = options_array_item_key(a);
-                    let next = options_array_next(a);
-                    items.push(LoopOption {
-                        name: name.clone(),
-                        key: Some(key.to_string()),
-                        text: format_option_text(o, Some(key), 0),
-                        is_hook,
-                        is_user,
-                        is_array: true,
-                        first: a == options_array_first(o),
-                        last: next.is_null(),
-                        count,
-                        last_item: next.is_null() && last_option,
-                    });
-                    a = next;
-                }
-            }
-            o = options_next(o);
-        }
-        items
-    }
+    pub(crate) last_item: bool,
 }
 
 /// The options that a loop over options (O) goes through: `flags` is v for the server options, or
 /// g for the global ones and s, w or p for the session, window or pane options (s is the default).
 /// None if there are none.
-fn format_loop_options_tree(ft: &format_tree, flags: &[u8]) -> Option<NonNull<options>> {
+fn format_loop_options_tree(ft: &format_tree, flags: &[u8]) -> Option<OptionsSource> {
     let flags = if flags.is_empty() {
         b"s".as_slice()
     } else {
@@ -4875,50 +4393,43 @@ fn format_loop_options_tree(ft: &format_tree, flags: &[u8]) -> Option<NonNull<op
     };
     let has = |ch: u8| flags.contains(&ch);
     let global = has(b'g');
-    // SAFETY: the global options are set up when the server runs, and the statics are not changed
-    // while a format expands.
-    let (global_o, global_w, global_s) =
-        unsafe { (GLOBAL_OPTIONS, GLOBAL_W_OPTIONS, GLOBAL_S_OPTIONS) };
 
-    let oo = if has(b'v') {
-        global_o
+    if has(b'v') {
+        Some(OptionsSource::Global)
     } else if has(b'w') {
         if global {
-            global_w
+            Some(OptionsSource::GlobalWindow)
         } else {
-            ft.with_window(window::options_ptr).unwrap_or(null_mut())
+            ft.w.map(OptionsSource::Window)
         }
     } else if has(b's') {
         if global {
-            global_s
+            Some(OptionsSource::GlobalSession)
         } else {
-            ft.with_session(session::options_ptr).unwrap_or(null_mut())
+            ft.s.map(OptionsSource::Session)
         }
     } else if has(b'p') {
         // There are no global pane options.
         if global {
-            null_mut()
+            None
         } else {
-            ft.with_pane(window_pane::options_ptr).unwrap_or(null_mut())
+            ft.wp.map(OptionsSource::Pane)
         }
     } else if global {
-        global_s
+        Some(OptionsSource::GlobalSession)
     } else {
-        null_mut()
-    };
-    NonNull::new(oo)
+        None
+    }
 }
 
 /// Loop over options: the text of the template for each option, and for each item of an array
 /// option. `flags` chooses the options (see `format_loop_options_tree`).
 fn format_loop_options(es: &mut format_expand_state, fmt: &[u8], flags: &[u8]) -> Vec<u8> {
     let ft = es.ft;
-    let Some(oo) = format_loop_options_tree(ft, flags) else {
+    let Some(items) = format_loop_options_tree(ft, flags).and_then(format_ptr::loop_option_items)
+    else {
         return Vec::new();
     };
-    // SAFETY: the options belong to an object that is in its table, or they are global, and nothing
-    // changes them while the items are copied.
-    let items = unsafe { format_loop_option_items(oo.as_ptr()) };
 
     let mut out = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -4958,14 +4469,14 @@ fn format_loop_options(es: &mut format_expand_state, fmt: &[u8], flags: &[u8]) -
 
 /// A variable of an environment as a loop over it (E) reads it: the name, the value (none for a
 /// variable that is removed) and if it is hidden.
-struct LoopEnviron {
+pub(crate) struct LoopEnviron {
     name: Vec<u8>,
     value: Option<Vec<u8>>,
     hidden: bool,
 }
 
 /// The variables of an environment, in order.
-fn format_loop_environ_items(env: &Environ) -> Vec<LoopEnviron> {
+pub(crate) fn format_loop_environ_items(env: &Environ) -> Vec<LoopEnviron> {
     env.iter()
         .map(|envent| LoopEnviron {
             name: envent.name().to_vec(),
@@ -4984,14 +4495,7 @@ fn format_loop_environ_source(ft: &format_tree, flags: &[u8]) -> Option<Vec<Loop
             .s_live()
             .and_then(|s| with_session_environ(s, |env| format_loop_environ_items(env))),
         b"g" => with_global_environ(|env| format_loop_environ_items(env)),
-        b"c" => {
-            let env = ft
-                .client_id()
-                .and_then(|c| client_fields::with_client(c, |c| c.environ))?;
-            // SAFETY: the environment of a client is made with the client and freed with it, and
-            // the client is in the table. Nothing changes the environment while it is copied.
-            unsafe { env.as_ref() }.map(format_loop_environ_items)
-        }
+        b"c" => ft.client_id().and_then(format_ptr::client_environ_items),
         _ => None,
     }
 }
@@ -5223,46 +4727,6 @@ fn format_replace_expression(
     Some(value.into_bytes())
 }
 
-/// Callback for the cycle timer: redraw the status line.
-unsafe extern "C-unwind" fn format_cycle_callback(_fd: i32, _events: i16, c: NonNull<client>) {
-    unsafe {
-        let c = c.as_ptr();
-
-        if (*c).message_string.is_null() && (*c).prompt.is_null() {
-            (*c).flags |= client_flag::REDRAWSTATUS;
-        }
-    }
-}
-
-/// Arm the cycle timer of a client to redraw the status line if it is not already. The timer is
-/// an event in the client, and its callback gets the pointer of the client, so the timer stays raw
-/// until the field of the client is a `Timer`.
-fn format_cycle_start_timer(c: ClientId) {
-    let c = client_ptr_any(c);
-    if c.is_null() {
-        return;
-    }
-    let tv = libc::timeval {
-        tv_sec: (FORMAT_CYCLE_PERIOD / 1000) as libc::time_t,
-        tv_usec: ((FORMAT_CYCLE_PERIOD % 1000) * 1000) as libc::suseconds_t,
-    };
-
-    // SAFETY: the pointer is the one of a client in the table, and the client frees its timer when
-    // it is freed. The server runs in one thread, so nothing else uses the timer now.
-    unsafe {
-        if event_initialized(&raw const (*c).cycle_timer) == 0 {
-            evtimer_set(
-                &raw mut (*c).cycle_timer,
-                format_cycle_callback,
-                NonNull::new_unchecked(c),
-            );
-        }
-        if evtimer_pending(&raw const (*c).cycle_timer, null_mut()) == 0 {
-            evtimer_add(&raw mut (*c).cycle_timer, &raw const tv);
-        }
-    }
-}
-
 /// Expand the "A" animation modifier: the frame in the comma separated list that is current.
 fn format_cycle(es: &format_expand_state, frames: &[u8], count: u32) -> Vec<u8> {
     let ft = es.ft;
@@ -5287,7 +4751,7 @@ fn format_cycle(es: &format_expand_state, frames: &[u8], count: u32) -> Vec<u8> 
     if n > 1
         && let Some(c) = ft.client_id().filter(|&c| !client_ptr_any(c).is_null())
     {
-        format_cycle_start_timer(c);
+        format_ptr::cycle_start_timer(c);
     }
 
     frames
@@ -5511,33 +4975,7 @@ fn format_read_modifiers<'a>(
 /// The `I` modifiers: look up a capability or a feature of the terminal of the client of the tree,
 /// or a variable of the environment of the client.
 fn format_client_info(ft: &format_tree, flags: format_modifiers, name: &[u8]) -> Vec<u8> {
-    let info =
-        ft.c.and_then(|c| client_fields::with_client(c, |c| (c.tty.term, c.flags, c.environ)));
-    let Some((term, _, client_env)) = info.filter(|(term, client_flags, _)| {
-        !term.is_null() && !client_flags.intersects(CLIENT_UNATTACHEDFLAGS)
-    }) else {
-        return Vec::new();
-    };
-
-    let name_text = String::from_utf8_lossy(name);
-    let mut value = Vec::new();
-    if flags.intersects(format_modifiers::FORMAT_CLIENT_TERMCAP) {
-        // SAFETY: the terminal of a client that has one lives as long as the client.
-        value = format_bool_text(unsafe { tty_term_has_name(term, &name_text) });
-    }
-    if flags.intersects(format_modifiers::FORMAT_CLIENT_TERMFEAT) {
-        // SAFETY: as above.
-        value = format_bool_text(unsafe { tty_feature_present(term, &name_text) });
-    }
-    if flags.intersects(format_modifiers::FORMAT_CLIENT_ENVIRON) {
-        // SAFETY: the environment of a client lives as long as the client, and nothing changes it
-        // while the value is copied.
-        value = unsafe { client_env.as_ref() }
-            .and_then(|env| env.find(name))
-            .and_then(EnvironEntry::value)
-            .map_or_else(Vec::new, <[u8]>::to_vec);
-    }
-    value
+    ft.c.map_or_else(Vec::new, |c| format_ptr::client_term_info(c, flags, name))
 }
 
 /// The `c` modifier: the colour that the text names, as `RRGGBB` or with `f` or `b` as the escape
@@ -5554,8 +4992,7 @@ fn format_colour_value(ft: &format_tree, flags: format_modifiers, text: &[u8]) -
             Vec::new()
         } else {
             let bg = flags.intersects(format_modifiers::FORMAT_COLOUR_ESC_BG);
-            // SAFETY: the pointer is the one of the client of the tree, or null.
-            match unsafe { colour_toescape(ft.c_ptr(), c, bg) } {
+            match format_ptr::colour_escape(ft.c, c, bg) {
                 Some(sgr) => sgr.into_bytes(),
                 None => Vec::new(),
             }
@@ -5939,7 +5376,7 @@ fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8
 
 /// Expand the keys in a template with a tree, passing through `strftime` first if `time` is true.
 /// The template ends at its first NUL byte.
-fn format_expand_tree(ft: &format_tree, fmt: &[u8], time: bool) -> Vec<u8> {
+pub(crate) fn format_expand_tree(ft: &format_tree, fmt: &[u8], time: bool) -> Vec<u8> {
     let flags = if time {
         format_expand_flags::FORMAT_EXPAND_TIME
     } else {
@@ -5949,354 +5386,22 @@ fn format_expand_tree(ft: &format_tree, fmt: &[u8], time: bool) -> Vec<u8> {
     format_expand_bytes(&mut es, fmt)
 }
 
-/// Expand keys in a template, passing through strftime first (adapter for the callers that hold
-/// C strings).
-///
-/// # Safety
-/// `ft` is a valid tree, and `fmt` is a C string.
-pub unsafe fn format_expand_time(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let text = format_expand_tree(&*ft, cstr_bytes(fmt).unwrap_or_default(), true);
-        xstrdup_bytes(&text).as_ptr()
-    }
-}
-
-/// Expand keys in a template (adapter for the callers that hold C strings).
-///
-/// # Safety
-/// `ft` is a valid tree, and `fmt` is a C string.
-pub unsafe fn format_expand(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let text = format_expand_tree(&*ft, cstr_bytes(fmt).unwrap_or_default(), false);
-        xstrdup_bytes(&text).as_ptr()
-    }
-}
-
-/// Expand a single string.
-pub unsafe fn format_single(
-    item: *mut cmdq_item,
-    fmt: &str,
-    c: *mut client,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-) -> *mut u8 {
-    unsafe {
-        let fmt = CString::new(fmt).unwrap(); // TODO shim to not have to rewrite
-        // format_expand now, remove later
-        format_single_cstr(item, fmt.as_ptr().cast(), c, s, wl, wp)
-    }
-}
-
-/// Expand a single C string. The bytes that are not valid UTF-8 stay as they are.
-pub unsafe fn format_single_cstr(
-    item: *mut cmdq_item,
-    fmt: *const u8,
-    c: *mut client,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-) -> *mut u8 {
-    unsafe {
-        let ft = format_create_defaults(item, c, s, wl, wp);
-        let expanded: *mut u8 = format_expand(ft, fmt);
-        format_free(ft);
-        expanded
-    }
-}
-
-/// Expand a single string using state.
-pub unsafe fn format_single_from_state(
-    item: *mut cmdq_item,
-    fmt: &str,
-    c: *mut client,
-    fs: *mut cmd_find_state,
-) -> *mut u8 {
-    unsafe { format_single(item, fmt, c, (*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr()) }
-}
-
-/// Expand a single string using target.
-pub unsafe fn format_single_from_target(item: *mut cmdq_item, fmt: *const u8) -> *mut u8 {
-    unsafe {
-        let tc = cmdq_get_target_client(item);
-        let fs = cmdq_get_target(item);
-
-        format_single_cstr(item, fmt, tc, (*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr())
-    }
-}
-
-/// Create and add defaults.
-pub unsafe fn format_create_defaults(
-    item: *mut cmdq_item,
-    c: *mut client,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-) -> *mut format_tree {
-    unsafe {
-        let ft = if !item.is_null() {
-            format_create(
-                cmdq_get_client(item),
-                item,
-                FORMAT_NONE,
-                format_flags::empty(),
-            )
-        } else {
-            format_create(null_mut(), item, FORMAT_NONE, format_flags::empty())
-        };
-        format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
-        ft
-    }
-}
-
-/// Create and add defaults using state.
-pub unsafe fn format_create_from_state(
-    item: *mut cmdq_item,
-    c: *mut client,
-    fs: *mut cmd_find_state,
-) -> *mut format_tree {
-    unsafe { format_create_defaults(item, c, (*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr()) }
-}
-
-/// Create and add defaults using target.
-pub unsafe fn format_create_from_target(item: *mut cmdq_item) -> *mut format_tree {
-    unsafe {
-        let tc = cmdq_get_target_client(item);
-
-        format_create_from_state(item, tc, cmdq_get_target(item))
-    }
-}
-
-/// A format tree with an owner: it is freed when the owner drops it (`format_free`). The tree
-/// holds raw pointers to the objects that it was made for, as the C tree does (a known gap: the
-/// code of the format tree will hold IDs, with no change of this type). A function that builds
-/// one gets IDs, so its caller needs no unsafe code for the objects.
-pub struct FormatTree {
-    ft: NonNull<format_tree>,
-}
-
-impl FormatTree {
-    /// A tree for a client and a command queue item (`format_create`). The tree holds a
-    /// reference of the client.
-    pub fn new(
-        client: Option<ClientId>,
-        item: Option<CmdqItemId>,
-        tag: i32,
-        flags: format_flags,
-    ) -> Self {
-        // An item that is gone is no item.
-        let item = item.filter(|&item| !cmdq_item_ptr(item).is_null());
-        let ft = format_create_ids(client, item, tag, flags);
-        Self {
-            // SAFETY: `format_create_ids` gives a new tree.
-            ft: unsafe { NonNull::new_unchecked(ft) },
-        }
-    }
-
-    /// The tree, to change.
-    fn tree_mut(&mut self) -> &mut format_tree {
-        // SAFETY: the owner holds the only pointer of the tree, and `&mut self` means that no
-        // other reference of the tree is live.
-        unsafe { self.ft.as_mut() }
-    }
-
-    /// A tree for the client and the target of an item, with the defaults of the target
-    /// (`format_create_from_target`).
-    pub fn from_target(item: CmdqItemId) -> Self {
-        let item = cmdq_item_ptr(item);
-        if item.is_null() {
-            // The item is gone: there is no target.
-            return Self::new(None, None, FORMAT_NONE, format_flags::empty());
-        }
-        // SAFETY: the pointer is the one of an item in the table.
-        let ft = unsafe { format_create_from_target(item) };
-        Self {
-            // SAFETY: `format_create_from_target` gives a new tree.
-            ft: unsafe { NonNull::new_unchecked(ft) },
-        }
-    }
-
-    /// A tree for the client of an item and the item, with the defaults of a target state
-    /// (`format_create_from_state`). `client` is the client of the defaults, which need not be
-    /// the client of the item.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the callers of the old function move to it")
-    )]
-    pub fn from_state(
-        item: Option<CmdqItemId>,
-        client: Option<ClientId>,
-        fs: &cmd_find_state,
-    ) -> Self {
-        let mut ft = Self::new(
-            item.and_then(cmdq_get_client_id),
-            item,
-            FORMAT_NONE,
-            format_flags::empty(),
-        );
-        ft.defaults(client, fs.s, fs.wl, fs.wp);
-        ft
-    }
-
-    /// Expand a template with the defaults of a client, a session, a winlink and a pane
-    /// (`format_single_cstr`). The template ends at its first NUL byte.
-    pub fn single(
-        item: Option<CmdqItemId>,
-        template: &[u8],
-        client: Option<ClientId>,
-        session: Option<SessionId>,
-        winlink: Option<WinlinkId>,
-        pane: Option<PaneId>,
-    ) -> Vec<u8> {
-        let mut ft = Self::new(
-            item.and_then(cmdq_get_client_id),
-            item,
-            FORMAT_NONE,
-            format_flags::empty(),
-        );
-        ft.defaults(client, session, winlink, pane);
-        ft.expand(template)
-    }
-
-    /// The tree for old code that reads the pointer (adapter for the callers of the format
-    /// functions). The owner keeps the tree: the caller does not free it.
-    pub fn as_ptr(&self) -> *mut format_tree {
-        self.ft.as_ptr()
-    }
-
-    /// Add a key whose value a function gives when the key is first read (`format_add_cb`). The
-    /// function runs once for the tree.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the callers of the old function move to it")
-    )]
-    pub fn add_cb(&mut self, key: &str, cb: format_cb) {
-        let key = CString::new(until_nul(key.as_bytes())).unwrap_or_default();
-        // SAFETY: the tree is valid until the owner drops it, and the key is a C string.
-        unsafe { format_add_cb(self.ft.as_ptr(), key.as_ptr().cast(), cb) }
-    }
-
-    /// Add a key with a value (`format_add`).
-    pub fn add(&mut self, key: &str, value: impl std::fmt::Display) {
-        // SAFETY: the tree is valid until the owner drops it.
-        unsafe { format_add_(self.ft.as_ptr(), key, format_args!("{value}")) }
-    }
-
-    /// Add a key of bytes with a value of bytes: the key can have bytes that are not UTF-8 (the
-    /// name of a user option). The key and the value end at their first NUL byte.
-    fn put(&mut self, key: &[u8], value: &[u8]) {
-        let value = until_nul(value).to_vec();
-        self.tree_mut()
-            .tree
-            .insert(until_nul(key).to_vec(), format_entry::from_vec(value));
-    }
-
-    /// Add a key with a value of bytes (`format_add_cstr`): the bytes that are not UTF-8 stay as
-    /// they are. The value ends at its first NUL byte.
-    pub fn add_bytes(&mut self, key: &str, value: &[u8]) {
-        let value = CString::new(until_nul(value)).unwrap_or_default();
-        // SAFETY: the tree is valid until the owner drops it, and the value is a C string.
-        unsafe { format_add_cstr(self.ft.as_ptr(), key, value.as_ptr().cast()) }
-    }
-
-    /// Add a key with a time (`format_add_tv`).
-    pub fn add_tv(&mut self, key: &str, tv: &timeval) {
-        let key = CString::new(until_nul(key.as_bytes())).unwrap_or_default();
-        // SAFETY: the tree is valid until the owner drops it, and the key is a C string.
-        unsafe { format_add_tv(self.ft.as_ptr(), key.as_ptr().cast(), tv) }
-    }
-
-    /// Call `cb` with each key and its value (`format_each`).
-    pub fn each(&mut self, cb: impl FnMut(&[u8], &[u8])) {
-        // SAFETY: the tree is valid until the owner drops it.
-        unsafe { format_each(self.ft.as_ptr(), cb) }
-    }
-
-    /// Add the keys of another tree (`format_merge`).
-    pub fn merge(&mut self, from: &FormatTree) {
-        self.tree_mut().merge(from.tree());
-    }
-
-    /// The tree, to read.
-    pub fn tree(&self) -> &format_tree {
-        // SAFETY: the owner holds the only pointer of the tree, and it is valid until the drop.
-        unsafe { self.ft.as_ref() }
-    }
-
-    /// Add the defaults of a client, a session, a winlink and a pane, for those that are given
-    /// (`format_defaults`).
-    pub fn defaults(
-        &mut self,
-        client: Option<ClientId>,
-        session: Option<SessionId>,
-        winlink: Option<WinlinkId>,
-        pane: Option<PaneId>,
-    ) {
-        self.tree_mut().defaults(client, session, winlink, pane);
-    }
-
-    /// Add the defaults of a window (`format_defaults_window`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the callers of the old function move to it")
-    )]
-    pub fn defaults_window(&mut self, window: WindowId) {
-        self.tree_mut().defaults_window(window);
-    }
-
-    /// Add the defaults of a pane (`format_defaults_pane`), with the keys of its first mode.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the callers of the old function move to it")
-    )]
-    pub fn defaults_pane(&mut self, pane: PaneId) {
-        self.tree_mut().defaults_pane(pane);
-    }
-
-    /// Add the defaults of the paste buffer of a name (`format_defaults_paste_buffer`): the tree
-    /// has no buffer if there is none of that name. The tree finds the buffer by its order, so
-    /// the tree has no buffer if the buffer is freed before the tree is.
-    pub fn defaults_paste_buffer(&mut self, name: &str) {
-        self.tree_mut().pb = with_paste(|store| store.get(name).map(|pb| pb.order));
-    }
-
-    /// Expand the keys of a template. The template ends at its first NUL byte, as a C string.
-    pub fn expand(&self, template: &[u8]) -> Vec<u8> {
-        format_expand_tree(self.tree(), template, false)
-    }
-
-    /// Expand the keys of a template, and then the time formats of the result
-    /// (`format_expand_time`). The template ends at its first NUL byte, as a C string.
-    pub fn expand_time(&self, template: &[u8]) -> Vec<u8> {
-        format_expand_tree(self.tree(), template, true)
-    }
-}
-
-impl Drop for FormatTree {
-    fn drop(&mut self) {
-        // SAFETY: the owner holds the only pointer that frees the tree.
-        unsafe { format_free(self.ft.as_ptr()) }
-    }
-}
-
 /// Expand a template with the defaults of the target of an item (`format_single_from_target`).
 /// The template ends at its first NUL byte.
 pub fn format_single_from_target_bytes(item: CmdqItemId, template: &[u8]) -> Vec<u8> {
-    let item = cmdq_item_ptr(item);
-    if item.is_null() {
+    if cmdq_item_ptr(item).is_null() {
         // The item is gone: there is no target.
         return Vec::new();
     }
-    let template = CString::new(until_nul(template)).unwrap_or_default();
-    // SAFETY: the pointer is the one of an item in the table, and the template is a C string.
-    unsafe {
-        let expanded = format_single_from_target(item, template.as_ptr().cast());
-        let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
-        free_(expanded);
-        bytes
-    }
+    let fs = cmdq_get_target_id(item);
+    FormatTree::single(
+        Some(item),
+        template,
+        cmdq_get_target_client_id(item),
+        fs.s,
+        fs.wl,
+        fs.wp,
+    )
 }
 
 /// Write the lines of the log for the objects that `format_defaults` gets. The caller asks first
@@ -6307,12 +5412,10 @@ fn format_defaults_log(
     wl: Option<WinlinkId>,
     wp: Option<PaneId>,
 ) {
-    let name = c.and_then(|c| {
-        let c = client_ptr_any(c);
-        // SAFETY: the pointer is the one of a client entry, which lives until the client is
-        // freed. The name is a C string or null, and nothing writes it while this runs.
-        unsafe { (!c.is_null() && !(*c).name.is_null()).then(|| _s((*c).name).to_string()) }
-    });
+    let name = c
+        .and_then(|c| client_fields::client_text(c, ClientText::Name))
+        .flatten()
+        .map(|name| format!("{}", _b(&name)));
     match name {
         Some(name) => log_debug!("format_defaults: c={}", name),
         None => log_debug!("format_defaults: c=none"),
@@ -6413,55 +5516,8 @@ impl format_tree {
         }
         self.wp = Some(wp);
 
-        let pane = pane_ptr_any(wp);
-        if !pane.is_null() {
-            // SAFETY: the pointer is the one of a pane in the table, and the tree is valid. The
-            // mode adds keys through the pointer of the tree, and this function does not use the
-            // tree until the call returns.
-            unsafe { window_pane_mode_formats(pane, self) };
-        }
+        format_ptr::pane_mode_formats(wp, self);
     }
-}
-
-/// Set defaults for any of arguments that are not NULL (adapter for the callers that hold
-/// pointers).
-///
-/// # Safety
-/// `ft` is a valid tree. `c`, `s`, `wl` and `wp` are null or point to live or closed objects.
-pub unsafe fn format_defaults(
-    ft: *mut format_tree,
-    c: *mut client,
-    s: Option<NonNull<session>>,
-    wl: Option<NonNull<winlink>>,
-    wp: Option<NonNull<window_pane>>,
-) {
-    // SAFETY: as the caller says.
-    unsafe {
-        (*ft).defaults(
-            (!c.is_null()).then(|| client_id_of(c)),
-            s.map(|s| session_id_of(s.as_ptr())),
-            wl.map(|wl| winlink_id_of(wl.as_ptr())),
-            wp.map(|wp| pane_id_of(wp.as_ptr())),
-        );
-    }
-}
-
-/// Set default format keys for a window (adapter for the callers that hold pointers).
-///
-/// # Safety
-/// `ft` is a valid tree, and `w` points to a live or closed window.
-pub unsafe fn format_defaults_window(ft: *mut format_tree, w: *mut window) {
-    // SAFETY: as the caller says.
-    unsafe { (*ft).defaults_window(window_id_of(w)) }
-}
-
-/// Set default format keys for a window pane (adapter for the callers that hold pointers).
-///
-/// # Safety
-/// `ft` is a valid tree, and `wp` points to a live or closed pane.
-pub unsafe fn format_defaults_pane(ft: *mut format_tree, wp: *mut window_pane) {
-    // SAFETY: as the caller says.
-    unsafe { (*ft).defaults_pane(pane_id_of(wp)) }
 }
 
 /// True if a cell separates words: one of the word separators, a tab or a space.
@@ -6473,15 +5529,6 @@ fn format_is_word_separator(ws: &[u8], gc: &grid_cell) -> bool {
         return true;
     }
     gc.data.size == 1 && gc.data.data[0] == b' '
-}
-
-/// Return word at given coordinates (adapter for the old code that has a pointer).
-///
-/// # Safety
-/// `gd` points to a grid that is valid.
-pub unsafe fn format_grid_word(gd: *mut grid, x: u32, y: u32) -> Vec<u8> {
-    // SAFETY: as the caller says.
-    format_grid_word_of(unsafe { &*gd }, x, y)
 }
 
 /// Return word at given coordinates.
@@ -6547,15 +5594,6 @@ pub fn format_grid_word_of(gd: &grid, mut x: u32, mut y: u32) -> Vec<u8> {
     utf8_to_bytes(&ud)
 }
 
-/// Return line at given coordinates (adapter for the old code that has a pointer).
-///
-/// # Safety
-/// `gd` points to a grid that is valid.
-pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> Vec<u8> {
-    // SAFETY: as the caller says.
-    format_grid_line_of(unsafe { &*gd }, y)
-}
-
 /// Return line at given coordinates.
 pub fn format_grid_line_of(gd: &grid, y: u32) -> Vec<u8> {
     let mut ud: Vec<utf8_data> = Vec::new();
@@ -6566,8 +5604,7 @@ pub fn format_grid_line_of(gd: &grid, y: u32) -> Vec<u8> {
         }
 
         if gc.flags.intersects(grid_flag::TAB) {
-            // SAFETY: a zeroed `utf8_data` is a valid value (no bytes, size 0).
-            let mut tab: utf8_data = unsafe { zeroed() };
+            let mut tab = utf8_data::default();
             utf8_set(&mut tab, b'\t');
             ud.push(tab);
         } else {
@@ -6575,20 +5612,6 @@ pub fn format_grid_line_of(gd: &grid, y: u32) -> Vec<u8> {
         }
     }
     utf8_to_bytes(&ud)
-}
-
-/// Return hyperlink at given coordinates (adapter for the old code that has pointers).
-///
-/// # Safety
-/// `gd` points to a grid that is valid, and `s` to a screen that is valid.
-pub unsafe fn format_grid_hyperlink(
-    gd: *mut grid,
-    x: u32,
-    y: u32,
-    s: *mut screen,
-) -> Option<String> {
-    // SAFETY: as the caller says.
-    format_grid_hyperlink_of(unsafe { &*gd }, x, y, unsafe { &*s })
 }
 
 /// Return hyperlink at given coordinates.
@@ -6699,103 +5722,6 @@ mod quote_shell_single_tests {
             b"'sh' '-c' 'echo '\\''a b'\\''' ''"
         );
         assert_eq!(quote_command_list([]), b"");
-    }
-}
-
-#[cfg(test)]
-mod client_not_identified_tests {
-    use super::*;
-
-    /// The name, terminal name and tty of a client that has not sent its identify messages yet
-    /// are not set: the formats for them have no value, not the text "(null)".
-    #[test]
-    fn a_client_that_is_not_identified_has_no_name_terminal_or_tty() {
-        // SAFETY: an all-zero client is a valid blank client; the callbacks only read it.
-        unsafe {
-            let mut c: Box<client> = Box::new(zeroed());
-            // The tree holds the client by its ID: the client is in the table.
-            let id = client_id_of(&raw const *c);
-            with_state(|st| st.clients.insert_raw(id, NonNull::from(&mut *c)));
-            let ft = format_create(null_mut(), null_mut(), 0, format_flags::empty());
-            (*ft).c = Some(id);
-            assert!(matches!(
-                format_cb_client_name(&*ft),
-                format_table_type::None
-            ));
-            assert!(matches!(
-                format_cb_client_termname(&*ft),
-                format_table_type::None
-            ));
-            assert!(matches!(
-                format_cb_client_tty(&*ft),
-                format_table_type::None
-            ));
-
-            c.name = c!("main").cast();
-            c.term_name = xstrdup(c!("xterm")).as_ptr();
-            c.ttyname = xstrdup(c!("/dev/pts/9")).as_ptr();
-            assert!(
-                matches!(format_cb_client_name(&*ft), format_table_type::String(s) if s == "main")
-            );
-            assert!(
-                matches!(format_cb_client_termname(&*ft), format_table_type::String(s) if s == "xterm")
-            );
-            assert!(
-                matches!(format_cb_client_tty(&*ft), format_table_type::String(s) if s == "/dev/pts/9")
-            );
-            free_(c.term_name);
-            free_(c.ttyname);
-            format_free(ft);
-            with_state(|st| st.clients.remove_raw(id));
-        }
-    }
-}
-
-#[cfg(test)]
-mod skip_tests {
-    use super::*;
-
-    fn skip(s: &[u8], end: &[u8]) -> Option<usize> {
-        // The C string adapter gives the same position.
-        let (cs, cend) = (
-            std::ffi::CString::new(s).unwrap(),
-            std::ffi::CString::new(end).unwrap(),
-        );
-        // SAFETY: both are NUL terminated strings.
-        let found = unsafe { format_skip(cs.as_ptr().cast(), cend.as_ptr().cast()) };
-        let found = (!found.is_null()).then(|| found as usize - cs.as_ptr() as usize);
-        assert_eq!(found, format_skip_bytes(s, end));
-        format_skip_bytes(s, end)
-    }
-
-    // The end is the first byte of the set that is not inside #{...} and not escaped with #.
-    #[test]
-    fn skip_to_the_end_byte() {
-        assert_eq!(skip(b"abc]def", b"]"), Some(3));
-        assert_eq!(skip(b"abc", b"]"), None);
-        assert_eq!(skip(b"", b"]"), None);
-        assert_eq!(skip(b"a]b", b""), None);
-        assert_eq!(skip(b"a:b;c", b":;"), Some(1));
-        assert_eq!(skip(b"a;b", b":;"), Some(1));
-        // A # before a byte that is not one of ,#{}: does not escape it.
-        assert_eq!(skip(b"a#]b]", b"]"), Some(2));
-        assert_eq!(skip(b"a#", b"]"), None);
-        // A # before one of ,#{}: escapes it (also a } that no #{ opened).
-        assert_eq!(skip(b"a#,b,", b","), Some(4));
-        assert_eq!(skip(b"a##,", b","), Some(3));
-        assert_eq!(skip(b"#}]", b"]"), Some(2));
-    }
-
-    #[test]
-    fn skip_does_not_stop_inside_brackets() {
-        // The text ends at the first NUL.
-        assert_eq!(format_skip_bytes(b"a\0]", b"]"), None);
-        assert_eq!(format_skip_bytes(b"a]\0", b"]\0,"), Some(1));
-        assert_eq!(skip(b"#{a,b},c", b","), Some(6));
-        assert_eq!(skip(b"x#{y]z}]", b"]"), Some(7));
-        assert_eq!(skip(b"#{a,b", b","), None);
-        // A } with no #{ before it keeps the count below zero: the end is not found.
-        assert_eq!(skip(b"}x,", b","), None);
     }
 }
 
@@ -7173,19 +6099,16 @@ mod format_tree_tests {
     /// are longer), in key order.
     fn pairs(ft: &FormatTree) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut pairs = Vec::new();
-        // SAFETY: the tree is valid while `ft` lives.
-        unsafe {
-            format_each(ft.as_ptr(), |key, value| {
-                if key.len() == 1 {
-                    pairs.push((key.to_vec(), value.to_vec()));
-                }
-            });
-        }
+        ft.each(|key, value| {
+            if key.len() == 1 {
+                pairs.push((key.to_vec(), value.to_vec()));
+            }
+        });
         pairs
     }
 
     /// A function of a key that counts its calls.
-    unsafe fn test_cb(_ft: *mut format_tree) -> format_table_type {
+    fn test_cb(_ft: &format_tree) -> format_table_type {
         thread_local!(static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
         let calls = CALLS.with(|calls| {
             calls.set(calls.get() + 1);
@@ -7197,14 +6120,11 @@ mod format_tree_tests {
     /// The value of a key (a table key too), in the order that `format_each` gives.
     fn value(ft: &FormatTree, key: &str) -> Option<Vec<u8>> {
         let mut found = None;
-        // SAFETY: the tree is valid while `ft` lives.
-        unsafe {
-            format_each(ft.as_ptr(), |k, value| {
-                if k == key.as_bytes() {
-                    found = Some(value.to_vec());
-                }
-            });
-        }
+        ft.each(|k, value| {
+            if k == key.as_bytes() {
+                found = Some(value.to_vec());
+            }
+        });
         found
     }
 
@@ -7222,7 +6142,7 @@ mod format_tree_tests {
     #[test]
     fn a_function_of_a_key_runs_once() {
         let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
-        ft.add_cb("k", test_cb);
+        ft.add_cb_fn("k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
     }
@@ -7230,17 +6150,14 @@ mod format_tree_tests {
     /// The pairs of the tree with a key that starts with `prefix`, in the order of `format_each`.
     fn prefixed(ft: &FormatTree, prefix: &str) -> Vec<(String, String)> {
         let mut pairs = Vec::new();
-        // SAFETY: the tree is valid while `ft` lives.
-        unsafe {
-            format_each(ft.as_ptr(), |key, value| {
-                if key.starts_with(prefix.as_bytes()) {
-                    pairs.push((
-                        String::from_utf8_lossy(key).into_owned(),
-                        String::from_utf8_lossy(value).into_owned(),
-                    ));
-                }
-            });
-        }
+        ft.each(|key, value| {
+            if key.starts_with(prefix.as_bytes()) {
+                pairs.push((
+                    String::from_utf8_lossy(key).into_owned(),
+                    String::from_utf8_lossy(value).into_owned(),
+                ));
+            }
+        });
         pairs
     }
 
@@ -7295,7 +6212,7 @@ mod format_tree_tests {
                 tv_usec: 0,
             },
         );
-        from.add_cb("ztest_c", test_cb);
+        from.add_cb_fn("ztest_c", test_cb);
         let mut to = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
         to.add("ztest_v", "old");
         to.add("ztest_w", "kept");
@@ -7367,14 +6284,14 @@ mod format_tree_tests {
         ft.add_tv("k", &time(300));
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"300"[..]));
         ft.add("k", "again");
-        ft.add_cb("k", test_cb);
+        ft.add_cb_fn("k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v1"[..]));
         ft.add("k", "last");
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"last"[..]));
         // A function that has a value cached is replaced too.
-        ft.add_cb("k", test_cb);
+        ft.add_cb_fn("k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v2"[..]));
-        ft.add_cb("k", test_cb);
+        ft.add_cb_fn("k", test_cb);
         assert_eq!(value(&ft, "k").as_deref(), Some(&b"v3"[..]));
     }
 

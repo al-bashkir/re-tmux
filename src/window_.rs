@@ -636,6 +636,10 @@ pub unsafe fn window_winlinks(w: *const window) -> impl Iterator<Item = NonNull<
 ///
 /// # Safety
 /// `s` points to a live or closed session.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the callers of the old loops moved to the IDs")
+)]
 pub unsafe fn session_lastw(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
     // SAFETY: the caller gives a valid session. The walk asks the table for the winlinks, so it
     // does not keep the pointer.

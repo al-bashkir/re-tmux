@@ -765,20 +765,6 @@ pub fn session_group_session_ids(name: &str) -> impl Iterator<Item = SessionId> 
     IdWalk::new(GroupSessions(name.into()))
 }
 
-/// The sessions of a session group (adapter for the old loops over `sg.sessions`). The same walk
-/// as `session_group_session_ids`.
-///
-/// # Safety
-/// `sg` points to a session group.
-pub unsafe fn session_group_sessions(
-    sg: *const session_group,
-) -> impl Iterator<Item = NonNull<session>> {
-    // SAFETY: the caller gives a valid group. The walk asks the table for the group and the
-    // sessions, so it does not keep the pointer.
-    let name = unsafe { &(*sg).name };
-    session_group_session_ids(name).filter_map(|id| NonNull::new(session_ptr_any(id)))
-}
-
 /// The first session of a session group, or null (adapter for the old code that reads
 /// `sg.sessions`).
 ///

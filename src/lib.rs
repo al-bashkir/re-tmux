@@ -77,6 +77,7 @@ cfg_pub_mods! {
     mod events_payload;
     mod file;
     mod format;
+    mod format_ptr;
     mod format_draw_;
     mod fuzzy;
     mod grid_;
