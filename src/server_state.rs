@@ -22,7 +22,7 @@ use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
     client, cmd_find_state, cmdq_item, cmdq_list, key_table, prompt, session, session_group,
-    window, window_pane, winlink,
+    window, window_mode_entry, window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -87,6 +87,11 @@ pub struct JobId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PromptId(pub std::num::NonZeroU64);
 
+/// Internal ID of a pane mode, from a counter that never repeats (never shown to a user). A mode
+/// that is gone has no entry, so its ID finds nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModeId(pub u64);
+
 /// An ID that fits in the bits of a pointer, for the argument of a libevent callback (see
 /// `id_bits`).
 pub trait IdBits: Copy {
@@ -118,7 +123,8 @@ impl_id_bits!(
     KeyTableId(u32),
     EventsSinkId(u64),
     CmdqItemId(u64),
-    JobId(u64)
+    JobId(u64),
+    ModeId(u64)
 );
 
 // An ID of 64 bits has to fit in a pointer.
@@ -744,6 +750,12 @@ pub struct ServerState {
     pub prompts: Table<PromptId, prompt>,
     /// The ID of the next prompt (never 0). It is 64-bit, so it does not wrap in practice.
     pub next_prompt: Cell<u64>,
+    /// The modes of all the panes. A pane lists the IDs of its modes (the first is the one that
+    /// shows). The entry stays in the table until `window_pane_reset_mode_id` or the free of the
+    /// pane removes it.
+    pub modes: Table<ModeId, window_mode_entry>,
+    /// The ID of the next mode. It is 64-bit, so it does not wrap in practice.
+    pub next_mode: Cell<u64>,
     /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
     pub next_winlink: Cell<u64>,
     /// The ID of the next layout cell. It is 64-bit, so it does not wrap in practice.
@@ -820,6 +832,8 @@ impl ServerState {
             next_job: Cell::new(0),
             prompts: Table::new(),
             next_prompt: Cell::new(1),
+            modes: Table::new(),
+            next_mode: Cell::new(0),
             next_winlink: Cell::new(0),
             next_layout_cell: Cell::new(0),
             next_session: Cell::new(0),
@@ -1058,6 +1072,15 @@ pub fn take_next_prompt_id() -> PromptId {
         st.next_prompt.set(id + 1);
         // The counter starts at 1 and does not wrap in practice.
         PromptId(std::num::NonZeroU64::new(id).unwrap_or(std::num::NonZeroU64::MIN))
+    })
+}
+
+/// Take the ID of a new mode. Each call gives the next ID, and an ID is never used twice.
+pub fn take_next_mode_id() -> ModeId {
+    with_state(|st| {
+        let id = st.next_mode.get();
+        st.next_mode.set(id + 1);
+        ModeId(id)
     })
 }
 

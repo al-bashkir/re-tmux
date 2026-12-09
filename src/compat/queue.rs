@@ -143,11 +143,6 @@ pub unsafe fn tailq_init<T>(head: *mut tailq_head<T>) {
     }
 }
 
-pub fn tailq_init_<T>(head: &mut tailq_head<T>) {
-    head.tqh_first = core::ptr::null_mut();
-    head.tqh_last = &raw mut head.tqh_first;
-}
-
 pub unsafe fn tailq_first<T>(head: *mut tailq_head<T>) -> *mut T {
     unsafe { (*head).tqh_first }
 }
@@ -175,24 +170,6 @@ where
 
 pub unsafe fn tailq_empty<T>(head: *const tailq_head<T>) -> bool {
     unsafe { (*head).tqh_first.is_null() }
-}
-
-pub unsafe fn tailq_insert_head<T, D>(head: *mut tailq_head<T>, elm: *mut T)
-where
-    T: Entry<T, D>,
-{
-    unsafe {
-        (*T::entry(elm)).tqe_next = (*head).tqh_first;
-
-        if !(*T::entry(elm)).tqe_next.is_null() {
-            (*T::entry((*head).tqh_first)).tqe_prev = &raw mut (*T::entry(elm)).tqe_next;
-        } else {
-            (*head).tqh_last = &raw mut (*T::entry(elm)).tqe_next;
-        }
-
-        (*head).tqh_first = elm;
-        (*T::entry(elm)).tqe_prev = &raw mut (*head).tqh_first;
-    }
 }
 
 pub unsafe fn tailq_insert_tail<T, D>(head: *mut tailq_head<T>, elm: *mut T)

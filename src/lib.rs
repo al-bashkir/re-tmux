@@ -1403,10 +1403,14 @@ struct window_mode {
     get_screen: Option<unsafe fn(*mut window_mode_entry) -> *mut screen>,
 }
 
-// Active window mode.
-impl_tailq_entry!(window_mode_entry, entry, tailq_entry<window_mode_entry>);
+/// Active window mode. The table `modes` of the server state owns it (see `ModeId`): the entry
+/// stays at one address from `window_pane_set_mode` until the mode leaves the pane.
 #[repr(C)]
 struct window_mode_entry {
+    id: ModeId,
+    /// The pane of the mode.
+    pane: PaneId,
+    /// The pointer of the pane (a mirror of `pane` for the mode code that is not rewritten).
     wp: *mut window_pane,
     swp: *mut window_pane,
 
@@ -1417,9 +1421,6 @@ struct window_mode_entry {
     prefix: u32,
 
     kill: bool,
-
-    // #[entry]
-    entry: tailq_entry<window_mode_entry>,
 }
 
 /// Offsets into pane buffer.
@@ -1562,7 +1563,9 @@ struct window_pane {
 
     status_screen: screen,
 
-    modes: tailq_head<window_mode_entry>,
+    /// The modes of the pane, newest first (the first is the one that shows). The entries are in
+    /// the table `modes` of the server state.
+    modes: Vec<ModeId>,
 
     /// The text of the last search in a mode of the pane. Read it with `searchstr_ptr`, write it
     /// with `set_searchstr`.
