@@ -7018,14 +7018,18 @@ pub unsafe fn window_copy_set_selection(
     }
 }
 
-/// The text of the selection, or none if there is no text. Behave according to mode-keys. If it
-/// is emacs, copy like emacs, keeping the top-left-most character, and dropping the
-/// bottom-right-most, regardless of copy direction. If it is vi, also keep bottom-right-most
-/// character.
+/// The text that a copy takes: the text of the selection, or the search match at the cursor if
+/// there is no selection. It is none if there is no text. Behave according to mode-keys. If it is
+/// emacs, copy like emacs, keeping the top-left-most character, and dropping the bottom-right-most,
+/// regardless of copy direction. If it is vi, also keep bottom-right-most character.
 unsafe fn window_copy_selection_bytes(wme: *mut window_mode_entry) -> Option<Vec<u8>> {
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        if !(*data).selection_active() {
+            return (*data).match_at_cursor(&*screen_grid((*data).backing));
+        }
 
         let keys = modekey::try_from(
             options_get_number_((*(*wp).window).options_ptr(), "mode-keys") as i32,
@@ -7042,15 +7046,6 @@ unsafe fn window_copy_selection_bytes(wme: *mut window_mode_entry) -> Option<Vec
 /// This is an adapter for the copy and pipe functions, which take the text as memory.
 pub unsafe fn window_copy_get_selection(wme: *mut window_mode_entry, len: *mut usize) -> *mut u8 {
     unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-
-        if !(*data).selection_active() {
-            let buf: *mut u8 =
-                window_copy_match_at_cursor(data).map_or_default(|s| String::leak(s).as_mut_ptr());
-            *len = if buf.is_null() { 0 } else { strlen(buf) };
-            return buf;
-        }
-
         let Some(text) = window_copy_selection_bytes(wme).filter(|t| !t.is_empty()) else {
             *len = 0;
             return null_mut();
