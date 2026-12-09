@@ -39,6 +39,8 @@
 //! Once generated, a scene is redrawn by looping over some or all of the spans (in `redraw_draw`),
 //! working out the style and content, and writing to the client terminal. Until it is invalidated,
 //! the scene may be redrawn multiple times without being rebuilt.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cmp::{max, min};
 use std::ops::RangeInclusive;
 
@@ -402,6 +404,7 @@ fn redraw_flags_to_string(flags: i32) -> String {
 
 /// Get window offset and expand size to cover any part outside the window.
 unsafe fn redraw_get_window_offset(c: &client) -> (u32, u32, u32, u32) {
+    // SAFETY: the caller gives a client with a valid session, window and tty.
     unsafe {
         // The offset and size that tty_window_offset gives.
         let tty = &c.tty;
@@ -1149,6 +1152,7 @@ fn redraw_build_cells(bctx: &mut redraw_build_ctx, panes: &[PaneFacts]) -> bool 
 
 /// Build and return a redraw scene for a client.
 unsafe fn redraw_make_scene(c: *mut client) -> Option<Box<redraw_scene>> {
+    // SAFETY: the caller gives a valid client with a session and a window.
     unsafe {
         if (*c).flags.intersects(client_flag::SUSPENDED) {
             return None;
@@ -1228,6 +1232,7 @@ pub fn redraw_invalidate_scene_id(w: WindowId) {
 
 /// Mark a window's cached redraw scenes as out of date.
 pub unsafe fn redraw_invalidate_scene(w: *mut window) {
+    // SAFETY: the caller gives a valid window.
     unsafe {
         (*w).redraw_scene_generation = (*w).redraw_scene_generation.wrapping_add(1);
     }
@@ -1235,6 +1240,7 @@ pub unsafe fn redraw_invalidate_scene(w: *mut window) {
 
 /// Mark all cached redraw scenes as out of date.
 pub unsafe fn redraw_invalidate_all_scenes() {
+    // SAFETY: the pointers of the windows are those of the windows in the table.
     unsafe {
         for w in all_windows().map(NonNull::as_ptr) {
             redraw_invalidate_scene(w);
@@ -1246,6 +1252,7 @@ pub unsafe fn redraw_invalidate_all_scenes() {
 /// back when it has finished with it, so nothing in the client is borrowed while the scene is
 /// drawn.
 unsafe fn redraw_get_scene(c: *mut client) -> Option<Box<redraw_scene>> {
+    // SAFETY: the caller gives a valid client with a session and a window (see above).
     unsafe {
         let scene = (*c).redraw_scene.take();
         let w = (*(*(*c).session).curw).window;
@@ -2095,41 +2102,63 @@ pub fn redraw_get_status_border_cell_type(
     cell_type::CELL_LR
 }
 
-/// Draw screen.
-pub unsafe fn redraw_screen(c: *mut client) {
-    unsafe {
-        let mut flags = 0;
+/// Draw the screen of a client (nothing happens if the client is gone).
+pub fn redraw_screen_id(id: ClientId) {
+    let c = client_ptr_any(id);
+    if c.is_null() {
+        return;
+    }
+    // The values of the client that decide what to draw, copied once.
+    // SAFETY: the pointer is of a client that is in the table, with a session and a window.
+    let (client_flags, sidebar, menu) = unsafe {
+        (
+            (*c).flags,
+            sidebar_width(&*c) != 0,
+            (*(*(*(*c).session).curw).window).menu.is_some(),
+        )
+    };
+    let mut flags = 0;
 
-        if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
-            if (*c).flags.intersects(client_flag::REDRAWOVERLAY) {
-                redraw_draw(c, None, REDRAW_ALL);
-            } else {
-                redraw_draw(c, None, REDRAW_ALL & !REDRAW_OVERLAY);
-            }
+    if client_flags.intersects(client_flag::REDRAWWINDOW) {
+        let overlay = if client_flags.intersects(client_flag::REDRAWOVERLAY) {
+            REDRAW_ALL
         } else {
-            if (*c).flags.intersects(client_flag::REDRAWBORDERS) {
-                flags |= REDRAW_PANE_BORDER | REDRAW_PANE_STATUS;
-            }
-            if (*c).flags.intersects(client_flag::REDRAWSTATUS) {
-                flags |= REDRAW_STATUS | REDRAW_PANE_STATUS;
-                // Only with a sidebar: else nothing is drawn when the status line is the same.
-                if sidebar_width(&*c) != 0 {
-                    flags |= REDRAW_SIDEBAR;
-                }
-            }
-            if (*c).flags.intersects(client_flag::REDRAWOVERLAY) {
-                flags |= REDRAW_OVERLAY;
-            }
-            if (*c).flags.intersects(client_flag::REDRAWMENU)
-                || (*(*(*(*c).session).curw).window).menu.is_some()
-            {
-                flags |= REDRAW_MENU;
-            }
-            if flags != 0 {
-                redraw_draw(c, None, flags);
-            }
+            REDRAW_ALL & !REDRAW_OVERLAY
+        };
+        // SAFETY: as above.
+        unsafe { redraw_draw(c, None, overlay) };
+        return;
+    }
+
+    if client_flags.intersects(client_flag::REDRAWBORDERS) {
+        flags |= REDRAW_PANE_BORDER | REDRAW_PANE_STATUS;
+    }
+    if client_flags.intersects(client_flag::REDRAWSTATUS) {
+        flags |= REDRAW_STATUS | REDRAW_PANE_STATUS;
+        // Only with a sidebar: else nothing is drawn when the status line is the same.
+        if sidebar {
+            flags |= REDRAW_SIDEBAR;
         }
     }
+    if client_flags.intersects(client_flag::REDRAWOVERLAY) {
+        flags |= REDRAW_OVERLAY;
+    }
+    if client_flags.intersects(client_flag::REDRAWMENU) || menu {
+        flags |= REDRAW_MENU;
+    }
+    if flags != 0 {
+        // SAFETY: as above.
+        unsafe { redraw_draw(c, None, flags) };
+    }
+}
+
+/// Draw screen (adapter for the callers that have the pointer of the client).
+///
+/// # Safety
+/// `c` points to a live client with a session and a window.
+pub unsafe fn redraw_screen(c: *mut client) {
+    // SAFETY: the caller gives a valid client.
+    redraw_screen_id(unsafe { client_id_of(c) });
 }
 
 /// The ranges of a line of a pane that no pane in front of it covers (adapter for the caller that
@@ -2176,27 +2205,47 @@ pub unsafe fn window_set_fill_cells(w: *mut window) {
     window_set_fill_cells_id(unsafe { window_id_of(w) });
 }
 
-/// Draw a single pane.
-pub unsafe fn redraw_pane(c: *mut client, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid client with a session and a window, and a null or valid
-    // pane.
+/// Draw a single pane of a client (nothing happens if the client is gone).
+pub fn redraw_pane_id(id: ClientId, wp: PaneId) {
+    let c = client_ptr_any(id);
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: the pointer is of a client that is in the table, with a session and a window.
     unsafe {
-        let wp = NonNull::new(wp).map(|wp| pane_id_of(wp.as_ptr()));
-        redraw_draw(c, wp, REDRAW_PANE | REDRAW_PANE_SCROLLBAR);
+        redraw_draw(c, Some(wp), REDRAW_PANE | REDRAW_PANE_SCROLLBAR);
         if (*(*(*(*c).session).curw).window).menu.is_some() {
             redraw_draw(c, None, REDRAW_MENU);
         }
     }
 }
 
-/// Draw a pane's scrollbar.
-pub unsafe fn redraw_pane_scrollbar(c: *mut client, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid client with a session and a window, and a null or valid
-    // pane.
-    unsafe {
-        let wp = NonNull::new(wp).map(|wp| pane_id_of(wp.as_ptr()));
-        redraw_draw(c, wp, REDRAW_PANE_SCROLLBAR);
+/// Draw a single pane (adapter for the callers that have the pointers).
+///
+/// # Safety
+/// `c` points to a live client with a session and a window, and `wp` to a live or closed pane.
+pub unsafe fn redraw_pane(c: *mut client, wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid client and a valid pane.
+    unsafe { redraw_pane_id(client_id_of(c), pane_id_of(wp)) };
+}
+
+/// Draw the scrollbar of a pane of a client (nothing happens if the client is gone).
+pub fn redraw_pane_scrollbar_id(id: ClientId, wp: PaneId) {
+    let c = client_ptr_any(id);
+    if c.is_null() {
+        return;
     }
+    // SAFETY: the pointer is of a client that is in the table, with a session and a window.
+    unsafe { redraw_draw(c, Some(wp), REDRAW_PANE_SCROLLBAR) };
+}
+
+/// Draw a pane's scrollbar (adapter for the callers that have the pointers).
+///
+/// # Safety
+/// `c` points to a live client with a session and a window, and `wp` to a live or closed pane.
+pub unsafe fn redraw_pane_scrollbar(c: *mut client, wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid client and a valid pane.
+    unsafe { redraw_pane_scrollbar_id(client_id_of(c), pane_id_of(wp)) };
 }
 
 #[cfg(test)]
