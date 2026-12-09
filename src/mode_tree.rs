@@ -475,10 +475,27 @@ struct mode_tree_line {
     flat: i32,
 }
 
-#[repr(C)]
-struct mode_tree_menu {
-    data: *mut mode_tree_data,
-    c: *mut client,
+/// A reference to the tree of a mode: the tree stays in the table (also when its mode has freed it)
+/// until the reference is dropped.
+#[derive(Copy, Clone)]
+struct TreeRef(ModeId);
+
+impl Counted for TreeRef {
+    fn add_ref(self, _from: &'static str) {
+        mode_tree_add_ref(self.0);
+    }
+
+    fn remove_ref(self, _from: &'static str) {
+        mode_tree_remove_ref_id(self.0);
+    }
+}
+
+/// What the menu of a tree keeps while it is shown, and gives to its function when a key is chosen
+/// (the function owns it). The fields drop in this order: the client, then the tree.
+struct TreeMenu {
+    client: Held<ClientId>,
+    tree: Held<TreeRef>,
+    /// The line of the tree that the menu is for.
     line: u32,
 }
 
@@ -1889,35 +1906,41 @@ unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
     }
 }
 
-pub unsafe fn mode_tree_menu_callback(
-    _menu: *mut menu,
-    _idx: u32,
-    key: key_code,
-    data: *mut c_void,
-) {
-    unsafe {
-        let mtm: *mut mode_tree_menu = data.cast();
-        let mtd: *mut mode_tree_data = (*mtm).data.cast();
+/// The function of the menu of a tree: a key was chosen (`KEYC_NONE` if the menu ended without
+/// one). It sets the current line to the one of the menu and gives the key to the mode.
+///
+/// # Safety
+/// `data` is the `TreeMenu` that `mode_tree_display_menu` gave to the menu with `Box::into_raw`.
+/// The menu calls this function once, and nothing uses `data` after it.
+unsafe fn mode_tree_menu_callback(_menu: *mut menu, _idx: u32, key: key_code, data: *mut c_void) {
+    // SAFETY: as the caller says. The data drops at the end of this function: the client reference
+    // goes first, then the one of the tree.
+    let tm = unsafe { Box::from_raw(data.cast::<TreeMenu>()) };
+    let mode = tm.tree.id().0;
+    let client = tm.client.id();
+    let client_dead = with_state(|st| {
+        st.clients
+            .with_any(client, |c| c.flags.intersects(client_flag::DEAD))
+    })
+    .unwrap_or(true);
 
-        'out: {
-            if !mode_tree_is_live((*mtd).id)
-                || (*(*mtm).c).flags.intersects(client_flag::DEAD)
-                || key == KEYC_NONE
-            {
-                break 'out;
-            }
+    if client_dead || key == KEYC_NONE {
+        return;
+    }
 
-            if (*mtm).line >= (*mtd).line_list.len() as u32 {
-                break 'out;
+    // The tree is not live if its mode freed it: the menu does nothing then.
+    let ops = with_state(|st| {
+        st.mode_trees.with_mut(mode, |t| {
+            if tm.line >= t.line_list.len() as u32 {
+                return None;
             }
-            (*mtd).current = (*mtm).line;
-            let ops = (*mtd).ops.clone();
-            ops.menu((*mtd).id, Some(client_id_of((*mtm).c)), key);
-        }
-        // out:
-        server_client_unref((*mtm).c);
-        mode_tree_remove_ref(mtd);
-        free_(mtm);
+            t.current = tm.line;
+            Some(t.ops.clone())
+        })
+    })
+    .flatten();
+    if let Some(ops) = ops {
+        ops.menu(mode, Some(client), key);
     }
 }
 
@@ -2035,13 +2058,19 @@ unsafe fn mode_tree_display_help(mtd: *mut mode_tree_data) {
     }
 }
 
-pub unsafe fn mode_tree_display_menu(
-    mtd: *mut mode_tree_data,
-    c: *mut client,
-    mut x: u32,
-    y: u32,
-    outside: i32,
-) {
+/// Show a menu to a client at the place (`x`, `y`) of the pane of a tree: the menu of the line at
+/// that row, or the menu for a place outside the lines if `outside` is not 0.
+fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, outside: i32) {
+    let Some(mtd) = mode_tree_live(mode) else {
+        return;
+    };
+    let mtd = mtd.as_ptr();
+    let c = client_ptr_any(client);
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: the tree is live and the client is in the table, so both pointers are valid. The
+    // menu gets the data of `TreeMenu`, which it gives back to `mode_tree_menu_callback`.
     unsafe {
         let line = if (*mtd).offset + y > (*mtd).line_list.len() as u32 - 1 {
             (*mtd).current
@@ -2061,9 +2090,11 @@ pub unsafe fn mode_tree_display_menu(
         let menu = Box::leak(menu_create(&title));
         menu_add_items(menu, items, null_mut(), c, null_mut());
 
-        let mtm = Box::leak(Box::new(mode_tree_menu { data: mtd, c, line })) as *mut mode_tree_menu;
-        (*c).references += 1;
-        mode_tree_add_ref((*mtd).id);
+        let tm = Box::into_raw(Box::new(TreeMenu {
+            client: Held::new(client, "mode_tree_display_menu"),
+            tree: Held::new(TreeRef(mode), "mode_tree_display_menu"),
+            line,
+        }));
 
         #[expect(
             clippy::manual_midpoint,
@@ -2091,12 +2122,11 @@ pub unsafe fn mode_tree_display_menu(
             null_mut(),
             null_mut(),
             Some(mode_tree_menu_callback),
-            mtm.cast(),
+            tm.cast(),
         ) != 0
         {
-            server_client_unref(c);
-            mode_tree_remove_ref(mtd);
-            free_(mtm);
+            // The menu did not take the data: the client reference goes, then the tree one.
+            drop(Box::from_raw(tm));
             menu_free(menu);
         }
     }
@@ -2178,7 +2208,7 @@ pub unsafe fn mode_tree_key(
                 // The menu can end the mode and free mtd: read what is needed first.
                 let preview = (*mtd).preview;
                 if *key == KEYC_MOUSEDOWN3_PANE {
-                    mode_tree_display_menu(mtd, c, x, y, 1);
+                    mode_tree_display_menu((*mtd).id, client_id_of(c), x, y, 1);
                 }
                 if preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
                     *key = KEYC_NONE;
@@ -2196,13 +2226,13 @@ pub unsafe fn mode_tree_key(
                     *key = b'\r' as u64;
                 } else {
                     if *key == KEYC_MOUSEDOWN3_PANE {
-                        mode_tree_display_menu(mtd, c, x, y, 0);
+                        mode_tree_display_menu((*mtd).id, client_id_of(c), x, y, 0);
                     }
                     *key = KEYC_NONE;
                 }
             } else {
                 if *key == KEYC_MOUSEDOWN3_PANE {
-                    mode_tree_display_menu(mtd, c, x, y, 0);
+                    mode_tree_display_menu((*mtd).id, client_id_of(c), x, y, 0);
                 }
                 *key = KEYC_NONE;
             }
@@ -2480,6 +2510,50 @@ pub unsafe fn mode_tree_key(
     }
 }
 
+/// Run a command from a template: `%1` in it is the name (if there is one). The command keeps its
+/// bytes: they are not text. The client gets the error of a command that does not parse, in its
+/// status line, and the server gets the error if there is no client. `fs` is the target that the
+/// command starts with.
+pub fn mode_tree_run_command_bytes(
+    client: Option<ClientId>,
+    fs: Option<&cmd_find_state>,
+    template: &[u8],
+    name: Option<&[u8]>,
+) {
+    let command = template_replace(template, name, 1);
+    let command = until_nul(&command);
+    if command.is_empty() {
+        return;
+    }
+    let c = client.map_or(null_mut(), client_ptr_any);
+    let fs = fs.map_or(null(), std::ptr::from_ref);
+
+    // SAFETY: `c` is null or a client of the table, and `fs` is null or valid for the call. The
+    // parser gives the error as a C string that is freed here.
+    unsafe {
+        let mut error: *mut u8 = null_mut();
+        let state = cmdq_new_state(fs, null(), cmdq_state_flags::empty());
+        let status = cmd_parse_and_append_bytes(command, None, c, state, &raw mut error);
+        if status == cmd_parse_status::CMD_PARSE_ERROR {
+            if !c.is_null() {
+                *error = (*error).to_ascii_uppercase();
+                status_message_set_bytes(
+                    c,
+                    -1,
+                    1,
+                    false,
+                    false,
+                    CStr::from_ptr(error.cast()).to_bytes(),
+                );
+            }
+            free_(error);
+        }
+        cmdq_free_state(state);
+    }
+}
+
+/// Run a command from a template (adapter for the modes that have a client pointer, a target
+/// pointer and a C string).
 pub unsafe fn mode_tree_run_command(
     c: *mut client,
     fs: *mut cmd_find_state,
@@ -2487,36 +2561,14 @@ pub unsafe fn mode_tree_run_command(
     name: Option<&str>,
 ) {
     // SAFETY: the caller gives a C string for `template`, a valid or null client `c`, and a valid
-    // or null state `fs`. The error is a C string that this function frees.
+    // or null state `fs`.
     unsafe {
-        let mut error: *mut u8 = null_mut();
-
-        // The command keeps its bytes: they are not text.
-        let command = template_replace(
+        mode_tree_run_command_bytes(
+            (!c.is_null()).then(|| client_id_of(c)),
+            fs.as_ref(),
             CStr::from_ptr(template.cast()).to_bytes(),
             name.map(str::as_bytes),
-            1,
         );
-        let command = until_nul(&command);
-        if !command.is_empty() {
-            let state = cmdq_new_state(fs, null_mut(), cmdq_state_flags::empty());
-            let status = cmd_parse_and_append_bytes(command, None, c, state, &raw mut error);
-            if status == cmd_parse_status::CMD_PARSE_ERROR {
-                if !c.is_null() {
-                    *error = (*error).to_ascii_uppercase();
-                    status_message_set_bytes(
-                        c,
-                        -1,
-                        1,
-                        false,
-                        false,
-                        CStr::from_ptr(error.cast()).to_bytes(),
-                    );
-                }
-                free_(error);
-            }
-            cmdq_free_state(state);
-        }
     }
 }
 
