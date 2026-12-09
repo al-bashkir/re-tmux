@@ -1705,7 +1705,7 @@ struct window {
     id: u32,
     latest: *mut c_void,
 
-    /// The name of the window. Read it with `name_bytes` or `name_ptr`; write it with
+    /// The name of the window. Read it with `name_bytes`; write it with
     /// `set_name_bytes` or `window_set_name_id`.
     name: CString,
     /// The timer that ends the wait before the next automatic rename.
@@ -1792,12 +1792,6 @@ impl window {
     /// The name of the window.
     fn name_bytes(&self) -> &[u8] {
         self.name.to_bytes()
-    }
-
-    /// The name of the window as a C string (adapter for the old code that passes it to C string
-    /// functions). The pointer is valid until the name changes.
-    fn name_ptr(&self) -> *const u8 {
-        self.name.as_ptr().cast()
     }
 
     /// Set the name of the window, without an event. The name ends at its first NUL byte, as a C
@@ -3191,9 +3185,6 @@ impl SyncCharPtr {
     }
     const fn from_ptr(value: *const u8) -> Self {
         Self(value)
-    }
-    const fn null() -> Self {
-        Self(null())
     }
     const fn as_ptr(&self) -> *const u8 {
         self.0

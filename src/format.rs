@@ -4659,12 +4659,6 @@ fn format_loop_sessions(es: &mut format_expand_state, fmt: &[u8], sc: &sort_crit
     out
 }
 
-// The last callers of `window::name_ptr` and `SyncCharPtr::null` are gone. lib.rs is not edited
-// here, so these uses keep the two items from being dead code. Delete them, and the two items,
-// when lib.rs can be edited.
-const _: fn(&window) -> *const u8 = window::name_ptr;
-const _: SyncCharPtr = SyncCharPtr::null();
-
 /// The `N/w` modifier: is there a window with the expanded name in the session of the tree? None if
 /// the tree has no session.
 fn format_window_name(es: &mut format_expand_state, fmt: &[u8]) -> Option<Vec<u8>> {
