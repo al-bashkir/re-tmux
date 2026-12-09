@@ -631,22 +631,6 @@ pub unsafe fn window_winlinks(w: *const window) -> impl Iterator<Item = NonNull<
         .filter_map(|id| with_state(|st| st.winlinks.find(id)))
 }
 
-/// The winlinks in the stack of the last windows of a session, the top first (adapter for the old
-/// loops over `s.lastw`). The same walk as `window_winlinks`.
-///
-/// # Safety
-/// `s` points to a live or closed session.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the callers of the old loops moved to the IDs")
-)]
-pub unsafe fn session_lastw(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
-    // SAFETY: the caller gives a valid session. The walk asks the table for the winlinks, so it
-    // does not keep the pointer.
-    session_lastw_ids(SessionId(unsafe { (*s).id }))
-        .filter_map(|id| with_state(|st| st.winlinks.find(id)))
-}
-
 /// The winlink on the top of the stack of the last windows of a session, or null if the stack is
 /// empty (adapter for the old code that reads `s.lastw`).
 ///
@@ -6253,8 +6237,18 @@ mod tests {
 
     use std::cell::RefCell;
 
+    /// The winlinks in the stack of the last windows of a session, the top first.
+    ///
+    /// # Safety
+    /// `s` points to a live or closed session.
+    unsafe fn session_lastw(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
+        // SAFETY: the caller gives a valid session.
+        session_lastw_ids(SessionId(unsafe { (*s).id }))
+            .filter_map(|id| with_state(|st| st.winlinks.find(id)))
+    }
+
     thread_local! {
-        static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static SEEN: RefCell<Vec<String>>= const { RefCell::new(Vec::new()) };
     }
 
     /// Says the name of the event and the references to the window of the ID in `data`.
