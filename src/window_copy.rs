@@ -585,6 +585,309 @@ impl window_copy_mode_data {
         }
         true
     }
+
+    /// Is there a selection (or a selection of lines)?
+    fn selection_active(&self) -> bool {
+        self.screen.sel.is_some() || self.lineflag != line_sel::LINE_SEL_NONE
+    }
+
+    /// Start a selection at the cursor: the end that the cursor moves is the end of the selection.
+    fn start_selection(&mut self, gd: &grid) {
+        self.selx = self.cx;
+        self.sely = self.cursor_line(gd);
+
+        self.endselx = self.selx;
+        self.endsely = self.sely;
+
+        self.cursordrag = cursordrag::CURSORDRAG_ENDSEL;
+    }
+
+    /// Where an end of the selection (a position of the backing grid) is on the screen of the
+    /// mode: whether it is above, on or below the screen, and its column and line. An end that is
+    /// not on the screen goes to the edge of the screen (to the column 0 or the last one, unless
+    /// the selection is a rectangle).
+    fn adjust_selection(&self, gd: &grid, selx: u32, sely: u32) -> (window_copy_rel_pos, u32, u32) {
+        let (sx, sy) = (self.screen.grid().sx, self.screen.grid().sy);
+
+        let ty = gd.hsize - self.oy;
+        if sely < ty {
+            let x = if self.rectflag { selx } else { 0 };
+            (window_copy_rel_pos::WINDOW_COPY_REL_POS_ABOVE, x, 0)
+        } else if sely > ty + sy - 1 {
+            let x = if self.rectflag { selx } else { sx - 1 };
+            (window_copy_rel_pos::WINDOW_COPY_REL_POS_BELOW, x, sy - 1)
+        } else {
+            (
+                window_copy_rel_pos::WINDOW_COPY_REL_POS_ON_SCREEN,
+                selx,
+                sely - ty,
+            )
+        }
+    }
+
+    /// Move the end of the selection that the cursor drags to the cursor. A selection by words or
+    /// lines goes to the edge of the word or the line (`no_reset` keeps the other end).
+    /// `begin` says that the cursor drags the start of the selection. `vi` is true with mode-keys
+    /// vi.
+    fn synchronize_cursor_end(&mut self, gd: &grid, vi: bool, mut begin: bool, no_reset: bool) {
+        let mut xx = self.cx;
+        let mut yy = self.cursor_line(gd);
+        match self.selflag {
+            selflag::SEL_WORD => {
+                if !no_reset {
+                    begin = false;
+                    if self.dy > yy || (self.dy == yy && self.dx > xx) {
+                        // Right to left selection.
+                        let to = CursorMove::PreviousWordStart(self.separators_bytes());
+                        if let Some(at) = self.cursor_target(gd, vi, to) {
+                            (xx, yy) = at;
+                        }
+                        begin = true;
+
+                        // Reset the end.
+                        self.endselx = self.endselrx;
+                        self.endsely = self.endselry;
+                    } else {
+                        // Left to right selection.
+                        if xx >= grid_line_length(gd, yy)
+                            || grid_in_set(gd, xx + 1, yy, WHITESPACE) == 0
+                        {
+                            let to = CursorMove::NextWordEnd(self.separators_bytes());
+                            if let Some(at) = self.cursor_target(gd, vi, to) {
+                                (xx, yy) = at;
+                            }
+                        }
+
+                        // Reset the start.
+                        self.selx = self.selrx;
+                        self.sely = self.selry;
+                    }
+                }
+            }
+            selflag::SEL_LINE => {
+                if !no_reset {
+                    begin = false;
+                    if self.dy > yy {
+                        // Right to left selection.
+                        xx = 0;
+                        begin = true;
+
+                        // Reset the end.
+                        self.endselx = self.endselrx;
+                        self.endsely = self.endselry;
+                    } else {
+                        // Left to right selection.
+                        if yy < self.endselry {
+                            yy = self.endselry;
+                        }
+                        xx = grid_line_length(gd, yy);
+
+                        // Reset the start.
+                        self.selx = self.selrx;
+                        self.sely = self.selry;
+                    }
+                }
+            }
+            selflag::SEL_CHAR => (),
+        }
+        if begin {
+            self.selx = xx;
+            self.sely = yy;
+        } else {
+            self.endselx = xx;
+            self.endsely = yy;
+        }
+    }
+
+    /// Move the end of the selection that the cursor drags to the cursor (nothing moves if the
+    /// cursor drags no end).
+    fn synchronize_cursor(&mut self, gd: &grid, vi: bool, no_reset: bool) {
+        match self.cursordrag {
+            cursordrag::CURSORDRAG_ENDSEL => self.synchronize_cursor_end(gd, vi, false, no_reset),
+            cursordrag::CURSORDRAG_SEL => self.synchronize_cursor_end(gd, vi, true, no_reset),
+            cursordrag::CURSORDRAG_NONE => (),
+        }
+    }
+
+    /// Whether the position x,y on the screen is in the selection, and which end of the selection
+    /// is the nearer: (inside, `on_start`, `on_end`). `width` is the width of the line numbers.
+    fn mouse_in_selection(&self, gd: &grid, width: u32, x: u32, y: u32) -> (bool, bool, bool) {
+        let (sx, sy) = (self.screen.grid().sx, self.screen.grid().sy);
+
+        if self.screen.sel.is_none() {
+            return (false, false, false);
+        }
+
+        let screeny = gd.hsize.wrapping_sub(self.oy);
+
+        let selx = window_copy_offset(width, self.selx, sx);
+        let sely = self.sely.wrapping_sub(screeny);
+        if self.sely >= screeny && sely < sy && x == selx && y == sely {
+            return (true, true, false);
+        }
+
+        let endselx = window_copy_offset(width, self.endselx, sx);
+        let endsely = self.endsely.wrapping_sub(screeny);
+        if self.endsely >= screeny && endsely < sy && x == endselx && y == endsely {
+            return (true, false, true);
+        }
+
+        let cursorx = window_copy_offset(width, self.cx, sx);
+        let cursory = self.cy;
+        if (x != cursorx || y != cursory) && !screen_check_selection(&self.screen, x, y) {
+            return (false, false, false);
+        }
+
+        let mx = window_copy_unoffset(width, x, sx);
+        let my = screeny.wrapping_add(y);
+        let mpos = i64::from(my) * (i64::from(sx) + 1) + i64::from(mx);
+        let spos = i64::from(self.sely) * (i64::from(sx) + 1) + i64::from(self.selx);
+        let epos = i64::from(self.endsely) * (i64::from(sx) + 1) + i64::from(self.endselx);
+        let dstart = (mpos - spos).abs();
+        let dend = (mpos - epos).abs();
+        (true, dstart <= dend, dstart > dend)
+    }
+
+    /// Clear the selection. It gives the column where the cursor must go if it is past the end of
+    /// its line now.
+    fn clear_selection(&mut self, gd: &grid, vi: bool) -> Option<u32> {
+        screen_clear_selection(&mut self.screen);
+
+        self.cursordrag = cursordrag::CURSORDRAG_NONE;
+        self.lineflag = line_sel::LINE_SEL_NONE;
+        self.selflag = selflag::SEL_CHAR;
+
+        let px = window_copy_line_limit(gd, self.cursor_line(gd), self.rectflag || !vi);
+        (self.cx > px).then_some(px)
+    }
+
+    /// Set or clear the rectangle mode. It gives the column where the cursor must go if it is past
+    /// the end of its line now.
+    fn set_rectangle(&mut self, gd: &grid, vi: bool, rectflag: bool) -> Option<u32> {
+        self.rectflag = rectflag;
+
+        let px = window_copy_line_limit(gd, self.cursor_line(gd), self.rectflag || !vi);
+        (self.cx > px).then_some(px)
+    }
+
+    /// The text of the selection, none if it has no text. `emacs` is true with mode-keys emacs:
+    /// the selection then keeps the top left character and drops the bottom right one, in either
+    /// direction of the copy (vi keeps both).
+    fn selection_text(&self, gd: &grid, emacs: bool) -> Option<Vec<u8>> {
+        let mut buf: Vec<u8> = Vec::new();
+
+        // The selection extends from selx,sely to (adjusted) cx,cy on the base screen.
+
+        // Find start and end.
+        let mut xx = self.endselx;
+        let yy = self.endsely;
+        let (sx, sy, mut ex, ey) = if yy < self.sely || (yy == self.sely && xx < self.selx) {
+            (xx, yy, self.selx, self.sely)
+        } else {
+            (self.selx, self.sely, xx, yy)
+        };
+
+        // Trim ex to end of line.
+        let ey_last = grid_line_length(gd, ey);
+        if ex > ey_last {
+            ex = ey_last;
+        }
+
+        // Deal with rectangle-copy if necessary; four situations: start of first line (firstsx),
+        // end of last line (lastex), start (restsx) and end (restex) of all other lines.
+        xx = self.screen.grid().sx;
+
+        let (lastex, restex, firstsx, restsx);
+        if self.rectflag {
+            // Need to ignore the column with the cursor in it, which for rectangular copy means
+            // knowing which side the cursor is on.
+            let selx = if self.cursordrag == cursordrag::CURSORDRAG_ENDSEL {
+                self.selx
+            } else {
+                self.endselx
+            };
+
+            if selx < self.cx {
+                // Selection start is on the left.
+                if emacs {
+                    lastex = self.cx;
+                    restex = self.cx;
+                } else {
+                    lastex = self.cx + 1;
+                    restex = self.cx + 1;
+                }
+                firstsx = selx;
+                restsx = selx;
+            } else {
+                // Cursor is on the left.
+                lastex = selx + 1;
+                restex = selx + 1;
+                firstsx = self.cx;
+                restsx = self.cx;
+            }
+        } else {
+            if emacs {
+                lastex = ex;
+            } else {
+                lastex = ex + 1;
+            }
+            restex = xx;
+            firstsx = sx;
+            restsx = 0;
+        }
+
+        // Copy the lines.
+        for i in sy..=ey {
+            window_copy_copy_line(
+                gd,
+                &mut buf,
+                i,
+                if i == sy { firstsx } else { restsx },
+                if i == ey { lastex } else { restex },
+            );
+        }
+
+        // Don't bother if no data.
+        if buf.is_empty() {
+            return None;
+        }
+        // Remove final \n (unless at end in vi mode).
+        let wrapped =
+            grid_peek_line(gd, ey).is_some_and(|gl| gl.flags.intersects(grid_line_flag::WRAPPED));
+        if (emacs || lastex <= ey_last) && (!wrapped || lastex != ey_last) {
+            buf.pop();
+        }
+        Some(buf)
+    }
+}
+
+/// Column on the screen of column `cx` of the text, when the line numbers are `width` wide (0:
+/// there are none) and the screen is `sx` wide.
+fn window_copy_offset(width: u32, cx: u32, sx: u32) -> u32 {
+    if width == 0 {
+        return cx;
+    }
+    let content = if width >= sx { 1 } else { sx - width };
+    if cx >= content {
+        return sx.saturating_sub(1);
+    }
+    width + cx
+}
+
+/// Column of the text of column `vx` of the screen, as `window_copy_offset` (the other way).
+fn window_copy_unoffset(width: u32, mut vx: u32, sx: u32) -> u32 {
+    if width == 0 {
+        return vx;
+    }
+    let content = if width >= sx { 1 } else { sx - width };
+    if vx < width {
+        return 0;
+    }
+    vx -= width;
+    if vx >= content {
+        return content - 1;
+    }
+    vx
 }
 
 /// A move of the cursor of copy mode over the cells of the backing grid.
@@ -6164,38 +6467,12 @@ unsafe fn window_copy_line_number_width(wme: *mut window_mode_entry) -> u32 {
 
 /// Column on the screen of column cx of the text (sx is the width of the screen).
 unsafe fn window_copy_cursor_offset(wme: *mut window_mode_entry, cx: u32, sx: u32) -> u32 {
-    unsafe {
-        let width = window_copy_line_number_width(wme);
-
-        if width == 0 {
-            return cx;
-        }
-        let content = if width >= sx { 1 } else { sx - width };
-        if cx >= content {
-            return sx.saturating_sub(1);
-        }
-        width + cx
-    }
+    unsafe { window_copy_offset(window_copy_line_number_width(wme), cx, sx) }
 }
 
 /// Column of the text of column vx of the screen (sx is the width of the screen).
-unsafe fn window_copy_cursor_unoffset(wme: *mut window_mode_entry, mut vx: u32, sx: u32) -> u32 {
-    unsafe {
-        let width = window_copy_line_number_width(wme);
-
-        if width == 0 {
-            return vx;
-        }
-        let content = if width >= sx { 1 } else { sx - width };
-        if vx < width {
-            return 0;
-        }
-        vx -= width;
-        if vx >= content {
-            return content - 1;
-        }
-        vx
-    }
+unsafe fn window_copy_cursor_unoffset(wme: *mut window_mode_entry, vx: u32, sx: u32) -> u32 {
+    unsafe { window_copy_unoffset(window_copy_line_number_width(wme), vx, sx) }
 }
 
 /// Turn the line numbers of a pane in copy mode on or off.
@@ -6491,96 +6768,6 @@ unsafe fn window_copy_style_changed(wme: NonNull<window_mode_entry>) {
     }
 }
 
-pub unsafe fn window_copy_synchronize_cursor_end(
-    wme: *mut window_mode_entry,
-    mut begin: i32,
-    no_reset: i32,
-) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-
-        let mut xx = (*data).cx;
-        let mut yy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        match (*data).selflag {
-            selflag::SEL_WORD => {
-                if no_reset == 0 {
-                    begin = 0;
-                    if (*data).dy > yy || ((*data).dy == yy && (*data).dx > xx) {
-                        // Right to left selection.
-                        (xx, yy) = window_copy_cursor_peek(
-                            wme,
-                            CursorMove::PreviousWordStart((*data).separators_bytes()),
-                        );
-                        begin = 1;
-
-                        // Reset the end.
-                        (*data).endselx = (*data).endselrx;
-                        (*data).endsely = (*data).endselry;
-                    } else {
-                        // Left to right selection.
-                        if xx >= window_copy_find_length(wme, yy)
-                            || !window_copy_in_set(wme, xx + 1, yy, WHITESPACE)
-                        {
-                            (xx, yy) = window_copy_cursor_peek(
-                                wme,
-                                CursorMove::NextWordEnd((*data).separators_bytes()),
-                            );
-                        }
-
-                        // Reset the start.
-                        (*data).selx = (*data).selrx;
-                        (*data).sely = (*data).selry;
-                    }
-                }
-            }
-            selflag::SEL_LINE => {
-                if no_reset == 0 {
-                    begin = 0;
-                    if (*data).dy > yy {
-                        // Right to left selection.
-                        xx = 0;
-                        begin = 1;
-
-                        // Reset the end.
-                        (*data).endselx = (*data).endselrx;
-                        (*data).endsely = (*data).endselry;
-                    } else {
-                        // Left to right selection.
-                        if yy < (*data).endselry {
-                            yy = (*data).endselry;
-                        }
-                        xx = window_copy_find_length(wme, yy);
-
-                        // Reset the start.
-                        (*data).selx = (*data).selrx;
-                        (*data).sely = (*data).selry;
-                    }
-                }
-            }
-            selflag::SEL_CHAR => (),
-        }
-        if begin != 0 {
-            (*data).selx = xx;
-            (*data).sely = yy;
-        } else {
-            (*data).endselx = xx;
-            (*data).endsely = yy;
-        }
-    }
-}
-
-pub unsafe fn window_copy_synchronize_cursor(wme: *mut window_mode_entry, no_reset: i32) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-
-        match (*data).cursordrag {
-            cursordrag::CURSORDRAG_ENDSEL => window_copy_synchronize_cursor_end(wme, 0, no_reset),
-            cursordrag::CURSORDRAG_SEL => window_copy_synchronize_cursor_end(wme, 1, no_reset),
-            cursordrag::CURSORDRAG_NONE => (),
-        }
-    }
-}
-
 pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, mut cx: u32, cy: u32) {
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
@@ -6657,52 +6844,9 @@ pub unsafe fn window_copy_start_selection(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        (*data).selx = (*data).cx;
-        (*data).sely = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-
-        (*data).endselx = (*data).selx;
-        (*data).endsely = (*data).sely;
-
-        (*data).cursordrag = cursordrag::CURSORDRAG_ENDSEL;
+        (*data).start_selection(&*screen_grid((*data).backing));
 
         window_copy_set_selection(wme, 1, 0);
-    }
-}
-
-unsafe fn window_copy_adjust_selection(
-    wme: *mut window_mode_entry,
-    selx: &mut u32,
-    sely: &mut u32,
-) -> window_copy_rel_pos {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
-
-        let mut sx = *selx;
-        let mut sy = *sely;
-        let relpos;
-
-        let ty = screen_hsize((*data).backing) - (*data).oy;
-        if sy < ty {
-            relpos = window_copy_rel_pos::WINDOW_COPY_REL_POS_ABOVE;
-            if !(*data).rectflag {
-                sx = 0;
-            }
-            sy = 0;
-        } else if sy > ty + screen_size_y(s) - 1 {
-            relpos = window_copy_rel_pos::WINDOW_COPY_REL_POS_BELOW;
-            if !(*data).rectflag {
-                sx = screen_size_x(s) - 1;
-            }
-            sy = screen_size_y(s) - 1;
-        } else {
-            relpos = window_copy_rel_pos::WINDOW_COPY_REL_POS_ON_SCREEN;
-            sy -= ty;
-        }
-
-        *selx = sx;
-        *sely = sy;
-        relpos
     }
 }
 
@@ -6713,9 +6857,8 @@ pub unsafe fn window_copy_update_selection(
 ) -> i32 {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
 
-        if (*s).sel.is_none() && (*data).lineflag == line_sel::LINE_SEL_NONE {
+        if !(*data).selection_active() {
             return 0;
         }
         window_copy_set_selection(wme, may_redraw, no_reset)
@@ -6760,42 +6903,13 @@ unsafe fn window_copy_mouse_in_selection(
 ) -> (bool, bool, bool) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let sx = screen_size_x(&raw mut (*data).screen);
-        let sy = screen_size_y(&raw mut (*data).screen);
 
-        if (*data).screen.sel.is_none() {
-            return (false, false, false);
-        }
-
-        let hsize = screen_hsize((*data).backing);
-        let screeny = hsize.wrapping_sub((*data).oy);
-
-        let selx = window_copy_cursor_offset(wme, (*data).selx, sx);
-        let sely = (*data).sely.wrapping_sub(screeny);
-        if (*data).sely >= screeny && sely < sy && x == selx && y == sely {
-            return (true, true, false);
-        }
-
-        let endselx = window_copy_cursor_offset(wme, (*data).endselx, sx);
-        let endsely = (*data).endsely.wrapping_sub(screeny);
-        if (*data).endsely >= screeny && endsely < sy && x == endselx && y == endsely {
-            return (true, false, true);
-        }
-
-        let cursorx = window_copy_cursor_offset(wme, (*data).cx, sx);
-        let cursory = (*data).cy;
-        if (x != cursorx || y != cursory) && !screen_check_selection(&(*data).screen, x, y) {
-            return (false, false, false);
-        }
-
-        let mx = window_copy_cursor_unoffset(wme, x, sx);
-        let my = screeny.wrapping_add(y);
-        let mpos = i64::from(my) * (i64::from(sx) + 1) + i64::from(mx);
-        let spos = i64::from((*data).sely) * (i64::from(sx) + 1) + i64::from((*data).selx);
-        let epos = i64::from((*data).endsely) * (i64::from(sx) + 1) + i64::from((*data).endselx);
-        let dstart = (mpos - spos).abs();
-        let dend = (mpos - epos).abs();
-        (true, dstart <= dend, dstart > dend)
+        (*data).mouse_in_selection(
+            &*screen_grid((*data).backing),
+            window_copy_line_number_width(wme),
+            x,
+            y,
+        )
     }
 }
 
@@ -6811,17 +6925,15 @@ pub unsafe fn window_copy_set_selection(
         let oo: *mut options = (*(*wp).window).options_ptr();
         let mut gc: grid_cell = zeroed();
 
-        window_copy_synchronize_cursor(wme, no_reset);
+        let gd = &*screen_grid((*data).backing);
+        (*data).synchronize_cursor(gd, window_copy_vi(wme), no_reset != 0);
 
         // Adjust the selection.
-        let mut sx = (*data).selx;
-        let mut sy = (*data).sely;
-        let startrelpos = window_copy_adjust_selection(wme, &mut sx, &mut sy);
+        let (startrelpos, mut sx, sy) = (*data).adjust_selection(gd, (*data).selx, (*data).sely);
 
         // Adjust the end of selection.
-        let mut endsx = (*data).endselx;
-        let mut endsy = (*data).endsely;
-        let endrelpos = window_copy_adjust_selection(wme, &mut endsx, &mut endsy);
+        let (endrelpos, mut endsx, endsy) =
+            (*data).adjust_selection(gd, (*data).endselx, (*data).endsely);
 
         // Selection is outside of the current screen
         if startrelpos == endrelpos
@@ -6878,132 +6990,47 @@ pub unsafe fn window_copy_set_selection(
     }
 }
 
-pub unsafe fn window_copy_get_selection(wme: *mut window_mode_entry, len: *mut usize) -> *mut u8 {
+/// The text of the selection, or none if there is no text. Behave according to mode-keys. If it
+/// is emacs, copy like emacs, keeping the top-left-most character, and dropping the
+/// bottom-right-most, regardless of copy direction. If it is vi, also keep bottom-right-most
+/// character.
+unsafe fn window_copy_selection_bytes(wme: *mut window_mode_entry) -> Option<Vec<u8>> {
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
 
-        let mut buf: *mut u8;
-        let mut off: usize;
-        let lastex;
-        let restex;
-        let firstsx;
-        let restsx;
-
-        if (*data).screen.sel.is_none() && (*data).lineflag == line_sel::LINE_SEL_NONE {
-            buf =
-                window_copy_match_at_cursor(data).map_or_default(|s| String::leak(s).as_mut_ptr());
-            if !buf.is_null() {
-                *len = strlen(buf);
-            } else {
-                *len = 0;
-            }
-            return buf;
-        }
-
-        buf = xmalloc(1).as_ptr().cast();
-        off = 0;
-
-        *buf = b'\0';
-
-        // The selection extends from selx,sely to (adjusted) cx,cy on
-        // the base screen.
-
-        // Find start and end.
-        let mut xx = (*data).endselx;
-        let yy = (*data).endsely;
-        let (sx, sy, mut ex, ey) = if yy < (*data).sely || (yy == (*data).sely && xx < (*data).selx)
-        {
-            (xx, yy, (*data).selx, (*data).sely)
-        } else {
-            ((*data).selx, (*data).sely, xx, yy)
-        };
-
-        // Trim ex to end of line.
-        let ey_last = window_copy_find_length(wme, ey);
-        if ex > ey_last {
-            ex = ey_last;
-        }
-
-        // Deal with rectangle-copy if necessary; four situations: start of
-        // first line (firstsx), end of last line (lastex), start (restsx) and
-        // end (restex) of all other lines.
-        xx = screen_size_x(s);
-
-        // Behave according to mode-keys. If it is emacs, copy like emacs,
-        // keeping the top-left-most character, and dropping the
-        // bottom-right-most, regardless of copy direction. If it is vi, also
-        // keep bottom-right-most character.
         let keys = modekey::try_from(
             options_get_number_((*(*wp).window).options_ptr(), "mode-keys") as i32,
         );
-        if (*data).rectflag {
-            // Need to ignore the column with the cursor in it, which for
-            // rectangular copy means knowing which side the cursor is on.
-            let selx = if (*data).cursordrag == cursordrag::CURSORDRAG_ENDSEL {
-                (*data).selx
-            } else {
-                (*data).endselx
-            };
+        (*data).selection_text(
+            &*screen_grid((*data).backing),
+            keys == Ok(modekey::MODEKEY_EMACS),
+        )
+    }
+}
 
-            if selx < (*data).cx {
-                // Selection start is on the left.
-                if keys == Ok(modekey::MODEKEY_EMACS) {
-                    lastex = (*data).cx;
-                    restex = (*data).cx;
-                } else {
-                    lastex = (*data).cx + 1;
-                    restex = (*data).cx + 1;
-                }
-                firstsx = selx;
-                restsx = selx;
-            } else {
-                // Cursor is on the left.
-                lastex = selx + 1;
-                restex = selx + 1;
-                firstsx = (*data).cx;
-                restsx = (*data).cx;
-            }
-        } else {
-            if keys == Ok(modekey::MODEKEY_EMACS) {
-                lastex = ex;
-            } else {
-                lastex = ex + 1;
-            }
-            restex = xx;
-            firstsx = sx;
-            restsx = 0;
+/// The text that a copy takes (the selection, or the search match at the cursor if there is none),
+/// in memory that the caller owns, with its length in `len` (null, and 0, if there is no text).
+/// This is an adapter for the copy and pipe functions, which take the text as memory.
+pub unsafe fn window_copy_get_selection(wme: *mut window_mode_entry, len: *mut usize) -> *mut u8 {
+    unsafe {
+        let data: *mut window_copy_mode_data = (*wme).data.cast();
+
+        if !(*data).selection_active() {
+            let buf: *mut u8 =
+                window_copy_match_at_cursor(data).map_or_default(|s| String::leak(s).as_mut_ptr());
+            *len = if buf.is_null() { 0 } else { strlen(buf) };
+            return buf;
         }
 
-        // Copy the lines.
-        for i in sy..=ey {
-            window_copy_copy_line(
-                wme,
-                &raw mut buf,
-                &raw mut off,
-                i,
-                if i == sy { firstsx } else { restsx },
-                if i == ey { lastex } else { restex },
-            );
-        }
-
-        // Don't bother if no data.
-        if off == 0 {
-            free_(buf);
+        let Some(text) = window_copy_selection_bytes(wme).filter(|t| !t.is_empty()) else {
             *len = 0;
             return null_mut();
-        }
-        // Remove final \n (unless at end in vi mode).
-        if (keys == Ok(modekey::MODEKEY_EMACS) || lastex <= ey_last)
-            && (!grid_get_line(&mut *screen_grid((*data).backing), ey)
-                .flags
-                .intersects(grid_line_flag::WRAPPED)
-                || lastex != ey_last)
-        {
-            off -= 1;
-        }
-        *len = off;
+        };
+        let buf: *mut u8 = xmalloc(text.len()).as_ptr().cast();
+        // SAFETY: `buf` has room for `text.len()` bytes, and `text` is another allocation.
+        std::ptr::copy_nonoverlapping(text.as_ptr(), buf, text.len());
+        *len = text.len();
         buf
     }
 }
@@ -7154,82 +7181,70 @@ pub unsafe fn window_copy_append_selection(wme: *mut window_mode_entry) {
     }
 }
 
-pub unsafe fn window_copy_copy_line(
-    wme: *mut window_mode_entry,
-    buf: *mut *mut u8,
-    off: *mut usize,
-    sy: u32,
-    mut sx: u32,
-    mut ex: u32,
-) {
-    unsafe {
-        let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let gd: *mut grid = screen_grid((*data).backing);
-        let mut gc: grid_cell;
-        let mut ud: utf8_data = zeroed();
-        let mut wrapped = false;
+/// The text of a charset cell: the string that the terminal draws for the character (none if the
+/// character has none or its string is too long).
+fn window_copy_acs_text(ch: u8) -> Option<&'static [u8]> {
+    // SAFETY: with no tty `tty_acs_get` reads nothing of a terminal: it looks the character up in
+    // the static table, and the result is a NUL-terminated string of the table (or null).
+    let s = unsafe { tty_acs_get(null_mut(), ch) };
+    if s.is_null() {
+        return None;
+    }
+    // SAFETY: `s` is not null, so it is a NUL-terminated string of the static table.
+    let s = unsafe { CStr::from_ptr(s.cast()) }.to_bytes();
+    (s.len() <= UTF8_SIZE).then_some(s)
+}
 
-        if sx > ex {
-            return;
+/// Append the text of the cells from `sx` up to `ex` (not included) of a line of the grid to `buf`,
+/// and a new line if the line was not wrapped.
+fn window_copy_copy_line(gd: &grid, buf: &mut Vec<u8>, sy: u32, mut sx: u32, mut ex: u32) {
+    if sx > ex {
+        return;
+    }
+
+    // Work out if the line was wrapped at the screen edge and all of it is on screen.
+    let Some(gl) = grid_peek_line(gd, sy) else {
+        return;
+    };
+    let wrapped = gl.flags.intersects(grid_line_flag::WRAPPED) && gl.cellsize as u32 <= gd.sx;
+
+    // If the line was wrapped, don't strip spaces (use the full length).
+    let xx = if wrapped {
+        gl.cellsize as u32
+    } else {
+        grid_line_length(gd, sy)
+    };
+
+    if ex > xx {
+        ex = xx;
+    }
+    if sx > xx {
+        sx = xx;
+    }
+
+    for i in sx..ex {
+        let gc = grid_get_cell(gd, i, sy);
+        if gc.flags.intersects(grid_flag::PADDING) {
+            continue;
         }
-
-        // Work out if the line was wrapped at the screen edge and all of it is on screen.
-        let gl: *mut grid_line = grid_get_line(&mut *gd, sy);
-        if (*gl).flags.intersects(grid_line_flag::WRAPPED) && (*gl).cellsize as u32 <= (*gd).sx {
-            wrapped = true;
+        if gc.flags.intersects(grid_flag::TAB) {
+            buf.push(b'\t');
+            continue;
         }
-
-        // If the line was wrapped, don't strip spaces (use the full length).
-        let xx = if wrapped {
-            (*gl).cellsize as u32
+        let ud = &gc.data;
+        if ud.size == 1
+            && gc.attr.intersects(grid_attr::GRID_ATTR_CHARSET)
+            && let Some(s) = window_copy_acs_text(ud.data[0])
+        {
+            buf.extend_from_slice(s);
         } else {
-            window_copy_find_length(wme, sy)
-        };
-
-        if ex > xx {
-            ex = xx;
+            buf.extend_from_slice(&ud.data[..ud.size as usize]);
         }
-        if sx > xx {
-            sx = xx;
-        }
+    }
 
-        if sx < ex {
-            for i in sx..ex {
-                gc = grid_get_cell(&*gd, i, sy);
-                if gc.flags.intersects(grid_flag::PADDING) {
-                    continue;
-                }
-                if gc.flags.intersects(grid_flag::TAB) {
-                    utf8_set(&mut ud, b'\t');
-                } else {
-                    utf8_copy(&mut ud, &gc.data);
-                }
-                if ud.size == 1 && gc.attr.intersects(grid_attr::GRID_ATTR_CHARSET) {
-                    let s = tty_acs_get(null_mut(), ud.data[0]);
-                    if !s.is_null() && strlen(s) <= UTF8_SIZE {
-                        ud.size = strlen(s) as u8;
-                        libc::memcpy((&raw mut ud.data).cast(), s.cast(), ud.size as usize);
-                    }
-                }
-
-                *buf = xrealloc((*buf).cast(), (*off) + ud.size as usize)
-                    .as_ptr()
-                    .cast();
-                libc::memcpy(
-                    (*buf).add(*off).cast(),
-                    (&raw const ud.data).cast(),
-                    ud.size as usize,
-                );
-                *off += ud.size as usize;
-            }
-        }
-
-        // Only add a newline if the line wasn't wrapped.
-        if !wrapped || ex != xx {
-            *buf = xrealloc((*buf).cast(), (*off) + 1).as_ptr().cast();
-            *(*buf).add(*off) = b'\n';
-            (*off) += 1;
-        }
+    // Only add a newline if the line wasn't wrapped.
+    if !wrapped || ex != xx {
+        buf.push(b'\n');
     }
 }
 
@@ -7237,15 +7252,9 @@ pub unsafe fn window_copy_clear_selection(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        screen_clear_selection(&mut (*data).screen);
-
-        (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
-        (*data).lineflag = line_sel::LINE_SEL_NONE;
-        (*data).selflag = selflag::SEL_CHAR;
-
-        let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        let px = window_copy_cursor_limit(wme, py, (*data).rectflag);
-        if (*data).cx > px {
+        if let Some(px) =
+            (*data).clear_selection(&*screen_grid((*data).backing), window_copy_vi(wme))
+        {
             window_copy_update_cursor(wme, px, (*data).cy);
         }
     }
@@ -7709,11 +7718,11 @@ pub unsafe fn window_copy_rectangle_set(wme: *mut window_mode_entry, rectflag: b
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        (*data).rectflag = rectflag;
-
-        let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        let px = window_copy_cursor_limit(wme, py, (*data).rectflag);
-        if (*data).cx > px {
+        if let Some(px) = (*data).set_rectangle(
+            &*screen_grid((*data).backing),
+            window_copy_vi(wme),
+            rectflag,
+        ) {
             window_copy_update_cursor(wme, px, (*data).cy);
         }
 
@@ -8327,5 +8336,230 @@ mod tests {
         assert!(d.cursor_prompt(&gd, 0, false));
         assert_eq!((d.cx, d.cy), (0, 1));
         assert!(!d.cursor_prompt(&gd, 0, false));
+    }
+
+    /// Select the cells from (sx, sy) to (ex, ey): the selection of the screen of the mode and
+    /// the ends in the data.
+    fn select(d: &mut window_copy_mode_data, sx: u32, sy: u32, ex: u32, ey: u32) {
+        screen_set_selection(
+            &mut d.screen,
+            sx,
+            sy,
+            ex,
+            ey,
+            0,
+            0,
+            modekey::MODEKEY_VI,
+            &GRID_DEFAULT_CELL,
+        );
+        (d.selx, d.sely, d.endselx, d.endsely) = (sx, sy, ex, ey);
+    }
+
+    #[test]
+    fn selection_ends_are_put_on_the_screen_of_the_mode() {
+        let mut gd = text_grid(10, &[b"a", b"b", b"c"]);
+        // Four lines of history above the three lines of the screen.
+        gd.hsize = 4;
+        let mut d = copy_data(&gd);
+        d.oy = 1;
+        // The screen shows the lines 3 to 5.
+        let above = window_copy_rel_pos::WINDOW_COPY_REL_POS_ABOVE;
+        let on = window_copy_rel_pos::WINDOW_COPY_REL_POS_ON_SCREEN;
+        let below = window_copy_rel_pos::WINDOW_COPY_REL_POS_BELOW;
+        assert!(d.adjust_selection(&gd, 4, 2) == (above, 0, 0));
+        assert!(d.adjust_selection(&gd, 4, 4) == (on, 4, 1));
+        assert!(d.adjust_selection(&gd, 4, 6) == (below, 9, 2));
+        // A rectangle keeps the column.
+        d.rectflag = true;
+        assert!(d.adjust_selection(&gd, 4, 2) == (above, 4, 0));
+        assert!(d.adjust_selection(&gd, 4, 6) == (below, 4, 2));
+    }
+
+    #[test]
+    fn selection_text_keeps_the_last_character_with_vi_keys_only() {
+        let gd = text_grid(10, &[b"hello", b"world"]);
+        let mut d = copy_data(&gd);
+        select(&mut d, 1, 0, 3, 1);
+        assert_eq!(
+            d.selection_text(&gd, false).as_deref(),
+            Some(&b"ello\nworl"[..])
+        );
+        assert_eq!(
+            d.selection_text(&gd, true).as_deref(),
+            Some(&b"ello\nwor"[..])
+        );
+        // The end before the start is the same selection.
+        select(&mut d, 3, 1, 1, 0);
+        assert_eq!(
+            d.selection_text(&gd, false).as_deref(),
+            Some(&b"ello\nworl"[..])
+        );
+        // A rectangle: the columns of the start and of the cursor.
+        d.rectflag = true;
+        d.cursordrag = cursordrag::CURSORDRAG_ENDSEL;
+        (d.selx, d.sely, d.endselx, d.endsely) = (1, 0, 3, 1);
+        d.cx = 3;
+        assert_eq!(
+            d.selection_text(&gd, false).as_deref(),
+            Some(&b"ell\norl"[..])
+        );
+        assert_eq!(d.selection_text(&gd, true).as_deref(), Some(&b"el\nor"[..]));
+    }
+
+    #[test]
+    fn selection_text_does_not_cut_a_wrapped_line() {
+        let mut gd = text_grid(4, &[b"abcd", b"ef"]);
+        grid_get_line(&mut gd, 0).flags |= grid_line_flag::WRAPPED;
+        let mut d = copy_data(&gd);
+        select(&mut d, 0, 0, 1, 1);
+        // No new line where the line wraps.
+        assert_eq!(
+            d.selection_text(&gd, false).as_deref(),
+            Some(&b"abcdef"[..])
+        );
+        // Blank cells have only the new line of vi keys.
+        let blank = text_grid(4, &[b"", b""]);
+        select(&mut d, 0, 0, 0, 0);
+        assert_eq!(d.selection_text(&blank, false).as_deref(), Some(&b"\n"[..]));
+        assert_eq!(d.selection_text(&blank, true).as_deref(), Some(&b""[..]));
+    }
+
+    #[test]
+    fn copy_line_gives_the_cells_and_a_new_line() {
+        let mut gd = text_grid(10, &[b"ab cd  ", b"x"]);
+        let mut buf = Vec::new();
+        window_copy_copy_line(&gd, &mut buf, 0, 1, 9);
+        // The spaces at the end of the line are not part of it.
+        assert_eq!(buf, b"b cd\n");
+        buf.clear();
+        window_copy_copy_line(&gd, &mut buf, 1, 5, 9);
+        assert_eq!(buf, b"\n");
+        // The start after the end: nothing.
+        buf.clear();
+        window_copy_copy_line(&gd, &mut buf, 0, 4, 3);
+        assert!(buf.is_empty());
+        // A line that wraps and fits the screen is whole, with no new line.
+        grid_get_line(&mut gd, 0).flags |= grid_line_flag::WRAPPED;
+        // (The cells are the whole width of the screen, spaces included: 10 of them.)
+        window_copy_copy_line(&gd, &mut buf, 0, 0, 10);
+        assert_eq!(buf, b"ab cd     ");
+    }
+
+    #[test]
+    fn word_and_line_selections_follow_the_cursor() {
+        let gd = text_grid(20, &[b"one two three", b"four"]);
+        let mut d = copy_data(&gd);
+        // A word, dragged to the right: the end is the last cell of the word, the start is kept.
+        d.cursordrag = cursordrag::CURSORDRAG_ENDSEL;
+        d.selflag = selflag::SEL_WORD;
+        (d.dx, d.dy) = (4, 0);
+        (d.selrx, d.selry, d.selx, d.sely) = (4, 0, 9, 9);
+        d.cx = 5;
+        d.synchronize_cursor(&gd, true, false);
+        assert_eq!((d.endselx, d.endsely), (6, 0));
+        assert_eq!((d.selx, d.sely), (4, 0));
+        // A word, dragged to the left of where the drag began: the start is the start of the word.
+        (d.dx, d.dy) = (10, 0);
+        (d.endselrx, d.endselry) = (12, 0);
+        d.synchronize_cursor(&gd, true, false);
+        assert_eq!((d.selx, d.sely), (4, 0));
+        assert_eq!((d.endselx, d.endsely), (12, 0));
+        // Lines, dragged down: the end is the end of the line of the cursor.
+        d.selflag = selflag::SEL_LINE;
+        (d.selrx, d.selry, d.endselry) = (0, 0, 0);
+        (d.dx, d.dy) = (0, 0);
+        d.cy = 1;
+        d.cx = 2;
+        d.synchronize_cursor(&gd, true, false);
+        assert_eq!((d.endselx, d.endsely), (4, 1));
+        // Lines, dragged up: the start is the start of the line of the cursor.
+        d.cy = 0;
+        d.dy = 1;
+        (d.endselrx, d.endselry) = (4, 1);
+        d.synchronize_cursor(&gd, true, false);
+        assert_eq!((d.selx, d.sely), (0, 0));
+        assert_eq!((d.endselx, d.endsely), (4, 1));
+        // The cursor that drags nothing changes nothing.
+        d.cursordrag = cursordrag::CURSORDRAG_NONE;
+        (d.endselx, d.endsely) = (7, 7);
+        d.synchronize_cursor(&gd, true, false);
+        assert_eq!((d.endselx, d.endsely), (7, 7));
+    }
+
+    #[test]
+    fn the_mouse_is_in_the_selection_or_on_one_of_its_ends() {
+        let gd = text_grid(10, &[b"hello wor", b"abc", b"def"]);
+        let mut d = copy_data(&gd);
+        // No selection.
+        assert_eq!(d.mouse_in_selection(&gd, 0, 1, 0), (false, false, false));
+        select(&mut d, 2, 0, 5, 0);
+        d.cx = 5;
+        // On the start, on the end, nearer the start, nearer the end, and outside.
+        assert_eq!(d.mouse_in_selection(&gd, 0, 2, 0), (true, true, false));
+        assert_eq!(d.mouse_in_selection(&gd, 0, 5, 0), (true, false, true));
+        assert_eq!(d.mouse_in_selection(&gd, 0, 3, 0), (true, true, false));
+        assert_eq!(d.mouse_in_selection(&gd, 0, 4, 0), (true, false, true));
+        assert_eq!(d.mouse_in_selection(&gd, 0, 8, 0), (false, false, false));
+        assert_eq!(d.mouse_in_selection(&gd, 0, 3, 2), (false, false, false));
+        // The line numbers move the columns: the start is at 3 + 2 on the screen.
+        assert_eq!(d.mouse_in_selection(&gd, 3, 5, 0), (true, true, false));
+    }
+
+    #[test]
+    fn the_columns_of_the_text_and_of_the_screen_follow_the_line_numbers() {
+        // With no line numbers: the same column.
+        assert_eq!(window_copy_offset(0, 7, 10), 7);
+        assert_eq!(window_copy_unoffset(0, 7, 10), 7);
+        // The line numbers are 4 wide, the text has 6 columns.
+        assert_eq!(window_copy_offset(4, 0, 10), 4);
+        assert_eq!(window_copy_offset(4, 5, 10), 9);
+        assert_eq!(window_copy_offset(4, 6, 10), 9);
+        assert_eq!(window_copy_unoffset(4, 3, 10), 0);
+        assert_eq!(window_copy_unoffset(4, 6, 10), 2);
+        assert_eq!(window_copy_unoffset(4, 20, 10), 5);
+        // A screen that is not wider than the numbers has one column of text.
+        assert_eq!(window_copy_offset(4, 0, 4), 4);
+        assert_eq!(window_copy_offset(4, 3, 4), 3);
+        assert_eq!(window_copy_unoffset(4, 9, 4), 0);
+    }
+
+    #[test]
+    fn clearing_the_selection_brings_the_cursor_back_to_its_line() {
+        let gd = text_grid(10, &[b"abc"]);
+        let mut d = copy_data(&gd);
+        select(&mut d, 0, 0, 2, 0);
+        d.cursordrag = cursordrag::CURSORDRAG_SEL;
+        d.lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
+        d.selflag = selflag::SEL_LINE;
+        d.cx = 3;
+        // With vi keys the cursor cannot be on the cell after the text.
+        assert_eq!(d.clear_selection(&gd, true), Some(2));
+        assert!(d.screen.sel.is_none());
+        assert!(d.cursordrag == cursordrag::CURSORDRAG_NONE);
+        assert!(d.lineflag == line_sel::LINE_SEL_NONE);
+        assert!(d.selflag == selflag::SEL_CHAR);
+        // With emacs keys it can.
+        assert_eq!(d.clear_selection(&gd, false), None);
+        // The rectangle mode lets the cursor stay too.
+        assert_eq!(d.set_rectangle(&gd, true, true), None);
+        assert!(d.rectflag);
+        assert_eq!(d.set_rectangle(&gd, true, false), Some(2));
+        assert!(!d.rectflag);
+    }
+
+    #[test]
+    fn a_selection_starts_at_the_cursor() {
+        let gd = text_grid(10, &[b"abc", b"def"]);
+        let mut d = copy_data(&gd);
+        assert!(!d.selection_active());
+        d.cx = 2;
+        d.cy = 1;
+        d.start_selection(&gd);
+        assert_eq!((d.selx, d.sely, d.endselx, d.endsely), (2, 1, 2, 1));
+        assert!(d.cursordrag == cursordrag::CURSORDRAG_ENDSEL);
+        // The screen of the mode has the selection, or the selection is by lines.
+        assert!(!d.selection_active());
+        d.lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
+        assert!(d.selection_active());
     }
 }
