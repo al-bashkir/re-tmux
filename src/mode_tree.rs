@@ -72,10 +72,13 @@ impl ItemData {
     }
 }
 
-/// The context that a mode draws the preview of an item in, a part of the screen of its tree.
+/// The context that the tree draws in: it writes to the screen of the tree, and a mode draws the
+/// preview of an item in a part of it. The context has no pane and no callback, so it never
+/// reaches a terminal or another object (see `ScreenWriter`, which has the same kind of context).
+/// It holds the screen for its whole life (the borrow) and stops when it is dropped.
 pub struct TreeCtx<'a> {
-    ctx: *mut screen_write_ctx,
-    ctx_life: std::marker::PhantomData<&'a mut screen_write_ctx>,
+    ctx: screen_write_ctx,
+    screen: std::marker::PhantomData<&'a mut screen>,
 }
 
 /// A C string from bytes: it ends at the first NUL byte.
@@ -83,31 +86,125 @@ fn mode_tree_cstring(bytes: &[u8]) -> CString {
     CString::new(until_nul(bytes)).unwrap_or_default()
 }
 
-impl TreeCtx<'_> {
+impl<'a> TreeCtx<'a> {
+    /// Start writing to the screen of a tree. This panics if the screen has no grid: the screen of
+    /// a live tree comes from `screen_init`.
+    fn start(s: &'a mut screen) -> Self {
+        s.grid();
+        // SAFETY: all zero bytes are a valid context (`screen_write_init` sets it to zero bytes
+        // too).
+        let mut ctx: screen_write_ctx = unsafe { zeroed() };
+        // SAFETY: `ctx` is valid for writes, and `s` is a screen with a grid (checked above) that
+        // the context keeps borrowed until it is dropped, so nothing else changes or frees it.
+        unsafe { screen_write_start(&raw mut ctx, s) };
+        Self {
+            ctx,
+            screen: std::marker::PhantomData,
+        }
+    }
+
+    /// The screen that the context writes to.
+    fn screen(&self) -> &screen {
+        // SAFETY: `ctx.s` is the screen that the context borrows for `'a` (set by `start`).
+        unsafe { &*self.ctx.s }
+    }
+
+    /// The screen that the context writes to, to change.
+    fn screen_mut(&mut self) -> &mut screen {
+        // SAFETY: as for `screen`, and `&mut self` means that no other reference of it is live.
+        unsafe { &mut *self.ctx.s }
+    }
+
+    /// The width and the height of the screen.
+    fn size(&self) -> (u32, u32) {
+        (self.screen().grid().sx, self.screen().grid().sy)
+    }
+
     /// The column and the line of the cursor of the screen.
     pub fn cursor(&self) -> (u32, u32) {
-        // SAFETY: the context and its screen are valid while the tree draws.
-        unsafe { ((*(*self.ctx).s).cx, (*(*self.ctx).s).cy) }
+        (self.screen().cx, self.screen().cy)
     }
 
     /// Move the cursor to a column and a line of the screen.
     pub fn cursor_move(&mut self, x: i32, y: i32) {
-        // SAFETY: the context is valid while the tree draws.
-        unsafe { screen_write_cursormove(self.ctx, x, y, 0) };
+        // SAFETY: the context is one that `start` made, with a screen that has a grid.
+        unsafe { screen_write_cursormove(&raw mut self.ctx, x, y, 0) };
+    }
+
+    /// Clear the screen with a background colour.
+    fn clear_screen(&mut self, bg: u32) {
+        // SAFETY: as for `cursor_move`.
+        unsafe { screen_write_clearscreen(&raw mut self.ctx, bg) };
+    }
+
+    /// Clear from the cursor to the end of the line.
+    fn clear_end_of_line(&mut self, bg: u32) {
+        // SAFETY: as for `cursor_move`.
+        unsafe { screen_write_clearendofline(&raw mut self.ctx, bg) };
+    }
+
+    /// Clear `nx` cells from the cursor.
+    fn clear_characters(&mut self, nx: u32, bg: u32) {
+        // SAFETY: as for `cursor_move`.
+        unsafe { screen_write_clearcharacter(&raw mut self.ctx, nx, bg) };
+    }
+
+    /// Draw a box of `nx` by `ny` cells with the cursor at its corner.
+    fn draw_box(&mut self, nx: u32, ny: u32, gc: &grid_cell) {
+        // SAFETY: as for `cursor_move`.
+        unsafe {
+            screen_write_box(
+                &raw mut self.ctx,
+                nx,
+                ny,
+                box_lines::BOX_LINES_DEFAULT,
+                gc,
+                None,
+            );
+        }
+    }
+
+    /// Write text at the cursor with a cell.
+    fn puts(&mut self, gc: &grid_cell, text: &str) {
+        // SAFETY: as for `cursor_move`.
+        unsafe {
+            screen_write_puts!(&raw mut self.ctx, gc, "{}", text);
+        }
+    }
+
+    /// Draw a format that is expanded already, `available` cells wide, at the cursor, with a cell
+    /// as the base.
+    fn draw_format(&mut self, base: &grid_cell, available: u32, text: &[u8], default_colours: i32) {
+        // SAFETY: as for `cursor_move`.
+        unsafe {
+            format_draw(
+                &raw mut self.ctx,
+                base,
+                available,
+                text,
+                null_mut(),
+                default_colours,
+            );
+        }
     }
 
     /// Write text at the cursor with the default cell, and stop after `max` cells.
     pub fn put(&mut self, max: isize, text: &[u8]) {
-        // SAFETY: the context is valid while the tree draws.
+        // SAFETY: as for `cursor_move`.
         unsafe {
-            screen_write_nputs!(self.ctx, max, &raw const GRID_DEFAULT_CELL, "{}", _b(text));
+            screen_write_nputs!(
+                &raw mut self.ctx,
+                max,
+                &raw const GRID_DEFAULT_CELL,
+                "{}",
+                _b(text)
+            );
         }
     }
 
     /// Draw a format that is expanded already, `sx` cells wide, at the cursor.
     pub fn format_line(&mut self, sx: u32, text: &[u8]) {
-        // SAFETY: the context is valid while the tree draws.
-        unsafe { format_draw(self.ctx, &GRID_DEFAULT_CELL, sx, text, null_mut(), 0) };
+        self.draw_format(&GRID_DEFAULT_CELL, sx, text, 0);
     }
 
     /// Draw a preview of a pane, `nx` by `ny` cells, at the cursor.
@@ -116,17 +213,17 @@ impl TreeCtx<'_> {
         if wp.is_null() {
             return;
         }
-        // SAFETY: the context is valid while the tree draws, and the pane is in the table.
-        unsafe { screen_write_preview(self.ctx, &raw mut (*wp).base, nx, ny) };
+        // SAFETY: the context is as for `cursor_move`, and the pane is in the table.
+        unsafe { screen_write_preview(&raw mut self.ctx, &raw mut (*wp).base, nx, ny) };
     }
 
     /// Draw a line of `nx` cells to the right of the cursor, in the border style of a window.
     pub fn hline(&mut self, nx: u32, window: WindowId) {
         let gc = tree_border_cell(window);
-        // SAFETY: the context is valid while the tree draws.
+        // SAFETY: as for `cursor_move`.
         unsafe {
             screen_write_hline(
-                self.ctx,
+                &raw mut self.ctx,
                 nx,
                 0,
                 0,
@@ -139,8 +236,8 @@ impl TreeCtx<'_> {
     /// Draw a line of `ny` cells below the cursor, in the border style of a window.
     pub fn vline(&mut self, ny: u32, window: WindowId) {
         let gc = tree_border_cell(window);
-        // SAFETY: the context is valid while the tree draws.
-        unsafe { screen_write_vline(self.ctx, ny, 0, 0, &raw const gc) };
+        // SAFETY: as for `cursor_move`.
+        unsafe { screen_write_vline(&raw mut self.ctx, ny, 0, 0, &raw const gc) };
     }
 
     /// Copy `ny` lines of the status line of a client to the cursor, `nx` cells wide.
@@ -149,32 +246,40 @@ impl TreeCtx<'_> {
         if c.is_null() {
             return;
         }
-        // SAFETY: the context is valid while the tree draws, and the client is in the table.
-        unsafe { screen_write_fast_copy(self.ctx, &raw mut (*c).status.screen, 0, 0, nx, ny) };
+        // SAFETY: the context is as for `cursor_move`, and the client is in the table.
+        unsafe {
+            screen_write_fast_copy(&raw mut self.ctx, &raw mut (*c).status.screen, 0, 0, nx, ny);
+        }
     }
 
     /// The context for a mode that draws with raw pointers (adapter for those modes).
-    pub fn as_ptr(&self) -> *mut screen_write_ctx {
-        self.ctx
+    pub fn as_ptr(&mut self) -> *mut screen_write_ctx {
+        &raw mut self.ctx
     }
+}
+
+impl Drop for TreeCtx<'_> {
+    fn drop(&mut self) {
+        // SAFETY: as for `cursor_move`.
+        unsafe { screen_write_stop(&raw mut self.ctx) };
+    }
+}
+
+/// The cell with a style option of a window (the default cell if the window is gone).
+fn tree_style_cell(window: Option<WindowId>, name: *const u8) -> grid_cell {
+    let mut gc = GRID_DEFAULT_CELL;
+    let w = window.map_or(null_mut(), window_ptr_any);
+    if !w.is_null() {
+        // SAFETY: the window is in the table, so its pointer and its options are valid, and the
+        // name is a C string of the caller.
+        unsafe { style_apply(&raw mut gc, (*w).options_ptr(), name, null_mut()) };
+    }
+    gc
 }
 
 /// The cell with the style `tree-mode-border-style` of a window.
 fn tree_border_cell(window: WindowId) -> grid_cell {
-    let mut gc = GRID_DEFAULT_CELL;
-    let w = window_ptr_any(window);
-    if !w.is_null() {
-        // SAFETY: the window is in the table, so its pointer and its options are valid.
-        unsafe {
-            style_apply(
-                &raw mut gc,
-                (*w).options_ptr(),
-                c!("tree-mode-border-style"),
-                null_mut(),
-            );
-        }
-    }
-    gc
+    tree_style_cell(Some(window), c!("tree-mode-border-style"))
 }
 
 /// Set the name of the view of the tree of a mode (see `mode_tree_view_name`).
@@ -498,6 +603,8 @@ pub struct mode_tree_data {
     zoomed: i32,
 
     wp: *mut window_pane,
+    /// The pane of the tree (the ID of `wp`).
+    pane: PaneId,
     /// The data of a mode that has raw pointers (null for the others): `mode_tree_each_tagged`
     /// gives it to its function.
     modedata: *mut c_void,
@@ -645,13 +752,8 @@ const MODE_TREE_PREFIX_FORMAT: &str = concat!(
 );
 
 /// Expand the prefix of a line from the values of the line in the format tree.
-unsafe fn mode_tree_prefix(ft: *mut format_tree) -> String {
-    unsafe {
-        let expanded = format_expand(ft, MODE_TREE_PREFIX_FORMAT.as_bytes().as_ptr());
-        let prefix = cstr_to_str(expanded).into_owned();
-        free_(expanded);
-        prefix
-    }
+fn mode_tree_prefix(ft: &FormatTree) -> String {
+    String::from_utf8_lossy(&ft.expand(MODE_TREE_PREFIX_FORMAT.as_bytes())).into_owned()
 }
 
 static MODE_TREE_MENU_ITEMS: [menu_item; 4] = [
@@ -1045,6 +1147,7 @@ unsafe fn mode_tree_make(
         let mut mtd = Box::new(mode_tree_data {
             id: mode,
             wp,
+            pane: PaneId((*wp).id),
             modedata,
             menu,
             preview: match args_has_count(args, b'N') {
@@ -1375,328 +1478,270 @@ pub unsafe fn mode_tree_remove(mtd: *mut mode_tree_data, mti: mode_tree_item_id)
     unsafe { (*mtd).children.remove(mti) };
 }
 
-pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
-    unsafe {
-        let wp = mtd.wp;
-        let s = &raw mut mtd.screen;
-        let oo = (*(*wp).window).options_ptr();
-        let mut ctx: screen_write_ctx = zeroed();
+pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
+    if mtd.line_list.is_empty() {
+        return;
+    }
 
-        let mut gc0: grid_cell = zeroed();
-        let mut gc: grid_cell = zeroed();
-        let mut box_gc: grid_cell = zeroed();
+    let w = mtd.width;
+    let h = mtd.height;
+    if w == 0 || h == 0 {
+        return;
+    }
 
-        'done: {
-            if mtd.line_list.is_empty() {
-                return;
+    let window = pane_window_id(mtd.pane);
+    let mut gc0 = GRID_DEFAULT_CELL;
+    let mut gc = tree_style_cell(window, c!("tree-mode-selection-style"));
+    let box_gc = tree_style_cell(window, c!("tree-mode-border-style"));
+
+    let dfg = gc.fg;
+    let dfg0 = gc0.fg;
+
+    let mut ctx = TreeCtx::start(&mut mtd.screen);
+    ctx.clear_screen(8);
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, None, None, Some(mtd.pane));
+
+    'done: {
+        let items = &mtd.children;
+        let mut keylen: i32 = 0;
+        for line in &mtd.line_list {
+            let mti = items.get(line.item);
+            if mti.key == KEYC_NONE {
+                continue;
             }
-
-            let w = mtd.width;
-            let h = mtd.height;
-            if w == 0 || h == 0 {
-                return;
+            let len = mti.keystr.as_ref().map_or(0, |key| key.as_bytes().len());
+            if len as i32 + 3 > keylen {
+                keylen = len as i32 + 3;
             }
+        }
 
-            memcpy__(&raw mut gc0, &raw const GRID_DEFAULT_CELL);
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(&raw mut gc, oo, c!("tree-mode-selection-style"), null_mut());
-            memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(
-                &raw mut box_gc,
-                oo,
-                c!("tree-mode-border-style"),
-                null_mut(),
-            );
-
-            let dfg = gc.fg;
-            let dfg0 = gc0.fg;
-
-            screen_write_start(&raw mut ctx, s);
-            screen_write_clearscreen(&raw mut ctx, 8);
-            let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
-
-            let items = &mtd.children;
-            let mut keylen: i32 = 0;
-            for line in &mtd.line_list {
-                let mti = items.get(line.item);
-                if mti.key == KEYC_NONE {
-                    continue;
-                }
-                let len = mti.keystr.as_ref().map_or(0, |key| key.as_bytes().len());
-                if len as i32 + 3 > keylen {
-                    keylen = len as i32 + 3;
-                }
+        // Width in bytes (like strlen) of the longest aligned name at each depth.
+        let mut alignlen = vec![0usize; mtd.maxdepth as usize + 1];
+        for line in &mtd.line_list {
+            let len = items.get(line.item).name.as_bytes().len();
+            if items.get(line.item).align != 0
+                && let Some(max) = alignlen.get_mut(line.depth as usize)
+                && len > *max
+            {
+                *max = len;
             }
+        }
 
-            // Width in bytes (like strlen) of the longest aligned name at each depth.
-            let mut alignlen = vec![0usize; mtd.maxdepth as usize + 1];
-            for line in &mtd.line_list {
-                let len = items.get(line.item).name.as_bytes().len();
-                if items.get(line.item).align != 0
-                    && let Some(max) = alignlen.get_mut(line.depth as usize)
-                    && len > *max
-                {
-                    *max = len;
-                }
+        for i in 0..mtd.line_list.len() {
+            // line = &mtd.line_list[i] // but we don't want to borrow
+            if (i as u32) < mtd.offset {
+                continue;
             }
-
-            for i in 0..mtd.line_list.len() {
-                // line = &mtd.line_list[i] // but we don't want to borrow
-                if (i as u32) < mtd.offset {
-                    continue;
-                }
-                if i as u32 > (mtd.offset + h).wrapping_sub(1) {
-                    break;
-                }
-                let mti = items.get(mtd.line_list[i].item);
-
-                screen_write_cursormove(&raw mut ctx, 0, i as i32 - mtd.offset as i32, 0);
-
-                // The prefix (the key, the lines of the tree and the + or -) is a format with the
-                // values of the line; only the text of the program is expanded.
-                if let Some(keystr) = &mti.keystr {
-                    format_add!(ft, "mode_tree_key", "{}", keystr.to_string_lossy());
-                } else {
-                    format_add!(ft, "mode_tree_key", "");
-                }
-                format_add!(ft, "mode_tree_key_width", "{}", keylen);
-                format_add!(
-                    ft,
-                    "mode_tree_selected",
-                    "{}",
-                    (i as u32 == mtd.current) as i32
-                );
-                let depth = mtd.line_list[i].depth;
-                if depth == 0 {
-                    format_add!(ft, "mode_tree_repeat", "{}", 0);
-                    format_add!(ft, "mode_tree_branch", "0");
-                    format_add!(ft, "mode_tree_parent_last", "0");
-                } else {
-                    format_add!(ft, "mode_tree_repeat", "{}", depth - 1);
-                    format_add!(ft, "mode_tree_branch", "1");
-                    if let Some(parent) = mti.parent
-                        && mtd.line_list[items.get(parent).line as usize].last != 0
-                    {
-                        format_add!(ft, "mode_tree_parent_last", "1");
-                    } else {
-                        format_add!(ft, "mode_tree_parent_last", "0");
-                    }
-                }
-                if mti.children.is_empty() {
-                    format_add!(ft, "mode_tree_has_children", "0");
-                } else {
-                    format_add!(ft, "mode_tree_has_children", "1");
-                }
-                format_add!(ft, "mode_tree_last", "{}", mtd.line_list[i].last);
-                format_add!(ft, "mode_tree_expanded", "{}", mti.expanded as i32);
-                format_add!(ft, "mode_tree_flat", "{}", mtd.line_list[i].flat);
-                let prefix = mode_tree_prefix(ft);
-                let prefix_width = format_width(prefix.as_bytes()).min(w);
-
-                let tag = if mti.tagged != 0 { "*" } else { "" };
-                // Like "%*s": padded on the left for a positive align, on the right for a
-                // negative one.
-                let name_pad = match mti.align {
-                    0 => 0,
-                    _ => alignlen
-                        .get(mtd.line_list[i].depth as usize)
-                        .map_or(0, |len| len.saturating_sub(mti.name.as_bytes().len())),
-                };
-                let (pad_left, pad_right) = if mti.align < 0 {
-                    (0, name_pad)
-                } else {
-                    (name_pad, 0)
-                };
-                let separator = if mti.text.is_none() {
-                    ""
-                } else {
-                    "#[fg=themelightgrey]: #[default]"
-                };
-                let text = format!(
-                    "{}{}{}{tag}{separator}",
-                    " ".repeat(pad_left),
-                    mti.name.to_string_lossy(),
-                    " ".repeat(pad_right),
-                );
-                let left = w.saturating_sub(prefix_width);
-                let text_width = format_width(text.as_bytes()).min(left);
-                let width = prefix_width + text_width;
-
-                if mti.tagged != 0 {
-                    gc.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
-                    gc0.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
-                }
-
-                let row = i as i32 - mtd.offset as i32;
-                // The prefix is drawn with the default cell: its own styles reset to it. The
-                // selected line is drawn with the style of the mode and the default colours of
-                // that style, so that every style in the line gives way to it.
-                let (line_gc, prefix_gc, bg, default_colours) = if i as u32 != mtd.current {
-                    (&raw mut gc0, &raw const GRID_DEFAULT_CELL, 8, 0)
-                } else {
-                    (&raw mut gc, &raw const gc, gc.bg as u32, 1)
-                };
-                screen_write_clearendofline(&raw mut ctx, bg);
-                format_draw(
-                    &raw mut ctx,
-                    prefix_gc,
-                    prefix_width,
-                    prefix.as_bytes(),
-                    null_mut(),
-                    default_colours,
-                );
-                if left != 0 {
-                    screen_write_cursormove(&raw mut ctx, prefix_width as i32, row, 0);
-                    format_draw(
-                        &raw mut ctx,
-                        line_gc,
-                        left,
-                        text.as_bytes(),
-                        null_mut(),
-                        default_colours,
-                    );
-                    if let Some(item_text) = mti.text.as_ref().map(|text| text.to_string_lossy())
-                        && width < w
-                    {
-                        screen_write_cursormove(&raw mut ctx, width as i32, row, 0);
-                        format_draw(
-                            &raw mut ctx,
-                            line_gc,
-                            w - width,
-                            item_text.as_bytes(),
-                            null_mut(),
-                            default_colours,
-                        );
-                    }
-                }
-
-                if mti.tagged != 0 {
-                    gc.fg = dfg;
-                    gc0.fg = dfg0;
-                }
+            if i as u32 > (mtd.offset + h).wrapping_sub(1) {
+                break;
             }
-            format_free(ft);
+            let mti = items.get(mtd.line_list[i].item);
 
-            if mtd.preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
-                break 'done;
-            }
+            ctx.cursor_move(0, i as i32 - mtd.offset as i32);
 
-            let sy = screen_size_y(s);
-            if sy <= 4 || h < 2 || sy - h <= 4 || w <= 4 {
-                break 'done;
-            }
-
-            let line = &mtd.line_list[mtd.current as usize];
-            let mut mti = items.get(line.item);
-            if mti.draw_as_parent != 0 {
-                // C reads the parent of a root through a null pointer; a root draws itself.
-                mti = mti.parent.map_or(mti, |parent| items.get(parent));
-            }
-
-            screen_write_cursormove(&raw mut ctx, 0, h as i32, 0);
-            screen_write_box(
-                &raw mut ctx,
-                w,
-                sy - h,
-                box_lines::BOX_LINES_DEFAULT,
-                &raw const box_gc,
-                None,
-            );
-
-            let text = if mtd.sort_crit.order_seq.is_some() {
-                format_nul!(
-                    " {} (sort: {}{}){}",
-                    mti.name.to_string_lossy(),
-                    sort_order_to_string(mtd.sort_crit.order).unwrap_or_default(),
-                    if mtd.sort_crit.reversed {
-                        ", reversed"
-                    } else {
-                        ""
-                    },
-                    mtd.view_name
-                        .map_or_else(String::new, |name| format!(" (view: {name})")),
-                )
+            // The prefix (the key, the lines of the tree and the + or -) is a format with the
+            // values of the line; only the text of the program is expanded.
+            if let Some(keystr) = &mti.keystr {
+                ft.add("mode_tree_key", keystr.to_string_lossy());
             } else {
-                format_nul!(" {}", mti.name.to_string_lossy())
-            };
-            if w - 2 >= strlen(text) as u32 {
-                screen_write_cursormove(&raw mut ctx, 1, h as i32, 0);
-                screen_write_puts!(&raw mut ctx, &raw mut box_gc, "{}", _s(text));
-
-                let n = if mtd.no_matches != 0 {
-                    "no matches".len()
+                ft.add("mode_tree_key", "");
+            }
+            ft.add("mode_tree_key_width", keylen);
+            ft.add("mode_tree_selected", (i as u32 == mtd.current) as i32);
+            let depth = mtd.line_list[i].depth;
+            if depth == 0 {
+                ft.add("mode_tree_repeat", 0);
+                ft.add("mode_tree_branch", "0");
+                ft.add("mode_tree_parent_last", "0");
+            } else {
+                ft.add("mode_tree_repeat", depth - 1);
+                ft.add("mode_tree_branch", "1");
+                if let Some(parent) = mti.parent
+                    && mtd.line_list[items.get(parent).line as usize].last != 0
+                {
+                    ft.add("mode_tree_parent_last", "1");
                 } else {
-                    "active".len()
-                };
-
-                if mtd.filter.is_some() && w as usize - 2 >= strlen(text) + 10 + n + 2 {
-                    screen_write_puts!(&raw mut ctx, &raw mut box_gc, " (filter: ");
-                    if mtd.no_matches != 0 {
-                        screen_write_puts!(&raw mut ctx, &raw mut box_gc, "no matches");
-                    } else {
-                        screen_write_puts!(&raw mut ctx, &raw mut box_gc, "active");
-                    }
-                    screen_write_puts!(&raw mut ctx, &raw mut box_gc, ") ");
-                } else {
-                    screen_write_puts!(&raw mut ctx, &raw mut box_gc, " ");
+                    ft.add("mode_tree_parent_last", "0");
                 }
             }
-            free_(text);
+            if mti.children.is_empty() {
+                ft.add("mode_tree_has_children", "0");
+            } else {
+                ft.add("mode_tree_has_children", "1");
+            }
+            ft.add("mode_tree_last", mtd.line_list[i].last);
+            ft.add("mode_tree_expanded", mti.expanded as i32);
+            ft.add("mode_tree_flat", mtd.line_list[i].flat);
+            let prefix = mode_tree_prefix(&ft);
+            let prefix_width = format_width(prefix.as_bytes()).min(w);
 
-            let box_x = w - 4;
-            let box_y = sy - h - 2;
+            let tag = if mti.tagged != 0 { "*" } else { "" };
+            // Like "%*s": padded on the left for a positive align, on the right for a
+            // negative one.
+            let name_pad = match mti.align {
+                0 => 0,
+                _ => alignlen
+                    .get(mtd.line_list[i].depth as usize)
+                    .map_or(0, |len| len.saturating_sub(mti.name.as_bytes().len())),
+            };
+            let (pad_left, pad_right) = if mti.align < 0 {
+                (0, name_pad)
+            } else {
+                (name_pad, 0)
+            };
+            let separator = if mti.text.is_none() {
+                ""
+            } else {
+                "#[fg=themelightgrey]: #[default]"
+            };
+            let text = format!(
+                "{}{}{}{tag}{separator}",
+                " ".repeat(pad_left),
+                mti.name.to_string_lossy(),
+                " ".repeat(pad_right),
+            );
+            let left = w.saturating_sub(prefix_width);
+            let text_width = format_width(text.as_bytes()).min(left);
+            let width = prefix_width + text_width;
 
-            // The v key can turn the preview on for a mode that has no draw callback.
-            if box_x != 0 && box_y != 0 && mtd.ops.has_draw() {
-                screen_write_cursormove(&raw mut ctx, 2, h as i32 + 1, 0);
-                let ops = mtd.ops.clone();
-                let mut tree_ctx = TreeCtx {
-                    ctx: &raw mut ctx,
-                    ctx_life: std::marker::PhantomData,
-                };
-                ops.draw(mtd.id, mti.itemdata, &mut tree_ctx, box_x, box_y);
+            if mti.tagged != 0 {
+                gc.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
+                gc0.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
+            }
+
+            let row = i as i32 - mtd.offset as i32;
+            // The prefix is drawn with the default cell: its own styles reset to it. The
+            // selected line is drawn with the style of the mode and the default colours of
+            // that style, so that every style in the line gives way to it.
+            let (line_gc, prefix_gc, bg, default_colours) = if i as u32 != mtd.current {
+                (&gc0, &GRID_DEFAULT_CELL, 8, 0)
+            } else {
+                (&gc, &gc, gc.bg as u32, 1)
+            };
+            ctx.clear_end_of_line(bg);
+            ctx.draw_format(prefix_gc, prefix_width, prefix.as_bytes(), default_colours);
+            if left != 0 {
+                ctx.cursor_move(prefix_width as i32, row);
+                ctx.draw_format(line_gc, left, text.as_bytes(), default_colours);
+                if let Some(item_text) = mti.text.as_ref().map(|text| text.to_string_lossy())
+                    && width < w
+                {
+                    ctx.cursor_move(width as i32, row);
+                    ctx.draw_format(line_gc, w - width, item_text.as_bytes(), default_colours);
+                }
+            }
+
+            if mti.tagged != 0 {
+                gc.fg = dfg;
+                gc0.fg = dfg0;
             }
         }
-        // done:
-        if mtd.help {
-            mode_tree_draw_help(mtd, &raw mut ctx);
+
+        if mtd.preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
+            break 'done;
         }
-        if mtd.prompt.is_some() {
-            mode_tree_draw_prompt(mtd, &raw mut ctx);
+
+        let sy = ctx.size().1;
+        if sy <= 4 || h < 2 || sy - h <= 4 || w <= 4 {
+            break 'done;
+        }
+
+        let line = &mtd.line_list[mtd.current as usize];
+        let mut mti = items.get(line.item);
+        if mti.draw_as_parent != 0 {
+            // C reads the parent of a root through a null pointer; a root draws itself.
+            mti = mti.parent.map_or(mti, |parent| items.get(parent));
+        }
+
+        ctx.cursor_move(0, h as i32);
+        ctx.draw_box(w, sy - h, &box_gc);
+
+        let name = mti.name.to_string_lossy();
+        let text = if mtd.sort_crit.order_seq.is_some() {
+            format!(
+                " {} (sort: {}{}){}",
+                name,
+                sort_order_to_string(mtd.sort_crit.order).unwrap_or_default(),
+                if mtd.sort_crit.reversed {
+                    ", reversed"
+                } else {
+                    ""
+                },
+                mtd.view_name
+                    .map_or_else(String::new, |name| format!(" (view: {name})")),
+            )
         } else {
-            (*s).mode &= !mode_flag::MODE_CURSOR;
-            screen_write_cursormove(&raw mut ctx, 0, mtd.current as i32 - mtd.offset as i32, 0);
+            format!(" {name}")
+        };
+        if w - 2 >= text.len() as u32 {
+            ctx.cursor_move(1, h as i32);
+            ctx.puts(&box_gc, &text);
+
+            let n = if mtd.no_matches != 0 {
+                "no matches".len()
+            } else {
+                "active".len()
+            };
+
+            if mtd.filter.is_some() && w as usize - 2 >= text.len() + 10 + n + 2 {
+                ctx.puts(&box_gc, " (filter: ");
+                if mtd.no_matches != 0 {
+                    ctx.puts(&box_gc, "no matches");
+                } else {
+                    ctx.puts(&box_gc, "active");
+                }
+                ctx.puts(&box_gc, ") ");
+            } else {
+                ctx.puts(&box_gc, " ");
+            }
         }
-        screen_write_stop(&raw mut ctx);
+
+        let box_x = w - 4;
+        let box_y = sy - h - 2;
+
+        // The v key can turn the preview on for a mode that has no draw callback.
+        if box_x != 0 && box_y != 0 && mtd.ops.has_draw() {
+            ctx.cursor_move(2, h as i32 + 1);
+            let ops = mtd.ops.clone();
+            ops.draw(mtd.id, mti.itemdata, &mut ctx, box_x, box_y);
+        }
+    }
+    // done:
+    if mtd.help {
+        mode_tree_draw_help(&mtd.ops, mtd.pane, &mut ctx);
+    }
+    if let Some(prompt) = mtd.prompt {
+        mode_tree_draw_prompt(prompt, mtd.prompt_top, &mut mtd.prompt_cx, &mut ctx);
+    } else {
+        ctx.screen_mut().mode &= !mode_flag::MODE_CURSOR;
+        ctx.cursor_move(0, mtd.current as i32 - mtd.offset as i32);
     }
 }
 
 /// Draw the prompt over the last line of the mode (the first one when the status line is at the
 /// top).
-unsafe fn mode_tree_draw_prompt(mtd: &mut mode_tree_data, ctx: *mut screen_write_ctx) {
-    unsafe {
-        let s: *mut screen = &raw mut mtd.screen;
-        let (sx, sy) = (screen_size_x(s), screen_size_y(s));
+fn mode_tree_draw_prompt(prompt: PromptId, top: bool, cursor_x: &mut u32, ctx: &mut TreeCtx<'_>) {
+    let (sx, sy) = ctx.size();
 
-        if sx == 0 || sy == 0 {
-            return;
-        }
-        let py = if mtd.prompt_top { 0 } else { sy - 1 };
-
-        let mut pdd = prompt_draw_data {
-            ctx,
-            cursor_x: &raw mut mtd.prompt_cx,
-            area_x: 0,
-            area_width: sx,
-            prompt_line: py,
-        };
-
-        (*s).mode |= mode_flag::MODE_CURSOR;
-        if let Some(id) = mtd.prompt {
-            prompt_draw_id(id, &mut pdd);
-        }
-        screen_write_cursormove(ctx, mtd.prompt_cx as i32, py as i32, 0);
+    if sx == 0 || sy == 0 {
+        return;
     }
+    let py = if top { 0 } else { sy - 1 };
+
+    let mut pdd = prompt_draw_data {
+        ctx: ctx.as_ptr(),
+        cursor_x: &raw mut *cursor_x,
+        area_x: 0,
+        area_width: sx,
+        prompt_line: py,
+    };
+
+    ctx.screen_mut().mode |= mode_flag::MODE_CURSOR;
+    // SAFETY: the context is valid for the call, and `cursor_x` is the cursor of the tree, which
+    // the call changes through the pointer only.
+    unsafe { prompt_draw_id(prompt, &mut pdd) };
+    ctx.cursor_move(*cursor_x as i32, py as i32);
 }
 
 /// A mouse event for the prompt of the mode: only a click of the first button on the line of the
@@ -2152,82 +2197,59 @@ const MODE_TREE_HELP_END: [&str; 1] =
 const MODE_TREE_HELP_DEFAULT_WIDTH: u32 = 39;
 
 /// Draw one line of the help.
-unsafe fn mode_tree_draw_help_line(
-    ctx: *mut screen_write_ctx,
-    gc: *const grid_cell,
-    ft: *mut format_tree,
+fn mode_tree_draw_help_line(
+    ctx: &mut TreeCtx<'_>,
+    gc: &grid_cell,
+    ft: &FormatTree,
     line: &str,
     item: &str,
     x: u32,
     y: u32,
     w: u32,
 ) {
-    unsafe {
-        // The lines are text of the program and the item is a name of the program: only the
-        // option tree-mode-border-style (set by the user) is expanded.
-        let replaced = CString::new(line.replace("%1", item)).unwrap_or_default();
-        let expanded = format_expand(ft, replaced.as_ptr().cast());
-        screen_write_cursormove(ctx, x as i32, y as i32, 0);
-        screen_write_clearcharacter(ctx, w, (*gc).bg as u32);
-        screen_write_cursormove(ctx, x as i32, y as i32, 0);
-        format_draw(ctx, gc, w, cstr_to_str(expanded).as_bytes(), null_mut(), 0);
-        free_(expanded);
-    }
+    // The lines are text of the program and the item is a name of the program: only the
+    // option tree-mode-border-style (set by the user) is expanded.
+    let expanded = ft.expand(line.replace("%1", item).as_bytes());
+    ctx.cursor_move(x as i32, y as i32);
+    ctx.clear_characters(w, gc.bg as u32);
+    ctx.cursor_move(x as i32, y as i32);
+    ctx.draw_format(gc, w, String::from_utf8_lossy(&expanded).as_bytes(), 0);
 }
 
 /// Draw the help of the mode in a box in the middle of the screen of the mode.
-unsafe fn mode_tree_draw_help(mtd: &mut mode_tree_data, ctx: *mut screen_write_ctx) {
-    unsafe {
-        let s = &raw mut mtd.screen;
-        let (mut w, item, lines) = match mtd.ops.help() {
-            None => (MODE_TREE_HELP_DEFAULT_WIDTH, "item", &[][..]),
-            Some(help) => help,
-        };
-        w = w.max(MODE_TREE_HELP_DEFAULT_WIDTH);
-        let sx = screen_size_x(s);
-        let sy = screen_size_y(s);
-        let h = (MODE_TREE_HELP_START.len() + lines.len() + MODE_TREE_HELP_END.len()) as u32;
+fn mode_tree_draw_help(ops: &Rc<dyn ModeTreeOps>, pane: PaneId, ctx: &mut TreeCtx<'_>) {
+    let (mut w, item, lines) = match ops.help() {
+        None => (MODE_TREE_HELP_DEFAULT_WIDTH, "item", &[][..]),
+        Some(help) => help,
+    };
+    w = w.max(MODE_TREE_HELP_DEFAULT_WIDTH);
+    let (sx, sy) = ctx.size();
+    let h = (MODE_TREE_HELP_START.len() + lines.len() + MODE_TREE_HELP_END.len()) as u32;
 
-        let box_w = w + 2;
-        let box_h = h + 2;
-        if sx < box_w || sy < box_h {
-            return;
-        }
-        let mut x = (sx - box_w) / 2;
-        let mut y = (sy - box_h) / 2;
+    let box_w = w + 2;
+    let box_h = h + 2;
+    if sx < box_w || sy < box_h {
+        return;
+    }
+    let mut x = (sx - box_w) / 2;
+    let mut y = (sy - box_h) / 2;
 
-        let mut box_gc: grid_cell = zeroed();
-        memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
-        style_apply(
-            &raw mut box_gc,
-            (*(*mtd.wp).window).options_ptr(),
-            c!("tree-mode-border-style"),
-            null_mut(),
-        );
-        let mut gc: grid_cell = zeroed();
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), mtd.wp);
-        screen_write_cursormove(ctx, x as i32, y as i32, 0);
-        screen_write_box(
-            ctx,
-            box_w,
-            box_h,
-            box_lines::BOX_LINES_DEFAULT,
-            &box_gc,
-            None,
-        );
+    let box_gc = tree_style_cell(pane_window_id(pane), c!("tree-mode-border-style"));
+    let gc = GRID_DEFAULT_CELL;
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, None, None, Some(pane));
+    ctx.cursor_move(x as i32, y as i32);
+    ctx.draw_box(box_w, box_h, &box_gc);
 
+    y += 1;
+    x += 1;
+    for line in MODE_TREE_HELP_START
+        .iter()
+        .chain(lines)
+        .chain(&MODE_TREE_HELP_END)
+    {
+        mode_tree_draw_help_line(ctx, &gc, &ft, line, item, x, y, w);
         y += 1;
-        x += 1;
-        for line in MODE_TREE_HELP_START
-            .iter()
-            .chain(lines)
-            .chain(&MODE_TREE_HELP_END)
-        {
-            mode_tree_draw_help_line(ctx, &gc, ft, line, item, x, y, w);
-            y += 1;
-        }
-        format_free(ft);
     }
 }
 
