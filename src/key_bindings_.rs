@@ -1250,6 +1250,8 @@ mod tests {
         // SAFETY: the binding is in the table.
         assert_eq!(unsafe { (*first).key }, 97);
         let second = key_bindings_get(table, 98);
+        // SAFETY: the binding is in the table.
+        assert_eq!(unsafe { (*second).key }, 98);
         assert!(key_bindings_get(table, 100).is_null());
         assert!(key_binding_default_state(table, 97).is_some_and(|(has_default, _)| !has_default));
 
