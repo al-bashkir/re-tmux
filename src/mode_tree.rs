@@ -171,8 +171,10 @@ impl mode_tree_list {
 
 #[repr(C)]
 pub struct mode_tree_data {
-    dead: i32,
-    references: u32,
+    /// The ID of the mode that owns the tree: the key of the tree in the table `mode_trees`. The
+    /// tree is live until the mode frees it, and it stays in the table while a reference to it
+    /// remains.
+    id: ModeId,
     zoomed: i32,
 
     wp: *mut window_pane,
@@ -614,9 +616,9 @@ pub unsafe fn mode_tree_each_tagged(
         // A callback can kill the window of the mode itself: mode_tree_free then
         // frees the items and the line list. Hold a reference so that the data
         // stays readable, and stop when it is dead.
-        (*mtd).references += 1;
+        mode_tree_add_ref((*mtd).id);
         let mut i = 0;
-        while (*mtd).dead == 0 && i < (*mtd).line_list.len() {
+        while mode_tree_is_live((*mtd).id) && i < (*mtd).line_list.len() {
             let id = (&(*mtd).line_list)[i].item;
             i += 1;
             // A callback can build the tree again: an item that is gone has no data.
@@ -633,7 +635,7 @@ pub unsafe fn mode_tree_each_tagged(
                 );
             }
         }
-        if (*mtd).dead == 0 && !fired && current != 0 {
+        if mode_tree_is_live((*mtd).id) && !fired && current != 0 {
             let mti = (*mtd).line_item((*mtd).current as usize);
             cb.unwrap()(
                 NonNull::new((*mtd).modedata).unwrap(),
@@ -646,7 +648,11 @@ pub unsafe fn mode_tree_each_tagged(
     }
 }
 
+/// Make the tree of a mode (adapter for the modes that have raw pointers): the tree has one
+/// reference, and it is in the table until the last one goes. `mode` is the ID of the entry of the
+/// mode.
 pub unsafe fn mode_tree_start(
+    mode: ModeId,
     wp: *mut window_pane,
     args: *mut args,
     buildcb: mode_tree_build_cb,
@@ -664,7 +670,7 @@ pub unsafe fn mode_tree_start(
 ) -> *mut mode_tree_data {
     unsafe {
         let mut mtd = Box::new(mode_tree_data {
-            references: 1,
+            id: mode,
             wp,
             modedata,
             menu,
@@ -684,7 +690,6 @@ pub unsafe fn mode_tree_start(
             swapcb,
             sortcb,
             helpcb,
-            dead: 0,
             zoomed: 0,
             sort_crit: sort_criteria_from_args(args),
             view_name: None,
@@ -722,7 +727,8 @@ pub unsafe fn mode_tree_start(
         );
         (*(*s)).mode &= !mode_flag::MODE_CURSOR;
 
-        Box::leak(mtd)
+        // The table owns the tree. The pointer stays valid until the last reference goes.
+        with_state(|st| st.mode_trees.insert(mode, mtd, 1)).as_ptr()
     }
 }
 
@@ -828,13 +834,31 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
     }
 }
 
-pub unsafe fn mode_tree_remove_ref(mtd: *mut mode_tree_data) {
-    unsafe {
-        (*mtd).references -= 1;
-        if (*mtd).references == 0 {
-            free_(mtd);
-        }
+/// Is the tree in the table, and not freed by its mode?
+fn mode_tree_is_live(mode: ModeId) -> bool {
+    with_state(|st| st.mode_trees.find(mode)).is_some()
+}
+
+/// Add a reference to the tree of a mode (live or freed).
+fn mode_tree_add_ref(mode: ModeId) {
+    with_state(|st| st.mode_trees.add_ref(mode));
+}
+
+/// Remove a reference from the tree of a mode. The tree ends with the last one.
+fn mode_tree_remove_ref_id(mode: ModeId) {
+    if with_state(|st| st.mode_trees.remove_ref(mode)) == Some(0) {
+        // The tree drops here, outside the table.
+        drop(with_state(|st| st.mode_trees.remove(mode)));
     }
+}
+
+/// Remove a reference from a tree (adapter for the code that has the pointer of the tree).
+///
+/// # Safety
+/// `mtd` is a tree of the table (live or freed).
+pub unsafe fn mode_tree_remove_ref(mtd: *mut mode_tree_data) {
+    // SAFETY: the caller gives a valid tree.
+    mode_tree_remove_ref_id(unsafe { (*mtd).id });
 }
 
 pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
@@ -853,7 +877,7 @@ pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
         free_((*mtd).search);
         free_((*mtd).filter);
 
-        (*mtd).dead = 1;
+        with_state(|st| st.mode_trees.close((*mtd).id));
         mode_tree_remove_ref(mtd);
     }
 }
@@ -1333,7 +1357,7 @@ unsafe fn mode_tree_prompt_accept(item: *mut cmdq_item, data: *mut c_void) -> cm
         let c = cmdq_get_client(item);
         let mut key: key_code = 'y' as key_code;
 
-        if (*mtd).dead == 0 && (*mtd).prompt.is_some() && !c.is_null() {
+        if mode_tree_is_live((*mtd).id) && (*mtd).prompt.is_some() && !c.is_null() {
             mode_tree_key(mtd, c, &raw mut key, null_mut(), null_mut(), null_mut());
         }
 
@@ -1366,7 +1390,7 @@ pub unsafe fn mode_tree_set_prompt<T: 'static>(
 
         mode_tree_clear_prompt(mtd);
 
-        (*mtd).references += 1;
+        mode_tree_add_ref((*mtd).id);
         (*mtd).prompt_top = crate::options_::options_get_number_(oo, "status-position") == 0;
 
         let mut pd = prompt_create_data::new();
@@ -1389,7 +1413,7 @@ pub unsafe fn mode_tree_set_prompt<T: 'static>(
             && flags.intersects(prompt_flags::PROMPT_ACCEPT)
             && !c.is_null()
         {
-            (*mtd).references += 1;
+            mode_tree_add_ref((*mtd).id);
             cmdq_append(
                 c,
                 cmdq_get_callback!(mode_tree_prompt_accept, mtd.cast()).as_ptr(),
@@ -1547,7 +1571,7 @@ pub unsafe fn mode_tree_search_callback(
     unsafe {
         let mtd: *mut mode_tree_data = mtd.as_ptr();
 
-        if (*mtd).dead != 0 {
+        if !mode_tree_is_live((*mtd).id) {
             return prompt_result::PROMPT_CLOSE;
         }
 
@@ -1576,7 +1600,7 @@ pub unsafe fn mode_tree_filter_callback(
     unsafe {
         let mtd: *mut mode_tree_data = data.as_ptr();
 
-        if (*mtd).dead != 0 {
+        if !mode_tree_is_live((*mtd).id) {
             return prompt_result::PROMPT_CLOSE;
         }
 
@@ -1622,7 +1646,7 @@ pub unsafe fn mode_tree_menu_callback(
         let mtd: *mut mode_tree_data = (*mtm).data.cast();
 
         'out: {
-            if (*mtd).dead != 0
+            if !mode_tree_is_live((*mtd).id)
                 || (*(*mtm).c).flags.intersects(client_flag::DEAD)
                 || key == KEYC_NONE
             {
@@ -1784,7 +1808,7 @@ pub unsafe fn mode_tree_display_menu(
 
         let mtm = Box::leak(Box::new(mode_tree_menu { data: mtd, c, line })) as *mut mode_tree_menu;
         (*c).references += 1;
-        (*mtd).references += 1;
+        mode_tree_add_ref((*mtd).id);
 
         #[expect(
             clippy::manual_midpoint,
@@ -1843,7 +1867,7 @@ pub unsafe fn mode_tree_key(
         if let Some(prompt) = (*mtd).prompt {
             // A callback can end the mode and free it (the kill of its own window): hold a
             // reference, and leave when it is dead.
-            (*mtd).references += 1;
+            mode_tree_add_ref((*mtd).id);
             let mut redraw = false;
             let result = if KEYC_IS_MOUSE(*key) {
                 mode_tree_prompt_mouse(mtd, m, &mut redraw)
@@ -1857,7 +1881,7 @@ pub unsafe fn mode_tree_key(
             if alive && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
                 mode_tree_clear_prompt(mtd);
             }
-            let dead = (*mtd).dead != 0;
+            let dead = !mode_tree_is_live((*mtd).id);
             if !dead && (redraw || !alive) {
                 mode_tree_draw(&mut *mtd);
                 (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;

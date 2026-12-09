@@ -21,8 +21,8 @@ use crate::job_::job;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
-    client, cmd_find_state, cmdq_item, cmdq_list, key_table, prompt, session, session_group,
-    window, window_mode_entry, window_pane, winlink,
+    client, cmd_find_state, cmdq_item, cmdq_list, key_table, mode_tree_data, prompt, session,
+    session_group, window, window_mode_entry, window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -754,6 +754,10 @@ pub struct ServerState {
     /// shows). The entry stays in the table until `window_pane_reset_mode_id` or the free of the
     /// pane removes it.
     pub modes: Table<ModeId, window_mode_entry>,
+    /// The trees of the modes that list items (choose-tree and the like), by the ID of their mode.
+    /// A tree is closed (not live) when its mode frees it, and stays in the table until the last
+    /// reference to it goes (a menu, a prompt or a queued item that waits for it).
+    pub mode_trees: Table<ModeId, mode_tree_data>,
     /// The ID of the next mode. It is 64-bit, so it does not wrap in practice.
     pub next_mode: Cell<u64>,
     /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
@@ -833,6 +837,7 @@ impl ServerState {
             prompts: Table::new(),
             next_prompt: Cell::new(1),
             modes: Table::new(),
+            mode_trees: Table::new(),
             next_mode: Cell::new(0),
             next_winlink: Cell::new(0),
             next_layout_cell: Cell::new(0),

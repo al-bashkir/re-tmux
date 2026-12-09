@@ -1373,6 +1373,7 @@ unsafe fn window_tree_init(
         }
 
         (*data).data = mode_tree_start(
+            (*wme.as_ptr()).id,
             wp,
             args,
             Some(window_tree_build),
