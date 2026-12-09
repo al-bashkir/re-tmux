@@ -206,16 +206,6 @@ pub fn server_redraw_window_menu_id(w: WindowId) {
     );
 }
 
-/// Redraw the menu of the clients that show a window (adapter for the old callers that have a
-/// pointer).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-pub unsafe fn server_redraw_window_menu(w: *mut window) {
-    // SAFETY: the caller gives a valid window.
-    server_redraw_window_menu_id(unsafe { window_id_of(w) });
-}
-
 /// Redraw the pane borders of the clients that show a window.
 pub fn server_redraw_window_borders_id(w: WindowId) {
     server_set_flags_where(

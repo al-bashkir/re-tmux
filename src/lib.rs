@@ -1772,8 +1772,8 @@ struct window {
     /// Increased when the layout changes, so the redraw scenes cached by clients are rebuilt.
     redraw_scene_generation: u64,
 
-    /// The menu shown on the window, or null.
-    menu: *mut menu_data,
+    /// The menu shown on the window.
+    menu: Option<MenuId>,
     menu_last_px: u32,
     menu_last_py: u32,
 

@@ -333,6 +333,28 @@ impl OptionsSource {
         };
         NonNull::new(oo)
     }
+
+    /// The number of an option of these options (`options_get_number`), or none if the object is
+    /// not in its table.
+    pub(crate) fn number(self, name: &str) -> Option<i64> {
+        let oo = self.options()?;
+        // SAFETY: the options are those of an object that is in its table, or the global options,
+        // and nothing changes them during the read.
+        Some(options_get_number___(unsafe { oo.as_ref() }, name))
+    }
+
+    /// Set `gc` to the default cell with the style option `name` of these options on it
+    /// (`style_apply`), and give `true`. The style expands its formats with `ft`. It gives `false`
+    /// and leaves `gc` as it is if the object is not in its table.
+    pub(crate) fn style_apply(self, gc: &mut grid_cell, name: &CStr, ft: &mut FormatTree) -> bool {
+        let Some(oo) = self.options() else {
+            return false;
+        };
+        // SAFETY: the options are those of an object that is in its table, or the global options.
+        // `style_apply` reads them and the tree, and nothing else uses them during the call.
+        unsafe { style_apply(gc, oo.as_ptr(), name.as_ptr().cast(), ft.as_ptr()) };
+        true
+    }
 }
 
 /// The text of an option as a format shows it: the key is the key of an array item or none. The

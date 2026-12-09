@@ -21,8 +21,8 @@ use crate::job_::job;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
-    client, cmd_find_state, cmdq_item, cmdq_list, key_table, mode_tree_data, prompt, session,
-    session_group, window, window_mode_entry, window_pane, winlink,
+    client, cmd_find_state, cmdq_item, cmdq_list, key_table, menu_data, mode_tree_data, prompt,
+    session, session_group, window, window_mode_entry, window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -91,6 +91,11 @@ pub struct PromptId(pub std::num::NonZeroU64);
 /// that is gone has no entry, so its ID finds nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModeId(pub u64);
+
+/// Internal ID of the menu of a window, from a counter that never repeats (never shown to a
+/// user). A menu that is gone has no entry, so its ID finds nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MenuId(pub u64);
 
 /// An ID that fits in the bits of a pointer, for the argument of a libevent callback (see
 /// `id_bits`).
@@ -765,6 +770,11 @@ pub struct ServerState {
     pub mode_trees: Table<ModeId, mode_tree_data>,
     /// The ID of the next mode. It is 64-bit, so it does not wrap in practice.
     pub next_mode: Cell<u64>,
+    /// The menus that windows show. A window holds the ID of its menu; the menu stays in the table
+    /// until `menu_close` or `menu_destroy` removes it.
+    pub menus: Table<MenuId, menu_data>,
+    /// The ID of the next menu. It is 64-bit, so it does not wrap in practice.
+    pub next_menu: Cell<u64>,
     /// The ID of the next winlink. It is 64-bit, so it does not wrap in practice.
     pub next_winlink: Cell<u64>,
     /// The ID of the next layout cell. It is 64-bit, so it does not wrap in practice.
@@ -845,6 +855,8 @@ impl ServerState {
             modes: Table::new(),
             mode_trees: Table::new(),
             next_mode: Cell::new(0),
+            menus: Table::new(),
+            next_menu: Cell::new(0),
             next_winlink: Cell::new(0),
             next_layout_cell: Cell::new(0),
             next_session: Cell::new(0),
@@ -1092,6 +1104,15 @@ pub fn take_next_mode_id() -> ModeId {
         let id = st.next_mode.get();
         st.next_mode.set(id + 1);
         ModeId(id)
+    })
+}
+
+/// Take the ID of a new menu. Each call gives the next ID, and an ID is never used twice.
+pub fn take_next_menu_id() -> MenuId {
+    with_state(|st| {
+        let id = st.next_menu.get();
+        st.next_menu.set(id + 1);
+        MenuId(id)
     })
 }
 

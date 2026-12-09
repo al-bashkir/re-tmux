@@ -749,7 +749,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             new_xpixel: 0,
             new_ypixel: 0,
             redraw_scene_generation: 0,
-            menu: null_mut(),
+            menu: None,
             menu_last_px: 0,
             menu_last_py: 0,
             last_new_pane_x: 0,
@@ -816,7 +816,7 @@ unsafe fn window_destroy(w: *mut window) {
         }
         (*w).old_layout = None;
 
-        menu_destroy(w);
+        menu_destroy(wid);
         window_destroy_panes(w);
 
         (*w).name_event.del();
@@ -1137,13 +1137,10 @@ pub fn window_resize_id(id: WindowId, sx: u32, sy: u32, mut xpixel: i32, mut ypi
             win.menu
         })
     })
-    .unwrap_or(null_mut());
+    .flatten();
     let w = window_ptr_any(id);
-    if !menu.is_null() {
-        // SAFETY: the table gave the pointer of the window and of its menu, and the scope is over.
-        unsafe {
-            menu_resize(menu, w);
-        }
+    if let Some(menu) = menu {
+        menu_resize(menu, id);
         server_redraw_window_id(id);
     }
     with_state(|st| {
@@ -1402,7 +1399,7 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                         && (*c).flags.intersects(client_flag::FOCUSED)
                         && (*(*(*c).session).curw).window == (*wp).window
                         && (*c).overlay_draw.is_none()
-                        && (*(*wp).window).menu.is_null()
+                        && (*(*wp).window).menu.is_none()
                     {
                         focused = true;
                         break;

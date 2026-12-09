@@ -594,17 +594,14 @@ fn find_border_lines(s: SessionId, option: &str, value: &[u8]) -> Result<i32, St
 
 fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
-    let mut target = cmdq_get_target_id(item);
+    let target = cmdq_get_target_id(item);
     let event = cmdq_get_event_id(item);
     let Some(tc) = cmdq_get_target_client_id(item) else {
         return cmd_retval::CMD_RETURN_ERROR;
     };
-    let tc_ptr = client_ptr_any(tc);
-    let item_ptr = cmdq_item_ptr(item);
-
-    let style = flag_c_ptr(args, b's');
-    let border_style = flag_c_ptr(args, b'S');
-    let selected_style = flag_c_ptr(args, b'H');
+    let style = args.flag_values(b's').last().and_then(args_value::as_bytes);
+    let border_style = args.flag_values(b'S').last().and_then(args_value::as_bytes);
+    let selected_style = args.flag_values(b'H').last().and_then(args_value::as_bytes);
     let mut lines = box_lines::BOX_LINES_DEFAULT;
     let mut flags = menu_flags::empty();
     let mut starting_choice: i32 = 0;
@@ -686,32 +683,21 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if !event.is_some_and(|event| event.m.valid) && !args.has(b'M') {
         flags |= menu_flags::MENU_NOMOUSE;
     }
-    // SAFETY: the pointers are the ones of the item, the client and the target that the tables
-    // hold, the strings are owned by the arguments, and the menu is the one made above; on
-    // failure this function frees it, on success the display owns it.
-    unsafe {
-        let menu = Box::into_raw(Box::new(menu));
-        if menu_display(
-            menu,
-            flags,
-            starting_choice,
-            item_ptr,
-            px,
-            py,
-            tc_ptr,
-            lines,
-            style,
-            selected_style,
-            border_style,
-            &raw mut target,
-            None,
-            null_mut(),
-        ) != 0
-        {
-            menu_free(menu);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-    }
+    menu_open(
+        menu,
+        flags,
+        starting_choice,
+        Some(item),
+        px,
+        py,
+        tc,
+        lines,
+        style,
+        selected_style,
+        border_style,
+        Some(&target),
+        None,
+    );
     cmd_retval::CMD_RETURN_NORMAL
 }
 

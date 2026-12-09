@@ -997,21 +997,6 @@ pub unsafe fn cmd_find_from_winlink(
     unsafe { *fs = cmd_find_state::from_winlink(winlink_id_of(wl), flags) };
 }
 
-pub unsafe fn cmd_find_from_window(
-    fs: *mut cmd_find_state,
-    w: *mut window,
-    flags: cmd_find_flags,
-) -> i32 {
-    // SAFETY: the caller gives a valid state and window.
-    unsafe {
-        cmd_find_store(
-            fs,
-            cmd_find_state::from_window(window_id_of(w), flags),
-            flags,
-        )
-    }
-}
-
 pub unsafe fn cmd_find_from_winlink_pane(
     fs: *mut cmd_find_state,
     wl: *mut winlink,

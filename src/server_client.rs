@@ -1907,7 +1907,7 @@ unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bo
     unsafe {
         let c_ptr = &raw mut *c;
         let w = (*(*c.session).curw).window;
-        let Some(menu) = NonNull::new((*w).menu) else {
+        let Some(menu) = (*w).menu else {
             return false;
         };
 
@@ -1923,8 +1923,8 @@ unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bo
 
         // The key may destroy the window (C closes the menu of the freed window then).
         let id = (*w).id;
-        if menu_key(c_ptr, menu.as_ptr(), &raw mut new_event) == 1 && window_find_by_id(id) == w {
-            menu_close(w);
+        if menu_key(client_id_of(c_ptr), menu, &new_event) && window_find_by_id(id) == w {
+            menu_close(WindowId(id));
         }
         true
     }
@@ -2445,9 +2445,11 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             if let Some(overlay_mode) = (*c).overlay_mode {
                 s = overlay_mode(c, (*c).overlay_data, &raw mut cx, &raw mut cy);
             }
-        } else if !(*w).menu.is_null() {
-            menu_get_cursor((*w).menu, &raw mut cx, &raw mut cy);
-            s = &raw mut (*(*w).menu).s;
+        } else if let Some(menu) = (*w).menu {
+            if let Some(cursor) = menu_get_cursor(menu) {
+                (cx, cy) = cursor;
+            }
+            s = menu_screen(menu);
         } else if !wp.is_null() && (*c).prompt.is_null() {
             s = (*wp).screen;
         } else {
@@ -2469,7 +2471,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             prompt = true;
             (cx, cy) = status_prompt_cursor(client_id_of(c));
         } else if !wp.is_null() && (*c).overlay_draw.is_none() {
-            if !(*w).menu.is_null() {
+            if (*w).menu.is_some() {
                 tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
                 if cx < ox || cx >= ox.wrapping_add(sx) || cy < oy || cy >= oy.wrapping_add(sy) {
                     mode &= !mode_flag::MODE_CURSOR;
@@ -2546,7 +2548,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         // For focus-follows-mouse, we need all-motion mode to receive
         // movement events.
         if options_get_number_(oo, "mouse") != 0 {
-            if (*c).overlay_draw.is_none() && (*w).menu.is_null() {
+            if (*c).overlay_draw.is_none() && (*w).menu.is_none() {
                 mode &= !ALL_MOUSE_MODES;
                 for loop_ in window_panes(w).map(NonNull::as_ptr) {
                     if (*(*loop_).screen)

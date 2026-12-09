@@ -177,11 +177,7 @@ enum redraw_span_data {
         flags: i32,
     },
     /// The menu of the window, at the position px,py of the menu.
-    Menu {
-        md: *mut menu_data,
-        px: u32,
-        py: u32,
-    },
+    Menu { md: MenuId, px: u32, py: u32 },
 }
 
 impl redraw_span_data {
@@ -913,19 +909,17 @@ unsafe fn redraw_mark_two_pane_colours(bctx: &mut redraw_build_ctx) {
 /// Mark the window menu above all panes.
 unsafe fn redraw_mark_menu(bctx: &mut redraw_build_ctx) {
     unsafe {
-        let md = (*bctx.w).menu;
-        if md.is_null() {
+        let Some(md) = (*bctx.w).menu else {
             return;
-        }
-
-        let sx = (*(*md).menu).width + 4;
-        let sy = (*(*md).menu).items.len() as u32 + 2;
+        };
+        let Some((mx, my, sx, sy)) = menu_rect(md) else {
+            return;
+        };
         for py in 0..sy {
             for px in 0..sx {
-                if let Some(cell) = bctx.get_window_cell(
-                    i64::from((*md).px) + i64::from(px),
-                    i64::from((*md).py) + i64::from(py),
-                ) {
+                if let Some(cell) = bctx
+                    .get_window_cell(i64::from(mx) + i64::from(px), i64::from(my) + i64::from(py))
+                {
                     *cell = redraw_span_data::Menu { md, px, py };
                 }
             }
@@ -1466,7 +1460,10 @@ unsafe fn redraw_draw_menu_span(
             return;
         };
         let tty = &raw mut (*dctx.c).tty;
-        let s = &raw mut (*md).s;
+        let s = menu_screen(md);
+        if s.is_null() {
+            return;
+        }
 
         let px = px.wrapping_add(x.wrapping_sub(span.x));
         tty_draw_line(tty, s, px, py, n, x, y, null());
@@ -1797,7 +1794,7 @@ unsafe fn redraw_draw_scene(
         let mut dctx = redraw_set_draw_context(c, scene);
         let menu = (*scene.w).menu;
 
-        if !menu.is_null() {
+        if let Some(menu) = menu {
             menu_update(menu);
         }
 
@@ -1873,7 +1870,7 @@ unsafe fn redraw_draw_scene(
                 }
             }
         }
-        if !menu.is_null() && flags & REDRAW_MENU != 0 {
+        if menu.is_some() && flags & REDRAW_MENU != 0 {
             redraw_draw_lines(&mut dctx, REDRAW_MENU);
         }
 
@@ -1993,7 +1990,7 @@ pub unsafe fn redraw_screen(c: *mut client) {
                 flags |= REDRAW_OVERLAY;
             }
             if (*c).flags.intersects(client_flag::REDRAWMENU)
-                || !(*(*(*(*c).session).curw).window).menu.is_null()
+                || (*(*(*(*c).session).curw).window).menu.is_some()
             {
                 flags |= REDRAW_MENU;
             }
@@ -2008,7 +2005,7 @@ pub unsafe fn redraw_screen(c: *mut client) {
 pub unsafe fn redraw_pane(c: *mut client, wp: *mut window_pane) {
     unsafe {
         redraw_draw(c, wp, REDRAW_PANE | REDRAW_PANE_SCROLLBAR);
-        if !(*(*(*(*c).session).curw).window).menu.is_null() {
+        if (*(*(*(*c).session).curw).window).menu.is_some() {
             redraw_draw(c, null_mut(), REDRAW_MENU);
         }
     }
@@ -2175,7 +2172,7 @@ mod tests {
         );
         assert_eq!(
             Menu {
-                md: null_mut(),
+                md: MenuId(0),
                 px: 0,
                 py: 0
             }
@@ -2187,7 +2184,7 @@ mod tests {
     #[test]
     fn menu_cells_join_along_a_line_of_one_menu() {
         use redraw_span_data::Menu;
-        let (a, b) = (NonNull::<menu_data>::dangling().as_ptr(), null_mut());
+        let (a, b) = (MenuId(1), MenuId(0));
         let cell = |md, px, py| Menu { md, px, py };
 
         assert!(redraw_compare_data(&cell(a, 0, 1), &cell(a, 1, 1)));
