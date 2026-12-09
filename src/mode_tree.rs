@@ -2092,7 +2092,7 @@ fn mode_tree_draw_help_line(
     ctx.cursor_move(x as i32, y as i32);
     ctx.clear_characters(w, gc.bg as u32);
     ctx.cursor_move(x as i32, y as i32);
-    ctx.draw_format(gc, w, String::from_utf8_lossy(&expanded).as_bytes(), 0);
+    ctx.draw_format(gc, w, &expanded, 0);
 }
 
 /// Draw the help of the mode in a box in the middle of the screen of the mode.
