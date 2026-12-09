@@ -11,100 +11,94 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use crate::format_ptr::OptionsSource;
 use crate::options_::options_get_string_;
 use crate::*;
 
-/// Set a window fill cell: expand the fill-character format for an inside or an outside cell and
-/// take the first cell of the result, if it is one cell wide.
-unsafe fn window_set_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell) {
-    unsafe {
-        let mut s = MaybeUninit::<screen>::uninit();
-        let mut ctx = MaybeUninit::<screen_write_ctx>::uninit();
+/// The window fill cell for an inside or an outside cell: expand the fill-character format and
+/// take the first cell of the result, if it is one cell wide. None if the window is gone.
+fn window_fill_cell(w: WindowId, inside: bool) -> Option<grid_cell> {
+    let mut gc = GRID_DEFAULT_CELL;
+    gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+    utf8_set(&mut gc.data, CELL_BORDERS[cell_type::CELL_NONE as usize]);
 
-        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        (*gc).attr |= grid_attr::GRID_ATTR_CHARSET;
-        utf8_set(&mut (*gc).data, CELL_BORDERS[cell_type::CELL_NONE as usize]);
+    let (id, active) = with_state(|st| st.windows.with_any(w, |win| (win.id, win.active_id)))?;
+    let mut ft = FormatTree::new(
+        None,
+        None,
+        (FORMAT_WINDOW | id) as i32,
+        format_flags::FORMAT_NOJOBS,
+    );
+    ft.defaults(None, None, None, active);
+    ft.add("is_inside", i32::from(inside));
+    ft.add("is_outside", i32::from(!inside));
 
-        let ft = format_create(
-            null_mut(),
-            null_mut(),
-            (FORMAT_WINDOW | (*w).id) as i32,
-            format_flags::FORMAT_NOJOBS,
-        );
-        format_defaults(ft, null_mut(), None, None, NonNull::new((*w).active));
-        format_add!(ft, "is_inside", "{}", inside as i32);
-        format_add!(ft, "is_outside", "{}", !inside as i32);
+    let value = OptionsSource::Window(w).string("fill-character")?;
+    let expanded = ft.expand(&value);
+    drop(ft);
 
-        let value = options_get_string_((*w).options_ptr(), "fill-character");
-        let expanded = format_expand(ft, value);
-        format_free(ft);
-
-        screen_init(s.as_mut_ptr(), 1, 1, 0);
-        screen_write_start(ctx.as_mut_ptr(), s.as_mut_ptr());
-        format_draw(
-            ctx.as_mut_ptr(),
-            &raw const GRID_DEFAULT_CELL,
-            1,
-            cstr_to_str(expanded).as_bytes(),
-            null_mut(),
-            0,
-        );
-        screen_write_stop(ctx.as_mut_ptr());
-        free_(expanded);
-
-        let new_gc = grid_view_get_cell(&*screen_grid(s.as_ptr()), 0, 0);
-        if new_gc.data.width == 1 {
-            memcpy__(gc, &raw const new_gc);
-        }
-        screen_free(&mut *s.as_mut_ptr());
+    let mut s = screen_new(1, 1, 0);
+    // The text is the one that the screen took before, a string: a byte that is not UTF-8 is not
+    // kept.
+    ScreenWriter::start(&mut s).draw_format(
+        &GRID_DEFAULT_CELL,
+        1,
+        String::from_utf8_lossy(&expanded).as_bytes(),
+        0,
+    );
+    let new_gc = grid_view_get_cell(s.grid(), 0, 0);
+    if new_gc.data.width == 1 {
+        gc = new_gc;
     }
+    screen_free(&mut s);
+    Some(gc)
 }
 
 /// Set the window fill cells of a window by ID (nothing if the window is gone).
 pub fn window_set_fill_cells_id(w: WindowId) {
-    let wp = window_ptr(w);
-    if wp.is_null() {
+    let Some(inside) = window_fill_cell(w, true) else {
         return;
-    }
-    // SAFETY: the table gave the pointer of a live window just now, and nothing removes it while
-    // this call runs.
-    unsafe { window_set_fill_cells(wp) };
-}
-
-/// Set the window fill cells.
-pub unsafe fn window_set_fill_cells(w: *mut window) {
-    unsafe {
-        window_set_fill_cell(w, true, &raw mut (*w).inside_cell);
-        window_set_fill_cell(w, false, &raw mut (*w).outside_cell);
-    }
+    };
+    let Some(outside) = window_fill_cell(w, false) else {
+        return;
+    };
+    with_state(|st| {
+        st.windows.with_mut(w, |win| {
+            win.inside_cell = inside;
+            win.outside_cell = outside;
+        })
+    });
 }
 
 /// Merge a window fill cell over an existing style.
-unsafe fn window_copy_fill_cell(gc: *mut grid_cell, fill: *const grid_cell) {
-    unsafe {
-        utf8_copy(&mut (*gc).data, &(*fill).data);
-        (*gc).attr |= (*fill).attr;
-        (*gc).flags |= (*fill).flags;
-        if (*fill).fg != 8 {
-            (*gc).fg = (*fill).fg;
-        }
-        if (*fill).bg != 8 {
-            (*gc).bg = (*fill).bg;
-        }
-        if (*fill).us != 8 {
-            (*gc).us = (*fill).us;
-        }
+fn window_copy_fill_cell(gc: &mut grid_cell, fill: &grid_cell) {
+    utf8_copy(&mut gc.data, &fill.data);
+    gc.attr |= fill.attr;
+    gc.flags |= fill.flags;
+    if fill.fg != 8 {
+        gc.fg = fill.fg;
+    }
+    if fill.bg != 8 {
+        gc.bg = fill.bg;
+    }
+    if fill.us != 8 {
+        gc.us = fill.us;
     }
 }
 
-/// Get the window fill cell.
-pub unsafe fn window_get_fill_cell(w: *mut window, inside: bool, gc: *mut grid_cell) {
-    unsafe {
-        if inside {
-            window_copy_fill_cell(gc, &raw const (*w).inside_cell);
-        } else {
-            window_copy_fill_cell(gc, &raw const (*w).outside_cell);
-        }
+/// Get the window fill cell (nothing happens if the window is gone).
+pub fn window_get_fill_cell(w: WindowId, inside: bool, gc: &mut grid_cell) {
+    let fill = with_state(|st| {
+        st.windows.with_any(w, |win| {
+            if inside {
+                win.inside_cell
+            } else {
+                win.outside_cell
+            }
+        })
+    });
+    if let Some(fill) = fill {
+        window_copy_fill_cell(gc, &fill);
     }
 }
 

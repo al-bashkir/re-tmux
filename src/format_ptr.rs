@@ -343,6 +343,15 @@ impl OptionsSource {
         Some(options_get_number___(unsafe { oo.as_ref() }, name))
     }
 
+    /// The bytes of a string option of these options (`options_get_string`), or none if the
+    /// object is not in its table.
+    pub(crate) fn string(self, name: &str) -> Option<Vec<u8>> {
+        let oo = self.options()?;
+        // SAFETY: the options are those of an object that is in its table, or the global options,
+        // and nothing changes them during the read.
+        Some(unsafe { oo.as_ref() }.string(name).to_vec())
+    }
+
     /// Set `gc` to the default cell with the style option `name` of these options on it
     /// (`style_apply`), and give `true`. The style expands its formats with `ft`. It gives `false`
     /// and leaves `gc` as it is if the object is not in its table.

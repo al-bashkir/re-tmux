@@ -1294,8 +1294,10 @@ unsafe fn redraw_draw_border_span(
         if wp.is_null() {
             let mut pane_lines = redraw_get_default_border_style(dctx, &raw mut gc);
             match span.data {
-                redraw_span_data::Outside => window_get_fill_cell(w, false, &raw mut gc),
-                redraw_span_data::Empty => window_get_fill_cell(w, true, &raw mut gc),
+                redraw_span_data::Outside => {
+                    window_get_fill_cell(window_id_of(w), false, &mut gc);
+                }
+                redraw_span_data::Empty => window_get_fill_cell(window_id_of(w), true, &mut gc),
                 _ => {
                     if !matches!(span.data, redraw_span_data::Border(_)) {
                         pane_lines = pane_lines::PANE_LINES_SINGLE;
@@ -2034,6 +2036,15 @@ pub unsafe fn window_visible_ranges(
         return window_visible_start(size, px, py, width, r);
     }
     window_visible_ranges_id(id, px, py, width, r)
+}
+
+/// Set the window fill cells (adapter for the callers that have the pointer of the window).
+///
+/// # Safety
+/// `w` points to a live or closed window.
+pub unsafe fn window_set_fill_cells(w: *mut window) {
+    // SAFETY: the caller gives a valid window.
+    window_set_fill_cells_id(unsafe { window_id_of(w) });
 }
 
 /// Draw a single pane.
