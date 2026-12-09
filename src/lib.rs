@@ -2841,7 +2841,6 @@ struct client {
     last_activity_time: timeval,
 
     environ: *mut Environ,
-    jobs: *mut format_job_tree,
 
     title: *mut u8,
     path: *mut u8,

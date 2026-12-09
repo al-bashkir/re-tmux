@@ -668,6 +668,24 @@ pub fn job_output_id(id: JobId) -> Vec<u8> {
     }
 }
 
+/// Take the first line that the job has written and nobody read yet (`evbuffer_readline`: any run
+/// of CR and LF ends a line), without its end, up to its first NUL byte as a C string. It gives
+/// nothing if no line is complete, or if the job is gone.
+pub fn job_readline_id(id: JobId) -> Option<Vec<u8>> {
+    let event = with_state(|s| s.jobs.with(id, |job| job.event))?;
+    if event.is_null() {
+        return None;
+    }
+    // SAFETY: `event` is the buffered event of a job that is in the table, so it is alive, and its
+    // input is an evbuffer. The line is a new C string: it is copied, then freed with `free`.
+    unsafe {
+        let line = NonNull::new(evbuffer_readline((*event).input))?;
+        let bytes = CStr::from_ptr(line.as_ptr().cast()).to_bytes().to_vec();
+        free(line.as_ptr().cast());
+        Some(bytes)
+    }
+}
+
 // The adapters for the code that holds a pointer to a job.
 
 struct RawJobHandler {

@@ -15,11 +15,12 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::rc::Rc;
 
 use crate::client_fields::{self, ClientText};
 use crate::libc::{
     FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, getuid, host_name,
-    ispunct, local_time, memcpy, strcmp, strftime_bytes, strtod_prefix, tm, user_name,
+    ispunct, local_time, strftime_bytes, strtod_prefix, tm, user_name,
 };
 use crate::options_::*;
 use crate::*;
@@ -63,42 +64,45 @@ impl FormatCb {
     }
 }
 
-// Entry in format job tree.
-#[repr(C)]
+/// The key of a job in `ServerState.format_jobs`: the client of the tree (none for the jobs of a
+/// tree that has no client), the tag of the tree, and the command as it is in the format. The
+/// order of the key is that of the tidy (the tree of no client, then the trees of the clients in
+/// the order they arrived), and inside a tree that of `strcmp` on the command (bytes) after the tag.
+pub type FormatJobKey = (Option<ClientId>, u32, Vec<u8>);
+
+/// Entry of a job of a format (`#()`): the last result, and the process that makes the next one.
+#[derive(Default)]
 pub struct format_job {
-    pub client: *mut client,
-    pub tag: u32,
-    pub cmd: *mut u8,
-    pub expanded: *mut u8,
+    /// The command after it was expanded, the last time that a job started for it.
+    pub expanded: Option<Vec<u8>>,
 
     pub last: time_t,
-    pub out: *mut u8,
-    pub updated: i32,
+    pub out: Option<Vec<u8>>,
+    pub updated: bool,
 
-    pub job: *mut job,
-    pub status: i32,
-
-    pub entry: rb_entry<format_job>,
+    pub job: Option<JobId>,
+    /// The status line of the client has to be drawn again when the job gives output.
+    pub status: bool,
 }
 
-pub type format_job_tree = rb_head<format_job>;
+/// What a job of a format does with the output of its process: it keeps the key of its entry.
+struct FormatJobHandler {
+    key: FormatJobKey,
+}
 
-pub static mut FORMAT_JOBS: format_job_tree = rb_initializer();
-RB_GENERATE!(
-    format_job_tree,
-    format_job,
-    entry,
-    discr_entry,
-    format_job_cmp
-);
-
-// Format job tree comparison function.
-pub fn format_job_cmp(fj1: &format_job, fj2: &format_job) -> cmp::Ordering {
-    unsafe {
-        fj1.tag
-            .cmp(&fj2.tag)
-            .then_with(|| i32_to_ordering(strcmp(fj1.cmd, fj2.cmd)))
+impl JobHandler for FormatJobHandler {
+    fn update(&self, job: JobId) {
+        format_job_update(&self.key, job);
     }
+
+    fn complete(&self, job: JobId) {
+        format_job_complete(&self.key, job);
+    }
+}
+
+/// Run `f` on the jobs of the formats. `f` calls no server code.
+fn with_format_jobs<R>(f: impl FnOnce(&mut BTreeMap<FormatJobKey, format_job>) -> R) -> R {
+    with_state(|st| f(&mut st.format_jobs.borrow_mut()))
 }
 
 bitflags::bitflags! {
@@ -462,218 +466,189 @@ fn format_log_(es: &format_expand_state, from: &str, args: std::fmt::Arguments) 
 }
 
 /// Format job update callback.
-pub unsafe fn format_job_update(job: *mut job) {
-    unsafe {
-        let fj = job_get_data(job) as *mut format_job;
-        let evb: *mut evbuffer = (*job_get_event(job)).input;
-        let mut line: *mut u8 = null_mut();
+fn format_job_update(key: &FormatJobKey, job: JobId) {
+    // Keep the last line that the job has written.
+    let mut line = None;
+    while let Some(next) = job_readline_id(job) {
+        line = Some(next);
+    }
+    let Some(line) = line else {
+        return;
+    };
 
-        while let Some(next) = NonNull::new(evbuffer_readline(evb)) {
-            free(line.cast());
-            line = next.as_ptr();
+    log_debug!("{}: {}: {}", function_name!(), _b(&key.2), _b(&line));
+
+    let t = libc::time(null_mut());
+    let redraw = with_format_jobs(|jobs| {
+        let fj = jobs.get_mut(key)?;
+        fj.updated = true;
+        fj.out = Some(line);
+
+        let redraw = fj.status && fj.last != t;
+        if redraw {
+            fj.last = t;
         }
-        if line.is_null() {
-            return;
-        }
-        (*fj).updated = 1;
-
-        free((*fj).out.cast());
-        (*fj).out = line;
-
-        log_debug!(
-            "{}: {:p} {}: {}",
-            function_name!(),
-            fj,
-            _s((*fj).cmd),
-            _s((*fj).out)
-        );
-
-        let t = libc::time(null_mut());
-        if (*fj).status != 0 && (*fj).last != t {
-            if !(*fj).client.is_null() {
-                server_status_client((*fj).client);
-            }
-            (*fj).last = t;
-        }
+        Some(redraw)
+    });
+    if redraw == Some(true)
+        && let Some(c) = key.0
+    {
+        server_status_client_id(c);
     }
 }
 
 /// Format job complete callback.
-pub unsafe fn format_job_complete(job: *mut job) {
-    unsafe {
-        let fj = job_get_data(job) as *mut format_job;
-        let evb: *mut evbuffer = (*job_get_event(job)).input;
+fn format_job_complete(key: &FormatJobKey, job: JobId) {
+    // The last line, or if the output has no end of line, all of it. It ends at its first NUL byte
+    // as a C string.
+    let buf = job_readline_id(job).unwrap_or_else(|| until_nul(&job_output_id(job)).to_vec());
 
-        (*fj).job = null_mut();
+    log_debug!("{}: {}: {}", function_name!(), _b(&key.2), _b(&buf));
 
-        let buf: *mut u8;
+    let redraw = with_format_jobs(|jobs| {
+        let fj = jobs.get_mut(key)?;
+        fj.job = None;
 
-        let line = evbuffer_readline(evb);
-        if line.is_null() {
-            let len = EVBUFFER_LENGTH(evb);
-            buf = xmalloc(len + 1).as_ptr().cast();
-            if len != 0 {
-                memcpy(buf.cast(), EVBUFFER_DATA(evb).cast(), len);
-            }
-            *buf.add(len) = b'\0';
-        } else {
-            buf = line;
+        if !buf.is_empty() || !fj.updated {
+            fj.out = Some(buf);
         }
-
-        log_debug!(
-            "{}: {:p} {}: {}",
-            function_name!(),
-            fj,
-            _s((*fj).cmd),
-            _s(buf)
-        );
-
-        if *buf != b'\0' || (*fj).updated == 0 {
-            free((*fj).out.cast());
-            (*fj).out = buf;
-        } else {
-            free(buf.cast());
-        }
-
-        if (*fj).status != 0 {
-            if !(*fj).client.is_null() {
-                server_status_client((*fj).client);
-            }
-            (*fj).status = 0;
-        }
+        Some(std::mem::take(&mut fj.status))
+    });
+    if redraw == Some(true)
+        && let Some(c) = key.0
+    {
+        server_status_client_id(c);
     }
 }
 
-pub unsafe fn format_job_get(es: *mut format_expand_state, cmd: *mut u8) -> *mut u8 {
-    unsafe {
-        let ft = (*es).ft;
-        let mut fj0 = MaybeUninit::<format_job>::uninit();
-        let fj0 = fj0.as_mut_ptr();
+/// The text of a job for `#(command)`: its last output, expanded. The job starts when the command
+/// is new, when it changed after the expansion, or when the tree has `FORMAT_FORCE`, and at most once
+/// a second. A command ends at its first NUL byte.
+fn format_job_get(es: &mut format_expand_state, cmd: &[u8]) -> Vec<u8> {
+    let ft = es.ft;
+    let cmd = until_nul(cmd);
+    let client = ft.client_id();
+    let key: FormatJobKey = (client, ft.tag, cmd.to_vec());
+    with_format_jobs(|jobs| {
+        jobs.entry(key.clone()).or_default();
+    });
 
-        let client = (*ft).client_ptr();
-        let jobs = if client.is_null() {
-            &raw mut FORMAT_JOBS
-        } else if !(*client).jobs.is_null() {
-            (*client).jobs
-        } else {
-            (*client).jobs = Box::leak(Box::new(zeroed())) as *mut format_job_tree;
-            rb_init((*client).jobs);
-            (*client).jobs
-        };
+    let mut next = es.copy_for(
+        ft,
+        format_expand_flags::FORMAT_EXPAND_NOJOBS | format_expand_flags::FORMAT_EXPAND_NOCYCLE,
+    );
+    next.flags &= !format_expand_flags::FORMAT_EXPAND_TIME;
 
-        (*fj0).tag = ft.tag;
-        (*fj0).cmd = cmd;
-        let mut fj = rb_find(jobs, fj0);
-        if fj.is_null() {
-            fj = xcalloc1() as *mut format_job;
-            (*fj).client = client;
-            (*fj).tag = ft.tag;
-            (*fj).cmd = xstrdup(cmd).as_ptr();
+    // The command is a C string for the process.
+    let mut expanded = format_expand_bytes(&mut next, cmd);
+    expanded.truncate(until_nul(&expanded).len());
 
-            rb_insert(jobs, fj);
-        }
-
-        let mut next = (*es).copy_for(
-            ft,
-            format_expand_flags::FORMAT_EXPAND_NOJOBS | format_expand_flags::FORMAT_EXPAND_NOCYCLE,
-        );
-        next.flags &= !format_expand_flags::FORMAT_EXPAND_TIME;
-
-        let expanded = format_expand1_c(&mut next, cmd);
-
-        let force = if (*fj).expanded.is_null() || strcmp(expanded, (*fj).expanded) != 0 {
-            free((*fj).expanded.cast());
-            (*fj).expanded = xstrdup(expanded).as_ptr();
+    let t = libc::time(null_mut());
+    let forced = ft.flags.intersects(format_flags::FORMAT_FORCE);
+    // None: no new job. Some: the job that a new one replaces, if there is one.
+    let start = with_format_jobs(|jobs| {
+        let fj = jobs.get_mut(&key)?;
+        let force = if fj.expanded.as_deref() != Some(expanded.as_slice()) {
+            fj.expanded = Some(expanded.clone());
             true
         } else {
-            ft.flags.intersects(format_flags::FORMAT_FORCE)
+            forced
         };
 
-        let t = libc::time(null_mut());
-        if force && !(*fj).job.is_null() {
-            job_free((*fj).job);
-        }
-        if force || ((*fj).job.is_null() && (*fj).last != t) {
-            (*fj).job = job_run(
-                expanded,
-                0,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                server_client_get_cwd(client, null_mut()),
-                Some(format_job_update),
-                Some(format_job_complete),
-                None,
-                fj.cast(),
-                job_flag::JOB_NOWAIT,
-                -1,
-                -1,
-            );
-            if (*fj).job.is_null() {
-                free((*fj).out.cast());
-                (*fj).out = format_nul!("<'{}' didn't start>", _s((*fj).cmd),);
+        if force || (fj.job.is_none() && fj.last != t) {
+            Some(if force { fj.job.take() } else { None })
+        } else {
+            if fj.job.is_some() && (t - fj.last) > 1 && fj.out.is_none() {
+                fj.out = Some(format!("<'{}' not ready>", _b(&key.2)).into_bytes());
             }
-            (*fj).last = t;
-            (*fj).updated = 0;
-        } else if !(*fj).job.is_null() && (t - (*fj).last) > 1 && (*fj).out.is_null() {
-            (*fj).out = format_nul!("<'{}' not ready>", _s((*fj).cmd));
+            None
         }
-        free(expanded.cast());
+    });
+    if let Some(old) = start {
+        if let Some(old) = old {
+            job_free_id(old);
+        }
+        let cwd = server_client_get_cwd_id(client, None);
+        let spec = JobSpec {
+            cmd: Some(&expanded),
+            argv: &[],
+            env: None,
+            session: None,
+            cwd: Some(cwd.to_bytes()),
+            flags: job_flag::JOB_NOWAIT,
+            sx: -1,
+            sy: -1,
+        };
+        let handler = Rc::new(FormatJobHandler { key: key.clone() });
+        let started = job_start(&spec, handler);
+        with_format_jobs(|jobs| {
+            if let Some(fj) = jobs.get_mut(&key) {
+                fj.job = started;
+                if started.is_none() {
+                    fj.out = Some(format!("<'{}' didn't start>", _b(&key.2)).into_bytes());
+                }
+                fj.last = t;
+                fj.updated = false;
+            }
+        });
+    }
 
+    let out = with_format_jobs(|jobs| {
+        let fj = jobs.get_mut(&key)?;
         if ft.flags.intersects(format_flags::FORMAT_STATUS) {
-            (*fj).status = 1;
+            fj.status = true;
         }
-        if (*fj).out.is_null() {
-            return xstrdup_(c"").as_ptr();
-        }
-
-        format_expand1_c(&mut next, (*fj).out)
+        fj.out.clone()
+    });
+    match out {
+        Some(out) => format_expand_bytes(&mut next, &out),
+        None => Vec::new(),
     }
 }
 
-pub unsafe fn format_job_tidy(jobs: *mut format_job_tree, force: i32) {
-    unsafe {
-        let now = libc::time(null_mut());
-        for fj in rb_foreach(jobs) {
-            let fj = fj.as_ptr();
-            if force == 0 && ((*fj).last > now || now - (*fj).last < 3600) {
-                continue;
-            }
-            rb_remove(jobs, fj);
+/// Take out of the table the jobs that the tidy removes, in the order of the keys: all of them if
+/// `force` is set, else the ones that did not start for an hour. `only` limits the tidy to the jobs
+/// of the trees of one client.
+fn format_job_take_old(
+    jobs: &mut BTreeMap<FormatJobKey, format_job>,
+    only: Option<ClientId>,
+    force: bool,
+    now: time_t,
+) -> Vec<(FormatJobKey, format_job)> {
+    let old: Vec<FormatJobKey> = jobs
+        .iter()
+        .filter(|(key, fj)| {
+            only.is_none_or(|c| key.0 == Some(c))
+                && (force || !(fj.last > now || now - fj.last < 3600))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    old.into_iter()
+        .filter_map(|key| jobs.remove_entry(&key))
+        .collect()
+}
 
-            log_debug!("{}: {}", "format_job_tidy", _s((*fj).cmd));
+/// Remove the jobs that are old, and free their processes.
+fn format_job_tidy(only: Option<ClientId>, force: bool) {
+    let now = libc::time(null_mut());
+    let old = with_format_jobs(|jobs| format_job_take_old(jobs, only, force, now));
+    for (key, fj) in old {
+        log_debug!("{}: {}", "format_job_tidy", _b(&key.2));
 
-            if !(*fj).job.is_null() {
-                job_free((*fj).job);
-            }
-
-            free_((*fj).expanded);
-            free_((*fj).cmd);
-            free_((*fj).out);
-
-            free_(fj);
+        if let Some(job) = fj.job {
+            job_free_id(job);
         }
     }
 }
 
-pub unsafe fn format_tidy_jobs() {
-    unsafe {
-        format_job_tidy(&raw mut FORMAT_JOBS, 0);
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).jobs.is_null() {
-                format_job_tidy((*c).jobs, 0);
-            }
-        }
-    }
+/// The hourly tidy of the jobs of the formats.
+pub fn format_tidy_jobs() {
+    format_job_tidy(None, false);
 }
 
-pub unsafe fn format_lost_client(c: *mut client) {
-    unsafe {
-        if !(*c).jobs.is_null() {
-            format_job_tidy((*c).jobs, 1);
-        }
-        free_((*c).jobs);
-    }
+/// A client is lost: its jobs go (a client that is lost has no more tree that asks for them).
+pub fn format_lost_client(c: ClientId) {
+    format_job_tidy(Some(c), true);
 }
 
 /// "1" for a flag that is set, "0" for one that is not.
@@ -4091,19 +4066,6 @@ fn format_choose(
     }
 }
 
-/// The text of a job for `#(command)` (adapter for the job code, which holds C strings).
-fn format_job_text(es: &mut format_expand_state, command: &[u8]) -> Vec<u8> {
-    let mut command = until_nul(command).to_vec();
-    command.push(b'\0');
-    // SAFETY: the state is valid for the call, and the command is a C string that the job copies.
-    unsafe {
-        let out = format_job_get(es, command.as_mut_ptr());
-        let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
-        free_(out);
-        bytes
-    }
-}
-
 /// The text of the time of a template: the `%` formats of `strftime` are replaced, if the state
 /// asks for it. None if the text is too long.
 fn format_expand_strftime(es: &mut format_expand_state, fmt: &[u8]) -> Option<Vec<u8>> {
@@ -4209,7 +4171,7 @@ fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
                     format_log!(es, "format_expand1", "#() is disabled");
                     Vec::new()
                 } else {
-                    let text = format_job_text(es, command);
+                    let text = format_job_get(es, command);
                     format_log!(es, "format_expand1", "#() result: {}", _b(&text));
                     text
                 };
@@ -5987,19 +5949,6 @@ fn format_expand_tree(ft: &format_tree, fmt: &[u8], time: bool) -> Vec<u8> {
     format_expand_bytes(&mut es, fmt)
 }
 
-/// Expand the keys in a template with a state (adapter for the job code, which holds C strings; see
-/// `format_expand_bytes`). The new string is freed by the caller.
-///
-/// # Safety
-/// `es` is valid, and `fmt` is null or a C string.
-unsafe fn format_expand1_c(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let text = format_expand_bytes(&mut *es, cstr_bytes(fmt).unwrap_or_default());
-        xstrdup_bytes(&text).as_ptr()
-    }
-}
-
 /// Expand keys in a template, passing through strftime first (adapter for the callers that hold
 /// C strings).
 ///
@@ -6847,6 +6796,80 @@ mod skip_tests {
         assert_eq!(skip(b"#{a,b", b","), None);
         // A } with no #{ before it keeps the count below zero: the end is not found.
         assert_eq!(skip(b"}x,", b","), None);
+    }
+}
+
+#[cfg(test)]
+mod format_job_tidy_tests {
+    use super::*;
+
+    /// A table of jobs: the key is the client, the tag and the command, the value has the time of
+    /// its last start.
+    fn table(jobs: &[(Option<u64>, u32, &[u8], time_t)]) -> BTreeMap<FormatJobKey, format_job> {
+        jobs.iter()
+            .map(|&(c, tag, cmd, last)| {
+                let fj = format_job {
+                    last,
+                    ..Default::default()
+                };
+                ((c.map(ClientId), tag, cmd.to_vec()), fj)
+            })
+            .collect()
+    }
+
+    fn cmds(old: &[(FormatJobKey, format_job)]) -> Vec<&[u8]> {
+        old.iter().map(|(key, _)| key.2.as_slice()).collect()
+    }
+
+    /// A job stays for an hour after its last start: a job that started in the future stays too.
+    #[test]
+    fn the_tidy_takes_the_jobs_that_are_an_hour_old() {
+        let now = 100_000;
+        let mut jobs = table(&[
+            (None, 0, b"fresh", now - 3599),
+            (None, 0, b"old", now - 3600),
+            (None, 0, b"future", now + 5),
+            (None, 0, b"older", now - 7200),
+        ]);
+        let old = format_job_take_old(&mut jobs, None, false, now);
+        // The order is that of the keys (the command in byte order).
+        assert_eq!(cmds(&old), [&b"old"[..], b"older"]);
+        assert_eq!(jobs.len(), 2);
+        assert!(format_job_take_old(&mut jobs, None, false, now).is_empty());
+    }
+
+    /// The tidy goes through the jobs of the tree of no client first, then the trees of the clients
+    /// in the order they arrived; inside a tree the order is the tag, then the command.
+    #[test]
+    fn the_tidy_goes_by_the_tree_then_the_tag_then_the_command() {
+        let mut jobs = table(&[
+            (Some(2), 0, b"a", 0),
+            (Some(1), 1, b"b", 0),
+            (None, 5, b"z", 0),
+            (Some(1), 0, b"y", 0),
+            (None, 5, b"c", 0),
+            (Some(1), 1, b"a", 0),
+        ]);
+        let old = format_job_take_old(&mut jobs, None, false, 3600);
+        assert_eq!(cmds(&old), [&b"c"[..], b"z", b"y", b"a", b"b", b"a"]);
+        assert!(jobs.is_empty());
+    }
+
+    /// A lost client has its jobs taken, old or not, and no other job.
+    #[test]
+    fn a_lost_client_loses_its_jobs_only() {
+        let now = 100_000;
+        let mut jobs = table(&[
+            (None, 0, b"global", now),
+            (Some(1), 0, b"one", now),
+            (Some(2), 0, b"two", now),
+            (Some(2), 3, b"two-b", now),
+        ]);
+        let old = format_job_take_old(&mut jobs, Some(ClientId(2)), true, now);
+        assert_eq!(cmds(&old), [&b"two"[..], b"two-b"]);
+        assert_eq!(jobs.len(), 2);
+        // A client that has no job loses nothing.
+        assert!(format_job_take_old(&mut jobs, Some(ClientId(9)), true, now).is_empty());
     }
 }
 

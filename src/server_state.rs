@@ -745,6 +745,11 @@ pub struct ServerState {
     pub jobs: Table<JobId, job>,
     /// The ID of the next job. It is 64-bit, so it does not wrap in practice.
     pub next_job: Cell<u64>,
+    /// The jobs of `#()` in formats (see `format.rs`). The key order is the order of the tidy: the
+    /// jobs of the global tree first, then the jobs of each client in the order the clients arrived,
+    /// each by tag and command. A borrow lasts for one step: no code that runs while it lasts calls
+    /// other server code.
+    pub format_jobs: RefCell<BTreeMap<crate::FormatJobKey, crate::format_job>>,
     /// The open prompts of the status line of a client, of a pane and of a mode. The host holds
     /// the ID; the prompt stays in the table until `prompt_free` removes it.
     pub prompts: Table<PromptId, prompt>,
@@ -834,6 +839,7 @@ impl ServerState {
             winlinks: Table::new(),
             jobs: Table::new(),
             next_job: Cell::new(0),
+            format_jobs: RefCell::new(BTreeMap::new()),
             prompts: Table::new(),
             next_prompt: Cell::new(1),
             modes: Table::new(),

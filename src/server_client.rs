@@ -535,7 +535,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
             evtimer_del(&raw mut (*c).message_timer);
         }
 
-        format_lost_client(c);
+        format_lost_client(client_id_of(c));
         environ_free((*c).environ);
 
         proc_remove_peer((*c).peer);
