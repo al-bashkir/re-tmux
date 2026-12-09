@@ -141,17 +141,14 @@ fn cmd_run_shell_print(data: &RunShell, msg: &[u8]) {
     let Some(wp) = wp else {
         return;
     };
-    let wp_ptr = pane_ptr_any(wp);
-    if wp_ptr.is_null() {
+    if pane_ptr_any(wp).is_null() {
         return;
     }
 
     if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE {
         window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None);
     }
-    // SAFETY: `wp_ptr` is the pointer of a pane entry, which lives until the pane is freed. The
-    // view mode is the first mode of the pane now.
-    unsafe { window_copy_add_bytes(wp_ptr, msg) };
+    window_copy_add_bytes(wp, msg);
 }
 
 /// The delay of -d as `strtod` reads it, or `None` if there is more text after the number.

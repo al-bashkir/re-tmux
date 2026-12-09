@@ -290,26 +290,17 @@ pub fn cfg_show_causes_id(s: Option<SessionId>) {
         return;
     };
 
-    let wp_ptr = pane_ptr_any(wp);
-    if wp_ptr.is_null() {
+    if pane_ptr_any(wp).is_null() {
         return;
     }
     if window_pane_mode_id(wp) != WINDOW_PANE_VIEW_MODE {
-        // SAFETY: `wp_ptr` is the pointer of a pane entry, which lives until the pane is freed,
-        // and the mode is a static.
-        unsafe {
-            window_pane_set_mode(
-                wp_ptr,
-                null_mut(),
-                &raw const WINDOW_VIEW_MODE,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            );
-        }
+        window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None);
     }
     for cause in cfg_take_causes() {
-        // SAFETY: as above. The view mode is the first mode of the pane now.
-        unsafe { window_copy_add!(wp_ptr, 0, "{}", String::from_utf8_lossy(&cause)) };
+        window_copy_add_args(
+            wp,
+            false,
+            format_args!("{}", String::from_utf8_lossy(&cause)),
+        );
     }
 }

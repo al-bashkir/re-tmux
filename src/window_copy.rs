@@ -739,29 +739,46 @@ enum WindowCopyAdd<'a> {
     Plain(std::fmt::Arguments<'a>),
 }
 
+/// Add a line to the view mode of a pane (adapter for `server_client`, which has a pointer).
+///
+/// # Safety
+/// `wp` is a valid pane.
 pub unsafe fn window_copy_vadd(wp: *mut window_pane, parse: i32, args: std::fmt::Arguments) {
-    let add = if parse != 0 {
+    // SAFETY: as the caller says.
+    window_copy_add_args(unsafe { pane_id_of(wp) }, parse != 0, args);
+}
+
+/// Add a line to the view mode of a pane: with `parse` the text goes through the input parser,
+/// else it is written as it is. Nothing happens if the first mode of the pane is not the view
+/// mode.
+pub fn window_copy_add_args(pane: PaneId, parse: bool, args: std::fmt::Arguments) {
+    let add = if parse {
         WindowCopyAdd::Parsed(args.to_string().into_bytes())
     } else {
         WindowCopyAdd::Plain(args)
     };
-    // SAFETY: as the caller says.
-    unsafe { window_copy_add_text(wp, add) }
+    window_copy_add_text(pane, add);
 }
 
 /// Add a line of bytes to the view mode of a pane, through the input parser: the bytes that are
-/// not valid UTF-8 are not changed before the parser reads them.
-///
-/// # Safety
-/// `wp` is a valid pane whose first mode is the view mode.
-pub unsafe fn window_copy_add_bytes(wp: *mut window_pane, text: &[u8]) {
-    // SAFETY: as the caller says.
-    unsafe { window_copy_add_text(wp, WindowCopyAdd::Parsed(text.to_vec())) }
+/// not valid UTF-8 are not changed before the parser reads them. Nothing happens if the first
+/// mode of the pane is not the view mode.
+pub fn window_copy_add_bytes(pane: PaneId, text: &[u8]) {
+    window_copy_add_text(pane, WindowCopyAdd::Parsed(text.to_vec()));
 }
 
-unsafe fn window_copy_add_text(wp: *mut window_pane, add: WindowCopyAdd) {
+fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
+    let Some(wme) = window_pane_mode_first_id(pane).and_then(window_mode_entry_find) else {
+        return;
+    };
+    let wme: *mut window_mode_entry = wme.as_ptr();
+    // SAFETY: the entry is in the table, so its pane pointer is valid. The data is the data of a
+    // copy mode (the check is below), which stays at one place until the mode is freed.
     unsafe {
-        let wme: *mut window_mode_entry = window_pane_mode_first(wp);
+        if !matches!((*wme).mode_data, ModeData::Copy(_)) {
+            return;
+        }
+        let wp = (*wme).wp;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let backing: *mut screen = (*data).backing;
 
