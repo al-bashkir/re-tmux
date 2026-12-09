@@ -520,7 +520,7 @@ struct ArrayRow {
 
 /// An option of a build: what the build needs of it, copied out of the options.
 struct OptionRow {
-    name: String,
+    name: Vec<u8>,
     scope: window_customize_scope,
     owner: OptionsOwner,
     oe: Option<&'static options_table_entry>,
@@ -537,12 +537,12 @@ struct OptionRow {
 fn window_customize_option_row(
     sets: &[&options],
     levels: &[(window_customize_scope, OptionsOwner)],
-    name: &str,
+    name: &[u8],
     hide_default: bool,
 ) -> Option<OptionRow> {
     let level = sets.iter().rposition(|set| set.find_only(name).is_some())?;
     let o = sets[level].find_only(name)?;
-    let name = String::from_utf8(o.name().to_vec()).ok()?;
+    let name = o.name().to_vec();
     let oe = o.table();
 
     let items = if o.is_array() {
@@ -583,15 +583,12 @@ fn window_customize_option_rows(
     let owners: Vec<OptionsOwner> = levels.iter().map(|level| level.1).collect();
     options_read(&owners, |sets| {
         // We get the options from the first set, but build it using the values from the other
-        // ones. Any set can have user options so we need to build a separate list of them. A name
-        // that is not text is left out: the mode has text names.
-        let mut list: Vec<&str> = Vec::new();
+        // ones. Any set can have user options so we need to build a separate list of them.
+        let mut list: Vec<&[u8]> = Vec::new();
         for set in sets {
             for o in set.entries() {
-                if let Ok(name) = std::str::from_utf8(o.name())
-                    && name.starts_with('@')
-                    && !list.contains(&name)
-                {
+                let name = o.name();
+                if name.starts_with(b"@") && !list.contains(&name) {
                     list.push(name);
                 }
             }
@@ -613,7 +610,7 @@ fn window_customize_option_rows(
                 rows.extend(window_customize_option_row(
                     sets,
                     levels,
-                    name,
+                    name.as_bytes(),
                     hide_default,
                 ));
             }
@@ -640,10 +637,10 @@ fn window_customize_build_array(
             continue;
         }
 
-        let name = format!("{}[{}]", row.name, array.key);
+        let name = [&row.name[..], format!("[{}]", array.key).as_bytes()].concat();
 
-        ft.add("option_name", &name);
-        ft.add("option_value", _b(&array.value));
+        ft.add_bytes("option_name", &name);
+        ft.add_bytes("option_value", &array.value);
 
         let data = build.store(&CustomizeItem {
             option_type: if is_hook {
@@ -656,22 +653,13 @@ fn window_customize_build_array(
             ..CustomizeItem::new(
                 window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
                 row.scope,
-                row.name.as_bytes().to_vec(),
+                row.name.clone(),
             )
         });
 
         let text = ft.expand(&build.format);
-        let tag =
-            window_customize_get_tag(row.owner, row.name.as_bytes(), Some(&array.key), row.oe);
-        mode_tree_add_id(
-            build.mode,
-            top,
-            data,
-            tag,
-            name.as_bytes(),
-            Some(&text),
-            None,
-        );
+        let tag = window_customize_get_tag(row.owner, &row.name, Some(&array.key), row.oe);
+        mode_tree_add_id(build.mode, top, data, tag, &name, Some(&text), None);
 
         count += 1;
     }
@@ -688,11 +676,11 @@ fn window_customize_build_option(
     filter: Option<&[u8]>,
     type_: window_customize_option_type,
 ) -> u32 {
-    let name = row.name.as_str();
+    let name = row.name.as_slice();
     let is_hook = row
         .oe
         .is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0);
-    let is_user_hook = name.starts_with('@') && hooks_is_event(name);
+    let is_user_hook = name.starts_with(b"@") && hooks_is_event(name);
     match type_ {
         window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS => {
             if is_hook || row.is_monitor || is_user_hook {
@@ -722,7 +710,7 @@ fn window_customize_build_option(
         return 0;
     }
 
-    ft.add("option_name", name);
+    ft.add_bytes("option_name", name);
     ft.add("option_is_global", global as i32);
     ft.add("option_is_array", array as i32);
     ft.add("option_is_hook", is_hook as i32);
@@ -739,7 +727,7 @@ fn window_customize_build_option(
         }),
     );
     if !array {
-        ft.add("option_value", _b(&row.value));
+        ft.add_bytes("option_value", &row.value);
     }
 
     if let Some(filter) = filter
@@ -753,18 +741,18 @@ fn window_customize_build_option(
         ..CustomizeItem::new(
             window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
             row.scope,
-            name.as_bytes().to_vec(),
+            name.to_vec(),
         )
     });
 
     let text = (!array).then(|| ft.expand(&build.format));
-    let tag = window_customize_get_tag(row.owner, name.as_bytes(), None, row.oe);
+    let tag = window_customize_get_tag(row.owner, name, None, row.oe);
     let top = mode_tree_add_id(
         build.mode,
         top,
         data,
         tag,
-        name.as_bytes(),
+        name,
         text.as_deref(),
         Some(false),
     );
@@ -836,7 +824,7 @@ fn window_customize_add_key_part(
     data: ItemData,
     tag: u64,
     name: &str,
-    text: &str,
+    text: &[u8],
 ) {
     let mti = mode_tree_add_id(
         build.mode,
@@ -844,7 +832,7 @@ fn window_customize_add_key_part(
         data,
         tag,
         name.as_bytes(),
-        Some(text.as_bytes()),
+        Some(text),
         None,
     );
     if let Some(mti) = mti {
@@ -891,7 +879,7 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
         let key_name = key_string_lookup_key(row.key, 0);
         ft.add("key", _b(&key_name));
         if let Some(note) = &row.note {
-            ft.add("key_note", _b(note));
+            ft.add_bytes("key_note", note);
         }
         if let Some(filter) = filter
             && !format_true_bytes(&ft.expand(filter))
@@ -920,21 +908,23 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
             Some(false),
         );
 
-        let part = |part, name, text: String| {
+        let part = |part, name, text: Vec<u8>| {
             let tag = window_customize_key_tag(&table_name, Some(row.key), part);
             window_customize_add_key_part(build, child, data, tag, name, &text);
         };
-        let grey = |text: &dyn std::fmt::Display| format!("#[fg=themelightgrey]#[ignore]{text}");
-        part(1, "Command", grey(&_b(&row.command)));
-        // A binding with no note has an empty text, with no style.
+        let grey = |text: &[u8]| [b"#[fg=themelightgrey]#[ignore]", text].concat();
+        part(1, "Command", grey(_b(&row.command).to_string().as_bytes()));
+        // A binding with no note has an empty text, with no style. The note keeps its bytes.
+        part(2, "Note", row.note.as_deref().map_or_else(Vec::new, grey));
         part(
-            2,
-            "Note",
-            row.note
-                .as_deref()
-                .map_or_else(String::new, |note| grey(&_b(note))),
+            3,
+            "Repeat",
+            grey(if row.repeat {
+                b"on".as_slice()
+            } else {
+                b"off".as_slice()
+            }),
         );
-        part(3, "Repeat", grey(&if row.repeat { "on" } else { "off" }));
 
         count += 1;
     }
