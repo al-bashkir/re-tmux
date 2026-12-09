@@ -493,12 +493,11 @@ fn window_tree_draw_label(
         return;
     }
     let orig_label = until_nul(label);
-    // The label goes through a string: a byte that is not UTF-8 is replaced.
-    let mut label = String::from_utf8_lossy(orig_label).into_owned();
-    let mut width = format_width(label.as_bytes());
+    let mut label = orig_label.to_vec();
+    let mut width = format_width(&label);
     if width > sx - 4 {
-        label = String::from_utf8_lossy(&format_trim_left(orig_label, sx - 4)).into_owned();
-        width = format_width(label.as_bytes());
+        label = format_trim_left(orig_label, sx - 4);
+        width = format_width(&label);
     }
     if width == 0 || width > sx - 4 {
         return;
@@ -511,7 +510,7 @@ fn window_tree_draw_label(
     ctx.cursor_move((px + ox - 1) as i32, (py + oy) as i32);
     ctx.clear_characters(width + 2, border_gc.bg as u32);
     ctx.cursor_move((px + ox) as i32, (py + oy) as i32);
-    ctx.draw_format(label_gc, width, label.as_bytes(), 0);
+    ctx.draw_format(label_gc, width, &label, 0);
 }
 
 /// The cell of the borders of the preview of the pane of the tree: the style
