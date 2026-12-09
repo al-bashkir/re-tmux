@@ -44,6 +44,42 @@ pub struct TreeCtx<'a> {
     screen: std::marker::PhantomData<&'a mut screen>,
 }
 
+/// The text that the screen draws of the bytes of a C string, as a string: the bytes of a UTF-8
+/// character stay, a byte that is not part of one is dropped (with the bytes that its sequence
+/// takes), and a character that the end of the text cuts ends the text. The other bytes stay.
+fn mode_tree_drawn_text(bytes: &[u8]) -> String {
+    let bytes = until_nul(bytes);
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&ch) = bytes.get(i) {
+        let mut ud = utf8_data::default();
+        if ch > 0x7f && utf8_open(&mut ud, ch) == utf8_state::UTF8_MORE {
+            let start = i;
+            i += 1;
+            if bytes.len() - i < usize::from(ud.size) - 1 {
+                break;
+            }
+            let mut more;
+            while {
+                more = utf8_append(&mut ud, bytes[i]);
+                more == utf8_state::UTF8_MORE
+            } {
+                i += 1;
+            }
+            i += 1;
+            if more == utf8_state::UTF8_DONE {
+                kept.extend_from_slice(&bytes[start..i]);
+            }
+            continue;
+        }
+        if ch <= 0x7f {
+            kept.push(ch);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
 /// A C string from bytes: it ends at the first NUL byte.
 fn mode_tree_cstring(bytes: &[u8]) -> CString {
     CString::new(until_nul(bytes)).unwrap_or_default()
@@ -133,6 +169,13 @@ impl<'a> TreeCtx<'a> {
         unsafe {
             screen_write_puts!(&raw mut self.ctx, gc, "{}", text);
         }
+    }
+
+    /// Write bytes at the cursor with a cell, as `screen_write_puts` writes a C string: a byte
+    /// that is not part of a UTF-8 character is dropped, and a character that the bytes cut is the
+    /// end of the text (the screen does not draw U+FFFD for them).
+    pub fn puts_bytes(&mut self, gc: &grid_cell, text: &[u8]) {
+        self.puts(gc, &mode_tree_drawn_text(text));
     }
 
     /// Write text that wraps over lines, `width` cells wide from the column `cx`, for at most
@@ -1524,26 +1567,27 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
         ctx.cursor_move(0, h as i32);
         ctx.draw_box(w, sy - h, &box_gc);
 
-        let name = mti.name.to_string_lossy();
-        let text = if mtd.sort_crit.order_seq.is_some() {
-            format!(
-                " {} (sort: {}{}){}",
-                name,
-                sort_order_to_string(mtd.sort_crit.order).unwrap_or_default(),
-                if mtd.sort_crit.reversed {
-                    ", reversed"
-                } else {
-                    ""
-                },
-                mtd.view_name
-                    .map_or_else(String::new, |name| format!(" (view: {name})")),
-            )
-        } else {
-            format!(" {name}")
-        };
+        // The name is bytes: the text is the bytes of C, and the screen drops those that are not UTF-8.
+        let mut text = [b" ", mti.name.to_bytes()].concat();
+        if mtd.sort_crit.order_seq.is_some() {
+            text.extend_from_slice(
+                format!(
+                    " (sort: {}{}){}",
+                    sort_order_to_string(mtd.sort_crit.order).unwrap_or_default(),
+                    if mtd.sort_crit.reversed {
+                        ", reversed"
+                    } else {
+                        ""
+                    },
+                    mtd.view_name
+                        .map_or_else(String::new, |name| format!(" (view: {name})")),
+                )
+                .as_bytes(),
+            );
+        }
         if w - 2 >= text.len() as u32 {
             ctx.cursor_move(1, h as i32);
-            ctx.puts(&box_gc, &text);
+            ctx.puts_bytes(&box_gc, &text);
 
             let n = if mtd.no_matches != 0 {
                 "no matches".len()
@@ -2857,6 +2901,18 @@ pub unsafe fn mode_tree_run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawn_text_drops_the_bytes_that_are_not_utf8() {
+        assert_eq!(mode_tree_drawn_text(b"xay"), "xay");
+        // A byte that starts no character is dropped, and the text goes on.
+        assert_eq!(mode_tree_drawn_text(b"x\x80y"), "xy");
+        // A start byte takes the bytes of its sequence with it; a cut sequence ends the text.
+        assert_eq!(mode_tree_drawn_text(b"x\xe9yzw"), "xw");
+        assert_eq!(mode_tree_drawn_text(b"x\xe9y"), "x");
+        // The text ends at a NUL byte.
+        assert_eq!(mode_tree_drawn_text(b"ab\0cd"), "ab");
+    }
 
     #[test]
     fn lowercase_search_ignores_case() {
