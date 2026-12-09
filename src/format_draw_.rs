@@ -1571,9 +1571,7 @@ pub fn format_trim_left(expanded: &[u8], limit: u32) -> Vec<u8> {
 /// The text ends at the first NUL, as a C string does.
 pub fn format_trim_right(expanded: &[u8], limit: u32) -> Vec<u8> {
     let text = format_cut_nul(expanded);
-    // The width counts a byte that is not a character as the replacement character (as the
-    // text did when it was made a `str`), but the walk below does not copy such a byte.
-    let total_width: u32 = format_width(String::from_utf8_lossy(text).as_bytes());
+    let total_width: u32 = format_width(text);
     if total_width <= limit {
         return text.to_vec();
     }
