@@ -800,10 +800,10 @@ fn window_panes_draw_format(
     ft.defaults(None, Some(s), wl, Some(wp));
     let expanded = ft.expand(&format);
     drop(ft);
-    let expanded = String::from_utf8_lossy(until_nul(&expanded));
+    let expanded = until_nul(&expanded);
     if !expanded.is_empty() {
         p.w.cursormove(x as i32, y as i32);
-        p.w.draw_format(gc, sx, expanded.as_bytes(), 0);
+        p.w.draw_format(gc, sx, expanded, 0);
     }
 }
 
