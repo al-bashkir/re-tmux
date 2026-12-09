@@ -2210,24 +2210,37 @@ pub unsafe fn mode_tree_run_command(
     template: *const u8,
     name: Option<&str>,
 ) {
+    // SAFETY: the caller gives a C string for `template`, a valid or null client `c`, and a valid
+    // or null state `fs`. The error is a C string that this function frees.
     unsafe {
         let mut error: *mut u8 = null_mut();
 
-        let command = cmd_template_replace(template, name, 1);
-        if !command.is_null() && *command != b'\0' {
+        // The command keeps its bytes: they are not text.
+        let command = template_replace(
+            CStr::from_ptr(template.cast()).to_bytes(),
+            name.map(str::as_bytes),
+            1,
+        );
+        let command = until_nul(&command);
+        if !command.is_empty() {
             let state = cmdq_new_state(fs, null_mut(), cmdq_state_flags::empty());
-            let status =
-                cmd_parse_and_append(&cstr_to_str(command), None, c, state, &raw mut error);
+            let status = cmd_parse_and_append_bytes(command, None, c, state, &raw mut error);
             if status == cmd_parse_status::CMD_PARSE_ERROR {
                 if !c.is_null() {
                     *error = (*error).to_ascii_uppercase();
-                    status_message_set!(c, -1, 1, false, false, "{}", _s(error));
+                    status_message_set_bytes(
+                        c,
+                        -1,
+                        1,
+                        false,
+                        false,
+                        CStr::from_ptr(error.cast()).to_bytes(),
+                    );
                 }
                 free_(error);
             }
             cmdq_free_state(state);
         }
-        free_(command);
     }
 }
 
