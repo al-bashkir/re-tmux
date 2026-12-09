@@ -923,13 +923,8 @@ fn window_tree_draw_info(pane: PaneId, item: &TreeItem, ctx: &mut TreeCtx<'_>, s
             }
             let expanded = ft.expand(line.as_bytes());
             ctx.cursor_move(cx as i32, (cy + i) as i32);
-            // The line goes through a string: a byte that is not UTF-8 is replaced.
-            ctx.draw_format(
-                &GRID_DEFAULT_CELL,
-                sx,
-                String::from_utf8_lossy(until_nul(&expanded)).as_bytes(),
-                0,
-            );
+            // The bytes go to the screen as they are: it drops a byte that is not UTF-8.
+            ctx.draw_format(&GRID_DEFAULT_CELL, sx, until_nul(&expanded), 0);
             i += 1;
         }
         if i == sy {
