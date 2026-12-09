@@ -668,6 +668,60 @@ pub fn job_output_id(id: JobId) -> Vec<u8> {
     }
 }
 
+/// Take what the job has written and nobody read yet: a copy of the input of its buffered event,
+/// which is drained. It gives nothing if the job is gone.
+pub fn job_take_output_id(id: JobId) -> Vec<u8> {
+    let event = with_state(|s| s.jobs.with(id, |job| job.event)).unwrap_or(null_mut());
+    if event.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `event` is the buffered event of a job that is in the table, so it is alive, and its
+    // input is an evbuffer. `evbuffer_pullup` makes the data one block of `size` bytes, which is
+    // valid until the next change of the buffer: the copy is made before the drain.
+    unsafe {
+        let input = (*event).input;
+        let size = EVBUFFER_LENGTH(input);
+        if size == 0 {
+            return Vec::new();
+        }
+        let data = std::slice::from_raw_parts(EVBUFFER_DATA(input), size).to_vec();
+        evbuffer_drain(input, size);
+        data
+    }
+}
+
+/// Write bytes to the pty or the pipe of a job (`bufferevent_write`). Nothing happens if the job is
+/// gone.
+pub fn job_write_id(id: JobId, data: &[u8]) {
+    let event = with_state(|s| s.jobs.with(id, |job| job.event)).unwrap_or(null_mut());
+    if event.is_null() {
+        return;
+    }
+    // SAFETY: `event` is the buffered event of a job that is in the table, so it is alive, and the
+    // data is valid for its length (libevent copies it).
+    unsafe { bufferevent_write(event, data.as_ptr().cast(), data.len()) };
+}
+
+/// Write a key to a job as the keys of a pane are written (`input_key`): the bytes depend on the
+/// mode of the screen `s` that the job draws on. Nothing happens if the job is gone. It reaches
+/// the table of jobs only, so a caller may hold a scope of another table.
+pub fn job_send_key(id: JobId, s: &mut screen, key: key_code) {
+    let event = with_state(|st| st.jobs.with(id, |job| job.event)).unwrap_or(null_mut());
+    if event.is_null() {
+        return;
+    }
+    // SAFETY: `event` is the buffered event of a job that is in the table, so it is alive, and `s`
+    // is a screen. `input_key` reads the mode of the screen and writes to the event.
+    unsafe { input_key(s, event, key) };
+}
+
+/// The buffered event of a job, null if the job is gone (adapter for the input context of a popup,
+/// which holds the event to write its replies to the job). The event is valid until the job is
+/// freed.
+pub fn job_event_ptr(id: JobId) -> *mut bufferevent {
+    with_state(|s| s.jobs.with(id, |job| job.event)).unwrap_or(null_mut())
+}
+
 /// Take the first line that the job has written and nobody read yet (`evbuffer_readline`: any run
 /// of CR and LF ends a line), without its end, up to its first NUL byte as a C string. It gives
 /// nothing if no line is complete, or if the job is gone.
@@ -792,13 +846,6 @@ pub unsafe fn job_run(
 pub fn job_free(job: *mut job) {
     if let Some(id) = job_id_of(job) {
         job_free_id(id);
-    }
-}
-
-/// Set the size of the pty of a job (adapter for the callers that have a pointer).
-pub fn job_resize(job: *mut job, sx: c_uint, sy: c_uint) {
-    if let Some(id) = job_id_of(job) {
-        job_resize_id(id, sx, sy);
     }
 }
 

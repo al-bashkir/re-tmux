@@ -692,14 +692,6 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-/// What a new popup runs.
-struct PopupLaunch {
-    env: Option<Environ>,
-    shellcmd: Option<CString>,
-    argv: Vec<CString>,
-    cwd: CString,
-}
-
 /// The last value of the flag as a number of cells or a percentage of `max`, or the text of the
 /// error (the text that tmux 3.8 gives).
 fn size_flag(args: &args, flag: u8, max: u32) -> Result<u32, Vec<u8>> {
@@ -818,9 +810,9 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         });
         launch = Some(PopupLaunch {
             env,
-            shellcmd,
-            argv,
-            cwd,
+            cmd: shellcmd.map(CString::into_bytes),
+            argv: argv.into_iter().map(CString::into_bytes).collect(),
+            cwd: cwd.into_bytes(),
         });
     }
 
@@ -866,19 +858,12 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         );
         return cmd_retval::CMD_RETURN_NORMAL;
     }
-    let Some(mut launch) = launch else {
+    let Some(launch) = launch else {
         return cmd_retval::CMD_RETURN_ERROR;
     };
 
-    // The pointers of the C strings of `launch.argv`, for the call (the function copies them).
-    let mut argv: Vec<*mut u8> = launch
-        .argv
-        .iter()
-        .map(|arg| arg.as_ptr().cast_mut().cast())
-        .collect();
     // SAFETY: the pointers are the ones of the item, the client and the session that the tables
-    // hold, and the strings of `launch`, `title` and the arguments, which live for the call; the
-    // function copies them. `argv` has `argv.len()` pointers of C strings.
+    // hold.
     let failed = unsafe {
         popup_display(
             flags.unwrap_or_else(popup_flag::empty),
@@ -888,14 +873,7 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             py,
             w,
             h,
-            launch.env.as_mut().map_or(null_mut(), std::ptr::from_mut),
-            launch
-                .shellcmd
-                .as_ref()
-                .map_or(null(), |command| command.as_ptr().cast()),
-            argv.len() as i32,
-            argv.as_mut_ptr(),
-            launch.cwd.as_ptr().cast(),
+            &launch,
             Some(title.to_bytes()),
             tc_ptr,
             s,

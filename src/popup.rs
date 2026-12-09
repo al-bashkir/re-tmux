@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::rc::Rc;
+
 use crate::format_ptr::OptionsSource;
 use crate::menu_::menu_style_cell;
 use crate::*;
@@ -54,7 +56,8 @@ pub struct popup_data {
     pub defaults: grid_cell,
     pub palette: colour_palette,
 
-    pub job: *mut job,
+    /// The program of the popup; none when it has ended (or did not start).
+    pub job: Option<JobId>,
     pub ictx: *mut input_ctx,
     pub status: i32,
     pub cb: Option<PopupCloseCb>,
@@ -368,8 +371,8 @@ fn popup_free_data(pd: Box<popup_data>) {
     } = *pd;
     c.release("popup_free");
 
-    if !job.is_null() {
-        job_free(job);
+    if let Some(job) = job {
+        job_free_id(job);
     }
     if !ictx.is_null() {
         // SAFETY: `ictx` is the context that `input_init` made for this popup, and nothing uses it
@@ -408,26 +411,24 @@ fn popup_resize_cb(id: PopupId) {
         // Avoid zero size screens
         if pd.border_lines == box_lines::BOX_LINES_NONE {
             screen_resize(&mut pd.s, pd.sx, pd.sy, false);
-            Some((pd.job, pd.sx, pd.sy))
+            pd.job.map(|job| (job, pd.sx, pd.sy))
         } else if pd.sx > 2 && pd.sy > 2 {
             screen_resize(&mut pd.s, pd.sx - 2, pd.sy - 2, false);
-            Some((pd.job, pd.sx - 2, pd.sy - 2))
+            pd.job.map(|job| (job, pd.sx - 2, pd.sy - 2))
         } else {
             None
         }
     })
     .flatten();
-    if let Some((job, sx, sy)) = job
-        && !job.is_null()
-    {
-        job_resize(job, sx, sy);
+    if let Some((job, sx, sy)) = job {
+        job_resize_id(job, sx, sy);
     }
 }
 
 /// What a drag of the mouse changed in a popup: the program of the popup is told the new size, and
 /// the client is redrawn.
 struct DragStep {
-    resize: Option<(*mut job, u32, u32)>,
+    resize: Option<(JobId, u32, u32)>,
     redraw: bool,
 }
 
@@ -486,10 +487,10 @@ fn popup_handle_drag(pd: &mut popup_data, tsx: u32, tsy: u32, m: &mouse_event) -
 
         if pd.border_lines == box_lines::BOX_LINES_NONE {
             screen_resize(&mut pd.s, pd.sx, pd.sy, false);
-            step.resize = Some((pd.job, pd.sx, pd.sy));
+            step.resize = pd.job.map(|job| (job, pd.sx, pd.sy));
         } else {
             screen_resize(&mut pd.s, pd.sx - 2, pd.sy - 2, false);
-            step.resize = Some((pd.job, pd.sx - 2, pd.sy - 2));
+            step.resize = pd.job.map(|job| (job, pd.sx - 2, pd.sy - 2));
         }
         step.redraw = true;
     }
@@ -504,11 +505,8 @@ enum PopupKey {
     Done,
     /// A drag moved or resized the popup.
     Drag(DragStep),
-    /// The program of the popup gets the key: its job, the screen of the popup for the keys that
-    /// depend on its mode, and the key.
-    Key(*mut job, *mut screen, key_code),
     /// The program of the popup gets the bytes of a mouse event.
-    Mouse(*mut job, Vec<u8>),
+    Mouse(JobId, Vec<u8>),
 }
 
 fn popup_key_step(pd: &mut popup_data, tsx: u32, tsy: u32, event: &key_event) -> PopupKey {
@@ -566,19 +564,19 @@ fn popup_key_step(pd: &mut popup_data, tsx: u32, tsy: u32, event: &key_event) ->
     if (!pd
         .flags
         .intersects(popup_flag::POPUP_CLOSEEXIT | popup_flag::POPUP_CLOSEEXITZERO)
-        || pd.job.is_null())
+        || pd.job.is_none())
         && (event.key == b'\x1b' as u64 || event.key == (b'c' as u64 | KEYC_CTRL))
     {
         return PopupKey::Close;
     }
-    if pd.job.is_null()
+    if pd.job.is_none()
         && pd.flags.intersects(popup_flag::POPUP_CLOSEANYKEY)
         && !KEYC_IS_MOUSE(event.key)
         && !KEYC_IS_PASTE(event.key)
     {
         return PopupKey::Close;
     }
-    if !pd.job.is_null() {
+    if let Some(job) = pd.job {
         if KEYC_IS_MOUSE(event.key) {
             // Inside the popup, checked already, but on the border when a drag
             // that started inside goes over it: C wraps the coordinates then.
@@ -607,9 +605,10 @@ fn popup_key_step(pd: &mut popup_data, tsx: u32, tsy: u32, event: &key_event) ->
                 ) != 0)
                     .then(|| std::slice::from_raw_parts(buf, len).to_vec())
             };
-            return bytes.map_or(PopupKey::Done, |bytes| PopupKey::Mouse(pd.job, bytes));
+            return bytes.map_or(PopupKey::Done, |bytes| PopupKey::Mouse(job, bytes));
         }
-        return PopupKey::Key(pd.job, &raw mut pd.s, event.key);
+        // The bytes of the key depend on the mode of the screen of the popup.
+        job_send_key(job, &mut pd.s, event.key);
     }
     PopupKey::Done
 }
@@ -626,83 +625,72 @@ fn popup_key_cb(c: ClientId, id: PopupId, event: &key_event) -> bool {
         PopupKey::Close => return true,
         PopupKey::Done => (),
         PopupKey::Drag(drag) => {
-            if let Some((job, sx, sy)) = drag.resize
-                && !job.is_null()
-            {
-                job_resize(job, sx, sy);
+            if let Some((job, sx, sy)) = drag.resize {
+                job_resize_id(job, sx, sy);
             }
             if drag.redraw {
                 server_redraw_client_id(c);
             }
         }
-        PopupKey::Key(job, s, key) => {
-            // SAFETY: `s` is the screen of the popup, which is in the table, and the event is the
-            // one of its job. `input_key` reads the mode of the screen and writes to the event.
-            unsafe { input_key(s, job_get_event(job), key) };
-        }
-        PopupKey::Mouse(job, bytes) => {
-            // SAFETY: the event is the one of the job, and the bytes are valid for their length.
-            unsafe { bufferevent_write(job_get_event(job), bytes.as_ptr().cast(), bytes.len()) };
-        }
+        PopupKey::Mouse(job, bytes) => job_write_id(job, &bytes),
     }
     false
 }
 
-pub unsafe fn popup_job_update_cb(job: *mut job) {
-    let id: PopupId = id_from_bits(job_get_data(job));
-    let pd = popup_ptr(id);
-    if pd.is_null() {
-        return;
-    }
-    // SAFETY: `pd` is the popup in the table, and its client is valid (the popup holds a
-    // reference). The event of the job is valid while the job runs. The parse reaches the tty
-    // through the callbacks of the popup, and no scope of the table is open.
-    unsafe {
-        let evb = (*job_get_event(job)).input;
-        let c = popup_client_ptr(&*pd);
-        let s = &raw mut (*pd).s;
-        let data = EVBUFFER_DATA(evb);
-        let size = EVBUFFER_LENGTH(evb);
-
-        if size == 0 {
-            return;
-        }
-
-        (*c).overlay_clip = false;
-        input_parse_screen(
-            (*pd).ictx,
-            s,
-            Some(popup_init_ctx_cb),
-            pd.cast(),
-            data,
-            size,
-        );
-        (*c).overlay_clip = true;
-
-        evbuffer_drain(evb, size);
-    }
+/// What the job of a popup does: its output is parsed to the screen of the popup, and its end
+/// sets the status of the popup and closes it if the flags say so.
+struct PopupJobHandler {
+    popup: PopupId,
 }
 
-pub unsafe fn popup_job_complete_cb(job: *mut job) {
-    let id: PopupId = id_from_bits(job_get_data(job));
-    let status = job_get_status(job);
-    let closed = popup_with_mut(id, |pd| {
-        if WIFEXITED(status) {
-            pd.status = WEXITSTATUS(status);
-        } else if WIFSIGNALED(status) {
-            pd.status = WTERMSIG(status);
-        } else {
-            pd.status = 0;
+impl JobHandler for PopupJobHandler {
+    fn update(&self, job: JobId) {
+        let data = job_take_output_id(job);
+        if data.is_empty() {
+            return;
         }
-        pd.job = null_mut();
+        let pd = popup_ptr(self.popup);
+        if pd.is_null() {
+            return;
+        }
+        // SAFETY: `pd` is the popup in the table, and its client is valid (the popup holds a
+        // reference). The parse reaches the tty through the callbacks of the popup and the screen
+        // of the popup, and no scope of the table is open here. The data is valid for its length.
+        unsafe {
+            let c = popup_client_ptr(&*pd);
+            (*c).overlay_clip = false;
+            input_parse_screen(
+                (*pd).ictx,
+                &raw mut (*pd).s,
+                Some(popup_init_ctx_cb),
+                pd.cast(),
+                data.as_ptr(),
+                data.len(),
+            );
+            (*c).overlay_clip = true;
+        }
+    }
 
-        let close = pd.flags.intersects(popup_flag::POPUP_CLOSEEXIT)
-            || (pd.flags.intersects(popup_flag::POPUP_CLOSEEXITZERO) && pd.status == 0);
-        close.then(|| pd.c.id())
-    })
-    .flatten();
-    if let Some(c) = closed {
-        server_client_clear_overlay(c);
+    fn complete(&self, job: JobId) {
+        let status = job_status_id(job);
+        let closed = popup_with_mut(self.popup, |pd| {
+            if WIFEXITED(status) {
+                pd.status = WEXITSTATUS(status);
+            } else if WIFSIGNALED(status) {
+                pd.status = WTERMSIG(status);
+            } else {
+                pd.status = 0;
+            }
+            pd.job = None;
+
+            let close = pd.flags.intersects(popup_flag::POPUP_CLOSEEXIT)
+                || (pd.flags.intersects(popup_flag::POPUP_CLOSEEXITZERO) && pd.status == 0);
+            close.then(|| pd.c.id())
+        })
+        .flatten();
+        if let Some(c) = closed {
+            server_client_clear_overlay(c);
+        }
     }
 }
 
@@ -760,13 +748,13 @@ pub fn popup_modify(
         if lines != box_lines::BOX_LINES_DEFAULT {
             if lines == box_lines::BOX_LINES_NONE && pd.border_lines != lines {
                 screen_resize(&mut pd.s, pd.sx, pd.sy, true);
-                resize = Some((pd.job, pd.sx, pd.sy));
+                resize = pd.job.map(|job| (job, pd.sx, pd.sy));
             } else if pd.border_lines == box_lines::BOX_LINES_NONE && pd.border_lines != lines {
                 // A popup with no border can be 1 cell wide: keep the screen at 1 cell.
                 let sx = pd.sx.saturating_sub(2).max(1);
                 let sy = pd.sy.saturating_sub(2).max(1);
                 screen_resize(&mut pd.s, sx, sy, true);
-                resize = Some((pd.job, sx, sy));
+                resize = pd.job.map(|job| (job, sx, sy));
             }
             pd.border_lines = lines;
         }
@@ -775,10 +763,8 @@ pub fn popup_modify(
         }
         resize
     });
-    if let Some(Some((job, sx, sy))) = resize
-        && !job.is_null()
-    {
-        job_resize(job, sx, sy);
+    if let Some(Some((job, sx, sy))) = resize {
+        job_resize_id(job, sx, sy);
     }
     if lines != box_lines::BOX_LINES_DEFAULT {
         let cp = client_ptr_any(c);
@@ -792,6 +778,15 @@ pub fn popup_modify(
     server_redraw_client_id(c);
 }
 
+/// What a new popup runs: the command for the shell (or none: then it runs `argv`), the
+/// variables to add to the environment, and the directory.
+pub struct PopupLaunch {
+    pub env: Option<Environ>,
+    pub cmd: Option<Vec<u8>>,
+    pub argv: Vec<Vec<u8>>,
+    pub cwd: Vec<u8>,
+}
+
 pub unsafe fn popup_display(
     flags: popup_flag,
     mut lines: box_lines,
@@ -800,11 +795,7 @@ pub unsafe fn popup_display(
     py: c_uint,
     sx: c_uint,
     sy: c_uint,
-    env: *mut Environ,
-    shellcmd: *const u8,
-    argc: c_int,
-    argv: *mut *mut u8,
-    cwd: *const u8,
+    launch: &PopupLaunch,
     title: Option<&[u8]>,
     c: *mut client,
     s: *mut session,
@@ -889,7 +880,7 @@ pub unsafe fn popup_display(
         s: scr,
         defaults,
         palette,
-        job: null_mut(),
+        job: None,
         ictx: null_mut(),
         status: 128 + SIGHUP,
         cb,
@@ -906,35 +897,27 @@ pub unsafe fn popup_display(
         dy: 0,
     });
 
-    // SAFETY: the C strings and `argv` come from the caller, who promises that they are valid;
-    // `s` is null or a session of the table. The callbacks get the ID of the popup as `data`.
-    pd.job = unsafe {
-        job_run(
-            shellcmd,
-            argc,
-            argv,
-            env,
-            s,
-            cwd,
-            Some(popup_job_update_cb),
-            Some(popup_job_complete_cb),
-            None,
-            id_bits(id),
-            job_flag::JOB_NOWAIT
-                | job_flag::JOB_PTY
-                | job_flag::JOB_KEEPWRITE
-                | job_flag::JOB_DEFAULTSHELL,
-            jx as i32,
-            jy as i32,
-        )
+    let spec = JobSpec {
+        cmd: launch.cmd.as_deref(),
+        argv: &launch.argv,
+        env: launch.env.as_ref(),
+        session: sid,
+        cwd: Some(&launch.cwd),
+        flags: job_flag::JOB_NOWAIT
+            | job_flag::JOB_PTY
+            | job_flag::JOB_KEEPWRITE
+            | job_flag::JOB_DEFAULTSHELL,
+        sx: jx as i32,
+        sy: jy as i32,
     };
-    if pd.job.is_null() {
+    let Some(job) = job_start(&spec, Rc::new(PopupJobHandler { popup: id })) else {
         popup_free_data(pd);
         return -1;
-    }
+    };
+    pd.job = Some(job);
     // SAFETY: the event is the one of the job, and the palette is in the box of the popup, which
     // stays where it is until `popup_free_data` frees the context first.
-    pd.ictx = unsafe { input_init(null_mut(), job_get_event(pd.job), &raw mut pd.palette, c) };
+    pd.ictx = unsafe { input_init(null_mut(), job_event_ptr(job), &raw mut pd.palette, c) };
 
     with_state(|st| st.popups.insert(id, pd, 0));
     server_client_set_overlay(cid, &POPUP_OVERLAY, id);
