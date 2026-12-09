@@ -563,6 +563,110 @@ impl Drop for Regex {
     }
 }
 
+/// The name of this host, or none if the system gives none. A name that fills the buffer still ends
+/// with a NUL byte.
+pub fn host_name() -> Option<Vec<u8>> {
+    let mut host = [0u8; crate::compat::HOST_NAME_MAX + 1];
+    // SAFETY: the buffer has room for the length that is given, and the call writes at most that
+    // many bytes.
+    if unsafe { ::libc::gethostname(host.as_mut_ptr().cast(), host.len()) } != 0 {
+        return None;
+    }
+    // The buffer starts as zeros, so a name that fills it still ends with a NUL byte.
+    Some(crate::until_nul(&host).to_vec())
+}
+
+/// The login name of a user, or none if the user is not known.
+pub fn user_name(uid: uid_t) -> Option<Vec<u8>> {
+    // SAFETY: getpwuid gives null or a record that stays valid until the next call of a getpw
+    // function; the name in it is a C string, and it is copied before that.
+    unsafe {
+        let pw = ::libc::getpwuid(uid);
+        (!pw.is_null()).then(|| std::ffi::CStr::from_ptr((*pw).pw_name).to_bytes().to_vec())
+    }
+}
+
+/// A `tm` with every field zero.
+pub fn tm_zeroed() -> tm {
+    // SAFETY: tm is plain C data, for which all zero bytes are valid (the zone name is null).
+    unsafe { std::mem::zeroed() }
+}
+
+/// The local time of a time stamp (`localtime_r`), or none if the time cannot be converted.
+pub fn local_time(t: time_t) -> Option<tm> {
+    let mut out = tm_zeroed();
+    // SAFETY: both pointers are valid for the call, which writes `out` and gives null on failure.
+    let done = unsafe { ::libc::localtime_r(&t, &mut out) };
+    (!done.is_null()).then_some(out)
+}
+
+/// Write a time with a `strftime` format into a buffer of `max` bytes (the text and its NUL). None
+/// if the result is empty or does not fit: `strftime` gives 0 for both. The format ends at its
+/// first NUL byte.
+pub fn strftime_bytes(format: &[u8], time: &tm, max: usize) -> Option<Vec<u8>> {
+    let format = std::ffi::CString::new(crate::until_nul(format)).unwrap_or_default();
+    let mut out = vec![0u8; max];
+    // SAFETY: `out` has room for `max` bytes, the format is a C string and `time` is valid.
+    let n = unsafe { ::libc::strftime(out.as_mut_ptr().cast(), max, format.as_ptr(), time) };
+    if n == 0 {
+        return None;
+    }
+    out.truncate(n);
+    Some(out)
+}
+
+/// The text of a time in the style of `ctime` (without the new line that `ctime` adds), or none
+/// if the time cannot be converted.
+pub fn ctime_bytes(t: time_t) -> Option<Vec<u8>> {
+    // The text of `ctime_r` is at most 26 bytes.
+    let mut out = [0u8; 32];
+    // SAFETY: the buffer has more than the 26 bytes that `ctime_r` writes.
+    let done = unsafe { ::libc::ctime_r(&t, out.as_mut_ptr().cast()) };
+    if done.is_null() {
+        return None;
+    }
+    let text = crate::until_nul(&out);
+    Some(
+        text.split(|&b| b == b'\n')
+            .next()
+            .unwrap_or_default()
+            .to_vec(),
+    )
+}
+
+/// `strtod` on the bytes of a text (a C string ends at its first NUL byte): the value and the
+/// number of bytes that the number takes. The number is 0 when the text starts with no number.
+pub fn strtod_prefix(text: &[u8]) -> (f64, usize) {
+    let mut c_text = crate::until_nul(text).to_vec();
+    c_text.push(0);
+    let mut end: *mut ::libc::c_char = std::ptr::null_mut();
+    // SAFETY: the text ends with a NUL byte, and `end` is valid for a write.
+    let value = unsafe { ::libc::strtod(c_text.as_ptr().cast(), &raw mut end) };
+    // SAFETY: strtod sets `end` to a position in the text, or to its start.
+    let taken = unsafe { end.cast_const().offset_from(c_text.as_ptr().cast()) };
+    (value, usize::try_from(taken).unwrap_or_default())
+}
+
+/// Does the shell pattern match the text (`fnmatch`)? Both end at their first NUL byte. An error of
+/// `fnmatch` is no match.
+pub fn fnmatch_bytes(pattern: &[u8], text: &[u8], flags: c_int) -> bool {
+    let pattern = std::ffi::CString::new(crate::until_nul(pattern)).unwrap_or_default();
+    let text = std::ffi::CString::new(crate::until_nul(text)).unwrap_or_default();
+    fnmatch_c(&pattern, &text, flags)
+}
+
+/// The directory part of a path, as `dirname` gives it (the path ends at its first NUL byte).
+pub fn dirname_bytes(path: &[u8]) -> Vec<u8> {
+    // `dirname` can write to its argument, so it gets a copy.
+    let mut copy = crate::until_nul(path).to_vec();
+    copy.push(0);
+    // SAFETY: the copy is a C string that `dirname` may change, and the result points into it
+    // or to a constant ".", both of which live until the bytes are copied.
+    unsafe { std::ffi::CStr::from_ptr(::libc::dirname(copy.as_mut_ptr().cast())) }
+        .to_bytes()
+        .to_vec()
+}
+
 #[inline]
 pub unsafe fn timerclear(tv: *mut timeval) {
     // implemented as a macro by most libc's
@@ -901,5 +1005,81 @@ mod multibyte_tests {
         // A number over 32 bits keeps its low 32 bits, and a negative number wraps.
         assert_eq!(scan(c"-1x2"), Some([u32::MAX, 2]));
         assert_eq!(scan(c"4294967296x2"), Some([0, 2]));
+    }
+}
+
+#[cfg(test)]
+mod text_wrapper_tests {
+    use super::*;
+
+    #[test]
+    fn dirname_is_the_one_of_the_system() {
+        for (path, dir) in [
+            (&b"/usr/lib"[..], &b"/usr"[..]),
+            (b"/usr/", b"/"),
+            (b"usr", b"."),
+            (b"/", b"/"),
+            (b"", b"."),
+            (b"a//b", b"a"),
+            (b"/a", b"/"),
+            (b"a/b/", b"a"),
+            (b"/x\xffy/z", b"/x\xffy"),
+        ] {
+            assert_eq!(dirname_bytes(path), dir, "dirname of {path:?}");
+        }
+        // The path ends at its first NUL byte.
+        assert_eq!(dirname_bytes(b"a/b\0c/d"), b"a");
+    }
+
+    #[test]
+    fn strtod_takes_the_longest_number() {
+        assert_eq!(strtod_prefix(b"1.5x"), (1.5, 3));
+        assert_eq!(strtod_prefix(b"x"), (0.0, 0));
+        assert_eq!(strtod_prefix(b""), (0.0, 0));
+        assert_eq!(strtod_prefix(b" 2"), (2.0, 2));
+        assert_eq!(strtod_prefix(b"1e3"), (1000.0, 3));
+        assert_eq!(strtod_prefix(b"-4."), (-4.0, 3));
+        assert_eq!(strtod_prefix(b"7\0 8"), (7.0, 1));
+        let (inf, taken) = strtod_prefix(b"inf");
+        assert!(inf.is_infinite() && taken == 3);
+    }
+
+    #[test]
+    fn strftime_gives_none_for_an_empty_or_a_long_result() {
+        let mut t = tm_zeroed();
+        t.tm_year = 100;
+        t.tm_mday = 1;
+        assert_eq!(strftime_bytes(b"%Y", &t, 5).as_deref(), Some(&b"2000"[..]));
+        assert_eq!(strftime_bytes(b"%Y", &t, 4), None);
+        assert_eq!(strftime_bytes(b"", &t, 5), None);
+        assert_eq!(
+            strftime_bytes(b"a%Y\0%m", &t, 8).as_deref(),
+            Some(&b"a2000"[..])
+        );
+    }
+
+    #[test]
+    fn local_time_and_ctime_agree_on_the_year() {
+        let t = local_time(0).expect("the epoch converts");
+        assert!(t.tm_year == 69 || t.tm_year == 70);
+        let text = ctime_bytes(0).expect("the epoch converts");
+        assert_eq!(text.len(), 24);
+        assert!(!text.contains(&b'\n'));
+    }
+
+    #[test]
+    fn fnmatch_stops_at_a_nul_byte() {
+        assert!(fnmatch_bytes(b"a*", b"abc", 0));
+        assert!(!fnmatch_bytes(b"A*", b"abc", 0));
+        assert!(fnmatch_bytes(b"A*", b"abc", FNM_CASEFOLD));
+        assert!(fnmatch_bytes(b"a*\0x", b"abc\0y", 0));
+    }
+
+    #[test]
+    fn the_host_and_the_user_are_known() {
+        assert!(host_name().is_some_and(|name| !name.is_empty()));
+        // SAFETY: getuid has no precondition.
+        let uid = unsafe { getuid() };
+        assert!(user_name(uid).is_some_and(|name| !name.is_empty()));
     }
 }

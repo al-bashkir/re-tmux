@@ -17,10 +17,10 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use crate::client_fields::{self, ClientText};
-use crate::compat::HOST_NAME_MAX;
 use crate::libc::{
-    FNM_CASEFOLD, REG_NOSUB, ctime_r, getpwuid, getuid, ispunct, localtime_r, memcpy, regcomp,
-    regex_t, regexec, regfree, strchr, strcmp, strcspn, strftime, strstr, strtod, tm,
+    FNM_CASEFOLD, REG_NOSUB, ctime_bytes, dirname_bytes, fnmatch_bytes, getuid, host_name, ispunct,
+    local_time, localtime_r, memcpy, regcomp, regex_t, regexec, regfree, strchr, strcmp, strftime,
+    strftime_bytes, strstr, strtod_prefix, tm, user_name,
 };
 use crate::options_::*;
 use crate::*;
@@ -838,20 +838,9 @@ impl format_tree {
     }
 }
 
-/// The name of this host, or none if the system gives none.
-fn format_host_name() -> Option<Vec<u8>> {
-    let mut host = [0u8; HOST_NAME_MAX + 1];
-    // SAFETY: the buffer has room for HOST_NAME_MAX + 1 bytes, and the call writes at most that many.
-    if unsafe { libc::gethostname(host.as_mut_ptr(), HOST_NAME_MAX + 1) } != 0 {
-        return None;
-    }
-    // The buffer starts as zeros, so a name that fills it still ends with a NUL byte.
-    Some(until_nul(&host).to_vec())
-}
-
 /// Callback for `host`.
 pub fn format_cb_host(_ft: &format_tree) -> format_table_type {
-    match format_host_name() {
+    match host_name() {
         Some(host) => format!("{}", _b(&host)).into(),
         None => "".into(),
     }
@@ -859,7 +848,7 @@ pub fn format_cb_host(_ft: &format_tree) -> format_table_type {
 
 /// Callback for `host_short`.
 pub fn format_cb_host_short(_ft: &format_tree) -> format_table_type {
-    let Some(host) = format_host_name() else {
+    let Some(host) = host_name() else {
         return "".into();
     };
     let short = host.split(|&b| b == b'.').next().unwrap_or_default();
@@ -1772,16 +1761,7 @@ pub fn format_cb_client_user(ft: &format_tree) -> format_table_type {
     if uid == -1_i32 as uid_t {
         return format_table_type::None;
     }
-    // SAFETY: getpwuid gives null or a record that stays valid until the next call of a getpw
-    // function, and the name in it is copied before that.
-    let name = unsafe {
-        NonNull::new(libc::getpwuid(uid)).map(|pw| {
-            CStr::from_ptr((*pw.as_ptr()).pw_name.cast())
-                .to_bytes()
-                .to_vec()
-        })
-    };
-    let Some(name) = name else {
+    let Some(name) = user_name(uid) else {
         return format_table_type::None;
     };
     // The client keeps the name, so the next format does not look it up again.
@@ -3104,14 +3084,10 @@ pub fn format_cb_user(_ft: &format_tree) -> format_table_type {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
     if CACHED.get().is_none() {
-        // SAFETY: getuid has no precondition. getpwuid gives null or a record that stays valid
-        // until the next call of a getpw function, and the name in it is read before that.
-        let name = unsafe {
-            NonNull::new(getpwuid(getuid()))
-                .map(|pw| cstr_to_str((*pw.as_ptr()).pw_name.cast()).into_owned())
-        };
-        if let Some(name) = name {
-            let _ = CACHED.set(name);
+        // SAFETY: getuid has no precondition.
+        let uid = unsafe { getuid() };
+        if let Some(name) = user_name(uid) {
+            let _ = CACHED.set(String::from_utf8_lossy(&name).into_owned());
         }
     }
     match CACHED.get() {
@@ -3747,57 +3723,39 @@ pub unsafe fn format_quote_style(s: *const u8) -> *mut u8 {
     }
 }
 
-/// Make a prettier time.
-pub unsafe fn format_pretty_time(t: time_t, seconds: i32) -> *mut u8 {
-    unsafe {
-        let mut now: time_t = libc::time(null_mut());
-        if now < t {
-            now = t;
-        }
-        let age = now - t;
+/// Make a prettier time, as bytes: the clock time for the last 24 hours, the day for the last
+/// 28 days (or this month), the day and month for the last 12 months, and the month and year for
+/// an older time. The text is empty if a time cannot be converted.
+fn pretty_time(t: time_t, seconds: bool) -> Vec<u8> {
+    let now: time_t = libc::time(null_mut()).max(t);
+    let age = now - t;
 
-        let mut now_tm = MaybeUninit::<tm>::uninit();
-        let now_tm = now_tm.as_mut_ptr();
-        let mut tm = MaybeUninit::<tm>::uninit();
-        let tm = tm.as_mut_ptr();
+    let (Some(now_tm), Some(tm)) = (local_time(now), local_time(t)) else {
+        return Vec::new();
+    };
 
-        if localtime_r(&raw const now, now_tm).is_null() || localtime_r(&raw const t, tm).is_null()
-        {
-            return xstrdup(c!("")).as_ptr();
-        }
-
+    let format: &[u8] = if age < 24 * 3600 {
         // Last 24 hours.
-        const SIZEOF_S: usize = 9;
-        let mut s = [0u8; 9];
-        if age < 24 * 3600 {
-            if seconds != 0 {
-                strftime(s.as_mut_ptr(), SIZEOF_S, c!("%H:%M:%S"), tm);
-            } else {
-                strftime(s.as_mut_ptr(), SIZEOF_S, c!("%H:%M"), tm);
-            }
-            return xstrdup(s.as_ptr()).as_ptr();
-        }
-
+        if seconds { b"%H:%M:%S" } else { b"%H:%M" }
+    } else if (tm.tm_year == now_tm.tm_year && tm.tm_mon == now_tm.tm_mon) || age < 28 * 24 * 3600 {
         // This month or last 28 days.
-        if ((*tm).tm_year == (*now_tm).tm_year && (*tm).tm_mon == (*now_tm).tm_mon)
-            || age < 28 * 24 * 3600
-        {
-            strftime(s.as_mut_ptr(), SIZEOF_S, c!("%a%d"), tm);
-            return xstrdup(s.as_ptr()).as_ptr();
-        }
-
+        b"%a%d"
+    } else if (tm.tm_year == now_tm.tm_year && tm.tm_mon < now_tm.tm_mon)
+        || (tm.tm_year == now_tm.tm_year - 1 && tm.tm_mon > now_tm.tm_mon)
+    {
         // Last 12 months.
-        if ((*tm).tm_year == (*now_tm).tm_year && (*tm).tm_mon < (*now_tm).tm_mon)
-            || ((*tm).tm_year == (*now_tm).tm_year - 1 && (*tm).tm_mon > (*now_tm).tm_mon)
-        {
-            strftime(s.as_mut_ptr(), SIZEOF_S, c!("%d%b"), tm);
-            return xstrdup(s.as_ptr()).as_ptr();
-        }
-
+        b"%d%b"
+    } else {
         // Older than that.
-        strftime(s.as_mut_ptr(), SIZEOF_S, c!("%h%y"), tm);
-        xstrdup(s.as_ptr()).as_ptr()
-    }
+        b"%h%y"
+    };
+    // The buffer of C has 9 bytes.
+    strftime_bytes(format, &tm, 9).unwrap_or_default()
+}
+
+/// Make a prettier time (adapter for the callers that hold C strings; see `pretty_time`).
+pub fn format_pretty_time(t: time_t, seconds: i32) -> *mut u8 {
+    xstrdup_bytes(&pretty_time(t, seconds != 0)).as_ptr()
 }
 
 /// The text for a time `t` seen from `now`: at most two units (days and hours, hours and minutes,
@@ -3860,10 +3818,6 @@ fn format_find(
     time_format: *const u8,
 ) -> *mut u8 {
     unsafe {
-        let mut s = MaybeUninit::<[u8; 512]>::uninit();
-        let s = s.as_mut_ptr() as *mut u8;
-
-        const SIZEOF_S: usize = 512;
         let mut t: time_t = 0;
         let mut array_key = None;
         let mut found = null_mut();
@@ -3960,21 +3914,20 @@ fn format_find(
             } else if modifiers.intersects(format_modifiers::FORMAT_PRETTY) {
                 found = format_pretty_time(t, 0);
             } else {
-                if !time_format.is_null() {
-                    let mut tm = MaybeUninit::<tm>::uninit();
-                    let tm = tm.as_mut_ptr();
-
-                    if localtime_r(&raw const t, tm).is_null() {
+                let text = if !time_format.is_null() {
+                    let Some(tm) = local_time(t) else {
                         return null_mut();
-                    }
-                    strftime(s, SIZEOF_S, time_format, tm);
+                    };
+                    // The buffer of C has 512 bytes.
+                    strftime_bytes(CStr::from_ptr(time_format.cast()).to_bytes(), &tm, 512)
+                        .unwrap_or_default()
                 } else {
-                    if ctime_r(&raw const t, s.cast()).is_null() {
+                    let Some(text) = ctime_bytes(t) else {
                         return null_mut();
-                    }
-                    *s.add(strcspn(s, c!("\n"))) = b'\0';
-                }
-                found = xstrdup(s).as_ptr();
+                    };
+                    text
+                };
+                found = xstrdup_bytes(&text).as_ptr();
             }
             return found;
         }
@@ -3992,7 +3945,7 @@ fn format_find(
         }
         if modifiers.intersects(format_modifiers::FORMAT_DIRNAME) {
             saved = found;
-            found = xstrdup(libc::dirname(saved.cast()).cast()).as_ptr();
+            found = xstrdup_bytes(&dirname_bytes(CStr::from_ptr(saved.cast()).to_bytes())).as_ptr();
             free_(saved);
         }
         if modifiers.intersects(format_modifiers::FORMAT_QUOTE_SHELL) {
@@ -4462,7 +4415,11 @@ pub unsafe fn format_match(
             if !strchr(s, b'i' as i32).is_null() {
                 flags |= FNM_CASEFOLD;
             }
-            if libc::fnmatch(pattern, text, flags) != 0 {
+            let (pattern, text) = (
+                CStr::from_ptr(pattern.cast()).to_bytes(),
+                CStr::from_ptr(text.cast()).to_bytes(),
+            );
+            if !fnmatch_bytes(pattern, text, flags) {
                 return xstrdup(c!("0")).as_ptr();
             }
         } else {
@@ -5263,7 +5220,6 @@ pub unsafe fn format_replace_expression(
     unsafe {
         let argc = (*mexp).argc;
 
-        let mut endch: *mut u8 = null_mut();
         let value: *mut u8;
 
         let mut left: *mut u8 = null_mut();
@@ -5358,8 +5314,10 @@ pub unsafe fn format_replace_expression(
                 break 'fail;
             }
 
-            mleft = strtod(left, &raw mut endch);
-            if *endch != b'\0' {
+            let left_text = CStr::from_ptr(left.cast()).to_bytes();
+            let (parsed, taken) = strtod_prefix(left_text);
+            mleft = parsed;
+            if taken != left_text.len() {
                 format_log1!(
                     es,
                     c!("format_replace_expression"),
@@ -5369,8 +5327,10 @@ pub unsafe fn format_replace_expression(
                 break 'fail;
             }
 
-            mright = strtod(right, &raw mut endch);
-            if *endch != b'\0' {
+            let right_text = CStr::from_ptr(right.cast()).to_bytes();
+            let (parsed, taken) = strtod_prefix(right_text);
+            mright = parsed;
+            if taken != right_text.len() {
                 format_log1!(
                     es,
                     c!("format_replace_expression"),
