@@ -850,6 +850,63 @@ pub unsafe fn format_grid_hyperlink(
     format_grid_hyperlink_of(unsafe { &*gd }, x, y, unsafe { &*s })
 }
 
+/// The write context that `format_draw` draws to (adapter for the callers that hold the pointer
+/// of a context that is started on the screen of a window, a menu, a prompt, a status line and so
+/// on). The context can have a pane or a callback: a write goes where it went before.
+pub struct DrawCtx {
+    ctx: NonNull<screen_write_ctx>,
+}
+
+impl DrawCtx {
+    /// Wrap a context.
+    ///
+    /// # Safety
+    /// `ctx` points to a context that `screen_write_start` (or the pane or callback form) started.
+    /// Its screen is valid and has a grid. Nothing else changes the context or its screen while
+    /// the value lives.
+    pub unsafe fn new(ctx: *mut screen_write_ctx) -> Self {
+        Self {
+            // SAFETY: the caller gives a pointer to a context, so it is not null.
+            ctx: unsafe { NonNull::new_unchecked(ctx) },
+        }
+    }
+
+    fn screen(&self) -> &screen {
+        // SAFETY: the context is started (see `new`), so its screen is valid.
+        unsafe { &*self.ctx.as_ref().s }
+    }
+
+    /// The column and the line of the cursor of the screen.
+    pub fn cursor(&self) -> (u32, u32) {
+        let s = self.screen();
+        (s.cx, s.cy)
+    }
+
+    /// The hyperlinks of the screen.
+    pub fn hyperlinks(&self) -> Option<HyperlinksId> {
+        self.screen().hyperlinks
+    }
+
+    /// Move the cursor (`screen_write_cursormove` with no origin mode).
+    pub fn cursormove(&mut self, px: i32, py: i32) {
+        // SAFETY: the context is started (see `new`).
+        unsafe { screen_write_cursormove(self.ctx.as_ptr(), px, py, 0) };
+    }
+
+    /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.
+    pub fn fast_copy(&mut self, src: &mut screen, px: u32, py: u32, nx: u32, ny: u32) {
+        src.grid();
+        // SAFETY: the context is started (see `new`), and `src` has a grid (checked above).
+        unsafe { screen_write_fast_copy(self.ctx.as_ptr(), src, px, py, nx, ny) };
+    }
+
+    /// Write the character `ch` with the cell `gc` (`screen_write_putc`).
+    pub fn putc(&mut self, gc: &grid_cell, ch: u8) {
+        // SAFETY: the context is started (see `new`), and `gc` is a cell.
+        unsafe { screen_write_putc(self.ctx.as_ptr(), gc, ch) };
+    }
+}
+
 /// A format tree with an owner: it is freed when the owner drops it (`format_free`). The tree
 /// holds the IDs of the objects that it was made for. The owner holds the pointer of the tree, so
 /// that old code can read it (`as_ptr`).

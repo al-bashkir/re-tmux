@@ -11,24 +11,48 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use crate::format_ptr::DrawCtx;
 use crate::*;
 
-/// Format range.
-struct format_range {
-    index: u32,
-    s: *mut screen,
+/// The screens that a format is drawn to, one for each part of it. The index of a part in the
+/// array of screens is its number.
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(usize)]
+enum Part {
+    Left,
+    Centre,
+    Right,
+    AbsoluteCentre,
+    List,
+    ListLeft,
+    ListRight,
+    After,
+}
+const PARTS: usize = Part::After as usize + 1;
+
+static PART_NAMES: [&str; PARTS] = [
+    "LEFT",
+    "CENTRE",
+    "RIGHT",
+    "ABSOLUTE_CENTRE",
+    "LIST",
+    "LIST_LEFT",
+    "LIST_RIGHT",
+    "AFTER",
+];
+
+/// Format range: a range in the screen of one part, until the parts are drawn to the target.
+struct FormatRange {
+    part: Part,
     start: u32,
     end: u32,
     type_: style_range_type,
     argument: u32,
     string: [u8; 16],
-    entry: tailq_entry<format_range>,
 }
-type format_ranges = tailq_head<format_range>;
-impl_tailq_entry!(format_range, entry, tailq_entry<format_range>);
 
 /// Does this range match this style?
-fn format_is_type(fr: &format_range, sy: &style) -> bool {
+fn format_is_type(fr: &FormatRange, sy: &style) -> bool {
     if fr.type_ != sy.range_type {
         return false;
     }
@@ -41,156 +65,125 @@ fn format_is_type(fr: &format_range, sy: &style) -> bool {
         style_range_type::STYLE_RANGE_PANE
         | style_range_type::STYLE_RANGE_WINDOW
         | style_range_type::STYLE_RANGE_SESSION => fr.argument == sy.range_argument,
-        style_range_type::STYLE_RANGE_USER => unsafe {
-            libc::strcmp(
-                (&raw const fr.string).cast(),
-                (&raw const sy.range_string).cast(),
-            ) == 0
-        },
-    }
-}
-
-/// Free a range.
-unsafe fn format_free_range(frs: *mut format_ranges, fr: *mut format_range) {
-    unsafe {
-        tailq_remove(frs, fr);
-        free(fr.cast());
+        style_range_type::STYLE_RANGE_USER => until_nul(&fr.string) == until_nul(&sy.range_string),
     }
 }
 
 /// Fix range positions.
-unsafe fn format_update_ranges(
-    frs: *mut format_ranges,
-    s: *mut screen,
+fn format_update_ranges(
+    frs: &mut Vec<FormatRange>,
+    part: Part,
     offset: u32,
     start: u32,
     width: u32,
 ) {
-    unsafe {
-        if frs.is_null() {
-            return;
+    frs.retain_mut(|fr| {
+        if fr.part != part {
+            return true;
         }
 
-        for fr in tailq_foreach(frs).map(NonNull::as_ptr) {
-            if (*fr).s != s {
-                continue;
-            }
-
-            if (*fr).end <= start || (*fr).start >= start + width {
-                format_free_range(frs, fr);
-                continue;
-            }
-
-            if (*fr).start < start {
-                (*fr).start = start;
-            }
-            if (*fr).end > start + width {
-                (*fr).end = start + width;
-            }
-            if (*fr).start == (*fr).end {
-                format_free_range(frs, fr);
-                continue;
-            }
-
-            (*fr).start -= start;
-            (*fr).end -= start;
-
-            (*fr).start += offset;
-            (*fr).end += offset;
+        if fr.end <= start || fr.start >= start + width {
+            return false;
         }
-    }
+
+        if fr.start < start {
+            fr.start = start;
+        }
+        if fr.end > start + width {
+            fr.end = start + width;
+        }
+        if fr.start == fr.end {
+            return false;
+        }
+
+        fr.start -= start;
+        fr.end -= start;
+
+        fr.start += offset;
+        fr.end += offset;
+        true
+    });
 }
 
-/// Draw a part of the format.
-unsafe fn format_draw_put(
-    octx: *mut screen_write_ctx,
+/// The parts of a format and the target that they are drawn to.
+struct FormatLayout<'a> {
+    out: &'a mut DrawCtx,
+    /// The cursor of the target when the draw began.
     ocx: u32,
     ocy: u32,
-    s: *mut screen,
-    frs: *mut format_ranges,
-    offset: u32,
-    start: u32,
-    width: u32,
-) {
-    unsafe {
+    available: u32,
+    s: &'a mut [screen; PARTS],
+    frs: &'a mut Vec<FormatRange>,
+}
+
+impl FormatLayout<'_> {
+    /// The width of a part: the column of the cursor of its screen.
+    fn width_of(&self, part: Part) -> u32 {
+        self.s[part as usize].cx
+    }
+
+    /// Draw a part of the format.
+    fn put(&mut self, part: Part, offset: u32, start: u32, width: u32) {
         // The offset is how far from the cursor on the target screen; start
         // and width how much to copy from the source screen.
         // C `u_int`: an offset near the end of the range wraps (a title of a 3 column box).
-        screen_write_cursormove(octx, ocx.wrapping_add(offset) as c_int, ocy as c_int, 0);
-        screen_write_fast_copy(octx, s, start, 0, width, 1);
-        format_update_ranges(frs, s, offset, start, width);
+        self.out
+            .cursormove(self.ocx.wrapping_add(offset) as c_int, self.ocy as c_int);
+        self.out
+            .fast_copy(&mut self.s[part as usize], start, 0, width, 1);
+        format_update_ranges(self.frs, part, offset, start, width);
     }
-}
 
-/// Draw list part of format.
-unsafe fn format_draw_put_list(
-    octx: *mut screen_write_ctx,
-    ocx: u32,
-    ocy: u32,
-    mut offset: u32,
-    mut width: u32,
-    list: *mut screen,
-    list_left: *mut screen,
-    list_right: *mut screen,
-    focus_start: i32,
-    focus_end: i32,
-    frs: *mut format_ranges,
-) {
-    unsafe {
+    /// Draw list part of format.
+    fn put_list(&mut self, mut offset: u32, mut width: u32, focus_start: i32, focus_end: i32) {
+        let list_cx = self.width_of(Part::List);
+
         // If there is enough space for the list, draw it entirely.
-        if width >= (*list).cx {
-            format_draw_put(octx, ocx, ocy, list, frs, offset, 0, width);
+        if width >= list_cx {
+            self.put(Part::List, offset, 0, width);
             return;
         }
 
         // The list needs to be trimmed. Try to keep the focus visible.
         let focus_centre: u32 = (focus_start + (focus_end - focus_start) / 2) as u32;
         let mut start: u32 = focus_centre.saturating_sub(width / 2);
-        if start + width > (*list).cx {
-            start = (*list).cx - width;
+        if start + width > list_cx {
+            start = list_cx - width;
         }
 
         // Draw <> markers at either side if needed.
-        if start != 0 && width > (*list_left).cx {
-            screen_write_cursormove(octx, (ocx + offset) as c_int, ocy as c_int, 0);
-            screen_write_fast_copy(octx, list_left, 0, 0, (*list_left).cx, 1);
-            offset += (*list_left).cx;
-            start += (*list_left).cx;
-            width -= (*list_left).cx;
+        let left_cx = self.width_of(Part::ListLeft);
+        if start != 0 && width > left_cx {
+            self.out
+                .cursormove((self.ocx + offset) as c_int, self.ocy as c_int);
+            self.out
+                .fast_copy(&mut self.s[Part::ListLeft as usize], 0, 0, left_cx, 1);
+            offset += left_cx;
+            start += left_cx;
+            width -= left_cx;
         }
-        if start + width < (*list).cx && width > (*list_right).cx {
-            screen_write_cursormove(
-                octx,
-                (ocx + offset + width - (*list_right).cx) as c_int,
-                ocy as c_int,
-                0,
+        let right_cx = self.width_of(Part::ListRight);
+        if start + width < list_cx && width > right_cx {
+            self.out.cursormove(
+                (self.ocx + offset + width - right_cx) as c_int,
+                self.ocy as c_int,
             );
-            screen_write_fast_copy(octx, list_right, 0, 0, (*list_right).cx, 1);
-            width -= (*list_right).cx;
+            self.out
+                .fast_copy(&mut self.s[Part::ListRight as usize], 0, 0, right_cx, 1);
+            width -= right_cx;
         }
 
         // Draw the list screen itself.
-        format_draw_put(octx, ocx, ocy, list, frs, offset, start, width);
+        self.put(Part::List, offset, start, width);
     }
-}
 
-/// Draw format with no list.
-unsafe fn format_draw_none(
-    octx: *mut screen_write_ctx,
-    available: u32,
-    ocx: u32,
-    ocy: u32,
-    left: *mut screen,
-    centre: *mut screen,
-    right: *mut screen,
-    abs_centre: *mut screen,
-    frs: *mut format_ranges,
-) {
-    unsafe {
-        let mut width_left: u32 = (*left).cx;
-        let mut width_centre: u32 = (*centre).cx;
-        let mut width_right: u32 = (*right).cx;
-        let mut width_abs_centre: u32 = (*abs_centre).cx;
+    /// Draw format with no list.
+    fn none(&mut self) {
+        let available = self.available;
+        let mut width_left = self.width_of(Part::Left);
+        let mut width_centre = self.width_of(Part::Centre);
+        let mut width_right = self.width_of(Part::Right);
+        let mut width_abs_centre = self.width_of(Part::AbsoluteCentre);
 
         // Try to keep as much of the left and right as possible at the expense * of the centre.
         while width_left + width_centre + width_right > available {
@@ -204,17 +197,13 @@ unsafe fn format_draw_none(
         }
 
         // Write left.
-        format_draw_put(octx, ocx, ocy, left, frs, 0, 0, width_left);
+        self.put(Part::Left, 0, 0, width_left);
 
         // Write right at available - width_right.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            right,
-            frs,
+        self.put(
+            Part::Right,
             available - width_right,
-            (*right).cx - width_right,
+            self.width_of(Part::Right) - width_right,
             width_right,
         );
 
@@ -222,14 +211,10 @@ unsafe fn format_draw_none(
         //     width_left
         // and
         //     available - width_right.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            centre,
-            frs,
+        self.put(
+            Part::Centre,
             width_left + ((available - width_right) - width_left) / 2 - width_centre / 2,
-            (*centre).cx / 2 - width_centre / 2,
+            self.width_of(Part::Centre) / 2 - width_centre / 2,
             width_centre,
         );
 
@@ -237,44 +222,33 @@ unsafe fn format_draw_none(
         if width_abs_centre > available {
             width_abs_centre = available;
         }
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            abs_centre,
-            frs,
+        self.put(
+            Part::AbsoluteCentre,
             (available - width_abs_centre) / 2,
             0,
             width_abs_centre,
         );
     }
-}
 
-/// Draw format with list on the left.
-unsafe fn format_draw_left(
-    octx: *mut screen_write_ctx,
-    available: u32,
-    ocx: u32,
-    ocy: u32,
-    left: *mut screen,
-    centre: *mut screen,
-    right: *mut screen,
-    abs_centre: *mut screen,
-    list: *mut screen,
-    list_left: *mut screen,
-    list_right: *mut screen,
-    after: *mut screen,
-    mut focus_start: i32,
-    mut focus_end: i32,
-    frs: *mut format_ranges,
-) {
-    unsafe {
-        let mut width_left: u32 = (*left).cx;
-        let mut width_centre: u32 = (*centre).cx;
-        let mut width_right: u32 = (*right).cx;
-        let mut width_abs_centre: u32 = (*abs_centre).cx;
-        let mut width_list: u32 = (*list).cx;
-        let mut width_after: u32 = (*after).cx;
+    /// Copy the part after the list to the end of another part, for a format with no list left.
+    fn append_after(&mut self, to: Part, width_after: u32) {
+        // `to` and `after` are two screens of the format, and no one else uses them now.
+        let [to, after] = self
+            .s
+            .get_disjoint_mut([to as usize, Part::After as usize])
+            .expect("two different parts");
+        ScreenWriter::start(to).fast_copy(after, 0, 0, width_after, 1);
+    }
+
+    /// Draw format with list on the left.
+    fn left(&mut self, mut focus_start: i32, mut focus_end: i32) {
+        let available = self.available;
+        let mut width_left = self.width_of(Part::Left);
+        let mut width_centre = self.width_of(Part::Centre);
+        let mut width_right = self.width_of(Part::Right);
+        let mut width_abs_centre = self.width_of(Part::AbsoluteCentre);
+        let mut width_list = self.width_of(Part::List);
+        let mut width_after = self.width_of(Part::After);
 
         // Trim first the centre, then the list, then the right, then after the
         // list, then the left.
@@ -294,56 +268,35 @@ unsafe fn format_draw_left(
 
         // If there is no list left, pass off to the no list function.
         if width_list == 0 {
-            // `left` and `after` are two screens of `format_draw`, and no one else uses them now.
-            ScreenWriter::start(&mut *left).fast_copy(&mut *after, 0, 0, width_after, 1);
-
-            format_draw_none(
-                octx, available, ocx, ocy, left, centre, right, abs_centre, frs,
-            );
+            self.append_after(Part::Left, width_after);
+            self.none();
             return;
         }
 
         // Write left at 0.
-        format_draw_put(octx, ocx, ocy, left, frs, 0, 0, width_left);
+        self.put(Part::Left, 0, 0, width_left);
 
         // Write right at available - width_right.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            right,
-            frs,
+        self.put(
+            Part::Right,
             available - width_right,
-            (*right).cx - width_right,
+            self.width_of(Part::Right) - width_right,
             width_right,
         );
 
         // Write after at width_left + width_list.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            after,
-            frs,
-            width_left + width_list,
-            0,
-            width_after,
-        );
+        self.put(Part::After, width_left + width_list, 0, width_after);
 
         // Write centre halfway between
         //     width_left + width_list + width_after
         // and
         //     available - width_right.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            centre,
-            frs,
+        self.put(
+            Part::Centre,
             (width_left + width_list + width_after)
                 + ((available - width_right) - (width_left + width_list + width_after)) / 2
                 - width_centre / 2,
-            (*centre).cx / 2 - width_centre / 2,
+            self.width_of(Part::Centre) / 2 - width_centre / 2,
             width_centre,
         );
 
@@ -356,62 +309,29 @@ unsafe fn format_draw_left(
             focus_start = 0;
             focus_end = 0;
         }
-        format_draw_put_list(
-            octx,
-            ocx,
-            ocy,
-            width_left,
-            width_list,
-            list,
-            list_left,
-            list_right,
-            focus_start,
-            focus_end,
-            frs,
-        );
+        self.put_list(width_left, width_list, focus_start, focus_end);
 
         // Write abs_centre in the perfect centre of all horizontal space.
         if width_abs_centre > available {
             width_abs_centre = available;
         }
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            abs_centre,
-            frs,
+        self.put(
+            Part::AbsoluteCentre,
             (available - width_abs_centre) / 2,
             0,
             width_abs_centre,
         );
     }
-}
 
-/// Draw format with list in the centre.
-unsafe fn format_draw_centre(
-    octx: *mut screen_write_ctx,
-    available: u32,
-    ocx: u32,
-    ocy: u32,
-    left: *mut screen,
-    centre: *mut screen,
-    right: *mut screen,
-    abs_centre: *mut screen,
-    list: *mut screen,
-    list_left: *mut screen,
-    list_right: *mut screen,
-    after: *mut screen,
-    mut focus_start: i32,
-    mut focus_end: i32,
-    frs: *mut format_ranges,
-) {
-    unsafe {
-        let mut width_left: u32 = (*left).cx;
-        let mut width_centre: u32 = (*centre).cx;
-        let mut width_right: u32 = (*right).cx;
-        let mut width_list: u32 = (*list).cx;
-        let mut width_after: u32 = (*after).cx;
-        let mut width_abs_centre: u32 = (*abs_centre).cx;
+    /// Draw format with list in the centre.
+    fn centre(&mut self, mut focus_start: i32, mut focus_end: i32) {
+        let available = self.available;
+        let mut width_left = self.width_of(Part::Left);
+        let mut width_centre = self.width_of(Part::Centre);
+        let mut width_right = self.width_of(Part::Right);
+        let mut width_list = self.width_of(Part::List);
+        let mut width_after = self.width_of(Part::After);
+        let mut width_abs_centre = self.width_of(Part::AbsoluteCentre);
 
         // Trim first the list, then after the list, then the centre, then the
         // right, then the left.
@@ -431,27 +351,19 @@ unsafe fn format_draw_centre(
 
         // If there is no list left, pass off to the no list function.
         if width_list == 0 {
-            // `centre` and `after` are two screens of `format_draw`, and no one else uses them now.
-            ScreenWriter::start(&mut *centre).fast_copy(&mut *after, 0, 0, width_after, 1);
-
-            format_draw_none(
-                octx, available, ocx, ocy, left, centre, right, abs_centre, frs,
-            );
+            self.append_after(Part::Centre, width_after);
+            self.none();
             return;
         }
 
         // Write left at 0.
-        format_draw_put(octx, ocx, ocy, left, frs, 0, 0, width_left);
+        self.put(Part::Left, 0, 0, width_left);
 
         // Write right at available - width_right.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            right,
-            frs,
+        self.put(
+            Part::Right,
             available - width_right,
-            (*right).cx - width_right,
+            self.width_of(Part::Right) - width_right,
             width_right,
         );
 
@@ -461,12 +373,8 @@ unsafe fn format_draw_centre(
 
         // Write centre at
         //     middle - width_list / 2 - width_centre.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            centre,
-            frs,
+        self.put(
+            Part::Centre,
             middle - width_list / 2 - width_centre,
             0,
             width_centre,
@@ -474,12 +382,8 @@ unsafe fn format_draw_centre(
 
         // Write after at
         //     middle - width_list / 2 + width_list
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            after,
-            frs,
+        self.put(
+            Part::After,
             middle - width_list / 2 + width_list,
             0,
             width_after,
@@ -491,65 +395,32 @@ unsafe fn format_draw_centre(
         //     middle + width_list / 2
         // If there is no focus given, keep the centre in focus.
         if focus_start == -1 || focus_end == -1 {
-            focus_start = (*list).cx as i32 / 2;
-            focus_end = (*list).cx as i32 / 2;
+            focus_start = self.width_of(Part::List) as i32 / 2;
+            focus_end = self.width_of(Part::List) as i32 / 2;
         }
-        format_draw_put_list(
-            octx,
-            ocx,
-            ocy,
-            middle - width_list / 2,
-            width_list,
-            list,
-            list_left,
-            list_right,
-            focus_start,
-            focus_end,
-            frs,
-        );
+        self.put_list(middle - width_list / 2, width_list, focus_start, focus_end);
 
         // Write abs_centre in the perfect centre of all horizontal space.
         if width_abs_centre > available {
             width_abs_centre = available;
         }
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            abs_centre,
-            frs,
+        self.put(
+            Part::AbsoluteCentre,
             (available - width_abs_centre) / 2,
             0,
             width_abs_centre,
         );
     }
-}
 
-/// Draw format with list on the right.
-unsafe fn format_draw_right(
-    octx: *mut screen_write_ctx,
-    available: u32,
-    ocx: u32,
-    ocy: u32,
-    left: *mut screen,
-    centre: *mut screen,
-    right: *mut screen,
-    abs_centre: *mut screen,
-    list: *mut screen,
-    list_left: *mut screen,
-    list_right: *mut screen,
-    after: *mut screen,
-    mut focus_start: i32,
-    mut focus_end: i32,
-    frs: *mut format_ranges,
-) {
-    unsafe {
-        let mut width_left: u32 = (*left).cx;
-        let mut width_centre: u32 = (*centre).cx;
-        let mut width_right: u32 = (*right).cx;
-        let mut width_list: u32 = (*list).cx;
-        let mut width_after: u32 = (*after).cx;
-        let mut width_abs_centre: u32 = (*abs_centre).cx;
+    /// Draw format with list on the right.
+    fn right(&mut self, mut focus_start: i32, mut focus_end: i32) {
+        let available = self.available;
+        let mut width_left = self.width_of(Part::Left);
+        let mut width_centre = self.width_of(Part::Centre);
+        let mut width_right = self.width_of(Part::Right);
+        let mut width_list = self.width_of(Part::List);
+        let mut width_after = self.width_of(Part::After);
+        let mut width_abs_centre = self.width_of(Part::AbsoluteCentre);
 
         // Trim first the centre, then the list, then the right, then
         // after the list, then the left.
@@ -569,38 +440,26 @@ unsafe fn format_draw_right(
 
         // If there is no list left, pass off to the no list function.
         if width_list == 0 {
-            // `right` and `after` are two screens of `format_draw`, and no one else uses them now.
-            ScreenWriter::start(&mut *right).fast_copy(&mut *after, 0, 0, width_after, 1);
-
-            format_draw_none(
-                octx, available, ocx, ocy, left, centre, right, abs_centre, frs,
-            );
+            self.append_after(Part::Right, width_after);
+            self.none();
             return;
         }
 
         // Write left at 0.
-        format_draw_put(octx, ocx, ocy, left, frs, 0, 0, width_left);
+        self.put(Part::Left, 0, 0, width_left);
 
         // Write after at available - width_after.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            after,
-            frs,
+        self.put(
+            Part::After,
             available - width_after,
-            (*after).cx - width_after,
+            self.width_of(Part::After) - width_after,
             width_after,
         );
 
         // Write right at
         //     available - width_right - width_list - width_after.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            right,
-            frs,
+        self.put(
+            Part::Right,
             available - width_right - width_list - width_after,
             0,
             width_right,
@@ -610,15 +469,11 @@ unsafe fn format_draw_right(
         //     width_left
         // and
         //     available - width_right - width_list - width_after.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            centre,
-            frs,
+        self.put(
+            Part::Centre,
             width_left + ((available - width_right - width_list - width_after) - width_left) / 2
                 - width_centre / 2,
-            (*centre).cx / 2 - width_centre / 2,
+            self.width_of(Part::Centre) / 2 - width_centre / 2,
             width_centre,
         );
 
@@ -631,61 +486,34 @@ unsafe fn format_draw_right(
             focus_start = 0;
             focus_end = 0;
         }
-        format_draw_put_list(
-            octx,
-            ocx,
-            ocy,
+        self.put_list(
             available - width_list - width_after,
             width_list,
-            list,
-            list_left,
-            list_right,
             focus_start,
             focus_end,
-            frs,
         );
 
         // Write abs_centre in the perfect centre of all horizontal space.
         if width_abs_centre > available {
             width_abs_centre = available;
         }
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            abs_centre,
-            frs,
+        self.put(
+            Part::AbsoluteCentre,
             (available - width_abs_centre) / 2,
             0,
             width_abs_centre,
         );
     }
-}
 
-unsafe fn format_draw_absolute_centre(
-    octx: *mut screen_write_ctx,
-    available: u32,
-    ocx: u32,
-    ocy: u32,
-    left: *mut screen,
-    centre: *mut screen,
-    right: *mut screen,
-    abs_centre: *mut screen,
-    list: *mut screen,
-    list_left: *mut screen,
-    list_right: *mut screen,
-    after: *mut screen,
-    mut focus_start: i32,
-    mut focus_end: i32,
-    frs: *mut format_ranges,
-) {
-    unsafe {
-        let mut width_left: u32 = (*left).cx;
-        let mut width_centre: u32 = (*centre).cx;
-        let mut width_right: u32 = (*right).cx;
-        let mut width_abs_centre: u32 = (*abs_centre).cx;
-        let mut width_list: u32 = (*list).cx;
-        let mut width_after: u32 = (*after).cx;
+    /// Draw format with the list in the absolute centre.
+    fn absolute_centre(&mut self, mut focus_start: i32, mut focus_end: i32) {
+        let available = self.available;
+        let mut width_left = self.width_of(Part::Left);
+        let mut width_centre = self.width_of(Part::Centre);
+        let mut width_right = self.width_of(Part::Right);
+        let mut width_abs_centre = self.width_of(Part::AbsoluteCentre);
+        let mut width_list = self.width_of(Part::List);
+        let mut width_after = self.width_of(Part::After);
 
         // Trim first centre, then the right, then the left.
         while width_left + width_centre + width_right > available {
@@ -712,17 +540,13 @@ unsafe fn format_draw_absolute_centre(
         }
 
         // Write left at 0.
-        format_draw_put(octx, ocx, ocy, left, frs, 0, 0, width_left);
+        self.put(Part::Left, 0, 0, width_left);
 
         // Write right at available - width_right.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            right,
-            frs,
+        self.put(
+            Part::Right,
             available - width_right,
-            (*right).cx - width_right,
+            self.width_of(Part::Right) - width_right,
             width_right,
         );
 
@@ -732,21 +556,12 @@ unsafe fn format_draw_absolute_centre(
 
         // Write centre at
         //     middle - width_centre.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            centre,
-            frs,
-            middle - width_centre,
-            0,
-            width_centre,
-        );
+        self.put(Part::Centre, middle - width_centre, 0, width_centre);
 
         // If there is no focus given, keep the centre in focus.
         if focus_start == -1 || focus_end == -1 {
-            focus_start = (*list).cx as i32 / 2;
-            focus_end = (*list).cx as i32 / 2;
+            focus_start = self.width_of(Part::List) as i32 / 2;
+            focus_end = self.width_of(Part::List) as i32 / 2;
         }
 
         // We centre abs_centre and the list together, so their shared centre is
@@ -754,55 +569,23 @@ unsafe fn format_draw_absolute_centre(
         let mut abs_centre_offset = (available - width_list - width_abs_centre) / 2;
 
         // Write abs_centre before the list.
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            abs_centre,
-            frs,
-            abs_centre_offset,
-            0,
-            width_abs_centre,
-        );
+        self.put(Part::AbsoluteCentre, abs_centre_offset, 0, width_abs_centre);
         abs_centre_offset += width_abs_centre;
 
         // Draw the list in the absolute centre
-        format_draw_put_list(
-            octx,
-            ocx,
-            ocy,
-            abs_centre_offset,
-            width_list,
-            list,
-            list_left,
-            list_right,
-            focus_start,
-            focus_end,
-            frs,
-        );
+        self.put_list(abs_centre_offset, width_list, focus_start, focus_end);
         abs_centre_offset += width_list;
 
         // Write after at the end of the centre
-        format_draw_put(
-            octx,
-            ocx,
-            ocy,
-            after,
-            frs,
-            abs_centre_offset,
-            0,
-            width_after,
-        );
+        self.put(Part::After, abs_centre_offset, 0, width_after);
     }
 }
 
 /// Draw multiple characters.
-unsafe fn format_draw_many(w: &mut ScreenWriter, sy: *mut style, ch: u8, n: u32) {
-    unsafe {
-        utf8_set(&mut (*sy).gc.data, ch);
-        for _ in 0..n {
-            w.cell(&(*sy).gc);
-        }
+fn format_draw_many(w: &mut ScreenWriter, sy: &mut style, ch: u8, n: u32) {
+    utf8_set(&mut sy.gc.data, ch);
+    for _ in 0..n {
+        w.cell(&sy.gc);
     }
 }
 
@@ -830,49 +613,24 @@ pub unsafe fn format_draw(
     let expanded = format_c_bytes(expanded);
     let size = (expanded.len() - 1) as u32;
     let func = "format_draw";
-    let mut __func__ = c!("format_draw");
+    // SAFETY: the caller gives a started context.
+    let mut out = unsafe { DrawCtx::new(octx) };
+    // SAFETY: the caller gives a cell.
+    let base_cell = unsafe { *base };
     unsafe {
-        #[derive(Copy, Clone, Eq, PartialEq)]
-        #[repr(u32)]
-        enum Current {
-            Left,
-            Centre,
-            Right,
-            AbsoluteCentre,
-            List,
-            ListLeft,
-            ListRight,
-            After,
-        }
-        const TOTAL: usize = Current::After as usize + 1;
+        let mut current = Part::Left;
+        let mut last = Part::Left;
 
-        let mut current = Current::Left;
-        let mut last = Current::Left;
+        let (ocx, ocy) = out.cursor();
+        let mut s: [screen; PARTS] = std::array::from_fn(|_| screen_new(size, 1, 0));
+        let mut width: [u32; PARTS] = [0; PARTS];
 
-        static NAMES: [&str; TOTAL] = [
-            "LEFT",
-            "CENTRE",
-            "RIGHT",
-            "ABSOLUTE_CENTRE",
-            "LIST",
-            "LIST_LEFT",
-            "LIST_RIGHT",
-            "AFTER",
-        ];
-
-        let os: *mut screen = (*octx).s;
-        let mut s: [screen; TOTAL] = zeroed();
-
-        let ocx: u32 = (*os).cx;
-        let ocy: u32 = (*os).cy;
-        let mut width: [u32; TOTAL] = [0; TOTAL];
-
-        let mut map: [Current; 5] = [
-            Current::Left,
-            Current::Left,
-            Current::Centre,
-            Current::Right,
-            Current::AbsoluteCentre,
+        let mut map: [Part; 5] = [
+            Part::Left,
+            Part::Left,
+            Part::Centre,
+            Part::Right,
+            Part::AbsoluteCentre,
         ];
 
         let mut focus_start: i32 = -1;
@@ -881,37 +639,28 @@ pub unsafe fn format_draw(
         let mut fill = -1;
         let mut list_align = style_align::STYLE_ALIGN_DEFAULT;
 
-        let mut gc: grid_cell = zeroed();
-        let mut base_default: grid_cell = zeroed();
-        let mut current_default: grid_cell = zeroed();
-        let mut sy: style = zeroed();
-        let mut saved_sy: style = zeroed();
+        let mut gc: grid_cell;
+        let mut base_default = base_cell;
+        let mut current_default = base_cell;
+        let mut sy: style = style::ZERO;
+        let mut saved_sy: style = style::ZERO;
 
         let ud: *mut utf8_data = &raw mut sy.gc.data;
 
-        let mut fr = null_mut();
-        let mut frs: format_ranges = zeroed();
+        let mut fr: Option<FormatRange> = None;
+        let mut frs: Vec<FormatRange> = Vec::new();
 
-        memcpy__(&raw mut base_default, base);
-        memcpy__(&raw mut current_default, base);
         // From here the default is the copy, which set-default can change.
-        let base: *const grid_cell = &raw const base_default;
         style_set(&mut sy, &current_default);
-        tailq_init(&raw mut frs);
         // log_debug("%s: %s", __func__, expanded);
 
         // We build three screens for left, right, centre alignment, one for
         // the list, one for anything after the list and two for the list left
         // and right markers.
-        for i in 0..TOTAL {
-            screen_init(&raw mut s[i], size, 1, 0);
-            width[i] = 0;
-        }
-
         'out: {
             // The writers have no pane and no callback: they write to these screens only, and
             // they keep them borrowed until the stop below (or the end of this block).
-            let mut w: [ScreenWriter; TOTAL] = s.each_mut().map(ScreenWriter::start);
+            let mut w: [ScreenWriter; PARTS] = s.each_mut().map(ScreenWriter::start);
             for wi in &mut w {
                 wi.clearendofline(current_default.bg as u32);
             }
@@ -931,14 +680,14 @@ pub unsafe fn format_draw(
                         cp = cp.add(n as usize);
                         n = n.div_ceil(2);
                         width[current as usize] += n;
-                        format_draw_many(&mut w[current as usize], &raw mut sy, b'#', n);
+                        format_draw_many(&mut w[current as usize], &mut sy, b'#', n);
                         continue;
                     }
                     cp = cp.add(if even { n as usize + 1 } else { n as usize - 1 });
                     if sy.ignore != 0 {
                         continue;
                     }
-                    format_draw_many(&mut w[current as usize], &raw mut sy, b'#', n / 2);
+                    format_draw_many(&mut w[current as usize], &mut sy, b'#', n / 2);
                     width[current as usize] += n / 2;
                     if even {
                         utf8_set(&mut *ud, b'[');
@@ -986,11 +735,7 @@ pub unsafe fn format_draw(
                 let end = format_skip(cp.add(2), c!("]"));
                 if end.is_null() {
                     // log_debug("%s: no terminating ] at '%s'", __func__, cp + 2);
-                    for fr_ in tailq_foreach(&raw mut frs).map(NonNull::as_ptr) {
-                        fr = fr_;
-                        // TODO warning this seems to break the aliasing rules
-                        format_free_range(&raw mut frs, fr);
-                    }
+                    frs.clear();
                     break 'out;
                 }
                 let tmp: *mut u8 = xstrndup(cp.add(2), end.offset_from(cp.add(2)) as usize)
@@ -1020,14 +765,14 @@ pub unsafe fn format_draw(
                 }
                 free_(tmp);
                 if default_colours != 0 {
-                    sy.gc.bg = (*base).bg;
-                    sy.gc.fg = (*base).fg;
+                    sy.gc.bg = base_default.bg;
+                    sy.gc.fg = base_default.fg;
                 }
 
                 // Resolve any hyperlink and store it in the cell. The URI doubles as the internal
                 // ID so repeated links share one entry and the ID stays stable across redraws.
                 let link = style_link(&sy);
-                sy.gc.link = match (link, (*os).hyperlinks) {
+                sy.gc.link = match (link, out.hyperlinks()) {
                     (Some(link), Some(hl)) => {
                         hyperlinks_put(hl, link.uri.to_bytes(), Some(link.uri.to_bytes()))
                     }
@@ -1041,14 +786,14 @@ pub unsafe fn format_draw(
 
                 // If this style pushed or popped the default, update it.
                 if sy.default_type == style_default_type::STYLE_DEFAULT_PUSH {
-                    memcpy__(&raw mut current_default, &raw const saved_sy.gc);
+                    current_default = saved_sy.gc;
                     sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
                 } else if sy.default_type == style_default_type::STYLE_DEFAULT_POP {
-                    memcpy__(&raw mut current_default, base);
+                    current_default = base_default;
                     sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
                 } else if sy.default_type == style_default_type::STYLE_DEFAULT_SET {
-                    memcpy__(&raw mut base_default, &raw const saved_sy.gc);
-                    memcpy__(&raw mut current_default, &raw const saved_sy.gc);
+                    base_default = saved_sy.gc;
+                    current_default = saved_sy.gc;
                     sy.default_type = style_default_type::STYLE_DEFAULT_BASE;
                 }
 
@@ -1058,21 +803,17 @@ pub unsafe fn format_draw(
                         // Entering the list, exiting a marker, or exiting the
                         // focus.
                         if list_state != 0 {
-                            if !fr.is_null() {
-                                // abort any region
-                                free_(fr);
-                                fr = null_mut();
-                            }
+                            fr = None; // abort any region
                             list_state = 0;
                             list_align = sy.align;
                         }
 
                         // End the focus if started.
                         if focus_start != -1 && focus_end == -1 {
-                            focus_end = w[Current::List as usize].screen().cx as i32;
+                            focus_end = w[Part::List as usize].screen().cx as i32;
                         }
 
-                        current = Current::List;
+                        current = Part::List;
                     }
                     style_list::STYLE_LIST_FOCUS => {
                         // Entering the focus.
@@ -1080,24 +821,20 @@ pub unsafe fn format_draw(
                             break;
                         } // not inside the list
                         if focus_start == -1 {
-                            focus_start = w[Current::List as usize].screen().cx as i32;
+                            focus_start = w[Part::List as usize].screen().cx as i32;
                         } /* focus already started */
                     }
                     style_list::STYLE_LIST_OFF => {
                         // Exiting or outside the list.
                         if list_state == 0 {
-                            if !fr.is_null() {
-                                // abort any region
-                                free_(fr);
-                                fr = null_mut();
-                            }
+                            fr = None; // abort any region
                             if focus_start != -1 && focus_end == -1 {
-                                focus_end = w[Current::List as usize].screen().cx as i32;
+                                focus_end = w[Part::List as usize].screen().cx as i32;
                             }
 
-                            map[list_align as usize] = Current::After;
+                            map[list_align as usize] = Part::After;
                             if list_align == style_align::STYLE_ALIGN_LEFT {
-                                map[style_align::STYLE_ALIGN_DEFAULT as usize] = Current::After;
+                                map[style_align::STYLE_ALIGN_DEFAULT as usize] = Part::After;
                             }
                             list_state = 1;
                         }
@@ -1108,34 +845,26 @@ pub unsafe fn format_draw(
                         if list_state != 0 {
                             break;
                         } // not inside the list
-                        if w[Current::ListLeft as usize].screen().cx != 0 {
+                        if w[Part::ListLeft as usize].screen().cx != 0 {
                             break;
                         } // already have marker
-                        if !fr.is_null() {
-                            // abort any region
-                            free_(fr);
-                            fr = null_mut();
-                        }
+                        fr = None; // abort any region
                         if focus_start != -1 && focus_end == -1 {
                             focus_start = -1;
                             focus_end = -1;
                         }
-                        current = Current::ListLeft;
+                        current = Part::ListLeft;
                     }
                     style_list::STYLE_LIST_RIGHT_MARKER => {
                         // note conditions are flipped from original c source because of break
 
-                        if list_state == 0 && w[Current::ListRight as usize].screen().cx == 0 {
-                            if !fr.is_null() {
-                                // abort any region
-                                free_(fr);
-                                fr = null_mut();
-                            }
+                        if list_state == 0 && w[Part::ListRight as usize].screen().cx == 0 {
+                            fr = None; // abort any region
                             if focus_start != -1 && focus_end == -1 {
                                 focus_start = -1;
                                 focus_end = -1;
                             }
-                            current = Current::ListRight;
+                            current = Part::ListRight;
                         }
                     }
                 }
@@ -1144,8 +873,8 @@ pub unsafe fn format_draw(
                     log_debug!(
                         "{}: change {} -> {}",
                         func,
-                        NAMES[last as usize],
-                        NAMES[current as usize]
+                        PART_NAMES[last as usize],
+                        PART_NAMES[current as usize]
                     );
                     last = current;
                 }
@@ -1153,169 +882,95 @@ pub unsafe fn format_draw(
                 // Check if the range style has changed and if so end the
                 // current range and start a new one if needed.
                 if !srs.is_null() {
-                    if !fr.is_null() && !format_is_type(&*fr, &sy) {
-                        if w[current as usize].screen().cx != (*fr).start {
-                            (*fr).end = w[current as usize].screen().cx;
-                            tailq_insert_tail(&raw mut frs, fr);
-                        } else {
-                            free_(fr);
+                    if let Some(mut done) = fr.take_if(|fr| !format_is_type(fr, &sy)) {
+                        let cx = w[current as usize].screen().cx;
+                        if cx != done.start {
+                            done.end = cx;
+                            frs.push(done);
                         }
-                        fr = null_mut();
                     }
-                    if fr.is_null() && sy.range_type != style_range_type::STYLE_RANGE_NONE {
-                        fr = xcalloc_(1).as_ptr();
-                        (*fr).index = current as u32;
-
-                        // The address only tells the screens apart (`format_update_ranges`).
-                        (*fr).s = std::ptr::from_ref(w[current as usize].screen()).cast_mut();
-                        (*fr).start = w[current as usize].screen().cx;
-
-                        (*fr).type_ = sy.range_type;
-                        (*fr).argument = sy.range_argument;
-                        strlcpy(
-                            (*fr).string.as_mut_ptr(),
-                            sy.range_string.as_ptr(),
-                            size_of::<[u8; 16]>(),
-                        );
+                    if fr.is_none() && sy.range_type != style_range_type::STYLE_RANGE_NONE {
+                        // The string of the range is a C string of 15 bytes at most, and the rest
+                        // is zero.
+                        let mut string = [0u8; 16];
+                        let text = until_nul(&sy.range_string);
+                        let text = &text[..text.len().min(15)];
+                        string[..text.len()].copy_from_slice(text);
+                        fr = Some(FormatRange {
+                            part: current,
+                            start: w[current as usize].screen().cx,
+                            end: 0,
+                            type_: sy.range_type,
+                            argument: sy.range_argument,
+                            string,
+                        });
                     }
                 }
 
                 cp = end.add(1);
             }
-            free_(fr);
 
             // The stop of each writer is its drop.
             for (i, wi) in w.into_iter().enumerate() {
                 drop(wi);
-                log_debug!("{}: width {} is {}", func, NAMES[i], width[i]);
+                log_debug!("{}: width {} is {}", func, PART_NAMES[i], width[i]);
             }
             if focus_start != -1 && focus_end != -1 {
                 log_debug!("{}: focus {}-{}", func, focus_start, focus_end);
             }
-            for fr in tailq_foreach(&raw mut frs).map(NonNull::as_ptr) {
+            for fr in &frs {
                 log_debug!(
                     "{}: range {}|{} is {} {}-{}",
                     func,
-                    (*fr).type_ as u32,
-                    (*fr).argument,
-                    NAMES[(*fr).index as usize],
-                    (*fr).start,
-                    (*fr).end
+                    fr.type_ as u32,
+                    fr.argument,
+                    PART_NAMES[fr.part as usize],
+                    fr.start,
+                    fr.end
                 );
             }
 
             // Clear the available area.
             if fill != -1 {
-                memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+                gc = GRID_DEFAULT_CELL;
                 gc.bg = fill;
                 for _ in 0..available {
-                    screen_write_putc(octx, &raw mut gc, b' ');
+                    out.putc(&gc, b' ');
                 }
             }
 
             // Draw the screens. How they are arranged depends on where the list appears.
+            let mut layout = FormatLayout {
+                out: &mut out,
+                ocx,
+                ocy,
+                available,
+                s: &mut s,
+                frs: &mut frs,
+            };
             match list_align {
                 // No list.
-                style_align::STYLE_ALIGN_DEFAULT => format_draw_none(
-                    octx,
-                    available,
-                    ocx,
-                    ocy,
-                    &raw mut s[Current::Left as usize],
-                    &raw mut s[Current::Centre as usize],
-                    &raw mut s[Current::Right as usize],
-                    &raw mut s[Current::AbsoluteCentre as usize],
-                    &raw mut frs,
-                ),
+                style_align::STYLE_ALIGN_DEFAULT => layout.none(),
                 // List is part of the left.
-                style_align::STYLE_ALIGN_LEFT => format_draw_left(
-                    octx,
-                    available,
-                    ocx,
-                    ocy,
-                    &raw mut s[Current::Left as usize],
-                    &raw mut s[Current::Centre as usize],
-                    &raw mut s[Current::Right as usize],
-                    &raw mut s[Current::AbsoluteCentre as usize],
-                    &raw mut s[Current::List as usize],
-                    &raw mut s[Current::ListLeft as usize],
-                    &raw mut s[Current::ListRight as usize],
-                    &raw mut s[Current::After as usize],
-                    focus_start,
-                    focus_end,
-                    &raw mut frs,
-                ),
+                style_align::STYLE_ALIGN_LEFT => layout.left(focus_start, focus_end),
                 // List is part of the centre.
-                style_align::STYLE_ALIGN_CENTRE => format_draw_centre(
-                    octx,
-                    available,
-                    ocx,
-                    ocy,
-                    &raw mut s[Current::Left as usize],
-                    &raw mut s[Current::Centre as usize],
-                    &raw mut s[Current::Right as usize],
-                    &raw mut s[Current::AbsoluteCentre as usize],
-                    &raw mut s[Current::List as usize],
-                    &raw mut s[Current::ListLeft as usize],
-                    &raw mut s[Current::ListRight as usize],
-                    &raw mut s[Current::After as usize],
-                    focus_start,
-                    focus_end,
-                    &raw mut frs,
-                ),
+                style_align::STYLE_ALIGN_CENTRE => layout.centre(focus_start, focus_end),
                 // List is part of the right.
-                style_align::STYLE_ALIGN_RIGHT => format_draw_right(
-                    octx,
-                    available,
-                    ocx,
-                    ocy,
-                    &raw mut s[Current::Left as usize],
-                    &raw mut s[Current::Centre as usize],
-                    &raw mut s[Current::Right as usize],
-                    &raw mut s[Current::AbsoluteCentre as usize],
-                    &raw mut s[Current::List as usize],
-                    &raw mut s[Current::ListLeft as usize],
-                    &raw mut s[Current::ListRight as usize],
-                    &raw mut s[Current::After as usize],
-                    focus_start,
-                    focus_end,
-                    &raw mut frs,
-                ),
+                style_align::STYLE_ALIGN_RIGHT => layout.right(focus_start, focus_end),
                 // List is in the centre of the entire horizontal space.
-                style_align::STYLE_ALIGN_ABSOLUTE_CENTRE => format_draw_absolute_centre(
-                    octx,
-                    available,
-                    ocx,
-                    ocy,
-                    &raw mut s[Current::Left as usize],
-                    &raw mut s[Current::Centre as usize],
-                    &raw mut s[Current::Right as usize],
-                    &raw mut s[Current::AbsoluteCentre as usize],
-                    &raw mut s[Current::List as usize],
-                    &raw mut s[Current::ListLeft as usize],
-                    &raw mut s[Current::ListRight as usize],
-                    &raw mut s[Current::After as usize],
-                    focus_start,
-                    focus_end,
-                    &raw mut frs,
-                ),
+                style_align::STYLE_ALIGN_ABSOLUTE_CENTRE => {
+                    layout.absolute_centre(focus_start, focus_end);
+                }
             }
 
             // Create ranges to return.
-            for fr in tailq_foreach(&mut frs).map(NonNull::as_ptr) {
-                // The string of the range is a C string of 15 bytes at most, and the rest is zero.
-                let mut string = [0u8; 16];
-                strlcpy(
-                    string.as_mut_ptr(),
-                    (*fr).string.as_ptr(),
-                    size_of::<[u8; 16]>(),
-                );
+            for fr in frs.drain(..) {
                 let sr = style_range {
-                    type_: (*fr).type_,
-                    argument: (*fr).argument,
-                    string,
-                    start: (*fr).start,
-                    end: (*fr).end,
+                    type_: fr.type_,
+                    argument: fr.argument,
+                    string: fr.string,
+                    start: fr.start,
+                    end: fr.end,
                 };
                 (*srs).push(sr);
 
@@ -1373,7 +1028,6 @@ pub unsafe fn format_draw(
                         );
                     }
                 }
-                format_free_range(&raw mut frs, fr);
             }
         } // out:
 
@@ -1383,7 +1037,7 @@ pub unsafe fn format_draw(
         }
 
         // Restore the original cursor position.
-        screen_write_cursormove(octx, ocx as i32, ocy as i32, 0);
+        out.cursormove(ocx as i32, ocy as i32);
     }
 }
 
