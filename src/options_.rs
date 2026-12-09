@@ -1650,6 +1650,25 @@ pub fn options_read<R>(owners: &[OptionsOwner], f: impl FnOnce(&[&options]) -> R
     Some(f(&sets))
 }
 
+/// Run a function on the set of options of an owner, to change it. The function gets no call if
+/// the owner is gone. No scope of the table is open while it runs, and the function ends no object
+/// and calls no code that does: it calls the methods of `options` that set and remove options. No
+/// reference of the set is open while it runs (the references of `options_read` end before).
+pub fn options_write<R>(owner: OptionsOwner, f: impl FnOnce(&mut options) -> R) -> Option<R> {
+    let oo = options_owner_ptr(owner)?;
+    // SAFETY: the set is owned by an object of the table (or it is a global set), so it is valid,
+    // and nothing else holds a reference of it while `f` runs (see above).
+    Some(f(unsafe { &mut *oo }))
+}
+
+/// Tell the server that the option `name` changed: the code that depends on an option runs again
+/// (see `options_push_changes`).
+pub fn options_changed(name: impl ByteName) {
+    // SAFETY: the function takes no pointer. It reads the tables and the global options, which
+    // exist from the start of the server.
+    unsafe { options_push_changes(name) }
+}
+
 impl options {
     /// The options that this set uses for the entries that it has not (see `options_create`).
     pub fn parent(&self) -> Option<&options> {
@@ -2412,6 +2431,42 @@ pub unsafe fn options_remove_or_default(
         let name = (*o).name.clone();
         options_remove_or_default_name(&mut *(*o).owner, name, key)
             .map_err(|text| CString::new(text).unwrap_or_default())
+    }
+}
+
+/// Unset an option in the set that has its entry: these options, or the first of their parents
+/// that has it (the entry that `options_get` finds). Nothing happens if no set has it. See
+/// `options_remove_or_default_name`.
+pub fn options_unset_found(
+    set: &mut options,
+    name: impl ByteName,
+    key: Option<&str>,
+) -> Result<(), Vec<u8>> {
+    let o = options_get(set, name);
+    if o.is_null() {
+        return Ok(());
+    }
+    // SAFETY: the entry is valid, and its owner is a set that is valid as long as `set` is (it is
+    // `set` or a parent). The entry is not used after the call.
+    unsafe {
+        let name = (*o).name.clone();
+        options_remove_or_default_name(&mut *(*o).owner, name, key)
+    }
+}
+
+/// Unset an option in these options and in each of their parents (see
+/// `options_remove_or_default_name`): a global set gets the default value.
+pub fn options_unset_chain(set: &mut options, name: impl ByteName) {
+    let name = name.byte_name();
+    let mut oo: *mut options = set;
+    while !oo.is_null() {
+        // SAFETY: `oo` is valid: it is the reference at the start, or a parent, which is valid as long
+        // as its children (see `options_create` and `options_set_parent`).
+        unsafe {
+            // The cause of an error does not matter here, as in C: only an array key gives one.
+            _ = options_remove_or_default_name(&mut *oo, name, None);
+            oo = options_get_parent(oo);
+        }
     }
 }
 

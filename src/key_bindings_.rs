@@ -309,7 +309,9 @@ pub fn key_bindings_get(table: KeyTableId, key: key_code) -> *mut key_binding {
     key_bindings_with(table, false, |b| b.get_mut(&key).map(|bd| &raw mut **bd))
 }
 
-/// The default binding of a key in a table, or null (see `key_bindings_get`).
+/// The default binding of a key in a table, or null (see `key_bindings_get`). The tests read the
+/// defaults with it.
+#[cfg(test)]
 pub fn key_bindings_get_default(table: KeyTableId, key: key_code) -> *mut key_binding {
     key_bindings_with(table, true, |b| b.get_mut(&key).map(|bd| &raw mut **bd))
 }
@@ -347,6 +349,23 @@ pub fn key_binding_info(table: KeyTableId, key: key_code) -> Option<KeyBindingIn
         repeat: flags & KEY_BINDING_REPEAT != 0,
         command: cmd_list_print(&cmdlist, CMD_LIST_PRINT_ESCAPED | CMD_LIST_PRINT_NO_GROUPS),
     })
+}
+
+/// What the binding of a key says about its default binding: if there is one, and if the list of
+/// commands of the binding is the same list (not an equal one) as the one of the default. It is
+/// none if the key has no binding.
+pub fn key_binding_default_state(table: KeyTableId, key: key_code) -> Option<(bool, bool)> {
+    with_state(|st| {
+        st.key_tables.with(table, |t| {
+            let bd = t.key_bindings.get(&key)?;
+            let dd = t.default_key_bindings.get(&bd.key);
+            Some((
+                dd.is_some(),
+                dd.is_some_and(|dd| Rc::ptr_eq(&bd.cmdlist, &dd.cmdlist)),
+            ))
+        })
+    })
+    .flatten()
 }
 
 /// What customize-mode shows of a key binding, copied out of the table.
@@ -566,15 +585,6 @@ pub fn key_bindings_unbind(name: &[u8], key: key_code) {
     }
 }
 
-/// Remove a binding (adapter for old code that has a C string; see `key_bindings_unbind`).
-///
-/// # Safety
-/// `name` points to a NUL-terminated string.
-pub unsafe fn key_bindings_remove(name: *const u8, key: key_code) {
-    // SAFETY: the caller gives a C string.
-    key_bindings_unbind(unsafe { CStr::from_ptr(name.cast()) }.to_bytes(), key);
-}
-
 /// Set a binding back to its default, or remove it if it has none.
 pub fn key_bindings_restore(name: &[u8], key: key_code) {
     let Some(table) = key_tables_get(name, false) else {
@@ -607,16 +617,6 @@ pub fn key_bindings_restore(name: &[u8], key: key_code) {
         Some(Err(key)) => key_bindings_unbind(name, key),
         Some(Ok(old)) => drop(old),
     }
-}
-
-/// Set a binding back to its default, or remove it if it has none (adapter for old code that has a
-/// C string; see `key_bindings_restore`).
-///
-/// # Safety
-/// `name` points to a NUL-terminated string.
-pub unsafe fn key_bindings_reset(name: *const u8, key: key_code) {
-    // SAFETY: the caller gives a C string.
-    key_bindings_restore(unsafe { CStr::from_ptr(name.cast()) }.to_bytes(), key);
 }
 
 /// Remove a table and all its bindings: it leaves the index, the clients that use it go to the
@@ -1222,11 +1222,9 @@ mod tests {
         let ptr = key_table_ptr(id);
         // SAFETY: the table is live; the extra reference is the one of a client.
         unsafe { key_bindings_ref_table(ptr) };
-        // SAFETY: a NUL-terminated string.
-        unsafe { key_bindings_remove(c"x".as_ptr().cast(), 97) };
+        key_bindings_unbind(b"x", 97);
         assert_eq!(key_tables_find(b"x"), Some(id), "a binding is left");
-        // SAFETY: a NUL-terminated string.
-        unsafe { key_bindings_remove(c"x".as_ptr().cast(), 98) };
+        key_bindings_unbind(b"x", 98);
         assert_eq!(key_tables_find(b"x"), None, "no binding is left");
         assert_eq!(refs(id), Some(1), "the client holds the removed table");
         // SAFETY: the reference of the client.
@@ -1253,15 +1251,13 @@ mod tests {
             bind(c"x", key);
         }
         for key in 100..160 {
-            // SAFETY: a NUL-terminated string.
-            unsafe { key_bindings_remove(c"x".as_ptr().cast(), key) };
+            key_bindings_unbind(b"x", key);
         }
         assert_eq!(key_bindings_get(table, 97), first);
         assert_eq!(key_bindings_get(table, 98), second);
         assert_eq!(keys(table), [97, 98, 99]);
         // The flags of a key are not a part of it.
-        // SAFETY: a NUL-terminated string.
-        unsafe { key_bindings_remove(c"x".as_ptr().cast(), 98 | KEYC_MASK_FLAGS) };
+        key_bindings_unbind(b"x", 98 | KEYC_MASK_FLAGS);
         assert_eq!(keys(table), [97, 99]);
     }
 
@@ -1335,8 +1331,7 @@ mod tests {
             1,
             "only the default is left"
         );
-        // SAFETY: a NUL-terminated string.
-        unsafe { key_bindings_reset(c"x".as_ptr().cast(), 97) };
+        key_bindings_restore(b"x", 97);
         assert!(Rc::ptr_eq(
             &list_of(table, 97, false).unwrap(),
             &default_cmdlist
@@ -1386,8 +1381,7 @@ mod tests {
     fn reset_of_a_key_that_has_no_default_removes_it_and_an_empty_table_goes() {
         bind(c"z", 97);
         let table = key_tables_find(b"z").unwrap();
-        // SAFETY: a NUL-terminated string.
-        unsafe { key_bindings_reset(c"z".as_ptr().cast(), 97) };
+        key_bindings_restore(b"z", 97);
         assert_eq!(key_tables_find(b"z"), None);
         assert_eq!(refs(table), None, "no client held it");
     }

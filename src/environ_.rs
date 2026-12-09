@@ -313,15 +313,6 @@ pub unsafe fn environ_put(env: *mut Environ, var: *const u8, flags: environ_flag
     unsafe { (*env).put(CStr::from_ptr(var.cast()).to_bytes(), flags) };
 }
 
-/// Delete a variable (adapter for old callers).
-///
-/// # Safety
-/// `env` is a valid pointer to an `Environ`; `name` is a valid C string.
-pub unsafe fn environ_unset(env: *mut Environ, name: *const u8) {
-    // SAFETY: as the caller says.
-    unsafe { (*env).unset(CStr::from_ptr(name.cast()).to_bytes()) };
-}
-
 /// Update the variables of a session from those of a client: for each pattern of the
 /// update-environment option, the variables of the client whose names match are copied and, if
 /// none matches, the variable of the name is marked as removed (adapter for old callers).

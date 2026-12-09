@@ -16,9 +16,6 @@ use std::rc::Rc;
 use crate::options_::{OptionsOwner, options_owner_ptr};
 use crate::*;
 
-pub type mode_tree_each_cb =
-    Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut client, _: key_code)>;
-
 /// The data that a mode keeps for an item of its tree: a pointer for the modes that have raw
 /// pointers (zero for none), a place in a list or an ID for the others. The tree only keeps it
 /// and gives it back to the mode.
@@ -1005,28 +1002,6 @@ pub unsafe fn mode_tree_count_tagged(mtd: *mut mode_tree_data) -> u32 {
             .iter()
             .filter(|line| (*mtd).children.get(line.item).tagged != 0)
             .count() as u32
-    }
-}
-
-pub unsafe fn mode_tree_each_tagged(
-    mtd: *mut mode_tree_data,
-    cb: mode_tree_each_cb,
-    c: *mut client,
-    key: key_code,
-    current: i32,
-) {
-    // SAFETY: the caller gives a valid tree. The function of the mode is valid for the data of the
-    // mode and of its items, as for `mode_tree_start`.
-    unsafe {
-        let modedata = (*mtd).modedata;
-        mode_tree_each_tagged_with(mtd, current != 0, &mut |item| {
-            cb.unwrap()(
-                NonNull::new(modedata).unwrap(),
-                NonNull::new(item.to_ptr()).unwrap(),
-                c,
-                key,
-            );
-        });
     }
 }
 
