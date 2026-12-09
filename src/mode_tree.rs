@@ -2136,19 +2136,6 @@ unsafe fn mode_tree_display_help(mtd: *mut mode_tree_data) {
     }
 }
 
-/// The title of the menu of a line: its name, centred. The menu keeps its title as text, so a name
-/// that is not valid UTF-8 is cut down to what the screen draws of it (the characters that are
-/// valid), and not drawn with U+FFFD for each byte that is not.
-fn mode_tree_menu_title(name: &[u8]) -> String {
-    let title = [b"#[align=centre]".as_slice(), name].concat();
-    match String::from_utf8(title) {
-        Ok(title) => title,
-        Err(err) => {
-            String::from_utf8_lossy(&format_trim_left(err.as_bytes(), u32::MAX)).into_owned()
-        }
-    }
-}
-
 /// Show a menu to a client at the place (`x`, `y`) of the pane of a tree: the menu of the line at
 /// that row, or the menu for a place outside the lines if `outside` is not 0.
 fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, outside: i32) {
@@ -2169,9 +2156,12 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
         let mti = (*mtd).line_item(line as usize);
 
         let (items, title) = if outside == 0 {
-            ((*mtd).menu, mode_tree_menu_title(mti.name.to_bytes()))
+            (
+                (*mtd).menu,
+                [b"#[align=centre]".as_slice(), mti.name.to_bytes()].concat(),
+            )
         } else {
-            (MODE_TREE_MENU_ITEMS.as_slice(), String::new())
+            (MODE_TREE_MENU_ITEMS.as_slice(), Vec::new())
         };
         (
             line,
@@ -2181,7 +2171,7 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
             (*(*mtd).wp).yoff as u32,
         )
     };
-    let mut menu = menu_new(title.as_bytes());
+    let mut menu = menu_new(&title);
     menu_add_items(&mut menu, items, None, client, None);
 
     let tm = TreeMenu {
@@ -2898,12 +2888,6 @@ mod tests {
         assert_eq!(mode_tree_drawn_text(b"x\xe9y"), "x");
         // The text ends at a NUL byte.
         assert_eq!(mode_tree_drawn_text(b"ab\0cd"), "ab");
-    }
-
-    #[test]
-    fn a_menu_title_keeps_the_text_and_drops_the_bytes_that_are_not_utf8() {
-        assert_eq!(mode_tree_menu_title(b"name"), "#[align=centre]name");
-        assert_eq!(mode_tree_menu_title(b"x\x80y"), "#[align=centre]xy");
     }
 
     #[test]
