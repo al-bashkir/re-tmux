@@ -888,6 +888,53 @@ impl DrawCtx {
     }
 }
 
+/// A write context for a screen that is not the screen of a pane (for example the screen of a
+/// status line). The context has no pane and no callback, so a write reaches only the screen (see
+/// `ScreenWriter`), and the value holds the screen for its whole life (the borrow). The drop stops
+/// the context. The value gives a `DrawCtx` that `format_draw_to` draws to.
+pub struct ScreenDraw<'a> {
+    ctx: NonNull<screen_write_ctx>,
+    draw: DrawCtx,
+    screen: std::marker::PhantomData<&'a mut screen>,
+}
+
+impl<'a> ScreenDraw<'a> {
+    /// Start writing to a screen. This panics if the screen has no grid (it is not initialised).
+    pub fn start(s: &'a mut screen) -> Self {
+        s.grid();
+        // SAFETY: all zero bytes are a valid context (`screen_write_init` sets it to zero bytes
+        // too).
+        let ctx: screen_write_ctx = unsafe { zeroed() };
+        let ctx = NonNull::from(Box::leak(Box::new(ctx)));
+        // SAFETY: `ctx` is valid for writes. `s` has a grid (checked above), and the value keeps it
+        // borrowed until the drop, so nothing else changes or frees it.
+        unsafe { screen_write_start(ctx.as_ptr(), s) };
+        Self {
+            ctx,
+            // SAFETY: the context is started, its screen is valid and has a grid, and only this
+            // value and its `DrawCtx` use it (the pointer is not given out).
+            draw: unsafe { DrawCtx::new(ctx.as_ptr()) },
+            screen: std::marker::PhantomData,
+        }
+    }
+
+    /// The part that draws.
+    pub fn draw(&mut self) -> &mut DrawCtx {
+        &mut self.draw
+    }
+}
+
+impl Drop for ScreenDraw<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the context is the one that `start` made and started. The box came from
+        // `Box::leak` in `start`, and nothing uses the context after this.
+        unsafe {
+            screen_write_stop(self.ctx.as_ptr());
+            drop(Box::from_raw(self.ctx.as_ptr()));
+        }
+    }
+}
+
 /// Draw a format to a screen (adapter for the callers that hold the pointer of a context). The
 /// text ends at the first NUL, as a C string does. `srs` is null or gets the ranges.
 ///

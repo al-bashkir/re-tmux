@@ -14,6 +14,7 @@
 use std::rc::Rc;
 
 use crate::client_fields;
+use crate::format_ptr::{DrawCtx, ScreenDraw};
 use crate::options_::*;
 use crate::*;
 
@@ -253,26 +254,25 @@ pub unsafe fn status_free(c: *mut client) {
 }
 
 /// The cell of `status-style`, then `status-fg` and `status-bg`.
-pub unsafe fn status_base_cell(oo: &options, ft: *mut format_tree) -> grid_cell {
+fn status_base_cell(oo: &options, ft: &mut FormatTree) -> grid_cell {
     // SAFETY: an all-zero grid_cell is valid (it is a plain C struct); style_apply sets it.
     let mut gc: grid_cell = unsafe { zeroed() };
 
-    // SAFETY: `oo` is a live options tree; style_apply only reads it.
+    // SAFETY: `oo` is a live options tree; style_apply only reads it. The tree is valid, and
+    // nothing else uses it during the call (the reference is a mutable one).
     unsafe {
         style_apply(
             &raw mut gc,
             std::ptr::from_ref(oo).cast_mut(),
             c!("status-style"),
-            ft,
+            ft.as_ptr(),
         );
     }
-    // SAFETY: `oo` is a live options tree.
-    let fg = unsafe { options_get_number_(oo, "status-fg") } as i32;
+    let fg = oo.number("status-fg") as i32;
     if !COLOUR_DEFAULT(fg) {
         gc.fg = fg;
     }
-    // SAFETY: as above.
-    let bg = unsafe { options_get_number_(oo, "status-bg") } as i32;
+    let bg = oo.number("status-bg") as i32;
     if !COLOUR_DEFAULT(bg) {
         gc.bg = bg;
     }
@@ -296,160 +296,224 @@ impl style_line_entry {
     }
 }
 
-/// Draw one status line from `template`; false when it is the same as the last one and not forced.
-pub fn status_draw_line(
-    ctx: &mut screen_write_ctx,
+/// Draw one status line from the text that was expanded for it; false when it is the same as the
+/// last one and not forced.
+fn status_draw_line(
+    w: &mut DrawCtx,
     base: &grid_cell,
     width: u32,
     line: u32,
-    template: &[u8],
+    expanded: &[u8],
     entry: &mut style_line_entry,
-    ft: &format_tree,
     force: bool,
 ) -> bool {
-    let expanded = format_expand_tree(ft, template, true);
-    let expanded = until_nul(&expanded);
     if !force && entry.expanded_text() == Some(expanded) {
         return false;
     }
 
     let mut ranges = Vec::new();
-    // SAFETY: `ctx` is a started write context of a screen of a client, and `base` is a cell.
-    // `format_draw` reads the text up to its NUL, and gives the ranges to the vector.
-    unsafe {
-        for _ in 0..width {
-            screen_write_putc(ctx, base, b' ');
-        }
-        screen_write_cursormove(ctx, 0, line as i32, 0);
-
-        format_draw(ctx, base, width, expanded, &raw mut ranges, 0);
+    for _ in 0..width {
+        w.putc(base, b' ');
     }
+    w.cursormove(0, line as i32);
+    format_draw_to(w, base, width, expanded, Some(&mut ranges), false);
     style_ranges_set(&mut entry.ranges, ranges);
     entry.set_expanded(expanded);
     true
 }
 
-/// Draw status line for client.
-pub unsafe fn status_redraw(c: *mut client) -> i32 {
+/// What a line of the status area shows.
+enum StatusLine {
+    /// The line has no template: it is cleared.
+    Blank,
+    /// The text that the template expanded to, and the cell that the line is drawn on.
+    Text(Vec<u8>, grid_cell),
+}
+
+/// The templates of the lines of `status-format`, in the options of a session: none if there is
+/// no such option, and none for a line that has no value.
+///
+/// # Safety
+/// `oo` points to the options of a live session.
+unsafe fn status_format_templates(oo: *mut options, lines: u32) -> Option<Vec<Option<Vec<u8>>>> {
+    // SAFETY: as the caller says. The values are copied before any other code runs.
     unsafe {
-        let sl = &raw mut (*c).status;
-        // style_line_entry *sle;
-        let s = (*c).session;
-        let mut ctx: screen_write_ctx = zeroed();
-
-        // u_int lines, i, n;
-
-        let width = (*c).tty.sx;
-
-        let mut force = false;
-        let mut changed = false;
-
-        // int flags, force = 0, changed = 0, fg, bg;
-
-        // struct options_entry *o;
-        // union options_value *ov;
-        // struct format_tree *ft;
-        // char *expanded;
-
-        log_debug!("status_redraw enter");
-
-        // Shouldn't get here if not the active screen.
-        if (*sl).active != &raw mut (*sl).screen {
-            fatalx("not the active screen");
-        }
-
-        // No status line?
-        let lines = status_line_size(c);
-        if (*c).tty.sy == 0 || lines == 0 {
-            return 1;
-        }
-
-        // Create format tree.
-        let mut flags = format_flags::FORMAT_STATUS;
-        if (*c).flags.intersects(client_flag::STATUSFORCE) {
-            flags |= format_flags::FORMAT_FORCE;
-        }
-        let ft = format_create(c, null_mut(), FORMAT_NONE, flags);
-        format_defaults(ft, c, None, None, None);
-
-        // Set up default colour.
-        let gc = status_base_cell(&*(*s).options_ptr(), ft);
-        if !grid_cells_equal(&gc, &(*sl).style) {
-            force = true;
-            memcpy__(&raw mut (*sl).style, &raw const gc);
-        }
-
-        // Resize the target screen.
-        if screen_size_x(&raw mut (*sl).screen) != width
-            || screen_size_y(&raw mut (*sl).screen) != lines
-        {
-            screen_resize(&mut (*sl).screen, width, lines, false);
-            changed = true;
-            force = true;
-        }
-        screen_write_start(&raw mut ctx, &raw mut (*sl).screen);
-
-        // Write the status lines.
-        let o = options_get(&mut *(*s).options_ptr(), "status-format");
+        let o = options_get(&mut *oo, "status-format");
         if o.is_null() {
+            return None;
+        }
+        Some(
+            (0..lines)
+                .map(|i| {
+                    let ov = options_array_get_index(o, i);
+                    (!ov.is_null()).then(|| {
+                        CStr::from_ptr((*ov).string_ptr().cast())
+                            .to_bytes()
+                            .to_vec()
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Draw the lines of a status area to the status screen of a client: the lines that changed. The
+/// text of the lines is expanded before, so that the code does not use the formats while it holds
+/// the client. It gives true if something changed or the draw was forced.
+fn status_draw_screen(
+    cl: &mut client,
+    lines: u32,
+    gc: &grid_cell,
+    rows: Option<&[StatusLine]>,
+) -> bool {
+    let sl = &mut cl.status;
+    let width = cl.tty.sx;
+    let mut force = false;
+    let mut changed = false;
+
+    // Set up default colour.
+    if !grid_cells_equal(gc, &sl.style) {
+        force = true;
+        sl.style = *gc;
+    }
+
+    // Resize the target screen.
+    if sl.screen.grid().sx != width || sl.screen.grid().sy != lines {
+        screen_resize(&mut sl.screen, width, lines, false);
+        changed = true;
+        force = true;
+    }
+    let mut sd = ScreenDraw::start(&mut sl.screen);
+    let w = sd.draw();
+
+    // Write the status lines.
+    match rows {
+        None => {
             for _ in 0..(width * lines) {
-                screen_write_putc(&raw mut ctx, &raw const gc, b' ');
+                w.putc(gc, b' ');
             }
-        } else {
-            for i in 0..lines {
-                screen_write_cursormove(&raw mut ctx, 0, i as i32, 0);
-
-                // Line 0 is the own bar of retmux when @bar is set.
-                if i == 0
-                    && let Some(input) = bar_input(c)
-                {
-                    let template = CString::new(bar_line(&input)).unwrap_or_default();
-                    if status_draw_line(
-                        &mut ctx,
-                        &bar_base_cell(c),
-                        width,
-                        i,
-                        template.to_bytes(),
-                        &mut (*sl).entries[i as usize],
-                        &*ft,
-                        force,
-                    ) {
-                        changed = true;
+        }
+        Some(rows) => {
+            for (i, row) in rows.iter().enumerate() {
+                w.cursormove(0, i as i32);
+                match row {
+                    StatusLine::Blank => {
+                        for _ in 0..width {
+                            w.putc(gc, b' ');
+                        }
                     }
-                    continue;
-                }
-
-                let ov = options_array_get_index(o, i);
-                if ov.is_null() {
-                    for _ in 0..width {
-                        screen_write_putc(&raw mut ctx, &raw const gc, b' ');
+                    StatusLine::Text(expanded, base) => {
+                        let Some(entry) = sl.entries.get_mut(i) else {
+                            continue;
+                        };
+                        if status_draw_line(w, base, width, i as u32, expanded, entry, force) {
+                            changed = true;
+                        }
                     }
-                    continue;
-                }
-                let template = CStr::from_ptr((*ov).string_ptr().cast());
-                if status_draw_line(
-                    &mut ctx,
-                    &gc,
-                    width,
-                    i,
-                    template.to_bytes(),
-                    &mut (*sl).entries[i as usize],
-                    &*ft,
-                    force,
-                ) {
-                    changed = true;
                 }
             }
         }
-        screen_write_stop(&raw mut ctx);
-
-        // Free the format tree.
-        format_free(ft);
-
-        // Return if the status line has changed.
-        // log_debug("%s exit: force=%d, changed=%d", __func__, force, changed);
-        (force || changed) as i32
     }
+    force || changed
+}
+
+/// Draw status line for client.
+pub fn status_redraw(c: ClientId) -> i32 {
+    log_debug!("status_redraw enter");
+
+    let Some((cflags, sy, session, lines, active)) = with_state(|st| {
+        st.clients.with_any(c, |cl| {
+            (
+                cl.flags,
+                cl.tty.sy,
+                client_session_id(cl),
+                status_line_size_in(st, cl),
+                std::ptr::eq(cl.status.active, &raw const cl.status.screen),
+            )
+        })
+    }) else {
+        return 1;
+    };
+
+    // Shouldn't get here if not the active screen.
+    if !active {
+        fatalx("not the active screen");
+    }
+
+    // No status line?
+    if sy == 0 || lines == 0 {
+        return 1;
+    }
+    // A client that has no session shows no status line (C reads a null session).
+    let Some(oo) = session
+        .and_then(|s| {
+            with_state(|st| {
+                st.sessions
+                    .with_any(s, |s| s.options.as_ref().map(OwnedOptions::as_ptr))
+            })
+        })
+        .flatten()
+    else {
+        return 1;
+    };
+
+    // Create format tree.
+    let mut flags = format_flags::FORMAT_STATUS;
+    if cflags.intersects(client_flag::STATUSFORCE) {
+        flags |= format_flags::FORMAT_FORCE;
+    }
+    let mut ft = FormatTree::new(Some(c), None, FORMAT_NONE, flags);
+    ft.defaults(Some(c), None, None, None);
+
+    // Set up default colour.
+    // SAFETY: `oo` is the options of the session of the client. Nothing in this function frees a
+    // session or its options.
+    let gc = status_base_cell(unsafe { &*oo }, &mut ft);
+
+    // Expand the status lines.
+    // SAFETY: as above.
+    let templates = unsafe { status_format_templates(oo, lines) };
+    let cp = client_ptr_any(c);
+    let rows = templates.map(|mut templates| {
+        (0..lines)
+            .map(|i| {
+                // Line 0 is the own bar of retmux when @bar is set.
+                // SAFETY: `cp` is the pointer of a client that the table holds.
+                let (template, base) = if i == 0
+                    && let Some(input) = unsafe { bar_input(cp) }
+                {
+                    let template = bar_line(&input);
+                    // SAFETY: as above.
+                    let base = unsafe { bar_base_cell(cp) };
+                    // A line with a NUL byte is no template (the text was a C string).
+                    (
+                        if template.contains(&0) {
+                            Vec::new()
+                        } else {
+                            template
+                        },
+                        base,
+                    )
+                } else {
+                    let Some(template) = templates.get_mut(i as usize).and_then(Option::take)
+                    else {
+                        return StatusLine::Blank;
+                    };
+                    (template, gc)
+                };
+                let mut expanded = format_expand_tree(ft.tree(), &template, true);
+                expanded.truncate(until_nul(&expanded).len());
+                StatusLine::Text(expanded, base)
+            })
+            .collect::<Vec<_>>()
+    });
+
+    // Draw them, and say if the status line has changed.
+    let redraw = with_state(|st| {
+        st.clients
+            .with_mut_any(c, |cl| status_draw_screen(cl, lines, &gc, rows.as_deref()))
+    });
+    i32::from(redraw.unwrap_or(false))
 }
 
 macro_rules! status_message_set {
