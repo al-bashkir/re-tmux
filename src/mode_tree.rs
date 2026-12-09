@@ -2906,6 +2906,13 @@ pub fn mode_tree_align_id(mode: ModeId, mti: mode_tree_item_id, align: i32) {
     mode_tree_with(mode, |mtd| unsafe { mode_tree_align(mtd, mti, align) });
 }
 
+/// Make an item of the tree of a mode one that cannot be tagged (see `mode_tree_no_tag`). The item
+/// is one that `mode_tree_add_id` gave for the build that runs.
+pub fn mode_tree_no_tag_id(mode: ModeId, mti: mode_tree_item_id) {
+    // SAFETY: as for `mode_tree_align_id`.
+    mode_tree_with(mode, |mtd| unsafe { mode_tree_no_tag(mtd, mti) });
+}
+
 /// Take an item out of the tree of a mode (see `mode_tree_remove`). The item is one that
 /// `mode_tree_add_id` gave for the build that runs.
 pub fn mode_tree_remove_id(mode: ModeId, mti: mode_tree_item_id) {

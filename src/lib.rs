@@ -230,7 +230,7 @@ use crate::{
     mode_tree::*,
     monitor::*,
     names::*,
-    options_::{OwnedOptions, options, options_array_item},
+    options_::{OwnedOptions, options},
     options_table::*,
     osdep::*,
     paste::*,

@@ -796,12 +796,6 @@ unsafe fn options_remove(o: *mut options_entry) {
     }
 }
 
-/// The name of an option as text (adapter for the formats and the modes, which have no bytes
-/// yet; see `options_name_bytes`). It is empty for a name that is not valid UTF-8.
-pub unsafe fn options_name<'a>(o: *mut options_entry) -> &'a str {
-    unsafe { std::str::from_utf8(&(*o).name).unwrap_or_default() }
-}
-
 /// The name of an option as bytes. The entry has to live as long as the name is used.
 pub unsafe fn options_name_bytes<'a>(o: *mut options_entry) -> &'a [u8] {
     unsafe { &(*o).name }
@@ -1625,6 +1619,95 @@ pub fn options_of_pane_id(wp: PaneId) -> Option<NonNull<options>> {
     with_state(|st| st.panes.with_any(wp, window_pane::options_ptr)).and_then(NonNull::new)
 }
 
+/// The owner of a set of options: a global set, or the object that has the set. It is a plain
+/// value, so a mode can keep it, and the set is looked up when it is used (an object that is gone
+/// has no set).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OptionsOwner {
+    Server,
+    GlobalSession,
+    GlobalWindow,
+    Session(SessionId),
+    Window(WindowId),
+    Pane(PaneId),
+}
+
+/// The set of options of an owner, or none if its object is gone or has no set (adapter for the
+/// code that needs a pointer). It dereferences nothing.
+pub fn options_owner_ptr(owner: OptionsOwner) -> Option<*mut options> {
+    let oo = match owner {
+        OptionsOwner::Server => options_global_server(),
+        OptionsOwner::GlobalSession => options_global_session(),
+        OptionsOwner::GlobalWindow => options_global_window(),
+        OptionsOwner::Session(s) => with_state(|st| st.sessions.with_any(s, session::options_ptr))?,
+        OptionsOwner::Window(w) => with_state(|st| st.windows.with_any(w, window::options_ptr))?,
+        OptionsOwner::Pane(wp) => with_state(|st| st.panes.with_any(wp, window_pane::options_ptr))?,
+    };
+    (!oo.is_null()).then_some(oo)
+}
+
+/// Run a function on the sets of options of some owners, in the order of the list. The function
+/// gets no call if one of the owners is gone. No scope of the table is open while it runs, and the
+/// function changes no object of the table: it reads the sets, and calls no code that sets an
+/// option or ends an object.
+pub fn options_read<R>(owners: &[OptionsOwner], f: impl FnOnce(&[&options]) -> R) -> Option<R> {
+    let mut sets: Vec<&options> = Vec::with_capacity(owners.len());
+    for &owner in owners {
+        let oo = options_owner_ptr(owner)?;
+        // SAFETY: the set is owned by an object of the table (or it is a global set), so it is
+        // valid, and it stays valid while `f` runs because `f` ends no object (see above). Nothing
+        // changes the set while `f` runs: the changes go through `options_write`.
+        sets.push(unsafe { &*oo });
+    }
+    Some(f(&sets))
+}
+
+impl options_entry {
+    /// The text of the subscription of a hook that watches a monitor, or none for any other
+    /// option.
+    pub fn monitor_text(&self) -> Option<Vec<u8>> {
+        // SAFETY: the entry is valid for the call, and the function only reads it.
+        unsafe { hooks_monitor_to_bytes(std::ptr::from_ref(self).cast_mut()) }
+    }
+
+    /// If the item of an array option has this key.
+    fn has_array_item(&self, key: &str) -> bool {
+        options_array_correct_key(key)
+            .and_then(|key| ArrayKey::parse(&key))
+            .is_some_and(|key| self.array.contains_key(&key))
+    }
+
+    /// If the option, or the item of an array option with this key, differs from its default.
+    /// An option that has no table entry, and a hook with a subscription, always differs. A key
+    /// that only one of them has is a difference.
+    pub fn differs_from_default(&self, key: Option<&str>) -> bool {
+        let Some(oe) = self.table() else {
+            return true;
+        };
+        if self.has_monitor() {
+            return true;
+        }
+        if !self.is_array() {
+            return self.to_bytes(None, 0) != options_default_to_string(oe);
+        }
+
+        // SAFETY: the set is new and nothing else owns it.
+        let Some(set) = (unsafe { OwnedOptions::from_raw(options_create(null_mut())) }) else {
+            return true;
+        };
+        // SAFETY: the set is valid, and the table entry lives as long as the process.
+        let entry = unsafe { options_default(set.as_ptr(), oe) };
+        // SAFETY: the entry is a box in the set, which lives until the end of this function.
+        let defaults = unsafe { &*entry };
+        if let Some(key) = key
+            && (!self.has_array_item(key) || !defaults.has_array_item(key))
+        {
+            return self.has_array_item(key) != defaults.has_array_item(key);
+        }
+        self.to_bytes(key, 0) != defaults.to_bytes(key, 0)
+    }
+}
+
 macro_rules! options_set_string {
    ($oo:expr, $name:expr, $append:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
         crate::options_::options_set_string_($oo, $name, $append, format_args!($fmt $(, $args)*))
@@ -2403,11 +2486,66 @@ mod tests {
         unsafe {
             let mut o = options_first(oo);
             while !o.is_null() {
-                names.push(options_name(o).to_string());
+                names.push(String::from_utf8_lossy(options_name_bytes(o)).into_owned());
                 o = options_next(o);
             }
         }
         names
+    }
+
+    #[test]
+    fn an_option_differs_from_its_default_by_its_value() {
+        // SAFETY: the set is made here and nothing else owns it.
+        let mut set = unsafe { OwnedOptions::from_raw(options_create(null_mut())) }.unwrap();
+        let oe = options_search("escape-time").unwrap();
+        // SAFETY: the set is valid, and the table entry lives as long as the process.
+        unsafe { options_default(set.as_ptr(), oe) };
+        let o = |set: &OwnedOptions| {
+            set.get()
+                .find("escape-time")
+                .unwrap()
+                .differs_from_default(None)
+        };
+
+        assert!(!o(&set));
+        set.get_mut().set_number("escape-time", 11);
+        assert!(o(&set));
+        set.get_mut().set_number("escape-time", 10);
+        assert!(!o(&set));
+
+        // A user option has no default.
+        set.get_mut().set_string("@user", false, b"v");
+        assert!(set.get().find("@user").unwrap().differs_from_default(None));
+    }
+
+    #[test]
+    fn an_item_of_an_array_differs_from_its_default_by_its_value_or_its_key() {
+        // SAFETY: as above.
+        let mut set = unsafe { OwnedOptions::from_raw(options_create(null_mut())) }.unwrap();
+        let oe = options_search("status-format").unwrap();
+        // SAFETY: as above.
+        unsafe { options_default(set.as_ptr(), oe) };
+        let differs = |set: &OwnedOptions, key| {
+            set.get()
+                .find("status-format")
+                .unwrap()
+                .differs_from_default(key)
+        };
+
+        assert!(!differs(&set, None));
+        assert!(!differs(&set, Some("0")));
+        set.get_mut()
+            .set_array("status-format", Some("0"), b"changed", false)
+            .unwrap();
+        set.get_mut()
+            .set_array("status-format", Some("5"), b"new", false)
+            .unwrap();
+        assert!(differs(&set, None));
+        assert!(differs(&set, Some("0")));
+        assert!(!differs(&set, Some("1")));
+        // A key that only the option has differs, and a key that neither has does not.
+        assert!(differs(&set, Some("5")));
+        assert!(!differs(&set, Some("9")));
     }
 
     #[test]
