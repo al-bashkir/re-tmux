@@ -5930,14 +5930,14 @@ fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8
             let marked = m
                 .marker
                 .filter(|_| new != value)
-                .map(|marker| format!("{}{}", _b(&new), _b(marker)).into_bytes());
+                .map(|marker| [until_nul(&new), until_nul(marker)].concat());
             (new, marked)
         } else {
             let new = format_trim_right(&value, m.limit.unsigned_abs());
             let marked = m
                 .marker
                 .filter(|_| new != value)
-                .map(|marker| format!("{}{}", _b(marker), _b(&new)).into_bytes());
+                .map(|marker| [until_nul(marker), until_nul(&new)].concat());
             (new, marked)
         };
         value = marked.unwrap_or(new);
