@@ -300,14 +300,7 @@ pub fn status_draw_line(
         }
         screen_write_cursormove(ctx, 0, line as i32, 0);
 
-        format_draw(
-            ctx,
-            base,
-            width,
-            String::from_utf8_lossy(expanded).as_bytes(),
-            &raw mut ranges,
-            0,
-        );
+        format_draw(ctx, base, width, expanded, &raw mut ranges, 0);
     }
     style_ranges_set(&mut entry.ranges, ranges);
     entry.set_expanded(expanded);
