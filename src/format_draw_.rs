@@ -777,73 +777,76 @@ pub fn format_draw_to(
                 }
 
                 // Check the list state.
-                match sy.list {
-                    style_list::STYLE_LIST_ON => {
-                        // Entering the list, exiting a marker, or exiting the
-                        // focus.
-                        if list_state != 0 {
-                            fr = None; // abort any region
-                            list_state = 0;
-                            list_align = sy.align;
-                        }
+                // A C break in the switch leaves the switch only: the code after it runs.
+                'list: {
+                    match sy.list {
+                        style_list::STYLE_LIST_ON => {
+                            // Entering the list, exiting a marker, or exiting the
+                            // focus.
+                            if list_state != 0 {
+                                fr = None; // abort any region
+                                list_state = 0;
+                                list_align = sy.align;
+                            }
 
-                        // End the focus if started.
-                        if focus_start != -1 && focus_end == -1 {
-                            focus_end = w[Part::List as usize].screen().cx as i32;
-                        }
-
-                        current = Part::List;
-                    }
-                    style_list::STYLE_LIST_FOCUS => {
-                        // Entering the focus.
-                        if list_state != 0 {
-                            break;
-                        } // not inside the list
-                        if focus_start == -1 {
-                            focus_start = w[Part::List as usize].screen().cx as i32;
-                        } /* focus already started */
-                    }
-                    style_list::STYLE_LIST_OFF => {
-                        // Exiting or outside the list.
-                        if list_state == 0 {
-                            fr = None; // abort any region
+                            // End the focus if started.
                             if focus_start != -1 && focus_end == -1 {
                                 focus_end = w[Part::List as usize].screen().cx as i32;
                             }
 
-                            map[list_align as usize] = Part::After;
-                            if list_align == style_align::STYLE_ALIGN_LEFT {
-                                map[style_align::STYLE_ALIGN_DEFAULT as usize] = Part::After;
-                            }
-                            list_state = 1;
+                            current = Part::List;
                         }
-                        current = map[sy.align as usize];
-                    }
-                    style_list::STYLE_LIST_LEFT_MARKER => {
-                        // Entering left marker.
-                        if list_state != 0 {
-                            break;
-                        } // not inside the list
-                        if w[Part::ListLeft as usize].screen().cx != 0 {
-                            break;
-                        } // already have marker
-                        fr = None; // abort any region
-                        if focus_start != -1 && focus_end == -1 {
-                            focus_start = -1;
-                            focus_end = -1;
+                        style_list::STYLE_LIST_FOCUS => {
+                            // Entering the focus.
+                            if list_state != 0 {
+                                break 'list;
+                            } // not inside the list
+                            if focus_start == -1 {
+                                focus_start = w[Part::List as usize].screen().cx as i32;
+                            } /* focus already started */
                         }
-                        current = Part::ListLeft;
-                    }
-                    style_list::STYLE_LIST_RIGHT_MARKER => {
-                        // note conditions are flipped from original c source because of break
+                        style_list::STYLE_LIST_OFF => {
+                            // Exiting or outside the list.
+                            if list_state == 0 {
+                                fr = None; // abort any region
+                                if focus_start != -1 && focus_end == -1 {
+                                    focus_end = w[Part::List as usize].screen().cx as i32;
+                                }
 
-                        if list_state == 0 && w[Part::ListRight as usize].screen().cx == 0 {
+                                map[list_align as usize] = Part::After;
+                                if list_align == style_align::STYLE_ALIGN_LEFT {
+                                    map[style_align::STYLE_ALIGN_DEFAULT as usize] = Part::After;
+                                }
+                                list_state = 1;
+                            }
+                            current = map[sy.align as usize];
+                        }
+                        style_list::STYLE_LIST_LEFT_MARKER => {
+                            // Entering left marker.
+                            if list_state != 0 {
+                                break 'list;
+                            } // not inside the list
+                            if w[Part::ListLeft as usize].screen().cx != 0 {
+                                break 'list;
+                            } // already have marker
                             fr = None; // abort any region
                             if focus_start != -1 && focus_end == -1 {
                                 focus_start = -1;
                                 focus_end = -1;
                             }
-                            current = Part::ListRight;
+                            current = Part::ListLeft;
+                        }
+                        style_list::STYLE_LIST_RIGHT_MARKER => {
+                            // note conditions are flipped from original c source because of break
+
+                            if list_state == 0 && w[Part::ListRight as usize].screen().cx == 0 {
+                                fr = None; // abort any region
+                                if focus_start != -1 && focus_end == -1 {
+                                    focus_start = -1;
+                                    focus_end = -1;
+                                }
+                                current = Part::ListRight;
+                            }
                         }
                     }
                 }
