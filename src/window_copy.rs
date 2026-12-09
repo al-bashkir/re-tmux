@@ -4513,146 +4513,139 @@ pub unsafe fn window_copy_scroll_to(
     }
 }
 
-pub unsafe fn window_copy_search_compare(
-    gd: *mut grid,
+/// Does the cell at px,py of the grid match the cell at spx of the first line of the grid of the
+/// search string? A tab of the string matches a tab cell; with `cis` an ASCII letter of the grid
+/// is compared in lower case.
+fn window_copy_search_compare(
+    gd: &grid,
     px: u32,
     py: u32,
-    sgd: *mut grid,
+    sgd: &grid,
     spx: u32,
-    cis: i32,
+    cis: bool,
 ) -> bool {
-    unsafe {
-        let gc = grid_get_cell(&*gd, px, py);
-        let ud = &raw const gc.data;
-        let sgc = grid_get_cell(&*sgd, spx, 0);
-        let sud = &raw const sgc.data;
+    let gc = grid_get_cell(gd, px, py);
+    let ud = &gc.data;
+    let sgc = grid_get_cell(sgd, spx, 0);
+    let sud = &sgc.data;
 
-        if (*sud).data[0] == b'\t' && (*sud).size == 1 && gc.flags.intersects(grid_flag::TAB) {
-            return true;
-        }
-
-        if (*ud).size != (*sud).size || (*ud).width != (*sud).width {
-            return false;
-        }
-
-        if cis != 0 && (*ud).size == 1 {
-            return (*ud).data[0].to_ascii_lowercase() == (*sud).data[0];
-        }
-
-        libc::memcmp(
-            (&raw const (*ud).data).cast(),
-            (&raw const (*sud).data).cast(),
-            (*ud).size as usize,
-        ) == 0
+    if sud.data[0] == b'\t' && sud.size == 1 && gc.flags.intersects(grid_flag::TAB) {
+        return true;
     }
+
+    if ud.size != sud.size || ud.width != sud.width {
+        return false;
+    }
+
+    if cis && ud.size == 1 {
+        return ud.data[0].to_ascii_lowercase() == sud.data[0];
+    }
+
+    ud.initialized_slice() == sud.initialized_slice()
 }
 
-pub unsafe fn window_copy_search_lr(
-    gd: *mut grid,
-    sgd: *mut grid,
-    ppx: *mut u32,
+/// Is the line `pywrap` of the grid wrapped (the text goes on in the next line)?
+fn window_copy_line_wrapped(gd: &grid, pywrap: u32) -> bool {
+    grid_peek_line(gd, pywrap).is_some_and(|gl| gl.flags.intersects(grid_line_flag::WRAPPED))
+}
+
+/// Search the line py (and the lines that it wraps into) from left to right for the string of the
+/// grid `sgd`, at the positions first up to last. The result is the first position of a match.
+fn window_copy_search_lr(
+    gd: &grid,
+    sgd: &grid,
     py: u32,
     first: u32,
     last: u32,
-    cis: i32,
-) -> bool {
-    unsafe {
-        let mut gl: *mut grid_line;
-
-        let endline = (*gd).hsize + (*gd).sy - 1;
-        for ax in first..last {
-            let mut bx = 0;
-            let mut padding: u32 = 0;
-            while bx < (*sgd).sx {
-                let mut px = ax + bx + padding;
-                let mut pywrap = py;
-                // Wrap line.
-                while px >= (*gd).sx && pywrap < endline {
-                    gl = grid_get_line(&mut *gd, pywrap);
-                    if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
-                        break;
-                    }
-                    px -= (*gd).sx;
-                    pywrap += 1;
-                }
-                // We have run off the end of the grid.
-                if px.wrapping_sub(padding) >= (*gd).sx {
+    cis: bool,
+) -> Option<u32> {
+    let endline = gd.hsize + gd.sy - 1;
+    for ax in first..last {
+        let mut bx = 0;
+        let mut padding: u32 = 0;
+        while bx < sgd.sx {
+            let mut px = ax + bx + padding;
+            let mut pywrap = py;
+            // Wrap line.
+            while px >= gd.sx && pywrap < endline {
+                if !window_copy_line_wrapped(gd, pywrap) {
                     break;
                 }
-
-                let gc = grid_get_cell(&*gd, px, pywrap);
-                if gc.flags.intersects(grid_flag::TAB) {
-                    padding += (gc.data.width as u32).saturating_sub(1);
-                }
-
-                let matched = window_copy_search_compare(gd, px, pywrap, sgd, bx, cis);
-                if !matched {
-                    break;
-                }
-                bx += 1;
+                px -= gd.sx;
+                pywrap += 1;
             }
-            if bx == (*sgd).sx {
-                *ppx = ax;
-                return true;
+            // We have run off the end of the grid.
+            if px.wrapping_sub(padding) >= gd.sx {
+                break;
             }
+
+            let gc = grid_get_cell(gd, px, pywrap);
+            if gc.flags.intersects(grid_flag::TAB) {
+                padding += (gc.data.width as u32).saturating_sub(1);
+            }
+
+            let matched = window_copy_search_compare(gd, px, pywrap, sgd, bx, cis);
+            if !matched {
+                break;
+            }
+            bx += 1;
         }
-        false
+        if bx == sgd.sx {
+            return Some(ax);
+        }
     }
+    None
 }
 
-pub unsafe fn window_copy_search_rl(
-    gd: *mut grid,
-    sgd: *mut grid,
-    ppx: *mut u32,
+/// As `window_copy_search_lr`, from right to left: the first position that is found from last
+/// down to first.
+fn window_copy_search_rl(
+    gd: &grid,
+    sgd: &grid,
     py: u32,
     first: u32,
     last: u32,
-    cis: i32,
-) -> bool {
-    unsafe {
-        let mut gl: *mut grid_line;
-        let endline = (*gd).hsize + (*gd).sy - 1;
+    cis: bool,
+) -> Option<u32> {
+    let endline = gd.hsize + gd.sy - 1;
 
-        let mut ax = last;
-        while ax > first {
-            let mut bx = 0;
-            let mut padding: u32 = 0;
-            while bx < (*sgd).sx {
-                let mut px = ax - 1 + bx + padding;
-                let mut pywrap = py;
-                // Wrap line.
-                while px >= (*gd).sx && pywrap < endline {
-                    gl = grid_get_line(&mut *gd, pywrap);
-                    if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
-                        break;
-                    }
-                    px -= (*gd).sx;
-                    pywrap += 1;
-                }
-                // We have run off the end of the grid.
-                if px.wrapping_sub(padding) >= (*gd).sx {
+    let mut ax = last;
+    while ax > first {
+        let mut bx = 0;
+        let mut padding: u32 = 0;
+        while bx < sgd.sx {
+            let mut px = ax - 1 + bx + padding;
+            let mut pywrap = py;
+            // Wrap line.
+            while px >= gd.sx && pywrap < endline {
+                if !window_copy_line_wrapped(gd, pywrap) {
                     break;
                 }
-
-                let gc = grid_get_cell(&*gd, px, pywrap);
-                if gc.flags.intersects(grid_flag::TAB) {
-                    padding += (gc.data.width as u32).saturating_sub(1);
-                }
-
-                let matched = window_copy_search_compare(gd, px, pywrap, sgd, bx, cis);
-                if !matched {
-                    break;
-                }
-                bx += 1;
+                px -= gd.sx;
+                pywrap += 1;
             }
-            if bx == (*sgd).sx {
-                *ppx = ax - 1;
-                return true;
+            // We have run off the end of the grid.
+            if px.wrapping_sub(padding) >= gd.sx {
+                break;
             }
-            ax -= 1;
+
+            let gc = grid_get_cell(gd, px, pywrap);
+            if gc.flags.intersects(grid_flag::TAB) {
+                padding += (gc.data.width as u32).saturating_sub(1);
+            }
+
+            let matched = window_copy_search_compare(gd, px, pywrap, sgd, bx, cis);
+            if !matched {
+                break;
+            }
+            bx += 1;
         }
-        false
+        if bx == sgd.sx {
+            return Some(ax - 1);
+        }
+        ax -= 1;
     }
+    None
 }
 
 pub unsafe fn window_copy_search_lr_regex(
@@ -5062,56 +5055,49 @@ pub unsafe fn window_copy_cstrtocellpos(
     }
 }
 
-pub unsafe fn window_copy_move_left(s: *mut screen, fx: *mut u32, fy: *mut u32, wrapflag: i32) {
-    unsafe {
-        if *fx == 0 {
-            // left
-            if *fy == 0 {
-                // top
-                if wrapflag != 0 {
-                    *fx = screen_size_x(s) - 1;
-                    *fy = screen_hsize(s) + screen_size_y(s) - 1;
-                }
-                return;
+/// Move a position of the grid one cell to the left, to the end of the line above at the start of a
+/// line. At the top the position stays, or with `wrapflag` it goes to the last cell.
+fn window_copy_move_left(gd: &grid, fx: &mut u32, fy: &mut u32, wrapflag: bool) {
+    if *fx == 0 {
+        // left
+        if *fy == 0 {
+            // top
+            if wrapflag {
+                *fx = gd.sx - 1;
+                *fy = gd.hsize + gd.sy - 1;
             }
-            *fx = screen_size_x(s) - 1;
-            *fy -= 1;
-        } else {
-            *fx -= 1;
+            return;
         }
+        *fx = gd.sx - 1;
+        *fy -= 1;
+    } else {
+        *fx -= 1;
     }
 }
 
-pub unsafe fn window_copy_move_right(s: *mut screen, fx: *mut u32, fy: *mut u32, wrapflag: i32) {
-    unsafe {
-        if *fx == screen_size_x(s) - 1 {
-            // right
-            if *fy == screen_hsize(s) + screen_size_y(s) - 1 {
-                // bottom
-                if wrapflag != 0 {
-                    *fx = 0;
-                    *fy = 0;
-                }
-                return;
+/// As `window_copy_move_left`, to the right and down. At the bottom the position stays, or with
+/// `wrapflag` it goes to the first cell.
+fn window_copy_move_right(gd: &grid, fx: &mut u32, fy: &mut u32, wrapflag: bool) {
+    if *fx == gd.sx - 1 {
+        // right
+        if *fy == gd.hsize + gd.sy - 1 {
+            // bottom
+            if wrapflag {
+                *fx = 0;
+                *fy = 0;
             }
-            *fx = 0;
-            *fy += 1;
-        } else {
-            *fx += 1;
+            return;
         }
+        *fx = 0;
+        *fy += 1;
+    } else {
+        *fx += 1;
     }
 }
 
-pub unsafe fn window_copy_is_lowercase(mut ptr: *const u8) -> bool {
-    unsafe {
-        while *ptr != b'\0' {
-            if *ptr != (*ptr).to_ascii_lowercase() {
-                return false;
-            }
-            ptr = ptr.add(1);
-        }
-        true
-    }
+/// True if the text has no upper case ASCII letter (a search then ignores the case).
+fn window_copy_is_lowercase(text: &[u8]) -> bool {
+    text.iter().all(|c| *c == c.to_ascii_lowercase())
 }
 
 // Handle backward wrapped regex searches with overlapping matches. In this case
@@ -5229,7 +5215,9 @@ pub unsafe fn window_copy_search_jump(
                         &raw mut reg,
                     );
                 } else {
-                    found = window_copy_search_lr(gd, sgd, &raw mut px, i, fx, (*gd).sx, cis);
+                    let at = window_copy_search_lr(&*gd, &*sgd, i, fx, (*gd).sx, cis != 0);
+                    found = at.is_some();
+                    px = at.unwrap_or(px);
                 }
                 if found {
                     break;
@@ -5260,7 +5248,9 @@ pub unsafe fn window_copy_search_jump(
                         );
                     }
                 } else {
-                    found = window_copy_search_rl(gd, sgd, &raw mut px, i - 1, 0, fx + 1, cis);
+                    let at = window_copy_search_rl(&*gd, &*sgd, i - 1, 0, fx + 1, cis != 0);
+                    found = at.is_some();
+                    px = at.unwrap_or(px);
                 }
                 if found {
                     i -= 1;
@@ -5324,7 +5314,7 @@ pub unsafe fn window_copy_move_after_search_mark(
                     break;
                 }
 
-                window_copy_move_right(s, fx, fy, wrapflag);
+                window_copy_move_right(&*screen_grid(s), &mut *fx, &mut *fy, wrapflag != 0);
             }
         }
     }
@@ -5389,7 +5379,7 @@ pub unsafe fn window_copy_search(
         screen_write_stop(&raw mut ctx);
 
         let wrapflag = options_get_number_((*(*wp).window).options_ptr(), "wrap-search") as i32;
-        let cis = window_copy_is_lowercase(str) as i32;
+        let cis = window_copy_is_lowercase(CStr::from_ptr(str.cast()).to_bytes()) as i32;
 
         let keys = modekey::try_from(
             options_get_number_((*(*wp).window).options_ptr(), "mode-keys") as i32,
@@ -5408,12 +5398,12 @@ pub unsafe fn window_copy_search(
                 } else {
                     // When there are no search marks, start the
                     // search after the current cursor position.
-                    window_copy_move_right(s, &raw mut fx, &raw mut fy, wrapflag);
+                    window_copy_move_right(&*gd, &mut fx, &mut fy, wrapflag != 0);
                 }
             }
             (*gd).hsize + (*gd).sy - 1
         } else {
-            window_copy_move_left(s, &raw mut fx, &raw mut fy, wrapflag);
+            window_copy_move_left(&*gd, &mut fx, &mut fy, wrapflag != 0);
             0
         };
 
@@ -5480,7 +5470,7 @@ pub unsafe fn window_copy_search(
                             break;
                         }
 
-                        window_copy_move_left(s, &raw mut fx, &raw mut fy, 0);
+                        window_copy_move_left(&*gd, &mut fx, &mut fy, false);
                     }
                 }
             }
@@ -5625,7 +5615,9 @@ pub unsafe fn window_copy_search_marks(
                 width = screen_size_x(ssp);
             }
 
-            let cis = window_copy_is_lowercase((*data).searchstr_ptr()) as i32;
+            let cis =
+                window_copy_is_lowercase(CStr::from_ptr((*data).searchstr_ptr().cast()).to_bytes())
+                    as i32;
 
             if regex != 0 {
                 let mut sbuf = xmalloc(ssize as usize).as_ptr().cast();
@@ -5685,18 +5677,17 @@ pub unsafe fn window_copy_search_marks(
                                 break;
                             }
                         } else {
-                            found = window_copy_search_lr(
-                                gd,
-                                screen_grid(ssp),
-                                &raw mut px,
+                            let Some(at) = window_copy_search_lr(
+                                &*gd,
+                                &*screen_grid(ssp),
                                 py,
                                 px,
                                 (*gd).sx,
-                                cis,
-                            );
-                            if !found {
+                                cis != 0,
+                            ) else {
                                 break;
-                            }
+                            };
+                            px = at;
                         }
                         nfound += 1;
 
@@ -8362,5 +8353,80 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// A grid of `sx` columns with one row for each text (the cells that the text does not fill
+    /// are empty).
+    fn text_grid(sx: u32, rows: &[&[u8]]) -> Box<grid> {
+        let mut gd = grid_create(sx, rows.len() as u32, 0);
+        for (y, row) in rows.iter().enumerate() {
+            grid_set_cells(&mut gd, 0, y as u32, &GRID_DEFAULT_CELL, row);
+        }
+        gd
+    }
+
+    /// The case of a letter counts, unless `cis` is set; a tab of the string matches a tab cell.
+    #[test]
+    fn search_compare_follows_the_case_and_the_tab_rules() {
+        let mut gd = text_grid(4, &[b"aBc "]);
+        let sgd = text_grid(1, &[b"b"]);
+        assert!(!window_copy_search_compare(&gd, 1, 0, &sgd, 0, false));
+        assert!(window_copy_search_compare(&gd, 1, 0, &sgd, 0, true));
+        assert!(!window_copy_search_compare(&gd, 0, 0, &sgd, 0, true));
+        let sgd = text_grid(1, &[b"\t"]);
+        assert!(!window_copy_search_compare(&gd, 0, 0, &sgd, 0, false));
+        let mut tab = GRID_DEFAULT_CELL;
+        tab.flags = grid_flag::TAB;
+        grid_set_cell(&mut gd, 0, 0, &tab);
+        assert!(window_copy_search_compare(&gd, 0, 0, &sgd, 0, false));
+    }
+
+    /// The search from the left finds the first match in a range of positions, the search from
+    /// the right the last one; a match goes on in the next line only if the line wraps.
+    #[test]
+    fn search_lr_and_rl_find_the_ends_of_a_range() {
+        let gd = text_grid(8, &[b"abcabc  "]);
+        let sgd = text_grid(2, &[b"bc"]);
+        assert_eq!(window_copy_search_lr(&gd, &sgd, 0, 0, 8, false), Some(1));
+        assert_eq!(window_copy_search_lr(&gd, &sgd, 0, 2, 8, false), Some(4));
+        assert_eq!(window_copy_search_lr(&gd, &sgd, 0, 5, 8, false), None);
+        assert_eq!(window_copy_search_rl(&gd, &sgd, 0, 0, 8, false), Some(4));
+        assert_eq!(window_copy_search_rl(&gd, &sgd, 0, 0, 4, false), Some(1));
+        assert_eq!(window_copy_search_rl(&gd, &sgd, 0, 5, 8, false), None);
+
+        let mut gd = text_grid(4, &[b"xxab", b"cdxx"]);
+        let sgd = text_grid(4, &[b"abcd"]);
+        assert_eq!(window_copy_search_lr(&gd, &sgd, 0, 0, 4, false), None);
+        grid_get_line(&mut gd, 0).flags |= grid_line_flag::WRAPPED;
+        assert_eq!(window_copy_search_lr(&gd, &sgd, 0, 0, 4, false), Some(2));
+        assert_eq!(window_copy_search_rl(&gd, &sgd, 0, 0, 4, false), Some(2));
+    }
+
+    /// A move goes over the ends of the lines, and over the ends of the grid only with `wrapflag`.
+    #[test]
+    fn moves_go_over_lines_and_wrap_at_the_ends_of_the_grid() {
+        let gd = text_grid(3, &[b"abc", b"def"]);
+        let (mut x, mut y) = (0, 0);
+        window_copy_move_left(&gd, &mut x, &mut y, false);
+        assert_eq!((x, y), (0, 0));
+        window_copy_move_left(&gd, &mut x, &mut y, true);
+        assert_eq!((x, y), (2, 1));
+        (x, y) = (0, 1);
+        window_copy_move_left(&gd, &mut x, &mut y, false);
+        assert_eq!((x, y), (2, 0));
+        window_copy_move_right(&gd, &mut x, &mut y, false);
+        assert_eq!((x, y), (0, 1));
+        (x, y) = (2, 1);
+        window_copy_move_right(&gd, &mut x, &mut y, false);
+        assert_eq!((x, y), (2, 1));
+        window_copy_move_right(&gd, &mut x, &mut y, true);
+        assert_eq!((x, y), (0, 0));
+    }
+
+    #[test]
+    fn a_text_is_lower_case_if_it_has_no_upper_case_letter() {
+        assert!(window_copy_is_lowercase(b"abc 12 \xc3\x84"));
+        assert!(window_copy_is_lowercase(b""));
+        assert!(!window_copy_is_lowercase(b"abC"));
     }
 }
