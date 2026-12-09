@@ -463,6 +463,128 @@ impl window_copy_mode_data {
         }
         Some((px, py))
     }
+
+    /// Make the other end of the selection the end that the cursor moves, and put the cursor on
+    /// it (the view scrolls if the end is outside it). It gives false, and changes nothing, if
+    /// there is no selection.
+    fn other_end(&mut self, gd: &grid, vi: bool) -> bool {
+        if self.screen.sel.is_none() && self.lineflag == line_sel::LINE_SEL_NONE {
+            return false;
+        }
+
+        if self.lineflag == line_sel::LINE_SEL_LEFT_RIGHT {
+            self.lineflag = line_sel::LINE_SEL_RIGHT_LEFT;
+        } else if self.lineflag == line_sel::LINE_SEL_RIGHT_LEFT {
+            self.lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
+        }
+
+        match self.cursordrag {
+            cursordrag::CURSORDRAG_NONE | cursordrag::CURSORDRAG_SEL => {
+                self.cursordrag = cursordrag::CURSORDRAG_ENDSEL;
+            }
+            cursordrag::CURSORDRAG_ENDSEL => self.cursordrag = cursordrag::CURSORDRAG_SEL,
+        }
+
+        let (mut selx, mut sely) = (self.endselx, self.endsely);
+        if self.cursordrag == cursordrag::CURSORDRAG_SEL {
+            (selx, sely) = (self.selx, self.sely);
+        }
+
+        let sy = self.screen.grid().sy;
+        let cy = self.cy;
+        let yy = self.cursor_line(gd);
+
+        self.cx = selx;
+
+        let hsize = gd.hsize;
+        if sely < hsize.wrapping_sub(self.oy) {
+            // above
+            self.oy = hsize.wrapping_sub(sely);
+            self.cy = 0;
+        } else if sely > hsize.wrapping_sub(self.oy).wrapping_add(sy) {
+            // below
+            self.oy = hsize.wrapping_sub(sely).wrapping_add(sy).wrapping_sub(1);
+            self.cy = sy.wrapping_sub(1);
+        } else {
+            self.cy = cy.wrapping_add(sely).wrapping_sub(yy);
+        }
+        let yy = self.cursor_line(gd);
+        let limit = window_copy_line_limit(gd, yy, self.rectflag || !vi);
+        if self.cx > limit {
+            self.cx = limit;
+        }
+        true
+    }
+
+    /// The line where the cursor goes with previous-paragraph: it skips the blank lines above the
+    /// cursor, then the lines that are not blank.
+    fn previous_paragraph_line(&self, gd: &grid) -> u32 {
+        let mut oy = self.cursor_line(gd);
+
+        while oy > 0 && grid_line_length(gd, oy) == 0 {
+            oy -= 1;
+        }
+        while oy > 0 && grid_line_length(gd, oy) > 0 {
+            oy -= 1;
+        }
+        oy
+    }
+
+    /// The position where the cursor goes with next-paragraph.
+    fn next_paragraph_pos(&self, gd: &grid) -> (u32, u32) {
+        let mut oy = self.cursor_line(gd);
+        let maxy = (gd.hsize + self.screen.grid().sy).wrapping_sub(1);
+
+        while oy < maxy && grid_line_length(gd, oy) == 0 {
+            oy += 1;
+        }
+        while oy < maxy && grid_line_length(gd, oy) > 0 {
+            oy += 1;
+        }
+        (grid_line_length(gd, oy), oy)
+    }
+
+    /// Put the cursor on the next line of the history that starts a prompt, or the start of the
+    /// output of a command (with `start_output`), going up (`direction` 0) or down. It gives false
+    /// if there is none.
+    fn cursor_prompt(&mut self, gd: &grid, direction: i32, start_output: bool) -> bool {
+        let mut line = (gd.hsize - self.oy) + self.cy;
+
+        let line_flag = if start_output {
+            grid_line_flag::START_OUTPUT
+        } else {
+            grid_line_flag::START_PROMPT
+        };
+
+        let (add, end_line) = if direction == 0 {
+            // up
+            (-1, 0)
+        } else {
+            // down
+            (1, gd.hsize + gd.sy - 1)
+        };
+
+        loop {
+            if line == end_line {
+                return false;
+            }
+            line = line.wrapping_add_signed(add);
+
+            if grid_peek_line(gd, line).is_some_and(|gl| gl.flags.intersects(line_flag)) {
+                break;
+            }
+        }
+
+        self.cx = 0;
+        if line > gd.hsize {
+            self.cy = line - gd.hsize;
+            self.oy = 0;
+        } else {
+            self.cy = 0;
+            self.oy = gd.hsize - line;
+        }
+        true
+    }
 }
 
 /// A move of the cursor of copy mode over the cells of the backing grid.
@@ -1219,15 +1341,7 @@ pub unsafe fn window_copy_previous_paragraph(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        let mut oy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-
-        while oy > 0 && window_copy_find_length(wme, oy) == 0 {
-            oy -= 1;
-        }
-
-        while oy > 0 && window_copy_find_length(wme, oy) > 0 {
-            oy -= 1;
-        }
+        let oy = (*data).previous_paragraph_line(&*screen_grid((*data).backing));
 
         window_copy_scroll_to(wme, 0, oy, false);
     }
@@ -1236,20 +1350,9 @@ pub unsafe fn window_copy_previous_paragraph(wme: *mut window_mode_entry) {
 pub unsafe fn window_copy_next_paragraph(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
 
-        let mut oy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        let maxy = screen_hsize((*data).backing) + screen_size_y(s) - 1;
+        let (ox, oy) = (*data).next_paragraph_pos(&*screen_grid((*data).backing));
 
-        while oy < maxy && window_copy_find_length(wme, oy) == 0 {
-            oy += 1;
-        }
-
-        while oy < maxy && window_copy_find_length(wme, oy) > 0 {
-            oy += 1;
-        }
-
-        let ox = window_copy_find_length(wme, oy);
         window_copy_scroll_to(wme, ox, oy, false);
     }
 }
@@ -7247,54 +7350,9 @@ unsafe fn window_copy_cursor_move(wme: *mut window_mode_entry, mv: CursorMove, n
 pub unsafe fn window_copy_other_end(wme: *mut window_mode_entry) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = &raw mut (*data).screen;
-        // u_int selx, sely, cy, yy, hsize;
 
-        if (*s).sel.is_none() && (*data).lineflag == line_sel::LINE_SEL_NONE {
+        if !(*data).other_end(&*screen_grid((*data).backing), window_copy_vi(wme)) {
             return;
-        }
-
-        if (*data).lineflag == line_sel::LINE_SEL_LEFT_RIGHT {
-            (*data).lineflag = line_sel::LINE_SEL_RIGHT_LEFT;
-        } else if (*data).lineflag == line_sel::LINE_SEL_RIGHT_LEFT {
-            (*data).lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
-        }
-
-        match (*data).cursordrag {
-            cursordrag::CURSORDRAG_NONE | cursordrag::CURSORDRAG_SEL => {
-                (*data).cursordrag = cursordrag::CURSORDRAG_ENDSEL;
-            }
-            cursordrag::CURSORDRAG_ENDSEL => (*data).cursordrag = cursordrag::CURSORDRAG_SEL,
-        }
-
-        let mut selx = (*data).endselx;
-        let mut sely = (*data).endsely;
-        if (*data).cursordrag == cursordrag::CURSORDRAG_SEL {
-            selx = (*data).selx;
-            sely = (*data).sely;
-        }
-
-        let cy = (*data).cy;
-        let yy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-
-        (*data).cx = selx;
-
-        let hsize = screen_hsize((*data).backing);
-        if sely < hsize - (*data).oy {
-            // above
-            (*data).oy = hsize - sely;
-            (*data).cy = 0;
-        } else if sely > hsize - (*data).oy + screen_size_y(s) {
-            // below
-            (*data).oy = hsize - sely + screen_size_y(s) - 1;
-            (*data).cy = screen_size_y(s) - 1;
-        } else {
-            (*data).cy = cy + sely - yy;
-        }
-        let yy = (screen_hsize((*data).backing) + (*data).cy).wrapping_sub((*data).oy);
-        let limit = window_copy_cursor_limit(wme, yy, (*data).rectflag);
-        if (*data).cx > limit {
-            (*data).cx = limit;
         }
 
         window_copy_update_selection(wme, 1, 1);
@@ -7473,49 +7531,9 @@ pub unsafe fn window_copy_cursor_prompt(
 ) {
     unsafe {
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s: *mut screen = (*data).backing;
-        let gd: *mut grid = screen_grid(s);
-        let mut line = (*gd).hsize - (*data).oy + (*data).cy;
 
-        let line_flag = if start_output {
-            grid_line_flag::START_OUTPUT
-        } else {
-            grid_line_flag::START_PROMPT
-        };
-
-        let end_line: u32;
-        let add: i32;
-        if direction == 0 {
-            // up
-            add = -1;
-            end_line = 0;
-        } else {
-            // down
-            add = 1;
-            end_line = (*gd).hsize + (*gd).sy - 1;
-        }
-
-        if line == end_line {
+        if !(*data).cursor_prompt(&*screen_grid((*data).backing), direction, start_output) {
             return;
-        }
-        loop {
-            if line == end_line {
-                return;
-            }
-            line = line.wrapping_add_signed(add);
-
-            if grid_get_line(&mut *gd, line).flags.intersects(line_flag) {
-                break;
-            }
-        }
-
-        (*data).cx = 0;
-        if line > (*gd).hsize {
-            (*data).cy = line - (*gd).hsize;
-            (*data).oy = 0;
-        } else {
-            (*data).cy = 0;
-            (*data).oy = (*gd).hsize - line;
         }
 
         window_copy_update_selection(wme, 1, 0);
@@ -8240,5 +8258,74 @@ mod tests {
         d.jumpchar = Some(utf8_from_bytes(b"z"));
         assert_eq!(d.cursor_target(&gd, true, CursorMove::Jump), None);
         assert_eq!(d.cursor_target(&gd, true, CursorMove::JumpBack), None);
+    }
+
+    #[test]
+    fn other_end_goes_to_the_other_end_of_the_selection() {
+        let gd = text_grid(20, &[b"one", b"two", b"three", b"four"]);
+        let mut d = copy_data(&gd);
+        // No selection: nothing happens.
+        assert!(!d.other_end(&gd, true));
+        assert!(d.cursordrag == cursordrag::CURSORDRAG_NONE);
+
+        screen_set_selection(
+            &mut d.screen,
+            1,
+            0,
+            2,
+            2,
+            0,
+            0,
+            modekey::MODEKEY_VI,
+            &GRID_DEFAULT_CELL,
+        );
+        d.selx = 1;
+        d.sely = 0;
+        d.endselx = 2;
+        d.endsely = 2;
+        d.cx = 2;
+        d.cy = 2;
+        assert!(d.other_end(&gd, true));
+        assert!(d.cursordrag == cursordrag::CURSORDRAG_ENDSEL);
+        assert_eq!((d.cx, d.cy), (2, 2));
+        // The next one goes to the start.
+        assert!(d.other_end(&gd, true));
+        assert!(d.cursordrag == cursordrag::CURSORDRAG_SEL);
+        assert_eq!((d.cx, d.cy, d.oy), (1, 0, 0));
+    }
+
+    #[test]
+    fn paragraph_moves_skip_the_blank_lines_and_then_the_text() {
+        let gd = text_grid(10, &[b"a", b"", b"", b"b", b"c", b"", b"d"]);
+        let mut d = copy_data(&gd);
+        assert_eq!(d.next_paragraph_pos(&gd), (0, 1));
+        d.cy = 1;
+        assert_eq!(d.next_paragraph_pos(&gd), (0, 5));
+        d.cy = 5;
+        assert_eq!(d.next_paragraph_pos(&gd), (1, 6));
+        d.cy = 6;
+        assert_eq!(d.previous_paragraph_line(&gd), 5);
+        d.cy = 3;
+        assert_eq!(d.previous_paragraph_line(&gd), 2);
+        d.cy = 0;
+        assert_eq!(d.previous_paragraph_line(&gd), 0);
+    }
+
+    #[test]
+    fn cursor_prompt_goes_to_the_next_line_that_starts_a_prompt() {
+        let mut gd = text_grid(10, &[b"a", b"b", b"c", b"d", b"e"]);
+        gd.linedata[1].flags |= grid_line_flag::START_PROMPT;
+        gd.linedata[3].flags |= grid_line_flag::START_OUTPUT;
+        let mut d = copy_data(&gd);
+        d.cx = 4;
+        assert!(d.cursor_prompt(&gd, 1, false));
+        assert_eq!((d.cx, d.cy, d.oy), (0, 1, 0));
+        // Down again: there is no other prompt.
+        assert!(!d.cursor_prompt(&gd, 1, false));
+        assert!(d.cursor_prompt(&gd, 1, true));
+        assert_eq!((d.cx, d.cy), (0, 3));
+        assert!(d.cursor_prompt(&gd, 0, false));
+        assert_eq!((d.cx, d.cy), (0, 1));
+        assert!(!d.cursor_prompt(&gd, 0, false));
     }
 }
