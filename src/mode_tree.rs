@@ -423,8 +423,10 @@ pub struct mode_tree_data {
     prompt_top: bool,
 
     preview: mode_tree_preview,
-    search: *mut u8,
-    filter: *mut u8,
+    /// The text of the last search (none: no search). It never has a NUL byte.
+    search: Option<Vec<u8>>,
+    /// The filter of the items (none: no filter). It never has a NUL byte.
+    filter: Option<Vec<u8>>,
     no_matches: i32,
     search_dir: mode_tree_search_dir,
     search_icase: bool,
@@ -905,11 +907,11 @@ pub unsafe fn mode_tree_start(
             prompt: None,
             prompt_cx: 0,
             prompt_top: false,
-            search: Default::default(),
+            search: None,
             filter: if args_has(args, 'f') {
-                xstrdup(args_get_(args, 'f')).as_ptr()
+                cstr_bytes(args_get_(args, 'f')).map(<[u8]>::to_vec)
             } else {
-                null_mut()
+                None
             },
             no_matches: Default::default(),
             search_dir: zeroed(),
@@ -994,12 +996,12 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
 
         let ops = (*mtd).ops.clone();
         ops.sort(&mut (*mtd).sort_crit);
-        let filter = (!(*mtd).filter.is_null()).then(|| CStr::from_ptr((*mtd).filter.cast()));
+        let filter = (*mtd).filter.clone();
         ops.build(
             (*mtd).id,
             &mut (*mtd).sort_crit,
             &mut tag,
-            filter.map(CStr::to_bytes),
+            filter.as_deref(),
         );
         (*mtd).no_matches = (*mtd).children.roots.is_empty() as i32;
         if (*mtd).no_matches != 0 {
@@ -1028,9 +1030,14 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
     }
 }
 
+/// The tree of a mode if it is live (adapter for the code of this file that has the pointer).
+fn mode_tree_live(mode: ModeId) -> Option<NonNull<mode_tree_data>> {
+    with_state(|st| st.mode_trees.find(mode))
+}
+
 /// Is the tree in the table, and not freed by its mode?
 fn mode_tree_is_live(mode: ModeId) -> bool {
-    with_state(|st| st.mode_trees.find(mode)).is_some()
+    mode_tree_live(mode).is_some()
 }
 
 /// Add a reference to the tree of a mode (live or freed).
@@ -1063,13 +1070,13 @@ pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
             server_unzoom_window((*wp).window);
         }
 
-        mode_tree_clear_prompt(mtd);
+        mode_tree_clear_prompt((*mtd).id);
         (*mtd).children = mode_tree_list::default();
         mode_tree_clear_lines(mtd);
         screen_free(&mut (*mtd).screen);
 
-        free_((*mtd).search);
-        free_((*mtd).filter);
+        (*mtd).search = None;
+        (*mtd).filter = None;
 
         with_state(|st| st.mode_trees.close((*mtd).id));
         mode_tree_remove_ref(mtd);
@@ -1423,7 +1430,7 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                     "active".len()
                 };
 
-                if !mtd.filter.is_null() && w as usize - 2 >= strlen(text) + 10 + n + 2 {
+                if mtd.filter.is_some() && w as usize - 2 >= strlen(text) + 10 + n + 2 {
                     screen_write_puts!(&raw mut ctx, &raw mut box_gc, " (filter: ");
                     if mtd.no_matches != 0 {
                         screen_write_puts!(&raw mut ctx, &raw mut box_gc, "no matches");
@@ -1528,36 +1535,125 @@ unsafe fn mode_tree_prompt_mouse(
 }
 
 /// Close the prompt of the mode and let go of the reference that it holds.
-pub unsafe fn mode_tree_clear_prompt(mtd: *mut mode_tree_data) {
-    unsafe {
-        if let Some(prompt) = (*mtd).prompt.take() {
-            prompt_free(prompt);
-            // The reference is the last thing: it can be the last one.
-            (*mtd).screen.mode &= !mode_flag::MODE_CURSOR;
-            mode_tree_remove_ref(mtd);
-        }
+fn mode_tree_clear_prompt(mode: ModeId) {
+    let prompt = with_state(|st| st.mode_trees.with_mut_any(mode, |t| t.prompt.take())).flatten();
+    if let Some(prompt) = prompt {
+        // The free function of the prompt can call any code: no scope is open here.
+        prompt_free(prompt);
+        with_state(|st| {
+            st.mode_trees
+                .with_mut_any(mode, |t| t.screen.mode &= !mode_flag::MODE_CURSOR)
+        });
+        // The reference is the last thing: it can be the last one.
+        mode_tree_remove_ref_id(mode);
     }
 }
 
 /// Accept the prompt as if the key y was typed (a single key prompt with ACCEPT), from the queue
 /// so that the client that runs the command is known. Releases the reference of the item.
+///
+/// # Safety
+/// `item` is the queue item that runs this function, and `data` is the ID of a mode tree in the
+/// bits of a pointer (see `mode_tree_set_prompt_id`).
 unsafe fn mode_tree_prompt_accept(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let mtd: *mut mode_tree_data = data.cast();
-        let c = cmdq_get_client(item);
-        let mut key: key_code = 'y' as key_code;
+    let mode: ModeId = id_from_bits(data);
+    // SAFETY: the caller gives a valid item.
+    let c = unsafe { cmdq_get_client(item) };
+    let mut key: key_code = 'y' as key_code;
 
-        if mode_tree_is_live((*mtd).id) && (*mtd).prompt.is_some() && !c.is_null() {
-            mode_tree_key(mtd, c, &raw mut key, null_mut(), null_mut(), null_mut());
+    if let Some(mtd) = mode_tree_live(mode)
+        // SAFETY: the tree is live, so its pointer is valid (and `c` is null or a valid client).
+        && unsafe { (*mtd.as_ptr()).prompt.is_some() }
+        && !c.is_null()
+    {
+        // SAFETY: as above.
+        unsafe {
+            mode_tree_key(
+                mtd.as_ptr(),
+                c,
+                &raw mut key,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+    }
+
+    mode_tree_remove_ref_id(mode);
+    cmd_retval::CMD_RETURN_NORMAL
+}
+
+/// Open a prompt for the mode: the handler gets the input and the client that types. The drop of
+/// the handler is the free function of the prompt.
+pub fn mode_tree_set_prompt_id(
+    mode: ModeId,
+    c: Option<ClientId>,
+    prompt: &[u8],
+    input: &[u8],
+    type_: prompt_type,
+    flags: prompt_flags,
+    handler: Rc<dyn PromptHandler>,
+) {
+    let s = c.and_then(|c| with_state(|st| st.clients.with_any(c, client_session_id)).flatten());
+
+    mode_tree_clear_prompt(mode);
+
+    mode_tree_add_ref(mode);
+    // SAFETY: the options are those of a session of the table, or the global ones.
+    let prompt_top = unsafe {
+        let oo = s
+            .and_then(|s| with_state(|st| st.sessions.with_any(s, session::options_ptr)))
+            .unwrap_or(GLOBAL_S_OPTIONS);
+        crate::options_::options_get_number_(oo, "status-position") == 0
+    };
+    with_state(|st| {
+        st.mode_trees
+            .with_mut_any(mode, |t| t.prompt_top = prompt_top)
+    });
+
+    let mut pd = prompt_create_data::new();
+    prompt_set_options_id(&mut pd, s);
+    pd.prompt = prompt.to_vec();
+    pd.input = input.to_vec();
+    pd.type_ = type_;
+    pd.flags = flags | prompt_flags::PROMPT_ISMODE;
+    pd.handler = Some(handler);
+    let prompt = prompt_create(&pd);
+    with_state(|st| {
+        st.mode_trees
+            .with_mut_any(mode, |t| t.prompt = Some(prompt))
+    });
+
+    if let Some(mtd) = with_state(|st| st.mode_trees.get(mode)) {
+        // SAFETY: the tree is in the table (this mode is calling), so its pointer is valid.
+        unsafe {
+            mode_tree_draw(&mut *mtd.as_ptr());
+            (*(*mtd.as_ptr()).wp).flags |= window_pane_flags::PANE_REDRAW;
         }
+    }
 
-        mode_tree_remove_ref(mtd);
-        cmd_retval::CMD_RETURN_NORMAL
+    if flags.intersects(prompt_flags::PROMPT_SINGLE)
+        && flags.intersects(prompt_flags::PROMPT_ACCEPT)
+        && let Some(c) = c.map(client_ptr_any).filter(|c| !c.is_null())
+    {
+        mode_tree_add_ref(mode);
+        // SAFETY: `c` is a client of the table, and the callback takes the ID of the tree.
+        unsafe {
+            cmdq_append(
+                c,
+                cmdq_get_callback!(mode_tree_prompt_accept, id_bits(mode).cast()).as_ptr(),
+            );
+        }
     }
 }
 
-/// Open a prompt for the mode: the callbacks get `c`, the client that types. `freecb` is called
-/// when the prompt goes (None for no call).
+/// Open a prompt for the mode, with C functions (adapter for the modes that have raw pointers):
+/// the callbacks get `c`, the client that types. `freecb` is called when the prompt goes (None for
+/// no call).
+///
+/// # Safety
+/// `mtd` is a tree of the table, and `c` is null or a valid client. `prompt` and `input` are C
+/// strings. `inputcb` and `freecb` can be called with `data` until the prompt goes.
 pub unsafe fn mode_tree_set_prompt<T: 'static>(
     mtd: *mut mode_tree_data,
     c: *mut client,
@@ -1571,44 +1667,17 @@ pub unsafe fn mode_tree_set_prompt<T: 'static>(
 ) {
     unsafe fn no_free<T>(_: NonNull<T>) {}
 
+    // SAFETY: as the caller says.
     unsafe {
-        let (s, oo) = if !c.is_null() && !(*c).session.is_null() {
-            ((*c).session, (*(*c).session).options_ptr())
-        } else {
-            (null_mut(), GLOBAL_S_OPTIONS)
-        };
-
-        mode_tree_clear_prompt(mtd);
-
-        mode_tree_add_ref((*mtd).id);
-        (*mtd).prompt_top = crate::options_::options_get_number_(oo, "status-position") == 0;
-
-        let mut pd = prompt_create_data::new();
-        prompt_set_options(&mut pd, s);
-        pd.prompt = cstr_bytes(prompt).unwrap_or_default().to_vec();
-        pd.input = cstr_bytes(input).unwrap_or_default().to_vec();
-        pd.type_ = type_;
-        pd.flags = flags | prompt_flags::PROMPT_ISMODE;
-        pd.handler = Some(RawPromptHandler::wrap(
-            inputcb,
-            freecb.unwrap_or(no_free::<T>),
-            data,
-        ));
-        (*mtd).prompt = Some(prompt_create(&pd));
-
-        mode_tree_draw(&mut *mtd);
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
-
-        if flags.intersects(prompt_flags::PROMPT_SINGLE)
-            && flags.intersects(prompt_flags::PROMPT_ACCEPT)
-            && !c.is_null()
-        {
-            mode_tree_add_ref((*mtd).id);
-            cmdq_append(
-                c,
-                cmdq_get_callback!(mode_tree_prompt_accept, mtd.cast()).as_ptr(),
-            );
-        }
+        mode_tree_set_prompt_id(
+            (*mtd).id,
+            prompt_client(c),
+            cstr_bytes(prompt).unwrap_or_default(),
+            cstr_bytes(input).unwrap_or_default(),
+            type_,
+            flags,
+            RawPromptHandler::wrap(inputcb, freecb.unwrap_or(no_free::<T>), data),
+        );
     }
 }
 
@@ -1635,13 +1704,13 @@ unsafe fn mode_tree_search_match(mtd: *mut mode_tree_data, id: mode_tree_item_id
     unsafe {
         let icase = (*mtd).search_icase;
         let item = (*mtd).children.get(id);
-        let search = CStr::from_ptr((*mtd).search.cast()).to_bytes();
+        let search = (*mtd).search.clone().unwrap_or_default();
         match (*mtd)
             .ops
             .clone()
-            .search((*mtd).id, item.itemdata, search, icase)
+            .search((*mtd).id, item.itemdata, &search, icase)
         {
-            None => mode_tree_find(item.name.as_bytes(), search, icase),
+            None => mode_tree_find(item.name.as_bytes(), &search, icase),
             Some(found) => found,
         }
     }
@@ -1650,9 +1719,7 @@ unsafe fn mode_tree_search_match(mtd: *mut mode_tree_data, id: mode_tree_item_id
 pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> Option<mode_tree_item_id> {
     // SAFETY: the caller gives a valid tree.
     unsafe {
-        if (*mtd).search.is_null() {
-            return None;
-        }
+        (*mtd).search.as_ref()?;
 
         let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
         let mut mti = last;
@@ -1683,9 +1750,7 @@ pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> Option<mode
 pub unsafe fn mode_tree_search_forward(mtd: *mut mode_tree_data) -> Option<mode_tree_item_id> {
     // SAFETY: the caller gives a valid tree.
     unsafe {
-        if (*mtd).search.is_null() {
-            return None;
-        }
+        (*mtd).search.as_ref()?;
 
         let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
         let mut mti = last;
@@ -1748,26 +1813,31 @@ pub unsafe fn mode_tree_search_set(mtd: *mut mode_tree_data) {
     }
 }
 
-pub unsafe fn mode_tree_search_callback(
-    _c: *mut client,
-    mtd: NonNull<mode_tree_data>,
-    s: *const u8,
-    key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let mtd: *mut mode_tree_data = mtd.as_ptr();
+/// The prompt of a search: it gets the text typed and looks for it in the tree of its mode.
+struct SearchPrompt {
+    mode: ModeId,
+}
 
-        if !mode_tree_is_live((*mtd).id) {
+impl PromptHandler for SearchPrompt {
+    fn input(
+        &self,
+        _client: Option<ClientId>,
+        text: Option<&[u8]>,
+        key: prompt_key_result,
+    ) -> prompt_result {
+        let Some(mtd) = mode_tree_live(self.mode) else {
             return prompt_result::PROMPT_CLOSE;
-        }
+        };
 
-        free_((*mtd).search);
-        if s.is_null() || *s == b'\0' {
-            (*mtd).search = null_mut();
-        } else {
-            (*mtd).search = xstrdup(s).as_ptr();
-            (*mtd).search_icase = mode_tree_is_lowercase(CStr::from_ptr(s.cast()).to_bytes());
-            mode_tree_search_set(mtd);
+        // The text is empty or none when the search ends without text.
+        let search = text.filter(|text| !text.is_empty()).map(<[u8]>::to_vec);
+        // SAFETY: the tree is live, so its pointer is valid.
+        unsafe {
+            (*mtd.as_ptr()).search = search;
+            if let Some(search) = &(*mtd.as_ptr()).search {
+                (*mtd.as_ptr()).search_icase = mode_tree_is_lowercase(search);
+                mode_tree_search_set(mtd.as_ptr());
+            }
         }
 
         if key == prompt_key_result::PROMPT_KEY_HANDLED {
@@ -1777,31 +1847,30 @@ pub unsafe fn mode_tree_search_callback(
     }
 }
 
-pub unsafe fn mode_tree_filter_callback(
-    _c: *mut client,
-    data: NonNull<mode_tree_data>,
-    s: *const u8,
-    key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let mtd: *mut mode_tree_data = data.as_ptr();
+/// The prompt of a filter: it gets the text typed and builds the tree of its mode with it.
+struct FilterPrompt {
+    mode: ModeId,
+}
 
-        if !mode_tree_is_live((*mtd).id) {
+impl PromptHandler for FilterPrompt {
+    fn input(
+        &self,
+        _client: Option<ClientId>,
+        text: Option<&[u8]>,
+        key: prompt_key_result,
+    ) -> prompt_result {
+        let Some(mtd) = mode_tree_live(self.mode) else {
             return prompt_result::PROMPT_CLOSE;
-        }
+        };
 
-        if !(*mtd).filter.is_null() {
-            free_((*mtd).filter);
+        let filter = text.filter(|text| !text.is_empty()).map(<[u8]>::to_vec);
+        // SAFETY: the tree is live, so its pointer is valid.
+        unsafe {
+            (*mtd.as_ptr()).filter = filter;
+            mode_tree_build(mtd.as_ptr());
+            mode_tree_draw(&mut *mtd.as_ptr());
+            (*(*mtd.as_ptr()).wp).flags |= window_pane_flags::PANE_REDRAW;
         }
-        if s.is_null() || *s == b'\0' {
-            (*mtd).filter = null_mut();
-        } else {
-            (*mtd).filter = xstrdup(s).as_ptr();
-        }
-
-        mode_tree_build(mtd);
-        mode_tree_draw(&mut *mtd);
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
 
         if key == prompt_key_result::PROMPT_KEY_HANDLED {
             return prompt_result::PROMPT_CONTINUE;
@@ -1812,8 +1881,7 @@ pub unsafe fn mode_tree_filter_callback(
 
 unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
     unsafe {
-        free_((*mtd).filter);
-        (*mtd).filter = null_mut();
+        (*mtd).filter = None;
 
         mode_tree_build(mtd);
         mode_tree_draw(&mut *mtd);
@@ -2066,7 +2134,7 @@ pub unsafe fn mode_tree_key(
             // movement and editing keep it open.
             let alive = prompt_is_open(prompt);
             if alive && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
-                mode_tree_clear_prompt(mtd);
+                mode_tree_clear_prompt((*mtd).id);
             }
             let dead = !mode_tree_is_live((*mtd).id);
             if !dead && (redraw || !alive) {
@@ -2355,16 +2423,14 @@ pub unsafe fn mode_tree_key(
             }
             code::QUESTION_MARK | code::SLASH | code::S_CTRL => {
                 (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
-                mode_tree_set_prompt(
-                    mtd,
-                    c,
-                    c!("(search) "),
-                    c!(""),
+                mode_tree_set_prompt_id(
+                    (*mtd).id,
+                    prompt_client(c),
+                    b"(search) ",
+                    b"",
                     prompt_type::PROMPT_TYPE_SEARCH,
                     prompt_flags::PROMPT_NOFORMAT,
-                    mode_tree_search_callback,
-                    None,
-                    mtd,
+                    Rc::new(SearchPrompt { mode: (*mtd).id }),
                 );
             }
             code::N => {
@@ -2376,20 +2442,19 @@ pub unsafe fn mode_tree_key(
                 mode_tree_search_set(mtd);
             }
             code::F => {
-                mode_tree_set_prompt(
-                    mtd,
-                    c,
-                    c!("(filter) "),
-                    (*mtd).filter,
+                let filter = (*mtd).filter.clone().unwrap_or_default();
+                mode_tree_set_prompt_id(
+                    (*mtd).id,
+                    prompt_client(c),
+                    b"(filter) ",
+                    &filter,
                     prompt_type::PROMPT_TYPE_SEARCH,
                     prompt_flags::PROMPT_NOFORMAT,
-                    mode_tree_filter_callback,
-                    None,
-                    mtd,
+                    Rc::new(FilterPrompt { mode: (*mtd).id }),
                 );
             }
             code::C => {
-                mode_tree_clear_prompt(mtd);
+                mode_tree_clear_prompt((*mtd).id);
                 mode_tree_clear_filter(mtd);
             }
             code::V => {
