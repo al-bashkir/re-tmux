@@ -1633,13 +1633,9 @@ pub fn format_cb_buffer_sample(ft: &format_tree) -> format_table_type {
 
 /// Callback for `buffer_full`.
 pub fn format_cb_buffer_full(ft: &format_tree) -> format_table_type {
-    ft.with_buffer(|pb| {
-        // Like xstrndup, stop at a NUL.
-        String::from_utf8_lossy(until_nul(&pb.data))
-            .into_owned()
-            .into()
-    })
-    .unwrap_or_default()
+    // Like xstrndup, stop at a NUL.
+    ft.with_buffer(|pb| format_table_type::Bytes(until_nul(&pb.data).to_vec()))
+        .unwrap_or_default()
 }
 
 pub fn format_cb_buffer_size(ft: &format_tree) -> format_table_type {
