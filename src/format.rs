@@ -19,7 +19,7 @@ use std::ops::Bound;
 use crate::client_fields::{self, ClientText};
 use crate::libc::{
     FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, getuid, host_name,
-    ispunct, local_time, localtime_r, memcpy, strchr, strcmp, strftime, strftime_bytes, strstr,
+    ispunct, local_time, localtime_r, memcpy, strchr, strcmp, strftime, strftime_bytes,
     strtod_prefix, tm, user_name,
 };
 use crate::options_::*;
@@ -385,14 +385,24 @@ impl<'a> format_expand_state<'a> {
     }
 }
 
-/// Format modifier.
-#[repr(C)]
-pub struct format_modifier {
-    pub modifier: [u8; 3],
-    pub size: u32,
+/// A modifier of a key (`l`, `s/a/b/` or `||`): its one or two characters, and its arguments, which
+/// are expanded.
+struct FormatModifier {
+    name: Vec<u8>,
+    args: Vec<Vec<u8>>,
+}
 
-    pub argv: *mut *mut u8,
-    pub argc: i32,
+impl FormatModifier {
+    /// The first argument, or none if the modifier has none. The argument holds flag letters for
+    /// most modifiers.
+    fn arg(&self) -> Option<&[u8]> {
+        self.args.first().map(Vec::as_slice)
+    }
+
+    /// Does the first argument have the letter? A modifier with no argument has no letter.
+    fn has_flag(&self, letter: u8) -> bool {
+        self.arg().is_some_and(|arg| arg.contains(&letter))
+    }
 }
 
 /// Single-character uppercase aliases.
@@ -3970,26 +3980,6 @@ fn format_find(
     Some(found)
 }
 
-/// Find a format entry (adapter for the expansion code that holds C strings; see `format_find`).
-/// The new string is freed by the caller.
-///
-/// # Safety
-/// `key` is a C string, and `time_format` is null or a C string.
-unsafe fn format_find_c(
-    ft: &format_tree,
-    key: *const u8,
-    modifiers: format_modifiers,
-    time_format: *const u8,
-) -> *mut u8 {
-    // SAFETY: as the caller says.
-    let (key, time_format) =
-        unsafe { (cstr_bytes(key).unwrap_or_default(), cstr_bytes(time_format)) };
-    match format_find(ft, key, modifiers, time_format) {
-        Some(found) => xstrdup_bytes(&found).as_ptr(),
-        None => null_mut(),
-    }
-}
-
 /// Unescape escaped characters. The text is empty if the format has run out of time.
 fn format_unescape(es: &format_expand_state, s: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
@@ -4102,24 +4092,6 @@ pub fn format_skip_bytes(s: &[u8], end: &[u8]) -> Option<usize> {
     format_skip1(None, s, end)
 }
 
-/// Unescape escaped characters (adapter for the expansion code that holds C strings).
-///
-/// # Safety
-/// `es` is valid, and `s` points to `n` bytes.
-unsafe fn format_unescape_c(es: *mut format_expand_state, s: *const u8, n: usize) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe { xstrdup_bytes(&format_unescape(&*es, std::slice::from_raw_parts(s, n))).as_ptr() }
-}
-
-/// Remove escaped characters (adapter for the expansion code that holds C strings).
-///
-/// # Safety
-/// `es` is valid, and `s` is a C string.
-unsafe fn format_strip_c(es: *mut format_expand_state, s: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe { xstrdup_bytes(&format_strip(&*es, CStr::from_ptr(s.cast()).to_bytes())).as_ptr() }
-}
-
 /// Skip until end, giving up (NULL) if es is not NULL and the format has run out of time (adapter
 /// for the expansion code that holds C strings).
 ///
@@ -4176,31 +4148,6 @@ fn format_choose(
     }
 }
 
-/// Return left and right alternatives separated by commas (adapter for the expansion code that
-/// holds C strings).
-///
-/// # Safety
-/// `es` is valid, `s` is a C string, and `left` and `right` are valid for a write. The two
-/// strings are new memory, which the caller frees.
-unsafe fn format_choose_c(
-    es: *mut format_expand_state,
-    s: *const u8,
-    left: *mut *mut u8,
-    right: *mut *mut u8,
-    expand: c_int,
-) -> c_int {
-    // SAFETY: as the caller says.
-    unsafe {
-        let text = CStr::from_ptr(s.cast()).to_bytes();
-        let Some((l, r)) = format_choose(&mut *es, text, expand != 0) else {
-            return -1;
-        };
-        *left = xstrdup_bytes(&l).as_ptr();
-        *right = xstrdup_bytes(&r).as_ptr();
-        0
-    }
-}
-
 /// Expand a template to bytes (adapter for the expansion code that works on bytes, while
 /// `format_expand1` works on C strings).
 fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
@@ -4247,167 +4194,126 @@ pub fn format_is_end(c: u8) -> bool {
     c == b';' || c == b':'
 }
 
-/// Add to modifier list.
-pub unsafe fn format_add_modifier(
-    list: *mut *mut format_modifier,
-    count: *mut u32,
-    c: *const u8,
-    n: usize,
-    argv: *mut *mut u8,
-    argc: i32,
-) {
-    unsafe {
-        *list = xreallocarray_(*list, (*count) as usize + 1).as_ptr();
-        let fm = (*list).add(*count as usize);
-        (*count) += 1;
+/// Build the list of modifiers at the start of a key. Gives the list and the length of the text of
+/// the modifiers with the `:` that ends them. None if there is no `:` after valid modifiers.
+fn format_build_modifiers(
+    es: &mut format_expand_state,
+    s: &[u8],
+) -> Option<(Vec<FormatModifier>, usize)> {
+    // A position past the end is a NUL byte, as it is in a C string.
+    let at = |i: usize| s.get(i).copied().unwrap_or(0);
+    let mut list = Vec::new();
+    let mut cp = 0;
 
-        memcpy((*fm).modifier.as_mut_ptr().cast(), c.cast(), n);
-        (*fm).modifier[n] = b'\0';
-        (*fm).size = n as u32;
+    // Modifiers are a ; separated list of the forms:
+    //      l,m,C,a,b,c,d,I,n,t,w,q,E,T,S,W,P,O,V,R,A,<,>
+    // 	=a
+    // 	=/a
+    //      =/a/
+    // 	s/a/b/
+    // 	s/a/b
+    // 	||,&&,!=,==,<=,>=
 
-        (*fm).argv = argv;
-        (*fm).argc = argc;
-    }
-}
-
-/// Free modifier list.
-pub unsafe fn format_free_modifiers(list: *mut format_modifier, count: u32) {
-    unsafe {
-        for i in 0..count as usize {
-            cmd_free_argv((*list.add(i)).argc, (*list.add(i)).argv);
+    while at(cp) != 0 && at(cp) != b':' {
+        // Skip any separator character.
+        if at(cp) == b';' {
+            cp += 1;
         }
-        free_(list);
-    }
-}
+        if at(cp) == 0 {
+            break;
+        }
 
-/// Build modifier list.
-pub unsafe fn format_build_modifiers(
-    es: *mut format_expand_state,
-    s: *mut *const u8,
-    count: *mut u32,
-) -> *mut format_modifier {
-    unsafe {
-        let mut cp = *s;
-        let mut end: *const u8;
-        let mut list: *mut format_modifier = null_mut();
+        // Check single character modifiers with no arguments.
+        if b"labdnwETSWPOVL!<>A".contains(&at(cp)) && format_is_end(at(cp + 1)) {
+            list.push(FormatModifier {
+                name: vec![at(cp)],
+                args: Vec::new(),
+            });
+            cp += 1;
+            continue;
+        }
 
-        let mut last: [u8; 4] = *b"X;:\0";
-        let last: *mut u8 = last.as_mut_ptr();
+        // Then try double character with no arguments.
+        let pair = [at(cp), at(cp + 1)];
+        if [b"||", b"&&", b"!!", b"!=", b"==", b"<=", b">="].contains(&&pair)
+            && format_is_end(at(cp + 2))
+        {
+            list.push(FormatModifier {
+                name: pair.to_vec(),
+                args: Vec::new(),
+            });
+            cp += 2;
+            continue;
+        }
 
-        // char c, last[] = "X;:", **argv, *value;
-        // int argc;
+        // Now try single character with arguments.
+        if !b"ImCLNPSOVst=pReqWcA".contains(&at(cp)) {
+            break;
+        }
+        let c = at(cp);
 
-        // Modifiers are a ; separated list of the forms:
-        //      l,m,C,a,b,c,d,I,n,t,w,q,E,T,S,W,P,O,V,R,A,<,>
-        // 	=a
-        // 	=/a
-        //      =/a/
-        // 	s/a/b/
-        // 	s/a/b
-        // 	||,&&,!=,==,<=,>=
+        // No arguments provided.
+        if format_is_end(at(cp + 1)) {
+            list.push(FormatModifier {
+                name: vec![c],
+                args: Vec::new(),
+            });
+            cp += 1;
+            continue;
+        }
 
-        *count = 0;
+        // Single argument with no wrapper character.
+        // SAFETY: `ispunct` takes any value of an unsigned char.
+        let punct = unsafe { ispunct(at(cp + 1) as i32) } != 0;
+        if !punct || at(cp + 1) == b'-' {
+            let Some(rel) = format_skip1(Some(es), &s[cp + 1..], b":;") else {
+                break;
+            };
+            let end = cp + 1 + rel;
 
-        while *cp != b'\0' && *cp != b':' {
-            // Skip any separator character.
-            if *cp == b';' {
-                cp = cp.add(1);
-            }
-            if *cp == b'\0' {
+            let value = format_unescape(es, &s[cp + 1..end]);
+            let arg = format_expand_bytes(es, &value);
+            list.push(FormatModifier {
+                name: vec![c],
+                args: vec![arg],
+            });
+            cp = end;
+            continue;
+        }
+
+        // Multiple arguments with a wrapper character.
+        let last = at(cp + 1);
+        let ends = [last, b';', b':'];
+        let mut args = Vec::new();
+        cp += 1;
+        loop {
+            if at(cp) == last && format_is_end(at(cp + 1)) {
+                cp += 1;
                 break;
             }
+            let Some(rel) = format_skip1(Some(es), &s[cp + 1..], &ends) else {
+                break;
+            };
+            let end = cp + 1 + rel;
+            cp += 1;
 
-            // Check single character modifiers with no arguments.
-            if !strchr(c!("labdnwETSWPOVL!<>A"), *cp as i32).is_null() && format_is_end(*cp.add(1))
-            {
-                format_add_modifier(&raw mut list, count, cp, 1, null_mut(), 0);
-                cp = cp.add(1);
-                continue;
-            }
+            let value = format_unescape(es, &s[cp..end]);
+            args.push(format_expand_bytes(es, &value));
 
-            // Then try double character with no arguments.
-            if (memcmp(c!("||").cast(), cp.cast(), 2) == 0
-                || memcmp(c!("&&").cast(), cp.cast(), 2) == 0
-                || memcmp(c!("!!").cast(), cp.cast(), 2) == 0
-                || memcmp(c!("!=").cast(), cp.cast(), 2) == 0
-                || memcmp(c!("==").cast(), cp.cast(), 2) == 0
-                || memcmp(c!("<=").cast(), cp.cast(), 2) == 0
-                || memcmp(c!(">=").cast(), cp.cast(), 2) == 0)
-                && format_is_end(*cp.add(2))
-            {
-                format_add_modifier(&raw mut list, count, cp, 2, null_mut(), 0);
-                cp = cp.add(2);
-                continue;
-            }
-
-            // Now try single character with arguments.
-            if strchr(c!("ImCLNPSOVst=pReqWcA"), *cp as i32).is_null() {
+            cp = end;
+            if format_is_end(at(cp)) {
                 break;
             }
-            let mut c = *cp;
-
-            // No arguments provided.
-            if format_is_end(*cp.add(1)) {
-                format_add_modifier(&raw mut list, count, cp, 1, null_mut(), 0);
-                cp = cp.add(1);
-                continue;
-            }
-            let mut argv: *mut *mut u8 = null_mut();
-            let mut argc = 0;
-
-            // Single argument with no wrapper character.
-            if ispunct(*cp.add(1) as i32) == 0 || *cp.add(1) == b'-' {
-                end = format_skip1_c(es, cp.add(1), c!(":;"));
-                if end.is_null() {
-                    break;
-                }
-
-                argv = xcalloc1();
-                let value = format_unescape_c(es, cp.add(1), end.offset_from(cp.add(1)) as usize);
-                *argv = format_expand1(es, value);
-                free_(value);
-                argc = 1;
-
-                format_add_modifier(&raw mut list, count, &raw mut c, 1, argv, argc);
-                cp = end;
-                continue;
-            }
-
-            // Multiple arguments with a wrapper character.
-            *last = *cp.add(1);
-            cp = cp.add(1);
-            loop {
-                if *cp == *last && format_is_end(*cp.add(1)) {
-                    cp = cp.add(1);
-                    break;
-                }
-                end = format_skip1_c(es, cp.add(1), last);
-                if end.is_null() {
-                    break;
-                }
-                cp = cp.add(1);
-
-                argv = xreallocarray_(argv, argc as usize + 1).as_ptr();
-                let value = format_unescape_c(es, cp, end.offset_from(cp) as usize);
-                *argv.add(argc as usize) = format_expand1(es, value);
-                argc += 1;
-                free_(value);
-
-                cp = end;
-                if format_is_end(*cp) {
-                    break;
-                }
-            }
-            format_add_modifier(&raw mut list, count, &raw mut c, 1, argv, argc);
         }
-        if *cp != b':' {
-            format_free_modifiers(list, *count);
-            *count = 0;
-            return null_mut();
-        }
-        *s = cp.add(1);
-        list
+        list.push(FormatModifier {
+            name: vec![c],
+            args,
+        });
     }
+    if at(cp) != b':' {
+        return None;
+    }
+    Some((list, cp + 1))
 }
 
 /// Match using the fuzzy matcher: "1" or "0", or with positions the comma separated columns of the
@@ -4434,16 +4340,6 @@ fn format_match_fuzzy(pattern: &[u8], text: &[u8], positions: bool) -> Vec<u8> {
 /// The text of a truth value for a format: "1" or "0".
 fn format_bool_text(value: bool) -> Vec<u8> {
     vec![if value { b'1' } else { b'0' }]
-}
-
-/// The argument of a modifier that has a number (`index`), as bytes to its first NUL, or none if it
-/// has not so many.
-fn format_modifier_arg(fm: &format_modifier, index: usize) -> Option<&[u8]> {
-    if index >= usize::try_from(fm.argc).unwrap_or_default() {
-        return None;
-    }
-    // SAFETY: `argv` has `argc` pointers to C strings, which live as long as the modifier.
-    unsafe { cstr_bytes(*fm.argv.add(index)) }
 }
 
 /// The `m` modifier: does the text match the pattern? The flags are the first argument of the
@@ -4479,23 +4375,6 @@ fn format_match(flags: &[u8], pattern: &[u8], text: &[u8]) -> Vec<u8> {
     format_bool_text(matched)
 }
 
-/// The `m` modifier (adapter for `format_replace`, which holds C strings; see `format_match`).
-///
-/// # Safety
-/// `fm` is a valid modifier, and `pattern` and `text` are C strings.
-unsafe fn format_match_c(fm: *mut format_modifier, pattern: *const u8, text: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let flags = format_modifier_arg(&*fm, 0).unwrap_or_default();
-        let value = format_match(
-            flags,
-            cstr_bytes(pattern).unwrap_or_default(),
-            cstr_bytes(text).unwrap_or_default(),
-        );
-        xstrdup_bytes(&value).as_ptr()
-    }
-}
-
 /// The `s` modifier: replace the matches of an expression in a text. `flags` is the third argument
 /// of the modifier: `i` ignores case. The text is not changed if the expression is not valid.
 fn format_sub(flags: Option<&[u8]>, text: &[u8], pattern: &[u8], with: &[u8]) -> Vec<u8> {
@@ -4506,28 +4385,6 @@ fn format_sub(flags: Option<&[u8]>, text: &[u8], pattern: &[u8], with: &[u8]) ->
     regsub(pattern, with, text, cflags).unwrap_or_else(|| until_nul(text).to_vec())
 }
 
-/// The `s` modifier (adapter for `format_replace`, which holds C strings; see `format_sub`).
-///
-/// # Safety
-/// `fm` is a valid modifier, and `text`, `pattern` and `with` are C strings.
-unsafe fn format_sub_c(
-    fm: *mut format_modifier,
-    text: *const u8,
-    pattern: *const u8,
-    with: *const u8,
-) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let value = format_sub(
-            format_modifier_arg(&*fm, 2),
-            cstr_bytes(text).unwrap_or_default(),
-            cstr_bytes(pattern).unwrap_or_default(),
-            cstr_bytes(with).unwrap_or_default(),
-        );
-        xstrdup_bytes(&value).as_ptr()
-    }
-}
-
 /// The `C` modifier: the number of the first line of a pane that has the text. `flags` is the first
 /// argument of the modifier: `r` for a regular expression and `i` to ignore case.
 fn format_search(flags: &[u8], wp: PaneId, text: &[u8]) -> Vec<u8> {
@@ -4535,19 +4392,6 @@ fn format_search(flags: &[u8], wp: PaneId, text: &[u8]) -> Vec<u8> {
     let term = CString::new(until_nul(text)).unwrap_or_default();
     let line = window_pane_search_id(wp, &term, flags.contains(&b'r'), flags.contains(&b'i'));
     line.to_string().into_bytes()
-}
-
-/// The `C` modifier (adapter for `format_replace`, which holds C strings; see `format_search`).
-///
-/// # Safety
-/// `fm` is a valid modifier, `wp` is a valid pane and `s` is a C string.
-unsafe fn format_search_c(fm: *mut format_modifier, wp: *mut window_pane, s: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let flags = format_modifier_arg(&*fm, 0).unwrap_or_default();
-        let value = format_search(flags, pane_id_of(wp), cstr_bytes(s).unwrap_or_default());
-        xstrdup_bytes(&value).as_ptr()
-    }
 }
 
 /// Handle unary boolean operators, "!" and "!!".
@@ -4585,26 +4429,6 @@ fn format_bool_op_n(es: &mut format_expand_state, fmt: &[u8], and: bool) -> Vec<
     format_bool_text(result)
 }
 
-/// Handle the unary and n-ary boolean operators (adapter for `format_replace`, which holds C
-/// strings; see `format_bool_op_1` and `format_bool_op_n`). `op` is 0 for "!", 1 for "!!", 2 for "||"
-/// and 3 for "&&".
-///
-/// # Safety
-/// `es` is valid, and `fmt` is a C string.
-unsafe fn format_bool_op_c(es: *mut format_expand_state, fmt: *const u8, op: u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let (es, fmt) = (&mut *es, cstr_bytes(fmt).unwrap_or_default());
-        let value = match op {
-            0 => format_bool_op_1(es, fmt, true),
-            1 => format_bool_op_1(es, fmt, false),
-            2 => format_bool_op_n(es, fmt, false),
-            _ => format_bool_op_n(es, fmt, true),
-        };
-        xstrdup_bytes(&value).as_ptr()
-    }
-}
-
 /// The `N/s` modifier: is there a session with the expanded name?
 fn format_session_name(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
     let name = format_expand_bytes(es, fmt);
@@ -4616,54 +4440,35 @@ fn format_session_name(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
     format_bool_text(found)
 }
 
-/// The `N/s` modifier (adapter for `format_replace`, which holds C strings).
-///
-/// # Safety
-/// `es` is valid, and `fmt` is a C string.
-unsafe fn format_session_name_c(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let value = format_session_name(&mut *es, cstr_bytes(fmt).unwrap_or_default());
-        xstrdup_bytes(&value).as_ptr()
-    }
-}
-
 /// Sort criteria from the argument of a loop modifier (S, W, P or L): n is the name, t the
 /// activity, i or no letter is `default` (the id of a session, the order of a list for W and L, the
 /// pane ID for P), and r reverses it. `fields` is false for P, which has i (the index) and z (the Z
 /// order) and otherwise `default`.
-unsafe fn format_loop_sort_arg(
-    fm: *const format_modifier,
-    default: sort_order,
-    fields: bool,
-) -> sort_criteria {
-    unsafe {
-        let mut sc = sort_criteria {
-            order: default,
-            reversed: false,
-            order_seq: None,
-        };
-        if (*fm).argc < 1 {
-            return sc;
-        }
-        let arg = *(*fm).argv;
-        let has = |ch: u8| !strchr(arg, ch as i32).is_null();
-        if fields && !has(b'i') {
-            if has(b'n') {
-                sc.order = SORT_NAME;
-            } else if has(b't') {
-                sc.order = SORT_ACTIVITY;
-            }
-        } else if !fields {
-            if has(b'i') {
-                sc.order = SORT_INDEX;
-            } else if has(b'z') {
-                sc.order = SORT_Z;
-            }
-        }
-        sc.reversed = has(b'r');
-        sc
+fn format_loop_sort_arg(fm: &FormatModifier, default: sort_order, fields: bool) -> sort_criteria {
+    let mut sc = sort_criteria {
+        order: default,
+        reversed: false,
+        order_seq: None,
+    };
+    if fm.args.is_empty() {
+        return sc;
     }
+    let has = |ch: u8| fm.has_flag(ch);
+    if fields && !has(b'i') {
+        if has(b'n') {
+            sc.order = SORT_NAME;
+        } else if has(b't') {
+            sc.order = SORT_ACTIVITY;
+        }
+    } else if !fields {
+        if has(b'i') {
+            sc.order = SORT_INDEX;
+        } else if has(b'z') {
+            sc.order = SORT_Z;
+        }
+    }
+    sc.reversed = has(b'r');
+    sc
 }
 
 /// The templates of a loop: the one for all the items, and the one for the active item if the
@@ -4725,22 +4530,6 @@ fn format_loop_sessions(es: &mut format_expand_state, fmt: &[u8], sc: &sort_crit
     out
 }
 
-/// Loop over sessions (adapter for `format_replace`, which holds C strings).
-///
-/// # Safety
-/// `es` is valid, and `fmt` is a C string.
-unsafe fn format_loop_sessions_c(
-    es: *mut format_expand_state,
-    fmt: *const u8,
-    sc: &sort_criteria,
-) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let value = format_loop_sessions(&mut *es, cstr_bytes(fmt).unwrap_or_default(), sc);
-        xstrdup_bytes(&value).as_ptr()
-    }
-}
-
 // The last caller of `window::name_ptr` is gone. lib.rs is not edited here, so this use keeps the
 // method from being dead code. Delete both when lib.rs can be edited.
 const _: fn(&window) -> *const u8 = window::name_ptr;
@@ -4759,21 +4548,6 @@ fn format_window_name(es: &mut format_expand_state, fmt: &[u8]) -> Option<Vec<u8
         .filter_map(winlink_window)
         .any(|w| with_state(|st| st.windows.with_any(w, |w| w.name_bytes() == name)) == Some(true));
     Some(format_bool_text(found))
-}
-
-/// The `N/w` modifier (adapter for `format_replace`, which holds C strings). Null if the tree has no
-/// session.
-///
-/// # Safety
-/// `es` is valid, and `fmt` is a C string.
-unsafe fn format_window_name_c(es: *mut format_expand_state, fmt: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        match format_window_name(&mut *es, cstr_bytes(fmt).unwrap_or_default()) {
-            Some(value) => xstrdup_bytes(&value).as_ptr(),
-            None => null_mut(),
-        }
-    }
 }
 
 /// The text of an option as a format shows it: the key is the key of an array item or none. The
@@ -4885,25 +4659,6 @@ fn format_loop_windows(
     Some(out)
 }
 
-/// Loop over windows (adapter for `format_replace`, which holds C strings). Null if the tree has
-/// no session.
-///
-/// # Safety
-/// `es` is valid, and `fmt` is a C string.
-unsafe fn format_loop_windows_c(
-    es: *mut format_expand_state,
-    fmt: *const u8,
-    sc: &sort_criteria,
-) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        match format_loop_windows(&mut *es, cstr_bytes(fmt).unwrap_or_default(), sc) {
-            Some(value) => xstrdup_bytes(&value).as_ptr(),
-            None => null_mut(),
-        }
-    }
-}
-
 /// Loop over panes: the text of the template for each pane of the window of the tree, in the order
 /// of the criteria. None if the tree has no window.
 fn format_loop_panes(
@@ -4936,25 +4691,6 @@ fn format_loop_panes(
         ));
     }
     Some(out)
-}
-
-/// Loop over panes (adapter for `format_replace`, which holds C strings). Null if the tree has no
-/// window.
-///
-/// # Safety
-/// `es` is valid, and `fmt` is a C string.
-unsafe fn format_loop_panes_c(
-    es: *mut format_expand_state,
-    fmt: *const u8,
-    sc: &sort_criteria,
-) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        match format_loop_panes(&mut *es, cstr_bytes(fmt).unwrap_or_default(), sc) {
-            Some(value) => xstrdup_bytes(&value).as_ptr(),
-            None => null_mut(),
-        }
-    }
 }
 
 /// An item of a loop over options (O): an option, or an item of an array option.
@@ -5133,26 +4869,6 @@ fn format_loop_options(es: &mut format_expand_state, fmt: &[u8], flags: &[u8]) -
     out
 }
 
-/// Loop over options (adapter for `format_replace`, which holds C strings).
-///
-/// # Safety
-/// `es` is valid, and `fmt` and `flags` are C strings.
-unsafe fn format_loop_options_c(
-    es: *mut format_expand_state,
-    fmt: *const u8,
-    flags: *const u8,
-) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let value = format_loop_options(
-            &mut *es,
-            cstr_bytes(fmt).unwrap_or_default(),
-            cstr_bytes(flags).unwrap_or_default(),
-        );
-        xstrdup_bytes(&value).as_ptr()
-    }
-}
-
 /// A variable of an environment as a loop over it (E) reads it: the name, the value (none for a
 /// variable that is removed) and if it is hidden.
 struct LoopEnviron {
@@ -5227,26 +4943,6 @@ fn format_loop_environ(es: &mut format_expand_state, fmt: &[u8], flags: &[u8]) -
     out
 }
 
-/// Loop over an environment (adapter for `format_replace`, which holds C strings).
-///
-/// # Safety
-/// `es` is valid, and `fmt` and `flags` are C strings.
-unsafe fn format_loop_environ_c(
-    es: *mut format_expand_state,
-    fmt: *const u8,
-    flags: *const u8,
-) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let value = format_loop_environ(
-            &mut *es,
-            cstr_bytes(fmt).unwrap_or_default(),
-            cstr_bytes(flags).unwrap_or_default(),
-        );
-        xstrdup_bytes(&value).as_ptr()
-    }
-}
-
 /// Loop over clients: the text of the template for each client, in the order of the criteria.
 fn format_loop_clients(es: &mut format_expand_state, fmt: &[u8], sc: &sort_criteria) -> Vec<u8> {
     let ft = es.ft;
@@ -5279,207 +4975,165 @@ fn format_loop_clients(es: &mut format_expand_state, fmt: &[u8], sc: &sort_crite
     out
 }
 
-/// Loop over clients (adapter for `format_replace`, which holds C strings).
-///
-/// # Safety
-/// `es` is valid, and `fmt` is a C string.
-unsafe fn format_loop_clients_c(
-    es: *mut format_expand_state,
-    fmt: *const u8,
-    sc: &sort_criteria,
-) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let value = format_loop_clients(&mut *es, cstr_bytes(fmt).unwrap_or_default(), sc);
-        xstrdup_bytes(&value).as_ptr()
+/// A number in bytes (`strtonum`): bytes that are not UTF-8 are not a number.
+fn format_number<T>(text: &[u8], min: T, max: T) -> Result<T, &'static CStr>
+where
+    T: Into<i64>,
+    i64: TryInto<T>,
+{
+    match std::str::from_utf8(until_nul(text)) {
+        Ok(text) => strtonum_(text, min, max),
+        Err(_) => Err(c"invalid"),
     }
 }
 
-pub unsafe fn format_replace_expression(
-    mexp: *mut format_modifier,
-    es: *mut format_expand_state,
-    copy: *const u8,
-) -> *mut u8 {
-    unsafe {
-        let argc = (*mexp).argc;
-
-        let value: *mut u8;
-
-        let mut left: *mut u8 = null_mut();
-        let mut right: *mut u8 = null_mut();
-
-        'fail: {
-            let mut use_fp: i32 = 0;
-            let mut prec: i32 = 0;
-
-            let mut mleft: f64;
-            let mut mright: f64;
-
-            enum Operator {
-                Add,
-                Subtract,
-                Multiply,
-                Divide,
-                Modulus,
-                Equal,
-                NotEqual,
-                GreaterThan,
-                GreaterThanEqual,
-                LessThan,
-                LessThanEqual,
-            }
-
-            let operator = if streq_(*(*mexp).argv, "+") {
-                Operator::Add
-            } else if streq_(*(*mexp).argv, "-") {
-                Operator::Subtract
-            } else if streq_(*(*mexp).argv, "*") {
-                Operator::Multiply
-            } else if streq_(*(*mexp).argv, "/") {
-                Operator::Divide
-            } else if streq_(*(*mexp).argv, "%") || streq_(*(*mexp).argv, "m") {
-                Operator::Modulus
-            } else if streq_(*(*mexp).argv, "==") {
-                Operator::Equal
-            } else if streq_(*(*mexp).argv, "!=") {
-                Operator::NotEqual
-            } else if streq_(*(*mexp).argv, ">") {
-                Operator::GreaterThan
-            } else if streq_(*(*mexp).argv, "<") {
-                Operator::LessThan
-            } else if streq_(*(*mexp).argv, ">=") {
-                Operator::GreaterThanEqual
-            } else if streq_(*(*mexp).argv, "<=") {
-                Operator::LessThanEqual
-            } else {
-                format_log1!(
-                    es,
-                    c!("format_replace_expression"),
-                    "expression has no valid operator: '{}'",
-                    _s(*(*mexp).argv),
-                );
-                break 'fail;
-            };
-
-            // The second argument may be flags.
-            if argc >= 2 && !strchr(*(*mexp).argv.add(1), b'f' as i32).is_null() {
-                use_fp = 1;
-                prec = 2;
-            }
-
-            // The third argument may be precision.
-            if argc >= 3 {
-                prec = match strtonum(
-                    *(*mexp).argv.add(2),
-                    -FORMAT_MAX_PRECISION,
-                    FORMAT_MAX_PRECISION,
-                ) {
-                    Ok(value) => value,
-                    Err(errstr) => {
-                        format_log1!(
-                            es,
-                            c!("format_replace_expression"),
-                            "expression precision {}: {}",
-                            errstr.to_string_lossy(),
-                            _s(*(*mexp).argv.add(2)),
-                        );
-                        break 'fail;
-                    }
-                }
-            }
-
-            if format_choose_c(es, copy, &raw mut left, &raw mut right, 1) != 0 {
-                format_log1!(
-                    es,
-                    c!("format_replace_expression"),
-                    "expression syntax error"
-                );
-                break 'fail;
-            }
-
-            let left_text = CStr::from_ptr(left.cast()).to_bytes();
-            let (parsed, taken) = strtod_prefix(left_text);
-            mleft = parsed;
-            if taken != left_text.len() {
-                format_log1!(
-                    es,
-                    c!("format_replace_expression"),
-                    "expression left side is invalid: {}",
-                    _s(left),
-                );
-                break 'fail;
-            }
-
-            let right_text = CStr::from_ptr(right.cast()).to_bytes();
-            let (parsed, taken) = strtod_prefix(right_text);
-            mright = parsed;
-            if taken != right_text.len() {
-                format_log1!(
-                    es,
-                    c!("format_replace_expression"),
-                    "expression right side is invalid: {}",
-                    _s(right),
-                );
-                break 'fail;
-            }
-
-            if use_fp == 0 {
-                mleft = (mleft as c_longlong) as f64;
-                mright = (mright as c_longlong) as f64;
-            }
-            // Like printf, a negative precision means the default of 6 digits.
-            let prec = if prec < 0 { 6 } else { prec as usize };
-            format_log1!(
-                es,
-                c!("format_replace_expression"),
-                "expression left side is: {1:0$}",
-                prec,
-                mleft,
-            );
-            format_log1!(
-                es,
-                c!("format_replace_expression"),
-                "expression right side is: {1:0$}",
-                prec,
-                mright,
-            );
-
-            let result = match operator {
-                Operator::Add => mleft + mright,
-                Operator::Subtract => mleft - mright,
-                Operator::Multiply => mleft * mright,
-                Operator::Divide => mleft / mright,
-                Operator::Modulus => mleft % mright,
-                Operator::Equal => ((mleft - mright).abs() < 1e-9) as i32 as f64,
-                Operator::NotEqual => ((mleft - mright).abs() > 1e-9) as i32 as f64,
-                Operator::GreaterThan => (mleft > mright) as i32 as f64,
-                Operator::GreaterThanEqual => (mleft >= mright) as i32 as f64,
-                Operator::LessThan => (mleft < mright) as i32 as f64,
-                Operator::LessThanEqual => (mleft <= mright) as i32 as f64,
-            };
-
-            value = if use_fp != 0 {
-                format_nul!("{:.*}", prec, result)
-            } else {
-                format_nul!("{:.*}", prec, (result as c_longlong) as f64)
-            };
-            format_log1!(
-                es,
-                c!("format_replace_expression"),
-                "expression result is {}",
-                _s(value),
-            );
-
-            free_(right);
-            free_(left);
-            return value;
-        }
-
-        // fail:
-        free_(right);
-        free_(left);
-        null_mut()
+/// The `e` modifier: the result of an expression on two numbers. The arguments of the modifier are
+/// the operator, the flags (`f` for floating point numbers) and the number of digits after the
+/// point. The text is the two numbers with a `,` between them. None if the text or an argument is
+/// not valid.
+fn format_replace_expression(
+    mexp: &FormatModifier,
+    es: &mut format_expand_state,
+    copy: &[u8],
+) -> Option<Vec<u8>> {
+    #[derive(Clone, Copy)]
+    enum Operator {
+        Add,
+        Subtract,
+        Multiply,
+        Divide,
+        Modulus,
+        Equal,
+        NotEqual,
+        GreaterThan,
+        GreaterThanEqual,
+        LessThan,
+        LessThanEqual,
     }
+
+    let argv = &mexp.args;
+    let operator = match argv[0].as_slice() {
+        b"+" => Operator::Add,
+        b"-" => Operator::Subtract,
+        b"*" => Operator::Multiply,
+        b"/" => Operator::Divide,
+        b"%" | b"m" => Operator::Modulus,
+        b"==" => Operator::Equal,
+        b"!=" => Operator::NotEqual,
+        b">" => Operator::GreaterThan,
+        b"<" => Operator::LessThan,
+        b">=" => Operator::GreaterThanEqual,
+        b"<=" => Operator::LessThanEqual,
+        _ => {
+            format_log!(
+                es,
+                "format_replace_expression",
+                "expression has no valid operator: '{}'",
+                _b(&argv[0]),
+            );
+            return None;
+        }
+    };
+
+    // The second argument may be flags.
+    let mut use_fp = false;
+    let mut prec: i32 = 0;
+    if argv.len() >= 2 && argv[1].contains(&b'f') {
+        use_fp = true;
+        prec = 2;
+    }
+
+    // The third argument may be precision.
+    if argv.len() >= 3 {
+        prec = match format_number(&argv[2], -FORMAT_MAX_PRECISION, FORMAT_MAX_PRECISION) {
+            Ok(value) => value,
+            Err(errstr) => {
+                format_log!(
+                    es,
+                    "format_replace_expression",
+                    "expression precision {}: {}",
+                    errstr.to_string_lossy(),
+                    _b(&argv[2]),
+                );
+                return None;
+            }
+        }
+    }
+
+    let Some((left, right)) = format_choose(es, copy, true) else {
+        format_log!(es, "format_replace_expression", "expression syntax error");
+        return None;
+    };
+
+    let (mut mleft, taken) = strtod_prefix(&left);
+    if taken != left.len() {
+        format_log!(
+            es,
+            "format_replace_expression",
+            "expression left side is invalid: {}",
+            _b(&left),
+        );
+        return None;
+    }
+
+    let (mut mright, taken) = strtod_prefix(&right);
+    if taken != right.len() {
+        format_log!(
+            es,
+            "format_replace_expression",
+            "expression right side is invalid: {}",
+            _b(&right),
+        );
+        return None;
+    }
+
+    if !use_fp {
+        mleft = (mleft as c_longlong) as f64;
+        mright = (mright as c_longlong) as f64;
+    }
+    // Like printf, a negative precision means the default of 6 digits.
+    let prec = if prec < 0 { 6 } else { prec as usize };
+    format_log!(
+        es,
+        "format_replace_expression",
+        "expression left side is: {1:0$}",
+        prec,
+        mleft,
+    );
+    format_log!(
+        es,
+        "format_replace_expression",
+        "expression right side is: {1:0$}",
+        prec,
+        mright,
+    );
+
+    let result = match operator {
+        Operator::Add => mleft + mright,
+        Operator::Subtract => mleft - mright,
+        Operator::Multiply => mleft * mright,
+        Operator::Divide => mleft / mright,
+        Operator::Modulus => mleft % mright,
+        Operator::Equal => ((mleft - mright).abs() < 1e-9) as i32 as f64,
+        Operator::NotEqual => ((mleft - mright).abs() > 1e-9) as i32 as f64,
+        Operator::GreaterThan => (mleft > mright) as i32 as f64,
+        Operator::GreaterThanEqual => (mleft >= mright) as i32 as f64,
+        Operator::LessThan => (mleft < mright) as i32 as f64,
+        Operator::LessThanEqual => (mleft <= mright) as i32 as f64,
+    };
+
+    let value = if use_fp {
+        format!("{result:.prec$}")
+    } else {
+        format!("{:.*}", prec, (result as c_longlong) as f64)
+    };
+    format_log!(
+        es,
+        "format_replace_expression",
+        "expression result is {}",
+        value
+    );
+    Some(value.into_bytes())
 }
 
 /// Callback for the cycle timer: redraw the status line.
@@ -5493,14 +5147,22 @@ unsafe extern "C-unwind" fn format_cycle_callback(_fd: i32, _events: i16, c: Non
     }
 }
 
-/// Arm the cycle timer to redraw the status line if it is not already.
-unsafe fn format_cycle_start_timer(c: *mut client) {
-    unsafe {
-        let tv = libc::timeval {
-            tv_sec: (FORMAT_CYCLE_PERIOD / 1000) as libc::time_t,
-            tv_usec: ((FORMAT_CYCLE_PERIOD % 1000) * 1000) as libc::suseconds_t,
-        };
+/// Arm the cycle timer of a client to redraw the status line if it is not already. The timer is
+/// an event in the client, and its callback gets the pointer of the client, so the timer stays raw
+/// until the field of the client is a `Timer`.
+fn format_cycle_start_timer(c: ClientId) {
+    let c = client_ptr_any(c);
+    if c.is_null() {
+        return;
+    }
+    let tv = libc::timeval {
+        tv_sec: (FORMAT_CYCLE_PERIOD / 1000) as libc::time_t,
+        tv_usec: ((FORMAT_CYCLE_PERIOD % 1000) * 1000) as libc::suseconds_t,
+    };
 
+    // SAFETY: the pointer is the one of a client in the table, and the client frees its timer when
+    // it is freed. The server runs in one thread, so nothing else uses the timer now.
+    unsafe {
         if event_initialized(&raw const (*c).cycle_timer) == 0 {
             evtimer_set(
                 &raw mut (*c).cycle_timer,
@@ -5515,43 +5177,64 @@ unsafe fn format_cycle_start_timer(c: *mut client) {
 }
 
 /// Expand the "A" animation modifier: the frame in the comma separated list that is current.
-unsafe fn format_cycle(es: *mut format_expand_state, frames: *const u8, count: u32) -> *mut u8 {
-    unsafe {
-        let ft = (*es).ft;
+fn format_cycle(es: &format_expand_state, frames: &[u8], count: u32) -> Vec<u8> {
+    let ft = es.ft;
 
-        // A cycle is only expanded in a status format, and never in the command or output of #()
-        // where it would change on every frame and make the job run again.
-        if !ft.flags.intersects(format_flags::FORMAT_STATUS)
-            || (*es)
-                .flags
-                .intersects(format_expand_flags::FORMAT_EXPAND_NOCYCLE)
-            || *frames == b'\0'
-        {
-            return xstrdup(c!("")).as_ptr();
-        }
-
-        // There is at least one frame.
-        let frames = CStr::from_ptr(frames.cast()).to_bytes();
-        let n = frames.iter().filter(|&&b| b == b',').count() + 1;
-        let index =
-            (*es).start_time / u64::from(count.wrapping_mul(FORMAT_CYCLE_PERIOD)) % n as u64;
-
-        // Redraw the status line so the frames advance on their own; a single frame never changes
-        // so there is nothing to redraw for.
-        if n > 1 && !(*ft).client_ptr().is_null() {
-            format_cycle_start_timer((*ft).client_ptr());
-        }
-
-        let frame = frames
-            .split(|&b| b == b',')
-            .nth(index as usize)
-            .unwrap_or_default();
-        xstrndup(frame.as_ptr(), frame.len()).as_ptr()
+    // A cycle is only expanded in a status format, and never in the command or output of #()
+    // where it would change on every frame and make the job run again.
+    if !ft.flags.intersects(format_flags::FORMAT_STATUS)
+        || es
+            .flags
+            .intersects(format_expand_flags::FORMAT_EXPAND_NOCYCLE)
+        || frames.is_empty()
+    {
+        return Vec::new();
     }
+
+    // There is at least one frame.
+    let n = frames.iter().filter(|&&b| b == b',').count() + 1;
+    let index = es.start_time / u64::from(count.wrapping_mul(FORMAT_CYCLE_PERIOD)) % n as u64;
+
+    // Redraw the status line so the frames advance on their own; a single frame never changes
+    // so there is nothing to redraw for.
+    if n > 1
+        && let Some(c) = ft.client_id().filter(|&c| !client_ptr_any(c).is_null())
+    {
+        format_cycle_start_timer(c);
+    }
+
+    frames
+        .split(|&b| b == b',')
+        .nth(index as usize)
+        .unwrap_or_default()
+        .to_vec()
 }
 
-/// Replace a key.
-pub unsafe fn format_replace(
+/// Replace a key: the value of the key, with its modifiers applied. The key ends at its first NUL
+/// byte. None if the key fails: a loop with no session or window to loop over, or a bad syntax.
+fn format_replace(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8>> {
+    let key = until_nul(key);
+    let value = format_replace_key(es, key);
+    match &value {
+        Some(value) => format_log!(
+            es,
+            "format_replace",
+            "replaced '{}' with '{}'",
+            _b(key),
+            _b(value)
+        ),
+        None => format_log!(es, "format_replace", "failed {}", _b(key)),
+    }
+    value
+}
+
+/// Replace a key (adapter for `format_expand1`, which holds a C buffer): the value is added at the
+/// end of the buffer. It gives -1 for a key that fails.
+///
+/// # Safety
+/// `es` is valid, `key` points to `keylen` bytes, and `buf`, `len` and `off` are the buffer of
+/// `format_expand1`, which has `len` bytes of which `off` are used.
+unsafe fn format_replace_c(
     es: *mut format_expand_state,
     key: *const u8,
     keylen: usize,
@@ -5559,748 +5242,647 @@ pub unsafe fn format_replace(
     len: *mut usize,
     off: *mut usize,
 ) -> i32 {
-    let __func__: *const u8 = c!("format_replace");
-
+    // SAFETY: as the caller says.
     unsafe {
-        let ft = (*es).ft;
-        let wp = (*ft).wp_ptr();
-        let mut copy: *const u8;
-        let mut marker: *const u8 = null();
+        let Some(value) = format_replace(&mut *es, std::slice::from_raw_parts(key, keylen)) else {
+            return -1;
+        };
+        let value = until_nul(&value);
 
-        let mut time_format: *mut u8 = null_mut();
+        // Expand the buffer and copy in the value.
+        while *len - *off < value.len() + 1 {
+            *buf = xreallocarray((*buf).cast(), 2, *len).as_ptr().cast();
+            *len *= 2;
+        }
+        memcpy((*buf).add(*off).cast(), value.as_ptr().cast(), value.len());
+        *off += value.len();
+        0
+    }
+}
 
-        let copy0: *mut u8;
-        let mut found: *mut u8;
-        let mut new: *mut u8;
-        let mut value: *mut u8 = null_mut();
-        let mut left: *mut u8 = null_mut();
-        let mut right: *mut u8 = null_mut();
+/// The flags that the modifiers of a key set, and the values that some of them give.
+struct FormatKeyModifiers<'a> {
+    flags: format_modifiers,
+    limit: i32,
+    /// The marker that the `=` modifier puts where it cuts.
+    marker: Option<&'a [u8]>,
+    width: i32,
+    cycle_count: u32,
+    /// The format of the time of the `t` modifier.
+    time_format: Option<Vec<u8>>,
+    cmp: Option<&'a FormatModifier>,
+    bool_op_n: Option<&'a FormatModifier>,
+    /// The flags of an options or environment loop.
+    loop_flags: &'a [u8],
+    sort_crit: sort_criteria,
+    search: Option<&'a FormatModifier>,
+    sub: Vec<&'a FormatModifier>,
+    mexp: Option<&'a FormatModifier>,
+}
 
-        let valuelen;
-
-        let mut modifiers: format_modifiers = format_modifiers::empty();
-        let mut limit: i32 = 0;
-        let mut width: i32 = 0;
-        let mut cycle_count: u32 = 1;
-
-        let mut c;
-
-        let list: *mut format_modifier;
-        let mut cmp: *mut format_modifier = null_mut();
-        let mut bool_op_n: *mut format_modifier = null_mut();
-        // The flags of an options or environment loop.
-        let mut loop_flags: *const u8 = c!("");
+/// Read the modifiers of a key (`format_build_modifiers`) into the flags and values that
+/// `format_replace_key` goes by.
+fn format_read_modifiers<'a>(
+    es: &format_expand_state,
+    list: &'a [FormatModifier],
+) -> FormatKeyModifiers<'a> {
+    let ft = es.ft;
+    let mut m = FormatKeyModifiers {
+        flags: format_modifiers::empty(),
+        limit: 0,
+        marker: None,
+        width: 0,
+        cycle_count: 1,
+        time_format: None,
+        cmp: None,
+        bool_op_n: None,
+        loop_flags: b"",
         // Sorting defaults.
-        let mut sort_crit = sort_criteria {
+        sort_crit: sort_criteria {
             order: SORT_ORDER,
             reversed: false,
             order_seq: None,
-        };
-        let mut search: *mut format_modifier = null_mut();
+        },
+        search: None,
+        sub: Vec::new(),
+        mexp: None,
+    };
 
-        let mut sub: *mut *mut format_modifier = null_mut();
-        let mut mexp: *mut format_modifier = null_mut();
-
-        // let mut i = 0u32;
-        let mut count = 0u32;
-        let mut nsub = 0u32;
-
-        'fail: {
-            'done: {
-                // Make a copy of the key.
-                copy0 = xstrndup(key, keylen).as_ptr();
-                copy = copy0;
-
-                // Process modifier list.
-                list = format_build_modifiers(es, &raw mut copy, &raw mut count);
-                for i in 0..count {
-                    let fm = list.add(i as usize);
-                    if format_logging(ft) {
-                        format_log1!(
-                            es,
-                            __func__,
-                            "modifier {} is {}",
-                            i,
-                            _s((&raw mut (*fm).modifier).cast::<u8>())
-                        );
-                        for j in 0..(*fm).argc {
-                            format_log1!(
-                                es,
-                                __func__,
-                                "modifier {} argument {}: {}",
-                                i,
-                                j,
-                                _s(*(*fm).argv.add(j as usize)),
-                            );
-                        }
-                    }
-                    if (*fm).size == 1 {
-                        match (*fm).modifier[0] {
-                            b'm' | b'<' | b'>' => cmp = fm,
-                            b'!' => modifiers |= format_modifiers::FORMAT_NOT,
-                            b'C' => search = fm,
-                            b's' => {
-                                if (*fm).argc < 2 {
-                                } else {
-                                    sub = xreallocarray_(sub, nsub as usize + 1).as_ptr();
-                                    *sub.add(nsub as usize) = fm;
-                                    nsub += 1;
-                                }
-                            }
-                            b'=' => {
-                                if (*fm).argc < 1 {
-                                } else {
-                                    limit =
-                                        strtonum(*(*fm).argv, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH)
-                                            .unwrap_or_default();
-                                    if (*fm).argc >= 2 && !(*(*fm).argv.add(1)).is_null() {
-                                        marker = *(*fm).argv.add(1);
-                                    }
-                                }
-                            }
-                            b'p' => {
-                                if (*fm).argc < 1 {
-                                    break;
-                                } else {
-                                    width =
-                                        strtonum(*(*fm).argv, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH)
-                                            .unwrap_or_default();
-                                }
-                            }
-                            b'A' => {
-                                modifiers |= format_modifiers::FORMAT_CYCLE;
-                                if (*fm).argc >= 1 {
-                                    cycle_count = strtonum(*(*fm).argv, 1, 100).unwrap_or(1);
-                                }
-                            }
-                            b'w' => modifiers |= format_modifiers::FORMAT_WIDTH,
-                            b'e' => {
-                                if (*fm).argc < 1 || (*fm).argc > 3 {
-                                } else {
-                                    mexp = fm;
-                                }
-                            }
-                            b'l' => modifiers |= format_modifiers::FORMAT_LITERAL,
-                            b'a' => modifiers |= format_modifiers::FORMAT_CHARACTER,
-                            b'b' => modifiers |= format_modifiers::FORMAT_BASENAME,
-                            b'c' => {
-                                modifiers |= format_modifiers::FORMAT_COLOUR;
-                                if (*fm).argc >= 1 {
-                                    if !strchr(*(*fm).argv, b'f' as i32).is_null() {
-                                        modifiers |= format_modifiers::FORMAT_COLOUR_ESC_FG;
-                                    }
-                                    if !strchr(*(*fm).argv, b'b' as i32).is_null() {
-                                        modifiers |= format_modifiers::FORMAT_COLOUR_ESC_BG;
-                                    }
-                                }
-                            }
-                            b'd' => modifiers |= format_modifiers::FORMAT_DIRNAME,
-                            b'n' => modifiers |= format_modifiers::FORMAT_LENGTH,
-                            b'I' => {
-                                if (*fm).argc >= 1 {
-                                    if !strchr(*(*fm).argv, b'f' as i32).is_null() {
-                                        modifiers |= format_modifiers::FORMAT_CLIENT_TERMFEAT;
-                                    }
-                                    if !strchr(*(*fm).argv, b'c' as i32).is_null() {
-                                        modifiers |= format_modifiers::FORMAT_CLIENT_TERMCAP;
-                                    }
-                                    if !strchr(*(*fm).argv, b'e' as i32).is_null() {
-                                        modifiers |= format_modifiers::FORMAT_CLIENT_ENVIRON;
-                                    }
-                                }
-                            }
-                            b't' => {
-                                modifiers |= format_modifiers::FORMAT_TIMESTRING;
-                                if (*fm).argc >= 1 {
-                                    if !strchr(*(*fm).argv, b'p' as i32).is_null() {
-                                        modifiers |= format_modifiers::FORMAT_PRETTY;
-                                    } else if !strchr(*(*fm).argv, b'r' as i32).is_null() {
-                                        modifiers |= format_modifiers::FORMAT_RELATIVE;
-                                    } else if !strchr(*(*fm).argv, b'd' as i32).is_null() {
-                                        modifiers |= format_modifiers::FORMAT_DIFFERENCE;
-                                    } else if (*fm).argc >= 2
-                                        && !strchr(*(*fm).argv, b'f' as i32).is_null()
-                                    {
-                                        free_(time_format);
-                                        time_format = format_strip_c(es, *(*fm).argv.add(1));
-                                    }
-                                }
-                            }
-                            b'q' => {
-                                if (*fm).argc < 1 {
-                                    modifiers |= format_modifiers::FORMAT_QUOTE_SHELL;
-                                } else if !strchr(*(*fm).argv, b's' as i32).is_null() {
-                                    modifiers |= format_modifiers::FORMAT_QUOTE_SHELL_SQ;
-                                } else if !strchr(*(*fm).argv, b'e' as i32).is_null()
-                                    || !strchr(*(*fm).argv, b'h' as i32).is_null()
-                                {
-                                    modifiers |= format_modifiers::FORMAT_QUOTE_STYLE;
-                                } else if !strchr(*(*fm).argv, b'a' as i32).is_null() {
-                                    modifiers |= format_modifiers::FORMAT_QUOTE_ARGUMENTS;
-                                }
-                            }
-                            b'E' => modifiers |= format_modifiers::FORMAT_EXPAND,
-                            b'T' => modifiers |= format_modifiers::FORMAT_EXPANDTIME,
-                            b'N' => {
-                                if (*fm).argc < 1 || !strchr(*(*fm).argv, b'w' as i32).is_null() {
-                                    modifiers |= format_modifiers::FORMAT_WINDOW_NAME;
-                                } else if !strchr(*(*fm).argv, b's' as i32).is_null() {
-                                    modifiers |= format_modifiers::FORMAT_SESSION_NAME;
-                                }
-                            }
-                            b'S' => {
-                                modifiers |= format_modifiers::FORMAT_SESSIONS;
-                                sort_crit = format_loop_sort_arg(fm, SORT_INDEX, true);
-                            }
-                            b'W' => {
-                                modifiers |= format_modifiers::FORMAT_WINDOWS;
-                                sort_crit = format_loop_sort_arg(fm, SORT_ORDER, true);
-                            }
-                            b'P' => {
-                                modifiers |= format_modifiers::FORMAT_PANES;
-                                sort_crit = format_loop_sort_arg(fm, SORT_CREATION, false);
-                            }
-                            b'O' => {
-                                modifiers |= format_modifiers::FORMAT_OPTIONS;
-                                if (*fm).argc == 1 {
-                                    loop_flags = *(*fm).argv;
-                                }
-                            }
-                            b'V' => {
-                                modifiers |= format_modifiers::FORMAT_ENVIRON;
-                                if (*fm).argc == 1 {
-                                    loop_flags = *(*fm).argv;
-                                }
-                            }
-                            b'L' => {
-                                modifiers |= format_modifiers::FORMAT_CLIENTS;
-                                sort_crit = format_loop_sort_arg(fm, SORT_ORDER, true);
-                            }
-                            b'R' => modifiers |= format_modifiers::FORMAT_REPEAT,
-                            _ => (),
-                        }
-                    } else if (*fm).size == 2 {
-                        if streq_((*fm).modifier.as_ptr(), "||")
-                            || streq_((*fm).modifier.as_ptr(), "&&")
-                        {
-                            bool_op_n = fm;
-                        } else if streq_((*fm).modifier.as_ptr(), "!!") {
-                            modifiers |= format_modifiers::FORMAT_NOT_NOT;
-                        } else if streq_((*fm).modifier.as_ptr(), "==")
-                            || streq_((*fm).modifier.as_ptr(), "!=")
-                            || streq_((*fm).modifier.as_ptr(), ">=")
-                            || streq_((*fm).modifier.as_ptr(), "<=")
-                        {
-                            cmp = fm;
-                        }
-                    }
-                }
-
-                // Look up client capability, feature or environment.
-                if modifiers.intersects(
-                    format_modifiers::FORMAT_CLIENT_TERMCAP
-                        | format_modifiers::FORMAT_CLIENT_TERMFEAT
-                        | format_modifiers::FORMAT_CLIENT_ENVIRON,
-                ) {
-                    let c = (*ft).c_ptr();
-                    if c.is_null()
-                        || (*c).tty.term.is_null()
-                        || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS)
-                    {
-                        value = xstrdup(c!("")).as_ptr();
-                        break 'done;
-                    }
-                    let name = cstr_to_str(copy);
-                    if modifiers.intersects(format_modifiers::FORMAT_CLIENT_TERMCAP) {
-                        let present = tty_term_has_name((*c).tty.term, &name);
-                        value = xstrdup(if present { c!("1") } else { c!("0") }).as_ptr();
-                    }
-                    if modifiers.intersects(format_modifiers::FORMAT_CLIENT_TERMFEAT) {
-                        free_(value);
-                        let present = tty_feature_present((*c).tty.term, &name);
-                        value = xstrdup(if present { c!("1") } else { c!("0") }).as_ptr();
-                    }
-                    if modifiers.intersects(format_modifiers::FORMAT_CLIENT_ENVIRON) {
-                        free_(value);
-                        let envent = environ_find((*c).environ, copy);
-                        value = match (!envent.is_null()).then(|| (*envent).value()).flatten() {
-                            Some(v) => xstrdup_bytes(v).as_ptr(),
-                            None => xstrdup(c!("")).as_ptr(),
-                        };
-                    }
-                    break 'done;
-                }
-
-                // Is this an animation cycle?
-                if modifiers.intersects(format_modifiers::FORMAT_CYCLE) {
-                    value = format_cycle(es, copy, cycle_count);
-                    format_log1!(es, __func__, "cycle '{}' is: {}", _s(copy), _s(value));
-                    break 'done;
-                }
-
-                // Is this a literal string?
-                if modifiers.intersects(format_modifiers::FORMAT_LITERAL) {
-                    format_log1!(es, __func__, "literal string is '{}'", _s(copy));
-                    value = format_unescape_c(es, copy, strlen(copy));
-                    break 'done;
-                }
-
-                // Is this a character?
-                if modifiers.intersects(format_modifiers::FORMAT_CHARACTER) {
-                    new = format_expand1(es, copy);
-                    value = match strtonum::<u8>(new, 32, 126) {
-                        Ok(n) => format_nul!("{}", n as char),
-                        Err(_) => xstrdup(c!("")).as_ptr(),
-                    };
-                    free_(new);
-                    break 'done;
-                }
-
-                // Is this a colour?
-                if modifiers.intersects(format_modifiers::FORMAT_COLOUR) {
-                    new = format_expand1(es, copy);
-                    if modifiers.intersects(
-                        format_modifiers::FORMAT_COLOUR_ESC_FG
-                            | format_modifiers::FORMAT_COLOUR_ESC_BG,
-                    ) {
-                        let name = cstr_to_str(new);
-                        c = colour_fromstring(&name);
-                        value = if name.eq_ignore_ascii_case("none") {
-                            xstrdup(c!("\x1b[0m")).as_ptr()
-                        } else if c == -1 {
-                            xstrdup(c!("")).as_ptr()
-                        } else {
-                            let bg = modifiers.intersects(format_modifiers::FORMAT_COLOUR_ESC_BG);
-                            match colour_toescape((*ft).c_ptr(), c, bg) {
-                                Some(sgr) => xstrdup__(&sgr),
-                                None => xstrdup(c!("")).as_ptr(),
-                            }
-                        };
-                    } else {
-                        c = colour_fromstring(&cstr_to_str(new));
-                        value = if c == -1
-                            || ({
-                                c = colour_force_rgb(c);
-                                c == -1
-                            }) {
-                            xstrdup(c!("")).as_ptr()
-                        } else {
-                            format_nul!("{:06x}", c & 0xffffff)
-                        };
-                    }
-                    free_(new);
-                    break 'done;
-                }
-
-                // Is this a loop, comparison or condition?
-                if modifiers.intersects(format_modifiers::FORMAT_SESSIONS) {
-                    value = format_loop_sessions_c(es, copy, &sort_crit);
-                    if value.is_null() {
-                        break 'fail;
-                    }
-                } else if modifiers.intersects(format_modifiers::FORMAT_WINDOWS) {
-                    value = format_loop_windows_c(es, copy, &sort_crit);
-                    if value.is_null() {
-                        break 'fail;
-                    }
-                } else if modifiers.intersects(format_modifiers::FORMAT_PANES) {
-                    value = format_loop_panes_c(es, copy, &sort_crit);
-                    if value.is_null() {
-                        break 'fail;
-                    }
-                } else if modifiers.intersects(format_modifiers::FORMAT_CLIENTS) {
-                    value = format_loop_clients_c(es, copy, &sort_crit);
-                    if value.is_null() {
-                        break 'fail;
-                    }
-                } else if modifiers.intersects(format_modifiers::FORMAT_OPTIONS) {
-                    value = format_loop_options_c(es, copy, loop_flags);
-                } else if modifiers.intersects(format_modifiers::FORMAT_ENVIRON) {
-                    value = format_loop_environ_c(es, copy, loop_flags);
-                } else if modifiers.intersects(format_modifiers::FORMAT_WINDOW_NAME) {
-                    value = format_window_name_c(es, copy);
-                    if value.is_null() {
-                        break 'fail;
-                    }
-                } else if modifiers.intersects(format_modifiers::FORMAT_SESSION_NAME) {
-                    value = format_session_name_c(es, copy);
-                    if value.is_null() {
-                        break 'fail;
-                    }
-                } else if !search.is_null() {
-                    // Search in pane.
-                    new = format_expand1(es, copy);
-                    if wp.is_null() {
-                        format_log1!(es, __func__, "search '{}' but no pane", _s(new));
-                        value = xstrdup(c!("0")).as_ptr();
-                    } else {
-                        format_log1!(es, __func__, "search '{}' pane %{}", _s(new), (*wp).id,);
-                        value = format_search_c(search, wp, new);
-                    }
-                    free_(new);
-                } else if modifiers.intersects(format_modifiers::FORMAT_REPEAT) {
-                    // Repeat multiple times.
-                    if format_choose_c(es, copy, &raw mut left, &raw mut right, 1) != 0 {
-                        format_log1!(es, __func__, "repeat syntax error: {}", _s(copy));
-                        break 'fail;
-                    }
-                    value = match strtonum::<i32>(right, 1, FORMAT_MAX_REPEAT) {
-                        Err(_) => xstrdup(c!("")).as_ptr(),
-                        Ok(nrep) => {
-                            let left_bytes = CStr::from_ptr(left.cast()).to_bytes();
-                            let n = left_bytes.len();
-                            if n != 0 && nrep as usize > FORMAT_MAX_REPEAT_SIZE / n {
-                                format_log1!(es, __func__, "repeat is too long: {}", _s(copy));
-                                xstrdup(c!("")).as_ptr()
-                            } else {
-                                let repeated = left_bytes.repeat(nrep as usize);
-                                xstrndup(repeated.as_ptr(), repeated.len()).as_ptr()
-                            }
-                        }
-                    };
-                    free_(right);
-                    free_(left);
-                } else if modifiers.intersects(format_modifiers::FORMAT_NOT) {
-                    value = format_bool_op_c(es, copy, 0);
-                } else if modifiers.intersects(format_modifiers::FORMAT_NOT_NOT) {
-                    value = format_bool_op_c(es, copy, 1);
-                } else if !bool_op_n.is_null() {
-                    // n-ary boolean operator.
-                    if streq_((*bool_op_n).modifier.as_ptr(), "||") {
-                        value = format_bool_op_c(es, copy, 2);
-                    } else if streq_((*bool_op_n).modifier.as_ptr(), "&&") {
-                        value = format_bool_op_c(es, copy, 3);
-                    }
-                } else if !cmp.is_null() {
-                    // Comparison of left and right.
-                    if format_choose_c(es, copy, &raw mut left, &raw mut right, 1) != 0 {
-                        format_log1!(
-                            es,
-                            __func__,
-                            "compare {} syntax error: {}",
-                            _s((&raw const (*cmp).modifier).cast::<u8>()),
-                            _s(copy),
-                        );
-                        break 'fail;
-                    }
-                    format_log1!(
-                        es,
-                        __func__,
-                        "compare {} left is: {}",
-                        _s((&raw const (*cmp).modifier).cast::<u8>()),
-                        _s(left),
-                    );
-                    format_log1!(
-                        es,
-                        __func__,
-                        "compare {} right is: {}",
-                        _s((&raw const (*cmp).modifier).cast::<u8>()),
-                        _s(right),
-                    );
-
-                    if streq_((*cmp).modifier.as_ptr(), "==") {
-                        if strcmp(left, right) == 0 {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), "!=") {
-                        if strcmp(left, right) != 0 {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), "<") {
-                        if strcmp(left, right) < 0 {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), ">") {
-                        if strcmp(left, right) > 0 {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), "<=") {
-                        if strcmp(left, right) <= 0 {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), ">=") {
-                        if strcmp(left, right) >= 0 {
-                            value = xstrdup(c!("1")).as_ptr();
-                        } else {
-                            value = xstrdup(c!("0")).as_ptr();
-                        }
-                    } else if streq_((*cmp).modifier.as_ptr(), "m") {
-                        value = format_match_c(cmp, left, right);
-                    }
-
-                    free_(right);
-                    free_(left);
-                } else if *copy == b'?' {
-                    // Conditional: For each pair of (condition, value), check the
-                    // condition and return the value if true. If no condition
-                    // matches, return the last unpaired arg if there is one, or the
-                    // empty string if not.
-                    let mut cp = copy.add(1);
-                    loop {
-                        let mut cp2 = format_skip1_c(es, cp, c!(","));
-                        if cp2.is_null() {
-                            format_log1!(
-                                es,
-                                __func__,
-                                "no condition matched in '{}'; using last arg",
-                                _s(copy.add(1)),
-                            );
-                            value = format_expand1(es, cp);
-                            break;
-                        }
-
-                        let condition = xstrndup(cp, cp2.offset_from(cp) as usize).as_ptr();
-                        format_log1!(es, __func__, "condition is: {}", _s(condition));
-
-                        found = format_find_c(ft, condition, modifiers, time_format);
-                        if found.is_null() {
-                            // If the condition not found, try to expand it. If
-                            // the expansion doesn't have any effect, then assume
-                            // false.
-                            found = format_expand1(es, condition);
-                            if strcmp(found, condition) == 0 {
-                                free_(found);
-                                found = xstrdup(c!("")).as_ptr();
-                                format_log1!(
-                                    es,
-                                    __func__,
-                                    "condition '{}' not found; assuming false",
-                                    _s(condition),
-                                );
-                            }
-                        } else {
-                            format_log1!(
-                                es,
-                                __func__,
-                                "condition '{}' found: {}",
-                                _s(condition),
-                                _s(found),
-                            );
-                        }
-
-                        cp = cp2.add(1);
-                        cp2 = format_skip1_c(es, cp, c!(","));
-                        if format_true(found) {
-                            format_log1!(es, __func__, "condition '{}' is true", _s(condition));
-                            if cp2.is_null() {
-                                value = format_expand1(es, cp);
-                            } else {
-                                right = xstrndup(cp, cp2.offset_from(cp) as usize).as_ptr();
-                                value = format_expand1(es, right);
-                                free_(right);
-                            }
-                            free_(condition);
-                            free_(found);
-                            break;
-                        } else {
-                            format_log1!(es, __func__, "condition '{}' is false", _s(condition));
-                        }
-
-                        free_(condition);
-                        free_(found);
-
-                        if cp2.is_null() {
-                            format_log1!(
-                                es,
-                                __func__,
-                                "no condition matched in '{}'; using empty string",
-                                _s(copy.add(1)),
-                            );
-                            value = xstrdup(c!("")).as_ptr();
-                            break;
-                        }
-
-                        cp = cp2.add(1);
-                    }
-                } else if !mexp.is_null() {
-                    value = format_replace_expression(mexp, es, copy);
-                    if value.is_null() {
-                        value = xstrdup(c!("")).as_ptr();
-                    }
-                } else if !strstr(copy, c!("#{")).is_null() {
-                    format_log1!(es, __func__, "expanding inner format '{}'", _s(copy));
-                    value = format_expand1(es, copy);
-                } else {
-                    value = format_find_c(ft, copy, modifiers, time_format);
-                    if value.is_null() {
-                        format_log1!(es, __func__, "format '{}' not found", _s(copy));
-                        value = xstrdup(c!("")).as_ptr();
-                    } else {
-                        format_log1!(es, __func__, "format '{}' found: {}", _s(copy), _s(value),);
-                    }
-                }
-            }
-            // done:
-
-            // Expand again if required.
-            if modifiers.intersects(format_modifiers::FORMAT_EXPAND) {
-                new = format_expand1(es, value);
-                free_(value);
-                value = new;
-            } else if modifiers.intersects(format_modifiers::FORMAT_EXPANDTIME) {
-                let mut next = (*es).copy_for(ft, format_expand_flags::FORMAT_EXPAND_TIME);
-                new = format_expand1(&mut next, value);
-                free_(value);
-                value = new;
-            }
-
-            // Perform substitution if any.
-            for i in 0..nsub {
-                left = format_expand1(es, *(**sub.add(i as usize)).argv);
-                right = format_expand1(es, *(**sub.add(i as usize)).argv.add(1));
-                new = format_sub_c(*sub.add(i as usize), value, left, right);
-                format_log1!(
+    for (i, fm) in list.iter().enumerate() {
+        if format_logging(ft) {
+            format_log!(es, "format_replace", "modifier {} is {}", i, _b(&fm.name));
+            for (j, arg) in fm.args.iter().enumerate() {
+                format_log!(
                     es,
-                    __func__,
-                    "substitute '{}' to '{}': {}",
-                    _s(left),
-                    _s(right),
-                    _s(new),
-                );
-                free_(value);
-                value = new;
-                free_(right);
-                free_(left);
-            }
-
-            // Truncate the value if needed.
-            if limit > 0 {
-                new = xstrdup_bytes(&format_trim_left(
-                    CStr::from_ptr(value.cast()).to_bytes(),
-                    limit as u32,
-                ))
-                .as_ptr();
-                value = if !marker.is_null() && strcmp(new, value) != 0 {
-                    free_(value);
-                    let marked = format_nul!("{}{}", _s(new), _s(marker));
-                    free_(new);
-                    marked
-                } else {
-                    free_(value);
-                    new
-                };
-                format_log1!(
-                    es,
-                    __func__,
-                    "applied length limit {}: {}",
-                    limit,
-                    _s(value),
-                );
-            } else if limit < 0 {
-                new = xstrdup_bytes(&format_trim_right(
-                    CStr::from_ptr(value.cast()).to_bytes(),
-                    (-limit) as u32,
-                ))
-                .as_ptr();
-                value = if !marker.is_null() && strcmp(new, value) != 0 {
-                    free_(value);
-                    let marked = format_nul!("{}{}", _s(marker), _s(new));
-                    free_(new);
-                    marked
-                } else {
-                    free_(value);
-                    new
-                };
-                format_log1!(
-                    es,
-                    __func__,
-                    "applied length limit {}: {}",
-                    limit,
-                    _s(value),
+                    "format_replace",
+                    "modifier {} argument {}: {}",
+                    i,
+                    j,
+                    _b(arg)
                 );
             }
-
-            // Pad the value if needed.
-            if width > 0 {
-                new = xstrdup_bytes(&utf8_padcstr(
-                    CStr::from_ptr(value.cast()).to_bytes(),
-                    width as u32,
-                ))
-                .as_ptr();
-                free_(value);
-                value = new;
-                format_log1!(
-                    es,
-                    __func__,
-                    "applied padding width {}: {}",
-                    width,
-                    _s(value),
-                );
-            } else if width < 0 {
-                new = xstrdup_bytes(&utf8_rpadcstr(
-                    CStr::from_ptr(value.cast()).to_bytes(),
-                    (-width) as u32,
-                ))
-                .as_ptr();
-                free_(value);
-                value = new;
-                format_log1!(
-                    es,
-                    __func__,
-                    "applied padding width {}: {}",
-                    width,
-                    _s(value),
-                );
-            }
-
-            // Replace with the length or width if needed.
-            if modifiers.intersects(format_modifiers::FORMAT_LENGTH) {
-                new = format_nul!("{}", strlen(value));
-                free_(value);
-                value = new;
-                format_log1!(es, __func__, "replacing with length: {}", _s(new));
-            }
-            if modifiers.intersects(format_modifiers::FORMAT_WIDTH) {
-                new = format_nul!("{}", format_width(cstr_to_str(value).as_bytes()));
-                free_(value);
-                value = new;
-                format_log1!(es, __func__, "replacing with width: {}", _s(new));
-            }
-
-            // Expand the buffer and copy in the value.
-            valuelen = strlen(value);
-            while *len - *off < valuelen + 1 {
-                *buf = xreallocarray((*buf).cast(), 2, *len).as_ptr().cast();
-                *len *= 2;
-            }
-            memcpy((*buf).add(*off).cast(), value.cast(), valuelen);
-            *off += valuelen;
-
-            format_log1!(
-                es,
-                __func__,
-                "replaced '{}' with '{}'",
-                _s(copy0),
-                _s(value),
-            );
-            free_(value);
-
-            free_(sub);
-            format_free_modifiers(list, count);
-            free_(copy0);
-            free_(time_format);
-            return 0;
         }
-
-        // fail:
-        format_log1!(es, __func__, "failed {}", _s(copy0));
-
-        free_(sub);
-        format_free_modifiers(list, count);
-        free_(copy0);
-        free_(time_format);
-        -1
+        match fm.name.as_slice() {
+            b"m" | b"<" | b">" => m.cmp = Some(fm),
+            b"!" => m.flags |= format_modifiers::FORMAT_NOT,
+            b"C" => m.search = Some(fm),
+            b"s" => {
+                if fm.args.len() >= 2 {
+                    m.sub.push(fm);
+                }
+            }
+            b"=" => {
+                if let Some(arg) = fm.arg() {
+                    m.limit =
+                        format_number(arg, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH).unwrap_or_default();
+                    if let Some(marker) = fm.args.get(1) {
+                        m.marker = Some(marker);
+                    }
+                }
+            }
+            b"p" => {
+                let Some(arg) = fm.arg() else {
+                    // The C code leaves the switch here, and this loop is left: kept as it is.
+                    break;
+                };
+                m.width =
+                    format_number(arg, -FORMAT_MAX_WIDTH, FORMAT_MAX_WIDTH).unwrap_or_default();
+            }
+            b"A" => {
+                m.flags |= format_modifiers::FORMAT_CYCLE;
+                if let Some(arg) = fm.arg() {
+                    m.cycle_count = format_number(arg, 1, 100).unwrap_or(1);
+                }
+            }
+            b"w" => m.flags |= format_modifiers::FORMAT_WIDTH,
+            b"e" => {
+                if (1..=3).contains(&fm.args.len()) {
+                    m.mexp = Some(fm);
+                }
+            }
+            b"l" => m.flags |= format_modifiers::FORMAT_LITERAL,
+            b"a" => m.flags |= format_modifiers::FORMAT_CHARACTER,
+            b"b" => m.flags |= format_modifiers::FORMAT_BASENAME,
+            b"c" => {
+                m.flags |= format_modifiers::FORMAT_COLOUR;
+                if fm.has_flag(b'f') {
+                    m.flags |= format_modifiers::FORMAT_COLOUR_ESC_FG;
+                }
+                if fm.has_flag(b'b') {
+                    m.flags |= format_modifiers::FORMAT_COLOUR_ESC_BG;
+                }
+            }
+            b"d" => m.flags |= format_modifiers::FORMAT_DIRNAME,
+            b"n" => m.flags |= format_modifiers::FORMAT_LENGTH,
+            b"I" => {
+                if fm.has_flag(b'f') {
+                    m.flags |= format_modifiers::FORMAT_CLIENT_TERMFEAT;
+                }
+                if fm.has_flag(b'c') {
+                    m.flags |= format_modifiers::FORMAT_CLIENT_TERMCAP;
+                }
+                if fm.has_flag(b'e') {
+                    m.flags |= format_modifiers::FORMAT_CLIENT_ENVIRON;
+                }
+            }
+            b"t" => {
+                m.flags |= format_modifiers::FORMAT_TIMESTRING;
+                if fm.has_flag(b'p') {
+                    m.flags |= format_modifiers::FORMAT_PRETTY;
+                } else if fm.has_flag(b'r') {
+                    m.flags |= format_modifiers::FORMAT_RELATIVE;
+                } else if fm.has_flag(b'd') {
+                    m.flags |= format_modifiers::FORMAT_DIFFERENCE;
+                } else if fm.args.len() >= 2 && fm.has_flag(b'f') {
+                    m.time_format = Some(format_strip(es, &fm.args[1]));
+                }
+            }
+            b"q" => {
+                if fm.args.is_empty() {
+                    m.flags |= format_modifiers::FORMAT_QUOTE_SHELL;
+                } else if fm.has_flag(b's') {
+                    m.flags |= format_modifiers::FORMAT_QUOTE_SHELL_SQ;
+                } else if fm.has_flag(b'e') || fm.has_flag(b'h') {
+                    m.flags |= format_modifiers::FORMAT_QUOTE_STYLE;
+                } else if fm.has_flag(b'a') {
+                    m.flags |= format_modifiers::FORMAT_QUOTE_ARGUMENTS;
+                }
+            }
+            b"E" => m.flags |= format_modifiers::FORMAT_EXPAND,
+            b"T" => m.flags |= format_modifiers::FORMAT_EXPANDTIME,
+            b"N" => {
+                if fm.args.is_empty() || fm.has_flag(b'w') {
+                    m.flags |= format_modifiers::FORMAT_WINDOW_NAME;
+                } else if fm.has_flag(b's') {
+                    m.flags |= format_modifiers::FORMAT_SESSION_NAME;
+                }
+            }
+            b"S" => {
+                m.flags |= format_modifiers::FORMAT_SESSIONS;
+                m.sort_crit = format_loop_sort_arg(fm, SORT_INDEX, true);
+            }
+            b"W" => {
+                m.flags |= format_modifiers::FORMAT_WINDOWS;
+                m.sort_crit = format_loop_sort_arg(fm, SORT_ORDER, true);
+            }
+            b"P" => {
+                m.flags |= format_modifiers::FORMAT_PANES;
+                m.sort_crit = format_loop_sort_arg(fm, SORT_CREATION, false);
+            }
+            b"O" => {
+                m.flags |= format_modifiers::FORMAT_OPTIONS;
+                if fm.args.len() == 1 {
+                    m.loop_flags = &fm.args[0];
+                }
+            }
+            b"V" => {
+                m.flags |= format_modifiers::FORMAT_ENVIRON;
+                if fm.args.len() == 1 {
+                    m.loop_flags = &fm.args[0];
+                }
+            }
+            b"L" => {
+                m.flags |= format_modifiers::FORMAT_CLIENTS;
+                m.sort_crit = format_loop_sort_arg(fm, SORT_ORDER, true);
+            }
+            b"R" => m.flags |= format_modifiers::FORMAT_REPEAT,
+            b"||" | b"&&" => m.bool_op_n = Some(fm),
+            b"!!" => m.flags |= format_modifiers::FORMAT_NOT_NOT,
+            b"==" | b"!=" | b">=" | b"<=" => m.cmp = Some(fm),
+            _ => (),
+        }
     }
+    m
+}
+
+/// The `I` modifiers: look up a capability or a feature of the terminal of the client of the tree,
+/// or a variable of the environment of the client.
+fn format_client_info(ft: &format_tree, flags: format_modifiers, name: &[u8]) -> Vec<u8> {
+    let info =
+        ft.c.and_then(|c| client_fields::with_client(c, |c| (c.tty.term, c.flags, c.environ)));
+    let Some((term, _, client_env)) = info.filter(|(term, client_flags, _)| {
+        !term.is_null() && !client_flags.intersects(CLIENT_UNATTACHEDFLAGS)
+    }) else {
+        return Vec::new();
+    };
+
+    let name_text = String::from_utf8_lossy(name);
+    let mut value = Vec::new();
+    if flags.intersects(format_modifiers::FORMAT_CLIENT_TERMCAP) {
+        // SAFETY: the terminal of a client that has one lives as long as the client.
+        value = format_bool_text(unsafe { tty_term_has_name(term, &name_text) });
+    }
+    if flags.intersects(format_modifiers::FORMAT_CLIENT_TERMFEAT) {
+        // SAFETY: as above.
+        value = format_bool_text(unsafe { tty_feature_present(term, &name_text) });
+    }
+    if flags.intersects(format_modifiers::FORMAT_CLIENT_ENVIRON) {
+        // SAFETY: the environment of a client lives as long as the client, and nothing changes it
+        // while the value is copied.
+        value = unsafe { client_env.as_ref() }
+            .and_then(|env| env.find(name))
+            .and_then(EnvironEntry::value)
+            .map_or_else(Vec::new, <[u8]>::to_vec);
+    }
+    value
+}
+
+/// The `c` modifier: the colour that the text names, as `RRGGBB` or with `f` or `b` as the escape
+/// sequence of the foreground or the background.
+fn format_colour_value(ft: &format_tree, flags: format_modifiers, text: &[u8]) -> Vec<u8> {
+    let name = String::from_utf8_lossy(text);
+    let mut c = colour_fromstring(&name);
+    if flags
+        .intersects(format_modifiers::FORMAT_COLOUR_ESC_FG | format_modifiers::FORMAT_COLOUR_ESC_BG)
+    {
+        if name.eq_ignore_ascii_case("none") {
+            b"\x1b[0m".to_vec()
+        } else if c == -1 {
+            Vec::new()
+        } else {
+            let bg = flags.intersects(format_modifiers::FORMAT_COLOUR_ESC_BG);
+            // SAFETY: the pointer is the one of the client of the tree, or null.
+            match unsafe { colour_toescape(ft.c_ptr(), c, bg) } {
+                Some(sgr) => sgr.into_bytes(),
+                None => Vec::new(),
+            }
+        }
+    } else if c == -1 || {
+        c = colour_force_rgb(c);
+        c == -1
+    } {
+        Vec::new()
+    } else {
+        format!("{:06x}", c & 0xffffff).into_bytes()
+    }
+}
+
+/// The value of the `?` modifier: for each pair of (condition, value), check the condition and
+/// give the value if it is true. If no condition matches, the last unpaired argument if there is
+/// one, or nothing if not. `rest` is the key after the `?`.
+fn format_conditional(
+    es: &mut format_expand_state,
+    rest: &[u8],
+    flags: format_modifiers,
+    time_format: Option<&[u8]>,
+) -> Vec<u8> {
+    let ft = es.ft;
+    let mut cp = rest;
+    loop {
+        let Some(end) = format_skip1(Some(es), cp, b",") else {
+            format_log!(
+                es,
+                "format_replace",
+                "no condition matched in '{}'; using last arg",
+                _b(rest),
+            );
+            return format_expand_bytes(es, cp);
+        };
+
+        let condition = &cp[..end];
+        format_log!(es, "format_replace", "condition is: {}", _b(condition));
+
+        let found = match format_find(ft, condition, flags, time_format) {
+            Some(found) => {
+                format_log!(
+                    es,
+                    "format_replace",
+                    "condition '{}' found: {}",
+                    _b(condition),
+                    _b(&found),
+                );
+                found
+            }
+            None => {
+                // If the condition not found, try to expand it. If the expansion doesn't have any
+                // effect, then assume false.
+                let expanded = format_expand_bytes(es, condition);
+                if expanded == until_nul(condition) {
+                    format_log!(
+                        es,
+                        "format_replace",
+                        "condition '{}' not found; assuming false",
+                        _b(condition),
+                    );
+                    Vec::new()
+                } else {
+                    expanded
+                }
+            }
+        };
+
+        cp = &cp[end + 1..];
+        let end = format_skip1(Some(es), cp, b",");
+        if format_true_bytes(until_nul(&found)) {
+            format_log!(
+                es,
+                "format_replace",
+                "condition '{}' is true",
+                _b(condition)
+            );
+            return format_expand_bytes(es, &cp[..end.unwrap_or(cp.len())]);
+        }
+        format_log!(
+            es,
+            "format_replace",
+            "condition '{}' is false",
+            _b(condition)
+        );
+
+        let Some(end) = end else {
+            format_log!(
+                es,
+                "format_replace",
+                "no condition matched in '{}'; using empty string",
+                _b(rest),
+            );
+            return Vec::new();
+        };
+        cp = &cp[end + 1..];
+    }
+}
+
+/// The value of a key before the modifiers that change a text are applied (`=`, `p`, `n`, `w`, `s`
+/// and the expansion modifiers). None if the key fails.
+fn format_key_value(
+    es: &mut format_expand_state,
+    copy: &[u8],
+    m: &mut FormatKeyModifiers,
+) -> Option<Vec<u8>> {
+    let ft = es.ft;
+    let flags = m.flags;
+
+    // Look up client capability, feature or environment.
+    if flags.intersects(
+        format_modifiers::FORMAT_CLIENT_TERMCAP
+            | format_modifiers::FORMAT_CLIENT_TERMFEAT
+            | format_modifiers::FORMAT_CLIENT_ENVIRON,
+    ) {
+        return Some(format_client_info(ft, flags, copy));
+    }
+
+    // Is this an animation cycle?
+    if flags.intersects(format_modifiers::FORMAT_CYCLE) {
+        let value = format_cycle(es, copy, m.cycle_count);
+        format_log!(
+            es,
+            "format_replace",
+            "cycle '{}' is: {}",
+            _b(copy),
+            _b(&value)
+        );
+        return Some(value);
+    }
+
+    // Is this a literal string?
+    if flags.intersects(format_modifiers::FORMAT_LITERAL) {
+        format_log!(es, "format_replace", "literal string is '{}'", _b(copy));
+        return Some(format_unescape(es, copy));
+    }
+
+    // Is this a character?
+    if flags.intersects(format_modifiers::FORMAT_CHARACTER) {
+        let new = format_expand_bytes(es, copy);
+        return Some(match format_number::<u8>(&new, 32, 126) {
+            Ok(n) => vec![n],
+            Err(_) => Vec::new(),
+        });
+    }
+
+    // Is this a colour?
+    if flags.intersects(format_modifiers::FORMAT_COLOUR) {
+        let new = format_expand_bytes(es, copy);
+        return Some(format_colour_value(ft, flags, &new));
+    }
+
+    // Is this a loop, comparison or condition?
+    if flags.intersects(format_modifiers::FORMAT_SESSIONS) {
+        Some(format_loop_sessions(es, copy, &m.sort_crit))
+    } else if flags.intersects(format_modifiers::FORMAT_WINDOWS) {
+        format_loop_windows(es, copy, &m.sort_crit)
+    } else if flags.intersects(format_modifiers::FORMAT_PANES) {
+        format_loop_panes(es, copy, &m.sort_crit)
+    } else if flags.intersects(format_modifiers::FORMAT_CLIENTS) {
+        Some(format_loop_clients(es, copy, &m.sort_crit))
+    } else if flags.intersects(format_modifiers::FORMAT_OPTIONS) {
+        Some(format_loop_options(es, copy, m.loop_flags))
+    } else if flags.intersects(format_modifiers::FORMAT_ENVIRON) {
+        Some(format_loop_environ(es, copy, m.loop_flags))
+    } else if flags.intersects(format_modifiers::FORMAT_WINDOW_NAME) {
+        format_window_name(es, copy)
+    } else if flags.intersects(format_modifiers::FORMAT_SESSION_NAME) {
+        Some(format_session_name(es, copy))
+    } else if let Some(search) = m.search {
+        // Search in pane.
+        let new = format_expand_bytes(es, copy);
+        Some(match ft.wp_live() {
+            None => {
+                format_log!(es, "format_replace", "search '{}' but no pane", _b(&new));
+                b"0".to_vec()
+            }
+            Some(wp) => {
+                format_log!(es, "format_replace", "search '{}' pane %{}", _b(&new), wp.0);
+                format_search(search.arg().unwrap_or_default(), wp, &new)
+            }
+        })
+    } else if flags.intersects(format_modifiers::FORMAT_REPEAT) {
+        // Repeat multiple times.
+        let Some((left, right)) = format_choose(es, copy, true) else {
+            format_log!(es, "format_replace", "repeat syntax error: {}", _b(copy));
+            return None;
+        };
+        Some(match format_number::<i32>(&right, 1, FORMAT_MAX_REPEAT) {
+            Err(_) => Vec::new(),
+            Ok(nrep) => {
+                let n = left.len();
+                if n != 0 && nrep as usize > FORMAT_MAX_REPEAT_SIZE / n {
+                    format_log!(es, "format_replace", "repeat is too long: {}", _b(copy));
+                    Vec::new()
+                } else {
+                    left.repeat(nrep as usize)
+                }
+            }
+        })
+    } else if flags.intersects(format_modifiers::FORMAT_NOT) {
+        Some(format_bool_op_1(es, copy, true))
+    } else if flags.intersects(format_modifiers::FORMAT_NOT_NOT) {
+        Some(format_bool_op_1(es, copy, false))
+    } else if let Some(bool_op_n) = m.bool_op_n {
+        // n-ary boolean operator.
+        Some(format_bool_op_n(es, copy, bool_op_n.name == b"&&"))
+    } else if let Some(cmp) = m.cmp {
+        // Comparison of left and right.
+        let Some((left, right)) = format_choose(es, copy, true) else {
+            format_log!(
+                es,
+                "format_replace",
+                "compare {} syntax error: {}",
+                _b(&cmp.name),
+                _b(copy),
+            );
+            return None;
+        };
+        format_log!(
+            es,
+            "format_replace",
+            "compare {} left is: {}",
+            _b(&cmp.name),
+            _b(&left),
+        );
+        format_log!(
+            es,
+            "format_replace",
+            "compare {} right is: {}",
+            _b(&cmp.name),
+            _b(&right),
+        );
+
+        let order = left.cmp(&right);
+        Some(match cmp.name.as_slice() {
+            b"==" => format_bool_text(order.is_eq()),
+            b"!=" => format_bool_text(order.is_ne()),
+            b"<" => format_bool_text(order.is_lt()),
+            b">" => format_bool_text(order.is_gt()),
+            b"<=" => format_bool_text(order.is_le()),
+            b">=" => format_bool_text(order.is_ge()),
+            _ => format_match(cmp.arg().unwrap_or_default(), &left, &right),
+        })
+    } else if let Some(rest) = copy.strip_prefix(b"?") {
+        Some(format_conditional(
+            es,
+            rest,
+            flags,
+            m.time_format.as_deref(),
+        ))
+    } else if let Some(mexp) = m.mexp {
+        Some(format_replace_expression(mexp, es, copy).unwrap_or_default())
+    } else if copy.windows(2).any(|pair| pair == b"#{") {
+        format_log!(
+            es,
+            "format_replace",
+            "expanding inner format '{}'",
+            _b(copy)
+        );
+        Some(format_expand_bytes(es, copy))
+    } else {
+        match format_find(ft, copy, flags, m.time_format.as_deref()) {
+            None => {
+                format_log!(es, "format_replace", "format '{}' not found", _b(copy));
+                Some(Vec::new())
+            }
+            Some(value) => {
+                format_log!(
+                    es,
+                    "format_replace",
+                    "format '{}' found: {}",
+                    _b(copy),
+                    _b(&value),
+                );
+                Some(value)
+            }
+        }
+    }
+}
+
+/// The value of a key with its modifiers (`format_replace`). None if the key fails.
+fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8>> {
+    let ft = es.ft;
+
+    // Process the modifier list. If it is not valid, the whole key is a name.
+    let (list, copy) = match format_build_modifiers(es, key) {
+        Some((list, used)) => (list, &key[used..]),
+        None => (Vec::new(), key),
+    };
+    let mut m = format_read_modifiers(es, &list);
+    let modifiers = m.flags;
+
+    let value = format_key_value(es, copy, &mut m)?;
+    // The value is a C string from here on.
+    let mut value = until_nul(&value).to_vec();
+
+    // Expand again if required.
+    if modifiers.intersects(format_modifiers::FORMAT_EXPAND) {
+        value = format_expand_bytes(es, &value);
+    } else if modifiers.intersects(format_modifiers::FORMAT_EXPANDTIME) {
+        let mut next = es.copy_for(ft, format_expand_flags::FORMAT_EXPAND_TIME);
+        value = format_expand_bytes(&mut next, &value);
+    }
+
+    // Perform substitution if any.
+    for fm in &m.sub {
+        let left = format_expand_bytes(es, &fm.args[0]);
+        let right = format_expand_bytes(es, &fm.args[1]);
+        let new = format_sub(fm.args.get(2).map(Vec::as_slice), &value, &left, &right);
+        format_log!(
+            es,
+            "format_replace",
+            "substitute '{}' to '{}': {}",
+            _b(&left),
+            _b(&right),
+            _b(&new),
+        );
+        value = new;
+    }
+
+    // Truncate the value if needed. The text and the marker print as the log prints them.
+    if m.limit != 0 {
+        let (new, marked) = if m.limit > 0 {
+            let new = format_trim_left(&value, m.limit as u32);
+            let marked = m
+                .marker
+                .filter(|_| new != value)
+                .map(|marker| format!("{}{}", _b(&new), _b(marker)).into_bytes());
+            (new, marked)
+        } else {
+            let new = format_trim_right(&value, m.limit.unsigned_abs());
+            let marked = m
+                .marker
+                .filter(|_| new != value)
+                .map(|marker| format!("{}{}", _b(marker), _b(&new)).into_bytes());
+            (new, marked)
+        };
+        value = marked.unwrap_or(new);
+        format_log!(
+            es,
+            "format_replace",
+            "applied length limit {}: {}",
+            m.limit,
+            _b(&value),
+        );
+    }
+
+    // Pad the value if needed.
+    if m.width != 0 {
+        value = if m.width > 0 {
+            utf8_padcstr(&value, m.width as u32)
+        } else {
+            utf8_rpadcstr(&value, m.width.unsigned_abs())
+        };
+        format_log!(
+            es,
+            "format_replace",
+            "applied padding width {}: {}",
+            m.width,
+            _b(&value),
+        );
+    }
+
+    // Replace with the length or width if needed.
+    if modifiers.intersects(format_modifiers::FORMAT_LENGTH) {
+        value = value.len().to_string().into_bytes();
+        format_log!(
+            es,
+            "format_replace",
+            "replacing with length: {}",
+            _b(&value)
+        );
+    }
+    if modifiers.intersects(format_modifiers::FORMAT_WIDTH) {
+        let text = String::from_utf8_lossy(&value);
+        value = format_width(text.as_bytes()).to_string().into_bytes();
+        format_log!(es, "format_replace", "replacing with width: {}", _b(&value));
+    }
+    Some(value)
 }
 
 /// Expand keys in a template.
@@ -6442,7 +6024,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                     n = ptr.offset_from(fmt) as usize;
 
                     format_log1!(es, c!("format_expand1"), "found #{}: {1:0$}", n, _s(fmt),);
-                    if format_replace(es, fmt, n, &raw mut buf, &raw mut len, &raw mut off) != 0 {
+                    if format_replace_c(es, fmt, n, &raw mut buf, &raw mut len, &raw mut off) != 0 {
                         break;
                     }
                     fmt = fmt.add(n + 1);
@@ -6527,7 +6109,7 @@ pub unsafe fn format_expand1(es: *mut format_expand_state, mut fmt: *const u8) -
                     }
                     n = strlen(s);
                     format_log1!(es, c!("format_expand1"), "found #{}: {}", ch as char, _s(s),);
-                    if format_replace(es, s, n, &raw mut buf, &raw mut len, &raw mut off) != 0 {
+                    if format_replace_c(es, s, n, &raw mut buf, &raw mut len, &raw mut off) != 0 {
                         break;
                     }
                     continue;
@@ -7524,17 +7106,60 @@ mod expand_helper_tests {
         assert_eq!(format_sub(None, b"a\xe9b", b"\xe9", b"+"), b"a+b");
     }
 
+    /// The modifiers at the start of a key as (name, arguments), and the length of their text.
+    #[expect(clippy::type_complexity)]
+    fn modifier_list(key: &[u8]) -> Option<(Vec<(String, Vec<String>)>, usize)> {
+        let ft = tree();
+        let mut es = format_expand_state::new(ft.tree(), format_expand_flags::empty());
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        format_build_modifiers(&mut es, key).map(|(list, used)| {
+            let list = list
+                .into_iter()
+                .map(|m| (text(m.name), m.args.into_iter().map(text).collect()))
+                .collect();
+            (list, used)
+        })
+    }
+
     #[test]
-    fn modifier_argument_is_none_past_the_arguments() {
-        let mut one = [b'x', 0];
-        let mut argv = [one.as_mut_ptr(), null_mut()];
-        let mut fm: format_modifier = unsafe { zeroed() };
-        fm.argv = argv.as_mut_ptr();
-        fm.argc = 1;
-        assert_eq!(format_modifier_arg(&fm, 0), Some(&b"x"[..]));
-        assert_eq!(format_modifier_arg(&fm, 1), None);
-        fm.argc = 0;
-        assert_eq!(format_modifier_arg(&fm, 0), None);
+    fn modifiers_are_read_with_their_arguments() {
+        let list = |names: &[(&str, &[&str])]| {
+            names
+                .iter()
+                .map(|(n, a)| (n.to_string(), a.iter().map(ToString::to_string).collect()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(modifier_list(b"l:x"), Some((list(&[("l", &[])]), 2)));
+        assert_eq!(
+            modifier_list(b"l;b:x"),
+            Some((list(&[("l", &[]), ("b", &[])]), 4))
+        );
+        assert_eq!(modifier_list(b"||:x"), Some((list(&[("||", &[])]), 3)));
+        assert_eq!(modifier_list(b"=5:x"), Some((list(&[("=", &["5"])]), 3)));
+        assert_eq!(
+            modifier_list(b"s/a/b/:x"),
+            Some((list(&[("s", &["a", "b"])]), 7))
+        );
+        assert_eq!(
+            modifier_list(b"=/3/...:x"),
+            Some((list(&[("=", &["3", "..."])]), 8))
+        );
+        // An argument can have the escaped bytes of a list.
+        assert_eq!(
+            modifier_list(b"s|a#,b|c|:x"),
+            Some((list(&[("s", &["a,b", "c"])]), 10))
+        );
+    }
+
+    #[test]
+    fn a_key_with_no_valid_modifiers_has_none() {
+        assert_eq!(modifier_list(b""), None);
+        assert_eq!(modifier_list(b"session_name"), None);
+        assert_eq!(modifier_list(b"x:y"), None);
+        // The modifier has an argument that does not end.
+        assert_eq!(modifier_list(b"s/a/b"), None);
+        // The colon is the end of the modifiers, and no modifier is before it.
+        assert_eq!(modifier_list(b":x"), Some((Vec::new(), 1)));
     }
 
     fn find(ft: &FormatTree, key: &[u8], modifiers: format_modifiers) -> Option<Vec<u8>> {
