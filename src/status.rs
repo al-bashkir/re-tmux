@@ -313,7 +313,7 @@ impl style_line_entry {
     }
 
     /// Keep the text that the line is drawn from.
-    fn set_expanded(&mut self, text: &[u8]) {
+    pub(crate) fn set_expanded(&mut self, text: &[u8]) {
         // SAFETY: the old text is null or a C string that this function made, and nothing reads it
         // after this.
         unsafe { free_(self.expanded) };
@@ -758,7 +758,7 @@ fn status_message_escape(s: &[u8]) -> Vec<u8> {
 }
 
 /// Give a screen an empty content of a new size, and return the old content.
-fn status_screen_replace(s: &mut screen, sx: u32, sy: u32) -> screen {
+pub(crate) fn status_screen_replace(s: &mut screen, sx: u32, sy: u32) -> screen {
     let p = std::ptr::from_mut(s);
     // SAFETY: `p` is valid for reads and writes, as it comes from a reference. `screen_take` moves
     // the owners out and leaves zero bytes, and `screen_init` writes a new screen over them with no

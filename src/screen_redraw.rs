@@ -1302,12 +1302,12 @@ unsafe fn redraw_draw_border_span(
                     if !matches!(span.data, redraw_span_data::Border(_)) {
                         pane_lines = pane_lines::PANE_LINES_SINGLE;
                     }
-                    window_get_border_cell(null_mut(), pane_lines, cell_type, &raw mut gc);
+                    window_get_border_cell(None, pane_lines, cell_type, &mut gc);
                 }
             }
         } else {
-            window_pane_get_border_style(wp, c, &raw mut gc);
-            window_pane_get_border_cell(wp, cell_type, &raw mut gc);
+            window_pane_get_border_style(pane_id_of(wp), client_id_of(c), &mut gc);
+            window_pane_get_border_cell(pane_id_of(wp), cell_type, &mut gc);
         }
 
         if let redraw_span_data::Border(b) = &span.data {
@@ -1821,7 +1821,7 @@ unsafe fn redraw_draw_scene(
                     continue;
                 }
 
-                if window_make_pane_status(pane, c, width, spans) != 0 {
+                if window_make_pane_status(pane_id_of(pane), client_id_of(c), width, spans) {
                     (*pane).flags |= window_pane_flags::PANE_NEWSTATUS;
                     redraw = true;
                 }
