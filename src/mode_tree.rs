@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::rc::Rc;
 
 use crate::options_::{OptionsOwner, options_owner_ptr};
@@ -570,9 +572,6 @@ pub struct mode_tree_data {
     wp: *mut window_pane,
     /// The pane of the tree (the ID of `wp`).
     pane: PaneId,
-    /// The data of a mode that has raw pointers (null for the others): `mode_tree_each_tagged`
-    /// gives it to its function.
-    modedata: *mut c_void,
     menu: &'static [menu_item],
     /// What the mode gives to the tree. A call clones it out of the tree first, so the tree is not
     /// borrowed while the mode runs.
@@ -730,6 +729,7 @@ static MODE_TREE_MENU_ITEMS: [menu_item; 4] = [
 
 unsafe fn mode_tree_check_selected(mtd: *mut mode_tree_data) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let line_size = (*mtd).line_list.len() as u32;
 
         if (*mtd).height == 0 {
@@ -755,6 +755,7 @@ unsafe fn mode_tree_check_selected(mtd: *mut mode_tree_data) {
 
 unsafe fn mode_tree_clear_lines(mtd: *mut mode_tree_data) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         (*mtd).line_list = Vec::new();
     }
 }
@@ -825,6 +826,7 @@ fn mode_tree_clear_tagged(list: &mut mode_tree_list, ids: &[mode_tree_item_id]) 
 
 pub unsafe fn mode_tree_up(mtd: *mut mode_tree_data, wrap: i32) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         if (*mtd).line_list.is_empty() {
             return;
         }
@@ -846,6 +848,7 @@ pub unsafe fn mode_tree_up(mtd: *mut mode_tree_data, wrap: i32) {
 
 pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         if (*mtd).line_list.is_empty() {
             return false;
         }
@@ -871,6 +874,7 @@ pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
 /// and with the same parent, if the mode allows it.
 unsafe fn mode_tree_swap(mtd: *mut mode_tree_data, direction: isize) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let line_list = &(*mtd).line_list;
         let Some(current) = line_list.get((*mtd).current as usize) else {
             return;
@@ -907,6 +911,7 @@ unsafe fn mode_tree_swap(mtd: *mut mode_tree_data, direction: isize) {
 /// The name of the current line; null if there are no lines (C reads it through a null pointer).
 pub unsafe fn mode_tree_get_current_name(mtd: *mut mode_tree_data) -> *const u8 {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let line_list = &(*mtd).line_list;
         line_list
             .get((*mtd).current as usize)
@@ -918,18 +923,9 @@ pub unsafe fn mode_tree_get_current_name(mtd: *mut mode_tree_data) -> *const u8 
 
 pub unsafe fn mode_tree_expand_current(mtd: *mut mode_tree_data) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         if !(*mtd).line_item((*mtd).current as usize).expanded {
             (*mtd).line_item_mut((*mtd).current as usize).expanded = true;
-            mode_tree_build(mtd);
-        }
-    }
-}
-
-#[expect(dead_code, reason = "no mode collapses the current item any more")]
-pub unsafe fn mode_tree_collapse_current(mtd: *mut mode_tree_data) {
-    unsafe {
-        if (*mtd).line_item((*mtd).current as usize).expanded {
-            (*mtd).line_item_mut((*mtd).current as usize).expanded = false;
             mode_tree_build(mtd);
         }
     }
@@ -943,6 +939,7 @@ pub fn mode_tree_get_tag(mtd: &mode_tree_data, tag: u64) -> Option<usize> {
 
 pub unsafe fn mode_tree_expand(mtd: *mut mode_tree_data, tag: u64) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let Some(found) = mode_tree_get_tag(&*mtd, tag) else {
             return;
         };
@@ -955,6 +952,7 @@ pub unsafe fn mode_tree_expand(mtd: *mut mode_tree_data, tag: u64) {
 
 pub unsafe fn mode_tree_set_current(mtd: *mut mode_tree_data, tag: u64) -> bool {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         if let Some(found) = mode_tree_get_tag(&*mtd, tag) {
             (*mtd).current = found as u32;
             mode_tree_check_selected(mtd);
@@ -974,6 +972,7 @@ pub unsafe fn mode_tree_set_current(mtd: *mut mode_tree_data, tag: u64) -> bool 
 
 pub unsafe fn mode_tree_count_tagged(mtd: *mut mode_tree_data) -> u32 {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         (*mtd)
             .line_list
             .iter()
@@ -993,6 +992,7 @@ unsafe fn mode_tree_each_tagged_with(
     f: &mut dyn FnMut(ItemData),
 ) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let mut fired = false;
         // A callback can kill the window of the mode itself: mode_tree_free then
         // frees the items and the line list. Hold a reference so that the data
@@ -1027,7 +1027,6 @@ unsafe fn mode_tree_make(
     wp: *mut window_pane,
     args: *mut args,
     ops: Rc<dyn ModeTreeOps>,
-    modedata: *mut c_void,
     menu: &'static [menu_item],
 ) -> NonNull<mode_tree_data> {
     // SAFETY: the caller gives a valid pane. A zeroed `screen` is made valid by `screen_init`, and
@@ -1037,7 +1036,6 @@ unsafe fn mode_tree_make(
             id: mode,
             wp,
             pane: PaneId((*wp).id),
-            modedata,
             menu,
             preview: match args_has_count(args, b'N') {
                 _ if !ops.has_draw() => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
@@ -1094,6 +1092,7 @@ unsafe fn mode_tree_make(
 /// `mtd` is a valid tree.
 unsafe fn mode_tree_zoom_flag(mtd: *mut mode_tree_data, zoom: bool) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let wp: *mut window_pane = (*mtd).wp;
 
         if zoom {
@@ -1109,6 +1108,7 @@ unsafe fn mode_tree_zoom_flag(mtd: *mut mode_tree_data, zoom: bool) {
 
 pub unsafe fn mode_tree_set_height(mtd: *mut mode_tree_data) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let s: *mut screen = &raw mut (*mtd).screen;
 
         let ops = (*mtd).ops.clone();
@@ -1143,6 +1143,7 @@ pub unsafe fn mode_tree_set_height(mtd: *mut mode_tree_data) {
 
 pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let s = &raw mut (*mtd).screen;
 
         let mut tag = if !(*mtd).line_list.is_empty() {
@@ -1223,6 +1224,7 @@ pub unsafe fn mode_tree_remove_ref(mtd: *mut mode_tree_data) {
 
 pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let wp = (*mtd).wp;
 
         if (*mtd).zoomed == 0 {
@@ -1244,6 +1246,7 @@ pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
 
 pub unsafe fn mode_tree_resize(mtd: *mut mode_tree_data, sx: u32, sy: u32) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let s: *mut screen = &raw mut (*mtd).screen;
 
         screen_resize(&mut *s, sx, sy, false);
@@ -1258,6 +1261,7 @@ pub unsafe fn mode_tree_resize(mtd: *mut mode_tree_data, sx: u32, sy: u32) {
 /// Set the name of the view that is shown in the title of the box.
 pub unsafe fn mode_tree_view_name(mtd: *mut mode_tree_data, name: &'static str) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         (*mtd).view_name = Some(name);
     }
 }
@@ -1615,6 +1619,7 @@ unsafe fn mode_tree_prompt_mouse(
     redraw: &mut bool,
 ) -> prompt_key_result {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         let Some(m) = m else {
             return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
         };
@@ -1953,6 +1958,7 @@ impl PromptHandler for FilterPrompt {
 
 unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         (*mtd).filter = None;
 
         mode_tree_build(mtd);
@@ -2085,6 +2091,7 @@ fn mode_tree_draw_help(ops: &Rc<dyn ModeTreeOps>, pane: PaneId, ctx: &mut TreeCt
 /// Show the help of the mode; the next key closes it.
 unsafe fn mode_tree_display_help(mtd: *mut mode_tree_data) {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         (*mtd).help = true;
         mode_tree_draw(&mut *mtd);
     }
@@ -2211,6 +2218,7 @@ unsafe fn mode_tree_key_run(
     position: Option<&mut (u32, u32)>,
 ) -> i32 {
     unsafe {
+        // SAFETY: the caller gives a valid tree.
         if (*mtd).line_list.is_empty() {
             *key = KEYC_NONE;
             return 1;
@@ -2593,7 +2601,7 @@ pub fn mode_tree_start_ops(
     let none = args::default();
     let args = std::ptr::from_ref(args.unwrap_or(&none)).cast_mut();
     // SAFETY: the pane is in the table and the arguments are valid for the call.
-    let mtd = unsafe { mode_tree_make(mode, wp, args, ops, null_mut(), menu) };
+    let mtd = unsafe { mode_tree_make(mode, wp, args, ops, menu) };
     // SAFETY: the tree is in the table, so its pointer is valid.
     Some(unsafe { NonNull::from(&mut (*mtd.as_ptr()).screen) })
 }
