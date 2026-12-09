@@ -257,46 +257,61 @@ pub unsafe fn status_base_cell(oo: &options, ft: *mut format_tree) -> grid_cell 
     gc
 }
 
+impl style_line_entry {
+    /// The text that the line was last drawn from, or none if it was not drawn yet.
+    fn expanded_text(&self) -> Option<&[u8]> {
+        // SAFETY: `expanded` is null, or a C string that `set_expanded` made and nothing frees
+        // until the entry sets it again or `status_free` frees it.
+        unsafe { cstr_bytes(self.expanded) }
+    }
+
+    /// Keep the text that the line is drawn from.
+    fn set_expanded(&mut self, text: &[u8]) {
+        // SAFETY: the old text is null or a C string that this function made, and nothing reads it
+        // after this.
+        unsafe { free_(self.expanded) };
+        self.expanded = xstrdup_bytes(text).as_ptr();
+    }
+}
+
 /// Draw one status line from `template`; false when it is the same as the last one and not forced.
-pub unsafe fn status_draw_line(
+pub fn status_draw_line(
     ctx: &mut screen_write_ctx,
     base: &grid_cell,
     width: u32,
     line: u32,
-    template: &CStr,
+    template: &[u8],
     entry: &mut style_line_entry,
-    ft: *mut format_tree,
+    ft: &format_tree,
     force: bool,
 ) -> bool {
-    // SAFETY: `ft` is a live format tree; `expanded` is a fresh NUL-terminated string that is
-    // freed or stored in `entry` below; `entry.expanded` and `entry.ranges` are owned by `entry`.
-    unsafe {
-        let expanded = format_expand_time(ft, template.as_ptr().cast());
-        if !force && !entry.expanded.is_null() && libc::strcmp(expanded, entry.expanded) == 0 {
-            free_(expanded);
-            return false;
-        }
+    let expanded = format_expand_tree(ft, template, true);
+    let expanded = until_nul(&expanded);
+    if !force && entry.expanded_text() == Some(expanded) {
+        return false;
+    }
 
+    let mut ranges = Vec::new();
+    // SAFETY: `ctx` is a started write context of a screen of a client, and `base` is a cell.
+    // `format_draw` reads the text up to its NUL, and gives the ranges to the vector.
+    unsafe {
         for _ in 0..width {
             screen_write_putc(ctx, base, b' ');
         }
         screen_write_cursormove(ctx, 0, line as i32, 0);
 
-        let mut ranges = Vec::new();
         format_draw(
             ctx,
             base,
             width,
-            cstr_to_str(expanded).as_bytes(),
+            String::from_utf8_lossy(expanded).as_bytes(),
             &raw mut ranges,
             0,
         );
-        style_ranges_set(&mut entry.ranges, ranges);
-
-        free_(entry.expanded);
-        entry.expanded = expanded;
-        true
     }
+    style_ranges_set(&mut entry.ranges, ranges);
+    entry.set_expanded(expanded);
+    true
 }
 
 /// Draw status line for client.
@@ -379,9 +394,9 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
                         &bar_base_cell(c),
                         width,
                         i,
-                        &template,
+                        template.to_bytes(),
                         &mut (*sl).entries[i as usize],
-                        ft,
+                        &*ft,
                         force,
                     ) {
                         changed = true;
@@ -402,9 +417,9 @@ pub unsafe fn status_redraw(c: *mut client) -> i32 {
                     &gc,
                     width,
                     i,
-                    template,
+                    template.to_bytes(),
                     &mut (*sl).entries[i as usize],
-                    ft,
+                    &*ft,
                     force,
                 ) {
                     changed = true;
