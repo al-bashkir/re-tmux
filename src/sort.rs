@@ -614,17 +614,6 @@ pub fn sort_get_winlink_ids(sort_crit: &sort_criteria) -> Vec<WinlinkId> {
     sort_winlink_ids(all_session_ids().flat_map(session_winlink_ids), sort_crit)
 }
 
-/// The winlinks of all the sessions, sorted (adapter for the commands and the modes).
-///
-/// # Safety
-/// The winlinks are valid until one is removed.
-pub unsafe fn sort_get_winlinks(sort_crit: &sort_criteria) -> Vec<*mut winlink> {
-    sort_get_winlink_ids(sort_crit)
-        .into_iter()
-        .map(winlink_ptr)
-        .collect()
-}
-
 /// The IDs of the winlinks of a session, sorted.
 pub fn sort_get_winlink_ids_session(s: SessionId, sort_crit: &sort_criteria) -> Vec<WinlinkId> {
     sort_winlink_ids(session_winlink_ids(s), sort_crit)

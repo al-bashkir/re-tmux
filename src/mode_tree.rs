@@ -2888,26 +2888,6 @@ pub fn mode_tree_run_command_bytes(
     }
 }
 
-/// Run a command from a template (adapter for the modes that have a client pointer, a target
-/// pointer and a C string).
-pub unsafe fn mode_tree_run_command(
-    c: *mut client,
-    fs: *mut cmd_find_state,
-    template: *const u8,
-    name: Option<&str>,
-) {
-    // SAFETY: the caller gives a C string for `template`, a valid or null client `c`, and a valid
-    // or null state `fs`.
-    unsafe {
-        mode_tree_run_command_bytes(
-            (!c.is_null()).then(|| client_id_of(c)),
-            fs.as_ref(),
-            CStr::from_ptr(template.cast()).to_bytes(),
-            name.map(str::as_bytes),
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

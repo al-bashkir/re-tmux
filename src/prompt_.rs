@@ -197,63 +197,6 @@ pub trait PromptHandler {
     ) -> prompt_result;
 }
 
-/// A handler for the callbacks of C style that the modes still use (adapter for the mode tree and
-/// the switch mode): the input function gets the pointer of the data, and the free function runs
-/// when the handler drops.
-pub struct RawPromptHandler {
-    input: Box<dyn Fn(*mut client, *const u8, prompt_key_result) -> prompt_result>,
-    free: Option<Box<dyn FnOnce()>>,
-}
-
-impl RawPromptHandler {
-    /// A handler from the functions and the data of a host. Without data (null), the input closes
-    /// the prompt and nothing is freed, as the prompt did when it had no data. `new` is the name
-    /// of a function that makes a `Self`: this one gives the handler as a trait object.
-    ///
-    /// # Safety
-    /// `data` is null, or `inputcb` and `freecb` can be called with it until the handler drops,
-    /// and `freecb` is the last use of it.
-    pub unsafe fn wrap<T: 'static>(
-        inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
-        freecb: unsafe fn(NonNull<T>),
-        data: *mut T,
-    ) -> Rc<dyn PromptHandler> {
-        let data = NonNull::new(data);
-        Rc::new(Self {
-            input: Box::new(move |c, text, key| match data {
-                // SAFETY: as the caller of `new` says.
-                Some(data) => unsafe { inputcb(c, data, text, key) },
-                None => prompt_result::PROMPT_CLOSE,
-            }),
-            free: data.map(|data| {
-                // SAFETY: as the caller of `new` says.
-                Box::new(move || unsafe { freecb(data) }) as Box<dyn FnOnce()>
-            }),
-        })
-    }
-}
-
-impl PromptHandler for RawPromptHandler {
-    fn input(
-        &self,
-        client: Option<ClientId>,
-        text: Option<&[u8]>,
-        key: prompt_key_result,
-    ) -> prompt_result {
-        let c = client.map_or(null_mut(), client_ptr_any);
-        let text = text.map(cstring);
-        (self.input)(c, text.as_ref().map_or(null(), |s| s.as_ptr().cast()), key)
-    }
-}
-
-impl Drop for RawPromptHandler {
-    fn drop(&mut self) {
-        if let Some(free) = self.free.take() {
-            free();
-        }
-    }
-}
-
 /// Where and how to draw a prompt.
 pub struct prompt_draw_data {
     pub ctx: *mut screen_write_ctx,
@@ -1260,16 +1203,6 @@ pub fn prompt_set_options_id(pd: &mut prompt_create_data, s: Option<SessionId>) 
     pd.keys =
         modekey::try_from(opts.number("status-keys") as i32).unwrap_or(modekey::MODEKEY_EMACS);
     pd.word_separators = until_nul(opts.string("word-separators")).to_vec();
-}
-
-/// Set prompt options from session options (adapter for the hosts that have the pointer of the
-/// session).
-///
-/// # Safety
-/// `s` is null or points to a live or closed session.
-pub unsafe fn prompt_set_options(pd: &mut prompt_create_data, s: *mut session) {
-    // SAFETY: the caller gives a valid session if it is not null.
-    prompt_set_options_id(pd, (!s.is_null()).then(|| unsafe { session_id_of(s) }));
 }
 
 /// The format tree for a state: the defaults of its objects (none of them: the plain defaults).

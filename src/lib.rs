@@ -273,7 +273,7 @@ use crate::{
     window_copy::{window_copy_add, *},
     window_customize::{CustomizeMode, WINDOW_CUSTOMIZE_MODE},
     window_panes_::WINDOW_PANES_MODE,
-    window_switch::{WINDOW_SWITCH_MODE, window_switch_zoom},
+    window_switch::{SwitchMode, WINDOW_SWITCH_MODE, window_switch_zoom},
     window_tree::{TreeMode, WINDOW_TREE_MODE},
     window_visible::*,
     xmalloc::*,
@@ -1504,6 +1504,7 @@ enum ModeData {
     Tree(Box<TreeMode>),
     Customize(Box<CustomizeMode>),
     Clock(Box<ClockMode>),
+    Switch(Box<SwitchMode>),
 }
 
 /// Offsets into pane buffer.

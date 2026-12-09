@@ -1182,7 +1182,7 @@ unsafe fn window_panes_init(
             if !(*w).flags.intersects(window_flag::ZOOMED) {
                 window_panes_set_preview(data);
             }
-            (*data).zoomed = Some(window_switch_zoom(wp));
+            (*data).zoomed = Some(window_switch_zoom(pane_id_of(wp)));
         }
 
         evtimer_set(&raw mut (*data).timer, window_panes_timer_callback, wme);

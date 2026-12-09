@@ -783,8 +783,10 @@ pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
 /// `screen_write_set_cursor`, `screen_write_initctx`, `screen_write_should_draw_lines`,
 /// `screen_write_visible_ranges`, `screen_write_collect_add`, `_insert`, `_insert_clear`,
 /// `_clear`, `_end`, `_scroll`, `_flush`, `_flush_scrolled` and `_flush_line`) read or change the
-/// pane only behind a check that `ctx.wp` is not null. They change the screen and its grid, write list, hyperlinks and
-/// images. They read the global option `variation-selector-always-wide` and write to the log.
+/// pane only behind a check that `ctx.wp` is not null. `format_draw` and `prompt_draw_id` write to
+/// the context with these functions and with `screen_write_clearcharacter`, which has the same
+/// checks. They change the screen and its grid, write list, hyperlinks and images. They read the
+/// global option `variation-selector-always-wide` and write to the log.
 pub struct ScreenWriter<'a> {
     ctx: screen_write_ctx,
     screen: PhantomData<&'a mut screen>,
@@ -856,6 +858,51 @@ impl<'a> ScreenWriter<'a> {
         unsafe {
             screen_write_puts!(&raw mut self.ctx, gc, "{}", text);
         }
+    }
+
+    /// Draw a format that is expanded already, `available` cells wide, at the cursor, with a cell
+    /// as the base (the style ranges are not kept).
+    pub fn draw_format(
+        &mut self,
+        base: &grid_cell,
+        available: u32,
+        text: &[u8],
+        default_colours: i32,
+    ) {
+        // SAFETY: as for `cell`. `format_draw` writes to the context only, and keeps no pointer.
+        unsafe {
+            format_draw(
+                &raw mut self.ctx,
+                base,
+                available,
+                text,
+                null_mut(),
+                default_colours,
+            );
+        }
+    }
+
+    /// Draw a prompt in the line `prompt_line`, in the columns that begin at `area_x` and are
+    /// `area_width` wide. `cursor_x` gets the column of the cursor of the prompt. The prompt is
+    /// copied before it is drawn, so no scope of the table is open while it is.
+    pub fn prompt(
+        &mut self,
+        id: PromptId,
+        cursor_x: &mut u32,
+        area_x: u32,
+        area_width: u32,
+        prompt_line: u32,
+    ) {
+        let mut pdd = prompt_draw_data {
+            ctx: &raw mut self.ctx,
+            cursor_x: &raw mut *cursor_x,
+            area_x,
+            area_width,
+            prompt_line,
+        };
+        // SAFETY: as for `cell`. The context is the one of the writer, valid for the call, and
+        // `cursor_x` is a reference that nothing else uses during it.
+        unsafe { prompt_draw_id(id, &mut pdd) };
     }
 
     /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.

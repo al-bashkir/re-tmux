@@ -963,24 +963,6 @@ unsafe fn cmd_find_store(
     }
 }
 
-pub unsafe fn cmd_find_from_session(
-    fs: *mut cmd_find_state,
-    s: *mut session,
-    flags: cmd_find_flags,
-) {
-    // SAFETY: the caller gives a valid state and session.
-    unsafe { *fs = cmd_find_state::from_session(session_id_of(s), flags) };
-}
-
-pub unsafe fn cmd_find_from_winlink(
-    fs: *mut cmd_find_state,
-    wl: *mut winlink,
-    flags: cmd_find_flags,
-) {
-    // SAFETY: the caller gives a valid state and winlink.
-    unsafe { *fs = cmd_find_state::from_winlink(winlink_id_of(wl), flags) };
-}
-
 pub unsafe fn cmd_find_from_winlink_pane(
     fs: *mut cmd_find_state,
     wl: *mut winlink,

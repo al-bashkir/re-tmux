@@ -11,6 +11,10 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
+use std::rc::Rc;
+
 use crate::*;
 
 const WINDOW_SWITCH_DEFAULT_COMMAND: &str = "switch-client -Zt '%%'";
@@ -34,7 +38,7 @@ pub static WINDOW_SWITCH_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_SWITCH_DEFAULT_FORMAT),
 
-    ops: ModeOps::Raw(RawModeOps {
+    ops: ModeOps::Safe(SafeModeOps {
         init: window_switch_init,
         free: window_switch_free,
         resize: window_switch_resize,
@@ -218,14 +222,18 @@ impl window_switch_list {
     }
 }
 
-pub struct window_switch_modedata {
-    screen: screen,
+/// What switch mode keeps for a pane (`ModeData::Switch`).
+pub struct SwitchMode {
+    pane: PaneId,
+    /// The screen of the mode. It is in a box, so the pointer that the pane keeps stays valid. It
+    /// is none while the mode draws on it (see `window_switch_draw_screen`).
+    screen: Option<Box<screen>>,
     /// None: not zoomed by the mode (no -Z), Some(true): the window was zoomed already, Some(false):
     /// the mode zoomed it and unzooms it when it is done.
     zoomed: Option<bool>,
 
-    format: CString,
-    command: CString,
+    format: Vec<u8>,
+    command: Vec<u8>,
 
     type_: window_switch_type,
     filter: Vec<u8>,
@@ -235,379 +243,414 @@ pub struct window_switch_modedata {
     list: window_switch_list,
 }
 
-/// The number of rows for the list: all but the last, which is for the prompt.
-unsafe fn window_switch_visible(data: *mut window_switch_modedata) -> u32 {
-    unsafe {
-        let sy = screen_size_y(&raw const (*data).screen);
+impl SwitchMode {
+    /// The number of rows for the list: all but the last, which is for the prompt.
+    fn visible(&self) -> u32 {
+        let sy = self.screen.as_ref().map_or(0, |s| s.grid().sy);
         sy.saturating_sub(1)
     }
+
+    /// The width of the screen.
+    fn width(&self) -> u32 {
+        self.screen.as_ref().map_or(0, |s| s.grid().sx)
+    }
+}
+
+/// Run a function on the data of a switch mode. It gets no call if the mode is gone. The scope of
+/// the table lasts for the function only: it calls no server code.
+fn with_data<R>(mode: ModeId, f: impl FnOnce(&mut SwitchMode) -> R) -> Option<R> {
+    with_state(|st| {
+        st.modes.with_mut_any(mode, |wme| match &mut wme.mode_data {
+            ModeData::Switch(data) => Some(f(data)),
+            _ => None,
+        })
+    })
+    .flatten()
 }
 
 /// A row for a session or window. The text is the format expanded for it: the names in it are
-/// text, they are not expanded again.
-unsafe fn window_switch_item(
-    data: *mut window_switch_modedata,
-    s: *mut session,
-    wl: *mut winlink,
+/// text, they are not expanded again. None if the winlink is gone.
+fn window_switch_item(
+    format: &[u8],
+    s: SessionId,
+    wl: Option<WinlinkId>,
     order: u32,
-) -> window_switch_itemdata {
-    unsafe {
-        let ft = format_create_defaults(null_mut(), null_mut(), s, wl, null_mut());
-        let expanded = format_expand(ft, (*data).format.as_ptr().cast());
-        let text = cstr_to_str(expanded).into_owned();
-        free_(expanded);
-        format_free(ft);
+) -> Option<window_switch_itemdata> {
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, Some(s), wl, None);
+    let expanded = ft.expand(format);
+    let text = String::from_utf8_lossy(until_nul(&expanded)).into_owned();
+    drop(ft);
 
-        let (type_, winlink) = if wl.is_null() {
-            (window_switch_type::WINDOW_SWITCH_TYPE_SESSION, -1)
-        } else {
-            (window_switch_type::WINDOW_SWITCH_TYPE_WINDOW, (*wl).idx)
-        };
-        window_switch_itemdata {
-            type_,
-            session: (*s).id,
-            winlink,
-            text,
-            columns: None,
-            score: 0,
-            order,
-        }
-    }
+    let (type_, winlink) = match wl {
+        None => (window_switch_type::WINDOW_SWITCH_TYPE_SESSION, -1),
+        Some(wl) => (
+            window_switch_type::WINDOW_SWITCH_TYPE_WINDOW,
+            winlink_idx(wl)?,
+        ),
+    };
+    Some(window_switch_itemdata {
+        type_,
+        session: s.0,
+        winlink,
+        text,
+        columns: None,
+        score: 0,
+        order,
+    })
 }
 
 /// Make the rows again and filter them.
-unsafe fn window_switch_build(data: *mut window_switch_modedata) {
-    unsafe {
-        let sort_crit = sort_criteria {
-            order: SORT_NAME,
-            reversed: false,
-            order_seq: None,
-        };
-        let mut rows = Vec::new();
+fn window_switch_build(mode: ModeId) {
+    let Some((type_, format)) = with_data(mode, |data| (data.type_, data.format.clone())) else {
+        return;
+    };
+    let sort_crit = sort_criteria {
+        order: SORT_NAME,
+        reversed: false,
+        order_seq: None,
+    };
 
-        match (*data).type_ {
-            window_switch_type::WINDOW_SWITCH_TYPE_SESSION => {
-                for s in sort_get_sessions(&sort_crit) {
-                    rows.push((s, null_mut()));
-                }
-            }
-            window_switch_type::WINDOW_SWITCH_TYPE_WINDOW => {
-                for wl in sort_get_winlinks(&sort_crit) {
-                    rows.push(((*wl).session, wl));
-                }
-            }
-        }
-
-        let item_list = rows
+    let rows: Vec<(SessionId, Option<WinlinkId>)> = match type_ {
+        window_switch_type::WINDOW_SWITCH_TYPE_SESSION => sort_get_session_ids(&sort_crit)
             .into_iter()
-            .zip(0..)
-            .map(|((s, wl), order)| window_switch_item(data, s, wl, order))
-            .collect();
-        (*data).list.item_list = item_list;
-        let sx = screen_size_x(&raw const (*data).screen);
-        (*data).list.filter(&(*data).filter, sx);
-    }
+            .map(|s| (s, None))
+            .collect(),
+        window_switch_type::WINDOW_SWITCH_TYPE_WINDOW => sort_get_winlink_ids(&sort_crit)
+            .into_iter()
+            .filter_map(|wl| {
+                let s = with_state(|st| st.winlinks.with(wl, |x| x.session_id)).flatten()?;
+                Some((s, Some(wl)))
+            })
+            .collect(),
+    };
+
+    let item_list = rows
+        .into_iter()
+        .zip(0..)
+        .filter_map(|((s, wl), order)| window_switch_item(&format, s, wl, order))
+        .collect();
+    with_data(mode, |data| {
+        data.list.item_list = item_list;
+        let sx = data.width();
+        data.list.filter(&data.filter, sx);
+    });
+}
+
+/// A row of the list as the drawing needs it: a copy, so that the drawing holds no scope of the
+/// table.
+struct window_switch_row {
+    text: String,
+    /// The columns of the text that the filter matched.
+    columns: Option<Vec<u32>>,
+    selected: bool,
 }
 
 /// Draw a row on the line `i`: in the style of the selection if there is one, with the characters
 /// that the filter matched in the style `mgc`.
-unsafe fn window_switch_draw_row(
-    ctx: *mut screen_write_ctx,
-    item: &window_switch_itemdata,
+fn window_switch_draw_row(
+    w: &mut ScreenWriter,
+    item: &window_switch_row,
     i: u32,
     selection: Option<&grid_cell>,
     mgc: &grid_cell,
 ) {
-    unsafe {
-        let s = (*ctx).s;
-        let sx = screen_size_x(s);
+    let sx = w.screen().grid().sx;
 
-        screen_write_cursormove(ctx, 0, i as i32, 0);
-        match selection {
-            None => format_draw(
-                ctx,
-                &raw const GRID_DEFAULT_CELL,
-                sx,
-                item.text.as_bytes(),
-                null_mut(),
-                0,
-            ),
-            Some(sgc) => {
-                screen_write_clearendofline(ctx, sgc.bg as u32);
-                format_draw(ctx, sgc, sx, item.text.as_bytes(), null_mut(), 0);
-            }
+    w.cursormove(0, i as i32);
+    match selection {
+        None => w.draw_format(&GRID_DEFAULT_CELL, sx, item.text.as_bytes(), 0),
+        Some(sgc) => {
+            w.clearendofline(sgc.bg as u32);
+            w.draw_format(sgc, sx, item.text.as_bytes(), 0);
         }
+    }
 
-        // Mark the characters that the filter matched.
-        for &j in item.columns.iter().flatten().filter(|&&j| j < sx) {
-            let mut gc = grid_get_cell(&*screen_grid(s), j, i);
-            gc.attr = mgc.attr;
-            gc.fg = mgc.fg;
-            gc.bg = mgc.bg;
-            screen_write_cursormove(ctx, j as i32, i as i32, 0);
-            screen_write_cell(ctx, &raw const gc);
-        }
+    // Mark the characters that the filter matched.
+    for &j in item.columns.iter().flatten().filter(|&&j| j < sx) {
+        let mut gc = grid_get_cell(w.screen().grid(), j, i);
+        gc.attr = mgc.attr;
+        gc.fg = mgc.fg;
+        gc.bg = mgc.bg;
+        w.cursormove(j as i32, i as i32);
+        w.cell(&gc);
     }
 }
 
-unsafe fn window_switch_draw_screen(wme: NonNull<window_mode_entry>) {
-    unsafe {
-        let wp = (*wme.as_ptr()).wp;
-        let data = (*wme.as_ptr()).data as *mut window_switch_modedata;
-        let oo = (*wp).options_ptr();
-        let s = &raw mut (*data).screen;
-        let (sx, sy) = (screen_size_x(s), screen_size_y(s));
-        let mut ctx: screen_write_ctx = zeroed();
+/// Draw the mode. The screen leaves the data while it is drawn on, and the rows, the prompt and
+/// the styles are copies, so no scope of the table is open while the format and the prompt code
+/// run.
+fn window_switch_draw_screen(mode: ModeId) {
+    let Some((pane, mut s, rows, prompt, mut cx)) = with_data(mode, |data| {
+        let s = data.screen.take()?;
+        let visible = s.grid().sy.saturating_sub(1);
+        let rows: Vec<window_switch_row> = (0..visible)
+            .map_while(|i| {
+                let idx = data.list.offset.saturating_add(i);
+                let item = data.list.get(idx)?;
+                Some(window_switch_row {
+                    text: item.text.clone(),
+                    columns: item.columns.clone(),
+                    selected: idx == data.list.current,
+                })
+            })
+            .collect();
+        Some((data.pane, s, rows, data.prompt, data.prompt_cx))
+    })
+    .flatten() else {
+        return;
+    };
 
-        screen_write_start(&raw mut ctx, s);
-        screen_write_clearscreen(&raw mut ctx, 8);
+    let (sx, sy) = (s.grid().sx, s.grid().sy);
+    if sy > 1 && prompt.is_some() {
+        s.mode |= mode_flag::MODE_CURSOR;
+    }
+    let styles = (sy > 1).then(|| {
+        let owner = StyleOwner::Pane(pane);
+        (
+            tree_style_cell_of(owner, "switch-mode-match-style", None),
+            tree_style_cell_of(owner, "mode-style", None),
+        )
+    });
+    {
+        let mut w = ScreenWriter::start(&mut s);
+        w.clearscreen(8);
 
-        if sy <= 1 {
-            screen_write_stop(&raw mut ctx);
-            return;
+        if let Some((mgc, sgc)) = &styles {
+            for (i, row) in (0..).zip(&rows) {
+                window_switch_draw_row(&mut w, row, i, row.selected.then_some(sgc), mgc);
+            }
+
+            if let Some(prompt) = prompt {
+                w.prompt(prompt, &mut cx, 0, sx, sy - 1);
+                w.cursormove(cx as i32, (sy - 1) as i32);
+            }
         }
+    }
 
-        let mut mgc: grid_cell = zeroed();
-        let mut sgc: grid_cell = zeroed();
-        style_apply(&raw mut mgc, oo, c!("switch-mode-match-style"), null_mut());
-        style_apply(&raw mut sgc, oo, c!("mode-style"), null_mut());
-
-        for i in 0..window_switch_visible(data) {
-            let idx = (*data).list.offset.saturating_add(i);
-            let Some(item) = (*data).list.get(idx) else {
-                break;
-            };
-            let selected = idx == (*data).list.current;
-            window_switch_draw_row(&raw mut ctx, item, i, selected.then_some(&sgc), &mgc);
-        }
-
-        if let Some(prompt) = (*data).prompt {
-            let mut pdd = prompt_draw_data {
-                ctx: &raw mut ctx,
-                cursor_x: &raw mut (*data).prompt_cx,
-                area_x: 0,
-                area_width: sx,
-                prompt_line: sy - 1,
-            };
-            (*s).mode |= mode_flag::MODE_CURSOR;
-            prompt_draw_id(prompt, &mut pdd);
-            screen_write_cursormove(&raw mut ctx, (*data).prompt_cx as i32, (sy - 1) as i32, 0);
-        }
-        screen_write_stop(&raw mut ctx);
+    // The mode can be gone: nothing is drawn after the data is.
+    let mut back = Some(s);
+    with_data(mode, |data| {
+        data.screen = back.take();
+        data.prompt_cx = cx;
+    });
+    if let Some(mut s) = back {
+        screen_free(&mut s);
     }
 }
 
 /// The type of the list (windows with -w), the format of a row and the command for the chosen row.
-unsafe fn window_switch_arguments(args: *mut args) -> (window_switch_type, CString, CString) {
-    unsafe {
-        let has = |flag| !args.is_null() && args_has(args, flag);
-
-        let type_ = if has('w') {
-            window_switch_type::WINDOW_SWITCH_TYPE_WINDOW
-        } else {
-            window_switch_type::WINDOW_SWITCH_TYPE_SESSION
-        };
-        let format = if has('F') {
-            CString::from(CStr::from_ptr(args_get_(args, 'F').cast()))
-        } else {
-            CString::new(WINDOW_SWITCH_DEFAULT_FORMAT).unwrap_or_default()
-        };
-        let command = if args.is_null() || args_count(args) == 0 {
-            CString::new(WINDOW_SWITCH_DEFAULT_COMMAND).unwrap_or_default()
-        } else {
-            CString::from(CStr::from_ptr(args_string(args, 0).cast()))
-        };
-        (type_, format, command)
-    }
+fn window_switch_arguments(args: Option<&args>) -> (window_switch_type, Vec<u8>, Vec<u8>) {
+    let type_ = if args.is_some_and(|args| args.has(b'w')) {
+        window_switch_type::WINDOW_SWITCH_TYPE_WINDOW
+    } else {
+        window_switch_type::WINDOW_SWITCH_TYPE_SESSION
+    };
+    let format = mode_tree_flag_or_default(args, b'F', WINDOW_SWITCH_DEFAULT_FORMAT);
+    let command = args
+        .filter(|args| args.count() != 0)
+        .and_then(|args| args.string(0))
+        .map_or_else(
+            || WINDOW_SWITCH_DEFAULT_COMMAND.as_bytes().to_vec(),
+            |command| command.to_bytes().to_vec(),
+        );
+    (type_, format, command)
 }
 
 /// Zoom the window of the pane if it is not zoomed. Returns if it was zoomed before.
-pub(crate) unsafe fn window_switch_zoom(wp: *mut window_pane) -> bool {
-    unsafe {
-        let zoomed = (*(*wp).window).flags.intersects(window_flag::ZOOMED);
-        if !zoomed && window_zoom(wp) == 0 {
-            server_redraw_window((*wp).window);
-        }
-        zoomed
+pub(crate) fn window_switch_zoom(pane: PaneId) -> bool {
+    let Some(w) = with_state(|st| st.panes.with_any(pane, |wp| wp.window_id)).flatten() else {
+        return false;
+    };
+    let zoomed = with_state(|st| {
+        st.windows
+            .with_any(w, |w| w.flags.intersects(window_flag::ZOOMED))
+    }) == Some(true);
+    if !zoomed && window_zoom_id(pane) == 0 {
+        server_redraw_window_id(w);
+    }
+    zoomed
+}
+
+fn window_switch_init(
+    mode: ModeId,
+    _item: Option<CmdqItemId>,
+    fs: Option<cmd_find_state>,
+    args: Option<&args>,
+) -> Option<NonNull<screen>> {
+    let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
+    let (sx, sy) = with_state(|st| {
+        st.panes.with_any(pane, |wp| {
+            let grid = wp.base.grid();
+            (grid.sx, grid.sy)
+        })
+    })?;
+    let (type_, format, command) = window_switch_arguments(args);
+
+    // The screen is needed before the zoom, which resizes the pane and so the mode.
+    let data = SwitchMode {
+        pane,
+        screen: Some(Box::new(screen_new(sx, sy, 0))),
+        zoomed: None,
+        format,
+        command,
+        type_,
+        filter: Vec::new(),
+        prompt: None,
+        prompt_cx: 0,
+        list: window_switch_list::default(),
+    };
+    let s = with_state(|st| {
+        st.modes.with_mut_any(mode, |wme| {
+            let mut data = Box::new(data);
+            let s = data.screen.as_mut().map(|s| NonNull::from(&mut **s));
+            wme.mode_data = ModeData::Switch(data);
+            s
+        })
+    })
+    .flatten()?;
+
+    let mut pd = prompt_create_data::new();
+    prompt_set_options_id(&mut pd, fs.as_ref().and_then(|fs| fs.s));
+    pd.fs = fs;
+    pd.prompt = b"(search) ".to_vec();
+    pd.input = Vec::new();
+    pd.type_ = prompt_type::PROMPT_TYPE_SEARCH;
+    pd.flags = prompt_flags::PROMPT_INCREMENTAL
+        | prompt_flags::PROMPT_NOFORMAT
+        | prompt_flags::PROMPT_ISMODE
+        | prompt_flags::PROMPT_EDITARROWS;
+    pd.handler = Some(Rc::new(SwitchPrompt { mode }));
+    let prompt = prompt_create(&pd);
+    with_data(mode, |data| data.prompt = Some(prompt));
+    prompt_update(prompt, b"(search) ", b"");
+
+    if args.is_some_and(|args| args.has(b'Z')) {
+        let zoomed = window_switch_zoom(pane);
+        with_data(mode, |data| data.zoomed = Some(zoomed));
+    }
+
+    window_switch_build(mode);
+    prompt_incremental_start(prompt, None);
+    window_switch_draw_screen(mode);
+
+    Some(s)
+}
+
+fn window_switch_free(mode: ModeId) {
+    let data = with_state(|st| {
+        st.modes.with_mut_any(mode, |wme| {
+            std::mem::replace(&mut wme.mode_data, ModeData::None)
+        })
+    });
+    let Some(ModeData::Switch(mut data)) = data else {
+        return;
+    };
+
+    if data.zoomed == Some(false)
+        && let Some(w) = with_state(|st| st.panes.with_any(data.pane, |wp| wp.window_id)).flatten()
+    {
+        server_unzoom_window_id(w);
+    }
+
+    if let Some(prompt) = data.prompt.take() {
+        prompt_free(prompt);
+    }
+    if let Some(screen) = &mut data.screen {
+        screen_free(screen);
     }
 }
 
-unsafe fn window_switch_init(
-    wme: NonNull<window_mode_entry>,
-    _item: *mut cmdq_item,
-    fs: *mut cmd_find_state,
-    args: *mut args,
-) -> *mut screen {
-    unsafe {
-        let wp = (*wme.as_ptr()).wp;
-        let (type_, format, command) = window_switch_arguments(args);
-
-        let data = Box::leak(Box::new(window_switch_modedata {
-            screen: zeroed(),
-            zoomed: None,
-            format,
-            command,
-            type_,
-            filter: Vec::new(),
-            prompt: None,
-            prompt_cx: 0,
-            list: window_switch_list::default(),
-        })) as *mut window_switch_modedata;
-        (*wme.as_ptr()).data = data.cast();
-
-        let mut pd = prompt_create_data::new();
-        prompt_set_options(
-            &mut pd,
-            if fs.is_null() {
-                null_mut()
-            } else {
-                (*fs).s_ptr()
-            },
-        );
-        pd.fs = (!fs.is_null()).then(|| *fs);
-        pd.prompt = b"(search) ".to_vec();
-        pd.input = Vec::new();
-        pd.type_ = prompt_type::PROMPT_TYPE_SEARCH;
-        pd.flags = prompt_flags::PROMPT_INCREMENTAL
-            | prompt_flags::PROMPT_NOFORMAT
-            | prompt_flags::PROMPT_ISMODE
-            | prompt_flags::PROMPT_EDITARROWS;
-        pd.handler = Some(RawPromptHandler::wrap(
-            window_switch_prompt_callback,
-            window_switch_prompt_free,
-            data,
-        ));
-        let prompt = prompt_create(&pd);
-        (*data).prompt = Some(prompt);
-        prompt_update(prompt, b"(search) ", b"");
-
-        // The screen is needed before the zoom, which resizes the pane and so the mode.
-        let s = &raw mut (*data).screen;
-        screen_init(
-            s,
-            screen_size_x(&raw const (*wp).base),
-            screen_size_y(&raw const (*wp).base),
-            0,
-        );
-
-        if !args.is_null() && args_has(args, 'Z') {
-            (*data).zoomed = Some(window_switch_zoom(wp));
+fn window_switch_resize(mode: ModeId, sx: u32, sy: u32) {
+    with_data(mode, |data| {
+        if let Some(s) = &mut data.screen {
+            screen_resize(s, sx, sy, false);
         }
-
-        window_switch_build(data);
-        prompt_incremental_start(prompt, None);
-        window_switch_draw_screen(wme);
-
-        s
-    }
-}
-
-unsafe fn window_switch_free(wme: NonNull<window_mode_entry>) {
-    unsafe {
-        let data = (*wme.as_ptr()).data as *mut window_switch_modedata;
-
-        if (*data).zoomed == Some(false) {
-            server_unzoom_window((*(*wme.as_ptr()).wp).window);
-        }
-
-        if let Some(prompt) = (*data).prompt.take() {
-            prompt_free(prompt);
-        }
-        screen_free(&mut (*data).screen);
-
-        // SAFETY: the data was made by Box::leak in window_switch_init and is freed once.
-        drop(Box::from_raw(data));
-    }
-}
-
-unsafe fn window_switch_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32) {
-    unsafe {
-        let data = (*wme.as_ptr()).data as *mut window_switch_modedata;
-
-        screen_resize(&mut (*data).screen, sx, sy, false);
-        window_switch_build(data);
-        let visible = window_switch_visible(data);
-        let current = (*data).list.current;
-        (*data).list.set_current(current, visible);
-        window_switch_draw_screen(wme);
-    }
+    });
+    window_switch_build(mode);
+    with_data(mode, |data| {
+        let visible = data.visible();
+        let current = data.list.current;
+        data.list.set_current(current, visible);
+    });
+    window_switch_draw_screen(mode);
 }
 
 /// Run the command for the selected row. False if there is none, or if its session or window is
 /// gone.
-unsafe fn window_switch_run_command(data: *mut window_switch_modedata, c: *mut client) -> bool {
-    unsafe {
-        let Some(item) = (*data).list.selected() else {
-            return false;
-        };
+fn window_switch_run_command(mode: ModeId, c: Option<ClientId>) -> bool {
+    let Some(((type_, session, winlink), command)) = with_data(mode, |data| {
+        data.list.selected().map(|item| {
+            (
+                (item.type_, item.session, item.winlink),
+                data.command.clone(),
+            )
+        })
+    })
+    .flatten() else {
+        return false;
+    };
 
-        let mut fs = cmd_find_state::default();
-        cmd_find_clear_state(&raw mut fs, cmd_find_flags::empty());
-        let target = match item.type_ {
-            window_switch_type::WINDOW_SWITCH_TYPE_SESSION => {
-                let Some(s) = session_find_by_id(item.session) else {
-                    return false;
-                };
-                cmd_find_from_session(&raw mut fs, s.as_ptr(), cmd_find_flags::empty());
-                format!("={}:", (*s.as_ptr()).name)
-            }
-            window_switch_type::WINDOW_SWITCH_TYPE_WINDOW => {
-                let Some(s) = session_find_by_id(item.session) else {
-                    return false;
-                };
-                let wl = winlink_find_by_index(&raw mut (*s.as_ptr()).windows, item.winlink);
-                if wl.is_null() {
-                    return false;
-                }
-                cmd_find_from_winlink(&raw mut fs, wl, cmd_find_flags::empty());
-                format!("={}:{}.", (*s.as_ptr()).name, (*wl).idx)
-            }
-        };
+    let s = SessionId(session);
+    // A session that is gone (or closed) has no row to run.
+    let Some(name) = with_state(|st| st.sessions.with(s, |s| s.name.to_string())) else {
+        return false;
+    };
+    let (target, fs) = match type_ {
+        window_switch_type::WINDOW_SWITCH_TYPE_SESSION => (
+            format!("={name}:"),
+            cmd_find_state::from_session(s, cmd_find_flags::empty()),
+        ),
+        window_switch_type::WINDOW_SWITCH_TYPE_WINDOW => {
+            let Some(wl) = session_winlink_at(s, winlink) else {
+                return false;
+            };
+            (
+                format!("={name}:{winlink}."),
+                cmd_find_state::from_winlink(wl, cmd_find_flags::empty()),
+            )
+        }
+    };
 
-        mode_tree_run_command(
-            c,
-            &raw mut fs,
-            (*data).command.as_ptr().cast(),
-            Some(&target),
-        );
-        true
-    }
+    mode_tree_run_command_bytes(c, Some(&fs), &command, Some(target.as_bytes()));
+    true
 }
 
-/// The text of the search prompt changed: the filter is the text after the prefix of the
-/// incremental prompt.
-unsafe fn window_switch_prompt_callback(
-    _c: *mut client,
-    data: NonNull<window_switch_modedata>,
-    s: *const u8,
-    key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let data = data.as_ptr();
+/// The prompt of the search: the text that is typed is the filter of the list.
+struct SwitchPrompt {
+    mode: ModeId,
+}
 
+impl PromptHandler for SwitchPrompt {
+    /// The text of the search prompt changed: the filter is the text after the prefix of the
+    /// incremental prompt.
+    fn input(
+        &self,
+        _client: Option<ClientId>,
+        text: Option<&[u8]>,
+        key: prompt_key_result,
+    ) -> prompt_result {
         if key != prompt_key_result::PROMPT_KEY_HANDLED {
             return prompt_result::PROMPT_CONTINUE;
         }
 
-        let filter = if s.is_null() {
-            &[][..]
-        } else {
-            CStr::from_ptr(s.cast())
-                .to_bytes()
-                .get(1..)
-                .unwrap_or_default()
-        };
-        (*data).filter = filter.to_vec();
-        window_switch_build(data);
-        (*data).list.current = 0;
-        (*data).list.offset = 0;
+        let filter = text
+            .map(until_nul)
+            .and_then(|text| text.get(1..))
+            .unwrap_or_default()
+            .to_vec();
+        if with_data(self.mode, |data| data.filter = filter).is_none() {
+            return prompt_result::PROMPT_CLOSE;
+        }
+        window_switch_build(self.mode);
+        with_data(self.mode, |data| {
+            data.list.current = 0;
+            data.list.offset = 0;
+        });
 
         prompt_result::PROMPT_CONTINUE
     }
 }
-
-/// The prompt is freed by the mode, there is nothing to free for it.
-unsafe fn window_switch_prompt_free(_data: NonNull<window_switch_modedata>) {}
 
 /// Is a mouse event at row `y` a click of the first button on the prompt (the last row of a
 /// screen of `sy` rows)? `b` is the button state of the event.
@@ -620,78 +663,73 @@ fn window_switch_is_prompt_click(y: u32, sy: u32, b: u32) -> bool {
 }
 
 /// Draw the mode again.
-unsafe fn window_switch_redraw(wme: NonNull<window_mode_entry>) {
-    unsafe {
-        window_switch_draw_screen(wme);
-        (*(*wme.as_ptr()).wp).flags |= window_pane_flags::PANE_REDRAW;
+fn window_switch_redraw(mode: ModeId) {
+    window_switch_draw_screen(mode);
+    if let Some(pane) = with_data(mode, |data| data.pane) {
+        mode_tree_redraw_pane(pane);
     }
 }
 
 /// A mouse key: a click on the prompt, the wheel or a row.
-unsafe fn window_switch_mouse(
-    wme: NonNull<window_mode_entry>,
-    c: *mut client,
-    key: key_code,
-    m: *mut mouse_event,
-) {
-    unsafe {
-        let wp = (*wme.as_ptr()).wp;
-        let data = (*wme.as_ptr()).data as *mut window_switch_modedata;
-        let (mut x, mut y) = (0, 0);
+fn window_switch_mouse(mode: ModeId, c: Option<ClientId>, key: key_code, m: Option<&mouse_event>) {
+    let Some(m) = m else {
+        return;
+    };
+    let Some((pane, prompt, sx, sy, visible)) = with_data(mode, |data| {
+        (
+            data.pane,
+            data.prompt,
+            data.width(),
+            data.screen.as_ref().map_or(0, |s| s.grid().sy),
+            data.visible(),
+        )
+    }) else {
+        return;
+    };
+    let Some((x, y)) = mouse_at(pane, m, false) else {
+        return;
+    };
 
-        if m.is_null() || cmd_mouse_at(wp, m, &raw mut x, &raw mut y, 0) != 0 {
-            return;
+    if let Some(prompt) = prompt
+        && window_switch_is_prompt_click(y, sy, m.b)
+    {
+        let mut redraw = false;
+        let result = prompt_mouse(prompt, x, 0, sx, &mut redraw);
+        if redraw || result == prompt_key_result::PROMPT_KEY_HANDLED {
+            window_switch_redraw(mode);
         }
-        let s = &raw const (*data).screen;
-        let visible = window_switch_visible(data);
+        return;
+    }
 
-        if let Some(prompt) = (*data).prompt
-            && window_switch_is_prompt_click(y, screen_size_y(s), (*m).b)
-        {
-            let mut redraw = false;
-            let result = prompt_mouse(prompt, x, 0, screen_size_x(s), &mut redraw);
-            if redraw || result == prompt_key_result::PROMPT_KEY_HANDLED {
-                window_switch_redraw(wme);
-            }
-            return;
-        }
-
-        let redraw = if key == KEYC_MOUSEDOWN1_PANE || key == KEYC_DOUBLECLICK1_PANE {
-            window_switch_click(wme, c, key, y)
-        } else {
-            (*data).list.wheel(key, visible)
-        };
-        if redraw {
-            window_switch_redraw(wme);
-        }
+    let redraw = if key == KEYC_MOUSEDOWN1_PANE || key == KEYC_DOUBLECLICK1_PANE {
+        window_switch_click(mode, c, key, y)
+    } else {
+        with_data(mode, |data| data.list.wheel(key, visible)).unwrap_or(false)
+    };
+    if redraw {
+        window_switch_redraw(mode);
     }
 }
 
 /// A click or double click on the screen row `y`: select the row, and a double click also runs
 /// the command. True if the mode has to be drawn again.
-unsafe fn window_switch_click(
-    wme: NonNull<window_mode_entry>,
-    c: *mut client,
-    key: key_code,
-    y: u32,
-) -> bool {
-    unsafe {
-        let wp = (*wme.as_ptr()).wp;
-        let data = (*wme.as_ptr()).data as *mut window_switch_modedata;
-        let visible = window_switch_visible(data);
-
-        let Some(row) = (*data).list.row_at(y, visible) else {
-            return false;
-        };
-        (*data).list.set_current(row, visible);
-        if key != KEYC_DOUBLECLICK1_PANE {
-            return true;
-        }
-        if window_switch_run_command(data, c) {
-            window_pane_reset_mode(wp);
-        }
-        false
+fn window_switch_click(mode: ModeId, c: Option<ClientId>, key: key_code, y: u32) -> bool {
+    let Some(pane) = with_data(mode, |data| {
+        let visible = data.visible();
+        let row = data.list.row_at(y, visible)?;
+        data.list.set_current(row, visible);
+        Some(data.pane)
+    })
+    .flatten() else {
+        return false;
+    };
+    if key != KEYC_DOUBLECLICK1_PANE {
+        return true;
     }
+    if window_switch_run_command(mode, c) {
+        window_pane_reset_mode_id(pane);
+    }
+    false
 }
 
 /// The keys of the movement for the list with the keys of the same use in other modes (C-p, C-k
@@ -718,52 +756,53 @@ fn window_switch_closes(key: key_code) -> bool {
         || key == 'g' as key_code | KEYC_CTRL
 }
 
-unsafe fn window_switch_key(
-    wme: NonNull<window_mode_entry>,
-    c: *mut client,
-    _s: *mut session,
-    _wl: *mut winlink,
+fn window_switch_key(
+    mode: ModeId,
+    c: Option<ClientId>,
+    _s: Option<SessionId>,
+    _wl: Option<WinlinkId>,
     key: key_code,
-    m: *mut mouse_event,
+    m: Option<&mouse_event>,
 ) {
-    unsafe {
-        let wp = (*wme.as_ptr()).wp;
-        let data = (*wme.as_ptr()).data as *mut window_switch_modedata;
+    let Some((pane, prompt)) = with_data(mode, |data| (data.pane, data.prompt)) else {
+        return;
+    };
 
-        if KEYC_IS_MOUSE(key) {
-            window_switch_mouse(wme, c, key, m);
-            return;
-        }
-
-        let key = window_switch_alias(key);
-        if key == '\r' as key_code {
-            if window_switch_run_command(data, c) {
-                window_pane_reset_mode(wp);
-            }
-            return;
-        }
-        if window_switch_closes(key) {
-            window_pane_reset_mode(wp);
-            return;
-        }
-
-        if let Some(prompt) = (*data).prompt {
-            let mut redraw = false;
-            let result = prompt_key(prompt, prompt_client(c), key, &mut redraw);
-            if redraw {
-                window_switch_redraw(wme);
-            }
-            if result == prompt_key_result::PROMPT_KEY_HANDLED
-                || result == prompt_key_result::PROMPT_KEY_NOT_HANDLED
-            {
-                return;
-            }
-        }
-
-        let visible = window_switch_visible(data);
-        (*data).list.key(key, visible);
-        window_switch_redraw(wme);
+    if KEYC_IS_MOUSE(key) {
+        window_switch_mouse(mode, c, key, m);
+        return;
     }
+
+    let key = window_switch_alias(key);
+    if key == '\r' as key_code {
+        if window_switch_run_command(mode, c) {
+            window_pane_reset_mode_id(pane);
+        }
+        return;
+    }
+    if window_switch_closes(key) {
+        window_pane_reset_mode_id(pane);
+        return;
+    }
+
+    if let Some(prompt) = prompt {
+        let mut redraw = false;
+        let result = prompt_key(prompt, c, key, &mut redraw);
+        if redraw {
+            window_switch_redraw(mode);
+        }
+        if result == prompt_key_result::PROMPT_KEY_HANDLED
+            || result == prompt_key_result::PROMPT_KEY_NOT_HANDLED
+        {
+            return;
+        }
+    }
+
+    with_data(mode, |data| {
+        let visible = data.visible();
+        data.list.key(key, visible);
+    });
+    window_switch_redraw(mode);
 }
 
 #[cfg(test)]
