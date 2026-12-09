@@ -138,6 +138,74 @@ struct CustomizeItem {
     /// The key table and the key of a key binding.
     table: Option<Vec<u8>>,
     key: key_code,
+    /// The environment and the flags of a variable.
+    environ: Option<EnvOwner>,
+    environ_flags: environ_flags,
+}
+
+impl CustomizeItem {
+    /// An item of a kind and a scope. The build sets the other fields that its kind has.
+    fn new(
+        type_: window_customize_item_type,
+        scope: window_customize_scope,
+        name: Vec<u8>,
+    ) -> Self {
+        Self {
+            type_,
+            option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
+            scope,
+            owner: None,
+            name,
+            array_key: None,
+            table: None,
+            key: 0,
+            environ: None,
+            environ_flags: environ_flags::empty(),
+        }
+    }
+}
+
+/// The owner of an environment: the global one, or the one of a session.
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum EnvOwner {
+    Global,
+    Session(SessionId),
+}
+
+/// The pointer of an environment (adapter: the items of the mode still hold pointers), or null if
+/// the environment is gone.
+fn window_customize_environ_ptr(owner: EnvOwner) -> *mut Environ {
+    match owner {
+        EnvOwner::Global => with_global_environ(std::ptr::from_mut),
+        EnvOwner::Session(s) => with_session_environ(s, std::ptr::from_mut),
+    }
+    .unwrap_or(null_mut())
+}
+
+/// A variable of an environment, copied out of it.
+struct EnvRow {
+    name: Vec<u8>,
+    /// None for a variable that is removed.
+    value: Option<Vec<u8>>,
+    flags: environ_flags,
+}
+
+/// The variables of an environment in order (none if it is gone).
+fn window_customize_env_rows(owner: EnvOwner) -> Vec<EnvRow> {
+    let rows = |env: &mut Environ| {
+        env.iter()
+            .map(|entry| EnvRow {
+                name: entry.name().to_vec(),
+                value: entry.value().map(<[u8]>::to_vec),
+                flags: entry.flags,
+            })
+            .collect()
+    };
+    match owner {
+        EnvOwner::Global => with_global_environ(rows),
+        EnvOwner::Session(s) => with_session_environ(s, rows),
+    }
+    .unwrap_or_default()
 }
 
 #[repr(C)]
@@ -410,6 +478,10 @@ unsafe fn window_customize_store_item(
             (*raw).table = xstrdup_bytes(table).as_ptr();
         }
         (*raw).key = item.key;
+        if let Some(owner) = item.environ {
+            (*raw).environ = window_customize_environ_ptr(owner);
+            (*raw).environ_flags = item.environ_flags;
+        }
         if let Some(key) = &item.array_key {
             (*raw).array_key = xstrdup_bytes(key.as_bytes()).as_ptr();
         }
@@ -670,18 +742,18 @@ fn window_customize_build_array(
         ft.add("option_value", _b(&array.value));
 
         let data = build.store(&CustomizeItem {
-            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
             option_type: if is_hook {
                 window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS
             } else {
                 window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS
             },
-            scope: row.scope,
             owner: Some(row.owner),
-            name: row.name.as_bytes().to_vec(),
             array_key: Some(array.key.clone()),
-            table: None,
-            key: 0,
+            ..CustomizeItem::new(
+                window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
+                row.scope,
+                row.name.as_bytes().to_vec(),
+            )
         });
 
         let text = ft.expand(&build.format);
@@ -764,14 +836,13 @@ fn window_customize_build_option(
         return 0;
     }
     let data = build.store(&CustomizeItem {
-        type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
         option_type: type_,
-        scope: row.scope,
         owner: Some(row.owner),
-        name: name.as_bytes().to_vec(),
-        array_key: None,
-        table: None,
-        key: 0,
+        ..CustomizeItem::new(
+            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION,
+            row.scope,
+            name.as_bytes().to_vec(),
+        )
     });
 
     let text = (!array).then(|| ft.expand(&build.format));
@@ -841,8 +912,9 @@ fn window_customize_text(bytes: &[u8]) -> String {
 
 /// The tag of a key table (`key` is none) or of a key binding and of its parts (numbered 1 to 3).
 fn window_customize_key_tag(table: &[u8], key: Option<key_code>, part: u8) -> u64 {
+    let bound = [key.is_some().into(), part];
     let key = key.unwrap_or_default().to_le_bytes();
-    window_customize_hash_tag(&[b"key", table, &key, &[part]])
+    window_customize_hash_tag(&[b"key", table, &key, &bound])
 }
 
 /// Add a line that the tree shows as part of its parent (a part of a key binding).
@@ -916,14 +988,13 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
         }
 
         let data = build.store(&CustomizeItem {
-            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY,
-            option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
-            scope: window_customize_scope::WINDOW_CUSTOMIZE_KEY,
-            owner: None,
-            name: key_name,
-            array_key: None,
             table: Some(table_name.clone()),
             key: row.key,
+            ..CustomizeItem::new(
+                window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY,
+                window_customize_scope::WINDOW_CUSTOMIZE_KEY,
+                key_name,
+            )
         });
 
         let name = window_customize_text(&ft.expand(&build.format));
@@ -964,91 +1035,92 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
     }
 }
 
-unsafe fn window_customize_build_environment(
-    data: *mut window_customize_modedata,
+/// The tag of a variable of an environment.
+fn window_customize_env_tag(owner: EnvOwner, name: &[u8]) -> u64 {
+    let owner: Vec<u8> = match owner {
+        EnvOwner::Global => vec![0],
+        EnvOwner::Session(s) => [&[1][..], &s.0.to_le_bytes()].concat(),
+    };
+    window_customize_hash_tag(&[b"environment", &owner, name])
+}
+
+/// Add the variables of an environment. The variables are shown only if the mode shows the
+/// defaults.
+fn window_customize_build_environment(
+    build: &Build,
+    ft: &mut FormatTree,
     title: &str,
     tag: u64,
     scope: window_customize_scope,
-    env: *mut Environ,
-    ft: *mut format_tree,
-    filter: *const u8,
-    fs: *mut cmd_find_state,
+    owner: EnvOwner,
+    filter: Option<&[u8]>,
 ) {
-    unsafe {
-        if (*data).hide_default {
-            return;
+    if build.hide_default {
+        return;
+    }
+
+    let top = mode_tree_add_id(
+        build.mode,
+        None,
+        ItemData::from_ptr(null_mut()),
+        tag,
+        title,
+        None,
+        Some(false),
+    );
+    if let Some(top) = top {
+        mode_tree_no_tag_id(build.mode, top);
+    }
+
+    let global = scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT;
+    ft.add("is_option", 0);
+    ft.add("is_key", 0);
+    ft.add("is_environment", 1);
+    ft.add("environment_is_global", global as i32);
+    ft.add(
+        "environment_scope",
+        window_customize_scope_text_of(scope, &build.fs),
+    );
+
+    for row in window_customize_env_rows(owner) {
+        ft.add("environment_name", _b(&row.name));
+        ft.add(
+            "environment_hidden",
+            row.flags.intersects(ENVIRON_HIDDEN) as i32,
+        );
+        ft.add("environment_removed", row.value.is_none() as i32);
+        ft.add("environment_value", _b(row.value.as_deref().unwrap_or(b"")));
+
+        if let Some(filter) = filter
+            && !format_true_bytes(&ft.expand(filter))
+        {
+            continue;
         }
 
-        let top = mode_tree_add(
-            (*data).data,
-            None,
-            null_mut(),
-            tag,
-            title,
-            null_mut(),
+        let data = build.store(&CustomizeItem {
+            environ: Some(owner),
+            environ_flags: row.flags,
+            ..CustomizeItem::new(
+                window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT,
+                scope,
+                row.name.clone(),
+            )
+        });
+
+        let (name, text) = if row.value.is_none() {
+            (format!("-{}", _b(&row.name)), None)
+        } else {
+            (_b(&row.name).to_string(), Some(ft.expand(&build.format)))
+        };
+        mode_tree_add_id(
+            build.mode,
+            top,
+            data,
+            window_customize_env_tag(owner, &row.name),
+            &name,
+            text.as_deref(),
             Some(false),
         );
-        mode_tree_no_tag((*data).data, top);
-
-        let global = scope == window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT;
-        format_add!(ft, "is_option", "0");
-        format_add!(ft, "is_key", "0");
-        format_add!(ft, "is_environment", "1");
-        format_add!(ft, "environment_is_global", "{}", global as i32);
-
-        let text = window_customize_scope_text(scope, fs);
-        format_add!(ft, "environment_scope", "{}", _s(text));
-        free_(text);
-
-        // The filter and the mode tree do not change the environment, so the borrow can last the
-        // whole loop.
-        for envent in (*env).iter() {
-            let envname = envent.name_ptr();
-            let envvalue: *const u8 = envent.value_ptr();
-            format_add!(ft, "environment_name", "{}", _s(envname));
-            format_add!(
-                ft,
-                "environment_hidden",
-                "{}",
-                envent.flags.intersects(ENVIRON_HIDDEN) as i32
-            );
-            format_add!(ft, "environment_removed", "{}", envvalue.is_null() as i32);
-            let value = if envvalue.is_null() { c!("") } else { envvalue };
-            format_add!(ft, "environment_value", "{}", _s(value));
-
-            if !filter.is_null() {
-                let expanded = format_expand(ft, filter);
-                if !format_true(expanded) {
-                    free_(expanded);
-                    continue;
-                }
-                free_(expanded);
-            }
-
-            let item = window_customize_add_item(data);
-            (*item).type_ = window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT;
-            (*item).scope = scope;
-            (*item).environ = env;
-            (*item).environ_flags = envent.flags;
-            (*item).name = xstrdup(envname).as_ptr();
-
-            let (name, text) = if envvalue.is_null() {
-                (format!("-{}", _s(envname)), null_mut())
-            } else {
-                (_s(envname).to_string(), format_expand(ft, (*data).format))
-            };
-            let item_tag = (2u64 << 62) | (std::ptr::from_ref(envent).addr() as u64);
-            mode_tree_add(
-                (*data).data,
-                Some(top),
-                item.cast(),
-                item_tag,
-                &name,
-                text,
-                Some(false),
-            );
-            free_(text);
-        }
     }
 }
 
@@ -1157,25 +1229,25 @@ unsafe fn window_customize_build(
         }
 
         window_customize_build_environment(
-            data,
+            &build,
+            &mut ft,
             "Global Environment",
             (3u64 << 62) | (2u64 << 8) | 1,
-            window_customize_scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
-            GLOBAL_ENVIRON,
-            ft.as_ptr(),
-            filter,
-            &raw mut fs,
+            scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
+            EnvOwner::Global,
+            filter_bytes,
         );
-        window_customize_build_environment(
-            data,
-            "Session Environment",
-            (3u64 << 62) | (2u64 << 8) | 3,
-            window_customize_scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT,
-            (*fs.s_ptr()).environ,
-            ft.as_ptr(),
-            filter,
-            &raw mut fs,
-        );
+        if let Some(s) = fs.s {
+            window_customize_build_environment(
+                &build,
+                &mut ft,
+                "Session Environment",
+                (3u64 << 62) | (2u64 << 8) | 3,
+                scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT,
+                EnvOwner::Session(s),
+                filter_bytes,
+            );
+        }
 
         drop(ft);
 
@@ -3717,6 +3789,30 @@ pub unsafe fn window_customize_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tag_of_a_key_or_a_variable_follows_its_place_and_name() {
+        let key = |table: &[u8], key, part| window_customize_key_tag(table, key, part);
+        assert_eq!(key(b"t", Some(97), 1), key(b"t", Some(97), 1));
+        assert_ne!(key(b"t", Some(97), 1), key(b"t", Some(97), 2));
+        assert_ne!(key(b"t", Some(97), 0), key(b"t", Some(98), 0));
+        assert_ne!(key(b"t", Some(97), 0), key(b"u", Some(97), 0));
+        assert_ne!(
+            key(b"t", None, 0),
+            key(b"t", Some(0), 0),
+            "a key 0 is a key"
+        );
+
+        let env = window_customize_env_tag;
+        let session = EnvOwner::Session(SessionId(1));
+        assert_eq!(env(session, b"A"), env(session, b"A"));
+        assert_ne!(env(session, b"A"), env(session, b"B"));
+        assert_ne!(env(session, b"A"), env(EnvOwner::Global, b"A"));
+        assert_ne!(
+            env(session, b"A"),
+            env(EnvOwner::Session(SessionId(2)), b"A")
+        );
+    }
 
     #[test]
     fn a_tag_follows_what_an_item_is() {

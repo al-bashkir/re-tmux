@@ -45,11 +45,6 @@ impl EnvironEntry {
         &self.name
     }
 
-    /// The name as a C string (adapter for code that reads C strings).
-    pub fn name_ptr(&self) -> *const u8 {
-        self.name.as_ptr().cast()
-    }
-
     /// The value as a C string, null for a removed variable (adapter for code that reads C
     /// strings).
     pub fn value_ptr(&self) -> *const u8 {

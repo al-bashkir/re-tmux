@@ -362,7 +362,7 @@ pub fn mode_tree_redraw_pane(pane: PaneId) {
 /// function that a mode does not need keeps its default. Each one gets the ID of the mode and
 /// finds the data of the mode in a short scope; the tree calls none of them inside a scope.
 pub trait ModeTreeOps {
-    /// Add the items of the tree (with `mode_tree_add`). `tag` is the tag of the item that stays
+    /// Add the items of the tree (with `mode_tree_add_id`). `tag` is the tag of the item that stays
     /// current if it is still there; the mode can change it.
     fn build(&self, mode: ModeId, crit: &mut sort_criteria, tag: &mut u64, filter: Option<&[u8]>);
 
@@ -1449,33 +1449,9 @@ pub unsafe fn mode_tree_view_name(mtd: *mut mode_tree_data, name: &'static str) 
     }
 }
 
-/// Add an item at the end of the children of `parent` (or of the roots). The item keeps the
-/// expanded state and the tag mark that the item with the same tag had before the build.
-pub unsafe fn mode_tree_add(
-    mtd: *mut mode_tree_data,
-    parent: Option<mode_tree_item_id>,
-    itemdata: *mut c_void,
-    tag: u64,
-    name: &str,
-    text: *const u8,
-    expanded: Option<bool>,
-) -> mode_tree_item_id {
-    // SAFETY: the caller gives a valid tree, and `text` is null or a C string.
-    unsafe {
-        let text = (!text.is_null()).then(|| CStr::from_ptr(text.cast()).to_owned());
-        mode_tree_add_data(
-            mtd,
-            parent,
-            ItemData::from_ptr(itemdata),
-            tag,
-            name,
-            text,
-            expanded,
-        )
-    }
-}
-
-/// Add an item with data and text that are already made (`mode_tree_add` and `mode_tree_add_id`).
+/// Add an item at the end of the children of `parent` (or of the roots), with data and text that
+/// are already made. The item keeps the expanded state and the tag mark that the item with the same
+/// tag had before the build.
 ///
 /// # Safety
 /// `mtd` is a valid tree.
@@ -2881,7 +2857,7 @@ pub fn mode_tree_free_id(mode: ModeId) {
 }
 
 /// Add an item at the end of the children of `parent` (or of the roots) of the tree of a mode (see
-/// `mode_tree_add`). The result is none if the tree is gone.
+/// `mode_tree_add_data`). The result is none if the tree is gone.
 pub fn mode_tree_add_id(
     mode: ModeId,
     parent: Option<mode_tree_item_id>,
