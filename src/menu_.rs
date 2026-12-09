@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use crate::format_ptr::{DrawCtx, ScreenDraw};
 use crate::options_::*;
 use crate::*;
 
@@ -55,6 +56,31 @@ pub struct menu_data {
     pub data: *mut c_void,
 }
 
+/// The text as a `String` of the menu had it: the text, or a marker if it is not UTF-8. The menu
+/// kept a `String` of each name before it kept bytes, and this is what the `Display` of bytes
+/// gives.
+fn as_utf8_text(bytes: &[u8]) -> &[u8] {
+    let bytes = until_nul(bytes);
+    if std::str::from_utf8(bytes).is_ok() {
+        bytes
+    } else {
+        b"%s-invalid-utf8"
+    }
+}
+
+/// An item for `menu_add_item`: the name and the command are templates that the menu expands.
+pub struct MenuItem<'a> {
+    pub name: &'a [u8],
+    pub key: key_code,
+    pub command: Option<&'a [u8]>,
+}
+
+/// Add the items of a list to a menu (adapter for the modes that hold pointers and static
+/// lists). `qitem` and `fs` are null or valid, and `c` is a client in the table.
+///
+/// # Safety
+/// `menu` is a valid menu that nothing else uses, `qitem` is null or an item in the table, `c` is
+/// a client in the table, and `fs` is null or a valid state.
 pub unsafe fn menu_add_items(
     menu: *mut menu,
     items: &[menu_item],
@@ -62,142 +88,125 @@ pub unsafe fn menu_add_items(
     c: *mut client,
     fs: *mut cmd_find_state,
 ) {
+    // SAFETY: as the caller says.
+    let (menu, qitem, c, fs) = unsafe {
+        (
+            &mut *menu,
+            (!qitem.is_null()).then(|| cmdq_item_id_of(qitem)),
+            client_id_of(c),
+            fs.as_ref(),
+        )
+    };
     for loop_ in items {
-        unsafe {
-            menu_add_item(menu, Some(loop_), qitem, c, fs);
-        }
+        // SAFETY: the command of a static item is null or a C string.
+        let command = unsafe { cstr_bytes(loop_.command.as_ptr()) };
+        let item = MenuItem {
+            name: loop_.name.as_bytes(),
+            key: loop_.key,
+            command,
+        };
+        menu_add_item(menu, Some(item), qitem, c, fs);
     }
 }
 
-pub unsafe fn menu_add_item(
-    menu: *mut menu,
-    item: Option<&menu_item>,
-    qitem: *mut cmdq_item,
-    c: *mut client,
-    fs: *mut cmd_find_state,
+/// Add an item to a menu (`None` is a line). A line is not added at the start of the menu, nor
+/// after another line, and an item that expands to nothing is not added.
+pub fn menu_add_item(
+    menu: &mut menu,
+    item: Option<MenuItem<'_>>,
+    qitem: Option<CmdqItemId>,
+    c: ClientId,
+    fs: Option<&cmd_find_state>,
 ) {
-    unsafe {
-        let line = item.is_none() || item.as_ref().unwrap().name.is_empty();
-        if line && (*menu).items.is_empty() {
+    let Some(item) = item.filter(|item| !item.name.is_empty()) else {
+        // A line.
+        if menu.items.last().is_none_or(|last| last.name.is_empty()) {
             return;
         }
-        if line
-            && (*menu)
-                .items
-                .last()
-                .is_some_and(|last| last.name.is_empty())
-        {
-            return;
+        menu.items.push(MenuEntry::default());
+        return;
+    };
+
+    let (s, wl, wp) = fs.map_or((None, None, None), |fs| (fs.s, fs.wl, fs.wp));
+    let expanded = FormatTree::single(qitem, item.name, Some(c), s, wl, wp);
+    let expanded = until_nul(&expanded);
+    if expanded.is_empty() {
+        return;
+    }
+    let mut max_width = client_fields::with_client(c, |c| c.tty.sx)
+        .unwrap_or(0)
+        .wrapping_sub(4);
+
+    let mut key: Option<Vec<u8>> = None;
+    let slen = expanded.len();
+    if expanded[0] != b'-' && item.key != KEYC_UNKNOWN && item.key != KEYC_NONE {
+        let name = key_string_lookup_key(item.key, 0);
+        let keylen: usize = name.len() + 3;
+        key = Some(name);
+
+        if keylen <= max_width as usize / 4 {
+            max_width -= keylen as u32;
+        } else if keylen >= max_width as usize || slen >= max_width as usize - keylen {
+            key = None;
         }
+    }
 
-        (*menu).items.push(menu_item::default());
+    let suffix: &[u8] = if slen > max_width as usize {
+        max_width = max_width.wrapping_sub(1);
+        b">"
+    } else {
+        b""
+    };
+    let trimmed = format_trim_right(expanded, max_width);
+    let mut name = as_utf8_text(&trimmed).to_vec();
+    name.extend_from_slice(suffix);
+    if let Some(key) = &key {
+        name.extend_from_slice(b"#[default] #[align=right](");
+        name.extend_from_slice(as_utf8_text(key));
+        name.push(b')');
+    }
 
-        if line {
-            return;
-        }
+    let command = item
+        .command
+        .map(|command| FormatTree::single(qitem, command, Some(c), s, wl, wp));
 
-        let s0 = if !fs.is_null() {
-            format_single_from_state(qitem, &item.as_ref().unwrap().name, c, fs)
-        } else {
-            format_single(
-                qitem,
-                &item.as_ref().unwrap().name,
-                c,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-
-        if *s0 == b'\0' {
-            free_(s0);
-            (*menu).items.pop();
-            return;
-        }
-        let mut max_width = (*c).tty.sx.wrapping_sub(4);
-
-        let mut key: Option<Vec<u8>> = None;
-        let slen: usize = strlen(s0);
-        if *s0 != b'-'
-            && item.as_ref().unwrap().key != KEYC_UNKNOWN
-            && item.as_ref().unwrap().key != KEYC_NONE
-        {
-            let name = key_string_lookup_key(item.as_ref().unwrap().key, 0);
-            let keylen: usize = name.len() + 3;
-            key = Some(name);
-
-            if keylen <= max_width as usize / 4 {
-                max_width -= keylen as u32;
-            } else if keylen >= max_width as usize || slen >= max_width as usize - keylen {
-                key = None;
-            }
-        }
-
-        let suffix = if slen > max_width as usize {
-            max_width = max_width.wrapping_sub(1);
-            c!(">")
-        } else {
-            c!("")
-        };
-        let trimmed = format_trim_right(CStr::from_ptr(s0.cast()).to_bytes(), max_width);
-        let name: String = if let Some(key) = &key {
-            format!(
-                "{}{}#[default] #[align=right]({})",
-                _b(&trimmed),
-                _s(suffix),
-                _b(key),
-            )
-        } else {
-            format!("{}{}", _b(&trimmed), _s(suffix))
-        };
-
-        let new_item = (*menu).items.last_mut().unwrap();
-
-        new_item.name = Cow::Owned(name);
-        free_(s0);
-
-        let cmd: *const u8 = item.as_ref().unwrap().command.as_ptr();
-        let s1: *mut u8 = if !cmd.is_null() {
-            let (s, wl, wp) = if fs.is_null() {
-                (null_mut(), null_mut(), null_mut())
-            } else {
-                ((*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr())
-            };
-            format_single_cstr(qitem, cmd, c, s, wl, wp)
-        } else {
-            null_mut()
-        };
-        new_item.command = SyncCharPtr::from_ptr(s1);
-        new_item.key = item.as_ref().unwrap().key;
-
-        let mut width = format_width(new_item.name.as_bytes());
-        if new_item.name.starts_with('-') {
-            width -= 1;
-        }
-        if width > (*menu).width {
-            (*menu).width = width;
-        }
+    let mut width = format_width(&name);
+    if name.starts_with(b"-") {
+        width -= 1;
+    }
+    menu.items.push(MenuEntry {
+        name,
+        key: item.key,
+        command,
+    });
+    if width > menu.width {
+        menu.width = width;
     }
 }
 
+/// Make a menu with a title (adapter for the modes that hold pointers and a `String`).
 pub fn menu_create(title: &str) -> Box<menu> {
-    Box::new(menu {
-        title: title.to_string(),
-        items: Vec::new(),
-        width: format_width(title.as_bytes()),
-    })
+    Box::new(menu_new(title.as_bytes()))
 }
 
-pub unsafe fn menu_free(menu: *mut menu) {
-    unsafe {
-        for item in (*menu).items.drain(..) {
-            drop(item.name);
-            free_(item.command.as_ptr().cast_mut());
-        }
-        (*menu).items = Vec::new();
-        (*menu).title = String::new();
-        free_(menu);
+/// Make a menu with a title.
+pub fn menu_new(title: &[u8]) -> menu {
+    menu {
+        title: title.to_vec(),
+        items: Vec::new(),
+        width: format_width(title),
     }
+}
+
+/// Free a menu that `menu_create` made, and that no window shows (adapter for the modes that
+/// hold pointers).
+///
+/// # Safety
+/// `menu` is the pointer of a `Box<menu>` that `Box::leak` or `Box::into_raw` gave, and nothing
+/// uses it after the call.
+pub unsafe fn menu_free(menu: *mut menu) {
+    // SAFETY: as the caller says.
+    drop(unsafe { Box::from_raw(menu) });
 }
 
 /// Evaluate the styles of the menu again, so they follow the options.
@@ -242,39 +251,91 @@ unsafe fn menu_reapply_styles(md: *mut menu_data) {
 
 /// Redraw the screen of the menu; the scene of the window draws it on the clients.
 pub unsafe fn menu_update(md: *mut menu_data) {
+    // SAFETY: the caller gives a valid menu data that nothing else uses during the call. Its
+    // menu is valid, and its screen is made with a grid.
     unsafe {
-        let s = &raw mut (*md).s;
-        let menu = (*md).menu;
-        let mut ctx = MaybeUninit::<screen_write_ctx>::uninit();
-        let ctx = ctx.as_mut_ptr();
-
         menu_reapply_styles(md);
 
-        screen_write_start(ctx, s);
-        screen_write_clearscreen(ctx, 8);
+        let menu = &*(*md).menu;
+        let data = &mut *md;
+        let mut draw = ScreenDraw::start(&mut data.s);
+        let out = draw.draw();
+        out.clearscreen(8);
 
-        if (*md).border_lines != box_lines::BOX_LINES_NONE {
-            screen_write_box(
-                ctx,
-                (*menu).width + 4,
-                (*menu).items.len() as u32 + 2,
-                (*md).border_lines,
-                &raw mut (*md).border_style_gc,
-                Some(&(*menu).title),
+        if data.border_lines != box_lines::BOX_LINES_NONE {
+            out.box_(
+                menu.width + 4,
+                menu.items.len() as u32 + 2,
+                data.border_lines,
+                Some(&data.border_style_gc),
+                Some(&menu.title),
             );
         }
 
-        screen_write_menu(
-            ctx,
+        menu_draw(
+            out,
             menu,
-            (*md).choice,
-            (*md).border_lines,
-            &raw mut (*md).style_gc,
-            &raw mut (*md).border_style_gc,
-            &raw mut (*md).selected_style_gc,
+            data.choice,
+            data.border_lines,
+            &data.style_gc,
+            &data.border_style_gc,
+            &data.selected_style_gc,
         );
-        screen_write_stop(ctx);
     }
+}
+
+/// Draw a menu: its box and its items, from the cursor of the screen. The chosen item has its own
+/// cell, and a dim item is never chosen.
+fn menu_draw(
+    out: &mut DrawCtx,
+    menu: &menu,
+    choice: i32,
+    lines: box_lines,
+    menu_gc: &grid_cell,
+    border_gc: &grid_cell,
+    choice_gc: &grid_cell,
+) {
+    let mut default_gc = *menu_gc;
+    let width = menu.width;
+    let (cx, cy) = out.cursor();
+
+    out.box_(
+        menu.width + 4,
+        menu.items.len() as u32 + 2,
+        lines,
+        Some(border_gc),
+        Some(&menu.title),
+    );
+
+    for (i, item) in menu.items.iter().enumerate() {
+        let name: &[u8] = &item.name;
+        let y = (cy + 1 + i as u32) as i32;
+        if name.is_empty() {
+            out.cursormove(cx as i32, y);
+            out.hline(width + 4, 1, 1, lines, Some(border_gc));
+            continue;
+        }
+
+        let chosen = choice >= 0 && i as u32 == choice as u32 && !name.starts_with(b"-");
+        let gc = if chosen { choice_gc } else { &default_gc };
+
+        out.cursormove(cx as i32 + 1, y);
+        for _ in 0..(width + 2) {
+            out.putc(gc, b' ');
+        }
+
+        out.cursormove(cx as i32 + 2, y);
+        if let Some(stripped) = name.strip_prefix(b"-") {
+            default_gc.attr |= grid_attr::GRID_ATTR_DIM;
+            format_draw_to(out, &default_gc, width, stripped, None, false);
+            default_gc.attr &= !grid_attr::GRID_ATTR_DIM;
+            continue;
+        }
+
+        format_draw_to(out, gc, width, name, None, false);
+    }
+
+    out.cursormove(cx as i32, cy as i32);
 }
 
 unsafe fn menu_free_data(md: *mut menu_data) {
@@ -385,7 +446,7 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
             }
             for i in 0..count {
                 let name = &(&mut (*menu).items)[i].name;
-                if name.is_empty() || name.starts_with('-') {
+                if name.is_empty() || name.starts_with(b"-") {
                     continue;
                 }
                 let key = (*event).key & !KEYC_MASK_FLAGS;
@@ -433,7 +494,7 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                                 (*md).choice -= 1;
                             }
                             let name = &(&(*menu).items)[(*md).choice as usize].name;
-                            if !((name.is_empty() || name.starts_with('-')) && (*md).choice != old)
+                            if !((name.is_empty() || name.starts_with(b"-")) && (*md).choice != old)
                             {
                                 break;
                             }
@@ -466,7 +527,7 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                                 (*md).choice += 1;
                             }
                             let name = &(&(*menu).items)[(*md).choice as usize].name;
-                            if !((name.is_empty() || name.starts_with('-')) && (*md).choice != old)
+                            if !((name.is_empty() || name.starts_with(b"-")) && (*md).choice != old)
                             {
                                 break;
                             }
@@ -482,7 +543,8 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                             while i > 0 {
                                 (*md).choice -= 1;
                                 let name = &(&(*menu).items)[(*md).choice as usize].name;
-                                if (*md).choice != 0 && (!name.is_empty() && !name.starts_with('-'))
+                                if (*md).choice != 0
+                                    && (!name.is_empty() && !name.starts_with(b"-"))
                                 {
                                     i -= 1;
                                 } else if (*md).choice == 0 {
@@ -493,7 +555,7 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                         server_redraw_window_menu((*md).w);
                     }
                     NPAGE => {
-                        let mut name: &str;
+                        let mut name: &[u8];
                         if (*md).choice > count as i32 - 6 {
                             (*md).choice = count as i32 - 1;
                             name = &(&mut (*menu).items)[(*md).choice as usize].name;
@@ -503,7 +565,7 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                                 (*md).choice += 1;
                                 name = &(&mut (*menu).items)[(*md).choice as usize].name;
                                 if (*md).choice != count as i32 - 1
-                                    && (!name.is_empty() && !name.starts_with('-'))
+                                    && (!name.is_empty() && !name.starts_with(b"-"))
                                 {
                                     i -= 1;
                                 } else if (*md).choice == count as i32 - 1 {
@@ -514,7 +576,7 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                                 }
                             }
                         }
-                        while (name.is_empty() || name.starts_with('-')) && (*md).choice != 0 {
+                        while (name.is_empty() || name.starts_with(b"-")) && (*md).choice != 0 {
                             (*md).choice -= 1;
                             name = &(&(*menu).items)[(*md).choice as usize].name;
                         }
@@ -523,7 +585,7 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                     G | HOME => {
                         (*md).choice = 0;
                         let mut name = &(&(*menu).items)[(*md).choice as usize].name;
-                        while (name.is_empty() || name.starts_with('-'))
+                        while (name.is_empty() || name.starts_with(b"-"))
                             && (*md).choice != count as i32 - 1
                         {
                             (*md).choice += 1;
@@ -534,7 +596,7 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
                     G_UPPER | END => {
                         (*md).choice = count as i32 - 1;
                         let mut name = &(&mut (*menu).items)[(*md).choice as usize].name;
-                        while (name.is_empty() || name.starts_with('-')) && (*md).choice != 0 {
+                        while (name.is_empty() || name.starts_with(b"-")) && (*md).choice != 0 {
                             (*md).choice -= 1;
                             name = &(&mut (*menu).items)[(*md).choice as usize].name;
                         }
@@ -553,7 +615,7 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
             return 1;
         }
         let item = &mut (&mut (*menu).items)[(*md).choice as usize];
-        if item.name.is_empty() || item.name.starts_with('-') {
+        if item.name.is_empty() || item.name.starts_with(b"-") {
             if (*md).flags.intersects(MENU_STAYOPEN) {
                 return 0;
             }
@@ -578,8 +640,9 @@ pub unsafe fn menu_key(c: *mut client, md: *mut menu_data, mut event: *mut key_e
         }
         let state = cmdq_new_state(&raw mut (*md).fs, event, cmdq_state_flags::empty());
 
-        // SAFETY: the command of a chosen item is a NUL-terminated C string (see menu_add_item).
-        let cmd = CStr::from_ptr(item.command.as_ptr().cast()).to_bytes();
+        // An item of display-menu has a command. An item that has none and no callback ends the
+        // server in tmux 3.8 (a null command); here it is an empty command.
+        let cmd = item.command.as_deref().unwrap_or_default();
         let status = cmd_parse_and_append_bytes(cmd, None, c, state, &raw mut error);
         if status == cmd_parse_status::CMD_PARSE_ERROR {
             cmdq_append(c, cmdq_get_error(error).as_ptr());
@@ -668,7 +731,7 @@ pub unsafe fn menu_display(
 ) -> i32 {
     unsafe {
         let mut choice;
-        let mut name: &str;
+        let mut name: &[u8];
 
         let w = if fs.is_null() {
             (*(*(*c).session).curw).window
@@ -752,7 +815,7 @@ pub unsafe fn menu_display(
                 choice = starting_choice + 1;
                 loop {
                     name = &(&(*menu).items)[choice as usize - 1].name;
-                    if !name.is_empty() && !name.starts_with('-') {
+                    if !name.is_empty() && !name.starts_with(b"-") {
                         (*md).choice = choice - 1;
                         break;
                     }
@@ -768,7 +831,7 @@ pub unsafe fn menu_display(
                 choice = starting_choice;
                 loop {
                     name = &(&(*menu).items)[choice as usize].name;
-                    if !name.is_empty() && !name.starts_with('-') {
+                    if !name.is_empty() && !name.starts_with(b"-") {
                         (*md).choice = choice;
                         break;
                     }

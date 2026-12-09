@@ -688,18 +688,6 @@ pub unsafe fn format_single_cstr(
     }
 }
 
-/// Expand a single string using state.
-pub unsafe fn format_single_from_state(
-    item: *mut cmdq_item,
-    fmt: &str,
-    c: *mut client,
-    fs: *mut cmd_find_state,
-) -> *mut u8 {
-    // SAFETY: as the caller says: `fs` is a valid state, and the other pointers are null or those
-    // of live objects.
-    unsafe { format_single(item, fmt, c, (*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr()) }
-}
-
 /// Expand a single string using target.
 pub unsafe fn format_single_from_target(item: *mut cmdq_item, fmt: *const u8) -> *mut u8 {
     // SAFETY: as the caller says: `item` is an item in the table, and `fmt` is a C string.
@@ -874,6 +862,59 @@ impl DrawCtx {
     pub fn putc(&mut self, gc: &grid_cell, ch: u8) {
         // SAFETY: the context is started (see `new`), and `gc` is a cell.
         unsafe { screen_write_putc(self.ctx.as_ptr(), gc, ch) };
+    }
+
+    /// Clear the screen with the background colour `bg` (`screen_write_clearscreen`).
+    pub fn clearscreen(&mut self, bg: u32) {
+        // SAFETY: the context is started (see `new`).
+        unsafe { screen_write_clearscreen(self.ctx.as_ptr(), bg) };
+    }
+
+    /// Draw a box of `nx` by `ny` cells at the cursor, with `gc` for its cells (`None` for the
+    /// default cell) and a title in its top line (`screen_write_box`). The cursor stays where it
+    /// was.
+    pub fn box_(
+        &mut self,
+        nx: u32,
+        ny: u32,
+        lines: box_lines,
+        gc: Option<&grid_cell>,
+        title: Option<&[u8]>,
+    ) {
+        let title = title.map(String::from_utf8_lossy);
+        // SAFETY: the context is started (see `new`), and `gc` is null or a cell.
+        unsafe {
+            screen_write_box(
+                self.ctx.as_ptr(),
+                nx,
+                ny,
+                lines,
+                gc.map_or(null(), std::ptr::from_ref),
+                title.as_deref(),
+            );
+        }
+    }
+
+    /// Draw a horizontal line of `nx` cells at the cursor (`screen_write_hline`).
+    pub fn hline(
+        &mut self,
+        nx: u32,
+        left: i32,
+        right: i32,
+        lines: box_lines,
+        gc: Option<&grid_cell>,
+    ) {
+        // SAFETY: the context is started (see `new`), and `gc` is null or a cell.
+        unsafe {
+            screen_write_hline(
+                self.ctx.as_ptr(),
+                nx,
+                left,
+                right,
+                lines,
+                gc.map_or(null(), std::ptr::from_ref),
+            );
+        }
     }
 }
 

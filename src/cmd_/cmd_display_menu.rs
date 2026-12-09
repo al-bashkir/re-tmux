@@ -631,23 +631,19 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         .map_or_else(Vec::new, |title| {
             FormatTree::from_target(item).expand(title)
         });
-    let menu = Box::leak(menu_create(&String::from_utf8_lossy(&title)));
+    let mut menu = menu_new(String::from_utf8_lossy(&title).as_bytes());
 
     let mut i: u32 = 0;
     while i != count {
         let name = args.string(i).unwrap_or_default();
         i += 1;
         if name.is_empty() {
-            // SAFETY: `menu` is the menu that this function owns; the item, the client and the
-            // target are the ones of the command, which the function only reads.
-            unsafe { menu_add_item(menu, None, item_ptr, tc_ptr, &raw mut target) };
+            menu_add_item(&mut menu, None, Some(item), tc, Some(&target));
             continue;
         }
 
         if count - i < 2 {
             cmdq_error_id!(item, "not enough arguments");
-            // SAFETY: `menu` is the menu that this function owns, and nothing uses it after this.
-            unsafe { menu_free(menu) };
             return cmd_retval::CMD_RETURN_ERROR;
         }
         let key = args.string(i).unwrap_or_default();
@@ -655,25 +651,20 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let command = args.string(i).unwrap_or_default();
         i += 1;
 
-        let menu_item = menu_item {
-            name: std::borrow::Cow::Owned(String::from_utf8_lossy(name.to_bytes()).into_owned()),
+        let name = String::from_utf8_lossy(name.to_bytes());
+        let menu_item = MenuItem {
+            name: name.as_bytes(),
             key: key_string_lookup_string(key.to_bytes()),
-            command: SyncCharPtr::from_ptr(command.as_ptr().cast()),
+            command: Some(command.to_bytes()),
         };
-        // SAFETY: as above. The function copies what it needs of the item, whose strings the
-        // arguments own.
-        unsafe { menu_add_item(menu, Some(&menu_item), item_ptr, tc_ptr, &raw mut target) };
+        menu_add_item(&mut menu, Some(menu_item), Some(item), tc, Some(&target));
     }
     if menu.items.is_empty() {
-        // SAFETY: `menu` is the menu that this function owns, and nothing uses it after this.
-        unsafe { menu_free(menu) };
         return cmd_retval::CMD_RETURN_NORMAL;
     }
     let Some((px, py)) =
         cmd_display_menu_get_menu_pos(tc, item, args, menu.width + 4, menu.items.len() as u32 + 2)
     else {
-        // SAFETY: as above.
-        unsafe { menu_free(menu) };
         return cmd_retval::CMD_RETURN_NORMAL;
     };
 
@@ -684,8 +675,6 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             Ok(ok) => lines = box_lines::try_from(ok).unwrap(),
             Err(cause) => {
                 cmdq_error_id!(item, "menu-border-lines {}", cause);
-                // SAFETY: as above.
-                unsafe { menu_free(menu) };
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
@@ -701,6 +690,7 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     // hold, the strings are owned by the arguments, and the menu is the one made above; on
     // failure this function frees it, on success the display owns it.
     unsafe {
+        let menu = Box::into_raw(Box::new(menu));
         if menu_display(
             menu,
             flags,

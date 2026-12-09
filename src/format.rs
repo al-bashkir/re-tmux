@@ -27,7 +27,7 @@ pub use crate::format_ptr::{
     format_create_from_state, format_defaults, format_defaults_pane, format_defaults_window,
     format_expand, format_expand_time, format_free, format_get_pane, format_grid_hyperlink,
     format_grid_line, format_grid_word, format_log_debug, format_single, format_single_cstr,
-    format_single_from_state, format_single_from_target, format_true,
+    format_single_from_target, format_true,
 };
 use crate::libc::{
     FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, host_name,

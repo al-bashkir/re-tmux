@@ -1324,7 +1324,8 @@ unsafe fn screen_hlimit(s: *const screen) -> u32 {
     unsafe { (*s).grid().hlimit }
 }
 
-/// Menu.
+/// An item that code gives to a menu (adapter for the modes that have a static list of items with
+/// a name, a key and no command): the menu expands it into a `MenuEntry`.
 #[repr(C)]
 #[derive(Default)]
 struct menu_item {
@@ -1342,10 +1343,18 @@ impl menu_item {
     }
 }
 
-#[repr(C)]
+/// An item of a menu, with its name and command expanded. A line (no name) has no key and no
+/// command.
+#[derive(Default)]
+struct MenuEntry {
+    name: Vec<u8>,
+    key: key_code,
+    command: Option<Vec<u8>>,
+}
+
 struct menu {
-    title: String,
-    items: Vec<menu_item>,
+    title: Vec<u8>,
+    items: Vec<MenuEntry>,
     width: u32,
 }
 type menu_choice_cb = Option<unsafe fn(*mut menu, u32, key_code, *mut c_void)>;
