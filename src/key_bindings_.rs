@@ -226,25 +226,10 @@ fn key_tables_after(name: &[u8]) -> Option<KeyTableId> {
 }
 
 /// The table after this one in the order of the names, or none. A table that is not in the index
-/// has no next table here (the table of the old code, `key_bindings_next_table`, has one).
+/// has no next table here.
 pub fn key_tables_next(id: KeyTableId) -> Option<KeyTableId> {
     let name = with_state(|st| st.key_tables.with(id, |t| t.name.as_bytes().to_vec()))?;
     key_tables_after(&name)
-}
-
-/// The first table in the order of the names (adapter for old code), or null.
-pub fn key_bindings_first_table() -> *mut key_table {
-    key_tables_first().map_or(null_mut(), key_table_ptr)
-}
-
-/// The table after this one in the order of the names (adapter for old code), or null.
-///
-/// # Safety
-/// `table` points to a live or closed table.
-pub unsafe fn key_bindings_next_table(table: *mut key_table) -> *mut key_table {
-    // SAFETY: the caller gives a valid table, and its name stays valid until the table is freed.
-    let name = unsafe { (*table).name.as_bytes() };
-    key_tables_after(name).map_or(null_mut(), key_table_ptr)
 }
 
 /// Take a reference to a table (adapter for the client and the commands that keep a table).
@@ -329,25 +314,6 @@ pub fn key_bindings_get_default(table: KeyTableId, key: key_code) -> *mut key_bi
     key_bindings_with(table, true, |b| b.get_mut(&key).map(|bd| &raw mut **bd))
 }
 
-/// The first binding of a table in key order, or null (see `key_bindings_get`).
-pub fn key_bindings_first(table: KeyTableId) -> *mut key_binding {
-    key_bindings_with(table, false, |b| {
-        b.values_mut().next().map(|bd| &raw mut **bd)
-    })
-}
-
-/// The binding after `key` in key order, or null (see `key_bindings_get`). `key` need not be
-/// bound.
-pub fn key_bindings_next(table: KeyTableId, key: key_code) -> *mut key_binding {
-    use std::ops::Bound::{Excluded, Unbounded};
-
-    key_bindings_with(table, false, |b| {
-        b.range_mut((Excluded(key), Unbounded))
-            .next()
-            .map(|(_, bd)| &raw mut **bd)
-    })
-}
-
 /// What list-keys shows of a key binding, copied out of the table.
 pub struct KeyBindingInfo {
     pub key: key_code,
@@ -381,6 +347,63 @@ pub fn key_binding_info(table: KeyTableId, key: key_code) -> Option<KeyBindingIn
         repeat: flags & KEY_BINDING_REPEAT != 0,
         command: cmd_list_print(&cmdlist, CMD_LIST_PRINT_ESCAPED | CMD_LIST_PRINT_NO_GROUPS),
     })
+}
+
+/// What customize-mode shows of a key binding, copied out of the table.
+pub struct KeyRow {
+    pub key: key_code,
+    pub note: Option<Vec<u8>>,
+    pub repeat: bool,
+    /// The commands as the mode shows them (not escaped, no flags).
+    pub command: Vec<u8>,
+    /// True if the binding has no default, or differs from it in the flags, the note or the commands.
+    pub changed: bool,
+}
+
+/// The name of a table, or none if the table is gone.
+pub fn key_table_name_of(table: KeyTableId) -> Option<Vec<u8>> {
+    with_state(|st| st.key_tables.with(table, |t| t.name.as_bytes().to_vec()))
+}
+
+/// The bindings of a table in key order (none if the table is gone).
+pub fn key_table_rows(table: KeyTableId) -> Vec<KeyRow> {
+    // The values are copied out, and the lists are printed after the scope of the state.
+    let rows = with_state(|st| {
+        st.key_tables.with(table, |t| {
+            t.key_bindings
+                .values()
+                .map(|bd| {
+                    let default = t.default_key_bindings.get(&bd.key);
+                    (
+                        bd.key,
+                        bd.note.clone(),
+                        bd.flags,
+                        Rc::clone(&bd.cmdlist),
+                        default.map(|d| (d.flags, d.note.clone(), Rc::clone(&d.cmdlist))),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    })
+    .unwrap_or_default();
+    rows.into_iter()
+        .map(|(key, note, flags, cmdlist, default)| {
+            let command = cmd_list_print(&cmdlist, 0);
+            let changed = match default {
+                None => true,
+                Some((dflags, dnote, dcmdlist)) => {
+                    flags != dflags || note != dnote || command != cmd_list_print(&dcmdlist, 0)
+                }
+            };
+            KeyRow {
+                key,
+                note,
+                repeat: flags & KEY_BINDING_REPEAT != 0,
+                command,
+                changed,
+            }
+        })
+        .collect()
 }
 
 /// Take the binding of a key out of a table (not freed), or none.
@@ -1034,13 +1057,10 @@ mod tests {
 
     fn names() -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        // SAFETY: the tables in the index are live.
-        unsafe {
-            let mut table = key_bindings_first_table();
-            while !table.is_null() {
-                out.push((*table).name.as_bytes().to_vec());
-                table = key_bindings_next_table(table);
-            }
+        let mut table = key_tables_first();
+        while let Some(id) = table {
+            out.extend(key_table_name_of(id));
+            table = key_tables_next(id);
         }
         out
     }
@@ -1127,22 +1147,6 @@ mod tests {
         assert_eq!(key_tables_find(b"nope"), None);
         assert_eq!(key_tables_get(b"nope", false), None);
         assert_eq!(names().len(), 7);
-        // The walk by ID has the same order.
-        let mut ids = Vec::new();
-        let mut id = key_tables_first();
-        while let Some(i) = id {
-            ids.push(key_table_ptr(i));
-            id = key_tables_next(i);
-        }
-        let mut ptrs = Vec::new();
-        let mut table = key_bindings_first_table();
-        while !table.is_null() {
-            ptrs.push(table);
-            // SAFETY: the table is live.
-            table = unsafe { key_bindings_next_table(table) };
-        }
-        assert_eq!(ids, ptrs);
-        assert_eq!(ids.len(), 7);
     }
 
     #[test]
@@ -1221,16 +1225,10 @@ mod tests {
         bind(c"x", 98);
         let table = key_tables_find(b"x").unwrap();
         assert_eq!(keys(table), [97, 98, 99]);
-        let first = key_bindings_first(table);
+        let first = key_bindings_get(table, 97);
         // SAFETY: the binding is in the table.
         assert_eq!(unsafe { (*first).key }, 97);
-        assert_eq!(first, key_bindings_get(table, 97));
-        let second = key_bindings_next(table, 97);
-        // SAFETY: the binding is in the table.
-        assert_eq!(unsafe { (*second).key }, 98);
-        assert!(key_bindings_next(table, 99).is_null());
-        // The key need not be bound.
-        assert_eq!(key_bindings_next(table, 0), first);
+        let second = key_bindings_get(table, 98);
         assert!(key_bindings_get(table, 100).is_null());
         assert!(key_bindings_get_default(table, 97).is_null());
 
@@ -1337,6 +1335,35 @@ mod tests {
         // A binding with a default stays in the table after a reset, and so does the default.
         assert_eq!(keys(table), [97, 98]);
         assert!(!key_bindings_get_default(table, 98).is_null());
+    }
+
+    #[test]
+    fn the_rows_of_a_table_say_which_bindings_differ_from_their_defaults() {
+        bind_with(c"x", 97, Some(b"n"), true);
+        bind(c"x", 98);
+        bind(c"x", 99);
+        let table = key_tables_find(b"x").unwrap();
+        key_bindings_init_done();
+        // 97 is changed in its note, 98 in its flags, and 99 is not changed. 100 has no default.
+        bind_with(c"x", 97, Some(b"other"), true);
+        bind_with(c"x", 98, None, true);
+        bind(c"x", 99);
+        bind(c"x", 100);
+
+        let rows = key_table_rows(table);
+        let seen: Vec<_> = rows.iter().map(|r| (r.key, r.changed, r.repeat)).collect();
+        assert_eq!(
+            seen,
+            [
+                (97, true, true),
+                (98, true, true),
+                (99, false, false),
+                (100, true, false)
+            ]
+        );
+        assert_eq!(rows[0].note.as_deref(), Some(&b"other"[..]));
+        assert_eq!(rows[3].note, None);
+        assert_eq!(key_table_name_of(table), Some(b"x".to_vec()));
     }
 
     #[test]

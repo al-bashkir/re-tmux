@@ -135,6 +135,9 @@ struct CustomizeItem {
     owner: Option<OptionsOwner>,
     name: Vec<u8>,
     array_key: Option<String>,
+    /// The key table and the key of a key binding.
+    table: Option<Vec<u8>>,
+    key: key_code,
 }
 
 #[repr(C)]
@@ -403,6 +406,10 @@ unsafe fn window_customize_store_item(
         (*raw).scope = item.scope;
         (*raw).oo = item.owner.and_then(options_owner_ptr).unwrap_or(null_mut());
         (*raw).name = xstrdup_bytes(&item.name).as_ptr();
+        if let Some(table) = &item.table {
+            (*raw).table = xstrdup_bytes(table).as_ptr();
+        }
+        (*raw).key = item.key;
         if let Some(key) = &item.array_key {
             (*raw).array_key = xstrdup_bytes(key.as_bytes()).as_ptr();
         }
@@ -504,29 +511,6 @@ unsafe fn window_customize_free_item(item: *mut window_customize_itemdata) {
         free_((*item).name);
         free_((*item).array_key);
         free_(item);
-    }
-}
-
-/// Return if a key binding differs from its default.
-unsafe fn window_customize_key_is_changed(kt: *mut key_table, bd: *mut key_binding) -> bool {
-    unsafe {
-        let default_bd = key_bindings_get_default(key_table_id_of(kt), (*bd).key);
-        if default_bd.is_null() {
-            return true;
-        }
-        if (*bd).flags != (*default_bd).flags {
-            return true;
-        }
-        if (*bd).note != (*default_bd).note {
-            return true;
-        }
-
-        let cmd = cmd_list_print_c(&(*bd).cmdlist, 0);
-        let default_cmd = cmd_list_print_c(&(*default_bd).cmdlist, 0);
-        let changed = libc::strcmp(cmd, default_cmd) != 0;
-        free_(cmd);
-        free_(default_cmd);
-        changed
     }
 }
 
@@ -696,6 +680,8 @@ fn window_customize_build_array(
             owner: Some(row.owner),
             name: row.name.as_bytes().to_vec(),
             array_key: Some(array.key.clone()),
+            table: None,
+            key: 0,
         });
 
         let text = ft.expand(&build.format);
@@ -784,6 +770,8 @@ fn window_customize_build_option(
         owner: Some(row.owner),
         name: name.as_bytes().to_vec(),
         array_key: None,
+        table: None,
+        key: 0,
     });
 
     let text = (!array).then(|| ft.expand(&build.format));
@@ -845,143 +833,134 @@ fn window_customize_build_options(
     }
 }
 
-/// The tag of a key table or of a key binding (and of its parts, numbered 1 to 3), made from its
-/// address.
-fn window_customize_key_tag(ptr: *const c_void, type_: u32) -> u64 {
-    ptr.addr() as u64 | type_ as u64
+/// The text of a name or a line for the tree: the bytes up to the first NUL, with U+FFFD for each
+/// byte that is not valid UTF-8 (as `cstr_to_str`).
+fn window_customize_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(until_nul(bytes)).into_owned()
 }
 
-unsafe fn window_customize_build_keys(
-    data: *mut window_customize_modedata,
-    kt: *mut key_table,
-    _ft: *mut format_tree,
-    filter: *const u8,
-    fs: *mut cmd_find_state,
-) {
-    unsafe {
-        let mut count = 0;
+/// The tag of a key table (`key` is none) or of a key binding and of its parts (numbered 1 to 3).
+fn window_customize_key_tag(table: &[u8], key: Option<key_code>, part: u8) -> u64 {
+    let key = key.unwrap_or_default().to_le_bytes();
+    window_customize_hash_tag(&[b"key", table, &key, &[part]])
+}
 
-        let title: *mut u8 = format_nul!("Key Table - {}", _s((*kt).name_ptr()));
-        let top = mode_tree_add(
-            (*data).data,
+/// Add a line that the tree shows as part of its parent (a part of a key binding).
+fn window_customize_add_key_part(
+    build: &Build,
+    parent: Option<mode_tree_item_id>,
+    data: ItemData,
+    tag: u64,
+    name: &str,
+    text: &str,
+) {
+    let mti = mode_tree_add_id(
+        build.mode,
+        parent,
+        data,
+        tag,
+        name,
+        Some(text.as_bytes()),
+        None,
+    );
+    if let Some(mti) = mti {
+        mode_tree_draw_as_parent_id(build.mode, mti);
+        mode_tree_no_tag_id(build.mode, mti);
+    }
+}
+
+/// Add the key bindings of a table (the table is shown if it has any binding).
+fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<&[u8]>) {
+    let rows = key_table_rows(table);
+    let Some(table_name) = key_table_name_of(table) else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let mut count = 0;
+
+    let top = mode_tree_add_id(
+        build.mode,
+        None,
+        ItemData::from_ptr(null_mut()),
+        window_customize_key_tag(&table_name, None, 0),
+        &format!("Key Table - {}", _b(&table_name)),
+        None,
+        Some(false),
+    );
+    if let Some(top) = top {
+        mode_tree_no_tag_id(build.mode, top);
+    }
+
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, build.fs.s, build.fs.wl, build.fs.wp);
+    ft.add("is_option", 0);
+    ft.add("is_key", 1);
+    ft.add("is_environment", 0);
+
+    for row in &rows {
+        if build.hide_default && !row.changed {
+            continue;
+        }
+
+        let key_name = key_string_lookup_key(row.key, 0);
+        ft.add("key", _b(&key_name));
+        if let Some(note) = &row.note {
+            ft.add("key_note", _b(note));
+        }
+        if let Some(filter) = filter
+            && !format_true_bytes(&ft.expand(filter))
+        {
+            continue;
+        }
+
+        let data = build.store(&CustomizeItem {
+            type_: window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY,
+            option_type: window_customize_option_type::WINDOW_CUSTOMIZE_OPTIONS,
+            scope: window_customize_scope::WINDOW_CUSTOMIZE_KEY,
+            owner: None,
+            name: key_name,
+            array_key: None,
+            table: Some(table_name.clone()),
+            key: row.key,
+        });
+
+        let name = window_customize_text(&ft.expand(&build.format));
+        let child = mode_tree_add_id(
+            build.mode,
+            top,
+            data,
+            window_customize_key_tag(&table_name, Some(row.key), 0),
+            &name,
             None,
-            null_mut(),
-            window_customize_key_tag(kt.cast(), 0),
-            &cstr_to_str(title),
-            null_mut(),
             Some(false),
         );
-        mode_tree_no_tag((*data).data, top);
-        free_(title);
 
-        let ft = format_create_from_state(null_mut(), null_mut(), fs);
-        format_add!(ft, "is_option", "0");
-        format_add!(ft, "is_key", "1");
-        format_add!(ft, "is_environment", "0");
+        let part = |part, name, text: String| {
+            let tag = window_customize_key_tag(&table_name, Some(row.key), part);
+            window_customize_add_key_part(build, child, data, tag, name, &text);
+        };
+        let grey = |text: &dyn std::fmt::Display| format!("#[fg=themelightgrey]#[ignore]{text}");
+        part(1, "Command", grey(&_b(&row.command)));
+        // A binding with no note has an empty text, with no style.
+        part(
+            2,
+            "Note",
+            row.note
+                .as_deref()
+                .map_or_else(String::new, |note| grey(&_b(note))),
+        );
+        part(3, "Repeat", grey(&if row.repeat { "on" } else { "off" }));
 
-        let kt_id = key_table_id_of(kt);
-        let mut bd = key_bindings_first(kt_id);
-        while !bd.is_null() {
-            if (*data).hide_default && !window_customize_key_is_changed(kt, bd) {
-                bd = key_bindings_next(kt_id, (*bd).key);
-                continue;
-            }
+        count += 1;
+    }
 
-            format_add!(ft, "key", "{}", _b(&key_string_lookup_key((*bd).key, 0)),);
-            if let Some(note) = &(*bd).note {
-                format_add!(ft, "key_note", "{}", _b(note));
-            }
-            if !filter.is_null() {
-                let expanded = format_expand(ft, filter);
-                if !format_true(expanded) {
-                    free_(expanded);
-                    // The loop must go on to the next binding (it did not, and never ended).
-                    bd = key_bindings_next(kt_id, (*bd).key);
-                    continue;
-                }
-                free_(expanded);
-            }
-
-            let item = window_customize_add_item(data);
-            (*item).type_ = window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY;
-            (*item).scope = window_customize_scope::WINDOW_CUSTOMIZE_KEY;
-            (*item).table = xstrdup((*kt).name_ptr()).as_ptr();
-            (*item).key = (*bd).key;
-            (*item).name = xstrdup_bytes(&key_string_lookup_key((*item).key, 0)).as_ptr();
-
-            let expanded = format_expand(ft, (*data).format);
-            let child = mode_tree_add(
-                (*data).data,
-                Some(top),
-                item.cast(),
-                window_customize_key_tag(bd.cast(), 0),
-                &cstr_to_str(expanded),
-                null_mut(),
-                Some(false),
-            );
-            free_(expanded);
-
-            let tmp = cmd_list_print_c(&(*bd).cmdlist, 0);
-            let mut text = format_nul!("#[fg=themelightgrey]#[ignore]{}", _s(tmp));
-            free_(tmp);
-            let mut mti = mode_tree_add(
-                (*data).data,
-                Some(child),
-                item.cast(),
-                window_customize_key_tag(bd.cast(), 1),
-                "Command",
-                text,
-                None,
-            );
-            mode_tree_draw_as_parent((*data).data, mti);
-            mode_tree_no_tag((*data).data, mti);
-            free_(text);
-
-            if let Some(note) = &(*bd).note {
-                text = format_nul!("#[fg=themelightgrey]#[ignore]{}", _b(note));
-            } else {
-                text = xstrdup(c!("")).as_ptr();
-            }
-            mti = mode_tree_add(
-                (*data).data,
-                Some(child),
-                item.cast(),
-                window_customize_key_tag(bd.cast(), 2),
-                "Note",
-                text,
-                None,
-            );
-            mode_tree_draw_as_parent((*data).data, mti);
-            mode_tree_no_tag((*data).data, mti);
-            free_(text);
-
-            let flag = if (*bd).flags & KEY_BINDING_REPEAT != 0 {
-                c!("on")
-            } else {
-                c!("off")
-            };
-            text = format_nul!("#[fg=themelightgrey]#[ignore]{}", _s(flag));
-            mti = mode_tree_add(
-                (*data).data,
-                Some(child),
-                item.cast(),
-                window_customize_key_tag(bd.cast(), 3),
-                "Repeat",
-                text,
-                None,
-            );
-            mode_tree_draw_as_parent((*data).data, mti);
-            mode_tree_no_tag((*data).data, mti);
-            free_(text);
-
-            count += 1;
-            bd = key_bindings_next(kt_id, (*bd).key);
-        }
-
-        format_free(ft);
-        if (*data).hide_default && count == 0 {
-            mode_tree_remove((*data).data, top);
-        }
+    if build.hide_default
+        && count == 0
+        && let Some(top) = top
+    {
+        mode_tree_remove_id(build.mode, top);
     }
 }
 
@@ -1199,18 +1178,12 @@ unsafe fn window_customize_build(
         );
 
         drop(ft);
-        let ft = format_create_from_state(null_mut(), null_mut(), &raw mut fs);
-        format_add!(ft, "is_environment", "0");
 
-        let mut kt = key_bindings_first_table();
-        while !kt.is_null() {
-            if !(*kt).key_bindings.is_empty() {
-                window_customize_build_keys(data, kt, ft, filter, &raw mut fs);
-            }
-            kt = key_bindings_next_table(kt);
+        let mut table = key_tables_first();
+        while let Some(id) = table {
+            window_customize_build_keys(&build, id, filter_bytes);
+            table = key_tables_next(id);
         }
-
-        format_free(ft);
     }
 }
 
