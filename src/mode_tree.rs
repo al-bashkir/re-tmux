@@ -1324,7 +1324,7 @@ unsafe fn mode_tree_add_data(
     parent: Option<mode_tree_item_id>,
     itemdata: ItemData,
     tag: u64,
-    name: &str,
+    name: &[u8],
     text: Option<CString>,
     expanded: Option<bool>,
 ) -> mode_tree_item_id {
@@ -1333,7 +1333,7 @@ unsafe fn mode_tree_add_data(
         // log_debug("%s: %llu, %s %s", __func__, (unsigned long long)tag, name, (text == NULL ? "" : text));
 
         // A name that has a NUL byte ends there, as the C string of the item did.
-        let name = CString::new(name.split('\0').next().unwrap_or_default()).unwrap_or_default();
+        let name = CString::new(until_nul(name)).unwrap_or_default();
 
         let mut item = mode_tree_item {
             parent,
@@ -2693,7 +2693,7 @@ pub fn mode_tree_add_id(
     parent: Option<mode_tree_item_id>,
     itemdata: ItemData,
     tag: u64,
-    name: &str,
+    name: &[u8],
     text: Option<&[u8]>,
     expanded: Option<bool>,
 ) -> Option<mode_tree_item_id> {

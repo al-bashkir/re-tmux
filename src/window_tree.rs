@@ -284,8 +284,15 @@ fn window_tree_build_pane(
     let text = window_tree_expand(format, Some(wp), s, Some(wl), Some(wp));
     let name = idx.to_string();
 
-    if let Some(mti) = mode_tree_add_id(mode, parent, item, pane_tag(wp), &name, Some(&text), None)
-    {
+    if let Some(mti) = mode_tree_add_id(
+        mode,
+        parent,
+        item,
+        pane_tag(wp),
+        name.as_bytes(),
+        Some(&text),
+        None,
+    ) {
         mode_tree_align_id(mode, mti, 1);
     }
 }
@@ -349,7 +356,7 @@ fn window_tree_build_window(
         parent,
         item,
         window_tag(wl),
-        &name,
+        name.as_bytes(),
         Some(&text),
         Some(expanded),
     );
@@ -413,7 +420,7 @@ fn window_tree_build_session(
         None,
         item,
         session_tag(s),
-        &session_name(s).unwrap_or_default(),
+        session_name(s).unwrap_or_default().as_bytes(),
         Some(&text),
         Some(expanded),
     );

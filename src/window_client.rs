@@ -286,7 +286,7 @@ fn window_client_build(mode: ModeId, crit: &sort_criteria, filter: Option<&[u8]>
             None,
             ItemData::new(i as u64),
             c.0,
-            &String::from_utf8_lossy(&name),
+            String::from_utf8_lossy(&name).as_bytes(),
             Some(&text),
             None,
         );

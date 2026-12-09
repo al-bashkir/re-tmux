@@ -210,7 +210,7 @@ fn window_buffer_build(mode: ModeId, crit: &sort_criteria, filter: Option<&[u8]>
             None,
             ItemData::new(i as u64),
             u64::from(order),
-            name,
+            name.as_bytes(),
             Some(&text),
             None,
         );

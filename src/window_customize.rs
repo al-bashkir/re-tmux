@@ -663,7 +663,15 @@ fn window_customize_build_array(
         let text = ft.expand(&build.format);
         let tag =
             window_customize_get_tag(row.owner, row.name.as_bytes(), Some(&array.key), row.oe);
-        mode_tree_add_id(build.mode, top, data, tag, &name, Some(&text), None);
+        mode_tree_add_id(
+            build.mode,
+            top,
+            data,
+            tag,
+            name.as_bytes(),
+            Some(&text),
+            None,
+        );
 
         count += 1;
     }
@@ -756,7 +764,7 @@ fn window_customize_build_option(
         top,
         data,
         tag,
-        name,
+        name.as_bytes(),
         text.as_deref(),
         Some(false),
     );
@@ -788,7 +796,7 @@ fn window_customize_build_options(
         None,
         ItemData::from_ptr(null_mut()),
         part.tag,
-        part.title,
+        part.title.as_bytes(),
         None,
         Some(false),
     );
@@ -835,7 +843,7 @@ fn window_customize_add_key_part(
         parent,
         data,
         tag,
-        name,
+        name.as_bytes(),
         Some(text.as_bytes()),
         None,
     );
@@ -861,7 +869,7 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
         None,
         ItemData::from_ptr(null_mut()),
         window_customize_key_tag(&table_name, None, 0),
-        &format!("Key Table - {}", _b(&table_name)),
+        format!("Key Table - {}", _b(&table_name)).as_bytes(),
         None,
         Some(false),
     );
@@ -907,7 +915,7 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
             top,
             data,
             window_customize_key_tag(&table_name, Some(row.key), 0),
-            &name,
+            name.as_bytes(),
             None,
             Some(false),
         );
@@ -968,7 +976,7 @@ fn window_customize_build_environment(
         None,
         ItemData::from_ptr(null_mut()),
         tag,
-        title,
+        title.as_bytes(),
         None,
         Some(false),
     );
@@ -1021,7 +1029,7 @@ fn window_customize_build_environment(
             top,
             data,
             window_customize_env_tag(owner, &row.name),
-            &name,
+            name.as_bytes(),
             text.as_deref(),
             Some(false),
         );
