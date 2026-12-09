@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::rc::Rc;
 
 use crate::client_fields;
@@ -245,6 +247,7 @@ fn status_pop_screen(c: ClientId) {
 
 /// Initialize status line.
 pub unsafe fn status_init(c: *mut client) {
+    // SAFETY: the caller gives a live client, and no reference to it is live.
     unsafe {
         let sl = &raw mut (*c).status;
 
@@ -255,6 +258,8 @@ pub unsafe fn status_init(c: *mut client) {
 
 /// Free status line.
 pub unsafe fn status_free(c: *mut client) {
+    // SAFETY: the caller gives a live client that nothing uses after this call. The entries and
+    // the pushed screen belong to the status line, and are freed once.
     unsafe {
         let sl = &raw mut (*c).status;
 
@@ -552,6 +557,7 @@ pub unsafe fn status_message_set_(
     no_freeze: bool,
     args: std::fmt::Arguments,
 ) {
+    // SAFETY: the caller meets the conditions of `status_message_set_bytes`.
     unsafe {
         status_message_set_bytes(
             c,
