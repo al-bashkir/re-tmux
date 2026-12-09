@@ -527,6 +527,12 @@ impl Regex {
     /// positions of the match and of its groups, or None if there is no match or no NUL. A group
     /// that took no part in the match has the position -1.
     pub fn exec(&self, text: &[u8]) -> Option<[regmatch_t; REGEX_MATCHES]> {
+        self.exec_flags(text, 0)
+    }
+
+    /// As `exec`, with the flags of `regexec` (for example `REG_NOTBOL`: the start of the text is
+    /// not the start of a line).
+    pub fn exec_flags(&self, text: &[u8], eflags: i32) -> Option<[regmatch_t; REGEX_MATCHES]> {
         if text.last() != Some(&0) {
             return None;
         }
@@ -541,7 +547,7 @@ impl Regex {
                 text.as_ptr().cast(),
                 REGEX_MATCHES,
                 m.as_mut_ptr(),
-                0,
+                eflags,
             )
         };
         (result == 0).then_some(m)

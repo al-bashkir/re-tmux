@@ -4648,411 +4648,290 @@ fn window_copy_search_rl(
     None
 }
 
-pub unsafe fn window_copy_search_lr_regex(
-    gd: *mut grid,
-    ppx: *mut u32,
-    psx: *mut u32,
+/// Search the line py (and the lines that it wraps into) for a match of the regular expression
+/// that starts at a position from first up to last. The result is the position of the match and
+/// its width in cells.
+fn window_copy_search_lr_regex(
+    gd: &grid,
     py: u32,
     first: u32,
     last: u32,
-    reg: *mut libc::regex_t,
-) -> bool {
-    unsafe {
-        let mut eflags = 0;
-        let mut size: u32 = 1;
-        // u_int endline, foundx, foundy, len, pywrap, size = 1;
-        // char *buf;
-        // regmatch_t regmatch;
-        let mut regmatch: libc::regmatch_t = zeroed();
-        // struct grid_line *gl;
-
-        // This can happen during search if the last match was the last
-        // character on a line.
-        if first >= last {
-            return false;
-        }
-
-        // Set flags for regex search.
-        if first != 0 {
-            eflags |= libc::REG_NOTBOL;
-        }
-
-        // Need to look at the entire string.
-        let mut buf = xmalloc(size as usize).cast::<u8>().as_ptr();
-        *buf = b'\0';
-        buf = window_copy_stringify(gd, py, first, (*gd).sx, buf, &raw mut size);
-        let mut len = (*gd).sx - first;
-        let endline = (*gd).hsize + (*gd).sy - 1;
-        let mut pywrap = py;
-        while !buf.is_null() && pywrap < endline && len < WINDOW_COPY_SEARCH_MAX_LINE {
-            let gl = grid_get_line(&mut *gd, pywrap);
-            if !gl.flags.intersects(grid_line_flag::WRAPPED) {
-                break;
-            }
-            pywrap += 1;
-            buf = window_copy_stringify(gd, pywrap, 0, (*gd).sx, buf, &raw mut size);
-            len += (*gd).sx;
-        }
-
-        if libc::regexec(reg, buf, 1, &raw mut regmatch, eflags) == 0
-            && regmatch.rm_so != regmatch.rm_eo
-        {
-            let mut foundx = first;
-            let mut foundy = py;
-            window_copy_cstrtocellpos(
-                gd,
-                len,
-                &raw mut foundx,
-                &raw mut foundy,
-                buf.add(regmatch.rm_so as usize),
-            );
-            if foundy == py && foundx < last {
-                *ppx = foundx;
-                len -= foundx - first;
-                window_copy_cstrtocellpos(
-                    gd,
-                    len,
-                    &raw mut foundx,
-                    &raw mut foundy,
-                    buf.add(regmatch.rm_eo as usize),
-                );
-                *psx = foundx;
-                while foundy > py {
-                    *psx += (*gd).sx;
-                    foundy -= 1;
-                }
-                *psx -= *ppx;
-                free_(buf);
-                return true;
-            }
-        }
-
-        free_(buf);
-        *ppx = 0;
-        *psx = 0;
-        false
+    reg: &Regex,
+) -> Option<(u32, u32)> {
+    // This can happen during search if the last match was the last
+    // character on a line.
+    if first >= last {
+        return None;
     }
+
+    // Set flags for regex search.
+    let eflags = if first != 0 { libc::REG_NOTBOL } else { 0 };
+
+    // Need to look at the entire string.
+    let (buf, mut len) = window_copy_line_text(gd, py, first);
+
+    let m = reg.exec_flags(&buf, eflags)?[0];
+    if m.rm_so == m.rm_eo {
+        return None;
+    }
+    let (mut foundx, mut foundy) =
+        window_copy_cstrtocellpos(gd, len, first, py, window_copy_text_from(&buf, m.rm_so));
+    if foundy != py || foundx >= last {
+        return None;
+    }
+    let ppx = foundx;
+    len -= foundx - first;
+    (foundx, foundy) = window_copy_cstrtocellpos(
+        gd,
+        len,
+        foundx,
+        foundy,
+        window_copy_text_from(&buf, m.rm_eo),
+    );
+    let mut psx = foundx;
+    while foundy > py {
+        psx += gd.sx;
+        foundy -= 1;
+    }
+    psx -= ppx;
+    Some((ppx, psx))
 }
 
-pub unsafe fn window_copy_search_rl_regex(
-    gd: *mut grid,
-    ppx: *mut u32,
-    psx: *mut u32,
+/// As `window_copy_search_lr_regex`, with the last match that starts from first up to last.
+fn window_copy_search_rl_regex(
+    gd: &grid,
     py: u32,
     first: u32,
     last: u32,
-    reg: *mut libc::regex_t,
-) -> bool {
-    unsafe {
-        let mut eflags = 0;
-        let mut size: u32 = 1;
+    reg: &Regex,
+) -> Option<(u32, u32)> {
+    // Set flags for regex search.
+    let eflags = if first != 0 { libc::REG_NOTBOL } else { 0 };
 
-        // Set flags for regex search.
-        if first != 0 {
-            eflags |= libc::REG_NOTBOL;
+    // Need to look at the entire string.
+    let (buf, len) = window_copy_line_text(gd, py, first);
+
+    window_copy_last_regex(gd, py, first, last, len, &buf, reg, eflags)
+}
+
+/// The text of the line py from the cell first, and of the lines that it wraps into (as a C string
+/// in a Vec, that ends with a NUL), with the number of cells in it.
+fn window_copy_line_text(gd: &grid, py: u32, first: u32) -> (Vec<u8>, u32) {
+    let mut buf = vec![0];
+    window_copy_stringify(gd, py, first, gd.sx, &mut buf);
+    let mut len = gd.sx - first;
+    let endline = gd.hsize + gd.sy - 1;
+    let mut pywrap = py;
+    while pywrap < endline && len < WINDOW_COPY_SEARCH_MAX_LINE {
+        if !window_copy_line_wrapped(gd, pywrap) {
+            break;
         }
+        pywrap += 1;
+        window_copy_stringify(gd, pywrap, 0, gd.sx, &mut buf);
+        len += gd.sx;
+    }
+    (buf, len)
+}
 
-        // Need to look at the entire string.
-        let mut buf = xmalloc(size as usize).cast::<u8>().as_ptr();
-        *buf = b'\0';
-        buf = window_copy_stringify(gd, py, first, (*gd).sx, buf, &raw mut size);
-        let mut len = (*gd).sx - first;
-        let endline = (*gd).hsize + (*gd).sy - 1;
-        let mut pywrap = py;
-        while !buf.is_null() && pywrap < endline && len < WINDOW_COPY_SEARCH_MAX_LINE {
-            let gl = grid_get_line(&mut *gd, pywrap);
-            if !gl.flags.intersects(grid_line_flag::WRAPPED) {
-                break;
-            }
-            pywrap += 1;
-            buf = window_copy_stringify(gd, pywrap, 0, (*gd).sx, buf, &raw mut size);
-            len += (*gd).sx;
-        }
+/// The text of a C string in a Vec from an offset that the regular expression gave (empty if the
+/// offset is outside the text).
+fn window_copy_text_from(buf: &[u8], offset: libc::regoff_t) -> &[u8] {
+    usize::try_from(offset)
+        .ok()
+        .and_then(|o| buf.get(o..))
+        .unwrap_or_default()
+}
 
-        if window_copy_last_regex(gd, py, first, last, len, ppx, psx, buf, reg, eflags) {
-            free_(buf);
-            return true;
-        }
+/// The bytes of the text of one cell (at most one character).
+struct CellBytes {
+    buf: [u8; UTF8_SIZE],
+    len: usize,
+}
 
-        free_(buf);
-        *ppx = 0;
-        *psx = 0;
-        false
+impl CellBytes {
+    fn new(bytes: &[u8]) -> Self {
+        let len = bytes.len().min(UTF8_SIZE);
+        let mut buf = [0; UTF8_SIZE];
+        buf[..len].copy_from_slice(&bytes[..len]);
+        Self { buf, len }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
 }
 
-pub unsafe fn window_copy_cellstring(
-    gl: &grid_line,
-    px: u32,
-    size: *mut usize,
-    allocated: *mut i32,
-) -> *mut u8 {
-    unsafe {
-        let Some(gce) = gl.cell_entry(px) else {
-            *size = 1;
-            *allocated = 0;
-            return c!(" ") as *mut u8; // TODO think of a better type-safe way to represent returning a MaybeAllocated type
-        };
-        if gce.flags.intersects(grid_flag::PADDING) {
-            *size = 0;
-            *allocated = 0;
-            return null_mut();
-        }
-        if !gce.flags.intersects(grid_flag::EXTENDED) {
-            *size = 1;
-            *allocated = 0;
-            return gce.data_ptr() as *mut u8;
-        }
-        if gce.flags.intersects(grid_flag::TAB) {
-            *size = 1;
-            *allocated = 0;
-            return c!("\t") as *mut u8;
-        }
-
-        let offset = gce.offset();
-        let ud = match gl.extd_data(offset) {
-            Some(uc) => utf8_to_data(uc),
-            // C reads outside the extended data here.
-            None => utf8_data::default(),
-        };
-        if ud.size == 0 {
-            *size = 0;
-            *allocated = 0;
-            return null_mut();
-        }
-        *size = ud.size as usize;
-        *allocated = 1;
-
-        let copy: *mut u8 = xmalloc(ud.size as usize).as_ptr().cast();
-        libc::memcpy(copy.cast(), (&raw const ud.data).cast(), ud.size as usize);
-        copy
+/// The text of the cell at px of a line: a space for a cell that is not in use, nothing for the
+/// padding after a wide character.
+fn window_copy_cellstring(gl: &grid_line, px: u32) -> CellBytes {
+    let Some(gce) = gl.cell_entry(px) else {
+        return CellBytes::new(b" ");
+    };
+    if gce.flags.intersects(grid_flag::PADDING) {
+        return CellBytes::new(b"");
     }
+    if !gce.flags.intersects(grid_flag::EXTENDED) {
+        return CellBytes::new(&[gce.data()]);
+    }
+    if gce.flags.intersects(grid_flag::TAB) {
+        return CellBytes::new(b"\t");
+    }
+
+    let ud = match gl.extd_data(gce.offset()) {
+        Some(uc) => utf8_to_data(uc),
+        // C reads outside the extended data here.
+        None => utf8_data::default(),
+    };
+    CellBytes::new(ud.initialized_slice())
 }
 
-/// Find last match in given range.
-pub unsafe fn window_copy_last_regex(
-    gd: *mut grid,
+/// Find last match in given range. The text `buf` is the C string of the cells from first, `len`
+/// cells long. The result is the position of the match and its width in cells.
+fn window_copy_last_regex(
+    gd: &grid,
     py: u32,
     first: u32,
     last: u32,
     mut len: u32,
-    ppx: *mut u32,
-    psx: *mut u32,
-    buf: *const u8,
-    preg: *const libc::regex_t,
+    buf: &[u8],
+    reg: &Regex,
     eflags: i32,
-) -> bool {
-    unsafe {
-        let mut px = 0;
-        let mut savepx = 0;
-        let mut savesx = 0;
-        let mut regmatch: libc::regmatch_t = zeroed();
+) -> Option<(u32, u32)> {
+    let mut px = 0usize;
+    let mut savepx = 0;
+    let mut savesx = 0;
 
-        let mut foundx = first;
-        let mut foundy = py;
-        let mut oldx = first;
-        while libc::regexec(preg, buf.add(px), 1, &raw mut regmatch, eflags) == 0 {
-            if regmatch.rm_so == regmatch.rm_eo {
-                break;
-            }
-            window_copy_cstrtocellpos(
-                gd,
-                len,
-                &raw mut foundx,
-                &raw mut foundy,
-                buf.add(px + regmatch.rm_so as usize),
-            );
-            if foundy > py || foundx >= last {
-                break;
-            }
-            len -= foundx - oldx;
-            savepx = foundx;
-            window_copy_cstrtocellpos(
-                gd,
-                len,
-                &raw mut foundx,
-                &raw mut foundy,
-                buf.add(px + regmatch.rm_eo as usize),
-            );
-            if foundy > py || foundx >= last {
-                *ppx = savepx;
-                *psx = foundx;
-                while foundy > py {
-                    *psx += (*gd).sx;
-                    foundy -= 1;
-                }
-                *psx -= *ppx;
-                return true;
-            } else {
-                savesx = foundx - savepx;
-                len -= savesx;
-                oldx = foundx;
-            }
-            px += regmatch.rm_eo as usize;
+    let mut foundx = first;
+    let mut foundy = py;
+    let mut oldx = first;
+    while let Some(rest) = buf.get(px..)
+        && let Some(m) = reg.exec_flags(rest, eflags)
+    {
+        let m = m[0];
+        if m.rm_so == m.rm_eo {
+            break;
         }
-
-        if savesx > 0 {
-            *ppx = savepx;
-            *psx = savesx;
-            true
+        (foundx, foundy) = window_copy_cstrtocellpos(
+            gd,
+            len,
+            foundx,
+            foundy,
+            window_copy_text_from(rest, m.rm_so),
+        );
+        if foundy > py || foundx >= last {
+            break;
+        }
+        len -= foundx - oldx;
+        savepx = foundx;
+        (foundx, foundy) = window_copy_cstrtocellpos(
+            gd,
+            len,
+            foundx,
+            foundy,
+            window_copy_text_from(rest, m.rm_eo),
+        );
+        if foundy > py || foundx >= last {
+            let mut psx = foundx;
+            while foundy > py {
+                psx += gd.sx;
+                foundy -= 1;
+            }
+            psx -= savepx;
+            return Some((savepx, psx));
         } else {
-            *ppx = 0;
-            *psx = 0;
-            false
+            savesx = foundx - savepx;
+            len -= savesx;
+            oldx = foundx;
         }
+        px += usize::try_from(m.rm_eo).unwrap_or(0);
     }
+
+    (savesx > 0).then_some((savepx, savesx))
 }
 
-/// Stringify line and append to input buffer. Caller frees.
-pub unsafe fn window_copy_stringify(
-    gd: *mut grid,
-    py: u32,
-    first: u32,
-    last: u32,
-    mut buf: *mut u8,
-    size: *mut u32,
-) -> *mut u8 {
-    unsafe {
-        let mut newsize = *size;
-
-        let mut bufsize: usize = 1024;
-        let mut dlen: usize = 0;
-        let mut allocated = 0;
-
-        while bufsize < newsize as usize {
-            bufsize *= 2;
-        }
-        buf = xrealloc(buf.cast(), bufsize).as_ptr().cast();
-
-        let Some(gl) = grid_peek_line(&*gd, py) else {
-            *buf.add(*size as usize - 1) = b'\0';
-            return buf;
-        };
-        let mut bx = *size - 1;
-        for ax in first..last {
-            let d = window_copy_cellstring(gl, ax, &raw mut dlen, &raw mut allocated);
-            newsize += dlen as u32;
-            while bufsize < newsize as usize {
-                bufsize *= 2;
-                buf = xrealloc(buf.cast(), bufsize).as_ptr().cast();
-            }
-            if dlen == 1 {
-                *buf.add(bx as usize) = *d;
-                bx += 1;
-            } else if dlen != 0 {
-                libc::memcpy(buf.add(bx as usize).cast(), d.cast(), dlen);
-                bx += dlen as u32;
-            }
-            if allocated != 0 {
-                free_(d);
-            }
-        }
-        *buf.add(newsize as usize - 1) = b'\0';
-
-        *size = newsize;
-        buf
+/// Stringify line and append to input buffer: `buf` is a C string in a Vec (it ends with a NUL),
+/// and the text of the cells first up to last of the line goes in the place of the NUL.
+fn window_copy_stringify(gd: &grid, py: u32, first: u32, last: u32, buf: &mut Vec<u8>) {
+    let Some(gl) = grid_peek_line(gd, py) else {
+        return;
+    };
+    buf.pop();
+    for ax in first..last {
+        buf.extend_from_slice(window_copy_cellstring(gl, ax).as_bytes());
     }
+    buf.push(0);
 }
 
-/// Map start of C string containing UTF-8 data to grid cell position.
-pub unsafe fn window_copy_cstrtocellpos(
-    gd: *mut grid,
-    ncells: u32,
-    ppx: *mut u32,
-    ppy: *mut u32,
-    str: *const u8,
-) {
-    unsafe {
-        let mut match_: i32;
+/// Map start of C string containing UTF-8 data to grid cell position: the text `text` is the end of
+/// the text of `ncells` cells from px,py, and the result is the position of its first cell (one
+/// past the end if it is not found).
+fn window_copy_cstrtocellpos(gd: &grid, ncells: u32, px: u32, py: u32, text: &[u8]) -> (u32, u32) {
+    let text = until_nul(text);
 
-        struct Cell {
-            d: *const u8,
-            dlen: usize,
-            allocated: i32,
-        }
-
-        // Populate the array of cell data.
-        let mut cells: Vec<Cell> = Vec::with_capacity(ncells as usize);
-        let mut px = *ppx;
-        let mut pywrap = *ppy;
-        let Some(mut gl) = grid_peek_line(&*gd, pywrap) else {
-            return;
-        };
-        for _ in 0..ncells {
-            let mut dlen: usize = 0;
-            let mut allocated: i32 = 0;
-            let d = window_copy_cellstring(gl, px, &raw mut dlen, &raw mut allocated);
-            cells.push(Cell { d, dlen, allocated });
-            px += 1;
-            if px == (*gd).sx {
-                px = 0;
-                pywrap += 1;
-                match grid_peek_line(&*gd, pywrap) {
-                    Some(next) => gl = next,
-                    None => break,
-                }
+    // Populate the array of cell data.
+    let mut cells: Vec<CellBytes> = Vec::new();
+    let mut cx = px;
+    let mut pywrap = py;
+    let Some(mut gl) = grid_peek_line(gd, pywrap) else {
+        return (px, py);
+    };
+    for _ in 0..ncells {
+        cells.push(window_copy_cellstring(gl, cx));
+        cx += 1;
+        if cx == gd.sx {
+            cx = 0;
+            pywrap += 1;
+            match grid_peek_line(gd, pywrap) {
+                Some(next) => gl = next,
+                None => break,
             }
         }
-        // Only the cells read are searched.
-        let ncells = cells.len() as u32;
+    }
+    // Only the cells read are searched.
+    let ncells = cells.len();
 
-        // Locate starting cell.
-        let mut cell = 0u32;
-        let len = strlen(str) as u32;
-        while cell < ncells {
-            let mut ccell = cell;
-            let mut pos = 0;
-            match_ = 1;
-            while ccell < ncells {
-                if *str.add(pos) == b'\0' {
-                    match_ = 0;
+    // Locate starting cell.
+    let mut cell = 0;
+    while cell < ncells {
+        let mut ccell = cell;
+        let mut pos = 0;
+        let mut matched = true;
+        while ccell < ncells {
+            let Some(&first) = text.get(pos) else {
+                matched = false;
+                break;
+            };
+            let d = cells[ccell].as_bytes();
+            if d.len() == 1 {
+                if first != d[0] {
+                    matched = false;
                     break;
                 }
-                let d = cells[ccell as usize].d;
-                let mut dlen = cells[ccell as usize].dlen;
-                if dlen == 1 {
-                    if *str.add(pos) != *d {
-                        match_ = 0;
-                        break;
-                    }
-                    pos += 1;
-                } else {
-                    if dlen > len as usize - pos {
-                        dlen = len as usize - pos;
-                    }
-                    if memcmp(str.add(pos).cast(), d.cast(), dlen) != 0 {
-                        match_ = 0;
-                        break;
-                    }
-                    pos += dlen;
+                pos += 1;
+            } else {
+                let dlen = d.len().min(text.len() - pos);
+                if text[pos..pos + dlen] != d[..dlen] {
+                    matched = false;
+                    break;
                 }
-                ccell += 1;
+                pos += dlen;
             }
-            if match_ != 0 {
-                break;
-            }
-            cell += 1;
+            ccell += 1;
         }
-
-        // If not found this will be one past the end.
-        px = *ppx + cell;
-        pywrap = *ppy;
-        while px >= (*gd).sx {
-            px -= (*gd).sx;
-            pywrap += 1;
+        if matched {
+            break;
         }
-
-        *ppx = px;
-        *ppy = pywrap;
-
-        // Free cell data.
-        for cell in &cells {
-            if cell.allocated != 0 {
-                free_(cell.d as *mut c_void);
-            } // TODO cast away const
-        }
-        // Vec automatically deallocates when dropped
+        cell += 1;
     }
+
+    // If not found this will be one past the end.
+    let mut nx = px + cell as u32;
+    let mut ny = py;
+    while nx >= gd.sx {
+        nx -= gd.sx;
+        ny += 1;
+    }
+    (nx, ny)
 }
 
 /// Move a position of the grid one cell to the left, to the end of the line above at the start of a
@@ -5103,62 +4982,59 @@ fn window_copy_is_lowercase(text: &[u8]) -> bool {
 // Handle backward wrapped regex searches with overlapping matches. In this case
 // find the longest overlapping match from previous wrapped lines.
 
-pub unsafe fn window_copy_search_back_overlap(
-    gd: *mut grid,
-    preg: *mut libc::regex_t,
-    ppx: *mut u32,
-    psx: *mut u32,
-    ppy: *mut u32,
+fn window_copy_search_back_overlap(
+    gd: &grid,
+    preg: &Regex,
+    ppx: &mut u32,
+    psx: u32,
+    ppy: &mut u32,
     endline: u32,
 ) {
-    unsafe {
-        let mut sx = 0;
-
-        let mut found = true;
-
-        let mut oldendx = *ppx + *psx;
-        let mut oldendy = *ppy - 1;
-        while oldendx > (*gd).sx - 1 {
-            oldendx -= (*gd).sx;
-            oldendy += 1;
+    let mut oldendx = *ppx + psx;
+    let mut oldendy = *ppy - 1;
+    while oldendx > gd.sx - 1 {
+        oldendx -= gd.sx;
+        oldendy += 1;
+    }
+    let mut endx = oldendx;
+    let mut endy = oldendy;
+    let mut px = *ppx;
+    let mut py = *ppy;
+    while px == 0
+        && py - 1 > endline
+        && window_copy_line_wrapped(gd, py - 2)
+        && endx == oldendx
+        && endy == oldendy
+    {
+        py -= 1;
+        let Some((x, sx)) = window_copy_search_rl_regex(gd, py - 1, 0, gd.sx, preg) else {
+            break;
+        };
+        px = x;
+        endx = px + sx;
+        endy = py - 1;
+        while endx > gd.sx - 1 {
+            endx -= gd.sx;
+            endy += 1;
         }
-        let mut endx = oldendx;
-        let mut endy = oldendy;
-        let mut px = *ppx;
-        let mut py = *ppy;
-        while found
-            && px == 0
-            && py - 1 > endline
-            && grid_get_line(&mut *gd, py - 2)
-                .flags
-                .intersects(grid_line_flag::WRAPPED)
-            && endx == oldendx
-            && endy == oldendy
-        {
-            py -= 1;
-            found = window_copy_search_rl_regex(
-                gd,
-                &raw mut px,
-                &raw mut sx,
-                py - 1,
-                0,
-                (*gd).sx,
-                preg,
-            );
-            if found {
-                endx = px + sx;
-                endy = py - 1;
-                while endx > (*gd).sx - 1 {
-                    endx -= (*gd).sx;
-                    endy += 1;
-                }
-                if endx == oldendx && endy == oldendy {
-                    *ppx = px;
-                    *ppy = py;
-                }
-            }
+        if endx == oldendx && endy == oldendy {
+            *ppx = px;
+            *ppy = py;
         }
     }
+}
+
+/// Compile the text of the search grid as an extended regular expression (None if it is not a
+/// valid one).
+fn window_copy_search_regex(sgd: &grid, cis: bool) -> Option<Regex> {
+    let mut sbuf = vec![0];
+    window_copy_stringify(sgd, 0, 0, sgd.sx, &mut sbuf);
+    let cflags = if cis {
+        libc::REG_EXTENDED | REG_ICASE
+    } else {
+        libc::REG_EXTENDED
+    };
+    Regex::new(CStr::from_bytes_until_nul(&sbuf).ok()?, cflags)
 }
 
 // Search for text stored in sgd starting from position fx,fy up to endline. If
@@ -5179,24 +5055,15 @@ pub unsafe fn window_copy_search_jump(
 ) -> bool {
     unsafe {
         let mut px = 0;
-        let mut sx = 0;
-        let mut ssize: u32 = 1;
+        let mut sx;
         let mut found = false;
-        let mut cflags = libc::REG_EXTENDED;
-        let mut reg: libc::regex_t = zeroed();
+        let mut reg = None;
 
         if regex != 0 {
-            let mut sbuf: *mut u8 = xmalloc(ssize as usize).as_ptr().cast();
-            *sbuf = b'\0';
-            sbuf = window_copy_stringify(sgd, 0, 0, (*sgd).sx, sbuf, &raw mut ssize);
-            if cis != 0 {
-                cflags |= REG_ICASE;
-            }
-            if libc::regcomp(&raw mut reg, sbuf, cflags) != 0 {
-                free_(sbuf);
+            let Some(compiled) = window_copy_search_regex(&*sgd, cis != 0) else {
                 return false;
-            }
-            free_(sbuf);
+            };
+            reg = Some(compiled);
         }
 
         let mut i = 0;
@@ -5204,16 +5071,10 @@ pub unsafe fn window_copy_search_jump(
             for i_ in fy..=endline {
                 i = i_;
 
-                if regex != 0 {
-                    found = window_copy_search_lr_regex(
-                        gd,
-                        &raw mut px,
-                        &raw mut sx,
-                        i,
-                        fx,
-                        (*gd).sx,
-                        &raw mut reg,
-                    );
+                if let Some(reg) = &reg {
+                    let at = window_copy_search_lr_regex(&*gd, i, fx, (*gd).sx, reg);
+                    found = at.is_some();
+                    px = at.map_or(px, |(x, _)| x);
                 } else {
                     let at = window_copy_search_lr(&*gd, &*sgd, i, fx, (*gd).sx, cis != 0);
                     found = at.is_some();
@@ -5227,25 +5088,12 @@ pub unsafe fn window_copy_search_jump(
         } else {
             i = fy + 1;
             while endline < i {
-                if regex != 0 {
-                    found = window_copy_search_rl_regex(
-                        gd,
-                        &raw mut px,
-                        &raw mut sx,
-                        i - 1,
-                        0,
-                        fx + 1,
-                        &raw mut reg,
-                    );
+                if let Some(reg) = &reg {
+                    let at = window_copy_search_rl_regex(&*gd, i - 1, 0, fx + 1, reg);
+                    found = at.is_some();
+                    (px, sx) = at.unwrap_or((0, 0));
                     if found {
-                        window_copy_search_back_overlap(
-                            gd,
-                            &raw mut reg,
-                            &raw mut px,
-                            &raw mut sx,
-                            &raw mut i,
-                            endline,
-                        );
+                        window_copy_search_back_overlap(&*gd, reg, &mut px, sx, &mut i, endline);
                     }
                 } else {
                     let at = window_copy_search_rl(&*gd, &*sgd, i - 1, 0, fx + 1, cis != 0);
@@ -5260,10 +5108,6 @@ pub unsafe fn window_copy_search_jump(
                 i -= 1;
             }
         }
-        if regex != 0 {
-            libc::regfree(&raw mut reg);
-        }
-
         if found {
             window_copy_scroll_to(wme, px, i, true);
             return true;
@@ -5583,19 +5427,16 @@ pub unsafe fn window_copy_search_marks(
         let mut ss: screen = zeroed();
         let mut ctx: screen_write_ctx = zeroed();
         let gd: *mut grid = screen_grid(s);
-        let mut found: bool;
         let mut stopped: i32 = 0;
 
-        let mut cflags = libc::REG_EXTENDED;
         let mut px: u32;
         let mut nfound: u32 = 0;
         let mut width: u32;
 
-        let mut ssize: u32 = 1;
         let mut start: u32 = 0;
         let mut end: u32 = 0;
 
-        let mut reg: libc::regex_t = zeroed();
+        let mut reg = None;
         let mut stop: u64 = 0;
         'out: {
             if ssp.is_null() {
@@ -5620,25 +5461,11 @@ pub unsafe fn window_copy_search_marks(
                     as i32;
 
             if regex != 0 {
-                let mut sbuf = xmalloc(ssize as usize).as_ptr().cast();
-                *sbuf = b'\0';
-                sbuf = window_copy_stringify(
-                    screen_grid(ssp),
-                    0,
-                    0,
-                    (*screen_grid(ssp)).sx,
-                    sbuf,
-                    &raw mut ssize,
-                );
-                if cis != 0 {
-                    cflags |= REG_ICASE;
-                }
-                if libc::regcomp(&raw mut reg, sbuf, cflags) != 0 {
-                    free_(sbuf);
+                let Some(compiled) = window_copy_search_regex(&*screen_grid(ssp), cis != 0) else {
                     (*data).searchmark = None;
                     return false;
-                }
-                free_(sbuf);
+                };
+                reg = Some(compiled);
             }
             let tstart = get_timer();
 
@@ -5657,24 +5484,17 @@ pub unsafe fn window_copy_search_marks(
                 for py in start..end {
                     px = 0;
                     loop {
-                        if regex != 0 {
-                            found = window_copy_search_lr_regex(
-                                gd,
-                                &raw mut px,
-                                &raw mut width,
-                                py,
-                                px,
-                                (*gd).sx,
-                                &raw mut reg,
-                            );
+                        if let Some(reg) = &reg {
+                            let Some(at) = window_copy_search_lr_regex(&*gd, py, px, (*gd).sx, reg)
+                            else {
+                                break;
+                            };
+                            (px, width) = at;
                             // A tab at the end of the match is part of it.
                             let gc =
                                 grid_get_cell(&*gd, px.wrapping_add(width).wrapping_sub(1), py);
                             if gc.data.width > 2 {
                                 width += gc.data.width as u32 - 1;
-                            }
-                            if !found {
-                                break;
                             }
                         } else {
                             let Some(at) = window_copy_search_lr(
@@ -5739,9 +5559,6 @@ pub unsafe fn window_copy_search_marks(
         } // out:
         if ssp == &raw mut ss {
             screen_free(&mut ss);
-        }
-        if regex != 0 {
-            libc::regfree(&raw mut reg);
         }
         true
     }
@@ -8421,6 +8238,91 @@ mod tests {
         assert_eq!((x, y), (2, 1));
         window_copy_move_right(&gd, &mut x, &mut y, true);
         assert_eq!((x, y), (0, 0));
+    }
+
+    fn regex(pattern: &CStr) -> Regex {
+        Regex::new(pattern, libc::REG_EXTENDED).unwrap()
+    }
+
+    /// The text of a line is the text of its cells, a space for a cell that is not in use.
+    #[test]
+    fn stringify_appends_the_cells_and_keeps_the_final_nul() {
+        let gd = text_grid(5, &[b"ab"]);
+        let mut buf = vec![b'<', 0];
+        window_copy_stringify(&gd, 0, 0, 5, &mut buf);
+        assert_eq!(buf, b"<ab   \0");
+        // A line outside the grid leaves the text as it is.
+        window_copy_stringify(&gd, 9, 0, 5, &mut buf);
+        assert_eq!(buf, b"<ab   \0");
+    }
+
+    /// The position of a text in the cells is the first cell where the text starts; the text
+    /// is cut at a NUL, and one past the last cell is the result if it is not found.
+    #[test]
+    fn cstrtocellpos_finds_the_cell_where_a_text_starts() {
+        let gd = text_grid(4, &[b"abcd", b"efgh"]);
+        assert_eq!(window_copy_cstrtocellpos(&gd, 4, 0, 0, b"cd\0ef"), (2, 0));
+        // The text must cover the cells up to the end of the count, here the cells e, f and g.
+        assert_eq!(window_copy_cstrtocellpos(&gd, 3, 0, 1, b"gh"), (2, 1));
+        assert_eq!(window_copy_cstrtocellpos(&gd, 8, 0, 0, b"fg"), (0, 2));
+        assert_eq!(window_copy_cstrtocellpos(&gd, 4, 0, 0, b"z"), (0, 1));
+        assert_eq!(window_copy_cstrtocellpos(&gd, 4, 1, 9, b"b"), (1, 9));
+    }
+
+    /// The regular expression search from the left gives the first match of the range with its
+    /// width, and none for an empty match or a match that starts after the range.
+    #[test]
+    fn regex_search_from_the_left_gives_the_first_match() {
+        let gd = text_grid(8, &[b"abcabc  "]);
+        let reg = regex(c"b+c");
+        assert_eq!(
+            window_copy_search_lr_regex(&gd, 0, 0, 8, &reg),
+            Some((1, 2))
+        );
+        assert_eq!(
+            window_copy_search_lr_regex(&gd, 0, 2, 8, &reg),
+            Some((4, 2))
+        );
+        assert_eq!(window_copy_search_lr_regex(&gd, 0, 5, 8, &reg), None);
+        assert_eq!(window_copy_search_lr_regex(&gd, 0, 8, 8, &reg), None);
+        assert_eq!(
+            window_copy_search_lr_regex(&gd, 0, 0, 8, &regex(c"x*")),
+            None
+        );
+        // The start of the text is not the start of a line when the search starts at a cell.
+        assert_eq!(
+            window_copy_search_lr_regex(&gd, 0, 1, 8, &regex(c"^b")),
+            None
+        );
+    }
+
+    /// The search from the right gives the last match that starts before `last`.
+    #[test]
+    fn regex_search_from_the_right_gives_the_last_match() {
+        let gd = text_grid(8, &[b"abcabc  "]);
+        let reg = regex(c"b+c");
+        assert_eq!(
+            window_copy_search_rl_regex(&gd, 0, 0, 8, &reg),
+            Some((4, 2))
+        );
+        assert_eq!(
+            window_copy_search_rl_regex(&gd, 0, 0, 4, &reg),
+            Some((1, 2))
+        );
+        assert_eq!(window_copy_search_rl_regex(&gd, 0, 0, 1, &reg), None);
+    }
+
+    /// A match goes over the end of a line that wraps.
+    #[test]
+    fn regex_search_goes_over_a_wrapped_line() {
+        let mut gd = text_grid(4, &[b"xxab", b"cdxx"]);
+        let reg = regex(c"abcd");
+        assert_eq!(window_copy_search_lr_regex(&gd, 0, 0, 4, &reg), None);
+        grid_get_line(&mut gd, 0).flags |= grid_line_flag::WRAPPED;
+        assert_eq!(
+            window_copy_search_lr_regex(&gd, 0, 0, 4, &reg),
+            Some((2, 4))
+        );
     }
 
     #[test]

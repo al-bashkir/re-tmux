@@ -977,11 +977,6 @@ impl grid_cell_entry {
     fn set_data(&mut self, data: u8) {
         self.bytes[3] = data;
     }
-
-    /// A pointer to the byte of the character (it is valid as long as the entry is).
-    fn data_ptr(&self) -> *const u8 {
-        &raw const self.bytes[3]
-    }
 }
 
 /// OSC 133 data for a grid line.
