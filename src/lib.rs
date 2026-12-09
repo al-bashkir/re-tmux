@@ -271,7 +271,7 @@ use crate::{
     window_client::{ClientMode, WINDOW_CLIENT_MODE, window_client_how_many},
     window_clock::{WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
     window_copy::{window_copy_add, *},
-    window_customize::WINDOW_CUSTOMIZE_MODE,
+    window_customize::{CustomizeMode, WINDOW_CUSTOMIZE_MODE},
     window_panes_::WINDOW_PANES_MODE,
     window_switch::{WINDOW_SWITCH_MODE, window_switch_zoom},
     window_tree::{TreeMode, WINDOW_TREE_MODE},
@@ -1502,6 +1502,7 @@ enum ModeData {
     Buffer(Box<BufferMode>),
     Client(Box<ClientMode>),
     Tree(Box<TreeMode>),
+    Customize(Box<CustomizeMode>),
 }
 
 /// Offsets into pane buffer.
@@ -2423,7 +2424,7 @@ enum cmd_find_type {
 
 /// The target of a command: a session, a winlink, a window and a pane, by ID. A state is a plain
 /// value. It has no reference to the objects, so an object can go away while a state names it: use
-/// `cmd_find_valid_state` before you trust a state that lived for some time. An ID never repeats,
+/// `is_valid` before you trust a state that lived for some time. An ID never repeats,
 /// so a stale state is never valid by accident.
 #[derive(Copy, Clone, Default)]
 struct cmd_find_state {

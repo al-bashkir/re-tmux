@@ -963,22 +963,6 @@ unsafe fn cmd_find_store(
     }
 }
 
-/// True if the state is valid (adapter for old code that has a pointer).
-pub unsafe fn cmd_find_valid_state(fs: *const cmd_find_state) -> bool {
-    // SAFETY: the caller gives a valid state.
-    unsafe { (*fs).is_valid() }
-}
-
-/// Copy the objects and the index of a state (adapter for old code that has pointers).
-pub unsafe fn cmd_find_copy_state(dst: *mut cmd_find_state, src: *const cmd_find_state) {
-    // SAFETY: the caller gives valid states. The copy of `src` is made first, as the two can be
-    // the same state.
-    unsafe {
-        let copy = *src;
-        (*dst).copy_from(&copy);
-    }
-}
-
 pub unsafe fn cmd_find_from_session(
     fs: *mut cmd_find_state,
     s: *mut session,

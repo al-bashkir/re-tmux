@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use crate::client_fields::pretty_time_bytes;
@@ -50,7 +52,7 @@ pub static WINDOW_CUSTOMIZE_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_CUSTOMIZE_DEFAULT_FORMAT),
 
-    ops: ModeOps::Raw(RawModeOps {
+    ops: ModeOps::Safe(SafeModeOps {
         init: window_customize_init,
         free: window_customize_free,
         resize: window_customize_resize,
@@ -183,26 +185,35 @@ fn window_customize_env_rows(owner: EnvOwner) -> Vec<EnvRow> {
     .unwrap_or_default()
 }
 
-#[repr(C)]
-pub struct window_customize_modedata {
-    mode: ModeId,
-    wp: *mut window_pane,
-    dead: i32,
-    references: i32,
+/// What the customize mode keeps for a pane (`ModeData::Customize`).
+pub struct CustomizeMode {
+    pane: PaneId,
 
-    data: *mut mode_tree_data,
     /// The editor that is open for an item.
     editor: Option<ModeEditor>,
-    format: *mut u8,
+    format: Vec<u8>,
     hide_global: bool,
     hide_default: bool,
     prompt_flags: prompt_flags,
 
-    /// The items of the last build.
+    /// The items of the last build. The data of a line of the tree is the place of its item in this
+    /// list, plus one (zero is the data of a title).
     items: Vec<CustomizeItem>,
 
     fs: cmd_find_state,
     change: window_customize_change,
+}
+
+/// Run a function on the data of a customize mode. It gets no call if the mode is gone. The scope
+/// of the table lasts for the function only: it calls no server code.
+fn with_data<R>(mode: ModeId, f: impl FnOnce(&mut CustomizeMode) -> R) -> Option<R> {
+    with_state(|st| {
+        st.modes.with_mut_any(mode, |wme| match &mut wme.mode_data {
+            ModeData::Customize(data) => Some(f(data)),
+            _ => None,
+        })
+    })
+    .flatten()
 }
 
 /// A tag for what has no entry of the options table: a hash of what it is, with bit 62 set (the
@@ -323,12 +334,9 @@ fn window_customize_title() -> ItemData {
     ItemData::new(0)
 }
 
-/// The values of the mode that the build reads (copies), and the place of its data.
+/// The values of the mode that the build reads (copies).
 struct Build {
     mode: ModeId,
-    /// The data of the mode (adapter: the data of the mode is still raw). It is valid while the
-    /// build runs.
-    data: *mut window_customize_modedata,
     format: Vec<u8>,
     hide_global: bool,
     hide_default: bool,
@@ -336,13 +344,14 @@ struct Build {
 }
 
 impl Build {
-    /// Add the item of a line to the list of the mode, and give the data of the line.
+    /// Add the item of a line to the list of the mode, and give the data of the line. A mode that
+    /// is gone keeps no item: the data is then the one of a title.
     fn store(&self, item: CustomizeItem) -> ItemData {
-        // SAFETY: `data` is the data of the mode that builds, which is alive while the build runs,
-        // and nothing else holds a reference of it.
-        let items = unsafe { &mut (*self.data).items };
-        items.push(item);
-        ItemData::new(items.len() as u64)
+        with_data(self.mode, |data| {
+            data.items.push(item);
+            ItemData::new(data.items.len() as u64)
+        })
+        .unwrap_or_else(window_customize_title)
     }
 }
 
@@ -867,151 +876,137 @@ fn window_customize_build_environment(
     }
 }
 
-unsafe fn window_customize_build(
-    modedata: NonNull<c_void>,
-    _: *mut sort_criteria,
-    _: *mut u64,
-    filter: *const u8,
-) {
-    unsafe {
-        let data: NonNull<window_customize_modedata> = modedata.cast();
-        let data = data.as_ptr();
-        let mut fs = cmd_find_state::default();
+fn window_customize_build(mode: ModeId, filter: Option<&[u8]>) {
+    let Some((format, hide_global, hide_default)) = with_data(mode, |data| {
+        data.items.clear();
+        (data.format.clone(), data.hide_global, data.hide_default)
+    }) else {
+        return;
+    };
+    let fs = window_customize_target(mode);
 
-        (*data).items.clear();
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, fs.s, fs.wl, fs.wp);
+    ft.add("is_option", 1);
+    ft.add("is_key", 0);
+    ft.add("is_environment", 0);
 
-        if cmd_find_valid_state(&raw mut (*data).fs) {
-            cmd_find_copy_state(&raw mut fs, &raw mut (*data).fs);
-        } else {
-            cmd_find_from_pane(&raw mut fs, (*data).wp, cmd_find_flags::empty());
-        }
+    let build = Build {
+        mode,
+        format,
+        hide_global,
+        hide_default,
+        fs,
+    };
 
-        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
-        ft.defaults(None, fs.s, fs.wl, fs.wp);
-        ft.add("is_option", 1);
-        ft.add("is_key", 0);
-        ft.add("is_environment", 0);
+    use window_customize_option_type as kind;
+    use window_customize_scope as scope;
+    let parts = [
+        OptionsPart {
+            title: "Server Options",
+            tag: (3u64 << 62) | ((OPTIONS_TABLE_SERVER as u64) << 1) | 1,
+            levels: window_customize_levels(&fs, &[scope::WINDOW_CUSTOMIZE_SERVER]),
+            type_: kind::WINDOW_CUSTOMIZE_OPTIONS,
+        },
+        OptionsPart {
+            title: "Session Options",
+            tag: (3u64 << 62) | ((OPTIONS_TABLE_SESSION as u64) << 1) | 1,
+            levels: window_customize_levels(
+                &fs,
+                &[
+                    scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION,
+                    scope::WINDOW_CUSTOMIZE_SESSION,
+                ],
+            ),
+            type_: kind::WINDOW_CUSTOMIZE_OPTIONS,
+        },
+        OptionsPart {
+            title: "Window & Pane Options",
+            tag: (3u64 << 62) | ((OPTIONS_TABLE_WINDOW as u64) << 1) | 1,
+            levels: window_customize_levels(
+                &fs,
+                &[
+                    scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW,
+                    scope::WINDOW_CUSTOMIZE_WINDOW,
+                    scope::WINDOW_CUSTOMIZE_PANE,
+                ],
+            ),
+            type_: kind::WINDOW_CUSTOMIZE_OPTIONS,
+        },
+        OptionsPart {
+            title: "Session Hooks",
+            tag: (3u64 << 62) | (1u64 << 8) | ((OPTIONS_TABLE_SESSION as u64) << 1) | 1,
+            levels: window_customize_levels(
+                &fs,
+                &[
+                    scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION,
+                    scope::WINDOW_CUSTOMIZE_SESSION,
+                ],
+            ),
+            type_: kind::WINDOW_CUSTOMIZE_HOOKS,
+        },
+        OptionsPart {
+            title: "Window & Pane Hooks",
+            tag: (3u64 << 62) | (1u64 << 8) | ((OPTIONS_TABLE_WINDOW as u64) << 1) | 1,
+            levels: window_customize_levels(
+                &fs,
+                &[
+                    scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW,
+                    scope::WINDOW_CUSTOMIZE_WINDOW,
+                    scope::WINDOW_CUSTOMIZE_PANE,
+                ],
+            ),
+            type_: kind::WINDOW_CUSTOMIZE_HOOKS,
+        },
+    ];
+    for part in &parts {
+        window_customize_build_options(&build, &mut ft, part, filter);
+    }
 
-        let build = Build {
-            mode: (*data).mode,
-            data,
-            format: cstr_bytes((*data).format).unwrap_or_default().to_vec(),
-            hide_global: (*data).hide_global,
-            hide_default: (*data).hide_default,
-            fs,
-        };
-        let filter_bytes = cstr_bytes(filter);
-
-        use window_customize_option_type as kind;
-        use window_customize_scope as scope;
-        let parts = [
-            OptionsPart {
-                title: "Server Options",
-                tag: (3u64 << 62) | ((OPTIONS_TABLE_SERVER as u64) << 1) | 1,
-                levels: window_customize_levels(&fs, &[scope::WINDOW_CUSTOMIZE_SERVER]),
-                type_: kind::WINDOW_CUSTOMIZE_OPTIONS,
-            },
-            OptionsPart {
-                title: "Session Options",
-                tag: (3u64 << 62) | ((OPTIONS_TABLE_SESSION as u64) << 1) | 1,
-                levels: window_customize_levels(
-                    &fs,
-                    &[
-                        scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION,
-                        scope::WINDOW_CUSTOMIZE_SESSION,
-                    ],
-                ),
-                type_: kind::WINDOW_CUSTOMIZE_OPTIONS,
-            },
-            OptionsPart {
-                title: "Window & Pane Options",
-                tag: (3u64 << 62) | ((OPTIONS_TABLE_WINDOW as u64) << 1) | 1,
-                levels: window_customize_levels(
-                    &fs,
-                    &[
-                        scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW,
-                        scope::WINDOW_CUSTOMIZE_WINDOW,
-                        scope::WINDOW_CUSTOMIZE_PANE,
-                    ],
-                ),
-                type_: kind::WINDOW_CUSTOMIZE_OPTIONS,
-            },
-            OptionsPart {
-                title: "Session Hooks",
-                tag: (3u64 << 62) | (1u64 << 8) | ((OPTIONS_TABLE_SESSION as u64) << 1) | 1,
-                levels: window_customize_levels(
-                    &fs,
-                    &[
-                        scope::WINDOW_CUSTOMIZE_GLOBAL_SESSION,
-                        scope::WINDOW_CUSTOMIZE_SESSION,
-                    ],
-                ),
-                type_: kind::WINDOW_CUSTOMIZE_HOOKS,
-            },
-            OptionsPart {
-                title: "Window & Pane Hooks",
-                tag: (3u64 << 62) | (1u64 << 8) | ((OPTIONS_TABLE_WINDOW as u64) << 1) | 1,
-                levels: window_customize_levels(
-                    &fs,
-                    &[
-                        scope::WINDOW_CUSTOMIZE_GLOBAL_WINDOW,
-                        scope::WINDOW_CUSTOMIZE_WINDOW,
-                        scope::WINDOW_CUSTOMIZE_PANE,
-                    ],
-                ),
-                type_: kind::WINDOW_CUSTOMIZE_HOOKS,
-            },
-        ];
-        for part in &parts {
-            window_customize_build_options(&build, &mut ft, part, filter_bytes);
-        }
-
+    window_customize_build_environment(
+        &build,
+        &mut ft,
+        "Global Environment",
+        (3u64 << 62) | (2u64 << 8) | 1,
+        scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
+        EnvOwner::Global,
+        filter,
+    );
+    if let Some(s) = fs.s {
         window_customize_build_environment(
             &build,
             &mut ft,
-            "Global Environment",
-            (3u64 << 62) | (2u64 << 8) | 1,
-            scope::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
-            EnvOwner::Global,
-            filter_bytes,
+            "Session Environment",
+            (3u64 << 62) | (2u64 << 8) | 3,
+            scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT,
+            EnvOwner::Session(s),
+            filter,
         );
-        if let Some(s) = fs.s {
-            window_customize_build_environment(
-                &build,
-                &mut ft,
-                "Session Environment",
-                (3u64 << 62) | (2u64 << 8) | 3,
-                scope::WINDOW_CUSTOMIZE_SESSION_ENVIRONMENT,
-                EnvOwner::Session(s),
-                filter_bytes,
-            );
-        }
+    }
 
-        drop(ft);
+    drop(ft);
 
-        let mut table = key_tables_first();
-        while let Some(id) = table {
-            window_customize_build_keys(&build, id, filter_bytes);
-            table = key_tables_next(id);
-        }
+    let mut table = key_tables_first();
+    while let Some(id) = table {
+        window_customize_build_keys(&build, id, filter);
+        table = key_tables_next(id);
     }
 }
 
-/// The target of the mode: its state if it is valid, else the pane (a copy).
-///
-/// # Safety
-/// `data` is the data of a mode that is alive.
-unsafe fn window_customize_target(data: *mut window_customize_modedata) -> cmd_find_state {
-    // SAFETY: as the caller says.
-    unsafe {
-        let mut fs = cmd_find_state::default();
-        if cmd_find_valid_state(&raw mut (*data).fs) {
-            cmd_find_copy_state(&raw mut fs, &raw mut (*data).fs);
-        } else {
-            cmd_find_from_pane(&raw mut fs, (*data).wp, cmd_find_flags::empty());
-        }
-        fs
+/// The target of the mode: its state if it is valid, else the pane (a copy). A mode that is gone
+/// has a cleared state.
+fn window_customize_target(mode: ModeId) -> cmd_find_state {
+    let Some((state, pane)) = with_data(mode, |data| (data.fs, data.pane)) else {
+        return cmd_find_state::cleared(cmd_find_flags::empty());
+    };
+    let mut fs = cmd_find_state::default();
+    if state.is_valid() {
+        fs.copy_from(&state);
+    } else {
+        fs = cmd_find_state::from_pane(pane, cmd_find_flags::empty())
+            .unwrap_or_else(|| cmd_find_state::cleared(cmd_find_flags::empty()));
     }
+    fs
 }
 
 /// The environment of an item for a target (none for a scope that has none).
@@ -1555,41 +1550,27 @@ fn window_customize_draw(
     }
 }
 
-/// The functions of the tree of the mode (adapter: the build, the menu and the keys still use the
-/// raw data of the mode).
-struct CustomizeOps {
-    /// The data of the mode. It is valid while the tree is live: the mode frees the tree before it
-    /// gives up the data.
-    data: *mut window_customize_modedata,
-}
+/// The functions of the tree of the mode.
+struct CustomizeOps;
 
 impl ModeTreeOps for CustomizeOps {
     fn build(
         &self,
-        _mode: ModeId,
+        mode: ModeId,
         _crit: &mut sort_criteria,
         _tag: &mut u64,
         filter: Option<&[u8]>,
     ) {
-        let filter = filter.map(|filter| CString::new(until_nul(filter)).unwrap_or_default());
-        // SAFETY: see `data`. The filter is a C string that lives to the end of the call.
-        unsafe {
-            window_customize_build(
-                NonNull::new(self.data).unwrap().cast(),
-                null_mut(),
-                null_mut(),
-                filter.as_ref().map_or(null(), |f| f.as_ptr().cast()),
-            );
-        }
+        // The filter is a C string: a NUL in it ends it.
+        window_customize_build(mode, filter.map(until_nul));
     }
 
     fn has_draw(&self) -> bool {
         true
     }
 
-    fn draw(&self, _mode: ModeId, item: ItemData, ctx: &mut TreeCtx<'_>, sx: u32, sy: u32) {
-        // SAFETY: see `data`.
-        let host = unsafe { Host::new(self.data) };
+    fn draw(&self, mode: ModeId, item: ItemData, ctx: &mut TreeCtx<'_>, sx: u32, sy: u32) {
+        let host = Host { mode };
         // A title has no item.
         let Some(view) = host.copy(item) else {
             return;
@@ -1597,10 +1578,13 @@ impl ModeTreeOps for CustomizeOps {
         window_customize_draw(&view, &host.target(), ctx, sx, sy);
     }
 
-    fn menu(&self, _mode: ModeId, client: Option<ClientId>, key: key_code) {
-        let c = client.map_or(null_mut(), client_ptr_any);
-        // SAFETY: see `data`. The client is a client of the table or null.
-        unsafe { window_customize_menu(NonNull::new(self.data).unwrap().cast(), c, key) }
+    fn menu(&self, mode: ModeId, client: Option<ClientId>, key: key_code) {
+        let Some(pane) = with_data(mode, |data| data.pane) else {
+            return;
+        };
+        if window_pane_mode_first_id(pane) == Some(mode) {
+            window_customize_key(mode, client, None, None, key, None);
+        }
     }
 
     fn height(&self, _mode: ModeId, _sy: u32) -> Option<u32> {
@@ -1609,23 +1593,6 @@ impl ModeTreeOps for CustomizeOps {
 
     fn help(&self) -> Option<(u32, &'static str, &'static [&'static str])> {
         Some(window_customize_help())
-    }
-}
-
-unsafe fn window_customize_menu(modedata: NonNull<c_void>, c: *mut client, key: key_code) {
-    unsafe {
-        let data: NonNull<window_customize_modedata> = modedata.cast();
-        let wp: *mut window_pane = (*data.as_ptr()).wp;
-
-        let Some(wme) = NonNull::new(window_pane_mode_first(wp)) else {
-            return;
-        };
-
-        if (*wme.as_ptr()).data != modedata.as_ptr() {
-            return;
-        }
-
-        window_customize_key(wme, c, null_mut(), null_mut(), key, null_mut());
     }
 }
 
@@ -1648,107 +1615,74 @@ fn window_customize_help() -> (u32, &'static str, &'static [&'static str]) {
     (52, "item", &WINDOW_CUSTOMIZE_HELP_LINES)
 }
 
-pub unsafe fn window_customize_init(
-    wme: NonNull<window_mode_entry>,
-    _item: *mut cmdq_item,
-    fs: *mut cmd_find_state,
-    args: *mut args,
-) -> *mut screen {
-    unsafe {
-        let wp = (*wme.as_ptr()).wp;
-        let mut s: *mut screen = null_mut();
+fn window_customize_init(
+    mode: ModeId,
+    _item: Option<CmdqItemId>,
+    fs: Option<cmd_find_state>,
+    args: Option<&args>,
+) -> Option<NonNull<screen>> {
+    let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
 
-        let data = Box::into_raw(Box::new(window_customize_modedata {
-            mode: (*wme.as_ptr()).id,
-            wp,
-            dead: 0,
-            references: 1,
-            data: null_mut(),
-            editor: None,
-            format: null_mut(),
-            hide_global: false,
-            hide_default: false,
-            prompt_flags: prompt_flags::empty(),
-            items: Vec::new(),
-            fs: *fs,
-            change: window_customize_change::WINDOW_CUSTOMIZE_UNSET,
-        }));
-        (*wme.as_ptr()).data = data.cast();
-
-        if args.is_null() || !args_has(args, 'F') {
-            (*data).format = xstrdup__(WINDOW_CUSTOMIZE_DEFAULT_FORMAT);
+    let data = CustomizeMode {
+        pane,
+        editor: None,
+        format: mode_tree_flag_or_default(args, b'F', WINDOW_CUSTOMIZE_DEFAULT_FORMAT),
+        hide_global: false,
+        hide_default: false,
+        prompt_flags: if args.is_some_and(|args| args.has(b'y')) {
+            prompt_flags::PROMPT_ACCEPT
         } else {
-            (*data).format = xstrdup(args_get_(args, 'F')).as_ptr();
-        }
-        if args_has(args, 'y') {
-            (*data).prompt_flags = prompt_flags::PROMPT_ACCEPT;
-        }
+            prompt_flags::empty()
+        },
+        items: Vec::new(),
+        fs: fs.unwrap_or_default(),
+        change: window_customize_change::WINDOW_CUSTOMIZE_UNSET,
+    };
+    with_state(|st| {
+        st.modes.with_mut_any(mode, |wme| {
+            wme.mode_data = ModeData::Customize(Box::new(data));
+        })
+    });
 
-        (*data).data = mode_tree_start_with_ops(
-            (*wme.as_ptr()).id,
-            wp,
-            args,
-            Rc::new(CustomizeOps { data }),
-            data.cast(),
-            WINDOW_CUSTOMIZE_MENU_ITEMS.as_slice(),
-            &raw mut s,
-        );
-        mode_tree_zoom((*data).data, args);
+    let s = mode_tree_start_ops(
+        mode,
+        pane,
+        args,
+        Rc::new(CustomizeOps),
+        WINDOW_CUSTOMIZE_MENU_ITEMS.as_slice(),
+    )?;
+    mode_tree_zoom_id(mode, args);
 
-        mode_tree_build((*data).data);
-        mode_tree_draw(&mut *(*data).data);
+    mode_tree_build_id(mode);
+    mode_tree_draw_id(mode);
 
-        s
-    }
+    Some(s)
 }
 
-pub unsafe fn window_customize_destroy(data: *mut window_customize_modedata) {
-    unsafe {
-        (*data).references -= 1;
-        if (*data).references != 0 {
-            return;
-        }
+fn window_customize_free(mode: ModeId) {
+    let data = with_state(|st| {
+        st.modes.with_mut_any(mode, |wme| {
+            std::mem::replace(&mut wme.mode_data, ModeData::None)
+        })
+    });
+    let Some(ModeData::Customize(mut data)) = data else {
+        return;
+    };
 
-        free_((*data).format);
-
-        drop(Box::from_raw(data));
+    // The editor goes on in its pane, but nobody wants the text any more.
+    if let Some(editor) = data.editor.take() {
+        editor.cancel();
     }
+    drop(data);
+    mode_tree_free_id(mode);
 }
 
-pub unsafe fn window_customize_free(wme: NonNull<window_mode_entry>) {
-    unsafe {
-        let data: *mut window_customize_modedata = (*wme.as_ptr()).data.cast();
-
-        if data.is_null() {
-            return;
-        }
-
-        (*data).dead = 1;
-        // The editor goes on in its pane, but nobody wants the text any more.
-        if let Some(editor) = (*data).editor.take() {
-            editor.cancel();
-        }
-        mode_tree_free((*data).data);
-        // A closure of the mode that runs later finds no data.
-        (*wme.as_ptr()).data = null_mut();
-        window_customize_destroy(data);
-    }
+fn window_customize_resize(mode: ModeId, sx: u32, sy: u32) {
+    mode_tree_resize_id(mode, sx, sy);
 }
 
-pub unsafe fn window_customize_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32) {
-    unsafe {
-        let data: *mut window_customize_modedata = (*wme.as_ptr()).data.cast();
-
-        mode_tree_resize((*data).data, sx, sy);
-    }
-}
-
-pub unsafe fn window_customize_update(wme: NonNull<window_mode_entry>) {
-    unsafe {
-        let data: *mut window_customize_modedata = (*wme.as_ptr()).data.cast();
-
-        Host::new(data).draw_waiting();
-    }
+fn window_customize_update(mode: ModeId) {
+    Host { mode }.draw_waiting();
 }
 
 /// Return if the value of the option of an item can be edited as text. The editor looks the option
@@ -1840,7 +1774,7 @@ fn window_customize_edit_done(
     text: Option<Vec<u8>>,
 ) {
     // The mode does not wait for this editor any more, if it is the first mode of its pane.
-    let Some(host) = window_customize_host(mode).filter(|host| {
+    let Some(host) = Host::find(mode).filter(|host| {
         host.pane()
             .is_some_and(|pane| window_pane_mode_first_id(pane) == Some(mode))
     }) else {
@@ -1883,7 +1817,7 @@ fn window_customize_edit_done(
 }
 
 /// Open the value of an item in the editor.
-fn window_customize_start_edit(host: &Host, data: ItemData, client: Option<ClientId>) {
+fn window_customize_start_edit(host: Host, data: ItemData, client: Option<ClientId>) {
     if host.editing() {
         return;
     }
@@ -1989,7 +1923,7 @@ fn window_customize_split_word(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// The prompt for a new user option or hook.
 struct AddOptionPrompt {
-    host: PromptHost,
+    host: Host,
     item: CustomizeItem,
 }
 
@@ -2000,7 +1934,7 @@ impl PromptHandler for AddOptionPrompt {
         text: Option<&[u8]>,
         _key: prompt_key_result,
     ) -> prompt_result {
-        let (host, item) = (&*self.host, &self.item);
+        let (host, item) = (self.host, &self.item);
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return prompt_result::PROMPT_CLOSE;
         };
@@ -2047,7 +1981,7 @@ impl PromptHandler for AddOptionPrompt {
 
 /// Ask for a new user option or hook in the options of an owner.
 fn window_customize_add_option(
-    host: &Host,
+    host: Host,
     client: Option<ClientId>,
     scope: window_customize_scope,
     owner: Option<OptionsOwner>,
@@ -2078,7 +2012,7 @@ fn window_customize_add_option(
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
         Rc::new(AddOptionPrompt {
-            host: host.hold(),
+            host,
             item: new_item,
         }),
     );
@@ -2086,7 +2020,7 @@ fn window_customize_add_option(
 
 /// The prompt for a new variable of the environment, or a variable to clear (`-NAME`).
 struct AddEnvironmentPrompt {
-    host: PromptHost,
+    host: Host,
     item: CustomizeItem,
 }
 
@@ -2097,7 +2031,7 @@ impl PromptHandler for AddEnvironmentPrompt {
         text: Option<&[u8]>,
         _key: prompt_key_result,
     ) -> prompt_result {
-        let (host, item) = (&*self.host, &self.item);
+        let (host, item) = (self.host, &self.item);
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return prompt_result::PROMPT_CLOSE;
         };
@@ -2137,7 +2071,7 @@ impl PromptHandler for AddEnvironmentPrompt {
 
 /// Ask for a new environment variable in the environment of an owner.
 fn window_customize_add_environment(
-    host: &Host,
+    host: Host,
     client: Option<ClientId>,
     scope: window_customize_scope,
     env: EnvOwner,
@@ -2159,7 +2093,7 @@ fn window_customize_add_environment(
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
         Rc::new(AddEnvironmentPrompt {
-            host: host.hold(),
+            host,
             item: new_item,
         }),
     );
@@ -2178,7 +2112,7 @@ fn window_customize_item_is_for(item: &CustomizeItem, fs: &cmd_find_state) -> bo
 /// new value in a prompt. `global` sets the global option, and `pane` sets the option of the pane
 /// in place of the one of the window.
 fn window_customize_set_option(
-    host: &Host,
+    host: Host,
     client: Option<ClientId>,
     data: ItemData,
     global: bool,
@@ -2303,7 +2237,7 @@ fn window_customize_set_option(
             prompt_type::PROMPT_TYPE_COMMAND,
             prompt_flags::PROMPT_NOFORMAT,
             Rc::new(SetOptionPrompt {
-                host: host.hold(),
+                host,
                 item: new_item,
             }),
         );
@@ -2362,7 +2296,7 @@ fn window_customize_set_option_text(
 
 /// The prompt for the new value of an option, or of an item of an array option.
 struct SetOptionPrompt {
-    host: PromptHost,
+    host: Host,
     item: CustomizeItem,
 }
 
@@ -2373,7 +2307,7 @@ impl PromptHandler for SetOptionPrompt {
         text: Option<&[u8]>,
         _key: prompt_key_result,
     ) -> prompt_result {
-        let (host, item) = (&*self.host, &self.item);
+        let (host, item) = (self.host, &self.item);
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return prompt_result::PROMPT_CLOSE;
         };
@@ -2410,7 +2344,7 @@ impl PromptHandler for SetOptionPrompt {
 
 /// The prompt for a new key of an item of an array option.
 struct SetArrayKeyPrompt {
-    host: PromptHost,
+    host: Host,
     item: CustomizeItem,
 }
 
@@ -2421,7 +2355,7 @@ impl PromptHandler for SetArrayKeyPrompt {
         text: Option<&[u8]>,
         _key: prompt_key_result,
     ) -> prompt_result {
-        let (host, item) = (&*self.host, &self.item);
+        let (host, item) = (self.host, &self.item);
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return prompt_result::PROMPT_CLOSE;
         };
@@ -2469,7 +2403,7 @@ impl PromptHandler for SetArrayKeyPrompt {
 }
 
 /// Ask for a new key for the item of an array option.
-fn window_customize_set_array_key(host: &Host, client: Option<ClientId>, data: ItemData) {
+fn window_customize_set_array_key(host: Host, client: Option<ClientId>, data: ItemData) {
     let Some(loc) = host.item(data) else {
         return;
     };
@@ -2497,7 +2431,7 @@ fn window_customize_set_array_key(host: &Host, client: Option<ClientId>, data: I
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
         Rc::new(SetArrayKeyPrompt {
-            host: host.hold(),
+            host,
             item: new_item,
         }),
     );
@@ -2505,7 +2439,7 @@ fn window_customize_set_array_key(host: &Host, client: Option<ClientId>, data: I
 
 /// The prompt for the new value of a variable of the environment.
 struct SetEnvironmentPrompt {
-    host: PromptHost,
+    host: Host,
     item: CustomizeItem,
 }
 
@@ -2516,7 +2450,7 @@ impl PromptHandler for SetEnvironmentPrompt {
         text: Option<&[u8]>,
         _key: prompt_key_result,
     ) -> prompt_result {
-        let (host, item) = (&*self.host, &self.item);
+        let (host, item) = (self.host, &self.item);
         // An empty text is a value here.
         let (Some(text), true, Some(env)) = (text, host.alive(), item.environ) else {
             return prompt_result::PROMPT_CLOSE;
@@ -2538,7 +2472,7 @@ impl PromptHandler for SetEnvironmentPrompt {
 }
 
 fn window_customize_set_environment(
-    host: &Host,
+    host: Host,
     client: Option<ClientId>,
     data: ItemData,
     global: bool,
@@ -2595,19 +2529,17 @@ fn window_customize_set_environment(
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
         Rc::new(SetEnvironmentPrompt {
-            host: host.hold(),
+            host,
             item: new_item,
         }),
     );
 }
 
-/// The mode that a command of customize-mode works for (adapter: the data of the mode is still
-/// raw, with the raw items of its last build). The commands below use only this type and values.
+/// The mode that a command of customize-mode works for. A prompt keeps it: the mode can be gone
+/// when the prompt ends (see `alive`).
 #[derive(Clone, Copy)]
 struct Host {
     mode: ModeId,
-    /// The data of the mode. It is valid for the life of the host (see `new`).
-    data: *mut window_customize_modedata,
 }
 
 /// An item of the last build, with the target that it was checked against. An item that does not
@@ -2620,90 +2552,77 @@ struct Located {
 }
 
 impl Host {
-    /// # Safety
-    /// `data` is the data of a mode that has not been destroyed, and it stays valid as long as the
-    /// host is used: the host is made in the key function of the mode, or it is held by a prompt (see
-    /// `hold`).
-    unsafe fn new(data: *mut window_customize_modedata) -> Self {
-        // SAFETY: as the caller says.
-        Self {
-            mode: unsafe { (*data).mode },
-            data,
-        }
+    /// The host of a mode, or none if the mode is gone.
+    fn find(mode: ModeId) -> Option<Self> {
+        with_data(mode, |_| Self { mode })
     }
 
     /// Is the mode still there? The prompts that it opened do nothing when it is not.
-    fn alive(&self) -> bool {
-        // SAFETY: see `data`.
-        unsafe { (*self.data).dead == 0 }
+    fn alive(self) -> bool {
+        with_data(self.mode, |_| ()).is_some()
     }
 
     /// The pane of the mode.
-    fn pane(&self) -> Option<PaneId> {
-        with_state(|st| st.modes.with_any(self.mode, |wme| wme.pane))
+    fn pane(self) -> Option<PaneId> {
+        with_data(self.mode, |data| data.pane)
     }
 
     /// The target of the mode: its state if it is valid, else the pane.
-    fn target(&self) -> cmd_find_state {
-        // SAFETY: see `data`.
-        unsafe { window_customize_target(self.data) }
+    fn target(self) -> cmd_find_state {
+        window_customize_target(self.mode)
     }
 
-    fn prompt_flags(&self) -> prompt_flags {
-        // SAFETY: see `data`.
-        unsafe { (*self.data).prompt_flags }
+    fn prompt_flags(self) -> prompt_flags {
+        with_data(self.mode, |data| data.prompt_flags).unwrap_or_else(prompt_flags::empty)
     }
 
-    fn change(&self) -> window_customize_change {
-        // SAFETY: see `data`.
-        unsafe { (*self.data).change }
+    fn change(self) -> window_customize_change {
+        with_data(self.mode, |data| data.change)
+            .unwrap_or(window_customize_change::WINDOW_CUSTOMIZE_UNSET)
     }
 
-    fn set_change(&self, change: window_customize_change) {
-        // SAFETY: see `data`.
-        unsafe { (*self.data).change = change }
+    fn set_change(self, change: window_customize_change) {
+        with_data(self.mode, |data| data.change = change);
     }
 
     /// Is an editor open for an item?
-    fn editing(&self) -> bool {
-        // SAFETY: see `data`.
-        unsafe { (*self.data).editor.is_some() }
+    fn editing(self) -> bool {
+        with_data(self.mode, |data| data.editor.is_some()).unwrap_or(false)
     }
 
     /// Keep the editor that is open (none for none).
-    fn set_editor(&self, editor: Option<ModeEditor>) {
-        // SAFETY: see `data`. The old editor is dropped here, and its drop calls no mode code.
-        unsafe { (*self.data).editor = editor }
+    fn set_editor(self, editor: Option<ModeEditor>) {
+        // The old editor is dropped in the scope, and its drop calls no mode code.
+        with_data(self.mode, |data| data.editor = editor);
     }
 
     /// While an editor is open, say so in the middle of the screen of the pane.
-    fn draw_waiting(&self) {
-        // SAFETY: see `data`. The editor is copied: the drawing is server code.
-        let editor = unsafe { (*self.data).editor.clone() };
+    fn draw_waiting(self) {
+        // The editor is copied: the drawing is server code.
+        let editor = with_data(self.mode, |data| data.editor.clone()).flatten();
         if let (Some(editor), Some(pane)) = (editor, self.pane()) {
             editor.draw_waiting(pane);
         }
     }
 
     /// The data of the current line, or none for a line that is a title (it has no item).
-    fn current(&self) -> Option<ItemData> {
+    fn current(self) -> Option<ItemData> {
         mode_tree_current_item(self.mode).filter(|data| data.number() != 0)
     }
 
     /// A copy of the item with this data, from the last build. It is none for a line that is a
     /// title.
-    fn copy(&self, data: ItemData) -> Option<CustomizeItem> {
+    fn copy(self, data: ItemData) -> Option<CustomizeItem> {
         let place = usize::try_from(data.number().checked_sub(1)?).ok()?;
-        // SAFETY: see `data`. The data is one that the last build made (a build gives new data to
-        // all the lines), and `get` finds nothing for one that is not in the list.
-        let items = unsafe { &(*self.data).items };
-        items.get(place).cloned()
+        // The data is one that the last build made (a build gives new data to all the lines), and
+        // `get` finds nothing for one that is not in the list.
+        with_data(self.mode, |data| data.items.get(place).cloned()).flatten()
     }
 
     /// The item with this data, from the last build, with the target. It is none for a line that
     /// is a title. An item that does not belong to the target has no owner of options and no
     /// environment.
-    fn item(&self, data: ItemData) -> Option<Located> {
+    fn item(self, data: ItemData) -> Option<Located> {
         let fs = self.target();
         let mut item = self.copy(data)?;
         let valid = window_customize_item_is_for(&item, &fs);
@@ -2715,47 +2634,12 @@ impl Host {
     }
 
     /// Build the tree again, draw it and redraw the pane.
-    fn refresh(&self) {
+    fn refresh(self) {
         mode_tree_build_id(self.mode);
         mode_tree_draw_id(self.mode);
         if let Some(pane) = self.pane() {
             mode_tree_redraw_pane(pane);
         }
-    }
-
-    /// A reference of the data for a prompt: the data stays until the prompt is dropped.
-    fn hold(&self) -> PromptHost {
-        // SAFETY: see `data`. The count is given back by the drop of the `PromptHost`.
-        unsafe { (*self.data).references += 1 };
-        PromptHost(*self)
-    }
-}
-
-/// The host of a mode by its ID, or none if the mode is gone (adapter for a closure of the mode,
-/// which keeps the ID: the data of the mode is still raw).
-fn window_customize_host(mode: ModeId) -> Option<Host> {
-    let data = with_state(|st| st.modes.with(mode, |wme| wme.data))?;
-    // SAFETY: the mode is in the table and has not been freed: its free function clears the
-    // pointer before it gives up the data.
-    NonNull::new(data).map(|data| unsafe { Host::new(data.as_ptr().cast()) })
-}
-
-/// A host that a prompt keeps. It holds a reference of the data of the mode, which the drop of the
-/// handler gives back (the free function of the prompt).
-struct PromptHost(Host);
-
-impl std::ops::Deref for PromptHost {
-    type Target = Host;
-
-    fn deref(&self) -> &Host {
-        &self.0
-    }
-}
-
-impl Drop for PromptHost {
-    fn drop(&mut self) {
-        // SAFETY: `hold` took a reference, which keeps the data valid until this call.
-        unsafe { window_customize_destroy(self.0.data) };
     }
 }
 
@@ -2776,7 +2660,7 @@ fn window_customize_find_key(item: &CustomizeItem) -> Option<KeyTableId> {
     (!key_bindings_get(table, item.key).is_null()).then_some(table)
 }
 
-fn window_customize_unset_environment(host: &Host, data: ItemData, loc: &Located) {
+fn window_customize_unset_environment(host: Host, data: ItemData, loc: &Located) {
     let (item, Some(owner)) = (&loc.item, loc.item.environ) else {
         return;
     };
@@ -2789,7 +2673,7 @@ fn window_customize_unset_environment(host: &Host, data: ItemData, loc: &Located
     window_customize_with_environ(owner, |env| env.unset(&item.name));
 }
 
-fn window_customize_unset_option(host: &Host, data: ItemData, loc: &Located) {
+fn window_customize_unset_option(host: Host, data: ItemData, loc: &Located) {
     let (item, Some(owner)) = (&loc.item, loc.item.owner) else {
         return;
     };
@@ -2823,7 +2707,7 @@ enum KeyEdit {
 
 /// The prompt for the new commands, or the new note, of a key binding.
 struct SetKeyPrompt {
-    host: PromptHost,
+    host: Host,
     item: CustomizeItem,
     edit: KeyEdit,
 }
@@ -2835,7 +2719,7 @@ impl PromptHandler for SetKeyPrompt {
         text: Option<&[u8]>,
         _key: prompt_key_result,
     ) -> prompt_result {
-        let (host, item) = (&*self.host, &self.item);
+        let (host, item) = (self.host, &self.item);
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return prompt_result::PROMPT_CLOSE;
         };
@@ -2873,7 +2757,7 @@ impl PromptHandler for SetKeyPrompt {
     }
 }
 
-fn window_customize_set_key(host: &Host, client: Option<ClientId>, data: ItemData) {
+fn window_customize_set_key(host: Host, client: Option<ClientId>, data: ItemData) {
     let Some(loc) = host.item(data) else {
         return;
     };
@@ -2920,7 +2804,7 @@ fn window_customize_set_key(host: &Host, client: Option<ClientId>, data: ItemDat
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
         Rc::new(SetKeyPrompt {
-            host: host.hold(),
+            host,
             item: new_item,
             edit,
         }),
@@ -2929,7 +2813,7 @@ fn window_customize_set_key(host: &Host, client: Option<ClientId>, data: ItemDat
 
 /// The prompt for a new key binding: the key and the commands.
 struct AddKeyPrompt {
-    host: PromptHost,
+    host: Host,
     item: CustomizeItem,
 }
 
@@ -2940,7 +2824,7 @@ impl PromptHandler for AddKeyPrompt {
         text: Option<&[u8]>,
         _key: prompt_key_result,
     ) -> prompt_result {
-        let (host, item) = (&*self.host, &self.item);
+        let (host, item) = (self.host, &self.item);
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return prompt_result::PROMPT_CLOSE;
         };
@@ -2985,7 +2869,7 @@ impl PromptHandler for AddKeyPrompt {
 }
 
 /// Ask for a new key binding in a table.
-fn window_customize_add_key(host: &Host, client: Option<ClientId>, table: Vec<u8>) {
+fn window_customize_add_key(host: Host, client: Option<ClientId>, table: Vec<u8>) {
     let prompt = format!("New key in {}: ", _b(&table));
 
     // The prompt has its own item.
@@ -3005,13 +2889,13 @@ fn window_customize_add_key(host: &Host, client: Option<ClientId>, table: Vec<u8
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
         Rc::new(AddKeyPrompt {
-            host: host.hold(),
+            host,
             item: new_item,
         }),
     );
 }
 
-fn window_customize_unset_key(host: &Host, data: ItemData, item: &CustomizeItem) {
+fn window_customize_unset_key(host: Host, data: ItemData, item: &CustomizeItem) {
     let (Some(_), Some(name)) = (window_customize_find_key(item), item.table.as_deref()) else {
         return;
     };
@@ -3021,7 +2905,7 @@ fn window_customize_unset_key(host: &Host, data: ItemData, item: &CustomizeItem)
     key_bindings_unbind(name, item.key);
 }
 
-fn window_customize_reset_key(host: &Host, data: ItemData, item: &CustomizeItem) {
+fn window_customize_reset_key(host: Host, data: ItemData, item: &CustomizeItem) {
     let (Some(table), Some(name)) = (window_customize_find_key(item), item.table.as_deref()) else {
         return;
     };
@@ -3039,7 +2923,7 @@ fn window_customize_reset_key(host: &Host, data: ItemData, item: &CustomizeItem)
 
 /// Unset or reset the item with this data, as the mode says (`change`): one of the tagged items,
 /// or the current one.
-fn window_customize_change_item(host: &Host, data: ItemData) {
+fn window_customize_change_item(host: Host, data: ItemData) {
     let Some(loc) = host.item(data) else {
         return;
     };
@@ -3077,7 +2961,7 @@ fn window_customize_change_item(host: &Host, data: ItemData) {
 /// The prompt that asks if the current item (or the tagged items) should be unset or reset: the
 /// answer is `y` and nothing else. The mode says which change it is (`change`).
 struct ChangePrompt {
-    host: PromptHost,
+    host: Host,
     tagged: bool,
 }
 
@@ -3088,7 +2972,7 @@ impl PromptHandler for ChangePrompt {
         text: Option<&[u8]>,
         _key: prompt_key_result,
     ) -> prompt_result {
-        let host = &*self.host;
+        let host = self.host;
         let Some(text) = text.filter(|text| !text.is_empty()) else {
             return prompt_result::PROMPT_CLOSE;
         };
@@ -3116,16 +3000,13 @@ impl PromptHandler for ChangePrompt {
 
 /// Open the prompt of a change: one key answers it, and `-y` of the command accepts it.
 fn window_customize_open_change(
-    host: &Host,
+    host: Host,
     client: Option<ClientId>,
     prompt: &str,
     change: window_customize_change,
     tagged: bool,
 ) {
-    let handler = Rc::new(ChangePrompt {
-        host: host.hold(),
-        tagged,
-    });
+    let handler = Rc::new(ChangePrompt { host, tagged });
     host.set_change(change);
     mode_tree_set_prompt_id(
         host.mode,
@@ -3139,7 +3020,7 @@ fn window_customize_open_change(
 }
 
 /// Ask for a new item in the tree that is the current line, if it is a title. Return if it is.
-fn window_customize_add_current(host: &Host, client: Option<ClientId>) -> bool {
+fn window_customize_add_current(host: Host, client: Option<ClientId>) -> bool {
     use window_customize_option_type as kind;
     use window_customize_scope as scope_;
 
@@ -3208,180 +3089,174 @@ fn window_customize_add_current(host: &Host, client: Option<ClientId>) -> bool {
     true
 }
 
-pub unsafe fn window_customize_key(
-    wme: NonNull<window_mode_entry>,
-    c: *mut client,
-    __s: *mut session,
-    _wl: *mut winlink,
+fn window_customize_key(
+    mode: ModeId,
+    client: Option<ClientId>,
+    _s: Option<SessionId>,
+    _wl: Option<WinlinkId>,
     mut key: key_code,
-    m: *mut mouse_event,
+    mouse: Option<&mouse_event>,
 ) {
-    unsafe {
-        let wp: *mut window_pane = (*wme.as_ptr()).wp;
-        let data: *mut window_customize_modedata = (*wme.as_ptr()).data.cast();
-        let finished: i32;
-        let host = Host::new(data);
-        let client = prompt_client(c);
+    let Some(pane) = with_data(mode, |data| data.pane) else {
+        return;
+    };
+    let finished: bool;
+    let host = Host { mode };
 
-        'out: {
-            // While an editor is open, only the keys that end the mode are used.
-            if host.editing() {
-                finished =
-                    (key == b'q' as u64 || key == b'\x1b' as u64 || key == b'\x03' as u64) as i32;
-                break 'out;
+    'out: {
+        // While an editor is open, only the keys that end the mode are used.
+        if host.editing() {
+            finished = key == b'q' as u64 || key == b'\x1b' as u64 || key == b'\x03' as u64;
+            break 'out;
+        }
+
+        finished = mode_tree_key_id(mode, client, &mut key, mouse, None);
+
+        // The line that is current now: its data and its item (none for a title).
+        let current = host
+            .current()
+            .and_then(|data| Some((data, host.copy(data)?)));
+        // The option of an item changed.
+        let changed = |item: &CustomizeItem| {
+            options_changed(window_customize_text(&item.name).as_bytes());
+        };
+
+        match u8::try_from(key).ok() {
+            Some(b'e') => {
+                if let Some((data, _)) = &current {
+                    window_customize_start_edit(host, *data, client);
+                }
             }
-
-            finished = mode_tree_key((*data).data, c, &raw mut key, m, null_mut(), null_mut());
-
-            // The line that is current now: its data and its item (none for a title).
-            let current = host
-                .current()
-                .and_then(|data| Some((data, host.copy(data)?)));
-            // The option of an item changed.
-            let changed = |item: &CustomizeItem| {
-                options_changed(window_customize_text(&item.name).as_bytes());
-            };
-
-            match u8::try_from(key).ok() {
-                Some(b'e') => {
-                    if let Some((data, _)) = &current {
-                        window_customize_start_edit(&host, *data, client);
-                    }
+            Some(b'a') => {
+                if let Some((data, item)) = &current
+                    && item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
+                {
+                    window_customize_set_array_key(host, client, *data);
                 }
-                Some(b'a') => {
-                    if let Some((data, item)) = &current
-                        && item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
-                    {
-                        window_customize_set_array_key(&host, client, *data);
-                    }
-                }
-                Some(b'\r' | b's') => match &current {
-                    None => {
-                        if window_customize_add_current(&host, client) {
-                            mode_tree_build_id(host.mode);
-                        }
-                    }
-                    Some((data, item)) => {
-                        match item.type_ {
-                            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
-                                window_customize_set_key(&host, client, *data);
-                            }
-                            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
-                                window_customize_set_environment(&host, client, *data, false);
-                            }
-                            window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
-                                window_customize_set_option(&host, client, *data, false, true);
-                                changed(item);
-                            }
-                        }
-                        mode_tree_build_id(host.mode);
-                    }
-                },
-                Some(b'w') => {
-                    if let Some((data, item)) = &current
-                        && item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
-                    {
-                        window_customize_set_option(&host, client, *data, false, false);
-                        changed(item);
+            }
+            Some(b'\r' | b's') => match &current {
+                None => {
+                    if window_customize_add_current(host, client) {
                         mode_tree_build_id(host.mode);
                     }
                 }
-                Some(b'S' | b'W') => {
-                    if let Some((data, item)) = &current
-                        && item.type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY
-                    {
-                        if item.type_
-                            == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT
-                        {
-                            window_customize_set_environment(&host, client, *data, true);
-                        } else {
-                            window_customize_set_option(&host, client, *data, true, false);
+                Some((data, item)) => {
+                    match item.type_ {
+                        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY => {
+                            window_customize_set_key(host, client, *data);
+                        }
+                        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT => {
+                            window_customize_set_environment(host, client, *data, false);
+                        }
+                        window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION => {
+                            window_customize_set_option(host, client, *data, false, true);
                             changed(item);
                         }
-                        mode_tree_build_id(host.mode);
                     }
-                }
-                Some(b'd') => {
-                    if let Some((_, item)) = &current
-                        && !(item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
-                            && item.array_key.is_some())
-                        && item.type_
-                            != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT
-                    {
-                        let prompt = format!(
-                            "Reset {} to default? ",
-                            window_customize_cstr_text(&item.name)
-                        );
-                        window_customize_open_change(
-                            &host,
-                            client,
-                            &prompt,
-                            window_customize_change::WINDOW_CUSTOMIZE_RESET,
-                            false,
-                        );
-                    }
-                }
-                Some(b'D') => {
-                    let tagged = mode_tree_count_tagged_id(host.mode);
-                    if tagged != 0 {
-                        let prompt = format!("Reset {tagged} tagged to default? ");
-                        window_customize_open_change(
-                            &host,
-                            client,
-                            &prompt,
-                            window_customize_change::WINDOW_CUSTOMIZE_RESET,
-                            true,
-                        );
-                    }
-                }
-                Some(b'u') => {
-                    if let Some((_, item)) = &current {
-                        let name = window_customize_cstr_text(&item.name);
-                        let prompt = match &item.array_key {
-                            Some(key) => format!("Unset {name}[{key}]? "),
-                            None => format!("Unset {name}? "),
-                        };
-                        window_customize_open_change(
-                            &host,
-                            client,
-                            &prompt,
-                            window_customize_change::WINDOW_CUSTOMIZE_UNSET,
-                            false,
-                        );
-                    }
-                }
-                Some(b'U') => {
-                    let tagged = mode_tree_count_tagged_id(host.mode);
-                    if tagged != 0 {
-                        let prompt = format!("Unset {tagged} tagged? ");
-                        window_customize_open_change(
-                            &host,
-                            client,
-                            &prompt,
-                            window_customize_change::WINDOW_CUSTOMIZE_UNSET,
-                            true,
-                        );
-                    }
-                }
-                Some(b'H') => {
-                    (*data).hide_global = !(*data).hide_global;
                     mode_tree_build_id(host.mode);
                 }
-                Some(b'C') => {
-                    (*data).hide_default = !(*data).hide_default;
+            },
+            Some(b'w') => {
+                if let Some((data, item)) = &current
+                    && item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
+                {
+                    window_customize_set_option(host, client, *data, false, false);
+                    changed(item);
                     mode_tree_build_id(host.mode);
                 }
-                _ => (),
             }
+            Some(b'S' | b'W') => {
+                if let Some((data, item)) = &current
+                    && item.type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_KEY
+                {
+                    if item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT {
+                        window_customize_set_environment(host, client, *data, true);
+                    } else {
+                        window_customize_set_option(host, client, *data, true, false);
+                        changed(item);
+                    }
+                    mode_tree_build_id(host.mode);
+                }
+            }
+            Some(b'd') => {
+                if let Some((_, item)) = &current
+                    && !(item.type_ == window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_OPTION
+                        && item.array_key.is_some())
+                    && item.type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT
+                {
+                    let prompt = format!(
+                        "Reset {} to default? ",
+                        window_customize_cstr_text(&item.name)
+                    );
+                    window_customize_open_change(
+                        host,
+                        client,
+                        &prompt,
+                        window_customize_change::WINDOW_CUSTOMIZE_RESET,
+                        false,
+                    );
+                }
+            }
+            Some(b'D') => {
+                let tagged = mode_tree_count_tagged_id(host.mode);
+                if tagged != 0 {
+                    let prompt = format!("Reset {tagged} tagged to default? ");
+                    window_customize_open_change(
+                        host,
+                        client,
+                        &prompt,
+                        window_customize_change::WINDOW_CUSTOMIZE_RESET,
+                        true,
+                    );
+                }
+            }
+            Some(b'u') => {
+                if let Some((_, item)) = &current {
+                    let name = window_customize_cstr_text(&item.name);
+                    let prompt = match &item.array_key {
+                        Some(key) => format!("Unset {name}[{key}]? "),
+                        None => format!("Unset {name}? "),
+                    };
+                    window_customize_open_change(
+                        host,
+                        client,
+                        &prompt,
+                        window_customize_change::WINDOW_CUSTOMIZE_UNSET,
+                        false,
+                    );
+                }
+            }
+            Some(b'U') => {
+                let tagged = mode_tree_count_tagged_id(host.mode);
+                if tagged != 0 {
+                    let prompt = format!("Unset {tagged} tagged? ");
+                    window_customize_open_change(
+                        host,
+                        client,
+                        &prompt,
+                        window_customize_change::WINDOW_CUSTOMIZE_UNSET,
+                        true,
+                    );
+                }
+            }
+            Some(b'H') => {
+                with_data(mode, |data| data.hide_global = !data.hide_global);
+                mode_tree_build_id(host.mode);
+            }
+            Some(b'C') => {
+                with_data(mode, |data| data.hide_default = !data.hide_default);
+                mode_tree_build_id(host.mode);
+            }
+            _ => (),
         }
-        // out:
-        if finished != 0 {
-            window_pane_reset_mode(wp);
-        } else {
-            mode_tree_draw_id(host.mode);
-            host.draw_waiting();
-            (*wp).flags |= window_pane_flags::PANE_REDRAW;
-        }
+    }
+    // out:
+    if finished {
+        window_pane_reset_mode_id(pane);
+    } else {
+        mode_tree_draw_id(host.mode);
+        host.draw_waiting();
+        mode_tree_redraw_pane(pane);
     }
 }
 

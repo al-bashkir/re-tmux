@@ -1018,29 +1018,6 @@ unsafe fn mode_tree_each_tagged_with(
     }
 }
 
-/// Make the tree of a mode that has a set of functions and a mode that keeps the pointer of the
-/// tree (adapter for a mode that is rewritten in steps: `modedata` is the data that the old code
-/// of the mode keeps in the tree, and the result is the tree).
-///
-/// # Safety
-/// `wp` is a valid pane, `args` are valid arguments and `s` is valid for a write.
-pub unsafe fn mode_tree_start_with_ops(
-    mode: ModeId,
-    wp: *mut window_pane,
-    args: *mut args,
-    ops: Rc<dyn ModeTreeOps>,
-    modedata: *mut c_void,
-    menu: &'static [menu_item],
-    s: *mut *mut screen,
-) -> *mut mode_tree_data {
-    // SAFETY: as the caller says.
-    unsafe {
-        let mtd = mode_tree_make(mode, wp, args, ops, modedata, menu);
-        *s = &raw mut (*mtd.as_ptr()).screen;
-        mtd.as_ptr()
-    }
-}
-
 /// Make a tree and put it in the table, with one reference.
 ///
 /// # Safety
@@ -1109,11 +1086,6 @@ unsafe fn mode_tree_make(
         // The table owns the tree. The pointer stays valid until the last reference goes.
         with_state(|st| st.mode_trees.insert(mode, mtd, 1))
     }
-}
-
-pub unsafe fn mode_tree_zoom(mtd: *mut mode_tree_data, args: *mut args) {
-    // SAFETY: the caller gives a valid tree and valid arguments.
-    unsafe { mode_tree_zoom_flag(mtd, (*args).has(b'Z')) }
 }
 
 /// Zoom the pane of the tree if the flag is set, and keep what the zoom was.
