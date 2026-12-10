@@ -2217,7 +2217,7 @@ pub fn server_client_check_pane_resize(id: PaneId) {
 /// Check pane buffer size.
 pub unsafe fn server_client_check_pane_buffer(wp: *mut window_pane) {
     unsafe {
-        let evb = (*(*wp).event).input;
+        let evb = EVBUFFER_INPUT((*wp).event);
         let mut minimum: usize;
         let mut wpo: *mut window_pane_offset;
         let mut off = 1;

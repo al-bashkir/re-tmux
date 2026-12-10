@@ -338,7 +338,8 @@ pub unsafe fn control_pane_offset(
             *off = 1;
             return null_mut();
         }
-        *off = (EVBUFFER_LENGTH((*(*cs).write_event).output) >= CONTROL_BUFFER_LOW as usize) as i32;
+        *off = (EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cs).write_event)) >= CONTROL_BUFFER_LOW as usize)
+            as i32;
         &raw mut (*cp).offset
     }
 }
@@ -397,7 +398,7 @@ unsafe fn control_check_reply_buffer(c: *mut client, added: usize) -> i32 {
         if (*c).flags.intersects(client_flag::CONTROL_DISCARD) {
             return 1;
         }
-        let size = EVBUFFER_LENGTH((*(*cs).write_event).output)
+        let size = EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cs).write_event))
             .wrapping_add((*cs).queued_reply_bytes)
             .wrapping_add(added);
         if size < CONTROL_MAXIMUM_REPLY_BUFFER {
@@ -764,7 +765,7 @@ pub unsafe extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, 
 
     unsafe {
         let cs = (*c).control_state;
-        let buffer = (*(*cs).read_event).input;
+        let buffer = EVBUFFER_INPUT((*cs).read_event);
 
         loop {
             let line = evbuffer_readln(buffer, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
@@ -812,7 +813,7 @@ pub unsafe fn control_all_done(c: *mut client) -> i32 {
         if !tailq_empty(&raw mut (*cs).all_blocks) {
             return 0;
         }
-        (EVBUFFER_LENGTH((*(*cs).write_event).output) == 0) as i32
+        (EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cs).write_event)) == 0) as i32
     }
 }
 
@@ -1026,7 +1027,7 @@ pub unsafe extern "C-unwind" fn control_write_callback(
     unsafe {
         let c: *mut client = data.cast();
         let cs = (*c).control_state;
-        let evb = (*(*cs).write_event).output;
+        let evb = EVBUFFER_OUTPUT((*cs).write_event);
 
         control_flush_all_blocks(c);
 

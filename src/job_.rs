@@ -655,7 +655,7 @@ pub fn job_output_id(id: JobId) -> Vec<u8> {
     // input is an evbuffer. `evbuffer_pullup` makes the data one block of `size` bytes, which is
     // valid until the next change of the buffer, and the copy is made before that.
     unsafe {
-        let input = (*event).input;
+        let input = EVBUFFER_INPUT(event);
         let size = EVBUFFER_LENGTH(input);
         if size == 0 {
             return Vec::new();
@@ -675,7 +675,7 @@ pub fn job_take_output_id(id: JobId) -> Vec<u8> {
     // input is an evbuffer. `evbuffer_pullup` makes the data one block of `size` bytes, which is
     // valid until the next change of the buffer: the copy is made before the drain.
     unsafe {
-        let input = (*event).input;
+        let input = EVBUFFER_INPUT(event);
         let size = EVBUFFER_LENGTH(input);
         if size == 0 {
             return Vec::new();
@@ -729,7 +729,7 @@ pub fn job_readline_id(id: JobId) -> Option<Vec<u8>> {
     // SAFETY: `event` is the buffered event of a job that is in the table, so it is alive, and its
     // input is an evbuffer. The line is a new C string: it is copied, then freed with `free`.
     unsafe {
-        let line = NonNull::new(evbuffer_readline((*event).input))?;
+        let line = NonNull::new(evbuffer_readline(EVBUFFER_INPUT(event)))?;
         let bytes = CStr::from_ptr(line.as_ptr().cast()).to_bytes().to_vec();
         free(line.as_ptr().cast());
         Some(bytes)

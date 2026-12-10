@@ -296,7 +296,7 @@ extern "C-unwind" fn cmd_pipe_pane_read_callback(_bufev: *mut bufferevent, data:
     // the pipe (the callbacks run while it is open). `event` is the buffer event of the pty, or
     // null: the bytes are not written then.
     unsafe {
-        let evb = (*pipe_event).input;
+        let evb = EVBUFFER_INPUT(pipe_event);
         let available = EVBUFFER_LENGTH(evb);
         log_debug!("%%{} pipe read {}", wp.0, available);
 

@@ -451,7 +451,7 @@ fn data_to_id(data: *mut c_void) -> u64 {
 unsafe fn job_input(job: *mut job) -> (*mut evbuffer, Vec<u8>) {
     // SAFETY: the caller gives a valid job; the buffer has `len` bytes after the pullup.
     unsafe {
-        let evb = (*job_get_event(job)).input;
+        let evb = EVBUFFER_INPUT(job_get_event(job));
         let len = EVBUFFER_LENGTH(evb);
         let data = if len == 0 {
             Vec::new()

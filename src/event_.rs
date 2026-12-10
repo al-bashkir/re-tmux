@@ -327,6 +327,12 @@ pub unsafe fn evbuffer_to_string(x: *mut evbuffer) -> String {
 
 #[expect(non_snake_case)]
 #[inline]
+pub unsafe fn EVBUFFER_INPUT(x: *mut bufferevent) -> *mut evbuffer {
+    unsafe { bufferevent_get_input(x) }
+}
+
+#[expect(non_snake_case)]
+#[inline]
 pub unsafe fn EVBUFFER_OUTPUT(x: *mut bufferevent) -> *mut evbuffer {
     unsafe { bufferevent_get_output(x) }
 }
@@ -520,36 +526,13 @@ pub struct event__bindgen_ty_2__bindgen_ty_2__bindgen_ty_1 {
     pub le_next: *mut event,
     pub le_prev: *mut *mut event,
 }
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct event_watermark {
-    pub low: usize,
-    pub high: usize,
-}
+/// A libevent bufferevent. Its layout is private to libevent: read its buffers with
+/// `bufferevent_get_input` and `bufferevent_get_output`.
 #[repr(C)]
 pub struct bufferevent {
-    pub ev_base: *mut event_base,
-    pub be_ops: *mut bufferevent_ops,
-    pub ev_read: event,
-    pub ev_write: event,
-    pub input: *mut evbuffer,
-    pub output: *mut evbuffer,
-    pub wm_read: event_watermark,
-    pub wm_write: event_watermark,
-    pub readcb: bufferevent_data_cb,
-    pub writecb: bufferevent_data_cb,
-    pub errorcb: bufferevent_event_cb,
-    pub cbarg: *mut c_void,
-    pub timeout_read: timeval,
-    pub timeout_write: timeval,
-    pub enabled: c_short,
+    _unused: [u8; 0],
 }
 pub type event_log_cb = Option<unsafe extern "C-unwind" fn(severity: c_int, msg: *const u8)>;
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct bufferevent_ops {
-    pub _address: u8,
-}
 
 // event_core
 unsafe extern "C" {
@@ -571,6 +554,7 @@ unsafe extern "C" {
     pub fn bufferevent_free(bufev: *mut bufferevent);
     pub fn bufferevent_write(bufev: *mut bufferevent, data: *const c_void, size: usize) -> c_int;
     pub fn bufferevent_write_buffer(bufev: *mut bufferevent, buf: *mut evbuffer) -> c_int;
+    pub fn bufferevent_get_input(bufev: *mut bufferevent) -> *mut evbuffer;
     pub fn bufferevent_get_output(bufev: *mut bufferevent) -> *mut evbuffer;
     pub fn bufferevent_enable(bufev: *mut bufferevent, event: i16) -> c_int;
     pub fn bufferevent_disable(bufev: *mut bufferevent, event: i16) -> c_int;

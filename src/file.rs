@@ -929,7 +929,7 @@ pub unsafe fn file_write_left(files: *mut client_files) -> c_int {
             if cf.event.is_null() {
                 continue;
             }
-            left = EVBUFFER_LENGTH((*cf.event).output);
+            left = EVBUFFER_LENGTH(EVBUFFER_OUTPUT(cf.event));
             if left != 0 {
                 waiting += 1;
                 log_debug!("file {} {} bytes left", cf.stream, left);
@@ -1029,7 +1029,7 @@ pub unsafe extern "C-unwind" fn file_write_callback(_bev: *mut bufferevent, arg:
 
         log_debug!("write check file {}", (*cf).stream);
 
-        if (*cf).closed && EVBUFFER_LENGTH((*(*cf).event).output) == 0 {
+        if (*cf).closed && EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cf).event)) == 0 {
             file_write_finished(cf);
         } else {
             file_check(cf);
@@ -1178,7 +1178,7 @@ pub unsafe fn file_write_close(files: *mut client_files, imsg: *mut imsg) {
         log_debug!("close file {}", (*cf).stream);
         (*cf).closed = true;
 
-        if (*cf).event.is_null() || EVBUFFER_LENGTH((*(*cf).event).output) == 0 {
+        if (*cf).event.is_null() || EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cf).event)) == 0 {
             file_write_finished(cf);
         }
     }
@@ -1233,8 +1233,8 @@ pub unsafe extern "C-unwind" fn file_read_callback(_bev: *mut bufferevent, arg: 
         let mut msg: Vec<u8> = Vec::with_capacity(size_of::<msg_read_data>());
 
         loop {
-            let bdata = EVBUFFER_DATA((*(*cf).event).input);
-            let mut bsize = EVBUFFER_LENGTH((*(*cf).event).input);
+            let bdata = EVBUFFER_DATA(EVBUFFER_INPUT((*cf).event));
+            let mut bsize = EVBUFFER_LENGTH(EVBUFFER_INPUT((*cf).event));
 
             if bsize == 0 {
                 break;
@@ -1260,7 +1260,7 @@ pub unsafe extern "C-unwind" fn file_read_callback(_bev: *mut bufferevent, arg: 
                 msglen,
             );
 
-            evbuffer_drain((*(*cf).event).input, bsize);
+            evbuffer_drain(EVBUFFER_INPUT((*cf).event), bsize);
         }
     }
 }

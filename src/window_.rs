@@ -716,7 +716,7 @@ pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
     // pipe buffer event in `pipe_event` (the pipe code sets both together); `fd` is the pty
     // of the pane, and `n` is a local int for the ioctl.
     unsafe {
-        if (*wp).pipe_fd != -1 && EVBUFFER_LENGTH((*(*wp).pipe_event).output) != 0 {
+        if (*wp).pipe_fd != -1 && EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*wp).pipe_event)) != 0 {
             return false;
         }
         // Not while the pty still has output to read, piped or not.
@@ -2763,7 +2763,7 @@ extern "C-unwind" fn window_pane_read_callback(_bufev: *mut bufferevent, data: *
     // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The pointers
     // that the pane stores for the pty and the pipe are valid while the pty is open.
     unsafe {
-        let evb: *mut evbuffer = (*(*wp).event).input;
+        let evb: *mut evbuffer = EVBUFFER_INPUT((*wp).event);
         let wpo: *mut window_pane_offset = &raw mut (*wp).pipe_offset;
         let size = EVBUFFER_LENGTH(evb);
         let mut new_size: usize = 0;
@@ -4878,8 +4878,8 @@ pub unsafe fn window_pane_get_new_data(
     unsafe {
         let used = (*wpo).used - (*wp).base_offset;
 
-        *size = EVBUFFER_LENGTH((*(*wp).event).input) - used;
-        EVBUFFER_DATA((*(*wp).event).input).add(used) as _
+        *size = EVBUFFER_LENGTH(EVBUFFER_INPUT((*wp).event)) - used;
+        EVBUFFER_DATA(EVBUFFER_INPUT((*wp).event)).add(used) as _
     }
 }
 
@@ -4894,8 +4894,8 @@ pub unsafe fn window_pane_update_used_data(
     unsafe {
         let used = (*wpo).used - (*wp).base_offset;
 
-        if size > EVBUFFER_LENGTH((*(*wp).event).input) - used {
-            size = EVBUFFER_LENGTH((*(*wp).event).input) - used;
+        if size > EVBUFFER_LENGTH(EVBUFFER_INPUT((*wp).event)) - used {
+            size = EVBUFFER_LENGTH(EVBUFFER_INPUT((*wp).event)) - used;
         }
         (*wpo).used += size;
     }
