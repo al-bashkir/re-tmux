@@ -25,6 +25,7 @@
 use std::ffi::CString;
 use std::rc::Rc;
 
+use crate::format_ptr::OptionsSource;
 use crate::options_::*;
 use crate::*;
 
@@ -1161,48 +1162,51 @@ fn command_aliases() -> Vec<Vec<u8>> {
 
 /// The options that a prompt of a session reads: its session options, or the global ones for no
 /// session (or a session that is gone from the table).
-fn prompt_options(s: Option<SessionId>) -> *mut options {
-    s.and_then(|s| with_state(|st| st.sessions.with_any(s, session::options_ptr)))
-        // SAFETY: GLOBAL_S_OPTIONS is set once at the start of the process and read in the server
-        // thread only.
-        .unwrap_or(unsafe { GLOBAL_S_OPTIONS })
+fn prompt_options(s: Option<SessionId>) -> OptionsSource {
+    match s {
+        Some(s) if with_state(|st| st.sessions.with_any(s, |_| ())).is_some() => {
+            OptionsSource::Session(s)
+        }
+        _ => OptionsSource::GlobalSession,
+    }
 }
 
 /// Set prompt options from the options of a session (none: the global ones).
 pub fn prompt_set_options_id(pd: &mut prompt_create_data, s: Option<SessionId>) {
-    let oo = prompt_options(s);
+    let source = prompt_options(s);
     // The cell that a style option gives.
-    let style_of = |name: *const u8| {
+    let style_of = |name: &CStr| {
         let mut gc = grid_cell::ZERO;
-        // SAFETY: `oo` is the valid options of a session, or the global ones; they live as long as
-        // their owner, and nothing frees them here. `gc` is a valid cell.
-        unsafe { style_apply(&raw mut gc, oo, name, null_mut()) };
+        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+        source.style_apply(&mut gc, name, &mut ft);
         gc
     };
+    let text = |name: &str| {
+        let value = source.string(name).unwrap_or_default();
+        until_nul(&value).to_vec()
+    };
+    let number = |name: &str| source.number(name).unwrap_or_default();
 
-    pd.style = style_of(c!("message-style"));
-    pd.command_style = style_of(c!("message-command-style"));
-    pd.ccolour = style_of(c!("prompt-cursor-colour")).fg;
-    pd.command_ccolour = style_of(c!("prompt-command-cursor-colour")).fg;
+    pd.style = style_of(c"message-style");
+    pd.command_style = style_of(c"message-command-style");
+    pd.ccolour = style_of(c"prompt-cursor-colour").fg;
+    pd.command_ccolour = style_of(c"prompt-command-cursor-colour").fg;
 
-    // SAFETY: `oo` is valid (see above).
-    let opts = unsafe { &*oo };
-    pd.style_str = until_nul(opts.string("message-style")).to_vec();
-    pd.command_style_str = until_nul(opts.string("message-command-style")).to_vec();
+    pd.style_str = text("message-style");
+    pd.command_style_str = text("message-command-style");
     screen_set_cursor_style(
-        opts.number("prompt-cursor-style") as u32,
+        number("prompt-cursor-style") as u32,
         &mut pd.cstyle,
         &mut pd.cmode,
     );
     screen_set_cursor_style(
-        opts.number("prompt-command-cursor-style") as u32,
+        number("prompt-command-cursor-style") as u32,
         &mut pd.command_cstyle,
         &mut pd.command_cmode,
     );
-    pd.message_format = until_nul(opts.string("message-format")).to_vec();
-    pd.keys =
-        modekey::try_from(opts.number("status-keys") as i32).unwrap_or(modekey::MODEKEY_EMACS);
-    pd.word_separators = until_nul(opts.string("word-separators")).to_vec();
+    pd.message_format = text("message-format");
+    pd.keys = modekey::try_from(number("status-keys") as i32).unwrap_or(modekey::MODEKEY_EMACS);
+    pd.word_separators = text("word-separators");
 }
 
 /// The format tree for a state: the defaults of its objects (none of them: the plain defaults).
