@@ -3123,12 +3123,6 @@ bitflags::bitflags! {
     }
 }
 
-// unsafe fn args_get(_: *mut args, _: c_uchar) -> *const c_char;
-unsafe fn args_get_(args: *mut args, flag: char) -> *const u8 {
-    debug_assert!(flag.is_ascii());
-    unsafe { args_get(args, flag as u8) }
-}
-
 unsafe impl Sync for SyncCharPtr {}
 #[repr(transparent)]
 #[derive(Copy, Clone, Default)]

@@ -675,8 +675,7 @@ pub struct mode_tree_data {
     id: ModeId,
     zoomed: i32,
 
-    wp: *mut window_pane,
-    /// The pane of the tree (the ID of `wp`).
+    /// The pane of the tree.
     pane: PaneId,
     menu: &'static [menu_item],
     /// What the mode gives to the tree. A call clones it out of the tree first, so the tree is not
@@ -702,7 +701,9 @@ pub struct mode_tree_data {
     offset: u32,
     current: u32,
 
-    screen: screen,
+    /// The screen of the tree, which the pane of the mode shows. The draw has it open while the mode
+    /// draws a preview, with no scope of the table open.
+    screen: Rc<std::cell::RefCell<screen>>,
     /// The prompt of the mode, drawn over its last line (the first one when the status line is
     /// at the top). The mode holds a reference while there is a prompt: `mode_tree_clear_prompt`
     /// is the only place that frees it.
@@ -849,7 +850,8 @@ impl mode_tree_data {
 
     /// The width and the height of the screen of the tree.
     fn screen_size(&self) -> (u32, u32) {
-        (self.screen.grid().sx, self.screen.grid().sy)
+        let screen = self.screen.borrow();
+        (screen.grid().sx, screen.grid().sy)
     }
 
     /// Make the lines of the items `ids` (and of the children of those that are open), at a depth.
@@ -1234,91 +1236,88 @@ fn mode_tree_swap(mode: ModeId, direction: isize) {
     }
 }
 
-/// Make a tree and put it in the table, with one reference.
-///
-/// # Safety
-/// `wp` is a valid pane and `args` are valid arguments.
-unsafe fn mode_tree_make(
+/// Make a tree and put it in the table, with one reference. The result is the screen of the tree,
+/// which the mode gives to its pane (none if the pane is gone).
+fn mode_tree_make(
     mode: ModeId,
-    wp: *mut window_pane,
-    args: *mut args,
+    pane: PaneId,
+    args: &args,
     ops: Rc<dyn ModeTreeOps>,
     menu: &'static [menu_item],
-) -> NonNull<mode_tree_data> {
-    // SAFETY: the caller gives a valid pane and valid arguments. A zeroed `screen` is made valid by
-    // `screen_init`, and a zeroed direction is `MODE_TREE_SEARCH_FORWARD`.
-    unsafe {
-        let mut mtd = Box::new(mode_tree_data {
-            id: mode,
-            wp,
-            pane: PaneId((*wp).id),
-            menu,
-            preview: match args_has_count(args, b'N') {
-                _ if !ops.has_draw() => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
-                0 => mode_tree_preview::MODE_TREE_PREVIEW_NORMAL,
-                1 => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
-                _ => mode_tree_preview::MODE_TREE_PREVIEW_BIG,
-            },
-            ops,
-            zoomed: 0,
-            sort_crit: sort_criteria_of_args(&*args),
-            view_name: None,
-            children: mode_tree_list::default(),
-            saved: mode_tree_list::default(),
-            line_list: Vec::default(),
-            depth: Default::default(),
-            maxdepth: Default::default(),
-            width: Default::default(),
-            height: Default::default(),
-            offset: Default::default(),
-            current: Default::default(),
-            screen: zeroed(),
-            prompt: None,
-            prompt_cx: 0,
-            prompt_top: false,
-            search: None,
-            filter: if args_has(args, 'f') {
-                cstr_bytes(args_get_(args, 'f')).map(<[u8]>::to_vec)
-            } else {
-                None
-            },
-            no_matches: Default::default(),
-            search_dir: zeroed(),
-            search_icase: false,
-            help: false,
-        });
+) -> Option<Rc<std::cell::RefCell<screen>>> {
+    let (sx, sy) = with_state(|st| {
+        st.panes
+            .with_any(pane, |wp| (wp.base.grid().sx, wp.base.grid().sy))
+    })?;
+    let mut screen = screen_new(sx, sy, 0);
+    screen.mode &= !mode_flag::MODE_CURSOR;
+    let screen = Rc::new(std::cell::RefCell::new(screen));
 
-        let s = &raw mut mtd.screen;
-        screen_init(
-            s,
-            screen_size_x(&raw mut (*wp).base),
-            screen_size_y(&raw mut (*wp).base),
-            0,
-        );
-        (*s).mode &= !mode_flag::MODE_CURSOR;
+    let mtd = Box::new(mode_tree_data {
+        id: mode,
+        pane,
+        menu,
+        preview: match args.has_count(b'N') {
+            _ if !ops.has_draw() => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
+            0 => mode_tree_preview::MODE_TREE_PREVIEW_NORMAL,
+            1 => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
+            _ => mode_tree_preview::MODE_TREE_PREVIEW_BIG,
+        },
+        ops,
+        zoomed: 0,
+        sort_crit: sort_criteria_of_args(args),
+        view_name: None,
+        children: mode_tree_list::default(),
+        saved: mode_tree_list::default(),
+        line_list: Vec::default(),
+        depth: Default::default(),
+        maxdepth: Default::default(),
+        width: Default::default(),
+        height: Default::default(),
+        offset: Default::default(),
+        current: Default::default(),
+        screen: Rc::clone(&screen),
+        prompt: None,
+        prompt_cx: 0,
+        prompt_top: false,
+        search: None,
+        filter: args
+            .flag_values(b'f')
+            .last()
+            .and_then(args_value::as_bytes)
+            .map(<[u8]>::to_vec),
+        no_matches: Default::default(),
+        search_dir: mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD,
+        search_icase: false,
+        help: false,
+    });
 
-        // The table owns the tree. The pointer stays valid until the last reference goes.
-        with_state(|st| st.mode_trees.insert(mode, mtd, 1))
-    }
+    // The table owns the tree.
+    with_state(|st| st.mode_trees.insert(mode, mtd, 1));
+    Some(screen)
 }
 
-/// Zoom the pane of the tree if the flag is set, and keep what the zoom was.
-///
-/// # Safety
-/// `mtd` is a valid tree.
-unsafe fn mode_tree_zoom_flag(mtd: *mut mode_tree_data, zoom: bool) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let wp: *mut window_pane = (*mtd).wp;
+/// Zoom the pane of the tree of a mode if the arguments have `-Z`, and keep what the zoom was.
+pub fn mode_tree_zoom_id(mode: ModeId, args: Option<&args>) {
+    let zoom = args.is_some_and(|args| args.has(b'Z'));
+    let Some(pane) = mode_tree_with_ref(mode, |t| t.pane) else {
+        return;
+    };
 
-        if zoom {
-            (*mtd).zoomed = ((*(*wp).window).flags & window_flag::ZOOMED).bits();
-            if (*mtd).zoomed == 0 && window_zoom(wp) == 0 {
-                server_redraw_window((*wp).window);
+    if zoom {
+        let window = pane_window_id(pane);
+        let zoomed = window
+            .and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.flags)))
+            .map_or(0, |flags| (flags & window_flag::ZOOMED).bits());
+        mode_tree_with_mut(mode, |t| t.zoomed = zoomed);
+        if zoomed == 0 && window_zoom_id(pane) == 0 {
+            // The pane has a window if the zoom worked.
+            if let Some(window) = window {
+                server_redraw_window_id(window);
             }
-        } else {
-            (*mtd).zoomed = -1;
         }
+    } else {
+        mode_tree_with_mut(mode, |t| t.zoomed = -1);
     }
 }
 
@@ -1345,79 +1344,110 @@ fn mode_tree_remove_ref_id(mode: ModeId) {
     }
 }
 
-/// Remove a reference from a tree (adapter for the code that has the pointer of the tree).
-///
-/// # Safety
-/// `mtd` is a tree of the table (live or freed).
-pub unsafe fn mode_tree_remove_ref(mtd: *mut mode_tree_data) {
-    // SAFETY: the caller gives a valid tree.
-    mode_tree_remove_ref_id(unsafe { (*mtd).id });
+/// Free the tree of a mode: it stays in the table while a reference to it remains.
+pub fn mode_tree_free_id(mode: ModeId) {
+    let Some((pane, zoomed)) = mode_tree_with_ref(mode, |t| (t.pane, t.zoomed)) else {
+        return;
+    };
+
+    if zoomed == 0
+        && let Some(window) = pane_window_id(pane)
+    {
+        server_unzoom_window_id(window);
+    }
+
+    mode_tree_clear_prompt(mode);
+    mode_tree_with_mut(mode, |t| {
+        t.children = mode_tree_list::default();
+        t.line_list = Vec::new();
+        screen_free(&mut t.screen.borrow_mut());
+
+        t.search = None;
+        t.filter = None;
+    });
+
+    with_state(|st| st.mode_trees.close(mode));
+    mode_tree_remove_ref_id(mode);
 }
 
-pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let wp = (*mtd).wp;
+/// Give the tree of a mode a new size.
+pub fn mode_tree_resize_id(mode: ModeId, sx: u32, sy: u32) {
+    let Some(pane) = mode_tree_with_mut(mode, |t| {
+        screen_resize(&mut t.screen.borrow_mut(), sx, sy, false);
+        t.pane
+    }) else {
+        return;
+    };
 
-        if (*mtd).zoomed == 0 {
-            server_unzoom_window((*wp).window);
+    mode_tree_build_id(mode);
+    mode_tree_draw_id(mode);
+
+    mode_tree_redraw_pane(pane);
+}
+
+/// A line of the tree that the draw shows, copied from the tree.
+struct DrawRow {
+    /// The number of the line.
+    line: usize,
+    depth: u32,
+    last: i32,
+    flat: i32,
+    /// The name of the key (none: the item has no key).
+    key: Option<String>,
+    /// The line of the parent of the item is the last of its siblings.
+    parent_last: bool,
+    has_children: bool,
+    expanded: bool,
+    tagged: bool,
+    align: i32,
+    /// The cells that put the name in line with the others of its depth.
+    name_pad: usize,
+    name: Vec<u8>,
+    text: Option<Vec<u8>>,
+}
+
+/// What the draw of a tree needs, copied from the tree. The mode draws a preview with no scope of
+/// the table open, so the draw keeps nothing of the tree borrowed.
+struct TreeDraw {
+    mode: ModeId,
+    pane: PaneId,
+    screen: Rc<std::cell::RefCell<screen>>,
+    ops: Rc<dyn ModeTreeOps>,
+    width: u32,
+    height: u32,
+    offset: u32,
+    current: u32,
+    /// The width of the column of the keys.
+    keylen: i32,
+    /// The lines from the offset on that fit in the height.
+    rows: Vec<DrawRow>,
+    /// The name and the data of the item that the preview shows (the item of the current line, or
+    /// its parent), if the tree has a preview.
+    preview: Option<(Vec<u8>, ItemData)>,
+    sort_crit: sort_criteria,
+    view_name: Option<&'static str>,
+    has_filter: bool,
+    no_matches: bool,
+    help: bool,
+    prompt: Option<PromptId>,
+    prompt_top: bool,
+    prompt_cx: u32,
+}
+
+impl mode_tree_data {
+    /// Copy what the draw needs. The result is none if nothing is drawn: the tree has no lines or no
+    /// room.
+    fn draw_data(&self) -> Option<TreeDraw> {
+        if self.line_list.is_empty() {
+            return None;
         }
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let items = &self.children;
 
-        mode_tree_clear_prompt((*mtd).id);
-        (*mtd).children = mode_tree_list::default();
-        (*mtd).line_list = Vec::new();
-        screen_free(&mut (*mtd).screen);
-
-        (*mtd).search = None;
-        (*mtd).filter = None;
-
-        with_state(|st| st.mode_trees.close((*mtd).id));
-        mode_tree_remove_ref(mtd);
-    }
-}
-
-pub unsafe fn mode_tree_resize(mtd: *mut mode_tree_data, sx: u32, sy: u32) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let s: *mut screen = &raw mut (*mtd).screen;
-
-        screen_resize(&mut *s, sx, sy, false);
-
-        mode_tree_build_id((*mtd).id);
-        mode_tree_draw(&mut *mtd);
-
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
-    }
-}
-
-pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
-    if mtd.line_list.is_empty() {
-        return;
-    }
-
-    let w = mtd.width;
-    let h = mtd.height;
-    if w == 0 || h == 0 {
-        return;
-    }
-
-    let window = pane_window_id(mtd.pane);
-    let mut gc0 = GRID_DEFAULT_CELL;
-    let mut gc = tree_style_cell(window, c!("tree-mode-selection-style"));
-    let box_gc = tree_style_cell(window, c!("tree-mode-border-style"));
-
-    let dfg = gc.fg;
-    let dfg0 = gc0.fg;
-
-    let mut ctx = TreeCtx::start(&mut mtd.screen);
-    ctx.clear_screen(8);
-    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
-    ft.defaults(None, None, None, Some(mtd.pane));
-
-    'done: {
-        let items = &mtd.children;
         let mut keylen: i32 = 0;
-        for line in &mtd.line_list {
+        for line in &self.line_list {
             let mti = items.get(line.item);
             if mti.key == KEYC_NONE {
                 continue;
@@ -1429,8 +1459,8 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
         }
 
         // Width in bytes (like strlen) of the longest aligned name at each depth.
-        let mut alignlen = vec![0usize; mtd.maxdepth as usize + 1];
-        for line in &mtd.line_list {
+        let mut alignlen = vec![0usize; self.maxdepth as usize + 1];
+        for line in &self.line_list {
             let len = items.get(line.item).name.as_bytes().len();
             if items.get(line.item).align != 0
                 && let Some(max) = alignlen.get_mut(line.depth as usize)
@@ -1440,28 +1470,117 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
             }
         }
 
-        for i in 0..mtd.line_list.len() {
-            // line = &mtd.line_list[i] // but we don't want to borrow
-            if (i as u32) < mtd.offset {
+        let mut rows = Vec::new();
+        for (i, line) in self.line_list.iter().enumerate() {
+            if (i as u32) < self.offset {
                 continue;
             }
-            if i as u32 > (mtd.offset + h).wrapping_sub(1) {
+            if i as u32 > (self.offset + self.height).wrapping_sub(1) {
                 break;
             }
-            let mti = items.get(mtd.line_list[i].item);
+            let mti = items.get(line.item);
+            rows.push(DrawRow {
+                line: i,
+                depth: line.depth,
+                last: line.last,
+                flat: line.flat,
+                key: mti
+                    .keystr
+                    .as_ref()
+                    .map(|key| key.to_string_lossy().into_owned()),
+                parent_last: mti.parent.is_some_and(|parent| {
+                    self.line_list[items.get(parent).line as usize].last != 0
+                }),
+                has_children: !mti.children.is_empty(),
+                expanded: mti.expanded,
+                tagged: mti.tagged != 0,
+                align: mti.align,
+                name_pad: match mti.align {
+                    0 => 0,
+                    _ => alignlen
+                        .get(line.depth as usize)
+                        .map_or(0, |len| len.saturating_sub(mti.name.as_bytes().len())),
+                },
+                name: mti.name.to_bytes().to_vec(),
+                text: mti.text.as_ref().map(|text| text.to_bytes().to_vec()),
+            });
+        }
+
+        let preview = (self.preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF)
+            .then(|| {
+                let mut mti = items.get(self.line_list.get(self.current as usize)?.item);
+                if mti.draw_as_parent != 0 {
+                    // C reads the parent of a root through a null pointer; a root draws itself.
+                    mti = mti.parent.map_or(mti, |parent| items.get(parent));
+                }
+                Some((mti.name.to_bytes().to_vec(), mti.itemdata))
+            })
+            .flatten();
+
+        Some(TreeDraw {
+            mode: self.id,
+            pane: self.pane,
+            screen: Rc::clone(&self.screen),
+            ops: self.ops.clone(),
+            width: self.width,
+            height: self.height,
+            offset: self.offset,
+            current: self.current,
+            keylen,
+            rows,
+            preview,
+            sort_crit: self.sort_crit,
+            view_name: self.view_name,
+            has_filter: self.filter.is_some(),
+            no_matches: self.no_matches != 0,
+            help: self.help,
+            prompt: self.prompt,
+            prompt_top: self.prompt_top,
+            prompt_cx: self.prompt_cx,
+        })
+    }
+}
+
+/// Draw the tree of a mode.
+pub fn mode_tree_draw_id(mode: ModeId) {
+    let Some(Some(mut mtd)) = mode_tree_with_ref(mode, mode_tree_data::draw_data) else {
+        return;
+    };
+    let w = mtd.width;
+    let h = mtd.height;
+
+    let window = pane_window_id(mtd.pane);
+    let mut gc0 = GRID_DEFAULT_CELL;
+    let mut gc = tree_style_cell(window, c!("tree-mode-selection-style"));
+    let box_gc = tree_style_cell(window, c!("tree-mode-border-style"));
+
+    let dfg = gc.fg;
+    let dfg0 = gc0.fg;
+
+    let screen = Rc::clone(&mtd.screen);
+    let mut screen = screen.borrow_mut();
+    let mut ctx = TreeCtx::start(&mut screen);
+    ctx.clear_screen(8);
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, None, None, Some(mtd.pane));
+
+    'done: {
+        let keylen = mtd.keylen;
+        for row in &mtd.rows {
+            let i = row.line;
 
             ctx.cursor_move(0, i as i32 - mtd.offset as i32);
 
             // The prefix (the key, the lines of the tree and the + or -) is a format with the
             // values of the line; only the text of the program is expanded.
-            if let Some(keystr) = &mti.keystr {
-                ft.add("mode_tree_key", keystr.to_string_lossy());
+            if let Some(key) = &row.key {
+                ft.add("mode_tree_key", key);
             } else {
                 ft.add("mode_tree_key", "");
             }
             ft.add("mode_tree_key_width", keylen);
             ft.add("mode_tree_selected", (i as u32 == mtd.current) as i32);
-            let depth = mtd.line_list[i].depth;
+            let depth = row.depth;
             if depth == 0 {
                 ft.add("mode_tree_repeat", 0);
                 ft.add("mode_tree_branch", "0");
@@ -1469,40 +1588,33 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
             } else {
                 ft.add("mode_tree_repeat", depth - 1);
                 ft.add("mode_tree_branch", "1");
-                if let Some(parent) = mti.parent
-                    && mtd.line_list[items.get(parent).line as usize].last != 0
-                {
+                if row.parent_last {
                     ft.add("mode_tree_parent_last", "1");
                 } else {
                     ft.add("mode_tree_parent_last", "0");
                 }
             }
-            if mti.children.is_empty() {
-                ft.add("mode_tree_has_children", "0");
-            } else {
+            if row.has_children {
                 ft.add("mode_tree_has_children", "1");
+            } else {
+                ft.add("mode_tree_has_children", "0");
             }
-            ft.add("mode_tree_last", mtd.line_list[i].last);
-            ft.add("mode_tree_expanded", mti.expanded as i32);
-            ft.add("mode_tree_flat", mtd.line_list[i].flat);
+            ft.add("mode_tree_last", row.last);
+            ft.add("mode_tree_expanded", row.expanded as i32);
+            ft.add("mode_tree_flat", row.flat);
             let prefix = mode_tree_prefix(&ft);
             let prefix_width = format_width(prefix.as_bytes()).min(w);
 
-            let tag = if mti.tagged != 0 { "*" } else { "" };
+            let tag = if row.tagged { "*" } else { "" };
             // Like "%*s": padded on the left for a positive align, on the right for a
             // negative one.
-            let name_pad = match mti.align {
-                0 => 0,
-                _ => alignlen
-                    .get(mtd.line_list[i].depth as usize)
-                    .map_or(0, |len| len.saturating_sub(mti.name.as_bytes().len())),
-            };
-            let (pad_left, pad_right) = if mti.align < 0 {
+            let name_pad = row.name_pad;
+            let (pad_left, pad_right) = if row.align < 0 {
                 (0, name_pad)
             } else {
                 (name_pad, 0)
             };
-            let separator = if mti.text.is_none() {
+            let separator = if row.text.is_none() {
                 ""
             } else {
                 "#[fg=themelightgrey]: #[default]"
@@ -1510,7 +1622,7 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
             // The name keeps its bytes: the screen drops those that are not UTF-8, as in tmux.
             let text = [
                 " ".repeat(pad_left).as_bytes(),
-                mti.name.as_bytes(),
+                row.name.as_slice(),
                 " ".repeat(pad_right).as_bytes(),
                 tag.as_bytes(),
                 separator.as_bytes(),
@@ -1520,12 +1632,12 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
             let text_width = format_width(&text).min(left);
             let width = prefix_width + text_width;
 
-            if mti.tagged != 0 {
+            if row.tagged {
                 gc.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
                 gc0.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
             }
 
-            let row = i as i32 - mtd.offset as i32;
+            let y = i as i32 - mtd.offset as i32;
             // The prefix is drawn with the default cell: its own styles reset to it. The
             // selected line is drawn with the style of the mode and the default colours of
             // that style, so that every style in the line gives way to it.
@@ -1537,43 +1649,36 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
             ctx.clear_end_of_line(bg);
             ctx.draw_format(prefix_gc, prefix_width, prefix.as_bytes(), default_colours);
             if left != 0 {
-                ctx.cursor_move(prefix_width as i32, row);
+                ctx.cursor_move(prefix_width as i32, y);
                 ctx.draw_format(line_gc, left, &text, default_colours);
-                if let Some(item_text) = &mti.text
+                if let Some(item_text) = &row.text
                     && width < w
                 {
-                    ctx.cursor_move(width as i32, row);
-                    ctx.draw_format(line_gc, w - width, item_text.to_bytes(), default_colours);
+                    ctx.cursor_move(width as i32, y);
+                    ctx.draw_format(line_gc, w - width, item_text, default_colours);
                 }
             }
 
-            if mti.tagged != 0 {
+            if row.tagged {
                 gc.fg = dfg;
                 gc0.fg = dfg0;
             }
         }
 
-        if mtd.preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
+        let Some((name, itemdata)) = &mtd.preview else {
             break 'done;
-        }
+        };
 
         let sy = ctx.size().1;
         if sy <= 4 || h < 2 || sy - h <= 4 || w <= 4 {
             break 'done;
         }
 
-        let line = &mtd.line_list[mtd.current as usize];
-        let mut mti = items.get(line.item);
-        if mti.draw_as_parent != 0 {
-            // C reads the parent of a root through a null pointer; a root draws itself.
-            mti = mti.parent.map_or(mti, |parent| items.get(parent));
-        }
-
         ctx.cursor_move(0, h as i32);
         ctx.draw_box(w, sy - h, &box_gc);
 
         // The name is bytes: the text is the bytes of C, and the screen drops those that are not UTF-8.
-        let mut text = [b" ", mti.name.to_bytes()].concat();
+        let mut text = [b" ", name.as_slice()].concat();
         if mtd.sort_crit.order_seq.is_some() {
             text.extend_from_slice(
                 format!(
@@ -1594,15 +1699,15 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
             ctx.cursor_move(1, h as i32);
             ctx.puts_bytes(&box_gc, &text);
 
-            let n = if mtd.no_matches != 0 {
+            let n = if mtd.no_matches {
                 "no matches".len()
             } else {
                 "active".len()
             };
 
-            if mtd.filter.is_some() && w as usize - 2 >= text.len() + 10 + n + 2 {
+            if mtd.has_filter && w as usize - 2 >= text.len() + 10 + n + 2 {
                 ctx.puts(&box_gc, " (filter: ");
-                if mtd.no_matches != 0 {
+                if mtd.no_matches {
                     ctx.puts(&box_gc, "no matches");
                 } else {
                     ctx.puts(&box_gc, "active");
@@ -1619,8 +1724,7 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
         // The v key can turn the preview on for a mode that has no draw callback.
         if box_x != 0 && box_y != 0 && mtd.ops.has_draw() {
             ctx.cursor_move(2, h as i32 + 1);
-            let ops = mtd.ops.clone();
-            ops.draw(mtd.id, mti.itemdata, &mut ctx, box_x, box_y);
+            mtd.ops.draw(mtd.mode, *itemdata, &mut ctx, box_x, box_y);
         }
     }
     // done:
@@ -1629,6 +1733,12 @@ pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
     }
     if let Some(prompt) = mtd.prompt {
         mode_tree_draw_prompt(prompt, mtd.prompt_top, &mut mtd.prompt_cx, &mut ctx);
+        // The prompt gives the cursor back to the tree. The mode can have ended the tree while it
+        // drew the preview.
+        let prompt_cx = mtd.prompt_cx;
+        drop(ctx);
+        drop(screen);
+        mode_tree_with_mut(mode, |t| t.prompt_cx = prompt_cx);
     } else {
         ctx.screen_mut().mode &= !mode_flag::MODE_CURSOR;
         ctx.cursor_move(0, mtd.current as i32 - mtd.offset as i32);
@@ -1662,35 +1772,32 @@ fn mode_tree_draw_prompt(prompt: PromptId, top: bool, cursor_x: &mut u32, ctx: &
 
 /// A mouse event for the prompt of the mode: only a click of the first button on the line of the
 /// prompt is for it.
-unsafe fn mode_tree_prompt_mouse(
-    mtd: *mut mode_tree_data,
+fn mode_tree_prompt_mouse(
+    mode: ModeId,
     m: Option<&mouse_event>,
     redraw: &mut bool,
 ) -> prompt_key_result {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let Some(m) = m else {
-            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        };
-        if MOUSE_BUTTONS(m.b) != MOUSE_BUTTON_1 || MOUSE_DRAG(m.b) || MOUSE_RELEASE(m.b) {
-            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        }
-        let Some((x, y)) = mouse_at(PaneId((*(*mtd).wp).id), m, false) else {
-            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        };
-        let sx = screen_size_x(&raw mut (*mtd).screen);
-        let py = if (*mtd).prompt_top {
-            Some(0)
-        } else {
-            screen_size_y(&raw mut (*mtd).screen).checked_sub(1)
-        };
-        if py != Some(y) {
-            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        }
-        match (*mtd).prompt {
-            Some(id) => prompt_mouse(id, x, 0, sx, redraw),
-            None => prompt_key_result::PROMPT_KEY_NOT_HANDLED,
-        }
+    let Some(m) = m else {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    };
+    if MOUSE_BUTTONS(m.b) != MOUSE_BUTTON_1 || MOUSE_DRAG(m.b) || MOUSE_RELEASE(m.b) {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    }
+    let Some((pane, (sx, sy), top, prompt)) =
+        mode_tree_with_ref(mode, |t| (t.pane, t.screen_size(), t.prompt_top, t.prompt))
+    else {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    };
+    let Some((x, y)) = mouse_at(pane, m, false) else {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    };
+    let py = if top { Some(0) } else { sy.checked_sub(1) };
+    if py != Some(y) {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    }
+    match prompt {
+        Some(id) => prompt_mouse(id, x, 0, sx, redraw),
+        None => prompt_key_result::PROMPT_KEY_NOT_HANDLED,
     }
 }
 
@@ -1701,8 +1808,9 @@ fn mode_tree_clear_prompt(mode: ModeId) {
         // The free function of the prompt can call any code: no scope is open here.
         prompt_free(prompt);
         with_state(|st| {
-            st.mode_trees
-                .with_mut_any(mode, |t| t.screen.mode &= !mode_flag::MODE_CURSOR)
+            st.mode_trees.with_mut_any(mode, |t| {
+                t.screen.borrow_mut().mode &= !mode_flag::MODE_CURSOR;
+            })
         });
         // The reference is the last thing: it can be the last one.
         mode_tree_remove_ref_id(mode);
@@ -1784,12 +1892,9 @@ pub fn mode_tree_set_prompt_id(
             .with_mut_any(mode, |t| t.prompt = Some(prompt))
     });
 
-    if let Some(mtd) = with_state(|st| st.mode_trees.get(mode)) {
-        // SAFETY: the tree is in the table (this mode is calling), so its pointer is valid.
-        unsafe {
-            mode_tree_draw(&mut *mtd.as_ptr());
-            (*(*mtd.as_ptr()).wp).flags |= window_pane_flags::PANE_REDRAW;
-        }
+    if let Some(pane) = with_state(|st| st.mode_trees.with_any(mode, |t| t.pane)) {
+        mode_tree_draw_id(mode);
+        mode_tree_redraw_pane(pane);
     }
 
     if flags.intersects(prompt_flags::PROMPT_SINGLE)
@@ -1934,8 +2039,8 @@ pub unsafe fn mode_tree_search_set(mtd: *mut mode_tree_data) {
 
         mode_tree_build_id((*mtd).id);
         (*mtd).set_current(tag);
-        mode_tree_draw(&mut *mtd);
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+        mode_tree_draw_id((*mtd).id);
+        mode_tree_redraw_pane((*mtd).pane);
     }
 }
 
@@ -1994,8 +2099,8 @@ impl PromptHandler for FilterPrompt {
         unsafe {
             (*mtd.as_ptr()).filter = filter;
             mode_tree_build_id(self.mode);
-            mode_tree_draw(&mut *mtd.as_ptr());
-            (*(*mtd.as_ptr()).wp).flags |= window_pane_flags::PANE_REDRAW;
+            mode_tree_draw_id(self.mode);
+            mode_tree_redraw_pane((*mtd.as_ptr()).pane);
         }
 
         if key == prompt_key_result::PROMPT_KEY_HANDLED {
@@ -2011,8 +2116,8 @@ unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
         (*mtd).filter = None;
 
         mode_tree_build_id((*mtd).id);
-        mode_tree_draw(&mut *mtd);
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+        mode_tree_draw_id((*mtd).id);
+        mode_tree_redraw_pane((*mtd).pane);
     }
 }
 
@@ -2133,12 +2238,9 @@ fn mode_tree_draw_help(ops: &Rc<dyn ModeTreeOps>, pane: PaneId, ctx: &mut TreeCt
 }
 
 /// Show the help of the mode; the next key closes it.
-unsafe fn mode_tree_display_help(mtd: *mut mode_tree_data) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        (*mtd).help = true;
-        mode_tree_draw(&mut *mtd);
-    }
+fn mode_tree_display_help(mode: ModeId) {
+    mode_tree_with_mut(mode, |t| t.help = true);
+    mode_tree_draw_id(mode);
 }
 
 /// Show a menu to a client at the place (`x`, `y`) of the pane of a tree: the menu of the line at
@@ -2168,13 +2270,12 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
         } else {
             (MODE_TREE_MENU_ITEMS.as_slice(), Vec::new())
         };
-        (
-            line,
-            items,
-            title,
-            (*(*mtd).wp).xoff as u32,
-            (*(*mtd).wp).yoff as u32,
-        )
+        let (xoff, yoff) = with_state(|st| {
+            st.panes
+                .with_any((*mtd).pane, |wp| (wp.xoff as u32, wp.yoff as u32))
+        })
+        .unwrap_or_default();
+        (line, items, title, xoff, yoff)
     };
     let mut menu = menu_new(&title);
     menu_add_items(&mut menu, items, None, client, None);
@@ -2275,7 +2376,7 @@ unsafe fn mode_tree_key_run(
             mode_tree_add_ref((*mtd).id);
             let mut redraw = false;
             let result = if KEYC_IS_MOUSE(*key) {
-                mode_tree_prompt_mouse(mtd, mouse, &mut redraw)
+                mode_tree_prompt_mouse((*mtd).id, mouse, &mut redraw)
             } else {
                 prompt_key(prompt, client, *key, &mut redraw)
             };
@@ -2288,10 +2389,10 @@ unsafe fn mode_tree_key_run(
             }
             let dead = !mode_tree_is_live((*mtd).id);
             if !dead && (redraw || !alive) {
-                mode_tree_draw(&mut *mtd);
-                (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+                mode_tree_draw_id((*mtd).id);
+                mode_tree_redraw_pane((*mtd).pane);
             }
-            mode_tree_remove_ref(mtd);
+            mode_tree_remove_ref_id((*mtd).id);
             if dead || result != prompt_key_result::PROMPT_KEY_NOT_HANDLED {
                 *key = KEYC_NONE;
                 return 0;
@@ -2308,13 +2409,13 @@ unsafe fn mode_tree_key_run(
                 return 0;
             }
             (*mtd).help = false;
-            mode_tree_draw(&mut *mtd);
+            mode_tree_draw_id((*mtd).id);
             *key = KEYC_NONE;
             return 0;
         }
 
         if let (true, Some(mouse)) = (KEYC_IS_MOUSE(*key), mouse) {
-            let Some(at) = mouse_at(PaneId((*(*mtd).wp).id), mouse, false) else {
+            let Some(at) = mouse_at((*mtd).pane, mouse, false) else {
                 *key = KEYC_NONE;
                 return 0;
             };
@@ -2445,7 +2546,7 @@ unsafe fn mode_tree_key_run(
         match *key {
             code::Q | code::ESC | code::BRACKET_CTRL | code::G_CTRL => return 1,
 
-            code::KEYC_F1 | code::H_CTRL => mode_tree_display_help(mtd),
+            code::KEYC_F1 | code::H_CTRL => mode_tree_display_help((*mtd).id),
 
             code::KEYC_UP | code::K | code::KEYC_WHEELUP_PANE | code::P_CTRL => {
                 (*mtd).up(true);
@@ -2638,23 +2739,11 @@ pub fn mode_tree_start_ops(
     ops: Rc<dyn ModeTreeOps>,
     menu: &'static [menu_item],
 ) -> Option<NonNull<screen>> {
-    let wp = pane_ptr_any(pane);
-    if wp.is_null() {
-        return None;
-    }
     // A mode that has no arguments gets the defaults of none.
     let none = args::default();
-    let args = std::ptr::from_ref(args.unwrap_or(&none)).cast_mut();
-    // SAFETY: the pane is in the table and the arguments are valid for the call.
-    let mtd = unsafe { mode_tree_make(mode, wp, args, ops, menu) };
-    // SAFETY: the tree is in the table, so its pointer is valid.
-    Some(unsafe { NonNull::from(&mut (*mtd.as_ptr()).screen) })
-}
-
-/// Run a function on the pointer of the live tree of a mode (adapter for the ID forms below). It
-/// is not run if the tree is gone. No scope of the table is open while it runs.
-fn mode_tree_with<R>(mode: ModeId, f: impl FnOnce(*mut mode_tree_data) -> R) -> Option<R> {
-    mode_tree_live(mode).map(|mtd| f(mtd.as_ptr()))
+    let screen = mode_tree_make(mode, pane, args.unwrap_or(&none), ops, menu)?;
+    // The tree keeps the screen as long as the pane shows it.
+    NonNull::new(screen.as_ptr())
 }
 
 /// Run a function on the live tree of a mode, in a scope of the table: it is not run if the tree is
@@ -2666,31 +2755,6 @@ fn mode_tree_with_mut<R>(mode: ModeId, f: impl FnOnce(&mut mode_tree_data) -> R)
 /// Like `mode_tree_with_mut`, to read.
 fn mode_tree_with_ref<R>(mode: ModeId, f: impl FnOnce(&mode_tree_data) -> R) -> Option<R> {
     with_state(|st| st.mode_trees.with(mode, f))
-}
-
-/// Zoom the pane of the tree of a mode if the arguments have `-Z`.
-pub fn mode_tree_zoom_id(mode: ModeId, args: Option<&args>) {
-    let zoom = args.is_some_and(|args| args.has(b'Z'));
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_zoom_flag(mtd, zoom) });
-}
-
-/// Draw the tree of a mode.
-pub fn mode_tree_draw_id(mode: ModeId) {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_draw(&mut *mtd) });
-}
-
-/// Give the tree of a mode a new size.
-pub fn mode_tree_resize_id(mode: ModeId, sx: u32, sy: u32) {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_resize(mtd, sx, sy) });
-}
-
-/// Free the tree of a mode: it stays in the table while a reference to it remains.
-pub fn mode_tree_free_id(mode: ModeId) {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_free(mtd) });
 }
 
 /// Add an item at the end of the children of `parent` (or of the roots) of the tree of a mode. The

@@ -77,11 +77,6 @@ impl args_value {
         self.as_c_str().map(CStr::to_bytes)
     }
 
-    /// The text of a string value as a C string (adapter for old callers), or null.
-    pub fn string_ptr(&self) -> *const u8 {
-        self.as_c_str().map_or(null(), |s| s.as_ptr().cast())
-    }
-
     /// The value as a string: empty for none, the text of the commands for a list.
     pub fn as_string(&self) -> &CStr {
         match &self.kind {
@@ -207,30 +202,6 @@ pub struct args_command_state<'a> {
     fs: cmd_find_state,
     /// The users of the state still name its lifetime.
     _lifetime: std::marker::PhantomData<&'a ()>,
-}
-
-// a better name for this might be args_count, but that name already exists
-// so it would be confusing to use
-pub unsafe fn args_has_count(args: *mut args, flag: u8) -> i32 {
-    // SAFETY: the caller gives a valid `args` pointer.
-    unsafe { (*args).has_count(flag) as i32 }
-}
-
-pub unsafe fn args_has(args: *mut args, flag: char) -> bool {
-    debug_assert!(flag.is_ascii());
-
-    // SAFETY: the caller gives a valid `args` pointer.
-    unsafe { (*args).has(flag as u8) }
-}
-
-pub unsafe fn args_get(args: *mut args, flag: u8) -> *const u8 {
-    // SAFETY: the caller gives a valid `args` pointer.
-    unsafe {
-        (*args)
-            .flag_values(flag)
-            .last()
-            .map_or(null(), args_value::string_ptr)
-    }
 }
 
 /// Why the arguments of a command do not parse.
