@@ -5215,15 +5215,6 @@ pub fn window_pane_mode_id(id: PaneId) -> i32 {
     }
 }
 
-/// The mode of the pane for the old code (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_mode(wp: *mut window_pane) -> i32 {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_mode_id(unsafe { pane_id_of(wp) })
-}
-
 /// The first mode of a pane (the head of its list of modes), or null if it has none. The mode
 /// code and the code that calls it read the list of modes only through this function and the ones
 /// that follow it.

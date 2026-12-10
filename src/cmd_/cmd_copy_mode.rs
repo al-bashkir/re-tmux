@@ -77,10 +77,9 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         }
     }
 
-    // The pointers that the mode code takes: the pointers of a pane and of a client that the
-    // tables hold now, which nothing here frees.
+    // The pointer that the mode code takes: the pointer of a pane that the table holds now, which
+    // nothing here frees.
     let wp_ptr = pane_ptr_any(wp);
-    let c_ptr = c.map_or(null_mut(), client_ptr_any);
 
     if std::ptr::eq(self_.entry, &CMD_CLOCK_MODE_ENTRY) {
         window_pane_set_mode_id(wp, None, &WINDOW_CLOCK_MODE, Some(item), None, None);
@@ -91,14 +90,13 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let line_numbers = event.is_none_or(|event| !KEYC_IS_MOUSE(event.key));
     // The mode reads the arguments in its `init` and keeps none of them.
     let set = window_pane_set_mode_id(wp, swp, &WINDOW_COPY_MODE, Some(item), None, Some(args));
-    // SAFETY: the pane pointers are the ones that the table gave just now. The mode functions that
-    // follow take the pane and the client pointers and the local copy of the mouse event, and use
-    // them for the call only.
+    // SAFETY: the pane pointer is the one that the table gave just now. The mode functions that
+    // take it use it for the call only.
     unsafe {
         if set == 0 {
             window_copy_set_line_numbers(wp_ptr, line_numbers);
             if args.has(b'M') {
-                window_copy_start_drag(c_ptr, &raw mut m);
+                window_copy_start_drag(c, &m);
             }
         } else {
             window_copy_set_line_numbers(wp_ptr, line_numbers);
@@ -111,22 +109,8 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         }
         if args.has(b'S') {
             // Without a client there is no slider position to follow.
-            if !c_ptr.is_null() {
-                let (mut tty_ox, mut tty_oy, mut tty_sx, mut tty_sy) = (0, 0, 0, 0);
-                tty_window_offset(
-                    &raw mut (*c_ptr).tty,
-                    &mut tty_ox,
-                    &mut tty_oy,
-                    &mut tty_sx,
-                    &mut tty_sy,
-                );
-                window_copy_scroll(
-                    wp_ptr,
-                    (*c_ptr).tty.mouse_slider_mpos,
-                    m.y,
-                    tty_oy,
-                    args.has(b'e'),
-                );
+            if let Some(c) = c {
+                window_copy_scroll(wp, c, m.y, args.has(b'e'));
             }
         }
     }

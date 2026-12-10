@@ -236,13 +236,6 @@ impl window_copy_cmd_state<'_> {
         self.wl.map_or(null_mut(), winlink_ptr)
     }
 
-    /// The mouse event of the command, null if there is none (adapter for the functions that take
-    /// a pointer: they only read the event).
-    fn m_ptr(&self) -> *mut mouse_event {
-        self.m
-            .map_or(null_mut(), |m| std::ptr::from_ref(m).cast_mut())
-    }
-
     /// Is the mouse of the client of the command dragging?
     fn dragging(&self) -> bool {
         let c = self.c_ptr();
@@ -1756,51 +1749,64 @@ fn window_copy_scrolled_lines(up: bool, sy: u32, ny: u32, selecting: bool) -> Ve
     lines
 }
 
-pub unsafe fn window_copy_scroll(
-    wp: *mut window_pane,
-    sl_mpos: i32,
-    my: u32,
-    tty_oy: u32,
-    scroll_exit: bool,
-) {
-    unsafe {
-        let wme = window_pane_mode_first(wp);
-
-        if !wme.is_null() {
-            window_set_active_pane((*wp).window, wp, 0);
-            window_copy_scroll1(wme, wp, sl_mpos, my, tty_oy, scroll_exit);
-        }
+/// The entry of the first mode of a pane if that is a copy mode or a view mode.
+fn window_copy_first_mode(wp: PaneId) -> Option<NonNull<window_mode_entry>> {
+    if window_pane_mode_id(wp) == WINDOW_PANE_NO_MODE {
+        return None;
     }
+    window_mode_entry_find(window_pane_mode_first_id(wp)?)
 }
 
+/// Scroll the pane to the mouse in its scrollbar. `my` is the line of the mouse on the terminal
+/// of the client `c`, which has the place of the mouse in the slider and the offset of the window
+/// (the same fields that `tty_window_offset` reads).
+pub fn window_copy_scroll(wp: PaneId, c: ClientId, my: u32, scroll_exit: bool) {
+    let Some((sl_mpos, tty_oy)) = with_state(|st| {
+        st.clients
+            .with_any(c, |c| (c.tty.mouse_slider_mpos, c.tty.ooy))
+    }) else {
+        return;
+    };
+    let Some(wme) = window_copy_first_mode(wp) else {
+        return;
+    };
+    if let Some(w) = pane_window_id(wp) {
+        window_set_active_pane_id(w, wp, false);
+    }
+    // SAFETY: the entry is the first mode of the pane, which is alive.
+    unsafe { window_copy_scroll1(wme.as_ptr(), wp, sl_mpos, my, tty_oy, scroll_exit) };
+}
+
+/// # Safety
+/// `wme` is a valid entry of a copy mode or a view mode, and `wp` is its pane.
 unsafe fn window_copy_scroll1(
     wme: *mut window_mode_entry,
-    wp: *mut window_pane,
+    wp: PaneId,
     sl_mpos: i32,
     my: u32,
     tty_oy: u32,
     scroll_exit: bool,
 ) {
+    // SAFETY: the caller gives a valid entry. No call below removes the mode, except
+    // `window_pane_reset_mode_id`, after which the function returns.
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
 
-        if window_pane_mode_first(wp).is_null() {
+        if window_copy_first_mode(wp).is_none() {
             return;
         }
-        let Some((offset, size)) = window_copy_get_current_offset(wp) else {
+        let Some((offset, size)) = window_copy_current_offset(wp) else {
             return;
         };
-        let delta = window_copy_slider_delta(
-            sl_mpos,
-            my,
-            tty_oy,
-            (*wp).yoff as u32,
-            (*wp).sy,
-            (*wp).sb_slider_h,
-            offset,
-            size,
-        );
+        let Some((yoff, sy, sb_slider_h)) = with_state(|st| {
+            st.panes
+                .with_any(wp, |p| (p.yoff as u32, p.sy, p.sb_slider_h))
+        }) else {
+            return;
+        };
+        let delta =
+            window_copy_slider_delta(sl_mpos, my, tty_oy, yoff, sy, sb_slider_h, offset, size);
 
         // Move pane view around based on delta relative to the cursor, maintaining the selection.
         (*data).note_column(gd);
@@ -1820,7 +1826,7 @@ unsafe fn window_copy_scroll1(
         }
 
         if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_none() {
-            window_pane_reset_mode(wp);
+            window_pane_reset_mode_id(wp);
             return;
         }
 
@@ -1828,7 +1834,7 @@ unsafe fn window_copy_scroll1(
             window_copy_search_marks(wme, null_mut(), (*data).searchregex, 1);
         }
         window_copy_update_selection_view(wme, 1, 0);
-        window_pane_scrollbar_show(wp, true);
+        window_pane_scrollbar_show_id(wp, true);
         window_copy_redraw_screen(wme);
     }
 }
@@ -1955,13 +1961,13 @@ pub unsafe fn window_copy_get_hyperlink(wp: *mut window_pane, x: u32, y: u32) ->
     }
 }
 
-/// Get the current offset into the history and the history size, if the mode has data.
-pub unsafe fn window_copy_get_current_offset(wp: *mut window_pane) -> Option<(u32, u32)> {
+/// Get the current offset into the history and the history size, if the first mode of the pane
+/// has data.
+pub fn window_copy_current_offset(wp: PaneId) -> Option<(u32, u32)> {
+    let wme = window_mode_entry_find(window_pane_mode_first_id(wp)?)?.as_ptr();
+    // SAFETY: the entry is in the table, so its mode data is valid when there is some. The backing
+    // screen of a copy mode is alive for as long as the mode.
     unsafe {
-        let wme: *mut window_mode_entry = window_pane_mode_first(wp);
-        if wme.is_null() {
-            return None;
-        }
         let data = window_copy_data(wme);
         if data.is_null() {
             return None;
@@ -1970,6 +1976,15 @@ pub unsafe fn window_copy_get_current_offset(wp: *mut window_pane) -> Option<(u3
         let hsize = screen_hsize((*data).backing);
         Some((hsize.wrapping_sub((*data).oy), hsize))
     }
+}
+
+/// `window_copy_current_offset` of a pane pointer (adapter for the callers that have a pointer).
+///
+/// # Safety
+/// `wp` is a valid pane.
+pub unsafe fn window_copy_get_current_offset(wp: *mut window_pane) -> Option<(u32, u32)> {
+    // SAFETY: the caller gives a valid pane.
+    window_copy_current_offset(unsafe { pane_id_of(wp) })
 }
 
 pub unsafe fn window_copy_cursor_hyperlink_cb(ft: *mut format_tree) -> format_table_type {
@@ -2243,8 +2258,8 @@ fn window_copy_cmd_begin_selection(cs: &mut window_copy_cmd_state) -> window_cop
         let wme: *mut window_mode_entry = cs.wme.cast();
         let data = window_copy_data(wme);
 
-        if cs.m.is_some() {
-            window_copy_start_drag(cs.c_ptr(), cs.m_ptr());
+        if let Some(m) = cs.m {
+            window_copy_start_drag(cs.c, m);
             return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
         }
 
@@ -2580,26 +2595,16 @@ fn window_copy_cmd_scroll_middle(cs: &mut window_copy_cmd_state) -> window_copy_
 
 // Scroll the pane to the mouse in the scrollbar.
 fn window_copy_cmd_scroll_to_mouse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    unsafe {
-        let wp = (*cs.wme).wp;
-        let c = cs.c_ptr();
-        let scroll_exit = cs.wargs.has(b'e');
+    // SAFETY: the entry of the state is valid while the command runs.
+    let wp = unsafe { pane_id_of((*cs.wme).wp) };
+    let scroll_exit = cs.wargs.has(b'e');
 
-        // Without a client there is no slider position to follow, and without a mouse event there
-        // is no position of the mouse (C crashes in both cases).
-        if let (false, Some(m)) = (c.is_null(), cs.m) {
-            let (mut tty_ox, mut tty_oy, mut tty_sx, mut tty_sy) = (0, 0, 0, 0);
-            tty_window_offset(
-                &raw mut (*c).tty,
-                &mut tty_ox,
-                &mut tty_oy,
-                &mut tty_sx,
-                &mut tty_sy,
-            );
-            window_copy_scroll(wp, (*c).tty.mouse_slider_mpos, m.y, tty_oy, scroll_exit);
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    // Without a client there is no slider position to follow, and without a mouse event there
+    // is no position of the mouse (C crashes in both cases).
+    if let (Some(c), Some(m)) = (cs.c, cs.m) {
+        window_copy_scroll(wp, c, m.y, scroll_exit);
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 // Scroll line containing the cursor to the top.
@@ -5016,7 +5021,7 @@ fn window_copy_mode_command(
             && m.valid
             && !MOUSE_WHEEL(m.b)
         {
-            window_copy_move_mouse(std::ptr::from_ref(m).cast_mut());
+            window_copy_move_mouse(m);
         }
 
         let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
@@ -7894,53 +7899,63 @@ pub unsafe fn window_copy_rectangle_set(wme: *mut window_mode_entry, rectflag: b
     }
 }
 
-pub unsafe fn window_copy_move_mouse(m: *mut mouse_event) {
+/// The pane of a mouse event and the entry of the mode that it shows, or none if the event has no
+/// pane, or the pane has no mode. The first mode of the pane is the copy mode or the view mode:
+/// only their key tables start the functions that call this.
+fn window_copy_mouse_mode(m: &mouse_event) -> Option<(PaneId, NonNull<window_mode_entry>)> {
+    let (_, wl) = mouse_window(m)?;
+    let wp = mouse_pane_in(wl?, m)??;
+    with_state(|st| st.panes.find(wp))?;
+    if window_pane_mode_id(wp) == WINDOW_PANE_NO_MODE {
+        return None;
+    }
+    let wme = window_mode_entry_find(window_pane_mode_first_id(wp)?)?;
+    Some((wp, wme))
+}
+
+/// Move the cursor to the place of the mouse.
+fn window_copy_move_mouse(m: &mouse_event) {
+    let Some((wp, wme)) = window_copy_mouse_mode(m) else {
+        return;
+    };
+    let Some((x, y)) = mouse_at(wp, m, false) else {
+        return;
+    };
+    let wme = wme.as_ptr();
+
+    // SAFETY: the entry is the first mode of a pane that is alive, so it and its data are valid.
+    // The calls change the data and the screen of the mode only.
     unsafe {
-        let Some(wp) = cmd_mouse_pane(m, null_mut(), null_mut()) else {
-            return;
-        };
-        // The first mode is the copy mode or the view mode.
-        if window_pane_mode(wp.as_ptr()) == WINDOW_PANE_NO_MODE {
-            return;
-        }
-        let wme = window_pane_mode_first(wp.as_ptr());
-
-        let mut x = 0;
-        let mut y = 0;
-        if cmd_mouse_at(wp.as_ptr(), m, &raw mut x, &raw mut y, 0) != 0 {
-            return;
-        }
-
         let data = window_copy_data(wme);
-        x = window_copy_cursor_unoffset(wme, x, screen_size_x(&raw mut (*data).screen));
+        let x = window_copy_cursor_unoffset(wme, x, screen_size_x(&raw mut (*data).screen));
         window_copy_update_cursor(wme, x, y);
     }
 }
 
-pub unsafe fn window_copy_start_drag(c: *mut client, m: *mut mouse_event) {
+/// Start a drag of the mouse in the mode of the pane of the event (the place of the last event is
+/// where the drag begins), and make the client call the drag functions of copy mode.
+pub fn window_copy_start_drag(c: Option<ClientId>, m: &mouse_event) {
+    let Some(c) = c else {
+        return;
+    };
+    let Some((wp, wme)) = window_copy_mouse_mode(m) else {
+        return;
+    };
+    let Some((mut x, mut y)) = mouse_at(wp, m, true) else {
+        return;
+    };
+    let wme = wme.as_ptr();
+
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            c.tty.mouse_drag_update = Some(window_copy_drag_update_tty);
+            c.tty.mouse_drag_release = Some(window_copy_drag_release_tty);
+        })
+    });
+
+    // SAFETY: the entry is the first mode of a pane that is alive, so it and its data are valid.
+    // The calls change the data and the screen of the mode only, and none of them removes the mode.
     unsafe {
-        if c.is_null() {
-            return;
-        }
-
-        let Some(wp) = cmd_mouse_pane(m, null_mut(), null_mut()) else {
-            return;
-        };
-        // The first mode is the copy mode or the view mode.
-        if window_pane_mode(wp.as_ptr()) == WINDOW_PANE_NO_MODE {
-            return;
-        }
-        let wme = window_pane_mode_first(wp.as_ptr());
-
-        let mut x = 0;
-        let mut y = 0;
-        if cmd_mouse_at(wp.as_ptr(), m, &raw mut x, &raw mut y, 1) != 0 {
-            return;
-        }
-
-        (*c).tty.mouse_drag_update = Some(window_copy_drag_update);
-        (*c).tty.mouse_drag_release = Some(window_copy_drag_release);
-
         let data = window_copy_data(wme);
         let (inside_selection, on_start, on_end) = window_copy_mouse_in_selection(wme, x, y);
         x = window_copy_cursor_unoffset(wme, x, screen_size_x(&raw mut (*data).screen));
@@ -7984,39 +7999,63 @@ pub unsafe fn window_copy_start_drag(c: *mut client, m: *mut mouse_event) {
         }
 
         window_copy_redraw_screen(wme);
-        window_copy_drag_update(c, m);
     }
+    window_copy_drag_update(Some(c), m);
 }
 
-pub unsafe fn window_copy_drag_update(c: *mut client, m: *mut mouse_event) {
+/// The function that the tty calls while the mouse drags in copy mode (adapter for the callbacks
+/// of the tty, which take pointers).
+///
+/// # Safety
+/// `c` is null or a valid client, and `m` is a valid mouse event.
+unsafe fn window_copy_drag_update_tty(c: *mut client, m: *mut mouse_event) {
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: as the caller says. The event is copied: the functions below keep no reference to it.
+    let (c, m) = unsafe { (client_id_of(c), *m) };
+    window_copy_drag_update(Some(c), &m);
+}
+
+/// The function that the tty calls when the mouse drag ends in copy mode (adapter for the
+/// callbacks of the tty, which take pointers).
+///
+/// # Safety
+/// `c` is null or a valid client, and `m` is a valid mouse event.
+unsafe fn window_copy_drag_release_tty(c: *mut client, m: *mut mouse_event) {
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: as the caller says. The event is copied: the functions below keep no reference to it.
+    let (c, m) = unsafe { (client_id_of(c), *m) };
+    window_copy_drag_release(Some(c), &m);
+}
+
+/// The mouse moves while it drags: move the cursor and the end of the selection to it, and scroll
+/// if it is at the top or at the bottom of the pane.
+fn window_copy_drag_update(c: Option<ClientId>, m: &mouse_event) {
+    let tv: libc::timeval = libc::timeval {
+        tv_sec: 0,
+        tv_usec: WINDOW_COPY_DRAG_REPEAT_TIME,
+    };
+
+    if c.is_none() {
+        return;
+    }
+    let Some((wp, wme)) = window_copy_mouse_mode(m) else {
+        return;
+    };
+    let wme = wme.as_ptr();
+
+    // SAFETY: the entry is the first mode of a pane that is alive, so it and its data are valid.
+    // The calls change the data and the screen of the mode only, and none of them removes the mode.
     unsafe {
-        let mut x: u32 = 0;
-        let mut y: u32 = 0;
-
-        let tv: libc::timeval = libc::timeval {
-            tv_sec: 0,
-            tv_usec: WINDOW_COPY_DRAG_REPEAT_TIME,
-        };
-
-        if c.is_null() {
-            return;
-        }
-
-        let Some(wp) = cmd_mouse_pane(m, null_mut(), null_mut()) else {
-            return;
-        };
-        // The first mode is the copy mode or the view mode.
-        if window_pane_mode(wp.as_ptr()) == WINDOW_PANE_NO_MODE {
-            return;
-        }
-        let wme: *mut window_mode_entry = window_pane_mode_first(wp.as_ptr());
-
         let data = window_copy_data(wme);
         (*data).dragtimer.del();
 
-        if cmd_mouse_at(wp.as_ptr(), m, &raw mut x, &raw mut y, 0) != 0 {
+        let Some((mut x, y)) = mouse_at(wp, m, false) else {
             return;
-        }
+        };
         x = window_copy_cursor_unoffset(wme, x, screen_size_x(&raw mut (*data).screen));
         let old_cx = (*data).cx;
         let old_cy = (*data).cy;
@@ -8037,25 +8076,24 @@ pub unsafe fn window_copy_drag_update(c: *mut client, m: *mut mouse_event) {
     }
 }
 
-pub unsafe fn window_copy_drag_release(c: *mut client, m: *mut mouse_event) {
+/// The drag of the mouse ends: stop the drag of the selection and the scroll at the border.
+fn window_copy_drag_release(c: Option<ClientId>, m: &mouse_event) {
+    if c.is_none() {
+        return;
+    }
+    let Some((_, wme)) = window_copy_mouse_mode(m) else {
+        return;
+    };
+    let wme = wme.as_ptr();
+
+    // SAFETY: the entry is the first mode of a pane that is alive, so it and its data are valid.
+    let line_numbers = unsafe { window_copy_line_numbers_active(wme) };
+    if line_numbers {
+        window_copy_drag_update(c, m);
+    }
+    // SAFETY: the drag update does not remove the mode, so the entry and its data are valid.
     unsafe {
-        if c.is_null() {
-            return;
-        }
-
-        let Some(wp) = cmd_mouse_pane(m, null_mut(), null_mut()) else {
-            return;
-        };
-        // The first mode is the copy mode or the view mode.
-        if window_pane_mode(wp.as_ptr()) == WINDOW_PANE_NO_MODE {
-            return;
-        }
-        let wme = window_pane_mode_first(wp.as_ptr());
-
         let data = window_copy_data(wme);
-        if window_copy_line_numbers_active(wme) {
-            window_copy_drag_update(c, m);
-        }
         (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
         (*data).dragtimer.del();
     }
