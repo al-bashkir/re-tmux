@@ -1385,49 +1385,8 @@ struct window_mode {
 
 /// The functions of a mode.
 enum ModeOps {
-    /// Functions on raw pointers (the modes that are not rewritten).
-    Raw(RawModeOps),
     /// Functions that find the mode by its ID and get IDs and values.
     Safe(SafeModeOps),
-}
-
-/// The functions of a mode on raw pointers.
-#[expect(clippy::type_complexity)]
-struct RawModeOps {
-    init: unsafe fn(
-        NonNull<window_mode_entry>,
-        *mut cmdq_item,
-        *mut cmd_find_state,
-        *mut args,
-    ) -> *mut screen,
-    free: unsafe fn(NonNull<window_mode_entry>),
-    resize: unsafe fn(NonNull<window_mode_entry>, u32, u32),
-    update: Option<unsafe fn(NonNull<window_mode_entry>)>,
-    style_changed: Option<unsafe fn(NonNull<window_mode_entry>)>,
-    key: Option<
-        unsafe fn(
-            NonNull<window_mode_entry>,
-            *mut client,
-            *mut session,
-            *mut winlink,
-            key_code,
-            *mut mouse_event,
-        ),
-    >,
-
-    key_table: Option<unsafe fn(*mut window_mode_entry) -> *const u8>,
-    command: Option<
-        unsafe fn(
-            NonNull<window_mode_entry>,
-            *mut client,
-            *mut session,
-            *mut winlink,
-            *mut args,
-            *mut mouse_event,
-        ),
-    >,
-    formats: Option<unsafe fn(*mut window_mode_entry, *mut format_tree)>,
-    get_screen: Option<unsafe fn(*mut window_mode_entry) -> *mut screen>,
 }
 
 /// The functions of a mode that get the ID of the mode. Each one finds the data of the mode in a
@@ -1483,10 +1442,8 @@ struct window_mode_entry {
     swp: *mut window_pane,
 
     mode: &'static window_mode,
-    /// The data of a mode that has raw pointers (null for the others).
-    data: *mut c_void,
-    /// The data of a mode that has `SafeModeOps`: the functions of the mode get it by the ID of the
-    /// mode, in a short scope of the table.
+    /// The data of the mode: the functions of the mode get it by the ID of the mode, in a short
+    /// scope of the table.
     mode_data: ModeData,
 
     screen: *mut screen,

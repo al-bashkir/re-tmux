@@ -209,17 +209,6 @@ pub struct args_command_state<'a> {
     _lifetime: std::marker::PhantomData<&'a ()>,
 }
 
-/// The pointer forms of the readers (adapters for the callers that hold `*mut args`).
-pub unsafe fn args_count(args: *const args) -> u32 {
-    // SAFETY: the caller gives a valid `args` pointer.
-    unsafe { (*args).count() }
-}
-
-pub unsafe fn args_string(args: *mut args, idx: u32) -> *const u8 {
-    // SAFETY: the caller gives a valid `args` pointer.
-    unsafe { (*args).string(idx).map_or(null(), |s| s.as_ptr().cast()) }
-}
-
 // a better name for this might be args_count, but that name already exists
 // so it would be confusing to use
 pub unsafe fn args_has_count(args: *mut args, flag: u8) -> i32 {
