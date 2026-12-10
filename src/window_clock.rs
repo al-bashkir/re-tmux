@@ -354,7 +354,7 @@ fn window_clock_draw_screen(mode: ModeId) {
 
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(None, None, None, Some(pane));
-    let colour = tree_style_cell_of(StyleOwner::Window(w), "clock-mode-colour", Some(&ft)).fg;
+    let colour = tree_style_cell_of(StyleOwner::Window(w), "clock-mode-colour", Some(&mut ft)).fg;
     drop(ft);
     let Some(style) = options_read(&[OptionsOwner::Window(w)], |oo| {
         oo.first().map_or(0, |oo| oo.number("clock-mode-style")) as i32

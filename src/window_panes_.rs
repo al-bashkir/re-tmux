@@ -517,7 +517,7 @@ fn window_panes_get_border_cell(t: &PanesTarget, window: WindowId) -> grid_cell 
     tree_style_cell_of(
         StyleOwner::Window(window),
         "display-panes-border-style",
-        Some(&ft),
+        Some(&mut ft),
     )
 }
 
@@ -948,7 +948,7 @@ fn window_panes_get_number_colours(p: &PanesPaint, wp: PaneId) -> (grid_cell, gr
     };
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(None, Some(s), wl, Some(wp));
-    let fgc = tree_style_cell_of(StyleOwner::Window(p.window), name, Some(&ft));
+    let fgc = tree_style_cell_of(StyleOwner::Window(p.window), name, Some(&mut ft));
     drop(ft);
 
     let mut bgc = GRID_DEFAULT_CELL;

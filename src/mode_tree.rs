@@ -328,28 +328,24 @@ pub enum StyleOwner {
 }
 
 /// The cell with a style option of a window or of a pane (the default cell if the object is gone).
-/// `ft` expands the formats in the style. (Adapter for the callers in other files that hold a
-/// tree they only borrow: `OptionsSource::style_apply` needs a mutable tree.)
-pub fn tree_style_cell_of(owner: StyleOwner, name: &str, ft: Option<&FormatTree>) -> grid_cell {
+/// `ft` expands the formats in the style; with none, the style gets a new tree of its own.
+pub fn tree_style_cell_of(owner: StyleOwner, name: &str, ft: Option<&mut FormatTree>) -> grid_cell {
     let mut gc = GRID_DEFAULT_CELL;
-    let oo = with_state(|st| match owner {
-        StyleOwner::Window(w) => st.windows.with_any(w, window::options_ptr),
-        StyleOwner::Pane(wp) => st.panes.with_any(wp, window_pane::options_ptr),
-    })
-    .filter(|oo| !oo.is_null());
-    let (Some(oo), Ok(name)) = (oo, CString::new(name)) else {
+    let Ok(name) = CString::new(name) else {
         return gc;
     };
-    // SAFETY: the options are those of an object of the table, which stays while this runs, and
-    // the name is a C string. The format tree is valid as long as `ft` is borrowed.
-    unsafe {
-        style_apply(
-            &raw mut gc,
-            oo,
-            name.as_ptr().cast(),
-            ft.map_or(null_mut(), FormatTree::as_ptr),
-        );
-    }
+    let source = match owner {
+        StyleOwner::Window(w) => OptionsSource::Window(w),
+        StyleOwner::Pane(wp) => OptionsSource::Pane(wp),
+    };
+    match ft {
+        Some(ft) => source.style_apply(&mut gc, &name, ft),
+        None => source.style_apply(
+            &mut gc,
+            &name,
+            &mut FormatTree::new(None, None, FORMAT_NONE, format_flags::FORMAT_NOJOBS),
+        ),
+    };
     gc
 }
 

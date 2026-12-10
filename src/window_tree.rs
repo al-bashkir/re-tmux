@@ -649,8 +649,9 @@ fn window_tree_draw_strip(
         let mut ft = FormatTree::new(None, None, entry.tag, format_flags::empty());
         ft.defaults(None, Some(entry.s), Some(entry.wl), entry.wp);
 
-        let gc = tree_style_cell_of(entry.owner, "tree-mode-border-style", Some(&ft));
-        let mut label_gc = tree_style_cell_of(entry.owner, "tree-mode-preview-style", Some(&ft));
+        let gc = tree_style_cell_of(entry.owner, "tree-mode-border-style", Some(&mut ft));
+        let mut label_gc =
+            tree_style_cell_of(entry.owner, "tree-mode-preview-style", Some(&mut ft));
         label_gc.bg = gc.bg;
 
         let offset = if left { 3 + (i * each) } else { i * each };
