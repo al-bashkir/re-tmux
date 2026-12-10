@@ -2001,11 +2001,6 @@ pub unsafe fn options_string_to_style(
     }
 }
 
-/// An error text as a C string.
-fn options_error(text: String) -> CString {
-    CString::new(text).unwrap_or_default()
-}
-
 /// An error text of `prefix` and `value`, with the bytes of the value as they are (`value` has
 /// no NUL).
 fn options_value_error(prefix: &str, value: &[u8]) -> CString {
@@ -2098,11 +2093,11 @@ fn options_choice_index(oe: &options_table_entry, value: &[u8]) -> Option<i32> {
         .map(|choice| choice as i32)
 }
 
-/// The number of the choice of a choice option that has this text. The cause has the text of
-/// the value as `_b` prints it, so it is valid UTF-8 for the commands that print it as a string.
+/// The number of the choice of a choice option that has this text. The cause has the bytes of
+/// the value as they are.
 pub fn options_find_choice(oe: &options_table_entry, value: &[u8]) -> Result<i32, CString> {
     options_choice_index(oe, value)
-        .ok_or_else(|| options_error(format!("unknown value: {}", _b(until_nul(value)))))
+        .ok_or_else(|| options_value_error("unknown value: ", until_nul(value)))
 }
 
 /// Set a choice option from the text of a value; no value goes to the next choice, and the first
@@ -2793,6 +2788,13 @@ mod tests {
         assert_eq!(unknown.to_bytes(), b"unknown value: nonsense");
         let empty = options_find_choice(status, b"").unwrap_err();
         assert_eq!(empty.to_bytes(), b"unknown value: ");
+    }
+
+    #[test]
+    fn the_error_of_an_unknown_choice_has_the_bytes_of_the_value() {
+        let status = options_search("status").unwrap();
+        let unknown = options_find_choice(status, b"a\x80b\xe9\0x").unwrap_err();
+        assert_eq!(unknown.to_bytes(), b"unknown value: a\x80b\xe9");
     }
 
     #[test]
