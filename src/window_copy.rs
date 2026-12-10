@@ -11,6 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::rc::Rc;
 
 use crate::options_::*;
@@ -1057,6 +1060,8 @@ pub unsafe fn window_copy_clone_screen(
     cy: *mut u32,
     trim: i32,
 ) -> *mut screen {
+    // SAFETY: the caller gives valid screens in `src` and `hint`, and `cx` and `cy` point to
+    // values that this function may write. The new screen is made here and handed to the caller.
     unsafe {
         let mut wx: u32 = 0;
         let mut wy: u32 = 0;
@@ -1122,6 +1127,7 @@ pub unsafe fn window_copy_clone_screen(
 /// Snapshot the scroll counters of the source grid, so the next incremental sync can tell how
 /// much history was added or collected since this point.
 unsafe fn window_copy_sync_snapshot(data: *mut window_copy_mode_data, src: *mut grid) {
+    // SAFETY: the caller gives the data of a copy mode and the grid of the pane that it copies.
     unsafe {
         (*data).sync_added = (*src).scroll_added;
         (*data).sync_collected = (*src).scroll_collected;
@@ -1135,6 +1141,8 @@ unsafe fn window_copy_sync_snapshot(data: *mut window_copy_mode_data, src: *mut 
 /// redraws the same way for both paths. Return false if the caller must fall back to a full clone
 /// (different source pane, geometry or generation change, or counter deltas that do not add up).
 unsafe fn window_copy_sync_backing(wme: *mut window_mode_entry) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let wp = (*wme).swp;
@@ -1210,6 +1218,8 @@ unsafe fn window_copy_sync_backing(wme: *mut window_mode_entry) -> bool {
 }
 
 pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut window_copy_mode_data {
+    // SAFETY: the caller gives a valid entry that has no mode data yet, and its pane is valid. The
+    // data is stored in the entry, where it stays at one place until the mode is freed.
     unsafe {
         let wp = (*wme).wp;
         let base = &raw mut (*wp).base;
@@ -1792,6 +1802,8 @@ pub fn window_copy_pageup(wp: PaneId, half_page: bool) {
 }
 
 pub unsafe fn window_copy_pageup1(wme: *mut window_mode_entry, half_page: i32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
@@ -1832,6 +1844,9 @@ pub unsafe fn window_copy_pagedown1(
     half_page: i32,
     scroll_exit: bool,
 ) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode (the result tells the
+    // caller to do it).
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
@@ -1861,6 +1876,8 @@ pub unsafe fn window_copy_pagedown1(
 }
 
 pub unsafe fn window_copy_previous_paragraph(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -1871,6 +1888,8 @@ pub unsafe fn window_copy_previous_paragraph(wme: *mut window_mode_entry) {
 }
 
 pub unsafe fn window_copy_next_paragraph(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -1881,6 +1900,8 @@ pub unsafe fn window_copy_next_paragraph(wme: *mut window_mode_entry) {
 }
 
 pub unsafe fn window_copy_get_word(wp: *mut window_pane, x: u32, y: u32) -> Vec<u8> {
+    // SAFETY: the caller gives a valid pane whose first mode is a copy mode or a view mode, so
+    // the mode data and the screens of its data are valid.
     unsafe {
         let wme: *mut window_mode_entry = window_pane_mode_first(wp);
         let data = window_copy_data(wme);
@@ -1892,6 +1913,8 @@ pub unsafe fn window_copy_get_word(wp: *mut window_pane, x: u32, y: u32) -> Vec<
 }
 
 pub unsafe fn window_copy_get_line(wp: *mut window_pane, y: u32) -> Vec<u8> {
+    // SAFETY: the caller gives a valid pane whose first mode is a copy mode or a view mode, so
+    // the mode data and the screens of its data are valid.
     unsafe {
         let wme: *mut window_mode_entry = window_pane_mode_first(wp);
         let data = window_copy_data(wme);
@@ -1902,6 +1925,8 @@ pub unsafe fn window_copy_get_line(wp: *mut window_pane, y: u32) -> Vec<u8> {
 }
 
 pub unsafe fn window_copy_get_hyperlink(wp: *mut window_pane, x: u32, y: u32) -> Option<String> {
+    // SAFETY: the caller gives a valid pane whose first mode is a copy mode or a view mode, so
+    // the mode data and the screens of its data are valid.
     unsafe {
         let wme: *mut window_mode_entry = window_pane_mode_first(wp);
         let data = window_copy_data(wme);
@@ -1938,6 +1963,9 @@ pub unsafe fn window_copy_get_current_offset(wp: *mut window_pane) -> Option<(u3
 }
 
 pub unsafe fn window_copy_cursor_hyperlink_cb(ft: *mut format_tree) -> format_table_type {
+    // SAFETY: the format tree is valid while the callback runs, its pane is a pane that shows a
+    // copy mode or a view mode (the callbacks are added only for such a mode), and so the mode
+    // data and the screens of its data are valid.
     unsafe {
         let wp = format_get_pane(ft);
         let wme = window_pane_mode_first(wp);
@@ -1955,6 +1983,9 @@ pub unsafe fn window_copy_cursor_hyperlink_cb(ft: *mut format_tree) -> format_ta
 }
 
 pub unsafe fn window_copy_cursor_word_cb(ft: *mut format_tree) -> format_table_type {
+    // SAFETY: the format tree is valid while the callback runs, its pane is a pane that shows a
+    // copy mode or a view mode (the callbacks are added only for such a mode), and so the mode
+    // data and the screens of its data are valid.
     unsafe {
         let wp: *mut window_pane = format_get_pane(ft);
         let wme: *mut window_mode_entry = window_pane_mode_first(wp);
@@ -1965,6 +1996,9 @@ pub unsafe fn window_copy_cursor_word_cb(ft: *mut format_tree) -> format_table_t
 }
 
 pub unsafe fn window_copy_cursor_line_cb(ft: *mut format_tree) -> format_table_type {
+    // SAFETY: the format tree is valid while the callback runs, its pane is a pane that shows a
+    // copy mode or a view mode (the callbacks are added only for such a mode), and so the mode
+    // data and the screens of its data are valid.
     unsafe {
         let wp: *mut window_pane = format_get_pane(ft);
         let wme: *mut window_mode_entry = window_pane_mode_first(wp);
@@ -1975,6 +2009,9 @@ pub unsafe fn window_copy_cursor_line_cb(ft: *mut format_tree) -> format_table_t
 }
 
 pub unsafe fn window_copy_search_match_cb(ft: *mut format_tree) -> format_table_type {
+    // SAFETY: the format tree is valid while the callback runs, its pane is a pane that shows a
+    // copy mode or a view mode (the callbacks are added only for such a mode), and so the mode
+    // data is valid.
     unsafe {
         let wp: *mut window_pane = format_get_pane(ft);
         let wme: *mut window_mode_entry = window_pane_mode_first(wp);
@@ -2083,6 +2120,8 @@ fn window_copy_mode_formats(id: ModeId, tree: &mut format_tree) {
 }
 
 pub unsafe fn window_copy_size_changed(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
@@ -2150,6 +2189,9 @@ fn window_copy_mode_resize(id: ModeId, sx: u32, sy: u32) {
 }
 
 fn window_copy_expand_search_string(cs: &mut window_copy_cmd_state) -> bool {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -2182,6 +2224,9 @@ fn window_copy_expand_search_string(cs: &mut window_copy_cmd_state) -> bool {
 }
 
 fn window_copy_cmd_append_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
 
@@ -2196,6 +2241,9 @@ fn window_copy_cmd_append_selection(cs: &mut window_copy_cmd_state) -> window_co
 fn window_copy_cmd_append_selection_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
 
@@ -2208,6 +2256,9 @@ fn window_copy_cmd_append_selection_and_cancel(
 }
 
 fn window_copy_cmd_back_to_indentation(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         window_copy_cursor_move(cs.wme, CursorMove::BackToIndentation, 0);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -2215,6 +2266,9 @@ fn window_copy_cmd_back_to_indentation(cs: &mut window_copy_cmd_state) -> window
 }
 
 fn window_copy_cmd_begin_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme.cast();
         let data = window_copy_data(wme);
@@ -2232,6 +2286,9 @@ fn window_copy_cmd_begin_selection(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_stop_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
         let data = window_copy_data(wme);
@@ -2244,6 +2301,9 @@ fn window_copy_cmd_stop_selection(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_bottom_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
         let data = window_copy_data(wme);
@@ -2261,6 +2321,9 @@ fn window_copy_cmd_cancel(_cs: &mut window_copy_cmd_state) -> window_copy_cmd_ac
 }
 
 fn window_copy_cmd_clear_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
 
@@ -2424,6 +2487,9 @@ fn window_copy_cmd_copy_selection_no_clear(
 }
 
 fn window_copy_cmd_copy_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
 
@@ -2436,6 +2502,9 @@ fn window_copy_cmd_copy_selection(cs: &mut window_copy_cmd_state) -> window_copy
 fn window_copy_cmd_copy_selection_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
 
@@ -2446,6 +2515,9 @@ fn window_copy_cmd_copy_selection_and_cancel(
 }
 
 fn window_copy_cmd_cursor_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
         let mut np = (*wme).prefix;
@@ -2461,6 +2533,9 @@ fn window_copy_cmd_cursor_down(cs: &mut window_copy_cmd_state) -> window_copy_cm
 fn window_copy_cmd_cursor_down_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
         let data = window_copy_data(wme);
@@ -2481,6 +2556,9 @@ fn window_copy_cmd_cursor_down_and_cancel(
 }
 
 fn window_copy_cmd_cursor_left(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -2494,6 +2572,9 @@ fn window_copy_cmd_cursor_left(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_cursor_right(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -2509,6 +2590,9 @@ fn window_copy_cmd_cursor_right(cs: &mut window_copy_cmd_state) -> window_copy_c
 // Scroll line containing the cursor to the given position.
 
 fn window_copy_cmd_scroll_to(cs: &mut window_copy_cmd_state, to: u32) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
         let data = window_copy_data(wme);
@@ -2536,6 +2620,9 @@ fn window_copy_cmd_scroll_to(cs: &mut window_copy_cmd_state, to: u32) -> window_
 // Scroll line containing the cursor to the bottom.
 
 fn window_copy_cmd_scroll_bottom(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let data = window_copy_data(cs.wme);
 
@@ -2547,6 +2634,9 @@ fn window_copy_cmd_scroll_bottom(cs: &mut window_copy_cmd_state) -> window_copy_
 // Scroll line containing the cursor to the middle.
 
 fn window_copy_cmd_scroll_middle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let data = window_copy_data(cs.wme);
         let mid_value = (screen_size_y(&raw mut (*data).screen) - 1) / 2;
@@ -2575,6 +2665,9 @@ fn window_copy_cmd_scroll_top(cs: &mut window_copy_cmd_state) -> window_copy_cmd
 }
 
 fn window_copy_cmd_cursor_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -2588,6 +2681,9 @@ fn window_copy_cmd_cursor_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
 }
 
 fn window_copy_cmd_centre_vertical(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -2599,6 +2695,9 @@ fn window_copy_cmd_centre_vertical(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_centre_horizontal(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -2610,6 +2709,9 @@ fn window_copy_cmd_centre_horizontal(cs: &mut window_copy_cmd_state) -> window_c
 }
 
 fn window_copy_cmd_end_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
 
@@ -2619,6 +2721,9 @@ fn window_copy_cmd_end_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_halfpage_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
         let data = window_copy_data(wme);
@@ -2637,6 +2742,9 @@ fn window_copy_cmd_halfpage_down(cs: &mut window_copy_cmd_state) -> window_copy_
 fn window_copy_cmd_halfpage_down_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
         let mut np = (*wme).prefix;
@@ -2652,6 +2760,9 @@ fn window_copy_cmd_halfpage_down_and_cancel(
 }
 
 fn window_copy_cmd_halfpage_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -2665,6 +2776,9 @@ fn window_copy_cmd_halfpage_up(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_toggle_position(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -2675,6 +2789,9 @@ fn window_copy_cmd_toggle_position(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_history_bottom(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -2702,6 +2819,9 @@ fn window_copy_cmd_history_bottom(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_history_top(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -2728,6 +2848,9 @@ fn window_copy_cmd_history_top(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_jump_again(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -2765,6 +2888,9 @@ fn window_copy_cmd_jump_again(cs: &mut window_copy_cmd_state) -> window_copy_cmd
 }
 
 fn window_copy_cmd_jump_reverse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -2802,6 +2928,9 @@ fn window_copy_cmd_jump_reverse(cs: &mut window_copy_cmd_state) -> window_copy_c
 }
 
 fn window_copy_cmd_middle_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -2817,6 +2946,9 @@ fn window_copy_cmd_middle_line(cs: &mut window_copy_cmd_state) -> window_copy_cm
 fn window_copy_cmd_previous_matching_bracket(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -2923,6 +3055,9 @@ fn window_copy_cmd_previous_matching_bracket(
 }
 
 fn window_copy_cmd_next_matching_bracket(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3060,6 +3195,9 @@ fn window_copy_cmd_next_matching_bracket(cs: &mut window_copy_cmd_state) -> wind
 }
 
 fn window_copy_cmd_next_paragraph(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3073,6 +3211,9 @@ fn window_copy_cmd_next_paragraph(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_next_space(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3086,6 +3227,9 @@ fn window_copy_cmd_next_space(cs: &mut window_copy_cmd_state) -> window_copy_cmd
 }
 
 fn window_copy_cmd_next_space_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np: u32 = (*wme).prefix;
@@ -3099,6 +3243,9 @@ fn window_copy_cmd_next_space_end(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_next_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3115,6 +3262,9 @@ fn window_copy_cmd_next_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
 }
 
 fn window_copy_cmd_next_word_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3131,6 +3281,9 @@ fn window_copy_cmd_next_word_end(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_other_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let np = (*wme).prefix;
@@ -3145,6 +3298,9 @@ fn window_copy_cmd_other_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
 }
 
 fn window_copy_cmd_selection_mode(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let so: *mut options = cs.session_options();
@@ -3224,6 +3380,9 @@ fn window_copy_cmd_selection_mode(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_page_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3240,6 +3399,9 @@ fn window_copy_cmd_page_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
 }
 
 fn window_copy_cmd_page_down_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3255,6 +3417,9 @@ fn window_copy_cmd_page_down_and_cancel(cs: &mut window_copy_cmd_state) -> windo
 }
 
 fn window_copy_cmd_page_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3268,6 +3433,9 @@ fn window_copy_cmd_page_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_ac
 }
 
 fn window_copy_cmd_previous_paragraph(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3281,6 +3449,9 @@ fn window_copy_cmd_previous_paragraph(cs: &mut window_copy_cmd_state) -> window_
 }
 
 fn window_copy_cmd_previous_space(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3301,6 +3472,9 @@ fn window_copy_cmd_previous_space(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_previous_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
@@ -3324,6 +3498,9 @@ fn window_copy_cmd_previous_word(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_rectangle_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3336,6 +3513,9 @@ fn window_copy_cmd_rectangle_on(cs: &mut window_copy_cmd_state) -> window_copy_c
 }
 
 fn window_copy_cmd_rectangle_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3348,6 +3528,9 @@ fn window_copy_cmd_rectangle_off(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_rectangle_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3360,6 +3543,9 @@ fn window_copy_cmd_rectangle_toggle(cs: &mut window_copy_cmd_state) -> window_co
 }
 
 fn window_copy_cmd_scroll_exit_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let data = window_copy_data(cs.wme);
 
@@ -3370,6 +3556,9 @@ fn window_copy_cmd_scroll_exit_on(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_scroll_exit_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let data = window_copy_data(cs.wme);
 
@@ -3380,6 +3569,9 @@ fn window_copy_cmd_scroll_exit_off(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_scroll_exit_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let data = window_copy_data(cs.wme);
 
@@ -3390,6 +3582,9 @@ fn window_copy_cmd_scroll_exit_toggle(cs: &mut window_copy_cmd_state) -> window_
 }
 
 fn window_copy_cmd_scroll_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3429,6 +3624,9 @@ fn window_copy_cmd_scroll_down(cs: &mut window_copy_cmd_state) -> window_copy_cm
 fn window_copy_cmd_scroll_down_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3457,6 +3655,9 @@ fn window_copy_cmd_scroll_down_and_cancel(
 }
 
 fn window_copy_cmd_scroll_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3487,6 +3688,9 @@ fn window_copy_cmd_scroll_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
 }
 
 fn window_copy_cmd_search_again(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3508,6 +3712,9 @@ fn window_copy_cmd_search_again(cs: &mut window_copy_cmd_state) -> window_copy_c
 }
 
 fn window_copy_cmd_search_reverse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3529,6 +3736,9 @@ fn window_copy_cmd_search_reverse(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_select_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3559,6 +3769,9 @@ fn window_copy_cmd_select_line(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_select_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let session_options: *mut options = cs.session_options();
@@ -3621,6 +3834,9 @@ fn window_copy_cmd_select_word(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_set_mark(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let data = window_copy_data(cs.wme);
 
@@ -3632,6 +3848,9 @@ fn window_copy_cmd_set_mark(cs: &mut window_copy_cmd_state) -> window_copy_cmd_a
 }
 
 fn window_copy_cmd_start_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         window_copy_cursor_move(cs.wme, CursorMove::StartOfLine, 0);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -3639,6 +3858,9 @@ fn window_copy_cmd_start_of_line(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_top_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3676,6 +3898,9 @@ fn window_copy_cmd_copy_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_
 }
 
 fn window_copy_cmd_copy_pipe(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
 
@@ -3686,6 +3911,9 @@ fn window_copy_cmd_copy_pipe(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
 }
 
 fn window_copy_cmd_copy_pipe_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
 
@@ -3708,6 +3936,9 @@ fn window_copy_cmd_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_pipe(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
 
@@ -3718,6 +3949,9 @@ fn window_copy_cmd_pipe(cs: &mut window_copy_cmd_state) -> window_copy_cmd_actio
 }
 
 fn window_copy_cmd_pipe_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
 
@@ -3728,6 +3962,9 @@ fn window_copy_cmd_pipe_and_cancel(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_goto_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let arg0 = cs.arg_ptr(0);
@@ -3751,6 +3988,9 @@ unsafe fn window_copy_jumpchar(arg: *const u8) -> Option<Vec<utf8_data>> {
 }
 
 fn window_copy_cmd_jump_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3770,6 +4010,9 @@ fn window_copy_cmd_jump_backward(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_jump_forward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3789,6 +4032,9 @@ fn window_copy_cmd_jump_forward(cs: &mut window_copy_cmd_state) -> window_copy_c
 }
 
 fn window_copy_cmd_jump_to_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3808,6 +4054,9 @@ fn window_copy_cmd_jump_to_backward(cs: &mut window_copy_cmd_state) -> window_co
 }
 
 fn window_copy_cmd_jump_to_forward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3827,6 +4076,9 @@ fn window_copy_cmd_jump_to_forward(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_jump_to_mark(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
 
@@ -3836,6 +4088,9 @@ fn window_copy_cmd_jump_to_mark(cs: &mut window_copy_cmd_state) -> window_copy_c
 }
 
 fn window_copy_cmd_next_prompt(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
 
@@ -3845,6 +4100,9 @@ fn window_copy_cmd_next_prompt(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_previous_prompt(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
 
@@ -3854,6 +4112,9 @@ fn window_copy_cmd_previous_prompt(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_search_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3877,6 +4138,9 @@ fn window_copy_cmd_search_backward(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_search_backward_text(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3900,6 +4164,9 @@ fn window_copy_cmd_search_backward_text(cs: &mut window_copy_cmd_state) -> windo
 }
 
 fn window_copy_cmd_search_forward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3923,6 +4190,9 @@ fn window_copy_cmd_search_forward(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_search_forward_text(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -3948,6 +4218,9 @@ fn window_copy_cmd_search_forward_text(cs: &mut window_copy_cmd_state) -> window
 fn window_copy_cmd_search_backward_incremental(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -4009,6 +4282,9 @@ fn window_copy_cmd_search_backward_incremental(
 fn window_copy_cmd_search_forward_incremental(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -4071,6 +4347,8 @@ fn window_copy_cmd_search_forward_incremental(
 /// recloning, then reposition the view. When following, jump to the bottom so new output stays
 /// visible; otherwise keep the same lines on screen. Driven by the automatic refresh timer.
 unsafe fn window_copy_do_refresh(wme: *mut window_mode_entry, follow: bool) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).swp;
         let data = window_copy_data(wme);
@@ -4110,6 +4388,8 @@ unsafe fn window_copy_do_refresh(wme: *mut window_mode_entry, follow: bool) {
 }
 
 unsafe fn window_copy_refresh_arm(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let tv = libc::timeval {
@@ -4158,6 +4438,8 @@ extern "C-unwind" fn window_copy_refresh_timer(_fd: c_int, _events: c_short, arg
 }
 
 unsafe fn window_copy_refresh_allowed(wme: *mut window_mode_entry) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -4168,6 +4450,8 @@ unsafe fn window_copy_refresh_allowed(wme: *mut window_mode_entry) -> bool {
 }
 
 unsafe fn window_copy_refresh_start(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -4180,6 +4464,8 @@ unsafe fn window_copy_refresh_start(wme: *mut window_mode_entry) {
 }
 
 unsafe fn window_copy_refresh_stop(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -4189,6 +4475,9 @@ unsafe fn window_copy_refresh_stop(wme: *mut window_mode_entry) {
 }
 
 fn window_copy_cmd_refresh_now(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme = cs.wme;
         let data = window_copy_data(wme);
@@ -4206,6 +4495,9 @@ fn window_copy_cmd_refresh_now(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_refresh_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         window_copy_refresh_start(cs.wme);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -4213,6 +4505,9 @@ fn window_copy_cmd_refresh_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd
 }
 
 fn window_copy_cmd_refresh_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         window_copy_refresh_stop(cs.wme);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
@@ -4220,6 +4515,9 @@ fn window_copy_cmd_refresh_off(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_refresh_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let data = window_copy_data(cs.wme);
 
@@ -4241,6 +4539,9 @@ fn window_copy_cmd_recentre_top_bottom(cs: &mut window_copy_cmd_state) -> window
         Bottom,
     }
 
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
         let data = window_copy_data(wme);
@@ -5055,6 +5356,8 @@ pub unsafe fn window_copy_scroll_to(
     py: u32,
     no_redraw: bool,
 ) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let old_oy = (*data).oy;
@@ -6095,6 +6398,8 @@ pub unsafe fn window_copy_search(
     direction: i32,
     mut regex: i32,
 ) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -6190,6 +6495,9 @@ pub unsafe fn window_copy_search_marks(
     regex: i32,
     visible_only: i32,
 ) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid, and `ssp` is null or a valid screen. Nothing here
+    // removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let text: Vec<u8> = (*data)
@@ -6221,6 +6529,8 @@ pub unsafe fn window_copy_search_marks(
 }
 
 pub unsafe fn window_copy_clear_marks(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -6229,14 +6539,19 @@ pub unsafe fn window_copy_clear_marks(wme: *mut window_mode_entry) {
 }
 
 pub unsafe fn window_copy_search_up(wme: *mut window_mode_entry, regex: i32) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode.
     unsafe { window_copy_search(wme, 0, regex) }
 }
 
 pub unsafe fn window_copy_search_down(wme: *mut window_mode_entry, regex: i32) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode.
     unsafe { window_copy_search(wme, 1, regex) }
 }
 
 pub unsafe fn window_copy_goto_line(wme: *mut window_mode_entry, linestr: *const u8) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid, and `linestr` is a C string. Nothing here removes the
+    // mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -6453,6 +6768,8 @@ fn window_copy_cell_draw(gc: &grid_cell, fx: u32, nx: u32) -> CellDraw {
 
 /// Is the option mode-keys of the window of the mode emacs?
 unsafe fn window_copy_emacs(wme: *mut window_mode_entry) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let oo = (*(*(*wme).wp).window).options_ptr();
         modekey::try_from(options_get_number_(oo, "mode-keys") as i32) == Ok(modekey::MODEKEY_EMACS)
@@ -6470,6 +6787,9 @@ unsafe fn window_copy_write_one(
     nx: u32,
     st: &CopyStyles,
 ) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid, and `ctx` is a valid context that writes to a screen
+    // of the mode or to its pane. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
@@ -6583,6 +6903,8 @@ impl window_copy_line_numbers {
 
 /// The mode of the line numbers, off if they are turned off for this copy mode.
 unsafe fn window_copy_line_number_mode(wme: *mut window_mode_entry) -> window_copy_line_numbers {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -6597,15 +6919,19 @@ unsafe fn window_copy_line_number_mode(wme: *mut window_mode_entry) -> window_co
 
 /// Do the line numbers start at the first line of history?
 unsafe fn window_copy_line_number_is_absolute(wme: *mut window_mode_entry) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode.
     unsafe { window_copy_line_number_mode(wme).is_absolute() }
 }
 
 unsafe fn window_copy_line_numbers_active(wme: *mut window_mode_entry) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode.
     unsafe { window_copy_line_number_mode(wme).is_active() }
 }
 
 /// Does copy mode style the line with the cursor?
 unsafe fn window_copy_cursor_line_active(wme: *mut window_mode_entry) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let oo: *mut options = (*(*(*wme).wp).window).options_ptr();
 
@@ -6615,6 +6941,8 @@ unsafe fn window_copy_cursor_line_active(wme: *mut window_mode_entry) -> bool {
 
 /// Width of the line numbers and the space after them, 0 if there are none.
 unsafe fn window_copy_line_number_width(wme: *mut window_mode_entry) -> u32 {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
@@ -6637,15 +6965,16 @@ fn window_copy_content_sx(width: u32, sx: u32) -> u32 {
 
 /// Column on the screen of column cx of the text (sx is the width of the screen).
 unsafe fn window_copy_cursor_offset(wme: *mut window_mode_entry, cx: u32, sx: u32) -> u32 {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode.
     unsafe { window_copy_offset(window_copy_line_number_width(wme), cx, sx) }
 }
 
 /// Column of the text of column vx of the screen (sx is the width of the screen).
 unsafe fn window_copy_cursor_unoffset(wme: *mut window_mode_entry, vx: u32, sx: u32) -> u32 {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode.
     unsafe { window_copy_unoffset(window_copy_line_number_width(wme), vx, sx) }
 }
 
-/// Turn the line numbers of a pane in copy mode on or off.
 /// Turn the line numbers of the copy mode of a pane on or off (nothing happens if the first mode
 /// is not a copy mode).
 pub fn window_copy_set_line_numbers(wp: PaneId, enabled: bool) {
@@ -6662,6 +6991,8 @@ pub fn window_copy_set_line_numbers(wp: PaneId, enabled: bool) {
 /// Turn the line numbers of a copy mode on or off. `force` makes them show even if the option is
 /// off (the mode is then 2, the default numbering).
 unsafe fn window_copy_set_line_numbers1(wme: *mut window_mode_entry, enabled: bool, force: bool) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let oo: *mut options = (*(*(*wme).wp).window).options_ptr();
@@ -6689,6 +7020,9 @@ unsafe fn window_copy_set_line_numbers1(wme: *mut window_mode_entry, enabled: bo
 }
 
 fn window_copy_cmd_line_numbers_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         window_copy_set_line_numbers1(cs.wme, true, true);
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
@@ -6696,6 +7030,9 @@ fn window_copy_cmd_line_numbers_on(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_line_numbers_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         window_copy_set_line_numbers1(cs.wme, false, false);
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
@@ -6703,6 +7040,9 @@ fn window_copy_cmd_line_numbers_off(cs: &mut window_copy_cmd_state) -> window_co
 }
 
 fn window_copy_cmd_line_numbers_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    // SAFETY: the entry of the state is valid while the command runs (see
+    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
+    // command does not remove the mode.
     unsafe {
         window_copy_set_line_numbers1(cs.wme, !window_copy_line_numbers_active(cs.wme), true);
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
@@ -6714,6 +7054,9 @@ pub unsafe fn window_copy_write_line(
     ctx: *mut screen_write_ctx,
     py: u32,
 ) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid, and `ctx` is a valid context that writes to a screen
+    // of the mode or to its pane. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -6796,6 +7139,9 @@ pub unsafe fn window_copy_write_lines(
     py: u32,
     ny: u32,
 ) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid, and `ctx` is a valid context that writes to a screen
+    // of the mode or to its pane. Nothing here removes the mode.
     unsafe {
         // C counts in u_int: a count that wraps the end gives no lines.
         for yy in py..py.wrapping_add(ny) {
@@ -6829,6 +7175,8 @@ fn window_copy_redraw_selection_lines(
 }
 
 pub unsafe fn window_copy_redraw_selection(wme: *mut window_mode_entry, old_y: u32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
@@ -6852,6 +7200,9 @@ unsafe fn window_copy_write_lines_and_cursor(
     py: u32,
     ny: u32,
 ) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid, and `ctx` is a valid context that writes to a screen
+    // of the mode or to its pane. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -6869,6 +7220,8 @@ unsafe fn window_copy_write_lines_and_cursor(
 }
 
 pub unsafe fn window_copy_redraw_lines(wme: *mut window_mode_entry, py: u32, ny: u32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -6896,6 +7249,8 @@ pub unsafe fn window_copy_redraw_lines(wme: *mut window_mode_entry, py: u32, ny:
 }
 
 pub unsafe fn window_copy_redraw_screen(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -6995,6 +7350,8 @@ impl window_copy_mode_data {
 
 /// Put the cursor of the pane at the cursor of the mode, with no other change.
 unsafe fn window_copy_move_pane_cursor(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -7013,6 +7370,8 @@ unsafe fn window_copy_move_pane_cursor(wme: *mut window_mode_entry) {
 }
 
 pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, cx: u32, cy: u32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
@@ -7037,6 +7396,8 @@ pub unsafe fn window_copy_update_cursor(wme: *mut window_mode_entry, cx: u32, cy
 }
 
 pub unsafe fn window_copy_start_selection(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -7051,6 +7412,8 @@ pub unsafe fn window_copy_update_selection(
     may_redraw: i32,
     no_reset: i32,
 ) -> i32 {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -7068,6 +7431,8 @@ unsafe fn window_copy_update_selection_view(
     may_redraw: i32,
     no_reset: i32,
 ) -> i32 {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -7097,6 +7462,8 @@ unsafe fn window_copy_mouse_in_selection(
     x: u32,
     y: u32,
 ) -> (bool, bool, bool) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -7114,6 +7481,8 @@ pub unsafe fn window_copy_set_selection(
     may_redraw: i32,
     no_reset: i32,
 ) -> i32 {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -7191,6 +7560,8 @@ pub unsafe fn window_copy_set_selection(
 /// emacs, copy like emacs, keeping the top-left-most character, and dropping the bottom-right-most,
 /// regardless of copy direction. If it is vi, also keep bottom-right-most character.
 unsafe fn window_copy_selection_bytes(wme: *mut window_mode_entry) -> Option<Vec<u8>> {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -7232,6 +7603,8 @@ pub unsafe fn window_copy_copy_buffer(
     set_paste: bool,
     set_clip: bool,
 ) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane is valid.
+    // Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let mut ctx: screen_write_ctx = zeroed();
@@ -7357,6 +7730,8 @@ pub unsafe fn window_copy_copy_selection(
 }
 
 pub unsafe fn window_copy_append_selection(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let mut ctx: screen_write_ctx = zeroed();
@@ -7458,6 +7833,8 @@ fn window_copy_copy_line(gd: &grid, buf: &mut Vec<u8>, sy: u32, mut sx: u32, mut
 }
 
 pub unsafe fn window_copy_clear_selection(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -7475,6 +7852,8 @@ pub unsafe fn window_copy_in_set(
     py: u32,
     set: &[u8],
 ) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its data and the
+    // screens of its data are valid.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -7483,6 +7862,8 @@ pub unsafe fn window_copy_in_set(
 }
 
 pub unsafe fn window_copy_find_length(wme: *mut window_mode_entry, py: u32) -> u32 {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -7493,6 +7874,8 @@ pub unsafe fn window_copy_find_length(wme: *mut window_mode_entry, py: u32) -> u
 /// Is the option mode-keys of the window of the mode vi? (The cursor cannot move into the extra
 /// cell after the text with vi.)
 unsafe fn window_copy_vi(wme: *mut window_mode_entry) -> bool {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let oo = (*(*(*wme).wp).window).options_ptr();
         modekey::try_from(options_get_number_(oo, "mode-keys") as i32) == Ok(modekey::MODEKEY_VI)
@@ -7516,6 +7899,8 @@ pub unsafe fn window_copy_cursor_limit(
     py: u32,
     allow_onemore: bool,
 ) -> u32 {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its data and the
+    // screens of its data are valid.
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
@@ -7525,6 +7910,8 @@ pub unsafe fn window_copy_cursor_limit(
 
 /// Where a move would take the cursor, a position of the backing grid. The cursor does not move.
 unsafe fn window_copy_cursor_peek(wme: *mut window_mode_entry, mv: CursorMove) -> (u32, u32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
@@ -7538,6 +7925,8 @@ unsafe fn window_copy_cursor_peek(wme: *mut window_mode_entry, mv: CursorMove) -
 /// Move the cursor, and scroll the view if the cursor leaves the screen (`no_reset` is for the
 /// selection of a word with the mouse).
 unsafe fn window_copy_cursor_move(wme: *mut window_mode_entry, mv: CursorMove, no_reset: i32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let back_s: *mut screen = (*data).backing;
@@ -7566,6 +7955,8 @@ unsafe fn window_copy_cursor_move(wme: *mut window_mode_entry, mv: CursorMove, n
 }
 
 pub unsafe fn window_copy_other_end(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -7579,6 +7970,8 @@ pub unsafe fn window_copy_other_end(wme: *mut window_mode_entry) {
 }
 
 pub unsafe fn window_copy_cursor_up(wme: *mut window_mode_entry, scroll_only: i32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
@@ -7665,6 +8058,8 @@ pub unsafe fn window_copy_cursor_up(wme: *mut window_mode_entry, scroll_only: i3
 }
 
 pub unsafe fn window_copy_cursor_down(wme: *mut window_mode_entry, scroll_only: i32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
@@ -7747,6 +8142,8 @@ pub unsafe fn window_copy_cursor_prompt(
     direction: i32,
     start_output: bool,
 ) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -7764,6 +8161,8 @@ pub unsafe fn window_copy_cursor_prompt(
 /// cursor, and line numbers that are not absolute, change the lines that did not move: all of them
 /// are drawn again then.
 unsafe fn window_copy_scrolled_redraw(wme: *mut window_mode_entry, up: bool, ny: u32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -7813,6 +8212,8 @@ unsafe fn window_copy_scrolled_redraw(wme: *mut window_mode_entry, up: bool, ny:
 }
 
 pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, ny: u32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -7832,6 +8233,8 @@ pub unsafe fn window_copy_scroll_up(wme: *mut window_mode_entry, ny: u32) {
 }
 
 pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, ny: u32) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
@@ -7851,6 +8254,8 @@ pub unsafe fn window_copy_scroll_down(wme: *mut window_mode_entry, ny: u32) {
 }
 
 pub unsafe fn window_copy_rectangle_set(wme: *mut window_mode_entry, rectflag: bool) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -8068,6 +8473,8 @@ fn window_copy_drag_release(c: Option<ClientId>, m: &mouse_event) {
 }
 
 pub unsafe fn window_copy_jump_to_mark(wme: *mut window_mode_entry) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
 
@@ -8098,6 +8505,8 @@ pub unsafe fn window_copy_acquire_cursor_up(
     px: u32,
     py: u32,
 ) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let yy = hsize - oy;
         let mut ny;
@@ -8134,6 +8543,8 @@ unsafe fn window_copy_acquire_cursor_down(
     py: u32,
     no_reset: i32,
 ) {
+    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
+    // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let cy = oy + py - hsize;
         let yy = sy - 1;
