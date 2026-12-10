@@ -12,7 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use terminfo_lean::expand::Parameter;
-use terminfo_lean::locate::locate;
+use terminfo_lean::locate::{locate, search_directories};
 use terminfo_lean::parse::parse;
 
 use crate::compat::{strnvis, strunvis};
@@ -803,6 +803,8 @@ enum SetupError {
     Hardcopy,
     /// There is no entry, it cannot be read or parsed, or it is a generic terminal (0).
     Unsuitable,
+    /// There is no terminal database (-1).
+    NoDatabase,
 }
 
 /// The text of the error of a terminal with this name: it has the bytes of the name as they are.
@@ -810,8 +812,20 @@ fn setupterm_cause(error: SetupError, name: &[u8]) -> Vec<u8> {
     let text: &[u8] = match error {
         SetupError::Hardcopy => b"can't use hardcopy terminal: ",
         SetupError::Unsuitable => b"missing or unsuitable terminal: ",
+        SetupError::NoDatabase => return b"can't find terminfo database".to_vec(),
     };
     [text, name].concat()
+}
+
+/// Why `locate` found no entry: there is no terminal database if none of the directories that
+/// are searched exists. (The ncurses of the host has its own list of directories: this is the list
+/// of the `terminfo-lean` crate, the directories that retmux reads.)
+fn locate_error(dirs: &[std::path::PathBuf]) -> SetupError {
+    if dirs.iter().any(|dir| dir.is_dir()) {
+        SetupError::Unsuitable
+    } else {
+        SetupError::NoDatabase
+    }
 }
 
 pub unsafe fn tty_term_read_list(
@@ -831,7 +845,7 @@ pub unsafe fn tty_term_read_list(
         };
 
         let Ok(terminfo_path) = locate(cstr_to_os(name)) else {
-            return fail(SetupError::Unsuitable);
+            return fail(locate_error(&search_directories()));
         };
 
         let Ok(terminfo_buffer) = std::fs::read(terminfo_path) else {
@@ -1168,7 +1182,28 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
 mod tests {
     use super::tty_term_colorterm_feature as feature;
     use super::tty_term_uses_two_params as two;
-    use super::{SetupError, setupterm_cause};
+    use super::{SetupError, locate_error, setupterm_cause};
+    use std::path::PathBuf;
+
+    #[test]
+    fn no_database_when_no_directory_of_the_list_exists() {
+        let missing = PathBuf::from("/nonexistent-retmux-terminfo-a");
+        let other = PathBuf::from("/nonexistent-retmux-terminfo-b");
+        assert_eq!(locate_error(&[]), SetupError::NoDatabase);
+        assert_eq!(
+            locate_error(&[missing.clone(), other]),
+            SetupError::NoDatabase
+        );
+        // One directory is enough, also when the entry is not in it.
+        assert_eq!(
+            locate_error(&[missing, std::env::temp_dir()]),
+            SetupError::Unsuitable
+        );
+        assert_eq!(
+            setupterm_cause(SetupError::NoDatabase, b"x"),
+            b"can't find terminfo database"
+        );
+    }
 
     #[test]
     fn the_cause_of_a_terminal_that_is_not_used_has_the_bytes_of_its_name() {
