@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::rc::Rc;
@@ -374,18 +376,21 @@ impl options_entry {
 #[expect(non_snake_case)]
 #[inline]
 unsafe fn OPTIONS_IS_STRING(o: *const options_entry) -> bool {
+    // SAFETY: the caller gives a valid entry.
     unsafe { (*o).is_string() }
 }
 
 #[expect(non_snake_case)]
 #[inline]
 unsafe fn OPTIONS_IS_COMMAND(o: *const options_entry) -> bool {
+    // SAFETY: the caller gives a valid entry.
     unsafe { (*o).is_command() }
 }
 
 #[expect(non_snake_case)]
 #[inline]
 unsafe fn OPTIONS_IS_ARRAY(o: *const options_entry) -> bool {
+    // SAFETY: the caller gives a valid entry.
     unsafe { (*o).is_array() }
 }
 
@@ -404,6 +409,8 @@ fn options_map_name(name: &[u8]) -> Option<&'static str> {
 }
 
 unsafe fn options_parent_table_entry(oo: *mut options, s: &[u8]) -> *const options_table_entry {
+    // SAFETY: the caller gives a valid set, and its parent is null or valid (see `options_create`).
+    // The entry that `options_get` finds in the parent is valid.
     unsafe {
         if (*oo).parent.is_null() {
             fatalx_!("no parent options for {}", _b(s));
@@ -430,6 +437,8 @@ pub unsafe fn options_create(parent: *mut options) -> *mut options {
 }
 
 pub unsafe fn options_free(oo: *mut options) {
+    // SAFETY: the caller gives a set that `options_create` made and that nothing else uses after
+    // this call. `options_first` and `options_remove` get its own valid entries.
     unsafe {
         // The entries go in the order of their names.
         loop {
@@ -498,6 +507,7 @@ impl Drop for OwnedOptions {
 }
 
 pub unsafe fn options_get_parent(oo: *mut options) -> *mut options {
+    // SAFETY: the caller gives a valid set.
     unsafe { (*oo).parent }
 }
 
@@ -511,6 +521,7 @@ pub unsafe fn options_set_parent(oo: &mut options, parent: *mut options) {
 
 /// The first entry, in the order of the names, or null.
 pub unsafe fn options_first(oo: *mut options) -> *mut options_entry {
+    // SAFETY: the caller gives a valid set.
     unsafe {
         match (*oo).tree.values_mut().next() {
             Some(o) => &raw mut **o,
@@ -522,6 +533,7 @@ pub unsafe fn options_first(oo: *mut options) -> *mut options_entry {
 /// The entry after this one, in the order of the names, or null. The entry has to be in its
 /// options.
 pub unsafe fn options_next(o: *mut options_entry) -> *mut options_entry {
+    // SAFETY: the caller gives a valid entry that is in its set, so its owner is valid.
     unsafe {
         let name: &[u8] = &(*o).name;
         let range = (Bound::Excluded(name), Bound::Unbounded);
@@ -536,6 +548,7 @@ pub unsafe fn options_next(o: *mut options_entry) -> *mut options_entry {
 /// for it, or null. The name is bytes (a `&str` or a `String` is bytes too).
 pub unsafe fn options_get_only(oo: *mut options, name: impl ByteName) -> *mut options_entry {
     let name = name.byte_name();
+    // SAFETY: the caller gives a valid set.
     unsafe {
         let tree = &mut (*oo).tree;
         if let Some(o) = tree.get_mut(name) {
@@ -663,6 +676,8 @@ pub fn options_get(oo: &mut options, name: impl ByteName) -> *mut options_entry 
     let mut oo: *mut options = oo;
     let name = name.byte_name();
 
+    // SAFETY: `oo` is a reference, and a parent is null or valid as long as its children (see
+    // `options_create` and `options_set_parent`).
     unsafe {
         let mut o = options_get_only(oo, name);
         while o.is_null() {
@@ -679,6 +694,8 @@ pub unsafe fn options_empty(
     oo: *mut options,
     oe: *const options_table_entry,
 ) -> *mut options_entry {
+    // SAFETY: the caller gives a valid set and a valid table entry. `options_add` gives a valid
+    // entry of the set.
     unsafe {
         let o = options_add(oo, (*oe).name.as_bytes());
         (*o).tableentry = oe;
@@ -690,6 +707,8 @@ pub unsafe fn options_default(
     oo: *mut options,
     oe: *const options_table_entry,
 ) -> *mut options_entry {
+    // SAFETY: the caller gives a valid set and a valid table entry. `options_empty` gives a valid
+    // entry of the set.
     unsafe {
         let o = options_empty(oo, oe);
         if (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
@@ -752,6 +771,8 @@ pub fn options_default_to_string(oe: &options_table_entry) -> Vec<u8> {
 }
 
 unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
+    // SAFETY: the caller gives a valid set. The new entry is in a box that the set owns, so its
+    // pointer stays valid until `options_remove`.
     unsafe {
         let mut o = options_get_only(oo, name);
         if !o.is_null() {
@@ -778,6 +799,8 @@ unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
 }
 
 unsafe fn options_remove(o: *mut options_entry) {
+    // SAFETY: the caller gives a valid entry, and its owner is valid. The entry is not used after
+    // its box is dropped at the end.
     unsafe {
         let oo = (*o).owner;
 
@@ -798,14 +821,17 @@ unsafe fn options_remove(o: *mut options_entry) {
 
 /// The name of an option as bytes. The entry has to live as long as the name is used.
 pub unsafe fn options_name_bytes<'a>(o: *mut options_entry) -> &'a [u8] {
+    // SAFETY: the caller gives a valid entry that lives as long as the name is used.
     unsafe { &(*o).name }
 }
 
 pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> MonitorData {
+    // SAFETY: the caller gives a valid entry.
     unsafe { MonitorData((*o).monitor_data) }
 }
 
 pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: MonitorData) {
+    // SAFETY: the caller gives a valid entry.
     unsafe {
         (*o).monitor_data = data.0;
     }
@@ -813,6 +839,7 @@ pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: MonitorData)
 
 /// Count a hook as fired now.
 pub unsafe fn options_hook_fired(o: *mut options_entry) {
+    // SAFETY: the caller gives a valid entry.
     unsafe {
         (*o).fire_count = (*o).fire_count.wrapping_add(1);
         (*o).fire_time = current_time();
@@ -820,11 +847,13 @@ pub unsafe fn options_hook_fired(o: *mut options_entry) {
 }
 
 pub unsafe fn options_table_entry(o: *mut options_entry) -> *const options_table_entry {
+    // SAFETY: the caller gives a valid entry.
     unsafe { (*o).tableentry }
 }
 
 /// Find an item by its key.
 unsafe fn options_array_find(o: *mut options_entry, key: &ArrayKey) -> *mut options_array_item {
+    // SAFETY: the caller gives a valid entry.
     unsafe {
         match (*o).array.get_mut(key) {
             Some(item) => &raw mut **item,
@@ -836,6 +865,7 @@ unsafe fn options_array_find(o: *mut options_entry, key: &ArrayKey) -> *mut opti
 /// Find an item by its key, which has to be a key as it is stored (see
 /// `options_array_correct_key`).
 unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_array_item {
+    // SAFETY: the caller gives a valid entry.
     unsafe {
         match ArrayKey::parse(key) {
             Some(key) => options_array_find(o, &key),
@@ -846,6 +876,8 @@ unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_a
 
 /// Make an item with this key, which has to be a key as it is stored and has to be free.
 unsafe fn options_array_new(o: *mut options_entry, key: &str) -> *mut options_array_item {
+    // SAFETY: the caller gives a valid entry. The new item is in a box that the entry owns, so its
+    // pointer stays valid until `options_array_free`.
     unsafe {
         // A key that is not a key is not stored by any caller; the text key is a safe answer.
         let map_key = ArrayKey::parse(key).unwrap_or_else(|| ArrayKey::Text(key.to_string()));
@@ -861,6 +893,8 @@ unsafe fn options_array_new(o: *mut options_entry, key: &str) -> *mut options_ar
 }
 
 unsafe fn options_array_free(o: *mut options_entry, a: *mut options_array_item) {
+    // SAFETY: the caller gives a valid entry and a valid item of it. The item is not used after its
+    // box is dropped at the end.
     unsafe {
         let key = (*a).key.clone();
         if let Some(key) = ArrayKey::parse(&key) {
@@ -872,6 +906,7 @@ unsafe fn options_array_free(o: *mut options_entry, a: *mut options_array_item) 
 }
 
 pub unsafe fn options_array_clear(o: *mut options_entry) {
+    // SAFETY: the caller gives a valid entry. The items are not used after their boxes are dropped.
     unsafe {
         if !options_is_array(o) {
             return;
@@ -884,6 +919,7 @@ pub unsafe fn options_array_clear(o: *mut options_entry) {
 
 /// The value of the item with a numeric key, or null.
 pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut OptionsValue {
+    // SAFETY: the caller gives a valid entry, and the item that is found is valid.
     unsafe {
         if !options_is_array(o) {
             return null_mut();
@@ -909,6 +945,9 @@ pub unsafe fn options_array_set_bytes(
     value: Option<&[u8]>,
     append: bool,
 ) -> Result<(), CString> {
+    // SAFETY: the caller gives a valid entry. An item that `options_array_item` or
+    // `options_array_new` gives is valid until `options_array_free`, and the code frees none
+    // while it uses one.
     unsafe {
         if !OPTIONS_IS_ARRAY(o) {
             return Err(CString::new("not an array").unwrap());
@@ -996,6 +1035,7 @@ pub unsafe fn options_array_set(
 
 /// The first number that is not the key of an item, or `u32::MAX` if there is none.
 unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
+    // SAFETY: the caller gives a valid entry.
     unsafe {
         let mut i = 0;
         while i < u32::MAX {
@@ -1016,6 +1056,7 @@ unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
 /// # Safety
 /// `o` points to a valid entry that has a table entry.
 pub unsafe fn options_array_assign_bytes(o: *mut options_entry, s: &[u8]) -> Result<(), CString> {
+    // SAFETY: the caller gives a valid entry that has a table entry (see `# Safety`).
     unsafe {
         let separator = (*(*o).tableentry).separator.unwrap_or(" ,");
         let s = until_nul(s);
@@ -1052,6 +1093,7 @@ pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(),
 }
 
 pub unsafe fn options_array_first(o: *mut options_entry) -> *mut options_array_item {
+    // SAFETY: the caller gives a valid entry.
     unsafe {
         if !OPTIONS_IS_ARRAY(o) {
             return null_mut();
@@ -1065,6 +1107,7 @@ pub unsafe fn options_array_first(o: *mut options_entry) -> *mut options_array_i
 
 /// The item after this one, in the order of the keys, or null. The item has to be in its option.
 pub unsafe fn options_array_next(a: *mut options_array_item) -> *mut options_array_item {
+    // SAFETY: the caller gives a valid item that is in its option, so its owner is valid.
     unsafe {
         let Some(key) = ArrayKey::parse(&(*a).key) else {
             return null_mut();
@@ -1078,14 +1121,17 @@ pub unsafe fn options_array_next(a: *mut options_array_item) -> *mut options_arr
 }
 
 pub unsafe fn options_array_item_key<'a>(a: *mut options_array_item) -> &'a str {
+    // SAFETY: the caller gives a valid item that lives as long as the key is used.
     unsafe { &(*a).key }
 }
 
 pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut OptionsValue {
+    // SAFETY: the caller gives a valid item.
     unsafe { &raw mut (*a).value }
 }
 
 pub unsafe fn options_is_array(o: *mut options_entry) -> bool {
+    // SAFETY: the caller gives a valid entry.
     unsafe { OPTIONS_IS_ARRAY(o) }
 }
 
@@ -1384,6 +1430,8 @@ pub fn options_get_number___<T: TryFrom<i64>>(oo: &options, name: &str) -> T {
 /// The entry of this name in these options only. If there is none, make it with the default of the
 /// entry of the parent (it stops the process if the parent has none). Null if it cannot be made.
 unsafe fn options_entry_to_set(oo: *mut options, name: &[u8]) -> *mut options_entry {
+    // SAFETY: the caller gives a valid set. The entries that the callees give are valid, and the
+    // parent is valid (see `options_create`).
     unsafe {
         let mut o = options_get_only(oo, name);
         if o.is_null() {
@@ -1924,6 +1972,9 @@ pub unsafe fn options_string_to_style(
     ft: *mut format_tree,
 ) -> *mut style {
     let __func__ = c!("options_string_to_style");
+    // SAFETY: the caller gives valid options and, if it is not null, a valid format tree. The
+    // entry is valid and nothing frees it in this function. `s` is the C string of its value, and
+    // `__func__` is a C string. `format_expand` gives a new C string that `free_` frees.
     unsafe {
         let o = options_get(&mut *oo, name);
         if o.is_null() || !OPTIONS_IS_STRING(o) {
@@ -2194,11 +2245,16 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
     // The names of the options of the table are ASCII, so a name that is not valid UTF-8 is the
     // name of a user option, and "@" does the same as it.
     let name = std::str::from_utf8(bytes).unwrap_or("@");
-    unsafe {
-        log_debug!("{}: {}", _s(__func__), _b(bytes));
+    // Each block below has one pointer from an `all_*` cursor, which gives live objects, and uses
+    // it in its own pass of the loop. The callees are old code that take a live client, window,
+    // pane or session.
+    // SAFETY: `__func__` is a C string.
+    log_debug!("{}: {}", unsafe { _s(__func__) }, _b(bytes));
 
-        if name == "theme" || name.starts_with("dark-theme-") || name.starts_with("light-theme-") {
-            for loop_ in all_clients().map(NonNull::as_ptr) {
+    if name == "theme" || name.starts_with("dark-theme-") || name.starts_with("light-theme-") {
+        for loop_ in all_clients().map(NonNull::as_ptr) {
+            // SAFETY: as above, `loop_` is a live client.
+            unsafe {
                 server_client_update_theme_colours(loop_);
                 if (*loop_).tty.flags.intersects(tty_flags::TTY_OPENED) {
                     tty_invalidate(&raw mut (*loop_).tty);
@@ -2206,9 +2262,12 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
                 server_redraw_client(loop_);
             }
         }
+    }
 
-        if name == "automatic-rename" {
-            for w in all_windows().map(NonNull::as_ptr) {
+    if name == "automatic-rename" {
+        for w in all_windows().map(NonNull::as_ptr) {
+            // SAFETY: as above, `w` is a live window, and its active pane is null or live.
+            unsafe {
                 if (*w).active.is_null() {
                     continue;
                 }
@@ -2217,86 +2276,102 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
                 }
             }
         }
+    }
 
-        if name == "cursor-colour" {
-            for wp in all_panes() {
-                window_pane_default_cursor(wp.as_ptr());
-            }
+    if name == "cursor-colour" {
+        for wp in all_panes() {
+            // SAFETY: as above, `wp` is a live pane.
+            unsafe { window_pane_default_cursor(wp.as_ptr()) };
         }
+    }
 
-        if name == "cursor-style" {
-            for wp in all_panes() {
-                window_pane_default_cursor(wp.as_ptr());
-            }
+    if name == "cursor-style" {
+        for wp in all_panes() {
+            // SAFETY: as above, `wp` is a live pane.
+            unsafe { window_pane_default_cursor(wp.as_ptr()) };
         }
+    }
 
-        if name == "fill-character" {
-            for w in all_windows() {
-                window_set_fill_cells(w.as_ptr());
-            }
+    if name == "fill-character" {
+        for w in all_windows() {
+            // SAFETY: as above, `w` is a live window.
+            unsafe { window_set_fill_cells(w.as_ptr()) };
         }
+    }
 
-        if name == "key-table" {
-            for loop_ in all_clients().map(NonNull::as_ptr) {
-                server_client_set_key_table(loop_, null_mut());
-            }
+    if name == "key-table" {
+        for loop_ in all_clients().map(NonNull::as_ptr) {
+            // SAFETY: as above, `loop_` is a live client.
+            unsafe { server_client_set_key_table(loop_, null_mut()) };
         }
+    }
 
-        if name == "user-keys" {
-            for loop_ in all_clients().map(NonNull::as_ptr) {
+    if name == "user-keys" {
+        for loop_ in all_clients().map(NonNull::as_ptr) {
+            // SAFETY: as above, `loop_` is a live client.
+            unsafe {
                 if (*loop_).tty.flags.intersects(tty_flags::TTY_OPENED) {
                     tty_keys_build(&mut (*loop_).tty);
                 }
             }
         }
+    }
 
-        if name == "status" || name == "status-interval" {
-            status_timer_start_all();
-        }
+    if name == "status" || name == "status-interval" {
+        status_timer_start_all();
+    }
 
-        if matches!(
-            name,
-            "status"
-                | "status-position"
-                | "pane-border-indicators"
-                | "pane-border-lines"
-                | "pane-border-status"
-                | "pane-scrollbars"
-                | "pane-scrollbars-timeout"
-                | "pane-scrollbars-position"
-                | "pane-scrollbars-style"
-        ) {
-            redraw_invalidate_all_scenes();
-        }
+    if matches!(
+        name,
+        "status"
+            | "status-position"
+            | "pane-border-indicators"
+            | "pane-border-lines"
+            | "pane-border-status"
+            | "pane-scrollbars"
+            | "pane-scrollbars-timeout"
+            | "pane-scrollbars-position"
+            | "pane-scrollbars-style"
+    ) {
+        // SAFETY: the callee walks the windows of the table, which are live.
+        unsafe { redraw_invalidate_all_scenes() };
+    }
 
-        if name == "monitor-silence" {
-            alerts_reset_all();
-        }
+    if name == "monitor-silence" {
+        alerts_reset_all();
+    }
 
-        if name == "window-style" || name == "window-active-style" {
-            for wp in all_panes() {
+    if name == "window-style" || name == "window-active-style" {
+        for wp in all_panes() {
+            // SAFETY: as above, `wp` is a live pane.
+            unsafe {
                 (*wp.as_ptr()).flags |=
                     window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
             }
         }
+    }
 
-        if name.starts_with('@') {
-            for wp in all_panes() {
-                (*wp.as_ptr()).flags |= window_pane_flags::PANE_STYLECHANGED;
-            }
+    if name.starts_with('@') {
+        for wp in all_panes() {
+            // SAFETY: as above, `wp` is a live pane.
+            unsafe { (*wp.as_ptr()).flags |= window_pane_flags::PANE_STYLECHANGED };
         }
+    }
 
-        if name == "pane-colours" {
-            for wp in all_panes().map(NonNull::as_ptr) {
-                colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options_ptr());
-            }
+    if name == "pane-colours" {
+        for wp in all_panes().map(NonNull::as_ptr) {
+            // SAFETY: as above, `wp` is a live pane.
+            unsafe { colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options_ptr()) };
         }
+    }
 
-        if name == "pane-border-status"
-            || name == "pane-scrollbars"
-            || name == "pane-scrollbars-position"
-        {
-            for w in all_windows() {
+    if name == "pane-border-status"
+        || name == "pane-scrollbars"
+        || name == "pane-scrollbars-position"
+    {
+        for w in all_windows() {
+            // SAFETY: as above, `w` is a live window.
+            unsafe {
                 (*w.as_ptr()).sb =
                     options_get_number_((*w.as_ptr()).options_ptr(), "pane-scrollbars") as i32;
                 (*w.as_ptr()).sb_pos =
@@ -2305,43 +2380,55 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
                 layout_fix_panes(window_id_of(w.as_ptr()), None);
             }
         }
+    }
 
-        if name == "pane-scrollbars" {
-            for wp in all_panes().map(NonNull::as_ptr) {
-                window_pane_scrollbar_hide(wp);
-            }
+    if name == "pane-scrollbars" {
+        for wp in all_panes().map(NonNull::as_ptr) {
+            // SAFETY: as above, `wp` is a live pane.
+            unsafe { window_pane_scrollbar_hide(wp) };
         }
+    }
 
-        if name == "pane-scrollbars-style" {
-            for wp in all_panes().map(NonNull::as_ptr) {
+    if name == "pane-scrollbars-style" {
+        for wp in all_panes().map(NonNull::as_ptr) {
+            // SAFETY: as above, `wp` is a live pane.
+            unsafe {
                 style_set_scrollbar_style_from_option(
                     &raw mut (*wp).scrollbar_style,
                     (*wp).options_ptr(),
                 );
             }
-            for w in all_windows() {
-                layout_fix_panes(window_id_of(w.as_ptr()), None);
-            }
         }
+        for w in all_windows() {
+            // SAFETY: as above, `w` is a live window.
+            layout_fix_panes(unsafe { window_id_of(w.as_ptr()) }, None);
+        }
+    }
 
-        if name == "codepoint-widths" {
-            utf8_update_width_cache(&options_global_array("codepoint-widths"));
-        }
-        if name == "input-buffer-size" {
-            input_set_buffer_size(options_get_number(GLOBAL_OPTIONS, name) as usize);
-        }
-        if name == "history-limit" {
-            for s in all_sessions() {
-                session_update_history(session_id_of(s.as_ptr()));
-            }
-        }
+    if name == "codepoint-widths" {
+        utf8_update_width_cache(&options_global_array("codepoint-widths"));
+    }
+    if name == "input-buffer-size" {
+        // SAFETY: `GLOBAL_OPTIONS` is set once at the start of the process, is not freed, and is
+        // read in the server thread only.
+        input_set_buffer_size(unsafe { options_get_number(GLOBAL_OPTIONS, name) } as usize);
+    }
+    if name == "history-limit" {
         for s in all_sessions() {
-            status_update_cache(s.as_ptr());
+            // SAFETY: as above, `s` is a live session.
+            session_update_history(unsafe { session_id_of(s.as_ptr()) });
         }
+    }
+    for s in all_sessions() {
+        // SAFETY: as above, `s` is a live session.
+        unsafe { status_update_cache(s.as_ptr()) };
+    }
 
-        recalculate_sizes();
+    recalculate_sizes();
 
-        for loop_ in all_clients().map(NonNull::as_ptr) {
+    for loop_ in all_clients().map(NonNull::as_ptr) {
+        // SAFETY: as above, `loop_` is a live client.
+        unsafe {
             if !(*loop_).session.is_null() {
                 server_redraw_client(loop_);
             }
@@ -2856,8 +2943,8 @@ mod tests {
         let text = unsafe { CStr::from_ptr(value.string_ptr().cast()) };
         assert_eq!(text.to_bytes(), b"ab");
         let value = OptionsValue::string(b"");
-        // SAFETY: as above.
         assert_eq!(
+            // SAFETY: as above.
             unsafe { CStr::from_ptr(value.string_ptr().cast()) }.to_bytes(),
             b""
         );
