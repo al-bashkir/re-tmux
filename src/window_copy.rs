@@ -270,21 +270,6 @@ impl window_copy_cmd_state<'_> {
             .or_else(|| read(OptionsOwner::GlobalSession))
             .unwrap_or_default()
     }
-
-    /// The options of the session of the command (the options of every session where the command
-    /// has none).
-    fn session_options(&self) -> *mut options {
-        let s = self.s_ptr();
-        // SAFETY: the session of a running command is alive, and the global options are read in
-        // the thread of the server.
-        unsafe {
-            if s.is_null() {
-                GLOBAL_S_OPTIONS
-            } else {
-                (*s).options_ptr()
-            }
-        }
-    }
 }
 
 /// Where recentre-top-bottom puts the cursor line next (zero is valid for a zeroed mode data).
@@ -530,13 +515,9 @@ impl window_copy_mode_data {
         self.separators.as_deref().map_or(b"", CStr::to_bytes)
     }
 
-    /// Keep a copy of a C string as the word separators.
-    ///
-    /// # Safety
-    /// `s` is null or a NUL-terminated string.
-    unsafe fn set_separators(&mut self, s: *const u8) {
-        // SAFETY: as the caller says.
-        self.separators = (!s.is_null()).then(|| unsafe { CStr::from_ptr(s.cast()) }.to_owned());
+    /// Keep a copy of the bytes as the word separators (the value of an option has no NUL byte).
+    fn set_separators_bytes(&mut self, s: &[u8]) {
+        self.separators = CString::new(s).ok();
     }
 
     /// The character of the last jump (no character if there was none).
@@ -2331,38 +2312,26 @@ fn window_copy_cmd_back_to_indentation(cs: &mut window_copy_cmd_state) -> window
 }
 
 fn window_copy_cmd_begin_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme.cast();
-        let data = window_copy_data(wme);
-
-        if let Some(m) = cs.m {
-            window_copy_start_drag(cs.c, m);
-            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
-        }
-
-        (*data).lineflag = line_sel::LINE_SEL_NONE;
-        (*data).selflag = selflag::SEL_CHAR;
-        window_copy_start_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    if let Some(m) = cs.m {
+        window_copy_start_drag(cs.c, m);
+        return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
     }
+
+    window_copy_with(cs.id, |data, _| {
+        data.lineflag = line_sel::LINE_SEL_NONE;
+        data.selflag = selflag::SEL_CHAR;
+    });
+    window_copy_start_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_stop_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-        let data = window_copy_data(wme);
-
-        (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
-        (*data).lineflag = line_sel::LINE_SEL_NONE;
-        (*data).selflag = selflag::SEL_CHAR;
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_with(cs.id, |data, _| {
+        data.cursordrag = cursordrag::CURSORDRAG_NONE;
+        data.lineflag = line_sel::LINE_SEL_NONE;
+        data.selflag = selflag::SEL_CHAR;
+    });
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_bottom_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -2380,15 +2349,8 @@ fn window_copy_cmd_cancel(_cs: &mut window_copy_cmd_state) -> window_copy_cmd_ac
 }
 
 fn window_copy_cmd_clear_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-
-        window_copy_clear_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 /// Expand a format argument of a copy mode command in the context of the command.
@@ -3140,102 +3102,97 @@ fn window_copy_cmd_next_word_end(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_other_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let np = (*wme).prefix;
-        let data = window_copy_data(wme);
-
-        (*data).selflag = selflag::SEL_CHAR;
-        if !np.is_multiple_of(2) {
-            window_copy_other_end((*wme).id);
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    window_copy_with(cs.id, |data, _| data.selflag = selflag::SEL_CHAR);
+    if !cs.prefix.is_multiple_of(2) {
+        window_copy_other_end(cs.id);
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_selection_mode(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let so: *mut options = cs.session_options();
-        let data = window_copy_data(wme);
-        let s = cs.arg_ptr(0);
+    let id = cs.id;
+    let arg = cs.wargs.string(0).map(CStr::to_bytes);
+    let is = |name: &str| arg.is_some_and(|a| a.eq_ignore_ascii_case(name.as_bytes()));
 
-        if s.is_null() || strcaseeq_(s, "char") || strcaseeq_(s, "c") {
-            (*data).selflag = selflag::SEL_CHAR;
-        } else if strcaseeq_(s, "word") || strcaseeq_(s, "w") {
-            (*data).set_separators(options_get_string_(so, "word-separators"));
-            (*data).selflag = selflag::SEL_WORD;
-        } else if strcaseeq_(s, "line") || strcaseeq_(s, "l") {
-            (*data).selflag = selflag::SEL_LINE;
-            if (*data).screen.sel.is_none() {
-                return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
-            }
+    if arg.is_none() || is("char") || is("c") {
+        window_copy_with(id, |data, _| data.selflag = selflag::SEL_CHAR);
+    } else if is("word") || is("w") {
+        let separators = cs.word_separators();
+        window_copy_with(id, |data, _| {
+            data.set_separators_bytes(&separators);
+            data.selflag = selflag::SEL_WORD;
+        });
+    } else if is("line") || is("l") {
+        // Line selection normally starts with select-line, which sets up the reset positions used
+        // when the cursor changes direction. Do the same when changing an existing selection to
+        // line mode.
+        let Some(Some((sx, sy, ey, before, dragging))) = window_copy_with(id, |data, gd| {
+            data.selflag = selflag::SEL_LINE;
+            data.screen.sel.as_ref()?;
 
-            // Line selection normally starts with select-line, which sets up the reset positions
-            // used when the cursor changes direction. Do the same when changing an existing
-            // selection to line mode.
-            let (fx, fy) = if (*data).cursordrag == cursordrag::CURSORDRAG_SEL {
-                ((*data).endselx, (*data).endsely)
+            let (fx, fy) = if data.cursordrag == cursordrag::CURSORDRAG_SEL {
+                (data.endselx, data.endsely)
             } else {
-                ((*data).selx, (*data).sely)
+                (data.selx, data.sely)
             };
 
-            let mut sx = (*data).selx;
-            let mut sy = (*data).sely;
-            let mut ex = (*data).endselx;
-            let mut ey = (*data).endsely;
+            let (mut sx, mut sy, mut ex, mut ey) =
+                (data.selx, data.sely, data.endselx, data.endsely);
             if ey < sy || (ey == sy && ex < sx) {
                 std::mem::swap(&mut sx, &mut ex);
                 std::mem::swap(&mut sy, &mut ey);
             }
-            // SAFETY: nothing changes the backing grid while the readers live.
-            let mut gr = grid_reader::new(&*screen_grid((*data).backing), sx, sy);
+            let mut gr = grid_reader::new(gd, sx, sy);
             gr.cursor_start_of_line(1);
             (sx, sy) = gr.get_cursor();
-            let mut gr = grid_reader::new(&*screen_grid((*data).backing), ex, ey);
+            let mut gr = grid_reader::new(gd, ex, ey);
             gr.cursor_end_of_line(1, 0);
             (ex, ey) = gr.get_cursor();
 
-            (*data).rectflag = false;
-            (*data).selx = sx;
-            (*data).selrx = sx;
-            (*data).sely = sy;
-            (*data).selry = sy;
-            (*data).endselx = ex;
-            (*data).endselrx = ex;
-            (*data).endsely = ey;
-            (*data).endselry = ey;
+            data.rectflag = false;
+            data.selx = sx;
+            data.selrx = sx;
+            data.sely = sy;
+            data.selry = sy;
+            data.endselx = ex;
+            data.endselrx = ex;
+            data.endsely = ey;
+            data.endselry = ey;
 
-            let x = (*data).cx;
-            let y = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-            (*data).dx = fx;
-            (*data).dy = fy;
-            if (*data).cursordrag != cursordrag::CURSORDRAG_NONE && (y < fy || (y == fy && x < fx))
-            {
-                (*data).lineflag = line_sel::LINE_SEL_RIGHT_LEFT;
-                (*data).cursordrag = cursordrag::CURSORDRAG_SEL;
-                window_copy_scroll_to((*wme).id, sx, sy, true);
+            let x = data.cx;
+            let y = gd.hsize + data.cy - data.oy;
+            data.dx = fx;
+            data.dy = fy;
+            let dragging = data.cursordrag != cursordrag::CURSORDRAG_NONE;
+            let before = dragging && (y < fy || (y == fy && x < fx));
+            if before {
+                data.lineflag = line_sel::LINE_SEL_RIGHT_LEFT;
+                data.cursordrag = cursordrag::CURSORDRAG_SEL;
             } else {
-                (*data).lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
-                if (*data).cursordrag != cursordrag::CURSORDRAG_NONE {
-                    (*data).cursordrag = cursordrag::CURSORDRAG_ENDSEL;
-                    let x = window_copy_cursor_limit((*wme).id, ey, false);
-                    window_copy_scroll_to((*wme).id, x, ey, true);
+                data.lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
+                if dragging {
+                    data.cursordrag = cursordrag::CURSORDRAG_ENDSEL;
                 }
             }
-            if (*data).cursordrag == cursordrag::CURSORDRAG_NONE {
-                window_copy_set_selection((*wme).id, 0, 0);
-            }
-            return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
+            Some((sx, sy, ey, before, dragging))
+        }) else {
+            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
+        };
+
+        if before {
+            window_copy_scroll_to(id, sx, sy, true);
+        } else if dragging {
+            let x = window_copy_cursor_limit(id, ey, false);
+            window_copy_scroll_to(id, x, ey, true);
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+        let not_dragging =
+            window_copy_with(id, |data, _| data.cursordrag == cursordrag::CURSORDRAG_NONE);
+        if not_dragging == Some(true) {
+            window_copy_set_selection(id, 0, 0);
+        }
+        return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_page_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3319,48 +3276,27 @@ fn window_copy_cmd_previous_word(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_rectangle_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
+    window_copy_with(cs.id, |data, _| data.lineflag = line_sel::LINE_SEL_NONE);
+    window_copy_rectangle_set(cs.id, true);
 
-        (*data).lineflag = line_sel::LINE_SEL_NONE;
-        window_copy_rectangle_set((*wme).id, true);
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_rectangle_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
+    window_copy_with(cs.id, |data, _| data.lineflag = line_sel::LINE_SEL_NONE);
+    window_copy_rectangle_set(cs.id, false);
 
-        (*data).lineflag = line_sel::LINE_SEL_NONE;
-        window_copy_rectangle_set((*wme).id, false);
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_rectangle_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
+    let rectflag = window_copy_with(cs.id, |data, _| {
+        data.lineflag = line_sel::LINE_SEL_NONE;
+        data.rectflag
+    });
+    window_copy_rectangle_set(cs.id, rectflag == Some(false));
 
-        (*data).lineflag = line_sel::LINE_SEL_NONE;
-        window_copy_rectangle_set((*wme).id, !(*data).rectflag);
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_scroll_exit_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3557,119 +3493,105 @@ fn window_copy_cmd_search_reverse(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_select_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
+    let id = cs.id;
 
-        (*data).lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
-        (*data).rectflag = false;
-        (*data).selflag = selflag::SEL_LINE;
-        (*data).dx = (*data).cx;
-        (*data).dy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
+    window_copy_with(id, |data, gd| {
+        data.lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
+        data.rectflag = false;
+        data.selflag = selflag::SEL_LINE;
+        data.dx = data.cx;
+        data.dy = gd.hsize + data.cy - data.oy;
+    });
 
-        window_copy_cursor_move((*wme).id, CursorMove::StartOfLine, 0);
-        (*data).selrx = (*data).cx;
-        (*data).selry = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        (*data).endselry = (*data).selry;
-        window_copy_start_selection((*wme).id);
-        window_copy_cursor_move((*wme).id, CursorMove::EndOfLine, 0);
-        (*data).endselry = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        (*data).endselrx = window_copy_find_length((*wme).id, (*data).endselry);
-        while np > 1 {
-            window_copy_cursor_down((*wme).id, 0);
-            window_copy_cursor_move((*wme).id, CursorMove::EndOfLine, 0);
-            np -= 1;
-        }
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    window_copy_cursor_move(id, CursorMove::StartOfLine, 0);
+    window_copy_with(id, |data, gd| {
+        data.selrx = data.cx;
+        data.selry = gd.hsize + data.cy - data.oy;
+        data.endselry = data.selry;
+    });
+    window_copy_start_selection(id);
+    window_copy_cursor_move(id, CursorMove::EndOfLine, 0);
+    let endselry = window_copy_view(id).line;
+    let endselrx = window_copy_find_length(id, endselry);
+    window_copy_with(id, |data, _| {
+        data.endselry = endselry;
+        data.endselrx = endselrx;
+    });
+    for _ in 1..cs.prefix {
+        window_copy_cursor_down(id, 0);
+        window_copy_cursor_move(id, CursorMove::EndOfLine, 0);
     }
+
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_select_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let session_options: *mut options = cs.session_options();
-        let data = window_copy_data(wme);
-        // u_int px, py, nextx, nexty;
+    let id = cs.id;
+    let separators = cs.word_separators();
 
-        (*data).lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
-        (*data).rectflag = false;
-        (*data).selflag = selflag::SEL_WORD;
-        (*data).dx = (*data).cx;
-        (*data).dy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
+    window_copy_with(id, |data, gd| {
+        data.lineflag = line_sel::LINE_SEL_LEFT_RIGHT;
+        data.rectflag = false;
+        data.selflag = selflag::SEL_WORD;
+        data.dx = data.cx;
+        data.dy = gd.hsize + data.cy - data.oy;
 
-        (*data).set_separators(options_get_string_(session_options, "word-separators"));
-        window_copy_cursor_move(
-            (*wme).id,
-            CursorMove::PreviousWord {
-                separators: (*data).separators_bytes(),
-                already: false,
-            },
-            0,
-        );
-        let px = (*data).cx;
-        let py = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        (*data).selrx = px;
-        (*data).selry = py;
-        window_copy_start_selection((*wme).id);
+        data.set_separators_bytes(&separators);
+    });
+    window_copy_cursor_move(
+        id,
+        CursorMove::PreviousWord {
+            separators: &separators,
+            already: false,
+        },
+        0,
+    );
+    let v = window_copy_view(id);
+    let (px, py) = (v.cx, v.line);
+    window_copy_with(id, |data, _| {
+        data.selrx = px;
+        data.selry = py;
+    });
+    window_copy_start_selection(id);
 
-        // Handle single character words.
-        let mut nextx = px + 1;
-        let mut nexty = py;
-        if grid_get_line(&mut *screen_grid((*data).backing), nexty)
-            .flags
-            .intersects(grid_line_flag::WRAPPED)
-            && nextx > screen_size_x((*data).backing) - 1
-        {
-            nextx = 0;
-            nexty += 1;
-        }
-        if px >= window_copy_find_length((*wme).id, py)
-            || !window_copy_in_set((*wme).id, nextx, nexty, WHITESPACE)
-        {
-            window_copy_cursor_move(
-                (*wme).id,
-                CursorMove::NextWordEnd((*data).separators_bytes()),
-                1,
-            );
-        } else {
-            window_copy_update_cursor((*wme).id, px, (*data).cy);
-            if window_copy_update_selection((*wme).id, 1, 1) != 0 {
-                window_copy_redraw_lines((*wme).id, (*data).cy, 1);
-            }
-        }
-        (*data).endselrx = (*data).cx;
-        (*data).endselry = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        if (*data).dy > (*data).endselry {
-            (*data).dy = (*data).endselry;
-            (*data).dx = (*data).endselrx;
-        } else if (*data).dx > (*data).endselrx {
-            (*data).dx = (*data).endselrx;
-        }
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    // Handle single character words.
+    let mut nextx = px + 1;
+    let mut nexty = py;
+    let (wrapped, sx) = window_copy_with(id, |_, gd| (window_copy_line_wrapped(gd, nexty), gd.sx))
+        .unwrap_or_default();
+    if wrapped && nextx >= sx {
+        nextx = 0;
+        nexty += 1;
     }
+    if px >= window_copy_find_length(id, py) || !window_copy_in_set(id, nextx, nexty, WHITESPACE) {
+        window_copy_cursor_move(id, CursorMove::NextWordEnd(&separators), 1);
+    } else {
+        window_copy_update_cursor(id, px, window_copy_view(id).cy);
+        if window_copy_update_selection(id, 1, 1) != 0 {
+            window_copy_redraw_lines(id, window_copy_view(id).cy, 1);
+        }
+    }
+    window_copy_with(id, |data, gd| {
+        data.endselrx = data.cx;
+        data.endselry = gd.hsize + data.cy - data.oy;
+        if data.dy > data.endselry {
+            data.dy = data.endselry;
+            data.dx = data.endselrx;
+        } else if data.dx > data.endselrx {
+            data.dx = data.endselrx;
+        }
+    });
+
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_set_mark(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let data = window_copy_data(cs.wme);
-
-        (*data).mx = (*data).cx;
-        (*data).my = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        (*data).showmark = 1;
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+    window_copy_with(cs.id, |data, gd| {
+        data.mx = data.cx;
+        data.my = gd.hsize + data.cy - data.oy;
+        data.showmark = 1;
+    });
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_start_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
