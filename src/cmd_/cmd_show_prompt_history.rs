@@ -76,7 +76,7 @@ fn cmd_show_prompt_history_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     let type_ = prompt_type(&String::from_utf8_lossy(typestr));
     if type_ == prompt_type::PROMPT_TYPE_INVALID {
-        cmdq_error_id!(item, "invalid type: {}", _b(typestr));
+        cmdq_error_bytes_id(item, &[b"invalid type: ", typestr].concat());
         return cmd_retval::CMD_RETURN_ERROR;
     }
     if clear {
