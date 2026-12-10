@@ -2063,9 +2063,9 @@ fn window_copy_expand_search_string(cs: &mut window_copy_cmd_state) -> bool {
         }
 
         if cs.args.has(b'F') {
-            let expanded = format_single(
+            let expanded = format_single_cstr(
                 null_mut(),
-                &cstr_to_str(ss),
+                ss,
                 null_mut(),
                 null_mut(),
                 null_mut(),
