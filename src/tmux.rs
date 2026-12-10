@@ -19,9 +19,9 @@ use std::sync::OnceLock;
 use crate::compat::getopt::{OPTARG, OPTIND, getopt};
 use crate::compat::{S_ISDIR, fdforkpty::getptmfd, getprogname::getprogname};
 use crate::libc::{
-    CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, F_GETFL, F_SETFL, LC_CTYPE, LC_TIME,
-    O_NONBLOCK, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat, mkdir,
-    nl_langinfo, setlocale, stat, strchr, strerror, strncmp, strrchr, timespec,
+    CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, LC_CTYPE, LC_TIME, S_IRWXU, X_OK, access,
+    clock_gettime, getpwuid, getuid, lstat, mkdir, nl_langinfo, setlocale, stat, strchr, strerror,
+    strncmp, strrchr, timespec,
 };
 use crate::options_::{options, options_create, options_default, options_set_number};
 use crate::*;
@@ -332,19 +332,20 @@ pub unsafe fn shell_argv0(shell: *const u8, is_login: c_int) -> *mut u8 {
     }
 }
 
+/// Make reads and writes on `fd` block (`state` is not 0) or not (`state` is 0). An error is
+/// ignored, as in C (adapter for the callers that hold a raw descriptor).
+///
+/// # Safety
+///
+/// `fd` is an open descriptor, or it is negative.
 pub unsafe fn setblocking(fd: c_int, state: c_int) {
-    unsafe {
-        let mut mode = fcntl(fd, F_GETFL);
-
-        if mode != -1 {
-            if state == 0 {
-                mode |= O_NONBLOCK;
-            } else {
-                mode &= !O_NONBLOCK;
-            }
-            fcntl(fd, F_SETFL, mode);
-        }
+    // A negative number is no descriptor, and `BorrowedFd` cannot hold it: `fcntl` refuses it.
+    if fd < 0 {
+        return;
     }
+    // SAFETY: the caller gives an open descriptor. The borrow ends in this function.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    let _ = crate::sys::setblocking(fd, state != 0);
 }
 
 pub unsafe fn get_timer() -> u64 {
