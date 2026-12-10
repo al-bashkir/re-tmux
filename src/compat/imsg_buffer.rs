@@ -1,19 +1,15 @@
-use ::core::{
-    ffi::{c_int, c_void},
-    ptr::{NonNull, null_mut},
-};
+use ::core::{ffi::c_void, ptr::null_mut};
 use ::libc::{EAGAIN, EINTR, EINVAL, ENOBUFS, ERANGE, abort, c_uchar, calloc, close, free, memcpy};
+use std::collections::VecDeque;
 use std::io::IoSlice;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use super::imsg::{ibuf, msgbuf};
-use super::queue::{
-    tailq_first, tailq_foreach, tailq_init, tailq_insert_tail, tailq_next, tailq_remove,
-};
+use super::imsg::ibuf;
 use super::{freezero, recallocarray::recallocarray};
 use crate::errno;
 use crate::sys::{Errno, sendmsg};
 
+/// The most slices that one `sendmsg` gets.
 const IOV_MAX: usize = 1024; // TODO find where IOV_MAX is defined
 
 pub unsafe fn ibuf_open(len: usize) -> *mut ibuf {
@@ -32,31 +28,6 @@ pub unsafe fn ibuf_open(len: usize) -> *mut ibuf {
             return null_mut();
         }
 
-        (*buf).max = len;
-        (*buf).size = len;
-        (*buf).fd = -1;
-
-        buf
-    }
-}
-
-pub unsafe fn ibuf_dynamic(len: usize, max: usize) -> *mut ibuf {
-    unsafe {
-        if len == 0 || max < len {
-            errno!() = EINVAL;
-            return null_mut();
-        }
-        let buf: *mut ibuf = calloc(1, size_of::<ibuf>()) as *mut ibuf;
-        if buf.is_null() {
-            return null_mut();
-        }
-        if len > 0 {
-            (*buf).buf = calloc(len, 1) as *mut c_uchar;
-            if (*buf).buf.is_null() {
-                free(buf as *mut c_void);
-                return null_mut();
-            }
-        }
         (*buf).max = len;
         (*buf).size = len;
         (*buf).fd = -1;
@@ -117,16 +88,6 @@ pub unsafe fn ibuf_data(buf: *const ibuf) -> *mut c_void {
     unsafe { (*buf).buf.add((*buf).rpos) as *mut c_void }
 }
 
-pub unsafe fn ibuf_size(buf: *const ibuf) -> usize {
-    unsafe { (*buf).wpos - (*buf).rpos }
-}
-
-pub unsafe fn ibuf_close(msgbuf: *mut msgbuf, buf: *mut ibuf) {
-    unsafe {
-        ibuf_enqueue(msgbuf, buf);
-    }
-}
-
 pub unsafe fn ibuf_free(buf: *mut ibuf) {
     unsafe {
         if buf.is_null() {
@@ -144,128 +105,98 @@ pub unsafe fn ibuf_free(buf: *mut ibuf) {
     }
 }
 
-pub unsafe fn ibuf_fd_avail(buf: *mut ibuf) -> c_int {
-    unsafe { ((*buf).fd != -1) as c_int }
+/// One message in the write queue: its bytes (the header and the data), how many of them went
+/// to the socket, and the fd that goes with it. Dropping it closes the fd that is left.
+pub struct WBuf {
+    data: Vec<u8>,
+    rpos: usize,
+    fd: Option<OwnedFd>,
 }
 
-pub unsafe fn ibuf_fd_set(buf: *mut ibuf, fd: c_int) {
-    unsafe {
-        if (*buf).max == 0 {
-            // if buf lives on the stack
-            abort(); /* abort before causing more harm */
-        }
-        if (*buf).fd != -1 {
-            close((*buf).fd);
-        }
-        (*buf).fd = fd;
+impl WBuf {
+    pub fn new(data: Vec<u8>, fd: Option<OwnedFd>) -> WBuf {
+        WBuf { data, rpos: 0, fd }
+    }
+
+    /// The bytes that did not go to the socket yet.
+    fn unsent(&self) -> &[u8] {
+        self.data.get(self.rpos..).unwrap_or_default()
     }
 }
 
-pub unsafe fn msgbuf_init(msgbuf: *mut msgbuf) {
-    unsafe {
-        (*msgbuf).queued = 0;
-        (*msgbuf).fd = -1;
-        tailq_init(&raw mut (*msgbuf).bufs);
-    }
+/// The messages that wait to go to a socket, oldest first (C: `msgbuf`).
+#[derive(Default)]
+pub struct MsgBuf {
+    bufs: VecDeque<WBuf>,
 }
 
-unsafe fn msgbuf_drain(msgbuf: *mut msgbuf, mut n: usize) {
-    unsafe {
-        let mut buf = tailq_first(&raw mut (*msgbuf).bufs);
-
-        while !buf.is_null() && n > 0 {
-            let next = tailq_next(buf);
-            if n >= ibuf_size(buf) {
-                n -= ibuf_size(buf);
-                ibuf_dequeue(msgbuf, buf);
-            } else {
-                (*buf).rpos += n;
-                n = 0;
-            }
-            buf = next;
-        }
+impl MsgBuf {
+    /// The number of messages in the queue.
+    pub fn queued(&self) -> usize {
+        self.bufs.len()
     }
-}
 
-pub unsafe fn msgbuf_clear(msgbuf: *mut msgbuf) {
-    unsafe {
-        let mut buf;
-        while {
-            buf = tailq_first(&raw mut (*msgbuf).bufs);
-            !buf.is_null()
-        } {
-            ibuf_dequeue(msgbuf, buf);
-        }
+    pub fn push(&mut self, buf: WBuf) {
+        self.bufs.push_back(buf);
     }
-}
 
-pub unsafe fn msgbuf_write(msgbuf: *mut msgbuf) -> c_int {
-    unsafe {
+    /// Send as much as one `sendmsg` takes: at most `IOV_MAX` messages, and an fd only with the
+    /// first message of the call. The result is `Ok(false)` when it sent no bytes (C gives 0 with
+    /// errno 0). An error is the errno, with `ENOBUFS` as `EAGAIN`.
+    pub fn write(&mut self, sock: BorrowedFd<'_>) -> Result<bool, Errno> {
         let mut iov: Vec<IoSlice<'_>> = Vec::new();
-        let mut buf0: *mut ibuf = null_mut();
-
-        for buf in tailq_foreach(&raw mut (*msgbuf).bufs).map(NonNull::as_ptr) {
+        let mut passed = None;
+        for buf in &self.bufs {
             if iov.len() >= IOV_MAX {
                 break;
             }
-            if !iov.is_empty() && (*buf).fd != -1 {
+            if !iov.is_empty() && buf.fd.is_some() {
                 break;
             }
-            iov.push(IoSlice::new(std::slice::from_raw_parts(
-                ibuf_data(buf).cast::<u8>(),
-                ibuf_size(buf),
-            )));
-            if (*buf).fd != -1 {
-                buf0 = buf;
+            iov.push(IoSlice::new(buf.unsent()));
+            if let Some(fd) = &buf.fd {
+                passed = Some(fd.as_fd());
             }
         }
-
-        // SAFETY: the socket of a msgbuf, and the fd of a buffer, are open while they are queued.
-        let sock = BorrowedFd::borrow_raw((*msgbuf).fd);
-        let passed = (!buf0.is_null()).then(|| BorrowedFd::borrow_raw((*buf0).fd));
+        let has_fd = passed.is_some();
 
         let n = loop {
             match sendmsg(sock, &iov, passed) {
                 Err(Errno(EINTR)) => continue,
-                Err(Errno(e)) => {
-                    errno!() = if e == ENOBUFS { EAGAIN } else { e };
-                    return -1;
-                }
+                Err(Errno(ENOBUFS)) => return Err(Errno(EAGAIN)),
+                Err(e) => return Err(e),
                 Ok(n) => break n,
             }
         };
 
         if n == 0 {
-            errno!() = 0;
-            return 0;
+            return Ok(false);
         }
 
-        if !buf0.is_null() {
-            close((*buf0).fd);
-            (*buf0).fd = -1;
+        if has_fd && let Some(first) = self.bufs.front_mut() {
+            // The fd went with this send: close it.
+            first.fd = None;
         }
 
-        msgbuf_drain(msgbuf, n);
+        self.drain(n);
 
-        1
+        Ok(true)
     }
-}
 
-unsafe fn ibuf_enqueue(msgbuf: *mut msgbuf, buf: *mut ibuf) {
-    unsafe {
-        if (*buf).max == 0 {
-            // if buf lives on the stack
-            abort(); /* abort before causing more harm */
+    /// Take `n` sent bytes off the front of the queue.
+    fn drain(&mut self, mut n: usize) {
+        while n > 0 {
+            let Some(front) = self.bufs.front_mut() else {
+                break;
+            };
+            let size = front.unsent().len();
+            if n >= size {
+                n -= size;
+                self.bufs.pop_front();
+            } else {
+                front.rpos += n;
+                n = 0;
+            }
         }
-        tailq_insert_tail::<_, _>(&raw mut (*msgbuf).bufs, buf);
-        (*msgbuf).queued += 1;
-    }
-}
-
-unsafe fn ibuf_dequeue(msgbuf: *mut msgbuf, buf: *mut ibuf) {
-    unsafe {
-        tailq_remove(&raw mut (*msgbuf).bufs, buf);
-        (*msgbuf).queued -= 1;
-        ibuf_free(buf);
     }
 }

@@ -15,9 +15,8 @@ use crate::compat::{
     getpeereid,
     imsg::{
         imsg_clear, imsg_compose, imsg_flush, imsg_free, imsg_get, imsg_get_fd, imsg_init,
-        imsg_read, imsgbuf,
+        imsg_read, imsg_write, imsgbuf,
     },
-    imsg_buffer::msgbuf_write,
     queue::{tailq_foreach, tailq_init, tailq_insert_tail, tailq_remove},
     setproctitle_,
 };
@@ -106,15 +105,12 @@ pub unsafe extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c
             }
         }
 
-        if events & EV_WRITE != 0
-            && msgbuf_write((&raw mut (*peer).ibuf.w).cast()) <= 0
-            && errno!() != EAGAIN
-        {
+        if events & EV_WRITE != 0 && imsg_write(&raw mut (*peer).ibuf) <= 0 && errno!() != EAGAIN {
             ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
             return;
         }
 
-        if ((*peer).flags & PEER_BAD != 0) && (*peer).ibuf.w.queued == 0 {
+        if ((*peer).flags & PEER_BAD != 0) && (*peer).ibuf.w.queued() == 0 {
             ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
             return;
         }
@@ -151,7 +147,7 @@ pub unsafe fn proc_update_event(peer: *mut tmuxpeer) {
         event_del(&raw mut (*peer).event);
 
         let mut events: i16 = EV_READ;
-        if (*peer).ibuf.w.queued > 0 {
+        if (*peer).ibuf.w.queued() > 0 {
             events |= EV_WRITE;
         }
         event_set(
@@ -387,7 +383,8 @@ pub unsafe fn proc_add_peer(
     arg: *mut c_void,
 ) -> *mut tmuxpeer {
     unsafe {
-        let peer = xcalloc1::<tmuxpeer>() as *mut tmuxpeer;
+        // Zeroed memory, but no reference: the imsgbuf in it is not valid until `imsg_init`.
+        let peer = xcalloc(1, size_of::<tmuxpeer>()).as_ptr() as *mut tmuxpeer;
         (*peer).parent = tp;
 
         (*peer).dispatchcb = dispatchcb;

@@ -7,15 +7,12 @@ use libc::{
     pid_t,
 };
 
-use std::os::fd::{BorrowedFd, IntoRawFd};
+use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 
 use super::getdtablecount::getdtablecount;
-use super::imsg_buffer::{
-    ibuf_add, ibuf_close, ibuf_data, ibuf_dynamic, ibuf_fd_avail, ibuf_fd_set, ibuf_free,
-    ibuf_open, ibuf_size, msgbuf_clear, msgbuf_init, msgbuf_write,
-};
+use super::imsg_buffer::{MsgBuf, WBuf, ibuf_add, ibuf_data, ibuf_free, ibuf_open};
 use super::queue::{
-    Entry, tailq_entry, tailq_first, tailq_head, tailq_init, tailq_insert_tail, tailq_remove,
+    tailq_entry, tailq_first, tailq_head, tailq_init, tailq_insert_tail, tailq_remove,
 };
 use crate::errno;
 use crate::sys::{Errno, recvmsg};
@@ -31,25 +28,11 @@ const IMSG_FD_MARK: u32 = 0x8000_0000;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct ibuf {
-    pub entry: tailq_entry<ibuf>,
     pub buf: *mut c_uchar,
     pub size: usize,
     pub max: usize,
     pub wpos: usize,
     pub rpos: usize,
-    pub fd: c_int,
-}
-impl Entry<ibuf> for ibuf {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<ibuf> {
-        unsafe { &raw mut (*this).entry }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct msgbuf {
-    pub bufs: tailq_head<ibuf>,
-    pub queued: u32,
     pub fd: c_int,
 }
 
@@ -61,11 +44,10 @@ pub struct ibuf_read {
     pub wpos: usize,
 }
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
 pub struct imsgbuf {
     pub fds: tailq_head<imsg_fd>,
     pub r: ibuf_read,
-    pub w: msgbuf,
+    pub w: MsgBuf,
     pub fd: c_int,
     pub pid: pid_t,
 }
@@ -77,6 +59,14 @@ pub struct imsg_hdr {
     pub len: u32,
     pub peerid: u32,
     pub pid: u32,
+}
+
+impl imsg_hdr {
+    /// The bytes of the header on the wire: four `u32` in native byte order.
+    fn to_bytes(self) -> [u8; IMSG_HEADER_SIZE] {
+        let fields = [self.type_, self.len, self.peerid, self.pid];
+        std::array::from_fn(|i| fields[i / 4].to_ne_bytes()[i % 4])
+    }
 }
 
 #[repr(C)]
@@ -106,10 +96,10 @@ static mut IMSG_FD_OVERHEAD: i32 = 0;
 
 pub unsafe fn imsg_init(imsgbuf: *mut imsgbuf, fd: c_int) {
     unsafe {
-        msgbuf_init(&raw mut (*imsgbuf).w);
+        // The memory of an imsgbuf can be zeroed, which is not a valid MsgBuf: write, not assign.
+        (&raw mut (*imsgbuf).w).write(MsgBuf::default());
         memset((&raw mut (*imsgbuf).r).cast(), 0, size_of::<ibuf_read>());
         (*imsgbuf).fd = fd;
-        (*imsgbuf).w.fd = fd;
         (*imsgbuf).pid = std::process::id() as i32;
         tailq_init(&raw mut (*imsgbuf).fds);
     }
@@ -237,79 +227,35 @@ pub unsafe fn imsg_compose(
     datalen: usize,
 ) -> i32 {
     unsafe {
-        let wbuf = imsg_create(imsgbuf, type_, id, pid, datalen);
-        if wbuf.is_null() {
-            return -1;
-        }
+        let len = match datalen.checked_add(IMSG_HEADER_SIZE) {
+            Some(len) if len <= MAX_IMSGSIZE => len,
+            _ => {
+                errno!() = ERANGE;
+                return -1;
+            }
+        };
 
-        if imsg_add(wbuf, data, datalen) == -1 {
-            return -1;
-        }
-
-        ibuf_fd_set(wbuf, fd);
-        imsg_close(imsgbuf, wbuf);
-
-        1
-    }
-}
-
-pub unsafe fn imsg_create(
-    imsgbuf: *mut imsgbuf,
-    type_: u32,
-    id: u32,
-    pid: pid_t,
-    mut datalen: usize,
-) -> *mut ibuf {
-    unsafe {
-        datalen += IMSG_HEADER_SIZE;
-        if datalen > MAX_IMSGSIZE {
-            errno!() = ERANGE;
-            return null_mut();
-        }
-
-        let hdr: imsg_hdr = imsg_hdr {
+        let hdr = imsg_hdr {
             type_,
+            len: len as u32 | if fd != -1 { IMSG_FD_MARK } else { 0 },
             peerid: id,
             pid: if pid != 0 {
                 pid as u32
             } else {
                 (*imsgbuf).pid as u32
             },
-            len: 0, // TODO can be uninit
         };
-
-        let wbuf = ibuf_dynamic(datalen, MAX_IMSGSIZE);
-        if wbuf.is_null() {
-            return null_mut();
-        }
-        if imsg_add(wbuf, &raw const hdr as *const c_void, size_of::<imsg_hdr>()) == -1 {
-            return null_mut();
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(&hdr.to_bytes());
+        if datalen != 0 {
+            bytes.extend_from_slice(std::slice::from_raw_parts(data.cast::<u8>(), datalen));
         }
 
-        wbuf
-    }
-}
+        // SAFETY: the caller gives up an fd that is not -1.
+        let fd = (fd != -1).then(|| OwnedFd::from_raw_fd(fd));
+        (*imsgbuf).w.push(WBuf::new(bytes, fd));
 
-pub unsafe fn imsg_add(msg: *mut ibuf, data: *const c_void, datalen: usize) -> i32 {
-    unsafe {
-        if datalen != 0 && ibuf_add(msg, data, datalen) == -1 {
-            ibuf_free(msg);
-            return -1;
-        }
-        datalen as i32
-    }
-}
-
-pub unsafe fn imsg_close(imsgbuf: *mut imsgbuf, msg: *mut ibuf) {
-    unsafe {
-        let hdr: *mut imsg_hdr = (*msg).buf as *mut imsg_hdr;
-
-        (*hdr).len = ibuf_size(msg) as u32;
-        if ibuf_fd_avail(msg) != 0 {
-            (*hdr).len |= IMSG_FD_MARK;
-        }
-
-        ibuf_close(&raw mut (*imsgbuf).w, msg);
+        1
     }
 }
 
@@ -333,10 +279,30 @@ unsafe fn imsg_dequeue_fd(imsgbuf: *mut imsgbuf) -> i32 {
     }
 }
 
+/// One write of the queue to the socket: 1 when it wrote, 0 (and errno 0) when it wrote no bytes,
+/// -1 and errno for an error (C: `msgbuf_write`).
+pub unsafe fn imsg_write(imsgbuf: *mut imsgbuf) -> c_int {
+    unsafe {
+        // SAFETY: the socket of an imsgbuf is open while the imsgbuf is in use.
+        let sock = BorrowedFd::borrow_raw((*imsgbuf).fd);
+        match (*imsgbuf).w.write(sock) {
+            Ok(true) => 1,
+            Ok(false) => {
+                errno!() = 0;
+                0
+            }
+            Err(Errno(e)) => {
+                errno!() = e;
+                -1
+            }
+        }
+    }
+}
+
 pub unsafe fn imsg_flush(imsgbuf: *mut imsgbuf) -> c_int {
     unsafe {
-        while (*imsgbuf).w.queued != 0 {
-            if msgbuf_write(&raw mut (*imsgbuf).w) <= 0 {
+        while (*imsgbuf).w.queued() != 0 {
+            if imsg_write(imsgbuf) <= 0 {
                 return -1;
             }
         }
@@ -346,7 +312,8 @@ pub unsafe fn imsg_flush(imsgbuf: *mut imsgbuf) -> c_int {
 
 pub unsafe fn imsg_clear(imsgbuf: *mut imsgbuf) {
     unsafe {
-        msgbuf_clear(&raw mut (*imsgbuf).w);
+        // The queue is dropped, front to back, and each buffer closes its fd.
+        drop(std::mem::take(&mut (*imsgbuf).w));
 
         let mut fd;
         while {
@@ -537,7 +504,7 @@ mod tests {
         /// One write of the queue: `Ok(true)` when it wrote, `Ok(false)` for a write of 0 bytes.
         fn write_once(&mut self) -> Result<bool, i32> {
             // SAFETY: `ib` is a valid imsgbuf.
-            match unsafe { msgbuf_write(&raw mut (*self.ib).w) } {
+            match unsafe { imsg_write(self.ib) } {
                 -1 => Err(last_errno()),
                 0 => {
                     assert_eq!(last_errno(), 0);
@@ -549,7 +516,7 @@ mod tests {
 
         fn queued(&self) -> usize {
             // SAFETY: `ib` is a valid imsgbuf.
-            unsafe { (*self.ib).w.queued as usize }
+            unsafe { (*self.ib).w.queued() }
         }
 
         /// One read from the socket: the number of bytes, or the errno.
