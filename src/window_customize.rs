@@ -564,12 +564,7 @@ fn window_customize_build_option(
         window_customize_scope_text_of(row.scope, &build.fs),
     );
     ft.add("option_unit", row.oe.and_then(|oe| oe.unit).unwrap_or(""));
-    ft.add(
-        "option_monitor",
-        row.monitor.as_deref().map_or_else(String::new, |text| {
-            String::from_utf8_lossy(text).into_owned()
-        }),
-    );
+    ft.add_bytes("option_monitor", row.monitor.as_deref().unwrap_or_default());
     if !array {
         ft.add_bytes("option_value", &row.value);
     }
