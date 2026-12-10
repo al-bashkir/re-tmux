@@ -631,15 +631,11 @@ pub fn job_print_summary(item: CmdqItemId, mut blank: bool) {
             cmdq_print_id!(item, "");
             blank = false;
         }
-        cmdq_print_id!(
-            item,
-            "Job {}: {} [fd={}, pid={}, status={}]",
-            n,
-            _b(cmd),
-            fd,
-            pid,
-            status,
-        );
+        // The line has the bytes of the command, also when they are not UTF-8.
+        let mut line = format!("Job {n}: ").into_bytes();
+        line.extend_from_slice(cmd);
+        line.extend_from_slice(format!(" [fd={fd}, pid={pid}, status={status}]").as_bytes());
+        cmdq_print_bytes_id(item, &line);
     }
 }
 
