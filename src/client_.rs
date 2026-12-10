@@ -281,15 +281,15 @@ pub unsafe extern "C-unwind" fn client_main(
             fd = client_connect(base, SOCKET_PATH, CLIENT_FLAGS);
         }
         if fd == -1 {
-            if errno!() == ECONNREFUSED {
-                c_eprintln!("no server running on {}", _s(SOCKET_PATH));
+            // The path is bytes: they are written as they are, also when they are not UTF-8.
+            let path = CStr::from_ptr(SOCKET_PATH.cast()).to_bytes();
+            let text = if errno!() == ECONNREFUSED {
+                [b"no server running on ", path, b"\n"].concat()
             } else {
-                c_eprintln!(
-                    "error connecting to {} ({})",
-                    _s(SOCKET_PATH),
-                    strerror(errno!())
-                );
-            }
+                let cause = format!(" ({})\n", strerror(errno!()));
+                [b"error connecting to ", path, cause.as_bytes()].concat()
+            };
+            _ = std::io::stderr().write_all(&text);
             return 1;
         }
         CLIENT_PEER = proc_add_peer(CLIENT_PROC, fd, Some(client_dispatch), null_mut());
