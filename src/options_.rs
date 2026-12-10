@@ -1159,8 +1159,7 @@ pub unsafe fn options_to_string(
 
 /// Split an option name into the name and the key of an array item: `name[key]`. The key is in
 /// its stored form (see `options_array_correct_key`). None if the name is empty or the brackets
-/// or the key are not valid. The name and the key are bytes; a byte of the key that is not valid
-/// UTF-8 is U+FFFD.
+/// or the key are not valid. The name and the key are bytes, which can be not valid UTF-8.
 pub fn options_parse(name: impl ByteName) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let name = name.byte_name();
     if name.is_empty() {
@@ -1180,7 +1179,7 @@ pub fn options_parse(name: impl ByteName) -> Option<(Vec<u8>, Option<Vec<u8>>)> 
         return None;
     }
 
-    let key = options_array_correct_key(String::from_utf8_lossy(&name[cp + 1..end]).as_bytes())?;
+    let key = options_array_correct_key(&name[cp + 1..end])?;
     Some((name[..cp].to_vec(), Some(key)))
 }
 
@@ -2941,10 +2940,10 @@ mod tests {
             options_parse("status-format[007]"),
             Some((b"status-format".to_vec(), Some(b"7".to_vec())))
         );
-        // The bytes of a name are kept, and a byte of a key that is not UTF-8 is U+FFFD.
+        // The bytes of a name and of a key are kept, as tmux 3.8 keeps them.
         assert_eq!(
             options_parse(b"@x\x80y[a\xe9]"),
-            Some((b"@x\x80y".to_vec(), Some("a\u{fffd}".as_bytes().to_vec())))
+            Some((b"@x\x80y".to_vec(), Some(b"a\xe9".to_vec())))
         );
         assert_eq!(options_parse("a[]"), None);
         assert_eq!(options_parse("a[b"), None);
@@ -3406,6 +3405,33 @@ mod tests {
             assert_eq!((o.fire_count(), o.fire_time()), (0, 0));
             let user = set.find_only("@a").unwrap();
             assert!(user.is_string() && user.table().is_none() && user.array_keys().is_empty());
+            options_free(oo);
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_not_valid_utf8_is_a_key_of_its_own() {
+        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
+        unsafe {
+            let oo = options_create(null_mut());
+            let set = &mut *oo;
+            options_empty(oo, options_search("user-keys").unwrap());
+            // The keys do not meet at U+FFFD, and they sort by their bytes, as strcmp does,
+            // after the numbers.
+            for (key, value) in [
+                (&b"x\xe9y"[..], &b"e"[..]),
+                (b"x\x80y", b"a"),
+                (b"x~", b"t"),
+                (b"7", b"n"),
+            ] {
+                set.set_array("user-keys", Some(key), value, false).unwrap();
+            }
+            let o = set.find_only("user-keys").unwrap();
+            assert_eq!(o.array_keys(), [&b"7"[..], b"x~", b"x\x80y", b"x\xe9y"]);
+            assert_eq!(o.to_bytes(Some(b"x\x80y"), 0), b"a");
+            assert_eq!(o.to_bytes(Some(b"x\xe9y"), 0), b"e");
+            assert!(set.has_array_key("user-keys", b"x\x80y"));
+            assert!(!set.has_array_key("user-keys", "x\u{fffd}y"));
             options_free(oo);
         }
     }
