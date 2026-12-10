@@ -5086,9 +5086,12 @@ fn window_copy_move_right(gd: &grid, fx: &mut u32, fy: &mut u32, wrapflag: bool)
     }
 }
 
-/// True if the text has no upper case ASCII letter (a search then ignores the case).
+/// True if the text has no upper case ASCII letter and no byte of 0x80 or more (a search then
+/// ignores the case). tmux 3.8 compares a `char` with `tolower` of the byte as `unsigned char`.
+/// With a signed `char` (the binary on x86 64 bit) a byte of 0x80 or more is never equal, so the
+/// text is not lower case, in every locale; retmux follows that binary.
 fn window_copy_is_lowercase(text: &[u8]) -> bool {
-    text.iter().all(|c| *c == c.to_ascii_lowercase())
+    text.iter().all(|c| c.is_ascii() && !c.is_ascii_uppercase())
 }
 
 // Handle backward wrapped regex searches with overlapping matches. In this case
@@ -7781,10 +7784,13 @@ mod tests {
     }
 
     #[test]
-    fn a_text_is_lower_case_if_it_has_no_upper_case_letter() {
-        assert!(window_copy_is_lowercase(b"abc 12 \xc3\x84"));
+    fn a_text_is_lower_case_if_it_has_no_upper_case_letter_and_no_byte_of_0x80_or_more() {
+        assert!(window_copy_is_lowercase(b"abc 12"));
         assert!(window_copy_is_lowercase(b""));
         assert!(!window_copy_is_lowercase(b"abC"));
+        // As the tmux 3.8 binary on x86_64: a byte of 0x80 or more is never lower case.
+        assert!(!window_copy_is_lowercase(b"abc 12 \xc3\x84"));
+        assert!(!window_copy_is_lowercase(b"ab\x80"));
     }
 
     /// The data of a mode with the screen of a grid (the cursor is at the top left).
