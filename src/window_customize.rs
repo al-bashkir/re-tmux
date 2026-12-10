@@ -1056,7 +1056,7 @@ impl Preview {
     }
 
     /// Write text in the default style, in all the area (`all`) or in what is left of it.
-    fn text(self, ctx: &mut TreeCtx<'_>, all: bool, more: bool, text: &str) -> bool {
+    fn text(self, ctx: &mut TreeCtx<'_>, all: bool, more: bool, text: impl AsRef<[u8]>) -> bool {
         self.text_with(ctx, all, more, &GRID_DEFAULT_CELL, text)
     }
 
@@ -1067,10 +1067,10 @@ impl Preview {
         all: bool,
         more: bool,
         gc: &grid_cell,
-        text: &str,
+        text: impl AsRef<[u8]>,
     ) -> bool {
         let lines = if all { self.sy } else { self.left(ctx) };
-        ctx.text(self.cx, self.sx, lines, more, gc, text)
+        ctx.text(self.cx, self.sx, lines, more, gc, text.as_ref())
     }
 
     /// Leave an empty line. The result is false if the area is full.
@@ -1081,14 +1081,27 @@ impl Preview {
     }
 
     /// Write a label in the default style and then its value in light grey.
-    fn value(self, ctx: &mut TreeCtx<'_>, more: bool, label: &str, value: &str) -> bool {
+    fn value(
+        self,
+        ctx: &mut TreeCtx<'_>,
+        more: bool,
+        label: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+    ) -> bool {
         let cy = ctx.cursor().1;
         let mut sy = self.left(ctx);
 
         if sy == 0 {
             return false;
         }
-        if !ctx.text(self.cx, self.sx, sy, true, &GRID_DEFAULT_CELL, label) {
+        if !ctx.text(
+            self.cx,
+            self.sx,
+            sy,
+            true,
+            &GRID_DEFAULT_CELL,
+            label.as_ref(),
+        ) {
             return false;
         }
         if ctx.cursor().1 - cy >= sy {
@@ -1099,7 +1112,7 @@ impl Preview {
         let mut gc = GRID_DEFAULT_CELL;
         gc.fg = COLOUR_THEME_LIGHT_GREY | COLOUR_FLAG_THEME;
 
-        ctx.text(self.cx, self.sx, sy, more, &gc, value)
+        ctx.text(self.cx, self.sx, sy, more, &gc, value.as_ref())
     }
 
     /// Write how often a hook has fired and when it last fired.
@@ -1110,7 +1123,7 @@ impl Preview {
                 ctx,
                 false,
                 false,
-                &format!(
+                format!(
                     "This hook has been fired {fire_count} times, last {}.",
                     _b(&fire_time_string)
                 ),
@@ -1120,7 +1133,7 @@ impl Preview {
             ctx,
             false,
             false,
-            &format!("This hook has been fired {fire_count} times."),
+            format!("This hook has been fired {fire_count} times."),
         )
     }
 }
@@ -1145,7 +1158,13 @@ fn window_customize_draw_key(view: &CustomizeItem, ctx: &mut TreeCtx<'_>, sx: u3
     } else {
         ""
     };
-    if !p.text(ctx, true, false, &format!("{}{period}", _b(note))) || !p.skip_line(ctx) {
+    if !p.text(
+        ctx,
+        true,
+        false,
+        window_customize_join(&[note, period.as_bytes()]),
+    ) || !p.skip_line(ctx)
+    {
         return;
     }
 
@@ -1153,7 +1172,7 @@ fn window_customize_draw_key(view: &CustomizeItem, ctx: &mut TreeCtx<'_>, sx: u3
         ctx,
         false,
         false,
-        &format!("This key is in the {} table.", _b(table_name)),
+        window_customize_join(&[b"This key is in the ", table_name, b" table."]),
     ) {
         return;
     }
@@ -1167,18 +1186,13 @@ fn window_customize_draw_key(view: &CustomizeItem, ctx: &mut TreeCtx<'_>, sx: u3
         return;
     }
 
-    if !p.value(ctx, false, "Command: ", &_b(&row.command).to_string()) {
+    if !p.value(ctx, false, "Command: ", &row.command) {
         return;
     }
     if let Some(default_command) = &row.default_command
         && *default_command != row.command
     {
-        p.value(
-            ctx,
-            false,
-            "The default is: ",
-            &_b(default_command).to_string(),
-        );
+        p.value(ctx, false, "The default is: ", default_command);
     }
 }
 
@@ -1214,7 +1228,7 @@ fn window_customize_draw_environment(
         ctx,
         true,
         false,
-        &format!("This is a {text} environment variable."),
+        format!("This is a {text} environment variable."),
     ) {
         return;
     }
@@ -1235,7 +1249,7 @@ fn window_customize_draw_environment(
             }
         }
         Some(value) => {
-            if !p.value(ctx, false, "Variable value: ", &_b(value).to_string()) {
+            if !p.value(ctx, false, "Variable value: ", value) {
                 return;
             }
         }
@@ -1253,7 +1267,7 @@ fn window_customize_draw_environment(
             p.text(ctx, false, false, "Global variable is removed.");
         }
         Some(value) => {
-            p.value(ctx, false, "Global value: ", &_b(value).to_string());
+            p.value(ctx, false, "Global value: ", value);
         }
     }
 }
@@ -1400,7 +1414,7 @@ fn window_customize_draw_option(
     }
 
     if let Some(monitor) = &info.monitor
-        && !p.value(ctx, false, "Monitor: ", &_b(monitor).to_string())
+        && !p.value(ctx, false, "Monitor: ", monitor)
     {
         return;
     }
@@ -1418,10 +1432,7 @@ fn window_customize_draw_option(
                 ctx,
                 false,
                 false,
-                &format!(
-                    "This is an array option, key {}.",
-                    window_customize_text(array_key)
-                ),
+                window_customize_join(&[b"This is an array option, key ", array_key, b"."]),
             ) {
                 return;
             }
@@ -1448,7 +1459,9 @@ fn window_customize_draw_option(
     } else {
         "Option value: "
     };
-    if !p.value(ctx, false, label, &format!("{}{space}{unit}", _b(value))) {
+    let with_unit =
+        |value: &[u8]| window_customize_join(&[value, space.as_bytes(), unit.as_bytes()]);
+    if !p.value(ctx, false, label, with_unit(value)) {
         return;
     }
     if (is_hook || is_monitor || is_user_hook) && !p.hook_fire(ctx, info.fired) {
@@ -1456,16 +1469,14 @@ fn window_customize_draw_option(
     }
     if oe.is_none_or(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_STRING) {
         let expanded = ft.expand(value);
-        if expanded != *value
-            && !p.value(ctx, false, "This expands to: ", &_b(&expanded).to_string())
-        {
+        if expanded != *value && !p.value(ctx, false, "This expands to: ", &expanded) {
             return;
         }
     }
 
     if let Some(oe) = oe
         && oe.type_ == options_table_type::OPTIONS_TABLE_CHOICE
-        && !p.value(ctx, false, "Available values are: ", &oe.choices.join(", "))
+        && !p.value(ctx, false, "Available values are: ", oe.choices.join(", "))
     {
         return;
     }
@@ -1485,7 +1496,7 @@ fn window_customize_draw_option(
         if !shown {
             continue;
         }
-        if !p.text(ctx, false, true, &format!("This is a {kind} option: ")) {
+        if !p.text(ctx, false, true, format!("This is a {kind} option: ")) {
             return;
         }
         let gc = options_style_cell(owner, &view.name, Some(&ft));
@@ -1494,12 +1505,7 @@ fn window_customize_draw_option(
         }
     }
     if let Some(default_value) = &default_value
-        && !p.value(
-            ctx,
-            false,
-            "The default is: ",
-            &format!("{}{space}{unit}", _b(default_value)),
-        )
+        && !p.value(ctx, false, "The default is: ", with_unit(default_value))
     {
         return;
     }
@@ -1518,19 +1524,15 @@ fn window_customize_draw_option(
         if !p.at_cursor(ctx).value(
             ctx,
             false,
-            &format!("Window value (from window {idx}): "),
-            &format!("{}{space}{unit}", _b(window_value)),
+            format!("Window value (from window {idx}): "),
+            with_unit(window_value),
         ) {
             return;
         }
     }
     if let Some(global_value) = &info.global_value {
-        p.at_cursor(ctx).value(
-            ctx,
-            false,
-            "Global value: ",
-            &format!("{}{space}{unit}", _b(global_value)),
-        );
+        p.at_cursor(ctx)
+            .value(ctx, false, "Global value: ", with_unit(global_value));
     }
 }
 

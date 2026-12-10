@@ -179,7 +179,9 @@ impl<'a> TreeCtx<'a> {
     }
 
     /// Write text that wraps over lines, `width` cells wide from the column `cx`, for at most
-    /// `lines` lines (see `screen_write_text_`). The result is false if the text did not fit.
+    /// `lines` lines, as `screen_write_text` writes a C string. The text ends at the first NUL
+    /// byte, and a byte that is not part of a UTF-8 character is a cell of its own (it reaches the
+    /// terminal as it is). The result is false if the text did not fit.
     pub fn text(
         &mut self,
         cx: u32,
@@ -187,20 +189,82 @@ impl<'a> TreeCtx<'a> {
         lines: u32,
         more: bool,
         gc: &grid_cell,
-        text: &str,
+        text: &[u8],
     ) -> bool {
-        // SAFETY: as for `cursor_move`. The cell is valid for the call.
-        unsafe {
-            screen_write_text_(
-                &raw mut self.ctx,
-                cx,
-                width,
-                lines,
-                more.into(),
-                gc,
-                format_args!("{text}"),
-            )
+        let chars = utf8_from_bytes(until_nul(text));
+        let is = |i: usize, ch: u8| chars.get(i).is_some_and(|t| t.size == 1 && t.data[0] == ch);
+        let mut cell = *gc;
+        let cy = self.screen().cy;
+        let mut idx = 0;
+
+        let mut left = (cx + width) - self.screen().cx;
+        loop {
+            // Find the end of what can fit on the line.
+            let mut at = 0;
+            let mut end = idx;
+            while let Some(t) = chars.get(end) {
+                if is(end, b'\n') {
+                    break;
+                }
+                if at + t.width as u32 > left {
+                    break;
+                }
+                at += t.width as u32;
+                end += 1;
+            }
+
+            // If we're on a space, that's the end. If not, walk back to try and find one.
+            let next = if end >= chars.len() {
+                end
+            } else if is(end, b'\n') || is(end, b' ') {
+                end + 1
+            } else {
+                let mut i = end;
+                while i > idx {
+                    if is(i, b' ') {
+                        break;
+                    }
+                    i -= 1;
+                }
+                if i != idx {
+                    end = i;
+                    i + 1
+                } else {
+                    end
+                }
+            };
+
+            // Print the line.
+            for t in chars.get(idx..end).unwrap_or_default() {
+                utf8_copy(&mut cell.data, t);
+                // SAFETY: as for `cursor_move`. The cell is valid for the call.
+                unsafe { screen_write_cell(&raw mut self.ctx, &cell) };
+            }
+
+            // If at the bottom, stop.
+            idx = next;
+            if self.screen().cy == cy + lines - 1 || idx >= chars.len() {
+                break;
+            }
+
+            self.cursor_move(cx as i32, self.screen().cy as i32 + 1);
+            left = width;
         }
+
+        // Fail if on the last line and there is more to come or at the end, or if the text was
+        // not entirely consumed.
+        if (self.screen().cy == cy + lines - 1 && (!more || self.screen().cx == cx + width))
+            || idx < chars.len()
+        {
+            return false;
+        }
+
+        // If no more to come, move to the next line. Otherwise, leave on the same line (except if
+        // at the end).
+        if !more || self.screen().cx == cx + width {
+            self.cursor_move(cx as i32, self.screen().cy as i32 + 1);
+        }
+        true
     }
 
     /// Write one byte at the cursor with a cell.
