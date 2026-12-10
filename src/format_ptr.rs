@@ -66,20 +66,23 @@ pub(crate) fn pane_default_colour(wp: PaneId, pick: fn(&grid_cell) -> i32) -> Op
 
 /// The command of a pane as a line (`cmd_stringify_argv`).
 pub(crate) fn pane_start_command(wp: &window_pane) -> String {
-    // SAFETY: argv has argc strings that each end with a NUL, and the pane keeps them until it is
-    // freed.
-    unsafe { cmd_stringify_argv(wp.argc, wp.argv) }
+    String::from_utf8_lossy(&argv_stringify(&pane_argv(wp))).into_owned()
 }
 
-/// The arguments of the command of a pane (none if it has none).
+/// The arguments of the command of a pane (none if it has none). An argument that is null is an
+/// empty one.
 pub(crate) fn pane_argv(wp: &window_pane) -> Vec<Vec<u8>> {
     if wp.argc <= 0 || wp.argv.is_null() {
         return Vec::new();
     }
     (0..wp.argc as usize)
-        // SAFETY: argv has argc strings that each end with a NUL, and the pane keeps them until it
-        // is freed.
-        .map(|i| unsafe { CStr::from_ptr((*wp.argv.add(i)).cast()).to_bytes().to_vec() })
+        .map(|i| {
+            // SAFETY: argv has argc entries that are null or strings that end with a NUL, and the
+            // pane keeps them until it is freed.
+            unsafe { cstr_bytes(*wp.argv.add(i)) }
+                .unwrap_or_default()
+                .to_vec()
+        })
         .collect()
 }
 
@@ -105,16 +108,21 @@ pub(crate) fn pane_shell(wp: &window_pane) -> Option<Vec<u8>> {
     )
 }
 
-/// The name of the process that runs in a pane, or nothing if it is not known.
-pub(crate) fn process_name(fd: i32, tty: [u8; TTY_NAME_MAX]) -> Vec<u8> {
+/// The name of the process that runs in a pane, as the system gives it, or none if it is not known.
+pub(crate) fn process_name_of(fd: i32, tty: [u8; TTY_NAME_MAX]) -> Option<Vec<u8>> {
     // SAFETY: the function gives null or a string that it allocated, and that is freed here. The
     // name of the terminal is a C string: it is the copy of the field of a pane.
     unsafe {
         let p = osdep_get_name(fd, tty.as_ptr());
         let name = (!p.is_null()).then(|| CStr::from_ptr(p.cast()).to_bytes().to_vec());
         free_(p);
-        name.unwrap_or_default()
+        name
     }
+}
+
+/// The name of the process that runs in a pane, or nothing if it is not known.
+pub(crate) fn process_name(fd: i32, tty: [u8; TTY_NAME_MAX]) -> Vec<u8> {
+    process_name_of(fd, tty).unwrap_or_default()
 }
 
 /// The working directory of the process that runs in a pane, or none.
@@ -244,9 +252,7 @@ pub(crate) fn window_linked_sessions_count(w: WindowId) -> u32 {
 
 /// The flags for the layout of a window that a client asks for (`layout_client_flags`).
 pub(crate) fn layout_flags(c: Option<ClientId>) -> i32 {
-    let c = c.map_or(null_mut(), client_ptr_any);
-    // SAFETY: the pointer is null or the one of a client in the table.
-    unsafe { layout_client_flags(c) }
+    layout_client_flags_id(c)
 }
 
 /// The paste buffer with an order, as a pointer: a buffer is boxed, so the pointer stays valid
@@ -264,9 +270,16 @@ pub(crate) fn paste_sample(order: u32) -> Option<String> {
 
 /// The time that a paste buffer was made, or none if the buffer is gone.
 pub(crate) fn paste_created(order: u32) -> Option<time_t> {
-    let pb = paste_buffer_of(order)?;
-    // SAFETY: as `paste_sample`.
-    Some(unsafe { paste_buffer_created(pb) })
+    with_paste(|store| {
+        let mut buffer = store.walk(None);
+        while let Some(pb) = buffer {
+            if pb.order == order {
+                return Some(pb.created);
+            }
+            buffer = store.walk(Some(pb.order));
+        }
+        None
+    })
 }
 
 /// The options that a format reads: the options of an object, or the global ones.
@@ -455,17 +468,14 @@ pub(crate) fn loop_option_items(source: OptionsSource) -> Option<Vec<LoopOption>
 
 /// The variables of the environment of a client, or none if the client has none or is gone.
 pub(crate) fn client_environ_items(c: ClientId) -> Option<Vec<LoopEnviron>> {
-    let env = client_fields::with_client(c, |c| c.environ)?;
-    // SAFETY: the environment of a client is made with the client and freed with it, and the
-    // client is in the table. Nothing changes the environment while it is copied.
-    unsafe { env.as_ref() }.map(format_loop_environ_items)
+    client_fields::with_client_environ(c, format_loop_environ_items)
 }
 
 /// The `I` modifiers: look up a capability or a feature of the terminal of a client, or a variable
 /// of the environment of the client.
 pub(crate) fn client_term_info(c: ClientId, flags: format_modifiers, name: &[u8]) -> Vec<u8> {
-    let info = client_fields::with_client(c, |c| (c.tty.term, c.flags, c.environ));
-    let Some((term, _, client_env)) = info.filter(|(term, client_flags, _)| {
+    let info = client_fields::with_client(c, |c| (c.tty.term, c.flags));
+    let Some((term, _)) = info.filter(|(term, client_flags)| {
         !term.is_null() && !client_flags.intersects(CLIENT_UNATTACHEDFLAGS)
     }) else {
         return Vec::new();
@@ -482,12 +492,13 @@ pub(crate) fn client_term_info(c: ClientId, flags: format_modifiers, name: &[u8]
         value = format_bool_text(unsafe { tty_feature_present(term, &name_text) });
     }
     if flags.intersects(format_modifiers::FORMAT_CLIENT_ENVIRON) {
-        // SAFETY: the environment of a client lives as long as the client, and nothing changes it
-        // while the value is copied.
-        value = unsafe { client_env.as_ref() }
-            .and_then(|env| env.find(name))
-            .and_then(EnvironEntry::value)
-            .map_or_else(Vec::new, <[u8]>::to_vec);
+        value = client_fields::with_client_environ(c, |env| {
+            env.find(name)
+                .and_then(EnvironEntry::value)
+                .map(<[u8]>::to_vec)
+        })
+        .flatten()
+        .unwrap_or_default();
     }
     value
 }
@@ -747,32 +758,6 @@ pub struct DrawCtx {
     ctx: NonNull<screen_write_ctx>,
 }
 
-/// Draw the title of a box of `nx` cells that `screen_write_box` drew at the cursor. It takes the
-/// title as bytes: `screen_write_box` takes a `str`, and the bytes of a title that are not UTF-8
-/// are data. The cursor stays where it was.
-///
-/// # Safety
-/// `ctx` is a started context, and the box is the one that was drawn at its cursor.
-pub unsafe fn screen_write_box_title(
-    ctx: *mut screen_write_ctx,
-    nx: u32,
-    gc: Option<&grid_cell>,
-    title: &[u8],
-) {
-    let mut gc = gc.copied().unwrap_or(GRID_DEFAULT_CELL);
-    gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
-    gc.flags |= grid_flag::NOPALETTE;
-    // SAFETY: as the caller says, the screen of the context is valid.
-    unsafe {
-        let (cx, cy) = ((*(*ctx).s).cx as i32, (*(*ctx).s).cy as i32);
-        screen_write_cursormove(ctx, cx + 2, cy, 0);
-        // C `u_int`: for a box of less than 4 columns the width wraps to a huge one, and the whole
-        // title is drawn (the screen cuts it at its edge).
-        format_draw(ctx, &raw const gc, nx.wrapping_sub(4), title, null_mut(), 0);
-        screen_write_cursormove(ctx, cx, cy, 0);
-    }
-}
-
 impl DrawCtx {
     /// Wrap a context.
     ///
@@ -838,18 +823,17 @@ impl DrawCtx {
     /// default cell) and a title in its top line (`screen_write_box`). The cursor stays where it
     /// was.
     pub fn box_(
-        &self,
+        &mut self,
         nx: u32,
         ny: u32,
         lines: box_lines,
         gc: Option<&grid_cell>,
         title: Option<&[u8]>,
     ) {
-        let ctx = self.ctx.as_ptr();
         // SAFETY: the context is started (see `new`), and `gc` is null or a cell.
         unsafe {
             screen_write_box(
-                ctx,
+                self.ctx.as_ptr(),
                 nx,
                 ny,
                 lines,
@@ -858,9 +842,23 @@ impl DrawCtx {
             );
         }
         if let Some(title) = title {
-            // SAFETY: the context is started (see `new`), and `gc` is null or a cell.
-            unsafe { screen_write_box_title(ctx, nx, gc, title) };
+            self.box_title(nx, gc, title);
         }
+    }
+
+    /// Draw the title of a box of `nx` cells that `screen_write_box` drew at the cursor. It takes
+    /// the title as bytes: `screen_write_box` takes a `str`, and the bytes of a title that are not
+    /// UTF-8 are data. The cursor stays where it was.
+    fn box_title(&mut self, nx: u32, gc: Option<&grid_cell>, title: &[u8]) {
+        let mut gc = gc.copied().unwrap_or(GRID_DEFAULT_CELL);
+        gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+        gc.flags |= grid_flag::NOPALETTE;
+        let (cx, cy) = self.cursor();
+        self.cursormove(cx as i32 + 2, cy as i32);
+        // C `u_int`: for a box of less than 4 columns the width wraps to a huge one, and the whole
+        // title is drawn (the screen cuts it at its edge).
+        format_draw_to(self, &gc, nx.wrapping_sub(4), title, None, false);
+        self.cursormove(cx as i32, cy as i32);
     }
 
     /// Draw a horizontal line of `nx` cells at the cursor (`screen_write_hline`).

@@ -16,6 +16,17 @@ pub(crate) fn with_client<R>(c: ClientId, f: impl FnOnce(&client) -> R) -> Optio
     with_state(|st| st.clients.with_any(c, f))
 }
 
+/// Run `f` on the environment of a client. It gives none if the client is gone or has no
+/// environment. `f` runs in the scope of the table of clients: it calls no server code.
+pub(crate) fn with_client_environ<R>(c: ClientId, f: impl FnOnce(&Environ) -> R) -> Option<R> {
+    with_client(c, |c| {
+        // SAFETY: the environment of a client is made with the client and freed with it, so it is
+        // valid while the client is in the table. Nothing changes it while `f` runs.
+        unsafe { c.environ.as_ref() }.map(f)
+    })
+    .flatten()
+}
+
 /// A field of a client that holds a C string.
 #[derive(Clone, Copy)]
 pub(crate) enum ClientText {
@@ -151,12 +162,13 @@ pub(crate) fn client_term_invalid_ms(c: ClientId) -> bool {
 /// The number of lines of the status line of a client (0 for off) and the line of the terminal
 /// where it is (-1 for off): none if the client is gone or has no session.
 pub(crate) fn client_status_lines(c: ClientId) -> Option<(u32, i32)> {
-    let cp = client_ptr_any(c);
-    if cp.is_null() || with_client(c, |c| c.session.is_null())? {
-        return None;
-    }
-    // SAFETY: the client is in the table and has a session, which the functions read.
-    Some(unsafe { (status_line_size(cp), status_at_line(cp)) })
+    // The functions read the table of sessions only, so the scope of the clients can last for both.
+    with_state(|st| {
+        st.clients.with_any(c, |c| {
+            (!c.session.is_null()).then(|| (status_line_size_in(st, c), status_at_line_in(st, c)))
+        })
+    })
+    .flatten()
 }
 
 /// The pane that was the active one before the active pane of a window: none if there is none.
@@ -175,13 +187,7 @@ pub(crate) fn window_last_pane_first_id(w: WindowId) -> Option<PaneId> {
 /// command line up to its first NUL byte): none if the pane is gone or the system has no name.
 pub(crate) fn pane_foreground_name(wp: PaneId) -> Option<Vec<u8>> {
     let (fd, tty) = with_state(|st| st.panes.with_any(wp, |wp| (wp.fd, wp.tty)))?;
-    // SAFETY: the function gives null or a string that it allocated, and that is freed here.
-    unsafe {
-        let p = osdep_get_name(fd, tty.as_ptr());
-        let name = (!p.is_null()).then(|| CStr::from_ptr(p.cast()).to_bytes().to_vec());
-        free_(p);
-        name
-    }
+    crate::format_ptr::process_name_of(fd, tty)
 }
 
 /// A time as the formats show it (see `format_pretty_time`), as bytes.

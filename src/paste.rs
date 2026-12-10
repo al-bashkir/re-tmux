@@ -187,16 +187,9 @@ fn paste_fire_event(name: &str, pbname: &[u8]) {
     events_fire(name, ep);
 }
 
-// The functions that take a `*mut paste_buffer` or a `NonNull<paste_buffer>` are adapters for
-// code that holds a buffer by pointer. The pointer is valid until the buffer is freed, and
-// nothing writes through it: a buffer changes through the store.
-
-/// # Safety
-/// `pb` is a valid buffer of the store.
-pub unsafe fn paste_buffer_created(pb: NonNull<paste_buffer>) -> time_t {
-    // SAFETY: as the caller says.
-    unsafe { (*pb.as_ptr()).created }
-}
+// The functions that take a `*mut paste_buffer` are adapters for code that holds a buffer by
+// pointer. The pointer is valid until the buffer is freed, and nothing writes through it: a buffer
+// changes through the store.
 
 /// The data of a buffer and, if `size` is not null, its size. The data has no NUL after it.
 ///

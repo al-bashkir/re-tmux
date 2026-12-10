@@ -319,21 +319,6 @@ pub fn layout_free_cell_id(w: WindowId, lc: LayoutCellId, only_nodes: bool) {
     layout_unlink_panes(w, panes);
 }
 
-/// The flags for `layout_dump` for a client: a control client that did not ask for the new layouts
-/// gets the old format.
-///
-/// # Safety
-/// `c` is null or a valid client.
-pub unsafe fn layout_client_flags(c: *mut client) -> i32 {
-    // SAFETY: the caller gives a client that is null or valid.
-    unsafe {
-        if !c.is_null() && client_wants_old_layouts((*c).flags) {
-            return LAYOUT_CUSTOM_OLD_FORMAT;
-        }
-        0
-    }
-}
-
 /// The flags for `layout_dump` for a client by ID (none, or a client that is gone, gets 0).
 pub fn layout_client_flags_id(c: Option<ClientId>) -> i32 {
     let old = c.is_some_and(|c| {
