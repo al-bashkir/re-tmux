@@ -575,20 +575,19 @@ fn cmd_display_menu_get_menu_pos(
 }
 
 /// The border lines that the value (of -b) names, by the choices of an option of the current
-/// window of the session, or the text of the error.
-fn find_border_lines(s: SessionId, option: &str, value: &[u8]) -> Result<i32, String> {
+/// window of the session, or the bytes of the text of the error.
+fn find_border_lines(s: SessionId, option: &str, value: &[u8]) -> Result<i32, Vec<u8>> {
     let w = session_curw(s)
         .and_then(winlink_window)
-        .ok_or_else(|| "no current window".to_string())?;
+        .ok_or_else(|| b"no current window".to_vec())?;
     options_read(&[OptionsOwner::Window(w)], |oo| {
         let oe = oo
             .first()
             .and_then(|oo| oo.table_entry(option))
-            .ok_or_else(|| format!("unknown option: {option}"))?;
-        // The cause is valid UTF-8 (see `options_find_choice`).
-        options_find_choice(oe, value).map_err(|cause| cause.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("unknown option: {option}").into_bytes())?;
+        options_find_choice(oe, value).map_err(CString::into_bytes)
     })
-    .unwrap_or_else(|| Err("no current window".to_string()))
+    .unwrap_or_else(|| Err(b"no current window".to_vec()))
 }
 
 fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
@@ -669,7 +668,7 @@ fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         match find_border_lines(sid, "menu-border-lines", value) {
             Ok(ok) => lines = box_lines::try_from(ok).unwrap(),
             Err(cause) => {
-                cmdq_error_id!(item, "menu-border-lines {}", cause);
+                cmdq_error_bytes_id(item, &[b"menu-border-lines ", cause.as_slice()].concat());
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
@@ -828,7 +827,7 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         match find_border_lines(sid, "popup-border-lines", value) {
             Ok(ok) => lines = ok,
             Err(cause) => {
-                cmdq_error_id!(item, "popup-border-lines {}", cause);
+                cmdq_error_bytes_id(item, &[b"popup-border-lines ", cause.as_slice()].concat());
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
