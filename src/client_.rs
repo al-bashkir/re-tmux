@@ -330,7 +330,9 @@ pub unsafe extern "C-unwind" fn client_main(
                 &raw mut cause,
             ) != 0
         {
-            c_eprintln!("{}", _s(cause));
+            // The text has the bytes of the terminal name as they are.
+            let text = [CStr::from_ptr(cause.cast()).to_bytes(), b"\n"].concat();
+            _ = std::io::stderr().write_all(&text);
             free_(cause);
             return 1;
         }

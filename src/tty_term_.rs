@@ -805,18 +805,24 @@ pub unsafe fn tty_term_read_list(
     unsafe {
         let mut tmp = [0u8; 11];
 
+        // The text of a cause has the bytes of the name as they are.
+        let name_cause = |text: &str| {
+            let name = CStr::from_ptr(name.cast()).to_bytes();
+            xstrdup_bytes(&[text.as_bytes(), name].concat()).as_ptr()
+        };
+
         let Ok(terminfo_path) = locate(cstr_to_os(name)) else {
-            *cause = format_nul!("can't find terminfo database for terminal: {}", _s(name));
+            *cause = name_cause("can't find terminfo database for terminal: ");
             return -1;
         };
 
         let Ok(terminfo_buffer) = std::fs::read(terminfo_path) else {
-            *cause = format_nul!("can't read terminfo database for terminal: {}", _s(name));
+            *cause = name_cause("can't read terminfo database for terminal: ");
             return -1;
         };
 
         let Ok(terminfo) = parse(&terminfo_buffer) else {
-            *cause = format_nul!("can't parse terminfo database for terminal: {}", _s(name));
+            *cause = name_cause("can't parse terminfo database for terminal: ");
             return -1;
         };
 
