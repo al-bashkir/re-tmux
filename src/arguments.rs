@@ -431,12 +431,6 @@ pub fn args_parse(parse: &args_parse, values: &[args_value]) -> Result<args, Arg
     Ok(args)
 }
 
-/// Move the arguments to the heap (adapter for the callers that keep `*mut args`: the copy mode).
-/// Free them with `args_free`.
-pub fn args_into_raw(args: args) -> *mut args {
-    Box::into_raw(Box::new(args))
-}
-
 unsafe fn args_copy_copy_value(from: &args_value, argc: i32, argv: *mut *mut u8) -> args_value {
     // SAFETY: the caller gives `argc` valid C strings in `argv`.
     unsafe {
@@ -497,12 +491,6 @@ impl args {
             new_args
         }
     }
-}
-
-/// Free arguments that `args_into_raw` made.
-pub unsafe fn args_free(args: *mut args) {
-    // SAFETY: the caller gives a pointer from Box::into_raw that nobody frees again.
-    drop(unsafe { Box::from_raw(args) });
 }
 
 pub unsafe fn args_from_vector(argc: i32, argv: *const *mut u8) -> Vec<args_value> {

@@ -97,16 +97,28 @@ enum window_copy_line_numbers {
     WINDOW_COPY_LINE_NUMBERS_HYBRID,
 }
 
-#[repr(C)]
-pub struct window_copy_cmd_state {
+/// What a copy mode command works on. Only `window_copy_command` makes one (the fields are
+/// private), and it lives for the one command that runs: the mode entry, the arguments, the mouse
+/// event, the client, the session and the winlink are valid for all that time. A command does not
+/// remove the mode (it gives `WINDOW_COPY_CMD_CANCEL` and the caller does).
+pub struct window_copy_cmd_state<'a> {
     wme: *mut window_mode_entry,
-    args: *mut args,
-    wargs: *mut args,
+    /// The arguments of the command as it was typed.
+    args: &'a args,
+    /// The arguments of the copy mode command, parsed with the arguments of its table entry.
+    wargs: &'a args,
     m: *mut mouse_event,
 
     c: *mut client,
     s: *mut session,
     wl: *mut winlink,
+}
+
+impl window_copy_cmd_state<'_> {
+    /// Argument `idx` of the copy mode command as a C string, null if there is none.
+    fn arg_ptr(&self, idx: u32) -> *const u8 {
+        self.wargs.string(idx).map_or(null(), |s| s.as_ptr().cast())
+    }
 }
 
 /// Where recentre-top-bottom puts the cursor line next (zero is valid for a zeroed mode data).
@@ -2040,17 +2052,17 @@ pub unsafe fn window_copy_key_table(wme: *mut window_mode_entry) -> *const u8 {
     }
 }
 
-pub unsafe fn window_copy_expand_search_string(cs: *mut window_copy_cmd_state) -> bool {
+fn window_copy_expand_search_string(cs: &mut window_copy_cmd_state) -> bool {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let ss = args_string((*cs).wargs, 0);
+        let ss: *const u8 = cs.wargs.string(0).map_or(null(), |s| s.as_ptr().cast());
 
         if ss.is_null() || *ss == b'\0' {
             return false;
         }
 
-        if args_has((*cs).args, 'F') {
+        if cs.args.has(b'F') {
             let expanded = format_single(
                 null_mut(),
                 &cstr_to_str(ss),
@@ -2072,12 +2084,10 @@ pub unsafe fn window_copy_expand_search_string(cs: *mut window_copy_cmd_state) -
     }
 }
 
-pub unsafe fn window_copy_cmd_append_selection(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_append_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
-        let s = (*cs).s;
+        let wme: *mut window_mode_entry = cs.wme;
+        let s = cs.s;
 
         if !s.is_null() {
             window_copy_append_selection(wme);
@@ -2087,12 +2097,12 @@ pub unsafe fn window_copy_cmd_append_selection(
     }
 }
 
-pub unsafe fn window_copy_cmd_append_selection_and_cancel(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_append_selection_and_cancel(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
-        let s = (*cs).s;
+        let wme = cs.wme;
+        let s = cs.s;
 
         if !s.is_null() {
             window_copy_append_selection(wme);
@@ -2102,22 +2112,18 @@ pub unsafe fn window_copy_cmd_append_selection_and_cancel(
     }
 }
 
-pub unsafe fn window_copy_cmd_back_to_indentation(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_back_to_indentation(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        window_copy_cursor_move((*cs).wme, CursorMove::BackToIndentation, 0);
+        window_copy_cursor_move(cs.wme, CursorMove::BackToIndentation, 0);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
-pub unsafe fn window_copy_cmd_begin_selection(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_begin_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme.cast();
-        let c: *mut client = (*cs).c;
-        let m = (*cs).m;
+        let wme: *mut window_mode_entry = cs.wme.cast();
+        let c: *mut client = cs.c;
+        let m = cs.m;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         if !m.is_null() {
@@ -2132,11 +2138,9 @@ pub unsafe fn window_copy_cmd_begin_selection(
     }
 }
 
-pub unsafe fn window_copy_cmd_stop_selection(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_stop_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
@@ -2146,11 +2150,9 @@ pub unsafe fn window_copy_cmd_stop_selection(
     }
 }
 
-pub unsafe fn window_copy_cmd_bottom_line(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_bottom_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         (*data).cx = 0;
@@ -2161,15 +2163,13 @@ pub unsafe fn window_copy_cmd_bottom_line(
     }
 }
 
-pub unsafe fn window_copy_cmd_cancel(_cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_cancel(_cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
 }
 
-pub unsafe fn window_copy_cmd_clear_selection(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_clear_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
 
         window_copy_clear_selection(wme);
         window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
@@ -2177,10 +2177,10 @@ pub unsafe fn window_copy_cmd_clear_selection(
 }
 
 /// Expand a format argument of a copy mode command in the context of the command.
-unsafe fn window_copy_expand(cs: *mut window_copy_cmd_state, arg: *const u8) -> *mut u8 {
+unsafe fn window_copy_expand(cs: &window_copy_cmd_state, arg: *const u8) -> *mut u8 {
     // SAFETY: `cs` is the live state of the running command and `arg` is a C string.
     unsafe {
-        let (c, s, wl, wp) = ((*cs).c, (*cs).s, (*cs).wl, (*(*cs).wme).wp);
+        let (c, s, wl, wp) = (cs.c, cs.s, cs.wl, (*cs.wme).wp);
         format_single_cstr(null_mut(), arg, c, s, wl, wp)
     }
 }
@@ -2188,14 +2188,14 @@ unsafe fn window_copy_expand(cs: *mut window_copy_cmd_state, arg: *const u8) -> 
 /// The expanded prefix and pipe command (each can be null) of copy-end-of-line and copy-line:
 /// with `pipe`, argument 1 is the prefix and argument 0 the command, else argument 0 is the prefix.
 unsafe fn window_copy_prefix_command(
-    cs: *mut window_copy_cmd_state,
+    cs: &mut window_copy_cmd_state,
     pipe: bool,
 ) -> (*mut u8, *mut u8) {
     // SAFETY: `cs` is the live state of the running command; arguments exist for `count`.
     unsafe {
-        let count = args_count((*cs).wargs);
-        let arg0 = args_string((*cs).wargs, 0);
-        let arg1 = args_string((*cs).wargs, 1);
+        let count = cs.wargs.count();
+        let arg0 = cs.arg_ptr(0);
+        let arg1 = cs.arg_ptr(1);
         let mut prefix = null_mut();
         let mut command = null_mut();
 
@@ -2203,7 +2203,7 @@ unsafe fn window_copy_prefix_command(
             if count == 2 {
                 prefix = window_copy_expand(cs, arg1);
             }
-            if !(*cs).s.is_null() && count > 0 && *arg0 != b'\0' {
+            if !cs.s.is_null() && count > 0 && *arg0 != b'\0' {
                 command = window_copy_expand(cs, arg0);
             }
         } else if count == 1 {
@@ -2214,17 +2214,17 @@ unsafe fn window_copy_prefix_command(
 }
 
 pub unsafe fn window_copy_do_copy_end_of_line(
-    cs: *mut window_copy_cmd_state,
+    cs: &mut window_copy_cmd_state,
     pipe: i32,
     cancel: i32,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
-        let s = (*cs).s;
+        let wme = cs.wme;
+        let s = cs.s;
         let mut np = (*wme).prefix;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let set_paste = !args_has((*cs).wargs, 'P');
-        let set_clip = !args_has((*cs).wargs, 'C');
+        let set_paste = !cs.wargs.has(b'P');
+        let set_clip = !cs.wargs.has(b'C');
         let (prefix, command) = window_copy_prefix_command(cs, pipe != 0);
 
         let ocx = (*data).cx;
@@ -2263,43 +2263,39 @@ pub unsafe fn window_copy_do_copy_end_of_line(
     }
 }
 
-pub unsafe fn window_copy_cmd_copy_end_of_line(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_copy_end_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe { window_copy_do_copy_end_of_line(cs, 0, 0) }
 }
 
-pub unsafe fn window_copy_cmd_copy_end_of_line_and_cancel(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_copy_end_of_line_and_cancel(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe { window_copy_do_copy_end_of_line(cs, 0, 1) }
 }
 
-pub unsafe fn window_copy_cmd_copy_pipe_end_of_line(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_copy_pipe_end_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe { window_copy_do_copy_end_of_line(cs, 1, 0) }
 }
 
-pub unsafe fn window_copy_cmd_copy_pipe_end_of_line_and_cancel(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_copy_pipe_end_of_line_and_cancel(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe { window_copy_do_copy_end_of_line(cs, 1, 1) }
 }
 
 pub unsafe fn window_copy_do_copy_line(
-    cs: *mut window_copy_cmd_state,
+    cs: &mut window_copy_cmd_state,
     pipe: i32,
     cancel: i32,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
-        let s = (*cs).s;
+        let wme: *mut window_mode_entry = cs.wme;
+        let s = cs.s;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
         // ocx, ocy, ooy;
-        let set_paste = !args_has((*cs).wargs, 'P');
-        let set_clip = !args_has((*cs).wargs, 'C');
+        let set_paste = !cs.wargs.has(b'P');
+        let set_clip = !cs.wargs.has(b'C');
         let (prefix, command) = window_copy_prefix_command(cs, pipe != 0);
 
         let ocx = (*data).cx;
@@ -2340,38 +2336,34 @@ pub unsafe fn window_copy_do_copy_line(
     }
 }
 
-pub unsafe fn window_copy_cmd_copy_line(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_copy_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe { window_copy_do_copy_line(cs, 0, 0) }
 }
 
-pub unsafe fn window_copy_cmd_copy_line_and_cancel(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_copy_line_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe { window_copy_do_copy_line(cs, 0, 1) }
 }
 
-pub unsafe fn window_copy_cmd_copy_pipe_line(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_copy_pipe_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe { window_copy_do_copy_line(cs, 1, 0) }
 }
 
-pub unsafe fn window_copy_cmd_copy_pipe_line_and_cancel(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_copy_pipe_line_and_cancel(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe { window_copy_do_copy_line(cs, 1, 1) }
 }
 
-pub unsafe fn window_copy_cmd_copy_selection_no_clear(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_copy_selection_no_clear(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
-        let s: *mut session = (*cs).s;
+        let wme: *mut window_mode_entry = cs.wme;
+        let s: *mut session = cs.s;
         let mut prefix = null_mut();
-        let arg0 = args_string((*cs).wargs, 0);
-        let set_paste = !args_has((*cs).wargs, 'P');
-        let set_clip = !args_has((*cs).wargs, 'C');
+        let arg0 = cs.arg_ptr(0);
+        let set_paste = !cs.wargs.has(b'P');
+        let set_clip = !cs.wargs.has(b'C');
 
         if !arg0.is_null() {
             prefix = window_copy_expand(cs, arg0);
@@ -2386,11 +2378,9 @@ pub unsafe fn window_copy_cmd_copy_selection_no_clear(
     }
 }
 
-pub unsafe fn window_copy_cmd_copy_selection(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_copy_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
 
         window_copy_cmd_copy_selection_no_clear(cs);
         window_copy_clear_selection(wme);
@@ -2398,11 +2388,11 @@ pub unsafe fn window_copy_cmd_copy_selection(
     }
 }
 
-pub unsafe fn window_copy_cmd_copy_selection_and_cancel(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_copy_selection_and_cancel(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
 
         window_copy_cmd_copy_selection_no_clear(cs);
         window_copy_clear_selection(wme);
@@ -2410,11 +2400,9 @@ pub unsafe fn window_copy_cmd_copy_selection_and_cancel(
     }
 }
 
-pub unsafe fn window_copy_cmd_cursor_down(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_cursor_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -2425,11 +2413,11 @@ pub unsafe fn window_copy_cmd_cursor_down(
     }
 }
 
-pub unsafe fn window_copy_cmd_cursor_down_and_cancel(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_cursor_down_and_cancel(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -2447,11 +2435,9 @@ pub unsafe fn window_copy_cmd_cursor_down_and_cancel(
     }
 }
 
-pub unsafe fn window_copy_cmd_cursor_left(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_cursor_left(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -2462,11 +2448,9 @@ pub unsafe fn window_copy_cmd_cursor_left(
     }
 }
 
-pub unsafe fn window_copy_cmd_cursor_right(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_cursor_right(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -2479,12 +2463,9 @@ pub unsafe fn window_copy_cmd_cursor_right(
 
 // Scroll line containing the cursor to the given position.
 
-pub unsafe fn window_copy_cmd_scroll_to(
-    cs: *mut window_copy_cmd_state,
-    to: u32,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_scroll_to(cs: &mut window_copy_cmd_state, to: u32) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let scroll_up: i32 = (*data).cy as i32 - to as i32;
         let delta: u32 = scroll_up.unsigned_abs();
@@ -2509,11 +2490,9 @@ pub unsafe fn window_copy_cmd_scroll_to(
 
 // Scroll line containing the cursor to the bottom.
 
-pub unsafe fn window_copy_cmd_scroll_bottom(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_scroll_bottom(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+        let data: *mut window_copy_mode_data = (*cs.wme).data.cast();
 
         let bottom = screen_size_y(&raw mut (*data).screen) - 1;
         window_copy_cmd_scroll_to(cs, bottom)
@@ -2522,25 +2501,21 @@ pub unsafe fn window_copy_cmd_scroll_bottom(
 
 // Scroll line containing the cursor to the middle.
 
-pub unsafe fn window_copy_cmd_scroll_middle(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_scroll_middle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+        let data: *mut window_copy_mode_data = (*cs.wme).data.cast();
         let mid_value = (screen_size_y(&raw mut (*data).screen) - 1) / 2;
         window_copy_cmd_scroll_to(cs, mid_value)
     }
 }
 
 // Scroll the pane to the mouse in the scrollbar.
-pub unsafe fn window_copy_cmd_scroll_to_mouse(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_scroll_to_mouse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wp = (*(*cs).wme).wp;
-        let c = (*cs).c;
-        let m = (*cs).m;
-        let scroll_exit = args_has((*cs).wargs, 'e');
+        let wp = (*cs.wme).wp;
+        let c = cs.c;
+        let m = cs.m;
+        let scroll_exit = cs.wargs.has(b'e');
 
         // Without a client there is no slider position to follow (C crashes).
         if !c.is_null() {
@@ -2560,13 +2535,13 @@ pub unsafe fn window_copy_cmd_scroll_to_mouse(
 
 // Scroll line containing the cursor to the top.
 
-pub unsafe fn window_copy_cmd_scroll_top(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
-    unsafe { window_copy_cmd_scroll_to(cs, 0) }
+fn window_copy_cmd_scroll_top(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    window_copy_cmd_scroll_to(cs, 0)
 }
 
-pub unsafe fn window_copy_cmd_cursor_up(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_cursor_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -2577,11 +2552,9 @@ pub unsafe fn window_copy_cmd_cursor_up(cs: *mut window_copy_cmd_state) -> windo
     }
 }
 
-pub unsafe fn window_copy_cmd_centre_vertical(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_centre_vertical(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         window_copy_update_cursor(wme, (*data).cx, (*(*wme).wp).sy / 2);
@@ -2590,11 +2563,9 @@ pub unsafe fn window_copy_cmd_centre_vertical(
     }
 }
 
-pub unsafe fn window_copy_cmd_centre_horizontal(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_centre_horizontal(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         window_copy_update_cursor(wme, (*(*wme).wp).sx / 2, (*data).cy);
@@ -2603,22 +2574,18 @@ pub unsafe fn window_copy_cmd_centre_horizontal(
     }
 }
 
-pub unsafe fn window_copy_cmd_end_of_line(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_end_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
 
         window_copy_cursor_move(wme, CursorMove::EndOfLine, 0);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
-pub unsafe fn window_copy_cmd_halfpage_down(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_halfpage_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -2632,11 +2599,11 @@ pub unsafe fn window_copy_cmd_halfpage_down(
     }
 }
 
-pub unsafe fn window_copy_cmd_halfpage_down_and_cancel(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_halfpage_down_and_cancel(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -2649,11 +2616,9 @@ pub unsafe fn window_copy_cmd_halfpage_down_and_cancel(
     }
 }
 
-pub unsafe fn window_copy_cmd_halfpage_up(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_halfpage_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -2664,11 +2629,9 @@ pub unsafe fn window_copy_cmd_halfpage_up(
     }
 }
 
-pub unsafe fn window_copy_cmd_toggle_position(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_toggle_position(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         (*data).hide_position = !(*data).hide_position;
@@ -2676,11 +2639,9 @@ pub unsafe fn window_copy_cmd_toggle_position(
     }
 }
 
-pub unsafe fn window_copy_cmd_history_bottom(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_history_bottom(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = (*data).backing;
         let old_oy = (*data).oy;
@@ -2705,11 +2666,9 @@ pub unsafe fn window_copy_cmd_history_bottom(
     }
 }
 
-pub unsafe fn window_copy_cmd_history_top(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_history_top(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let old_oy = (*data).oy;
 
@@ -2733,9 +2692,9 @@ pub unsafe fn window_copy_cmd_history_top(
     }
 }
 
-pub unsafe fn window_copy_cmd_jump_again(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_jump_again(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -2770,11 +2729,9 @@ pub unsafe fn window_copy_cmd_jump_again(cs: *mut window_copy_cmd_state) -> wind
     }
 }
 
-pub unsafe fn window_copy_cmd_jump_reverse(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_jump_reverse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -2809,11 +2766,9 @@ pub unsafe fn window_copy_cmd_jump_reverse(
     }
 }
 
-pub unsafe fn window_copy_cmd_middle_line(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_middle_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         (*data).cx = 0;
@@ -2824,11 +2779,11 @@ pub unsafe fn window_copy_cmd_middle_line(
     }
 }
 
-pub unsafe fn window_copy_cmd_previous_matching_bracket(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_previous_matching_bracket(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = (*data).backing;
@@ -2932,11 +2887,9 @@ pub unsafe fn window_copy_cmd_previous_matching_bracket(
     }
 }
 
-pub unsafe fn window_copy_cmd_next_matching_bracket(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_next_matching_bracket(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s: *mut screen = (*data).backing;
@@ -3071,11 +3024,9 @@ pub unsafe fn window_copy_cmd_next_matching_bracket(
     }
 }
 
-pub unsafe fn window_copy_cmd_next_paragraph(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_next_paragraph(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -3086,9 +3037,9 @@ pub unsafe fn window_copy_cmd_next_paragraph(
     }
 }
 
-pub unsafe fn window_copy_cmd_next_space(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_next_space(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -3099,11 +3050,9 @@ pub unsafe fn window_copy_cmd_next_space(cs: *mut window_copy_cmd_state) -> wind
     }
 }
 
-pub unsafe fn window_copy_cmd_next_space_end(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_next_space_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np: u32 = (*wme).prefix;
 
         while np != 0 {
@@ -3114,12 +3063,12 @@ pub unsafe fn window_copy_cmd_next_space_end(
     }
 }
 
-pub unsafe fn window_copy_cmd_next_word(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_next_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
-        let separators = options_get_string_((*(*cs).s).options_ptr(), "word-separators");
+        let separators = options_get_string_((*cs.s).options_ptr(), "word-separators");
         let separators = CStr::from_ptr(separators.cast()).to_bytes();
 
         while np != 0 {
@@ -3130,14 +3079,12 @@ pub unsafe fn window_copy_cmd_next_word(cs: *mut window_copy_cmd_state) -> windo
     }
 }
 
-pub unsafe fn window_copy_cmd_next_word_end(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_next_word_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
-        let separators = options_get_string_((*(*cs).s).options_ptr(), "word-separators");
+        let separators = options_get_string_((*cs.s).options_ptr(), "word-separators");
         let separators = CStr::from_ptr(separators.cast()).to_bytes();
 
         while np != 0 {
@@ -3148,9 +3095,9 @@ pub unsafe fn window_copy_cmd_next_word_end(
     }
 }
 
-pub unsafe fn window_copy_cmd_other_end(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_other_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let np = (*wme).prefix;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
@@ -3162,14 +3109,12 @@ pub unsafe fn window_copy_cmd_other_end(cs: *mut window_copy_cmd_state) -> windo
     }
 }
 
-pub unsafe fn window_copy_cmd_selection_mode(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_selection_mode(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
-        let so: *mut options = (*(*cs).s).options_ptr();
+        let wme: *mut window_mode_entry = cs.wme;
+        let so: *mut options = (*cs.s).options_ptr();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let s = args_string((*cs).wargs, 0);
+        let s = cs.arg_ptr(0);
 
         if s.is_null() || strcaseeq_(s, "char") || strcaseeq_(s, "c") {
             (*data).selflag = selflag::SEL_CHAR;
@@ -3243,9 +3188,9 @@ pub unsafe fn window_copy_cmd_selection_mode(
     }
 }
 
-pub unsafe fn window_copy_cmd_page_down(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_page_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -3259,11 +3204,9 @@ pub unsafe fn window_copy_cmd_page_down(cs: *mut window_copy_cmd_state) -> windo
     }
 }
 
-pub unsafe fn window_copy_cmd_page_down_and_cancel(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_page_down_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -3276,9 +3219,9 @@ pub unsafe fn window_copy_cmd_page_down_and_cancel(
     }
 }
 
-pub unsafe fn window_copy_cmd_page_up(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_page_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -3289,11 +3232,9 @@ pub unsafe fn window_copy_cmd_page_up(cs: *mut window_copy_cmd_state) -> window_
     }
 }
 
-pub unsafe fn window_copy_cmd_previous_paragraph(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_previous_paragraph(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -3304,11 +3245,9 @@ pub unsafe fn window_copy_cmd_previous_paragraph(
     }
 }
 
-pub unsafe fn window_copy_cmd_previous_space(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_previous_space(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
         while np != 0 {
@@ -3326,14 +3265,12 @@ pub unsafe fn window_copy_cmd_previous_space(
     }
 }
 
-pub unsafe fn window_copy_cmd_previous_word(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_previous_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
-        let separators = options_get_string_((*(*cs).s).options_ptr(), "word-separators");
+        let separators = options_get_string_((*cs.s).options_ptr(), "word-separators");
         let separators = CStr::from_ptr(separators.cast()).to_bytes();
 
         while np != 0 {
@@ -3351,11 +3288,9 @@ pub unsafe fn window_copy_cmd_previous_word(
     }
 }
 
-pub unsafe fn window_copy_cmd_rectangle_on(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_rectangle_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -3365,11 +3300,9 @@ pub unsafe fn window_copy_cmd_rectangle_on(
     }
 }
 
-pub unsafe fn window_copy_cmd_rectangle_off(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_rectangle_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -3379,11 +3312,9 @@ pub unsafe fn window_copy_cmd_rectangle_off(
     }
 }
 
-pub unsafe fn window_copy_cmd_rectangle_toggle(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_rectangle_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -3393,11 +3324,9 @@ pub unsafe fn window_copy_cmd_rectangle_toggle(
     }
 }
 
-pub unsafe fn window_copy_cmd_scroll_exit_on(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_scroll_exit_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+        let data: *mut window_copy_mode_data = (*cs.wme).data.cast();
 
         (*data).scroll_exit = true;
 
@@ -3405,11 +3334,9 @@ pub unsafe fn window_copy_cmd_scroll_exit_on(
     }
 }
 
-pub unsafe fn window_copy_cmd_scroll_exit_off(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_scroll_exit_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+        let data: *mut window_copy_mode_data = (*cs.wme).data.cast();
 
         (*data).scroll_exit = false;
 
@@ -3417,11 +3344,9 @@ pub unsafe fn window_copy_cmd_scroll_exit_off(
     }
 }
 
-pub unsafe fn window_copy_cmd_scroll_exit_toggle(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_scroll_exit_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+        let data: *mut window_copy_mode_data = (*cs.wme).data.cast();
 
         (*data).scroll_exit = !(*data).scroll_exit;
 
@@ -3429,11 +3354,9 @@ pub unsafe fn window_copy_cmd_scroll_exit_toggle(
     }
 }
 
-pub unsafe fn window_copy_cmd_scroll_down(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_scroll_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -3447,7 +3370,7 @@ pub unsafe fn window_copy_cmd_scroll_down(
         }
 
         // With a selection but no active drag, only scroll the view.
-        let dragging = !(*cs).c.is_null() && (*(*cs).c).tty.mouse_drag_flag != 0;
+        let dragging = !cs.c.is_null() && (*cs.c).tty.mouse_drag_flag != 0;
         if (*data).screen.sel.is_some() && !dragging {
             (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
             (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -3468,16 +3391,16 @@ pub unsafe fn window_copy_cmd_scroll_down(
     }
 }
 
-pub unsafe fn window_copy_cmd_scroll_down_and_cancel(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_scroll_down_and_cancel(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
         // With a selection but no active drag, only scroll the view.
-        let dragging = !(*cs).c.is_null() && (*(*cs).c).tty.mouse_drag_flag != 0;
+        let dragging = !cs.c.is_null() && (*cs.c).tty.mouse_drag_flag != 0;
         if (*data).screen.sel.is_some() && !dragging {
             (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
             (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -3498,9 +3421,9 @@ pub unsafe fn window_copy_cmd_scroll_down_and_cancel(
     }
 }
 
-pub unsafe fn window_copy_cmd_scroll_up(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_scroll_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -3511,7 +3434,7 @@ pub unsafe fn window_copy_cmd_scroll_up(cs: *mut window_copy_cmd_state) -> windo
         }
 
         // With a selection but no active drag, only scroll the view.
-        let dragging = !(*cs).c.is_null() && (*(*cs).c).tty.mouse_drag_flag != 0;
+        let dragging = !cs.c.is_null() && (*cs.c).tty.mouse_drag_flag != 0;
         if (*data).screen.sel.is_some() && !dragging {
             (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
             (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -3528,11 +3451,9 @@ pub unsafe fn window_copy_cmd_scroll_up(cs: *mut window_copy_cmd_state) -> windo
     }
 }
 
-pub unsafe fn window_copy_cmd_search_again(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_search_again(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -3551,11 +3472,9 @@ pub unsafe fn window_copy_cmd_search_again(
     }
 }
 
-pub unsafe fn window_copy_cmd_search_reverse(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_search_reverse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -3574,11 +3493,9 @@ pub unsafe fn window_copy_cmd_search_reverse(
     }
 }
 
-pub unsafe fn window_copy_cmd_select_line(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_select_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -3606,12 +3523,10 @@ pub unsafe fn window_copy_cmd_select_line(
     }
 }
 
-pub unsafe fn window_copy_cmd_select_word(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_select_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
-        let session_options: *mut options = (*(*cs).s).options_ptr();
+        let wme: *mut window_mode_entry = cs.wme;
+        let session_options: *mut options = (*cs.s).options_ptr();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         // u_int px, py, nextx, nexty;
 
@@ -3670,9 +3585,9 @@ pub unsafe fn window_copy_cmd_select_word(
     }
 }
 
-pub unsafe fn window_copy_cmd_set_mark(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_set_mark(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+        let data: *mut window_copy_mode_data = (*cs.wme).data.cast();
 
         (*data).mx = (*data).cx;
         (*data).my = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
@@ -3681,18 +3596,16 @@ pub unsafe fn window_copy_cmd_set_mark(cs: *mut window_copy_cmd_state) -> window
     }
 }
 
-pub unsafe fn window_copy_cmd_start_of_line(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_start_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        window_copy_cursor_move((*cs).wme, CursorMove::StartOfLine, 0);
+        window_copy_cursor_move(cs.wme, CursorMove::StartOfLine, 0);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
-pub unsafe fn window_copy_cmd_top_line(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_top_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
         (*data).cx = 0;
@@ -3703,18 +3616,16 @@ pub unsafe fn window_copy_cmd_top_line(cs: *mut window_copy_cmd_state) -> window
     }
 }
 
-pub unsafe fn window_copy_cmd_copy_pipe_no_clear(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_copy_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
-        let s: *mut session = (*cs).s;
+        let wme: *mut window_mode_entry = cs.wme;
+        let s: *mut session = cs.s;
         let mut command = null_mut();
         let mut prefix = null_mut();
-        let arg0 = args_string((*cs).wargs, 0);
-        let arg1 = args_string((*cs).wargs, 1);
-        let set_paste = !args_has((*cs).wargs, 'P');
-        let set_clip = !args_has((*cs).wargs, 'C');
+        let arg0 = cs.arg_ptr(0);
+        let arg1 = cs.arg_ptr(1);
+        let set_paste = !cs.wargs.has(b'P');
+        let set_clip = !cs.wargs.has(b'C');
 
         if !arg1.is_null() {
             prefix = window_copy_expand(cs, arg1);
@@ -3731,9 +3642,9 @@ pub unsafe fn window_copy_cmd_copy_pipe_no_clear(
     }
 }
 
-pub unsafe fn window_copy_cmd_copy_pipe(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_copy_pipe(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
 
         window_copy_cmd_copy_pipe_no_clear(cs);
         window_copy_clear_selection(wme);
@@ -3741,11 +3652,9 @@ pub unsafe fn window_copy_cmd_copy_pipe(cs: *mut window_copy_cmd_state) -> windo
     }
 }
 
-pub unsafe fn window_copy_cmd_copy_pipe_and_cancel(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_copy_pipe_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
 
         window_copy_cmd_copy_pipe_no_clear(cs);
         window_copy_clear_selection(wme);
@@ -3753,14 +3662,12 @@ pub unsafe fn window_copy_cmd_copy_pipe_and_cancel(
     }
 }
 
-pub unsafe fn window_copy_cmd_pipe_no_clear(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
-        let s: *mut session = (*cs).s;
+        let wme: *mut window_mode_entry = cs.wme;
+        let s: *mut session = cs.s;
         let mut command = null_mut();
-        let arg0 = args_string((*cs).wargs, 0);
+        let arg0 = cs.arg_ptr(0);
 
         if !s.is_null() && !arg0.is_null() && *arg0 != b'\0' {
             command = window_copy_expand(cs, arg0);
@@ -3772,9 +3679,9 @@ pub unsafe fn window_copy_cmd_pipe_no_clear(
     }
 }
 
-pub unsafe fn window_copy_cmd_pipe(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_pipe(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
 
         window_copy_cmd_pipe_no_clear(cs);
         window_copy_clear_selection(wme);
@@ -3782,11 +3689,9 @@ pub unsafe fn window_copy_cmd_pipe(cs: *mut window_copy_cmd_state) -> window_cop
     }
 }
 
-pub unsafe fn window_copy_cmd_pipe_and_cancel(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_pipe_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
 
         window_copy_cmd_pipe_no_clear(cs);
         window_copy_clear_selection(wme);
@@ -3794,10 +3699,10 @@ pub unsafe fn window_copy_cmd_pipe_and_cancel(
     }
 }
 
-pub unsafe fn window_copy_cmd_goto_line(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_goto_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
-        let arg0 = args_string((*cs).wargs, 0);
+        let wme: *mut window_mode_entry = cs.wme;
+        let arg0 = cs.arg_ptr(0);
 
         if *arg0 != b'\0' {
             window_copy_goto_line(wme, arg0);
@@ -3817,14 +3722,12 @@ unsafe fn window_copy_jumpchar(arg: *const u8) -> Option<Vec<utf8_data>> {
     Some(chars)
 }
 
-pub unsafe fn window_copy_cmd_jump_backward(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_jump_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
-        let arg0 = args_string((*cs).wargs, 0);
+        let arg0 = cs.arg_ptr(0);
 
         if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPBACKWARD;
@@ -3838,14 +3741,12 @@ pub unsafe fn window_copy_cmd_jump_backward(
     }
 }
 
-pub unsafe fn window_copy_cmd_jump_forward(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_jump_forward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
-        let arg0 = args_string((*cs).wargs, 0);
+        let arg0 = cs.arg_ptr(0);
 
         if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPFORWARD;
@@ -3859,14 +3760,12 @@ pub unsafe fn window_copy_cmd_jump_forward(
     }
 }
 
-pub unsafe fn window_copy_cmd_jump_to_backward(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_jump_to_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
-        let arg0 = args_string((*cs).wargs, 0);
+        let arg0 = cs.arg_ptr(0);
 
         if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOBACKWARD;
@@ -3880,14 +3779,12 @@ pub unsafe fn window_copy_cmd_jump_to_backward(
     }
 }
 
-pub unsafe fn window_copy_cmd_jump_to_forward(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_jump_to_forward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
-        let arg0 = args_string((*cs).wargs, 0);
+        let arg0 = cs.arg_ptr(0);
 
         if *arg0 != b'\0' {
             (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOFORWARD;
@@ -3901,44 +3798,36 @@ pub unsafe fn window_copy_cmd_jump_to_forward(
     }
 }
 
-pub unsafe fn window_copy_cmd_jump_to_mark(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_jump_to_mark(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
 
         window_copy_jump_to_mark(wme);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
-pub unsafe fn window_copy_cmd_next_prompt(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_next_prompt(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
 
-        window_copy_cursor_prompt(wme, 1, args_has((*cs).wargs, 'o'));
+        window_copy_cursor_prompt(wme, 1, cs.wargs.has(b'o'));
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
-pub unsafe fn window_copy_cmd_previous_prompt(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_previous_prompt(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
 
-        window_copy_cursor_prompt(wme, 0, args_has((*cs).wargs, 'o'));
+        window_copy_cursor_prompt(wme, 0, cs.wargs.has(b'o'));
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
-pub unsafe fn window_copy_cmd_search_backward(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_search_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -3959,11 +3848,9 @@ pub unsafe fn window_copy_cmd_search_backward(
     }
 }
 
-pub unsafe fn window_copy_cmd_search_backward_text(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_search_backward_text(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -3984,11 +3871,9 @@ pub unsafe fn window_copy_cmd_search_backward_text(
     }
 }
 
-pub unsafe fn window_copy_cmd_search_forward(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_search_forward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -4009,11 +3894,9 @@ pub unsafe fn window_copy_cmd_search_forward(
     }
 }
 
-pub unsafe fn window_copy_cmd_search_forward_text(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_search_forward_text(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
 
@@ -4034,13 +3917,13 @@ pub unsafe fn window_copy_cmd_search_forward_text(
     }
 }
 
-pub unsafe fn window_copy_cmd_search_backward_incremental(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_search_backward_incremental(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let mut arg1 = args_string((*cs).wargs, 0);
+        let mut arg1 = cs.arg_ptr(0);
         let ss = (*data).searchstr_ptr();
         let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
 
@@ -4095,13 +3978,13 @@ pub unsafe fn window_copy_cmd_search_backward_incremental(
     }
 }
 
-pub unsafe fn window_copy_cmd_search_forward_incremental(
-    cs: *mut window_copy_cmd_state,
+fn window_copy_cmd_search_forward_incremental(
+    cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
-        let mut arg1 = args_string((*cs).wargs, 0);
+        let mut arg1 = cs.arg_ptr(0);
         let ss = (*data).searchstr_ptr();
         let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
 
@@ -4277,11 +4160,9 @@ unsafe fn window_copy_refresh_stop(wme: *mut window_mode_entry) {
     }
 }
 
-pub unsafe fn window_copy_cmd_refresh_now(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_refresh_now(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let wme = (*cs).wme;
+        let wme = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let wp = (*wme).wp;
 
@@ -4296,41 +4177,35 @@ pub unsafe fn window_copy_cmd_refresh_now(
     }
 }
 
-pub unsafe fn window_copy_cmd_refresh_on(cs: *mut window_copy_cmd_state) -> window_copy_cmd_action {
+fn window_copy_cmd_refresh_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        window_copy_refresh_start((*cs).wme);
+        window_copy_refresh_start(cs.wme);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
-pub unsafe fn window_copy_cmd_refresh_off(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_refresh_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        window_copy_refresh_stop((*cs).wme);
+        window_copy_refresh_stop(cs.wme);
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
-pub unsafe fn window_copy_cmd_refresh_toggle(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_refresh_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        let data: *mut window_copy_mode_data = (*(*cs).wme).data.cast();
+        let data: *mut window_copy_mode_data = (*cs.wme).data.cast();
 
         if (*data).refresh_active {
-            window_copy_refresh_stop((*cs).wme);
+            window_copy_refresh_stop(cs.wme);
         } else {
-            window_copy_refresh_start((*cs).wme);
+            window_copy_refresh_start(cs.wme);
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
 /// Put the cursor line in the middle of the pane, then at the top, then at the bottom.
-pub unsafe fn window_copy_cmd_recentre_top_bottom(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_recentre_top_bottom(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     #[derive(Copy, Clone)]
     enum target {
         Middle,
@@ -4339,7 +4214,7 @@ pub unsafe fn window_copy_cmd_recentre_top_bottom(
     }
 
     unsafe {
-        let wme: *mut window_mode_entry = (*cs).wme;
+        let wme: *mut window_mode_entry = cs.wme;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let cy = (*data).cy;
         let sy = screen_size_y(&raw mut (*data).screen) - 1;
@@ -4401,7 +4276,7 @@ struct window_copy_cmd_table_entry {
     command: &'static str,
     args: args_parse,
     clear: window_copy_cmd_clear,
-    f: unsafe fn(*mut window_copy_cmd_state) -> window_copy_cmd_action,
+    f: fn(&mut window_copy_cmd_state) -> window_copy_cmd_action,
 }
 
 /// The commands a read-only client may not use (C 3.8 has a flag for the others in its table):
@@ -5064,7 +4939,6 @@ pub unsafe fn window_copy_command(
         let wme = wme.as_ptr();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let wp = (*wme).wp;
-        let mut cs: window_copy_cmd_state = zeroed();
         let mut clear = window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER;
         let count = args_count(args);
 
@@ -5076,15 +4950,6 @@ pub unsafe fn window_copy_command(
         if !m.is_null() && (*m).valid && !MOUSE_WHEEL((*m).b) {
             window_copy_move_mouse(m);
         }
-
-        cs.wme = wme;
-        cs.args = args;
-        cs.wargs = null_mut();
-        cs.m = m;
-
-        cs.c = c;
-        cs.s = s;
-        cs.wl = wl;
 
         let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
         for window_copy_cmd_table_i in &WINDOW_COPY_CMD_TABLE {
@@ -5100,11 +4965,18 @@ pub unsafe fn window_copy_command(
                 let Ok(wargs) = args_parse(&window_copy_cmd_table_i.args, (*args).values()) else {
                     break;
                 };
-                cs.wargs = args_into_raw(wargs);
+                let mut cs = window_copy_cmd_state {
+                    wme,
+                    args: &*args,
+                    wargs: &wargs,
+                    m,
+                    c,
+                    s,
+                    wl,
+                };
 
                 clear = window_copy_cmd_table_i.clear;
-                action = (window_copy_cmd_table_i.f)(&raw mut cs);
-                args_free(cs.wargs);
+                action = (window_copy_cmd_table_i.f)(&mut cs);
                 break;
             }
         }
@@ -6781,29 +6653,23 @@ unsafe fn window_copy_set_line_numbers1(wme: *mut window_mode_entry, enabled: bo
     }
 }
 
-pub unsafe fn window_copy_cmd_line_numbers_on(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_line_numbers_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        window_copy_set_line_numbers1((*cs).wme, true, true);
+        window_copy_set_line_numbers1(cs.wme, true, true);
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
     }
 }
 
-pub unsafe fn window_copy_cmd_line_numbers_off(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_line_numbers_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        window_copy_set_line_numbers1((*cs).wme, false, false);
+        window_copy_set_line_numbers1(cs.wme, false, false);
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
     }
 }
 
-pub unsafe fn window_copy_cmd_line_numbers_toggle(
-    cs: *mut window_copy_cmd_state,
-) -> window_copy_cmd_action {
+fn window_copy_cmd_line_numbers_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
-        window_copy_set_line_numbers1((*cs).wme, !window_copy_line_numbers_active((*cs).wme), true);
+        window_copy_set_line_numbers1(cs.wme, !window_copy_line_numbers_active(cs.wme), true);
         window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
     }
 }
