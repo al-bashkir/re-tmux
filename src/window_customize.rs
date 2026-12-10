@@ -643,12 +643,6 @@ fn window_customize_build_options(
     }
 }
 
-/// The text of a name or a line for the tree: the bytes up to the first NUL, with U+FFFD for each
-/// byte that is not valid UTF-8 (as `cstr_to_str`).
-fn window_customize_text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(until_nul(bytes)).into_owned()
-}
-
 /// The bytes of the parts one after the other, each up to its first NUL byte (as a C format with
 /// `%s` for each part).
 fn window_customize_join(parts: &[&[u8]]) -> Vec<u8> {
@@ -1740,11 +1734,10 @@ fn window_customize_set_option_value(item: &CustomizeItem, value: &[u8]) -> Resu
     Ok(())
 }
 
-/// Set the command of a key binding to a value from the editor. The text of the commands is text:
-/// the bytes that are not valid UTF-8 become U+FFFD.
+/// Set the command of a key binding to a value from the editor.
 fn window_customize_set_command_value(item: &CustomizeItem, value: &[u8]) -> Result<(), ()> {
     let table = window_customize_find_key(item).ok_or(())?;
-    let cmdlist = cmd_parse_bytes(window_customize_text(value).as_bytes(), None).map_err(|_| ())?;
+    let cmdlist = cmd_parse_bytes(until_nul(value), None).map_err(|_| ())?;
     key_bindings_set_command(table, item.key, cmdlist);
     Ok(())
 }
@@ -2726,22 +2719,18 @@ impl PromptHandler for SetKeyPrompt {
         };
 
         match self.edit {
-            KeyEdit::Command => {
-                // The text of the commands is text: bytes that are not valid UTF-8 become U+FFFD.
-                let command = window_customize_text(text);
-                match cmd_parse_bytes(command.as_bytes(), None) {
-                    Ok(cmdlist) => {
-                        key_bindings_set_command(table, item.key, cmdlist);
-                    }
-                    Err(mut cause) => {
-                        if let Some(first) = cause.first_mut() {
-                            first.make_ascii_uppercase();
-                        }
-                        mode_tree_message(client, &cause);
-                        return prompt_result::PROMPT_CLOSE;
-                    }
+            KeyEdit::Command => match cmd_parse_bytes(until_nul(text), None) {
+                Ok(cmdlist) => {
+                    key_bindings_set_command(table, item.key, cmdlist);
                 }
-            }
+                Err(mut cause) => {
+                    if let Some(first) = cause.first_mut() {
+                        first.make_ascii_uppercase();
+                    }
+                    mode_tree_message(client, &cause);
+                    return prompt_result::PROMPT_CLOSE;
+                }
+            },
             KeyEdit::Note => {
                 key_bindings_set_note(table, item.key, Some(until_nul(text).to_vec()));
             }
@@ -2838,9 +2827,7 @@ impl PromptHandler for AddKeyPrompt {
             return prompt_result::PROMPT_CLOSE;
         }
 
-        // The text of the commands is text: bytes that are not valid UTF-8 become U+FFFD.
-        let command = String::from_utf8_lossy(command);
-        match cmd_parse_bytes(command.as_bytes(), None) {
+        match cmd_parse_bytes(command, None) {
             Err(mut cause) => {
                 if let Some(first) = cause.first_mut() {
                     first.make_ascii_uppercase();
