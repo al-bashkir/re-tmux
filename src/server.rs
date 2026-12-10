@@ -204,11 +204,15 @@ pub unsafe fn server_create_socket(flags: client_flag, cause: *mut *mut u8) -> c
 
         // fail:
         if !cause.is_null() {
-            *cause = format_nul!(
-                "error creating {} ({})",
-                _s(SOCKET_PATH),
-                strerror(errno!())
-            );
+            // The path is bytes: they are kept, also when they are not valid UTF-8.
+            let reason = format!(" ({})", strerror(errno!()));
+            let text = [
+                b"error creating ".as_slice(),
+                CStr::from_ptr(SOCKET_PATH.cast()).to_bytes(),
+                reason.as_bytes(),
+            ]
+            .concat();
+            *cause = crate::xmalloc::xstrdup_bytes(&text).as_ptr();
         }
         -1
     }
@@ -356,7 +360,8 @@ pub unsafe fn server_start(
                 (*c).retval = 1;
                 (*c).flags |= client_flag::EXIT;
             } else {
-                c_eprintln!("{}", _s(cause));
+                let text = [cstr_bytes(cause).unwrap_or_default(), b"\n"].concat();
+                _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
                 libc::exit(1);
             }
         }

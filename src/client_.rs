@@ -201,7 +201,8 @@ pub unsafe fn client_exit_message() -> Vec<u8> {
         client_exitreason::CLIENT_EXIT_EXITED => "exited".into(),
         client_exitreason::CLIENT_EXIT_SERVER_EXITED => "server exited".into(),
         client_exitreason::CLIENT_EXIT_MESSAGE_PROVIDED => unsafe {
-            cstr_to_str(CLIENT_EXITMESSAGE).to_string().into()
+            // The message comes from the server: its bytes are kept.
+            cstr_bytes(CLIENT_EXITMESSAGE).unwrap_or_default().to_vec()
         },
         client_exitreason::CLIENT_EXIT_NONE => "unknown reason".into(),
     }
