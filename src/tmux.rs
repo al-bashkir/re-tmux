@@ -744,4 +744,38 @@ mod tests {
     fn clean_name_of_nothing_is_nothing() {
         assert_eq!(clean(b"", true), Some(String::new()));
     }
+
+    fn shell_ok(path: &[u8]) -> bool {
+        let mut path = path.to_vec();
+        path.push(b'\0');
+        // SAFETY: path is a NUL terminated string.
+        unsafe { checkshell_(path.as_ptr()) }
+    }
+
+    #[test]
+    fn checkshell_takes_an_absolute_path_of_an_executable_file() {
+        assert!(shell_ok(b"/bin/sh"));
+        // A relative path, an empty path, a file that is not executable, and a path that is not
+        // there.
+        assert!(!shell_ok(b"bin/sh"));
+        assert!(!shell_ok(b""));
+        assert!(!shell_ok(b"/etc/passwd"));
+        assert!(!shell_ok(b"/nonexistent/sh"));
+        // SAFETY: a null pointer is allowed.
+        assert!(!unsafe { checkshell_(null()) });
+    }
+
+    #[test]
+    fn checkshell_refuses_the_program_itself() {
+        let exe = std::env::current_exe().unwrap();
+        let path = std::os::unix::ffi::OsStrExt::as_bytes(exe.as_os_str()).to_vec();
+        assert!(!shell_ok(&path));
+    }
+
+    #[test]
+    fn checkshell_ends_at_the_first_nul() {
+        // The path is "/bin/sh" up to the NUL, so the bytes after it do not count.
+        assert!(shell_ok(b"/bin/sh\0/nonexistent"));
+        assert!(!shell_ok(b"/nonexistent\0/bin/sh"));
+    }
 }
