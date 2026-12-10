@@ -57,10 +57,6 @@ pub unsafe fn xcalloc1<'a, T>() -> &'a mut T {
     unsafe { ptr.as_mut() }
 }
 
-pub unsafe fn xrealloc(ptr: *mut c_void, size: usize) -> NonNull<c_void> {
-    unsafe { xrealloc_(ptr, size) }
-}
-
 pub unsafe fn xrealloc_<T>(ptr: *mut T, size: usize) -> NonNull<T> {
     unsafe { xreallocarray_old(ptr, 1, size) }
 }

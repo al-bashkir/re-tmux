@@ -425,45 +425,6 @@ pub fn paste_set_bytes(data: &[u8], name: Option<&[u8]>) -> Result<(), Vec<u8>> 
     Ok(())
 }
 
-/// Add a buffer and free the data, if there is no error (adapter for old callers). `cause` is
-/// null or gets the text for the user, which the caller frees. With an error the caller still
-/// owns the data.
-///
-/// # Safety
-/// `data` is malloc memory of `size` bytes, which nothing uses after this unless it gives an
-/// error; `cause` is null or valid for a write.
-pub unsafe fn paste_set(
-    data: *mut u8,
-    size: usize,
-    name: Option<&[u8]>,
-    cause: *mut *mut u8,
-) -> i32 {
-    // SAFETY: as the caller says.
-    unsafe {
-        if !cause.is_null() {
-            *cause = null_mut();
-        }
-
-        let slice = if size == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(data, size)
-        };
-        match paste_set_bytes(slice, name) {
-            Ok(()) => {
-                free_(data);
-                0
-            }
-            Err(text) => {
-                if !cause.is_null() {
-                    *cause = xstrdup_bytes(&text).as_ptr();
-                }
-                -1
-            }
-        }
-    }
-}
-
 /// Give a buffer new data.
 pub fn paste_replace_bytes(name: &str, data: &[u8]) {
     with_paste_mut(|store| {
