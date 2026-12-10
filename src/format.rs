@@ -1398,7 +1398,9 @@ pub fn format_cb_mouse_status_range(ft: &format_tree) -> format_table_type {
         style_range_type::STYLE_RANGE_PANE => "pane".into(),
         style_range_type::STYLE_RANGE_WINDOW => "window".into(),
         style_range_type::STYLE_RANGE_SESSION => "session".into(),
-        style_range_type::STYLE_RANGE_USER => format!("{}", _b(&sr.string)).into(),
+        style_range_type::STYLE_RANGE_USER => {
+            format_table_type::Bytes(until_nul(&sr.string).to_vec())
+        }
         style_range_type::STYLE_RANGE_CONTROL => "control".into(),
     }
 }
