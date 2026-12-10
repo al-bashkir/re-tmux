@@ -127,7 +127,8 @@ pub unsafe fn client_connect(base: *mut event_base, path: *const u8, flags: clie
                     close(fd);
 
                     if locked == 0 {
-                        lockfile = format_nul!("{}.lock", _s(path));
+                        let name = [CStr::from_ptr(path.cast()).to_bytes(), b".lock"].concat();
+                        lockfile = xstrdup_bytes(&name).as_ptr();
                         lockfd = client_get_lock(lockfile);
                         if lockfd < 0 {
                             log_debug!("didn't get lock ({})", lockfd);
