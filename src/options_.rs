@@ -1781,30 +1781,6 @@ impl options_entry {
     }
 }
 
-macro_rules! options_set_string {
-   ($oo:expr, $name:expr, $append:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::options_::options_set_string_($oo, $name, $append, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use options_set_string;
-
-/// Set a string option from formatted text (adapter for old callers; see `options::set_string`).
-///
-/// # Safety
-/// `oo` points to valid options.
-pub unsafe fn options_set_string_(
-    oo: *mut options,
-    name: &str,
-    append: bool,
-    args: std::fmt::Arguments,
-) -> *mut options_entry {
-    // SAFETY: as the caller says.
-    unsafe {
-        let o = (*oo).set_string(name, append, args.to_string().as_bytes());
-        o.map_or(null_mut(), NonNull::as_ptr)
-    }
-}
-
 /// Set a number option (adapter for old callers; see `options::set_number`).
 ///
 /// # Safety
@@ -2782,8 +2758,8 @@ mod tests {
             assert!(child.set_string("@user", false, b"ab\0cd").is_some());
             assert!(child.set_string("@user", true, b"ef").is_some());
             assert_eq!(child.string("@user"), b"abef");
-            let o = options_set_string!(oo, "@user", false, "{}", "new");
-            assert!(!o.is_null());
+            let o = child.set_string("@user", false, b"new");
+            assert!(o.is_some());
             assert_eq!(child.string("@user"), b"new");
 
             options_free(oo);

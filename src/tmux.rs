@@ -23,9 +23,7 @@ use crate::libc::{
     O_NONBLOCK, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat, mkdir,
     nl_langinfo, setlocale, stat, strchr, strerror, strncmp, strrchr, timespec,
 };
-use crate::options_::{
-    options, options_create, options_default, options_set_number, options_set_string,
-};
+use crate::options_::{options, options_create, options_default, options_set_number};
 use crate::*;
 
 pub static mut GLOBAL_OPTIONS: *mut options = null_mut();
@@ -65,8 +63,9 @@ pub fn usage(status: i32) -> ! {
 
 unsafe fn getshell() -> Cow<'static, CStr> {
     unsafe {
-        if let Ok(shell) = std::env::var("SHELL")
-            && let shell = CString::new(shell).unwrap()
+        // The bytes of SHELL are kept, also when they are not valid UTF-8.
+        if let Some(shell) = std::env::var_os("SHELL")
+            && let Ok(shell) = CString::new(shell.into_encoded_bytes())
             && checkshell(Some(&shell))
         {
             return Cow::Owned(shell);
@@ -634,25 +633,20 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         }
 
         // The default shell comes from SHELL or from the user's passwd entry if available.
-        options_set_string!(
-            GLOBAL_S_OPTIONS,
-            "default-shell",
-            false,
-            "{}",
-            getshell().to_string_lossy(),
-        );
+        _ = (*GLOBAL_S_OPTIONS).set_string("default-shell", false, getshell().to_bytes());
 
-        // Override keys to vi if VISUAL or EDITOR are set.
-        if let Ok(s) = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")) {
-            options_set_string!(GLOBAL_OPTIONS, "editor", false, "{s}");
+        // Override keys to vi if VISUAL or EDITOR are set. The bytes are kept, also when they are
+        // not valid UTF-8.
+        if let Some(s) = std::env::var_os("VISUAL").or_else(|| std::env::var_os("EDITOR")) {
+            let s = s.as_encoded_bytes();
+            _ = (*GLOBAL_OPTIONS).set_string("editor", false, s);
 
-            let s = if let Some(slash_end) = s.rfind('/') {
-                &s[slash_end + 1..]
-            } else {
-                &s
-            };
+            let s = s
+                .iter()
+                .rposition(|&b| b == b'/')
+                .map_or(s, |i| &s[i + 1..]);
 
-            let keys = if s.contains("vi") {
+            let keys = if s.windows(2).any(|w| w == b"vi") {
                 modekey::MODEKEY_VI
             } else {
                 modekey::MODEKEY_EMACS
