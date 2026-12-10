@@ -2170,15 +2170,6 @@ pub fn window_pane_zindex_id(wp: PaneId) -> (u32, bool) {
     .unwrap_or((0, false))
 }
 
-pub unsafe fn window_pane_zindex(wp: *mut window_pane, i: *mut u32) -> i32 {
-    // SAFETY: the caller gives a valid pane and a place for the number.
-    unsafe {
-        let (at, found) = window_pane_zindex_id(pane_id_of(wp));
-        *i = at;
-        if found { 0 } else { -1 }
-    }
-}
-
 /// The place of a pane in the list of the last panes of its window, the most recent first, and
 /// whether the pane is in the list.
 pub fn window_pane_last_index_id(wp: PaneId) -> (u32, bool) {
@@ -2324,15 +2315,6 @@ fn pane_is_floating_id(id: PaneId) -> bool {
                 .is_some_and(|lc| lc.flags & LAYOUT_CELL_FLOATING != 0)
         })
     }) == Some(true)
-}
-
-/// The flags of a pane for the `pane_flags` format (adapter for the old code that has pointers).
-///
-/// # Safety
-/// `wp` points to a live or closed pane.
-pub unsafe fn window_pane_printable_flags(wp: *mut window_pane) -> String {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_printable_flags_id(unsafe { pane_id_of(wp) })
 }
 
 pub fn window_pane_find_by_id_str(s: &str) -> *mut window_pane {
@@ -5237,51 +5219,6 @@ pub unsafe fn window_pane_mode_first_of(
         return null_mut();
     }
     wme
-}
-
-/// The number of modes of a pane.
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_mode_count(wp: *mut window_pane) -> u32 {
-    // SAFETY: the caller gives a valid pane.
-    let id = unsafe { pane_id_of(wp) };
-    with_state(|st| st.panes.with_any(id, |p| p.modes.len() as u32)).unwrap_or(0)
-}
-
-/// The name of the first mode of a pane, or none if it has no mode.
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_mode_name(wp: *mut window_pane) -> Option<&'static str> {
-    // SAFETY: the caller gives a valid pane. `mode` of an entry is a mode static, which is valid
-    // for the whole run.
-    unsafe {
-        let wme = window_pane_mode_first(wp);
-        if wme.is_null() {
-            return None;
-        }
-        Some((*wme).mode.name)
-    }
-}
-
-/// Add the format keys of the first mode of a pane to a format tree, if the mode has any.
-///
-/// # Safety
-/// `wp` is a live or closed pane, and `ft` is a valid format tree.
-pub unsafe fn window_pane_mode_formats(wp: *mut window_pane, ft: *mut format_tree) {
-    // SAFETY: the caller gives a valid pane and tree. The entry is the first of the modes of the
-    // pane, and its mode is a mode static.
-    unsafe {
-        let wme = window_pane_mode_first(wp);
-        let Some(wme) = NonNull::new(wme) else {
-            return;
-        };
-        let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
-        if let Some(formats) = mode.ops.formats {
-            formats(id, &mut *ft);
-        }
-    }
 }
 
 /// Tell the first mode of a pane that the styles of the pane changed, if the mode wants to know.

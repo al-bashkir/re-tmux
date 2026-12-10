@@ -138,51 +138,42 @@ pub(crate) fn process_cwd(fd: i32) -> Option<Vec<u8>> {
 /// The flags of a pane as text (`window_pane_printable_flags`), or none if the pane is not in the
 /// table.
 pub(crate) fn pane_printable_flags(wp: PaneId) -> Option<String> {
-    let wp = pane_ptr_any(wp);
-    // SAFETY: the pointer is the one of a pane in the table, and nothing here frees an object.
-    (!wp.is_null()).then(|| unsafe { window_pane_printable_flags(wp) })
+    with_state(|st| st.panes.with_any(wp, |_| ())).map(|()| window_pane_printable_flags_id(wp))
 }
 
 /// The number of modes of a pane, or none if the pane is not in the table.
 pub(crate) fn pane_mode_count(wp: PaneId) -> Option<u32> {
-    let wp = pane_ptr_any(wp);
-    // SAFETY: as `pane_printable_flags`.
-    (!wp.is_null()).then(|| unsafe { window_pane_mode_count(wp) })
+    with_state(|st| st.panes.with_any(wp, |p| p.modes.len() as u32))
+}
+
+/// The first mode of a pane (the one that shows) and its ID, or none if the pane has no mode, the
+/// mode is not live, or the pane is not in the table.
+fn pane_first_mode(wp: PaneId) -> Option<(&'static window_mode, ModeId)> {
+    let id = window_pane_mode_first_id(wp)?;
+    with_state(|st| st.modes.with(id, |entry| (entry.mode, entry.id)))
 }
 
 /// The name of the first mode of a pane, or none if the pane has no mode or is not in the table.
 pub(crate) fn pane_mode_name(wp: PaneId) -> Option<&'static str> {
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
-        return None;
-    }
-    // SAFETY: as `pane_printable_flags`.
-    unsafe { window_pane_mode_name(wp) }
+    pane_first_mode(wp).map(|(mode, _)| mode.name)
 }
 
 /// The place of a pane in the stack of the panes of its window, or none if the pane is not in the
 /// table or in no stack.
 pub(crate) fn pane_zindex(wp: PaneId) -> Option<u32> {
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
-        return None;
-    }
-    let mut idx = 0;
-    // SAFETY: as `pane_printable_flags`, and `idx` is a valid place for the result.
-    (unsafe { window_pane_zindex(wp, &raw mut idx) } == 0).then_some(idx)
+    let (idx, found) = window_pane_zindex_id(wp);
+    found.then_some(idx)
 }
 
 /// Add the keys of the first mode of a pane to a tree (`window_pane_mode_formats`). Nothing
-/// happens if the pane is not in the table.
+/// happens if the pane is not in the table or has no mode. The function of the mode runs outside
+/// any scope of the tables.
 pub(crate) fn pane_mode_formats(wp: PaneId, ft: &mut format_tree) {
-    let pane = pane_ptr_any(wp);
-    if pane.is_null() {
-        return;
+    if let Some((mode, id)) = pane_first_mode(wp)
+        && let Some(formats) = mode.ops.formats
+    {
+        formats(id, ft);
     }
-    // SAFETY: the pointer is the one of a pane in the table, and the tree is valid. The mode adds
-    // keys through the pointer of the tree, and the caller does not use the tree until the call
-    // returns.
-    unsafe { window_pane_mode_formats(pane, ft) };
 }
 
 /// The flags of a winlink as text (`window_printable_flags`), or none if the winlink is not in
