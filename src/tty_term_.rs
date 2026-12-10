@@ -741,7 +741,7 @@ pub unsafe fn tty_term_create(
             // Also add few features that VT100-like terminals should either
             // support or safely ignore.
             let s = tty_term_string(term, tty_code_code::TTYC_CLEAR);
-            if tty_term_flag(term, tty_code_code::TTYC_XT) != 0 || &s[0..2] == b"\x1b[" {
+            if tty_term_flag(term, tty_code_code::TTYC_XT) != 0 || s.starts_with(b"\x1b[") {
                 (*term).flags |= term_flags::TERM_VT100LIKE;
                 tty_parse_client_features(c, b"bpaste,focus,title", b",");
             }
