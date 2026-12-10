@@ -71,54 +71,6 @@ fn window_copy_entry(id: ModeId) -> Option<NonNull<window_mode_entry>> {
     with_state(|st| st.modes.get(id))
 }
 
-/// Start copy mode.
-fn window_copy_mode_init(
-    id: ModeId,
-    _item: Option<CmdqItemId>,
-    _fs: Option<cmd_find_state>,
-    args: Option<&args>,
-) -> Option<NonNull<screen>> {
-    let wme = window_copy_entry(id)?;
-    // SAFETY: the entry is in the table, and the pane that it shows is alive.
-    NonNull::new(unsafe { window_copy_init(wme, args) })
-}
-
-/// Start view mode.
-fn window_copy_view_mode_init(
-    id: ModeId,
-    _item: Option<CmdqItemId>,
-    _fs: Option<cmd_find_state>,
-    _args: Option<&args>,
-) -> Option<NonNull<screen>> {
-    let wme = window_copy_entry(id)?;
-    // SAFETY: the entry is in the table, and the pane that it shows is alive.
-    NonNull::new(unsafe { window_copy_view_init(wme) })
-}
-
-/// Free the data of copy mode or of view mode.
-fn window_copy_mode_free(id: ModeId) {
-    if let Some(wme) = window_copy_entry(id) {
-        // SAFETY: the entry is in the table, and it has left the list of the modes of its pane.
-        unsafe { window_copy_free(wme) };
-    }
-}
-
-/// The pane has a new size.
-fn window_copy_mode_resize(id: ModeId, sx: u32, sy: u32) {
-    if let Some(wme) = window_copy_entry(id) {
-        // SAFETY: the entry is in the table, and the pane that it shows is alive.
-        unsafe { window_copy_resize(wme, sx, sy) };
-    }
-}
-
-/// The styles of the pane changed.
-fn window_copy_mode_style_changed(id: ModeId) {
-    if let Some(wme) = window_copy_entry(id) {
-        // SAFETY: the entry is in the table, and the pane that it shows is alive.
-        unsafe { window_copy_style_changed(wme) };
-    }
-}
-
 /// The key table of the mode: the table of vi keys with the option mode-keys vi.
 fn window_copy_mode_key_table(id: ModeId) -> &'static CStr {
     let Some(wme) = window_copy_entry(id) else {
@@ -130,21 +82,6 @@ fn window_copy_mode_key_table(id: ModeId) -> &'static CStr {
     } else {
         c"copy-mode"
     }
-}
-
-/// Add the format keys of the mode to a format tree.
-fn window_copy_mode_formats(id: ModeId, ft: &mut format_tree) {
-    if let Some(wme) = window_copy_entry(id) {
-        // SAFETY: the entry is in the table, and the tree is valid while it is borrowed.
-        unsafe { window_copy_formats(wme.as_ptr(), &raw mut *ft) };
-    }
-}
-
-/// The screen with the lines of the mode (the backing screen).
-fn window_copy_mode_get_screen(id: ModeId) -> Option<NonNull<screen>> {
-    let wme = window_copy_entry(id)?;
-    // SAFETY: the entry is in the table, so its data is alive.
-    NonNull::new(unsafe { window_copy_get_screen(wme.as_ptr()) })
 }
 
 #[repr(i32)]
@@ -1303,8 +1240,15 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
     }
 }
 
-unsafe fn window_copy_init(wme: NonNull<window_mode_entry>, args: Option<&args>) -> *mut screen {
-    let wme = wme.as_ptr();
+/// Start copy mode.
+fn window_copy_mode_init(
+    id: ModeId,
+    _item: Option<CmdqItemId>,
+    _fs: Option<cmd_find_state>,
+    args: Option<&args>,
+) -> Option<NonNull<screen>> {
+    let wme = window_copy_entry(id)?.as_ptr();
+    // SAFETY: the entry is in the table, and the pane that it shows is alive.
     unsafe {
         let wp = (*wme).swp;
         let base = &raw mut (*wp).base;
@@ -1363,12 +1307,19 @@ unsafe fn window_copy_init(wme: NonNull<window_mode_entry>, args: Option<&args>)
         (*data).recentre_state = recentre_state::RECENTRE_MIDDLE;
         (*data).recentre_line = 0;
 
-        &raw mut (*data).screen
+        NonNull::new(&raw mut (*data).screen)
     }
 }
 
-unsafe fn window_copy_view_init(wme: NonNull<window_mode_entry>) -> *mut screen {
-    let wme = wme.as_ptr();
+/// Start view mode.
+fn window_copy_view_mode_init(
+    id: ModeId,
+    _item: Option<CmdqItemId>,
+    _fs: Option<cmd_find_state>,
+    _args: Option<&args>,
+) -> Option<NonNull<screen>> {
+    let wme = window_copy_entry(id)?.as_ptr();
+    // SAFETY: the entry is in the table, and the pane that it shows is alive.
     unsafe {
         let wp = (*wme).wp;
         // struct window_copy_mode_data *data;
@@ -1386,13 +1337,18 @@ unsafe fn window_copy_view_init(wme: NonNull<window_mode_entry>) -> *mut screen 
         (*data).my = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         (*data).showmark = 0;
 
-        &raw mut (*data).screen
+        NonNull::new(&raw mut (*data).screen)
     }
 }
 
-pub unsafe fn window_copy_free(wme: NonNull<window_mode_entry>) {
+/// Free the data of copy mode or of view mode.
+fn window_copy_mode_free(id: ModeId) {
+    let Some(wme) = window_copy_entry(id) else {
+        return;
+    };
+    let wme = wme.as_ptr();
+    // SAFETY: the entry is in the table, and it has left the list of the modes of its pane.
     unsafe {
-        let wme = wme.as_ptr();
         let ModeData::Copy(mut data) = std::mem::replace(&mut (*wme).mode_data, ModeData::None)
         else {
             return;
@@ -1773,22 +1729,9 @@ pub fn window_copy_scroll(wp: PaneId, c: ClientId, my: u32, scroll_exit: bool) {
     if let Some(w) = pane_window_id(wp) {
         window_set_active_pane_id(w, wp, false);
     }
-    // SAFETY: the entry is the first mode of the pane, which is alive.
-    unsafe { window_copy_scroll1(wme.as_ptr(), wp, sl_mpos, my, tty_oy, scroll_exit) };
-}
-
-/// # Safety
-/// `wme` is a valid entry of a copy mode or a view mode, and `wp` is its pane.
-unsafe fn window_copy_scroll1(
-    wme: *mut window_mode_entry,
-    wp: PaneId,
-    sl_mpos: i32,
-    my: u32,
-    tty_oy: u32,
-    scroll_exit: bool,
-) {
-    // SAFETY: the caller gives a valid entry. No call below removes the mode, except
-    // `window_pane_reset_mode_id`, after which the function returns.
+    let wme = wme.as_ptr();
+    // SAFETY: the entry is the first mode of the pane, which is alive. No call below removes the
+    // mode, except `window_pane_reset_mode_id`, after which the function returns.
     unsafe {
         let data = window_copy_data(wme);
         let gd = &*screen_grid((*data).backing);
@@ -2041,15 +1984,21 @@ pub unsafe fn window_copy_search_match_cb(ft: *mut format_tree) -> format_table_
     }
 }
 
-pub unsafe fn window_copy_get_screen(wme: *mut window_mode_entry) -> *mut screen {
-    unsafe {
-        let data = window_copy_data(wme);
-
-        (*data).backing
-    }
+/// The screen with the lines of the mode (the backing screen).
+fn window_copy_mode_get_screen(id: ModeId) -> Option<NonNull<screen>> {
+    let wme = window_copy_entry(id)?.as_ptr();
+    // SAFETY: the entry is in the table, so its data is alive.
+    NonNull::new(unsafe { (*window_copy_data(wme)).backing })
 }
 
-pub unsafe fn window_copy_formats(wme: *mut window_mode_entry, ft: *mut format_tree) {
+/// Add the format keys of the mode to a format tree.
+fn window_copy_mode_formats(id: ModeId, tree: &mut format_tree) {
+    let Some(wme) = window_copy_entry(id) else {
+        return;
+    };
+    let wme = wme.as_ptr();
+    let ft: *mut format_tree = &raw mut *tree;
+    // SAFETY: the entry is in the table, and the tree is valid while it is borrowed.
     unsafe {
         let data = window_copy_data(wme);
         let hsize = screen_hsize((*data).backing);
@@ -2156,9 +2105,14 @@ pub unsafe fn window_copy_size_changed(wme: *mut window_mode_entry) {
     }
 }
 
-pub unsafe fn window_copy_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32) {
+/// The pane has a new size.
+fn window_copy_mode_resize(id: ModeId, sx: u32, sy: u32) {
+    let Some(wme) = window_copy_entry(id) else {
+        return;
+    };
+    let wme = wme.as_ptr();
+    // SAFETY: the entry is in the table, and the pane that it shows is alive.
     unsafe {
-        let wme = wme.as_ptr();
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
         let gd: *mut grid = screen_grid((*data).backing);
@@ -6949,9 +6903,14 @@ pub unsafe fn window_copy_redraw_screen(wme: *mut window_mode_entry) {
     }
 }
 
-unsafe fn window_copy_style_changed(wme: NonNull<window_mode_entry>) {
+/// The styles of the pane changed.
+fn window_copy_mode_style_changed(id: ModeId) {
+    let Some(wme) = window_copy_entry(id) else {
+        return;
+    };
+    let wme = wme.as_ptr();
+    // SAFETY: the entry is in the table, and the pane that it shows is alive.
     unsafe {
-        let wme = wme.as_ptr();
         let data = window_copy_data(wme);
 
         if (*data).screen.sel.is_some() {
