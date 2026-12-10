@@ -3539,10 +3539,7 @@ fn format_find(
         found?
     };
     if modifiers.intersects(format_modifiers::FORMAT_BASENAME) {
-        // The name is made from the text with U+FFFD for bytes that are not UTF-8.
-        found = basename(&String::from_utf8_lossy(&found))
-            .as_bytes()
-            .to_vec();
+        found = crate::libc::basename_bytes(&found).to_vec();
     }
     if modifiers.intersects(format_modifiers::FORMAT_DIRNAME) {
         found = dirname_bytes(&found);

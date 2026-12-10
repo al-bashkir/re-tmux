@@ -803,14 +803,9 @@ pub(crate) fn basename_bytes(path: &[u8]) -> &[u8] {
     &path[start..]
 }
 
-/// `basename_bytes` of a string. The part is cut at an ASCII slash, so it is valid UTF-8.
-pub(crate) fn basename(path: &str) -> &str {
-    std::str::from_utf8(basename_bytes(path.as_bytes())).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod basename_tests {
-    use super::{basename, basename_bytes};
+    use super::basename_bytes;
 
     #[test]
     fn bytes_that_are_not_utf8_stay() {
@@ -819,31 +814,31 @@ mod basename_tests {
 
     #[test]
     fn last_part_of_a_path() {
-        assert_eq!(basename("/usr/bin/vim"), "vim");
-        assert_eq!(basename("vim"), "vim");
-        assert_eq!(basename("a/b"), "b");
-        assert_eq!(basename("/usr"), "usr");
+        assert_eq!(basename_bytes(b"/usr/bin/vim"), b"vim");
+        assert_eq!(basename_bytes(b"vim"), b"vim");
+        assert_eq!(basename_bytes(b"a/b"), b"b");
+        assert_eq!(basename_bytes(b"/usr"), b"usr");
     }
 
     #[test]
     fn slashes_at_the_end_do_not_count() {
-        assert_eq!(basename("/usr/bin/"), "bin");
-        assert_eq!(basename("a//b//"), "b");
+        assert_eq!(basename_bytes(b"/usr/bin/"), b"bin");
+        assert_eq!(basename_bytes(b"a//b//"), b"b");
     }
 
     #[test]
     fn only_slashes_and_nothing() {
-        assert_eq!(basename("/"), "/");
-        assert_eq!(basename("//"), "/");
-        assert_eq!(basename(""), ".");
+        assert_eq!(basename_bytes(b"/"), b"/");
+        assert_eq!(basename_bytes(b"//"), b"/");
+        assert_eq!(basename_bytes(b""), b".");
     }
 
     #[test]
     fn dot_and_dot_dot_are_names() {
-        assert_eq!(basename("/usr/bin/."), ".");
-        assert_eq!(basename("/usr/.."), "..");
-        assert_eq!(basename(".."), "..");
-        assert_eq!(basename("."), ".");
+        assert_eq!(basename_bytes(b"/usr/bin/."), b".");
+        assert_eq!(basename_bytes(b"/usr/.."), b"..");
+        assert_eq!(basename_bytes(b".."), b"..");
+        assert_eq!(basename_bytes(b"."), b".");
     }
 }
 
