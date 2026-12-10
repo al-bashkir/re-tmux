@@ -846,6 +846,11 @@ pub struct ServerState {
     /// The sixel images of all screens. Use `with_images` and `with_images_mut`.
     #[cfg(feature = "sixel")]
     images: RefCell<ImageStore>,
+    /// The terminal descriptions of the clients (see `tty_term_.rs`). A description stays in the
+    /// table until `tty_term_free` removes it.
+    pub terms: Table<TermId, crate::tty_term>,
+    /// The ID of the next terminal description. It is 64-bit, so it does not wrap in practice.
+    pub next_term: Cell<u64>,
 }
 
 impl ServerState {
@@ -895,6 +900,8 @@ impl ServerState {
             hyperlinks: RefCell::new(HyperlinkStore::new()),
             #[cfg(feature = "sixel")]
             images: RefCell::new(ImageStore::new()),
+            terms: Table::new(),
+            next_term: Cell::new(0),
         }
     }
 
@@ -978,6 +985,42 @@ pub fn with_images<R>(f: impl FnOnce(&ImageStore) -> R) -> R {
 #[cfg(feature = "sixel")]
 pub fn with_images_mut<R>(f: impl FnOnce(&mut ImageStore) -> R) -> R {
     with_state(|st| f(&mut st.images.borrow_mut()))
+}
+
+/// Internal ID of a terminal description, from a counter that never repeats (never shown to a
+/// user). The order of the IDs is the order of creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TermId(pub u64);
+
+/// Give the terminal description its ID and add it to the table. The pointer that old code uses is
+/// the one given back: it stays valid until `remove_term` returns the `Box`.
+pub fn insert_term(mut term: Box<crate::tty_term>) -> NonNull<crate::tty_term> {
+    with_state(|st| {
+        let id = TermId(st.next_term.get());
+        st.next_term.set(id.0 + 1);
+        term.id = id;
+        st.terms.insert(id, term, 0)
+    })
+}
+
+/// Take the terminal description out of the table, to drop it.
+pub fn remove_term(id: TermId) -> Option<Box<crate::tty_term>> {
+    with_state(|st| st.terms.remove(id))
+}
+
+/// The terminal descriptions, the newest first (the order of `show-messages -T`). The list is made
+/// first, so a caller can walk it while code runs that removes a description.
+pub fn all_terms_newest_first() -> Vec<NonNull<crate::tty_term>> {
+    with_state(|st| {
+        let mut terms = Vec::new();
+        let mut after = None;
+        while let Some((id, p)) = st.terms.next_live(after) {
+            terms.push(p);
+            after = Some(id);
+        }
+        terms.reverse();
+        terms
+    })
 }
 
 /// The argument of a libevent callback that gets an object ID, not an object pointer: the

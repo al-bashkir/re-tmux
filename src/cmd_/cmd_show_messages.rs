@@ -13,7 +13,6 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use crate::compat::queue::list_foreach;
 use crate::*;
 
 const SHOW_MESSAGES_TEMPLATE: &[u8] = b"#{t/p:message_time}: #{message_text}";
@@ -40,12 +39,11 @@ fn cmd_show_messages_terminal_lines(args: &args, item: CmdqItemId) -> Vec<String
 
     let mut lines = Vec::new();
     let mut n = 0u32;
-    // SAFETY: the list of terminals and the terminals, the clients of their ttys and the client `tc`
-    // are valid for this walk: it calls no code that frees one of them, and it prints nothing.
-    // `tty_term_describe` gives a C string that is valid until its next call, and it is copied
-    // at once.
+    // SAFETY: the terminals, the clients of their ttys and the client `tc` are valid for this walk:
+    // it calls no code that frees one of them, and it prints nothing. `tty_term_describe` gives a
+    // C string that is valid until its next call, and it is copied at once.
     unsafe {
-        for term in list_foreach::<_, discr_entry>(&raw mut TTY_TERMS).map(NonNull::as_ptr) {
+        for term in all_terms_newest_first().into_iter().map(NonNull::as_ptr) {
             if args.has(b't') && !tc.is_null() && term != (*tc).tty.term {
                 continue;
             }

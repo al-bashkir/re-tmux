@@ -2100,6 +2100,8 @@ bitflags::bitflags! {
 /// Terminal definition.
 #[repr(C)]
 struct tty_term {
+    /// Set by `insert_term`, when the table takes the terminal.
+    id: TermId,
     name: *mut u8,
     tty: *mut tty,
     applied_features: i32,
@@ -2109,14 +2111,6 @@ struct tty_term {
     codes: Vec<TtyCode>,
     expand_context: ExpandContext,
     flags: term_flags,
-
-    entry: list_entry<tty_term>,
-}
-type tty_terms = list_head<tty_term>;
-impl ListEntry<tty_term, discr_entry> for tty_term {
-    unsafe fn field(this: *mut Self) -> *mut list_entry<tty_term> {
-        unsafe { &raw mut (*this).entry }
-    }
 }
 
 bitflags::bitflags! {

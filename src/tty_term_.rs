@@ -20,8 +20,6 @@ use crate::libc::{fnmatch, memset, strchr, strcmp, strcspn, strncmp};
 use crate::options_::*;
 use crate::*;
 
-pub static mut TTY_TERMS: tty_terms = list_head_initializer();
-
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum tty_code_type {
@@ -45,6 +43,7 @@ impl tty_term {
     /// A terminal that has no capability.
     pub fn blank() -> Self {
         Self {
+            id: TermId(0),
             name: null_mut(),
             tty: null_mut(),
             applied_features: 0,
@@ -52,7 +51,6 @@ impl tty_term {
             codes: vec![TtyCode::None; TTY_TERM_CODES.len()],
             expand_context: ExpandContext::new(),
             flags: term_flags::empty(),
-            entry: list_entry::default(),
         }
     }
 }
@@ -640,10 +638,9 @@ pub unsafe fn tty_term_create(
     unsafe {
         let c = (*tty).client;
         log_debug!("adding term {}", _s(name));
-        let term = Box::into_raw(Box::new(tty_term::blank()));
+        let term = insert_term(Box::new(tty_term::blank())).as_ptr();
         (*term).tty = tty;
         (*term).name = xstrdup(name).as_ptr();
-        list_insert_head(&raw mut TTY_TERMS, term);
         'error: {
             // Fill in codes.
             for i in 0..ncaps as usize {
@@ -781,9 +778,8 @@ pub unsafe fn tty_term_free(term: *mut tty_term) {
     unsafe {
         log_debug!("removing term {}", _s((*term).name));
 
-        list_remove(term);
         free_((*term).name);
-        drop(Box::from_raw(term));
+        drop(remove_term((*term).id));
     }
 }
 
@@ -1254,6 +1250,23 @@ mod tests {
             assert!(!tty_term_has_name(term, "cup"));
             assert!(!tty_term_has_name(term, "nosuchcode"));
         }
+    }
+
+    #[test]
+    fn terms_are_listed_newest_first() {
+        use crate::{all_terms_newest_first, insert_term, remove_term};
+        let a = insert_term(Box::new(tty_term::blank()));
+        let b = insert_term(Box::new(tty_term::blank()));
+        let c = insert_term(Box::new(tty_term::blank()));
+        assert_eq!(all_terms_newest_first(), [c, b, a]);
+        // SAFETY: `b` is in the table, so its pointer is valid.
+        let id = unsafe { b.as_ref().id };
+        assert!(remove_term(id).is_some());
+        assert_eq!(all_terms_newest_first(), [c, a]);
+        // A term that comes later is newer than all of them, also after a remove.
+        let d = insert_term(Box::new(tty_term::blank()));
+        assert_eq!(all_terms_newest_first(), [d, c, a]);
+        assert!(remove_term(id).is_none());
     }
 
     #[test]
