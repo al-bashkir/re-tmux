@@ -1,19 +1,17 @@
-#![allow(dead_code)]
 use core::ffi::{c_int, c_uchar, c_void};
 use std::ptr::NonNull;
 use std::{mem::MaybeUninit, ptr::null_mut};
 
 use libc::{
-    CMSG_DATA, CMSG_FIRSTHDR, CMSG_NXTHDR, CMSG_SPACE, EAGAIN, EBADMSG, EINTR, EINVAL, ERANGE,
-    SCM_RIGHTS, SOL_SOCKET, calloc, close, cmsghdr, free, getdtablesize, iovec, memcpy, memmove,
-    memset, msghdr, pid_t,
+    CMSG_DATA, CMSG_FIRSTHDR, CMSG_NXTHDR, CMSG_SPACE, EAGAIN, EINTR, ERANGE, SCM_RIGHTS,
+    SOL_SOCKET, calloc, close, cmsghdr, free, getdtablesize, iovec, memcpy, memmove, memset,
+    msghdr, pid_t,
 };
 
 use super::getdtablecount::getdtablecount;
 use super::imsg_buffer::{
-    ibuf_add, ibuf_add_buf, ibuf_close, ibuf_data, ibuf_dynamic, ibuf_fd_avail, ibuf_fd_set,
-    ibuf_free, ibuf_get, ibuf_get_ibuf, ibuf_open, ibuf_rewind, ibuf_size, msgbuf_clear,
-    msgbuf_init, msgbuf_write,
+    ibuf_add, ibuf_close, ibuf_data, ibuf_dynamic, ibuf_fd_avail, ibuf_fd_set, ibuf_free,
+    ibuf_open, ibuf_size, msgbuf_clear, msgbuf_init, msgbuf_write,
 };
 use super::queue::{
     Entry, tailq_entry, tailq_first, tailq_head, tailq_init, tailq_insert_tail, tailq_remove,
@@ -266,53 +264,8 @@ pub unsafe fn imsg_get(imsgbuf: *mut imsgbuf, imsg: *mut imsg) -> isize {
     }
 }
 
-pub unsafe fn imsg_get_ibuf(imsg: *mut imsg, ibuf: *mut ibuf) -> c_int {
-    unsafe {
-        if (*imsg).buf.is_null() {
-            errno!() = EBADMSG;
-            return -1;
-        }
-        ibuf_get_ibuf((*imsg).buf, ibuf_size((*imsg).buf), ibuf)
-    }
-}
-
-pub unsafe fn imsg_get_data(imsg: *mut imsg, data: *mut c_void, len: usize) -> i32 {
-    unsafe {
-        if len == 0 {
-            errno!() = EINVAL;
-            return -1;
-        }
-        if (*imsg).buf.is_null() || ibuf_size((*imsg).buf) != len {
-            errno!() = EBADMSG;
-            return -1;
-        }
-        ibuf_get((*imsg).buf, data, len)
-    }
-}
-
 pub unsafe fn imsg_get_fd(imsg: *mut imsg) -> i32 {
     unsafe { std::ptr::replace(&raw mut (*imsg).fd, -1) }
-}
-
-pub unsafe fn imsg_get_id(imsg: *const imsg) -> u32 {
-    unsafe { (*imsg).hdr.peerid }
-}
-
-pub unsafe fn imsg_get_len(imsg: *const imsg) -> usize {
-    unsafe {
-        if (*imsg).buf.is_null() {
-            return 0;
-        }
-        ibuf_size((*imsg).buf)
-    }
-}
-
-pub unsafe fn imsg_get_pid(imsg: *const imsg) -> pid_t {
-    unsafe { (*imsg).hdr.pid as pid_t }
-}
-
-pub unsafe fn imsg_get_type(imsg: *const imsg) -> u32 {
-    unsafe { (*imsg).hdr.type_ }
 }
 
 pub unsafe fn imsg_compose(
@@ -337,128 +290,6 @@ pub unsafe fn imsg_compose(
         ibuf_fd_set(wbuf, fd);
         imsg_close(imsgbuf, wbuf);
 
-        1
-    }
-}
-
-pub unsafe fn imsg_composev(
-    imsgbuf: *mut imsgbuf,
-    type_: u32,
-    id: u32,
-    pid: pid_t,
-    fd: c_int,
-    iov: *const iovec,
-    iovcnt: c_int,
-) -> c_int {
-    unsafe {
-        let mut datalen: usize = 0;
-
-        for i in 0..iovcnt {
-            datalen += (*iov.add(i as usize)).iov_len;
-        }
-
-        let wbuf = imsg_create(imsgbuf, type_, id, pid, datalen);
-        if wbuf.is_null() {
-            return -1;
-        }
-
-        for i in 0..iovcnt {
-            if imsg_add(
-                wbuf,
-                (*iov.add(i as usize)).iov_base,
-                (*iov.add(i as usize)).iov_len,
-            ) == -1
-            {
-                return -1;
-            }
-        }
-
-        ibuf_fd_set(wbuf, fd);
-        imsg_close(imsgbuf, wbuf);
-
-        1
-    }
-}
-
-pub unsafe fn imsg_compose_ibuf(
-    imsgbuf: *mut imsgbuf,
-    type_: u32,
-    id: u32,
-    pid: pid_t,
-    buf: *mut ibuf,
-) -> i32 {
-    unsafe {
-        let mut hdrbuf: *mut ibuf = null_mut();
-
-        'fail: {
-            if ibuf_size(buf) + IMSG_HEADER_SIZE > MAX_IMSGSIZE {
-                errno!() = ERANGE;
-                break 'fail;
-            }
-
-            let mut hdr: imsg_hdr = imsg_hdr {
-                type_,
-                len: (ibuf_size(buf) + IMSG_HEADER_SIZE) as u32,
-                peerid: id,
-                pid: if pid != 0 {
-                    pid as u32
-                } else {
-                    (*imsgbuf).pid as u32
-                },
-            };
-
-            hdrbuf = ibuf_open(IMSG_HEADER_SIZE);
-            if hdrbuf.is_null() {
-                break 'fail;
-            }
-            if imsg_add(hdrbuf, &raw mut hdr as *mut c_void, size_of::<imsg_hdr>()) == -1 {
-                break 'fail;
-            }
-
-            ibuf_close(&raw mut (*imsgbuf).w, hdrbuf);
-            ibuf_close(&raw mut (*imsgbuf).w, buf);
-            return 1;
-        }
-
-        let save_errno = errno!();
-        ibuf_free(buf);
-        ibuf_free(hdrbuf);
-        errno!() = save_errno;
-        -1
-    }
-}
-
-pub unsafe fn imsg_forward(imsgbuf: *mut imsgbuf, msg: *mut imsg) -> c_int {
-    unsafe {
-        let mut len = 0;
-
-        if (*msg).fd != -1 {
-            close((*msg).fd);
-            (*msg).fd = -1;
-        }
-
-        if !(*msg).buf.is_null() {
-            ibuf_rewind((*msg).buf);
-            len = ibuf_size((*msg).buf);
-        }
-
-        let wbuf = imsg_create(
-            imsgbuf,
-            (*msg).hdr.type_,
-            (*msg).hdr.peerid,
-            (*msg).hdr.pid as pid_t,
-            len,
-        );
-        if wbuf.is_null() {
-            return -1;
-        }
-
-        if !(*msg).buf.is_null() && ibuf_add_buf(wbuf, (*msg).buf) == -1 {
-            ibuf_free(wbuf);
-            return -1;
-        }
-
-        imsg_close(imsgbuf, wbuf);
         1
     }
 }
@@ -673,7 +504,7 @@ mod tests {
             let m = m.as_mut_ptr();
             assert_eq!(imsg_get(ibuf, m), 20);
             assert_eq!((*m).hdr.len, 20);
-            assert_eq!(imsg_get_len(m), 4);
+            assert_eq!((*m).hdr.len as usize - IMSG_HEADER_SIZE, 4);
             let fd = imsg_get_fd(m);
             assert_ne!(fd, -1);
             close(fd);
