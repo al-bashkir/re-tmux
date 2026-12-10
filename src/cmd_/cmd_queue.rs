@@ -270,15 +270,6 @@ unsafe fn client_key(c: *const client) -> Option<ClientId> {
 // The readers by pointer (adapters for the commands that hold an item pointer). Each one needs an
 // item that is in the table.
 
-/// The command of an item, or null for a callback.
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_get_cmd(item: *mut cmdq_item) -> *mut cmd {
-    // SAFETY: as the caller says.
-    unsafe { (*item).cmd() }
-}
-
 /// The client of an item, or null if it has none (or its entry is gone).
 ///
 /// # Safety
@@ -329,6 +320,15 @@ pub unsafe fn cmdq_get_flags(item: *const cmdq_item) -> cmdq_state_flags {
 
 // The readers by ID. They give copies, so the caller holds no borrow of the item. An item that is
 // gone has no client, no target, no event and no flags (C reads the freed item).
+
+/// Run `f` on the command of an item. It gives `None`, and `f` does not run, for a callback item
+/// and for an item that is gone. The item can go while `f` runs: `f` has a reference of the list
+/// of the command, and no table scope is open.
+pub fn cmdq_with_cmd<R>(item: CmdqItemId, f: impl FnOnce(&cmd) -> R) -> Option<R> {
+    let (list, index) = with_item(item, |item| (item.cmdlist.clone(), item.index))?;
+    let list = list?;
+    list.cmds.get(index).map(f)
+}
 
 /// The client of an item. The client can have no entry any more: use it by ID.
 pub fn cmdq_get_client_id(item: CmdqItemId) -> Option<ClientId> {

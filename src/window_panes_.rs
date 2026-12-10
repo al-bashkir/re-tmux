@@ -11,9 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No `forbid(unsafe_code)` yet: `window_panes_init` has one `unsafe` block, which reads the command
-// of the item that starts the mode (the queue keeps the field private and has no safe reader).
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::options_::*;
 use crate::*;
@@ -1182,14 +1180,6 @@ fn window_panes_init(
 
     let item = item?;
     let args = args?;
-    let item_ptr = cmdq_item_ptr(item);
-    if item_ptr.is_null() {
-        return None;
-    }
-    // SAFETY: the item is the one that runs the command (the queue is at it while it starts the
-    // mode), so it is in the table and its command stays while this runs.
-    let self_ = unsafe { cmdq_get_cmd(item_ptr).as_ref() }?;
-
     let source = cmdq_get_source_id(item);
     let target = cmdq_get_target_id(item);
     let session = target.s?;
@@ -1215,14 +1205,16 @@ fn window_panes_init(
     } else {
         (session, target.w?)
     };
-    let state = args_command_state::new(
-        self_,
-        item,
-        0,
-        Some(b"select-pane -t \"%%%\""),
-        false,
-        false,
-    );
+    let state = cmdq_with_cmd(item, |self_| {
+        args_command_state::new(
+            self_,
+            item,
+            0,
+            Some(b"select-pane -t \"%%%\""),
+            false,
+            false,
+        )
+    })?;
 
     // The screen is needed before the zoom, which resizes the pane and so the mode.
     let mut s = Box::new(screen_new(sx, sy, 0));
