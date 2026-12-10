@@ -836,8 +836,6 @@ pub unsafe fn tty_term_read_list(
     cause: *mut *mut u8,
 ) -> i32 {
     unsafe {
-        let mut tmp = [0u8; 11];
-
         let fail = |error: SetupError| {
             let name = CStr::from_ptr(name.cast()).to_bytes();
             *cause = xstrdup_bytes(&setupterm_cause(error, name)).as_ptr();
@@ -869,35 +867,34 @@ pub unsafe fn tty_term_read_list(
         *caps = null_mut();
 
         for ent in &TTY_TERM_CODES {
-            let mut v;
-            let s = match ent.type_ {
+            // The value has its bytes as they are (a string can have 8-bit bytes, as the 0x9b
+            // of xterm-8bit), and it ends at its first NUL, as a C string does.
+            let value: Vec<u8> = match ent.type_ {
                 tty_code_type::None => continue,
                 tty_code_type::String => {
                     let Some(s) = terminfo.strings.get(&*cstr_to_str(ent.name.as_ptr())) else {
                         continue;
                     };
-                    v = s.to_vec();
-                    v.push(b'\0');
-                    v.as_ptr()
+                    until_nul(s).to_vec()
                 }
                 tty_code_type::Number => {
                     let Some(n) = terminfo.numbers.get(&*cstr_to_str(ent.name.as_ptr())) else {
                         continue;
                     };
-                    _ = xsnprintf_!(&raw mut tmp as *mut u8, tmp.len(), "{}", n);
-                    &raw mut tmp as *const u8
+                    n.to_string().into_bytes()
                 }
                 tty_code_type::Flag => {
                     if !terminfo.booleans.contains(&*cstr_to_str(ent.name.as_ptr())) {
                         continue;
                     }
-                    c!("1")
+                    b"1".to_vec()
                 }
             };
             *caps = xreallocarray((*caps).cast(), (*ncaps) as usize + 1, size_of::<*mut u8>())
                 .as_ptr()
                 .cast();
-            *(*caps).add(*ncaps as usize) = format_nul!("{}={}", _s(ent.name.as_ptr()), _s(s));
+            let cap = CStr::from_ptr(ent.name.as_ptr().cast()).to_bytes();
+            *(*caps).add(*ncaps as usize) = xstrdup_bytes(&[cap, b"=", &value].concat()).as_ptr();
             (*ncaps) += 1;
         }
 
