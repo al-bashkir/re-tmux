@@ -77,7 +77,7 @@ fn cmd_paste_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if let Some(name) = &name
         && !input_off
     {
-        let data = paste_data_by_name(name.as_bytes()).unwrap_or_default();
+        let data = paste_data_by_name(name).unwrap_or_default();
         let sepstr = args
             .flag_values(b's')
             .last()

@@ -359,12 +359,7 @@ pub unsafe fn get_timer() -> u64 {
 /// Clean a name or title: None if it is not valid UTF-8, otherwise the non-printable characters
 /// are escaped (so no C0 characters get through). A name from a program (`untrusted`) has every
 /// `#(` changed to `_(`: it runs a command; `#[` is a style and is useful. An empty name is a name.
-pub unsafe fn clean_name(name: *const u8, untrusted: bool) -> Option<String> {
-    // SAFETY: as the caller says: `name` is a NUL terminated string.
-    clean_name_bytes(unsafe { CStr::from_ptr(name.cast()) }.to_bytes(), untrusted)
-}
-
-/// `clean_name` for the bytes of a name (the name ends at the first NUL).
+/// The name ends at its first NUL.
 pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
     let name = until_nul(name);
     if !utf8_isvalid(name) {
@@ -703,10 +698,7 @@ mod tests {
     use super::*;
 
     fn clean(name: &[u8], untrusted: bool) -> Option<String> {
-        let mut name = name.to_vec();
-        name.push(b'\0');
-        // SAFETY: name is a NUL terminated string.
-        unsafe { clean_name(name.as_ptr(), untrusted) }
+        clean_name_bytes(name, untrusted)
     }
 
     // : and . are allowed in every name; # is kept unless it starts #( in an untrusted name.

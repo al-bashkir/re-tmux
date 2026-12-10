@@ -6800,14 +6800,11 @@ pub fn window_copy_append_selection(id: ModeId) {
     // The buffer may be replaced by paste_set_bytes below, so the name is a copy. The text of
     // the newest automatic buffer goes before the selection.
     let bufname = paste_top_name();
-    if let Some(old) = bufname
-        .as_deref()
-        .and_then(|name| paste_data_by_name(name.as_bytes()))
-    {
+    if let Some(old) = bufname.as_deref().and_then(paste_data_by_name) {
         buf.splice(0..0, old);
     }
     // An error leaves the buffers as they are.
-    let _ = paste_set_bytes(&buf, bufname.as_deref().map(str::as_bytes));
+    let _ = paste_set_bytes(&buf, bufname.as_deref());
 }
 
 /// The text of a charset cell: the string that the terminal draws for the character (none if the

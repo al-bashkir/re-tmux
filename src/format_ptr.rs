@@ -1113,7 +1113,7 @@ impl FormatTree {
     /// Add the defaults of the paste buffer of a name (`format_defaults_paste_buffer`): the tree
     /// has no buffer if there is none of that name. The tree finds the buffer by its order, so
     /// the tree has no buffer if the buffer is freed before the tree is.
-    pub fn defaults_paste_buffer(&mut self, name: &str) {
+    pub fn defaults_paste_buffer(&mut self, name: &[u8]) {
         self.tree_mut().pb = with_paste(|store| store.get(name).map(|pb| pb.order));
     }
 

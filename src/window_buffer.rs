@@ -78,7 +78,7 @@ pub struct BufferMode {
 
     /// The names of the buffers at the last build, in the order of the tree. The data of an item
     /// of the tree is its place in this list.
-    names: Vec<String>,
+    names: Vec<Vec<u8>>,
 }
 
 /// Run a function on the data of a buffer mode. It gets no call if the mode is gone. The scope of
@@ -94,12 +94,12 @@ fn with_data<R>(mode: ModeId, f: impl FnOnce(&mut BufferMode) -> R) -> Option<R>
 }
 
 /// The name of the buffer of an item (none if the item is not in the last build).
-fn item_name(mode: ModeId, item: ItemData) -> Option<String> {
+fn item_name(mode: ModeId, item: ItemData) -> Option<Vec<u8>> {
     with_data(mode, |data| data.names.get(item.number() as usize).cloned()).flatten()
 }
 
 /// Is there a buffer with this name?
-fn buffer_exists(name: &str) -> bool {
+fn buffer_exists(name: &[u8]) -> bool {
     with_paste(|store| store.get(name).is_some())
 }
 
@@ -127,7 +127,7 @@ impl ModeTreeOps for BufferTree {
         Some(
             with_paste(|store| {
                 store.get(&name).map(|pb| {
-                    mode_tree_find(name.as_bytes(), text, icase)
+                    mode_tree_find(&name, text, icase)
                         || (!text.is_empty() && mode_tree_find(&pb.data, text, icase))
                 })
             })
@@ -210,7 +210,7 @@ fn window_buffer_build(mode: ModeId, crit: &sort_criteria, filter: Option<&[u8]>
             None,
             ItemData::new(i as u64),
             u64::from(order),
-            name.as_bytes(),
+            name,
             Some(&text),
             None,
         );
@@ -379,7 +379,7 @@ fn window_buffer_do_paste(mode: ModeId, client: Option<ClientId>, item: ItemData
     let Some(command) = with_data(mode, |data| data.command.clone()) else {
         return;
     };
-    mode_tree_run_command_bytes(client, None, &command, Some(name.as_bytes()));
+    mode_tree_run_command_bytes(client, None, &command, Some(&name));
 }
 
 /// While an editor is open, say so in the middle of the screen of the pane.
@@ -392,7 +392,7 @@ fn window_buffer_draw_waiting(mode: ModeId) {
 
 /// The editor of the buffer `name` (its order is `order`) has ended. `text` is the new text, or
 /// none if the editor failed.
-fn window_buffer_edit_done(mode: ModeId, name: &str, order: u32, text: Option<Vec<u8>>) {
+fn window_buffer_edit_done(mode: ModeId, name: &[u8], order: u32, text: Option<Vec<u8>>) {
     // The mode does not wait for this editor any more.
     let pane = with_data(mode, |data| {
         data.editor = None;

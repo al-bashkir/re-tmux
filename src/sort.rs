@@ -407,7 +407,7 @@ impl client_snap {
 
 /// The values of a paste buffer that its key reads.
 struct buffer_snap {
-    name: String,
+    name: Vec<u8>,
     order: u32,
     size: usize,
 }
@@ -415,7 +415,7 @@ struct buffer_snap {
 impl buffer_snap {
     fn key(&self) -> buffer_key<'_> {
         buffer_key {
-            name: self.name.as_bytes(),
+            name: &self.name,
             order: self.order,
             size: self.size,
         }
@@ -527,7 +527,7 @@ fn would_swap(order: sort_order, a: &winlink_key<'_>, b: &winlink_key<'_>) -> bo
 }
 
 /// The names of the buffers, sorted.
-pub fn sort_get_buffer_names(sort_crit: &sort_criteria) -> Vec<String> {
+pub fn sort_get_buffer_names(sort_crit: &sort_criteria) -> Vec<Vec<u8>> {
     let l = with_paste(|store| {
         let mut l = Vec::new();
         let mut after = None;

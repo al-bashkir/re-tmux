@@ -63,7 +63,7 @@ fn cmd_save_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             top
         }
     };
-    let data = paste_data_by_name(name.as_bytes()).unwrap_or_default();
+    let data = paste_data_by_name(&name).unwrap_or_default();
 
     let path = if std::ptr::eq(self_.entry, &CMD_SHOW_BUFFER_ENTRY) {
         let Some(c) = c else {

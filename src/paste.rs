@@ -24,7 +24,9 @@ use crate::*;
 pub struct paste_buffer {
     pub data: Vec<u8>,
 
-    pub name: String,
+    /// The name, as bytes (a name that the user gave is text, an automatic name has the bytes of
+    /// its prefix).
+    pub name: Vec<u8>,
     pub created: time_t,
     pub automatic: bool,
     pub order: u32,
@@ -55,10 +57,10 @@ impl paste_buffer {
 /// A buffer is boxed, so a raw pointer that old code holds does not move when the maps change.
 /// Nothing calls other code while the store is borrowed (see `with_paste` and `with_paste_mut`).
 pub struct PasteStore {
-    /// The buffers by name, in `strcmp` order (the order of `str`).
-    by_name: BTreeMap<String, Box<paste_buffer>>,
+    /// The buffers by name, in `strcmp` order (the order of bytes).
+    by_name: BTreeMap<Vec<u8>, Box<paste_buffer>>,
     /// The names of the buffers, the newest first: C sorts them by order, highest first.
-    by_order: BTreeMap<Reverse<u32>, String>,
+    by_order: BTreeMap<Reverse<u32>, Vec<u8>>,
     /// The number that the name of the next automatic buffer gets.
     next_index: u32,
     next_order: u32,
@@ -76,11 +78,11 @@ impl PasteStore {
         }
     }
 
-    pub fn get(&self, name: &str) -> Option<&paste_buffer> {
+    pub fn get(&self, name: &[u8]) -> Option<&paste_buffer> {
         self.by_name.get(name).map(|pb| &**pb)
     }
 
-    fn get_mut(&mut self, name: &str) -> Option<&mut paste_buffer> {
+    fn get_mut(&mut self, name: &[u8]) -> Option<&mut paste_buffer> {
         self.by_name.get_mut(name).map(|pb| &mut **pb)
     }
 
@@ -139,7 +141,7 @@ impl PasteStore {
     }
 
     /// Take a buffer out of both maps.
-    fn remove(&mut self, name: &str) -> Option<Box<paste_buffer>> {
+    fn remove(&mut self, name: &[u8]) -> Option<Box<paste_buffer>> {
         let pb = self.by_name.remove(name)?;
         self.by_order.remove(&Reverse(pb.order));
         if pb.automatic {
@@ -149,7 +151,7 @@ impl PasteStore {
     }
 
     /// Give the buffer `old` the name `new`. It is no longer automatic.
-    fn rename(&mut self, old: &str, new: String) {
+    fn rename(&mut self, old: &[u8], new: Vec<u8>) {
         let Some(mut pb) = self.by_name.remove(old) else {
             return;
         };
@@ -163,10 +165,10 @@ impl PasteStore {
     }
 
     /// The name of the next automatic buffer: the prefix and a number that no buffer has.
-    fn next_automatic_name(&mut self, prefix: &[u8]) -> String {
+    fn next_automatic_name(&mut self, prefix: &[u8]) -> Vec<u8> {
         loop {
             let tmp = self.next_index;
-            let name = format!("{}{}", _b(prefix), tmp);
+            let name = format!("{}{}", _b(prefix), tmp).into_bytes();
             self.next_index = tmp.wrapping_add(1);
             if self.get(&name).is_none() {
                 return name;
@@ -179,9 +181,9 @@ fn buffer_ptr(pb: Option<&paste_buffer>) -> *mut paste_buffer {
     pb.map_or(null_mut(), |pb| std::ptr::from_ref(pb).cast_mut())
 }
 
-fn paste_fire_event(name: &str, pbname: &str) {
+fn paste_fire_event(name: &str, pbname: &[u8]) {
     let mut ep = event_payload_create();
-    event_payload_set_string(&mut ep, "paste_buffer", pbname.as_bytes());
+    event_payload_set_string(&mut ep, "paste_buffer", pbname);
     events_fire(name, ep);
 }
 
@@ -219,7 +221,7 @@ pub fn paste_is_empty() -> bool {
 ///
 /// # Safety
 /// `name` is null or valid for a write.
-pub unsafe fn paste_get_top(name: *mut Option<String>) -> *mut paste_buffer {
+pub unsafe fn paste_get_top(name: *mut Option<Vec<u8>>) -> *mut paste_buffer {
     with_paste(|store| {
         let pb = store.top();
         if let Some(pb) = pb
@@ -233,23 +235,18 @@ pub unsafe fn paste_get_top(name: *mut Option<String>) -> *mut paste_buffer {
 }
 
 /// The name of the newest automatic buffer.
-pub fn paste_top_name() -> Option<String> {
+pub fn paste_top_name() -> Option<Vec<u8>> {
     with_paste(|store| store.top().map(|pb| pb.name.clone()))
 }
 
-/// The name of the buffer that has exactly these bytes as its name. An empty name is no buffer,
-/// and a name that is not valid UTF-8 is no buffer (the names of the store are text).
-pub fn paste_find_name(name: &[u8]) -> Option<String> {
-    let name = std::str::from_utf8(name)
-        .ok()
-        .filter(|name| !name.is_empty())?;
+/// The name of the buffer that has exactly these bytes as its name. An empty name is no buffer.
+pub fn paste_find_name(name: &[u8]) -> Option<Vec<u8>> {
     with_paste(|store| store.get(name).map(|pb| pb.name.clone()))
 }
 
 /// A copy of the data of the buffer with this name. An empty name is no buffer.
 pub fn paste_data_by_name(name: &[u8]) -> Option<Vec<u8>> {
-    let name = paste_find_name(name)?;
-    with_paste(|store| store.get(&name).map(|pb| pb.data.clone()))
+    with_paste(|store| store.get(name).map(|pb| pb.data.clone()))
 }
 
 /// Ask the terminal of a client to set its selection to `data`.
@@ -264,7 +261,7 @@ pub fn paste_set_selection(c: ClientId, data: &[u8]) {
 }
 
 /// Delete the buffer of a name. The event comes first, so a handler still sees the buffer.
-pub fn paste_free_name(name: &str) {
+pub fn paste_free_name(name: &[u8]) {
     paste_fire_event("paste-buffer-deleted", name);
 
     with_paste_mut(|store| store.remove(name));
@@ -339,11 +336,12 @@ pub unsafe fn paste_add(prefix: *const u8, data: *mut u8, size: usize) {
     }
 }
 
-/// Clean a buffer name as other names are; None if it is not valid.
-fn paste_clean_name(name: &[u8]) -> Option<String> {
-    let name = std::ffi::CString::new(name).ok()?;
-    // SAFETY: name is a NUL terminated string that lives until the end of the call.
-    unsafe { clean_name(name.as_ptr().cast(), false) }
+/// Clean a buffer name as other names are; None if it is not valid (also a name with a NUL byte).
+fn paste_clean_name(name: &[u8]) -> Option<Vec<u8>> {
+    if name.contains(&0) {
+        return None;
+    }
+    clean_name_bytes(name, false).map(String::into_bytes)
 }
 
 /// The cause for a name that `paste_clean_name` refuses, with its bytes as
@@ -354,7 +352,7 @@ fn paste_invalid_name(name: &[u8]) -> Vec<u8> {
 
 /// Give a buffer a new name, which replaces a buffer that has it. The buffer is no longer
 /// automatic. The error is the text for the user.
-pub fn paste_rename_bytes(oldname: Option<&str>, newname: Option<&[u8]>) -> Result<(), Vec<u8>> {
+pub fn paste_rename_bytes(oldname: Option<&[u8]>, newname: Option<&[u8]>) -> Result<(), Vec<u8>> {
     let Some(oldname) = oldname.filter(|name| !name.is_empty()) else {
         return Err(b"no buffer".to_vec());
     };
@@ -367,7 +365,7 @@ pub fn paste_rename_bytes(oldname: Option<&str>, newname: Option<&[u8]>) -> Resu
     };
 
     if with_paste(|store| store.get(oldname).is_none()) {
-        return Err(format!("no buffer {oldname}").into_bytes());
+        return Err([b"no buffer ", oldname].concat());
     }
 
     // The same buffer: nothing changes, and there is no event.
@@ -426,7 +424,7 @@ pub fn paste_set_bytes(data: &[u8], name: Option<&[u8]>) -> Result<(), Vec<u8>> 
 }
 
 /// Give a buffer new data.
-pub fn paste_replace_bytes(name: &str, data: &[u8]) {
+pub fn paste_replace_bytes(name: &[u8], data: &[u8]) {
     with_paste_mut(|store| {
         if let Some(pb) = store.get_mut(name) {
             pb.data = data.to_vec();
@@ -453,7 +451,7 @@ mod tests {
     fn buffer(name: &str, order: u32, automatic: bool) -> Box<paste_buffer> {
         Box::new(paste_buffer {
             data: Vec::new(),
-            name: name.to_string(),
+            name: name.as_bytes().to_vec(),
             created: 0,
             automatic,
             order,
@@ -469,11 +467,16 @@ mod tests {
         store
     }
 
+    /// The name of a buffer as text (the names of these tests are text).
+    fn text(name: &[u8]) -> String {
+        String::from_utf8(name.to_vec()).unwrap()
+    }
+
     fn newest_first(store: &PasteStore) -> Vec<String> {
         let mut names = Vec::new();
         let mut after = None;
         while let Some(pb) = store.walk(after) {
-            names.push(pb.name.clone());
+            names.push(text(&pb.name));
             after = Some(pb.order);
         }
         names
@@ -492,7 +495,7 @@ mod tests {
         let mut names = Vec::new();
         let mut after = None;
         while let Some(pb) = store.walk_back(after) {
-            names.push(pb.name.clone());
+            names.push(text(&pb.name));
             after = Some(pb.order);
         }
         assert_eq!(names, ["b", "a", "c", "A"]);
@@ -501,11 +504,11 @@ mod tests {
     #[test]
     fn top_is_the_newest_automatic_buffer() {
         let mut store = store();
-        assert_eq!(store.top().unwrap().name, "A");
-        store.remove("A");
-        store.remove("c");
-        assert_eq!(store.top().unwrap().name, "b");
-        store.remove("b");
+        assert_eq!(text(&store.top().unwrap().name), "A");
+        store.remove(b"A");
+        store.remove(b"c");
+        assert_eq!(text(&store.top().unwrap().name), "b");
+        store.remove(b"b");
         // A buffer that is not automatic is never the top.
         assert!(store.top().is_none());
         assert!(!store.is_empty());
@@ -514,36 +517,36 @@ mod tests {
     #[test]
     fn names_are_found_in_strcmp_order_of_bytes() {
         let store = store();
-        let names: Vec<_> = store.by_name.keys().cloned().collect();
+        let names: Vec<_> = store.by_name.keys().map(|name| text(name)).collect();
         assert_eq!(names, ["A", "a", "b", "c"]);
-        assert_eq!(store.get("c").unwrap().order, 2);
-        assert!(store.get("C").is_none());
+        assert_eq!(store.get(b"c").unwrap().order, 2);
+        assert!(store.get(b"C").is_none());
     }
 
     #[test]
     fn the_number_of_automatic_buffers_follows_insert_remove_and_rename() {
         let mut store = store();
         assert_eq!(store.num_automatic, 3);
-        store.remove("a");
+        store.remove(b"a");
         assert_eq!(store.num_automatic, 3);
-        store.remove("b");
+        store.remove(b"b");
         assert_eq!(store.num_automatic, 2);
-        store.rename("c", "d".to_string());
+        store.rename(b"c", b"d".to_vec());
         assert_eq!(store.num_automatic, 1);
-        let renamed = store.get("d").unwrap();
+        let renamed = store.get(b"d").unwrap();
         assert_eq!((renamed.automatic, renamed.order), (false, 2));
-        assert!(store.get("c").is_none());
+        assert!(store.get(b"c").is_none());
         // The list by order has the new name for the same place.
         assert_eq!(newest_first(&store), ["A", "d"]);
         // A buffer that is not automatic does not count again.
-        store.rename("d", "e".to_string());
+        store.rename(b"d", b"e".to_vec());
         assert_eq!(store.num_automatic, 1);
     }
 
     #[test]
     fn rename_of_an_unknown_name_changes_nothing() {
         let mut store = store();
-        store.rename("zz", "y".to_string());
+        store.rename(b"zz", b"y".to_vec());
         assert_eq!(newest_first(&store), ["A", "c", "a", "b"]);
         assert_eq!(store.num_automatic, 3);
     }
@@ -553,11 +556,11 @@ mod tests {
         let mut store = PasteStore::new();
         store.insert(buffer("buffer0", 0, false));
         store.insert(buffer("buffer2", 1, false));
-        assert_eq!(store.next_automatic_name(b"buffer"), "buffer1");
-        assert_eq!(store.next_automatic_name(b"buffer"), "buffer3");
+        assert_eq!(store.next_automatic_name(b"buffer"), b"buffer1");
+        assert_eq!(store.next_automatic_name(b"buffer"), b"buffer3");
         // The prefix is any bytes, up to the first NUL.
-        assert_eq!(store.next_automatic_name(b"x\0y"), "x4");
-        assert_eq!(store.next_automatic_name(b"\xff"), "%s-invalid-utf85");
+        assert_eq!(store.next_automatic_name(b"x\0y"), b"x4");
+        assert_eq!(store.next_automatic_name(b"\xff"), b"%s-invalid-utf85");
     }
 
     #[test]
@@ -567,18 +570,18 @@ mod tests {
         assert_eq!(store.take_order(), u32::MAX);
         assert_eq!(store.take_order(), 0);
         store.next_index = u32::MAX;
-        assert_eq!(store.next_automatic_name(b"b"), "b4294967295");
-        assert_eq!(store.next_automatic_name(b"b"), "b0");
+        assert_eq!(store.next_automatic_name(b"b"), b"b4294967295");
+        assert_eq!(store.next_automatic_name(b"b"), b"b0");
     }
 
     #[test]
     fn an_entry_does_not_move_when_others_change() {
         let mut store = store();
-        let before = std::ptr::from_ref(store.get("b").unwrap());
+        let before = std::ptr::from_ref(store.get(b"b").unwrap());
         for i in 10..300 {
             store.insert(buffer(&format!("n{i}"), i, false));
         }
-        assert_eq!(std::ptr::from_ref(store.get("b").unwrap()), before);
+        assert_eq!(std::ptr::from_ref(store.get(b"b").unwrap()), before);
     }
 
     // The tests below use the store of the thread, which no other test shares.
@@ -595,7 +598,7 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        let present = with_paste(|store| store.get(&pbname).is_some());
+        let present = with_paste(|store| store.get(pbname.as_bytes()).is_some());
         LOG.with_borrow_mut(|log| log.push(format!("{name} {pbname} {present}")));
     }
 
@@ -614,7 +617,7 @@ mod tests {
     }
 
     fn data(name: &str) -> Vec<u8> {
-        with_paste(|store| store.get(name).unwrap().data.clone())
+        with_paste(|store| store.get(name.as_bytes()).unwrap().data.clone())
     }
 
     #[test]
@@ -644,7 +647,7 @@ mod tests {
         paste_add_limit(b"buffer", b"y", 50);
         assert_eq!(list(), ["buffer1", "buffer0"]);
         assert_eq!(
-            with_paste(|store| store.top().unwrap().name.clone()),
+            with_paste(|store| text(&store.top().unwrap().name)),
             "buffer1"
         );
         assert_eq!(with_paste(|store| store.num_automatic), 2);
@@ -703,7 +706,7 @@ mod tests {
         paste_add_limit(b"buffer", b"x", 50);
         paste_add_limit(b"buffer", b"y", 50);
         events();
-        assert_eq!(paste_rename_bytes(Some("buffer0"), Some(b"kept")), Ok(()));
+        assert_eq!(paste_rename_bytes(Some(b"buffer0"), Some(b"kept")), Ok(()));
         assert_eq!(list(), ["buffer1", "kept"]);
         assert_eq!(with_paste(|store| store.num_automatic), 1);
         assert_eq!(
@@ -714,7 +717,7 @@ mod tests {
             ]
         );
         // Onto a name that exists: that buffer is deleted first.
-        assert_eq!(paste_rename_bytes(Some("buffer1"), Some(b"kept")), Ok(()));
+        assert_eq!(paste_rename_bytes(Some(b"buffer1"), Some(b"kept")), Ok(()));
         assert_eq!(list(), ["kept"]);
         assert_eq!(data("kept"), b"y");
         assert_eq!(
@@ -726,23 +729,24 @@ mod tests {
             ]
         );
         // The same name: no change and no event.
-        assert_eq!(paste_rename_bytes(Some("kept"), Some(b"kept")), Ok(()));
+        assert_eq!(paste_rename_bytes(Some(b"kept"), Some(b"kept")), Ok(()));
         assert!(events().is_empty());
     }
 
     #[test]
     fn rename_errors() {
         paste_set_bytes(b"x", Some(b"a")).unwrap();
-        let err = |old, new| paste_rename_bytes(old, new).unwrap_err();
+        let err =
+            |old: Option<&[u8]>, new: Option<&[u8]>| paste_rename_bytes(old, new).unwrap_err();
         assert_eq!(err(None, Some(b"b")), b"no buffer");
-        assert_eq!(err(Some(""), Some(b"b")), b"no buffer");
-        assert_eq!(err(Some("a"), None), b"new name is empty");
-        assert_eq!(err(Some("a"), Some(b"")), b"new name is empty");
+        assert_eq!(err(Some(b""), Some(b"b")), b"no buffer");
+        assert_eq!(err(Some(b"a"), None), b"new name is empty");
+        assert_eq!(err(Some(b"a"), Some(b"")), b"new name is empty");
         assert_eq!(
-            err(Some("a"), Some(b"b\xff")),
+            err(Some(b"a"), Some(b"b\xff")),
             b"invalid buffer name: b\xff"
         );
-        assert_eq!(err(Some("zz"), Some(b"b")), b"no buffer zz");
+        assert_eq!(err(Some(b"zz"), Some(b"b")), b"no buffer zz");
         // The order of the checks: the old name is checked before the new one is cleaned.
         assert_eq!(err(None, None), b"no buffer");
         assert_eq!(list(), ["a"]);
@@ -753,7 +757,7 @@ mod tests {
         watch();
         paste_set_bytes(b"old", Some(b"a")).unwrap();
         events();
-        paste_replace_bytes("a", b"new data");
+        paste_replace_bytes(b"a", b"new data");
         assert_eq!(data("a"), b"new data");
         assert_eq!(events(), ["paste-buffer-changed a true"]);
     }
@@ -763,7 +767,7 @@ mod tests {
         watch();
         paste_set_bytes(b"x", Some(b"a")).unwrap();
         events();
-        paste_free_name("a");
+        paste_free_name(b"a");
         assert!(list().is_empty());
         assert_eq!(events(), ["paste-buffer-deleted a true"]);
     }
