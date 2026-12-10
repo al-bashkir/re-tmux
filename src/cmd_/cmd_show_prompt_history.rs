@@ -46,7 +46,7 @@ fn cmd_show_prompt_history_print(item: CmdqItemId, type_: prompt_type) {
     cmdq_print_id!(item, "History for {}:\n", prompt_type_string(type_));
     for h in 0..prompt_history_size(type_) {
         if let Some(v) = prompt_history_get(type_, h) {
-            cmdq_print_id!(item, "{}: {}", h + 1, String::from_utf8_lossy(&v));
+            cmdq_print_bytes_id(item, &[format!("{}: ", h + 1).as_bytes(), &v].concat());
         }
     }
     cmdq_print_id!(item, "");
