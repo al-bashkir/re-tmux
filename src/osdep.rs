@@ -97,18 +97,25 @@ pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
     })
 }
 
+/// Make the event base. libevent reads the environment when it makes the base, so the variable
+/// that turns off epoll is set for that call only.
+///
+/// # Safety
+///
+/// No other thread reads or changes the environment while this function runs.
 #[cfg(target_os = "linux")]
 pub unsafe fn osdep_event_init() -> *mut event_base {
-    unsafe {
-        // On Linux, epoll doesn't work on /dev/null (yes, really).
-        std::env::set_var("EVENT_NOEPOLL", "1");
+    // On Linux, epoll doesn't work on /dev/null (yes, really).
+    // SAFETY: the caller gives that no other thread uses the environment.
+    unsafe { std::env::set_var("EVENT_NOEPOLL", "1") };
 
-        let base = event_init();
+    // SAFETY: event_init has no argument. It reads the environment on this thread.
+    let base = unsafe { event_init() };
 
-        std::env::remove_var("EVENT_NOEPOLL");
+    // SAFETY: the caller gives that no other thread uses the environment.
+    unsafe { std::env::remove_var("EVENT_NOEPOLL") };
 
-        base
-    }
+    base
 }
 
 // osdep darwin
