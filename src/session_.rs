@@ -438,13 +438,7 @@ fn session_in_order(s: SessionId, sort_crit: &sort_criteria, forward: bool) -> O
         return None;
     }
 
-    // SAFETY: the live sessions are valid, and the function only reads them.
-    let l = unsafe { sort_get_sessions(sort_crit) };
-    let ids: Vec<SessionId> = l
-        .iter()
-        // SAFETY: the sessions of the list are live.
-        .map(|&s| unsafe { session_id_of(s) })
-        .collect();
+    let ids = sort_get_session_ids(sort_crit);
     let Some(i) = ids.iter().position(|&s2| s2 == s) else {
         let name = with_state(|st| st.sessions.with_any(s, |s| s.name.clone())).unwrap_or_default();
         fatalx_!("session {} not found in sorted list", name);

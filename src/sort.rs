@@ -567,17 +567,6 @@ pub fn sort_get_session_ids(sort_crit: &sort_criteria) -> Vec<SessionId> {
     })
 }
 
-/// The sessions, sorted (adapter for the commands and the modes that use session pointers).
-///
-/// # Safety
-/// The sessions are valid until one is destroyed.
-pub unsafe fn sort_get_sessions(sort_crit: &sort_criteria) -> Vec<*mut session> {
-    sort_get_session_ids(sort_crit)
-        .into_iter()
-        .map(session_ptr)
-        .collect()
-}
-
 /// The IDs of the panes of a window, sorted.
 pub fn sort_get_pane_ids_window(w: WindowId, sort_crit: &sort_criteria) -> Vec<PaneId> {
     let l = window_pane_ids_of(w, PaneList::Panes)
