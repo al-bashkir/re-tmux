@@ -90,7 +90,10 @@ fn cmd_save_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             return;
         };
         if call.error != 0 {
-            cmdq_error_id!(item, "{}: {}", strerror_text(call.error), _b(call.path));
+            cmdq_error_bytes_id(
+                item,
+                &[strerror_text(call.error).as_bytes(), b": ", call.path].concat(),
+            );
         }
         cmdq_continue_id(item);
     });
