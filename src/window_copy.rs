@@ -107,17 +107,65 @@ pub struct window_copy_cmd_state<'a> {
     args: &'a args,
     /// The arguments of the copy mode command, parsed with the arguments of its table entry.
     wargs: &'a args,
-    m: *mut mouse_event,
+    /// The mouse event of the key, if the command comes from the mouse.
+    m: Option<&'a mouse_event>,
 
-    c: *mut client,
-    s: *mut session,
-    wl: *mut winlink,
+    c: Option<ClientId>,
+    s: Option<SessionId>,
+    wl: Option<WinlinkId>,
 }
 
 impl window_copy_cmd_state<'_> {
     /// Argument `idx` of the copy mode command as a C string, null if there is none.
     fn arg_ptr(&self, idx: u32) -> *const u8 {
         self.wargs.string(idx).map_or(null(), |s| s.as_ptr().cast())
+    }
+
+    /// The client of the command, null if there is none (adapter for the functions that take a
+    /// pointer).
+    fn c_ptr(&self) -> *mut client {
+        self.c.map_or(null_mut(), client_ptr_any)
+    }
+
+    /// The session of the command, null if there is none (adapter for the functions that take a
+    /// pointer).
+    fn s_ptr(&self) -> *mut session {
+        self.s.map_or(null_mut(), session_ptr_any)
+    }
+
+    /// The winlink of the command, null if there is none (adapter for the functions that take a
+    /// pointer).
+    fn wl_ptr(&self) -> *mut winlink {
+        self.wl.map_or(null_mut(), winlink_ptr)
+    }
+
+    /// The mouse event of the command, null if there is none (adapter for the functions that take
+    /// a pointer: they only read the event).
+    fn m_ptr(&self) -> *mut mouse_event {
+        self.m
+            .map_or(null_mut(), |m| std::ptr::from_ref(m).cast_mut())
+    }
+
+    /// Is the mouse of the client of the command dragging?
+    fn dragging(&self) -> bool {
+        let c = self.c_ptr();
+        // SAFETY: the client of a running command is alive.
+        !c.is_null() && unsafe { (*c).tty.mouse_drag_flag } != 0
+    }
+
+    /// The options of the session of the command (the options of every session where the command
+    /// has none).
+    fn session_options(&self) -> *mut options {
+        let s = self.s_ptr();
+        // SAFETY: the session of a running command is alive, and the global options are read in
+        // the thread of the server.
+        unsafe {
+            if s.is_null() {
+                GLOBAL_S_OPTIONS
+            } else {
+                (*s).options_ptr()
+            }
+        }
     }
 }
 
@@ -2087,9 +2135,8 @@ fn window_copy_expand_search_string(cs: &mut window_copy_cmd_state) -> bool {
 fn window_copy_cmd_append_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
-        let s = cs.s;
 
-        if !s.is_null() {
+        if cs.s.is_some() {
             window_copy_append_selection(wme);
         }
         window_copy_clear_selection(wme);
@@ -2102,9 +2149,8 @@ fn window_copy_cmd_append_selection_and_cancel(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme = cs.wme;
-        let s = cs.s;
 
-        if !s.is_null() {
+        if cs.s.is_some() {
             window_copy_append_selection(wme);
         }
         window_copy_clear_selection(wme);
@@ -2122,12 +2168,10 @@ fn window_copy_cmd_back_to_indentation(cs: &mut window_copy_cmd_state) -> window
 fn window_copy_cmd_begin_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = cs.wme.cast();
-        let c: *mut client = cs.c;
-        let m = cs.m;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
 
-        if !m.is_null() {
-            window_copy_start_drag(c, m);
+        if cs.m.is_some() {
+            window_copy_start_drag(cs.c_ptr(), cs.m_ptr());
             return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
         }
 
@@ -2180,7 +2224,7 @@ fn window_copy_cmd_clear_selection(cs: &mut window_copy_cmd_state) -> window_cop
 unsafe fn window_copy_expand(cs: &window_copy_cmd_state, arg: *const u8) -> *mut u8 {
     // SAFETY: `cs` is the live state of the running command and `arg` is a C string.
     unsafe {
-        let (c, s, wl, wp) = (cs.c, cs.s, cs.wl, (*cs.wme).wp);
+        let (c, s, wl, wp) = (cs.c_ptr(), cs.s_ptr(), cs.wl_ptr(), (*cs.wme).wp);
         format_single_cstr(null_mut(), arg, c, s, wl, wp)
     }
 }
@@ -2203,7 +2247,7 @@ unsafe fn window_copy_prefix_command(
             if count == 2 {
                 prefix = window_copy_expand(cs, arg1);
             }
-            if !cs.s.is_null() && count > 0 && *arg0 != b'\0' {
+            if cs.s.is_some() && count > 0 && *arg0 != b'\0' {
                 command = window_copy_expand(cs, arg0);
             }
         } else if count == 1 {
@@ -2220,7 +2264,7 @@ pub unsafe fn window_copy_do_copy_end_of_line(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme = cs.wme;
-        let s = cs.s;
+        let s = cs.s_ptr();
         let mut np = (*wme).prefix;
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let set_paste = !cs.wargs.has(b'P');
@@ -2290,7 +2334,7 @@ pub unsafe fn window_copy_do_copy_line(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
-        let s = cs.s;
+        let s = cs.s_ptr();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let mut np = (*wme).prefix;
         // ocx, ocy, ooy;
@@ -2359,7 +2403,7 @@ fn window_copy_cmd_copy_selection_no_clear(
 ) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
-        let s: *mut session = cs.s;
+        let s: *mut session = cs.s_ptr();
         let mut prefix = null_mut();
         let arg0 = cs.arg_ptr(0);
         let set_paste = !cs.wargs.has(b'P');
@@ -2513,12 +2557,12 @@ fn window_copy_cmd_scroll_middle(cs: &mut window_copy_cmd_state) -> window_copy_
 fn window_copy_cmd_scroll_to_mouse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wp = (*cs.wme).wp;
-        let c = cs.c;
-        let m = cs.m;
+        let c = cs.c_ptr();
         let scroll_exit = cs.wargs.has(b'e');
 
-        // Without a client there is no slider position to follow (C crashes).
-        if !c.is_null() {
+        // Without a client there is no slider position to follow, and without a mouse event there
+        // is no position of the mouse (C crashes in both cases).
+        if let (false, Some(m)) = (c.is_null(), cs.m) {
             let (mut tty_ox, mut tty_oy, mut tty_sx, mut tty_sy) = (0, 0, 0, 0);
             tty_window_offset(
                 &raw mut (*c).tty,
@@ -2527,7 +2571,7 @@ fn window_copy_cmd_scroll_to_mouse(cs: &mut window_copy_cmd_state) -> window_cop
                 &mut tty_sx,
                 &mut tty_sy,
             );
-            window_copy_scroll(wp, (*c).tty.mouse_slider_mpos, (*m).y, tty_oy, scroll_exit);
+            window_copy_scroll(wp, (*c).tty.mouse_slider_mpos, m.y, tty_oy, scroll_exit);
         }
         window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
@@ -3068,7 +3112,7 @@ fn window_copy_cmd_next_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
-        let separators = options_get_string_((*cs.s).options_ptr(), "word-separators");
+        let separators = options_get_string_(cs.session_options(), "word-separators");
         let separators = CStr::from_ptr(separators.cast()).to_bytes();
 
         while np != 0 {
@@ -3084,7 +3128,7 @@ fn window_copy_cmd_next_word_end(cs: &mut window_copy_cmd_state) -> window_copy_
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
-        let separators = options_get_string_((*cs.s).options_ptr(), "word-separators");
+        let separators = options_get_string_(cs.session_options(), "word-separators");
         let separators = CStr::from_ptr(separators.cast()).to_bytes();
 
         while np != 0 {
@@ -3112,7 +3156,7 @@ fn window_copy_cmd_other_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
 fn window_copy_cmd_selection_mode(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
-        let so: *mut options = (*cs.s).options_ptr();
+        let so: *mut options = cs.session_options();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         let s = cs.arg_ptr(0);
 
@@ -3270,7 +3314,7 @@ fn window_copy_cmd_previous_word(cs: &mut window_copy_cmd_state) -> window_copy_
         let wme: *mut window_mode_entry = cs.wme;
         let mut np = (*wme).prefix;
 
-        let separators = options_get_string_((*cs.s).options_ptr(), "word-separators");
+        let separators = options_get_string_(cs.session_options(), "word-separators");
         let separators = CStr::from_ptr(separators.cast()).to_bytes();
 
         while np != 0 {
@@ -3370,7 +3414,7 @@ fn window_copy_cmd_scroll_down(cs: &mut window_copy_cmd_state) -> window_copy_cm
         }
 
         // With a selection but no active drag, only scroll the view.
-        let dragging = !cs.c.is_null() && (*cs.c).tty.mouse_drag_flag != 0;
+        let dragging = cs.dragging();
         if (*data).screen.sel.is_some() && !dragging {
             (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
             (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -3400,7 +3444,7 @@ fn window_copy_cmd_scroll_down_and_cancel(
         let mut np = (*wme).prefix;
 
         // With a selection but no active drag, only scroll the view.
-        let dragging = !cs.c.is_null() && (*cs.c).tty.mouse_drag_flag != 0;
+        let dragging = cs.dragging();
         if (*data).screen.sel.is_some() && !dragging {
             (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
             (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -3434,7 +3478,7 @@ fn window_copy_cmd_scroll_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
         }
 
         // With a selection but no active drag, only scroll the view.
-        let dragging = !cs.c.is_null() && (*cs.c).tty.mouse_drag_flag != 0;
+        let dragging = cs.dragging();
         if (*data).screen.sel.is_some() && !dragging {
             (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
             (*data).lineflag = line_sel::LINE_SEL_NONE;
@@ -3526,7 +3570,7 @@ fn window_copy_cmd_select_line(cs: &mut window_copy_cmd_state) -> window_copy_cm
 fn window_copy_cmd_select_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
-        let session_options: *mut options = (*cs.s).options_ptr();
+        let session_options: *mut options = cs.session_options();
         let data: *mut window_copy_mode_data = (*wme).data.cast();
         // u_int px, py, nextx, nexty;
 
@@ -3619,7 +3663,7 @@ fn window_copy_cmd_top_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_a
 fn window_copy_cmd_copy_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
-        let s: *mut session = cs.s;
+        let s: *mut session = cs.s_ptr();
         let mut command = null_mut();
         let mut prefix = null_mut();
         let arg0 = cs.arg_ptr(0);
@@ -3665,7 +3709,7 @@ fn window_copy_cmd_copy_pipe_and_cancel(cs: &mut window_copy_cmd_state) -> windo
 fn window_copy_cmd_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
     unsafe {
         let wme: *mut window_mode_entry = cs.wme;
-        let s: *mut session = cs.s;
+        let s: *mut session = cs.s_ptr();
         let mut command = null_mut();
         let arg0 = cs.arg_ptr(0);
 
@@ -4969,10 +5013,10 @@ pub unsafe fn window_copy_command(
                     wme,
                     args: &*args,
                     wargs: &wargs,
-                    m,
-                    c,
-                    s,
-                    wl,
+                    m: m.as_ref(),
+                    c: (!c.is_null()).then(|| client_id_of(c)),
+                    s: (!s.is_null()).then(|| session_id_of(s)),
+                    wl: (!wl.is_null()).then(|| winlink_id_of(wl)),
                 };
 
                 clear = window_copy_cmd_table_i.clear;
