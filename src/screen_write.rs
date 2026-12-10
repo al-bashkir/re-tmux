@@ -800,6 +800,46 @@ pub fn screen_write_valid_text(bytes: &[u8]) -> String {
     text
 }
 
+/// Set the external clipboard of the terminals that show a pane with `buf` (nothing happens if the
+/// pane is gone). The context is the one of the pane, so the write goes to its terminals.
+pub fn screen_write_pane_setselection(wp: PaneId, buf: &[u8]) {
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: all zero bytes are a valid context. `wp` is a pane of the table, so it is valid and
+    // so is its screen. `buf` is valid for reads until the call ends, and `screen_write_setselection`
+    // only reads it (it keeps the pointer for the `tty_write` of that call).
+    unsafe {
+        let mut ctx: screen_write_ctx = zeroed();
+        screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        screen_write_setselection(
+            &raw mut ctx,
+            c!(""),
+            buf.as_ptr().cast_mut(),
+            buf.len() as u32,
+        );
+        screen_write_stop(&raw mut ctx);
+    }
+}
+
+/// Move the cursor of a pane to a place of its screen and of its terminals (nothing happens if the
+/// pane is gone). The context is the one of the pane, so the write goes to its terminals.
+pub fn screen_write_pane_cursormove(wp: PaneId, x: i32, y: i32) {
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: all zero bytes are a valid context. `wp` is a pane of the table, so it is valid and
+    // so is its screen.
+    unsafe {
+        let mut ctx: screen_write_ctx = zeroed();
+        screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        screen_write_cursormove(&raw mut ctx, x, y, 0);
+        screen_write_stop(&raw mut ctx);
+    }
+}
+
 /// A writer for a screen that is not the screen of a pane: the context has no pane and no
 /// callback, and the writer holds the screen for its whole life (the borrow). The writer stops
 /// the context when it is dropped.
