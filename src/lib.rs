@@ -1565,7 +1565,7 @@ struct window_pane {
     active_point: u32,
 
     /// The window of the pane (the ID is the truth) and a mirror pointer of it. Write both with
-    /// `window_pane_link_window_id` or `window_pane_link_window`.
+    /// `window_pane_link_window_id`.
     window_id: Option<WindowId>,
     window: *mut window,
     /// Taken at the free of the pane (`window_pane_free`), so the order of the free stays as it
@@ -1739,11 +1739,11 @@ struct window {
     creation_time: timeval,
 
     /// The active pane (ID, the truth), and a mirror pointer of it. Write both with
-    /// `window_link_active_id` or `window_link_active`.
+    /// `window_link_active_id`.
     active_id: Option<PaneId>,
     active: *mut window_pane,
     /// The modal pane (a floating pane that takes the keys and the mouse), or none: the ID and a
-    /// mirror pointer. Write both with `window_link_modal_id` or `window_link_modal`.
+    /// mirror pointer. Write both with `window_link_modal_id`.
     modal_id: Option<PaneId>,
     modal: *mut window_pane,
     /// The pane that was active when the modal pane was made.

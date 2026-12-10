@@ -1267,21 +1267,6 @@ pub fn window_pane_palette_from_options_id(wp: PaneId) {
     });
 }
 
-/// Set the window of a pane (adapter for the old code that has pointers).
-///
-/// # Safety
-/// `wp` points to a live or closed pane, and `w` is null or points to a live or closed window.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the unit tests of the pane lists use it")
-)]
-pub unsafe fn window_pane_link_window(wp: *mut window_pane, w: *mut window) {
-    // SAFETY: the caller gives a valid pane, and a valid window if it is not null.
-    unsafe {
-        window_pane_link_window_id(pane_id_of(wp), (!w.is_null()).then(|| window_id_of(w)));
-    }
-}
-
 /// Set the active pane of a window, as an ID and a mirror pointer (the only writer of both).
 pub fn window_link_active_id(w: WindowId, wp: Option<PaneId>) {
     let ptr = wp.map_or(null_mut(), pane_ptr_any);
@@ -1293,19 +1278,6 @@ pub fn window_link_active_id(w: WindowId, wp: Option<PaneId>) {
     });
 }
 
-/// Set the active pane of a window (adapter for the old code that has pointers).
-///
-/// # Safety
-/// `w` points to a live or closed window, and `wp` is null or points to a live or closed pane.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the unit tests of the pane lists use it")
-)]
-pub unsafe fn window_link_active(w: *mut window, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid window, and a valid pane if it is not null.
-    unsafe { window_link_active_id(window_id_of(w), pane_id_opt(wp)) }
-}
-
 /// Set the modal pane of a window, as an ID and a mirror pointer (the only writer of both).
 pub fn window_link_modal_id(w: WindowId, wp: Option<PaneId>) {
     let ptr = wp.map_or(null_mut(), pane_ptr_any);
@@ -1315,19 +1287,6 @@ pub fn window_link_modal_id(w: WindowId, wp: Option<PaneId>) {
             w.modal = ptr;
         })
     });
-}
-
-/// Set the modal pane of a window (adapter for the old code that has pointers).
-///
-/// # Safety
-/// `w` points to a live or closed window, and `wp` is null or points to a live or closed pane.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tests of the objects set them up with it")
-)]
-pub unsafe fn window_link_modal(w: *mut window, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid window, and a valid pane if it is not null.
-    unsafe { window_link_modal_id(window_id_of(w), pane_id_opt(wp)) }
 }
 
 /// Is the cell at x,y inside the pane, borders of a floating pane included? False if the pane is
@@ -4792,44 +4751,6 @@ pub unsafe fn window_z_panes(w: *mut window) -> PaneWalk {
     })
 }
 
-/// The panes of a window in z order, the bottom pane first, read from the list of the window with
-/// no table lookup. The walk reads the list again at each step, by position. No code uses it
-/// now except the test of the lists.
-///
-/// # Safety
-/// `w` points to a live or closed window while the walk runs, and the body of the loop changes no
-/// list of panes of `w` (the walk does not have the next pane before the body runs, as
-/// `window_z_panes` does).
-#[cfg(test)]
-pub unsafe fn window_z_panes_bottom_up(
-    w: *const window,
-) -> impl Iterator<Item = NonNull<window_pane>> {
-    // SAFETY: the caller gives a valid window.
-    let mut i = unsafe { (*w).z_index.len() };
-    std::iter::from_fn(move || {
-        i = i.checked_sub(1)?;
-        // SAFETY: the caller gives a valid window. The reference to the list lives for this read
-        // only, and `get` checks the position.
-        let list: &Vec<PaneItem> = unsafe { &(*w).z_index };
-        list.get(i).map(|item| item.ptr)
-    })
-}
-
-/// The panes of a window in the stack of the last panes, the last used pane first (adapter for the
-/// old loops over `w.last_panes`).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-#[cfg(test)]
-pub unsafe fn window_last_panes(w: *mut window) -> PaneWalk {
-    PaneWalk::new(PaneIds {
-        // SAFETY: the caller gives a valid window.
-        w: unsafe { window_id_of(w) },
-        list: PaneList::LastPanes,
-        rev: false,
-    })
-}
-
 /// The first pane of a window in list order, or null (adapter for the old code that reads
 /// `w.panes`).
 ///
@@ -4838,74 +4759,6 @@ pub unsafe fn window_last_panes(w: *mut window) -> PaneWalk {
 pub unsafe fn window_pane_first(w: *mut window) -> *mut window_pane {
     // SAFETY: the caller gives a valid window.
     pane_list_first(unsafe { window_id_of(w) }, PaneList::Panes).map_or(null_mut(), item_ptr)
-}
-
-/// The last pane of a window in list order, or null (adapter for the old code that reads
-/// `w.panes`).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the unit tests of the pane lists use it")
-)]
-pub unsafe fn window_pane_last(w: *mut window) -> *mut window_pane {
-    // SAFETY: the caller gives a valid window.
-    pane_list_last(unsafe { window_id_of(w) }, PaneList::Panes).map_or(null_mut(), item_ptr)
-}
-
-/// The pane after a pane in the list of panes of its window `w`, or null (adapter for the old code
-/// that reads the list entry).
-///
-/// # Safety
-/// `w` points to a live or closed window and `wp` to a live or closed pane.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the unit tests of the pane lists use it")
-)]
-pub unsafe fn window_pane_next(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
-    if wp.is_null() {
-        return null_mut();
-    }
-    // SAFETY: the caller gives a valid window and pane.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
-    pane_list_neighbour(w, PaneList::Panes, wp, true).map_or(null_mut(), item_ptr)
-}
-
-/// The pane before a pane in the list of panes of its window `w`, or null (adapter for the old code
-/// that reads the list entry).
-///
-/// # Safety
-/// `w` points to a live or closed window and `wp` to a live or closed pane.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the unit tests of the pane lists use it")
-)]
-pub unsafe fn window_pane_prev(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
-    if wp.is_null() {
-        return null_mut();
-    }
-    // SAFETY: the caller gives a valid window and pane.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
-    pane_list_neighbour(w, PaneList::Panes, wp, false).map_or(null_mut(), item_ptr)
-}
-
-/// The pane under a pane in the z order of its window `w`, or null (adapter for the old code that
-/// reads the z entry).
-///
-/// # Safety
-/// `w` points to a live or closed window and `wp` to a live or closed pane.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the unit tests of the pane lists use it")
-)]
-pub unsafe fn window_pane_z_next(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
-    if wp.is_null() {
-        return null_mut();
-    }
-    // SAFETY: the caller gives a valid window and pane.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
-    pane_list_neighbour(w, PaneList::ZIndex, wp, true).map_or(null_mut(), item_ptr)
 }
 
 /// The pane over a pane in the z order of its window `w`, or null (adapter for the old code that
@@ -4934,19 +4787,6 @@ pub unsafe fn window_last_pane_first(w: *mut window) -> *mut window_pane {
 
 fn item_ptr(item: PaneItem) -> *mut window_pane {
     item.ptr.as_ptr()
-}
-
-/// True if a window has no panes (adapter for the old code that reads `w.panes`).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the unit tests of the pane lists use it")
-)]
-pub unsafe fn window_panes_empty(w: *mut window) -> bool {
-    // SAFETY: the caller gives a valid window.
-    pane_list_is_empty(unsafe { window_id_of(w) }, PaneList::Panes)
 }
 
 /// Insert a pane in a list of a window (adapter for the old code that has pointers). Use
@@ -5016,23 +4856,6 @@ pub fn window_pane_stack_remove_id(w: WindowId, wp: PaneId) {
             st.panes
                 .with_mut_any(wp, |p| p.flags &= !window_pane_flags::PANE_VISITED)
         });
-    }
-}
-
-/// `window_pane_stack_remove_id` for the old code that has pointers (`wp` can be null).
-///
-/// # Safety
-/// `w` points to a live window, and `wp` is null or points to a live pane.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the unit tests of the pane lists use it")
-)]
-pub unsafe fn window_pane_stack_remove(w: *mut window, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid window, and a valid pane if `wp` is not null.
-    unsafe {
-        if !wp.is_null() {
-            window_pane_stack_remove_id(window_id_of(w), pane_id_of(wp));
-        }
     }
 }
 
@@ -7102,11 +6925,21 @@ mod tests {
     fn the_pane_walks_keep_the_list_order_and_read_the_next_pane_first() {
         let (w, p) = window_with_panes(910, 3);
         let wid = WindowId(910);
+        let last_panes = || {
+            PaneWalk::new(PaneIds {
+                w: wid,
+                list: PaneList::LastPanes,
+                rev: false,
+            })
+        };
         // SAFETY: the window and the panes are in the tables.
         unsafe {
-            assert!(window_panes_empty(w));
+            let near = |list, wp, forward| {
+                pane_list_neighbour(wid, list, pane_id_of(wp), forward).map_or(null_mut(), item_ptr)
+            };
+            assert!(pane_list_is_empty(wid, PaneList::Panes));
             assert!(window_pane_first(w).is_null());
-            assert!(window_pane_last(w).is_null());
+            assert!(pane_list_last(wid, PaneList::Panes).is_none());
             assert!(window_last_pane_first(w).is_null());
             assert!(ptrs(window_panes(w)).is_empty());
 
@@ -7120,25 +6953,26 @@ mod tests {
             window_pane_stack_push_id(window_id_of(w), pane_id_of(p[0]));
             window_pane_stack_push_id(window_id_of(w), pane_id_of(p[1]));
 
-            assert!(!window_panes_empty(w));
+            assert!(!pane_list_is_empty(wid, PaneList::Panes));
             assert_eq!(ptrs(window_panes(w)), [p[0], p[1], p[2]]);
             assert_eq!(ptrs(window_panes(w).rev()), [p[2], p[1], p[0]]);
             assert_eq!(ptrs(window_z_panes(w)), [p[2], p[0], p[1]]);
             assert_eq!(ptrs(window_z_panes(w).rev()), [p[1], p[0], p[2]]);
-            assert_eq!(ptrs(window_z_panes_bottom_up(w)), [p[1], p[0], p[2]]);
-            assert_eq!(ptrs(window_last_panes(w)), [p[1], p[0]]);
+            assert_eq!(ptrs(last_panes()), [p[1], p[0]]);
             assert_eq!(window_pane_first(w), p[0]);
-            assert_eq!(window_pane_last(w), p[2]);
+            assert_eq!(
+                pane_list_last(wid, PaneList::Panes).map_or(null_mut(), item_ptr),
+                p[2]
+            );
             assert_eq!(window_last_pane_first(w), p[1]);
-            assert_eq!(window_pane_next(w, p[0]), p[1]);
-            assert!(window_pane_next(w, p[2]).is_null());
-            assert_eq!(window_pane_prev(w, p[2]), p[1]);
-            assert!(window_pane_prev(w, p[0]).is_null());
-            assert_eq!(window_pane_z_next(w, p[2]), p[0]);
-            assert!(window_pane_z_next(w, p[1]).is_null());
+            assert_eq!(near(PaneList::Panes, p[0], true), p[1]);
+            assert!(near(PaneList::Panes, p[2], true).is_null());
+            assert_eq!(near(PaneList::Panes, p[2], false), p[1]);
+            assert!(near(PaneList::Panes, p[0], false).is_null());
+            assert_eq!(near(PaneList::ZIndex, p[2], true), p[0]);
+            assert!(near(PaneList::ZIndex, p[1], true).is_null());
             assert_eq!(window_pane_z_prev(w, p[1]), p[0]);
             assert!(window_pane_z_prev(w, p[2]).is_null());
-            assert!(window_pane_next(w, null_mut()).is_null());
             assert!((*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
 
             // A body that removes the current pane still reaches the others.
@@ -7148,7 +6982,7 @@ mod tests {
                 window_pane_list_remove(w, PaneList::Panes, wp);
             }
             assert_eq!(seen, [p[0], p[1], p[2]]);
-            assert!(window_panes_empty(w));
+            assert!(pane_list_is_empty(wid, PaneList::Panes));
 
             // A body that removes the next pane: the walk goes on after the current pane.
             for &wp in &p {
@@ -7163,9 +6997,9 @@ mod tests {
 
             // Take the stack apart as `window_destroy_panes` does.
             while !window_last_pane_first(w).is_null() {
-                window_pane_stack_remove(w, window_last_pane_first(w));
+                window_pane_stack_remove_id(wid, pane_id_of(window_last_pane_first(w)));
             }
-            assert!(ptrs(window_last_panes(w)).is_empty());
+            assert!(ptrs(last_panes()).is_empty());
             assert!(!(*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
         }
         assert_eq!(
@@ -7357,8 +7191,8 @@ mod tests {
         let (wid, pid) = (WindowId(916), PaneId(1));
         // SAFETY: the window and the panes are in the tables.
         unsafe {
-            window_pane_link_window(p[0], w);
-            window_link_active(w, p[0]);
+            window_pane_link_window_id(PaneId(0), Some(wid));
+            window_link_active_id(wid, Some(PaneId(0)));
             window_link_modal_id(wid, Some(pid));
             assert_eq!((*p[0]).window_id, Some(wid));
             assert_eq!((*p[0]).window, w);
@@ -7367,8 +7201,8 @@ mod tests {
             #[cfg(debug_assertions)]
             graph_check();
 
-            window_link_active(w, null_mut());
-            window_link_modal(w, null_mut());
+            window_link_active_id(wid, None);
+            window_link_modal_id(wid, None);
             window_pane_link_window_id(PaneId(0), None);
             assert_eq!(((*w).active_id, (*w).active), (None, null_mut()));
             assert_eq!(((*w).modal_id, (*w).modal), (None, null_mut()));
@@ -7399,12 +7233,12 @@ mod tests {
             // swap-pane between windows leaves a pane in the stack of its old window, and asks
             // for the remove with the other window.
             window_pane_stack_push_id(window_id_of(a), pane_id_of(p[0]));
-            window_pane_stack_remove(b, p[0]);
+            window_pane_stack_remove_id(window_id_of(b), pane_id_of(p[0]));
             assert!(window_last_pane_first(a).is_null());
             assert!(!(*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
             // A pane that is not marked is left as it is.
             window_pane_list_insert(a, PaneList::LastPanes, p[0], PaneListPos::Head);
-            window_pane_stack_remove(a, p[0]);
+            window_pane_stack_remove_id(window_id_of(a), pane_id_of(p[0]));
             assert_eq!(window_last_pane_first(a), p[0]);
         }
     }
