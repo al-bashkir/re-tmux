@@ -697,4 +697,163 @@ mod tests {
         write_byte_and_close(got[1].fd.take().unwrap(), b'q');
         assert_eq!(read_byte_and_close(r), b'q');
     }
+
+    // No fuzz tool runs on this build, so these tests make bytes with a small generator: the same
+    // numbers on every run. `get` must not panic, must give the same messages for any split of
+    // the bytes, and must give back a stream of whole messages unchanged.
+
+    /// A generator of numbers (a linear congruential generator).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        /// A number in `0..n` (`n` is not 0).
+        fn below(&mut self, n: usize) -> usize {
+            self.next() as usize % n
+        }
+    }
+
+    /// A message as a test sees it: type, len, peerid, pid and data.
+    type Seen = (u32, u32, u32, u32, Vec<u8>);
+
+    /// What `get` gave for a stream of bytes: the messages, and the errno that stopped it.
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        msgs: Vec<Seen>,
+        err: Option<i32>,
+    }
+
+    /// Whole messages in a stream: the bytes (some of the messages have the fd mark, but no fd
+    /// comes) and the messages that they hold.
+    fn message_stream(rng: &mut Lcg) -> (Vec<u8>, Vec<Seen>) {
+        let mut wire = Vec::new();
+        let mut msgs = Vec::new();
+        for _ in 0..rng.below(8) {
+            let datalen = match rng.below(4) {
+                0 => 0,
+                1 => rng.below(8),
+                2 => rng.below(300),
+                _ => rng.below(MAX_IMSGSIZE - IMSG_HEADER_SIZE + 1),
+            };
+            let data: Vec<u8> = (0..datalen).map(|_| rng.next() as u8).collect();
+            let (type_, peerid, pid) = (rng.next() as u32, rng.next() as u32, rng.next() as u32);
+            let len = (IMSG_HEADER_SIZE + datalen) as u32;
+            let mark = if rng.below(2) == 0 { FD_MARK } else { 0 };
+            wire.extend(header(type_, len | mark, peerid, pid));
+            wire.extend(&data);
+            msgs.push((type_, len, peerid, pid, data));
+        }
+        (wire, msgs)
+    }
+
+    /// Give `stream` to an `End` in pieces of the sizes in `pieces` (they repeat), read each piece
+    /// and take out all the messages after it. It stops at the first error of `get`.
+    fn feed(stream: &[u8], pieces: &[usize]) -> Outcome {
+        let (a, mut peer) = UnixStream::pair().unwrap();
+        let mut end = End::new(a.into());
+        let mut out = Outcome {
+            msgs: Vec::new(),
+            err: None,
+        };
+        let mut sizes = pieces.iter().copied().cycle();
+        let mut at = 0;
+        while at < stream.len() && out.err.is_none() {
+            let n = sizes.next().unwrap_or(1).clamp(1, stream.len() - at);
+            peer.write_all(&stream[at..at + n]).unwrap();
+            at += n;
+            let mut read = 0;
+            while read < n {
+                let got = end.read().unwrap();
+                assert!(got > 0);
+                read += got;
+            }
+            loop {
+                match end.get() {
+                    Ok(Some(m)) => {
+                        assert!(m.fd.is_none());
+                        out.msgs.push((m.type_, m.len, m.peerid, m.pid, m.data));
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        out.err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn get_gives_the_same_messages_for_any_bytes_and_any_split(seed: u64, rounds: usize) {
+        let mut rng = Lcg(seed);
+        for round in 0..rounds {
+            let (mut stream, msgs) = message_stream(&mut rng);
+            // 0: whole messages; 1: some bytes of them are changed; 2: random bytes follow them;
+            // 3: only random bytes.
+            let kind = rng.below(4);
+            if kind == 1 {
+                for _ in 0..1 + rng.below(3) {
+                    if !stream.is_empty() {
+                        let at = rng.below(stream.len());
+                        stream[at] = rng.next() as u8;
+                    }
+                }
+            } else if kind >= 2 {
+                if kind == 3 {
+                    stream.clear();
+                }
+                let n = rng.below(200);
+                stream.extend((0..n).map(|_| rng.next() as u8));
+            }
+
+            // Pieces of 30000 bytes at most leave room in the buffer of 65535 bytes: what stays
+            // after `get` is less than one message (16384 bytes).
+            let whole = feed(&stream, &[30000]);
+            let pieces: Vec<usize> = (0..1 + rng.below(6))
+                .map(|_| {
+                    let most = if rng.below(2) == 0 { 20 } else { 30000 };
+                    1 + rng.below(most)
+                })
+                .collect();
+            let split = feed(&stream, &pieces);
+            assert_eq!(whole, split, "seed {seed} round {round}");
+
+            let mut taken = 0;
+            for m in &whole.msgs {
+                let len = m.1 as usize;
+                assert!((IMSG_HEADER_SIZE..=MAX_IMSGSIZE).contains(&len));
+                assert_eq!(m.4.len(), len - IMSG_HEADER_SIZE);
+                taken += len;
+            }
+            assert!(taken <= stream.len());
+            if let Some(e) = whole.err {
+                assert_eq!(e, libc::ERANGE);
+            }
+            if kind == 0 {
+                let want = Outcome { msgs, err: None };
+                assert_eq!(whole, want, "seed {seed} round {round}");
+                assert_eq!(taken, stream.len());
+            }
+        }
+    }
+
+    #[test]
+    fn get_does_not_panic_and_gives_the_same_messages_for_any_split() {
+        get_gives_the_same_messages_for_any_bytes_and_any_split(1, 300);
+    }
+
+    #[test]
+    #[ignore = "long: run with --ignored"]
+    fn get_does_not_panic_and_gives_the_same_messages_for_any_split_long() {
+        for seed in 2..12 {
+            get_gives_the_same_messages_for_any_bytes_and_any_split(seed, 5000);
+        }
+    }
 }
