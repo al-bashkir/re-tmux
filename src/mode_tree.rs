@@ -15,7 +15,8 @@
 
 use std::rc::Rc;
 
-use crate::options_::{OptionsOwner, options_owner_ptr};
+use crate::format_ptr::OptionsSource;
+use crate::options_::OptionsOwner;
 use crate::*;
 
 /// The data that a mode keeps for an item of its tree: a place in a list or an ID. The tree only
@@ -304,20 +305,19 @@ impl<'a> TreeCtx<'a> {
 }
 
 /// The cell with a style option of a window (the default cell if the window is gone).
-fn tree_style_cell(window: Option<WindowId>, name: *const u8) -> grid_cell {
+fn tree_style_cell(window: Option<WindowId>, name: &CStr) -> grid_cell {
     let mut gc = GRID_DEFAULT_CELL;
-    let w = window.map_or(null_mut(), window_ptr_any);
-    if !w.is_null() {
-        // SAFETY: the window is in the table, so its pointer and its options are valid, and the
-        // name is a C string of the caller.
-        unsafe { style_apply(&raw mut gc, (*w).options_ptr(), name, null_mut()) };
+    if let Some(w) = window {
+        // The style has no tree of its own to expand with: it gets a new one, as `style_add` made.
+        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+        OptionsSource::Window(w).style_apply(&mut gc, name, &mut ft);
     }
     gc
 }
 
 /// The cell with the style `tree-mode-border-style` of a window.
 fn tree_border_cell(window: WindowId) -> grid_cell {
-    tree_style_cell(Some(window), c!("tree-mode-border-style"))
+    tree_style_cell(Some(window), c"tree-mode-border-style")
 }
 
 /// The object whose options give a style or a format to a preview.
@@ -328,7 +328,8 @@ pub enum StyleOwner {
 }
 
 /// The cell with a style option of a window or of a pane (the default cell if the object is gone).
-/// `ft` expands the formats in the style.
+/// `ft` expands the formats in the style. (Adapter for the callers in other files that hold a
+/// tree they only borrow: `OptionsSource::style_apply` needs a mutable tree.)
 pub fn tree_style_cell_of(owner: StyleOwner, name: &str, ft: Option<&FormatTree>) -> grid_cell {
     let mut gc = GRID_DEFAULT_CELL;
     let oo = with_state(|st| match owner {
@@ -354,22 +355,20 @@ pub fn tree_style_cell_of(owner: StyleOwner, name: &str, ft: Option<&FormatTree>
 
 /// The cell with a style (or colour) option of the options of an owner (the default cell if the
 /// owner is gone). `ft` expands the formats in the style.
-pub fn options_style_cell(owner: OptionsOwner, name: &[u8], ft: Option<&FormatTree>) -> grid_cell {
+pub fn options_style_cell(owner: OptionsOwner, name: &[u8], ft: &mut FormatTree) -> grid_cell {
     let mut gc = GRID_DEFAULT_CELL;
-    let (Some(oo), Ok(name)) = (options_owner_ptr(owner), CString::new(name)) else {
+    let Ok(name) = CString::new(name) else {
         return gc;
     };
-    // SAFETY: the options are those of an owner that is in the table (or a global set), which
-    // stays while this runs, and the name is a C string. The format tree is valid as long as `ft`
-    // is borrowed.
-    unsafe {
-        style_apply(
-            &raw mut gc,
-            oo,
-            name.as_ptr().cast(),
-            ft.map_or(null_mut(), FormatTree::as_ptr),
-        );
-    }
+    let source = match owner {
+        OptionsOwner::Server => OptionsSource::Global,
+        OptionsOwner::GlobalSession => OptionsSource::GlobalSession,
+        OptionsOwner::GlobalWindow => OptionsSource::GlobalWindow,
+        OptionsOwner::Session(s) => OptionsSource::Session(s),
+        OptionsOwner::Window(w) => OptionsSource::Window(w),
+        OptionsOwner::Pane(wp) => OptionsSource::Pane(wp),
+    };
+    source.style_apply(&mut gc, &name, ft);
     gc
 }
 
@@ -1469,8 +1468,8 @@ pub fn mode_tree_draw_id(mode: ModeId) {
 
     let window = pane_window_id(mtd.pane);
     let mut gc0 = GRID_DEFAULT_CELL;
-    let mut gc = tree_style_cell(window, c!("tree-mode-selection-style"));
-    let box_gc = tree_style_cell(window, c!("tree-mode-border-style"));
+    let mut gc = tree_style_cell(window, c"tree-mode-selection-style");
+    let box_gc = tree_style_cell(window, c"tree-mode-border-style");
 
     let dfg = gc.fg;
     let dfg0 = gc0.fg;
@@ -2098,7 +2097,7 @@ fn mode_tree_draw_help(ops: &Rc<dyn ModeTreeOps>, pane: PaneId, ctx: &mut TreeCt
     let mut x = (sx - box_w) / 2;
     let mut y = (sy - box_h) / 2;
 
-    let box_gc = tree_style_cell(pane_window_id(pane), c!("tree-mode-border-style"));
+    let box_gc = tree_style_cell(pane_window_id(pane), c"tree-mode-border-style");
     let gc = GRID_DEFAULT_CELL;
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(None, None, None, Some(pane));

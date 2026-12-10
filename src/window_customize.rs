@@ -1499,7 +1499,7 @@ fn window_customize_draw_option(
         if !p.text(ctx, false, true, format!("This is a {kind} option: ")) {
             return;
         }
-        let gc = options_style_cell(owner, &view.name, Some(&ft));
+        let gc = options_style_cell(owner, &view.name, &mut ft);
         if !p.text_with(ctx, false, false, &gc, "EXAMPLE") {
             return;
         }
