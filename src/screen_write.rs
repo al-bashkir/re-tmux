@@ -825,7 +825,9 @@ pub fn screen_write_pane_cursormove(wp: PaneId, x: i32, y: i32) {
 /// `_clear`, `_end`, `_scroll`, `_flush`, `_flush_scrolled` and `_flush_line`) read or change the
 /// pane only behind a check that `ctx.wp` is not null. `format_draw` and `prompt_draw_to` write to
 /// the context with these functions and with `screen_write_clearcharacter`, which has the same
-/// checks. They change the screen and its grid, write list, hyperlinks and images. They read the
+/// checks. `screen_write_box`, `screen_write_hline` and `screen_write_vline` write to it with
+/// `screen_write_cell`, `screen_write_putc`, `screen_write_set_cursor`, `screen_write_cursormove`
+/// and `format_draw`. They change the screen and its grid, write list, hyperlinks and images. They read the
 /// global option `variation-selector-always-wide` and write to the log.
 pub struct ScreenWriter<'a> {
     ctx: screen_write_ctx,
@@ -941,6 +943,50 @@ impl<'a> ScreenWriter<'a> {
     pub fn clearcharacter(&mut self, nx: u32, bg: u32) {
         // SAFETY: as for `cell`.
         unsafe { screen_write_clearcharacter(&raw mut self.ctx, nx, bg) };
+    }
+
+    /// Draw a box of `nx` by `ny` cells with the cursor at its corner, as `screen_write_box` does.
+    pub fn draw_box(
+        &mut self,
+        nx: u32,
+        ny: u32,
+        lines: box_lines,
+        gc: &grid_cell,
+        title: Option<&str>,
+    ) {
+        // SAFETY: as for `cell`. `screen_write_box` writes cells and sets the cursor, and draws the
+        // title with `format_draw`.
+        unsafe { screen_write_box(&raw mut self.ctx, nx, ny, lines, gc, title) };
+    }
+
+    /// Draw a horizontal line of `nx` cells to the right of the cursor, as `screen_write_hline`
+    /// does.
+    pub fn hline(&mut self, nx: u32, left: i32, right: i32, lines: box_lines, gc: &grid_cell) {
+        // SAFETY: as for `draw_box`.
+        unsafe { screen_write_hline(&raw mut self.ctx, nx, left, right, lines, gc) };
+    }
+
+    /// Draw a vertical line of `ny` cells below the cursor, as `screen_write_vline` does.
+    pub fn vline(&mut self, ny: u32, top: i32, bottom: i32, gc: &grid_cell) {
+        // SAFETY: as for `draw_box`.
+        unsafe { screen_write_vline(&raw mut self.ctx, ny, top, bottom, gc) };
+    }
+
+    /// Write bytes at the cursor with a cell, and stop after `max` cells (`-1` for no limit), as
+    /// `screen_write_nputs` does with a C string.
+    pub fn nputs(&mut self, max: isize, gc: &grid_cell, text: &[u8]) {
+        // SAFETY: as for `cell`.
+        unsafe {
+            screen_write_nputs!(&raw mut self.ctx, max, gc, "{}", _b(text));
+        }
+    }
+
+    /// The mode flags of the screen, to change (the cursor is shown or hidden with them).
+    pub fn mode_mut(&mut self) -> &mut mode_flag {
+        // SAFETY: `ctx.s` is the screen that the writer borrows (set by `start`), and `&mut self`
+        // means that no other reference of it is live. The flags are plain bits that the context
+        // reads when it writes.
+        unsafe { &mut (*self.ctx.s).mode }
     }
 
     /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.

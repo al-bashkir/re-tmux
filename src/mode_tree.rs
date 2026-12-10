@@ -36,12 +36,11 @@ impl ItemData {
 }
 
 /// The context that the tree draws in: it writes to the screen of the tree, and a mode draws the
-/// preview of an item in a part of it. The context has no pane and no callback, so it never
-/// reaches a terminal or another object (see `ScreenWriter`, which has the same kind of context).
-/// It holds the screen for its whole life (the borrow) and stops when it is dropped.
+/// preview of an item in a part of it. It writes through a `ScreenWriter`, so it has no pane and no
+/// callback, and it never reaches a terminal or another object. It holds the screen for its whole
+/// life (the borrow) and stops when it is dropped.
 pub struct TreeCtx<'a> {
-    ctx: screen_write_ctx,
-    screen: std::marker::PhantomData<&'a mut screen>,
+    w: ScreenWriter<'a>,
 }
 
 /// The text that the screen draws of the bytes of a C string, as a string: the bytes of a UTF-8
@@ -89,29 +88,14 @@ impl<'a> TreeCtx<'a> {
     /// Start writing to the screen of a tree. This panics if the screen has no grid: the screen of
     /// a live tree comes from `screen_init`.
     fn start(s: &'a mut screen) -> Self {
-        s.grid();
-        // SAFETY: all zero bytes are a valid context (`screen_write_init` sets it to zero bytes
-        // too).
-        let mut ctx: screen_write_ctx = unsafe { zeroed() };
-        // SAFETY: `ctx` is valid for writes, and `s` is a screen with a grid (checked above) that
-        // the context keeps borrowed until it is dropped, so nothing else changes or frees it.
-        unsafe { screen_write_start(&raw mut ctx, s) };
         Self {
-            ctx,
-            screen: std::marker::PhantomData,
+            w: ScreenWriter::start(s),
         }
     }
 
     /// The screen that the context writes to.
     fn screen(&self) -> &screen {
-        // SAFETY: `ctx.s` is the screen that the context borrows for `'a` (set by `start`).
-        unsafe { &*self.ctx.s }
-    }
-
-    /// The screen that the context writes to, to change.
-    fn screen_mut(&mut self) -> &mut screen {
-        // SAFETY: as for `screen`, and `&mut self` means that no other reference of it is live.
-        unsafe { &mut *self.ctx.s }
+        self.w.screen()
     }
 
     /// The width and the height of the screen.
@@ -126,49 +110,33 @@ impl<'a> TreeCtx<'a> {
 
     /// Move the cursor to a column and a line of the screen.
     pub fn cursor_move(&mut self, x: i32, y: i32) {
-        // SAFETY: the context is one that `start` made, with a screen that has a grid.
-        unsafe { screen_write_cursormove(&raw mut self.ctx, x, y, 0) };
+        self.w.cursormove(x, y);
     }
 
     /// Clear the screen with a background colour.
     fn clear_screen(&mut self, bg: u32) {
-        // SAFETY: as for `cursor_move`.
-        unsafe { screen_write_clearscreen(&raw mut self.ctx, bg) };
+        self.w.clearscreen(bg);
     }
 
     /// Clear from the cursor to the end of the line.
     fn clear_end_of_line(&mut self, bg: u32) {
-        // SAFETY: as for `cursor_move`.
-        unsafe { screen_write_clearendofline(&raw mut self.ctx, bg) };
+        self.w.clearendofline(bg);
     }
 
     /// Clear `nx` cells from the cursor.
     pub fn clear_characters(&mut self, nx: u32, bg: u32) {
-        // SAFETY: as for `cursor_move`.
-        unsafe { screen_write_clearcharacter(&raw mut self.ctx, nx, bg) };
+        self.w.clearcharacter(nx, bg);
     }
 
     /// Draw a box of `nx` by `ny` cells with the cursor at its corner.
     pub fn draw_box(&mut self, nx: u32, ny: u32, gc: &grid_cell) {
-        // SAFETY: as for `cursor_move`.
-        unsafe {
-            screen_write_box(
-                &raw mut self.ctx,
-                nx,
-                ny,
-                box_lines::BOX_LINES_DEFAULT,
-                gc,
-                None,
-            );
-        }
+        self.w
+            .draw_box(nx, ny, box_lines::BOX_LINES_DEFAULT, gc, None);
     }
 
     /// Write text at the cursor with a cell.
     pub fn puts(&mut self, gc: &grid_cell, text: &str) {
-        // SAFETY: as for `cursor_move`.
-        unsafe {
-            screen_write_puts!(&raw mut self.ctx, gc, "{}", text);
-        }
+        self.w.puts(gc, text);
     }
 
     /// Write bytes at the cursor with a cell, as `screen_write_puts` writes a C string: a byte
@@ -237,8 +205,7 @@ impl<'a> TreeCtx<'a> {
             // Print the line.
             for t in chars.get(idx..end).unwrap_or_default() {
                 utf8_copy(&mut cell.data, t);
-                // SAFETY: as for `cursor_move`. The cell is valid for the call.
-                unsafe { screen_write_cell(&raw mut self.ctx, &cell) };
+                self.w.cell(&cell);
             }
 
             // If at the bottom, stop.
@@ -269,8 +236,7 @@ impl<'a> TreeCtx<'a> {
 
     /// Write one byte at the cursor with a cell.
     pub fn putc(&mut self, gc: &grid_cell, ch: u8) {
-        // SAFETY: as for `cursor_move`.
-        unsafe { screen_write_putc(&raw mut self.ctx, gc, ch) };
+        self.w.putc(gc, ch);
     }
 
     /// Draw a format that is expanded already, `available` cells wide, at the cursor, with a cell
@@ -282,31 +248,12 @@ impl<'a> TreeCtx<'a> {
         text: &[u8],
         default_colours: i32,
     ) {
-        // SAFETY: as for `cursor_move`.
-        unsafe {
-            format_draw(
-                &raw mut self.ctx,
-                base,
-                available,
-                text,
-                null_mut(),
-                default_colours,
-            );
-        }
+        self.w.draw_format(base, available, text, default_colours);
     }
 
     /// Write text at the cursor with the default cell, and stop after `max` cells.
     pub fn put(&mut self, max: isize, text: &[u8]) {
-        // SAFETY: as for `cursor_move`.
-        unsafe {
-            screen_write_nputs!(
-                &raw mut self.ctx,
-                max,
-                &raw const GRID_DEFAULT_CELL,
-                "{}",
-                _b(text)
-            );
-        }
+        self.w.nputs(max, &GRID_DEFAULT_CELL, text);
     }
 
     /// Draw a format that is expanded already, `sx` cells wide, at the cursor.
@@ -316,12 +263,12 @@ impl<'a> TreeCtx<'a> {
 
     /// Draw a preview of a pane, `nx` by `ny` cells, at the cursor.
     pub fn preview(&mut self, pane: PaneId, nx: u32, ny: u32) {
-        let wp = pane_ptr_any(pane);
-        if wp.is_null() {
-            return;
-        }
-        // SAFETY: the context is as for `cursor_move`, and the pane is in the table.
-        unsafe { screen_write_preview(&raw mut self.ctx, &raw mut (*wp).base, nx, ny) };
+        // `screen_write_preview` reads the pane screen and writes to the context: it calls no
+        // server code, so the scope of the pane is safe.
+        with_state(|st| {
+            st.panes
+                .with_mut_any(pane, |wp| self.w.preview(&mut wp.base, nx, ny))
+        });
     }
 
     /// Draw a line of `nx` cells to the right of the cursor, in the border style of a window.
@@ -331,17 +278,7 @@ impl<'a> TreeCtx<'a> {
 
     /// Draw a line of `nx` cells to the right of the cursor with a cell.
     pub fn hline_cell(&mut self, nx: u32, gc: &grid_cell) {
-        // SAFETY: as for `cursor_move`.
-        unsafe {
-            screen_write_hline(
-                &raw mut self.ctx,
-                nx,
-                0,
-                0,
-                box_lines::BOX_LINES_DEFAULT,
-                gc,
-            );
-        }
+        self.w.hline(nx, 0, 0, box_lines::BOX_LINES_DEFAULT, gc);
     }
 
     /// Draw a line of `ny` cells below the cursor, in the border style of a window.
@@ -351,32 +288,18 @@ impl<'a> TreeCtx<'a> {
 
     /// Draw a line of `ny` cells below the cursor with a cell.
     pub fn vline_cell(&mut self, ny: u32, gc: &grid_cell) {
-        // SAFETY: as for `cursor_move`.
-        unsafe { screen_write_vline(&raw mut self.ctx, ny, 0, 0, gc) };
+        self.w.vline(ny, 0, 0, gc);
     }
 
     /// Copy `ny` lines of the status line of a client to the cursor, `nx` cells wide.
     pub fn copy_status(&mut self, client: ClientId, nx: u32, ny: u32) {
-        let c = client_ptr_any(client);
-        if c.is_null() {
-            return;
-        }
-        // SAFETY: the context is as for `cursor_move`, and the client is in the table.
-        unsafe {
-            screen_write_fast_copy(&raw mut self.ctx, &raw mut (*c).status.screen, 0, 0, nx, ny);
-        }
-    }
-
-    /// The context for a mode that draws with raw pointers (adapter for those modes).
-    pub fn as_ptr(&mut self) -> *mut screen_write_ctx {
-        &raw mut self.ctx
-    }
-}
-
-impl Drop for TreeCtx<'_> {
-    fn drop(&mut self) {
-        // SAFETY: as for `cursor_move`.
-        unsafe { screen_write_stop(&raw mut self.ctx) };
+        // `screen_write_fast_copy` reads the status screen and writes to the context: it calls no
+        // server code, so the scope of the client is safe.
+        with_state(|st| {
+            st.clients.with_mut_any(client, |c| {
+                self.w.fast_copy(&mut c.status.screen, 0, 0, nx, ny);
+            })
+        });
     }
 }
 
@@ -1735,7 +1658,7 @@ pub fn mode_tree_draw_id(mode: ModeId) {
         drop(screen);
         mode_tree_with_mut(mode, |t| t.prompt_cx = prompt_cx);
     } else {
-        ctx.screen_mut().mode &= !mode_flag::MODE_CURSOR;
+        *ctx.w.mode_mut() &= !mode_flag::MODE_CURSOR;
         ctx.cursor_move(0, mtd.current as i32 - mtd.offset as i32);
     }
 }
@@ -1750,18 +1673,8 @@ fn mode_tree_draw_prompt(prompt: PromptId, top: bool, cursor_x: &mut u32, ctx: &
     }
     let py = if top { 0 } else { sy - 1 };
 
-    let mut pdd = prompt_draw_data {
-        ctx: ctx.as_ptr(),
-        cursor_x: &raw mut *cursor_x,
-        area_x: 0,
-        area_width: sx,
-        prompt_line: py,
-    };
-
-    ctx.screen_mut().mode |= mode_flag::MODE_CURSOR;
-    // SAFETY: the context is valid for the call, and `cursor_x` is the cursor of the tree, which
-    // the call changes through the pointer only.
-    unsafe { prompt_draw_id(prompt, &mut pdd) };
+    *ctx.w.mode_mut() |= mode_flag::MODE_CURSOR;
+    ctx.w.prompt(prompt, cursor_x, 0, sx, py);
     ctx.cursor_move(*cursor_x as i32, py as i32);
 }
 
