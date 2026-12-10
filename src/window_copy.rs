@@ -239,9 +239,9 @@ impl window_copy_cmd_state<'_> {
 
     /// Is the mouse of the client of the command dragging?
     fn dragging(&self) -> bool {
-        let c = self.c_ptr();
-        // SAFETY: the client of a running command is alive.
-        !c.is_null() && unsafe { (*c).tty.mouse_drag_flag } != 0
+        self.c
+            .and_then(|c| with_state(|st| st.clients.with_any(c, |c| c.tty.mouse_drag_flag != 0)))
+            .unwrap_or(false)
     }
 
     /// Move the cursor as many times as the prefix of the command says.
@@ -1775,12 +1775,14 @@ fn window_copy_scrolled_lines(up: bool, sy: u32, ny: u32, selecting: bool) -> Ve
     lines
 }
 
-/// The entry of the first mode of a pane if that is a copy mode or a view mode.
-fn window_copy_first_mode(wp: PaneId) -> Option<NonNull<window_mode_entry>> {
+/// The first mode of a pane if that is a copy mode or a view mode, and it is alive.
+fn window_copy_first_mode(wp: PaneId) -> Option<ModeId> {
     if window_pane_mode_id(wp) == WINDOW_PANE_NO_MODE {
         return None;
     }
-    window_mode_entry_find(window_pane_mode_first_id(wp)?)
+    let id = window_pane_mode_first_id(wp)?;
+    window_mode_entry_find(id)?;
+    Some(id)
 }
 
 /// Scroll the pane to the mouse in its scrollbar. `my` is the line of the mouse on the terminal
@@ -1793,146 +1795,136 @@ pub fn window_copy_scroll(wp: PaneId, c: ClientId, my: u32, scroll_exit: bool) {
     }) else {
         return;
     };
-    let Some(wme) = window_copy_first_mode(wp) else {
+    let Some(id) = window_copy_first_mode(wp) else {
         return;
     };
     if let Some(w) = pane_window_id(wp) {
         window_set_active_pane_id(w, wp, false);
     }
-    let wme = wme.as_ptr();
-    // SAFETY: the entry is the first mode of the pane, which is alive. No call below removes the
-    // mode, except `window_pane_reset_mode_id`, after which the function returns.
-    unsafe {
-        let data = window_copy_data(wme);
-        let gd = &*screen_grid((*data).backing);
 
-        if window_copy_first_mode(wp).is_none() {
-            return;
-        }
-        let Some((offset, size)) = window_copy_current_offset(wp) else {
-            return;
-        };
-        let Some((yoff, sy, sb_slider_h)) = with_state(|st| {
-            st.panes
-                .with_any(wp, |p| (p.yoff as u32, p.sy, p.sb_slider_h))
-        }) else {
-            return;
-        };
-        let delta =
-            window_copy_slider_delta(sl_mpos, my, tty_oy, yoff, sy, sb_slider_h, offset, size);
+    if window_copy_first_mode(wp).is_none() {
+        return;
+    }
+    let Some((offset, size)) = window_copy_current_offset(wp) else {
+        return;
+    };
+    let Some((yoff, sy, sb_slider_h)) = with_state(|st| {
+        st.panes
+            .with_any(wp, |p| (p.yoff as u32, p.sy, p.sb_slider_h))
+    }) else {
+        return;
+    };
+    let delta = window_copy_slider_delta(sl_mpos, my, tty_oy, yoff, sy, sb_slider_h, offset, size);
 
-        // Move pane view around based on delta relative to the cursor, maintaining the selection.
-        (*data).note_column(gd);
-        (*data).cx = (*data).lastcx;
+    // Move pane view around based on delta relative to the cursor, maintaining the selection.
+    let Some(past_end) = window_copy_with(id, |data, gd| {
+        data.note_column(gd);
+        data.cx = data.lastcx;
 
         if delta >= 0 {
-            (*data).view_up(gd, delta as u32);
+            data.view_up(gd, delta as u32);
         } else {
-            (*data).view_down(gd.sy, delta.wrapping_neg() as u32);
+            data.view_down(gd.sy, delta.wrapping_neg() as u32);
         }
 
         // Don't also drag tail when dragging a scrollbar, it looks weird.
-        (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
+        data.cursordrag = cursordrag::CURSORDRAG_NONE;
 
-        if (*data).cursor_past_end(gd) {
-            window_copy_cursor_move((*wme).id, CursorMove::EndOfLine, 0);
-        }
+        data.cursor_past_end(gd)
+    }) else {
+        return;
+    };
 
-        if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_none() {
-            window_pane_reset_mode_id(wp);
-            return;
-        }
-
-        if (*data).searchmark.is_some() && (*data).timeout == 0 {
-            window_copy_search_marks((*wme).id, (*data).searchregex, 1);
-        }
-        window_copy_update_selection_view((*wme).id, 1, 0);
-        window_pane_scrollbar_show_id(wp, true);
-        window_copy_redraw_screen((*wme).id);
+    if past_end {
+        window_copy_cursor_move(id, CursorMove::EndOfLine, 0);
     }
+
+    if scroll_exit && window_copy_at_bottom(id) {
+        window_pane_reset_mode_id(wp);
+        return;
+    }
+
+    window_copy_refresh_marks(id);
+    window_copy_update_selection_view(id, 1, 0);
+    window_pane_scrollbar_show_id(wp, true);
+    window_copy_redraw_screen(id);
+}
+
+/// Is the view at the bottom of the history, with no selection?
+fn window_copy_at_bottom(id: ModeId) -> bool {
+    window_copy_with(id, |data, _| data.oy == 0 && data.screen.sel.is_none()) == Some(true)
 }
 
 /// Move the view of the pane up by a page, or by half a page.
 pub fn window_copy_pageup(wp: PaneId, half_page: bool) {
-    let Some(wme) = window_copy_first_mode(wp) else {
+    let Some(id) = window_copy_first_mode(wp) else {
         return;
     };
-    // SAFETY: the entry is the first mode of the pane, which is alive.
-    unsafe { window_copy_pageup1(wme.as_ptr(), i32::from(half_page)) };
+    window_copy_pageup1(id, half_page);
 }
 
-pub unsafe fn window_copy_pageup1(wme: *mut window_mode_entry, half_page: i32) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
-        let gd = &*screen_grid((*data).backing);
+fn window_copy_pageup1(id: ModeId, half_page: bool) {
+    let past_end = window_copy_with(id, |data, gd| {
+        data.note_column(gd);
+        data.cx = data.lastcx;
 
-        (*data).note_column(gd);
-        (*data).cx = (*data).lastcx;
+        let n = window_copy_page_lines(data.screen.grid().sy, half_page);
+        data.view_up(gd, n);
 
-        let n = window_copy_page_lines(screen_size_y(&raw mut (*data).screen), half_page != 0);
-        (*data).view_up(gd, n);
+        data.cursor_past_end(gd)
+    });
 
-        if (*data).cursor_past_end(gd) {
-            window_copy_cursor_move((*wme).id, CursorMove::EndOfLine, 0);
-        }
-
-        if (*data).searchmark.is_some() && (*data).timeout == 0 {
-            window_copy_search_marks((*wme).id, (*data).searchregex, 1);
-        }
-        window_copy_update_selection((*wme).id, 1, 0);
-        window_pane_scrollbar_show((*wme).wp, true);
-        window_copy_redraw_screen((*wme).id);
+    if past_end == Some(true) {
+        window_copy_cursor_move(id, CursorMove::EndOfLine, 0);
     }
+
+    window_copy_refresh_marks(id);
+    window_copy_update_selection(id, 1, 0);
+    if let Some(wp) = window_copy_pane_id(id) {
+        window_pane_scrollbar_show_id(wp, true);
+    }
+    window_copy_redraw_screen(id);
 }
 
 /// Move the view of the pane down by a page, or by half a page, and leave the mode if it gets to
 /// the bottom with `scroll_exit`.
 pub fn window_copy_pagedown(wp: PaneId, half_page: bool, scroll_exit: bool) {
-    let Some(wme) = window_copy_first_mode(wp) else {
+    let Some(id) = window_copy_first_mode(wp) else {
         return;
     };
-    // SAFETY: the entry is the first mode of the pane, which is alive.
-    if unsafe { window_copy_pagedown1(wme.as_ptr(), i32::from(half_page), scroll_exit) } {
+    if window_copy_pagedown1(id, half_page, scroll_exit) {
         window_pane_reset_mode_id(wp);
     }
 }
 
-pub unsafe fn window_copy_pagedown1(
-    wme: *mut window_mode_entry,
-    half_page: i32,
-    scroll_exit: bool,
-) -> bool {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid. Nothing here removes the mode (the result tells the
-    // caller to do it).
-    unsafe {
-        let data = window_copy_data(wme);
-        let gd = &*screen_grid((*data).backing);
+/// Move the view down by a page. It gives true, and does no more, if the mode is to end (the view
+/// is at the bottom with `scroll_exit`): the caller ends it.
+fn window_copy_pagedown1(id: ModeId, half_page: bool, scroll_exit: bool) -> bool {
+    let past_end = window_copy_with(id, |data, gd| {
+        data.note_column(gd);
+        data.cx = data.lastcx;
 
-        (*data).note_column(gd);
-        (*data).cx = (*data).lastcx;
+        let n = window_copy_page_lines(data.screen.grid().sy, half_page);
+        data.view_down(gd.sy, n);
 
-        let n = window_copy_page_lines(screen_size_y(&raw mut (*data).screen), half_page != 0);
-        (*data).view_down(gd.sy, n);
+        data.cursor_past_end(gd)
+    });
 
-        if (*data).cursor_past_end(gd) {
-            window_copy_cursor_move((*wme).id, CursorMove::EndOfLine, 0);
-        }
-
-        if scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_none() {
-            return true;
-        }
-        if (*data).searchmark.is_some() && (*data).timeout == 0 {
-            window_copy_search_marks((*wme).id, (*data).searchregex, 1);
-        }
-        window_copy_update_selection((*wme).id, 1, 0);
-        window_pane_scrollbar_show((*wme).wp, true);
-        window_copy_redraw_screen((*wme).id);
-
-        false
+    if past_end == Some(true) {
+        window_copy_cursor_move(id, CursorMove::EndOfLine, 0);
     }
+
+    if scroll_exit && window_copy_at_bottom(id) {
+        return true;
+    }
+    window_copy_refresh_marks(id);
+    window_copy_update_selection(id, 1, 0);
+    if let Some(wp) = window_copy_pane_id(id) {
+        window_pane_scrollbar_show_id(wp, true);
+    }
+    window_copy_redraw_screen(id);
+
+    false
 }
 
 pub unsafe fn window_copy_get_word(wp: *mut window_pane, x: u32, y: u32) -> Vec<u8> {
@@ -2537,70 +2529,55 @@ fn window_copy_cmd_cursor_right(cs: &mut window_copy_cmd_state) -> window_copy_c
 // Scroll line containing the cursor to the given position.
 
 fn window_copy_cmd_scroll_to(cs: &mut window_copy_cmd_state, to: u32) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-        let data = window_copy_data(wme);
-        let scroll_up: i32 = (*data).cy as i32 - to as i32;
+    let id = cs.id;
+    let Some((scroll_up, delta, can_up, can_down)) = window_copy_with(id, |data, gd| {
+        let scroll_up: i32 = data.cy as i32 - to as i32;
         let delta: u32 = scroll_up.unsigned_abs();
-        let oy = screen_hsize((*data).backing) - (*data).oy;
+        let oy = gd.hsize - data.oy;
 
         /*
-         * oy is the maximum scroll down amount, while (*data).oy is the maximum
+         * oy is the maximum scroll down amount, while data.oy is the maximum
          * scroll up amount.
          */
-        if scroll_up > 0 && (*data).oy >= delta {
-            window_copy_scroll_up((*wme).id, delta);
-            (*data).cy -= delta;
-        } else if scroll_up < 0 && oy >= delta {
-            window_copy_scroll_down((*wme).id, delta);
-            (*data).cy += delta;
-        }
+        (scroll_up, delta, data.oy >= delta, oy >= delta)
+    }) else {
+        return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
+    };
 
-        window_copy_update_selection_view((*wme).id, 0, 0);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    if scroll_up > 0 && can_up {
+        window_copy_scroll_up(id, delta);
+        window_copy_with(id, |data, _| data.cy -= delta);
+    } else if scroll_up < 0 && can_down {
+        window_copy_scroll_down(id, delta);
+        window_copy_with(id, |data, _| data.cy += delta);
     }
+
+    window_copy_update_selection_view(id, 0, 0);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 // Scroll line containing the cursor to the bottom.
 
 fn window_copy_cmd_scroll_bottom(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let data = window_copy_data(cs.wme);
-
-        let bottom = screen_size_y(&raw mut (*data).screen) - 1;
-        window_copy_cmd_scroll_to(cs, bottom)
-    }
+    let bottom = window_copy_view(cs.id).sy - 1;
+    window_copy_cmd_scroll_to(cs, bottom)
 }
 
 // Scroll line containing the cursor to the middle.
 
 fn window_copy_cmd_scroll_middle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let data = window_copy_data(cs.wme);
-        let mid_value = (screen_size_y(&raw mut (*data).screen) - 1) / 2;
-        window_copy_cmd_scroll_to(cs, mid_value)
-    }
+    let mid_value = (window_copy_view(cs.id).sy - 1) / 2;
+    window_copy_cmd_scroll_to(cs, mid_value)
 }
 
 // Scroll the pane to the mouse in the scrollbar.
 fn window_copy_cmd_scroll_to_mouse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs.
-    let wp = unsafe { pane_id_of((*cs.wme).wp) };
     let scroll_exit = cs.wargs.has(b'e');
 
     // Without a client there is no slider position to follow, and without a mouse event there
     // is no position of the mouse (C crashes in both cases).
     if let (Some(c), Some(m)) = (cs.c, cs.m) {
-        window_copy_scroll(wp, c, m.y, scroll_exit);
+        window_copy_scroll(cs.pane, c, m.y, scroll_exit);
     }
     window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
@@ -2618,32 +2595,23 @@ fn window_copy_cmd_cursor_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
     window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
-fn window_copy_cmd_centre_vertical(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
+/// The columns and the lines of a pane.
+fn window_copy_pane_size(pane: PaneId) -> (u32, u32) {
+    with_state(|st| st.panes.with_any(pane, |p| (p.sx, p.sy))).unwrap_or_default()
+}
 
-        window_copy_update_cursor((*wme).id, (*data).cx, (*(*wme).wp).sy / 2);
-        window_copy_update_selection((*wme).id, 1, 0);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+fn window_copy_cmd_centre_vertical(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    let cx = window_copy_view(cs.id).cx;
+    window_copy_update_cursor(cs.id, cx, window_copy_pane_size(cs.pane).1 / 2);
+    window_copy_update_selection(cs.id, 1, 0);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_centre_horizontal(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-
-        window_copy_update_cursor((*wme).id, (*(*wme).wp).sx / 2, (*data).cy);
-        window_copy_update_selection((*wme).id, 1, 0);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+    let cy = window_copy_view(cs.id).cy;
+    window_copy_update_cursor(cs.id, window_copy_pane_size(cs.pane).0 / 2, cy);
+    window_copy_update_selection(cs.id, 1, 0);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_end_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -2651,59 +2619,43 @@ fn window_copy_cmd_end_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cm
     window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
-fn window_copy_cmd_halfpage_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            if window_copy_pagedown1(wme, 1, (*data).scroll_exit) {
-                return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
-            }
-            np -= 1;
+/// Move the view down `prefix` pages (or half pages). The command ends the mode when the view gets
+/// to the bottom, if `cancel` is set, or else if the mode has `scroll_exit` (read for each page).
+fn window_copy_cmd_pages_down(
+    cs: &window_copy_cmd_state,
+    half_page: bool,
+    cancel: bool,
+) -> window_copy_cmd_action {
+    for _ in 0..cs.prefix {
+        let scroll_exit =
+            cancel || window_copy_with(cs.id, |data, _| data.scroll_exit) == Some(true);
+        if window_copy_pagedown1(cs.id, half_page, scroll_exit) {
+            return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+}
+
+/// Move the view up `prefix` pages (or half pages).
+fn window_copy_cmd_pages_up(cs: &window_copy_cmd_state, half_page: bool) -> window_copy_cmd_action {
+    for _ in 0..cs.prefix {
+        window_copy_pageup1(cs.id, half_page);
+    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+}
+
+fn window_copy_cmd_halfpage_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    window_copy_cmd_pages_down(cs, true, false)
 }
 
 fn window_copy_cmd_halfpage_down_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            if window_copy_pagedown1(wme, 1, true) {
-                return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
-            }
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_pages_down(cs, true, true)
 }
 
 fn window_copy_cmd_halfpage_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_pageup1(wme, 1);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_pages_up(cs, true)
 }
 
 fn window_copy_cmd_toggle_position(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3163,56 +3115,15 @@ fn window_copy_cmd_selection_mode(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_page_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            if window_copy_pagedown1(wme, 0, (*data).scroll_exit) {
-                return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
-            }
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_pages_down(cs, false, false)
 }
 
 fn window_copy_cmd_page_down_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            if window_copy_pagedown1(wme, 0, true) {
-                return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
-            }
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_pages_down(cs, false, true)
 }
 
 fn window_copy_cmd_page_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_pageup1(wme, 0);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_pages_up(cs, false)
 }
 
 fn window_copy_cmd_previous_paragraph(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3305,110 +3216,99 @@ fn window_copy_cmd_scroll_exit_toggle(cs: &mut window_copy_cmd_state) -> window_
     }
 }
 
+/// With a selection but no active drag, a scroll command only scrolls the view: forget the drag and
+/// the line selection, and give true.
+fn window_copy_scroll_selection_only(cs: &window_copy_cmd_state) -> bool {
+    let dragging = cs.dragging();
+    window_copy_with(cs.id, |data, _| {
+        let only = data.screen.sel.is_some() && !dragging;
+        if only {
+            data.cursordrag = cursordrag::CURSORDRAG_NONE;
+            data.lineflag = line_sel::LINE_SEL_NONE;
+        }
+        only
+    }) == Some(true)
+}
+
 fn window_copy_cmd_scroll_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
+    let id = cs.id;
 
-        // If at the bottom and scroll_exit is active with no selection, cancel/exit copy-mode.
-        // Otherwise nothing can change, so return WINDOW_COPY_CMD_NOTHING.
-        if (*data).oy == 0 {
-            if (*data).scroll_exit && (*data).screen.sel.is_none() {
-                return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
-            }
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+    // If at the bottom and scroll_exit is active with no selection, cancel/exit copy-mode.
+    // Otherwise nothing can change, so return WINDOW_COPY_CMD_NOTHING.
+    let Some((oy, scroll_exit, no_selection)) = window_copy_with(id, |data, _| {
+        (data.oy, data.scroll_exit, data.screen.sel.is_none())
+    }) else {
+        return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+    };
+    if oy == 0 {
+        if scroll_exit && no_selection {
+            return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
         }
+        return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+    }
 
-        // With a selection but no active drag, only scroll the view.
-        let dragging = cs.dragging();
-        if (*data).screen.sel.is_some() && !dragging {
-            (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
-            (*data).lineflag = line_sel::LINE_SEL_NONE;
-            // Move down in the history.
-            window_copy_scroll_up((*wme).id, np);
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
-        }
+    // With a selection but no active drag, only scroll the view.
+    if window_copy_scroll_selection_only(cs) {
+        // Move down in the history.
+        window_copy_scroll_up(id, cs.prefix);
+        return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+    }
 
-        while np != 0 {
-            window_copy_cursor_down((*wme).id, 1);
-            np -= 1;
-        }
-        if (*data).scroll_exit && (*data).oy == 0 && (*data).screen.sel.is_none() {
-            window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
-        } else {
-            window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-        }
+    for _ in 0..cs.prefix {
+        window_copy_cursor_down(id, 1);
+    }
+    let exit = window_copy_with(id, |data, _| {
+        data.scroll_exit && data.oy == 0 && data.screen.sel.is_none()
+    });
+    if exit == Some(true) {
+        window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
+    } else {
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
 fn window_copy_cmd_scroll_down_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
+    let id = cs.id;
 
-        // With a selection but no active drag, only scroll the view.
-        let dragging = cs.dragging();
-        if (*data).screen.sel.is_some() && !dragging {
-            (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
-            (*data).lineflag = line_sel::LINE_SEL_NONE;
-            // Move down in the history.
-            window_copy_scroll_up((*wme).id, np);
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
-        }
+    // With a selection but no active drag, only scroll the view.
+    if window_copy_scroll_selection_only(cs) {
+        // Move down in the history.
+        window_copy_scroll_up(id, cs.prefix);
+        return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+    }
 
-        while np != 0 {
-            window_copy_cursor_down((*wme).id, 1);
-            np -= 1;
-        }
-        if (*data).oy == 0 {
-            window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
-        } else {
-            window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-        }
+    for _ in 0..cs.prefix {
+        window_copy_cursor_down(id, 1);
+    }
+    if window_copy_view(id).oy == 0 {
+        window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
+    } else {
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
 fn window_copy_cmd_scroll_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
+    let id = cs.id;
 
-        // If at the top, nothing can change, so return WINDOW_COPY_CMD_NOTHING and do not repaint
-        // anything.
-        if (*data).oy == screen_hsize((*data).backing) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
-        }
-
-        // With a selection but no active drag, only scroll the view.
-        let dragging = cs.dragging();
-        if (*data).screen.sel.is_some() && !dragging {
-            (*data).cursordrag = cursordrag::CURSORDRAG_NONE;
-            (*data).lineflag = line_sel::LINE_SEL_NONE;
-            // Move up in the history.
-            window_copy_scroll_down((*wme).id, np);
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
-        }
-
-        while np != 0 {
-            window_copy_cursor_up((*wme).id, 1);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    // If at the top, nothing can change, so return WINDOW_COPY_CMD_NOTHING and do not repaint
+    // anything.
+    if window_copy_with(id, |data, gd| data.oy == gd.hsize) != Some(false) {
+        return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
     }
+
+    // With a selection but no active drag, only scroll the view.
+    if window_copy_scroll_selection_only(cs) {
+        // Move up in the history.
+        window_copy_scroll_down(id, cs.prefix);
+        return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
+    }
+
+    for _ in 0..cs.prefix {
+        window_copy_cursor_up(id, 1);
+    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 /// Search `prefix` times, up or down, with the search expression of the last search (the
@@ -4058,65 +3958,67 @@ fn window_copy_cmd_recentre_top_bottom(cs: &mut window_copy_cmd_state) -> window
         Bottom,
     }
 
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let cy = (*data).cy;
-        let sy = screen_size_y(&raw mut (*data).screen) - 1;
-        let sm = sy / 2;
+    let id = cs.id;
+    let Some((cy, sy, oy, target)) = window_copy_with(id, |data, gd| {
+        let cy = data.cy;
+        let sy = data.screen.grid().sy - 1;
 
-        let backing_row = screen_hsize((*data).backing)
-            .wrapping_add(cy)
-            .wrapping_sub((*data).oy);
-        if (*data).recentre_line != backing_row {
-            (*data).recentre_state = recentre_state::RECENTRE_MIDDLE;
-            (*data).recentre_line = backing_row;
+        let backing_row = gd.hsize.wrapping_add(cy).wrapping_sub(data.oy);
+        if data.recentre_line != backing_row {
+            data.recentre_state = recentre_state::RECENTRE_MIDDLE;
+            data.recentre_line = backing_row;
         }
 
-        let target = match (*data).recentre_state {
+        let target = match data.recentre_state {
             recentre_state::RECENTRE_MIDDLE => {
-                (*data).recentre_state = recentre_state::RECENTRE_TOP;
+                data.recentre_state = recentre_state::RECENTRE_TOP;
                 target::Middle
             }
             recentre_state::RECENTRE_TOP => {
-                (*data).recentre_state = recentre_state::RECENTRE_BOTTOM;
+                data.recentre_state = recentre_state::RECENTRE_BOTTOM;
                 target::Top
             }
             recentre_state::RECENTRE_BOTTOM => {
-                (*data).recentre_state = recentre_state::RECENTRE_MIDDLE;
+                data.recentre_state = recentre_state::RECENTRE_MIDDLE;
                 target::Bottom
             }
         };
+        (cy, sy, data.oy, target)
+    }) else {
+        return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
+    };
+    let sm = sy / 2;
 
-        // The sums wrap as in C: the offset gets smaller when the window scrolls up.
-        let oy = (*data).oy;
-        match target {
-            target::Middle => {
-                if cy < sm {
-                    window_copy_scroll_down((*wme).id, sm - cy);
-                } else if cy > sm {
-                    window_copy_scroll_up((*wme).id, cy - sm);
+    // The sums wrap as in C: the offset gets smaller when the window scrolls up.
+    match target {
+        target::Middle => {
+            if cy < sm {
+                window_copy_scroll_down(id, sm - cy);
+            } else if cy > sm {
+                window_copy_scroll_up(id, cy - sm);
+            }
+            window_copy_with(id, |data, _| {
+                if data.oy != oy {
+                    data.cy = cy.wrapping_add(data.oy.wrapping_sub(oy));
                 }
-                if (*data).oy != oy {
-                    (*data).cy = cy.wrapping_add((*data).oy.wrapping_sub(oy));
-                }
-            }
-            target::Top => {
-                window_copy_scroll_up((*wme).id, cy);
-                (*data).cy = cy.wrapping_sub(oy.wrapping_sub((*data).oy));
-            }
-            target::Bottom => {
-                window_copy_scroll_down((*wme).id, sy - cy);
-                (*data).cy = cy.wrapping_add((*data).oy.wrapping_sub(oy));
-            }
+            });
         }
-        window_copy_update_selection_view((*wme).id, 0, 0);
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+        target::Top => {
+            window_copy_scroll_up(id, cy);
+            window_copy_with(id, |data, _| {
+                data.cy = cy.wrapping_sub(oy.wrapping_sub(data.oy));
+            });
+        }
+        target::Bottom => {
+            window_copy_scroll_down(id, sy - cy);
+            window_copy_with(id, |data, _| {
+                data.cy = cy.wrapping_add(data.oy.wrapping_sub(oy));
+            });
+        }
     }
+    window_copy_update_selection_view(id, 0, 0);
+
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 #[repr(C)]
