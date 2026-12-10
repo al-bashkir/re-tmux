@@ -1289,7 +1289,7 @@ struct OptionInfo {
 fn window_customize_option_info(
     owner: OptionsOwner,
     scope: window_customize_scope,
-    name: &str,
+    name: &[u8],
     array_key: Option<&[u8]>,
 ) -> Option<OptionInfo> {
     options_read(&[owner], |sets| {
@@ -1363,7 +1363,7 @@ fn window_customize_draw_option(
 ) {
     let p = Preview::new(ctx, sx, sy);
 
-    let name = window_customize_text(&view.name);
+    let name = window_customize_text(&view.name).into_bytes();
     let array_key = view.array_key.as_deref();
     let Some(owner) = window_customize_get_owner(view.scope, fs) else {
         return;
@@ -1373,7 +1373,7 @@ fn window_customize_draw_option(
     };
     let oe = info.oe;
     let (is_hook, is_monitor) = (info.is_hook, info.is_monitor);
-    let is_user_hook = name.starts_with('@') && hooks_is_event(&name);
+    let is_user_hook = name.starts_with(b"@") && hooks_is_event(&name);
     let (space, unit) = match oe.and_then(|oe| oe.unit) {
         Some(unit) => (" ", unit),
         None => ("", ""),
