@@ -571,6 +571,9 @@ pub unsafe fn imsg_clear(imsgbuf: *mut imsgbuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
 
     /// tmux 3.8 marks a message that carries an fd with the high bit of len.
     const FD_MARK: u32 = 0x8000_0000;
@@ -679,5 +682,476 @@ mod tests {
             free_imsgbuf(ibuf);
             close(sv[1]);
         }
+    }
+
+    // The tests below pin the bytes and the results of the message code over a socketpair. They
+    // reach the code only through `End`, so a change of the API changes only the code of `End`.
+
+    /// The errno of the last call that failed.
+    fn last_errno() -> i32 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+
+    /// A message that `End::get` took out.
+    #[derive(Debug)]
+    struct Got {
+        type_: u32,
+        len: u32,
+        peerid: u32,
+        pid: u32,
+        data: Vec<u8>,
+        fd: Option<c_int>,
+    }
+
+    /// One end of a message channel, on a socket.
+    struct End {
+        ib: *mut imsgbuf,
+    }
+
+    impl End {
+        fn new(fd: c_int) -> End {
+            End {
+                ib: new_imsgbuf(fd),
+            }
+        }
+
+        fn compose(
+            &mut self,
+            type_: u32,
+            id: u32,
+            pid: pid_t,
+            data: &[u8],
+            fd: Option<c_int>,
+        ) -> Result<(), i32> {
+            // SAFETY: `ib` is a valid imsgbuf, and `data` is valid for its length.
+            let rc = unsafe {
+                imsg_compose(
+                    self.ib,
+                    type_,
+                    id,
+                    pid,
+                    fd.unwrap_or(-1),
+                    data.as_ptr().cast(),
+                    data.len(),
+                )
+            };
+            if rc == 1 { Ok(()) } else { Err(last_errno()) }
+        }
+
+        /// Write all that is queued: true when it worked.
+        fn flush(&mut self) -> bool {
+            // SAFETY: `ib` is a valid imsgbuf.
+            unsafe { imsg_flush(self.ib) == 0 }
+        }
+
+        /// One write of the queue: `Ok(true)` when it wrote, `Ok(false)` for a write of 0 bytes.
+        fn write_once(&mut self) -> Result<bool, i32> {
+            // SAFETY: `ib` is a valid imsgbuf.
+            match unsafe { msgbuf_write(&raw mut (*self.ib).w) } {
+                -1 => Err(last_errno()),
+                0 => {
+                    assert_eq!(last_errno(), 0);
+                    Ok(false)
+                }
+                _ => Ok(true),
+            }
+        }
+
+        fn queued(&self) -> usize {
+            // SAFETY: `ib` is a valid imsgbuf.
+            unsafe { (*self.ib).w.queued as usize }
+        }
+
+        /// One read from the socket: the number of bytes, or the errno.
+        fn read(&mut self) -> Result<usize, i32> {
+            // SAFETY: `ib` is a valid imsgbuf.
+            let n = unsafe { imsg_read(self.ib) };
+            if n == -1 {
+                Err(last_errno())
+            } else {
+                Ok(n as usize)
+            }
+        }
+
+        /// The next message that was read, none when more bytes are needed, or the errno.
+        fn get(&mut self) -> Result<Option<Got>, i32> {
+            // SAFETY: `ib` is a valid imsgbuf; `m` is filled when imsg_get gives more than 0, and
+            // then `data` points to `hdr.len` minus the header bytes (or is null for none).
+            unsafe {
+                let mut m = MaybeUninit::<imsg>::zeroed();
+                let m = m.as_mut_ptr();
+                match imsg_get(self.ib, m) {
+                    -1 => return Err(last_errno()),
+                    0 => return Ok(None),
+                    _ => {}
+                }
+                let datalen = (*m).hdr.len as usize - IMSG_HEADER_SIZE;
+                let data = if datalen == 0 {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts((*m).data.cast::<u8>(), datalen).to_vec()
+                };
+                let got = Got {
+                    type_: (*m).hdr.type_,
+                    len: (*m).hdr.len,
+                    peerid: (*m).hdr.peerid,
+                    pid: (*m).hdr.pid,
+                    data,
+                    fd: Some(imsg_get_fd(m)).filter(|fd| *fd != -1),
+                };
+                imsg_free(m);
+                Ok(Some(got))
+            }
+        }
+    }
+
+    impl Drop for End {
+        fn drop(&mut self) {
+            // SAFETY: `ib` is a valid imsgbuf, made by `new_imsgbuf`, and it is freed once.
+            unsafe { free_imsgbuf(self.ib) }
+        }
+    }
+
+    /// An `End` on one side of a socketpair, and the other side as a plain stream.
+    fn end_and_stream() -> (End, UnixStream) {
+        let (a, b) = UnixStream::pair().unwrap();
+        (End::new(a.into_raw_fd()), b)
+    }
+
+    /// Two `End`s that talk to each other.
+    fn two_ends() -> (End, End) {
+        let (a, b) = UnixStream::pair().unwrap();
+        (End::new(a.into_raw_fd()), End::new(b.into_raw_fd()))
+    }
+
+    /// The bytes of a message header (native byte order, as on the wire).
+    fn header(type_: u32, len: u32, peerid: u32, pid: u32) -> Vec<u8> {
+        [type_, len, peerid, pid]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect()
+    }
+
+    fn read_exactly(stream: &mut UnixStream, n: usize) -> Vec<u8> {
+        let mut bytes = vec![0; n];
+        stream.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// A pipe: the fd of the read end and the fd of the write end.
+    fn pipe_fds() -> (c_int, c_int) {
+        let (r, w) = std::io::pipe().unwrap();
+        (
+            std::os::fd::OwnedFd::from(r).into_raw_fd(),
+            std::os::fd::OwnedFd::from(w).into_raw_fd(),
+        )
+    }
+
+    /// Write one byte to `fd` and close it.
+    fn write_byte_and_close(fd: c_int, byte: u8) {
+        // SAFETY: the pointer is valid for one byte; `fd` is open and the caller gives it up.
+        unsafe {
+            assert_eq!(libc::write(fd, (&raw const byte).cast(), 1), 1);
+            close(fd);
+        }
+    }
+
+    /// Read one byte from `fd` and close it.
+    fn read_byte_and_close(fd: c_int) -> u8 {
+        let mut byte = 0u8;
+        // SAFETY: the pointer is valid for one byte; `fd` is open and the caller gives it up.
+        unsafe {
+            assert_eq!(libc::read(fd, (&raw mut byte).cast(), 1), 1);
+            close(fd);
+        }
+        byte
+    }
+
+    #[test]
+    fn the_header_and_the_data_go_on_the_wire_in_native_byte_order() {
+        let (mut a, mut b) = end_and_stream();
+        a.compose(101, 7, 4242, &[1, 2, 3, 4, 5], None).unwrap();
+        a.compose(102, 8, 4243, &[], None).unwrap();
+        assert_eq!(a.queued(), 2);
+        assert!(a.flush());
+        assert_eq!(a.queued(), 0);
+
+        let mut want = header(101, 21, 7, 4242);
+        want.extend([1, 2, 3, 4, 5]);
+        want.extend(header(102, 16, 8, 4243));
+        assert_eq!(read_exactly(&mut b, want.len()), want);
+    }
+
+    #[test]
+    fn a_pid_of_0_is_the_process_id_and_other_pids_are_kept() {
+        let (mut a, mut b) = end_and_stream();
+        a.compose(1, 2, 0, &[], None).unwrap();
+        a.compose(1, 2, -1, &[], None).unwrap();
+        assert!(a.flush());
+
+        let mut want = header(1, 16, 2, std::process::id());
+        want.extend(header(1, 16, 2, u32::MAX));
+        assert_eq!(read_exactly(&mut b, want.len()), want);
+    }
+
+    #[test]
+    fn the_len_on_the_wire_has_the_fd_mark_only_for_a_message_with_an_fd() {
+        let (mut a, mut b) = end_and_stream();
+        a.compose(104, 8, 5, &[9, 9], Some(devnull())).unwrap();
+        a.compose(105, 8, 5, &[], None).unwrap();
+        assert!(a.flush());
+
+        let mut want = header(104, FD_MARK | 18, 8, 5);
+        want.extend([9, 9]);
+        want.extend(header(105, 16, 8, 5));
+        assert_eq!(read_exactly(&mut b, want.len()), want);
+    }
+
+    #[test]
+    fn the_messages_that_one_end_wrote_come_out_at_the_other_end() {
+        let (mut a, mut b) = two_ends();
+        a.compose(1, 10, 100, &[1, 2, 3], None).unwrap();
+        a.compose(2, 11, 101, &[], None).unwrap();
+        a.compose(3, 12, 0, &[0xff; 100], None).unwrap();
+        assert!(a.flush());
+
+        assert_eq!(b.read(), Ok(19 + 16 + 116));
+        let m = b.get().unwrap().unwrap();
+        assert_eq!((m.type_, m.len, m.peerid, m.pid), (1, 19, 10, 100));
+        assert_eq!((m.data, m.fd), (vec![1, 2, 3], None));
+        let m = b.get().unwrap().unwrap();
+        assert_eq!((m.type_, m.len, m.peerid, m.pid), (2, 16, 11, 101));
+        assert_eq!((m.data, m.fd), (vec![], None));
+        let m = b.get().unwrap().unwrap();
+        assert_eq!(
+            (m.type_, m.len, m.peerid, m.pid),
+            (3, 116, 12, std::process::id())
+        );
+        assert_eq!((m.data, m.fd), (vec![0xff; 100], None));
+        assert!(b.get().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_message_with_an_fd_brings_the_fd_and_the_fds_keep_their_order() {
+        let (mut a, mut b) = two_ends();
+        let (r1, w1) = pipe_fds();
+        let (r2, w2) = pipe_fds();
+        a.compose(1, 0, 1, &[1], Some(w1)).unwrap();
+        a.compose(2, 0, 1, &[2], None).unwrap();
+        a.compose(3, 0, 1, &[3], Some(w2)).unwrap();
+        assert!(a.flush());
+
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            assert!(b.read().unwrap() > 0);
+            while let Some(m) = b.get().unwrap() {
+                got.push(m);
+            }
+        }
+        assert_eq!(got.iter().map(|m| m.type_).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(got[0].len, 17);
+        assert_eq!(got[1].fd, None);
+        write_byte_and_close(got[0].fd.unwrap(), b'x');
+        write_byte_and_close(got[2].fd.unwrap(), b'y');
+        assert_eq!(read_byte_and_close(r1), b'x');
+        assert_eq!(read_byte_and_close(r2), b'y');
+    }
+
+    #[test]
+    fn a_write_stops_before_a_message_with_an_fd_and_the_next_one_starts_with_it() {
+        let (mut a, mut b) = two_ends();
+        let (r, w) = pipe_fds();
+        let (r4, w4) = pipe_fds();
+        a.compose(1, 0, 1, &[], None).unwrap();
+        a.compose(2, 0, 1, &[], Some(w)).unwrap();
+        a.compose(3, 0, 1, &[], None).unwrap();
+        a.compose(4, 0, 1, &[], Some(w4)).unwrap();
+        assert_eq!(a.write_once(), Ok(true));
+        assert_eq!(a.queued(), 3);
+        assert_eq!(a.write_once(), Ok(true));
+        assert_eq!(a.queued(), 1);
+        assert_eq!(a.write_once(), Ok(true));
+        assert_eq!(a.queued(), 0);
+
+        let mut types = Vec::new();
+        let mut fds = Vec::new();
+        while types.len() < 4 {
+            assert!(b.read().unwrap() > 0);
+            while let Some(m) = b.get().unwrap() {
+                types.push(m.type_);
+                fds.push(m.fd);
+            }
+        }
+        assert_eq!(types, [1, 2, 3, 4]);
+        assert_eq!(fds[0], None);
+        assert_eq!(fds[2], None);
+        write_byte_and_close(fds[1].unwrap(), b'z');
+        assert_eq!(read_byte_and_close(r), b'z');
+        write_byte_and_close(fds[3].unwrap(), b'w');
+        assert_eq!(read_byte_and_close(r4), b'w');
+    }
+
+    #[test]
+    fn a_write_sends_at_most_1024_messages() {
+        let (mut a, mut b) = end_and_stream();
+        for i in 0..1100 {
+            a.compose(i, 0, 1, &[], None).unwrap();
+        }
+        assert_eq!(a.queued(), 1100);
+        assert_eq!(a.write_once(), Ok(true));
+        assert_eq!(a.queued(), 76);
+        assert_eq!(read_exactly(&mut b, 1024 * 16).len(), 1024 * 16);
+        assert!(a.flush());
+        assert_eq!(a.queued(), 0);
+        let rest = read_exactly(&mut b, 76 * 16);
+        assert_eq!(&rest[..16], &header(1024, 16, 0, 1)[..]);
+    }
+
+    #[test]
+    fn a_partial_write_keeps_the_rest_and_the_bytes_come_out_in_order() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        let mut a = End::new(a.into_raw_fd());
+
+        let mut want = Vec::new();
+        for i in 0..900u32 {
+            let data = vec![i as u8; 1000];
+            a.compose(i, 0, 1, &data, None).unwrap();
+            want.extend(header(i, 1016, 0, 1));
+            want.extend(data);
+        }
+        // The socket takes less than all of it: the first write leaves messages in the queue.
+        assert_eq!(a.write_once(), Ok(true));
+        assert!(a.queued() > 0);
+
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 65536];
+        while a.queued() > 0 {
+            match a.write_once() {
+                Ok(true) => {}
+                Err(libc::EAGAIN) => {}
+                other => panic!("{other:?}"),
+            }
+            while let Ok(n) = b.read(&mut chunk) {
+                got.extend_from_slice(&chunk[..n]);
+            }
+        }
+        while let Ok(n) = b.read(&mut chunk) {
+            got.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(got.len(), want.len());
+        assert!(got == want);
+    }
+
+    #[test]
+    fn a_write_of_an_empty_queue_gives_0_and_a_full_socket_gives_eagain() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        let mut a = End::new(a.into_raw_fd());
+        assert_eq!(a.write_once(), Ok(false));
+        assert!(a.flush());
+
+        let data = vec![0u8; MAX_IMSGSIZE - IMSG_HEADER_SIZE];
+        while a.write_once() != Err(libc::EAGAIN) {
+            a.compose(1, 0, 1, &data, None).unwrap();
+        }
+        assert!(!a.flush());
+        assert!(a.queued() > 0);
+    }
+
+    #[test]
+    fn a_message_split_over_two_reads_comes_out_whole() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut a = End::new(a.into_raw_fd());
+        let mut wire = header(7, 26, 3, 4);
+        wire.extend(1..=10);
+
+        b.write_all(&wire[..5]).unwrap();
+        assert_eq!(a.read(), Ok(5));
+        assert!(a.get().unwrap().is_none());
+        b.write_all(&wire[5..20]).unwrap();
+        assert_eq!(a.read(), Ok(15));
+        assert!(a.get().unwrap().is_none());
+        b.write_all(&wire[20..]).unwrap();
+        assert_eq!(a.read(), Ok(6));
+        let m = a.get().unwrap().unwrap();
+        assert_eq!((m.type_, m.len, m.peerid, m.pid), (7, 26, 3, 4));
+        assert_eq!(m.data, (1..=10).collect::<Vec<u8>>());
+        assert!(a.get().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_read_at_the_end_of_the_stream_gives_0() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut a = End::new(a.into_raw_fd());
+        drop(b);
+        assert_eq!(a.read(), Ok(0));
+    }
+
+    #[test]
+    fn a_len_that_is_too_small_or_too_large_gives_erange_and_keeps_the_bytes() {
+        for len in [0, 15, 16385, 0x7fff_ffff, FD_MARK | 15, FD_MARK | 16385] {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            let mut a = End::new(a.into_raw_fd());
+            b.write_all(&header(1, len, 0, 0)).unwrap();
+            assert_eq!(a.read(), Ok(16));
+            assert_eq!(a.get().unwrap_err(), libc::ERANGE, "len {len:#x}");
+            assert_eq!(a.get().unwrap_err(), libc::ERANGE, "len {len:#x}");
+        }
+        for len in [16, FD_MARK | 16, 16384] {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            let mut a = End::new(a.into_raw_fd());
+            b.write_all(&header(1, len, 0, 0)).unwrap();
+            assert_eq!(a.read(), Ok(16));
+            assert!(a.get().is_ok(), "len {len:#x}");
+        }
+    }
+
+    #[test]
+    fn a_message_of_the_largest_size_works_and_a_larger_one_is_refused() {
+        let (mut a, mut b) = two_ends();
+        let data = vec![5u8; MAX_IMSGSIZE - IMSG_HEADER_SIZE];
+        a.compose(1, 0, 1, &data, None).unwrap();
+        assert_eq!(
+            a.compose(1, 0, 1, &[0; MAX_IMSGSIZE - IMSG_HEADER_SIZE + 1], None),
+            Err(libc::ERANGE)
+        );
+        assert_eq!(a.queued(), 1);
+        assert!(a.flush());
+        assert_eq!(b.read(), Ok(MAX_IMSGSIZE));
+        let m = b.get().unwrap().unwrap();
+        assert_eq!(m.len as usize, MAX_IMSGSIZE);
+        assert!(m.data == data);
+    }
+
+    #[test]
+    fn the_mark_without_a_queued_fd_gives_a_message_without_an_fd() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut a = End::new(a.into_raw_fd());
+        b.write_all(&header(1, FD_MARK | 16, 0, 0)).unwrap();
+        assert_eq!(a.read(), Ok(16));
+        let m = a.get().unwrap().unwrap();
+        assert_eq!((m.len, m.fd), (16, None));
+    }
+
+    #[test]
+    fn an_fd_without_the_mark_stays_queued_for_the_next_message_with_the_mark() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut a = End::new(a.into_raw_fd());
+        let (r, w) = pipe_fds();
+        // SAFETY: the socket is open and `send_with_fd` gives `w` up.
+        unsafe { send_with_fd(std::os::fd::AsRawFd::as_raw_fd(&b), &header(1, 16, 0, 0), w) };
+        b.write_all(&header(2, FD_MARK | 16, 0, 0)).unwrap();
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            assert!(a.read().unwrap() > 0);
+            while let Some(m) = a.get().unwrap() {
+                got.push(m);
+            }
+        }
+        assert_eq!(got[0].fd, None);
+        write_byte_and_close(got[1].fd.unwrap(), b'q');
+        assert_eq!(read_byte_and_close(r), b'q');
     }
 }
