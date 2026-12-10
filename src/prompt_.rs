@@ -1897,12 +1897,20 @@ pub fn prompt_key(
         with_state(|st| st.prompts.with_mut(id, |p| p.closed = true));
     }
 
-    // The scope of the prompt ends before the callbacks below: they can free it. The edit of the
-    // text reads the paste buffers and the options (they are other cells than the prompts) and no
-    // other server code.
-    let Some(step) = with_state(|st| st.prompts.with_mut(id, |p| p.handle_key(key, redraw))) else {
+    // The edit of the text reads the paste buffers and the options, so it runs on a copy of the
+    // prompt with no scope of the table open. Then the copy takes the place of the prompt in a
+    // short scope (nothing else changes the prompt in between: the edit calls no callback), and the
+    // old prompt drops outside the scope. The scope ends before the callbacks below: they can free
+    // the prompt.
+    let Some(mut edited) = with_state(|st| st.prompts.with(id, prompt::clone)) else {
         return PROMPT_KEY_NOT_HANDLED;
     };
+    let step = edited.handle_key(key, redraw);
+    let written = with_state(|st| st.prompts.with_mut(id, |p| std::mem::swap(p, &mut edited)));
+    drop(edited);
+    if written.is_none() {
+        return PROMPT_KEY_NOT_HANDLED;
+    }
     match step {
         Step::Return(result) => result,
         Step::KeyClose(ks) => {
