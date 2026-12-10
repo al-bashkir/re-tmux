@@ -12,7 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use super::*;
 
@@ -53,7 +53,7 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let Some(wp) = target.wp else {
         return cmd_retval::CMD_RETURN_ERROR;
     };
-    let mut m = event.map_or_else(mouse_event::default, |event| event.m);
+    let m = event.map_or_else(mouse_event::default, |event| event.m);
 
     if args.has(b'q') {
         window_pane_reset_mode_all_id(wp);
@@ -61,25 +61,22 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if args.has(b'M') {
-        let mut s: *mut session = null_mut();
-        // SAFETY: `m` is the local copy of the mouse event, and `s` is an out pointer.
-        let mouse_wp = unsafe { cmd_mouse_pane(&raw mut m, &raw mut s, null_mut()) };
-        if mouse_wp.is_none() {
+        // The event must point to a live pane (as `cmd_mouse_pane`).
+        let mouse_pane = mouse_window(&m).and_then(|(s, wl)| {
+            let wp = mouse_pane_in(wl?, &m)??;
+            with_state(|st| st.panes.find(wp)).map(|_| s)
+        });
+        let Some(s) = mouse_pane else {
             return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        // The client must have the session of the mouse (a pointer compare, as C does).
+        };
+        // The client must have the session of the mouse.
         let session = c
             .and_then(client_flags_and_session)
-            .and_then(|(_, session)| session)
-            .map_or(null_mut(), session_ptr_any);
-        if c.is_none() || session != s {
+            .and_then(|(_, session)| session);
+        if c.is_none() || session != Some(s) {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
     }
-
-    // The pointer that the mode code takes: the pointer of a pane that the table holds now, which
-    // nothing here frees.
-    let wp_ptr = pane_ptr_any(wp);
 
     if std::ptr::eq(self_.entry, &CMD_CLOCK_MODE_ENTRY) {
         window_pane_set_mode_id(wp, None, &WINDOW_CLOCK_MODE, Some(item), None, None);
@@ -90,28 +87,20 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let line_numbers = event.is_none_or(|event| !KEYC_IS_MOUSE(event.key));
     // The mode reads the arguments in its `init` and keeps none of them.
     let set = window_pane_set_mode_id(wp, swp, &WINDOW_COPY_MODE, Some(item), None, Some(args));
-    // SAFETY: the pane pointer is the one that the table gave just now. The mode functions that
-    // take it use it for the call only.
-    unsafe {
-        if set == 0 {
-            window_copy_set_line_numbers(wp_ptr, line_numbers);
-            if args.has(b'M') {
-                window_copy_start_drag(c, &m);
-            }
-        } else {
-            window_copy_set_line_numbers(wp_ptr, line_numbers);
-        }
-        if args.has(b'u') {
-            window_copy_pageup(wp_ptr, 0);
-        }
-        if args.has(b'd') {
-            window_copy_pagedown(wp_ptr, 0, args.has(b'e'));
-        }
-        if args.has(b'S') {
-            // Without a client there is no slider position to follow.
-            if let Some(c) = c {
-                window_copy_scroll(wp, c, m.y, args.has(b'e'));
-            }
+    window_copy_set_line_numbers(wp, line_numbers);
+    if set == 0 && args.has(b'M') {
+        window_copy_start_drag(c, &m);
+    }
+    if args.has(b'u') {
+        window_copy_pageup(wp, false);
+    }
+    if args.has(b'd') {
+        window_copy_pagedown(wp, false, args.has(b'e'));
+    }
+    if args.has(b'S') {
+        // Without a client there is no slider position to follow.
+        if let Some(c) = c {
+            window_copy_scroll(wp, c, m.y, args.has(b'e'));
         }
     }
 

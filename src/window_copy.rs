@@ -1839,10 +1839,13 @@ unsafe fn window_copy_scroll1(
     }
 }
 
-pub unsafe fn window_copy_pageup(wp: *mut window_pane, half_page: i32) {
-    unsafe {
-        window_copy_pageup1(window_pane_mode_first(wp), half_page);
-    }
+/// Move the view of the pane up by a page, or by half a page.
+pub fn window_copy_pageup(wp: PaneId, half_page: bool) {
+    let Some(wme) = window_copy_first_mode(wp) else {
+        return;
+    };
+    // SAFETY: the entry is the first mode of the pane, which is alive.
+    unsafe { window_copy_pageup1(wme.as_ptr(), i32::from(half_page)) };
 }
 
 pub unsafe fn window_copy_pageup1(wme: *mut window_mode_entry, half_page: i32) {
@@ -1869,11 +1872,15 @@ pub unsafe fn window_copy_pageup1(wme: *mut window_mode_entry, half_page: i32) {
     }
 }
 
-pub unsafe fn window_copy_pagedown(wp: *mut window_pane, half_page: i32, scroll_exit: bool) {
-    unsafe {
-        if window_copy_pagedown1(window_pane_mode_first(wp), half_page, scroll_exit) {
-            window_pane_reset_mode(wp);
-        }
+/// Move the view of the pane down by a page, or by half a page, and leave the mode if it gets to
+/// the bottom with `scroll_exit`.
+pub fn window_copy_pagedown(wp: PaneId, half_page: bool, scroll_exit: bool) {
+    let Some(wme) = window_copy_first_mode(wp) else {
+        return;
+    };
+    // SAFETY: the entry is the first mode of the pane, which is alive.
+    if unsafe { window_copy_pagedown1(wme.as_ptr(), i32::from(half_page), scroll_exit) } {
+        window_pane_reset_mode_id(wp);
     }
 }
 
@@ -6685,15 +6692,17 @@ unsafe fn window_copy_cursor_unoffset(wme: *mut window_mode_entry, vx: u32, sx: 
 }
 
 /// Turn the line numbers of a pane in copy mode on or off.
-pub unsafe fn window_copy_set_line_numbers(wp: *mut window_pane, enabled: bool) {
-    unsafe {
-        let wme = window_pane_mode_first_of(wp, &raw const WINDOW_COPY_MODE);
-
-        if wme.is_null() {
-            return;
-        }
-        window_copy_set_line_numbers1(wme, enabled, false);
+/// Turn the line numbers of the copy mode of a pane on or off (nothing happens if the first mode
+/// is not a copy mode).
+pub fn window_copy_set_line_numbers(wp: PaneId, enabled: bool) {
+    if window_pane_mode_id(wp) != WINDOW_PANE_COPY_MODE {
+        return;
     }
+    let Some(wme) = window_pane_mode_first_id(wp).and_then(window_mode_entry_find) else {
+        return;
+    };
+    // SAFETY: the entry is the first mode of the pane, which is alive.
+    unsafe { window_copy_set_line_numbers1(wme.as_ptr(), enabled, false) };
 }
 
 /// Turn the line numbers of a copy mode on or off. `force` makes them show even if the option is
