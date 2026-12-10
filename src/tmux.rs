@@ -427,7 +427,7 @@ pub fn find_cwd() -> Option<PathBuf> {
         return Some(cwd);
     };
 
-    if resolved1 == resolved2 {
+    if resolved1 != resolved2 {
         return Some(cwd);
     }
 
