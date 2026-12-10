@@ -5,6 +5,8 @@
 //! `Box::into_raw`, so the raw pointers of old code stay valid. `insert` runs where the object is
 //! linked, `close` where it is unlinked and `remove` right before the free. The client table
 //! keeps raw pointers (`insert_raw`, `remove_raw`): its structs are made from zero bytes.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -1510,11 +1512,11 @@ pub fn graph_check() {
                 if !found.is_null() {
                     for cell in cells.into_iter().flatten() {
                         // SAFETY: the window is in the table, so it is not freed.
+                        let in_layout = unsafe { (*found).layout.get(cell).is_some() };
                         assert!(
-                            unsafe { (*found).layout.get(cell).is_some() },
+                            in_layout,
                             "pane %{id}: cell {} is not in the layout of window @{}",
-                            cell.0,
-                            wid.0
+                            cell.0, wid.0
                         );
                     }
                 }

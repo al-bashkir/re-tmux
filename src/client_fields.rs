@@ -5,6 +5,8 @@
 //! plain fields in a scope of the table (`with_client`), and the pointer fields through the
 //! functions of this file, each with the reason that its read is sound. The file goes when the
 //! client struct holds owned types.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use crate::*;
 
 /// Run `f` on a client in the table, live or closed. It gives none if the client is gone (C reads
