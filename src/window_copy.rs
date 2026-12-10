@@ -219,11 +219,6 @@ pub struct window_copy_cmd_state<'a> {
 }
 
 impl window_copy_cmd_state<'_> {
-    /// Argument `idx` of the copy mode command as a C string, null if there is none.
-    fn arg_ptr(&self, idx: u32) -> *const u8 {
-        self.wargs.string(idx).map_or(null(), |s| s.as_ptr().cast())
-    }
-
     /// The client of the command, null if there is none (adapter for the functions that take a
     /// pointer).
     fn c_ptr(&self) -> *mut client {
@@ -487,20 +482,10 @@ impl window_copy_mode_data {
         }
     }
 
-    /// The search string as a C string, null if there is none.
-    fn searchstr_ptr(&self) -> *const u8 {
-        self.searchstr
-            .as_deref()
-            .map_or(null(), |s| s.as_ptr().cast())
-    }
-
-    /// Keep a copy of a C string as the search string (none if `s` is null).
-    ///
-    /// # Safety
-    /// `s` is null or a NUL-terminated string.
-    unsafe fn set_searchstr(&mut self, s: *const u8) {
-        // SAFETY: as the caller says.
-        self.searchstr = (!s.is_null()).then(|| unsafe { CStr::from_ptr(s.cast()) }.to_owned());
+    /// Keep a copy of the bytes up to the first NUL byte as the search string.
+    fn set_searchstr_bytes(&mut self, s: &[u8]) {
+        let end = s.iter().position(|&b| b == b'\0').unwrap_or(s.len());
+        self.searchstr = CString::new(&s[..end]).ok();
     }
 
     /// The word separators as a C string, null if there are none.
@@ -2240,38 +2225,20 @@ fn window_copy_mode_resize(id: ModeId, sx: u32, sy: u32) {
 }
 
 fn window_copy_expand_search_string(cs: &mut window_copy_cmd_state) -> bool {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let ss: *const u8 = cs.wargs.string(0).map_or(null(), |s| s.as_ptr().cast());
+    let Some(ss) = cs.wargs.string(0).filter(|ss| !ss.is_empty()) else {
+        return false;
+    };
 
-        if ss.is_null() || *ss == b'\0' {
+    if cs.args.has(b'F') {
+        let expanded = FormatTree::single(None, ss.to_bytes(), None, None, None, Some(cs.pane));
+        if expanded.first().is_none_or(|&b| b == b'\0') {
             return false;
         }
-
-        if cs.args.has(b'F') {
-            let expanded = format_single_cstr(
-                null_mut(),
-                ss,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                (*wme).wp,
-            );
-            if *expanded == b'\0' {
-                free_(expanded);
-                return false;
-            }
-            (*data).set_searchstr(expanded);
-            free_(expanded);
-        } else {
-            (*data).set_searchstr(ss);
-        }
-        true
+        window_copy_with(cs.id, |data, _| data.set_searchstr_bytes(&expanded));
+    } else {
+        window_copy_with(cs.id, |data, _| data.set_searchstr_bytes(ss.to_bytes()));
     }
+    true
 }
 
 fn window_copy_cmd_append_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3444,52 +3411,35 @@ fn window_copy_cmd_scroll_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_
     }
 }
 
-fn window_copy_cmd_search_again(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-
-        if (*data).searchtype == window_copy::WINDOW_COPY_SEARCHUP {
-            while np != 0 {
-                window_copy_search_up((*wme).id, (*data).searchregex);
-                np -= 1;
-            }
-        } else if (*data).searchtype == window_copy::WINDOW_COPY_SEARCHDOWN {
-            while np != 0 {
-                window_copy_search_down((*wme).id, (*data).searchregex);
-                np -= 1;
-            }
+/// Search `prefix` times, up or down, with the search expression of the last search (the
+/// expression is read again for each search).
+fn window_copy_search_prefix(cs: &window_copy_cmd_state, up: bool) {
+    for _ in 0..cs.prefix {
+        let regex = window_copy_with(cs.id, |data, _| data.searchregex).unwrap_or(0);
+        if up {
+            window_copy_search_up(cs.id, regex);
+        } else {
+            window_copy_search_down(cs.id, regex);
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
-fn window_copy_cmd_search_reverse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-
-        if (*data).searchtype == window_copy::WINDOW_COPY_SEARCHUP {
-            while np != 0 {
-                window_copy_search_down((*wme).id, (*data).searchregex);
-                np -= 1;
-            }
-        } else if (*data).searchtype == window_copy::WINDOW_COPY_SEARCHDOWN {
-            while np != 0 {
-                window_copy_search_up((*wme).id, (*data).searchregex);
-                np -= 1;
-            }
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+fn window_copy_cmd_search_again(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    match window_copy_with(cs.id, |data, _| data.searchtype) {
+        Some(window_copy::WINDOW_COPY_SEARCHUP) => window_copy_search_prefix(cs, true),
+        Some(window_copy::WINDOW_COPY_SEARCHDOWN) => window_copy_search_prefix(cs, false),
+        _ => (),
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+}
+
+fn window_copy_cmd_search_reverse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    match window_copy_with(cs.id, |data, _| data.searchtype) {
+        Some(window_copy::WINDOW_COPY_SEARCHUP) => window_copy_search_prefix(cs, false),
+        Some(window_copy::WINDOW_COPY_SEARCHDOWN) => window_copy_search_prefix(cs, true),
+        _ => (),
+    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_select_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3776,236 +3726,137 @@ fn window_copy_cmd_previous_prompt(cs: &mut window_copy_cmd_state) -> window_cop
     window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
-fn window_copy_cmd_search_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
+/// The search commands that take a search string: expand the string, and search `prefix` times
+/// (up or down, with a regular expression or with text).
+fn window_copy_cmd_search(
+    cs: &mut window_copy_cmd_state,
+    searchtype: window_copy,
+    regex: i32,
+) -> window_copy_cmd_action {
+    if !window_copy_expand_search_string(cs) {
+        return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
+    }
 
-        if !window_copy_expand_search_string(cs) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
+    let has_string = window_copy_with(cs.id, |data, _| {
+        let has_string = data.searchstr.is_some();
+        if has_string {
+            data.searchtype = searchtype;
+            data.searchregex = regex;
+            data.timeout = 0;
         }
-
-        if (*data).searchstr.is_some() {
-            (*data).searchtype = window_copy::WINDOW_COPY_SEARCHUP;
-            (*data).searchregex = 1;
-            (*data).timeout = 0;
-            while np != 0 {
-                window_copy_search_up((*wme).id, 1);
-                np -= 1;
+        has_string
+    });
+    if has_string == Some(true) {
+        for _ in 0..cs.prefix {
+            if searchtype == window_copy::WINDOW_COPY_SEARCHUP {
+                window_copy_search_up(cs.id, regex);
+            } else {
+                window_copy_search_down(cs.id, regex);
             }
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+}
+
+fn window_copy_cmd_search_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
+    window_copy_cmd_search(cs, window_copy::WINDOW_COPY_SEARCHUP, 1)
 }
 
 fn window_copy_cmd_search_backward_text(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-
-        if !window_copy_expand_search_string(cs) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
-        }
-
-        if (*data).searchstr.is_some() {
-            (*data).searchtype = window_copy::WINDOW_COPY_SEARCHUP;
-            (*data).searchregex = 0;
-            (*data).timeout = 0;
-            while np != 0 {
-                window_copy_search_up((*wme).id, 0);
-                np -= 1;
-            }
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_search(cs, window_copy::WINDOW_COPY_SEARCHUP, 0)
 }
 
 fn window_copy_cmd_search_forward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-
-        if !window_copy_expand_search_string(cs) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
-        }
-
-        if (*data).searchstr.is_some() {
-            (*data).searchtype = window_copy::WINDOW_COPY_SEARCHDOWN;
-            (*data).searchregex = 1;
-            (*data).timeout = 0;
-            while np != 0 {
-                window_copy_search_down((*wme).id, 1);
-                np -= 1;
-            }
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_search(cs, window_copy::WINDOW_COPY_SEARCHDOWN, 1)
 }
 
 fn window_copy_cmd_search_forward_text(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
+    window_copy_cmd_search(cs, window_copy::WINDOW_COPY_SEARCHDOWN, 0)
+}
 
-        if !window_copy_expand_search_string(cs) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
-        }
+/// The incremental search commands. The argument is a prefix character and the search string:
+/// `=` searches in the direction of the command (up for the backward one), `-` up and `+` down.
+fn window_copy_cmd_search_incremental(
+    cs: &mut window_copy_cmd_state,
+    forward: bool,
+) -> window_copy_cmd_action {
+    let id = cs.id;
+    let arg = cs.wargs.string(0).map_or(&b""[..], CStr::to_bytes);
+    // C reads the byte after the end of an empty argument. It has no prefix, and it does not clear
+    // the search (copy-mode-search-forms.sh pins this, as the build before this change did).
+    let (prefix, rest) = arg
+        .split_first()
+        .map_or((b'\0', &b""[..]), |(&prefix, rest)| (prefix, rest));
+    let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
 
-        if (*data).searchstr.is_some() {
-            (*data).searchtype = window_copy::WINDOW_COPY_SEARCHDOWN;
-            (*data).searchregex = 0;
-            (*data).timeout = 0;
-            while np != 0 {
-                window_copy_search_down((*wme).id, 0);
-                np -= 1;
-            }
+    let reset = window_copy_with(id, |data, _| {
+        data.timeout = 0;
+
+        if data.searchx == -1 || data.searchy == -1 {
+            data.searchx = data.cx as i32;
+            data.searchy = data.cy as i32;
+            data.searcho = data.oy as i32;
+            false
+        } else if data
+            .searchstr
+            .as_deref()
+            .is_some_and(|ss| ss.to_bytes() != rest)
+        {
+            data.cx = data.searchx as u32;
+            data.cy = data.searchy as u32;
+            data.oy = data.searcho as u32;
+            true
+        } else {
+            false
         }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    });
+    if reset == Some(true) {
+        // As in C 3.8 this replaces the x position by the limit of the line.
+        let cx = window_copy_cursor_limit(id, window_copy_view(id).line, false);
+        window_copy_with(id, |data, _| data.cx = cx);
+        action = window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
     }
+    if !arg.is_empty() && rest.is_empty() {
+        window_copy_clear_marks(id);
+        return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
+    }
+    let up = match prefix {
+        b'=' => !forward,
+        b'-' => true,
+        b'+' => false,
+        _ => return action,
+    };
+    window_copy_with(id, |data, _| {
+        data.searchtype = if up {
+            window_copy::WINDOW_COPY_SEARCHUP
+        } else {
+            window_copy::WINDOW_COPY_SEARCHDOWN
+        };
+        data.searchregex = 0;
+        data.set_searchstr_bytes(rest);
+    });
+    let found = if up {
+        window_copy_search_up(id, 0)
+    } else {
+        window_copy_search_down(id, 0)
+    };
+    if !found {
+        window_copy_clear_marks(id);
+        return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
+    }
+    action
 }
 
 fn window_copy_cmd_search_backward_incremental(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut arg1 = cs.arg_ptr(0);
-        let ss = (*data).searchstr_ptr();
-        let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
-
-        (*data).timeout = 0;
-
-        // log_debug("%s: %s", __func__, arg1);
-
-        let prefix = *arg1;
-        arg1 = arg1.add(1);
-        if (*data).searchx == -1 || (*data).searchy == -1 {
-            (*data).searchx = (*data).cx as i32;
-            (*data).searchy = (*data).cy as i32;
-            (*data).searcho = (*data).oy as i32;
-        } else if !ss.is_null() && libc::strcmp(arg1, ss) != 0 {
-            (*data).cx = (*data).searchx as u32;
-            (*data).cy = (*data).searchy as u32;
-            (*data).oy = (*data).searcho as u32;
-            // As in C 3.8 this replaces the x position by the limit of the line.
-            (*data).cx = window_copy_cursor_limit(
-                (*wme).id,
-                screen_hsize((*data).backing) + (*data).cy - (*data).oy,
-                false,
-            );
-            action = window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
-        }
-        if *arg1 == b'\0' {
-            window_copy_clear_marks((*wme).id);
-            return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
-        }
-        match prefix {
-            b'=' | b'-' => {
-                (*data).searchtype = window_copy::WINDOW_COPY_SEARCHUP;
-                (*data).searchregex = 0;
-                (*data).set_searchstr(arg1);
-                if !window_copy_search_up((*wme).id, 0) {
-                    window_copy_clear_marks((*wme).id);
-                    return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
-                }
-            }
-            b'+' => {
-                (*data).searchtype = window_copy::WINDOW_COPY_SEARCHDOWN;
-                (*data).searchregex = 0;
-                (*data).set_searchstr(arg1);
-                if !window_copy_search_down((*wme).id, 0) {
-                    window_copy_clear_marks((*wme).id);
-                    return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
-                }
-            }
-            _ => (),
-        }
-        action
-    }
+    window_copy_cmd_search_incremental(cs, false)
 }
 
 fn window_copy_cmd_search_forward_incremental(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut arg1 = cs.arg_ptr(0);
-        let ss = (*data).searchstr_ptr();
-        let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
-
-        (*data).timeout = 0;
-
-        // log_debug("%s: %s", __func__, arg1);
-
-        let prefix = *arg1;
-        arg1 = arg1.add(1);
-        if (*data).searchx == -1 || (*data).searchy == -1 {
-            (*data).searchx = (*data).cx as i32;
-            (*data).searchy = (*data).cy as i32;
-            (*data).searcho = (*data).oy as i32;
-        } else if !ss.is_null() && libc::strcmp(arg1, ss) != 0 {
-            (*data).cx = (*data).searchx as u32;
-            (*data).cy = (*data).searchy as u32;
-            (*data).oy = (*data).searcho as u32;
-            // As in C 3.8 this replaces the x position by the limit of the line.
-            (*data).cx = window_copy_cursor_limit(
-                (*wme).id,
-                screen_hsize((*data).backing) + (*data).cy - (*data).oy,
-                false,
-            );
-            action = window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
-        }
-        if *arg1 == b'\0' {
-            window_copy_clear_marks((*wme).id);
-            return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
-        }
-        match prefix {
-            b'=' | b'+' => {
-                (*data).searchtype = window_copy::WINDOW_COPY_SEARCHDOWN;
-                (*data).searchregex = 0;
-                (*data).set_searchstr(arg1);
-                if !window_copy_search_down((*wme).id, 0) {
-                    window_copy_clear_marks((*wme).id);
-                    return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
-                }
-            }
-            b'-' => {
-                (*data).searchtype = window_copy::WINDOW_COPY_SEARCHUP;
-                (*data).searchregex = 0;
-                (*data).set_searchstr(arg1);
-                if !window_copy_search_up((*wme).id, 0) {
-                    window_copy_clear_marks((*wme).id);
-                    return window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
-                }
-            }
-            _ => (),
-        }
-        action
-    }
+    window_copy_cmd_search_incremental(cs, true)
 }
 
 /// Reconcile the backing screen with the live pane, incrementally if possible and otherwise by
