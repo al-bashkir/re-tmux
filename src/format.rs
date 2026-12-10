@@ -2215,9 +2215,10 @@ pub fn format_cb_pane_right(ft: &format_tree) -> format_table_type {
 /// Callback for `pane_search_string`.
 pub fn format_cb_pane_search_string(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
-        wp.searchstr
-            .as_ref()
-            .map_or_else(|| "".into(), |s| format!("{}", _b(s.to_bytes())).into())
+        wp.searchstr.as_ref().map_or_else(
+            || "".into(),
+            |s| format_table_type::Bytes(s.to_bytes().to_vec()),
+        )
     })
     .unwrap_or_default()
 }
