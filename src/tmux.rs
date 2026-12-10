@@ -21,7 +21,7 @@ use crate::compat::{S_ISDIR, fdforkpty::getptmfd, getprogname::getprogname};
 use crate::libc::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, F_GETFL, F_SETFL, LC_CTYPE, LC_TIME,
     O_NONBLOCK, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat, mkdir,
-    nl_langinfo, setlocale, stat, strchr, strcspn, strerror, strncmp, strrchr, timespec,
+    nl_langinfo, setlocale, stat, strchr, strerror, strncmp, strrchr, timespec,
 };
 use crate::options_::{
     options, options_create, options_default, options_set_number, options_set_string,
@@ -599,16 +599,20 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         // UTF-8, it is a safe assumption that either they are using a UTF-8
         // terminal, or if not they know that output from UTF-8-capable
         // programs may be wrong.
-        if std::env::var("TMUX").is_ok() {
+        // The values are bytes: they are kept, also when they are not valid UTF-8. The first of the
+        // three that is set and not empty is the locale.
+        if std::env::var_os("TMUX").is_some() {
             flags |= client_flag::UTF8;
         } else {
-            let s = std::env::var("LC_ALL")
-                .or_else(|_| std::env::var("LC_CTYPE"))
-                .or_else(|_| std::env::var("LANG"))
+            let s = ["LC_ALL", "LC_CTYPE", "LANG"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .find(|s| !s.is_empty())
                 .unwrap_or_default()
+                .into_encoded_bytes()
                 .to_ascii_lowercase();
 
-            if s.contains("utf-8") || s.contains("utf8") {
+            if s.windows(5).any(|w| w == b"utf-8") || s.windows(4).any(|w| w == b"utf8") {
                 flags |= client_flag::UTF8;
             }
         }
@@ -662,13 +666,12 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         // used.
         if path.is_null()
             && label.is_null()
-            && let Ok(s) = std::env::var("TMUX")
-            && !s.is_empty()
-            && s.as_bytes()[0] != b','
+            && let Some(s) = std::env::var_os("TMUX")
+            && let s = s.as_encoded_bytes()
+            && s.first().is_some_and(|&first| first != b',')
         {
-            let tmp: *mut u8 = xstrdup__(&s);
-            *tmp.add(strcspn(tmp, c!(","))) = b'\0';
-            path = tmp;
+            let end = s.iter().position(|&b| b == b',').unwrap_or(s.len());
+            path = xstrdup_bytes(&s[..end]).as_ptr();
         }
         if path.is_null() {
             path = make_label(label.cast(), &raw mut cause);
