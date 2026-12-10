@@ -219,24 +219,6 @@ pub struct window_copy_cmd_state<'a> {
 }
 
 impl window_copy_cmd_state<'_> {
-    /// The client of the command, null if there is none (adapter for the functions that take a
-    /// pointer).
-    fn c_ptr(&self) -> *mut client {
-        self.c.map_or(null_mut(), client_ptr_any)
-    }
-
-    /// The session of the command, null if there is none (adapter for the functions that take a
-    /// pointer).
-    fn s_ptr(&self) -> *mut session {
-        self.s.map_or(null_mut(), session_ptr_any)
-    }
-
-    /// The winlink of the command, null if there is none (adapter for the functions that take a
-    /// pointer).
-    fn wl_ptr(&self) -> *mut winlink {
-        self.wl.map_or(null_mut(), winlink_ptr)
-    }
-
     /// Is the mouse of the client of the command dragging?
     fn dragging(&self) -> bool {
         self.c
@@ -2234,35 +2216,21 @@ fn window_copy_expand_search_string(cs: &mut window_copy_cmd_state) -> bool {
 }
 
 fn window_copy_cmd_append_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-
-        if cs.s.is_some() {
-            window_copy_append_selection(cs.id);
-        }
-        window_copy_clear_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    if cs.s.is_some() {
+        window_copy_append_selection(cs.id);
     }
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_append_selection_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-
-        if cs.s.is_some() {
-            window_copy_append_selection(cs.id);
-        }
-        window_copy_clear_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
+    if cs.s.is_some() {
+        window_copy_append_selection(cs.id);
     }
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
 }
 
 fn window_copy_cmd_back_to_indentation(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -2314,16 +2282,7 @@ fn window_copy_cmd_clear_selection(cs: &mut window_copy_cmd_state) -> window_cop
 
 /// Expand a format argument of a copy mode command in the context of the command.
 fn window_copy_expand(cs: &window_copy_cmd_state, arg: &CStr) -> Vec<u8> {
-    // SAFETY: `cs` is the live state of the running command, so its pane, client, session and
-    // winlink are alive, and `arg` is a C string. The result is a new C string that is copied and
-    // freed here.
-    unsafe {
-        let (c, s, wl, wp) = (cs.c_ptr(), cs.s_ptr(), cs.wl_ptr(), (*cs.wme).wp);
-        let expanded = format_single_cstr(null_mut(), arg.as_ptr().cast(), c, s, wl, wp);
-        let bytes = CStr::from_ptr(expanded.cast()).to_bytes().to_vec();
-        free_(expanded);
-        bytes
-    }
+    FormatTree::single(None, arg.to_bytes(), cs.c, cs.s, cs.wl, Some(cs.pane))
 }
 
 /// The expanded prefix and pipe command (each can be none) of copy-end-of-line and copy-line:
@@ -2365,52 +2324,46 @@ fn window_copy_do_copy(
     let (prefix, command) = window_copy_prefix_command(cs, pipe);
     let set_paste = !cs.wargs.has(b'P');
     let set_clip = !cs.wargs.has(b'C');
-    let wme = cs.wme;
+    let id = cs.id;
 
-    // SAFETY: `wme` is the live entry of the running command.
-    unsafe {
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
+    let v = window_copy_view(id);
+    let (ocx, ocy, ooy) = (v.cx, v.cy, v.oy);
 
-        let ocx = (*data).cx;
-        let ocy = (*data).cy;
-        let ooy = (*data).oy;
-
-        if whole_line {
-            (*data).selflag = selflag::SEL_CHAR;
-            window_copy_cursor_move((*wme).id, CursorMove::StartOfLine, 0);
-        }
-        window_copy_start_selection((*wme).id);
-        while np > 1 {
-            window_copy_cursor_down((*wme).id, 0);
-            np -= 1;
-        }
-        window_copy_cursor_move((*wme).id, CursorMove::EndOfLine, 0);
-
-        if cs.s.is_some() {
-            if pipe {
-                window_copy_copy_pipe(
-                    cs.id,
-                    cs.s,
-                    prefix.as_deref(),
-                    command.as_deref(),
-                    set_paste,
-                    set_clip,
-                );
-            } else {
-                window_copy_copy_selection(cs.id, prefix.as_deref(), set_paste, set_clip);
-            }
-
-            if cancel {
-                return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
-            }
-        }
-        window_copy_clear_selection((*wme).id);
-
-        (*data).cx = ocx;
-        (*data).cy = ocy;
-        (*data).oy = ooy;
+    if whole_line {
+        window_copy_with(id, |data, _| data.selflag = selflag::SEL_CHAR);
+        window_copy_cursor_move(id, CursorMove::StartOfLine, 0);
     }
+    window_copy_start_selection(id);
+    for _ in 1..cs.prefix {
+        window_copy_cursor_down(id, 0);
+    }
+    window_copy_cursor_move(id, CursorMove::EndOfLine, 0);
+
+    if cs.s.is_some() {
+        if pipe {
+            window_copy_copy_pipe(
+                id,
+                cs.s,
+                prefix.as_deref(),
+                command.as_deref(),
+                set_paste,
+                set_clip,
+            );
+        } else {
+            window_copy_copy_selection(id, prefix.as_deref(), set_paste, set_clip);
+        }
+
+        if cancel {
+            return window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL;
+        }
+    }
+    window_copy_clear_selection(id);
+
+    window_copy_with(id, |data, _| {
+        data.cx = ocx;
+        data.cy = ocy;
+        data.oy = ooy;
+    });
     window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
@@ -2466,31 +2419,17 @@ fn window_copy_cmd_copy_selection_no_clear(
 }
 
 fn window_copy_cmd_copy_selection(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-
-        window_copy_cmd_copy_selection_no_clear(cs);
-        window_copy_clear_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+    window_copy_cmd_copy_selection_no_clear(cs);
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_copy_selection_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-
-        window_copy_cmd_copy_selection_no_clear(cs);
-        window_copy_clear_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
-    }
+    window_copy_cmd_copy_selection_no_clear(cs);
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
 }
 
 fn window_copy_cmd_cursor_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3481,29 +3420,15 @@ fn window_copy_cmd_copy_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_
 }
 
 fn window_copy_cmd_copy_pipe(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-
-        window_copy_cmd_copy_pipe_no_clear(cs);
-        window_copy_clear_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+    window_copy_cmd_copy_pipe_no_clear(cs);
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_copy_pipe_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-
-        window_copy_cmd_copy_pipe_no_clear(cs);
-        window_copy_clear_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
-    }
+    window_copy_cmd_copy_pipe_no_clear(cs);
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
 }
 
 fn window_copy_cmd_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3518,29 +3443,15 @@ fn window_copy_cmd_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_pipe(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-
-        window_copy_cmd_pipe_no_clear(cs);
-        window_copy_clear_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+    window_copy_cmd_pipe_no_clear(cs);
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_pipe_and_cancel(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-
-        window_copy_cmd_pipe_no_clear(cs);
-        window_copy_clear_selection((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
-    }
+    window_copy_cmd_pipe_no_clear(cs);
+    window_copy_clear_selection(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
 }
 
 fn window_copy_cmd_goto_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
