@@ -52,7 +52,7 @@ pub static WINDOW_CUSTOMIZE_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_CUSTOMIZE_DEFAULT_FORMAT),
 
-    ops: ModeOps::Safe(SafeModeOps {
+    ops: ModeOps {
         init: window_customize_init,
         free: window_customize_free,
         resize: window_customize_resize,
@@ -63,7 +63,7 @@ pub static WINDOW_CUSTOMIZE_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
-    }),
+    },
 };
 
 #[repr(i32)]

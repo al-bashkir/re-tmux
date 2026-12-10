@@ -133,7 +133,7 @@ pub static WINDOW_CLIENT_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_CLIENT_DEFAULT_FORMAT),
 
-    ops: ModeOps::Safe(SafeModeOps {
+    ops: ModeOps {
         init: window_client_init,
         free: window_client_free,
         resize: window_client_resize,
@@ -144,7 +144,7 @@ pub static WINDOW_CLIENT_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
-    }),
+    },
 };
 
 static WINDOW_CLIENT_ORDER_SEQ: [sort_order; 4] =

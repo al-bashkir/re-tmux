@@ -1383,16 +1383,10 @@ struct window_mode {
     ops: ModeOps,
 }
 
-/// The functions of a mode.
-enum ModeOps {
-    /// Functions that find the mode by its ID and get IDs and values.
-    Safe(SafeModeOps),
-}
-
-/// The functions of a mode that get the ID of the mode. Each one finds the data of the mode in a
-/// short scope and calls no server code inside it.
+/// The functions of a mode. Each one gets the ID of the mode (and IDs and values), finds the data
+/// of the mode in a short scope and calls no server code inside it.
 #[expect(clippy::type_complexity)]
-struct SafeModeOps {
+struct ModeOps {
     /// Start the mode. The screen is the one that the pane shows while the mode is the first one;
     /// none if the mode cannot start.
     init: fn(

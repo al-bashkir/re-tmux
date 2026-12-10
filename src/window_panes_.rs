@@ -24,7 +24,7 @@ pub static WINDOW_PANES_MODE: window_mode = window_mode {
         | WINDOW_MODE_HIDE_SCROLLBARS,
 
     default_format: None,
-    ops: ModeOps::Safe(SafeModeOps {
+    ops: ModeOps {
         init: window_panes_init,
         free: window_panes_free,
         resize: window_panes_resize,
@@ -35,7 +35,7 @@ pub static WINDOW_PANES_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
-    }),
+    },
 };
 
 /// Where a pane is in the preview. Only the id of the pane is kept: the pane can be gone when

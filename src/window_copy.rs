@@ -24,7 +24,7 @@ pub static WINDOW_COPY_MODE: window_mode = window_mode {
     name: "copy-mode",
     flags: 0,
     default_format: None,
-    ops: ModeOps::Safe(SafeModeOps {
+    ops: ModeOps {
         init: window_copy_mode_init,
         free: window_copy_mode_free,
         resize: window_copy_mode_resize,
@@ -35,14 +35,14 @@ pub static WINDOW_COPY_MODE: window_mode = window_mode {
         get_screen: Some(window_copy_mode_get_screen),
         update: None,
         key: None,
-    }),
+    },
 };
 
 pub static WINDOW_VIEW_MODE: window_mode = window_mode {
     name: "view-mode",
     flags: 0,
     default_format: None,
-    ops: ModeOps::Safe(SafeModeOps {
+    ops: ModeOps {
         init: window_copy_view_mode_init,
         free: window_copy_mode_free,
         resize: window_copy_mode_resize,
@@ -53,7 +53,7 @@ pub static WINDOW_VIEW_MODE: window_mode = window_mode {
         get_screen: Some(window_copy_mode_get_screen),
         update: None,
         key: None,
-    }),
+    },
 };
 
 /// The data of a copy mode or a view mode, or null if the entry has none (another mode, or the

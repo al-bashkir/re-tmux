@@ -38,7 +38,7 @@ pub static WINDOW_SWITCH_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_SWITCH_DEFAULT_FORMAT),
 
-    ops: ModeOps::Safe(SafeModeOps {
+    ops: ModeOps {
         init: window_switch_init,
         free: window_switch_free,
         resize: window_switch_resize,
@@ -49,7 +49,7 @@ pub static WINDOW_SWITCH_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
-    }),
+    },
 };
 
 #[derive(Copy, Clone, Eq, PartialEq)]

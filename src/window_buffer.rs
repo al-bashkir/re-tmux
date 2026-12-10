@@ -47,7 +47,7 @@ pub static WINDOW_BUFFER_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_BUFFER_DEFAULT_FORMAT),
 
-    ops: ModeOps::Safe(SafeModeOps {
+    ops: ModeOps {
         init: window_buffer_init,
         free: window_buffer_free,
         resize: window_buffer_resize,
@@ -58,7 +58,7 @@ pub static WINDOW_BUFFER_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
-    }),
+    },
 };
 
 static WINDOW_BUFFER_ORDER_SEQ: [sort_order; 3] = [SORT_CREATION, SORT_NAME, SORT_SIZE];

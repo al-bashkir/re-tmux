@@ -68,7 +68,7 @@ pub static WINDOW_TREE_MODE: window_mode = window_mode {
     flags: 0,
     default_format: Some(WINDOW_TREE_DEFAULT_FORMAT),
 
-    ops: ModeOps::Safe(SafeModeOps {
+    ops: ModeOps {
         init: window_tree_init,
         free: window_tree_free,
         resize: window_tree_resize,
@@ -79,7 +79,7 @@ pub static WINDOW_TREE_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
-    }),
+    },
 };
 
 static WINDOW_TREE_ORDER_SEQ: [sort_order; 4] = [SORT_INDEX, SORT_NAME, SORT_ACTIVITY, SORT_Z];

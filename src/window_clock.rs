@@ -21,7 +21,7 @@ pub static WINDOW_CLOCK_MODE: window_mode = window_mode {
     flags: 0,
     default_format: None,
 
-    ops: ModeOps::Safe(SafeModeOps {
+    ops: ModeOps {
         init: window_clock_init,
         free: window_clock_free,
         resize: window_clock_resize,
@@ -32,7 +32,7 @@ pub static WINDOW_CLOCK_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
-    }),
+    },
 };
 
 /// What the clock mode keeps for a pane (`ModeData::Clock`).

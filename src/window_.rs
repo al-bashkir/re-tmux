@@ -2588,16 +2588,12 @@ unsafe fn window_mode_init(
 ) -> *mut screen {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
     let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
-    match &mode.ops {
-        ModeOps::Safe(ops) => {
-            let item = (!item.is_null())
-                // SAFETY: the caller gives a valid item if it is not null.
-                .then(|| unsafe { cmdq_item_id_of(item) });
-            // SAFETY: the caller gives a valid state and valid arguments if they are not null.
-            let (fs, args) = unsafe { (fs.as_ref().copied(), args.as_ref()) };
-            (ops.init)(id, item, fs, args).map_or(null_mut(), NonNull::as_ptr)
-        }
-    }
+    let item = (!item.is_null())
+        // SAFETY: the caller gives a valid item if it is not null.
+        .then(|| unsafe { cmdq_item_id_of(item) });
+    // SAFETY: the caller gives a valid state and valid arguments if they are not null.
+    let (fs, args) = unsafe { (fs.as_ref().copied(), args.as_ref()) };
+    (mode.ops.init)(id, item, fs, args).map_or(null_mut(), NonNull::as_ptr)
 }
 
 /// Run the `free` function of the mode of an entry.
@@ -2607,9 +2603,7 @@ unsafe fn window_mode_init(
 unsafe fn window_mode_free(wme: NonNull<window_mode_entry>) {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
     let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
-    match &mode.ops {
-        ModeOps::Safe(ops) => (ops.free)(id),
-    }
+    (mode.ops.free)(id);
 }
 
 /// Tell the mode of an entry that the pane has a new size.
@@ -2619,9 +2613,7 @@ unsafe fn window_mode_free(wme: NonNull<window_mode_entry>) {
 unsafe fn window_mode_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32) {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
     let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
-    match &mode.ops {
-        ModeOps::Safe(ops) => (ops.resize)(id, sx, sy),
-    }
+    (mode.ops.resize)(id, sx, sy);
 }
 
 /// Close a pane: run what is waiting for it, free its modes, its pty, its input and its timers,
@@ -5286,12 +5278,8 @@ pub unsafe fn window_pane_mode_formats(wp: *mut window_pane, ft: *mut format_tre
             return;
         };
         let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
-        match &mode.ops {
-            ModeOps::Safe(ops) => {
-                if let Some(formats) = ops.formats {
-                    formats(id, &mut *ft);
-                }
-            }
+        if let Some(formats) = mode.ops.formats {
+            formats(id, &mut *ft);
         }
     }
 }
@@ -5308,12 +5296,8 @@ pub unsafe fn window_pane_mode_style_changed(wp: *mut window_pane) {
             return;
         };
         let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
-        match &mode.ops {
-            ModeOps::Safe(ops) => {
-                if let Some(style_changed) = ops.style_changed {
-                    style_changed(id);
-                }
-            }
+        if let Some(style_changed) = mode.ops.style_changed {
+            style_changed(id);
         }
     }
 }
@@ -5331,12 +5315,8 @@ pub unsafe fn window_pane_mode_update(wp: *mut window_pane) {
             return;
         };
         let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
-        match &mode.ops {
-            ModeOps::Safe(ops) => {
-                if let Some(update) = ops.update {
-                    update(id);
-                }
-            }
+        if let Some(update) = mode.ops.update {
+            update(id);
         }
     }
 }
@@ -5350,9 +5330,7 @@ pub unsafe fn window_pane_mode_key_table(wme: NonNull<window_mode_entry>) -> Opt
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
     unsafe {
         let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
-        match &mode.ops {
-            ModeOps::Safe(ops) => Some((ops.key_table?)(id).as_ptr().cast()),
-        }
+        Some((mode.ops.key_table?)(id).as_ptr().cast())
     }
 }
 
@@ -5362,9 +5340,7 @@ pub unsafe fn window_pane_mode_key_table(wme: NonNull<window_mode_entry>) -> Opt
 /// `wme` is an entry of the list of modes of a pane.
 pub unsafe fn window_pane_mode_has_command(wme: NonNull<window_mode_entry>) -> bool {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
-    match unsafe { &(*wme.as_ptr()).mode.ops } {
-        ModeOps::Safe(ops) => ops.command.is_some(),
-    }
+    unsafe { (*wme.as_ptr()).mode.ops.command.is_some() }
 }
 
 /// Does the mode of an entry take keys?
@@ -5373,9 +5349,7 @@ pub unsafe fn window_pane_mode_has_command(wme: NonNull<window_mode_entry>) -> b
 /// `wme` is an entry of the table.
 unsafe fn window_mode_has_key(wme: NonNull<window_mode_entry>) -> bool {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
-    match unsafe { &(*wme.as_ptr()).mode.ops } {
-        ModeOps::Safe(ops) => ops.key.is_some(),
-    }
+    unsafe { (*wme.as_ptr()).mode.ops.key.is_some() }
 }
 
 /// Send a key to the mode of an entry. Do nothing if the mode takes no keys.
@@ -5393,21 +5367,17 @@ unsafe fn window_mode_key(
 ) {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
     let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
-    match &mode.ops {
-        ModeOps::Safe(ops) => {
-            if let Some(key_fn) = ops.key {
-                // SAFETY: the caller gives null or valid pointers for `c`, `s`, `wl` and `m`.
-                let (c, s, wl, m) = unsafe {
-                    (
-                        (!c.is_null()).then(|| client_id_of(c)),
-                        (!s.is_null()).then(|| session_id_of(s)),
-                        (!wl.is_null()).then(|| winlink_id_of(wl)),
-                        m.as_ref(),
-                    )
-                };
-                key_fn(id, c, s, wl, key, m);
-            }
-        }
+    if let Some(key_fn) = mode.ops.key {
+        // SAFETY: the caller gives null or valid pointers for `c`, `s`, `wl` and `m`.
+        let (c, s, wl, m) = unsafe {
+            (
+                (!c.is_null()).then(|| client_id_of(c)),
+                (!s.is_null()).then(|| session_id_of(s)),
+                (!wl.is_null()).then(|| winlink_id_of(wl)),
+                m.as_ref(),
+            )
+        };
+        key_fn(id, c, s, wl, key, m);
     }
 }
 
@@ -5419,9 +5389,7 @@ unsafe fn window_mode_key(
 unsafe fn window_mode_get_screen(wme: NonNull<window_mode_entry>) -> Option<NonNull<screen>> {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
     let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
-    match &mode.ops {
-        ModeOps::Safe(ops) => (ops.get_screen?)(id),
-    }
+    (mode.ops.get_screen?)(id)
 }
 
 /// Run a command of the mode of an entry. Do nothing if the mode takes no commands.
@@ -5440,21 +5408,17 @@ pub unsafe fn window_pane_mode_command(
     // SAFETY: the caller gives a valid entry and valid arguments. The mode is a mode static.
     unsafe {
         let (mode, id) = ((*wme.as_ptr()).mode, (*wme.as_ptr()).id);
-        match &mode.ops {
-            ModeOps::Safe(ops) => {
-                if let Some(command) = ops.command
-                    && let Some(args) = args.as_ref()
-                {
-                    command(
-                        id,
-                        (!c.is_null()).then(|| client_id_of(c)),
-                        (!s.is_null()).then(|| session_id_of(s)),
-                        (!wl.is_null()).then(|| winlink_id_of(wl)),
-                        args,
-                        m.as_ref(),
-                    );
-                }
-            }
+        if let Some(command) = mode.ops.command
+            && let Some(args) = args.as_ref()
+        {
+            command(
+                id,
+                (!c.is_null()).then(|| client_id_of(c)),
+                (!s.is_null()).then(|| session_id_of(s)),
+                (!wl.is_null()).then(|| winlink_id_of(wl)),
+                args,
+                m.as_ref(),
+            );
         }
     }
 }
