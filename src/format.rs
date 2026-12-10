@@ -3813,7 +3813,7 @@ fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
                 };
                 let n = rel - 2;
 
-                format_log!(es, "format_expand1", "found #{}: {1:0$}", n, _b(&s[i..]));
+                format_log!(es, "format_expand1", "found #{{}}: {1:0$}", n, _b(&s[i..]));
                 let Some(value) = format_replace(es, &s[i..i + n]) else {
                     break;
                 };
