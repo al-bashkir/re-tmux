@@ -498,11 +498,11 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
             s = (*ov).string_ptr();
 
             offset = 0;
-            first = tty_term_override_next(cstr_to_str(s).as_bytes(), &raw mut offset);
+            first = tty_term_override_next(cstr_bytes(s).unwrap_or_default(), &raw mut offset);
             if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
                 tty_term_apply(
                     term,
-                    cstr_to_str(s.add(offset)).as_bytes(),
+                    cstr_bytes(s.add(offset)).unwrap_or_default(),
                     0,
                     term_flags::empty(),
                 );
@@ -700,7 +700,8 @@ pub unsafe fn tty_term_create(
                 let s = (*ov).string_ptr();
 
                 let mut offset = 0;
-                let first = tty_term_override_next(cstr_to_str(s).as_bytes(), &raw mut offset);
+                let first =
+                    tty_term_override_next(cstr_bytes(s).unwrap_or_default(), &raw mut offset);
                 if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
                     tty_parse_client_features(
                         c,
