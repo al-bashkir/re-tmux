@@ -1487,7 +1487,7 @@ pub fn format_cb_client_key_table(ft: &format_tree) -> format_table_type {
     // A client with no key table gives no value (C reads the null pointer).
     ft.client_text(ClientText::KeyTable)
         .flatten()
-        .map_or_default(|name| format!("{}", _b(&name)).into())
+        .map_or_default(format_table_type::from_text)
 }
 
 pub fn format_cb_client_last_session(ft: &format_tree) -> format_table_type {
@@ -1549,14 +1549,14 @@ pub fn format_cb_client_termfeatures(ft: &format_tree) -> format_table_type {
 pub fn format_cb_client_termname(ft: &format_tree) -> format_table_type {
     ft.client_text(ClientText::TermName)
         .flatten()
-        .map_or_default(|name| format!("{}", _b(&name)).into())
+        .map_or_default(format_table_type::from_text)
 }
 
 pub fn format_cb_client_termtype(ft: &format_tree) -> format_table_type {
     match ft.client_text(ClientText::TermType) {
         None => format_table_type::None,
         Some(None) => "".into(),
-        Some(Some(term_type)) => format!("{}", _b(&term_type)).into(),
+        Some(Some(term_type)) => format_table_type::from_text(term_type),
     }
 }
 
@@ -2853,6 +2853,15 @@ pub enum format_table_type {
 }
 
 impl format_table_type {
+    /// The value of a text that can have bytes that are not UTF-8: a string if the bytes are
+    /// valid UTF-8, else the bytes as they are.
+    fn from_text(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::String(Cow::Owned(text)),
+            Err(error) => Self::Bytes(error.into_bytes()),
+        }
+    }
+
     /// The value as bytes, up to the first NUL byte, for the value of a key of a format tree.
     /// None and a time have no text.
     fn into_bytes(self) -> Vec<u8> {
