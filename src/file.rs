@@ -41,82 +41,6 @@ use crate::*;
 
 pub static FILE_NEXT_STREAM: atomic::AtomicI32 = atomic::AtomicI32::new(3);
 
-/// The bytes that a file holds (an evbuffer). It is freed at drop.
-pub struct FileBuffer(NonNull<evbuffer>);
-
-impl FileBuffer {
-    pub fn new() -> Self {
-        // SAFETY: evbuffer_new has no precondition.
-        let evb = unsafe { evbuffer_new() };
-        match NonNull::new(evb) {
-            Some(evb) => Self(evb),
-            None => fatalx("out of memory"),
-        }
-    }
-
-    /// Add bytes at the end. False if libevent cannot grow the buffer.
-    pub fn add(&mut self, data: &[u8]) -> bool {
-        // SAFETY: the buffer is valid, and `data` is valid for its length.
-        unsafe { evbuffer_add(self.0.as_ptr(), data.as_ptr().cast(), data.len()) == 0 }
-    }
-
-    /// Add text at the end. False if libevent cannot grow the buffer.
-    pub fn add_fmt(&mut self, args: std::fmt::Arguments) -> bool {
-        // SAFETY: the buffer is valid.
-        unsafe { evbuffer_add_vprintf(self.0.as_ptr(), args) == 0 }
-    }
-
-    pub fn len(&self) -> usize {
-        // SAFETY: the buffer is valid.
-        unsafe { EVBUFFER_LENGTH(self.0.as_ptr()) }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// The bytes of the buffer. libevent makes them one run first.
-    pub fn data(&mut self) -> &[u8] {
-        let len = self.len();
-        if len == 0 {
-            return &[];
-        }
-        // SAFETY: the buffer is valid. The pullup of the whole buffer gives a pointer to `len`
-        // bytes that stay valid until the next change of the buffer (a `&mut self` method).
-        unsafe {
-            let data = EVBUFFER_DATA(self.0.as_ptr());
-            if data.is_null() {
-                return &[];
-            }
-            std::slice::from_raw_parts(data, len)
-        }
-    }
-
-    /// Remove `len` bytes from the start.
-    pub fn drain(&mut self, len: usize) {
-        // SAFETY: the buffer is valid.
-        unsafe { evbuffer_drain(self.0.as_ptr(), len) };
-    }
-
-    /// The evbuffer (adapter for the old callbacks that take one).
-    pub fn as_ptr(&self) -> *mut evbuffer {
-        self.0.as_ptr()
-    }
-}
-
-impl Default for FileBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for FileBuffer {
-    fn drop(&mut self) {
-        // SAFETY: the buffer is valid, and nothing uses it after this.
-        unsafe { evbuffer_free(self.0.as_ptr()) };
-    }
-}
-
 /// What a handler gets for a read or the end of a file.
 pub struct FileCall<'a> {
     /// The client of the file (none for a file of no client, or of an attached client).
@@ -125,7 +49,7 @@ pub struct FileCall<'a> {
     /// An errno, or 0.
     pub error: i32,
     /// The bytes that the file has read, or that the file wrote.
-    pub buffer: &'a mut FileBuffer,
+    pub buffer: &'a mut EvBuffer,
 }
 
 pub enum FileEvent<'a> {
@@ -186,7 +110,7 @@ pub unsafe fn file_handler_raw(cb: client_file_cb, data: *mut c_void) -> Option<
 /// A file of a client, of the server, or of the client process.
 pub struct client_file {
     handler: Option<FileHandler>,
-    buffer: FileBuffer,
+    buffer: EvBuffer,
     path: Vec<u8>,
     /// The peer for the messages of a file of the client process. A file of the server side sends
     /// to the peer that its client has now (none once the client is lost).
@@ -317,7 +241,7 @@ fn file_path(file: &[u8], home: Option<&[u8]>, cwd: &[u8]) -> Vec<u8> {
 fn file_new(c: Option<ClientId>, stream: i32, handler: Option<FileHandler>) -> client_file {
     client_file {
         handler,
-        buffer: FileBuffer::new(),
+        buffer: EvBuffer::new(),
         path: Vec::new(),
         peer: null_mut(),
         tree: null_mut(),
@@ -358,7 +282,7 @@ fn file_create_with_client(
 /// Run the handler of a file at the end, then free the file. A handler of a client that is lost
 /// does not run, unless the file is closed.
 fn file_done(id: FileId) {
-    let spare = FileBuffer::new();
+    let spare = EvBuffer::new();
     let taken = with_file(id, |cf| {
         (
             cf.handler.take(),
@@ -406,7 +330,7 @@ pub fn file_fire_done(id: FileId) {
 
 /// Run the handler of a file for the data that came in.
 pub fn file_fire_read(id: FileId) {
-    let spare = FileBuffer::new();
+    let spare = EvBuffer::new();
     let taken = with_file(id, |cf| {
         let handler = cf.handler.take()?;
         Some((
@@ -455,7 +379,7 @@ pub(crate) use file_print;
 
 /// Add bytes to a stream of a client and send them. The first time the server asks the client
 /// to open the stream (descriptor `fd` of the client process).
-fn file_write_stream(c: ClientId, stream: i32, fd: c_int, add: impl Fn(&mut FileBuffer)) {
+fn file_write_stream(c: ClientId, stream: i32, fd: c_int, add: impl Fn(&mut EvBuffer)) {
     if !file_can_print_id(c) {
         return;
     }
@@ -564,7 +488,7 @@ fn write_file_direct(path: &[u8], append: bool, data: &[u8]) -> i32 {
 
 /// Read the file `path` into `buffer` as the server does for a client that has no terminal to
 /// read from. The error is an errno, or 0.
-fn read_file_direct(path: &[u8], buffer: &mut FileBuffer) -> i32 {
+fn read_file_direct(path: &[u8], buffer: &mut EvBuffer) -> i32 {
     let Ok(path) = CString::new(path) else {
         return EINVAL;
     };
@@ -1461,7 +1385,7 @@ pub unsafe fn file_read_cancel(files: *mut client_files, imsg: *mut imsg) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileBuffer, file_path, msg_bytes, msg_field};
+    use super::{file_path, msg_bytes, msg_field};
 
     #[test]
     fn file_path_keeps_bytes_and_expands_home() {
@@ -1501,20 +1425,5 @@ mod tests {
             )
         };
         assert_eq!(open, &msg[..12]);
-    }
-
-    #[test]
-    fn a_file_buffer_adds_and_drains() {
-        let mut buffer = FileBuffer::new();
-        assert!(buffer.is_empty());
-        assert_eq!(buffer.data(), b"");
-        assert!(buffer.add(b"ab\xff"));
-        assert!(buffer.add_fmt(format_args!("{}-{}", 1, "x")));
-        assert_eq!(buffer.len(), 6);
-        assert_eq!(buffer.data(), b"ab\xff1-x");
-        buffer.drain(3);
-        assert_eq!(buffer.data(), b"1-x");
-        buffer.drain(3);
-        assert!(buffer.is_empty());
     }
 }

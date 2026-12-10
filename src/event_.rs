@@ -178,6 +178,82 @@ impl Drop for Timer {
     }
 }
 
+/// The bytes that an object holds (an evbuffer). It is freed at drop.
+pub struct EvBuffer(NonNull<evbuffer>);
+
+impl EvBuffer {
+    pub fn new() -> Self {
+        // SAFETY: evbuffer_new has no precondition.
+        let evb = unsafe { evbuffer_new() };
+        match NonNull::new(evb) {
+            Some(evb) => Self(evb),
+            None => crate::log::fatalx("out of memory"),
+        }
+    }
+
+    /// Add bytes at the end. False if libevent cannot grow the buffer.
+    pub fn add(&mut self, data: &[u8]) -> bool {
+        // SAFETY: the buffer is valid, and `data` is valid for its length.
+        unsafe { evbuffer_add(self.0.as_ptr(), data.as_ptr().cast(), data.len()) == 0 }
+    }
+
+    /// Add text at the end. False if libevent cannot grow the buffer.
+    pub fn add_fmt(&mut self, args: std::fmt::Arguments) -> bool {
+        // SAFETY: the buffer is valid.
+        unsafe { evbuffer_add_vprintf(self.0.as_ptr(), args) == 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        // SAFETY: the buffer is valid.
+        unsafe { EVBUFFER_LENGTH(self.0.as_ptr()) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The bytes of the buffer. libevent makes them one run first.
+    pub fn data(&mut self) -> &[u8] {
+        let len = self.len();
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: the buffer is valid. The pullup of the whole buffer gives a pointer to `len`
+        // bytes that stay valid until the next change of the buffer (a `&mut self` method).
+        unsafe {
+            let data = EVBUFFER_DATA(self.0.as_ptr());
+            if data.is_null() {
+                return &[];
+            }
+            std::slice::from_raw_parts(data, len)
+        }
+    }
+
+    /// Remove `len` bytes from the start.
+    pub fn drain(&mut self, len: usize) {
+        // SAFETY: the buffer is valid.
+        unsafe { evbuffer_drain(self.0.as_ptr(), len) };
+    }
+
+    /// The evbuffer (adapter for the old callbacks that take one).
+    pub fn as_ptr(&self) -> *mut evbuffer {
+        self.0.as_ptr()
+    }
+}
+
+impl Default for EvBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for EvBuffer {
+    fn drop(&mut self) {
+        // SAFETY: the buffer is valid, and nothing uses it after this.
+        unsafe { evbuffer_free(self.0.as_ptr()) };
+    }
+}
+
 /// Run `cb` once, at the next loop pass, with an ID in the bits of the argument (`event_once` with
 /// no timeout). Nothing is allocated for the argument, so nothing leaks if the callback never
 /// runs. The callback looks the object up and does nothing if it is gone.
@@ -631,6 +707,21 @@ mod tests {
         // SAFETY: as above.
         unsafe { event_loop(EVLOOP_ONCE) };
         assert_eq!(FIRED.get(), 14);
+    }
+
+    #[test]
+    fn an_evbuffer_adds_and_drains() {
+        let mut buffer = EvBuffer::new();
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.data(), b"");
+        assert!(buffer.add(b"ab\xff"));
+        assert!(buffer.add_fmt(format_args!("{}-{}", 1, "x")));
+        assert_eq!(buffer.len(), 6);
+        assert_eq!(buffer.data(), b"ab\xff1-x");
+        buffer.drain(3);
+        assert_eq!(buffer.data(), b"1-x");
+        buffer.drain(3);
+        assert!(buffer.is_empty());
     }
 
     #[test]
