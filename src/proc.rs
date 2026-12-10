@@ -214,8 +214,8 @@ fn peer_check_version(id: PeerId, hdr: &ImsgHdr) -> bool {
     }
     log_debug!("peer {:p} bad version {}", peer_ptr(id), version);
 
-    // SAFETY: a peer that is in the table is valid; no scope is open here.
-    unsafe { proc_send(peer_ptr(id), msgtype::MSG_VERSION, -1, null_mut(), 0) };
+    // C ignores the result.
+    let _ = proc_send_id(id, msgtype::MSG_VERSION, None, &[]);
     with_state(|st| st.peers.with_mut(id, |peer| peer.flags |= PEER_BAD));
     true
 }
@@ -247,6 +247,31 @@ fn proc_update_event(id: PeerId) {
     });
 }
 
+/// Queue a message for the peer and set its event. The queue owns the fd from here: it is closed
+/// after it was sent, or now when the message is not queued. A bad peer gets nothing (`EPIPE`),
+/// and a peer that is gone is `ENOENT`.
+pub fn proc_send_id(
+    id: PeerId,
+    type_: msgtype,
+    fd: Option<OwnedFd>,
+    data: &[u8],
+) -> Result<(), Errno> {
+    let queued = with_state(|st| {
+        st.peers.with_mut(id, |peer| {
+            if peer.flags & PEER_BAD != 0 {
+                return Err(Errno(EPIPE));
+            }
+            peer.ibuf
+                .compose(type_ as u32, PROTOCOL_VERSION as u32, -1, fd, data)
+        })
+    });
+    queued.unwrap_or(Err(Errno(ENOENT)))?;
+    proc_update_event(id);
+    Ok(())
+}
+
+/// Queue a message for the peer, with a pointer and a length and an fd number (-1 for none): 0, or
+/// -1 when it is not queued (adapter for the callers that hold the peer by pointer).
 pub unsafe fn proc_send(
     peer: *mut tmuxpeer,
     type_: msgtype,
@@ -255,27 +280,21 @@ pub unsafe fn proc_send(
     len: usize,
 ) -> i32 {
     unsafe {
+        // A bad peer leaves the fd open, as C does.
         if (*peer).flags & PEER_BAD != 0 {
             return -1;
         }
-        // log_debug_!("sending message {type_:?} to peer {peer:p} ({len} bytes)");
-
-        // Adapter for the callers that give a pointer and a length, and an fd number (-1 for
-        // none): the queue owns the fd from here.
         let data = if len == 0 {
             &[]
         } else {
             std::slice::from_raw_parts(buf.cast::<u8>(), len)
         };
+        // SAFETY: the caller gives up an fd that is open (-1 for none) to the queue.
         let fd = (fd != -1).then(|| OwnedFd::from_raw_fd(fd));
-        let composed = (*peer)
-            .ibuf
-            .compose(type_ as u32, PROTOCOL_VERSION as u32, -1, fd, data);
-        if composed.is_err() {
-            return -1;
+        match proc_send_id((*peer).id, type_, fd, data) {
+            Ok(()) => 0,
+            Err(_) => -1,
         }
-        proc_update_event((*peer).id);
-        0
     }
 }
 
