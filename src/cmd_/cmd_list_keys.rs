@@ -102,7 +102,7 @@ fn cmd_list_keys_filter_key_list(
 fn cmd_list_keys_format_add_key_binding(ft: &mut FormatTree, bd: &KeyBindingInfo, prefix: &[u8]) {
     ft.add("key_repeat", if bd.repeat { "1" } else { "0" });
     ft.add_bytes("key_note", bd.note.as_deref().unwrap_or_default());
-    ft.add("key_prefix", String::from_utf8_lossy(prefix));
+    ft.add_bytes("key_prefix", prefix);
     ft.add_bytes("key_table", &bd.table);
     ft.add_bytes("key_string", &key_string_lookup_key(bd.key, 0));
     ft.add_bytes("key_command", &bd.command);
