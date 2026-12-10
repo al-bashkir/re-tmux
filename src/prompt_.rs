@@ -410,10 +410,7 @@ fn complete_prefix(list: &[Vec<u8>]) -> Vec<u8> {
         prefix_len = prefix_len.min(common);
     }
 
-    // The common bytes can end inside a UTF-8 character (C copies the bytes as they are).
-    while std::str::from_utf8(&first[..prefix_len]).is_err() {
-        prefix_len -= 1;
-    }
+    // The common bytes can end inside a UTF-8 character: they are cut as they are, as C does.
     first[..prefix_len].to_vec()
 }
 
@@ -440,10 +437,7 @@ fn complete_commands(s: &[u8], aliases: &[&[u8]]) -> Vec<Vec<u8>> {
         if s.len() > valuelen || !value.starts_with(s) {
             continue;
         }
-        complete_add(
-            &mut list,
-            String::from_utf8_lossy(&value[..valuelen]).as_bytes(),
-        );
+        complete_add(&mut list, &value[..valuelen]);
     }
     list
 }
@@ -648,7 +642,6 @@ impl prompt {
             }
             word.extend_from_slice(ud.initialized_slice());
         }
-        let word = String::from_utf8_lossy(&word).into_owned().into_bytes();
         let end = word.iter().position(|&b| b == 0).unwrap_or(word.len());
         Some(word[..end].to_vec())
     }
@@ -2375,18 +2368,45 @@ mod tests {
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .collect();
         assert_eq!(list, ["a", "b"]);
-        let prefix = |items: &[&str]| {
+        let prefix_bytes = |items: &[&str]| {
             let items: Vec<Vec<u8>> = items.iter().map(|name| name.as_bytes().to_vec()).collect();
-            String::from_utf8_lossy(&complete_prefix(&items)).into_owned()
+            complete_prefix(&items)
         };
+        let prefix = |items: &[&str]| String::from_utf8_lossy(&prefix_bytes(items)).into_owned();
         assert_eq!(prefix(&["new-window", "new-session"]), "new-");
         assert_eq!(prefix(&["list-keys"]), "list-keys");
         assert_eq!(prefix(&[]), "");
         assert_eq!(prefix(&["a", "b"]), "");
-        // The common bytes of two names can end inside a character: the prefix stops before it.
-        assert_eq!(prefix(&["xa-é", "xa-è"]), "xa-");
-        assert_eq!(prefix(&["é", "è"]), "");
+        // The common bytes of two names can end inside a character: the prefix is cut there, as C
+        // does.
+        assert_eq!(prefix_bytes(&["xa-é", "xa-è"]), b"xa-\xc3");
+        assert_eq!(prefix_bytes(&["é", "è"]), b"\xc3");
         assert_eq!(prefix(&["éa", "éb"]), "é");
+    }
+
+    #[test]
+    fn a_word_and_a_name_with_bytes_that_are_not_utf_8_match_as_they_are() {
+        utf8_locale();
+        let aliases: [&[u8]; 3] = [b"a\x80y=x", b"q\xe9z=y", b"q\xe9w=y"];
+        assert_eq!(complete_commands(b"a\x80", &aliases), [b"a\x80y".to_vec()]);
+        assert_eq!(complete_commands(b"a\xef", &aliases), Vec::<Vec<u8>>::new());
+        let complete = |word: &[u8]| {
+            let mut p = emacs("");
+            p.buffer = buffer_from(word);
+            p.index = p.buffer.len();
+            assert!(p.replace_complete(None, &aliases));
+            buffer_bytes(&p.buffer)
+        };
+        assert_eq!(complete(b"a\x80"), b"a\x80y ");
+        // The common start of two names is cut as bytes.
+        assert_eq!(complete(b"q"), b"q\xe9");
+        // The list of the matches keeps the bytes.
+        let mut p = emacs("");
+        p.buffer = buffer_from(b"q\xe9");
+        p.index = p.buffer.len();
+        assert!(!p.replace_complete(None, &aliases));
+        assert_eq!(p.complete_list, [b"q\xe9w".to_vec(), b"q\xe9z".to_vec()]);
+        assert_eq!(p.complete_display.as_deref(), Some(&b" q\xe9w q\xe9z"[..]));
     }
 
     #[test]
