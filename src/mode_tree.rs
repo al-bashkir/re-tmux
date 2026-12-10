@@ -1929,119 +1929,111 @@ pub fn mode_tree_find(haystack: &[u8], needle: &[u8], icase: bool) -> bool {
     }
 }
 
-/// Does an item match the search string of the tree? The mode can have its own test.
-unsafe fn mode_tree_search_match(mtd: *mut mode_tree_data, id: mode_tree_item_id) -> bool {
-    // SAFETY: the caller gives a valid tree that has a search string, and an item of it.
-    unsafe {
-        let icase = (*mtd).search_icase;
-        let item = (*mtd).children.get(id);
-        let search = (*mtd).search.clone().unwrap_or_default();
-        match (*mtd)
-            .ops
-            .clone()
-            .search((*mtd).id, item.itemdata, &search, icase)
-        {
-            None => mode_tree_find(item.name.as_bytes(), &search, icase),
-            Some(found) => found,
-        }
-    }
-}
-
-pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> Option<mode_tree_item_id> {
-    // SAFETY: the caller gives a valid tree.
-    unsafe {
-        (*mtd).search.as_ref()?;
-
-        let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
-        let mut mti = last;
-
-        loop {
-            let list = &(*mtd).children;
-            mti = match list.prev(mti) {
-                // Point to the last child in the previous subtree.
-                Some(prev) => list.last_leaf(&[prev])?,
-                // If there is no previous item, jump to the parent, or to the last child in the
-                // last root subtree.
-                None => match list.get(mti).parent {
-                    Some(parent) => parent,
-                    None => list.last_leaf(&list.roots)?,
-                },
-            };
-            if mti == last {
-                break;
-            }
-            if mode_tree_search_match(mtd, mti) {
-                return Some(mti);
-            }
-        }
-        None
-    }
-}
-
-pub unsafe fn mode_tree_search_forward(mtd: *mut mode_tree_data) -> Option<mode_tree_item_id> {
-    // SAFETY: the caller gives a valid tree.
-    unsafe {
-        (*mtd).search.as_ref()?;
-
-        let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
-        let mut mti = last;
-        loop {
-            let list = &(*mtd).children;
-            let next = if let Some(&child) = list.get(mti).children.first() {
-                Some(child)
-            } else if let Some(next) = list.next(mti) {
-                Some(next)
-            } else {
-                let mut up = list.get(mti).parent;
-                let mut next = None;
-                while let Some(parent) = up {
-                    next = list.next(parent);
-                    if next.is_some() {
-                        break;
-                    }
-                    up = list.get(parent).parent;
+impl mode_tree_data {
+    /// The item after `mti` in a search forward: its first child, else the next item, else the
+    /// next item of the nearest parent that has one, else the first root. The result is none if
+    /// the tree has no roots.
+    fn search_forward_step(&self, mti: mode_tree_item_id) -> Option<mode_tree_item_id> {
+        let list = &self.children;
+        let next = if let Some(&child) = list.get(mti).children.first() {
+            Some(child)
+        } else if let Some(next) = list.next(mti) {
+            Some(next)
+        } else {
+            let mut up = list.get(mti).parent;
+            let mut next = None;
+            while let Some(parent) = up {
+                next = list.next(parent);
+                if next.is_some() {
+                    break;
                 }
-                next
-            };
-            mti = match next.or_else(|| list.roots.first().copied()) {
-                Some(next) => next,
-                None => break,
-            };
-            if mti == last {
-                break;
+                up = list.get(parent).parent;
             }
-            if mode_tree_search_match(mtd, mti) {
-                return Some(mti);
-            }
+            next
+        };
+        next.or_else(|| list.roots.first().copied())
+    }
+
+    /// The item before `mti` in a search backward.
+    fn search_backward_step(&self, mti: mode_tree_item_id) -> Option<mode_tree_item_id> {
+        let list = &self.children;
+        match list.prev(mti) {
+            // Point to the last child in the previous subtree.
+            Some(prev) => list.last_leaf(&[prev]),
+            // If there is no previous item, jump to the parent, or to the last child in the last
+            // root subtree.
+            None => match list.get(mti).parent {
+                Some(parent) => Some(parent),
+                None => list.last_leaf(&list.roots),
+            },
         }
-        None
     }
 }
 
-pub unsafe fn mode_tree_search_set(mtd: *mut mode_tree_data) {
-    // SAFETY: the caller gives a valid tree.
-    unsafe {
-        let found = match (*mtd).search_dir {
-            mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD => mode_tree_search_forward(mtd),
-            mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD => mode_tree_search_backward(mtd),
-        };
-        let Some(mti) = found else {
-            return;
-        };
-        let tag = (*mtd).children.get(mti).tag;
+/// Find the next item in the direction of the search that matches the search string of the tree.
+/// The result is none if there is no search string, or if no other item matches. The mode can have
+/// its own test: it runs with no scope open, so each step reads the tree again.
+fn mode_tree_search(mode: ModeId, backward: bool) -> Option<mode_tree_item_id> {
+    let (ops, search, icase, last) = mode_tree_with_ref(mode, |t| {
+        let search = t.search.clone()?;
+        let last = t.line_list.get(t.current as usize)?.item;
+        Some((t.ops.clone(), search, t.search_icase, last))
+    })??;
 
-        let mut up = (*mtd).children.get(mti).parent;
+    let mut mti = last;
+    loop {
+        let (next, itemdata, name) = mode_tree_with_ref(mode, |t| {
+            let next = if backward {
+                t.search_backward_step(mti)
+            } else {
+                t.search_forward_step(mti)
+            }?;
+            let item = t.children.get(next);
+            Some((next, item.itemdata, item.name.to_bytes().to_vec()))
+        })??;
+        mti = next;
+        if mti == last {
+            return None;
+        }
+        let found = match ops.search(mode, itemdata, &search, icase) {
+            None => mode_tree_find(&name, &search, icase),
+            Some(found) => found,
+        };
+        if found {
+            return Some(mti);
+        }
+    }
+}
+
+/// Go to the next item that matches the search, in the direction of the last search, and open the
+/// items above it.
+fn mode_tree_search_set(mode: ModeId) {
+    let Some(backward) = mode_tree_with_ref(mode, |t| {
+        t.search_dir == mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD
+    }) else {
+        return;
+    };
+    let Some(mti) = mode_tree_search(mode, backward) else {
+        return;
+    };
+    let Some((tag, pane)) = mode_tree_with_mut(mode, |t| {
+        let tag = t.children.get(mti).tag;
+
+        let mut up = t.children.get(mti).parent;
         while let Some(parent) = up {
-            let item = (*mtd).children.get_mut(parent);
+            let item = t.children.get_mut(parent);
             item.expanded = true;
             up = item.parent;
         }
+        (tag, t.pane)
+    }) else {
+        return;
+    };
 
-        mode_tree_build_id((*mtd).id);
-        (*mtd).set_current(tag);
-        mode_tree_draw_id((*mtd).id);
-        mode_tree_redraw_pane((*mtd).pane);
-    }
+    mode_tree_build_id(mode);
+    mode_tree_with_mut(mode, |t| t.set_current(tag));
+    mode_tree_draw_id(mode);
+    mode_tree_redraw_pane(pane);
 }
 
 /// The prompt of a search: it gets the text typed and looks for it in the tree of its mode.
@@ -2056,19 +2048,19 @@ impl PromptHandler for SearchPrompt {
         text: Option<&[u8]>,
         key: prompt_key_result,
     ) -> prompt_result {
-        let Some(mtd) = mode_tree_live(self.mode) else {
-            return prompt_result::PROMPT_CLOSE;
-        };
-
         // The text is empty or none when the search ends without text.
         let search = text.filter(|text| !text.is_empty()).map(<[u8]>::to_vec);
-        // SAFETY: the tree is live, so its pointer is valid.
-        unsafe {
-            (*mtd.as_ptr()).search = search;
-            if let Some(search) = &(*mtd.as_ptr()).search {
-                (*mtd.as_ptr()).search_icase = mode_tree_is_lowercase(search);
-                mode_tree_search_set(mtd.as_ptr());
+        let Some(searching) = mode_tree_with_mut(self.mode, |t| {
+            t.search = search;
+            if let Some(search) = &t.search {
+                t.search_icase = mode_tree_is_lowercase(search);
             }
+            t.search.is_some()
+        }) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if searching {
+            mode_tree_search_set(self.mode);
         }
 
         if key == prompt_key_result::PROMPT_KEY_HANDLED {
@@ -2090,18 +2082,11 @@ impl PromptHandler for FilterPrompt {
         text: Option<&[u8]>,
         key: prompt_key_result,
     ) -> prompt_result {
-        let Some(mtd) = mode_tree_live(self.mode) else {
-            return prompt_result::PROMPT_CLOSE;
-        };
-
         let filter = text.filter(|text| !text.is_empty()).map(<[u8]>::to_vec);
-        // SAFETY: the tree is live, so its pointer is valid.
-        unsafe {
-            (*mtd.as_ptr()).filter = filter;
-            mode_tree_build_id(self.mode);
-            mode_tree_draw_id(self.mode);
-            mode_tree_redraw_pane((*mtd.as_ptr()).pane);
+        if mode_tree_with_mut(self.mode, |t| t.filter = filter).is_none() {
+            return prompt_result::PROMPT_CLOSE;
         }
+        mode_tree_rebuild(self.mode);
 
         if key == prompt_key_result::PROMPT_KEY_HANDLED {
             return prompt_result::PROMPT_CONTINUE;
@@ -2110,15 +2095,18 @@ impl PromptHandler for FilterPrompt {
     }
 }
 
-unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        (*mtd).filter = None;
-
-        mode_tree_build_id((*mtd).id);
-        mode_tree_draw_id((*mtd).id);
-        mode_tree_redraw_pane((*mtd).pane);
+/// Build the tree of a mode again and draw it, and ask for a redraw of its pane.
+fn mode_tree_rebuild(mode: ModeId) {
+    mode_tree_build_id(mode);
+    mode_tree_draw_id(mode);
+    if let Some(pane) = mode_tree_with_ref(mode, |t| t.pane) {
+        mode_tree_redraw_pane(pane);
     }
+}
+
+fn mode_tree_clear_filter(mode: ModeId) {
+    mode_tree_with_mut(mode, |t| t.filter = None);
+    mode_tree_rebuild(mode);
 }
 
 /// The function of the menu of a tree: a key was chosen (`KEYC_NONE` if the menu ended without
@@ -2684,11 +2672,11 @@ unsafe fn mode_tree_key_run(
             }
             code::N => {
                 (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
-                mode_tree_search_set(mtd);
+                mode_tree_search_set((*mtd).id);
             }
             code::N_UPPER => {
                 (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD;
-                mode_tree_search_set(mtd);
+                mode_tree_search_set((*mtd).id);
             }
             code::F => {
                 let filter = (*mtd).filter.clone().unwrap_or_default();
@@ -2704,7 +2692,7 @@ unsafe fn mode_tree_key_run(
             }
             code::C => {
                 mode_tree_clear_prompt((*mtd).id);
-                mode_tree_clear_filter(mtd);
+                mode_tree_clear_filter((*mtd).id);
             }
             code::V => {
                 (*mtd).preview = match (*mtd).preview {
