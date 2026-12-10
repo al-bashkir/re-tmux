@@ -195,9 +195,10 @@ enum window_copy_line_numbers {
 }
 
 /// What a copy mode command works on. Only `window_copy_command` makes one (the fields are
-/// private), and it lives for the one command that runs: the mode entry, the arguments, the mouse
-/// event, the client, the session and the winlink are valid for all that time. A command does not
-/// remove the mode (it gives `WINDOW_COPY_CMD_CANCEL` and the caller does).
+/// private), and it lives for the one command that runs: the arguments and the mouse event are
+/// valid for all that time, and the mode, the pane, the client, the session and the winlink are
+/// given by their IDs. A command does not remove the mode (it gives `WINDOW_COPY_CMD_CANCEL` and
+/// the caller does).
 pub struct window_copy_cmd_state<'a> {
     /// The mode that the command works on.
     id: ModeId,
@@ -205,7 +206,6 @@ pub struct window_copy_cmd_state<'a> {
     pane: PaneId,
     /// How many times the command runs (the prefix of the key, 1 if it has none).
     prefix: u32,
-    wme: *mut window_mode_entry,
     /// The arguments of the command as it was typed.
     args: &'a args,
     /// The arguments of the copy mode command, parsed with the arguments of its table entry.
@@ -2598,16 +2598,8 @@ fn window_copy_cmd_halfpage_up(cs: &mut window_copy_cmd_state) -> window_copy_cm
 }
 
 fn window_copy_cmd_toggle_position(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-
-        (*data).hide_position = !(*data).hide_position;
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+    window_copy_with(cs.id, |data, _| data.hide_position = !data.hide_position);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_history_bottom(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3117,42 +3109,18 @@ fn window_copy_cmd_rectangle_toggle(cs: &mut window_copy_cmd_state) -> window_co
 }
 
 fn window_copy_cmd_scroll_exit_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let data = window_copy_data(cs.wme);
-
-        (*data).scroll_exit = true;
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_with(cs.id, |data, _| data.scroll_exit = true);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_scroll_exit_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let data = window_copy_data(cs.wme);
-
-        (*data).scroll_exit = false;
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_with(cs.id, |data, _| data.scroll_exit = false);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_scroll_exit_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let data = window_copy_data(cs.wme);
-
-        (*data).scroll_exit = !(*data).scroll_exit;
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_with(cs.id, |data, _| data.scroll_exit = !data.scroll_exit);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 /// With a selection but no active drag, a scroll command only scrolls the view: forget the drag and
@@ -3717,20 +3685,17 @@ unsafe fn window_copy_do_refresh(wme: *mut window_mode_entry, follow: bool) {
     }
 }
 
-unsafe fn window_copy_refresh_arm(wme: *mut window_mode_entry) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
-        let tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: WINDOW_COPY_REFRESH_INTERVAL,
-        };
+fn window_copy_refresh_arm(id: ModeId) {
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: WINDOW_COPY_REFRESH_INTERVAL,
+    };
 
-        if (*data).refresh_active {
-            (*data).refresh_timer.add(Some(&tv));
+    window_copy_with(id, |data, _| {
+        if data.refresh_active {
+            data.refresh_timer.add(Some(&tv));
         }
-    }
+    });
 }
 
 /// The timer of the refresh of the copy of the pane. A mode that is gone does nothing.
@@ -3763,101 +3728,76 @@ extern "C-unwind" fn window_copy_refresh_timer(_fd: c_int, _events: c_short, arg
             (*wp).flags &= !window_pane_flags::PANE_UNSEENCHANGES;
         }
 
-        window_copy_refresh_arm(wme);
+        window_copy_refresh_arm((*wme).id);
     }
 }
 
-unsafe fn window_copy_refresh_allowed(wme: *mut window_mode_entry) -> bool {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
-
-        // Do not refresh a view of another pane (copy-mode -s): the source may disappear and
-        // changes are not tracked on this pane.
-        (*data).refresh_allowed((*wme).swp != (*wme).wp)
-    }
+/// Is the mode a view of another pane (`copy-mode -s`)? The source of such a mode may disappear
+/// and its changes are not tracked on this pane, so it does not refresh.
+fn window_copy_is_other_pane(id: ModeId) -> bool {
+    with_state(|st| st.modes.with_any(id, |wme| wme.swp != wme.wp)) == Some(true)
 }
 
-unsafe fn window_copy_refresh_start(wme: *mut window_mode_entry) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
+fn window_copy_refresh_allowed(id: ModeId) -> bool {
+    let other = window_copy_is_other_pane(id);
+    window_copy_with(id, |data, _| data.refresh_allowed(other)) == Some(true)
+}
 
-        if !window_copy_refresh_allowed(wme) || (*data).refresh_active {
-            return;
+fn window_copy_refresh_start(id: ModeId) {
+    let other = window_copy_is_other_pane(id);
+    let start = window_copy_with(id, |data, _| {
+        if !data.refresh_allowed(other) || data.refresh_active {
+            return false;
         }
-        (*data).refresh_active = true;
-        window_copy_refresh_arm(wme);
+        data.refresh_active = true;
+        true
+    });
+    if start == Some(true) {
+        window_copy_refresh_arm(id);
     }
 }
 
-unsafe fn window_copy_refresh_stop(wme: *mut window_mode_entry) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
-
-        (*data).refresh_active = false;
-        (*data).refresh_timer.del();
-    }
+fn window_copy_refresh_stop(id: ModeId) {
+    window_copy_with(id, |data, _| {
+        data.refresh_active = false;
+        data.refresh_timer.del();
+    });
 }
 
 fn window_copy_cmd_refresh_now(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-        let data = window_copy_data(wme);
-        let wp = (*wme).wp;
-
-        if !window_copy_refresh_allowed(wme) {
-            return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
-        }
-
-        window_copy_do_refresh(wme, (*data).refresh_follows());
-        (*wp).flags &= !window_pane_flags::PANE_UNSEENCHANGES;
-
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    let id = cs.id;
+    if !window_copy_refresh_allowed(id) {
+        return window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING;
     }
+
+    let follow = window_copy_with(id, |data, _| data.refresh_follows()) == Some(true);
+    if let Some(wme) = window_copy_entry(id) {
+        // SAFETY: the entry is in the table, so its pane, its data and the screens of its data are
+        // valid, and the function does not remove the mode.
+        unsafe { window_copy_do_refresh(wme.as_ptr(), follow) };
+    }
+    window_pane_clear_flags_id(cs.pane, window_pane_flags::PANE_UNSEENCHANGES);
+
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_refresh_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        window_copy_refresh_start(cs.wme);
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_refresh_start(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_refresh_off(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        window_copy_refresh_stop(cs.wme);
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_refresh_stop(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_refresh_toggle(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let data = window_copy_data(cs.wme);
-
-        if (*data).refresh_active {
-            window_copy_refresh_stop(cs.wme);
-        } else {
-            window_copy_refresh_start(cs.wme);
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    if window_copy_with(cs.id, |data, _| data.refresh_active) == Some(true) {
+        window_copy_refresh_stop(cs.id);
+    } else {
+        window_copy_refresh_start(cs.id);
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 /// Put the cursor line in the middle of the pane, then at the top, then at the bottom.
@@ -4637,7 +4577,6 @@ fn window_copy_mode_command(
                     id,
                     pane: (*wme).pane,
                     prefix: (*wme).prefix,
-                    wme,
                     args,
                     wargs: &wargs,
                     m,
