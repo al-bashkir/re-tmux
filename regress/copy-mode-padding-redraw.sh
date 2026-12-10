@@ -9,6 +9,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
 $TMUX kill-server 2>/dev/null
@@ -17,8 +18,8 @@ $TMUX2 kill-server 2>/dev/null
 fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/null; exit 1; }
 
 start() {
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
+	stop_server $TMUX2
+	stop_server $TMUX
 	$TMUX new -d -x40 -y8 -s s "$1; cat" || exit 1
 	$TMUX set -s escape-time 0 || exit 1
 	$TMUX set -g mode-style bg=red,fg=white || exit 1

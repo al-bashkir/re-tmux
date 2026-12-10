@@ -11,6 +11,7 @@ LC_ALL=C.UTF-8
 export LC_ALL
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 $TMUX kill-server 2>/dev/null
 
@@ -23,7 +24,7 @@ bytes() { printf '%s' "$1" | od -An -c; }
 # the cursor on the start of the line, and compare the formats with the values
 # (the search of the regular expression P.*z gives the match).
 check() {
-	$TMUX kill-server 2>/dev/null
+	stop_server $TMUX
 	$TMUX new -d -x40 -y5 "printf '$1\\n'; sleep 100" || exit 1
 	n=0
 	while ! $TMUX capture-pane -p | grep -q z; do

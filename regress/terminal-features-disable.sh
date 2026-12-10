@@ -9,6 +9,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 TMUX2="$TEST_TMUX -f/dev/null -Ltest2"
 $TMUX kill-server 2>/dev/null
@@ -19,8 +20,8 @@ fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/nul
 # features TERMINAL-FEATURES CLIENT-FEATURES: print the features of a client
 # that names CLIENT-FEATURES with -T when the server option has the value.
 features() {
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
+	stop_server $TMUX2
+	stop_server $TMUX
 	$TMUX new -d 'sleep 100' || fail "new failed"
 	$TMUX set -s terminal-features "$1" || fail "set failed"
 	$TMUX2 new -d "$TEST_TMUX -f/dev/null -Ltest -T $2 attach" || fail "attach failed"

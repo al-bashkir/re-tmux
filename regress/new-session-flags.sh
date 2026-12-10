@@ -15,6 +15,7 @@ LC_ALL=C.UTF-8
 export LC_ALL
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 OUT=$(mktemp -d) || exit 1
 TMUX_TMPDIR="$OUT"
 export TMUX_TMPDIR
@@ -135,13 +136,7 @@ $TMUX new-session -A -d -s newa sleep 100 || fail "new-session -A -d failed"
 want "-A new" "$($TMUX has-session -t newa && echo yes)" yes
 
 # Clients with a terminal, in windows of the outer server.
-$TMUX kill-server
-n=0
-until ! $TMUX list-sessions >/dev/null 2>&1; do
-	n=$((n + 1))
-	[ $n -le 50 ] || fail "the server did not stop"
-	sleep 0.1
-done
+stop_server $TMUX || fail "the server did not stop"
 $TMUX2 new-session -d -s o -x 80 -y 24 -n o sleep 100 || fail "outer new-session failed"
 $TMUX start-server \; set -g update-environment FOO \; set -g exit-empty off \; set -g default-command sh ||
 	fail "start-server failed"

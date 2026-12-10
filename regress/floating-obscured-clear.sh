@@ -10,6 +10,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
 PROBE="$TEST_TMUX -f/dev/null -Ltest3"
@@ -45,8 +46,8 @@ check() {
 	mode=$1
 	rm -f $GO
 	row=$(printf '%079d' 0 | tr 0 A)
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
+	stop_server $TMUX2
+	stop_server $TMUX
 	$TMUX new -d -x80 -y24 -s main sh -c 'i=0; while [ $i -lt 23 ]; do printf "%s\r\n" "$1"; i=$((i+1)); done; printf "%s" "$1"; while [ ! -f "$2" ]; do sleep 0.1; done; printf "$3"; sleep 100' sh "$row" $GO "$2" || exit 1
 	$TMUX set -g status off || exit 1
 	float 20 10 5 3 "yes FFFFFFFFFFFFFFFFFFFF | head -n 9; sleep 100" || fail "new-pane"

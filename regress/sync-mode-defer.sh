@@ -9,6 +9,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 TMUX2="${OUTER_TMUX:-$TEST_TMUX} -f/dev/null -Ltest2"
 $TMUX kill-server 2>/dev/null
@@ -23,8 +24,8 @@ fail() { echo "$1"; $TMUX kill-server 2>/dev/null; $TMUX2 kill-server 2>/dev/nul
 # writes SEQUENCE. The outer screen must keep the two lines until the mode ends.
 chk() {
 	rm -f $GO
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
+	stop_server $TMUX2
+	stop_server $TMUX
 	$TMUX new -d -x40 -y10 sh -c 'printf "ABCDEFGH\r\n12345678"; while [ ! -f "$1" ]; do sleep 0.1; done; printf "\033[?2026h$2"; sleep 100' sh $GO "$1" || exit 1
 	$TMUX set -g status off || exit 1
 	$TMUX2 new -d -x40 -y10 -s a "env TERM=xterm-256color $TMUX attach" || exit 1

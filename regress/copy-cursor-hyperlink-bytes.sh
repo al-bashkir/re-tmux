@@ -11,6 +11,7 @@ LC_ALL=C.UTF-8
 export LC_ALL
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 $TMUX kill-server 2>/dev/null
 
@@ -19,7 +20,7 @@ fail() { echo "$1"; $TMUX kill-server 2>/dev/null; exit 1; }
 # check ADDRESS WANT: print a link with the address (in the form of printf) in
 # a pane, put the cursor on it and compare the format with WANT as bytes.
 check() {
-	$TMUX kill-server 2>/dev/null
+	stop_server $TMUX
 	$TMUX new -d -x40 -y5 "printf 'LINK \\033]8;;$1\\033\\\\LINK\\033]8;;\\033\\\\ q\\n'; sleep 100" || exit 1
 	n=0
 	while ! $TMUX capture-pane -p | grep -q 'LINK LINK q'; do

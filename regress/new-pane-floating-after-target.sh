@@ -9,6 +9,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest"
 $TMUX kill-server 2>/dev/null
 
@@ -26,8 +27,7 @@ order() {
 
 # Tiled panes 0 | 1 over 2 (the right side is a node of its own).
 check() {
-	$TMUX kill-server 2>/dev/null
-	sleep 0.5
+	stop_server $TMUX
 	$TMUX new -d -x80 -y24 -- sleep 100 || exit 1
 	$TMUX split-window -h -d -- sleep 100 || fail "split"
 	$TMUX split-window -v -d -t 1 -- sleep 100 || fail "split"

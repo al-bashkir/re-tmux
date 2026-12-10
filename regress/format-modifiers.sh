@@ -17,6 +17,7 @@ LC_ALL=C.UTF-8
 export TZ LANG LC_ALL
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -LtestA$$ -f/dev/null"
 FIFO1="${TMPDIR:-/tmp}/fmt-l-$$-1"
 FIFO2="${TMPDIR:-/tmp}/fmt-l-$$-2"
@@ -544,8 +545,7 @@ assert_alive "verbose expansion"
 # These need a fully controlled server so the set of sessions, windows and
 # panes (and their order) is known, so start from a clean server.  This must be
 # the last section as it discards the setup above.
-$TMUX kill-server 2>/dev/null
-sleep 0.1
+stop_server $TMUX
 
 # Sessions, created in this order, so session ids (and hence creation order)
 # are zeta=$0, alpha=$1, mike=$2.
