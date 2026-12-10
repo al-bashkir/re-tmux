@@ -711,7 +711,7 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
         None,
         window_customize_title(),
         window_customize_key_tag(&table_name, None, 0),
-        format!("Key Table - {}", _b(&table_name)).as_bytes(),
+        &window_customize_join(&[b"Key Table - ", &table_name]),
         None,
         Some(false),
     );
@@ -751,13 +751,13 @@ fn window_customize_build_keys(build: &Build, table: KeyTableId, filter: Option<
             )
         });
 
-        let name = window_customize_text(&ft.expand(&build.format));
+        let name = ft.expand(&build.format);
         let child = mode_tree_add_id(
             build.mode,
             top,
             data,
             window_customize_key_tag(&table_name, Some(row.key), 0),
-            name.as_bytes(),
+            until_nul(&name),
             None,
             Some(false),
         );
@@ -839,13 +839,13 @@ fn window_customize_build_environment(
     );
 
     for row in window_customize_env_rows(owner) {
-        ft.add("environment_name", _b(&row.name));
+        ft.add_bytes("environment_name", &row.name);
         ft.add(
             "environment_hidden",
             row.flags.intersects(ENVIRON_HIDDEN) as i32,
         );
         ft.add("environment_removed", row.value.is_none() as i32);
-        ft.add("environment_value", _b(row.value.as_deref().unwrap_or(b"")));
+        ft.add_bytes("environment_value", row.value.as_deref().unwrap_or(b""));
 
         if let Some(filter) = filter
             && !format_true_bytes(&ft.expand(filter))
@@ -864,16 +864,16 @@ fn window_customize_build_environment(
         });
 
         let (name, text) = if row.value.is_none() {
-            (format!("-{}", _b(&row.name)), None)
+            (window_customize_join(&[b"-", &row.name]), None)
         } else {
-            (_b(&row.name).to_string(), Some(ft.expand(&build.format)))
+            (row.name.clone(), Some(ft.expand(&build.format)))
         };
         mode_tree_add_id(
             build.mode,
             top,
             data,
             window_customize_env_tag(owner, &row.name),
-            name.as_bytes(),
+            &name,
             text.as_deref(),
             Some(false),
         );
@@ -2052,8 +2052,8 @@ impl PromptHandler for AddEnvironmentPrompt {
         let bytes = until_nul(text);
         if bytes.first() == Some(&b'-') {
             if bytes.len() == 1 || bytes[1..].contains(&b'=') {
-                let text = format!("Bad environment variable: {}", window_customize_text(bytes));
-                mode_tree_message(client, text.as_bytes());
+                let text = window_customize_join(&[b"Bad environment variable: ", bytes]);
+                mode_tree_message(client, &text);
                 return prompt_result::PROMPT_CLOSE;
             }
             window_customize_with_environ(env, |env| env.clear(&bytes[1..]));
@@ -2063,10 +2063,8 @@ impl PromptHandler for AddEnvironmentPrompt {
                 return prompt_result::PROMPT_CLOSE;
             };
 
-            // The value is text: the bytes that are not valid UTF-8 become U+FFFD.
-            let value = window_customize_text(&bytes[eq + 1..]);
             window_customize_with_environ(env, |env| {
-                env.set(&bytes[..eq], environ_flags::empty(), value.as_bytes());
+                env.set(&bytes[..eq], environ_flags::empty(), &bytes[eq + 1..]);
             });
         }
 
@@ -2512,7 +2510,8 @@ fn window_customize_set_environment(
     } else {
         ""
     };
-    let prompt = format!("({}{space}{text}) ", _b(&item.name));
+    let prompt =
+        window_customize_join(&[b"(", &item.name, space.as_bytes(), text.as_bytes(), b") "]);
 
     // The prompt has its own item.
     let new_item = CustomizeItem {
@@ -2527,7 +2526,7 @@ fn window_customize_set_environment(
     mode_tree_set_prompt_id(
         host.mode,
         client,
-        prompt.as_bytes(),
+        &prompt,
         until_nul(&value),
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
@@ -2873,7 +2872,7 @@ impl PromptHandler for AddKeyPrompt {
 
 /// Ask for a new key binding in a table.
 fn window_customize_add_key(host: Host, client: Option<ClientId>, table: Vec<u8>) {
-    let prompt = format!("New key in {}: ", _b(&table));
+    let prompt = window_customize_join(&[b"New key in ", &table, b": "]);
 
     // The prompt has its own item.
     let new_item = CustomizeItem {
@@ -2887,7 +2886,7 @@ fn window_customize_add_key(host: Host, client: Option<ClientId>, table: Vec<u8>
     mode_tree_set_prompt_id(
         host.mode,
         client,
-        prompt.as_bytes(),
+        &prompt,
         b"",
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
@@ -3031,8 +3030,7 @@ fn window_customize_add_current(host: Host, client: Option<ClientId>) -> bool {
     let Some(name) = mode_tree_current_name_id(host.mode) else {
         return false;
     };
-    // The name is text: the bytes that are not valid UTF-8 become U+FFFD.
-    let name = window_customize_text(&name);
+    let name = until_nul(&name);
     let fs = host.target();
 
     let option = |scope, type_| {
@@ -3044,35 +3042,35 @@ fn window_customize_add_current(host: Host, client: Option<ClientId>) -> bool {
             type_,
         );
     };
-    match &*name {
-        "Server Options" => option(
+    match name {
+        b"Server Options" => option(
             scope_::WINDOW_CUSTOMIZE_SERVER,
             kind::WINDOW_CUSTOMIZE_OPTIONS,
         ),
-        "Session Options" => option(
+        b"Session Options" => option(
             scope_::WINDOW_CUSTOMIZE_SESSION,
             kind::WINDOW_CUSTOMIZE_OPTIONS,
         ),
-        "Window & Pane Options" => {
+        b"Window & Pane Options" => {
             option(
                 scope_::WINDOW_CUSTOMIZE_PANE,
                 kind::WINDOW_CUSTOMIZE_OPTIONS,
             );
         }
-        "Session Hooks" => option(
+        b"Session Hooks" => option(
             scope_::WINDOW_CUSTOMIZE_SESSION,
             kind::WINDOW_CUSTOMIZE_HOOKS,
         ),
-        "Window & Pane Hooks" => {
+        b"Window & Pane Hooks" => {
             option(scope_::WINDOW_CUSTOMIZE_PANE, kind::WINDOW_CUSTOMIZE_HOOKS);
         }
-        "Global Environment" => window_customize_add_environment(
+        b"Global Environment" => window_customize_add_environment(
             host,
             client,
             scope_::WINDOW_CUSTOMIZE_GLOBAL_ENVIRONMENT,
             EnvOwner::Global,
         ),
-        "Session Environment" => {
+        b"Session Environment" => {
             if let Some(s) = fs.s {
                 window_customize_add_environment(
                     host,
@@ -3083,10 +3081,10 @@ fn window_customize_add_current(host: Host, client: Option<ClientId>) -> bool {
             }
         }
         _ => {
-            let Some(table) = name.strip_prefix("Key Table - ") else {
+            let Some(table) = name.strip_prefix(b"Key Table - ") else {
                 return false;
             };
-            window_customize_add_key(host, client, table.as_bytes().to_vec());
+            window_customize_add_key(host, client, table.to_vec());
         }
     }
     true
