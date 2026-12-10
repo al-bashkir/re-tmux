@@ -54,12 +54,17 @@ fn control_client_name(id: ClientId) -> Vec<u8> {
 /// Write a notification line to a control client, or defer it while a command of the client is
 /// running (adapter for control.rs, which writes through the client and its control state).
 fn control_notify_client(id: ClientId, args: std::fmt::Arguments) {
+    control_notify_client_bytes(id, args.to_string().as_bytes());
+}
+
+/// `control_notify_client` for a line of bytes (the line is not changed when it is not valid UTF-8).
+fn control_notify_client_bytes(id: ClientId, line: &[u8]) {
     let Some(c) = with_state(|st| st.clients.find(id)) else {
         return;
     };
     // SAFETY: the table holds the client, and nothing frees it before this call ends. The control
     // state is a raw field that control.rs makes and frees; the write checks it for null.
-    unsafe { control_notify_write_(c.as_ptr(), args) };
+    unsafe { control_notify_write_bytes(c.as_ptr(), line) };
 }
 
 /// Write a notification line to a control client.
@@ -305,12 +310,13 @@ fn control_paste_buffer_cb(name: &str, ep: &event_payload, _sink_data: *mut c_vo
     let Some(pbname) = event_payload_get_string(ep, "paste_buffer") else {
         return;
     };
+    let line = [b"%", name.as_bytes(), b" ", pbname.to_bytes()].concat();
     for c in all_client_ids() {
         if control_client_session(c).is_none() {
             continue;
         }
 
-        notify!(c, "%{} {}", name, pbname.to_string_lossy());
+        control_notify_client_bytes(c, &line);
     }
 }
 

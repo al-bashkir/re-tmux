@@ -168,7 +168,7 @@ impl PasteStore {
     fn next_automatic_name(&mut self, prefix: &[u8]) -> Vec<u8> {
         loop {
             let tmp = self.next_index;
-            let name = format!("{}{}", _b(prefix), tmp).into_bytes();
+            let name = [until_nul(prefix), tmp.to_string().as_bytes()].concat();
             self.next_index = tmp.wrapping_add(1);
             if self.get(&name).is_none() {
                 return name;
@@ -560,7 +560,7 @@ mod tests {
         assert_eq!(store.next_automatic_name(b"buffer"), b"buffer3");
         // The prefix is any bytes, up to the first NUL.
         assert_eq!(store.next_automatic_name(b"x\0y"), b"x4");
-        assert_eq!(store.next_automatic_name(b"\xff"), b"%s-invalid-utf85");
+        assert_eq!(store.next_automatic_name(b"\xff"), b"\xff5");
     }
 
     #[test]
