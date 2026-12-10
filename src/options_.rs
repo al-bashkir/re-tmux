@@ -2039,8 +2039,7 @@ fn options_from_string_check(
     let has_format = value.windows(2).any(|pair| pair == b"#{");
     // The bytes up to the first NUL cannot make a C string with a NUL in it.
     let text = CString::new(value).unwrap_or_default();
-    // SAFETY: `text` is a C string.
-    if oe.name == "default-shell" && !unsafe { checkshell_(text.as_ptr().cast()) } {
+    if oe.name == "default-shell" && !checkshell_bytes(value) {
         return Err(options_value_error("not a suitable shell: ", value));
     }
     if let Some(pattern) = oe.pattern

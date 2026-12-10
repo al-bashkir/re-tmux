@@ -101,22 +101,34 @@ pub unsafe fn checkshell(shell: Option<&CStr>) -> bool {
     true
 }
 
-pub unsafe fn checkshell_(shell: *const u8) -> bool {
-    unsafe {
-        if shell.is_null() {
-            return false;
-        }
-        if *shell != b'/' {
-            return false;
-        }
-        if areshell(CStr::from_ptr(shell.cast())) {
-            return false;
-        }
-        if access(shell.cast(), X_OK) != 0 {
-            return false;
-        }
+/// Is this path a shell that tmux may run? It has to be an absolute path of a file that the user
+/// can execute, and not the program itself. The path ends at its first NUL, as a C string does.
+pub fn checkshell_bytes(shell: &[u8]) -> bool {
+    // The bytes end before the first NUL, so there is no NUL inside.
+    let Ok(shell) = CString::new(until_nul(shell)) else {
+        return false;
+    };
+    if shell.to_bytes().first() != Some(&b'/') {
+        return false;
     }
-    true
+    // SAFETY: `shell` is a C string.
+    if unsafe { areshell(&shell) } {
+        return false;
+    }
+    // SAFETY: `shell` is a C string, and `access` keeps no pointer.
+    unsafe { access(shell.as_ptr().cast(), X_OK) == 0 }
+}
+
+/// `checkshell_bytes` of a C string, false for null (adapter for the callers that hold a pointer).
+///
+/// # Safety
+/// `shell` is null or a C string.
+pub unsafe fn checkshell_(shell: *const u8) -> bool {
+    if shell.is_null() {
+        return false;
+    }
+    // SAFETY: as the caller says.
+    checkshell_bytes(unsafe { CStr::from_ptr(shell.cast()) }.to_bytes())
 }
 
 unsafe fn areshell(shell: &CStr) -> bool {

@@ -12,9 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-// No `forbid(unsafe_code)` yet: `cmd_display_popup_exec` calls `checkshell_` (tmux.rs), which has
-// no safe form.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::cmd_::cmd_command_prompt::c_string;
 use crate::options_::{OptionsOwner, options_find_choice, options_get_number___, options_read};
@@ -798,11 +796,9 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             shellcmd = None;
             // The option is a C string up to its NUL, so it has no NUL inside.
             let shell = session_option("default-shell").and_then(|shell| CString::new(shell).ok());
-            let usable = shell.as_ref().is_some_and(|shell| {
-                // SAFETY: `checkshell_` reads the C string of `shell` and tests the path of the
-                // file. It holds no pointer after it returns.
-                unsafe { checkshell_(shell.as_ptr().cast()) }
-            });
+            let usable = shell
+                .as_ref()
+                .is_some_and(|shell| checkshell_bytes(shell.as_bytes()));
             argv.push(match shell {
                 Some(shell) if usable => shell,
                 _ => c_string(_PATH_BSHELL_STR.as_bytes()),
