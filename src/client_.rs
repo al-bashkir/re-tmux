@@ -175,7 +175,8 @@ pub unsafe fn client_connect(base: *mut event_base, path: *const u8, flags: clie
     }
 }
 
-pub unsafe fn client_exit_message() -> Cow<'static, str> {
+/// The text of the reason that the client exits, as bytes.
+pub unsafe fn client_exit_message() -> Vec<u8> {
     match unsafe { CLIENT_EXITREASON } {
         client_exitreason::CLIENT_EXIT_DETACHED => {
             unsafe {
@@ -410,7 +411,8 @@ pub unsafe extern "C-unwind" fn client_main(
 
         if CLIENT_ATTACHED != 0 {
             if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
-                c_println!("[{}]", client_exit_message());
+                let text = [b"[", client_exit_message().as_slice(), b"]\n"].concat();
+                _ = std::io::stdout().write_all(&text);
             }
 
             let ppid = getppid();
@@ -419,7 +421,8 @@ pub unsafe extern "C-unwind" fn client_main(
             }
         } else if (*&raw const CLIENT_FLAGS).intersects(client_flag::CONTROL) {
             if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
-                c_println!("%exit {}", client_exit_message());
+                let text = [b"%exit ", client_exit_message().as_slice(), b"\n"].concat();
+                _ = std::io::stdout().write_all(&text);
             } else {
                 c_println!("%exit");
             }
@@ -433,7 +436,8 @@ pub unsafe extern "C-unwind" fn client_main(
                 tcsetattr(STDOUT_FILENO, TCSAFLUSH, &raw mut saved_tio);
             }
         } else if CLIENT_EXITREASON != client_exitreason::CLIENT_EXIT_NONE {
-            c_eprintln!("{}", client_exit_message());
+            let text = [client_exit_message().as_slice(), b"\n"].concat();
+            _ = std::io::stderr().write_all(&text);
         }
 
         // Restore the streams to blocking.
