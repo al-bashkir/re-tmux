@@ -728,9 +728,124 @@ impl mode_tree_data {
         self.children.get(self.line_list[line].item)
     }
 
-    fn line_item_mut(&mut self, line: usize) -> &mut mode_tree_item {
-        let id = self.line_list[line].item;
-        self.children.get_mut(id)
+    /// The line of the first item with a tag.
+    fn line_of_tag(&self, tag: u64) -> Option<usize> {
+        self.line_list
+            .iter()
+            .position(|line| self.children.get(line.item).tag == tag)
+    }
+
+    /// Move the offset so that the current line is on the screen, and so that the list leaves no
+    /// empty lines at the bottom.
+    fn check_selected(&mut self) {
+        let line_size = self.line_list.len() as u32;
+
+        if self.height == 0 {
+            return;
+        }
+
+        // If the list has shrunk, do not leave empty lines at the bottom.
+        if line_size <= self.height {
+            self.offset = 0;
+        } else if self.offset > line_size - self.height {
+            self.offset = line_size - self.height;
+        }
+
+        // If the current line would now be off screen move the offset so it is
+        // visible.
+        if self.current < self.offset {
+            self.offset = self.current;
+        } else if self.current > self.offset + self.height - 1 {
+            self.offset = self.current - self.height + 1;
+        }
+    }
+
+    /// Move the current line up. At the first line it goes to the last one if `wrap`.
+    fn up(&mut self, wrap: bool) {
+        if self.line_list.is_empty() {
+            return;
+        }
+        if self.current == 0 {
+            if wrap {
+                self.current = self.line_list.len() as u32 - 1;
+                if self.line_list.len() as u32 >= self.height {
+                    self.offset = self.line_list.len() as u32 - self.height;
+                }
+            }
+        } else {
+            self.current -= 1;
+            if self.current < self.offset {
+                self.offset -= 1;
+            }
+        }
+    }
+
+    /// Move the current line down. At the last line it goes to the first one if `wrap`, and if not
+    /// the result is false.
+    fn down(&mut self, wrap: bool) -> bool {
+        if self.line_list.is_empty() {
+            return false;
+        }
+        if self.current == self.line_list.len() as u32 - 1 {
+            if wrap {
+                self.current = 0;
+                self.offset = 0;
+            } else {
+                return false;
+            }
+        } else {
+            self.current += 1;
+            if self.current > (self.offset + self.height).wrapping_sub(1) {
+                self.offset += 1;
+            }
+        }
+
+        true
+    }
+
+    /// Make the line of the item with a tag the current one. The result is false if no line has
+    /// the tag (the current line stays, but it is moved to the last line if it is past it).
+    fn set_current(&mut self, tag: u64) -> bool {
+        if let Some(found) = self.line_of_tag(tag) {
+            self.current = found as u32;
+            self.check_selected();
+            return true;
+        }
+        let line_size = self.line_list.len() as u32;
+        if self.current >= line_size {
+            if line_size == 0 {
+                return false;
+            }
+            self.current = line_size - 1;
+            self.check_selected();
+        }
+        false
+    }
+
+    /// Open the item on a line, if it is closed. The result is true if it was.
+    fn expand_line(&mut self, line: usize) -> bool {
+        match self.line_list.get(line) {
+            Some(line) if !self.children.get(line.item).expanded => {
+                let id = line.item;
+                self.children.get_mut(id).expanded = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The number of tagged items on the lines.
+    fn count_tagged(&self) -> u32 {
+        self.line_list
+            .iter()
+            .filter(|line| self.children.get(line.item).tagged != 0)
+            .count() as u32
+    }
+
+    /// The name of the item on the current line (none if there are no lines).
+    fn current_name(&self) -> Option<Vec<u8>> {
+        let line = self.line_list.get(self.current as usize)?;
+        Some(self.children.get(line.item).name.to_bytes().to_vec())
     }
 }
 
@@ -834,32 +949,6 @@ static MODE_TREE_MENU_ITEMS: [menu_item; 4] = [
     menu_item::new("Cancel", 'q' as u64, null_mut()),
 ];
 
-unsafe fn mode_tree_check_selected(mtd: *mut mode_tree_data) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let line_size = (*mtd).line_list.len() as u32;
-
-        if (*mtd).height == 0 {
-            return;
-        }
-
-        // If the list has shrunk, do not leave empty lines at the bottom.
-        if line_size <= (*mtd).height {
-            (*mtd).offset = 0;
-        } else if (*mtd).offset > line_size - (*mtd).height {
-            (*mtd).offset = line_size - (*mtd).height;
-        }
-
-        // If the current line would now be off screen move the offset so it is
-        // visible.
-        if (*mtd).current < (*mtd).offset {
-            (*mtd).offset = (*mtd).current;
-        } else if (*mtd).current > (*mtd).offset + (*mtd).height - 1 {
-            (*mtd).offset = (*mtd).current - (*mtd).height + 1;
-        }
-    }
-}
-
 unsafe fn mode_tree_clear_lines(mtd: *mut mode_tree_data) {
     unsafe {
         // SAFETY: the caller gives a valid tree.
@@ -931,197 +1020,54 @@ fn mode_tree_clear_tagged(list: &mut mode_tree_list, ids: &[mode_tree_item_id]) 
     }
 }
 
-pub unsafe fn mode_tree_up(mtd: *mut mode_tree_data, wrap: i32) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        if (*mtd).line_list.is_empty() {
-            return;
-        }
-        if (*mtd).current == 0 {
-            if wrap != 0 {
-                (*mtd).current = (*mtd).line_list.len() as u32 - 1;
-                if (*mtd).line_list.len() as u32 >= (*mtd).height {
-                    (*mtd).offset = (*mtd).line_list.len() as u32 - (*mtd).height;
-                }
-            }
-        } else {
-            (*mtd).current -= 1;
-            if (*mtd).current < (*mtd).offset {
-                (*mtd).offset -= 1;
-            }
-        }
-    }
-}
-
-pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        if (*mtd).line_list.is_empty() {
-            return false;
-        }
-        if (*mtd).current == (*mtd).line_list.len() as u32 - 1 {
-            if wrap != 0 {
-                (*mtd).current = 0;
-                (*mtd).offset = 0;
-            } else {
-                return false;
-            }
-        } else {
-            (*mtd).current += 1;
-            if (*mtd).current > ((*mtd).offset + (*mtd).height).wrapping_sub(1) {
-                (*mtd).offset += 1;
-            }
-        }
-
-        true
-    }
-}
-
 /// Swap the current item with the next one (`direction` 1) or previous one (-1) at the same depth
 /// and with the same parent, if the mode allows it.
-unsafe fn mode_tree_swap(mtd: *mut mode_tree_data, direction: isize) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let line_list = &(*mtd).line_list;
-        let Some(current) = line_list.get((*mtd).current as usize) else {
-            return;
-        };
-        let current_depth = current.depth;
+fn mode_tree_swap(mode: ModeId, direction: isize) {
+    // The mode swaps the items with no scope open, so it gets a copy of the sort criteria and the
+    // tree gets them back.
+    let Some(Some((ops, cur_itemdata, other_itemdata, swap_with, mut crit))) =
+        mode_tree_with_ref(mode, |t| {
+            let line_list = &t.line_list;
+            let current = line_list.get(t.current as usize)?;
+            let current_depth = current.depth;
 
-        // Find the next line at the same depth with the same parent.
-        let mut swap_with = (*mtd).current as usize;
-        let swap_with_depth = loop {
-            match swap_with.checked_add_signed(direction) {
-                Some(next) if next < line_list.len() => swap_with = next,
-                _ => return,
-            }
-            let depth = line_list[swap_with].depth;
-            if depth <= current_depth {
-                break depth;
-            }
-        };
-        if swap_with_depth != current_depth {
-            return;
-        }
-
-        let cur_itemdata = (*mtd).children.get(current.item).itemdata;
-        let other_itemdata = (*mtd).children.get(line_list[swap_with].item).itemdata;
-        let ops = (*mtd).ops.clone();
-        let mode = (*mtd).id;
-        if ops.swap(mode, cur_itemdata, other_itemdata, &mut (*mtd).sort_crit) == Some(true) {
-            (*mtd).current = swap_with as u32;
-            mode_tree_build(mtd);
-        }
-    }
-}
-
-/// The name of the current line; null if there are no lines (C reads it through a null pointer).
-pub unsafe fn mode_tree_get_current_name(mtd: *mut mode_tree_data) -> *const u8 {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let line_list = &(*mtd).line_list;
-        line_list
-            .get((*mtd).current as usize)
-            .map_or(null(), |line| {
-                (*mtd).children.get(line.item).name.as_ptr().cast()
-            })
-    }
-}
-
-pub unsafe fn mode_tree_expand_current(mtd: *mut mode_tree_data) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        if !(*mtd).line_item((*mtd).current as usize).expanded {
-            (*mtd).line_item_mut((*mtd).current as usize).expanded = true;
-            mode_tree_build(mtd);
-        }
-    }
-}
-
-pub fn mode_tree_get_tag(mtd: &mode_tree_data, tag: u64) -> Option<usize> {
-    mtd.line_list
-        .iter()
-        .position(|line| mtd.children.get(line.item).tag == tag)
-}
-
-pub unsafe fn mode_tree_expand(mtd: *mut mode_tree_data, tag: u64) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let Some(found) = mode_tree_get_tag(&*mtd, tag) else {
-            return;
-        };
-        if !(*mtd).line_item(found).expanded {
-            (*mtd).line_item_mut(found).expanded = true;
-            mode_tree_build(mtd);
-        }
-    }
-}
-
-pub unsafe fn mode_tree_set_current(mtd: *mut mode_tree_data, tag: u64) -> bool {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        if let Some(found) = mode_tree_get_tag(&*mtd, tag) {
-            (*mtd).current = found as u32;
-            mode_tree_check_selected(mtd);
-            return true;
-        }
-        let line_size = (*mtd).line_list.len() as u32;
-        if (*mtd).current >= line_size {
-            if line_size == 0 {
-                return false;
-            }
-            (*mtd).current = line_size - 1;
-            mode_tree_check_selected(mtd);
-        }
-        false
-    }
-}
-
-pub unsafe fn mode_tree_count_tagged(mtd: *mut mode_tree_data) -> u32 {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        (*mtd)
-            .line_list
-            .iter()
-            .filter(|line| (*mtd).children.get(line.item).tagged != 0)
-            .count() as u32
-    }
-}
-
-/// Call a function with the data of each tagged item, or with the data of the current one if no
-/// item is tagged and `current` is true.
-///
-/// # Safety
-/// `mtd` is a valid tree.
-unsafe fn mode_tree_each_tagged_with(
-    mtd: *mut mode_tree_data,
-    current: bool,
-    f: &mut dyn FnMut(ItemData),
-) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let mut fired = false;
-        // A callback can kill the window of the mode itself: mode_tree_free then
-        // frees the items and the line list. Hold a reference so that the data
-        // stays readable, and stop when it is dead.
-        mode_tree_add_ref((*mtd).id);
-        let mut i = 0;
-        while mode_tree_is_live((*mtd).id) && i < (*mtd).line_list.len() {
-            let id = (&(*mtd).line_list)[i].item;
-            i += 1;
-            // A callback can build the tree again: an item that is gone has no data.
-            let Some(mti) = (*mtd).children.try_get(id) else {
-                continue;
+            // Find the next line at the same depth with the same parent.
+            let mut swap_with = t.current as usize;
+            let swap_with_depth = loop {
+                match swap_with.checked_add_signed(direction) {
+                    Some(next) if next < line_list.len() => swap_with = next,
+                    _ => return None,
+                }
+                let depth = line_list[swap_with].depth;
+                if depth <= current_depth {
+                    break depth;
+                }
             };
-            if mti.tagged != 0 {
-                fired = true;
-                f(mti.itemdata);
+            if swap_with_depth != current_depth {
+                return None;
             }
+
+            Some((
+                t.ops.clone(),
+                t.children.get(current.item).itemdata,
+                t.children.get(line_list[swap_with].item).itemdata,
+                swap_with,
+                t.sort_crit,
+            ))
+        })
+    else {
+        return;
+    };
+
+    let swapped = ops.swap(mode, cur_itemdata, other_itemdata, &mut crit) == Some(true);
+    mode_tree_with_mut(mode, |t| {
+        t.sort_crit = crit;
+        if swapped {
+            t.current = swap_with as u32;
         }
-        if mode_tree_is_live((*mtd).id) && !fired && current {
-            f((*mtd).line_item((*mtd).current as usize).itemdata);
-        }
-        mode_tree_remove_ref(mtd);
+    });
+    if swapped {
+        mode_tree_build_id(mode);
     }
 }
 
@@ -1292,8 +1238,8 @@ pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
         } else {
             (*mtd).height = screen_size_y(s);
         }
-        mode_tree_set_current(mtd, tag);
-        mode_tree_check_selected(mtd);
+        (*mtd).set_current(tag);
+        (*mtd).check_selected();
     }
 }
 
@@ -1992,7 +1938,7 @@ pub unsafe fn mode_tree_search_set(mtd: *mut mode_tree_data) {
         }
 
         mode_tree_build(mtd);
-        mode_tree_set_current(mtd, tag);
+        (*mtd).set_current(tag);
         mode_tree_draw(&mut *mtd);
         (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
     }
@@ -2507,23 +2453,23 @@ unsafe fn mode_tree_key_run(
             code::KEYC_F1 | code::H_CTRL => mode_tree_display_help(mtd),
 
             code::KEYC_UP | code::K | code::KEYC_WHEELUP_PANE | code::P_CTRL => {
-                mode_tree_up(mtd, 1);
+                (*mtd).up(true);
             }
 
             code::KEYC_DOWN | code::J | code::KEYC_WHEELDOWN_PANE | code::N_CTRL => {
-                mode_tree_down(mtd, 1);
+                (*mtd).down(true);
             }
 
-            code::KEYC_UP_SHIFT | code::K_UPPER => mode_tree_swap(mtd, -1),
+            code::KEYC_UP_SHIFT | code::K_UPPER => mode_tree_swap((*mtd).id, -1),
 
-            code::KEYC_DOWN_SHIFT | code::J_UPPER => mode_tree_swap(mtd, 1),
+            code::KEYC_DOWN_SHIFT | code::J_UPPER => mode_tree_swap((*mtd).id, 1),
 
             code::KEYC_PPAGE | code::B_CTRL => {
                 for _ in 0..(*mtd).height {
                     if (*mtd).current == 0 {
                         break;
                     }
-                    mode_tree_up(mtd, 1);
+                    (*mtd).up(true);
                 }
             }
             code::KEYC_NPAGE | code::F_CTRL => {
@@ -2531,7 +2477,7 @@ unsafe fn mode_tree_key_run(
                     if (*mtd).current == (*mtd).line_list.len() as u32 - 1 {
                         break;
                     }
-                    mode_tree_down(mtd, 1);
+                    (*mtd).down(true);
                 }
             }
             code::G | code::KEYC_HOME => {
@@ -2565,7 +2511,7 @@ unsafe fn mode_tree_key_run(
                         list.get_mut(current).tagged = 0;
                     }
                     if mouse.is_some() {
-                        mode_tree_down(mtd, 0);
+                        (*mtd).down(false);
                     }
                 }
             }
@@ -2604,13 +2550,13 @@ unsafe fn mode_tree_key_run(
                     (*mtd).current = item.line;
                     mode_tree_build(mtd);
                 } else {
-                    mode_tree_up(mtd, 0);
+                    (*mtd).up(false);
                 }
             }
             code::KEYC_RIGHT | code::L | code::PLUS => {
                 let current = current.unwrap();
                 if line.flat != 0 || (*mtd).children.get(current).expanded {
-                    mode_tree_down(mtd, 0);
+                    (*mtd).down(false);
                 } else if line.flat == 0 {
                     (*mtd).children.get_mut(current).expanded = true;
                     mode_tree_build(mtd);
@@ -2678,7 +2624,7 @@ unsafe fn mode_tree_key_run(
                 };
                 mode_tree_build(mtd);
                 if (*mtd).preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
-                    mode_tree_check_selected(mtd);
+                    (*mtd).check_selected();
                 }
             }
             _ => (),
@@ -2714,6 +2660,17 @@ pub fn mode_tree_start_ops(
 /// is not run if the tree is gone. No scope of the table is open while it runs.
 fn mode_tree_with<R>(mode: ModeId, f: impl FnOnce(*mut mode_tree_data) -> R) -> Option<R> {
     mode_tree_live(mode).map(|mtd| f(mtd.as_ptr()))
+}
+
+/// Run a function on the live tree of a mode, in a scope of the table: it is not run if the tree is
+/// gone. The function calls no other server code, and no function of the mode.
+fn mode_tree_with_mut<R>(mode: ModeId, f: impl FnOnce(&mut mode_tree_data) -> R) -> Option<R> {
+    with_state(|st| st.mode_trees.with_mut(mode, f))
+}
+
+/// Like `mode_tree_with_mut`, to read.
+fn mode_tree_with_ref<R>(mode: ModeId, f: impl FnOnce(&mode_tree_data) -> R) -> Option<R> {
+    with_state(|st| st.mode_trees.with(mode, f))
 }
 
 /// Zoom the pane of the tree of a mode if the arguments have `-Z`.
@@ -2794,56 +2751,48 @@ pub fn mode_tree_remove_id(mode: ModeId, mti: mode_tree_item_id) {
     mode_tree_with(mode, |mtd| unsafe { mode_tree_remove(mtd, mti) });
 }
 
-/// Expand the item with a tag, if the tree shows it (see `mode_tree_expand`).
+/// Expand the item with a tag, if the tree shows it, and build the tree again if the item was
+/// closed.
 pub fn mode_tree_expand_id(mode: ModeId, tag: u64) {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_expand(mtd, tag) });
-}
-
-/// Expand the item on the current line (see `mode_tree_expand_current`). A tree with no lines has
-/// no item to expand: nothing happens.
-pub fn mode_tree_expand_current_id(mode: ModeId) {
-    // SAFETY: the tree is live, so its pointer is valid, and it has a current line.
-    mode_tree_with(mode, |mtd| unsafe {
-        if !(*mtd).line_list.is_empty() {
-            mode_tree_expand_current(mtd);
-        }
+    let opened = mode_tree_with_mut(mode, |t| {
+        t.line_of_tag(tag).is_some_and(|line| t.expand_line(line))
     });
+    if opened == Some(true) {
+        mode_tree_build_id(mode);
+    }
 }
 
-/// Make the item with a tag the current one (see `mode_tree_set_current`). The result is true if
-/// the tree shows the item.
+/// Expand the item on the current line, and build the tree again if it was closed. A tree with no
+/// lines has no item to expand: nothing happens.
+pub fn mode_tree_expand_current_id(mode: ModeId) {
+    let opened = mode_tree_with_mut(mode, |t| t.expand_line(t.current as usize));
+    if opened == Some(true) {
+        mode_tree_build_id(mode);
+    }
+}
+
+/// Make the item with a tag the current one. The result is true if the tree shows the item.
 pub fn mode_tree_set_current_id(mode: ModeId, tag: u64) -> bool {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_set_current(mtd, tag) }).unwrap_or(false)
+    mode_tree_with_mut(mode, |t| t.set_current(tag)).unwrap_or(false)
 }
 
-/// The number of tagged items (see `mode_tree_count_tagged`).
+/// The number of tagged items.
 pub fn mode_tree_count_tagged_id(mode: ModeId) -> u32 {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_count_tagged(mtd) }).unwrap_or(0)
+    mode_tree_with_ref(mode, mode_tree_data::count_tagged).unwrap_or(0)
 }
 
 /// The data of the item on the current line of the tree of a mode (none if the tree has no lines).
 pub fn mode_tree_current_item(mode: ModeId) -> Option<ItemData> {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe {
-        let line_list = &(*mtd).line_list;
-        line_list
-            .get((*mtd).current as usize)
-            .map(|line| (*mtd).children.get(line.item).itemdata)
+    mode_tree_with_ref(mode, |t| {
+        let line = t.line_list.get(t.current as usize)?;
+        Some(t.children.get(line.item).itemdata)
     })
     .flatten()
 }
 
 /// The name of the current line of the tree of a mode (none if the tree has no lines).
 pub fn mode_tree_current_name_id(mode: ModeId) -> Option<Vec<u8>> {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe {
-        let name = mode_tree_get_current_name(mtd);
-        (!name.is_null()).then(|| CStr::from_ptr(name.cast()).to_bytes().to_vec())
-    })
-    .flatten()
+    mode_tree_with_ref(mode, mode_tree_data::current_name).flatten()
 }
 
 /// Show a message in the status line of a client, for a prompt of a mode (in the log if there is
@@ -2854,26 +2803,56 @@ pub fn mode_tree_message(client: Option<ClientId>, text: &[u8]) {
     unsafe { status_message_set_bytes(c, -1, 1, false, false, text) }
 }
 
-/// Move the current line down (see `mode_tree_down`).
+/// Move the current line down. The result is false if the tree has no next line and `wrap` is
+/// false.
 pub fn mode_tree_down_id(mode: ModeId, wrap: bool) -> bool {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_down(mtd, wrap as i32) }).unwrap_or(false)
+    mode_tree_with_mut(mode, |t| t.down(wrap)).unwrap_or(false)
 }
 
-/// Move the current line up (see `mode_tree_up`).
+/// Move the current line up.
 pub fn mode_tree_up_id(mode: ModeId, wrap: bool) {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_up(mtd, wrap as i32) });
+    mode_tree_with_mut(mode, |t| t.up(wrap));
 }
 
 /// Call a function with the data of each tagged item of the tree of a mode, or with the data of
 /// the current item if no item is tagged and `current` is true. The function can end the mode: the
-/// walk stops when the tree is freed.
+/// walk stops when the tree is freed, and it can build the tree again: the walk goes on with the
+/// lines of the new tree. The function runs with no scope of the table open.
 pub fn mode_tree_each_tagged_id(mode: ModeId, current: bool, mut f: impl FnMut(ItemData)) {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe {
-        mode_tree_each_tagged_with(mtd, current, &mut f);
-    });
+    if !mode_tree_is_live(mode) {
+        return;
+    }
+    // A callback can kill the window of the mode itself: the tree is then freed (its items and its
+    // line list go). Hold a reference so that the entry stays, and stop when it is dead.
+    mode_tree_add_ref(mode);
+    let mut fired = false;
+    let mut i = 0;
+    // The line `i` is read again at each step: a callback can build the tree again, and an item
+    // that is gone has no data.
+    while let Some(step) = mode_tree_with_ref(mode, |t| {
+        let line = t.line_list.get(i)?;
+        Some(
+            t.children
+                .try_get(line.item)
+                .filter(|item| item.tagged != 0)
+                .map(|item| item.itemdata),
+        )
+    })
+    .flatten()
+    {
+        i += 1;
+        if let Some(data) = step {
+            fired = true;
+            f(data);
+        }
+    }
+    if !fired
+        && current
+        && let Some(data) = mode_tree_current_item(mode)
+    {
+        f(data);
+    }
+    mode_tree_remove_ref_id(mode);
 }
 
 /// Give a key (or a mouse event) to the tree of a mode. The key becomes `KEYC_NONE` if the tree
