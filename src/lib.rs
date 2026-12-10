@@ -2106,7 +2106,7 @@ struct tty_term {
 
     acs: [[u8; 2]; c_uchar::MAX as usize + 1],
 
-    codes: *mut tty_code,
+    codes: Vec<TtyCode>,
     expand_context: ExpandContext,
     flags: term_flags,
 

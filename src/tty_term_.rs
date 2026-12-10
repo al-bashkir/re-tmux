@@ -31,17 +31,30 @@ pub enum tty_code_type {
     Flag,
 }
 
-#[repr(C)]
-pub union tty_code_union {
-    string: *mut u8,
-    pub number: i32,
-    flag: i32,
+/// The value of one capability of a terminal. A string has no NUL byte (C reads it as a C string).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TtyCode {
+    #[default]
+    None,
+    String(Vec<u8>),
+    Number(i32),
+    Flag(bool),
 }
 
-#[repr(C)]
-pub struct tty_code {
-    pub type_: tty_code_type,
-    pub value: tty_code_union,
+impl tty_term {
+    /// A terminal that has no capability.
+    pub fn blank() -> Self {
+        Self {
+            name: null_mut(),
+            tty: null_mut(),
+            applied_features: 0,
+            acs: [[0; 2]; c_uchar::MAX as usize + 1],
+            codes: vec![TtyCode::None; TTY_TERM_CODES.len()],
+            expand_context: ExpandContext::new(),
+            flags: term_flags::empty(),
+            entry: list_entry::default(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -61,7 +74,12 @@ impl tty_term_code_entry {
 
 #[rustfmt::skip]
 static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
-    let mut tmp: [tty_term_code_entry; 236] = unsafe { zeroed() };
+    let mut tmp: [tty_term_code_entry; 236] = [const {
+        tty_term_code_entry {
+            type_: tty_code_type::None,
+            name: SyncCharPtr::from_ptr(std::ptr::null()),
+        }
+    }; 236];
 
     tmp[tty_code_code::TTYC_ACSC as usize] = tty_term_code_entry::new(tty_code_type::String, c"acsc");
     tmp[tty_code_code::TTYC_AM as usize] = tty_term_code_entry::new(tty_code_type::Flag, c"am");
@@ -307,46 +325,39 @@ pub const unsafe fn tty_term_ncodes() -> u32 {
     TTY_TERM_CODES.len() as u32
 }
 
-pub unsafe fn tty_term_strip(s: *const u8) -> *mut u8 {
-    let sizeof_buf: usize = 8192;
-    static mut BUF: [u8; 8192] = [0; 8192];
+/// The string without its padding (`$<5>`). The string ends at its first NUL byte, and a string
+/// with padding is cut at 8191 bytes, as C does with its buffer.
+pub fn tty_term_strip(s: &[u8]) -> Vec<u8> {
+    const LIMIT: usize = 8192 - 1;
 
-    unsafe {
-        // const char *ptr;
-        // static char buf[8192];
-        // size_t len;
+    let s = until_nul(s);
+    // Ignore strings with no padding.
+    if !s.contains(&b'$') {
+        return s.to_vec();
+    }
 
-        // Ignore strings with no padding.
-        if strchr(s, b'$' as i32).is_null() {
-            return xstrdup(s).as_ptr();
-        }
-
-        let mut len = 0;
-        let mut ptr = s;
-        while *ptr != b'\0' {
-            if *ptr == b'$' && *(ptr.add(1)) == b'<' {
-                while *ptr != b'\0' && *ptr != b'>' {
-                    ptr = ptr.add(1);
-                }
-                if *ptr == b'>' {
-                    ptr = ptr.add(1);
-                }
-                if *ptr == b'\0' {
-                    break;
-                }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'$' && s.get(i + 1) == Some(&b'<') {
+            while i < s.len() && s[i] != b'>' {
+                i += 1;
             }
-
-            BUF[len] = *ptr;
-            len += 1;
-            if len == (sizeof_buf) - 1 {
+            if i < s.len() {
+                i += 1;
+            }
+            if i >= s.len() {
                 break;
             }
-            ptr = ptr.add(1);
         }
-        BUF[len] = b'\0';
 
-        xstrdup(&raw mut BUF as *mut u8).as_ptr()
+        out.push(s[i]);
+        if out.len() == LIMIT {
+            break;
+        }
+        i += 1;
     }
+    out
 }
 
 pub unsafe fn tty_term_override_next(s: &[u8], offset: *mut usize) -> *mut u8 {
@@ -395,7 +406,6 @@ pub unsafe fn tty_term_apply(
     flags: term_flags,
 ) {
     unsafe {
-        let mut code: *mut tty_code;
         let mut offset = 0usize;
         let mut cp;
         let mut value;
@@ -444,37 +454,27 @@ pub unsafe fn tty_term_apply(
                 if strcmp(s, (*ent).name.as_ptr()) != 0 {
                     continue;
                 }
-                code = (*term).codes.add(i as usize);
-                if flags.intersects(term_flags::TERM_NOREPLACE)
-                    && (*code).type_ != tty_code_type::None
-                {
+                let code = &mut (&mut (*term).codes)[i as usize];
+                if flags.intersects(term_flags::TERM_NOREPLACE) && *code != TtyCode::None {
                     continue;
                 }
 
                 if remove != 0 {
-                    (*code).type_ = tty_code_type::None;
+                    *code = TtyCode::None;
                     continue;
                 }
                 match (*ent).type_ {
                     tty_code_type::None => (),
                     tty_code_type::String => {
-                        if (*code).type_ == tty_code_type::String {
-                            free_((*code).value.string);
-                        }
-                        (*code).value.string = xstrdup(value).as_ptr();
-                        (*code).type_ = (*ent).type_;
+                        *code = TtyCode::String(cstr_bytes(value).unwrap_or_default().to_vec());
                     }
                     tty_code_type::Number => {
                         let Ok(n) = strtonum(value, 0, i32::MAX) else {
                             break;
                         };
-                        (*code).value.number = n;
-                        (*code).type_ = (*ent).type_;
+                        *code = TtyCode::Number(n);
                     }
-                    tty_code_type::Flag => {
-                        (*code).value.flag = 1;
-                        (*code).type_ = (*ent).type_;
-                    }
+                    tty_code_type::Flag => *code = TtyCode::Flag(true),
                 }
             }
 
@@ -602,9 +602,10 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
 /// remember that in the flags.
 unsafe fn tty_term_validate(term: *mut tty_term) {
     unsafe {
-        let code = (*term).codes.add(tty_code_code::TTYC_MS as usize);
-
-        if (*code).type_ != tty_code_type::String {
+        if !matches!(
+            (&(*term).codes)[tty_code_code::TTYC_MS as usize],
+            TtyCode::String(_)
+        ) {
             return;
         }
         if !tty_term_string_ss(term, tty_code_code::TTYC_MS, c!("c"), c!("?")).is_empty() {
@@ -614,8 +615,7 @@ unsafe fn tty_term_validate(term: *mut tty_term) {
 
         log_debug!("removing invalid Ms capability");
         (*term).flags |= term_flags::TERM_INVALIDMS;
-        free_((*code).value.string);
-        (*code).type_ = tty_code_type::None;
+        (&mut (*term).codes)[tty_code_code::TTYC_MS as usize] = TtyCode::None;
     }
 }
 
@@ -640,11 +640,9 @@ pub unsafe fn tty_term_create(
     unsafe {
         let c = (*tty).client;
         log_debug!("adding term {}", _s(name));
-        let term = xcalloc1::<tty_term>() as *mut tty_term;
+        let term = Box::into_raw(Box::new(tty_term::blank()));
         (*term).tty = tty;
         (*term).name = xstrdup(name).as_ptr();
-        (*term).codes = xcalloc_(tty_term_ncodes() as usize).as_ptr();
-        (*term).expand_context = ExpandContext::new();
         list_insert_head(&raw mut TTY_TERMS, term);
         'error: {
             // Fill in codes.
@@ -663,19 +661,17 @@ pub unsafe fn tty_term_create(
                         continue;
                     }
 
-                    let code = (*term).codes.add(j);
-                    (*code).type_ = tty_code_type::None;
+                    let code = &mut (&mut (*term).codes)[j];
+                    *code = TtyCode::None;
                     match ent.type_ {
                         tty_code_type::None => (),
                         tty_code_type::String => {
-                            (*code).type_ = tty_code_type::String;
-                            (*code).value.string = tty_term_strip(value);
+                            *code = TtyCode::String(tty_term_strip(
+                                cstr_bytes(value).unwrap_or_default(),
+                            ));
                         }
                         tty_code_type::Number => match strtonum(value, 0, i32::MAX) {
-                            Ok(n) => {
-                                (*code).type_ = tty_code_type::Number;
-                                (*code).value.number = n;
-                            }
+                            Ok(n) => *code = TtyCode::Number(n),
                             Err(errstr) => {
                                 log_debug!(
                                     "{}: {}",
@@ -684,10 +680,7 @@ pub unsafe fn tty_term_create(
                                 );
                             }
                         },
-                        tty_code_type::Flag => {
-                            (*code).type_ = tty_code_type::Flag;
-                            (*code).value.flag = (*value == b'1') as i32;
-                        }
+                        tty_code_type::Flag => *code = TtyCode::Flag(*value == b'1'),
                     }
                 }
             }
@@ -788,16 +781,9 @@ pub unsafe fn tty_term_free(term: *mut tty_term) {
     unsafe {
         log_debug!("removing term {}", _s((*term).name));
 
-        for i in 0..tty_term_ncodes() as usize {
-            if (*(*term).codes.add(i)).type_ == tty_code_type::String {
-                free_((*(*term).codes.add(i)).value.string);
-            }
-        }
-        free_((*term).codes);
-
         list_remove(term);
         free_((*term).name);
-        free_(term);
+        drop(Box::from_raw(term));
     }
 }
 
@@ -918,7 +904,7 @@ pub unsafe fn tty_term_free_list(caps: *mut *mut u8, ncaps: u32) {
 }
 
 pub unsafe fn tty_term_has(term: *mut tty_term, code: tty_code_code) -> bool {
-    unsafe { (*(*term).codes.add(code as usize)).type_ != tty_code_type::None }
+    unsafe { (&(*term).codes)[code as usize] != TtyCode::None }
 }
 
 /// Does the terminal have the capability with this name (kmous, Ms)? A name that is not a code
@@ -930,20 +916,17 @@ pub unsafe fn tty_term_has_name(term: *mut tty_term, name: &str) -> bool {
             .position(|ent| {
                 !ent.name.as_ptr().is_null() && *cstr_to_str(ent.name.as_ptr()) == *name
             })
-            .is_some_and(|i| (*(*term).codes.add(i)).type_ != tty_code_type::None)
+            .is_some_and(|i| (&(*term).codes)[i] != TtyCode::None)
     }
 }
 
 pub unsafe fn tty_term_string(term: *mut tty_term, code: tty_code_code) -> &'static [u8] {
     unsafe {
-        if !tty_term_has(term, code) {
-            return &[];
+        match &(&(*term).codes)[code as usize] {
+            TtyCode::None => &[],
+            TtyCode::String(s) => s,
+            _ => fatalx_!("not a string: {}", code as u32),
         }
-        if (*(*term).codes.add(code as usize)).type_ != tty_code_type::String {
-            fatalx_!("not a string: {}", code as u32);
-        }
-        let ret = (*(*term).codes.add(code as usize)).value.string;
-        std::slice::from_raw_parts(ret, libc::strlen(ret))
     }
 }
 
@@ -1094,25 +1077,21 @@ pub unsafe fn tty_term_string_ss(
 
 pub unsafe fn tty_term_number(term: *mut tty_term, code: tty_code_code) -> i32 {
     unsafe {
-        if !tty_term_has(term, code) {
-            return 0;
+        match (&(*term).codes)[code as usize] {
+            TtyCode::None => 0,
+            TtyCode::Number(n) => n,
+            _ => fatalx_!("not a number: {}", code as u32),
         }
-        if (*(*term).codes.add(code as usize)).type_ != tty_code_type::Number {
-            fatalx_!("not a number: {}", code as u32);
-        }
-        (*(*term).codes.add(code as usize)).value.number
     }
 }
 
 pub unsafe fn tty_term_flag(term: *mut tty_term, code: tty_code_code) -> i32 {
     unsafe {
-        if !tty_term_has(term, code) {
-            return 0;
+        match (&(*term).codes)[code as usize] {
+            TtyCode::None => 0,
+            TtyCode::Flag(f) => f as i32,
+            _ => fatalx_!("not a flag: {}", code as u32),
         }
-        if (*(*term).codes.add(code as usize)).type_ != tty_code_type::Flag {
-            fatalx_!("not a flag: {}", code as u32);
-        }
-        (*(*term).codes.add(code as usize)).value.flag
     }
 }
 
@@ -1123,8 +1102,8 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
     unsafe {
         let mut out: [u8; 128] = [0; 128];
 
-        match (*(*term).codes.add(code as usize)).type_ {
-            tty_code_type::None => {
+        match &(&(*term).codes)[code as usize] {
+            TtyCode::None => {
                 _ = xsnprintf_!(
                     &raw mut S as _,
                     sizeof_s,
@@ -1133,14 +1112,10 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
                     _s(TTY_TERM_CODES[code as usize].name),
                 );
             }
-            tty_code_type::String => {
-                // SAFETY: a string capability is a NUL terminated string.
-                let value = core::ffi::CStr::from_ptr(
-                    (*(*term).codes.add(code as usize)).value.string.cast(),
-                );
+            TtyCode::String(value) => {
                 strnvis(
                     &mut out,
-                    value.to_bytes(),
+                    value,
                     vis_flags::VIS_OCTAL
                         | vis_flags::VIS_CSTYLE
                         | vis_flags::VIS_TAB
@@ -1155,24 +1130,24 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
                     _s(out.as_ptr()),
                 );
             }
-            tty_code_type::Number => {
+            TtyCode::Number(n) => {
                 _ = xsnprintf_!(
                     &raw mut S as _,
                     sizeof_s,
                     "{:4}: {}: (number) {}",
                     code as u32,
                     _s(TTY_TERM_CODES[code as usize].name),
-                    (*(*term).codes.add(code as usize)).value.number,
+                    n,
                 );
             }
-            tty_code_type::Flag => {
+            TtyCode::Flag(flag) => {
                 _ = xsnprintf_!(
                     &raw mut S as _,
                     sizeof_s,
                     "{:4}: {}: (flag) {}",
                     code as u32,
                     _s(TTY_TERM_CODES[code as usize].name),
-                    (*(*term).codes.add(code as usize)).value.flag != 0
+                    flag
                 );
             }
         }
@@ -1185,7 +1160,11 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
 mod tests {
     use super::tty_term_colorterm_feature as feature;
     use super::tty_term_uses_two_params as two;
-    use super::{SetupError, locate_error, setupterm_cause};
+    use super::{
+        SetupError, TtyCode, locate_error, setupterm_cause, tty_term_flag, tty_term_has,
+        tty_term_has_name, tty_term_number, tty_term_string, tty_term_strip,
+    };
+    use crate::{tty_code_code, tty_term};
     use std::path::PathBuf;
 
     #[test]
@@ -1232,6 +1211,49 @@ mod tests {
         assert!(!two(b"\x1b]52;%p1%s;\x07"));
         assert!(!two(b"\x1b]52;%p1%s;%p3%s\x07"));
         assert!(!two(b"\x1b]52;%p1%s;%p2%s%p9%s"));
+    }
+
+    #[test]
+    fn strip_removes_the_padding() {
+        assert_eq!(tty_term_strip(b"a$<5>b"), b"ab");
+        assert_eq!(tty_term_strip(b"a$<5"), b"a");
+        assert_eq!(tty_term_strip(b"$<5>"), b"");
+        assert_eq!(tty_term_strip(b"a$b"), b"a$b");
+        assert_eq!(tty_term_strip(b"\x1b[H\x1b[2J$<50/>"), b"\x1b[H\x1b[2J");
+        assert_eq!(tty_term_strip(b"no padding\0cut"), b"no padding");
+        // A string with padding is cut at 8191 bytes, as the buffer of C is.
+        let long = [b"$".as_slice(), &[b'a'; 9000]].concat();
+        assert_eq!(tty_term_strip(&long).len(), 8191);
+        assert_eq!(tty_term_strip(&[b'a'; 9000]).len(), 9000);
+    }
+
+    #[test]
+    fn a_capability_gives_its_value() {
+        let mut blank = tty_term::blank();
+        let (clear, colors, am) = (
+            tty_code_code::TTYC_CLEAR,
+            tty_code_code::TTYC_COLORS,
+            tty_code_code::TTYC_AM,
+        );
+        blank.codes[clear as usize] = TtyCode::String(b"\x1b[H".to_vec());
+        blank.codes[colors as usize] = TtyCode::Number(256);
+        blank.codes[am as usize] = TtyCode::Flag(false);
+        let term = &raw mut blank;
+        // SAFETY: `term` points to the local terminal, which lives to the end of the test.
+        unsafe {
+            assert!(tty_term_has(term, clear));
+            assert!(tty_term_has(term, am));
+            assert!(!tty_term_has(term, tty_code_code::TTYC_CUP));
+            assert_eq!(tty_term_string(term, clear), b"\x1b[H");
+            assert!(tty_term_string(term, tty_code_code::TTYC_CUP).is_empty());
+            assert_eq!(tty_term_number(term, colors), 256);
+            assert_eq!(tty_term_number(term, tty_code_code::TTYC_U8), 0);
+            assert_eq!(tty_term_flag(term, am), 0);
+            assert_eq!(tty_term_flag(term, tty_code_code::TTYC_XT), 0);
+            assert!(tty_term_has_name(term, "clear"));
+            assert!(!tty_term_has_name(term, "cup"));
+            assert!(!tty_term_has_name(term, "nosuchcode"));
+        }
     }
 
     #[test]

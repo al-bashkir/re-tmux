@@ -3749,17 +3749,10 @@ mod tests {
 
     /// Colour of `tty_check_fg` for a 256-colour `fg` on `bg`, on a terminal with `colours` colours.
     fn check_fg(colours: i32, fg: i32, bg: i32) -> i32 {
-        // SAFETY: an all-zero tty_code is TTY_CODE_NONE and the zero tty is only read for its term.
+        // SAFETY: the zero tty is only read for its term.
         unsafe {
-            let mut codes: Vec<tty_code> = (0..=tty_code_code::TTYC_XT as usize)
-                .map(|_| zeroed())
-                .collect();
-            codes[tty_code_code::TTYC_COLORS as usize] = tty_code {
-                type_: tty_code_type::Number,
-                value: tty_code_union { number: colours },
-            };
-            let mut term: tty_term = zeroed();
-            term.codes = codes.as_mut_ptr();
+            let mut term = tty_term::blank();
+            term.codes[tty_code_code::TTYC_COLORS as usize] = TtyCode::Number(colours);
             let mut t: tty = zeroed();
             t.term = &raw mut term;
             let mut gc = GRID_DEFAULT_CELL;
@@ -3806,14 +3799,10 @@ mod tests {
     /// Is the bright attribute of the terminal cell still set after `tty_colours_fg` moves the
     /// cell from the foreground colour `old` to `new`? It is gone only if the terminal was reset.
     fn bright_kept_by_fg_change(old: i32, new: i32) -> bool {
-        // SAFETY: an all-zero tty_code is TTY_CODE_NONE, so no code is written, and the zero
-        // tty is only read for its term and its cell.
+        // SAFETY: the terminal has no code, so no code is written, and the zero tty is only read
+        // for its term and its cell.
         unsafe {
-            let mut codes: Vec<tty_code> = (0..=tty_code_code::TTYC_XT as usize)
-                .map(|_| zeroed())
-                .collect();
-            let mut term: tty_term = zeroed();
-            term.codes = codes.as_mut_ptr();
+            let mut term = tty_term::blank();
             let mut t: tty = zeroed();
             t.term = &raw mut term;
             memcpy__(&raw mut t.cell, &raw const GRID_DEFAULT_CELL);
