@@ -1,12 +1,11 @@
 use core::ffi::{c_int, c_void};
 use std::collections::VecDeque;
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use libc::{EAGAIN, EINTR, ERANGE, pid_t};
 
 use super::getdtablecount::getdtablecount;
 use super::imsg_buffer::{MsgBuf, WBuf};
-use crate::errno;
 use crate::sys::{Errno, RECVMSG_FD_ROOM, getdtablesize, recvmsg};
 
 pub const IBUF_READ_SIZE: usize = 65535;
@@ -76,7 +75,7 @@ pub struct ImsgBuf {
     wpos: usize,
     /// The fds that came with the bytes and were not given to a message, oldest first.
     fds: VecDeque<OwnedFd>,
-    pub w: MsgBuf,
+    w: MsgBuf,
 }
 
 impl ImsgBuf {
@@ -153,85 +152,69 @@ impl ImsgBuf {
 
         Ok(Some(Imsg { hdr, fd, data }))
     }
-}
 
-pub unsafe fn imsg_compose(
-    imsgbuf: *mut ImsgBuf,
-    type_: u32,
-    id: u32,
-    pid: pid_t,
-    fd: c_int,
-    data: *const c_void,
-    datalen: usize,
-) -> i32 {
-    unsafe {
-        let len = match datalen.checked_add(IMSG_HEADER_SIZE) {
+    /// Queue a message (C: `imsg_compose`). The header has `pid`, or the process id when `pid`
+    /// is 0, and the fd mark when there is an fd. The queue owns the fd, and closes it after it
+    /// went with the first bytes of the message. A message with a header and data above
+    /// `MAX_IMSGSIZE` is `ERANGE`, and the fd is closed.
+    pub fn compose(
+        &mut self,
+        type_: u32,
+        id: u32,
+        pid: pid_t,
+        fd: Option<OwnedFd>,
+        data: &[u8],
+    ) -> Result<(), Errno> {
+        let len = match data.len().checked_add(IMSG_HEADER_SIZE) {
             Some(len) if len <= MAX_IMSGSIZE => len,
-            _ => {
-                errno!() = ERANGE;
-                return -1;
-            }
+            _ => return Err(Errno(ERANGE)),
         };
 
         let hdr = ImsgHdr {
             type_,
-            len: len as u32 | if fd != -1 { IMSG_FD_MARK } else { 0 },
+            len: len as u32 | if fd.is_some() { IMSG_FD_MARK } else { 0 },
             peerid: id,
             pid: if pid != 0 {
                 pid as u32
             } else {
-                (*imsgbuf).pid as u32
+                self.pid as u32
             },
         };
         let mut bytes = Vec::with_capacity(len);
         bytes.extend_from_slice(&hdr.to_bytes());
-        if datalen != 0 {
-            bytes.extend_from_slice(std::slice::from_raw_parts(data.cast::<u8>(), datalen));
-        }
+        bytes.extend_from_slice(data);
 
-        // SAFETY: the caller gives up an fd that is not -1.
-        let fd = (fd != -1).then(|| OwnedFd::from_raw_fd(fd));
-        (*imsgbuf).w.push(WBuf::new(bytes, fd));
-
-        1
+        self.w.push(WBuf::new(bytes, fd));
+        Ok(())
     }
-}
 
-/// One write of the queue to the socket: 1 when it wrote, 0 (and errno 0) when it wrote no bytes,
-/// -1 and errno for an error (C: `msgbuf_write`).
-pub unsafe fn imsg_write(imsgbuf: *mut ImsgBuf) -> c_int {
-    unsafe {
-        match (*imsgbuf).w.write((*imsgbuf).fd.as_fd()) {
-            Ok(true) => 1,
-            Ok(false) => {
-                errno!() = 0;
-                0
-            }
-            Err(Errno(e)) => {
-                errno!() = e;
-                -1
+    /// The number of messages that wait to be written.
+    pub fn queued(&self) -> usize {
+        self.w.queued()
+    }
+
+    /// One write of the queue to the socket (C: `msgbuf_write`): `Ok(false)` when it wrote no
+    /// bytes, an error is the errno (`ENOBUFS` is `EAGAIN`).
+    pub fn write(&mut self) -> Result<bool, Errno> {
+        self.w.write(self.fd.as_fd())
+    }
+
+    /// Write until the queue is empty (C: `imsg_flush`). It stops at the first error, also at a
+    /// write of no bytes (then the errno is 0, as in C).
+    pub fn flush(&mut self) -> Result<(), Errno> {
+        while self.w.queued() != 0 {
+            if !self.write()? {
+                return Err(Errno(0));
             }
         }
+        Ok(())
     }
-}
 
-pub unsafe fn imsg_flush(imsgbuf: *mut ImsgBuf) -> c_int {
-    unsafe {
-        while (*imsgbuf).w.queued() != 0 {
-            if imsg_write(imsgbuf) <= 0 {
-                return -1;
-            }
-        }
-        0
-    }
-}
-
-pub unsafe fn imsg_clear(imsgbuf: *mut ImsgBuf) {
-    unsafe {
-        // The queue is dropped, front to back, and each buffer closes its fd; then the fds that
-        // came and were not taken.
-        drop(std::mem::take(&mut (*imsgbuf).w));
-        (*imsgbuf).fds.clear();
+    /// Drop the queue of messages, front to back (each closes its fd), then the fds that came and
+    /// were not taken (C: `imsg_clear`).
+    pub fn clear(&mut self) {
+        drop(std::mem::take(&mut self.w));
+        self.fds.clear();
     }
 }
 
@@ -240,7 +223,6 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::{IoSlice, Read, Write};
-    use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
 
     /// tmux 3.8 marks a message that carries an fd with the high bit of len.
@@ -293,11 +275,6 @@ mod tests {
     // The tests below pin the bytes and the results of the message code over a socketpair. They
     // reach the code only through `End`, so a change of the API changes only the code of `End`.
 
-    /// The errno of the last call that failed.
-    fn last_errno() -> i32 {
-        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-    }
-
     /// An fd that came with a message. Two of them are equal when they have the same number, so
     /// that a test can compare the fd of a message with `None`.
     #[derive(Debug)]
@@ -346,44 +323,21 @@ mod tests {
             data: &[u8],
             fd: Option<OwnedFd>,
         ) -> Result<(), i32> {
-            let fd = fd.map_or(-1, IntoRawFd::into_raw_fd);
-            // SAFETY: `ib` is a valid ImsgBuf, `data` is valid for its length, and `fd` is -1 or
-            // an fd that this call owns.
-            let rc = unsafe {
-                imsg_compose(
-                    &raw mut self.ib,
-                    type_,
-                    id,
-                    pid,
-                    fd,
-                    data.as_ptr().cast(),
-                    data.len(),
-                )
-            };
-            if rc == 1 { Ok(()) } else { Err(last_errno()) }
+            self.ib.compose(type_, id, pid, fd, data).map_err(|e| e.0)
         }
 
         /// Write all that is queued: true when it worked.
         fn flush(&mut self) -> bool {
-            // SAFETY: `ib` is a valid ImsgBuf.
-            unsafe { imsg_flush(&raw mut self.ib) == 0 }
+            self.ib.flush().is_ok()
         }
 
         /// One write of the queue: `Ok(true)` when it wrote, `Ok(false)` for a write of 0 bytes.
         fn write_once(&mut self) -> Result<bool, i32> {
-            // SAFETY: `ib` is a valid ImsgBuf.
-            match unsafe { imsg_write(&raw mut self.ib) } {
-                -1 => Err(last_errno()),
-                0 => {
-                    assert_eq!(last_errno(), 0);
-                    Ok(false)
-                }
-                _ => Ok(true),
-            }
+            self.ib.write().map_err(|e| e.0)
         }
 
         fn queued(&self) -> usize {
-            self.ib.w.queued()
+            self.ib.queued()
         }
 
         /// One read from the socket: the number of bytes, or the errno.

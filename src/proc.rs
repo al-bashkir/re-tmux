@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::{
     getpeereid,
-    imsg::{Imsg, ImsgBuf, imsg_clear, imsg_compose, imsg_flush, imsg_write},
+    imsg::{Imsg, ImsgBuf},
     queue::{tailq_foreach, tailq_init, tailq_insert_tail, tailq_remove},
     setproctitle_,
 };
@@ -107,12 +107,14 @@ pub unsafe extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c
             }
         }
 
-        if events & EV_WRITE != 0 && imsg_write(&raw mut (*peer).ibuf) <= 0 && errno!() != EAGAIN {
+        // C: the write gave 0 or -1 and errno is not EAGAIN. A write of no bytes has errno 0.
+        if events & EV_WRITE != 0 && !matches!((*peer).ibuf.write(), Ok(true) | Err(Errno(EAGAIN)))
+        {
             ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
             return;
         }
 
-        if ((*peer).flags & PEER_BAD != 0) && (*peer).ibuf.w.queued() == 0 {
+        if ((*peer).flags & PEER_BAD != 0) && (*peer).ibuf.queued() == 0 {
             ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
             return;
         }
@@ -171,7 +173,7 @@ pub unsafe fn proc_update_event(peer: *mut tmuxpeer) {
         event_del(&raw mut (*peer).event);
 
         let mut events: i16 = EV_READ;
-        if (*peer).ibuf.w.queued() > 0 {
+        if (*peer).ibuf.queued() > 0 {
             events |= EV_WRITE;
         }
         event_set(
@@ -194,16 +196,23 @@ pub unsafe fn proc_send(
     len: usize,
 ) -> i32 {
     unsafe {
-        let ibuf = &raw mut (*peer).ibuf;
-        let vp = buf;
-
         if (*peer).flags & PEER_BAD != 0 {
             return -1;
         }
         // log_debug_!("sending message {type_:?} to peer {peer:p} ({len} bytes)");
 
-        let retval = imsg_compose(ibuf, type_ as u32, PROTOCOL_VERSION as u32, -1, fd, vp, len);
-        if retval != 1 {
+        // Adapter for the callers that give a pointer and a length, and an fd number (-1 for
+        // none): the queue owns the fd from here.
+        let data = if len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(buf.cast::<u8>(), len)
+        };
+        let fd = (fd != -1).then(|| OwnedFd::from_raw_fd(fd));
+        let composed = (*peer)
+            .ibuf
+            .compose(type_ as u32, PROTOCOL_VERSION as u32, -1, fd, data);
+        if composed.is_err() {
             return -1;
         }
         proc_update_event(peer);
@@ -285,7 +294,7 @@ pub unsafe fn proc_loop(tp: *mut tmuxproc, loopcb: Option<unsafe fn() -> i32>) {
 pub unsafe fn proc_exit(tp: *mut tmuxproc) {
     unsafe {
         for peer in tailq_foreach(&raw mut (*tp).peers).map(NonNull::as_ptr) {
-            imsg_flush(&raw mut (*peer).ibuf);
+            let _ = (*peer).ibuf.flush();
         }
         (*tp).exit = 1;
     }
@@ -449,7 +458,7 @@ pub unsafe fn proc_remove_peer(peer: *mut tmuxpeer) {
         log_debug!("remove peer {:p}", peer);
 
         event_del(&raw mut (*peer).event);
-        imsg_clear(&raw mut (*peer).ibuf);
+        (*peer).ibuf.clear();
 
         // The peer owns its socket: dropping the peer closes it (C: close, then free).
         drop(Box::from_raw(peer));
@@ -464,7 +473,7 @@ pub unsafe fn proc_kill_peer(peer: *mut tmuxpeer) {
 
 pub unsafe fn proc_flush_peer(peer: *mut tmuxpeer) {
     unsafe {
-        imsg_flush(&raw mut (*peer).ibuf);
+        let _ = (*peer).ibuf.flush();
     }
 }
 
