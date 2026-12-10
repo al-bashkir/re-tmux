@@ -1452,17 +1452,17 @@ struct window_mode_entry {
     kill: bool,
 }
 
-/// The data of a mode that is not written with raw pointers.
+/// The data of a mode, owned by the entry of the mode in the table `modes`.
 enum ModeData {
-    /// A mode that has raw pointers keeps its data in `data` and has none here.
+    /// The entry has no data yet (the mode makes it in `init`), or the mode took it out to free it.
     None,
     Buffer(Box<BufferMode>),
     Client(Box<ClientMode>),
     Tree(Box<TreeMode>),
     Customize(Box<CustomizeMode>),
     Clock(Box<ClockMode>),
-    /// The data of the copy mode and the view mode. The raw pointer `data` of the entry points to
-    /// it, for the functions of the modes that are not rewritten.
+    /// The data of the copy mode and the view mode. The functions of these modes get it by the ID
+    /// of the mode (`window_copy_with`).
     Copy(Box<window_copy_mode_data>),
     Switch(Box<SwitchMode>),
     Panes(Box<PanesMode>),
