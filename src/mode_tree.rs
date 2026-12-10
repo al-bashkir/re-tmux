@@ -1072,8 +1072,8 @@ unsafe fn mode_tree_make(
     ops: Rc<dyn ModeTreeOps>,
     menu: &'static [menu_item],
 ) -> NonNull<mode_tree_data> {
-    // SAFETY: the caller gives a valid pane. A zeroed `screen` is made valid by `screen_init`, and
-    // a zeroed direction is `MODE_TREE_SEARCH_FORWARD`.
+    // SAFETY: the caller gives a valid pane and valid arguments. A zeroed `screen` is made valid by
+    // `screen_init`, and a zeroed direction is `MODE_TREE_SEARCH_FORWARD`.
     unsafe {
         let mut mtd = Box::new(mode_tree_data {
             id: mode,
@@ -1088,7 +1088,7 @@ unsafe fn mode_tree_make(
             },
             ops,
             zoomed: 0,
-            sort_crit: sort_criteria_from_args(args),
+            sort_crit: sort_criteria_of_args(&*args),
             view_name: None,
             children: mode_tree_list::default(),
             saved: mode_tree_list::default(),
