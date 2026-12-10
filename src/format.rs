@@ -23,10 +23,9 @@ use crate::client_fields::{self, ClientText};
 use crate::format_ptr::{self, OptionsSource, format_clock};
 // The pointer forms and the owner of a tree (adapters for the callers that hold pointers).
 pub use crate::format_ptr::{
-    FormatTree, format_add_, format_add_cb, format_create, format_create_defaults, format_defaults,
+    FormatTree, format_add_, format_create, format_create_defaults, format_defaults,
     format_defaults_pane, format_defaults_window, format_expand, format_expand_time, format_free,
-    format_get_pane, format_grid_hyperlink, format_grid_line, format_grid_word, format_log_debug,
-    format_single, format_single_cstr, format_single_from_target, format_true,
+    format_log_debug, format_single, format_single_cstr, format_single_from_target, format_true,
 };
 use crate::libc::{
     FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, host_name,
@@ -50,24 +49,17 @@ pub const FORMAT_NONE: i32 = 0;
 pub const FORMAT_PANE: u32 = 0x80000000u32;
 pub const FORMAT_WINDOW: u32 = 0x40000000u32;
 
-pub type format_cb = unsafe fn(_: *mut format_tree) -> format_table_type;
-
-/// A function that gives the value of a key. A raw function reads the tree and its objects through
-/// pointers (the old callbacks, and the ones of other files). A safe function gets a reference of
-/// the tree, looks its objects up by ID in short scopes of the tables, and expands no format in a
-/// scope.
+/// A function that gives the value of a key. It gets a reference of the tree, looks its objects up
+/// by ID in short scopes of the tables, and expands no format in a scope.
 #[derive(Clone, Copy)]
 pub enum FormatCb {
-    Raw(format_cb),
     Safe(fn(&format_tree) -> format_table_type),
 }
 
 impl FormatCb {
-    /// Call the function. A raw function gets the pointer of the reference: the raw functions
-    /// that exist (the ones of copy mode) only read the objects of the tree.
+    /// Call the function.
     fn call(self, ft: &format_tree) -> format_table_type {
         match self {
-            FormatCb::Raw(cb) => format_ptr::call_raw(cb, ft),
             FormatCb::Safe(cb) => cb(ft),
         }
     }
@@ -281,11 +273,6 @@ pub(crate) fn paste_buffer_ptr_by_order(order: u32) -> *mut paste_buffer {
 }
 
 impl format_tree {
-    /// The pane, or null.
-    pub fn wp_ptr(&self) -> *mut window_pane {
-        self.wp.map_or(null_mut(), pane_ptr_any)
-    }
-
     /// The client of the defaults, or none if it is not in the table any more.
     fn c_live(&self) -> Option<ClientId> {
         self.c.filter(|&c| !client_ptr_any(c).is_null())
@@ -1296,7 +1283,9 @@ pub fn format_cb_mouse_word(ft: &format_tree) -> format_table_type {
     };
     if window_pane_has_mode_id(wp) {
         if window_pane_mode_id(wp) != WINDOW_PANE_NO_MODE {
-            return format_ptr::copy_word(wp, x, y).map_or_default(Into::into);
+            return window_pane_mode_first_id(wp)
+                .and_then(|id| window_copy_get_word(id, x, y))
+                .map_or_default(Into::into);
         }
         return format_table_type::None;
     }
@@ -1316,7 +1305,9 @@ pub fn format_cb_mouse_hyperlink(ft: &format_tree) -> format_table_type {
     };
     if window_pane_has_mode_id(wp) {
         if window_pane_mode_id(wp) != WINDOW_PANE_NO_MODE {
-            return format_ptr::copy_hyperlink(wp, x, y).map_or_default(Into::into);
+            return window_pane_mode_first_id(wp)
+                .and_then(|id| window_copy_get_hyperlink(id, x, y))
+                .map_or_default(Into::into);
         }
         return format_table_type::None;
     }
@@ -1340,7 +1331,9 @@ pub fn format_cb_mouse_line(ft: &format_tree) -> format_table_type {
     let _ = x;
     if window_pane_has_mode_id(wp) {
         if window_pane_mode_id(wp) != WINDOW_PANE_NO_MODE {
-            return format_ptr::copy_line(wp, y).map_or_default(Into::into);
+            return window_pane_mode_first_id(wp)
+                .and_then(|id| window_copy_get_line(id, y))
+                .map_or_default(Into::into);
         }
         return format_table_type::None;
     }

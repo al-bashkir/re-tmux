@@ -1902,41 +1902,30 @@ fn window_copy_pagedown1(id: ModeId, half_page: bool, scroll_exit: bool) -> bool
     false
 }
 
-pub unsafe fn window_copy_get_word(wp: *mut window_pane, x: u32, y: u32) -> Vec<u8> {
-    // SAFETY: the caller gives a valid pane whose first mode is a copy mode or a view mode, so
-    // the mode data and the screens of its data are valid.
-    unsafe {
-        let wme: *mut window_mode_entry = window_pane_mode_first(wp);
-        let data = window_copy_data(wme);
-        // The backing grid has the wrapped flags, the screen of the mode does not.
-        let gd = screen_grid((*data).backing);
-
-        format_grid_word(gd, x, (*gd).hsize.wrapping_add(y).wrapping_sub((*data).oy))
-    }
+/// The word at a place of the view of a copy mode or a view mode (`window_copy_get_word`): the
+/// place is on the screen of the mode, and the word is read from the backing grid, which has the
+/// wrapped flags (the screen of the mode does not). It gives none if the mode is gone.
+pub fn window_copy_get_word(id: ModeId, x: u32, y: u32) -> Option<Vec<u8>> {
+    window_copy_with(id, |data, gd| {
+        format_grid_word_of(gd, x, gd.hsize.wrapping_add(y).wrapping_sub(data.oy))
+    })
 }
 
-pub unsafe fn window_copy_get_line(wp: *mut window_pane, y: u32) -> Vec<u8> {
-    // SAFETY: the caller gives a valid pane whose first mode is a copy mode or a view mode, so
-    // the mode data and the screens of its data are valid.
-    unsafe {
-        let wme: *mut window_mode_entry = window_pane_mode_first(wp);
-        let data = window_copy_data(wme);
-        let gd = screen_grid((*data).backing);
-
-        format_grid_line(gd, (*gd).hsize.wrapping_add(y).wrapping_sub((*data).oy))
-    }
+/// The line at a place of the view of a mode (`window_copy_get_line`), or none if the mode is gone.
+pub fn window_copy_get_line(id: ModeId, y: u32) -> Option<Vec<u8>> {
+    window_copy_with(id, |data, gd| {
+        format_grid_line_of(gd, gd.hsize.wrapping_add(y).wrapping_sub(data.oy))
+    })
 }
 
-pub unsafe fn window_copy_get_hyperlink(wp: *mut window_pane, x: u32, y: u32) -> Option<Vec<u8>> {
-    // SAFETY: the caller gives a valid pane whose first mode is a copy mode or a view mode, so
-    // the mode data and the screens of its data are valid.
-    unsafe {
-        let wme: *mut window_mode_entry = window_pane_mode_first(wp);
-        let data = window_copy_data(wme);
-        let gd = screen_grid(&raw mut (*data).screen);
-
-        format_grid_hyperlink(gd, x, (*gd).hsize + y, (*wp).screen)
-    }
+/// The address of the hyperlink at a place of the screen of a mode (`window_copy_get_hyperlink`),
+/// or none if there is none or the mode is gone.
+pub fn window_copy_get_hyperlink(id: ModeId, x: u32, y: u32) -> Option<Vec<u8>> {
+    window_copy_with(id, |data, _| {
+        let gd = data.screen.grid();
+        format_grid_hyperlink_of(gd, x, gd.hsize.wrapping_add(y), &data.screen)
+    })
+    .flatten()
 }
 
 /// Get the current offset into the history and the history size, if the first mode of the pane
@@ -1965,63 +1954,48 @@ pub unsafe fn window_copy_get_current_offset(wp: *mut window_pane) -> Option<(u3
     window_copy_current_offset(unsafe { pane_id_of(wp) })
 }
 
-pub unsafe fn window_copy_cursor_hyperlink_cb(ft: *mut format_tree) -> format_table_type {
-    // SAFETY: the format tree is valid while the callback runs, its pane is a pane that shows a
-    // copy mode or a view mode (the callbacks are added only for such a mode), and so the mode
-    // data and the screens of its data are valid.
-    unsafe {
-        let wp = format_get_pane(ft);
-        let wme = window_pane_mode_first(wp);
-        let data = window_copy_data(wme);
-        let gd = screen_grid(&raw mut (*data).screen);
+/// The first mode of the pane of a tree, which is the mode that the callbacks of copy mode read (a
+/// callback runs when the key is read, so the mode can be another one than when it was added: then
+/// the key has no value).
+fn window_copy_tree_mode(ft: &format_tree) -> Option<ModeId> {
+    window_pane_mode_first_id(ft.wp?)
+}
 
-        format_grid_hyperlink(
-            gd,
-            (*data).cx,
-            (*gd).hsize + (*data).cy,
-            &raw mut (*data).screen,
-        )
+/// Callback for `copy_cursor_hyperlink`: the address of the hyperlink under the cursor.
+pub fn window_copy_cursor_hyperlink_cb(ft: &format_tree) -> format_table_type {
+    let Some(id) = window_copy_tree_mode(ft) else {
+        return format_table_type::None;
+    };
+    let v = window_copy_view(id);
+    window_copy_get_hyperlink(id, v.cx, v.cy).map_or_default(Into::into)
+}
+
+/// Callback for `copy_cursor_word`: the word under the cursor.
+pub fn window_copy_cursor_word_cb(ft: &format_tree) -> format_table_type {
+    let Some(id) = window_copy_tree_mode(ft) else {
+        return format_table_type::None;
+    };
+    let v = window_copy_view(id);
+    window_copy_get_word(id, v.cx, v.cy).map_or_default(Into::into)
+}
+
+/// Callback for `copy_cursor_line`: the line of the cursor.
+pub fn window_copy_cursor_line_cb(ft: &format_tree) -> format_table_type {
+    let Some(id) = window_copy_tree_mode(ft) else {
+        return format_table_type::None;
+    };
+    let v = window_copy_view(id);
+    window_copy_get_line(id, v.cy).map_or_default(Into::into)
+}
+
+/// Callback for `search_match`: the text of the search match that the cursor is on.
+pub fn window_copy_search_match_cb(ft: &format_tree) -> format_table_type {
+    let Some(id) = window_copy_tree_mode(ft) else {
+        return format_table_type::None;
+    };
+    window_copy_with(id, |data, gd| data.match_at_cursor(gd))
+        .flatten()
         .map_or_default(Into::into)
-    }
-}
-
-pub unsafe fn window_copy_cursor_word_cb(ft: *mut format_tree) -> format_table_type {
-    // SAFETY: the format tree is valid while the callback runs, its pane is a pane that shows a
-    // copy mode or a view mode (the callbacks are added only for such a mode), and so the mode
-    // data and the screens of its data are valid.
-    unsafe {
-        let wp: *mut window_pane = format_get_pane(ft);
-        let wme: *mut window_mode_entry = window_pane_mode_first(wp);
-        let data = window_copy_data(wme);
-
-        window_copy_get_word(wp, (*data).cx, (*data).cy).into()
-    }
-}
-
-pub unsafe fn window_copy_cursor_line_cb(ft: *mut format_tree) -> format_table_type {
-    // SAFETY: the format tree is valid while the callback runs, its pane is a pane that shows a
-    // copy mode or a view mode (the callbacks are added only for such a mode), and so the mode
-    // data and the screens of its data are valid.
-    unsafe {
-        let wp: *mut window_pane = format_get_pane(ft);
-        let wme: *mut window_mode_entry = window_pane_mode_first(wp);
-        let data = window_copy_data(wme);
-
-        window_copy_get_line(wp, (*data).cy).into()
-    }
-}
-
-pub unsafe fn window_copy_search_match_cb(ft: *mut format_tree) -> format_table_type {
-    // SAFETY: the format tree is valid while the callback runs, its pane is a pane that shows a
-    // copy mode or a view mode (the callbacks are added only for such a mode), and so the mode
-    // data is valid.
-    unsafe {
-        let wp: *mut window_pane = format_get_pane(ft);
-        let wme: *mut window_mode_entry = window_pane_mode_first(wp);
-        let data = window_copy_data(wme);
-
-        window_copy_match_at_cursor(&*data).map_or_default(Into::into)
-    }
 }
 
 /// The screen with the lines of the mode (the backing screen).
@@ -2110,15 +2084,25 @@ fn window_copy_mode_formats(id: ModeId, tree: &mut format_tree) {
             format_add!(ft, "search_count", "{}", (*data).searchcount,);
             format_add!(ft, "search_count_partial", "{}", (*data).searchmore,);
         }
-        format_add_cb(ft, c!("search_match"), window_copy_search_match_cb);
+    }
 
-        format_add_cb(ft, c!("copy_cursor_word"), window_copy_cursor_word_cb);
-        format_add_cb(ft, c!("copy_cursor_line"), window_copy_cursor_line_cb);
-        format_add_cb(
-            ft,
-            c!("copy_cursor_hyperlink"),
-            window_copy_cursor_hyperlink_cb,
-        );
+    let callbacks: [(&[u8], FormatCb); 4] = [
+        (b"search_match", FormatCb::Safe(window_copy_search_match_cb)),
+        (
+            b"copy_cursor_word",
+            FormatCb::Safe(window_copy_cursor_word_cb),
+        ),
+        (
+            b"copy_cursor_line",
+            FormatCb::Safe(window_copy_cursor_line_cb),
+        ),
+        (
+            b"copy_cursor_hyperlink",
+            FormatCb::Safe(window_copy_cursor_hyperlink_cb),
+        ),
+    ];
+    for (key, cb) in callbacks {
+        tree.set_entry(key, format_entry::from_cb(cb));
     }
 }
 
@@ -5795,16 +5779,6 @@ pub fn window_copy_search_up(id: ModeId, regex: i32) -> bool {
 
 pub fn window_copy_search_down(id: ModeId, regex: i32) -> bool {
     window_copy_search(id, 1, regex)
-}
-
-/// The text of the match that the cursor is on, or just after: none if there are no marks, or no
-/// match there. A byte that is not valid UTF-8 is replaced.
-/// The text of the search match that the cursor is on (none if it is on none).
-fn window_copy_match_at_cursor(data: &window_copy_mode_data) -> Option<Vec<u8>> {
-    // SAFETY: the backing screen of a mode lives as long as its data, and nothing changes it while
-    // the grid is read.
-    let gd = unsafe { &*screen_grid(data.backing) };
-    data.match_at_cursor(gd)
 }
 
 /// The styles that copy mode draws with (the options copy-mode-*-style).

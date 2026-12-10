@@ -37,14 +37,6 @@ pub(crate) fn socket_path() -> Option<Vec<u8>> {
     unsafe { cstr_bytes(SOCKET_PATH) }.map(<[u8]>::to_vec)
 }
 
-/// Call a function of a key that reads the tree through a pointer (the functions of copy mode and
-/// of other files that have not moved to the safe form). Such a function only reads the tree.
-pub(crate) fn call_raw(cb: format_cb, ft: &format_tree) -> format_table_type {
-    // SAFETY: the function only reads the tree, as the comment of `FormatCb` says, and the tree
-    // lives for the call.
-    unsafe { cb(std::ptr::from_ref(ft).cast_mut()) }
-}
-
 /// Run `f` on the screen of a pane: its base screen, or the screen of its first mode. It gives
 /// none if the pane has no screen yet.
 pub(crate) fn with_pane_screen<R>(wp: &window_pane, f: impl FnOnce(&screen) -> R) -> Option<R> {
@@ -170,33 +162,6 @@ pub(crate) fn pane_zindex(wp: PaneId) -> Option<u32> {
     let mut idx = 0;
     // SAFETY: as `pane_printable_flags`, and `idx` is a valid place for the result.
     (unsafe { window_pane_zindex(wp, &raw mut idx) } == 0).then_some(idx)
-}
-
-/// The word at a place of a pane in a mode of copy mode (`window_copy_get_word`), or none if the
-/// pane is not live.
-pub(crate) fn copy_word(wp: PaneId, x: u32, y: u32) -> Option<Vec<u8>> {
-    let wp = pane_ptr(wp);
-    // SAFETY: the pointer is the one of a live pane that has a mode that is not the plain mode.
-    // The copy mode function reads the pane and its mode data only.
-    (!wp.is_null()).then(|| unsafe { window_copy_get_word(wp, x, y) })
-}
-
-/// The hyperlink at a place of a pane in copy mode, or none (`window_copy_get_hyperlink`).
-pub(crate) fn copy_hyperlink(wp: PaneId, x: u32, y: u32) -> Option<Vec<u8>> {
-    let wp = pane_ptr(wp);
-    if wp.is_null() {
-        return None;
-    }
-    // SAFETY: as `copy_word`.
-    unsafe { window_copy_get_hyperlink(wp, x, y) }
-}
-
-/// The line at a place of a pane in copy mode (`window_copy_get_line`), or none if the pane is not
-/// live.
-pub(crate) fn copy_line(wp: PaneId, y: u32) -> Option<Vec<u8>> {
-    let wp = pane_ptr(wp);
-    // SAFETY: as `copy_word`.
-    (!wp.is_null()).then(|| unsafe { window_copy_get_line(wp, y) })
 }
 
 /// Add the keys of the first mode of a pane to a tree (`window_pane_mode_formats`). Nothing
@@ -565,15 +530,6 @@ pub(crate) fn cycle_start_timer(c: ClientId) {
     });
 }
 
-/// Return the pane of a tree (adapter for the old code that has a tree pointer).
-///
-/// # Safety
-/// `ft` is a valid tree.
-pub unsafe fn format_get_pane(ft: *mut format_tree) -> *mut window_pane {
-    // SAFETY: as the caller says.
-    unsafe { (*ft).wp_ptr() }
-}
-
 /// Make a tree (adapter for the callers that hold pointers).
 ///
 /// # Safety
@@ -635,18 +591,6 @@ pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Argum
     let value = args.to_string().into_bytes();
     // SAFETY: as the caller says.
     unsafe { (*ft).set_entry(key.as_bytes(), format_entry::from_vec(value)) };
-}
-
-/// Add a key and function (adapter for the callers that hold a pointer).
-///
-/// # Safety
-/// `ft` is a valid tree, and `key` is a C string.
-pub unsafe fn format_add_cb(ft: *mut format_tree, key: *const u8, cb: format_cb) {
-    // SAFETY: as the caller says.
-    unsafe {
-        let key = CStr::from_ptr(key.cast()).to_bytes();
-        (*ft).set_entry(key, format_entry::from_cb(FormatCb::Raw(cb)));
-    }
 }
 
 /// Is this true? (adapter for the callers that hold a C string)
@@ -794,38 +738,6 @@ pub unsafe fn format_defaults_window(ft: *mut format_tree, w: *mut window) {
 pub unsafe fn format_defaults_pane(ft: *mut format_tree, wp: *mut window_pane) {
     // SAFETY: as the caller says.
     unsafe { (*ft).defaults_pane(pane_id_of(wp)) }
-}
-
-/// Return word at given coordinates (adapter for the old code that has a pointer).
-///
-/// # Safety
-/// `gd` points to a grid that is valid.
-pub unsafe fn format_grid_word(gd: *mut grid, x: u32, y: u32) -> Vec<u8> {
-    // SAFETY: as the caller says.
-    format_grid_word_of(unsafe { &*gd }, x, y)
-}
-
-/// Return line at given coordinates (adapter for the old code that has a pointer).
-///
-/// # Safety
-/// `gd` points to a grid that is valid.
-pub unsafe fn format_grid_line(gd: *mut grid, y: u32) -> Vec<u8> {
-    // SAFETY: as the caller says.
-    format_grid_line_of(unsafe { &*gd }, y)
-}
-
-/// Return hyperlink at given coordinates (adapter for the old code that has pointers).
-///
-/// # Safety
-/// `gd` points to a grid that is valid, and `s` to a screen that is valid.
-pub unsafe fn format_grid_hyperlink(
-    gd: *mut grid,
-    x: u32,
-    y: u32,
-    s: *mut screen,
-) -> Option<Vec<u8>> {
-    // SAFETY: as the caller says.
-    format_grid_hyperlink_of(unsafe { &*gd }, x, y, unsafe { &*s })
 }
 
 /// The write context that `format_draw` draws to (adapter for the callers that hold the pointer
