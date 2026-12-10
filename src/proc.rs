@@ -13,10 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::{
     getpeereid,
-    imsg::{
-        imsg_clear, imsg_compose, imsg_flush, imsg_free, imsg_get, imsg_get_fd, imsg_init,
-        imsg_read, imsg_write, imsgbuf,
-    },
+    imsg::{Imsg, ImsgBuf, imsg_clear, imsg_compose, imsg_flush, imsg_write},
     queue::{tailq_foreach, tailq_init, tailq_insert_tail, tailq_remove},
     setproctitle_,
 };
@@ -26,7 +23,9 @@ use crate::libc::{
     SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, close, gid_t, sigaction,
     sigemptyset, uname, utsname,
 };
+use crate::sys::Errno;
 use crate::*;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 #[repr(C)]
 pub struct tmuxproc {
@@ -54,7 +53,7 @@ impl_tailq_entry!(tmuxpeer, entry, tailq_entry<tmuxpeer>);
 pub struct tmuxpeer {
     pub parent: *mut tmuxproc,
 
-    pub ibuf: imsgbuf,
+    pub ibuf: ImsgBuf,
     pub event: event,
     pub uid: uid_t,
     pub gid: gid_t,
@@ -70,38 +69,41 @@ pub struct tmuxpeer {
 pub unsafe extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) {
     unsafe {
         let peer = arg as *mut tmuxpeer;
-        let mut imsg: MaybeUninit<imsg> = MaybeUninit::<imsg>::uninit();
-        let imsg = imsg.as_mut_ptr();
 
         if (*peer).flags & PEER_BAD == 0 && events & EV_READ != 0 {
-            let mut n = imsg_read(&raw mut (*peer).ibuf);
-            if (n == -1 && errno!() != EAGAIN) || n == 0 {
-                ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
-                return;
-            }
-            loop {
-                n = imsg_get(&raw mut (*peer).ibuf, imsg);
-                if n == -1 {
+            match (*peer).ibuf.read() {
+                Err(Errno(e)) if e != EAGAIN => {
                     ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
                     return;
                 }
-                if n == 0 {
-                    break;
+                Ok(0) => {
+                    ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
+                    return;
                 }
-                let msgtype = msgtype::try_from((*imsg).hdr.type_);
+                _ => {}
+            }
+            loop {
+                let mut msg = match (*peer).ibuf.get() {
+                    Err(_) => {
+                        ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
+                        return;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(msg)) => msg,
+                };
+                let msgtype = msgtype::try_from(msg.hdr.type_);
                 log_debug!("peer {:p} message {:?}", peer, msgtype);
 
-                if peer_check_version(peer, imsg) != 0 {
-                    let fd = imsg_get_fd(imsg);
+                let mut view = imsg_view(&mut msg);
+                if peer_check_version(peer, &raw mut view) != 0 {
+                    let fd = imsg_get_fd(&raw mut view);
                     if fd != -1 {
                         close(fd);
                     }
-                    imsg_free(imsg);
                     break;
                 }
 
-                ((*peer).dispatchcb.unwrap())(imsg, (*peer).arg);
-                imsg_free(imsg);
+                ((*peer).dispatchcb.unwrap())(&raw mut view, (*peer).arg);
             }
         }
 
@@ -117,6 +119,28 @@ pub unsafe extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c
 
         proc_update_event(peer);
     }
+}
+
+/// The view of a message that the dispatchers get (adapter for dispatchers that take `*mut imsg`).
+/// The view points to the data of `msg`, so it is valid while `msg` lives and is not changed. The
+/// fd of `msg` goes into the view as a number and stays open until the dispatcher takes it with
+/// `imsg_get_fd`; one that nobody takes stays open, as in tmux 3.8.
+fn imsg_view(msg: &mut Imsg) -> imsg {
+    imsg {
+        hdr: msg.hdr,
+        fd: msg.fd.take().map_or(-1, IntoRawFd::into_raw_fd),
+        data: if msg.data.is_empty() {
+            null_mut()
+        } else {
+            msg.data.as_mut_ptr().cast()
+        },
+    }
+}
+
+/// Take the fd out of a message (-1 when it has none or it was taken before).
+pub unsafe fn imsg_get_fd(imsg: *mut imsg) -> i32 {
+    // SAFETY: the caller gives a valid message.
+    unsafe { std::ptr::replace(&raw mut (*imsg).fd, -1) }
 }
 
 pub unsafe extern "C-unwind" fn proc_signal_cb(signo: i32, _events: i16, arg: *mut c_void) {
@@ -152,7 +176,7 @@ pub unsafe fn proc_update_event(peer: *mut tmuxpeer) {
         }
         event_set(
             &raw mut (*peer).event,
-            (*peer).ibuf.fd,
+            (*peer).ibuf.as_fd().as_raw_fd(),
             events,
             Some(proc_event_cb),
             peer.cast(),
@@ -383,14 +407,21 @@ pub unsafe fn proc_add_peer(
     arg: *mut c_void,
 ) -> *mut tmuxpeer {
     unsafe {
-        // Zeroed memory, but no reference: the imsgbuf in it is not valid until `imsg_init`.
-        let peer = xcalloc(1, size_of::<tmuxpeer>()).as_ptr() as *mut tmuxpeer;
-        (*peer).parent = tp;
+        // SAFETY: the caller gives up the socket, which is open, to the peer.
+        let ibuf = ImsgBuf::new(OwnedFd::from_raw_fd(fd));
+        // The event and the list entry are zeroed, as xcalloc gave them.
+        let peer = Box::into_raw(Box::new(tmuxpeer {
+            parent: tp,
+            ibuf,
+            event: zeroed(),
+            uid: 0,
+            gid: 0,
+            flags: 0,
+            dispatchcb,
+            arg,
+            entry: zeroed(),
+        }));
 
-        (*peer).dispatchcb = dispatchcb;
-        (*peer).arg = arg;
-
-        imsg_init(&raw mut (*peer).ibuf, fd);
         event_set(
             &raw mut (*peer).event,
             fd,
@@ -420,8 +451,8 @@ pub unsafe fn proc_remove_peer(peer: *mut tmuxpeer) {
         event_del(&raw mut (*peer).event);
         imsg_clear(&raw mut (*peer).ibuf);
 
-        close((*peer).ibuf.fd);
-        free_(peer);
+        // The peer owns its socket: dropping the peer closes it (C: close, then free).
+        drop(Box::from_raw(peer));
     }
 }
 

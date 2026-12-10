@@ -1,224 +1,162 @@
-use core::ffi::{c_int, c_uchar, c_void};
-use std::ptr::NonNull;
-use std::{mem::MaybeUninit, ptr::null_mut};
+use core::ffi::{c_int, c_void};
+use std::collections::VecDeque;
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 
-use libc::{
-    CMSG_SPACE, EAGAIN, EINTR, ERANGE, calloc, close, free, getdtablesize, memcpy, memmove, memset,
-    pid_t,
-};
-
-use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use libc::{EAGAIN, EINTR, ERANGE, pid_t};
 
 use super::getdtablecount::getdtablecount;
-use super::imsg_buffer::{MsgBuf, WBuf, ibuf_add, ibuf_data, ibuf_free, ibuf_open};
-use super::queue::{
-    tailq_entry, tailq_first, tailq_head, tailq_init, tailq_insert_tail, tailq_remove,
-};
+use super::imsg_buffer::{MsgBuf, WBuf};
 use crate::errno;
-use crate::sys::{Errno, recvmsg};
-// begin imsg.h
+use crate::sys::{Errno, RECVMSG_FD_ROOM, getdtablesize, recvmsg};
 
 pub const IBUF_READ_SIZE: usize = 65535;
-pub const IMSG_HEADER_SIZE: usize = size_of::<imsg_hdr>();
+pub const IMSG_HEADER_SIZE: usize = size_of::<ImsgHdr>();
 pub const MAX_IMSGSIZE: usize = 16384;
 
 /// The high bit of len on the wire says the message carries an fd (as in tmux 3.8).
 const IMSG_FD_MARK: u32 = 0x8000_0000;
 
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct ibuf {
-    pub buf: *mut c_uchar,
-    pub size: usize,
-    pub max: usize,
-    pub wpos: usize,
-    pub rpos: usize,
-    pub fd: c_int,
-}
+/// The fds that the table of the process must keep free before a read (C: `IMSG_FD_OVERHEAD`).
+const IMSG_FD_OVERHEAD: i32 = 0;
 
+/// The header of a message on the wire: four `u32` in native byte order.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct ibuf_read {
-    pub buf: [u8; IBUF_READ_SIZE],
-    pub rptr: *mut u8,
-    pub wpos: usize,
-}
-#[repr(C)]
-pub struct imsgbuf {
-    pub fds: tailq_head<imsg_fd>,
-    pub r: ibuf_read,
-    pub w: MsgBuf,
-    pub fd: c_int,
-    pub pid: pid_t,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct imsg_hdr {
+pub struct ImsgHdr {
     pub type_: u32,
+    /// The size of the message with the header. On the wire it has `IMSG_FD_MARK` when an fd
+    /// rides with the message; here the mark is not in it.
     pub len: u32,
     pub peerid: u32,
     pub pid: u32,
 }
 
-impl imsg_hdr {
-    /// The bytes of the header on the wire: four `u32` in native byte order.
+impl ImsgHdr {
+    /// The bytes of the header on the wire.
     fn to_bytes(self) -> [u8; IMSG_HEADER_SIZE] {
         let fields = [self.type_, self.len, self.peerid, self.pid];
         std::array::from_fn(|i| fields[i / 4].to_ne_bytes()[i % 4])
     }
+
+    fn from_bytes(bytes: &[u8; IMSG_HEADER_SIZE]) -> ImsgHdr {
+        let field = |n: usize| u32::from_ne_bytes(std::array::from_fn(|i| bytes[n * 4 + i]));
+        ImsgHdr {
+            type_: field(0),
+            len: field(1),
+            peerid: field(2),
+            pid: field(3),
+        }
+    }
 }
 
+/// A message that was read: the header, the fd that came with it (if any), and the data.
+pub struct Imsg {
+    pub hdr: ImsgHdr,
+    pub fd: Option<OwnedFd>,
+    pub data: Vec<u8>,
+}
+
+/// A message as the dispatchers that are not rewritten get it (adapter for `Imsg`: see
+/// `imsg_view` in proc.rs). `data` is null when there is none.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct imsg {
-    pub hdr: imsg_hdr,
+    pub hdr: ImsgHdr,
     pub fd: c_int,
     pub data: *mut c_void,
-    pub buf: *mut ibuf,
 }
-// end imsg.h
-// begin imsg.c
 
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct imsg_fd {
-    entry: tailq_entry<imsg_fd>,
-    fd: i32,
+/// A channel of messages on a socket (C: `imsgbuf`): the bytes that were read and wait to be
+/// cut into messages, the fds that came with them, and the queue of messages to write.
+pub struct ImsgBuf {
+    fd: OwnedFd,
+    pid: pid_t,
+    /// The bytes that were read: `r[..wpos]`. The buffer has the size `IBUF_READ_SIZE`.
+    r: Vec<u8>,
+    wpos: usize,
+    /// The fds that came with the bytes and were not given to a message, oldest first.
+    fds: VecDeque<OwnedFd>,
+    pub w: MsgBuf,
 }
-impl super::queue::Entry<imsg_fd> for imsg_fd {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<imsg_fd> {
-        unsafe { &raw mut (*this).entry }
+
+impl ImsgBuf {
+    /// A channel on a socket; it owns the socket and closes it when it is dropped.
+    pub fn new(fd: OwnedFd) -> ImsgBuf {
+        ImsgBuf {
+            fd,
+            pid: std::process::id() as i32,
+            r: vec![0; IBUF_READ_SIZE],
+            wpos: 0,
+            fds: VecDeque::new(),
+            w: MsgBuf::default(),
+        }
     }
-}
 
-static mut IMSG_FD_OVERHEAD: i32 = 0;
-
-pub unsafe fn imsg_init(imsgbuf: *mut imsgbuf, fd: c_int) {
-    unsafe {
-        // The memory of an imsgbuf can be zeroed, which is not a valid MsgBuf: write, not assign.
-        (&raw mut (*imsgbuf).w).write(MsgBuf::default());
-        memset((&raw mut (*imsgbuf).r).cast(), 0, size_of::<ibuf_read>());
-        (*imsgbuf).fd = fd;
-        (*imsgbuf).pid = std::process::id() as i32;
-        tailq_init(&raw mut (*imsgbuf).fds);
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
-}
 
-pub unsafe fn imsg_read(imsgbuf: *mut imsgbuf) -> isize {
-    unsafe {
+    /// Read what the socket has, once (C: `imsg_read`): the count of bytes, 0 at the end of the
+    /// stream. An fd that comes with the bytes is queued; the table of the process must have
+    /// room for it, else the error is `EAGAIN`.
+    pub fn read(&mut self) -> Result<usize, Errno> {
         loop {
-            if getdtablecount()
-                + IMSG_FD_OVERHEAD
-                + ((CMSG_SPACE(size_of::<libc::c_int>() as u32) - CMSG_SPACE(0)) as i32
-                    / size_of::<c_int>() as i32)
-                >= getdtablesize()
-            {
-                errno!() = EAGAIN;
-                return -1;
+            if getdtablecount() + IMSG_FD_OVERHEAD + RECVMSG_FD_ROOM >= getdtablesize() {
+                return Err(Errno(EAGAIN));
             }
 
-            // SAFETY: the socket of an imsgbuf is open while the imsgbuf is in use.
-            let sock = BorrowedFd::borrow_raw((*imsgbuf).fd);
-            let wpos = (*imsgbuf).r.wpos;
-            let rbuf = &mut (*imsgbuf).r.buf;
-            let (n, fd) = match recvmsg(sock, &mut rbuf[wpos..]) {
+            let room = self.r.get_mut(self.wpos..).unwrap_or_default();
+            let (n, fd) = match recvmsg(self.fd.as_fd(), room) {
                 Err(Errno(EINTR)) => continue,
-                Err(Errno(e)) => {
-                    errno!() = e;
-                    return -1;
-                }
+                Err(e) => return Err(e),
                 Ok(read) => read,
             };
 
-            (*imsgbuf).r.wpos += n;
-
-            if let Some(fd) = fd {
-                let ifd: *mut imsg_fd = calloc(1, size_of::<imsg_fd>()) as *mut imsg_fd;
-                // No memory: the fd is closed (the owner drops it).
-                if !ifd.is_null() {
-                    (*ifd).fd = fd.into_raw_fd();
-                    tailq_insert_tail(&raw mut (*imsgbuf).fds, ifd);
-                }
-            }
-            return n as isize;
+            self.wpos += n;
+            self.fds.extend(fd);
+            return Ok(n);
         }
     }
-}
 
-pub unsafe fn imsg_get(imsgbuf: *mut imsgbuf, imsg: *mut imsg) -> isize {
-    unsafe {
-        let mut m = MaybeUninit::<imsg>::uninit();
-        #[expect(clippy::shadow_reuse)]
-        let m = m.as_mut_ptr();
-        let av: usize = (*imsgbuf).r.wpos;
-
+    /// Take the next whole message out of the bytes that were read (C: `imsg_get`), or none when
+    /// more bytes are needed. A size in the header that is below the header or above
+    /// `MAX_IMSGSIZE` is `ERANGE`, and the bytes stay. A message with the fd mark gets the oldest
+    /// fd in the queue, or none.
+    pub fn get(&mut self) -> Result<Option<Imsg>, Errno> {
+        let av = self.wpos;
         if IMSG_HEADER_SIZE > av {
-            return 0;
+            return Ok(None);
+        }
+        let Some(head) = self.r.first_chunk::<IMSG_HEADER_SIZE>() else {
+            return Ok(None);
+        };
+        let mut hdr = ImsgHdr::from_bytes(head);
+        let has_fd = hdr.len & IMSG_FD_MARK != 0;
+        hdr.len &= !IMSG_FD_MARK;
+        let len = hdr.len as usize;
+        if !(IMSG_HEADER_SIZE..=MAX_IMSGSIZE).contains(&len) {
+            return Err(Errno(ERANGE));
+        }
+        if len > av {
+            return Ok(None);
         }
 
-        memcpy(
-            &raw mut (*m).hdr as *mut c_void,
-            (*imsgbuf).r.buf.as_ptr() as *const c_void,
-            size_of::<imsg_hdr>(),
-        );
-        let has_fd = (*m).hdr.len & IMSG_FD_MARK != 0;
-        (*m).hdr.len &= !IMSG_FD_MARK;
-        if ((*m).hdr.len as usize) < IMSG_HEADER_SIZE || (*m).hdr.len as usize > MAX_IMSGSIZE {
-            errno!() = ERANGE;
-            return -1;
-        }
-        if ((*m).hdr.len as usize) > av {
-            return 0;
-        }
+        let data = self
+            .r
+            .get(IMSG_HEADER_SIZE..len)
+            .unwrap_or_default()
+            .to_vec();
+        let fd = if has_fd { self.fds.pop_front() } else { None };
 
-        (*m).fd = -1;
-        (*m).buf = null_mut();
-        (*m).data = null_mut();
+        self.r.copy_within(len..av, 0);
+        self.wpos = av - len;
 
-        let datalen = (*m).hdr.len as usize - IMSG_HEADER_SIZE;
-        (*imsgbuf).r.rptr = (*imsgbuf).r.buf.as_mut_ptr().add(IMSG_HEADER_SIZE);
-        if datalen != 0 {
-            (*m).buf = ibuf_open(datalen);
-            if (*m).buf.is_null() {
-                return -1;
-            }
-            if ibuf_add((*m).buf, (*imsgbuf).r.rptr as *mut c_void, datalen) == -1 {
-                // this should never fail
-                ibuf_free((*m).buf);
-                return -1;
-            }
-            (*m).data = ibuf_data((*m).buf);
-        }
-
-        if has_fd {
-            (*m).fd = imsg_dequeue_fd(imsgbuf);
-        }
-
-        if ((*m).hdr.len as usize) < av {
-            let left = av - (*m).hdr.len as usize;
-            memmove(
-                &raw mut (*imsgbuf).r.buf as *mut c_void,
-                (*imsgbuf).r.buf.as_ptr().add((*m).hdr.len as usize) as *const c_void,
-                left,
-            );
-            (*imsgbuf).r.wpos = left;
-        } else {
-            (*imsgbuf).r.wpos = 0;
-        }
-
-        core::ptr::copy_nonoverlapping(m, imsg, 1);
-
-        (datalen + IMSG_HEADER_SIZE) as isize
+        Ok(Some(Imsg { hdr, fd, data }))
     }
-}
-
-pub unsafe fn imsg_get_fd(imsg: *mut imsg) -> i32 {
-    unsafe { std::ptr::replace(&raw mut (*imsg).fd, -1) }
 }
 
 pub unsafe fn imsg_compose(
-    imsgbuf: *mut imsgbuf,
+    imsgbuf: *mut ImsgBuf,
     type_: u32,
     id: u32,
     pid: pid_t,
@@ -235,7 +173,7 @@ pub unsafe fn imsg_compose(
             }
         };
 
-        let hdr = imsg_hdr {
+        let hdr = ImsgHdr {
             type_,
             len: len as u32 | if fd != -1 { IMSG_FD_MARK } else { 0 },
             peerid: id,
@@ -259,33 +197,11 @@ pub unsafe fn imsg_compose(
     }
 }
 
-pub unsafe fn imsg_free(imsg: *mut imsg) {
-    unsafe { ibuf_free((*imsg).buf) }
-}
-
-unsafe fn imsg_dequeue_fd(imsgbuf: *mut imsgbuf) -> i32 {
-    unsafe {
-        let Some(ifd) = NonNull::new(tailq_first(&raw mut (*imsgbuf).fds)) else {
-            return -1;
-        };
-        #[expect(clippy::shadow_reuse)]
-        let ifd = ifd.as_ptr();
-
-        let fd = (*ifd).fd;
-        tailq_remove(&raw mut (*imsgbuf).fds, ifd);
-        free(ifd as *mut c_void);
-
-        fd
-    }
-}
-
 /// One write of the queue to the socket: 1 when it wrote, 0 (and errno 0) when it wrote no bytes,
 /// -1 and errno for an error (C: `msgbuf_write`).
-pub unsafe fn imsg_write(imsgbuf: *mut imsgbuf) -> c_int {
+pub unsafe fn imsg_write(imsgbuf: *mut ImsgBuf) -> c_int {
     unsafe {
-        // SAFETY: the socket of an imsgbuf is open while the imsgbuf is in use.
-        let sock = BorrowedFd::borrow_raw((*imsgbuf).fd);
-        match (*imsgbuf).w.write(sock) {
+        match (*imsgbuf).w.write((*imsgbuf).fd.as_fd()) {
             Ok(true) => 1,
             Ok(false) => {
                 errno!() = 0;
@@ -299,7 +215,7 @@ pub unsafe fn imsg_write(imsgbuf: *mut imsgbuf) -> c_int {
     }
 }
 
-pub unsafe fn imsg_flush(imsgbuf: *mut imsgbuf) -> c_int {
+pub unsafe fn imsg_flush(imsgbuf: *mut ImsgBuf) -> c_int {
     unsafe {
         while (*imsgbuf).w.queued() != 0 {
             if imsg_write(imsgbuf) <= 0 {
@@ -310,135 +226,68 @@ pub unsafe fn imsg_flush(imsgbuf: *mut imsgbuf) -> c_int {
     }
 }
 
-pub unsafe fn imsg_clear(imsgbuf: *mut imsgbuf) {
+pub unsafe fn imsg_clear(imsgbuf: *mut ImsgBuf) {
     unsafe {
-        // The queue is dropped, front to back, and each buffer closes its fd.
+        // The queue is dropped, front to back, and each buffer closes its fd; then the fds that
+        // came and were not taken.
         drop(std::mem::take(&mut (*imsgbuf).w));
-
-        let mut fd;
-        while {
-            fd = imsg_dequeue_fd(imsgbuf);
-            fd != -1
-        } {
-            close(fd);
-        }
+        (*imsgbuf).fds.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libc::{CMSG_DATA, CMSG_FIRSTHDR, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET, iovec, msghdr};
-    use std::io::{Read, Write};
+    use std::fs::File;
+    use std::io::{IoSlice, Read, Write};
+    use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
 
     /// tmux 3.8 marks a message that carries an fd with the high bit of len.
     const FD_MARK: u32 = 0x8000_0000;
 
-    fn socketpair() -> [c_int; 2] {
-        let mut sv = [-1; 2];
-        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
-        assert_eq!(rc, 0);
-        sv
+    fn devnull() -> OwnedFd {
+        File::open("/dev/null").unwrap().into()
     }
 
-    fn devnull() -> c_int {
-        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
-        assert_ne!(fd, -1);
-        fd
-    }
-
-    /// An imsgbuf in zeroed memory, as `proc_add_peer` gets it from xcalloc.
-    fn new_imsgbuf(fd: c_int) -> *mut imsgbuf {
-        let ibuf = Box::into_raw(Box::new(MaybeUninit::<imsgbuf>::zeroed())).cast::<imsgbuf>();
-        unsafe { imsg_init(ibuf, fd) };
-        ibuf
-    }
-
-    unsafe fn free_imsgbuf(ibuf: *mut imsgbuf) {
-        unsafe {
-            imsg_clear(ibuf);
-            close((*ibuf).fd);
-            drop(Box::from_raw(ibuf.cast::<MaybeUninit<imsgbuf>>()));
-        }
-    }
-
-    unsafe fn send_with_fd(sock: c_int, data: &[u8], fd: c_int) {
-        unsafe {
-            let mut iov = iovec {
-                iov_base: data.as_ptr() as *mut c_void,
-                iov_len: data.len(),
-            };
-            let mut cbuf = [0u64; 4];
-            let mut msg: msghdr = core::mem::zeroed();
-            msg.msg_iov = &raw mut iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = cbuf.as_mut_ptr().cast();
-            msg.msg_controllen = CMSG_SPACE(size_of::<c_int>() as u32) as _;
-            let cmsg = CMSG_FIRSTHDR(&raw const msg);
-            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<c_int>() as u32) as _;
-            (*cmsg).cmsg_level = SOL_SOCKET;
-            (*cmsg).cmsg_type = SCM_RIGHTS;
-            *CMSG_DATA(cmsg).cast::<c_int>() = fd;
-            assert_eq!(libc::sendmsg(sock, &raw const msg, 0), data.len() as isize);
-            close(fd);
-        }
+    /// Send the bytes of `data` on a socket with the fd `fd` in the control message (as a tmux 3.8
+    /// peer does); the fd is closed here.
+    fn send_with_fd(sock: BorrowedFd<'_>, data: &[u8], fd: OwnedFd) {
+        let sent = crate::sys::sendmsg(sock, &[IoSlice::new(data)], Some(fd.as_fd()));
+        assert_eq!(sent, Ok(data.len()));
     }
 
     #[test]
     fn the_len_of_a_message_with_an_fd_has_the_fd_mark() {
-        unsafe {
-            let sv = socketpair();
-            let ibuf = new_imsgbuf(sv[0]);
-            let data = 7u32;
-            let p = (&raw const data).cast();
-            assert_eq!(imsg_compose(ibuf, 104, 8, 0, devnull(), p, 4), 1);
-            assert_eq!(imsg_compose(ibuf, 200, 8, 0, -1, p, 4), 1);
-            assert_eq!(imsg_flush(ibuf), 0);
+        let (mut a, mut peer) = end_and_stream();
+        let data = 7u32.to_ne_bytes();
+        a.compose(104, 8, 0, &data, Some(devnull())).unwrap();
+        a.compose(200, 8, 0, &data, None).unwrap();
+        assert!(a.flush());
 
-            let mut wire = [0u8; 40];
-            let mut got = 0;
-            while got < wire.len() {
-                let n = libc::read(sv[1], wire[got..].as_mut_ptr().cast(), wire.len() - got);
-                assert!(n > 0);
-                got += n as usize;
-            }
-            let len = |at: usize| u32::from_ne_bytes(wire[at + 4..at + 8].try_into().unwrap());
-            assert_eq!(len(0), FD_MARK | 20);
-            assert_eq!(len(20), 20);
-
-            free_imsgbuf(ibuf);
-            close(sv[1]);
-        }
+        let wire = read_exactly(&mut peer, 40);
+        let len = |at: usize| u32::from_ne_bytes(wire[at + 4..at + 8].try_into().unwrap());
+        assert_eq!(len(0), FD_MARK | 20);
+        assert_eq!(len(20), 20);
     }
 
     /// A message from tmux 3.8 with the fd mark gets the fd sent with it, and len
     /// without the mark.
     #[test]
     fn a_message_with_the_fd_mark_gets_its_fd() {
-        unsafe {
-            let sv = socketpair();
-            let mut wire = [0u8; 20];
-            for (i, v) in [104, FD_MARK | 20, 8, 1, 7].into_iter().enumerate() {
-                wire[i * 4..i * 4 + 4].copy_from_slice(&u32::to_ne_bytes(v));
-            }
-            send_with_fd(sv[1], &wire, devnull());
-
-            let ibuf = new_imsgbuf(sv[0]);
-            assert!(imsg_read(ibuf) > 0);
-            let mut m = MaybeUninit::<imsg>::zeroed();
-            let m = m.as_mut_ptr();
-            assert_eq!(imsg_get(ibuf, m), 20);
-            assert_eq!((*m).hdr.len, 20);
-            assert_eq!((*m).hdr.len as usize - IMSG_HEADER_SIZE, 4);
-            let fd = imsg_get_fd(m);
-            assert_ne!(fd, -1);
-            close(fd);
-            imsg_free(m);
-
-            free_imsgbuf(ibuf);
-            close(sv[1]);
+        let (a, peer) = UnixStream::pair().unwrap();
+        let mut wire = [0u8; 20];
+        for (i, v) in [104, FD_MARK | 20, 8, 1, 7].into_iter().enumerate() {
+            wire[i * 4..i * 4 + 4].copy_from_slice(&u32::to_ne_bytes(v));
         }
+        send_with_fd(peer.as_fd(), &wire, devnull());
+
+        let mut a = End::new(a.into());
+        assert!(a.read().unwrap() > 0);
+        let m = a.get().unwrap().unwrap();
+        assert_eq!(m.len, 20);
+        assert_eq!(m.len as usize - IMSG_HEADER_SIZE, 4);
+        assert!(m.fd.is_some());
     }
 
     // The tests below pin the bytes and the results of the message code over a socketpair. They
@@ -449,6 +298,23 @@ mod tests {
         std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
     }
 
+    /// An fd that came with a message. Two of them are equal when they have the same number, so
+    /// that a test can compare the fd of a message with `None`.
+    #[derive(Debug)]
+    struct Fd(OwnedFd);
+
+    impl PartialEq for Fd {
+        fn eq(&self, other: &Fd) -> bool {
+            std::os::fd::AsRawFd::as_raw_fd(&self.0) == std::os::fd::AsRawFd::as_raw_fd(&other.0)
+        }
+    }
+
+    impl From<Fd> for OwnedFd {
+        fn from(fd: Fd) -> OwnedFd {
+            fd.0
+        }
+    }
+
     /// A message that `End::get` took out.
     #[derive(Debug)]
     struct Got {
@@ -457,18 +323,18 @@ mod tests {
         peerid: u32,
         pid: u32,
         data: Vec<u8>,
-        fd: Option<c_int>,
+        fd: Option<Fd>,
     }
 
     /// One end of a message channel, on a socket.
     struct End {
-        ib: *mut imsgbuf,
+        ib: ImsgBuf,
     }
 
     impl End {
-        fn new(fd: c_int) -> End {
+        fn new(fd: OwnedFd) -> End {
             End {
-                ib: new_imsgbuf(fd),
+                ib: ImsgBuf::new(fd),
             }
         }
 
@@ -478,16 +344,18 @@ mod tests {
             id: u32,
             pid: pid_t,
             data: &[u8],
-            fd: Option<c_int>,
+            fd: Option<OwnedFd>,
         ) -> Result<(), i32> {
-            // SAFETY: `ib` is a valid imsgbuf, and `data` is valid for its length.
+            let fd = fd.map_or(-1, IntoRawFd::into_raw_fd);
+            // SAFETY: `ib` is a valid ImsgBuf, `data` is valid for its length, and `fd` is -1 or
+            // an fd that this call owns.
             let rc = unsafe {
                 imsg_compose(
-                    self.ib,
+                    &raw mut self.ib,
                     type_,
                     id,
                     pid,
-                    fd.unwrap_or(-1),
+                    fd,
                     data.as_ptr().cast(),
                     data.len(),
                 )
@@ -497,14 +365,14 @@ mod tests {
 
         /// Write all that is queued: true when it worked.
         fn flush(&mut self) -> bool {
-            // SAFETY: `ib` is a valid imsgbuf.
-            unsafe { imsg_flush(self.ib) == 0 }
+            // SAFETY: `ib` is a valid ImsgBuf.
+            unsafe { imsg_flush(&raw mut self.ib) == 0 }
         }
 
         /// One write of the queue: `Ok(true)` when it wrote, `Ok(false)` for a write of 0 bytes.
         fn write_once(&mut self) -> Result<bool, i32> {
-            // SAFETY: `ib` is a valid imsgbuf.
-            match unsafe { imsg_write(self.ib) } {
+            // SAFETY: `ib` is a valid ImsgBuf.
+            match unsafe { imsg_write(&raw mut self.ib) } {
                 -1 => Err(last_errno()),
                 0 => {
                     assert_eq!(last_errno(), 0);
@@ -515,70 +383,38 @@ mod tests {
         }
 
         fn queued(&self) -> usize {
-            // SAFETY: `ib` is a valid imsgbuf.
-            unsafe { (*self.ib).w.queued() }
+            self.ib.w.queued()
         }
 
         /// One read from the socket: the number of bytes, or the errno.
         fn read(&mut self) -> Result<usize, i32> {
-            // SAFETY: `ib` is a valid imsgbuf.
-            let n = unsafe { imsg_read(self.ib) };
-            if n == -1 {
-                Err(last_errno())
-            } else {
-                Ok(n as usize)
-            }
+            self.ib.read().map_err(|e| e.0)
         }
 
         /// The next message that was read, none when more bytes are needed, or the errno.
         fn get(&mut self) -> Result<Option<Got>, i32> {
-            // SAFETY: `ib` is a valid imsgbuf; `m` is filled when imsg_get gives more than 0, and
-            // then `data` points to `hdr.len` minus the header bytes (or is null for none).
-            unsafe {
-                let mut m = MaybeUninit::<imsg>::zeroed();
-                let m = m.as_mut_ptr();
-                match imsg_get(self.ib, m) {
-                    -1 => return Err(last_errno()),
-                    0 => return Ok(None),
-                    _ => {}
-                }
-                let datalen = (*m).hdr.len as usize - IMSG_HEADER_SIZE;
-                let data = if datalen == 0 {
-                    Vec::new()
-                } else {
-                    std::slice::from_raw_parts((*m).data.cast::<u8>(), datalen).to_vec()
-                };
-                let got = Got {
-                    type_: (*m).hdr.type_,
-                    len: (*m).hdr.len,
-                    peerid: (*m).hdr.peerid,
-                    pid: (*m).hdr.pid,
-                    data,
-                    fd: Some(imsg_get_fd(m)).filter(|fd| *fd != -1),
-                };
-                imsg_free(m);
-                Ok(Some(got))
-            }
-        }
-    }
-
-    impl Drop for End {
-        fn drop(&mut self) {
-            // SAFETY: `ib` is a valid imsgbuf, made by `new_imsgbuf`, and it is freed once.
-            unsafe { free_imsgbuf(self.ib) }
+            let msg = self.ib.get().map_err(|e| e.0)?;
+            Ok(msg.map(|m| Got {
+                type_: m.hdr.type_,
+                len: m.hdr.len,
+                peerid: m.hdr.peerid,
+                pid: m.hdr.pid,
+                data: m.data,
+                fd: m.fd.map(Fd),
+            }))
         }
     }
 
     /// An `End` on one side of a socketpair, and the other side as a plain stream.
     fn end_and_stream() -> (End, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
-        (End::new(a.into_raw_fd()), b)
+        (End::new(a.into()), b)
     }
 
     /// Two `End`s that talk to each other.
     fn two_ends() -> (End, End) {
         let (a, b) = UnixStream::pair().unwrap();
-        (End::new(a.into_raw_fd()), End::new(b.into_raw_fd()))
+        (End::new(a.into()), End::new(b.into()))
     }
 
     /// The bytes of a message header (native byte order, as on the wire).
@@ -596,32 +432,21 @@ mod tests {
     }
 
     /// A pipe: the fd of the read end and the fd of the write end.
-    fn pipe_fds() -> (c_int, c_int) {
+    fn pipe_fds() -> (OwnedFd, OwnedFd) {
         let (r, w) = std::io::pipe().unwrap();
-        (
-            std::os::fd::OwnedFd::from(r).into_raw_fd(),
-            std::os::fd::OwnedFd::from(w).into_raw_fd(),
-        )
+        (r.into(), w.into())
     }
 
     /// Write one byte to `fd` and close it.
-    fn write_byte_and_close(fd: c_int, byte: u8) {
-        // SAFETY: the pointer is valid for one byte; `fd` is open and the caller gives it up.
-        unsafe {
-            assert_eq!(libc::write(fd, (&raw const byte).cast(), 1), 1);
-            close(fd);
-        }
+    fn write_byte_and_close(fd: impl Into<OwnedFd>, byte: u8) {
+        File::from(fd.into()).write_all(&[byte]).unwrap();
     }
 
     /// Read one byte from `fd` and close it.
-    fn read_byte_and_close(fd: c_int) -> u8 {
-        let mut byte = 0u8;
-        // SAFETY: the pointer is valid for one byte; `fd` is open and the caller gives it up.
-        unsafe {
-            assert_eq!(libc::read(fd, (&raw mut byte).cast(), 1), 1);
-            close(fd);
-        }
-        byte
+    fn read_byte_and_close(fd: impl Into<OwnedFd>) -> u8 {
+        let mut byte = [0u8];
+        File::from(fd.into()).read_exact(&mut byte).unwrap();
+        byte[0]
     }
 
     #[test]
@@ -708,8 +533,8 @@ mod tests {
         assert_eq!(got.iter().map(|m| m.type_).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(got[0].len, 17);
         assert_eq!(got[1].fd, None);
-        write_byte_and_close(got[0].fd.unwrap(), b'x');
-        write_byte_and_close(got[2].fd.unwrap(), b'y');
+        write_byte_and_close(got[0].fd.take().unwrap(), b'x');
+        write_byte_and_close(got[2].fd.take().unwrap(), b'y');
         assert_eq!(read_byte_and_close(r1), b'x');
         assert_eq!(read_byte_and_close(r2), b'y');
     }
@@ -742,9 +567,9 @@ mod tests {
         assert_eq!(types, [1, 2, 3, 4]);
         assert_eq!(fds[0], None);
         assert_eq!(fds[2], None);
-        write_byte_and_close(fds[1].unwrap(), b'z');
+        write_byte_and_close(fds[1].take().unwrap(), b'z');
         assert_eq!(read_byte_and_close(r), b'z');
-        write_byte_and_close(fds[3].unwrap(), b'w');
+        write_byte_and_close(fds[3].take().unwrap(), b'w');
         assert_eq!(read_byte_and_close(r4), b'w');
     }
 
@@ -769,7 +594,7 @@ mod tests {
         let (a, mut b) = UnixStream::pair().unwrap();
         a.set_nonblocking(true).unwrap();
         b.set_nonblocking(true).unwrap();
-        let mut a = End::new(a.into_raw_fd());
+        let mut a = End::new(a.into());
 
         let mut want = Vec::new();
         for i in 0..900u32 {
@@ -805,7 +630,7 @@ mod tests {
     fn a_write_of_an_empty_queue_gives_0_and_a_full_socket_gives_eagain() {
         let (a, _b) = UnixStream::pair().unwrap();
         a.set_nonblocking(true).unwrap();
-        let mut a = End::new(a.into_raw_fd());
+        let mut a = End::new(a.into());
         assert_eq!(a.write_once(), Ok(false));
         assert!(a.flush());
 
@@ -820,7 +645,7 @@ mod tests {
     #[test]
     fn a_message_split_over_two_reads_comes_out_whole() {
         let (a, mut b) = UnixStream::pair().unwrap();
-        let mut a = End::new(a.into_raw_fd());
+        let mut a = End::new(a.into());
         let mut wire = header(7, 26, 3, 4);
         wire.extend(1..=10);
 
@@ -839,9 +664,17 @@ mod tests {
     }
 
     #[test]
+    fn a_read_with_no_bytes_from_a_socket_that_does_not_block_gives_eagain() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        let mut a = End::new(a.into());
+        assert_eq!(a.read(), Err(libc::EAGAIN));
+    }
+
+    #[test]
     fn a_read_at_the_end_of_the_stream_gives_0() {
         let (a, b) = UnixStream::pair().unwrap();
-        let mut a = End::new(a.into_raw_fd());
+        let mut a = End::new(a.into());
         drop(b);
         assert_eq!(a.read(), Ok(0));
     }
@@ -850,7 +683,7 @@ mod tests {
     fn a_len_that_is_too_small_or_too_large_gives_erange_and_keeps_the_bytes() {
         for len in [0, 15, 16385, 0x7fff_ffff, FD_MARK | 15, FD_MARK | 16385] {
             let (a, mut b) = UnixStream::pair().unwrap();
-            let mut a = End::new(a.into_raw_fd());
+            let mut a = End::new(a.into());
             b.write_all(&header(1, len, 0, 0)).unwrap();
             assert_eq!(a.read(), Ok(16));
             assert_eq!(a.get().unwrap_err(), libc::ERANGE, "len {len:#x}");
@@ -858,7 +691,7 @@ mod tests {
         }
         for len in [16, FD_MARK | 16, 16384] {
             let (a, mut b) = UnixStream::pair().unwrap();
-            let mut a = End::new(a.into_raw_fd());
+            let mut a = End::new(a.into());
             b.write_all(&header(1, len, 0, 0)).unwrap();
             assert_eq!(a.read(), Ok(16));
             assert!(a.get().is_ok(), "len {len:#x}");
@@ -885,7 +718,7 @@ mod tests {
     #[test]
     fn the_mark_without_a_queued_fd_gives_a_message_without_an_fd() {
         let (a, mut b) = UnixStream::pair().unwrap();
-        let mut a = End::new(a.into_raw_fd());
+        let mut a = End::new(a.into());
         b.write_all(&header(1, FD_MARK | 16, 0, 0)).unwrap();
         assert_eq!(a.read(), Ok(16));
         let m = a.get().unwrap().unwrap();
@@ -895,10 +728,9 @@ mod tests {
     #[test]
     fn an_fd_without_the_mark_stays_queued_for_the_next_message_with_the_mark() {
         let (a, mut b) = UnixStream::pair().unwrap();
-        let mut a = End::new(a.into_raw_fd());
+        let mut a = End::new(a.into());
         let (r, w) = pipe_fds();
-        // SAFETY: the socket is open and `send_with_fd` gives `w` up.
-        unsafe { send_with_fd(std::os::fd::AsRawFd::as_raw_fd(&b), &header(1, 16, 0, 0), w) };
+        send_with_fd(b.as_fd(), &header(1, 16, 0, 0), w);
         b.write_all(&header(2, FD_MARK | 16, 0, 0)).unwrap();
         let mut got = Vec::new();
         while got.len() < 2 {
@@ -908,7 +740,7 @@ mod tests {
             }
         }
         assert_eq!(got[0].fd, None);
-        write_byte_and_close(got[1].fd.unwrap(), b'q');
+        write_byte_and_close(got[1].fd.take().unwrap(), b'q');
         assert_eq!(read_byte_and_close(r), b'q');
     }
 }

@@ -7,13 +7,11 @@ pub mod imsg;
 pub mod imsg_buffer;
 pub mod queue;
 pub mod reallocarray;
-pub mod recallocarray;
 pub mod systemd;
 pub mod tree;
 
 mod closefrom;
 mod daemon;
-mod freezero;
 mod getpeereid;
 mod setproctitle;
 mod strlcat;
@@ -24,7 +22,6 @@ mod vis;
 
 pub use closefrom::closefrom;
 pub use daemon::daemon;
-pub use freezero::freezero;
 pub use getpeereid::getpeereid;
 pub use setproctitle::setproctitle_;
 pub use strlcat::strlcat;

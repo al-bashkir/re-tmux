@@ -13,10 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::options_::*;
 use crate::*;
-use crate::{
-    compat::imsg::{IMSG_HEADER_SIZE, imsg_get_fd},
-    options_::options_get_number_,
-};
+use crate::{compat::imsg::IMSG_HEADER_SIZE, options_::options_get_number_};
 
 /// What an overlay does for a client. Each function gets the ID of the data of the overlay (a
 /// popup): the overlay finds it in the table when it runs.
