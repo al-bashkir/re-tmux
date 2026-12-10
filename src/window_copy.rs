@@ -5533,17 +5533,95 @@ impl window_copy_mode_data {
     }
 }
 
+/// A part of the text of a search that the cells of the search screen are made of.
+enum SearchPart {
+    /// Text that is valid UTF-8: ASCII bytes and characters.
+    Text(String),
+    /// A character that tmux 3.8 takes (its bytes are complete and have a width) but that is not
+    /// valid UTF-8, for example the bytes of a code point above U+10FFFF.
+    Char(utf8_data),
+}
+
+/// The parts of the text of a search, as tmux 3.8 reads a string for a screen. The text ends at
+/// the first NUL byte, as a C string does. A byte that is not part of a character, and a sequence
+/// that is not a character, are left out; a character that the end cuts ends the text.
+fn window_copy_search_parts(text: &[u8]) -> Vec<SearchPart> {
+    let msg = text.split(|&b| b == 0).next().unwrap_or_default();
+    let mut parts = Vec::new();
+    let mut run = String::new();
+    let mut i = 0;
+
+    while let Some(&ch) = msg.get(i) {
+        if ch <= 0x7f {
+            run.push(char::from(ch));
+            i += 1;
+            continue;
+        }
+        let mut ud = utf8_data::default();
+        if utf8_open(&mut ud, ch) != utf8_state::UTF8_MORE {
+            // A byte that begins no character.
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if msg.len() - i < ud.size as usize - 1 {
+            break;
+        }
+        let mut more;
+        while {
+            more = utf8_append(&mut ud, msg.get(i).copied().unwrap_or(0));
+            more == utf8_state::UTF8_MORE
+        } {
+            i += 1;
+        }
+        i += 1;
+        if more != utf8_state::UTF8_DONE {
+            continue;
+        }
+        match std::str::from_utf8(ud.initialized_slice()) {
+            Ok(c) => run.push_str(c),
+            Err(_) => {
+                if !run.is_empty() {
+                    parts.push(SearchPart::Text(std::mem::take(&mut run)));
+                }
+                parts.push(SearchPart::Char(ud));
+            }
+        }
+    }
+    if !run.is_empty() {
+        parts.push(SearchPart::Text(run));
+    }
+    parts
+}
+
 /// A screen with the cells of the text of a search: one line, as wide as the text. None if the
 /// text takes no cell. A byte that is not part of a character is not in the cells, as tmux 3.8
 /// leaves it out.
 fn window_copy_search_screen(text: &[u8]) -> Option<screen> {
-    let text = screen_write_valid_text(text);
-    let width = screen_write_strlen!("{}", text) as u32;
+    let parts = window_copy_search_parts(text);
+    let width = parts
+        .iter()
+        .map(|part| match part {
+            SearchPart::Text(text) => screen_write_strlen!("{}", text),
+            SearchPart::Char(ud) => ud.width as usize,
+        })
+        .sum::<usize>() as u32;
     if width == 0 {
         return None;
     }
     let mut ss = screen_new(width, 1, 0);
-    ScreenWriter::start(&mut ss).puts(&GRID_DEFAULT_CELL, &text);
+    let mut writer = ScreenWriter::start(&mut ss);
+    for part in &parts {
+        match part {
+            SearchPart::Text(text) => writer.puts(&GRID_DEFAULT_CELL, text),
+            SearchPart::Char(ud) => {
+                let mut gc = GRID_DEFAULT_CELL;
+                gc.data = *ud;
+                writer.cell(&gc);
+            }
+        }
+    }
+    drop(writer);
     Some(ss)
 }
 
@@ -8367,15 +8445,38 @@ mod tests {
 
     #[test]
     fn the_text_of_a_search_leaves_out_the_bytes_that_are_not_characters() {
-        assert_eq!(screen_write_valid_text(b"xy"), "xy");
+        // The bytes of all the parts, one after the other.
+        fn bytes(text: &[u8]) -> Vec<u8> {
+            window_copy_search_parts(text)
+                .iter()
+                .flat_map(|part| match part {
+                    SearchPart::Text(text) => text.as_bytes().to_vec(),
+                    SearchPart::Char(ud) => ud.initialized_slice().to_vec(),
+                })
+                .collect()
+        }
+
+        assert_eq!(bytes(b"xy"), b"xy");
         // A byte above 0x7f that begins no character, or that does not end one, is not there.
-        assert_eq!(screen_write_valid_text(b"x\x80y"), "xy");
-        assert_eq!(screen_write_valid_text(b"x\xffy"), "xy");
+        assert_eq!(bytes(b"x\x80y"), b"xy");
+        assert_eq!(bytes(b"x\xffy"), b"xy");
         // A character that the end cuts ends the text (as in tmux 3.8).
-        assert_eq!(screen_write_valid_text(b"x\xe9y"), "x");
+        assert_eq!(bytes(b"x\xe9y"), b"x");
         // The text is a C string.
-        assert_eq!(screen_write_valid_text(b"ab\0cd"), "ab");
-        assert_eq!(screen_write_valid_text(b"a\tb"), "a\tb");
+        assert_eq!(bytes(b"ab\0cd"), b"ab");
+        assert_eq!(bytes(b"a\tb"), b"a\tb");
+    }
+
+    #[test]
+    fn the_text_of_a_search_keeps_a_character_that_is_not_valid_utf8() {
+        // The bytes of a code point above U+10FFFF are one character of tmux 3.8.
+        let parts = window_copy_search_parts(b"a\xf4\x90\x80\x80b");
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(&parts[0], SearchPart::Text(text) if text == "a"));
+        assert!(
+            matches!(&parts[1], SearchPart::Char(ud) if ud.initialized_slice() == b"\xf4\x90\x80\x80")
+        );
+        assert!(matches!(&parts[2], SearchPart::Text(text) if text == "b"));
     }
 
     #[test]
