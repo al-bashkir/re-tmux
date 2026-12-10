@@ -97,6 +97,21 @@ pub(crate) fn socketpair() -> Result<(OwnedFd, OwnedFd), Errno> {
     Ok((first, second))
 }
 
+/// Make a child process (`fork`): the result is 0 in the child and the pid of the child in the
+/// parent. The child has copies of all the descriptors and signal handlers of the parent.
+///
+/// # Safety
+/// The process has one thread. In a process with more threads the child has only the calling
+/// thread, and a lock that another thread held (malloc, for example) stays locked in the child.
+pub(crate) unsafe fn fork() -> Result<libc::pid_t, Errno> {
+    // SAFETY: fork takes no argument; the caller promises that the process has one thread.
+    let pid = unsafe { libc::fork() };
+    if pid == -1 {
+        return Err(Errno::last());
+    }
+    Ok(pid)
+}
+
 /// The size of the control message that carries one file descriptor.
 // SAFETY: CMSG_SPACE only does arithmetic on its argument.
 const ONE_FD_SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;

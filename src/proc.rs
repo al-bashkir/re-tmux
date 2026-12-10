@@ -19,16 +19,15 @@ use crate::compat::{
 use crate::event_::{signal_add, signal_set};
 use crate::libc::{
     EAGAIN, SA_RESTART, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT,
-    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, close, gid_t, sigaction,
-    sigemptyset, uname, utsname,
+    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, gid_t, sigaction, sigemptyset,
+    uname, utsname,
 };
 use crate::sys::Errno;
 use crate::*;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
-#[repr(C)]
 pub struct tmuxproc {
-    pub name: *const u8,
+    pub name: CString,
     pub exit: i32,
 
     pub signalcb: Option<unsafe fn(i32)>,
@@ -301,8 +300,8 @@ pub unsafe fn proc_send(
 pub fn proc_start(name: &CStr) -> *mut tmuxproc {
     unsafe {
         log_open(name);
-        let name: *const u8 = name.as_ptr().cast();
-        setproctitle_(c"%s (%s)".as_ptr().cast(), name, SOCKET_PATH);
+        let name_ptr: *const u8 = name.as_ptr().cast();
+        setproctitle_(c"%s (%s)".as_ptr().cast(), name_ptr, SOCKET_PATH);
 
         let mut u = MaybeUninit::<utsname>::uninit();
         if uname(u.as_mut_ptr()) < 0 {
@@ -312,7 +311,7 @@ pub fn proc_start(name: &CStr) -> *mut tmuxproc {
 
         log_debug!(
             "{} started ({}): version {}, socket {}, protocol {}",
-            _s(name),
+            _s(name_ptr),
             std::process::id(),
             getversion(),
             _s(SOCKET_PATH),
@@ -334,16 +333,26 @@ pub fn proc_start(name: &CStr) -> *mut tmuxproc {
             log_debug!("using utf8proc {}", _s(utf8proc_version()));
         }
 
-        let tp = xcalloc1::<tmuxproc>();
-        tp.name = xstrdup(name).as_ptr();
-
-        tp
+        // The events are zeroed, as xcalloc gave them. Nothing frees the process, as in C.
+        Box::into_raw(Box::new(tmuxproc {
+            name: name.to_owned(),
+            exit: 0,
+            signalcb: None,
+            ev_sigint: zeroed(),
+            ev_sighup: zeroed(),
+            ev_sigchld: zeroed(),
+            ev_sigcont: zeroed(),
+            ev_sigterm: zeroed(),
+            ev_sigusr1: zeroed(),
+            ev_sigusr2: zeroed(),
+            ev_sigwinch: zeroed(),
+        }))
     }
 }
 
 pub unsafe fn proc_loop(tp: *mut tmuxproc, loopcb: Option<unsafe fn() -> i32>) {
     unsafe {
-        log_debug!("{} loop enter", _s((*tp).name));
+        log_debug!("{} loop enter", (*tp).name.to_string_lossy());
         match loopcb {
             None => loop {
                 event_loop(EVLOOP_ONCE);
@@ -364,7 +373,7 @@ pub unsafe fn proc_loop(tp: *mut tmuxproc, loopcb: Option<unsafe fn() -> i32>) {
                 }
             },
         }
-        log_debug!("{} loop exit", _s((*tp).name));
+        log_debug!("{} loop exit", (*tp).name.to_string_lossy());
     }
 }
 
@@ -547,58 +556,79 @@ pub unsafe fn proc_remove_peer(peer: *mut tmuxpeer) {
     }
 }
 
-pub unsafe fn proc_kill_peer(peer: *mut tmuxpeer) {
-    unsafe {
-        (*peer).flags |= PEER_BAD;
-    }
+/// Make the peer bad: it gets no more messages, and it is lost when its queue is written.
+fn proc_kill_peer_id(id: PeerId) {
+    with_state(|st| st.peers.with_mut(id, |peer| peer.flags |= PEER_BAD));
 }
 
+/// (adapter for callers that hold the peer by pointer)
+pub unsafe fn proc_kill_peer(peer: *mut tmuxpeer) {
+    // SAFETY: the caller gives a peer of the table.
+    proc_kill_peer_id(unsafe { (*peer).id });
+}
+
+/// Write the queue of the peer until it is empty or a write fails.
+fn proc_flush_peer_id(id: PeerId) {
+    let _ = with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.flush()));
+}
+
+/// (adapter for callers that hold the peer by pointer)
 pub unsafe fn proc_flush_peer(peer: *mut tmuxpeer) {
-    unsafe {
-        let _ = (*peer).ibuf.flush();
-    }
+    // SAFETY: the caller gives a peer of the table.
+    proc_flush_peer_id(unsafe { (*peer).id });
 }
 
 pub unsafe fn proc_toggle_log(tp: *mut tmuxproc) {
-    unsafe {
-        log_toggle(CStr::from_ptr((*tp).name.cast()));
-    }
+    // SAFETY: the caller gives a process from proc_start, which is never freed.
+    log_toggle(unsafe { &(*tp).name });
 }
 
 /// On success, the PID of the child process is returned in the parent, and 0 is returned in the child.
 pub unsafe fn proc_fork_and_daemon(fd: *mut i32) -> pid_t {
-    unsafe {
-        let pair: [c_int; 2] = match crate::sys::socketpair() {
-            Ok((a, b)) => [
-                std::os::fd::IntoRawFd::into_raw_fd(a),
-                std::os::fd::IntoRawFd::into_raw_fd(b),
-            ],
-            Err(_) => fatal("socketpair failed"),
-        };
+    let Ok((parent_end, child_end)) = crate::sys::socketpair() else {
+        fatal("socketpair failed")
+    };
 
-        match libc::fork() {
-            -1 => fatal("fork failed"),
-            0 => {
-                close(pair[0]);
-                *fd = pair[1];
-                if crate::compat::daemon(1, 0) != 0 {
-                    fatal("daemon failed");
-                }
-                0
+    // SAFETY: the server and the client process have one thread.
+    match unsafe { crate::sys::fork() } {
+        Err(_) => fatal("fork failed"),
+        Ok(0) => {
+            drop(parent_end);
+            // SAFETY: the caller gives a place for an int.
+            unsafe { *fd = child_end.into_raw_fd() };
+            // SAFETY: the process has one thread, and daemon takes no pointer.
+            if unsafe { crate::compat::daemon(1, 0) } != 0 {
+                fatal("daemon failed");
             }
-            pid => {
-                close(pair[1]);
-                *fd = pair[0];
-                pid
-            }
+            0
+        }
+        Ok(pid) => {
+            drop(child_end);
+            // SAFETY: the caller gives a place for an int.
+            unsafe { *fd = parent_end.into_raw_fd() };
+            pid
         }
     }
 }
 
-pub unsafe fn proc_get_peer_uid(peer: *const tmuxpeer) -> uid_t {
-    unsafe { (*peer).uid }
+/// The user of the peer (`-1` as an unsigned number when it is not known, or the peer is gone).
+fn proc_peer_uid(id: PeerId) -> uid_t {
+    with_state(|st| st.peers.with(id, |peer| peer.uid)).unwrap_or(-1i32 as uid_t)
 }
 
+/// The group of the peer (`-1` as an unsigned number when it is not known, or the peer is gone).
+fn proc_peer_gid(id: PeerId) -> gid_t {
+    with_state(|st| st.peers.with(id, |peer| peer.gid)).unwrap_or(-1i32 as gid_t)
+}
+
+/// (adapter for callers that hold the peer by pointer)
+pub unsafe fn proc_get_peer_uid(peer: *const tmuxpeer) -> uid_t {
+    // SAFETY: the caller gives a peer of the table.
+    proc_peer_uid(unsafe { (*peer).id })
+}
+
+/// (adapter for callers that hold the peer by pointer)
 pub unsafe fn proc_get_peer_gid(peer: *const tmuxpeer) -> gid_t {
-    unsafe { (*peer).gid }
+    // SAFETY: the caller gives a peer of the table.
+    proc_peer_gid(unsafe { (*peer).id })
 }
