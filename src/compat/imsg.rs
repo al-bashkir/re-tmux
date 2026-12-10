@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use core::ffi::{c_int, c_void};
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use ::libc::{EAGAIN, EINTR, ENOBUFS};
 use std::collections::VecDeque;
 use std::io::IoSlice;
