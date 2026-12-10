@@ -1,7 +1,7 @@
 #!/bin/sh
 # usage: sh tools/bench-output.sh ROUNDS NAME=BIN...
 # Speed test for the output path: server CPU milliseconds (utime + stime) to
-# show an input in a pane. Eleven inputs are made in a temp dir. Six are output
+# show an input in a pane. Twelve inputs are made in a temp dir. Six are output
 # of a program in a pane (plain, utf8, colour, sgr, alt, region). The seventh,
 # layout, is a command file for source-file: a window with 8 panes, then 3000
 # cycles of 6 commands that change the layout, resize the window and zoom a
@@ -17,9 +17,16 @@
 # (OSC 2) on every line, in a window with pane-border-status top: with a client
 # each title redraws the pane border and the status line. The eleventh, copy,
 # fills 100000 lines of history (not counted), then runs 20 times a copy-mode
-# search that finds nothing, so the search loop of copy mode shows. Each input
-# runs with no client attached (INPUT) and with one attached client
+# search that finds nothing, so the search loop of copy mode shows. Each of
+# these runs with no client attached (INPUT) and with one attached client
 # (INPUT+client).
+# The twelfth, ctl, runs with no other client: a control client (-C) is attached
+# through a pipe, while a pane prints the utf8 input. It measures the output
+# path of a control client. Its stdin is a fifo that stays open, and its stdout
+# goes to a pipe (epoll cannot watch /dev/null) with a reader that only counts
+# the bytes. At the end the count must be at least the size of the input, so a
+# control client that did not get all the output stops the run. It has no
+# +client form.
 # The inputs run on tmux 3.8 too, with the same results.
 # The client's terminal is a pane of the tmux binary BENCH_HOST (default: tmux
 # in PATH) on its own socket; its speed changes the result, so compare only
@@ -140,7 +147,9 @@ bench_one() {
 			sleep 0.05
 		done
 	fi
-	for f in plain utf8 colour sgr alt region layout cmds fmts title copy; do
+	cpid=
+	for f in plain utf8 colour sgr alt region layout cmds fmts title copy ctl; do
+		[ $f = ctl ] && [ "$3" = client ] && continue
 		t0=$(ticks $P)
 		if [ $f = layout ] || [ $f = cmds ] || [ $f = fmts ]; then
 			# The commands act on the current window, the new one.
@@ -187,6 +196,23 @@ bench_one() {
 			got=$($T display -p '#{pane_in_mode} #{search_present} #{search_match}')
 			$T send -X cancel
 			[ "$got" = "1 1 5000" ] || { echo "bench-output: copy search of $1 gives '$got'" >&2; exit 1; }
+		elif [ $f = ctl ]; then
+			# <> opens the fifo for read and write, so the open does not wait
+			# and the control client never reads an end of file.
+			mkfifo "$D/ctl.in" || exit 1
+			{ $T -C attach <> "$D/ctl.in" | wc -c > "$D/ctl.count"; } &
+			cpid=$!
+			n=0
+			until [ -n "$($T list-clients 2>/dev/null)" ]; do
+				n=$((n + 1))
+				[ $n -le 100 ] || { echo "bench-output: control client of $1 did not attach" >&2; exit 1; }
+				sleep 0.05
+			done
+			# The attach is not counted.
+			quiet
+			t0=$b
+			$T new-window "cat $D/utf8; $T wait-for -S w; sleep 1000"
+			$T wait-for w || exit 1
 		else
 			$T new-window "cat $D/$f; $T wait-for -S w; sleep 1000"
 			$T wait-for w || exit 1
@@ -197,6 +223,13 @@ bench_one() {
 	done
 	$T kill-server
 	while kill -0 $P 2>/dev/null; do sleep 0.05; done
+	if [ -n "$cpid" ]; then
+		# The control client ends with the server, and its reader writes the count.
+		wait $cpid
+		got=$(cat "$D/ctl.count")
+		[ "${got:-0}" -ge "$(wc -c < "$D/utf8")" ] || { echo "bench-output: control client of $1 got only '$got' bytes" >&2; exit 1; }
+		rm -f "$D/ctl.in" "$D/ctl.count"
+	fi
 	if [ -n "$H" ]; then
 		$H kill-server 2>/dev/null
 		while kill -0 $HP 2>/dev/null; do sleep 0.05; done
@@ -217,7 +250,7 @@ while [ $i -lt $N ]; do
 	i=$((i + 1))
 done
 nm=$(echo $MODES | wc -w)
-[ "$(wc -l < "$D/results")" -eq $((N * $# * 11 * nm)) ] || { echo "bench-output: missing results" >&2; exit 1; }
+[ "$(wc -l < "$D/results")" -eq $((N * $# * (11 * nm + 1))) ] || { echo "bench-output: missing results" >&2; exit 1; }
 
 # Median per NAME and INPUT (mean of the two middle values for an even count).
 sort -k1,1 -k2,2 -k3,3n "$D/results" | awk '
