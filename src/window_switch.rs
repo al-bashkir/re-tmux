@@ -279,9 +279,7 @@ fn window_switch_item(
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(None, Some(s), wl, None);
     let expanded = ft.expand(format);
-    let text = String::from_utf8_lossy(until_nul(&expanded))
-        .into_owned()
-        .into_bytes();
+    let text = until_nul(&expanded).to_vec();
     drop(ft);
 
     let (type_, winlink) = match wl {
