@@ -763,7 +763,12 @@ impl args_command_state<'_> {
             .iter()
             .position(|b| matches!(b, b' ' | b','))
             .unwrap_or(self.cmd.len());
-        format!("{1:0$}", n, _b(&self.cmd)).into_bytes()
+        // The bytes as they are (a C string ends at its first NUL byte).
+        let name = &self.cmd[..n];
+        name.iter()
+            .position(|&b| b == 0)
+            .map_or(name, |nul| &name[..nul])
+            .to_vec()
     }
 }
 
