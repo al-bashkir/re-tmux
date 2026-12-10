@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::{
     getpeereid,
-    imsg::{Imsg, ImsgBuf},
+    imsg::{Imsg, ImsgBuf, ImsgHdr},
     setproctitle_,
 };
 use crate::event_::{signal_add, signal_set};
@@ -60,61 +60,104 @@ pub struct tmuxpeer {
     pub arg: *mut c_void,
 }
 
-pub unsafe extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) {
-    unsafe {
-        let peer = arg as *mut tmuxpeer;
+/// The pointer of the peer with this ID, null when it is gone (adapter for the old code that holds
+/// peers by pointer, and for the log lines).
+fn peer_ptr(id: PeerId) -> *mut tmuxpeer {
+    with_state(|st| st.peers.find(id)).map_or(null_mut(), NonNull::as_ptr)
+}
 
-        if (*peer).flags & PEER_BAD == 0 && events & EV_READ != 0 {
-            match (*peer).ibuf.read() {
-                Err(Errno(e)) if e != EAGAIN => {
-                    ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
-                    return;
-                }
-                Ok(0) => {
-                    ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
-                    return;
-                }
-                _ => {}
-            }
-            loop {
-                let mut msg = match (*peer).ibuf.get() {
-                    Err(_) => {
-                        ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
-                        return;
-                    }
-                    Ok(None) => break,
-                    Ok(Some(msg)) => msg,
-                };
-                let msgtype = msgtype::try_from(msg.hdr.type_);
-                log_debug!("peer {:p} message {:?}", peer, msgtype);
-
-                let mut view = imsg_view(&mut msg);
-                if peer_check_version(peer, &raw mut view) != 0 {
-                    let fd = imsg_get_fd(&raw mut view);
-                    if fd != -1 {
-                        close(fd);
-                    }
-                    break;
-                }
-
-                ((*peer).dispatchcb.unwrap())(&raw mut view, (*peer).arg);
-            }
-        }
-
-        // C: the write gave 0 or -1 and errno is not EAGAIN. A write of no bytes has errno 0.
-        if events & EV_WRITE != 0 && !matches!((*peer).ibuf.write(), Ok(true) | Err(Errno(EAGAIN)))
-        {
-            ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
-            return;
-        }
-
-        if ((*peer).flags & PEER_BAD != 0) && (*peer).ibuf.queued() == 0 {
-            ((*peer).dispatchcb.unwrap())(null_mut(), (*peer).arg);
-            return;
-        }
-
-        proc_update_event(peer);
+/// Call the dispatcher of a peer. `msg` is null when the peer is lost or has an error. No table
+/// scope is open while the dispatcher runs: it can remove the peer.
+fn peer_dispatch(id: PeerId, msg: *mut imsg) {
+    let Some((cb, arg)) = with_state(|st| st.peers.with(id, |peer| (peer.dispatchcb, peer.arg)))
+    else {
+        return;
+    };
+    if let Some(cb) = cb {
+        // SAFETY: the dispatcher takes the argument that proc_add_peer was given, and `msg` is null
+        // or points to a message that lives for the call.
+        unsafe { cb(msg, arg) };
     }
+}
+
+/// The libevent callback of a peer: `arg` has the ID of the peer, so a peer that a dispatcher
+/// removed is not touched. C reads the peer after the dispatcher, in the loop over the messages
+/// and after it (a use after free when the dispatcher freed the peer); here the peer is looked up
+/// again, and the callback stops when it is gone.
+pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) {
+    let id: PeerId = id_from_bits(arg);
+
+    let Some(bad) = with_state(|st| st.peers.with(id, |peer| peer.flags & PEER_BAD != 0)) else {
+        return;
+    };
+    if !bad && events & EV_READ != 0 {
+        match with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.read())) {
+            None => return,
+            Some(Err(Errno(e))) if e != EAGAIN => {
+                peer_dispatch(id, null_mut());
+                return;
+            }
+            Some(Ok(0)) => {
+                peer_dispatch(id, null_mut());
+                return;
+            }
+            _ => {}
+        }
+        loop {
+            let mut msg = match with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.get())) {
+                None => return,
+                Some(Err(_)) => {
+                    peer_dispatch(id, null_mut());
+                    return;
+                }
+                Some(Ok(None)) => break,
+                Some(Ok(Some(msg))) => msg,
+            };
+            let msgtype = msgtype::try_from(msg.hdr.type_);
+            log_debug!("peer {:p} message {:?}", peer_ptr(id), msgtype);
+
+            if peer_check_version(id, &msg.hdr) {
+                // The fd of the message is closed (C: imsg_get_fd and close).
+                drop(msg.fd.take());
+                break;
+            }
+
+            let mut view = imsg_view(&mut msg);
+            peer_dispatch(id, &raw mut view);
+
+            // The dispatcher can have removed the peer.
+            if peer_ptr(id).is_null() {
+                return;
+            }
+        }
+    }
+
+    // C: the write gave 0 or -1 and errno is not EAGAIN. A write of no bytes has errno 0.
+    if events & EV_WRITE != 0 {
+        match with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.write())) {
+            None => return,
+            Some(Ok(true) | Err(Errno(EAGAIN))) => {}
+            Some(_) => {
+                peer_dispatch(id, null_mut());
+                return;
+            }
+        }
+    }
+
+    match with_state(|st| {
+        st.peers.with(id, |peer| {
+            peer.flags & PEER_BAD != 0 && peer.ibuf.queued() == 0
+        })
+    }) {
+        None => return,
+        Some(true) => {
+            peer_dispatch(id, null_mut());
+            return;
+        }
+        Some(false) => {}
+    }
+
+    proc_update_event(id);
 }
 
 /// The view of a message that the dispatchers get (adapter for dispatchers that take `*mut imsg`).
@@ -147,39 +190,46 @@ pub unsafe extern "C-unwind" fn proc_signal_cb(signo: i32, _events: i16, arg: *m
     }
 }
 
-pub unsafe fn peer_check_version(peer: *mut tmuxpeer, imsg: *mut imsg) -> i32 {
-    unsafe {
-        let version = (*imsg).hdr.peerid & 0xff;
-        if (*imsg).hdr.type_ != msgtype::MSG_VERSION as u32 && version != PROTOCOL_VERSION as u32 {
-            log_debug!("peer {:p} bad version {}", peer, version);
-
-            proc_send(peer, msgtype::MSG_VERSION, -1, null_mut(), 0);
-            (*peer).flags |= PEER_BAD;
-
-            return -1;
-        }
-        0
+/// Check the protocol version of a message of the peer. A message of another version, other than
+/// `MSG_VERSION`, gets one `MSG_VERSION` answer and makes the peer bad: the result is true.
+fn peer_check_version(id: PeerId, hdr: &ImsgHdr) -> bool {
+    let version = hdr.peerid & 0xff;
+    if hdr.type_ == msgtype::MSG_VERSION as u32 || version == PROTOCOL_VERSION as u32 {
+        return false;
     }
+    log_debug!("peer {:p} bad version {}", peer_ptr(id), version);
+
+    // SAFETY: a peer that is in the table is valid; no scope is open here.
+    unsafe { proc_send(peer_ptr(id), msgtype::MSG_VERSION, -1, null_mut(), 0) };
+    with_state(|st| st.peers.with_mut(id, |peer| peer.flags |= PEER_BAD));
+    true
 }
 
-pub unsafe fn proc_update_event(peer: *mut tmuxpeer) {
-    unsafe {
-        event_del(&raw mut (*peer).event);
+/// Set the event of the peer again: it waits for a read, and for a write when messages are queued.
+fn proc_update_event(id: PeerId) {
+    with_state(|st| {
+        st.peers.with_mut(id, |peer| {
+            // SAFETY: the event belongs to the peer, which the table keeps at one address while
+            // the peer is in it. libevent runs no callback in these calls.
+            unsafe {
+                event_del(&raw mut peer.event);
 
-        let mut events: i16 = EV_READ;
-        if (*peer).ibuf.queued() > 0 {
-            events |= EV_WRITE;
-        }
-        event_set(
-            &raw mut (*peer).event,
-            (*peer).ibuf.as_fd().as_raw_fd(),
-            events,
-            Some(proc_event_cb),
-            peer.cast(),
-        );
+                let mut events: i16 = EV_READ;
+                if peer.ibuf.queued() > 0 {
+                    events |= EV_WRITE;
+                }
+                event_set(
+                    &raw mut peer.event,
+                    peer.ibuf.as_fd().as_raw_fd(),
+                    events,
+                    Some(proc_event_cb),
+                    id_bits(id),
+                );
 
-        event_add(&raw mut (*peer).event, null_mut());
-    }
+                event_add(&raw mut peer.event, null_mut());
+            }
+        })
+    });
 }
 
 pub unsafe fn proc_send(
@@ -209,7 +259,7 @@ pub unsafe fn proc_send(
         if composed.is_err() {
             return -1;
         }
-        proc_update_event(peer);
+        proc_update_event((*peer).id);
         0
     }
 }
@@ -438,7 +488,7 @@ pub unsafe fn proc_add_peer(
             fd,
             EV_READ,
             Some(proc_event_cb),
-            peer.cast(), // TODO could be ub if this and function below both write
+            id_bits(id),
         );
 
         if getpeereid(fd, &raw mut (*peer).uid, &raw mut (*peer).gid) != 0 {
@@ -448,7 +498,7 @@ pub unsafe fn proc_add_peer(
 
         log_debug!("add peer {:p}: {} ({:p})", peer, fd, arg);
 
-        proc_update_event(peer);
+        proc_update_event(id);
         peer
     }
 }
