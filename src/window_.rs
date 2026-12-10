@@ -3718,9 +3718,9 @@ pub fn window_pane_search_id(id: PaneId, term: &CStr, regex: bool, ignore: bool)
     if ignore {
         flags |= if regex { REG_ICASE } else { FNM_CASEFOLD };
     }
-    // The glob has the text as it prints (see `_b`), as the format code always has.
+    // The glob has the bytes of the text, also when they are not UTF-8.
     let glob =
-        (!regex).then(|| CString::new(format!("*{}*", _b(term.to_bytes()))).unwrap_or_default());
+        (!regex).then(|| CString::new([b"*", term.to_bytes(), b"*"].concat()).unwrap_or_default());
     // SAFETY: `regex_t` is plain C data, and `regcomp` fills it before it is read.
     let mut r: regex_t = unsafe { zeroed() };
     if regex {
