@@ -823,7 +823,7 @@ pub fn screen_write_pane_cursormove(wp: PaneId, x: i32, y: i32) {
 /// `screen_write_set_cursor`, `screen_write_initctx`, `screen_write_should_draw_lines`,
 /// `screen_write_visible_ranges`, `screen_write_collect_add`, `_insert`, `_insert_clear`,
 /// `_clear`, `_end`, `_scroll`, `_flush`, `_flush_scrolled` and `_flush_line`) read or change the
-/// pane only behind a check that `ctx.wp` is not null. `format_draw` and `prompt_draw_id` write to
+/// pane only behind a check that `ctx.wp` is not null. `format_draw` and `prompt_draw_to` write to
 /// the context with these functions and with `screen_write_clearcharacter`, which has the same
 /// checks. They change the screen and its grid, write list, hyperlinks and images. They read the
 /// global option `variation-selector-always-wide` and write to the log.
@@ -933,16 +933,14 @@ impl<'a> ScreenWriter<'a> {
         area_width: u32,
         prompt_line: u32,
     ) {
-        let mut pdd = prompt_draw_data {
-            ctx: &raw mut self.ctx,
-            cursor_x: &raw mut *cursor_x,
-            area_x,
-            area_width,
-            prompt_line,
-        };
-        // SAFETY: as for `cell`. The context is the one of the writer, valid for the call, and
-        // `cursor_x` is a reference that nothing else uses during it.
-        unsafe { prompt_draw_id(id, &mut pdd) };
+        prompt_draw_to(id, self, cursor_x, area_x, area_width, prompt_line);
+    }
+
+    /// Clear `nx` cells from the cursor with a background colour.
+    #[inline]
+    pub fn clearcharacter(&mut self, nx: u32, bg: u32) {
+        // SAFETY: as for `cell`.
+        unsafe { screen_write_clearcharacter(&raw mut self.ctx, nx, bg) };
     }
 
     /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.
@@ -969,6 +967,112 @@ impl Drop for ScreenWriter<'_> {
         // SAFETY: as for `cell`.
         unsafe { screen_write_stop(&raw mut self.ctx) };
     }
+}
+
+impl PromptCanvas for ScreenWriter<'_> {
+    fn cursor_x(&self) -> u32 {
+        self.screen().cx
+    }
+
+    fn set_default_cursor(&mut self, cstyle: screen_cursor_style, mode: mode_flag, ccolour: i32) {
+        // SAFETY: `ctx.s` is the screen that the writer borrows (set by `start`), and nothing else
+        // uses it during the writes.
+        unsafe {
+            let s = self.ctx.s;
+            (*s).default_cstyle = cstyle;
+            (*s).default_mode = mode;
+            (*s).default_ccolour = ccolour;
+        }
+    }
+
+    fn cursormove(&mut self, px: i32, py: i32) {
+        ScreenWriter::cursormove(self, px, py);
+    }
+
+    fn clearcharacter(&mut self, nx: u32, bg: u32) {
+        ScreenWriter::clearcharacter(self, nx, bg);
+    }
+
+    fn cell(&mut self, gc: &grid_cell) {
+        ScreenWriter::cell(self, gc);
+    }
+
+    fn draw_format(&mut self, base: &grid_cell, available: u32, text: &[u8], default_colours: i32) {
+        ScreenWriter::draw_format(self, base, available, text, default_colours);
+    }
+}
+
+/// A started context that a caller holds as a pointer, as the place where a prompt draws (adapter
+/// for `prompt_draw_id`). The context can have a pane or a callback: a write goes where it went
+/// before.
+struct PromptCtx(*mut screen_write_ctx);
+
+impl PromptCanvas for PromptCtx {
+    fn cursor_x(&self) -> u32 {
+        // SAFETY: `prompt_draw_id` makes the value from a started context with a valid screen
+        // (its contract), and the value does not live longer than the call.
+        unsafe { (*(*self.0).s).cx }
+    }
+
+    fn set_default_cursor(&mut self, cstyle: screen_cursor_style, mode: mode_flag, ccolour: i32) {
+        // SAFETY: as for `cursor_x`.
+        unsafe {
+            let s = (*self.0).s;
+            (*s).default_cstyle = cstyle;
+            (*s).default_mode = mode;
+            (*s).default_ccolour = ccolour;
+        }
+    }
+
+    fn cursormove(&mut self, px: i32, py: i32) {
+        // SAFETY: as for `cursor_x`.
+        unsafe { screen_write_cursormove(self.0, px, py, 0) };
+    }
+
+    fn clearcharacter(&mut self, nx: u32, bg: u32) {
+        // SAFETY: as for `cursor_x`.
+        unsafe { screen_write_clearcharacter(self.0, nx, bg) };
+    }
+
+    fn cell(&mut self, gc: &grid_cell) {
+        // SAFETY: as for `cursor_x`.
+        unsafe { screen_write_cell(self.0, gc) };
+    }
+
+    fn draw_format(&mut self, base: &grid_cell, available: u32, text: &[u8], default_colours: i32) {
+        // SAFETY: as for `cursor_x`.
+        unsafe { format_draw(self.0, base, available, text, null_mut(), default_colours) };
+    }
+}
+
+/// Draw prompt (adapter for the callers that hold a context pointer; `ScreenWriter::prompt` is
+/// the form for the others).
+///
+/// # Safety
+/// `pd` has a context that was started, with a valid screen, and a valid cursor. Nothing else uses
+/// them during the call.
+pub unsafe fn prompt_draw_id(id: PromptId, pd: &mut prompt_draw_data) {
+    // SAFETY: as the caller says.
+    let cursor_x = unsafe { &mut *pd.cursor_x };
+    prompt_draw_to(
+        id,
+        &mut PromptCtx(pd.ctx),
+        cursor_x,
+        pd.area_x,
+        pd.area_width,
+        pd.prompt_line,
+    );
+}
+
+/// Draw the prompt that a host keeps as a pointer (adapter for the host that gets the pointer of
+/// the prompt, `ScreenWriter::prompt` for the ones that have the ID).
+///
+/// # Safety
+/// `pr` points to an open prompt. `pd` has a context that was started, with a valid screen, and a
+/// valid cursor. Nothing else uses them during the call.
+pub unsafe fn prompt_draw(pr: *mut prompt, pd: &mut prompt_draw_data) {
+    // SAFETY: as the caller says.
+    unsafe { prompt_draw_id((*pr).id(), pd) }
 }
 
 /// Reset screen state.

@@ -1063,17 +1063,9 @@ pub fn status_prompt_redraw(c: ClientId) -> i32 {
         // SAFETY: the active screen is the one that `status_push_screen_in` made, and it stays
         // until the prompt is removed. The prompt code draws to the context only, and nothing
         // else uses the screen during the draw.
-        let sd = ScreenDraw::start(unsafe { &mut *active.as_ptr() });
+        let mut w = ScreenWriter::start(unsafe { &mut *active.as_ptr() });
         if let Some(id) = prompt {
-            let mut pdd = prompt_draw_data {
-                ctx: sd.ctx_ptr(),
-                area_x: ax,
-                area_width: aw,
-                prompt_line: promptline,
-                cursor_x: &raw mut cursor,
-            };
-            // SAFETY: the context is started, and the cursor is a local.
-            unsafe { prompt_draw_id(id, &mut pdd) };
+            w.prompt(id, &mut cursor, ax, aw, promptline);
         }
     }
 

@@ -198,7 +198,24 @@ pub trait PromptHandler {
     ) -> prompt_result;
 }
 
-/// Where and how to draw a prompt.
+/// Where a prompt draws to: a writer that has a screen and a cursor (`ScreenWriter`, or a context
+/// that a caller holds as a pointer).
+pub trait PromptCanvas {
+    /// The column of the cursor of the screen.
+    fn cursor_x(&self) -> u32;
+    /// Set the cursor style, the mode flags and the cursor colour that the screen has by default.
+    fn set_default_cursor(&mut self, cstyle: screen_cursor_style, mode: mode_flag, ccolour: i32);
+    /// Move the cursor to a column and a line of the screen.
+    fn cursormove(&mut self, px: i32, py: i32);
+    /// Clear `nx` cells from the cursor with a background colour.
+    fn clearcharacter(&mut self, nx: u32, bg: u32);
+    /// Write a cell at the cursor.
+    fn cell(&mut self, gc: &grid_cell);
+    /// Draw a format that is expanded already, `available` cells wide, at the cursor.
+    fn draw_format(&mut self, base: &grid_cell, available: u32, text: &[u8], default_colours: i32);
+}
+
+/// Where and how to draw a prompt (for the adapters of the callers that hold a context pointer).
 pub struct prompt_draw_data {
     pub ctx: *mut screen_write_ctx,
     pub cursor_x: *mut u32,
@@ -1402,112 +1419,94 @@ pub fn prompt_get_type(id: PromptId) -> Option<prompt_type> {
 }
 
 /// Redraw character. Return true if can continue redrawing, false otherwise.
-///
-/// # Safety
-/// `ctx` is a valid screen write context.
-unsafe fn prompt_redraw_character(
-    ctx: *mut screen_write_ctx,
+fn prompt_redraw_character(
+    w: &mut impl PromptCanvas,
     offset: u32,
     pwidth: u32,
     width: &mut u32,
     gc: &mut grid_cell,
     ud: &utf8_data,
 ) -> bool {
-    // SAFETY: the caller gives a valid context.
-    unsafe {
-        if *width < offset {
-            *width += u32::from(ud.width);
-            return true;
-        }
-        if *width >= offset + pwidth {
-            return false;
-        }
+    if *width < offset {
         *width += u32::from(ud.width);
-        if *width > offset + pwidth {
-            return false;
-        }
-
-        let ch = ud.data[0];
-        if ud.size == 1 && (ch <= 0x1f || ch == 0x7f) {
-            gc.data.data[0] = b'^';
-            gc.data.data[1] = if ch == 0x7f { b'?' } else { ch | 0x40 };
-            gc.data.size = 2;
-            gc.data.have = 2;
-            gc.data.width = 2;
-        } else {
-            utf8_copy(&mut gc.data, ud);
-        }
-        screen_write_cell(ctx, gc);
-        true
+        return true;
     }
+    if *width >= offset + pwidth {
+        return false;
+    }
+    *width += u32::from(ud.width);
+    if *width > offset + pwidth {
+        return false;
+    }
+
+    let ch = ud.data[0];
+    if ud.size == 1 && (ch <= 0x1f || ch == 0x7f) {
+        gc.data.data[0] = b'^';
+        gc.data.data[1] = if ch == 0x7f { b'?' } else { ch | 0x40 };
+        gc.data.size = 2;
+        gc.data.have = 2;
+        gc.data.width = 2;
+    } else {
+        utf8_copy(&mut gc.data, ud);
+    }
+    w.cell(gc);
+    true
 }
 
 /// Redraw quote indicator '^' if necessary. Return true if can continue redrawing, false
 /// otherwise.
-///
-/// # Safety
-/// `ctx` is a valid screen write context.
-unsafe fn prompt_redraw_quote(
+fn prompt_redraw_quote(
     pr: &prompt,
     pcursor: u32,
     input_x: u32,
-    ctx: *mut screen_write_ctx,
+    w: &mut impl PromptCanvas,
     offset: u32,
     pwidth: u32,
     width: &mut u32,
     gc: &mut grid_cell,
 ) -> bool {
-    // SAFETY: the caller gives a valid context, and its screen is valid.
-    unsafe {
-        if pr.flags.intersects(prompt_flags::PROMPT_QUOTENEXT)
-            && pcursor >= offset
-            && (*(*ctx).s).cx == input_x.wrapping_add(pcursor - offset)
-        {
-            return prompt_redraw_character(ctx, offset, pwidth, width, gc, &item(b'^'));
-        }
-        true
+    if pr.flags.intersects(prompt_flags::PROMPT_QUOTENEXT)
+        && pcursor >= offset
+        && w.cursor_x() == input_x.wrapping_add(pcursor - offset)
+    {
+        return prompt_redraw_character(w, offset, pwidth, width, gc, &item(b'^'));
     }
+    true
 }
 
 /// Draw the stored completion matches.
-///
-/// # Safety
-/// `ctx` is a valid screen write context.
-unsafe fn prompt_draw_complete(
+fn prompt_draw_complete(
     pr: &prompt,
-    ctx: *mut screen_write_ctx,
+    w: &mut impl PromptCanvas,
     ax: u32,
     aw: u32,
     cx: u32,
     py: u32,
     base: &grid_cell,
 ) {
-    // SAFETY: the caller gives a valid context.
-    unsafe {
-        let Some(display) = &pr.complete_display else {
-            return;
-        };
-        if pr.index != pr.buffer.len() {
-            return;
-        }
-        if cx < ax || cx - ax >= aw {
-            return;
-        }
-        let avail = aw - (cx - ax);
+    let Some(display) = &pr.complete_display else {
+        return;
+    };
+    if pr.index != pr.buffer.len() {
+        return;
+    }
+    if cx < ax || cx - ax >= aw {
+        return;
+    }
+    let avail = aw - (cx - ax);
 
-        let mut gc = *base;
-        gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE;
-        screen_write_cursormove(ctx, cx as i32, py as i32, 0);
+    let mut gc = *base;
+    gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE;
+    w.cursormove(cx as i32, py as i32);
 
-        let mut width = 0;
-        for ud in buffer_from(display.as_bytes()) {
-            if width + u32::from(ud.width) > avail {
-                break;
-            }
-            utf8_copy(&mut gc.data, &ud);
-            screen_write_cell(ctx, &gc);
-            width += u32::from(ud.width);
+    let mut width = 0;
+    for ud in buffer_from(display.as_bytes()) {
+        if width + u32::from(ud.width) > avail {
+            break;
         }
+        utf8_copy(&mut gc.data, &ud);
+        w.cell(&gc);
+        width += u32::from(ud.width);
     }
 }
 
@@ -1635,99 +1634,90 @@ fn prompt_layout(p: &prompt, ax: u32, aw: u32) -> (prompt_layout, Vec<u8>, style
     (pl, expanded, sy)
 }
 
-/// Draw the prompt that a host keeps as a pointer (adapter for the host that gets the pointer of
-/// the prompt, `prompt_draw_id` for the ones that have the ID).
-///
-/// # Safety
-/// `pr` points to an open prompt. `pd` has a valid context and cursor.
-pub unsafe fn prompt_draw(pr: *mut prompt, pd: &mut prompt_draw_data) {
-    // SAFETY: the caller gives an open prompt.
-    unsafe { prompt_draw_id((*pr).id, pd) }
-}
-
-/// Draw prompt.
-///
-/// # Safety
-/// `pd` has a valid context and cursor.
-pub unsafe fn prompt_draw_id(id: PromptId, pd: &mut prompt_draw_data) {
+/// Draw prompt in the line `prompt_line`, in the columns that begin at `area_x` and are
+/// `area_width` wide. `cursor_x` gets the column of the cursor of the prompt.
+pub fn prompt_draw_to(
+    id: PromptId,
+    w: &mut impl PromptCanvas,
+    cursor_x: &mut u32,
+    area_x: u32,
+    area_width: u32,
+    prompt_line: u32,
+) {
     // The prompt is copied: the layout calls the format code, and the table is not held.
     let Some(copy) = prompt_snapshot(id) else {
         return;
     };
-    // SAFETY: the caller gives a valid context and cursor.
-    unsafe {
-        let ctx = pd.ctx;
-        let s = (*ctx).s;
-        let (ax, py, aw) = (pd.area_x, pd.prompt_line, pd.area_width);
+    let (ax, py, aw) = (area_x, prompt_line, area_width);
 
-        // Choose the cursor colour and style for this prompt.
-        if copy.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
-            (*s).default_cstyle = copy.command_cstyle;
-            (*s).default_mode = copy.command_cmode;
-            (*s).default_ccolour = copy.command_ccolour;
-        } else {
-            (*s).default_cstyle = copy.cstyle;
-            (*s).default_mode = copy.cmode;
-            (*s).default_ccolour = copy.ccolour;
+    // Choose the cursor colour and style for this prompt.
+    if copy.flags.intersects(prompt_flags::PROMPT_COMMANDMODE) {
+        w.set_default_cursor(
+            copy.command_cstyle,
+            copy.command_cmode,
+            copy.command_ccolour,
+        );
+    } else {
+        w.set_default_cursor(copy.cstyle, copy.cmode, copy.ccolour);
+    }
+
+    let (pl, expanded, sy) = prompt_layout(&copy, ax, aw);
+    let mut gc = sy.gc;
+    *cursor_x = pl.cursor_x;
+
+    w.cursormove(ax as i32, py as i32);
+    if sy.fill != 8 {
+        w.clearcharacter(aw, sy.fill as u32);
+    }
+
+    let p = &copy;
+    let pcursor = buffer_width(&p.buffer, p.index);
+
+    if pl.content_width != 0 {
+        w.cursormove(pl.content_x as i32, py as i32);
+        if pl.label_width != 0 {
+            w.draw_format(&gc, pl.label_width, &expanded, 0);
         }
 
-        let (pl, expanded, sy) = prompt_layout(&copy, ax, aw);
-        let mut gc = sy.gc;
-        *pd.cursor_x = pl.cursor_x;
-
-        screen_write_cursormove(ctx, ax as i32, py as i32, 0);
-        if sy.fill != 8 {
-            screen_write_clearcharacter(ctx, aw, sy.fill as u32);
-        }
-
-        let p = &copy;
-        let pcursor = buffer_width(&p.buffer, p.index);
-
-        if pl.content_width != 0 {
-            screen_write_cursormove(ctx, pl.content_x as i32, py as i32, 0);
-            if pl.label_width != 0 {
-                format_draw(ctx, &raw const gc, pl.label_width, &expanded, null_mut(), 0);
-            }
-
-            screen_write_cursormove(ctx, pl.input_x as i32, py as i32, 0);
-            let mut width = 0;
-            for ud in &p.buffer {
-                if !prompt_redraw_quote(
-                    p,
-                    pcursor,
-                    pl.input_x,
-                    ctx,
-                    pl.input_offset,
-                    pl.input_width,
-                    &mut width,
-                    &mut gc,
-                ) {
-                    break;
-                }
-                if !prompt_redraw_character(
-                    ctx,
-                    pl.input_offset,
-                    pl.input_width,
-                    &mut width,
-                    &mut gc,
-                    ud,
-                ) {
-                    break;
-                }
-            }
-            prompt_redraw_quote(
+        w.cursormove(pl.input_x as i32, py as i32);
+        let mut width = 0;
+        for ud in &p.buffer {
+            if !prompt_redraw_quote(
                 p,
                 pcursor,
                 pl.input_x,
-                ctx,
+                w,
                 pl.input_offset,
                 pl.input_width,
                 &mut width,
                 &mut gc,
-            );
-
-            prompt_draw_complete(p, ctx, pl.content_x, pl.content_width, pl.cursor_x, py, &gc);
+            ) {
+                break;
+            }
+            if !prompt_redraw_character(w, pl.input_offset, pl.input_width, &mut width, &mut gc, ud)
+            {
+                break;
+            }
         }
+        prompt_redraw_quote(
+            p,
+            pcursor,
+            pl.input_x,
+            w,
+            pl.input_offset,
+            pl.input_width,
+            &mut width,
+            &mut gc,
+        );
+
+        prompt_draw_complete(p, w, pl.content_x, pl.content_width, pl.cursor_x, py, &gc);
+    }
+}
+
+impl prompt {
+    /// The ID of the prompt (adapter for the code that has the pointer of a prompt).
+    pub fn id(&self) -> PromptId {
+        self.id
     }
 }
 
