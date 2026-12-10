@@ -1363,17 +1363,17 @@ fn window_customize_draw_option(
 ) {
     let p = Preview::new(ctx, sx, sy);
 
-    let name = window_customize_text(&view.name).into_bytes();
+    let name = until_nul(&view.name);
     let array_key = view.array_key.as_deref();
     let Some(owner) = window_customize_get_owner(view.scope, fs) else {
         return;
     };
-    let Some(info) = window_customize_option_info(owner, view.scope, &name, array_key) else {
+    let Some(info) = window_customize_option_info(owner, view.scope, name, array_key) else {
         return;
     };
     let oe = info.oe;
     let (is_hook, is_monitor) = (info.is_hook, info.is_monitor);
-    let is_user_hook = name.starts_with(b"@") && hooks_is_event(&name);
+    let is_user_hook = name.starts_with(b"@") && hooks_is_event(name);
     let (space, unit) = match oe.and_then(|oe| oe.unit) {
         Some(unit) => (" ", unit),
         None => ("", ""),
@@ -1701,9 +1701,9 @@ fn window_customize_option_editable(item: &CustomizeItem, fs: &cmd_find_state) -
         return false;
     };
 
-    let name = window_customize_text(&item.name).into_bytes();
+    let name = until_nul(&item.name);
     let Some(oe) = options_read(&[owner], |sets| {
-        sets[0].find(&name).map(options_entry::table)
+        sets[0].find(name).map(options_entry::table)
     })
     .flatten() else {
         return false;
@@ -1720,23 +1720,23 @@ fn window_customize_option_editable(item: &CustomizeItem, fs: &cmd_find_state) -
 /// if the option is not there or the value is not right.
 fn window_customize_set_option_value(item: &CustomizeItem, value: &[u8]) -> Result<(), ()> {
     let owner = item.owner.ok_or(())?;
-    let name = window_customize_text(&item.name).into_bytes();
+    let name = until_nul(&item.name);
     let oe = options_read(&[owner], |sets| {
-        sets[0].find(&name).map(options_entry::table)
+        sets[0].find(name).map(options_entry::table)
     })
     .flatten()
     .ok_or(())?;
 
-    window_customize_set_option_text(item, &name, oe, value)
+    window_customize_set_option_text(item, name, oe, value)
         .ok_or(())?
         .map_err(|_| ())?;
     if item.option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS
         && name.starts_with(b"@")
     {
-        hooks_add_event(&name);
+        hooks_add_event(name);
     }
 
-    options_changed(&name);
+    options_changed(name);
     Ok(())
 }
 
@@ -1833,13 +1833,13 @@ fn window_customize_start_edit(host: Host, data: ItemData, client: Option<Client
             if !window_customize_option_editable(item, &loc.fs) {
                 return;
             }
-            let name = window_customize_text(&item.name).into_bytes();
+            let name = until_nul(&item.name);
             let Some(value) = item
                 .owner
                 .and_then(|owner| {
                     options_read(&[owner], |sets| {
                         sets[0]
-                            .find(&name)
+                            .find(name)
                             .map(|o| o.to_bytes(item.array_key.as_deref(), 0))
                     })
                 })
@@ -1953,8 +1953,7 @@ impl PromptHandler for AddOptionPrompt {
         };
 
         let hook = item.option_type == window_customize_option_type::WINDOW_CUSTOMIZE_HOOKS;
-        // The name is text: the bytes that are not valid UTF-8 become U+FFFD.
-        let name = options_match_name(String::from_utf8_lossy(word).as_ref())
+        let name = options_match_name(word)
             .ok()
             .filter(|(name, key)| name.starts_with(b"@") && key.is_none());
         let Some((name, _)) = name else {
@@ -1966,9 +1965,8 @@ impl PromptHandler for AddOptionPrompt {
             return prompt_result::PROMPT_CLOSE;
         };
 
-        let value = String::from_utf8_lossy(value);
         options_write(owner, |set| {
-            set.set_string(&name, false, value.as_bytes());
+            set.set_string(&name, false, value);
         });
         if hook {
             hooks_add_event(&name);
@@ -3114,7 +3112,7 @@ fn window_customize_key(
             .and_then(|data| Some((data, host.copy(data)?)));
         // The option of an item changed.
         let changed = |item: &CustomizeItem| {
-            options_changed(window_customize_text(&item.name).as_bytes());
+            options_changed(until_nul(&item.name));
         };
 
         match u8::try_from(key).ok() {
