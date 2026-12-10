@@ -1844,19 +1844,19 @@ const WINLINK_ALERTFLAGS: winlink_flags = winlink_flags::WINLINK_BELL
     .union(winlink_flags::WINLINK_SILENCE);
 
 /// A window in a session. The table of winlinks owns it as a `Box`, so a pointer to it stays valid
-/// until `winlink_remove`, as the pointer of a C winlink does until it is freed.
+/// until `session_winlink_remove`, as the pointer of a C winlink does until it is freed.
 struct winlink {
     /// The ID in the table of winlinks (never repeats). The index of the session has it.
     id: WinlinkId,
     idx: i32,
-    /// The session of the winlink, or none until `winlink_set_session` runs (the truth, and
-    /// `session` is its mirror for the old readers: only `winlink_set_session` writes them).
+    /// The session of the winlink, or none until `winlink_set_session_id` runs (the truth, and
+    /// `session` is its mirror for the old readers: only `winlink_set_session_id` writes them).
     session_id: Option<SessionId>,
     session: *mut session,
     /// The pointer of the window that `window_ref` holds, or null while there is none (a mirror
-    /// for the old readers: only `winlink_set_window` and `winlink_swap_windows_id` write it).
+    /// for the old readers: only `winlink_set_window_id` and `winlink_swap_windows_id` write it).
     window: *mut window,
-    /// The reference to the window. `winlink_remove` takes it out before the winlink leaves the
+    /// The reference to the window. `session_winlink_remove` takes it out before the winlink leaves the
     /// index of its session, as C removes the reference there: the last reference destroys the
     /// window.
     window_ref: Option<Held<WindowId>>,

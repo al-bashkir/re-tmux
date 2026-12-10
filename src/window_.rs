@@ -134,21 +134,6 @@ pub unsafe fn winlink_find_by_index(wwl: *mut winlinks, idx: i32) -> *mut winlin
     index_at(unsafe { &*wwl }, idx).map_or(null_mut(), winlink_ptr)
 }
 
-/// Add a winlink to an index at `idx` (a negative `idx` asks for the first free index from `!idx`
-/// on), or null if the index is in use (adapter for the old callers that have the index as a
-/// pointer). The winlink has no session and no window yet.
-///
-/// # Safety
-/// `wwl` points to an index that stays valid for this call.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tests of the objects set them up with it")
-)]
-pub unsafe fn winlink_add(wwl: *mut winlinks, idx: i32) -> *mut winlink {
-    // SAFETY: the caller gives a valid index. The reference lives for this call only.
-    index_add(unsafe { &mut *wwl }, idx).map_or(null_mut(), winlink_ptr)
-}
-
 /// Take a winlink out of the list of the winlinks of a window.
 fn window_unlink_winlink(w: WindowId, wl: WinlinkId) {
     with_state(|st| {
@@ -158,20 +143,6 @@ fn window_unlink_winlink(w: WindowId, wl: WinlinkId) {
             }
         })
     });
-}
-
-/// Set the session of a winlink and the mirror pointer of it (adapter for the old callers that
-/// have pointers).
-///
-/// # Safety
-/// `wl` points to a live winlink and `s` to a live or closed session.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tests of the objects set them up with it")
-)]
-pub unsafe fn winlink_set_session(wl: *mut winlink, s: *mut session) {
-    // SAFETY: the caller gives a valid winlink and session.
-    winlink_set_session_id(unsafe { (*wl).id }, SessionId(unsafe { (*s).id }));
 }
 
 /// Show a window in a winlink. The reference to the old window goes first, and then the winlink
@@ -193,19 +164,6 @@ pub fn winlink_set_window_id(wl: WinlinkId, w: WindowId) {
     });
 }
 
-/// Show a window in a winlink (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `wl` points to a live winlink and `w` to a live or closed window.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tests of the objects set them up with it")
-)]
-pub unsafe fn winlink_set_window(wl: *mut winlink, w: *mut window) {
-    // SAFETY: the caller gives a valid winlink and window.
-    winlink_set_window_id(unsafe { (*wl).id }, WindowId(unsafe { (*w).id }));
-}
-
 /// The first step of a remove: the winlink gives its reference to its window back. The last
 /// reference fires "window-closed" and destroys the window. The winlink is still in its index, as
 /// C removes the reference there.
@@ -221,33 +179,6 @@ fn winlink_drop_window(wl: WinlinkId) {
 /// pointers to it dangle after this, as after a C free.
 fn winlink_free(wl: WinlinkId) {
     drop(with_state(|st| st.winlinks.remove(wl)));
-}
-
-/// Remove a winlink from an index and free it (adapter for the old callers that have the index
-/// and the winlink as pointers). The index is the one of the session, or an old one that a
-/// caller took with `RbIndex::take`.
-///
-/// # Safety
-/// `wwl` points to an index that stays valid for this call, and `wl` to a live winlink.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tests of the objects set them up with it")
-)]
-pub unsafe fn winlink_remove(wwl: *mut winlinks, wl: *mut winlink) {
-    // SAFETY: the caller gives a valid winlink.
-    let (id, idx) = unsafe { ((*wl).id, (*wl).idx) };
-
-    // The reference goes before the winlink leaves the index, as in C: the last reference
-    // destroys the window and fires "window-closed" while the winlink is still in the index.
-    winlink_drop_window(id);
-
-    // SAFETY: the caller gives a valid index. The reference lives for this step only, so the
-    // hooks that the step before fired did not run with a reference to the index.
-    let index = unsafe { &mut *wwl };
-    if index.get(&idx) == Some(id) {
-        index.remove(&idx);
-    }
-    winlink_free(id);
 }
 
 /// The ID of the window that a winlink shows (the window that its reference holds).
@@ -408,34 +339,6 @@ pub fn winlink_previous_id(wl: WinlinkId) -> Option<WinlinkId> {
     winlink_neighbour(wl, RbIndex::prev)
 }
 
-/// The winlink after another one in the index of its session, or null (adapter for the old
-/// callers that have a pointer).
-///
-/// # Safety
-/// `wl` points to a live winlink.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tests of the objects use it")
-)]
-pub unsafe fn winlink_next(wl: *mut winlink) -> *mut winlink {
-    // SAFETY: the caller gives a valid winlink.
-    winlink_next_id(unsafe { (*wl).id }).map_or(null_mut(), winlink_ptr)
-}
-
-/// The winlink before another one in the index of its session, or null (adapter for the old
-/// callers that have a pointer).
-///
-/// # Safety
-/// `wl` points to a live winlink.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tests of the objects use it")
-)]
-pub unsafe fn winlink_previous(wl: *mut winlink) -> *mut winlink {
-    // SAFETY: the caller gives a valid winlink.
-    winlink_previous_id(unsafe { (*wl).id }).map_or(null_mut(), winlink_ptr)
-}
-
 /// Go `n` winlinks on from `wl`, and from the last one to the first one of the session `s`. None
 /// if the session has no winlink.
 pub fn winlink_next_by_number_id(mut wl: WinlinkId, s: SessionId, n: i32) -> Option<WinlinkId> {
@@ -494,24 +397,6 @@ pub fn winlink_stack_remove_id(s: SessionId, wl: WinlinkId) {
         st.winlinks
             .with_mut(wl, |x| x.flags &= !winlink_flags::WINLINK_VISITED)
     });
-}
-
-/// Take a winlink out of the stack of the last windows of a session (adapter for the old callers
-/// that have pointers). A null winlink is not removed.
-///
-/// # Safety
-/// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tests of the objects set them up with it")
-)]
-pub unsafe fn winlink_stack_remove(s: *mut session, wl: *mut winlink) {
-    if wl.is_null() {
-        return;
-    }
-
-    // SAFETY: the caller gives a valid session and winlink.
-    winlink_stack_remove_id(SessionId(unsafe { (*s).id }), unsafe { (*wl).id });
 }
 
 /// Swap the windows of two winlinks (swap-window and the swap of choose-tree). Each winlink gets
@@ -4960,20 +4845,6 @@ pub fn winlink_shuffle_up_id(s: SessionId, wl: Option<WinlinkId>, before: bool) 
     .unwrap_or(-1)
 }
 
-/// Shuffle window indexes up (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the unit tests of the winlinks use it")
-)]
-pub unsafe fn winlink_shuffle_up(s: *mut session, wl: *mut winlink, before: bool) -> i32 {
-    // SAFETY: the caller gives a valid session, and a valid winlink if `wl` is not null.
-    let (s, wl) = unsafe { (SessionId((*s).id), (!wl.is_null()).then(|| (*wl).id)) };
-    winlink_shuffle_up_id(s, wl, before)
-}
-
 /// Start to read the standard input of the client of an item into a pane (`split-window -I`,
 /// `display-message -I`). Err is a cause for the user. False means nothing is read (the client has
 /// no terminal to read from, or the item has no client), and the caller goes on. True means the
@@ -6223,10 +6094,10 @@ mod tests {
     unsafe fn link(s: *mut session, idx: i32, id: u32) -> *mut winlink {
         // SAFETY: the callers give a session from `new_session` and a window from `new_window`.
         unsafe {
-            let wl = winlink_add(&raw mut (*s).windows, idx);
+            let wl = index_add(&mut (*s).windows, idx).map_or(null_mut(), winlink_ptr);
             assert!(!wl.is_null(), "index {idx} is in use");
-            winlink_set_session(wl, s);
-            winlink_set_window(wl, window_find_by_id(id));
+            winlink_set_session_id((*wl).id, SessionId((*s).id));
+            winlink_set_window_id((*wl).id, WindowId(id));
             wl
         }
     }
@@ -6254,11 +6125,11 @@ mod tests {
             }
             assert_eq!(indexes(s), [0, 1, 2]);
             assert_eq!(winlink_count(&raw mut (*s).windows), 3);
-            assert!(winlink_add(&raw mut (*s).windows, 1).is_null());
+            assert!(index_add(&mut (*s).windows, 1).is_none());
             // A negative index asks for the first free index at or above `!idx`.
-            let wl = winlink_add(&raw mut (*s).windows, -1);
+            let wl = index_add(&mut (*s).windows, -1).map_or(null_mut(), winlink_ptr);
             assert_eq!((*wl).idx, 3);
-            let wl = winlink_add(&raw mut (*s).windows, -3);
+            let wl = index_add(&mut (*s).windows, -3).map_or(null_mut(), winlink_ptr);
             assert_eq!((*wl).idx, 4);
             assert_eq!(indexes(s), [0, 1, 2, 3, 4]);
             assert!(winlink_find_by_index(&raw mut (*s).windows, 7).is_null());
@@ -6267,7 +6138,7 @@ mod tests {
             assert_eq!((*session_winlink_first(s)).idx, 0);
             assert_eq!((*session_winlink_last(s)).idx, 4);
             assert_eq!(session_winlink_count(SessionId((*s).id)), 5);
-            // The two that winlink_add made last have no window yet.
+            // The two that index_add made last have no window yet.
             assert_eq!(
                 winlink_find_by_window(&raw mut (*s).windows, window_find_by_id(920))
                     .map(|wl| (*wl.as_ptr()).idx),
@@ -6283,12 +6154,12 @@ mod tests {
         // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
         unsafe {
             let wls: Vec<*mut winlink> = [0, 2, 5].iter().map(|&i| link(s, i, 921)).collect();
-            assert_eq!(winlink_next(wls[0]), wls[1]);
-            assert_eq!(winlink_next(wls[1]), wls[2]);
-            assert!(winlink_next(wls[2]).is_null());
-            assert!(winlink_previous(wls[0]).is_null());
-            assert_eq!(winlink_previous(wls[2]), wls[1]);
             let ids: Vec<WinlinkId> = wls.iter().map(|&wl| winlink_id_of(wl)).collect();
+            assert_eq!(winlink_next_id(ids[0]), Some(ids[1]));
+            assert_eq!(winlink_next_id(ids[1]), Some(ids[2]));
+            assert!(winlink_next_id(ids[2]).is_none());
+            assert!(winlink_previous_id(ids[0]).is_none());
+            assert_eq!(winlink_previous_id(ids[2]), Some(ids[1]));
             let sid = session_id_of(s);
             assert_eq!(winlink_next_by_number_id(ids[1], sid, 2), Some(ids[0]));
             assert_eq!(winlink_previous_by_number_id(ids[1], sid, 2), Some(ids[2]));
@@ -6309,7 +6180,7 @@ mod tests {
             let mut seen = Vec::new();
             for wl in session_winlinks(s).map(NonNull::as_ptr) {
                 seen.push((*wl).idx);
-                winlink_remove(&raw mut (*s).windows, wl);
+                session_winlink_remove(SessionId((*s).id), (*wl).id);
             }
             assert_eq!(seen, [0, 1, 2, 3]);
             assert_eq!(session_winlink_count(SessionId((*s).id)), 0);
@@ -6333,9 +6204,9 @@ mod tests {
             for wl in session_winlinks(s).map(NonNull::as_ptr) {
                 seen.push((*wl).idx);
                 if (*wl).idx == 0 {
-                    winlink_remove(
-                        &raw mut (*s).windows,
-                        winlink_find_by_index(&raw mut (*s).windows, 1),
+                    session_winlink_remove(
+                        SessionId((*s).id),
+                        winlink_id_of(winlink_find_by_index(&raw mut (*s).windows, 1)),
                     );
                 }
             }
@@ -6370,7 +6241,7 @@ mod tests {
         }
     }
 
-    /// `winlink_shuffle_up` moves the winlinks up by one to make room, and the index follows.
+    /// `winlink_shuffle_up_id` moves the winlinks up by one to make room, and the index follows.
     #[test]
     fn shuffle_up_moves_the_winlinks_in_the_index() {
         new_window(924, 1);
@@ -6378,13 +6249,15 @@ mod tests {
         // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
         unsafe {
             let wls: Vec<*mut winlink> = [0, 1, 2, 4].iter().map(|&i| link(s, i, 924)).collect();
-            assert_eq!(winlink_shuffle_up(s, wls[1], false), 2);
+            let sid = SessionId((*s).id);
+            let ids: Vec<WinlinkId> = wls.iter().map(|&wl| winlink_id_of(wl)).collect();
+            assert_eq!(winlink_shuffle_up_id(sid, Some(ids[1]), false), 2);
             assert_eq!(indexes(s), [0, 1, 3, 4]);
             assert_eq!(winlink_find_by_index(&raw mut (*s).windows, 3), wls[2]);
-            assert_eq!(winlink_next(wls[1]), wls[2]);
-            assert_eq!(winlink_previous(wls[3]), wls[2]);
+            assert_eq!(winlink_next_id(ids[1]), Some(ids[2]));
+            assert_eq!(winlink_previous_id(ids[3]), Some(ids[2]));
             // The room before an index.
-            assert_eq!(winlink_shuffle_up(s, wls[0], true), 0);
+            assert_eq!(winlink_shuffle_up_id(sid, Some(ids[0]), true), 0);
             assert_eq!(indexes(s), [1, 2, 3, 4]);
             assert_eq!(winlink_find_by_index(&raw mut (*s).windows, 1), wls[0]);
         }
@@ -6418,7 +6291,7 @@ mod tests {
             assert_eq!((*w).winlinks, [id]);
 
             let sink = add_sink("window-closed", cb_at_close, id_bits(SessionId((*s).id)));
-            winlink_remove(&raw mut (*s).windows, wl);
+            session_winlink_remove(SessionId((*s).id), (*wl).id);
             events_remove_sink(sink);
 
             // The event had the winlink in the index, and the payload held a second reference.
@@ -6442,13 +6315,13 @@ mod tests {
             let wl2 = link(s, 1, 927);
             assert_eq!(window_references(WindowId(927)), 7);
             // A second window: the first one gives its reference back.
-            winlink_set_window(wl, window_find_by_id(926));
+            winlink_set_window_id((*wl).id, WindowId(926));
             assert_eq!(window_references(WindowId(927)), 6);
             assert_eq!(window_references(WindowId(926)), 1);
             assert_eq!((*(*wl).window).id, 926);
             let w927 = window_find_by_id(927);
             assert_eq!((*w927).winlinks, [(*wl2).id]);
-            winlink_remove(&raw mut (*s).windows, wl2);
+            session_winlink_remove(SessionId((*s).id), (*wl2).id);
             assert_eq!(window_references(WindowId(927)), 5);
         }
     }
@@ -6472,7 +6345,7 @@ mod tests {
             assert_eq!(window_references(WindowId(930)), 2);
             assert_eq!(window_references(WindowId(931)), 1);
             // A winlink that goes away gives back the reference of the window that it shows.
-            winlink_remove(&raw mut (*s).windows, a1);
+            session_winlink_remove(SessionId((*s).id), (*a1).id);
             assert_eq!(window_references(WindowId(931)), 0);
             assert_eq!(window_references(WindowId(930)), 2);
         }
@@ -6495,7 +6368,7 @@ mod tests {
             assert_eq!(session_first_winlink(sid), Some(ids[0]));
             assert_eq!(session_last_winlink(sid), Some(ids[2]));
             // A winlink that has no session is in no index.
-            let orphan = winlink_add(&raw mut (*s).windows, 9);
+            let orphan = index_add(&mut (*s).windows, 9).map_or(null_mut(), winlink_ptr);
             assert_eq!(winlink_next_id((*orphan).id), None);
 
             winlink_stack_push_id(sid, ids[0]);
@@ -6602,9 +6475,9 @@ mod tests {
         let s = new_session();
         // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
         unsafe {
-            let wl = winlink_add(&raw mut (*s).windows, 0);
+            let wl = index_add(&mut (*s).windows, 0).map_or(null_mut(), winlink_ptr);
             assert!((*wl).session.is_null() && (*wl).session_id.is_none());
-            winlink_set_session(wl, s);
+            winlink_set_session_id((*wl).id, SessionId((*s).id));
             assert_eq!(((*wl).session, (*wl).session_id), (s, Some(SessionId(0))));
             assert!((*s).curw.is_null() && (*s).curw_id.is_none());
             session_set_curw(s, wl);
@@ -6630,7 +6503,7 @@ mod tests {
             winlink_stack_push_id(sid, (*a).id);
             assert_eq!((*s).lastw, [(*a).id, (*b).id]);
             assert_eq!(session_lastw(s).count(), 2);
-            winlink_stack_remove(s, a);
+            winlink_stack_remove_id(sid, (*a).id);
             assert_eq!((*s).lastw, [(*b).id]);
             assert!(!(*a).flags.intersects(winlink_flags::WINLINK_VISITED));
         }
