@@ -179,7 +179,11 @@ unsafe fn expand_path(path: *const u8, home: Option<&CStr>) -> Option<CString> {
             if end.is_null() {
                 end = c!("");
             }
-            return Some(CString::new(format!("{}{}", _s((*value).value_ptr()), _s(end))).unwrap());
+            // A removed variable has no value, which C prints as "(null)".
+            let value = (*value).value().unwrap_or(b"(null)");
+            return Some(
+                CString::new([value, CStr::from_ptr(end.cast()).to_bytes()].concat()).unwrap(),
+            );
         }
 
         Some(CStr::from_ptr(path.cast()).to_owned())
@@ -263,32 +267,42 @@ unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
             paths.truncate(1);
             let mut path = paths.pop().unwrap(); // can only have one socket!
 
-            base = format_nul!("{}/retmux-{}", path.to_string_lossy(), uid);
+            base = xstrdup_bytes(&[path.to_bytes(), format!("/retmux-{uid}").as_bytes()].concat())
+                .as_ptr();
+            // The directory is bytes: the text of an error and the path keep them.
+            let base_bytes = CStr::from_ptr(base.cast()).to_bytes();
+            let text = |parts: &[&[u8]]| xstrdup_bytes(&parts.concat()).as_ptr();
             if mkdir(base.cast(), S_IRWXU) != 0 && errno!() != EEXIST {
-                *cause = format_nul!(
-                    "couldn't create directory {} ({})",
-                    _s(base),
-                    strerror(errno!())
-                );
+                *cause = text(&[
+                    b"couldn't create directory ",
+                    base_bytes,
+                    b" (",
+                    strerror(errno!()).as_bytes(),
+                    b")",
+                ]);
                 break 'fail;
             }
             if lstat(base.cast(), &raw mut sb) != 0 {
-                *cause = format_nul!(
-                    "couldn't read directory {} ({})",
-                    _s(base),
-                    strerror(errno!()),
-                );
+                *cause = text(&[
+                    b"couldn't read directory ",
+                    base_bytes,
+                    b" (",
+                    strerror(errno!()).as_bytes(),
+                    b")",
+                ]);
                 break 'fail;
             }
             if !S_ISDIR(sb.st_mode) {
-                *cause = format_nul!("{} is not a directory", _s(base));
+                *cause = text(&[base_bytes, b" is not a directory"]);
                 break 'fail;
             }
             if sb.st_uid != uid || (sb.st_mode & TMUX_SOCK_PERM) != 0 {
-                *cause = format_nul!("directory {} has unsafe permissions", _s(base));
+                *cause = text(&[b"directory ", base_bytes, b" has unsafe permissions"]);
                 break 'fail;
             }
-            path = CString::new(format!("{}/{}", _s(base), _s(label))).unwrap();
+            path =
+                CString::new([base_bytes, b"/", CStr::from_ptr(label.cast()).to_bytes()].concat())
+                    .unwrap();
             free_(base);
             return path.into_raw().cast();
         }
@@ -659,7 +673,8 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
             path = make_label(label.cast(), &raw mut cause);
             if path.is_null() {
                 if !cause.is_null() {
-                    c_eprintln!("{}", _s(cause));
+                    let line = [CStr::from_ptr(cause.cast()).to_bytes(), b"\n"].concat();
+                    _ = std::io::Write::write_all(&mut std::io::stderr(), &line);
                     free(cause as _);
                 }
                 std::process::exit(1);
