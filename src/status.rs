@@ -1081,6 +1081,16 @@ pub fn status_prompt_redraw(c: ClientId) -> i32 {
     i32::from(!same)
 }
 
+/// The ID of the client that a host of a prompt holds as a pointer (adapter for the hosts that are
+/// not rewritten yet), none for null.
+///
+/// # Safety
+/// `c` is null or points to a live or closed client.
+pub unsafe fn prompt_client(c: *mut client) -> Option<ClientId> {
+    // SAFETY: the caller gives a valid client if it is not null.
+    (!c.is_null()).then(|| unsafe { client_id_of(c) })
+}
+
 /// Work out the tty cursor position for the prompt: the column and the line.
 pub fn status_prompt_cursor(c: ClientId) -> (u32, u32) {
     let cx = client_fields::with_client(c, |cl| cl.status.prompt_cx).unwrap_or(0);

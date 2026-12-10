@@ -20,7 +20,7 @@
 //! reference to the prompt over a callback and writes to it after a callback only if the prompt
 //! is still in the table (`prompt_is_open`).
 
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::ffi::CString;
 use std::rc::Rc;
@@ -1309,16 +1309,6 @@ pub fn prompt_ptr(id: PromptId) -> *mut prompt {
     with_state(|st| st.prompts.find(id)).map_or(null_mut(), NonNull::as_ptr)
 }
 
-/// The ID of a client that a host holds as a pointer (adapter for the hosts that are not rewritten
-/// yet), none for null.
-///
-/// # Safety
-/// `c` is null or points to a live or closed client.
-pub unsafe fn prompt_client(c: *mut client) -> Option<ClientId> {
-    // SAFETY: the caller gives a valid client if it is not null.
-    (!c.is_null()).then(|| unsafe { client_id_of(c) })
-}
-
 /// Fire the input callback. Returns true if the prompt is finished or false if still open.
 fn prompt_fire_callback(
     id: PromptId,
@@ -1950,8 +1940,7 @@ mod tests {
 
     fn make(text: &str, flags: prompt_flags, keys: modekey) -> prompt {
         let buffer = buffer_from(text.as_bytes());
-        // SAFETY: a grid cell is plain data.
-        let gc: grid_cell = unsafe { zeroed() };
+        let gc = grid_cell::ZERO;
         prompt {
             id: take_next_prompt_id(),
             string: CString::default(),
@@ -2000,12 +1989,7 @@ mod tests {
 
     /// Characters of more than one byte need a UTF-8 locale for their width.
     fn utf8_locale() {
-        // SAFETY: both locale names are NUL-terminated.
-        unsafe {
-            if crate::libc::setlocale(crate::libc::LC_CTYPE, c!("C.UTF-8")).is_null() {
-                crate::libc::setlocale(crate::libc::LC_CTYPE, c!("en_US.UTF-8"));
-            }
-        }
+        crate::libc::set_utf8_locale();
     }
 
     /// The key of a character of more than one byte: its UTF-8 character number.
