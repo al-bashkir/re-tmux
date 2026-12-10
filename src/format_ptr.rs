@@ -371,7 +371,7 @@ impl OptionsSource {
 ///
 /// # Safety
 /// `o` points to a valid option.
-unsafe fn option_text(o: *mut options_entry, key: Option<&str>, numeric: i32) -> Vec<u8> {
+unsafe fn option_text(o: *mut options_entry, key: Option<&[u8]>, numeric: i32) -> Vec<u8> {
     // SAFETY: as the caller says. The text is a new C string that is freed after the copy.
     unsafe {
         let text = options_to_string(o, key, numeric);
@@ -469,7 +469,7 @@ pub(crate) fn loop_option_items(source: OptionsSource) -> Option<Vec<LoopOption>
                     let next = options_array_next(a);
                     items.push(LoopOption {
                         name: name.clone(),
-                        key: Some(key.to_string()),
+                        key: Some(key.to_vec()),
                         text: option_text(o, Some(key), 0),
                         is_hook,
                         is_user,

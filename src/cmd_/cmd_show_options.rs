@@ -230,7 +230,7 @@ fn cmd_show_options_print(
     item: CmdqItemId,
     hooks: bool,
     o: &options_entry,
-    array_key: Option<&str>,
+    array_key: Option<&[u8]>,
     parent: bool,
 ) {
     let name = o.name();
@@ -289,7 +289,7 @@ fn cmd_show_options_print(
         }
     }
     if let Some(key) = array_key {
-        ft.add("option_array_key", key);
+        ft.add_bytes("option_array_key", key);
         ft.add("option_has_array_key", "1");
     } else {
         ft.add("option_array_key", "");

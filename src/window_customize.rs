@@ -121,7 +121,7 @@ struct CustomizeItem {
     scope: window_customize_scope,
     owner: Option<OptionsOwner>,
     name: Vec<u8>,
-    array_key: Option<String>,
+    array_key: Option<Vec<u8>>,
     /// The key table and the key of a key binding.
     table: Option<Vec<u8>>,
     key: key_code,
@@ -250,12 +250,12 @@ fn window_customize_owner_bytes(owner: OptionsOwner) -> [u8; 9] {
 fn window_customize_get_tag(
     owner: OptionsOwner,
     name: &[u8],
-    array_key: Option<&str>,
+    array_key: Option<&[u8]>,
     oe: Option<&'static options_table_entry>,
 ) -> u64 {
     if let Some(key) = array_key {
         let owner = window_customize_owner_bytes(owner);
-        return window_customize_hash_tag(&[b"array", &owner, name, key.as_bytes()]);
+        return window_customize_hash_tag(&[b"array", &owner, name, key]);
     }
     match oe {
         Some(oe) => {
@@ -357,7 +357,7 @@ impl Build {
 
 /// A key of an item of an array option, with its value and if it differs from the default.
 struct ArrayRow {
-    key: String,
+    key: Vec<u8>,
     value: Vec<u8>,
     changed: bool,
 }
@@ -393,7 +393,7 @@ fn window_customize_option_row(
         o.array_keys()
             .into_iter()
             .map(|key| ArrayRow {
-                key: key.to_string(),
+                key: key.to_vec(),
                 value: o.to_bytes(Some(key), 0),
                 changed: hide_default && o.differs_from_default(Some(key)),
             })
@@ -481,7 +481,7 @@ fn window_customize_build_array(
             continue;
         }
 
-        let name = [&row.name[..], format!("[{}]", array.key).as_bytes()].concat();
+        let name = [&row.name[..], b"[", &array.key, b"]"].concat();
 
         ft.add_bytes("option_name", &name);
         ft.add_bytes("option_value", &array.value);
@@ -1277,7 +1277,7 @@ fn window_customize_option_info(
     owner: OptionsOwner,
     scope: window_customize_scope,
     name: &str,
-    array_key: Option<&str>,
+    array_key: Option<&[u8]>,
 ) -> Option<OptionInfo> {
     options_read(&[owner], |sets| {
         let oo = sets[0];
@@ -1414,7 +1414,10 @@ fn window_customize_draw_option(
                 ctx,
                 false,
                 false,
-                &format!("This is an array option, key {array_key}."),
+                &format!(
+                    "This is an array option, key {}.",
+                    window_customize_text(array_key)
+                ),
             ) {
                 return;
             }
@@ -2204,7 +2207,7 @@ fn window_customize_set_option(
         let prompt = if is_array {
             match &item.array_key {
                 None => format!("({name_text}[+]{space}{text}) "),
-                Some(key) => format!("({name_text}[{key}]{space}{text}) "),
+                Some(key) => format!("({name_text}[{}]{space}{text}) ", _b(key)),
             }
         } else {
             format!("({name_text}{space}{text}) ")
@@ -2246,12 +2249,13 @@ fn window_customize_set_option(
 
 /// The key of a new item of an array option: the first number that no item has (in the set that
 /// has the option).
-fn window_customize_new_array_key(set: &options, name: &[u8]) -> String {
+fn window_customize_new_array_key(set: &options, name: &[u8]) -> Vec<u8> {
     let holder = set.holder(name);
     (0..i32::MAX)
-        .find(|idx| !holder.is_some_and(|set| set.has_array_key(name, &idx.to_string())))
+        .find(|idx| !holder.is_some_and(|set| set.has_array_key(name, idx.to_string().as_bytes())))
         .unwrap_or(i32::MAX)
         .to_string()
+        .into_bytes()
 }
 
 /// The message for an error of an option: the text of the cause, with a capital letter.
@@ -2282,7 +2286,7 @@ fn window_customize_set_option_text(
                 .unwrap_or_else(|| window_customize_new_array_key(set, name));
             match set.holder_mut(name) {
                 Some(holder) => holder
-                    .set_array(name, Some(&key), value.as_bytes(), false)
+                    .set_array(name, Some(key.as_slice()), value.as_bytes(), false)
                     .map_err(CString::into_bytes),
                 None => Ok(()),
             }
@@ -2368,7 +2372,7 @@ impl PromptHandler for SetArrayKeyPrompt {
         }
 
         let name = &item.name;
-        let new_key = window_customize_text(text);
+        let new_key = window_customize_text(text).into_bytes();
         let moved = options_write(owner, |set| {
             let holder = set.holder_mut(name)?;
             if holder.has_array_key(name, &new_key) {
@@ -2378,7 +2382,7 @@ impl PromptHandler for SetArrayKeyPrompt {
             let value = window_customize_text(&value);
             Some(
                 holder
-                    .set_array(name, Some(&new_key), value.as_bytes(), false)
+                    .set_array(name, Some(new_key.as_slice()), value.as_bytes(), false)
                     .map_err(CString::into_bytes),
             )
         })
@@ -2412,7 +2416,7 @@ fn window_customize_set_array_key(host: Host, client: Option<ClientId>, data: It
         return;
     };
 
-    let prompt = format!("({}[{}]) ", _b(&item.name), array_key);
+    let prompt = format!("({}[{}]) ", _b(&item.name), _b(array_key));
     let new_item = CustomizeItem {
         option_type: item.option_type,
         owner: Some(owner),
@@ -2427,7 +2431,7 @@ fn window_customize_set_array_key(host: Host, client: Option<ClientId>, data: It
         host.mode,
         client,
         prompt.as_bytes(),
-        array_key.as_bytes(),
+        array_key,
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
         Rc::new(SetArrayKeyPrompt {
@@ -3214,7 +3218,7 @@ fn window_customize_key(
                 if let Some((_, item)) = &current {
                     let name = window_customize_cstr_text(&item.name);
                     let prompt = match &item.array_key {
-                        Some(key) => format!("Unset {name}[{key}]? "),
+                        Some(key) => format!("Unset {name}[{}]? ", _b(key)),
                         None => format!("Unset {name}? "),
                     };
                     window_customize_open_change(
@@ -3307,7 +3311,7 @@ mod tests {
             tag(session, b"@a", None, None),
             tag(session, b"@b", None, None)
         );
-        let item = |key| tag(session, b"status-format", Some(key), None);
+        let item = |key: &str| tag(session, b"status-format", Some(key.as_bytes()), None);
         assert_eq!(item("0"), item("0"));
         assert_ne!(item("0"), item("1"));
         assert_ne!(item("0"), tag(session, b"status-format", None, None));

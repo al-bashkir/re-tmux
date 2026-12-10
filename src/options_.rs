@@ -80,12 +80,12 @@ impl<T: ByteName + ?Sized> ByteName for &T {
     }
 }
 
-/// An item of an array option. The key is a string; a key that is a number is kept in its
+/// An item of an array option. The key is bytes; a key that is a number is kept in its
 /// plain form ("007" is "7"), sorts before the other keys and by its value.
 pub struct options_array_item {
-    /// The key as it is stored: a number without leading zeros, or text. It is the key of the
+    /// The key as it is stored: a number without leading zeros, or bytes. It is the key of the
     /// item in the map of its option.
-    key: String,
+    key: Vec<u8>,
     value: OptionsValue,
     /// The option that has this item (for `options_array_next`).
     owner: *mut options_entry,
@@ -102,25 +102,28 @@ enum options_array_key_kind {
     Invalid,
 }
 
-fn options_array_key_to_number(key: &str) -> options_array_key_kind {
+fn options_array_key_to_number(key: impl AsRef<[u8]>) -> options_array_key_kind {
+    let key = key.as_ref();
     if key.is_empty() {
         return options_array_key_kind::Invalid;
     }
-    if !key.bytes().all(|b| b.is_ascii_digit()) {
+    if !key.iter().all(u8::is_ascii_digit) {
         return options_array_key_kind::Text;
     }
-    match key.parse::<u32>() {
-        Ok(n) => options_array_key_kind::Number(n),
-        Err(_) => options_array_key_kind::Invalid,
+    // The bytes are digits, so they are valid UTF-8.
+    match std::str::from_utf8(key).map(str::parse::<u32>) {
+        Ok(Ok(n)) => options_array_key_kind::Number(n),
+        _ => options_array_key_kind::Invalid,
     }
 }
 
 /// The key as it is stored: a number without leading zeros. None if it is not a key.
-fn options_array_correct_key(key: &str) -> Option<String> {
+fn options_array_correct_key(key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+    let key = key.as_ref();
     match options_array_key_to_number(key) {
         options_array_key_kind::Invalid => None,
-        options_array_key_kind::Number(n) => Some(n.to_string()),
-        options_array_key_kind::Text => Some(key.to_string()),
+        options_array_key_kind::Number(n) => Some(n.to_string().into_bytes()),
+        options_array_key_kind::Text => Some(key.to_vec()),
     }
 }
 
@@ -130,15 +133,16 @@ fn options_array_correct_key(key: &str) -> Option<String> {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum ArrayKey {
     Number(u32),
-    Text(String),
+    Text(Vec<u8>),
 }
 
 impl ArrayKey {
-    /// The key of a text, or None if the text is not a key (see `options_array_correct_key`).
-    fn parse(key: &str) -> Option<Self> {
+    /// The key of some bytes, or None if they are not a key (see `options_array_correct_key`).
+    fn parse(key: impl AsRef<[u8]>) -> Option<Self> {
+        let key = key.as_ref();
         match options_array_key_to_number(key) {
             options_array_key_kind::Number(n) => Some(Self::Number(n)),
-            options_array_key_kind::Text => Some(Self::Text(key.to_string())),
+            options_array_key_kind::Text => Some(Self::Text(key.to_vec())),
             options_array_key_kind::Invalid => None,
         }
     }
@@ -266,8 +270,11 @@ impl options_entry {
     }
 
     /// The keys of the items of an array option, in the order of the keys.
-    pub fn array_keys(&self) -> Vec<&str> {
-        self.array.values().map(|item| item.key.as_str()).collect()
+    pub fn array_keys(&self) -> Vec<&[u8]> {
+        self.array
+            .values()
+            .map(|item| item.key.as_slice())
+            .collect()
     }
 
     /// The command lists of the items of an array option, in the order of the keys (none for an
@@ -346,7 +353,7 @@ impl options_entry {
     /// The text of the option. For an array option with no key it is the values of the items in
     /// the order of the keys, with a space between them; with a key it is the value of that item,
     /// or nothing if there is none. `numeric` gives a flag as a number.
-    pub fn to_bytes(&self, key: Option<&str>, numeric: i32) -> Vec<u8> {
+    pub fn to_bytes(&self, key: Option<&[u8]>, numeric: i32) -> Vec<u8> {
         if self.is_array() {
             let Some(key) = key else {
                 let mut result: Option<Vec<u8>> = None;
@@ -661,7 +668,7 @@ impl options {
 
     /// If the array option of this name, set here, has an item with this key (a key may be a
     /// number with leading zeros).
-    pub fn has_array_key(&self, name: impl ByteName, key: &str) -> bool {
+    pub fn has_array_key(&self, name: impl ByteName, key: impl AsRef<[u8]>) -> bool {
         let found = self.find_only(name).filter(|o| o.is_array());
         found.is_some_and(|o| {
             options_array_correct_key(key)
@@ -718,7 +725,7 @@ pub unsafe fn options_default(
                 return o;
             }
             for (i, item) in default_arr.iter().enumerate() {
-                _ = options_array_set(o, &i.to_string(), Some(item), false);
+                _ = options_array_set(o, i.to_string(), Some(item), false);
             }
             return o;
         }
@@ -864,7 +871,7 @@ unsafe fn options_array_find(o: *mut options_entry, key: &ArrayKey) -> *mut opti
 
 /// Find an item by its key, which has to be a key as it is stored (see
 /// `options_array_correct_key`).
-unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_array_item {
+unsafe fn options_array_item(o: *mut options_entry, key: &[u8]) -> *mut options_array_item {
     // SAFETY: the caller gives a valid entry.
     unsafe {
         match ArrayKey::parse(key) {
@@ -875,14 +882,14 @@ unsafe fn options_array_item(o: *mut options_entry, key: &str) -> *mut options_a
 }
 
 /// Make an item with this key, which has to be a key as it is stored and has to be free.
-unsafe fn options_array_new(o: *mut options_entry, key: &str) -> *mut options_array_item {
+unsafe fn options_array_new(o: *mut options_entry, key: &[u8]) -> *mut options_array_item {
     // SAFETY: the caller gives a valid entry. The new item is in a box that the entry owns, so its
     // pointer stays valid until `options_array_free`.
     unsafe {
         // A key that is not a key is not stored by any caller; the text key is a safe answer.
-        let map_key = ArrayKey::parse(key).unwrap_or_else(|| ArrayKey::Text(key.to_string()));
+        let map_key = ArrayKey::parse(key).unwrap_or_else(|| ArrayKey::Text(key.to_vec()));
         let mut item = Box::new(options_array_item {
-            key: key.to_string(),
+            key: key.to_vec(),
             value: OptionsValue::Unset,
             owner: o,
         });
@@ -941,10 +948,11 @@ pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut O
 /// `o` points to a valid entry.
 pub unsafe fn options_array_set_bytes(
     o: *mut options_entry,
-    key: &str,
+    key: impl AsRef<[u8]>,
     value: Option<&[u8]>,
     append: bool,
 ) -> Result<(), CString> {
+    let key = key.as_ref();
     // SAFETY: the caller gives a valid entry. An item that `options_array_item` or
     // `options_array_new` gives is valid until `options_array_free`, and the code frees none
     // while it uses one.
@@ -954,9 +962,9 @@ pub unsafe fn options_array_set_bytes(
         }
 
         let Some(new_key) = options_array_correct_key(key) else {
-            return Err(CString::new(format!("bad array key: {key}")).unwrap_or_default());
+            return Err(CString::new([b"bad array key: ", key].concat()).unwrap_or_default());
         };
-        let key = new_key.as_str();
+        let key = new_key.as_slice();
 
         let Some(value) = value else {
             let a = options_array_item(o, key);
@@ -1025,7 +1033,7 @@ pub unsafe fn options_array_set_bytes(
 /// `o` points to a valid entry.
 pub unsafe fn options_array_set(
     o: *mut options_entry,
-    key: &str,
+    key: impl AsRef<[u8]>,
     value: Option<&str>,
     append: bool,
 ) -> Result<(), CString> {
@@ -1065,7 +1073,7 @@ pub unsafe fn options_array_assign_bytes(o: *mut options_entry, s: &[u8]) -> Res
                 return Ok(());
             }
             let i = options_array_free_index(o);
-            return options_array_set_bytes(o, &i.to_string(), Some(s), false);
+            return options_array_set_bytes(o, i.to_string(), Some(s), false);
         }
 
         for piece in s
@@ -1076,7 +1084,7 @@ pub unsafe fn options_array_assign_bytes(o: *mut options_entry, s: &[u8]) -> Res
             if i == u32::MAX {
                 break;
             }
-            options_array_set_bytes(o, &i.to_string(), Some(piece), false)?;
+            options_array_set_bytes(o, i.to_string(), Some(piece), false)?;
         }
         Ok(())
     }
@@ -1120,7 +1128,7 @@ pub unsafe fn options_array_next(a: *mut options_array_item) -> *mut options_arr
     }
 }
 
-pub unsafe fn options_array_item_key<'a>(a: *mut options_array_item) -> &'a str {
+pub unsafe fn options_array_item_key<'a>(a: *mut options_array_item) -> &'a [u8] {
     // SAFETY: the caller gives a valid item that lives as long as the key is used.
     unsafe { &(*a).key }
 }
@@ -1140,16 +1148,20 @@ pub unsafe fn options_is_array(o: *mut options_entry) -> bool {
 ///
 /// # Safety
 /// `o` points to a valid entry.
-pub unsafe fn options_to_string(o: *mut options_entry, key: Option<&str>, numeric: i32) -> *mut u8 {
+pub unsafe fn options_to_string(
+    o: *mut options_entry,
+    key: Option<&[u8]>,
+    numeric: i32,
+) -> *mut u8 {
     // SAFETY: as the caller says.
     unsafe { xstrdup_bytes(&(*o).to_bytes(key, numeric)).as_ptr() }
 }
 
 /// Split an option name into the name and the key of an array item: `name[key]`. The key is in
 /// its stored form (see `options_array_correct_key`). None if the name is empty or the brackets
-/// or the key are not valid. The name is bytes; the key is text, and a byte of it that is not
-/// valid UTF-8 is U+FFFD.
-pub fn options_parse(name: impl ByteName) -> Option<(Vec<u8>, Option<String>)> {
+/// or the key are not valid. The name and the key are bytes; a byte of the key that is not valid
+/// UTF-8 is U+FFFD.
+pub fn options_parse(name: impl ByteName) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let name = name.byte_name();
     if name.is_empty() {
         return None;
@@ -1168,7 +1180,7 @@ pub fn options_parse(name: impl ByteName) -> Option<(Vec<u8>, Option<String>)> {
         return None;
     }
 
-    let key = options_array_correct_key(&String::from_utf8_lossy(&name[cp + 1..end]))?;
+    let key = options_array_correct_key(String::from_utf8_lossy(&name[cp + 1..end]).as_bytes())?;
     Some((name[..cp].to_vec(), Some(key)))
 }
 
@@ -1179,7 +1191,7 @@ pub fn options_find_with_key(
     oo: &mut options,
     s: impl ByteName,
     only: bool,
-) -> Option<(NonNull<options_entry>, Option<String>)> {
+) -> Option<(NonNull<options_entry>, Option<Vec<u8>>)> {
     let (name, key) = options_parse(s)?;
     let o = if only {
         let raw: *mut options = oo;
@@ -1199,7 +1211,7 @@ pub fn options_find_with_key(
 pub unsafe fn options_parse_get(
     oo: *mut options,
     s: impl ByteName,
-    array_key: &mut Option<String>,
+    array_key: &mut Option<Vec<u8>>,
     only: i32,
 ) -> *mut options_entry {
     // SAFETY: the caller gives valid options.
@@ -1228,7 +1240,7 @@ pub enum OptionsMatchError {
 /// option and the key, which is None if the name has none. The name is bytes.
 pub fn options_match_name(
     s: impl ByteName,
-) -> Result<(Vec<u8>, Option<String>), OptionsMatchError> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>), OptionsMatchError> {
     let (parsed, key) = options_parse(s).ok_or(OptionsMatchError::Invalid)?;
 
     if is_user_option_name(&parsed) {
@@ -1559,7 +1571,7 @@ impl options {
     pub fn set_array(
         &mut self,
         name: impl ByteName,
-        key: Option<&str>,
+        key: Option<&[u8]>,
         value: &[u8],
         append: bool,
     ) -> Result<(), CString> {
@@ -1733,7 +1745,7 @@ impl options_entry {
     }
 
     /// If the item of an array option has this key.
-    fn has_array_item(&self, key: &str) -> bool {
+    fn has_array_item(&self, key: &[u8]) -> bool {
         options_array_correct_key(key)
             .and_then(|key| ArrayKey::parse(&key))
             .is_some_and(|key| self.array.contains_key(&key))
@@ -1742,7 +1754,7 @@ impl options_entry {
     /// If the option, or the item of an array option with this key, differs from its default.
     /// An option that has no table entry, and a hook with a subscription, always differs. A key
     /// that only one of them has is a difference.
-    pub fn differs_from_default(&self, key: Option<&str>) -> bool {
+    pub fn differs_from_default(&self, key: Option<&[u8]>) -> bool {
         let Some(oe) = self.table() else {
             return true;
         };
@@ -2441,7 +2453,7 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
 pub fn options_remove_or_default_name(
     set: &mut options,
     name: impl ByteName,
-    key: Option<&str>,
+    key: Option<&[u8]>,
 ) -> Result<(), Vec<u8>> {
     let name = name.byte_name();
     let oo: *mut options = set;
@@ -2471,7 +2483,7 @@ pub fn options_remove_or_default_name(
 /// `o` points to a valid entry that nothing uses after the call.
 pub unsafe fn options_remove_or_default(
     o: *mut options_entry,
-    key: Option<&str>,
+    key: Option<&[u8]>,
 ) -> Result<(), CString> {
     // SAFETY: the caller gives a valid entry, and its owner has it.
     unsafe {
@@ -2487,7 +2499,7 @@ pub unsafe fn options_remove_or_default(
 pub fn options_unset_found(
     set: &mut options,
     name: impl ByteName,
-    key: Option<&str>,
+    key: Option<&[u8]>,
 ) -> Result<(), Vec<u8>> {
     let o = options_get(set, name);
     if o.is_null() {
@@ -2584,8 +2596,11 @@ mod tests {
 
     #[test]
     fn numbers_are_stored_plain() {
-        assert_eq!(options_array_correct_key("007").as_deref(), Some("7"));
-        assert_eq!(options_array_correct_key("zoom").as_deref(), Some("zoom"));
+        assert_eq!(options_array_correct_key("007").as_deref(), Some(&b"7"[..]));
+        assert_eq!(
+            options_array_correct_key("zoom").as_deref(),
+            Some(&b"zoom"[..])
+        );
         assert_eq!(options_array_correct_key("99999999999"), None);
         assert_eq!(options_array_correct_key(""), None);
     }
@@ -2607,7 +2622,10 @@ mod tests {
             let key = options_array_correct_key(key).unwrap();
             map.insert(ArrayKey::parse(&key).unwrap(), key);
         }
-        let keys: Vec<&str> = map.values().map(String::as_str).collect();
+        let keys: Vec<&str> = map
+            .values()
+            .map(|key| std::str::from_utf8(key).unwrap())
+            .collect();
         assert_eq!(
             keys,
             ["0", "1", "2", "7", "10", "100", "Zoom", "apple", "zoom"]
@@ -2666,20 +2684,20 @@ mod tests {
         let oe = options_search("status-format").unwrap();
         // SAFETY: as above.
         unsafe { options_default(set.as_ptr(), oe) };
-        let differs = |set: &OwnedOptions, key| {
+        let differs = |set: &OwnedOptions, key: Option<&str>| {
             set.get()
                 .find("status-format")
                 .unwrap()
-                .differs_from_default(key)
+                .differs_from_default(key.map(str::as_bytes))
         };
 
         assert!(!differs(&set, None));
         assert!(!differs(&set, Some("0")));
         set.get_mut()
-            .set_array("status-format", Some("0"), b"changed", false)
+            .set_array("status-format", Some(b"0"), b"changed", false)
             .unwrap();
         set.get_mut()
-            .set_array("status-format", Some("5"), b"new", false)
+            .set_array("status-format", Some(b"5"), b"new", false)
             .unwrap();
         assert!(differs(&set, None));
         assert!(differs(&set, Some("0")));
@@ -2878,7 +2896,7 @@ mod tests {
             let to_bytes = |name: &str, key: Option<&str>, numeric: i32| {
                 let o = options_get_only(oo, name);
                 assert!(!o.is_null());
-                (*o).to_bytes(key, numeric)
+                (*o).to_bytes(key.map(str::as_bytes), numeric)
             };
             for name in [
                 "status-interval",
@@ -2917,16 +2935,16 @@ mod tests {
         assert_eq!(options_parse("status"), Some((b"status".to_vec(), None)));
         assert_eq!(
             options_parse("command-alias[zoom]"),
-            Some((b"command-alias".to_vec(), Some("zoom".to_string())))
+            Some((b"command-alias".to_vec(), Some(b"zoom".to_vec())))
         );
         assert_eq!(
             options_parse("status-format[007]"),
-            Some((b"status-format".to_vec(), Some("7".to_string())))
+            Some((b"status-format".to_vec(), Some(b"7".to_vec())))
         );
         // The bytes of a name are kept, and a byte of a key that is not UTF-8 is U+FFFD.
         assert_eq!(
             options_parse(b"@x\x80y[a\xe9]"),
-            Some((b"@x\x80y".to_vec(), Some("a\u{fffd}".to_string())))
+            Some((b"@x\x80y".to_vec(), Some("a\u{fffd}".as_bytes().to_vec())))
         );
         assert_eq!(options_parse("a[]"), None);
         assert_eq!(options_parse("a[b"), None);
@@ -2972,12 +2990,12 @@ mod tests {
             let o = options_empty(oo, options_search("status-format").unwrap());
             options_array_set_bytes(o, "0", Some(b"a\xffb"), false).unwrap();
             options_array_set_bytes(o, "0", Some(b"\x80c"), true).unwrap();
-            assert_eq!((*o).to_bytes(Some("0"), 0), b"a\xffb\x80c");
+            assert_eq!((*o).to_bytes(Some(b"0"), 0), b"a\xffb\x80c");
             options_array_set_bytes(o, "01", Some(b"z"), false).unwrap();
             assert_eq!((*o).to_bytes(None, 0), b"a\xffb\x80c z");
             // The same as a string.
             options_array_set(o, "1", Some("y"), true).unwrap();
-            assert_eq!((*o).to_bytes(Some("1"), 0), b"zy");
+            assert_eq!((*o).to_bytes(Some(b"1"), 0), b"zy");
             // No value removes the item, and a key that is not a key is an error.
             options_array_set_bytes(o, "0", None, false).unwrap();
             assert_eq!((*o).to_bytes(None, 0), b"zy");
@@ -2992,14 +3010,14 @@ mod tests {
             // A list is cut at the separators, and the empty pieces are left out.
             let o = options_empty(oo, options_search("command-alias").unwrap());
             options_array_assign_bytes(o, b"a=b,,c=d e\xff,").unwrap();
-            assert_eq!((*o).to_bytes(Some("0"), 0), b"a=b");
-            assert_eq!((*o).to_bytes(Some("1"), 0), b"c=d e\xff");
-            assert_eq!((*o).to_bytes(Some("2"), 0), b"");
+            assert_eq!((*o).to_bytes(Some(b"0"), 0), b"a=b");
+            assert_eq!((*o).to_bytes(Some(b"1"), 0), b"c=d e\xff");
+            assert_eq!((*o).to_bytes(Some(b"2"), 0), b"");
             options_array_assign(o, "f=g").unwrap();
-            assert_eq!((*o).to_bytes(Some("2"), 0), b"f=g");
+            assert_eq!((*o).to_bytes(Some(b"2"), 0), b"f=g");
             options_array_assign_bytes(o, b"").unwrap();
             options_array_assign_bytes(o, b"\0x").unwrap();
-            assert_eq!((*o).to_bytes(Some("3"), 0), b"");
+            assert_eq!((*o).to_bytes(Some(b"3"), 0), b"");
 
             // A colour array: a colour that is not right.
             let o = options_empty(oo, options_search("pane-colours").unwrap());
@@ -3132,8 +3150,12 @@ mod tests {
     #[test]
     fn a_name_matches_an_option_by_its_start() {
         let found = |s: &str| options_match_name(s);
-        let name =
-            |name: &str, key: Option<&str>| Ok((name.as_bytes().to_vec(), key.map(String::from)));
+        let name = |name: &str, key: Option<&str>| {
+            Ok((
+                name.as_bytes().to_vec(),
+                key.map(|key| key.as_bytes().to_vec()),
+            ))
+        };
         // The whole name, the start of one name, and the key of an item.
         assert_eq!(found("status"), name("status", None));
         assert_eq!(found("history-l"), name("history-limit", None));
@@ -3274,8 +3296,9 @@ mod tests {
             let o = options_empty(oo, options_search("status-format").unwrap());
             options_array_set_bytes(o, "0", Some(b"a"), false).unwrap();
             options_array_set_bytes(o, "1", Some(b"b"), false).unwrap();
-            let unset =
-                |name: &str, key: Option<&str>| options_remove_or_default_name(&mut *oo, name, key);
+            let unset = |name: &str, key: Option<&str>| {
+                options_remove_or_default_name(&mut *oo, name, key.map(str::as_bytes))
+            };
             // A name that is not here is no error.
             assert_eq!(unset("nonsense", None), Ok(()));
             assert_eq!(unset("status-format", Some("7")), Ok(()));
@@ -3309,7 +3332,7 @@ mod tests {
 
             // One item makes the array in the child, and the parent keeps its items.
             assert_eq!(
-                child.set_array("status-format", Some("3"), b"a", false),
+                child.set_array("status-format", Some(b"3"), b"a", false),
                 Ok(())
             );
             assert!(child.is_set("status-format"));
@@ -3318,11 +3341,11 @@ mod tests {
             assert!(!child.has_array_key("status-format", "4"));
             assert!(!child.has_array_key("mouse", "0"));
             assert_eq!(
-                child.set_array("status-format", Some("3"), b"b", true),
+                child.set_array("status-format", Some(b"3"), b"b", true),
                 Ok(())
             );
             let child_entry = options_get_only(oo, "status-format");
-            assert_eq!((*child_entry).to_bytes(Some("3"), 0), b"ab");
+            assert_eq!((*child_entry).to_bytes(Some(b"3"), 0), b"ab");
             assert_ne!(
                 parent_ref.has_array_key("status-format", "3"),
                 child.has_array_key("status-format", "3")
@@ -3338,17 +3361,17 @@ mod tests {
             assert_eq!((*child_entry).to_bytes(None, 0), b"p q r");
             // The value keeps its bytes that are not UTF-8.
             assert_eq!(
-                child.set_array("status-format", Some("0"), b"\xff\x80", false),
+                child.set_array("status-format", Some(b"0"), b"\xff\x80", false),
                 Ok(())
             );
-            assert_eq!((*child_entry).to_bytes(Some("0"), 0), b"\xff\x80");
+            assert_eq!((*child_entry).to_bytes(Some(b"0"), 0), b"\xff\x80");
             // The causes: a key that is not a key, and an option that is not an array.
             assert_eq!(
-                child.set_array("status-format", Some(""), b"a", false),
+                child.set_array("status-format", Some(b""), b"a", false),
                 Err(c"bad array key: ".to_owned())
             );
             assert_eq!(
-                child.set_array("mouse", Some("0"), b"a", false),
+                child.set_array("mouse", Some(b"0"), b"a", false),
                 Err(c"not an array".to_owned())
             );
             assert_eq!(
@@ -3370,14 +3393,14 @@ mod tests {
             let set = &mut *oo;
             set.set_string("@b", false, b"1");
             set.set_string("@a", false, b"2");
-            set.set_array("status-format", Some("10"), b"x", false)
+            set.set_array("status-format", Some(b"10"), b"x", false)
                 .unwrap();
-            set.set_array("status-format", Some("2"), b"y", false)
+            set.set_array("status-format", Some(b"2"), b"y", false)
                 .unwrap();
             let names: Vec<_> = set.entries().map(options_entry::name).collect();
             assert_eq!(names, [&b"@a"[..], b"@b", b"status-format"]);
             let o = set.find_only("status-format").unwrap();
-            assert_eq!(o.array_keys(), ["2", "10"]);
+            assert_eq!(o.array_keys(), [b"2".as_slice(), b"10"]);
             assert!(o.is_array() && o.is_string() && o.table().is_some());
             assert!(!o.has_monitor());
             assert_eq!((o.fire_count(), o.fire_time()), (0, 0));
@@ -3414,7 +3437,7 @@ mod tests {
             // The name that is found has its bytes.
             assert_eq!(
                 options_match_name(b"@x\x80y[3]"),
-                Ok((b"@x\x80y".to_vec(), Some("3".to_string())))
+                Ok((b"@x\x80y".to_vec(), Some(b"3".to_vec())))
             );
             // An option of such a name is unset by its name.
             assert!(options_remove_or_default_name(set, b"@x\x80y", None).is_ok());

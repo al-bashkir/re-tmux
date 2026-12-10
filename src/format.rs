@@ -4379,7 +4379,7 @@ pub(crate) struct LoopOption {
     pub(crate) name: Vec<u8>,
     /// The key of the item of an array option, or none for an option that is not an array or an
     /// array with no item.
-    pub(crate) key: Option<String>,
+    pub(crate) key: Option<Vec<u8>>,
     /// The text of the option or of the item.
     pub(crate) text: Vec<u8>,
     pub(crate) is_hook: bool,
@@ -4450,7 +4450,7 @@ fn format_loop_options(es: &mut format_expand_state, fmt: &[u8], flags: &[u8]) -
                 "format_loop_options",
                 "option loop: {}[{}]",
                 _b(&item.name),
-                key
+                _b(key)
             ),
             None => format_log!(es, "format_loop_options", "option loop: {}", _b(&item.name)),
         }
@@ -4466,8 +4466,8 @@ fn format_loop_options(es: &mut format_expand_state, fmt: &[u8], flags: &[u8]) -
                 nft.add("option_is_hook", item.is_hook as i32);
                 nft.add("option_is_user", item.is_user as i32);
                 nft.add("option_is_array", item.is_array as i32);
-                nft.add("option_array_key", key);
-                nft.add("option_array_index", key);
+                nft.add_bytes("option_array_key", key);
+                nft.add_bytes("option_array_index", key);
                 nft.add("option_array_first", item.first as i32);
                 nft.add("option_array_last", item.last as i32);
                 nft.add("option_array_count", item.count);
