@@ -1321,14 +1321,9 @@ pub fn mode_tree_zoom_id(mode: ModeId, args: Option<&args>) {
     }
 }
 
-/// The tree of a mode if it is live (adapter for the code of this file that has the pointer).
-fn mode_tree_live(mode: ModeId) -> Option<NonNull<mode_tree_data>> {
-    with_state(|st| st.mode_trees.find(mode))
-}
-
 /// Is the tree in the table, and not freed by its mode?
 fn mode_tree_is_live(mode: ModeId) -> bool {
-    mode_tree_live(mode).is_some()
+    mode_tree_with_ref(mode, |_| ()).is_some()
 }
 
 /// Add a reference to the tree of a mode (live or freed).
@@ -1818,33 +1813,13 @@ fn mode_tree_clear_prompt(mode: ModeId) {
 }
 
 /// Accept the prompt as if the key y was typed (a single key prompt with ACCEPT), from the queue
-/// so that the client that runs the command is known. Releases the reference of the item.
-///
-/// # Safety
-/// `item` is the queue item that runs this function, and `data` is the ID of a mode tree in the
-/// bits of a pointer (see `mode_tree_set_prompt_id`).
-unsafe fn mode_tree_prompt_accept(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
-    let mode: ModeId = id_from_bits(data);
-    // SAFETY: the caller gives a valid item.
-    let c = unsafe { cmdq_get_client(item) };
+/// so that the client that runs the command is known. Releases the reference of the tree.
+fn mode_tree_prompt_accept(mode: ModeId, item: CmdqItemId) -> cmd_retval {
+    let client = cmdq_get_client_id(item);
     let mut key: key_code = 'y' as key_code;
 
-    if let Some(mtd) = mode_tree_live(mode)
-        // SAFETY: the tree is live, so its pointer is valid (and `c` is null or a valid client).
-        && unsafe { (*mtd.as_ptr()).prompt.is_some() }
-        && !c.is_null()
-    {
-        // SAFETY: as above.
-        unsafe {
-            mode_tree_key(
-                mtd.as_ptr(),
-                c,
-                &raw mut key,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
+    if client.is_some() && mode_tree_with_ref(mode, |t| t.prompt.is_some()) == Some(true) {
+        mode_tree_key_id(mode, client, &mut key, None, None);
     }
 
     mode_tree_remove_ref_id(mode);
@@ -1867,13 +1842,20 @@ pub fn mode_tree_set_prompt_id(
     mode_tree_clear_prompt(mode);
 
     mode_tree_add_ref(mode);
-    // SAFETY: the options are those of a session of the table, or the global ones.
-    let prompt_top = unsafe {
-        let oo = s
-            .and_then(|s| with_state(|st| st.sessions.with_any(s, session::options_ptr)))
-            .unwrap_or(GLOBAL_S_OPTIONS);
-        crate::options_::options_get_number_(oo, "status-position") == 0
-    };
+    // The option of the session, or the global one if there is no session.
+    let prompt_top = s
+        .and_then(|s| {
+            with_state(|st| {
+                st.sessions.with_any(s, |s| {
+                    s.options
+                        .as_ref()
+                        .map(|oo| oo.get().number("status-position"))
+                })
+            })
+        })
+        .flatten()
+        .unwrap_or_else(|| crate::options_::options_global_s_number("status-position"))
+        == 0;
     with_state(|st| {
         st.mode_trees
             .with_mut_any(mode, |t| t.prompt_top = prompt_top)
@@ -1899,16 +1881,13 @@ pub fn mode_tree_set_prompt_id(
 
     if flags.intersects(prompt_flags::PROMPT_SINGLE)
         && flags.intersects(prompt_flags::PROMPT_ACCEPT)
-        && let Some(c) = c.map(client_ptr_any).filter(|c| !c.is_null())
+        && let Some(c) = c.filter(|&c| with_state(|st| st.clients.with_any(c, |_| ())).is_some())
     {
         mode_tree_add_ref(mode);
-        // SAFETY: `c` is a client of the table, and the callback takes the ID of the tree.
-        unsafe {
-            cmdq_append(
-                c,
-                cmdq_get_callback!(mode_tree_prompt_accept, id_bits(mode).cast()).as_ptr(),
-            );
-        }
+        let item = cmdq_new_callback("mode_tree_prompt_accept", move |item| {
+            mode_tree_prompt_accept(mode, item)
+        });
+        cmdq_append_id(Some(c), item);
     }
 }
 
@@ -2234,37 +2213,34 @@ fn mode_tree_display_help(mode: ModeId) {
 /// Show a menu to a client at the place (`x`, `y`) of the pane of a tree: the menu of the line at
 /// that row, or the menu for a place outside the lines if `outside` is not 0.
 fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, outside: i32) {
-    let Some(mtd) = mode_tree_live(mode) else {
-        return;
-    };
-    let mtd = mtd.as_ptr();
     if client_ptr_any(client).is_null() {
         return;
     }
-    // SAFETY: the tree is live, so the pointer is valid, and so is the pane of the tree.
-    let (line, items, title, xoff, yoff) = unsafe {
-        let line = if (*mtd).offset + y > (*mtd).line_list.len() as u32 - 1 {
-            (*mtd).current
+    let Some((line, items, title, pane)) = mode_tree_with_ref(mode, |t| {
+        let line = if t.offset + y > t.line_list.len() as u32 - 1 {
+            t.current
         } else {
-            (*mtd).offset + y
+            t.offset + y
         };
-        let mti = (*mtd).line_item(line as usize);
+        let mti = t.line_item(line as usize);
 
         let (items, title) = if outside == 0 {
             (
-                (*mtd).menu,
+                t.menu,
                 [b"#[align=centre]".as_slice(), mti.name.to_bytes()].concat(),
             )
         } else {
             (MODE_TREE_MENU_ITEMS.as_slice(), Vec::new())
         };
-        let (xoff, yoff) = with_state(|st| {
-            st.panes
-                .with_any((*mtd).pane, |wp| (wp.xoff as u32, wp.yoff as u32))
-        })
-        .unwrap_or_default();
-        (line, items, title, xoff, yoff)
+        (line, items, title, t.pane)
+    }) else {
+        return;
     };
+    let (xoff, yoff) = with_state(|st| {
+        st.panes
+            .with_any(pane, |wp| (wp.xoff as u32, wp.yoff as u32))
+    })
+    .unwrap_or_default();
     let mut menu = menu_new(&title);
     menu_add_items(&mut menu, items, None, client, None);
 
@@ -2305,162 +2281,219 @@ fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, ou
     );
 }
 
-/// Give a key to a tree (adapter for the modes that have a pointer to their tree, a client
-/// pointer and a mouse pointer).
-pub unsafe fn mode_tree_key(
-    mtd: *mut mode_tree_data,
-    c: *mut client,
-    key: *mut key_code,
-    m: *mut mouse_event,
-    xp: *mut u32,
-    yp: *mut u32,
-) -> i32 {
-    // SAFETY: the caller gives a valid tree, a valid or null client and mouse event, a valid key,
-    // and valid or null places for the position.
-    unsafe {
-        // The places keep their value for a key that is not a mouse event in the pane.
-        let mut position = (
-            if xp.is_null() { 0 } else { *xp },
-            if yp.is_null() { 0 } else { *yp },
-        );
-        let result = mode_tree_key_run(
-            mtd,
-            prompt_client(c),
-            &mut *key,
-            m.as_ref(),
-            Some(&mut position),
-        );
-        if !xp.is_null() {
-            *xp = position.0;
-        }
-        if !yp.is_null() {
-            *yp = position.1;
-        }
-        result
-    }
+/// What the tree has still to do after it has changed itself for a key. It does this with no scope
+/// open, as the mode can be called from it.
+enum TreeKey {
+    /// The key is used, and the mode goes on.
+    Done,
+    /// The key chooses the current line: the mode must act on it.
+    Choice,
+    /// The mode must end.
+    Quit,
+    Help,
+    /// Swap the current item with the next (1) or the previous (-1) one.
+    Swap(isize),
+    /// Build the tree again.
+    Build,
+    /// Build the tree again, and keep the current line in view if there is a preview.
+    BuildCheck,
+    SearchPrompt,
+    SearchSet,
+    /// Ask for a filter, with this text at the start.
+    FilterPrompt(Vec<u8>),
+    ClearFilter,
 }
 
-/// Give a key (or a mouse event) to a tree. The key becomes `KEYC_NONE` if the tree used it, or
-/// `\r` for a choice that the mode must act on. The result is 1 if the mode must end. For a mouse
-/// event in the pane `position` gets the column and the line of the pane (and keeps its value for
-/// the other keys).
-unsafe fn mode_tree_key_run(
-    mtd: *mut mode_tree_data,
+/// Give a key (or a mouse event) to the tree of a mode. The key becomes `KEYC_NONE` if the tree
+/// used it, or `\r` for a choice that the mode must act on. The result is true if the mode must
+/// end. For a mouse event in the pane `position` gets the column and the line of the pane (and
+/// keeps its value for the other keys). The tree is read again after each call of the mode, a
+/// prompt or a menu, as each can end the mode.
+fn mode_tree_key_run(
+    mode: ModeId,
     client: Option<ClientId>,
     key: &mut key_code,
     mouse: Option<&mouse_event>,
     position: Option<&mut (u32, u32)>,
-) -> i32 {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        if (*mtd).line_list.is_empty() {
+) -> bool {
+    let Some((empty, prompt)) = mode_tree_with_ref(mode, |t| (t.line_list.is_empty(), t.prompt))
+    else {
+        *key = KEYC_NONE;
+        return false;
+    };
+    if empty {
+        *key = KEYC_NONE;
+        return true;
+    }
+
+    if let Some(prompt) = prompt {
+        // A callback can end the mode and free it (the kill of its own window): hold a
+        // reference, and leave when it is dead.
+        mode_tree_add_ref(mode);
+        let mut redraw = false;
+        let result = if KEYC_IS_MOUSE(*key) {
+            mode_tree_prompt_mouse(mode, mouse, &mut redraw)
+        } else {
+            prompt_key(prompt, client, *key, &mut redraw)
+        };
+
+        // Only an explicit close or the prompt marking itself closed ends it; cursor
+        // movement and editing keep it open.
+        let alive = prompt_is_open(prompt);
+        if alive && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
+            mode_tree_clear_prompt(mode);
+        }
+        let dead = !mode_tree_is_live(mode);
+        if !dead && (redraw || !alive) {
+            mode_tree_draw_id(mode);
+            if let Some(pane) = mode_tree_with_ref(mode, |t| t.pane) {
+                mode_tree_redraw_pane(pane);
+            }
+        }
+        mode_tree_remove_ref_id(mode);
+        if dead || result != prompt_key_result::PROMPT_KEY_NOT_HANDLED {
             *key = KEYC_NONE;
-            return 1;
+            return false;
         }
+    }
 
-        if let Some(prompt) = (*mtd).prompt {
-            // A callback can end the mode and free it (the kill of its own window): hold a
-            // reference, and leave when it is dead.
-            mode_tree_add_ref((*mtd).id);
-            let mut redraw = false;
-            let result = if KEYC_IS_MOUSE(*key) {
-                mode_tree_prompt_mouse((*mtd).id, mouse, &mut redraw)
-            } else {
-                prompt_key(prompt, client, *key, &mut redraw)
-            };
+    // A key closes the help and is not used for anything else; the mouse is ignored.
+    if mode_tree_with_ref(mode, |t| t.help) == Some(true) {
+        if KEYC_IS_MOUSE(*key)
+            || *key == keyc::KEYC_FOCUS_IN as u64
+            || *key == keyc::KEYC_FOCUS_OUT as u64
+        {
+            *key = KEYC_NONE;
+            return false;
+        }
+        mode_tree_with_mut(mode, |t| t.help = false);
+        mode_tree_draw_id(mode);
+        *key = KEYC_NONE;
+        return false;
+    }
 
-            // Only an explicit close or the prompt marking itself closed ends it; cursor
-            // movement and editing keep it open.
-            let alive = prompt_is_open(prompt);
-            if alive && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
-                mode_tree_clear_prompt((*mtd).id);
+    if let (true, Some(mouse)) = (KEYC_IS_MOUSE(*key), mouse) {
+        let Some(pane) = mode_tree_with_ref(mode, |t| t.pane) else {
+            *key = KEYC_NONE;
+            return false;
+        };
+        let Some(at) = mouse_at(pane, mouse, false) else {
+            *key = KEYC_NONE;
+            return false;
+        };
+        let (x, y) = at;
+        if let Some(position) = position {
+            *position = at;
+        }
+        let Some((width, height, preview, offset, lines)) = mode_tree_with_ref(mode, |t| {
+            (
+                t.width,
+                t.height,
+                t.preview,
+                t.offset,
+                t.line_list.len() as u32,
+            )
+        }) else {
+            *key = KEYC_NONE;
+            return false;
+        };
+        let menu = *key == KEYC_MOUSEDOWN3_PANE;
+        if x > width || y > height {
+            // The menu can end the mode: the tree has been read already.
+            if let (true, Some(client)) = (menu, client) {
+                mode_tree_display_menu(mode, client, x, y, 1);
             }
-            let dead = !mode_tree_is_live((*mtd).id);
-            if !dead && (redraw || !alive) {
-                mode_tree_draw_id((*mtd).id);
-                mode_tree_redraw_pane((*mtd).pane);
-            }
-            mode_tree_remove_ref_id((*mtd).id);
-            if dead || result != prompt_key_result::PROMPT_KEY_NOT_HANDLED {
+            if preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
                 *key = KEYC_NONE;
-                return 0;
             }
+            return false;
         }
-
-        // A key closes the help and is not used for anything else; the mouse is ignored.
-        if (*mtd).help {
-            if KEYC_IS_MOUSE(*key)
-                || *key == keyc::KEYC_FOCUS_IN as u64
-                || *key == keyc::KEYC_FOCUS_OUT as u64
+        if offset + y < lines {
+            if *key == KEYC_MOUSEDOWN1_PANE
+                || *key == KEYC_MOUSEDOWN3_PANE
+                || *key == KEYC_DOUBLECLICK1_PANE
             {
-                *key = KEYC_NONE;
-                return 0;
+                mode_tree_with_mut(mode, |t| t.current = t.offset + y);
             }
-            (*mtd).help = false;
-            mode_tree_draw_id((*mtd).id);
-            *key = KEYC_NONE;
-            return 0;
-        }
-
-        if let (true, Some(mouse)) = (KEYC_IS_MOUSE(*key), mouse) {
-            let Some(at) = mouse_at((*mtd).pane, mouse, false) else {
-                *key = KEYC_NONE;
-                return 0;
-            };
-            let (x, y) = at;
-            if let Some(position) = position {
-                *position = at;
-            }
-            if x > (*mtd).width || y > (*mtd).height {
-                // The menu can end the mode and free mtd: read what is needed first.
-                let preview = (*mtd).preview;
-                if let (true, Some(client)) = (*key == KEYC_MOUSEDOWN3_PANE, client) {
-                    mode_tree_display_menu((*mtd).id, client, x, y, 1);
-                }
-                if preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
-                    *key = KEYC_NONE;
-                }
-                return 0;
-            }
-            if (*mtd).offset + y < (*mtd).line_list.len() as u32 {
-                if *key == KEYC_MOUSEDOWN1_PANE
-                    || *key == KEYC_MOUSEDOWN3_PANE
-                    || *key == KEYC_DOUBLECLICK1_PANE
-                {
-                    (*mtd).current = (*mtd).offset + y;
-                }
-                if *key == KEYC_DOUBLECLICK1_PANE {
-                    *key = b'\r' as u64;
-                } else {
-                    if let (true, Some(client)) = (*key == KEYC_MOUSEDOWN3_PANE, client) {
-                        mode_tree_display_menu((*mtd).id, client, x, y, 0);
-                    }
-                    *key = KEYC_NONE;
-                }
+            if *key == KEYC_DOUBLECLICK1_PANE {
+                *key = b'\r' as u64;
             } else {
-                if let (true, Some(client)) = (*key == KEYC_MOUSEDOWN3_PANE, client) {
-                    mode_tree_display_menu((*mtd).id, client, x, y, 0);
+                if let (true, Some(client)) = (menu, client) {
+                    mode_tree_display_menu(mode, client, x, y, 0);
                 }
                 *key = KEYC_NONE;
             }
-            return 0;
+        } else {
+            if let (true, Some(client)) = (menu, client) {
+                mode_tree_display_menu(mode, client, x, y, 0);
+            }
+            *key = KEYC_NONE;
         }
+        return false;
+    }
 
-        let line = &((&(*mtd).line_list)[(*mtd).current as usize]);
-        let mut current = Some(line.item);
+    let Some(action) = mode_tree_with_mut(mode, |t| t.key_action(*key, mouse.is_some())) else {
+        *key = KEYC_NONE;
+        return false;
+    };
+    match action {
+        TreeKey::Done => (),
+        TreeKey::Choice => *key = b'\r' as u64,
+        TreeKey::Quit => return true,
+        TreeKey::Help => mode_tree_display_help(mode),
+        TreeKey::Swap(direction) => mode_tree_swap(mode, direction),
+        TreeKey::Build => mode_tree_build_id(mode),
+        TreeKey::BuildCheck => {
+            mode_tree_build_id(mode);
+            mode_tree_with_mut(mode, |t| {
+                if t.preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
+                    t.check_selected();
+                }
+            });
+        }
+        TreeKey::SearchPrompt => mode_tree_set_prompt_id(
+            mode,
+            client,
+            b"(search) ",
+            b"",
+            prompt_type::PROMPT_TYPE_SEARCH,
+            prompt_flags::PROMPT_NOFORMAT,
+            Rc::new(SearchPrompt { mode }),
+        ),
+        TreeKey::SearchSet => mode_tree_search_set(mode),
+        TreeKey::FilterPrompt(filter) => mode_tree_set_prompt_id(
+            mode,
+            client,
+            b"(filter) ",
+            &filter,
+            prompt_type::PROMPT_TYPE_SEARCH,
+            prompt_flags::PROMPT_NOFORMAT,
+            Rc::new(FilterPrompt { mode }),
+        ),
+        TreeKey::ClearFilter => {
+            mode_tree_clear_prompt(mode);
+            mode_tree_clear_filter(mode);
+        }
+    }
+    false
+}
 
-        if let Some(choice) = (*mtd)
+impl mode_tree_data {
+    /// Change the tree for a key, and say what it has still to do. `mouse` is true if the key came
+    /// with a mouse event (for the key that tags). The tree has at least one line.
+    fn key_action(&mut self, key: key_code, mouse: bool) -> TreeKey {
+        let Some(line) = self.line_list.get(self.current as usize) else {
+            return TreeKey::Done;
+        };
+        let (flat, mut current) = (line.flat, Some(line.item));
+
+        if let Some(choice) = self
             .line_list
             .iter()
-            .position(|line| *key == (*mtd).children.get(line.item).key)
+            .position(|line| key == self.children.get(line.item).key)
         {
-            if (choice as u32) > (*mtd).line_list.len() as u32 - 1 {
-                *key = KEYC_NONE;
-                return 0;
-            }
-            (*mtd).current = choice as u32;
-            *key = b'\r' as u64;
-            return 0;
+            self.current = choice as u32;
+            return TreeKey::Choice;
         }
 
         mod code {
@@ -2531,56 +2564,56 @@ unsafe fn mode_tree_key_run(
             pub const KEYC_RIGHT: u64 = keyc::KEYC_RIGHT as u64;
         }
 
-        match *key {
-            code::Q | code::ESC | code::BRACKET_CTRL | code::G_CTRL => return 1,
+        match key {
+            code::Q | code::ESC | code::BRACKET_CTRL | code::G_CTRL => return TreeKey::Quit,
 
-            code::KEYC_F1 | code::H_CTRL => mode_tree_display_help((*mtd).id),
+            code::KEYC_F1 | code::H_CTRL => return TreeKey::Help,
 
             code::KEYC_UP | code::K | code::KEYC_WHEELUP_PANE | code::P_CTRL => {
-                (*mtd).up(true);
+                self.up(true);
             }
 
             code::KEYC_DOWN | code::J | code::KEYC_WHEELDOWN_PANE | code::N_CTRL => {
-                (*mtd).down(true);
+                self.down(true);
             }
 
-            code::KEYC_UP_SHIFT | code::K_UPPER => mode_tree_swap((*mtd).id, -1),
+            code::KEYC_UP_SHIFT | code::K_UPPER => return TreeKey::Swap(-1),
 
-            code::KEYC_DOWN_SHIFT | code::J_UPPER => mode_tree_swap((*mtd).id, 1),
+            code::KEYC_DOWN_SHIFT | code::J_UPPER => return TreeKey::Swap(1),
 
             code::KEYC_PPAGE | code::B_CTRL => {
-                for _ in 0..(*mtd).height {
-                    if (*mtd).current == 0 {
+                for _ in 0..self.height {
+                    if self.current == 0 {
                         break;
                     }
-                    (*mtd).up(true);
+                    self.up(true);
                 }
             }
             code::KEYC_NPAGE | code::F_CTRL => {
-                for _ in 0..(*mtd).height {
-                    if (*mtd).current == (*mtd).line_list.len() as u32 - 1 {
+                for _ in 0..self.height {
+                    if self.current == self.line_list.len() as u32 - 1 {
                         break;
                     }
-                    (*mtd).down(true);
+                    self.down(true);
                 }
             }
             code::G | code::KEYC_HOME => {
-                (*mtd).current = 0;
-                (*mtd).offset = 0;
+                self.current = 0;
+                self.offset = 0;
             }
             code::G_UPPER | code::KEYC_END => {
-                (*mtd).current = (*mtd).line_list.len() as u32 - 1;
-                if (*mtd).current > (*mtd).height.wrapping_sub(1) {
-                    (*mtd).offset = (*mtd).current - (*mtd).height + 1;
+                self.current = self.line_list.len() as u32 - 1;
+                if self.current > self.height.wrapping_sub(1) {
+                    self.offset = self.current - self.height + 1;
                 } else {
-                    (*mtd).offset = 0;
+                    self.offset = 0;
                 }
             }
             code::T => {
                 // Do not allow parents and children to both be tagged: untag
                 // all parents and children of current.
                 let current = current.unwrap();
-                let list = &mut (*mtd).children;
+                let list = &mut self.children;
                 if list.get(current).no_tag == 0 {
                     if list.get(current).tagged == 0 {
                         let mut parent = list.get(current).parent;
@@ -2594,19 +2627,19 @@ unsafe fn mode_tree_key_run(
                     } else {
                         list.get_mut(current).tagged = 0;
                     }
-                    if mouse.is_some() {
-                        (*mtd).down(false);
+                    if mouse {
+                        self.down(false);
                     }
                 }
             }
             code::T_UPPER => {
-                for line in &(*mtd).line_list {
-                    (*mtd).children.get_mut(line.item).tagged = 0;
+                for line in &self.line_list {
+                    self.children.get_mut(line.item).tagged = 0;
                 }
             }
             code::T_CTRL => {
-                for line in &(*mtd).line_list {
-                    let list = &mut (*mtd).children;
+                for line in &self.line_list {
+                    let list = &mut self.children;
                     let item = list.get(line.item);
                     let tagged = match item.parent {
                         None => item.no_tag == 0,
@@ -2616,86 +2649,63 @@ unsafe fn mode_tree_key_run(
                 }
             }
             code::O_UPPER => {
-                sort_next_order(&mut (*mtd).sort_crit);
-                mode_tree_build_id((*mtd).id);
+                sort_next_order(&mut self.sort_crit);
+                return TreeKey::Build;
             }
             code::R => {
-                (*mtd).sort_crit.reversed = !(*mtd).sort_crit.reversed;
-                mode_tree_build_id((*mtd).id);
+                self.sort_crit.reversed = !self.sort_crit.reversed;
+                return TreeKey::Build;
             }
             code::KEYC_LEFT | code::H | code::MINUS => {
-                let list = &mut (*mtd).children;
-                if line.flat != 0 || !list.get(current.unwrap()).expanded {
+                let list = &mut self.children;
+                if flat != 0 || !list.get(current.unwrap()).expanded {
                     current = list.get(current.unwrap()).parent;
                 }
                 if let Some(current) = current {
                     let item = list.get_mut(current);
                     item.expanded = false;
-                    (*mtd).current = item.line;
-                    mode_tree_build_id((*mtd).id);
-                } else {
-                    (*mtd).up(false);
+                    self.current = item.line;
+                    return TreeKey::Build;
                 }
+                self.up(false);
             }
             code::KEYC_RIGHT | code::L | code::PLUS => {
                 let current = current.unwrap();
-                if line.flat != 0 || (*mtd).children.get(current).expanded {
-                    (*mtd).down(false);
-                } else if line.flat == 0 {
-                    (*mtd).children.get_mut(current).expanded = true;
-                    mode_tree_build_id((*mtd).id);
+                if flat != 0 || self.children.get(current).expanded {
+                    self.down(false);
+                } else if flat == 0 {
+                    self.children.get_mut(current).expanded = true;
+                    return TreeKey::Build;
                 }
             }
             code::MINUS_META => {
-                for id in (*mtd).children.roots.clone() {
-                    (*mtd).children.get_mut(id).expanded = false;
+                for id in self.children.roots.clone() {
+                    self.children.get_mut(id).expanded = false;
                 }
-                mode_tree_build_id((*mtd).id);
+                return TreeKey::Build;
             }
             code::PLUS_META => {
-                for id in (*mtd).children.roots.clone() {
-                    (*mtd).children.get_mut(id).expanded = true;
+                for id in self.children.roots.clone() {
+                    self.children.get_mut(id).expanded = true;
                 }
-                mode_tree_build_id((*mtd).id);
+                return TreeKey::Build;
             }
             code::QUESTION_MARK | code::SLASH | code::S_CTRL => {
-                (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
-                mode_tree_set_prompt_id(
-                    (*mtd).id,
-                    client,
-                    b"(search) ",
-                    b"",
-                    prompt_type::PROMPT_TYPE_SEARCH,
-                    prompt_flags::PROMPT_NOFORMAT,
-                    Rc::new(SearchPrompt { mode: (*mtd).id }),
-                );
+                self.search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
+                return TreeKey::SearchPrompt;
             }
             code::N => {
-                (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
-                mode_tree_search_set((*mtd).id);
+                self.search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
+                return TreeKey::SearchSet;
             }
             code::N_UPPER => {
-                (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD;
-                mode_tree_search_set((*mtd).id);
+                self.search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD;
+                return TreeKey::SearchSet;
             }
-            code::F => {
-                let filter = (*mtd).filter.clone().unwrap_or_default();
-                mode_tree_set_prompt_id(
-                    (*mtd).id,
-                    client,
-                    b"(filter) ",
-                    &filter,
-                    prompt_type::PROMPT_TYPE_SEARCH,
-                    prompt_flags::PROMPT_NOFORMAT,
-                    Rc::new(FilterPrompt { mode: (*mtd).id }),
-                );
-            }
-            code::C => {
-                mode_tree_clear_prompt((*mtd).id);
-                mode_tree_clear_filter((*mtd).id);
-            }
+            code::F => return TreeKey::FilterPrompt(self.filter.clone().unwrap_or_default()),
+            code::C => return TreeKey::ClearFilter,
             code::V => {
-                (*mtd).preview = match (*mtd).preview {
+                self.preview = match self.preview {
                     mode_tree_preview::MODE_TREE_PREVIEW_OFF => {
                         mode_tree_preview::MODE_TREE_PREVIEW_BIG
                     }
@@ -2706,14 +2716,11 @@ unsafe fn mode_tree_key_run(
                         mode_tree_preview::MODE_TREE_PREVIEW_NORMAL
                     }
                 };
-                mode_tree_build_id((*mtd).id);
-                if (*mtd).preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
-                    (*mtd).check_selected();
-                }
+                return TreeKey::BuildCheck;
             }
             _ => (),
         }
-        0
+        TreeKey::Done
     }
 }
 
@@ -2834,9 +2841,9 @@ pub fn mode_tree_current_name_id(mode: ModeId) -> Option<Vec<u8>> {
 /// Show a message in the status line of a client, for a prompt of a mode (in the log if there is
 /// no client).
 pub fn mode_tree_message(client: Option<ClientId>, text: &[u8]) {
-    let c = client.map_or(null_mut(), client_ptr_any);
-    // SAFETY: `c` is null or a client of the table.
-    unsafe { status_message_set_bytes(c, -1, 1, false, false, text) }
+    // A client that is gone has no status line: the message goes to the log.
+    let client = client.filter(|&c| with_state(|st| st.clients.with_any(c, |_| ())).is_some());
+    status_message_set_id(client, -1, 1, false, false, text);
 }
 
 /// Move the current line down. The result is false if the tree has no next line and `wrap` is
@@ -2903,12 +2910,7 @@ pub fn mode_tree_key_id(
     mouse: Option<&mouse_event>,
     position: Option<&mut (u32, u32)>,
 ) -> bool {
-    let Some(mtd) = mode_tree_live(mode) else {
-        *key = KEYC_NONE;
-        return false;
-    };
-    // SAFETY: the tree is live, so its pointer is valid.
-    unsafe { mode_tree_key_run(mtd.as_ptr(), client, key, mouse, position) != 0 }
+    mode_tree_key_run(mode, client, key, mouse, position)
 }
 
 /// Run a command from a template: `%1` in it is the name (if there is one). The command keeps its
