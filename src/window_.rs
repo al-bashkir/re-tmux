@@ -5989,8 +5989,8 @@ mod tests {
             assert!(winlink_find_by_index(&raw mut (*s).windows, 7).is_null());
             let wl = winlink_find_by_index(&raw mut (*s).windows, 2);
             assert_eq!((*wl).idx, 2);
-            assert_eq!((*session_winlink_first(s)).idx, 0);
-            assert_eq!((*session_winlink_last(s)).idx, 4);
+            assert_eq!((*s).windows.first().map(|(idx, _)| idx), Some(0));
+            assert_eq!((*s).windows.last().map(|(idx, _)| idx), Some(4));
             assert_eq!(session_winlink_count(SessionId((*s).id)), 5);
             // The two that index_add made last have no window yet.
             assert_eq!(
@@ -6612,8 +6612,10 @@ mod tests {
             session_group_of(ids[1]).as_deref(),
             Some("test-group-order")
         );
-        // SAFETY: `sg` is the group that was made above.
-        assert_eq!(unsafe { session_group_count(sg) }, 3);
+        assert_eq!(
+            with_session_group("test-group-order", session_group::count),
+            Some(3)
+        );
 
         let mut seen = Vec::new();
         for s in session_group_session_ids("test-group-order") {

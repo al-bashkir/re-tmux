@@ -82,26 +82,6 @@ impl IdList for SessionWinlinks {
     }
 }
 
-/// The first winlink of a session in index order, or null if it has none (adapter for the old
-/// code that reads `s.windows`).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn session_winlink_first(s: *const session) -> *mut winlink {
-    // SAFETY: the caller gives a valid session.
-    unsafe { (*s).windows.first() }.map_or(null_mut(), |(_, id)| winlink_ptr(id))
-}
-
-/// The last winlink of a session in index order, or null if it has none (adapter for the old
-/// code that reads `s.windows`).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-pub unsafe fn session_winlink_last(s: *const session) -> *mut winlink {
-    // SAFETY: the caller gives a valid session.
-    unsafe { (*s).windows.last() }.map_or(null_mut(), |(_, id)| winlink_ptr(id))
-}
-
 /// The current winlink of a session.
 pub fn session_curw(s: SessionId) -> Option<WinlinkId> {
     with_state(|st| st.sessions.with_any(s, |s| s.curw_id)).flatten()
@@ -827,25 +807,6 @@ pub fn session_group_remove(s: SessionId) {
         // The drop frees the name and the group.
         drop(remove_session_group(&group));
     }
-}
-
-/// Count number of sessions in session group (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `sg` points to a session group.
-pub unsafe fn session_group_count(sg: *mut session_group) -> u32 {
-    // SAFETY: the caller gives a valid group.
-    unsafe { (*sg).count() }
-}
-
-/// Count number of clients attached to sessions in session group (adapter for the old callers
-/// that have a pointer).
-///
-/// # Safety
-/// `sg` points to a session group.
-pub unsafe fn session_group_attached_count(sg: *mut session_group) -> u32 {
-    // SAFETY: the caller gives a valid group.
-    unsafe { (*sg).attached_count() }
 }
 
 /// Synchronize a session to its session group.

@@ -187,32 +187,24 @@ pub(crate) fn winlink_printable_flags(wl: WinlinkId, escape: i32) -> Option<Stri
 /// Is the winlink the first one (`first`) or the last one of its session? None if the winlink is
 /// not in the table.
 pub(crate) fn winlink_is_end(wl: WinlinkId, first: bool) -> Option<bool> {
-    let wlp = winlink_ptr(wl);
-    if wlp.is_null() {
-        return None;
-    }
-    // SAFETY: the pointer is the one of a winlink in the table, and so is its session.
-    unsafe {
-        let s = (*wlp).session;
-        Some(
-            wlp == if first {
-                session_winlink_first(s)
+    with_state(|st| {
+        let s = st.winlinks.with(wl, |wl| wl.session_id)?;
+        st.sessions.with_any(s?, |s| {
+            let end = if first {
+                s.windows.first()
             } else {
-                session_winlink_last(s)
-            },
-        )
-    }
+                s.windows.last()
+            };
+            end.map(|(_, id)| id) == Some(wl)
+        })
+    })
 }
 
 /// The number of sessions in the group of a session, and the number of clients that are attached
 /// to them. None if the session is in no group.
 pub(crate) fn session_group_counts(s: SessionId) -> Option<(u32, u32)> {
-    let s = session_ptr_any(s);
-    // SAFETY: the pointer is null or the one of a session in the table, and so is its group.
-    unsafe {
-        let sg = session_group_contains(s);
-        (!sg.is_null()).then(|| (session_group_count(sg), session_group_attached_count(sg)))
-    }
+    let group = session_group_of(s)?;
+    with_session_group(&group, |sg| (sg.count(), sg.attached_count()))
 }
 
 /// The number of sessions that have a window: for each group the first session of it counts, and
