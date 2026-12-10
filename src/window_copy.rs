@@ -201,6 +201,10 @@ enum window_copy_line_numbers {
 pub struct window_copy_cmd_state<'a> {
     /// The mode that the command works on.
     id: ModeId,
+    /// The pane of the mode.
+    pane: PaneId,
+    /// How many times the command runs (the prefix of the key, 1 if it has none).
+    prefix: u32,
     wme: *mut window_mode_entry,
     /// The arguments of the command as it was typed.
     args: &'a args,
@@ -243,6 +247,28 @@ impl window_copy_cmd_state<'_> {
         let c = self.c_ptr();
         // SAFETY: the client of a running command is alive.
         !c.is_null() && unsafe { (*c).tty.mouse_drag_flag } != 0
+    }
+
+    /// Move the cursor as many times as the prefix of the command says.
+    fn move_cursor(&self, mv: CursorMove) {
+        for _ in 0..self.prefix {
+            window_copy_cursor_move(self.id, mv, 0);
+        }
+    }
+
+    /// The value of the option word-separators of the session of the command (the value of the
+    /// global session options where the command has no session).
+    fn word_separators(&self) -> Vec<u8> {
+        let read = |owner| {
+            options_read(&[owner], |sets| {
+                sets.first().map(|oo| oo.string("word-separators").to_vec())
+            })
+            .flatten()
+        };
+        self.s
+            .and_then(|s| read(OptionsOwner::Session(s)))
+            .or_else(|| read(OptionsOwner::GlobalSession))
+            .unwrap_or_default()
     }
 
     /// The options of the session of the command (the options of every session where the command
@@ -1943,30 +1969,6 @@ pub unsafe fn window_copy_pagedown1(
     }
 }
 
-pub unsafe fn window_copy_previous_paragraph(wme: *mut window_mode_entry) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
-
-        let oy = (*data).previous_paragraph_line(&*screen_grid((*data).backing));
-
-        window_copy_scroll_to((*wme).id, 0, oy, false);
-    }
-}
-
-pub unsafe fn window_copy_next_paragraph(wme: *mut window_mode_entry) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
-
-        let (ox, oy) = (*data).next_paragraph_pos(&*screen_grid((*data).backing));
-
-        window_copy_scroll_to((*wme).id, ox, oy, false);
-    }
-}
-
 pub unsafe fn window_copy_get_word(wp: *mut window_pane, x: u32, y: u32) -> Vec<u8> {
     // SAFETY: the caller gives a valid pane whose first mode is a copy mode or a view mode, so
     // the mode data and the screens of its data are valid.
@@ -2364,19 +2366,13 @@ fn window_copy_cmd_stop_selection(cs: &mut window_copy_cmd_state) -> window_copy
 }
 
 fn window_copy_cmd_bottom_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-        let data = window_copy_data(wme);
+    window_copy_with(cs.id, |data, _| {
+        data.cx = 0;
+        data.cy = data.screen.grid().sy - 1;
+    });
 
-        (*data).cx = 0;
-        (*data).cy = screen_size_y(&raw mut (*data).screen) - 1;
-
-        window_copy_update_selection((*wme).id, 1, 0);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+    window_copy_update_selection(cs.id, 1, 0);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_cancel(_cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -2577,76 +2573,36 @@ fn window_copy_cmd_copy_selection_and_cancel(
 }
 
 fn window_copy_cmd_cursor_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_cursor_down((*wme).id, 0);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    for _ in 0..cs.prefix {
+        window_copy_cursor_down(cs.id, 0);
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_cursor_down_and_cancel(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
+    let cy = window_copy_view(cs.id).cy;
+    for _ in 0..cs.prefix {
+        window_copy_cursor_down(cs.id, 0);
+    }
 
-        let cy = (*data).cy;
-        while np != 0 {
-            window_copy_cursor_down((*wme).id, 0);
-            np -= 1;
-        }
-
-        if cy == (*data).cy && (*data).oy == 0 {
-            window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
-        } else {
-            window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-        }
+    let v = window_copy_view(cs.id);
+    if cy == v.cy && v.oy == 0 {
+        window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL
+    } else {
+        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
     }
 }
 
 fn window_copy_cmd_cursor_left(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_cursor_move((*wme).id, CursorMove::Left, 0);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    cs.move_cursor(CursorMove::Left);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_cursor_right(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_cursor_move((*wme).id, CursorMove::Right, 0);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    cs.move_cursor(CursorMove::Right);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 // Scroll line containing the cursor to the given position.
@@ -2727,19 +2683,10 @@ fn window_copy_cmd_scroll_top(cs: &mut window_copy_cmd_state) -> window_copy_cmd
 }
 
 fn window_copy_cmd_cursor_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_cursor_up((*wme).id, 0);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    for _ in 0..cs.prefix {
+        window_copy_cursor_up(cs.id, 0);
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_centre_vertical(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -2771,15 +2718,8 @@ fn window_copy_cmd_centre_horizontal(cs: &mut window_copy_cmd_state) -> window_c
 }
 
 fn window_copy_cmd_end_of_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme = cs.wme;
-
-        window_copy_cursor_move((*wme).id, CursorMove::EndOfLine, 0);
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cursor_move(cs.id, CursorMove::EndOfLine, 0);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_halfpage_down(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -2851,495 +2791,352 @@ fn window_copy_cmd_toggle_position(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_history_bottom(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let s: *mut screen = (*data).backing;
-        let old_oy = (*data).oy;
-
-        let oy = screen_hsize(s) + (*data).cy - (*data).oy;
-        if (*data).lineflag == line_sel::LINE_SEL_RIGHT_LEFT && oy == (*data).endsely {
-            window_copy_other_end((*wme).id);
-        }
-
-        (*data).cy = screen_size_y(&(*data).screen) - 1;
-        (*data).cx = window_copy_cursor_limit((*wme).id, screen_hsize(s) + (*data).cy, false);
-        (*data).oy = 0;
-
-        if (*data).searchmark.is_some() && (*data).timeout == 0 {
-            window_copy_search_marks((*wme).id, (*data).searchregex, 1);
-        }
-        window_copy_update_selection((*wme).id, 1, 0);
-        if (*data).oy != old_oy {
-            window_pane_scrollbar_show((*wme).wp, true);
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    let id = cs.id;
+    let v = window_copy_view(id);
+    if v.line_is(line_sel::LINE_SEL_RIGHT_LEFT) && v.line == v.endsely {
+        window_copy_other_end(id);
     }
+
+    let vi = window_copy_vi(id);
+    window_copy_with(id, |data, gd| {
+        data.cy = data.screen.grid().sy - 1;
+        data.cx = window_copy_line_limit(gd, gd.hsize + data.cy, !vi);
+        data.oy = 0;
+    });
+
+    window_copy_refresh_marks(id);
+    window_copy_update_selection(id, 1, 0);
+    if window_copy_view(id).oy != v.oy {
+        window_pane_scrollbar_show_id(cs.pane, true);
+    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_history_top(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let old_oy = (*data).oy;
-
-        let oy = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
-        if (*data).lineflag == line_sel::LINE_SEL_LEFT_RIGHT && oy == (*data).sely {
-            window_copy_other_end((*wme).id);
-        }
-
-        (*data).cy = 0;
-        (*data).cx = 0;
-        (*data).oy = screen_hsize((*data).backing);
-
-        if (*data).searchmark.is_some() && (*data).timeout == 0 {
-            window_copy_search_marks((*wme).id, (*data).searchregex, 1);
-        }
-        window_copy_update_selection((*wme).id, 1, 0);
-        if (*data).oy != old_oy {
-            window_pane_scrollbar_show((*wme).wp, true);
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+    let id = cs.id;
+    let v = window_copy_view(id);
+    if v.line_is(line_sel::LINE_SEL_LEFT_RIGHT) && v.line == v.sely {
+        window_copy_other_end(id);
     }
+
+    window_copy_with(id, |data, gd| {
+        data.cy = 0;
+        data.cx = 0;
+        data.oy = gd.hsize;
+    });
+
+    window_copy_refresh_marks(id);
+    window_copy_update_selection(id, 1, 0);
+    if window_copy_view(id).oy != v.oy {
+        window_pane_scrollbar_show_id(cs.pane, true);
+    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+}
+
+/// Jump again to the character of the last jump: `reverse` goes the other way.
+fn window_copy_jump_again(cs: &window_copy_cmd_state, reverse: bool) {
+    let Some(jumptype) = window_copy_with(cs.id, |data, _| data.jumptype) else {
+        return;
+    };
+    let mv = match (jumptype, reverse) {
+        (window_copy::WINDOW_COPY_JUMPFORWARD, false)
+        | (window_copy::WINDOW_COPY_JUMPBACKWARD, true) => CursorMove::Jump,
+        (window_copy::WINDOW_COPY_JUMPBACKWARD, false)
+        | (window_copy::WINDOW_COPY_JUMPFORWARD, true) => CursorMove::JumpBack,
+        (window_copy::WINDOW_COPY_JUMPTOFORWARD, false)
+        | (window_copy::WINDOW_COPY_JUMPTOBACKWARD, true) => CursorMove::JumpTo,
+        (window_copy::WINDOW_COPY_JUMPTOBACKWARD, false)
+        | (window_copy::WINDOW_COPY_JUMPTOFORWARD, true) => CursorMove::JumpToBack,
+        _ => return,
+    };
+    cs.move_cursor(mv);
 }
 
 fn window_copy_cmd_jump_again(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-
-        match (*data).jumptype {
-            window_copy::WINDOW_COPY_JUMPFORWARD => {
-                while np != 0 {
-                    window_copy_cursor_move((*wme).id, CursorMove::Jump, 0);
-                    np -= 1;
-                }
-            }
-            window_copy::WINDOW_COPY_JUMPBACKWARD => {
-                while np != 0 {
-                    window_copy_cursor_move((*wme).id, CursorMove::JumpBack, 0);
-                    np -= 1;
-                }
-            }
-            window_copy::WINDOW_COPY_JUMPTOFORWARD => {
-                while np != 0 {
-                    window_copy_cursor_move((*wme).id, CursorMove::JumpTo, 0);
-                    np -= 1;
-                }
-            }
-            window_copy::WINDOW_COPY_JUMPTOBACKWARD => {
-                while np != 0 {
-                    window_copy_cursor_move((*wme).id, CursorMove::JumpToBack, 0);
-                    np -= 1;
-                }
-            }
-            _ => (),
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_jump_again(cs, false);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_jump_reverse(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-
-        match (*data).jumptype {
-            window_copy::WINDOW_COPY_JUMPFORWARD => {
-                while np != 0 {
-                    window_copy_cursor_move((*wme).id, CursorMove::JumpBack, 0);
-                    np -= 1;
-                }
-            }
-            window_copy::WINDOW_COPY_JUMPBACKWARD => {
-                while np != 0 {
-                    window_copy_cursor_move((*wme).id, CursorMove::Jump, 0);
-                    np -= 1;
-                }
-            }
-            window_copy::WINDOW_COPY_JUMPTOFORWARD => {
-                while np != 0 {
-                    window_copy_cursor_move((*wme).id, CursorMove::JumpToBack, 0);
-                    np -= 1;
-                }
-            }
-            window_copy::WINDOW_COPY_JUMPTOBACKWARD => {
-                while np != 0 {
-                    window_copy_cursor_move((*wme).id, CursorMove::JumpTo, 0);
-                    np -= 1;
-                }
-            }
-            _ => (),
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_jump_again(cs, true);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_middle_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
+    window_copy_with(cs.id, |data, _| {
+        data.cx = 0;
+        data.cy = (data.screen.grid().sy - 1) / 2;
+    });
 
-        (*data).cx = 0;
-        (*data).cy = (screen_size_y(&raw mut (*data).screen) - 1) / 2;
+    window_copy_update_selection(cs.id, 1, 0);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
+}
 
-        window_copy_update_selection((*wme).id, 1, 0);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+/// The opening brackets, and the closing ones in the same order (the NUL is at the end of each, as
+/// in a C string: a cell with the byte 0 finds it).
+const WINDOW_COPY_BRACKETS_OPEN: [u8; 4] = *b"{[(\0";
+const WINDOW_COPY_BRACKETS_CLOSE: [u8; 4] = *b"}])\0";
+
+/// The byte of the cell at px,py of the backing grid, if the cell holds one byte (and is no padding).
+fn window_copy_cell_byte(id: ModeId, px: u32, py: u32) -> Option<u8> {
+    window_copy_with(id, |_, gd| {
+        let gc = grid_get_cell(gd, px, py);
+        (gc.data.size == 1 && !gc.flags.intersects(grid_flag::PADDING)).then(|| gc.data.data[0])
+    })
+    .flatten()
 }
 
 fn window_copy_cmd_previous_matching_bracket(
     cs: &mut window_copy_cmd_state,
 ) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-        let data = window_copy_data(wme);
-        let s: *mut screen = (*data).backing;
-        let open: [u8; 4] = *b"{[(\0";
-        let close: [u8; 4] = *b"}])\0";
+    let id = cs.id;
+    let mut found: u8 = b'\0';
 
-        let mut found: u8 = b'\0';
-        let mut cp: *mut u8;
-        let mut gc: grid_cell;
-
-        'outer: while np != 0 {
-            // Get cursor position and line length.
-            let mut px = (*data).cx;
-            let mut py = screen_hsize(s) + (*data).cy - (*data).oy;
-            let mut xx = window_copy_find_length((*wme).id, py);
-            if xx == 0 {
-                break;
-            }
-
-            // Get the current character. If not on a bracket, try the
-            // previous. If still not, then behave like previous-word.
-            let mut tried = false;
-            'retry: loop {
-                gc = grid_get_cell(&*screen_grid(s), px, py);
-                if gc.data.size != 1 || gc.flags.intersects(grid_flag::PADDING) {
-                    cp = null_mut();
-                } else {
-                    found = gc.data.data[0];
-                    cp = libc::strchr((&raw const close).cast(), found as i32);
-                }
-                if cp.is_null() {
-                    if (*data).modekeys == modekey::MODEKEY_EMACS {
-                        if !tried && px > 0 {
-                            px -= 1;
-                            tried = true;
-                            continue 'retry;
-                        }
-                        window_copy_cursor_move(
-                            (*wme).id,
-                            CursorMove::PreviousWord {
-                                separators: &close[..3],
-                                already: true,
-                            },
-                            0,
-                        );
-                    }
-
-                    np -= 1;
-                    continue 'outer;
-                }
-                let start = open[cp.offset_from_unsigned((&raw const close).cast())];
-
-                // Walk backward until the matching bracket is reached.
-                let mut n: u32 = 1;
-                let mut failed = 0;
-                loop {
-                    if px == 0 {
-                        if py == 0 {
-                            failed = 1;
-                            break;
-                        }
-                        loop {
-                            py -= 1;
-                            xx = window_copy_find_length((*wme).id, py);
-                            if !(xx == 0 && py > 0) {
-                                break;
-                            }
-                        }
-                        if xx == 0 && py == 0 {
-                            failed = 1;
-                            break;
-                        }
-                        px = xx - 1;
-                    } else {
-                        px -= 1;
-                    }
-
-                    gc = grid_get_cell(&*screen_grid(s), px, py);
-                    if gc.data.size == 1 && !gc.flags.intersects(grid_flag::PADDING) {
-                        if gc.data.data[0] == found {
-                            n += 1;
-                        } else if gc.data.data[0] == start {
-                            n -= 1;
-                        }
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                }
-
-                // Move the cursor to the found location if any.
-                if failed == 0 {
-                    window_copy_scroll_to((*wme).id, px, py, false);
-                }
-                break;
-            } // retry
-            np -= 1;
+    'outer: for _ in 0..cs.prefix {
+        // Get cursor position and line length.
+        let v = window_copy_view(id);
+        let mut px = v.cx;
+        let mut py = v.line;
+        let mut xx = window_copy_find_length(id, py);
+        if xx == 0 {
+            break;
         }
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+        // Get the current character. If not on a bracket, try the
+        // previous. If still not, then behave like previous-word.
+        let mut tried = false;
+        loop {
+            let cp = window_copy_cell_byte(id, px, py).and_then(|byte| {
+                found = byte;
+                WINDOW_COPY_BRACKETS_CLOSE.iter().position(|&b| b == byte)
+            });
+            let Some(cp) = cp else {
+                if window_copy_with(id, |data, _| data.modekeys) == Some(modekey::MODEKEY_EMACS) {
+                    if !tried && px > 0 {
+                        px -= 1;
+                        tried = true;
+                        continue;
+                    }
+                    window_copy_cursor_move(
+                        id,
+                        CursorMove::PreviousWord {
+                            separators: &WINDOW_COPY_BRACKETS_CLOSE[..3],
+                            already: true,
+                        },
+                        0,
+                    );
+                }
+
+                continue 'outer;
+            };
+            let start = WINDOW_COPY_BRACKETS_OPEN[cp];
+
+            // Walk backward until the matching bracket is reached.
+            let mut n: u32 = 1;
+            let mut failed = false;
+            loop {
+                if px == 0 {
+                    if py == 0 {
+                        failed = true;
+                        break;
+                    }
+                    loop {
+                        py -= 1;
+                        xx = window_copy_find_length(id, py);
+                        if !(xx == 0 && py > 0) {
+                            break;
+                        }
+                    }
+                    if xx == 0 && py == 0 {
+                        failed = true;
+                        break;
+                    }
+                    px = xx - 1;
+                } else {
+                    px -= 1;
+                }
+
+                if let Some(byte) = window_copy_cell_byte(id, px, py) {
+                    if byte == found {
+                        n += 1;
+                    } else if byte == start {
+                        n -= 1;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+
+            // Move the cursor to the found location if any.
+            if !failed {
+                window_copy_scroll_to(id, px, py, false);
+            }
+            break;
+        }
     }
+
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_next_matching_bracket(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-        let data = window_copy_data(wme);
-        let s: *mut screen = (*data).backing;
-        let open: [u8; 4] = *b"{[(\0";
-        let close: [u8; 4] = *b"}])\0";
+    let id = cs.id;
+    let mut found = b'\0';
 
-        let mut found = b'\0';
-        let mut gc: grid_cell;
-        let mut cp;
-
-        'outer: while np != 0 {
-            // Get cursor position and line length.
-            let mut px = (*data).cx;
-            let mut py = screen_hsize(s) + (*data).cy - (*data).oy;
-            let mut xx = window_copy_find_length((*wme).id, py);
-            let yy = screen_hsize(s) + screen_size_y(s) - 1;
-            if xx == 0 {
-                break;
-            }
-
-            // Get the current character. If not on a bracket, try the
-            // next. If still not, then behave like next-word.
-            let mut tried = false;
-            'retry: loop {
-                gc = grid_get_cell(&*screen_grid(s), px, py);
-                if gc.data.size != 1 || gc.flags.intersects(grid_flag::PADDING) {
-                    cp = null_mut();
-                } else {
-                    found = gc.data.data[0];
-
-                    // In vi mode, attempt to move to previous bracket if a
-                    // closing bracket is found first. If this fails,
-                    // return to the original cursor position.
-                    cp = libc::strchr((&raw const close).cast(), found as i32);
-                    if !cp.is_null() && (*data).modekeys == modekey::MODEKEY_VI {
-                        let sx = (*data).cx;
-                        let sy = screen_hsize(s) + (*data).cy - (*data).oy;
-
-                        window_copy_scroll_to((*wme).id, px, py, false);
-                        window_copy_cmd_previous_matching_bracket(cs);
-
-                        px = (*data).cx;
-                        py = screen_hsize(s) + (*data).cy - (*data).oy;
-                        gc = grid_get_cell(&*screen_grid(s), px, py);
-                        if gc.data.size == 1
-                            && !gc.flags.intersects(grid_flag::PADDING)
-                            && !libc::strchr((&raw const close).cast(), gc.data.data[0] as i32)
-                                .is_null()
-                        {
-                            window_copy_scroll_to((*wme).id, sx, sy, false);
-                        }
-                        break;
-                    }
-
-                    cp = libc::strchr((&raw const open).cast(), found as i32);
-                }
-                if cp.is_null() {
-                    if (*data).modekeys == modekey::MODEKEY_EMACS {
-                        if !tried && px <= xx {
-                            px += 1;
-                            tried = true;
-                            continue 'retry;
-                        }
-                        window_copy_cursor_move((*wme).id, CursorMove::NextWordEnd(&open[..3]), 0);
-                        np -= 1;
-                        continue 'outer;
-                    }
-                    // For vi, continue searching for bracket until EOL.
-                    if px > xx {
-                        if py == yy {
-                            np -= 1;
-                            continue 'outer;
-                        }
-                        let gl: *mut grid_line = grid_get_line(&mut *screen_grid(s), py);
-                        if !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
-                            np -= 1;
-                            continue 'outer;
-                        }
-                        if (*gl).cellsize as u32 > (*screen_grid(s)).sx {
-                            np -= 1;
-                            continue 'outer;
-                        }
-                        px = 0;
-                        py += 1;
-                        xx = window_copy_find_length((*wme).id, py);
-                    } else {
-                        px += 1;
-                    }
-                    continue 'retry;
-                }
-                let end = close[cp.offset_from_unsigned((&raw const open).cast())];
-
-                // Walk forward until the matching bracket is reached.
-                let mut n = 1;
-                let mut failed = false;
-                loop {
-                    if px > xx {
-                        if py == yy {
-                            failed = true;
-                            break;
-                        }
-                        px = 0;
-                        py += 1;
-                        xx = window_copy_find_length((*wme).id, py);
-                    } else {
-                        px += 1;
-                    }
-
-                    gc = grid_get_cell(&*screen_grid(s), px, py);
-                    if gc.data.size == 1 && !gc.flags.intersects(grid_flag::PADDING) {
-                        if gc.data.data[0] == found {
-                            n += 1;
-                        } else if gc.data.data[0] == end {
-                            n -= 1;
-                        }
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                }
-
-                // Move the cursor to the found location if any.
-                if !failed {
-                    window_copy_scroll_to((*wme).id, px, py, false);
-                }
-                break;
-            }
-            np -= 1;
+    'outer: for _ in 0..cs.prefix {
+        // Get cursor position and line length.
+        let v = window_copy_view(id);
+        let mut px = v.cx;
+        let mut py = v.line;
+        let mut xx = window_copy_find_length(id, py);
+        let yy = window_copy_with(id, |_, gd| gd.hsize + gd.sy - 1).unwrap_or(0);
+        if xx == 0 {
+            break;
         }
 
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+        // Get the current character. If not on a bracket, try the
+        // next. If still not, then behave like next-word.
+        let mut tried = false;
+        loop {
+            let mut cp = None;
+            if let Some(byte) = window_copy_cell_byte(id, px, py) {
+                found = byte;
+
+                // In vi mode, attempt to move to previous bracket if a
+                // closing bracket is found first. If this fails,
+                // return to the original cursor position.
+                cp = WINDOW_COPY_BRACKETS_CLOSE.iter().position(|&b| b == byte);
+                if cp.is_some()
+                    && window_copy_with(id, |data, _| data.modekeys) == Some(modekey::MODEKEY_VI)
+                {
+                    let sx = v.cx;
+                    let sy = v.line;
+
+                    window_copy_scroll_to(id, px, py, false);
+                    window_copy_cmd_previous_matching_bracket(cs);
+
+                    let v = window_copy_view(id);
+                    px = v.cx;
+                    py = v.line;
+                    if window_copy_cell_byte(id, px, py)
+                        .is_some_and(|byte| WINDOW_COPY_BRACKETS_CLOSE.contains(&byte))
+                    {
+                        window_copy_scroll_to(id, sx, sy, false);
+                    }
+                    break;
+                }
+
+                cp = WINDOW_COPY_BRACKETS_OPEN.iter().position(|&b| b == byte);
+            }
+            let Some(cp) = cp else {
+                if window_copy_with(id, |data, _| data.modekeys) == Some(modekey::MODEKEY_EMACS) {
+                    if !tried && px <= xx {
+                        px += 1;
+                        tried = true;
+                        continue;
+                    }
+                    window_copy_cursor_move(
+                        id,
+                        CursorMove::NextWordEnd(&WINDOW_COPY_BRACKETS_OPEN[..3]),
+                        0,
+                    );
+                    continue 'outer;
+                }
+                // For vi, continue searching for bracket until EOL.
+                if px > xx {
+                    if py == yy {
+                        continue 'outer;
+                    }
+                    // The text goes on in the next line only if this line is wrapped and not
+                    // longer than the grid is wide.
+                    let wraps = window_copy_with(id, |_, gd| {
+                        grid_peek_line(gd, py).is_some_and(|gl| {
+                            gl.flags.intersects(grid_line_flag::WRAPPED)
+                                && u32::from(gl.cellsize) <= gd.sx
+                        })
+                    });
+                    if wraps != Some(true) {
+                        continue 'outer;
+                    }
+                    px = 0;
+                    py += 1;
+                    xx = window_copy_find_length(id, py);
+                } else {
+                    px += 1;
+                }
+                continue;
+            };
+            let end = WINDOW_COPY_BRACKETS_CLOSE[cp];
+
+            // Walk forward until the matching bracket is reached.
+            let mut n = 1;
+            let mut failed = false;
+            loop {
+                if px > xx {
+                    if py == yy {
+                        failed = true;
+                        break;
+                    }
+                    px = 0;
+                    py += 1;
+                    xx = window_copy_find_length(id, py);
+                } else {
+                    px += 1;
+                }
+
+                if let Some(byte) = window_copy_cell_byte(id, px, py) {
+                    if byte == found {
+                        n += 1;
+                    } else if byte == end {
+                        n -= 1;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+
+            // Move the cursor to the found location if any.
+            if !failed {
+                window_copy_scroll_to(id, px, py, false);
+            }
+            break;
+        }
     }
+
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_next_paragraph(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_next_paragraph(wme);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    for _ in 0..cs.prefix {
+        let Some((ox, oy)) = window_copy_with(cs.id, |data, gd| data.next_paragraph_pos(gd)) else {
+            break;
+        };
+        window_copy_scroll_to(cs.id, ox, oy, false);
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_next_space(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_cursor_move((*wme).id, CursorMove::NextWord(b""), 0);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    cs.move_cursor(CursorMove::NextWord(b""));
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_next_space_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np: u32 = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_cursor_move((*wme).id, CursorMove::NextWordEnd(b""), 0);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    cs.move_cursor(CursorMove::NextWordEnd(b""));
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_next_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        let separators = options_get_string_(cs.session_options(), "word-separators");
-        let separators = CStr::from_ptr(separators.cast()).to_bytes();
-
-        while np != 0 {
-            window_copy_cursor_move((*wme).id, CursorMove::NextWord(separators), 0);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    let separators = cs.word_separators();
+    cs.move_cursor(CursorMove::NextWord(&separators));
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_next_word_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        let separators = options_get_string_(cs.session_options(), "word-separators");
-        let separators = CStr::from_ptr(separators.cast()).to_bytes();
-
-        while np != 0 {
-            window_copy_cursor_move((*wme).id, CursorMove::NextWordEnd(separators), 0);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    let separators = cs.word_separators();
+    cs.move_cursor(CursorMove::NextWordEnd(&separators));
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_other_end(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3495,68 +3292,30 @@ fn window_copy_cmd_page_up(cs: &mut window_copy_cmd_state) -> window_copy_cmd_ac
 }
 
 fn window_copy_cmd_previous_paragraph(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_previous_paragraph(wme);
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+    for _ in 0..cs.prefix {
+        let Some(oy) = window_copy_with(cs.id, |data, gd| data.previous_paragraph_line(gd)) else {
+            break;
+        };
+        window_copy_scroll_to(cs.id, 0, oy, false);
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_previous_space(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        while np != 0 {
-            window_copy_cursor_move(
-                (*wme).id,
-                CursorMove::PreviousWord {
-                    separators: b"",
-                    already: true,
-                },
-                0,
-            );
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    cs.move_cursor(CursorMove::PreviousWord {
+        separators: b"",
+        already: true,
+    });
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_previous_word(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let mut np = (*wme).prefix;
-
-        let separators = options_get_string_(cs.session_options(), "word-separators");
-        let separators = CStr::from_ptr(separators.cast()).to_bytes();
-
-        while np != 0 {
-            window_copy_cursor_move(
-                (*wme).id,
-                CursorMove::PreviousWord {
-                    separators,
-                    already: true,
-                },
-                0,
-            );
-            np -= 1;
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    let separators = cs.word_separators();
+    cs.move_cursor(CursorMove::PreviousWord {
+        separators: &separators,
+        already: true,
+    });
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_rectangle_on(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -3919,19 +3678,13 @@ fn window_copy_cmd_start_of_line(cs: &mut window_copy_cmd_state) -> window_copy_
 }
 
 fn window_copy_cmd_top_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
+    window_copy_with(cs.id, |data, _| {
+        data.cx = 0;
+        data.cy = 0;
+    });
 
-        (*data).cx = 0;
-        (*data).cy = 0;
-
-        window_copy_update_selection((*wme).id, 1, 0);
-        window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
-    }
+    window_copy_update_selection(cs.id, 1, 0);
+    window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW
 }
 
 fn window_copy_cmd_copy_pipe_no_clear(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -4019,153 +3772,86 @@ fn window_copy_cmd_pipe_and_cancel(cs: &mut window_copy_cmd_state) -> window_cop
 }
 
 fn window_copy_cmd_goto_line(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let arg0 = cs.arg_ptr(0);
+    let id = cs.id;
+    if let Some(arg) = cs.wargs.string(0)
+        && !arg.is_empty()
+        && let Some(lineno) = arg
+            .to_str()
+            .ok()
+            .and_then(|s| strtonum_(s, -1, i32::MAX).ok())
+    {
+        let absolute = window_copy_line_number_is_absolute(id);
+        window_copy_with(id, |data, gd| data.goto_line(gd.hsize, absolute, lineno));
 
-        if *arg0 != b'\0' {
-            window_copy_goto_line(wme, arg0);
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
+        window_copy_update_selection(id, 1, 0);
+        window_copy_redraw_screen(id);
     }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
-/// The characters of a string, and an item of size 0 at the end (the value of `jumpchar`).
-///
-/// # Safety
-/// `arg` is a NUL-terminated string.
-unsafe fn window_copy_jumpchar(arg: *const u8) -> Option<Vec<utf8_data>> {
-    // SAFETY: arg is a NUL-terminated string.
-    let mut chars = utf8_from_bytes(unsafe { CStr::from_ptr(arg.cast()) }.to_bytes());
-    chars.push(utf8_data::default());
-    Some(chars)
+/// The jump commands: remember the character of the argument and the kind of jump, and jump as
+/// many times as the prefix says.
+fn window_copy_cmd_jump(
+    cs: &window_copy_cmd_state,
+    jumptype: window_copy,
+    mv: CursorMove,
+) -> window_copy_cmd_action {
+    if let Some(arg) = cs.wargs.string(0)
+        && !arg.is_empty()
+    {
+        // The characters of the argument, and an item of size 0 at the end.
+        let mut jumpchar = utf8_from_bytes(arg.to_bytes());
+        jumpchar.push(utf8_data::default());
+        window_copy_with(cs.id, |data, _| {
+            data.jumptype = jumptype;
+            data.jumpchar = Some(jumpchar);
+        });
+        cs.move_cursor(mv);
+    }
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_jump_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-        let arg0 = cs.arg_ptr(0);
-
-        if *arg0 != b'\0' {
-            (*data).jumptype = window_copy::WINDOW_COPY_JUMPBACKWARD;
-            (*data).jumpchar = window_copy_jumpchar(arg0);
-            while np != 0 {
-                window_copy_cursor_move((*wme).id, CursorMove::JumpBack, 0);
-                np -= 1;
-            }
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_jump(
+        cs,
+        window_copy::WINDOW_COPY_JUMPBACKWARD,
+        CursorMove::JumpBack,
+    )
 }
 
 fn window_copy_cmd_jump_forward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-        let arg0 = cs.arg_ptr(0);
-
-        if *arg0 != b'\0' {
-            (*data).jumptype = window_copy::WINDOW_COPY_JUMPFORWARD;
-            (*data).jumpchar = window_copy_jumpchar(arg0);
-            while np != 0 {
-                window_copy_cursor_move((*wme).id, CursorMove::Jump, 0);
-                np -= 1;
-            }
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_jump(cs, window_copy::WINDOW_COPY_JUMPFORWARD, CursorMove::Jump)
 }
 
 fn window_copy_cmd_jump_to_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-        let arg0 = cs.arg_ptr(0);
-
-        if *arg0 != b'\0' {
-            (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOBACKWARD;
-            (*data).jumpchar = window_copy_jumpchar(arg0);
-            while np != 0 {
-                window_copy_cursor_move((*wme).id, CursorMove::JumpToBack, 0);
-                np -= 1;
-            }
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_jump(
+        cs,
+        window_copy::WINDOW_COPY_JUMPTOBACKWARD,
+        CursorMove::JumpToBack,
+    )
 }
 
 fn window_copy_cmd_jump_to_forward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-        let data = window_copy_data(wme);
-        let mut np = (*wme).prefix;
-        let arg0 = cs.arg_ptr(0);
-
-        if *arg0 != b'\0' {
-            (*data).jumptype = window_copy::WINDOW_COPY_JUMPTOFORWARD;
-            (*data).jumpchar = window_copy_jumpchar(arg0);
-            while np != 0 {
-                window_copy_cursor_move((*wme).id, CursorMove::JumpTo, 0);
-                np -= 1;
-            }
-        }
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cmd_jump(
+        cs,
+        window_copy::WINDOW_COPY_JUMPTOFORWARD,
+        CursorMove::JumpTo,
+    )
 }
 
 fn window_copy_cmd_jump_to_mark(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-
-        window_copy_jump_to_mark((*wme).id);
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_jump_to_mark(cs.id);
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_next_prompt(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-
-        window_copy_cursor_prompt((*wme).id, 1, cs.wargs.has(b'o'));
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cursor_prompt(cs.id, 1, cs.wargs.has(b'o'));
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_previous_prompt(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
-    // SAFETY: the entry of the state is valid while the command runs (see
-    // `window_copy_cmd_state`), so its pane, its data and the screens of its data are valid. A
-    // command does not remove the mode.
-    unsafe {
-        let wme: *mut window_mode_entry = cs.wme;
-
-        window_copy_cursor_prompt((*wme).id, 0, cs.wargs.has(b'o'));
-        window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
-    }
+    window_copy_cursor_prompt(cs.id, 0, cs.wargs.has(b'o'));
+    window_copy_cmd_action::WINDOW_COPY_CMD_MOVE
 }
 
 fn window_copy_cmd_search_backward(cs: &mut window_copy_cmd_state) -> window_copy_cmd_action {
@@ -5363,6 +5049,8 @@ fn window_copy_mode_command(
                 };
                 let mut cs = window_copy_cmd_state {
                     id,
+                    pane: (*wme).pane,
+                    prefix: (*wme).prefix,
                     wme,
                     args,
                     wargs: &wargs,
@@ -6589,28 +6277,6 @@ pub fn window_copy_search_up(id: ModeId, regex: i32) -> bool {
 
 pub fn window_copy_search_down(id: ModeId, regex: i32) -> bool {
     window_copy_search(id, 1, regex)
-}
-
-pub unsafe fn window_copy_goto_line(wme: *mut window_mode_entry, linestr: *const u8) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid, and `linestr` is a C string. Nothing here removes the
-    // mode.
-    unsafe {
-        let data = window_copy_data(wme);
-
-        let Ok(lineno) = strtonum(linestr, -1, i32::MAX) else {
-            return;
-        };
-
-        (*data).goto_line(
-            screen_hsize((*data).backing),
-            window_copy_line_number_is_absolute((*wme).id),
-            lineno,
-        );
-
-        window_copy_update_selection((*wme).id, 1, 0);
-        window_copy_redraw_screen((*wme).id);
-    }
 }
 
 /// The text of the match that the cursor is on, or just after: none if there are no marks, or no
