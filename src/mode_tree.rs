@@ -460,10 +460,9 @@ pub fn mode_tree_flag_or_default(args: Option<&args>, flag: u8, default: &str) -
         )
 }
 
-/// Set the name of the view of the tree of a mode (see `mode_tree_view_name`).
+/// Set the name of the view of the tree of a mode, shown in the title of the box.
 pub fn mode_tree_view_name_id(mode: ModeId, name: &'static str) {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_view_name(mtd, name) });
+    mode_tree_with_mut(mode, |t| t.view_name = Some(name));
 }
 
 /// Ask for a redraw of a pane.
@@ -847,6 +846,135 @@ impl mode_tree_data {
         let line = self.line_list.get(self.current as usize)?;
         Some(self.children.get(line.item).name.to_bytes().to_vec())
     }
+
+    /// The width and the height of the screen of the tree.
+    fn screen_size(&self) -> (u32, u32) {
+        (self.screen.grid().sx, self.screen.grid().sy)
+    }
+
+    /// Make the lines of the items `ids` (and of the children of those that are open), at a depth.
+    /// `keyed` gets the items in the order in which their keys are asked for: the key of an item
+    /// is asked for after the lines of its children, with the data of the item and its line.
+    fn build_lines(
+        &mut self,
+        ids: &[mode_tree_item_id],
+        depth: u32,
+        keyed: &mut Vec<(mode_tree_item_id, ItemData, u32)>,
+    ) {
+        let mut flat = 1;
+
+        self.depth = depth;
+        if depth > self.maxdepth {
+            self.maxdepth = depth;
+        }
+        for &id in ids {
+            self.line_list.push(mode_tree_line {
+                item: id,
+                depth,
+                last: (Some(&id) == ids.last()) as i32,
+                flat: 0,
+            });
+
+            let line = self.line_list.len() as u32 - 1;
+            let item = self.children.get_mut(id);
+            item.line = line;
+            if !item.children.is_empty() {
+                flat = 0;
+            }
+            if item.expanded {
+                let children = item.children.clone();
+                self.build_lines(&children, depth + 1, keyed);
+            }
+
+            keyed.push((id, self.children.get(id).itemdata, line));
+        }
+        for &id in ids {
+            for line in &mut self.line_list {
+                if line.item == id {
+                    line.flat = flat;
+                }
+            }
+        }
+    }
+
+    /// Set the height of the list: `fixed` is the height of the preview if the mode has one.
+    fn set_height(&mut self, fixed: Option<u32>) {
+        let sy = self.screen_size().1;
+
+        if let Some(height) = fixed {
+            if height < sy {
+                self.height = sy - height;
+            }
+        } else if self.preview == mode_tree_preview::MODE_TREE_PREVIEW_NORMAL {
+            self.height = (sy / 3) * 2;
+            if self.height > self.line_list.len() as u32 {
+                self.height = sy / 2;
+            }
+            if self.height < 10 {
+                self.height = sy;
+            }
+        } else if self.preview == mode_tree_preview::MODE_TREE_PREVIEW_BIG {
+            self.height = sy / 4;
+            if self.height > self.line_list.len() as u32 {
+                self.height = self.line_list.len() as u32;
+            }
+            if self.height < 2 {
+                self.height = 2;
+            }
+        } else {
+            self.height = sy;
+        }
+        if sy - self.height < 2 {
+            self.height = sy;
+        }
+    }
+
+    /// Add an item at the end of the children of `parent` (or of the roots), with data and text
+    /// that are already made. The item keeps the expanded state and the tag mark that the item with
+    /// the same tag had before the build.
+    fn add(
+        &mut self,
+        parent: Option<mode_tree_item_id>,
+        itemdata: ItemData,
+        tag: u64,
+        name: &[u8],
+        text: Option<CString>,
+        expanded: Option<bool>,
+    ) -> mode_tree_item_id {
+        // log_debug("%s: %llu, %s %s", __func__, (unsigned long long)tag, name, (text == NULL ? "" : text));
+
+        // A name that has a NUL byte ends there, as the C string of the item did.
+        let name = CString::new(until_nul(name)).unwrap_or_default();
+
+        let mut item = mode_tree_item {
+            parent,
+            itemdata,
+            line: 0,
+            key: KEYC_NONE,
+            keystr: None,
+            tag,
+            name,
+            text,
+            expanded: false,
+            tagged: 0,
+            draw_as_parent: 0,
+            no_tag: 0,
+            align: 0,
+            children: Vec::new(),
+        };
+
+        if let Some(saved) = self.saved.find(tag) {
+            let saved = self.saved.get(saved);
+            if parent.is_none_or(|parent| self.children.get(parent).expanded) {
+                item.tagged = saved.tagged;
+            }
+            item.expanded = saved.expanded;
+        } else {
+            item.expanded = expanded.unwrap_or(true);
+        }
+
+        self.children.add(parent, item)
+    }
 }
 
 pub struct mode_tree_item {
@@ -949,66 +1077,101 @@ static MODE_TREE_MENU_ITEMS: [menu_item; 4] = [
     menu_item::new("Cancel", 'q' as u64, null_mut()),
 ];
 
-unsafe fn mode_tree_clear_lines(mtd: *mut mode_tree_data) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        (*mtd).line_list = Vec::new();
+/// The key of the item on a line: the one that the mode gives, or the number of the line (the
+/// digits, then the letters with Meta), or none.
+fn mode_tree_line_key(
+    ops: &dyn ModeTreeOps,
+    mode: ModeId,
+    itemdata: ItemData,
+    line: u32,
+) -> key_code {
+    if let Some(key) = ops.key(mode, itemdata, line) {
+        if key == KEYC_UNKNOWN { KEYC_NONE } else { key }
+    } else if line < 10 {
+        (b'0' as u32 + line) as u64
+    } else if line < 36 {
+        KEYC_META | (b'a' as u32 + line - 10) as u64
+    } else {
+        KEYC_NONE
     }
 }
 
-unsafe fn mode_tree_build_lines(mtd: *mut mode_tree_data, ids: &[mode_tree_item_id], depth: u32) {
-    // SAFETY: the caller gives a valid tree. The mode callback gets the data of the mode and the
-    // data of an item, and does not touch the tree.
-    unsafe {
-        let mut flat = 1;
+/// Build the tree of a mode again.
+pub fn mode_tree_build_id(mode: ModeId) {
+    // The mode adds the items (and gives the key of each line) with no scope open: it looks the tree
+    // up again for each item. The sort criteria and the tag are copies that it changes, and the tree
+    // gets the criteria back.
+    let Some((ops, mut crit, filter, mut tag)) = mode_tree_with_mut(mode, |t| {
+        let tag = t
+            .line_list
+            .get(t.current as usize)
+            .map_or(u64::MAX, |line| t.children.get(line.item).tag);
+        t.saved = std::mem::take(&mut t.children);
+        (t.ops.clone(), t.sort_crit, t.filter.clone(), tag)
+    }) else {
+        return;
+    };
 
-        (*mtd).depth = depth;
-        if depth > (*mtd).maxdepth {
-            (*mtd).maxdepth = depth;
-        }
-        for &id in ids {
-            (*mtd).line_list.push(mode_tree_line {
-                item: id,
-                depth,
-                last: (Some(&id) == ids.last()) as i32,
-                flat: 0,
-            });
+    ops.sort(&mut crit);
+    ops.build(mode, &mut crit, &mut tag, filter.as_deref());
+    let Some(no_matches) = mode_tree_with_mut(mode, |t| {
+        t.no_matches = t.children.roots.is_empty() as i32;
+        t.no_matches != 0
+    }) else {
+        return;
+    };
+    if no_matches {
+        ops.build(mode, &mut crit, &mut tag, None);
+    }
 
-            let line = (*mtd).line_list.len() as u32 - 1;
-            let item = (*mtd).children.get_mut(id);
-            item.line = line;
-            if !item.children.is_empty() {
-                flat = 0;
-            }
-            if item.expanded {
-                let children = item.children.clone();
-                mode_tree_build_lines(mtd, &children, depth + 1);
-            }
+    let Some(keyed) = mode_tree_with_mut(mode, |t| {
+        t.sort_crit = crit;
+        t.saved = mode_tree_list::default();
 
-            let itemdata = (*mtd).children.get(id).itemdata;
-            let ops = (*mtd).ops.clone();
-            let key = if let Some(key) = ops.key((*mtd).id, itemdata, line) {
-                if key == KEYC_UNKNOWN { KEYC_NONE } else { key }
-            } else if line < 10 {
-                (b'0' as u32 + line) as u64
-            } else if line < 36 {
-                KEYC_META | (b'a' as u32 + line - 10) as u64
-            } else {
-                KEYC_NONE
-            };
-            let item = (*mtd).children.get_mut(id);
+        t.line_list = Vec::new();
+        t.maxdepth = 0;
+        let roots = t.children.roots.clone();
+        let mut keyed = Vec::new();
+        t.build_lines(&roots, 0, &mut keyed);
+        keyed
+    }) else {
+        return;
+    };
+    let keys: Vec<_> = keyed
+        .into_iter()
+        .map(|(id, itemdata, line)| (id, mode_tree_line_key(&*ops, mode, itemdata, line)))
+        .collect();
+
+    let Some((preview, sy)) = mode_tree_with_mut(mode, |t| {
+        for (id, key) in keys {
+            let item = t.children.get_mut(id);
             item.key = key;
             item.keystr = (key != KEYC_NONE)
                 .then(|| CString::new(key_string_lookup_key(key, 0)).unwrap_or_default());
         }
-        for &id in ids {
-            for line in &mut (*mtd).line_list {
-                if line.item == id {
-                    line.flat = flat;
-                }
-            }
+
+        if tag == u64::MAX
+            && let Some(line) = t.line_list.get(t.current as usize)
+        {
+            tag = t.children.get(line.item).tag;
         }
-    }
+
+        let (sx, sy) = t.screen_size();
+        t.width = sx;
+        (t.preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF, sy)
+    }) else {
+        return;
+    };
+    let fixed = if preview { ops.height(mode, sy) } else { None };
+    mode_tree_with_mut(mode, |t| {
+        if preview {
+            t.set_height(fixed);
+        } else {
+            t.height = sy;
+        }
+        t.set_current(tag);
+        t.check_selected();
+    });
 }
 
 fn mode_tree_clear_tagged(list: &mut mode_tree_list, ids: &[mode_tree_item_id]) {
@@ -1159,90 +1322,6 @@ unsafe fn mode_tree_zoom_flag(mtd: *mut mode_tree_data, zoom: bool) {
     }
 }
 
-pub unsafe fn mode_tree_set_height(mtd: *mut mode_tree_data) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let s: *mut screen = &raw mut (*mtd).screen;
-
-        let ops = (*mtd).ops.clone();
-        if let Some(height) = ops.height((*mtd).id, screen_size_y(s)) {
-            if height < screen_size_y(s) {
-                (*mtd).height = screen_size_y(s) - height;
-            }
-        } else if (*mtd).preview == mode_tree_preview::MODE_TREE_PREVIEW_NORMAL {
-            (*mtd).height = (screen_size_y(s) / 3) * 2;
-            if (*mtd).height > (*mtd).line_list.len() as u32 {
-                (*mtd).height = screen_size_y(s) / 2;
-            }
-            if (*mtd).height < 10 {
-                (*mtd).height = screen_size_y(s);
-            }
-        } else if (*mtd).preview == mode_tree_preview::MODE_TREE_PREVIEW_BIG {
-            (*mtd).height = screen_size_y(s) / 4;
-            if (*mtd).height > (*mtd).line_list.len() as u32 {
-                (*mtd).height = (*mtd).line_list.len() as u32;
-            }
-            if (*mtd).height < 2 {
-                (*mtd).height = 2;
-            }
-        } else {
-            (*mtd).height = screen_size_y(s);
-        }
-        if screen_size_y(s) - (*mtd).height < 2 {
-            (*mtd).height = screen_size_y(s);
-        }
-    }
-}
-
-pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        let s = &raw mut (*mtd).screen;
-
-        let mut tag = if !(*mtd).line_list.is_empty() {
-            (*mtd).line_item((*mtd).current as usize).tag
-        } else {
-            u64::MAX
-        };
-
-        (*mtd).saved = std::mem::take(&mut (*mtd).children);
-
-        let ops = (*mtd).ops.clone();
-        ops.sort(&mut (*mtd).sort_crit);
-        let filter = (*mtd).filter.clone();
-        ops.build(
-            (*mtd).id,
-            &mut (*mtd).sort_crit,
-            &mut tag,
-            filter.as_deref(),
-        );
-        (*mtd).no_matches = (*mtd).children.roots.is_empty() as i32;
-        if (*mtd).no_matches != 0 {
-            ops.build((*mtd).id, &mut (*mtd).sort_crit, &mut tag, None);
-        }
-
-        (*mtd).saved = mode_tree_list::default();
-
-        mode_tree_clear_lines(mtd);
-        (*mtd).maxdepth = 0;
-        let roots = (*mtd).children.roots.clone();
-        mode_tree_build_lines(mtd, &roots, 0);
-
-        if !(*mtd).line_list.is_empty() && tag == u64::MAX {
-            tag = (*mtd).line_item((*mtd).current as usize).tag;
-        }
-
-        (*mtd).width = screen_size_x(s);
-        if (*mtd).preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
-            mode_tree_set_height(mtd);
-        } else {
-            (*mtd).height = screen_size_y(s);
-        }
-        (*mtd).set_current(tag);
-        (*mtd).check_selected();
-    }
-}
-
 /// The tree of a mode if it is live (adapter for the code of this file that has the pointer).
 fn mode_tree_live(mode: ModeId) -> Option<NonNull<mode_tree_data>> {
     with_state(|st| st.mode_trees.find(mode))
@@ -1286,7 +1365,7 @@ pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
 
         mode_tree_clear_prompt((*mtd).id);
         (*mtd).children = mode_tree_list::default();
-        mode_tree_clear_lines(mtd);
+        (*mtd).line_list = Vec::new();
         screen_free(&mut (*mtd).screen);
 
         (*mtd).search = None;
@@ -1304,95 +1383,11 @@ pub unsafe fn mode_tree_resize(mtd: *mut mode_tree_data, sx: u32, sy: u32) {
 
         screen_resize(&mut *s, sx, sy, false);
 
-        mode_tree_build(mtd);
+        mode_tree_build_id((*mtd).id);
         mode_tree_draw(&mut *mtd);
 
         (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
     }
-}
-
-/// Set the name of the view that is shown in the title of the box.
-pub unsafe fn mode_tree_view_name(mtd: *mut mode_tree_data, name: &'static str) {
-    unsafe {
-        // SAFETY: the caller gives a valid tree.
-        (*mtd).view_name = Some(name);
-    }
-}
-
-/// Add an item at the end of the children of `parent` (or of the roots), with data and text that
-/// are already made. The item keeps the expanded state and the tag mark that the item with the same
-/// tag had before the build.
-///
-/// # Safety
-/// `mtd` is a valid tree.
-unsafe fn mode_tree_add_data(
-    mtd: *mut mode_tree_data,
-    parent: Option<mode_tree_item_id>,
-    itemdata: ItemData,
-    tag: u64,
-    name: &[u8],
-    text: Option<CString>,
-    expanded: Option<bool>,
-) -> mode_tree_item_id {
-    // SAFETY: the caller gives a valid tree.
-    unsafe {
-        // log_debug("%s: %llu, %s %s", __func__, (unsigned long long)tag, name, (text == NULL ? "" : text));
-
-        // A name that has a NUL byte ends there, as the C string of the item did.
-        let name = CString::new(until_nul(name)).unwrap_or_default();
-
-        let mut item = mode_tree_item {
-            parent,
-            itemdata,
-            line: 0,
-            key: KEYC_NONE,
-            keystr: None,
-            tag,
-            name,
-            text,
-            expanded: false,
-            tagged: 0,
-            draw_as_parent: 0,
-            no_tag: 0,
-            align: 0,
-            children: Vec::new(),
-        };
-
-        let list = &mut (*mtd).children;
-        if let Some(saved) = (*mtd).saved.find(tag) {
-            let saved = (*mtd).saved.get(saved);
-            if parent.is_none_or(|parent| list.get(parent).expanded) {
-                item.tagged = saved.tagged;
-            }
-            item.expanded = saved.expanded;
-        } else {
-            item.expanded = expanded.unwrap_or(true);
-        }
-
-        list.add(parent, item)
-    }
-}
-
-pub unsafe fn mode_tree_draw_as_parent(mtd: *mut mode_tree_data, mti: mode_tree_item_id) {
-    // SAFETY: the caller gives a valid tree and an item of it.
-    unsafe { (*mtd).children.get_mut(mti).draw_as_parent = 1 };
-}
-
-pub unsafe fn mode_tree_no_tag(mtd: *mut mode_tree_data, mti: mode_tree_item_id) {
-    // SAFETY: the caller gives a valid tree and an item of it.
-    unsafe { (*mtd).children.get_mut(mti).no_tag = 1 };
-}
-
-/// Set the alignment of the name of an item: -1 to align left, 0 (default) to not align, or 1 to
-/// align right.
-pub unsafe fn mode_tree_align(mtd: *mut mode_tree_data, mti: mode_tree_item_id, align: i32) {
-    // SAFETY: the caller gives a valid tree and an item of it.
-    unsafe { (*mtd).children.get_mut(mti).align = align };
-}
-
-pub unsafe fn mode_tree_remove(mtd: *mut mode_tree_data, mti: mode_tree_item_id) {
-    // SAFETY: the caller gives a valid tree and an item of it.
-    unsafe { (*mtd).children.remove(mti) };
 }
 
 pub fn mode_tree_draw(mtd: &mut mode_tree_data) {
@@ -1937,7 +1932,7 @@ pub unsafe fn mode_tree_search_set(mtd: *mut mode_tree_data) {
             up = item.parent;
         }
 
-        mode_tree_build(mtd);
+        mode_tree_build_id((*mtd).id);
         (*mtd).set_current(tag);
         mode_tree_draw(&mut *mtd);
         (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
@@ -1998,7 +1993,7 @@ impl PromptHandler for FilterPrompt {
         // SAFETY: the tree is live, so its pointer is valid.
         unsafe {
             (*mtd.as_ptr()).filter = filter;
-            mode_tree_build(mtd.as_ptr());
+            mode_tree_build_id(self.mode);
             mode_tree_draw(&mut *mtd.as_ptr());
             (*(*mtd.as_ptr()).wp).flags |= window_pane_flags::PANE_REDRAW;
         }
@@ -2015,7 +2010,7 @@ unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
         // SAFETY: the caller gives a valid tree.
         (*mtd).filter = None;
 
-        mode_tree_build(mtd);
+        mode_tree_build_id((*mtd).id);
         mode_tree_draw(&mut *mtd);
         (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
     }
@@ -2533,11 +2528,11 @@ unsafe fn mode_tree_key_run(
             }
             code::O_UPPER => {
                 sort_next_order(&mut (*mtd).sort_crit);
-                mode_tree_build(mtd);
+                mode_tree_build_id((*mtd).id);
             }
             code::R => {
                 (*mtd).sort_crit.reversed = !(*mtd).sort_crit.reversed;
-                mode_tree_build(mtd);
+                mode_tree_build_id((*mtd).id);
             }
             code::KEYC_LEFT | code::H | code::MINUS => {
                 let list = &mut (*mtd).children;
@@ -2548,7 +2543,7 @@ unsafe fn mode_tree_key_run(
                     let item = list.get_mut(current);
                     item.expanded = false;
                     (*mtd).current = item.line;
-                    mode_tree_build(mtd);
+                    mode_tree_build_id((*mtd).id);
                 } else {
                     (*mtd).up(false);
                 }
@@ -2559,20 +2554,20 @@ unsafe fn mode_tree_key_run(
                     (*mtd).down(false);
                 } else if line.flat == 0 {
                     (*mtd).children.get_mut(current).expanded = true;
-                    mode_tree_build(mtd);
+                    mode_tree_build_id((*mtd).id);
                 }
             }
             code::MINUS_META => {
                 for id in (*mtd).children.roots.clone() {
                     (*mtd).children.get_mut(id).expanded = false;
                 }
-                mode_tree_build(mtd);
+                mode_tree_build_id((*mtd).id);
             }
             code::PLUS_META => {
                 for id in (*mtd).children.roots.clone() {
                     (*mtd).children.get_mut(id).expanded = true;
                 }
-                mode_tree_build(mtd);
+                mode_tree_build_id((*mtd).id);
             }
             code::QUESTION_MARK | code::SLASH | code::S_CTRL => {
                 (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
@@ -2622,7 +2617,7 @@ unsafe fn mode_tree_key_run(
                         mode_tree_preview::MODE_TREE_PREVIEW_NORMAL
                     }
                 };
-                mode_tree_build(mtd);
+                mode_tree_build_id((*mtd).id);
                 if (*mtd).preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
                     (*mtd).check_selected();
                 }
@@ -2680,12 +2675,6 @@ pub fn mode_tree_zoom_id(mode: ModeId, args: Option<&args>) {
     mode_tree_with(mode, |mtd| unsafe { mode_tree_zoom_flag(mtd, zoom) });
 }
 
-/// Build the tree of a mode again.
-pub fn mode_tree_build_id(mode: ModeId) {
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_build(mtd) });
-}
-
 /// Draw the tree of a mode.
 pub fn mode_tree_draw_id(mode: ModeId) {
     // SAFETY: the tree is live, so its pointer is valid.
@@ -2704,8 +2693,9 @@ pub fn mode_tree_free_id(mode: ModeId) {
     mode_tree_with(mode, |mtd| unsafe { mode_tree_free(mtd) });
 }
 
-/// Add an item at the end of the children of `parent` (or of the roots) of the tree of a mode (see
-/// `mode_tree_add_data`). The result is none if the tree is gone.
+/// Add an item at the end of the children of `parent` (or of the roots) of the tree of a mode. The
+/// item keeps the expanded state and the tag mark that the item with the same tag had before the
+/// build. The result is none if the tree is gone.
 pub fn mode_tree_add_id(
     mode: ModeId,
     parent: Option<mode_tree_item_id>,
@@ -2717,38 +2707,32 @@ pub fn mode_tree_add_id(
 ) -> Option<mode_tree_item_id> {
     // The text ends at its first NUL byte, as a C string.
     let text = text.map(mode_tree_cstring);
-    // SAFETY: the tree is live, so its pointer is valid.
-    mode_tree_with(mode, |mtd| unsafe {
-        mode_tree_add_data(mtd, parent, itemdata, tag, name, text, expanded)
-    })
+    mode_tree_with_mut(mode, |t| t.add(parent, itemdata, tag, name, text, expanded))
 }
 
-/// Set the alignment of the name of an item of the tree of a mode (see `mode_tree_align`). The item
-/// is one that `mode_tree_add_id` gave for the build that runs.
+/// Set the alignment of the name of an item of the tree of a mode: -1 to align left, 0 (default) to
+/// not align, or 1 to align right. The item is one that `mode_tree_add_id` gave for the build that
+/// runs.
 pub fn mode_tree_align_id(mode: ModeId, mti: mode_tree_item_id, align: i32) {
-    // SAFETY: the tree is live, so its pointer is valid, and the item is an item of it.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_align(mtd, mti, align) });
+    mode_tree_with_mut(mode, |t| t.children.get_mut(mti).align = align);
 }
 
-/// Make an item of the tree of a mode one that cannot be tagged (see `mode_tree_no_tag`). The item
-/// is one that `mode_tree_add_id` gave for the build that runs.
-pub fn mode_tree_no_tag_id(mode: ModeId, mti: mode_tree_item_id) {
-    // SAFETY: as for `mode_tree_align_id`.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_no_tag(mtd, mti) });
-}
-
-/// Make an item of the tree of a mode draw as its parent (see `mode_tree_draw_as_parent`). The item
-/// is one that `mode_tree_add_id` gave for the build that runs.
-pub fn mode_tree_draw_as_parent_id(mode: ModeId, mti: mode_tree_item_id) {
-    // SAFETY: as for `mode_tree_align_id`.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_draw_as_parent(mtd, mti) });
-}
-
-/// Take an item out of the tree of a mode (see `mode_tree_remove`). The item is one that
+/// Make an item of the tree of a mode one that cannot be tagged. The item is one that
 /// `mode_tree_add_id` gave for the build that runs.
+pub fn mode_tree_no_tag_id(mode: ModeId, mti: mode_tree_item_id) {
+    mode_tree_with_mut(mode, |t| t.children.get_mut(mti).no_tag = 1);
+}
+
+/// Make an item of the tree of a mode draw as its parent. The item is one that `mode_tree_add_id`
+/// gave for the build that runs.
+pub fn mode_tree_draw_as_parent_id(mode: ModeId, mti: mode_tree_item_id) {
+    mode_tree_with_mut(mode, |t| t.children.get_mut(mti).draw_as_parent = 1);
+}
+
+/// Take an item out of the tree of a mode. The item is one that `mode_tree_add_id` gave for the
+/// build that runs.
 pub fn mode_tree_remove_id(mode: ModeId, mti: mode_tree_item_id) {
-    // SAFETY: as for `mode_tree_align_id`.
-    mode_tree_with(mode, |mtd| unsafe { mode_tree_remove(mtd, mti) });
+    mode_tree_with_mut(mode, |t| t.children.remove(mti));
 }
 
 /// Expand the item with a tag, if the tree shows it, and build the tree again if the item was
