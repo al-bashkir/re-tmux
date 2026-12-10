@@ -349,12 +349,12 @@ pub unsafe fn tty_term_strip(s: *const u8) -> *mut u8 {
     }
 }
 
-pub unsafe fn tty_term_override_next(s: &str, offset: *mut usize) -> *mut u8 {
+pub unsafe fn tty_term_override_next(s: &[u8], offset: *mut usize) -> *mut u8 {
     const SIZEOF_VALUE: usize = 8192;
     static mut VALUE: [u8; 8192] = [0; 8192];
 
     unsafe {
-        let remaining = s.as_bytes().get(*offset..).unwrap_or(&[]);
+        let remaining = s.get(*offset..).unwrap_or(&[]);
 
         if remaining.is_empty() {
             return null_mut();
@@ -390,7 +390,7 @@ pub unsafe fn tty_term_override_next(s: &str, offset: *mut usize) -> *mut u8 {
 
 pub unsafe fn tty_term_apply(
     term: *mut tty_term,
-    capabilities: &str,
+    capabilities: &[u8],
     quiet: i32,
     flags: term_flags,
 ) {
@@ -498,9 +498,14 @@ pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
             s = (*ov).string_ptr();
 
             offset = 0;
-            first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
+            first = tty_term_override_next(cstr_to_str(s).as_bytes(), &raw mut offset);
             if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
-                tty_term_apply(term, &cstr_to_str(s.add(offset)), 0, term_flags::empty());
+                tty_term_apply(
+                    term,
+                    cstr_to_str(s.add(offset)).as_bytes(),
+                    0,
+                    term_flags::empty(),
+                );
             }
             a = options_array_next(a);
         }
@@ -695,7 +700,7 @@ pub unsafe fn tty_term_create(
                 let s = (*ov).string_ptr();
 
                 let mut offset = 0;
-                let first = tty_term_override_next(&cstr_to_str(s), &raw mut offset);
+                let first = tty_term_override_next(cstr_to_str(s).as_bytes(), &raw mut offset);
                 if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
                     tty_parse_client_features(
                         c,
