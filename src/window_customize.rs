@@ -660,6 +660,16 @@ fn window_customize_cstr_text(bytes: &[u8]) -> &str {
     std::str::from_utf8(until_nul(bytes)).unwrap_or("%s-invalid-utf8")
 }
 
+/// The bytes of the parts one after the other, each up to its first NUL byte (as a C format with
+/// `%s` for each part).
+fn window_customize_join(parts: &[&[u8]]) -> Vec<u8> {
+    parts
+        .iter()
+        .flat_map(|part| until_nul(part))
+        .copied()
+        .collect()
+}
+
 /// The tag of a key table (`key` is none) or of a key binding and of its parts (numbered 1 to 3).
 fn window_customize_key_tag(table: &[u8], key: Option<key_code>, part: u8) -> u64 {
     let bound = [key.is_some().into(), part];
@@ -2203,14 +2213,14 @@ fn window_customize_set_option(
         } else {
             ""
         };
-        let name_text = window_customize_text(name);
+        let scope_text = [space.as_bytes(), text.as_bytes(), b") "].concat();
         let prompt = if is_array {
             match &item.array_key {
-                None => format!("({name_text}[+]{space}{text}) "),
-                Some(key) => format!("({name_text}[{}]{space}{text}) ", _b(key)),
+                None => window_customize_join(&[b"(", name, b"[+]", &scope_text]),
+                Some(key) => window_customize_join(&[b"(", name, b"[", key, b"]", &scope_text]),
             }
         } else {
-            format!("({name_text}{space}{text}) ")
+            window_customize_join(&[b"(", name, &scope_text])
         };
         let Some(value) = options_read(&[owner], |sets| {
             sets[0]
@@ -2235,7 +2245,7 @@ fn window_customize_set_option(
         mode_tree_set_prompt_id(
             host.mode,
             client,
-            prompt.as_bytes(),
+            &prompt,
             until_nul(&value),
             prompt_type::PROMPT_TYPE_COMMAND,
             prompt_flags::PROMPT_NOFORMAT,
@@ -2416,7 +2426,7 @@ fn window_customize_set_array_key(host: Host, client: Option<ClientId>, data: It
         return;
     };
 
-    let prompt = format!("({}[{}]) ", _b(&item.name), _b(array_key));
+    let prompt = window_customize_join(&[b"(", &item.name, b"[", array_key, b"]) "]);
     let new_item = CustomizeItem {
         option_type: item.option_type,
         owner: Some(owner),
@@ -2430,7 +2440,7 @@ fn window_customize_set_array_key(host: Host, client: Option<ClientId>, data: It
     mode_tree_set_prompt_id(
         host.mode,
         client,
-        prompt.as_bytes(),
+        &prompt,
         array_key,
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_NOFORMAT,
@@ -3006,7 +3016,7 @@ impl PromptHandler for ChangePrompt {
 fn window_customize_open_change(
     host: Host,
     client: Option<ClientId>,
-    prompt: &str,
+    prompt: &[u8],
     change: window_customize_change,
     tagged: bool,
 ) {
@@ -3015,7 +3025,7 @@ fn window_customize_open_change(
     mode_tree_set_prompt_id(
         host.mode,
         client,
-        prompt.as_bytes(),
+        prompt,
         b"",
         prompt_type::PROMPT_TYPE_COMMAND,
         prompt_flags::PROMPT_SINGLE | prompt_flags::PROMPT_NOFORMAT | host.prompt_flags(),
@@ -3188,10 +3198,7 @@ fn window_customize_key(
                         && item.array_key.is_some())
                     && item.type_ != window_customize_item_type::WINDOW_CUSTOMIZE_ITEM_ENVIRONMENT
                 {
-                    let prompt = format!(
-                        "Reset {} to default? ",
-                        window_customize_cstr_text(&item.name)
-                    );
+                    let prompt = window_customize_join(&[b"Reset ", &item.name, b" to default? "]);
                     window_customize_open_change(
                         host,
                         client,
@@ -3208,7 +3215,7 @@ fn window_customize_key(
                     window_customize_open_change(
                         host,
                         client,
-                        &prompt,
+                        prompt.as_bytes(),
                         window_customize_change::WINDOW_CUSTOMIZE_RESET,
                         true,
                     );
@@ -3216,10 +3223,11 @@ fn window_customize_key(
             }
             Some(b'u') => {
                 if let Some((_, item)) = &current {
-                    let name = window_customize_cstr_text(&item.name);
                     let prompt = match &item.array_key {
-                        Some(key) => format!("Unset {name}[{}]? ", _b(key)),
-                        None => format!("Unset {name}? "),
+                        Some(key) => {
+                            window_customize_join(&[b"Unset ", &item.name, b"[", key, b"]? "])
+                        }
+                        None => window_customize_join(&[b"Unset ", &item.name, b"? "]),
                     };
                     window_customize_open_change(
                         host,
@@ -3237,7 +3245,7 @@ fn window_customize_key(
                     window_customize_open_change(
                         host,
                         client,
-                        &prompt,
+                        prompt.as_bytes(),
                         window_customize_change::WINDOW_CUSTOMIZE_UNSET,
                         true,
                     );
