@@ -66,7 +66,7 @@ struct window_switch_itemdata {
     session: u32,
     winlink: i32,
 
-    text: String,
+    text: Vec<u8>,
     /// The columns of the text that the filter matched; None with no filter.
     columns: Option<Vec<u32>>,
 
@@ -97,7 +97,7 @@ impl window_switch_list {
         let mut matches = Vec::new();
         for (idx, item) in self.item_list.iter_mut().enumerate() {
             if !filter.is_empty() {
-                let Some(found) = fuzzy_match(filter, item.text.as_bytes(), sx) else {
+                let Some(found) = fuzzy_match(filter, &item.text, sx) else {
                     continue;
                 };
                 item.columns = Some(found.columns);
@@ -279,7 +279,9 @@ fn window_switch_item(
     let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
     ft.defaults(None, Some(s), wl, None);
     let expanded = ft.expand(format);
-    let text = String::from_utf8_lossy(until_nul(&expanded)).into_owned();
+    let text = String::from_utf8_lossy(until_nul(&expanded))
+        .into_owned()
+        .into_bytes();
     drop(ft);
 
     let (type_, winlink) = match wl {
@@ -340,7 +342,7 @@ fn window_switch_build(mode: ModeId) {
 /// A row of the list as the drawing needs it: a copy, so that the drawing holds no scope of the
 /// table.
 struct window_switch_row {
-    text: String,
+    text: Vec<u8>,
     /// The columns of the text that the filter matched.
     columns: Option<Vec<u32>>,
     selected: bool,
@@ -359,10 +361,10 @@ fn window_switch_draw_row(
 
     w.cursormove(0, i as i32);
     match selection {
-        None => w.draw_format(&GRID_DEFAULT_CELL, sx, item.text.as_bytes(), 0),
+        None => w.draw_format(&GRID_DEFAULT_CELL, sx, &item.text, 0),
         Some(sgc) => {
             w.clearendofline(sgc.bg as u32);
-            w.draw_format(sgc, sx, item.text.as_bytes(), 0);
+            w.draw_format(sgc, sx, &item.text, 0);
         }
     }
 
@@ -818,7 +820,7 @@ mod tests {
                     type_: window_switch_type::WINDOW_SWITCH_TYPE_WINDOW,
                     session: 0,
                     winlink: order as i32,
-                    text: (*text).to_string(),
+                    text: text.as_bytes().to_vec(),
                     columns: None,
                     score: 0,
                     order,
@@ -831,7 +833,7 @@ mod tests {
     fn shown(l: &window_switch_list) -> Vec<&str> {
         (0..l.size())
             .filter_map(|i| l.get(i))
-            .map(|item| item.text.as_str())
+            .map(|item| std::str::from_utf8(&item.text).unwrap())
             .collect()
     }
 
