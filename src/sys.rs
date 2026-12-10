@@ -59,6 +59,28 @@ pub(crate) fn setblocking(fd: BorrowedFd<'_>, blocking: bool) -> Result<(), Errn
     )
 }
 
+/// The process group of the foreground of the terminal of a file descriptor (`tcgetpgrp`).
+pub(crate) fn tcgetpgrp(fd: BorrowedFd<'_>) -> Result<libc::pid_t, Errno> {
+    // SAFETY: tcgetpgrp takes no pointer; the descriptor is open while it is borrowed.
+    let pgrp = unsafe { libc::tcgetpgrp(fd.as_raw_fd()) };
+    if pgrp == -1 {
+        return Err(Errno::last());
+    }
+    Ok(pgrp)
+}
+
+/// The session of the terminal of a file descriptor (`ioctl` `TIOCGSID`).
+#[cfg(target_os = "linux")]
+pub(crate) fn tiocgsid(fd: BorrowedFd<'_>) -> Result<libc::pid_t, Errno> {
+    let mut sid: libc::pid_t = 0;
+    // SAFETY: TIOCGSID writes one pid_t through the pointer, and sid is a pid_t that lives for the
+    // call; the descriptor is open while it is borrowed.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGSID, &raw mut sid) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(sid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +98,13 @@ mod tests {
 
         setblocking(fd, true).unwrap();
         assert_eq!(fd_flags(fd).unwrap(), before);
+    }
+
+    #[test]
+    fn a_pipe_has_no_foreground_process_group() {
+        let (read, _write) = std::io::pipe().unwrap();
+        assert_eq!(tcgetpgrp(read.as_fd()), Err(Errno(libc::ENOTTY)));
+        #[cfg(target_os = "linux")]
+        assert_eq!(tiocgsid(read.as_fd()), Err(Errno(libc::ENOTTY)));
     }
 }

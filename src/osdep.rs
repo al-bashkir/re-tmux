@@ -12,78 +12,89 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#[cfg(target_os = "macos")]
 use crate::libc;
 use crate::*;
 
+/// The name of the process that runs in the foreground of the terminal `fd`: the first word of its
+/// command line (it ends at the first NUL). None if the terminal has no such process, or the name
+/// is empty.
+#[cfg(target_os = "linux")]
+pub fn pane_process_name(fd: std::os::fd::BorrowedFd<'_>) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let pgrp = crate::sys::tcgetpgrp(fd).ok()?;
+    let mut file = std::fs::File::open(format!("/proc/{pgrp}/cmdline")).ok()?;
+    let mut name = Vec::new();
+    // A read that fails ends the name there, as the end of the file does.
+    let _ = file.read_to_end(&mut name);
+    name.truncate(name.iter().position(|&b| b == 0).unwrap_or(name.len()));
+    (!name.is_empty()).then_some(name)
+}
+
+/// The working directory of the process that runs in the foreground of the terminal `fd`. If that
+/// process has none, the session leader of the terminal is asked. None if no directory is known,
+/// or it is empty.
+#[cfg(target_os = "linux")]
+pub fn pane_process_cwd(fd: std::os::fd::BorrowedFd<'_>) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let pgrp = crate::sys::tcgetpgrp(fd).ok()?;
+    let mut target = std::fs::read_link(format!("/proc/{pgrp}/cwd"));
+    if target.is_err()
+        && let Ok(sid) = crate::sys::tiocgsid(fd)
+    {
+        target = std::fs::read_link(format!("/proc/{sid}/cwd"));
+    }
+    let target = target.ok()?.into_os_string().into_vec();
+    (!target.is_empty()).then_some(target)
+}
+
+/// The name of the process of a pane as a C string that the caller frees with `free_`, or null
+/// (adapter for `format_ptr.rs`; see `pane_process_name`).
+///
+/// # Safety
+///
+/// `fd` is an open descriptor, or it is negative.
 #[cfg(target_os = "linux")]
 pub unsafe fn osdep_get_name(fd: i32, _tty: *const u8) -> *mut u8 {
-    unsafe {
-        let pgrp = libc::tcgetpgrp(fd);
-        if pgrp == -1 {
-            return null_mut();
-        }
-
-        let path = format_nul!("/proc/{pgrp}/cmdline");
-        let f = fopen(path, c!("r"));
-        if f.is_null() {
-            free_(path);
-            return null_mut();
-        }
-        free_(path);
-
-        let mut len = 0;
-        let mut buf: *mut u8 = null_mut();
-
-        loop {
-            let ch = libc::fgetc(f);
-            if ch == libc::EOF {
-                break;
-            }
-            if ch == b'\0' as i32 {
-                break;
-            }
-            buf = xrealloc_(buf, len + 2).as_ptr();
-            *buf.add(len) = ch as u8;
-            len += 1;
-        }
-        if !buf.is_null() {
-            *buf.add(len) = b'\0';
-        }
-
-        fclose(f);
-        buf
+    if fd < 0 {
+        return null_mut();
+    }
+    // SAFETY: the caller gives an open descriptor. The borrow ends in this function.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    match pane_process_name(fd) {
+        Some(name) => crate::xmalloc::xstrdup_bytes(&name).as_ptr(),
+        None => null_mut(),
     }
 }
 
+/// The working directory of the process of a pane as a C string, or null. The string is in a
+/// buffer of the thread that the next call replaces (adapter for `agents.rs`, `bar_data.rs`,
+/// `format_ptr.rs` and `persist.rs`; see `pane_process_cwd`).
+///
+/// # Safety
+///
+/// `fd` is an open descriptor, or it is negative.
 #[cfg(target_os = "linux")]
 pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
-    const MAXPATHLEN: usize = libc::PATH_MAX as usize;
-    static mut TARGET_BUFFER: [u8; MAXPATHLEN + 1] = [0; MAXPATHLEN + 1];
-    unsafe {
-        let target = &raw mut TARGET_BUFFER as *mut u8;
-
-        let pgrp = libc::tcgetpgrp(fd);
-        if pgrp == -1 {
-            return null_mut();
-        }
-
-        let mut path = format_nul!("/proc/{pgrp}/cwd");
-        let mut n = libc::readlink(path.cast(), target.cast(), MAXPATHLEN);
-        free_(path);
-
-        let mut sid: pid_t = 0;
-        if n == -1 && libc::ioctl(fd, libc::TIOCGSID, &raw mut sid) != -1 {
-            path = format_nul!("/proc/{sid}/cwd");
-            n = libc::readlink(path.cast(), target.cast(), MAXPATHLEN);
-            free_(path);
-        }
-
-        if n > 0 {
-            *target.add(n as usize) = b'\0';
-            return target;
-        }
-        null_mut()
+    thread_local! {
+        static CWD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+
+    if fd < 0 {
+        return null_mut();
+    }
+    // SAFETY: the caller gives an open descriptor. The borrow ends in this function.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    let Some(mut cwd) = pane_process_cwd(fd) else {
+        return null_mut();
+    };
+    cwd.push(b'\0');
+    CWD.with_borrow_mut(|buf| {
+        *buf = cwd;
+        buf.as_ptr()
+    })
 }
 
 #[cfg(target_os = "linux")]
