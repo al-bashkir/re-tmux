@@ -6732,7 +6732,7 @@ pub unsafe fn window_copy_write_line(
                         ctx,
                         &raw const st.position,
                         content_sx,
-                        cstr_to_str(expanded).as_bytes(),
+                        CStr::from_ptr(expanded.cast()).to_bytes(),
                         null_mut(),
                         0,
                     );
