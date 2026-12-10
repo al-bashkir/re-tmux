@@ -23,9 +23,9 @@ use crate::compat::{
 };
 use crate::event_::{signal_add, signal_set};
 use crate::libc::{
-    AF_UNIX, EAGAIN, PF_UNSPEC, SA_RESTART, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGINT,
-    SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, close, gid_t,
-    sigaction, sigemptyset, socketpair, uname, utsname,
+    EAGAIN, SA_RESTART, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT,
+    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, close, gid_t, sigaction,
+    sigemptyset, uname, utsname,
 };
 use crate::*;
 
@@ -449,17 +449,13 @@ pub unsafe fn proc_toggle_log(tp: *mut tmuxproc) {
 /// On success, the PID of the child process is returned in the parent, and 0 is returned in the child.
 pub unsafe fn proc_fork_and_daemon(fd: *mut i32) -> pid_t {
     unsafe {
-        let mut pair: [c_int; 2] = [0; 2];
-
-        if socketpair(
-            AF_UNIX,
-            libc::SOCK_STREAM,
-            PF_UNSPEC,
-            &raw mut pair as *mut i32,
-        ) != 0
-        {
-            fatal("socketpair failed");
-        }
+        let pair: [c_int; 2] = match crate::sys::socketpair() {
+            Ok((a, b)) => [
+                std::os::fd::IntoRawFd::into_raw_fd(a),
+                std::os::fd::IntoRawFd::into_raw_fd(b),
+            ],
+            Err(_) => fatal("socketpair failed"),
+        };
 
         match libc::fork() {
             -1 => fatal("fork failed"),

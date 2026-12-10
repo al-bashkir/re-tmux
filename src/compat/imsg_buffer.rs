@@ -2,11 +2,9 @@ use ::core::{
     ffi::{c_int, c_void},
     ptr::{NonNull, null_mut},
 };
-use ::libc::{
-    CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, EAGAIN, EINTR, EINVAL, ENOBUFS, ERANGE,
-    SCM_RIGHTS, SOL_SOCKET, abort, c_uchar, calloc, close, cmsghdr, free, iovec, memcpy, msghdr,
-    sendmsg,
-};
+use ::libc::{EAGAIN, EINTR, EINVAL, ENOBUFS, ERANGE, abort, c_uchar, calloc, close, free, memcpy};
+use std::io::IoSlice;
+use std::os::fd::BorrowedFd;
 
 use super::imsg::{ibuf, msgbuf};
 use super::queue::{
@@ -14,6 +12,7 @@ use super::queue::{
 };
 use super::{freezero, recallocarray::recallocarray};
 use crate::errno;
+use crate::sys::{Errno, sendmsg};
 
 const IOV_MAX: usize = 1024; // TODO find where IOV_MAX is defined
 
@@ -202,58 +201,39 @@ pub unsafe fn msgbuf_clear(msgbuf: *mut msgbuf) {
 
 pub unsafe fn msgbuf_write(msgbuf: *mut msgbuf) -> c_int {
     unsafe {
-        let mut iov: [iovec; IOV_MAX] = std::mem::zeroed();
+        let mut iov: Vec<IoSlice<'_>> = Vec::new();
         let mut buf0: *mut ibuf = null_mut();
-        let mut i: u32 = 0;
-        let mut msg: msghdr = std::mem::zeroed();
-        let mut cmsgbuf: cmsgbuf = std::mem::zeroed();
-        union cmsgbuf {
-            _hdr: cmsghdr,
-            buf: [u8; unsafe { CMSG_SPACE(size_of::<c_int>() as _) as usize }],
-        }
 
         for buf in tailq_foreach(&raw mut (*msgbuf).bufs).map(NonNull::as_ptr) {
-            if i as usize >= IOV_MAX {
+            if iov.len() >= IOV_MAX {
                 break;
             }
-            if i > 0 && (*buf).fd != -1 {
+            if !iov.is_empty() && (*buf).fd != -1 {
                 break;
             }
-            iov[i as usize].iov_base = ibuf_data(buf);
-            iov[i as usize].iov_len = ibuf_size(buf);
-            i += 1;
+            iov.push(IoSlice::new(std::slice::from_raw_parts(
+                ibuf_data(buf).cast::<u8>(),
+                ibuf_size(buf),
+            )));
             if (*buf).fd != -1 {
                 buf0 = buf;
             }
         }
 
-        msg.msg_iov = iov.as_mut_ptr();
-        msg.msg_iovlen = i.try_into().unwrap();
+        // SAFETY: the socket of a msgbuf, and the fd of a buffer, are open while they are queued.
+        let sock = BorrowedFd::borrow_raw((*msgbuf).fd);
+        let passed = (!buf0.is_null()).then(|| BorrowedFd::borrow_raw((*buf0).fd));
 
-        if !buf0.is_null() {
-            msg.msg_control = &raw mut cmsgbuf.buf as _;
-            msg.msg_controllen = size_of_val(&cmsgbuf.buf) as _;
-            let cmsg = CMSG_FIRSTHDR(&raw const msg);
-            (*cmsg).cmsg_len = CMSG_LEN(size_of::<c_int>() as u32) as _;
-            (*cmsg).cmsg_level = SOL_SOCKET;
-            (*cmsg).cmsg_type = SCM_RIGHTS;
-            *CMSG_DATA(cmsg).cast() = (*buf0).fd;
-        }
-
-        let mut n: isize;
-        'again: loop {
-            n = sendmsg((*msgbuf).fd, &raw const msg, 0);
-            if n == -1 {
-                if errno!() == EINTR {
-                    continue 'again;
+        let n = loop {
+            match sendmsg(sock, &iov, passed) {
+                Err(Errno(EINTR)) => continue,
+                Err(Errno(e)) => {
+                    errno!() = if e == ENOBUFS { EAGAIN } else { e };
+                    return -1;
                 }
-                if errno!() == ENOBUFS {
-                    errno!() = EAGAIN;
-                }
-                return -1;
+                Ok(n) => break n,
             }
-            break 'again;
-        }
+        };
 
         if n == 0 {
             errno!() = 0;
@@ -265,7 +245,7 @@ pub unsafe fn msgbuf_write(msgbuf: *mut msgbuf) -> c_int {
             (*buf0).fd = -1;
         }
 
-        msgbuf_drain(msgbuf, n as usize);
+        msgbuf_drain(msgbuf, n);
 
         1
     }

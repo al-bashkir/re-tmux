@@ -7,7 +7,8 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::fmt;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::io::IoSlice;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 /// The errno of a call that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,9 +82,147 @@ pub(crate) fn tiocgsid(fd: BorrowedFd<'_>) -> Result<libc::pid_t, Errno> {
     Ok(sid)
 }
 
+/// A connected pair of Unix stream sockets (`socketpair` of `AF_UNIX`, `SOCK_STREAM`, protocol 0).
+pub(crate) fn socketpair() -> Result<(OwnedFd, OwnedFd), Errno> {
+    let mut pair: [libc::c_int; 2] = [-1; 2];
+    // SAFETY: socketpair writes two ints through the pointer, and pair has room for two.
+    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) };
+    if rc == -1 {
+        return Err(Errno::last());
+    }
+    // SAFETY: socketpair made the two descriptors, and nothing else owns them.
+    let first = unsafe { OwnedFd::from_raw_fd(pair[0]) };
+    // SAFETY: as above.
+    let second = unsafe { OwnedFd::from_raw_fd(pair[1]) };
+    Ok((first, second))
+}
+
+/// The size of the control message that carries one file descriptor.
+// SAFETY: CMSG_SPACE only does arithmetic on its argument.
+const ONE_FD_SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
+
+/// The buffer of the control message of one file descriptor (a union, so that it is aligned for
+/// `cmsghdr`).
+#[repr(C)]
+union OneFdControl {
+    _align: libc::cmsghdr,
+    bytes: [u8; ONE_FD_SPACE],
+}
+
+impl OneFdControl {
+    fn new() -> OneFdControl {
+        OneFdControl {
+            bytes: [0; ONE_FD_SPACE],
+        }
+    }
+}
+
+/// An empty `msghdr`.
+fn empty_msghdr() -> libc::msghdr {
+    // SAFETY: an all-zero msghdr is valid: null pointers and zero lengths.
+    unsafe { std::mem::zeroed() }
+}
+
+/// Send the bytes of `iov` on a socket, with at most one file descriptor in the control message
+/// (`sendmsg` with flags 0). The result is the number of bytes sent. The descriptor is not closed.
+pub(crate) fn sendmsg(
+    sock: BorrowedFd<'_>,
+    iov: &[IoSlice<'_>],
+    fd: Option<BorrowedFd<'_>>,
+) -> Result<usize, Errno> {
+    let mut control = OneFdControl::new();
+    let mut msg = empty_msghdr();
+    // IoSlice has the layout of iovec on Unix.
+    msg.msg_iov = iov.as_ptr().cast_mut().cast();
+    msg.msg_iovlen = iov.len() as _;
+    if let Some(fd) = fd {
+        msg.msg_control = (&raw mut control).cast();
+        msg.msg_controllen = ONE_FD_SPACE as _;
+        // SAFETY: msg_control points to ONE_FD_SPACE bytes, aligned for cmsghdr, and msg_controllen
+        // is that size, so the first header exists.
+        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+        // SAFETY: cmsg points to the header at the start of the control buffer, which has room
+        // for the header and one int.
+        unsafe {
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as _;
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        }
+        // SAFETY: the data of the header is inside the control buffer, with room for one int.
+        let data = unsafe { libc::CMSG_DATA(cmsg) };
+        // SAFETY: as above; the data of a header can be unaligned for an int in general.
+        unsafe { data.cast::<libc::c_int>().write_unaligned(fd.as_raw_fd()) };
+    }
+    // SAFETY: msg points to the slices of iov and to the control buffer, which all live until the
+    // call returns, and the kernel only reads them.
+    let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &raw const msg, 0) };
+    if n == -1 {
+        return Err(Errno::last());
+    }
+    Ok(n as usize)
+}
+
+/// Read bytes from a socket into `buf`, with room for one file descriptor in the control message
+/// (`recvmsg` with flags 0). The result is the number of bytes read (0 at the end of the stream)
+/// and the first descriptor that came with them. Another descriptor that came with them is
+/// closed.
+pub(crate) fn recvmsg(
+    sock: BorrowedFd<'_>,
+    buf: &mut [u8],
+) -> Result<(usize, Option<OwnedFd>), Errno> {
+    let mut control = OneFdControl::new();
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut msg = empty_msghdr();
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = (&raw mut control).cast();
+    msg.msg_controllen = ONE_FD_SPACE as _;
+    // SAFETY: msg points to iov, which points to buf, and to the control buffer, which all live
+    // until the call returns; the lengths are the sizes of the buffers.
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &raw mut msg, 0) };
+    if n == -1 {
+        return Err(Errno::last());
+    }
+    Ok((n as usize, first_received_fd(&msg)))
+}
+
+/// The first descriptor in the control messages of a received message. The others are closed.
+fn first_received_fd(msg: &libc::msghdr) -> Option<OwnedFd> {
+    let mut first = None;
+    // SAFETY: msg was filled by recvmsg, so its control data is valid for msg_controllen bytes.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
+    while !cmsg.is_null() {
+        // SAFETY: cmsg is not null and points to a header inside the control data.
+        let (level, kind, len) =
+            unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type, (*cmsg).cmsg_len) };
+        if level == libc::SOL_SOCKET && kind == libc::SCM_RIGHTS {
+            // SAFETY: the data of a header is inside the control data.
+            let data = unsafe { libc::CMSG_DATA(cmsg) };
+            // SAFETY: CMSG_LEN(0) is the size of the header with its padding.
+            let header = unsafe { libc::CMSG_LEN(0) } as usize;
+            let len: usize = len as _;
+            for i in 0..len.saturating_sub(header) / size_of::<libc::c_int>() {
+                // SAFETY: cmsg_len counts the ints that follow the header.
+                let raw = unsafe { data.cast::<libc::c_int>().add(i).read_unaligned() };
+                // SAFETY: the kernel made this descriptor for this message and nothing else
+                // owns it.
+                let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+                first.get_or_insert(owned);
+            }
+        }
+        // SAFETY: cmsg points to a header inside the control data of msg.
+        cmsg = unsafe { libc::CMSG_NXTHDR(msg, cmsg) };
+    }
+    first
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::os::fd::AsFd;
 
     #[test]
@@ -106,5 +245,83 @@ mod tests {
         assert_eq!(tcgetpgrp(read.as_fd()), Err(Errno(libc::ENOTTY)));
         #[cfg(target_os = "linux")]
         assert_eq!(tiocgsid(read.as_fd()), Err(Errno(libc::ENOTTY)));
+    }
+
+    #[test]
+    fn socketpair_makes_two_connected_stream_sockets() {
+        let (a, b) = socketpair().unwrap();
+        let (mut a, mut b) = (std::fs::File::from(a), std::fs::File::from(b));
+        a.write_all(b"ab").unwrap();
+        b.write_all(b"cd").unwrap();
+        let mut got = [0u8; 2];
+        b.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ab");
+        a.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"cd");
+    }
+
+    #[test]
+    fn sendmsg_sends_the_slices_and_one_fd_and_recvmsg_takes_them() {
+        let (a, b) = socketpair().unwrap();
+        let (mut r, w) = std::io::pipe().unwrap();
+        let w = OwnedFd::from(w);
+        let sent = sendmsg(
+            a.as_fd(),
+            &[IoSlice::new(b"he"), IoSlice::new(b""), IoSlice::new(b"llo")],
+            Some(w.as_fd()),
+        );
+        assert_eq!(sent, Ok(5));
+        // The caller keeps the descriptor: it can still write to it.
+        std::fs::File::from(w).write_all(b"x").unwrap();
+
+        let mut buf = [0u8; 16];
+        let (n, fd) = recvmsg(b.as_fd(), &mut buf).unwrap();
+        assert_eq!((n, &buf[..n]), (5, &b"hello"[..]));
+        let mut got = [0u8; 2];
+        r.read_exact(&mut got[..1]).unwrap();
+        assert_eq!(got[0], b'x');
+        // The descriptor that came is a write end of the same pipe.
+        std::fs::File::from(fd.unwrap()).write_all(b"y").unwrap();
+        r.read_exact(&mut got[..1]).unwrap();
+        assert_eq!(got[0], b'y');
+    }
+
+    #[test]
+    fn sendmsg_without_an_fd_and_recvmsg_give_no_fd() {
+        let (a, b) = socketpair().unwrap();
+        assert_eq!(sendmsg(a.as_fd(), &[IoSlice::new(b"abc")], None), Ok(3));
+        let mut buf = [0u8; 2];
+        let (n, fd) = recvmsg(b.as_fd(), &mut buf).unwrap();
+        assert_eq!((n, &buf[..n], fd.is_none()), (2, &b"ab"[..], true));
+        let (n, fd) = recvmsg(b.as_fd(), &mut buf).unwrap();
+        assert_eq!((n, &buf[..n], fd.is_none()), (1, &b"c"[..], true));
+    }
+
+    #[test]
+    fn recvmsg_gives_0_at_the_end_of_the_stream_and_eagain_for_no_data() {
+        let (a, b) = socketpair().unwrap();
+        setblocking(b.as_fd(), false).unwrap();
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            recvmsg(b.as_fd(), &mut buf).unwrap_err(),
+            Errno(libc::EAGAIN)
+        );
+        drop(a);
+        assert_eq!(recvmsg(b.as_fd(), &mut buf).unwrap().0, 0);
+    }
+
+    #[test]
+    fn sendmsg_to_a_closed_peer_gives_epipe_and_to_a_pipe_gives_enotsock() {
+        let (a, b) = socketpair().unwrap();
+        drop(b);
+        assert_eq!(
+            sendmsg(a.as_fd(), &[IoSlice::new(b"x")], None),
+            Err(Errno(libc::EPIPE))
+        );
+        let (r, _w) = std::io::pipe().unwrap();
+        assert_eq!(
+            sendmsg(r.as_fd(), &[IoSlice::new(b"x")], None),
+            Err(Errno(libc::ENOTSOCK))
+        );
     }
 }

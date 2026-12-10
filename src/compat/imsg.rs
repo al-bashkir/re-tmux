@@ -3,10 +3,11 @@ use std::ptr::NonNull;
 use std::{mem::MaybeUninit, ptr::null_mut};
 
 use libc::{
-    CMSG_DATA, CMSG_FIRSTHDR, CMSG_NXTHDR, CMSG_SPACE, EAGAIN, EINTR, ERANGE, SCM_RIGHTS,
-    SOL_SOCKET, calloc, close, cmsghdr, free, getdtablesize, iovec, memcpy, memmove, memset,
-    msghdr, pid_t,
+    CMSG_SPACE, EAGAIN, EINTR, ERANGE, calloc, close, free, getdtablesize, memcpy, memmove, memset,
+    pid_t,
 };
+
+use std::os::fd::{BorrowedFd, IntoRawFd};
 
 use super::getdtablecount::getdtablecount;
 use super::imsg_buffer::{
@@ -17,6 +18,7 @@ use super::queue::{
     Entry, tailq_entry, tailq_first, tailq_head, tailq_init, tailq_insert_tail, tailq_remove,
 };
 use crate::errno;
+use crate::sys::{Errno, recvmsg};
 // begin imsg.h
 
 pub const IBUF_READ_SIZE: usize = 65535;
@@ -114,86 +116,43 @@ pub unsafe fn imsg_init(imsgbuf: *mut imsgbuf, fd: c_int) {
 }
 
 pub unsafe fn imsg_read(imsgbuf: *mut imsgbuf) -> isize {
-    const BUFSIZE: usize = unsafe { CMSG_SPACE(size_of::<c_int>() as u32) } as usize;
-    union cmsgbuf {
-        _hdr: cmsghdr,
-        buf: [u8; BUFSIZE],
-    }
-
     unsafe {
-        let mut msg: msghdr = core::mem::zeroed();
-        let mut cmsgbuf: cmsgbuf = core::mem::zeroed();
+        loop {
+            if getdtablecount()
+                + IMSG_FD_OVERHEAD
+                + ((CMSG_SPACE(size_of::<libc::c_int>() as u32) - CMSG_SPACE(0)) as i32
+                    / size_of::<c_int>() as i32)
+                >= getdtablesize()
+            {
+                errno!() = EAGAIN;
+                return -1;
+            }
 
-        let mut iov: iovec = iovec {
-            iov_base: (*imsgbuf).r.buf.as_mut_ptr().add((*imsgbuf).r.wpos) as *mut c_void,
-            iov_len: IBUF_READ_SIZE - (*imsgbuf).r.wpos, // size_of(imsgbuf->.r.buf)
-        };
-        msg.msg_iov = &raw mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = &raw mut cmsgbuf.buf as *mut c_void;
-        msg.msg_controllen = BUFSIZE as _;
-
-        let mut ifd: *mut imsg_fd = calloc(1, size_of::<imsg_fd>()) as *mut imsg_fd;
-        if ifd.is_null() {
-            return -1;
-        }
-
-        let mut n: isize;
-        // this extra labeled block isn't necessary, but makes the breaks more semantic
-        // goto fail => break 'fail
-        // goto again => continue 'again
-        'fail: {
-            'again: loop {
-                if getdtablecount()
-                    + IMSG_FD_OVERHEAD
-                    + ((CMSG_SPACE(size_of::<libc::c_int>() as u32) - CMSG_SPACE(0)) as i32
-                        / size_of::<c_int>() as i32)
-                    >= getdtablesize()
-                {
-                    errno!() = EAGAIN;
-                    free(ifd as *mut c_void);
+            // SAFETY: the socket of an imsgbuf is open while the imsgbuf is in use.
+            let sock = BorrowedFd::borrow_raw((*imsgbuf).fd);
+            let wpos = (*imsgbuf).r.wpos;
+            let rbuf = &mut (*imsgbuf).r.buf;
+            let (n, fd) = match recvmsg(sock, &mut rbuf[wpos..]) {
+                Err(Errno(EINTR)) => continue,
+                Err(Errno(e)) => {
+                    errno!() = e;
                     return -1;
                 }
+                Ok(read) => read,
+            };
 
-                n = libc::recvmsg((*imsgbuf).fd, &raw mut msg, 0);
-                if n == -1 {
-                    if errno!() == EINTR {
-                        continue 'again;
-                    }
-                    break 'fail;
+            (*imsgbuf).r.wpos += n;
+
+            if let Some(fd) = fd {
+                let ifd: *mut imsg_fd = calloc(1, size_of::<imsg_fd>()) as *mut imsg_fd;
+                // No memory: the fd is closed (the owner drops it).
+                if !ifd.is_null() {
+                    (*ifd).fd = fd.into_raw_fd();
+                    tailq_insert_tail(&raw mut (*imsgbuf).fds, ifd);
                 }
-
-                (*imsgbuf).r.wpos += n as usize;
-
-                // really?
-                let mut cmsg: *mut cmsghdr = CMSG_FIRSTHDR(&raw const msg);
-                while !cmsg.is_null() {
-                    if (*cmsg).cmsg_level == SOL_SOCKET && (*cmsg).cmsg_type == SCM_RIGHTS {
-                        let j: i32 = (((cmsg as *mut u8).add((*cmsg).cmsg_len as usize).addr()
-                            - CMSG_DATA(cmsg).addr())
-                            / size_of::<c_int>()) as i32;
-                        for i in 0..j {
-                            let fd = *(CMSG_DATA(cmsg) as *mut c_int).add(i as usize);
-                            if !ifd.is_null() {
-                                (*ifd).fd = fd;
-                                tailq_insert_tail(&raw mut (*imsgbuf).fds, ifd);
-                                ifd = null_mut();
-                            } else {
-                                close(fd);
-                            }
-                        }
-                    }
-
-                    cmsg = CMSG_NXTHDR(&raw const msg, cmsg);
-                }
-
-                break; // no looping on success
             }
+            return n as isize;
         }
-
-        // fail:
-        free(ifd as *mut c_void);
-        n
     }
 }
 
@@ -402,8 +361,8 @@ pub unsafe fn imsg_clear(imsgbuf: *mut imsgbuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libc::{CMSG_DATA, CMSG_FIRSTHDR, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET, iovec, msghdr};
     use std::io::{Read, Write};
-    use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
 
     /// tmux 3.8 marks a message that carries an fd with the high bit of len.
