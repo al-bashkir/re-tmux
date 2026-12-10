@@ -295,7 +295,7 @@ pub unsafe extern "C-unwind" fn client_main(
             _ = std::io::stderr().write_all(&text);
             return 1;
         }
-        CLIENT_PEER = proc_add_peer(CLIENT_PROC, fd, Some(client_dispatch), null_mut());
+        CLIENT_PEER = proc_add_peer(fd, Some(client_dispatch), null_mut());
 
         let cwd = find_cwd().map(|e| {
             CString::new(std::os::unix::ffi::OsStringExt::into_vec(

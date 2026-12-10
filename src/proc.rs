@@ -14,7 +14,6 @@
 use crate::compat::{
     getpeereid,
     imsg::{Imsg, ImsgBuf},
-    queue::{tailq_foreach, tailq_init, tailq_insert_tail, tailq_remove},
     setproctitle_,
 };
 use crate::event_::{signal_add, signal_set};
@@ -42,16 +41,13 @@ pub struct tmuxproc {
     pub ev_sigusr1: event,
     pub ev_sigusr2: event,
     pub ev_sigwinch: event,
-
-    pub peers: tailq_head<tmuxpeer>,
 }
 
 pub const PEER_BAD: i32 = 0x1;
 
-impl_tailq_entry!(tmuxpeer, entry, tailq_entry<tmuxpeer>);
-#[repr(C)]
+/// A socket to the other process. The peers are in `ServerState.peers`, by ID.
 pub struct tmuxpeer {
-    pub parent: *mut tmuxproc,
+    pub id: PeerId,
 
     pub ibuf: ImsgBuf,
     pub event: event,
@@ -62,8 +58,6 @@ pub struct tmuxpeer {
 
     pub dispatchcb: Option<unsafe fn(*mut imsg, *mut c_void)>,
     pub arg: *mut c_void,
-
-    pub entry: tailq_entry<tmuxpeer>,
 }
 
 pub unsafe extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) {
@@ -258,7 +252,6 @@ pub fn proc_start(name: &CStr) -> *mut tmuxproc {
 
         let tp = xcalloc1::<tmuxproc>();
         tp.name = xstrdup(name).as_ptr();
-        tailq_init(&raw mut tp.peers);
 
         tp
     }
@@ -292,12 +285,14 @@ pub unsafe fn proc_loop(tp: *mut tmuxproc, loopcb: Option<unsafe fn() -> i32>) {
 }
 
 pub unsafe fn proc_exit(tp: *mut tmuxproc) {
-    unsafe {
-        for peer in tailq_foreach(&raw mut (*tp).peers).map(NonNull::as_ptr) {
-            let _ = (*peer).ibuf.flush();
-        }
-        (*tp).exit = 1;
+    // The peers in ID order: the order they were added, as the C list of peers.
+    let mut after = None;
+    while let Some((id, _)) = with_state(|st| st.peers.next_live(after)) {
+        let _ = with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.flush()));
+        after = Some(id);
     }
+    // SAFETY: the caller gives a valid process.
+    unsafe { (*tp).exit = 1 };
 }
 
 pub unsafe fn proc_set_signals(tp: *mut tmuxproc, signalcb: Option<unsafe fn(i32)>) {
@@ -410,7 +405,6 @@ pub unsafe fn proc_clear_signals(tp: *mut tmuxproc, defaults: i32) {
 }
 
 pub unsafe fn proc_add_peer(
-    tp: *mut tmuxproc,
     fd: i32,
     dispatchcb: Option<unsafe fn(*mut imsg, *mut c_void)>,
     arg: *mut c_void,
@@ -418,18 +412,26 @@ pub unsafe fn proc_add_peer(
     unsafe {
         // SAFETY: the caller gives up the socket, which is open, to the peer.
         let ibuf = ImsgBuf::new(OwnedFd::from_raw_fd(fd));
-        // The event and the list entry are zeroed, as xcalloc gave them.
-        let peer = Box::into_raw(Box::new(tmuxpeer {
-            parent: tp,
-            ibuf,
-            event: zeroed(),
-            uid: 0,
-            gid: 0,
-            flags: 0,
-            dispatchcb,
-            arg,
-            entry: zeroed(),
-        }));
+        let id = take_next_peer_id();
+        // The event is zeroed, as xcalloc gave it. The table owns the peer: the pointer stays
+        // valid until `proc_remove_peer`.
+        let peer = with_state(|st| {
+            st.peers.insert(
+                id,
+                Box::new(tmuxpeer {
+                    id,
+                    ibuf,
+                    event: zeroed(),
+                    uid: 0,
+                    gid: 0,
+                    flags: 0,
+                    dispatchcb,
+                    arg,
+                }),
+                0,
+            )
+        })
+        .as_ptr();
 
         event_set(
             &raw mut (*peer).event,
@@ -445,7 +447,6 @@ pub unsafe fn proc_add_peer(
         }
 
         log_debug!("add peer {:p}: {} ({:p})", peer, fd, arg);
-        tailq_insert_tail(&raw mut (*tp).peers, peer);
 
         proc_update_event(peer);
         peer
@@ -454,14 +455,16 @@ pub unsafe fn proc_add_peer(
 
 pub unsafe fn proc_remove_peer(peer: *mut tmuxpeer) {
     unsafe {
-        tailq_remove(&raw mut (*(*peer).parent).peers, peer);
+        // SAFETY: the caller gives a peer of the table.
+        let id = (*peer).id;
+        let removed = with_state(|st| st.peers.remove(id));
         log_debug!("remove peer {:p}", peer);
 
         event_del(&raw mut (*peer).event);
         (*peer).ibuf.clear();
 
         // The peer owns its socket: dropping the peer closes it (C: close, then free).
-        drop(Box::from_raw(peer));
+        drop(removed);
     }
 }
 

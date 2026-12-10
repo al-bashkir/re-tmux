@@ -196,7 +196,7 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         let cn = xcalloc_::<client>(1);
         let c: *mut client = cn.as_ptr();
         (*c).references = 1;
-        (*c).peer = proc_add_peer(SERVER_PROC, fd, Some(server_client_dispatch), c.cast());
+        (*c).peer = proc_add_peer(fd, Some(server_client_dispatch), c.cast());
 
         if libc::gettimeofday(&raw mut (*c).creation_time, null_mut()) != 0 {
             fatal("gettimeofday failed");

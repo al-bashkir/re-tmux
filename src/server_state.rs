@@ -24,7 +24,7 @@ use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
     client, cmd_find_state, cmdq_item, cmdq_list, key_table, menu_data, mode_tree_data, popup_data,
-    prompt, session, session_group, window, window_mode_entry, window_pane, winlink,
+    prompt, session, session_group, tmuxpeer, window, window_mode_entry, window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,6 +104,11 @@ pub struct MenuId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PopupId(pub u64);
 
+/// Internal ID of a peer (a socket to the other process), from a counter that never repeats (never
+/// shown to a user). A peer that is gone has no entry, so its ID finds nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PeerId(pub u64);
+
 /// An ID that fits in the bits of a pointer, for the argument of a libevent callback (see
 /// `id_bits`).
 pub trait IdBits: Copy {
@@ -137,7 +142,8 @@ impl_id_bits!(
     CmdqItemId(u64),
     JobId(u64),
     ModeId(u64),
-    PopupId(u64)
+    PopupId(u64),
+    PeerId(u64)
 );
 
 // An ID of 64 bits has to fit in a pointer.
@@ -839,6 +845,12 @@ pub struct ServerState {
     pub cmdq_clients: RefCell<BTreeMap<ClientId, cmdq_list>>,
     /// The number of the last command queue item that ran. It wraps like the C `u_int` counter.
     pub cmdq_number: Cell<u32>,
+    /// The peers of the process: the clients of the server, or the one server peer of a client
+    /// process. The ID order is the order the peers were added. A peer stays in the table until
+    /// `proc_remove_peer` removes it.
+    pub peers: Table<PeerId, tmuxpeer>,
+    /// The ID of the next peer. It is 64-bit, so it does not wrap in practice.
+    pub next_peer: Cell<u64>,
     /// The paste buffers. Use `with_paste` and `with_paste_mut`.
     paste: RefCell<PasteStore>,
     /// The hyperlinks of all screens. Use `with_hyperlinks` and `with_hyperlinks_mut`.
@@ -896,6 +908,8 @@ impl ServerState {
             cmdq_global: RefCell::new(cmdq_list::new()),
             cmdq_clients: RefCell::new(BTreeMap::new()),
             cmdq_number: Cell::new(0),
+            peers: Table::new(),
+            next_peer: Cell::new(0),
             paste: RefCell::new(PasteStore::new()),
             hyperlinks: RefCell::new(HyperlinkStore::new()),
             #[cfg(feature = "sixel")]
@@ -1180,6 +1194,15 @@ pub fn take_next_popup_id() -> PopupId {
         let id = st.next_popup.get();
         st.next_popup.set(id + 1);
         PopupId(id)
+    })
+}
+
+/// Take the ID of a new peer. Each call gives the next ID, and an ID is never used twice.
+pub fn take_next_peer_id() -> PeerId {
+    with_state(|st| {
+        let id = st.next_peer.get();
+        st.next_peer.set(id + 1);
+        PeerId(id)
     })
 }
 
