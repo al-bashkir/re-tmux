@@ -2147,35 +2147,6 @@ pub unsafe fn tty_cmd_deleteline(tty: *mut tty, ctx: *const tty_ctx) {
     }
 }
 
-#[expect(dead_code)]
-unsafe fn tty_cmd_clearline(tty: *mut tty, ctx: *const tty_ctx) {
-    unsafe {
-        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
-
-        tty_clear_pane_line(tty, ctx, (*ctx).ocy, 0, (*ctx).sx, (*ctx).bg);
-    }
-}
-
-#[expect(dead_code)]
-unsafe fn tty_cmd_clearendofline(tty: *mut tty, ctx: *const tty_ctx) {
-    unsafe {
-        let nx = (*ctx).sx - (*ctx).ocx;
-
-        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
-
-        tty_clear_pane_line(tty, ctx, (*ctx).ocy, (*ctx).ocx, nx, (*ctx).bg);
-    }
-}
-
-#[expect(dead_code)]
-unsafe fn tty_cmd_clearstartofline(tty: *mut tty, ctx: *const tty_ctx) {
-    unsafe {
-        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
-
-        tty_clear_pane_line(tty, ctx, (*ctx).ocy, 0, (*ctx).ocx + 1, (*ctx).bg);
-    }
-}
-
 pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
     unsafe {
         let c = (*tty).client;
@@ -2211,53 +2182,6 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
         } else {
             tty_putcode_i(tty, tty_code_code::TTYC_RIN, 1);
         }
-    }
-}
-
-#[expect(dead_code)]
-unsafe fn tty_cmd_linefeed(tty: *mut tty, ctx: *const tty_ctx) {
-    unsafe {
-        let c = (*tty).client;
-
-        if (*ctx).ocy != (*ctx).orlower {
-            return;
-        }
-
-        if (*ctx)
-            .flags
-            .intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
-            || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
-            || tty_fake_bce(tty, &raw const (*ctx).defaults, 8)
-            || !tty_term_has((*tty).term, tty_code_code::TTYC_CSR)
-            || (*ctx).sx == 1
-            || (*ctx).sy == 1
-            || (*c).overlay_clip
-        {
-            tty_redraw_region(tty, ctx);
-            return;
-        }
-
-        tty_default_attributes(tty, (*ctx).bg, &raw const (*ctx).style_ctx);
-
-        tty_region_pane(tty, ctx, (*ctx).orupper, (*ctx).orlower);
-        tty_margin_pane(tty, &*ctx);
-
-        // If we want to wrap a pane while using margins, the cursor needs to
-        // be exactly on the right of the region. If the cursor is entirely off
-        // the edge - move it back to the right. Some terminals are funny about
-        // this and insert extra spaces, so only use the right if margins are
-        // enabled.
-        if (*ctx).xoff + (*ctx).ocx > (*tty).rright {
-            if !tty_use_margin(tty) {
-                tty_cursor(tty, 0, (*ctx).yoff + (*ctx).ocy);
-            } else {
-                tty_cursor(tty, (*tty).rright, (*ctx).yoff + (*ctx).ocy);
-            }
-        } else {
-            tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).ocy);
-        }
-
-        tty_putc(tty, b'\n');
     }
 }
 
