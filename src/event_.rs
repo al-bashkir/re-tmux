@@ -178,6 +178,83 @@ impl Drop for Timer {
     }
 }
 
+/// A libevent event for a file descriptor or a signal. It owns its event on the heap (from
+/// `event_new`, on the current base of libevent: the one that `event_init` made), so libevent
+/// writes never alias a Rust reference. The drop deletes the event and frees it. `add`, `del` and
+/// `pending` take `&self`: libevent changes the event on the heap, not the value of this type.
+///
+/// The callback gets its argument back as it is. The argument is an ID in the bits of the pointer
+/// (see `id_bits`), never a pointer to an object (the callback looks the object up and does
+/// nothing if it is gone), or null if the callback needs none.
+pub struct Event {
+    ev: NonNull<event>,
+}
+
+impl Event {
+    /// An event for the descriptor `fd` that is not added yet. `flags` are `EV_READ`, `EV_WRITE`,
+    /// `EV_TIMEOUT` and `EV_PERSIST`. The event does not own the descriptor: the owner keeps it
+    /// open while the event is added.
+    pub fn new_fd(
+        fd: std::os::fd::BorrowedFd<'_>,
+        flags: c_short,
+        cb: IdCallback,
+        bits: *mut c_void,
+    ) -> Self {
+        use std::os::fd::AsRawFd;
+        Self::new(fd.as_raw_fd(), flags, cb, bits)
+    }
+
+    /// A persistent event for the signal `sig` that is not added yet (`signal_set`).
+    pub fn new_signal(sig: c_int, cb: IdCallback, bits: *mut c_void) -> Self {
+        Self::new(sig, EV_SIGNAL | EV_PERSIST, cb, bits)
+    }
+
+    fn new(fd: c_int, flags: c_short, cb: IdCallback, bits: *mut c_void) -> Self {
+        // SAFETY: a null base is the current base. libevent calls `cb` with the signature it has
+        // and does not read `bits`.
+        let ev = unsafe { event_new(std::ptr::null_mut(), fd, flags, Some(cb), bits) };
+        match NonNull::new(ev) {
+            Some(ev) => Self { ev },
+            None => crate::log::fatalx("event_new failed"),
+        }
+    }
+
+    /// Add the event, with a timeout or without one (`event_add`).
+    pub fn add(&self, tv: Option<&timeval>) -> c_int {
+        // SAFETY: `ev` is the event of this value, valid until the drop. libevent copies the
+        // timeout.
+        unsafe {
+            event_add(
+                self.ev.as_ptr(),
+                tv.map_or(std::ptr::null(), std::ptr::from_ref),
+            )
+        }
+    }
+
+    /// Delete the event (`event_del`). It can be added again.
+    pub fn del(&self) {
+        // SAFETY: `ev` is the event of this value, valid until the drop.
+        unsafe { event_del(self.ev.as_ptr()) };
+    }
+
+    /// True if the event is added for one of `events` (`event_pending`).
+    pub fn pending(&self, events: c_short) -> bool {
+        // SAFETY: `ev` is the event of this value, valid until the drop.
+        unsafe { event_pending(self.ev.as_ptr(), events, std::ptr::null_mut()) != 0 }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: `ev` came from `event_new` and is not used after this. It is deleted first, so
+        // libevent holds no pointer to it when it is freed.
+        unsafe {
+            event_del(self.ev.as_ptr());
+            event_free(self.ev.as_ptr());
+        }
+    }
+}
+
 /// The bytes that an object holds (an evbuffer). It is freed at drop.
 pub struct EvBuffer(NonNull<evbuffer>);
 
@@ -574,6 +651,14 @@ unsafe extern "C" {
     pub fn event_init() -> *mut event_base;
     pub fn event_reinit(base: *mut event_base) -> c_int;
     pub fn event_set_log_callback(cb: event_log_cb);
+    pub fn event_new(
+        base: *mut event_base,
+        fd: c_int,
+        events: c_short,
+        cb: Option<unsafe extern "C-unwind" fn(arg1: c_int, arg2: c_short, arg3: *mut c_void)>,
+        arg: *mut c_void,
+    ) -> *mut event;
+    pub fn event_free(ev: *mut event);
     pub fn event_add(ev: *mut event, timeout: *const timeval) -> c_int;
     pub fn event_del(arg1: *mut event) -> c_int;
     pub fn event_active(ev: *mut event, res: c_int, ncalls: c_short);
@@ -623,11 +708,25 @@ mod tests {
         assert!(ev.ev_base.is_null());
     }
 
-    /// Only this test uses the global base of libevent and the loop.
+    /// The tests that use the global base of libevent and the loop run one at a time: each holds
+    /// this lock. The base is made once.
+    static BASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_base() -> std::sync::MutexGuard<'static, ()> {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        let guard = BASE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        INIT.call_once(|| {
+            // SAFETY: only the tests that hold the lock use libevent.
+            unsafe { event_init() };
+        });
+        guard
+    }
+
     #[test]
     fn timer_sets_adds_fires_and_deletes() {
-        // SAFETY: nothing else in the test binary uses libevent.
-        unsafe { event_init() };
+        let _base = lock_base();
         let mut t = Timer::new();
         assert!(!t.initialized());
         assert!(!t.pending());
@@ -691,6 +790,100 @@ mod tests {
         // SAFETY: as above.
         unsafe { event_loop(EVLOOP_ONCE) };
         assert_eq!(FIRED.get(), 14);
+    }
+
+    #[test]
+    fn event_fd_and_signal_fire_and_delete() {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+
+        let _base = lock_base();
+        FIRED.set(0);
+        let (reader, mut writer) = std::io::pipe().unwrap();
+
+        // An fd event fires when the descriptor is readable, once (it is not persistent).
+        let ev = Event::new_fd(
+            reader.as_fd(),
+            EV_READ,
+            cb_add,
+            std::ptr::without_provenance_mut(3),
+        );
+        assert!(!ev.pending(EV_READ));
+        assert_eq!(ev.add(None), 0);
+        assert!(ev.pending(EV_READ));
+        // SAFETY: the loop runs the events of this thread only.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(FIRED.get(), 0);
+        writer.write_all(b"x").unwrap();
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        assert_eq!(FIRED.get(), 3);
+        assert!(!ev.pending(EV_READ));
+
+        // A deleted event does not fire, though the byte is still in the pipe.
+        assert_eq!(ev.add(None), 0);
+        ev.del();
+        assert!(!ev.pending(EV_READ));
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(FIRED.get(), 3);
+
+        // The drop of an event that is added deletes it.
+        assert_eq!(ev.add(None), 0);
+        drop(ev);
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(FIRED.get(), 3);
+
+        // An fd event with a timeout and no read flag fires at the timeout, with no data.
+        let ev = Event::new_fd(
+            reader.as_fd(),
+            EV_TIMEOUT,
+            cb_add,
+            std::ptr::without_provenance_mut(4),
+        );
+        let later = timeval {
+            tv_sec: 100,
+            tv_usec: 0,
+        };
+        assert_eq!(ev.add(Some(&later)), 0);
+        assert!(ev.pending(EV_TIMEOUT));
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(FIRED.get(), 3);
+        let now = timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        assert_eq!(ev.add(Some(&now)), 0);
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        assert_eq!(FIRED.get(), 7);
+        assert!(!ev.pending(EV_TIMEOUT));
+        drop(ev);
+
+        // A signal event is persistent: it fires for each signal until it is deleted.
+        let sig = Event::new_signal(
+            ::libc::SIGUSR2,
+            cb_add,
+            std::ptr::without_provenance_mut(10),
+        );
+        assert!(!sig.pending(EV_SIGNAL));
+        assert_eq!(sig.add(None), 0);
+        assert!(sig.pending(EV_SIGNAL));
+        // SAFETY: the signal is handled by libevent while the event is added.
+        unsafe { ::libc::raise(::libc::SIGUSR2) };
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(FIRED.get(), 17);
+        assert!(sig.pending(EV_SIGNAL));
+        // SAFETY: as above.
+        unsafe { ::libc::raise(::libc::SIGUSR2) };
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(FIRED.get(), 27);
+        sig.del();
+        assert!(!sig.pending(EV_SIGNAL));
     }
 
     #[test]

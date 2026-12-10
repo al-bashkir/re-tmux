@@ -29,7 +29,6 @@ pub static mut SERVER_PROC: *mut tmuxproc = null_mut();
 pub static mut SERVER_FD: c_int = -1;
 pub static mut SERVER_CLIENT_FLAGS: client_flag = client_flag::empty();
 pub static mut SERVER_EXIT: c_int = 0;
-pub static mut SERVER_EV_ACCEPT: event = unsafe { zeroed() };
 pub static mut SERVER_EV_TIDY: event = unsafe { zeroed() };
 
 /// The message log: the messages in the order that they were added, and the number of the next
@@ -82,6 +81,10 @@ thread_local! {
     /// The time of the start of the last pass of the server loop, in seconds (0 before the
     /// first pass).
     static CURRENT_TIME: Cell<time_t> = const { Cell::new(0) };
+
+    /// The event that waits for a client to connect to the socket of the server (none until
+    /// `server_add_accept` sets it).
+    static ACCEPT_EVENT: RefCell<Option<Event>> = const { RefCell::new(None) };
 }
 
 /// The time of the start of the last pass of the server loop, in seconds (0 before the first
@@ -495,7 +498,7 @@ pub unsafe fn server_update_socket() {
     }
 }
 
-unsafe extern "C-unwind" fn server_accept(fd: i32, events: i16, _data: *mut c_void) {
+extern "C-unwind" fn server_accept(fd: i32, events: i16, _data: *mut c_void) {
     unsafe {
         let mut sa: sockaddr_storage = zeroed(); // TODO remove this init
         let mut slen: socklen_t = size_of::<sockaddr_storage>() as socklen_t;
@@ -533,7 +536,7 @@ unsafe extern "C-unwind" fn server_accept(fd: i32, events: i16, _data: *mut c_vo
 
 pub unsafe fn server_add_accept(timeout: c_int) {
     unsafe {
-        let mut tv = timeval {
+        let tv = timeval {
             tv_sec: timeout as i64,
             tv_usec: 0,
         };
@@ -542,29 +545,23 @@ pub unsafe fn server_add_accept(timeout: c_int) {
             return;
         }
 
-        if event_initialized(&raw mut SERVER_EV_ACCEPT) != 0 {
-            event_del(&raw mut SERVER_EV_ACCEPT);
-        }
+        // C deletes the event if it was set, then sets it again. The drop of the old event
+        // deletes it (also when this runs in the callback of that event: libevent does not use
+        // an event again after its callback).
+        drop(ACCEPT_EVENT.take());
 
-        if timeout == 0 {
-            event_set(
-                &raw mut SERVER_EV_ACCEPT,
-                SERVER_FD,
-                EV_READ,
-                Some(server_accept),
-                null_mut(),
-            );
-            event_add(&raw mut SERVER_EV_ACCEPT, null_mut());
+        // SAFETY: SERVER_FD is the open socket of the server, and the event does not own it.
+        let fd = std::os::fd::BorrowedFd::borrow_raw(SERVER_FD);
+        let ev = if timeout == 0 {
+            let ev = Event::new_fd(fd, EV_READ, server_accept, null_mut());
+            ev.add(None);
+            ev
         } else {
-            event_set(
-                &raw mut SERVER_EV_ACCEPT,
-                SERVER_FD,
-                EV_TIMEOUT,
-                Some(server_accept),
-                null_mut(),
-            );
-            event_add(&raw mut SERVER_EV_ACCEPT, &raw mut tv);
-        }
+            let ev = Event::new_fd(fd, EV_TIMEOUT, server_accept, null_mut());
+            ev.add(Some(&tv));
+            ev
+        };
+        ACCEPT_EVENT.set(Some(ev));
     }
 }
 
@@ -581,7 +578,11 @@ unsafe fn server_signal(sig: i32) {
             }
             libc::SIGCHLD => server_child_signal(),
             libc::SIGUSR1 => {
-                event_del(&raw mut SERVER_EV_ACCEPT);
+                ACCEPT_EVENT.with_borrow(|ev| {
+                    if let Some(ev) = ev {
+                        ev.del();
+                    }
+                });
                 let fd = server_create_socket(SERVER_CLIENT_FLAGS, null_mut());
                 if fd != -1 {
                     close(SERVER_FD);
