@@ -1223,22 +1223,6 @@ pub unsafe fn cmdq_print_data_id(item: CmdqItemId, evb: *mut evbuffer) {
     unsafe { server_client_print(c, 1, evb) }
 }
 
-macro_rules! cmdq_print {
-   ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_queue::cmdq_print_($item, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmdq_print;
-
-/// Print a message (adapter for the callers that hold an item pointer).
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_print_(item: *mut cmdq_item, args: std::fmt::Arguments) {
-    // SAFETY: as the caller says.
-    unsafe { cmdq_print_bytes(item, args.to_string().as_bytes()) }
-}
-
 macro_rules! cmdq_print_id {
    ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
         crate::cmd_::cmd_queue::cmdq_print_id_($item, format_args!($fmt $(, $args)*))

@@ -138,11 +138,12 @@ pub fn cmd_parse_print_commands(pi: &cmd_parse_input, cmdlist: &cmd_list) {
     }
     // SAFETY: the item is in the queue table, so the pointer is valid.
     unsafe {
-        if let Some(file) = pi.file {
-            cmdq_print!(item, "{}:{}: {}", _b(file), pi.line.get(), _b(&s));
-        } else {
-            cmdq_print!(item, "{}: {}", pi.line.get(), _b(&s));
-        }
+        let line = pi.line.get().to_string();
+        let text = match pi.file {
+            Some(file) => [file, b":", line.as_bytes(), b": ", &s].concat(),
+            None => [line.as_bytes(), b": ", &s].concat(),
+        };
+        cmdq_print_bytes(item, &text);
     }
 }
 
