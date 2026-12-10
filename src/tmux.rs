@@ -502,13 +502,16 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
             var = var.add(1);
         }
 
-        if let Some(cwd) = find_cwd() {
-            environ_set!(
+        // The bytes of the directory are kept, also when they are not valid UTF-8. A path has no NUL
+        // byte, so CString::new does not fail.
+        if let Some(cwd) = find_cwd()
+            && let Ok(cwd) = CString::new(cwd.into_os_string().into_encoded_bytes())
+        {
+            environ_set_cstr(
                 GLOBAL_ENVIRON,
                 c!("PWD"),
                 environ_flags::empty(),
-                "{}",
-                cwd.to_string_lossy()
+                cwd.as_ptr().cast(),
             );
         }
         expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), true);
