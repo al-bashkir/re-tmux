@@ -147,13 +147,28 @@ pub fn log_debug_rs(args: std::fmt::Arguments) {
     log_vwrite_rs(args, "");
 }
 
+/// Like `log_debug_rs`, for a message of bytes: a byte that is not UTF-8 is an octal escape, as
+/// in C.
+#[track_caller]
+pub fn log_debug_bytes(msg: &[u8]) {
+    if !LOG_OPEN.load(Ordering::Relaxed) || LOG_FILE.lock().unwrap().is_none() {
+        return;
+    }
+    log_write(log_vis(until_nul(msg)), "");
+}
+
 #[track_caller]
 fn log_vwrite_rs(args: std::fmt::Arguments, prefix: &str) {
     if LOG_FILE.lock().unwrap().is_none() {
         return;
     }
 
-    let out = log_text(args);
+    log_write(log_text(args), prefix);
+}
+
+/// Write a line of the log: `out` is the text of the message, with its bytes encoded.
+#[track_caller]
+fn log_write(out: Vec<u8>, prefix: &str) {
     let duration = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
@@ -274,5 +289,6 @@ mod tests {
         // Each byte of a UTF-8 character is encoded.
         assert_eq!(visible("é".as_bytes()), "\\303\\251");
         assert_eq!(visible(b"\xff"), "\\377");
+        assert_eq!(visible(b"a\x80b\xe9"), "a\\200b\\351");
     }
 }

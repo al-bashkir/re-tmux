@@ -414,14 +414,73 @@ fn format_log_(es: &format_expand_state, from: &str, args: std::fmt::Arguments) 
         return;
     }
 
-    let s = args.to_string();
+    let line = log_line(&args.to_string());
 
-    log_debug!("{}: {}", from, s);
+    log_debug_bytes(&[from.as_bytes(), b": ", &line].concat());
     if let Some(item) = ft.item
         && ft.flags.intersects(format_flags::FORMAT_VERBOSE)
     {
-        cmdq_print_id!(item, "#{1:0$}{2}", es.loop_ as usize, _b(b"          "), s);
+        // The line has the loop depth as spaces (at most ten), as in C.
+        let mut msg = b"#".to_vec();
+        msg.resize(1 + (es.loop_ as usize).min(10), b' ');
+        msg.extend_from_slice(&line);
+        cmdq_print_bytes_id(item, &msg);
     }
+}
+
+/// The escape char of the text of a log line (see `LogBytes`).
+const LOG_ESC: char = '\u{1}';
+
+/// The bytes of a text in a line of the format log. The line is made as a `String`, so this
+/// writes a byte that is not UTF-8 as `LOG_ESC` and a char of U+0080 to U+00FF, and `LOG_ESC`
+/// itself twice; `log_line` reads them back. As with `%s` of C, the text ends at its first NUL,
+/// and a width or a precision is its most length in bytes.
+struct LogBytes<'a>(&'a [u8]);
+
+fn lb(bytes: &[u8]) -> LogBytes<'_> {
+    LogBytes(bytes)
+}
+
+impl std::fmt::Display for LogBytes<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+
+        let len = self.0.iter().position(|&b| b == 0).unwrap_or(self.0.len());
+        let len = f
+            .precision()
+            .or(f.width())
+            .map_or(len, |most| most.min(len));
+        for chunk in self.0.split_at(len).0.utf8_chunks() {
+            for (i, part) in chunk.valid().split(LOG_ESC).enumerate() {
+                if i != 0 {
+                    f.write_char(LOG_ESC)?;
+                    f.write_char(LOG_ESC)?;
+                }
+                f.write_str(part)?;
+            }
+            for &b in chunk.invalid() {
+                f.write_char(LOG_ESC)?;
+                f.write_char(char::from(b))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of a log line that was made with `LogBytes`.
+fn log_line(text: &str) -> Vec<u8> {
+    let mut line = Vec::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match (ch == LOG_ESC).then(|| chars.next()) {
+            None | Some(Some(LOG_ESC) | None) => {
+                line.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            // A byte that is not UTF-8 is 0x80 to 0xff, so the char is one of U+0080 to U+00FF.
+            Some(Some(raw)) => line.push(raw as u8),
+        }
+    }
+    line
 }
 
 /// Format job update callback.
@@ -3703,7 +3762,7 @@ fn format_expand_strftime(es: &mut format_expand_state, fmt: &[u8]) -> Option<Ve
             es,
             "format_expand1",
             "after time expanded: {}",
-            _b(&expanded)
+            lb(&expanded)
         );
     }
     Some(expanded)
@@ -3728,7 +3787,7 @@ fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
     }
     es.loop_ += 1;
 
-    format_log!(es, "format_expand1", "expanding format: {}", _b(fmt));
+    format_log!(es, "format_expand1", "expanding format: {}", lb(fmt));
 
     let expanded;
     let mut s = fmt;
@@ -3779,7 +3838,7 @@ fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
                     break;
                 }
                 let command = &s[i..ptr];
-                format_log!(es, "format_expand1", "found #(): {}", _b(command));
+                format_log!(es, "format_expand1", "found #(): {}", lb(command));
 
                 let job = if es.ft.flags.intersects(format_flags::FORMAT_NOJOBS)
                     || es
@@ -3790,7 +3849,7 @@ fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
                     Vec::new()
                 } else {
                     let text = format_job_get(es, command);
-                    format_log!(es, "format_expand1", "#() result: {}", _b(&text));
+                    format_log!(es, "format_expand1", "#() result: {}", lb(&text));
                     text
                 };
                 out.extend_from_slice(&job);
@@ -3803,7 +3862,7 @@ fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
                 };
                 let n = rel - 2;
 
-                format_log!(es, "format_expand1", "found #{{}}: {1:0$}", n, _b(&s[i..]));
+                format_log!(es, "format_expand1", "found #{{}}: {1:0$}", n, lb(&s[i..]));
                 let Some(value) = format_replace(es, &s[i..i + n]) else {
                     break;
                 };
@@ -3865,7 +3924,7 @@ fn format_expand_bytes(es: &mut format_expand_state, fmt: &[u8]) -> Vec<u8> {
         }
     }
 
-    format_log!(es, "format_expand1", "result is: {}", _b(&out));
+    format_log!(es, "format_expand1", "result is: {}", lb(&out));
     es.loop_ -= 1;
     out
 }
@@ -4118,7 +4177,7 @@ fn format_bool_op_n(es: &mut format_expand_state, fmt: &[u8], and: bool) -> Vec<
             "format_bool_op_n",
             "operator {} has operand: {}",
             if and { "&&" } else { "||" },
-            _b(&expanded),
+            lb(&expanded),
         );
 
         result = format_true_bytes(&expanded);
@@ -4439,10 +4498,10 @@ fn format_loop_options(es: &mut format_expand_state, fmt: &[u8], flags: &[u8]) -
                 es,
                 "format_loop_options",
                 "option loop: {}[{}]",
-                _b(&item.name),
-                _b(key)
+                lb(&item.name),
+                lb(key)
             ),
-            None => format_log!(es, "format_loop_options", "option loop: {}", _b(&item.name)),
+            None => format_log!(es, "format_loop_options", "option loop: {}", lb(&item.name)),
         }
         let key = item.key.as_deref().unwrap_or_default();
         out.extend(format_loop_item(
@@ -4516,7 +4575,7 @@ fn format_loop_environ(es: &mut format_expand_state, fmt: &[u8], flags: &[u8]) -
             es,
             "format_loop_environ",
             "environment loop: {}",
-            _b(&item.name)
+            lb(&item.name)
         );
         out.extend(format_loop_item(
             es,
@@ -4551,7 +4610,7 @@ fn format_loop_clients(es: &mut format_expand_state, fmt: &[u8], sc: &sort_crite
                 "format_loop_clients",
                 "client loop: {}",
                 name.as_deref()
-                    .map_or_else(|| "(null)".to_string(), |name| _b(name).to_string()),
+                    .map_or_else(|| "(null)".to_string(), |name| lb(name).to_string()),
             );
         }
         out.extend(format_loop_item(
@@ -4621,7 +4680,7 @@ fn format_replace_expression(
                 es,
                 "format_replace_expression",
                 "expression has no valid operator: '{}'",
-                _b(&argv[0]),
+                lb(&argv[0]),
             );
             return None;
         }
@@ -4645,7 +4704,7 @@ fn format_replace_expression(
                     "format_replace_expression",
                     "expression precision {}: {}",
                     errstr.to_string_lossy(),
-                    _b(&argv[2]),
+                    lb(&argv[2]),
                 );
                 return None;
             }
@@ -4663,7 +4722,7 @@ fn format_replace_expression(
             es,
             "format_replace_expression",
             "expression left side is invalid: {}",
-            _b(&left),
+            lb(&left),
         );
         return None;
     }
@@ -4674,7 +4733,7 @@ fn format_replace_expression(
             es,
             "format_replace_expression",
             "expression right side is invalid: {}",
-            _b(&right),
+            lb(&right),
         );
         return None;
     }
@@ -4772,10 +4831,10 @@ fn format_replace(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8>> {
             es,
             "format_replace",
             "replaced '{}' with '{}'",
-            _b(key),
-            _b(value)
+            lb(key),
+            lb(value)
         ),
-        None => format_log!(es, "format_replace", "failed {}", _b(key)),
+        None => format_log!(es, "format_replace", "failed {}", lb(key)),
     }
     value
 }
@@ -4830,7 +4889,7 @@ fn format_read_modifiers<'a>(
 
     for (i, fm) in list.iter().enumerate() {
         if format_logging(ft) {
-            format_log!(es, "format_replace", "modifier {} is {}", i, _b(&fm.name));
+            format_log!(es, "format_replace", "modifier {} is {}", i, lb(&fm.name));
             for (j, arg) in fm.args.iter().enumerate() {
                 format_log!(
                     es,
@@ -4838,7 +4897,7 @@ fn format_read_modifiers<'a>(
                     "modifier {} argument {}: {}",
                     i,
                     j,
-                    _b(arg)
+                    lb(arg)
                 );
             }
         }
@@ -5025,13 +5084,13 @@ fn format_conditional(
                 es,
                 "format_replace",
                 "no condition matched in '{}'; using last arg",
-                _b(rest),
+                lb(rest),
             );
             return format_expand_bytes(es, cp);
         };
 
         let condition = &cp[..end];
-        format_log!(es, "format_replace", "condition is: {}", _b(condition));
+        format_log!(es, "format_replace", "condition is: {}", lb(condition));
 
         let found = match format_find(ft, condition, flags, time_format) {
             Some(found) => {
@@ -5039,8 +5098,8 @@ fn format_conditional(
                     es,
                     "format_replace",
                     "condition '{}' found: {}",
-                    _b(condition),
-                    _b(&found),
+                    lb(condition),
+                    lb(&found),
                 );
                 found
             }
@@ -5053,7 +5112,7 @@ fn format_conditional(
                         es,
                         "format_replace",
                         "condition '{}' not found; assuming false",
-                        _b(condition),
+                        lb(condition),
                     );
                     Vec::new()
                 } else {
@@ -5069,7 +5128,7 @@ fn format_conditional(
                 es,
                 "format_replace",
                 "condition '{}' is true",
-                _b(condition)
+                lb(condition)
             );
             return format_expand_bytes(es, &cp[..end.unwrap_or(cp.len())]);
         }
@@ -5077,7 +5136,7 @@ fn format_conditional(
             es,
             "format_replace",
             "condition '{}' is false",
-            _b(condition)
+            lb(condition)
         );
 
         let Some(end) = end else {
@@ -5085,7 +5144,7 @@ fn format_conditional(
                 es,
                 "format_replace",
                 "no condition matched in '{}'; using empty string",
-                _b(rest),
+                lb(rest),
             );
             return Vec::new();
         };
@@ -5119,15 +5178,15 @@ fn format_key_value(
             es,
             "format_replace",
             "cycle '{}' is: {}",
-            _b(copy),
-            _b(&value)
+            lb(copy),
+            lb(&value)
         );
         return Some(value);
     }
 
     // Is this a literal string?
     if flags.intersects(format_modifiers::FORMAT_LITERAL) {
-        format_log!(es, "format_replace", "literal string is '{}'", _b(copy));
+        format_log!(es, "format_replace", "literal string is '{}'", lb(copy));
         return Some(format_unescape(es, copy));
     }
 
@@ -5168,18 +5227,18 @@ fn format_key_value(
         let new = format_expand_bytes(es, copy);
         Some(match ft.wp_live() {
             None => {
-                format_log!(es, "format_replace", "search '{}' but no pane", _b(&new));
+                format_log!(es, "format_replace", "search '{}' but no pane", lb(&new));
                 b"0".to_vec()
             }
             Some(wp) => {
-                format_log!(es, "format_replace", "search '{}' pane %{}", _b(&new), wp.0);
+                format_log!(es, "format_replace", "search '{}' pane %{}", lb(&new), wp.0);
                 format_search(search.arg().unwrap_or_default(), wp, &new)
             }
         })
     } else if flags.intersects(format_modifiers::FORMAT_REPEAT) {
         // Repeat multiple times.
         let Some((left, right)) = format_choose(es, copy, true) else {
-            format_log!(es, "format_replace", "repeat syntax error: {}", _b(copy));
+            format_log!(es, "format_replace", "repeat syntax error: {}", lb(copy));
             return None;
         };
         Some(match format_number::<i32>(&right, 1, FORMAT_MAX_REPEAT) {
@@ -5187,7 +5246,7 @@ fn format_key_value(
             Ok(nrep) => {
                 let n = left.len();
                 if n != 0 && nrep as usize > FORMAT_MAX_REPEAT_SIZE / n {
-                    format_log!(es, "format_replace", "repeat is too long: {}", _b(copy));
+                    format_log!(es, "format_replace", "repeat is too long: {}", lb(copy));
                     Vec::new()
                 } else {
                     left.repeat(nrep as usize)
@@ -5208,8 +5267,8 @@ fn format_key_value(
                 es,
                 "format_replace",
                 "compare {} syntax error: {}",
-                _b(&cmp.name),
-                _b(copy),
+                lb(&cmp.name),
+                lb(copy),
             );
             return None;
         };
@@ -5217,15 +5276,15 @@ fn format_key_value(
             es,
             "format_replace",
             "compare {} left is: {}",
-            _b(&cmp.name),
-            _b(&left),
+            lb(&cmp.name),
+            lb(&left),
         );
         format_log!(
             es,
             "format_replace",
             "compare {} right is: {}",
-            _b(&cmp.name),
-            _b(&right),
+            lb(&cmp.name),
+            lb(&right),
         );
 
         let order = left.cmp(&right);
@@ -5252,13 +5311,13 @@ fn format_key_value(
             es,
             "format_replace",
             "expanding inner format '{}'",
-            _b(copy)
+            lb(copy)
         );
         Some(format_expand_bytes(es, copy))
     } else {
         match format_find(ft, copy, flags, m.time_format.as_deref()) {
             None => {
-                format_log!(es, "format_replace", "format '{}' not found", _b(copy));
+                format_log!(es, "format_replace", "format '{}' not found", lb(copy));
                 Some(Vec::new())
             }
             Some(value) => {
@@ -5266,8 +5325,8 @@ fn format_key_value(
                     es,
                     "format_replace",
                     "format '{}' found: {}",
-                    _b(copy),
-                    _b(&value),
+                    lb(copy),
+                    lb(&value),
                 );
                 Some(value)
             }
@@ -5308,9 +5367,9 @@ fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8
             es,
             "format_replace",
             "substitute '{}' to '{}': {}",
-            _b(&left),
-            _b(&right),
-            _b(&new),
+            lb(&left),
+            lb(&right),
+            lb(&new),
         );
         value = new;
     }
@@ -5338,7 +5397,7 @@ fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8
             "format_replace",
             "applied length limit {}: {}",
             m.limit,
-            _b(&value),
+            lb(&value),
         );
     }
 
@@ -5354,7 +5413,7 @@ fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8
             "format_replace",
             "applied padding width {}: {}",
             m.width,
-            _b(&value),
+            lb(&value),
         );
     }
 
@@ -5365,12 +5424,12 @@ fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8
             es,
             "format_replace",
             "replacing with length: {}",
-            _b(&value)
+            lb(&value)
         );
     }
     if modifiers.intersects(format_modifiers::FORMAT_WIDTH) {
         value = format_width(&value).to_string().into_bytes();
-        format_log!(es, "format_replace", "replacing with width: {}", _b(&value));
+        format_log!(es, "format_replace", "replacing with width: {}", lb(&value));
     }
     Some(value)
 }
@@ -5680,6 +5739,34 @@ mod relative_time_tests {
     fn extreme_times_do_not_overflow() {
         assert!(format_relative_text(i64::MAX, i64::MIN).is_some());
         assert_eq!(format_relative_text(i64::MIN, i64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod log_bytes_tests {
+    use super::{lb, log_line};
+
+    #[test]
+    fn a_log_line_keeps_every_byte() {
+        let text: &[&[u8]] = &[
+            b"",
+            b"abc",
+            b"a\x80b\xe9",
+            b"\x01",
+            b"\x01\x01a",
+            b"\xc3\xa9\x01\xc3",
+            b"\xf0\x9f\x98\x80\xff\xfe",
+        ];
+        for bytes in text {
+            let line = log_line(&format!("[{}]", lb(bytes)));
+            assert_eq!(line, [b"[", *bytes, b"]"].concat(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_ends_at_a_nul_or_at_its_width() {
+        assert_eq!(log_line(&format!("{}", lb(b"a\x80\0b"))), b"a\x80");
+        assert_eq!(log_line(&format!("{1:0$}", 2, lb(b"a\xc3\xa9b"))), b"a\xc3");
     }
 }
 
