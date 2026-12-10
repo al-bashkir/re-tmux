@@ -795,6 +795,25 @@ pub unsafe fn tty_term_free(term: *mut tty_term) {
     }
 }
 
+/// Why a terminal cannot be used: the error values of `setupterm` of ncurses, which tmux 3.8
+/// turns into the text of the error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupError {
+    /// The entry is a hardcopy terminal (1).
+    Hardcopy,
+    /// There is no entry, it cannot be read or parsed, or it is a generic terminal (0).
+    Unsuitable,
+}
+
+/// The text of the error of a terminal with this name: it has the bytes of the name as they are.
+fn setupterm_cause(error: SetupError, name: &[u8]) -> Vec<u8> {
+    let text: &[u8] = match error {
+        SetupError::Hardcopy => b"can't use hardcopy terminal: ",
+        SetupError::Unsuitable => b"missing or unsuitable terminal: ",
+    };
+    [text, name].concat()
+}
+
 pub unsafe fn tty_term_read_list(
     name: *const u8,
     _fd: i32,
@@ -805,26 +824,32 @@ pub unsafe fn tty_term_read_list(
     unsafe {
         let mut tmp = [0u8; 11];
 
-        // The text of a cause has the bytes of the name as they are.
-        let name_cause = |text: &str| {
+        let fail = |error: SetupError| {
             let name = CStr::from_ptr(name.cast()).to_bytes();
-            xstrdup_bytes(&[text.as_bytes(), name].concat()).as_ptr()
+            *cause = xstrdup_bytes(&setupterm_cause(error, name)).as_ptr();
+            -1
         };
 
         let Ok(terminfo_path) = locate(cstr_to_os(name)) else {
-            *cause = name_cause("can't find terminfo database for terminal: ");
-            return -1;
+            return fail(SetupError::Unsuitable);
         };
 
         let Ok(terminfo_buffer) = std::fs::read(terminfo_path) else {
-            *cause = name_cause("can't read terminfo database for terminal: ");
-            return -1;
+            return fail(SetupError::Unsuitable);
         };
 
         let Ok(terminfo) = parse(&terminfo_buffer) else {
-            *cause = name_cause("can't parse terminfo database for terminal: ");
-            return -1;
+            return fail(SetupError::Unsuitable);
         };
+
+        // As setupterm of ncurses: a generic terminal is not suitable, and a hardcopy terminal
+        // is not used.
+        if terminfo.booleans.contains("gn") {
+            return fail(SetupError::Unsuitable);
+        }
+        if terminfo.booleans.contains("hc") {
+            return fail(SetupError::Hardcopy);
+        }
 
         *ncaps = 0;
         *caps = null_mut();
@@ -1143,6 +1168,19 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
 mod tests {
     use super::tty_term_colorterm_feature as feature;
     use super::tty_term_uses_two_params as two;
+    use super::{SetupError, setupterm_cause};
+
+    #[test]
+    fn the_cause_of_a_terminal_that_is_not_used_has_the_bytes_of_its_name() {
+        assert_eq!(
+            setupterm_cause(SetupError::Unsuitable, b"a\x80b\xe9"),
+            b"missing or unsuitable terminal: a\x80b\xe9"
+        );
+        assert_eq!(
+            setupterm_cause(SetupError::Hardcopy, b"tt-hc"),
+            b"can't use hardcopy terminal: tt-hc"
+        );
+    }
 
     #[test]
     fn two_params() {
