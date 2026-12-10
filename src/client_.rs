@@ -295,7 +295,7 @@ pub unsafe extern "C-unwind" fn client_main(
             _ = std::io::stderr().write_all(&text);
             return 1;
         }
-        CLIENT_PEER = proc_add_peer(fd, Some(client_dispatch), null_mut());
+        CLIENT_PEER = proc_add_peer(fd, PeerDispatch::Client);
 
         let cwd = find_cwd().map(|e| {
             CString::new(std::os::unix::ffi::OsStringExt::into_vec(
@@ -660,7 +660,7 @@ unsafe fn client_file_check_cb(
     }
 }
 
-unsafe fn client_dispatch(imsg: *mut imsg, _arg: *mut c_void) {
+pub(crate) unsafe fn client_dispatch(imsg: *mut imsg, _arg: *mut c_void) {
     unsafe {
         if imsg.is_null() {
             if CLIENT_EXITFLAG == 0 {

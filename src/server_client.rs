@@ -196,7 +196,8 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         let cn = xcalloc_::<client>(1);
         let c: *mut client = cn.as_ptr();
         (*c).references = 1;
-        (*c).peer = proc_add_peer(fd, Some(server_client_dispatch), c.cast());
+        (*c).id = NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed);
+        (*c).peer = proc_add_peer(fd, PeerDispatch::ServerClient(ClientId((*c).id)));
 
         if libc::gettimeofday(&raw mut (*c).creation_time, null_mut()) != 0 {
             fatal("gettimeofday failed");
@@ -242,7 +243,6 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
 
         tailq_init(&raw mut (*c).input_requests);
 
-        (*c).id = NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed);
         // SAFETY: `cn` is the client just allocated, valid until server_client_free calls remove.
         with_state(|s| s.clients.insert_raw(ClientId((*c).id), cn));
         cmdq_new(ClientId((*c).id));

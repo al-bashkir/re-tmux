@@ -56,8 +56,16 @@ pub struct tmuxpeer {
 
     pub flags: i32,
 
-    pub dispatchcb: Option<unsafe fn(*mut imsg, *mut c_void)>,
-    pub arg: *mut c_void,
+    pub dispatch: PeerDispatch,
+}
+
+/// What handles the messages of a peer (C: a callback and its argument).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerDispatch {
+    /// The peer of a client of the server: `server_client_dispatch` with this client.
+    ServerClient(ClientId),
+    /// The peer of the server in a client process: `client_dispatch`.
+    Client,
 }
 
 /// The pointer of the peer with this ID, null when it is gone (adapter for the old code that holds
@@ -69,14 +77,21 @@ fn peer_ptr(id: PeerId) -> *mut tmuxpeer {
 /// Call the dispatcher of a peer. `msg` is null when the peer is lost or has an error. No table
 /// scope is open while the dispatcher runs: it can remove the peer.
 fn peer_dispatch(id: PeerId, msg: *mut imsg) {
-    let Some((cb, arg)) = with_state(|st| st.peers.with(id, |peer| (peer.dispatchcb, peer.arg)))
-    else {
+    let Some(dispatch) = with_state(|st| st.peers.with(id, |peer| peer.dispatch)) else {
         return;
     };
-    if let Some(cb) = cb {
-        // SAFETY: the dispatcher takes the argument that proc_add_peer was given, and `msg` is null
-        // or points to a message that lives for the call.
-        unsafe { cb(msg, arg) };
+    match dispatch {
+        PeerDispatch::ServerClient(c) => {
+            let c = client_ptr_any(c);
+            // A client that is gone gets nothing (C would use the freed client).
+            if !c.is_null() {
+                // SAFETY: the pointer is of a client in the table, and `msg` is null or points to
+                // a message that lives for the call.
+                unsafe { server_client_dispatch(msg, c.cast()) };
+            }
+        }
+        // SAFETY: `msg` is null or points to a message that lives for the call.
+        PeerDispatch::Client => unsafe { client_dispatch(msg, null_mut()) },
     }
 }
 
@@ -454,11 +469,7 @@ pub unsafe fn proc_clear_signals(tp: *mut tmuxproc, defaults: i32) {
     }
 }
 
-pub unsafe fn proc_add_peer(
-    fd: i32,
-    dispatchcb: Option<unsafe fn(*mut imsg, *mut c_void)>,
-    arg: *mut c_void,
-) -> *mut tmuxpeer {
+pub unsafe fn proc_add_peer(fd: i32, dispatch: PeerDispatch) -> *mut tmuxpeer {
     unsafe {
         // SAFETY: the caller gives up the socket, which is open, to the peer.
         let ibuf = ImsgBuf::new(OwnedFd::from_raw_fd(fd));
@@ -475,8 +486,7 @@ pub unsafe fn proc_add_peer(
                     uid: 0,
                     gid: 0,
                     flags: 0,
-                    dispatchcb,
-                    arg,
+                    dispatch,
                 }),
                 0,
             )
@@ -496,7 +506,7 @@ pub unsafe fn proc_add_peer(
             (*peer).gid = -1i32 as gid_t;
         }
 
-        log_debug!("add peer {:p}: {} ({:p})", peer, fd, arg);
+        log_debug!("add peer {:p}: {} ({:?})", peer, fd, dispatch);
 
         proc_update_event(id);
         peer
