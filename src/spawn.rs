@@ -16,7 +16,7 @@
 use crate::compat::{closefrom, fdforkpty::fdforkpty};
 use crate::libc::{
     _exit, SIG_BLOCK, SIG_SETMASK, STDERR_FILENO, STDIN_FILENO, TCSANOW, VERASE, close, execl,
-    execvp, sigfillset, sigprocmask, strrchr, tcgetattr, tcsetattr,
+    execvp, sigfillset, sigprocmask, tcgetattr, tcsetattr,
 };
 use crate::options_::*;
 #[cfg(feature = "utempter")]
@@ -988,14 +988,9 @@ unsafe fn spawn_process(
 
             // If one argument, pass it to $SHELL -c. Otherwise create a login
             // shell.
-            let cp = strrchr((*new_wp).shell, b'/' as i32);
             if (*new_wp).argc == 1 {
                 let tmp = *(*new_wp).argv;
-                let argv0 = if !cp.is_null() && *cp.add(1) != b'\0' {
-                    format_nul!("{}", _s(cp.add(1)))
-                } else {
-                    format_nul!("{}", _s((*new_wp).shell))
-                };
+                let argv0 = shell_argv0((*new_wp).shell, 0);
                 execl(
                     (*new_wp).shell.cast(),
                     argv0.cast(),
@@ -1005,11 +1000,7 @@ unsafe fn spawn_process(
                 );
                 _exit(1);
             }
-            let argv0 = if !cp.is_null() && *cp.add(1) != b'\0' {
-                format_nul!("-{}", _s(cp.add(1)))
-            } else {
-                format_nul!("-{}", _s((*new_wp).shell))
-            };
+            let argv0 = shell_argv0((*new_wp).shell, 1);
             execl((*new_wp).shell.cast(), argv0.cast(), null_mut::<u8>());
             _exit(1);
         }

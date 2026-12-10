@@ -321,11 +321,14 @@ pub unsafe fn shell_argv0(shell: *const u8, is_login: c_int) -> *mut u8 {
             shell
         };
 
-        if is_login != 0 {
-            format_nul!("-{}", _s(name))
+        // The name is bytes: they are kept, also when they are not valid UTF-8.
+        let name = CStr::from_ptr(name.cast()).to_bytes();
+        let argv0 = if is_login != 0 {
+            [b"-".as_slice(), name].concat()
         } else {
-            format_nul!("{}", _s(name))
-        }
+            name.to_vec()
+        };
+        crate::xmalloc::xstrdup_bytes(&argv0).as_ptr()
     }
 }
 
