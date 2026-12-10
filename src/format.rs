@@ -5623,7 +5623,7 @@ pub fn format_grid_line_of(gd: &grid, y: u32) -> Vec<u8> {
 }
 
 /// Return hyperlink at given coordinates.
-pub fn format_grid_hyperlink_of(gd: &grid, mut x: u32, y: u32, s: &screen) -> Option<String> {
+pub fn format_grid_hyperlink_of(gd: &grid, mut x: u32, y: u32, s: &screen) -> Option<Vec<u8>> {
     // Skip back over the padding cells of a wide character.
     let gc = loop {
         let gc = grid_get_cell(gd, x, y);
@@ -5640,7 +5640,7 @@ pub fn format_grid_hyperlink_of(gd: &grid, mut x: u32, y: u32, s: &screen) -> Op
         return None;
     }
     let link = hyperlinks_get(hl, gc.link)?;
-    Some(String::from_utf8_lossy(link.uri.to_bytes()).into_owned())
+    Some(link.uri.to_bytes().to_vec())
 }
 
 #[cfg(test)]

@@ -1927,7 +1927,7 @@ pub unsafe fn window_copy_get_line(wp: *mut window_pane, y: u32) -> Vec<u8> {
     }
 }
 
-pub unsafe fn window_copy_get_hyperlink(wp: *mut window_pane, x: u32, y: u32) -> Option<String> {
+pub unsafe fn window_copy_get_hyperlink(wp: *mut window_pane, x: u32, y: u32) -> Option<Vec<u8>> {
     // SAFETY: the caller gives a valid pane whose first mode is a copy mode or a view mode, so
     // the mode data and the screens of its data are valid.
     unsafe {

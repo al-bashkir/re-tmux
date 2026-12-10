@@ -182,7 +182,7 @@ pub(crate) fn copy_word(wp: PaneId, x: u32, y: u32) -> Option<Vec<u8>> {
 }
 
 /// The hyperlink at a place of a pane in copy mode, or none (`window_copy_get_hyperlink`).
-pub(crate) fn copy_hyperlink(wp: PaneId, x: u32, y: u32) -> Option<String> {
+pub(crate) fn copy_hyperlink(wp: PaneId, x: u32, y: u32) -> Option<Vec<u8>> {
     let wp = pane_ptr(wp);
     if wp.is_null() {
         return None;
@@ -823,7 +823,7 @@ pub unsafe fn format_grid_hyperlink(
     x: u32,
     y: u32,
     s: *mut screen,
-) -> Option<String> {
+) -> Option<Vec<u8>> {
     // SAFETY: as the caller says.
     format_grid_hyperlink_of(unsafe { &*gd }, x, y, unsafe { &*s })
 }
