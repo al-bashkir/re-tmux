@@ -259,8 +259,8 @@ pub struct prompt {
     hindex: [u32; PROMPT_NTYPES as usize],
     copied: Option<Vec<utf8_data>>,
 
-    complete_list: Vec<String>,
-    complete_display: Option<String>,
+    complete_list: Vec<Vec<u8>>,
+    complete_display: Option<Vec<u8>>,
 }
 
 /// Get prompt flags as a string.
@@ -400,51 +400,50 @@ fn parse_paste(data: &[u8]) -> Vec<utf8_data> {
 }
 
 /// Find the longest prefix of the names.
-fn complete_prefix(list: &[String]) -> String {
+fn complete_prefix(list: &[Vec<u8>]) -> Vec<u8> {
     let Some(first) = list.first() else {
-        return String::new();
+        return Vec::new();
     };
     let mut prefix_len = first.len();
     for item in &list[1..] {
-        let common = first
-            .bytes()
-            .zip(item.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let common = first.iter().zip(item).take_while(|(a, b)| a == b).count();
         prefix_len = prefix_len.min(common);
     }
 
     // The common bytes can end inside a UTF-8 character (C copies the bytes as they are).
-    while !first.is_char_boundary(prefix_len) {
+    while std::str::from_utf8(&first[..prefix_len]).is_err() {
         prefix_len -= 1;
     }
-    first[..prefix_len].to_string()
+    first[..prefix_len].to_vec()
 }
 
 /// Add to the list of the names if it is not in it.
-fn complete_add(list: &mut Vec<String>, s: &str) {
+fn complete_add(list: &mut Vec<Vec<u8>>, s: &[u8]) {
     if !list.iter().any(|item| item == s) {
-        list.push(s.to_string());
+        list.push(s.to_vec());
     }
 }
 
 /// Build the list of the commands (the names in the table and the command aliases) that start
 /// with the word. A command alias is its name up to the "=".
-fn complete_commands(s: &str, aliases: &[&[u8]]) -> Vec<String> {
+fn complete_commands(s: &[u8], aliases: &[&[u8]]) -> Vec<Vec<u8>> {
     let mut list = Vec::new();
     for cmdent in CMD_TABLE {
-        if cmdent.name.starts_with(s) {
-            complete_add(&mut list, cmdent.name);
+        if cmdent.name.as_bytes().starts_with(s) {
+            complete_add(&mut list, cmdent.name.as_bytes());
         }
     }
     for value in aliases {
         let Some(valuelen) = value.iter().position(|&b| b == b'=') else {
             continue;
         };
-        if s.len() > valuelen || !value.starts_with(s.as_bytes()) {
+        if s.len() > valuelen || !value.starts_with(s) {
             continue;
         }
-        complete_add(&mut list, &String::from_utf8_lossy(&value[..valuelen]));
+        complete_add(
+            &mut list,
+            String::from_utf8_lossy(&value[..valuelen]).as_bytes(),
+        );
     }
     list
 }
@@ -567,15 +566,19 @@ impl prompt {
 
     /// Store the match list for inline display and build the string that is drawn after the
     /// text: a leading space, then the matches separated by spaces.
-    fn store_complete(&mut self, list: Vec<String>) {
-        self.complete_display = Some(list.iter().map(|s| format!(" {s}")).collect());
+    fn store_complete(&mut self, list: Vec<Vec<u8>>) {
+        self.complete_display = Some(
+            list.iter()
+                .flat_map(|s| [b" ", s.as_slice()].concat())
+                .collect(),
+        );
         self.complete_list = list;
     }
 
     /// Complete the word. Returns the text to insert when a unique match or a longer common prefix
     /// is available. Otherwise it stores the match list for inline display (and returns None) or
     /// returns None if there is nothing to do.
-    fn complete(&mut self, word: &str, offset: usize, aliases: &[&[u8]]) -> Option<String> {
+    fn complete(&mut self, word: &[u8], offset: usize, aliases: &[&[u8]]) -> Option<Vec<u8>> {
         if self.type_ != prompt_type::PROMPT_TYPE_COMMAND || offset != 0 || word.is_empty() {
             return None;
         }
@@ -586,11 +589,11 @@ impl prompt {
         }
         list.sort();
         for (i, name) in list.iter().enumerate() {
-            log_debug!("complete {}: {}", i, name);
+            log_debug!("complete {}: {}", i, String::from_utf8_lossy(name));
         }
 
         let mut out = if list.len() == 1 {
-            Some(format!("{} ", list[0]))
+            Some([list[0].as_slice(), b" "].concat())
         } else {
             Some(complete_prefix(&list))
         };
@@ -637,7 +640,7 @@ impl prompt {
 
     /// The text of the word that is to be completed: the word has to fit in 64 bytes (with the
     /// terminator of C); it is cut at a NUL.
-    fn word_text(&self, first: usize, last: usize) -> Option<String> {
+    fn word_text(&self, first: usize, last: usize) -> Option<Vec<u8>> {
         let mut word = Vec::new();
         for ud in &self.buffer[first..last] {
             if word.len() + ud.size as usize >= 64 {
@@ -645,12 +648,13 @@ impl prompt {
             }
             word.extend_from_slice(ud.initialized_slice());
         }
-        let word = String::from_utf8_lossy(&word);
-        Some(word.split('\0').next().unwrap_or_default().to_string())
+        let word = String::from_utf8_lossy(&word).into_owned().into_bytes();
+        let end = word.iter().position(|&b| b == 0).unwrap_or(word.len());
+        Some(word[..end].to_vec())
     }
 
     /// Finish completion: replace the word at the cursor with `s`, or with the completion of it.
-    fn replace_complete(&mut self, s: Option<&str>, aliases: &[&[u8]]) -> bool {
+    fn replace_complete(&mut self, s: Option<&[u8]>, aliases: &[&[u8]]) -> bool {
         let Some((first, last)) = self.word_bounds() else {
             return false;
         };
@@ -665,14 +669,14 @@ impl prompt {
                 // Try to complete it.
                 completion = self.complete(&word, first, aliases);
                 match &completion {
-                    Some(completion) => completion,
+                    Some(completion) => completion.as_slice(),
                     None => return false,
                 }
             }
         };
 
         // Trim out the word and insert the new one, one item for each byte.
-        self.buffer.splice(first..last, s.bytes().map(item));
+        self.buffer.splice(first..last, s.iter().copied().map(item));
         self.index = first + s.len();
         true
     }
@@ -1490,7 +1494,7 @@ fn prompt_draw_complete(
     w.cursormove(cx as i32, py as i32);
 
     let mut width = 0;
-    for ud in buffer_from(display.as_bytes()) {
+    for ud in buffer_from(display) {
         if width + u32::from(ud.width) > avail {
             break;
         }
@@ -1712,15 +1716,15 @@ impl prompt {
 }
 
 /// The width of a string in cells.
-fn text_width(s: &str) -> u32 {
-    let items = buffer_from(s.as_bytes());
+fn text_width(s: &[u8]) -> u32 {
+    let items = buffer_from(s);
     buffer_width(&items, items.len())
 }
 
 /// What a click is on in the completions: nothing of them (None), a space between the names
 /// (Some(None)) or a name. The click is `clicked` cells after the start of the completions (a space
 /// before each name); `avail` cells of them are drawn.
-fn clicked_completion(list: &[String], clicked: u32, avail: u32) -> Option<Option<&str>> {
+fn clicked_completion(list: &[Vec<u8>], clicked: u32, avail: u32) -> Option<Option<&[u8]>> {
     let width = list
         .iter()
         .map(|name| 1 + text_width(name))
@@ -1735,7 +1739,7 @@ fn clicked_completion(list: &[String], clicked: u32, avail: u32) -> Option<Optio
         let start = end + 1;
         end = start + text_width(name);
         if (start..end).contains(&clicked) {
-            return Some(Some(name));
+            return Some(Some(name.as_slice()));
         }
     }
     Some(None)
@@ -1784,7 +1788,7 @@ impl prompt {
             // On a space between two of them: used, and nothing else.
             Some(None) => prompt_key_result::PROMPT_KEY_HANDLED,
             Some(Some(name)) => {
-                let replace = format!("{name} ");
+                let replace = [name, b" "].concat();
                 if self.replace_complete(Some(&replace), &[]) {
                     self.clear_complete();
                     *redraw = true;
@@ -2296,8 +2300,12 @@ mod tests {
     fn matches_that_cannot_be_inserted_are_shown_after_the_text() {
         let mut p = emacs("kill-");
         assert!(!p.replace_complete(None, &[]));
+        let display = p
+            .complete_display
+            .as_deref()
+            .map(|display| String::from_utf8_lossy(display).into_owned());
         assert_eq!(
-            p.complete_display.as_deref(),
+            display.as_deref(),
             Some(" kill-pane kill-server kill-session kill-window")
         );
         assert_eq!(p.complete_list.len(), 4);
@@ -2342,16 +2350,16 @@ mod tests {
     #[test]
     fn a_word_is_replaced_with_a_given_text() {
         let mut p = emacs("");
-        assert!(p.replace_complete(Some("abc "), &[]));
+        assert!(p.replace_complete(Some(b"abc "), &[]));
         assert_eq!(text(&p), "abc ");
         let mut p = emacs("ne foo");
         p.index = 2;
-        assert!(p.replace_complete(Some("new-window "), &[]));
+        assert!(p.replace_complete(Some(b"new-window "), &[]));
         assert_eq!(text(&p), "new-window  foo");
         assert_eq!(p.index, 11);
         // Each byte of the text is an item, as in C.
         let mut p = emacs("");
-        assert!(p.replace_complete(Some("é"), &[]));
+        assert!(p.replace_complete(Some("é".as_bytes()), &[]));
         assert_eq!(p.buffer.len(), 2);
         assert_eq!(text(&p), "é");
     }
@@ -2359,17 +2367,17 @@ mod tests {
     #[test]
     fn completion_lists_have_no_duplicates_and_a_common_prefix_on_a_character() {
         let mut list = Vec::new();
-        complete_add(&mut list, "a");
-        complete_add(&mut list, "b");
-        complete_add(&mut list, "a");
+        complete_add(&mut list, b"a");
+        complete_add(&mut list, b"b");
+        complete_add(&mut list, b"a");
+        let list: Vec<String> = list
+            .iter()
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect();
         assert_eq!(list, ["a", "b"]);
         let prefix = |items: &[&str]| {
-            complete_prefix(
-                &items
-                    .iter()
-                    .map(std::string::ToString::to_string)
-                    .collect::<Vec<_>>(),
-            )
+            let items: Vec<Vec<u8>> = items.iter().map(|name| name.as_bytes().to_vec()).collect();
+            String::from_utf8_lossy(&complete_prefix(&items)).into_owned()
         };
         assert_eq!(prefix(&["new-window", "new-session"]), "new-");
         assert_eq!(prefix(&["list-keys"]), "list-keys");
@@ -2384,11 +2392,17 @@ mod tests {
     #[test]
     fn the_name_of_a_command_alias_is_cut_by_bytes() {
         let aliases: [&[u8]; 3] = ["é=x".as_bytes(), "noequals".as_bytes(), "ab=cd".as_bytes()];
-        let list = complete_commands("", &aliases);
+        let names = |word: &str| -> Vec<String> {
+            complete_commands(word.as_bytes(), &aliases)
+                .iter()
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .collect()
+        };
+        let list = names("");
         assert!(list.contains(&"é".to_string()));
         assert!(list.contains(&"ab".to_string()));
         assert!(!list.iter().any(|s| s.starts_with("noequals")));
-        assert_eq!(complete_commands("a", &aliases), ["attach-session", "ab"]);
+        assert_eq!(names("a"), ["attach-session", "ab"]);
     }
 
     #[test]
@@ -2720,9 +2734,12 @@ mod tests {
 
     #[test]
     fn a_click_on_the_completions() {
-        let list = ["new-pane".to_string(), "new-window".to_string()];
+        let list = [b"new-pane".to_vec(), b"new-window".to_vec()];
         // The text is " new-pane new-window": a space before each name.
-        let at = |clicked, avail| clicked_completion(&list, clicked, avail);
+        let at = |clicked, avail| {
+            clicked_completion(&list, clicked, avail)
+                .map(|name| name.map(|name| std::str::from_utf8(name).unwrap()))
+        };
         assert_eq!(at(0, 80), Some(None));
         assert_eq!(at(1, 80), Some(Some("new-pane")));
         assert_eq!(at(8, 80), Some(Some("new-pane")));
@@ -2739,7 +2756,7 @@ mod tests {
     #[test]
     fn a_click_on_a_completion_takes_it() {
         let mut p = emacs("new-");
-        let list = vec!["new-pane".to_string(), "new-window".to_string()];
+        let list = vec![b"new-pane".to_vec(), b"new-window".to_vec()];
         p.store_complete(list);
         let mut redraw = false;
         // The cursor is in column 4 of an area at 0, 80 wide: the completions start there.
