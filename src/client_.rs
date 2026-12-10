@@ -307,7 +307,10 @@ pub unsafe extern "C-unwind" fn client_main(
             ttynam = c!("");
         }
 
-        let termname = std::env::var("TERM").map_or_default(|s| CString::new(s).unwrap());
+        let termname = std::env::var_os("TERM").map_or_default(|s| {
+            // An environment variable has no NUL byte.
+            CString::new(std::os::unix::ffi::OsStringExt::into_vec(s)).unwrap()
+        });
 
         /*
             // TODO no pledge
