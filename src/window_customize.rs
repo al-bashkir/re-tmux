@@ -654,12 +654,6 @@ fn window_customize_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(until_nul(bytes)).into_owned()
 }
 
-/// The text of a name or a value in a prompt or a variable: the bytes up to the first NUL, or
-/// `%s-invalid-utf8` if they are not valid UTF-8 (as a C string that is printed with `_s`).
-fn window_customize_cstr_text(bytes: &[u8]) -> &str {
-    std::str::from_utf8(until_nul(bytes)).unwrap_or("%s-invalid-utf8")
-}
-
 /// The bytes of the parts one after the other, each up to its first NUL byte (as a C format with
 /// `%s` for each part).
 fn window_customize_join(parts: &[&[u8]]) -> Vec<u8> {
@@ -1765,16 +1759,14 @@ fn window_customize_set_note_value(item: &CustomizeItem, value: &[u8]) -> Result
     Ok(())
 }
 
-/// Set an environment variable to a value from the editor. The value is text: a value that is not
-/// valid UTF-8 is shown as `%s-invalid-utf8`.
+/// Set an environment variable to a value from the editor.
 fn window_customize_set_environment_value(item: &CustomizeItem, value: &[u8]) {
     let Some(env) = item.environ else {
         return;
     };
-    let value = window_customize_cstr_text(value);
     window_customize_with_environ(env, |env| {
         let flags = env.find(&item.name).map_or(item.environ_flags, |e| e.flags);
-        env.set(&item.name, flags, value.as_bytes());
+        env.set(&item.name, flags, until_nul(value));
     });
 }
 
@@ -2287,8 +2279,6 @@ fn window_customize_set_option_text(
 ) -> Option<Result<(), Vec<u8>>> {
     let owner = item.owner?;
     if oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0) {
-        // The text of an array item is text: the bytes that are not valid UTF-8 become U+FFFD.
-        let value = String::from_utf8_lossy(value);
         options_write(owner, |set| {
             let key = item
                 .array_key
@@ -2296,7 +2286,7 @@ fn window_customize_set_option_text(
                 .unwrap_or_else(|| window_customize_new_array_key(set, name));
             match set.holder_mut(name) {
                 Some(holder) => holder
-                    .set_array(name, Some(key.as_slice()), value.as_bytes(), false)
+                    .set_array(name, Some(key.as_slice()), until_nul(value), false)
                     .map_err(CString::into_bytes),
                 None => Ok(()),
             }
@@ -2382,17 +2372,16 @@ impl PromptHandler for SetArrayKeyPrompt {
         }
 
         let name = &item.name;
-        let new_key = window_customize_text(text).into_bytes();
+        let new_key = until_nul(text);
         let moved = options_write(owner, |set| {
             let holder = set.holder_mut(name)?;
-            if holder.has_array_key(name, &new_key) {
+            if holder.has_array_key(name, new_key) {
                 return None;
             }
             let value = holder.find(name)?.to_bytes(Some(array_key), 0);
-            let value = window_customize_text(&value);
             Some(
                 holder
-                    .set_array(name, Some(new_key.as_slice()), value.as_bytes(), false)
+                    .set_array(name, Some(new_key), until_nul(&value), false)
                     .map_err(CString::into_bytes),
             )
         })
@@ -2473,11 +2462,9 @@ impl PromptHandler for SetEnvironmentPrompt {
             return prompt_result::PROMPT_CLOSE;
         }
 
-        // The value is text: a value that is not valid UTF-8 is shown as `%s-invalid-utf8`.
-        let value = window_customize_cstr_text(text);
         window_customize_with_environ(env, |env| {
             let flags = env.find(&item.name).map_or(item.environ_flags, |e| e.flags);
-            env.set(&item.name, flags, value.as_bytes());
+            env.set(&item.name, flags, until_nul(text));
         });
         host.refresh();
 
