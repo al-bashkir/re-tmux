@@ -12,13 +12,12 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+// No `forbid(unsafe_code)` yet: `cmd_display_popup_exec` calls `checkshell_` (tmux.rs), which has
+// no safe form.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::cmd_::cmd_command_prompt::c_string;
-use crate::options_::{
-    options_find_choice, options_get, options_get_number___, options_get_string_,
-    options_table_entry,
-};
+use crate::options_::{OptionsOwner, options_find_choice, options_get_number___, options_read};
 use crate::*;
 
 pub static CMD_DISPLAY_MENU_ENTRY: cmd_entry = cmd_entry {
@@ -142,59 +141,65 @@ fn place_view(tc: ClientId, target: &cmd_find_state) -> Option<PlaceView> {
             .with_any(target.wp?, |wp| (wp.xoff, wp.yoff, wp.sx, wp.sy))
     })?;
 
-    let c = client_ptr_any(tc);
-    if c.is_null() {
-        return None;
-    }
-    // SAFETY: `c` is the pointer of a client that the table holds, and nothing here changes a
-    // client or runs other server code. The session of the client is read as it is: it is
-    // checked to be not null. The ranges of a status line are a list that the status code
-    // owns, and the list is only read.
-    unsafe {
-        let s = (*c).session;
-        let (mut ox, mut oy, mut osx, mut osy) = (0, 0, 0, 0);
-        tty_window_offset(&raw mut (*c).tty, &mut ox, &mut oy, &mut osx, &mut osy);
-        let lines = status_line_size(c);
-        let mut window_range = None;
-        for line in 0..lines {
-            let Some(entry) = (*c).status.entries.get_mut(line as usize) else {
-                break;
-            };
-            let found = entry
-                .ranges
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .find(|sr| {
-                    sr.type_ == style_range_type::STYLE_RANGE_WINDOW && sr.argument == wl_idx as u32
-                });
-            if let Some(sr) = found {
-                window_range = Some((line, sr.start));
-                break;
+    // The scope of the client table reads plain values only (the session tables are read through
+    // the forms for a client in a scope). The options are read after it.
+    let (client_view, session) = with_state(|st| {
+        st.clients.with_any(tc, |c| {
+            let lines = status_line_size_in(st, c);
+            let mut window_range = None;
+            for line in 0..lines {
+                let Some(entry) = c.status.entries.get(line as usize) else {
+                    break;
+                };
+                let found = entry
+                    .ranges
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|sr| {
+                        sr.type_ == style_range_type::STYLE_RANGE_WINDOW
+                            && sr.argument == wl_idx as u32
+                    });
+                if let Some(sr) = found {
+                    window_range = Some((line, sr.start));
+                    break;
+                }
             }
-        }
-        Some(PlaceView {
-            sx: (*c).tty.sx,
-            sy: (*c).tty.sy,
-            ox,
-            oy,
-            osy,
-            sidebar: sidebar_width(&*c),
-            status_at: status_at_line(c),
-            lines,
-            position: (!s.is_null())
-                .then(|| options_get_number___::<i64>(&*(*s).options_ptr(), "status-position")),
-            window_range,
-            win_sx: win.0,
-            win_sy: win.1,
-            menu_last_px: win.2,
-            menu_last_py: win.3,
-            wp_xoff,
-            wp_yoff,
-            wp_sx,
-            wp_sy,
+            let view = PlaceView {
+                sx: c.tty.sx,
+                sy: c.tty.sy,
+                // The offset and the size of the window on the screen.
+                ox: c.tty.oox,
+                oy: c.tty.ooy,
+                osy: c.tty.osy,
+                sidebar: sidebar_width(c),
+                status_at: status_at_line_in(st, c),
+                lines,
+                position: None,
+                window_range,
+                win_sx: win.0,
+                win_sy: win.1,
+                menu_last_px: win.2,
+                menu_last_py: win.3,
+                wp_xoff,
+                wp_yoff,
+                wp_sx,
+                wp_sy,
+            };
+            (view, client_session_id(c))
         })
-    }
+    })?;
+    let position = session.and_then(|s| {
+        options_read(&[OptionsOwner::Session(s)], |oo| {
+            oo.first()
+                .map(|oo| options_get_number___::<i64>(oo, "status-position"))
+        })
+        .flatten()
+    });
+    Some(PlaceView {
+        position,
+        ..client_view
+    })
 }
 
 /// The number at the start of a text as `strtol` with base 10 reads it: white space and a sign
@@ -574,14 +579,18 @@ fn cmd_display_menu_get_menu_pos(
 /// The border lines that the value (of -b) names, by the choices of an option of the current
 /// window of the session, or the text of the error.
 fn find_border_lines(s: SessionId, option: &str, value: &[u8]) -> Result<i32, String> {
-    // SAFETY: the session is live (the command runs on it), and so are its current winlink and
-    // window. The options of the window are used here only.
-    unsafe {
-        let o = (*(*(*session_ptr_any(s)).curw).window).options_ptr();
-        let oe = options_get(&mut *o, option);
-        options_find_choice(&*options_table_entry(oe), value)
-            .map_err(|cause| cause.to_str().unwrap().to_string())
-    }
+    let w = session_curw(s)
+        .and_then(winlink_window)
+        .ok_or_else(|| "no current window".to_string())?;
+    options_read(&[OptionsOwner::Window(w)], |oo| {
+        let oe = oo
+            .first()
+            .and_then(|oo| oo.table_entry(option))
+            .ok_or_else(|| format!("unknown option: {option}"))?;
+        // The cause is valid UTF-8 (see `options_find_choice`).
+        options_find_choice(oe, value).map_err(|cause| cause.to_string_lossy().into_owned())
+    })
+    .unwrap_or_else(|| Err("no current window".to_string()))
 }
 
 fn cmd_display_menu_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
@@ -706,7 +715,6 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let (Some(sid), Some(tc)) = (target.s, cmdq_get_target_client_id(item)) else {
         return cmd_retval::CMD_RETURN_ERROR;
     };
-    let s = session_ptr_any(sid);
     let style = args.flag_values(b's').last().and_then(args_value::as_bytes);
     let border_style = args.flag_values(b'S').last().and_then(args_value::as_bytes);
     let mut lines = box_lines::BOX_LINES_DEFAULT as i32;
@@ -775,29 +783,33 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         };
 
         let mut argv = Vec::new();
-        // SAFETY: `s` is the pointer of the target session, which the table holds; the options
-        // give C strings that live until the options change, and they are copied here.
-        let shellcmd = unsafe {
-            let oo = (*s).options_ptr();
-            let mut shellcmd = match count {
-                0 => options_get_string_(oo, "default-command"),
-                1 => args
-                    .string(0)
-                    .map_or(null(), |command| command.as_ptr().cast()),
-                _ => null(),
-            };
-            if count <= 1 && (shellcmd.is_null() || *shellcmd == b'\0') {
-                shellcmd = null();
-                let mut shell = options_get_string_(oo, "default-shell");
-                if !checkshell_(shell) {
-                    shell = _PATH_BSHELL;
-                }
-                argv.push(CStr::from_ptr(shell.cast()).to_owned());
-            } else {
-                argv.extend(args.to_vector().into_iter().map(CStr::to_owned));
-            }
-            (!shellcmd.is_null()).then(|| CStr::from_ptr(shellcmd.cast()).to_owned())
+        let session_option = |name: &str| {
+            options_read(&[OptionsOwner::Session(sid)], |oo| {
+                oo.first().map(|oo| oo.string(name).to_vec())
+            })
+            .flatten()
         };
+        let mut shellcmd = match count {
+            0 => session_option("default-command"),
+            1 => args.string(0).map(|command| command.to_bytes().to_vec()),
+            _ => None,
+        };
+        if count <= 1 && shellcmd.as_deref().is_none_or(<[u8]>::is_empty) {
+            shellcmd = None;
+            // The option is a C string up to its NUL, so it has no NUL inside.
+            let shell = session_option("default-shell").and_then(|shell| CString::new(shell).ok());
+            let usable = shell.as_ref().is_some_and(|shell| {
+                // SAFETY: `checkshell_` reads the C string of `shell` and tests the path of the
+                // file. It holds no pointer after it returns.
+                unsafe { checkshell_(shell.as_ptr().cast()) }
+            });
+            argv.push(match shell {
+                Some(shell) if usable => shell,
+                _ => c_string(_PATH_BSHELL_STR.as_bytes()),
+            });
+        } else {
+            argv.extend(args.to_vector().into_iter().map(CStr::to_owned));
+        }
 
         let env = args.has(b'e').then(|| {
             let mut env = Environ::new();
@@ -808,7 +820,7 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         });
         launch = Some(PopupLaunch {
             env,
-            cmd: shellcmd.map(CString::into_bytes),
+            cmd: shellcmd,
             argv: argv.into_iter().map(CString::into_bytes).collect(),
             cwd: cwd.into_bytes(),
         });
