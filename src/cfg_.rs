@@ -297,10 +297,60 @@ pub fn cfg_show_causes_id(s: Option<SessionId>) {
         window_pane_set_mode_id(wp, None, &WINDOW_VIEW_MODE, None, None, None);
     }
     for cause in cfg_take_causes() {
-        window_copy_add_args(
-            wp,
-            false,
-            format_args!("{}", String::from_utf8_lossy(&cause)),
-        );
+        window_copy_add_args(wp, false, format_args!("{}", cfg_drawn_text(&cause)));
+    }
+}
+
+/// The text of the bytes of `cause` that a write to a screen draws, as tmux 3.8 reads it: a byte
+/// that is not valid UTF-8 is not changed to U+FFFD. A byte above 0x7f that cannot start a
+/// character goes. A byte that starts a character takes the bytes of the character with it, and
+/// goes with them if they are not valid. The text ends at the first NUL, and inside a character
+/// that the text cuts. The other bytes stay for the writer of the screen.
+fn cfg_drawn_text(cause: &[u8]) -> String {
+    let cause = cause.split(|&b| b == 0).next().unwrap_or_default();
+    let mut text = String::with_capacity(cause.len());
+    let mut i = 0;
+    while let Some(&ch) = cause.get(i) {
+        i += 1;
+        if ch <= 0x7f {
+            text.push(char::from(ch));
+            continue;
+        }
+        let mut ud = utf8_data::default();
+        if utf8_open(&mut ud, ch) != utf8_state::UTF8_MORE {
+            continue;
+        }
+        if cause.len() - i < usize::from(ud.size) - 1 {
+            break;
+        }
+        let mut state;
+        while {
+            state = utf8_append(&mut ud, cause.get(i).copied().unwrap_or(0));
+            state == utf8_state::UTF8_MORE
+        } {
+            i += 1;
+        }
+        i += 1;
+        if state == utf8_state::UTF8_DONE
+            && let Ok(drawn) = std::str::from_utf8(ud.initialized_slice())
+        {
+            text.push_str(drawn);
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cfg_drawn_text;
+
+    #[test]
+    fn drawn_text_drops_the_bytes_that_are_not_characters() {
+        assert_eq!(cfg_drawn_text(b"a\x80b"), "ab");
+        assert_eq!(cfg_drawn_text(b"e\xe9fgh"), "eh");
+        assert_eq!(cfg_drawn_text(b"a\tb\n"), "a\tb\n");
+        assert_eq!(cfg_drawn_text(b"ab\xe9f"), "ab");
+        assert_eq!(cfg_drawn_text(b"ab\0cd"), "ab");
+        assert_eq!(cfg_drawn_text(b"\xc3("), "");
     }
 }
