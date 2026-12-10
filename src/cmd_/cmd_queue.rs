@@ -308,16 +308,6 @@ pub unsafe fn cmdq_get_event(item: *mut cmdq_item) -> *mut key_event {
     state.event.as_ptr()
 }
 
-/// The flags of the state of an item.
-///
-/// # Safety
-/// `item` is an item in the table.
-#[cfg_attr(not(test), expect(dead_code, reason = "only the tests call it"))]
-pub unsafe fn cmdq_get_flags(item: *const cmdq_item) -> cmdq_state_flags {
-    // SAFETY: as the caller says.
-    unsafe { (*Rc::as_ptr(&(*item).state)).flags }
-}
-
 // The readers by ID. They give copies, so the caller holds no borrow of the item. An item that is
 // gone has no client, no target, no event and no flags (C reads the freed item).
 
@@ -1601,7 +1591,7 @@ mod tests {
         unsafe {
             let raw = cmdq_new_state(null(), null(), flags);
             let item = cmdq_get_callback_raw("state", record, null_mut());
-            assert!(cmdq_get_flags(item.as_ptr()).is_empty());
+            assert!(cmdq_get_flags_id(cmdq_item_id_of(item.as_ptr())).is_empty());
             let second = (*raw).copy(None);
             assert!(second.flags == flags);
             cmdq_free_state(raw);
