@@ -411,8 +411,9 @@ pub fn invalid_name_error_id(item: CmdqItemId, what: &str, name: &[u8]) {
 pub fn find_cwd() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
 
-    let pwd = match std::env::var("PWD") {
-        Ok(val) if !val.is_empty() => PathBuf::from(val),
+    // The bytes of PWD are kept, also when they are not valid UTF-8.
+    let pwd = match std::env::var_os("PWD") {
+        Some(val) if !val.is_empty() => PathBuf::from(val),
         _ => return Some(cwd),
     };
 
