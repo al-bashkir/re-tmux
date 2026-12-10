@@ -1210,42 +1210,6 @@ pub fn options_match_name(
         .ok_or(OptionsMatchError::Unknown)
 }
 
-/// Find the option that a name stands for (the old form of `options_match_name`, which only a
-/// test uses now). `ambiguous` is set to 1 for an ambiguous name and to 0 for an unknown one and
-/// for a user option, and it stays as it is for a name that is not valid.
-///
-/// # Safety
-/// `ambiguous` points to an int.
-#[cfg(test)]
-unsafe fn options_match(
-    s: &str,
-    array_key: &mut Option<String>,
-    ambiguous: *mut i32,
-) -> Option<String> {
-    *array_key = None;
-    let (name, key) = match options_match_name(s) {
-        Ok(found) => found,
-        Err(OptionsMatchError::Invalid) => return None,
-        Err(OptionsMatchError::Unknown) => {
-            // SAFETY: the caller gives an int.
-            unsafe { *ambiguous = 0 };
-            return None;
-        }
-        Err(OptionsMatchError::Ambiguous) => {
-            // SAFETY: as above.
-            unsafe { *ambiguous = 1 };
-            return None;
-        }
-    };
-    if is_user_option_name(&name) {
-        // SAFETY: as above.
-        unsafe { *ambiguous = 0 };
-    }
-    *array_key = key;
-    // The name is text because the argument is.
-    String::from_utf8(name).ok()
-}
-
 /// The string option `name` (adapter for old callers; see `options::string`).
 ///
 /// # Safety
@@ -3100,33 +3064,6 @@ mod tests {
         assert_eq!(found(""), Err(OptionsMatchError::Invalid));
         assert_eq!(found("status-format[]"), Err(OptionsMatchError::Invalid));
         assert_eq!(found("status-format[0"), Err(OptionsMatchError::Invalid));
-    }
-
-    #[test]
-    fn the_match_adapter_sets_ambiguous_as_the_old_function_did() {
-        let mut key = Some("old".to_string());
-        let mut ambiguous = 7;
-        let mut run = |s: &str, ambiguous: &mut i32| {
-            // SAFETY: `ambiguous` is an int.
-            unsafe { options_match(s, &mut key, ambiguous) }
-        };
-        assert_eq!(run("hist", &mut ambiguous).as_deref(), None);
-        assert_eq!(ambiguous, 1);
-        assert_eq!(run("nonsense", &mut ambiguous).as_deref(), None);
-        assert_eq!(ambiguous, 0);
-        // A name that does not parse leaves it as it is.
-        ambiguous = 7;
-        assert_eq!(run("status-format[", &mut ambiguous).as_deref(), None);
-        assert_eq!(ambiguous, 7);
-        assert_eq!(run("@x", &mut ambiguous).as_deref(), Some("@x"));
-        assert_eq!(ambiguous, 0);
-        ambiguous = 7;
-        assert_eq!(
-            run("history-l", &mut ambiguous).as_deref(),
-            Some("history-limit")
-        );
-        assert_eq!(ambiguous, 7);
-        assert_eq!(key, None);
     }
 
     #[test]
