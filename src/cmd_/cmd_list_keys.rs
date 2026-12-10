@@ -44,17 +44,17 @@ pub static CMD_LIST_KEYS_ENTRY: cmd_entry = cmd_entry {
 };
 
 /// The prefix to show: the argument of -P, or else the key of the prefix option.
-fn cmd_list_keys_get_prefix(args: &args) -> String {
+fn cmd_list_keys_get_prefix(args: &args) -> Vec<u8> {
     if args.has(b'P') {
         let prefix = args.flag_values(b'P').last().and_then(args_value::as_bytes);
-        return String::from_utf8_lossy(prefix.unwrap_or_default()).into_owned();
+        return prefix.unwrap_or_default().to_vec();
     }
 
     let prefix = options_global_s_number("prefix") as key_code;
     if prefix == KEYC_NONE {
-        return String::new();
+        return Vec::new();
     }
-    String::from_utf8_lossy(&key_string_lookup_key(prefix, 0)).into_owned()
+    key_string_lookup_key(prefix, 0)
 }
 
 /// The width of the widest key string.
@@ -99,10 +99,10 @@ fn cmd_list_keys_filter_key_list(
 }
 
 /// Add the formats for a binding.
-fn cmd_list_keys_format_add_key_binding(ft: &mut FormatTree, bd: &KeyBindingInfo, prefix: &str) {
+fn cmd_list_keys_format_add_key_binding(ft: &mut FormatTree, bd: &KeyBindingInfo, prefix: &[u8]) {
     ft.add("key_repeat", if bd.repeat { "1" } else { "0" });
     ft.add_bytes("key_note", bd.note.as_deref().unwrap_or_default());
-    ft.add("key_prefix", prefix);
+    ft.add("key_prefix", String::from_utf8_lossy(prefix));
     ft.add_bytes("key_table", &bd.table);
     ft.add_bytes("key_string", &key_string_lookup_key(bd.key, 0));
     ft.add_bytes("key_command", &bd.command);
