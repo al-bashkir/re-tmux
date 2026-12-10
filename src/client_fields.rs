@@ -173,14 +173,7 @@ pub(crate) fn client_status_lines(c: ClientId) -> Option<(u32, i32)> {
 
 /// The pane that was the active one before the active pane of a window: none if there is none.
 pub(crate) fn window_last_pane_first_id(w: WindowId) -> Option<PaneId> {
-    let wp = window_ptr_any(w);
-    if wp.is_null() {
-        return None;
-    }
-    // SAFETY: the window is in the table, so its pointer is valid.
-    let pane = unsafe { window_last_pane_first(wp) };
-    // SAFETY: the pane is null or a pane of the table.
-    (!pane.is_null()).then(|| unsafe { pane_id_of(pane) })
+    pane_list_first(w, PaneList::LastPanes).map(|item| item.id)
 }
 
 /// The name of the foreground process of the terminal of a pane, as the system gives it (the

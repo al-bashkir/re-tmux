@@ -160,7 +160,7 @@ struct pane_key<'a> {
     active_point: u32,
     /// The index in the window.
     index: u32,
-    /// The place in the stacking order (`window_pane_zindex`).
+    /// The place in the stacking order (`window_pane_zindex_id`).
     zindex: u32,
     sx: u32,
     sy: u32,

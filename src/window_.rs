@@ -4627,16 +4627,6 @@ pub unsafe fn window_pane_z_prev(w: *mut window, wp: *mut window_pane) -> *mut w
     pane_list_neighbour(w, PaneList::ZIndex, wp, false).map_or(null_mut(), item_ptr)
 }
 
-/// The last used pane of a window (the top of the stack of the last panes), or null (adapter for
-/// the old code that reads `w.last_panes`).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-pub unsafe fn window_last_pane_first(w: *mut window) -> *mut window_pane {
-    // SAFETY: the caller gives a valid window.
-    pane_list_first(unsafe { window_id_of(w) }, PaneList::LastPanes).map_or(null_mut(), item_ptr)
-}
-
 fn item_ptr(item: PaneItem) -> *mut window_pane {
     item.ptr.as_ptr()
 }
@@ -6669,7 +6659,7 @@ mod tests {
             assert!(pane_list_is_empty(wid, PaneList::Panes));
             assert!(window_pane_first(w).is_null());
             assert!(pane_list_last(wid, PaneList::Panes).is_none());
-            assert!(window_last_pane_first(w).is_null());
+            assert!(pane_list_first(wid, PaneList::LastPanes).is_none());
             assert!(ptrs(window_panes(w)).is_empty());
 
             // List order p0 p1 p2, z order p2 p0 p1, stack of last panes p1 p0.
@@ -6693,7 +6683,10 @@ mod tests {
                 pane_list_last(wid, PaneList::Panes).map_or(null_mut(), item_ptr),
                 p[2]
             );
-            assert_eq!(window_last_pane_first(w), p[1]);
+            assert_eq!(
+                pane_list_first(wid, PaneList::LastPanes).map_or(null_mut(), item_ptr),
+                p[1]
+            );
             assert_eq!(near(PaneList::Panes, p[0], true), p[1]);
             assert!(near(PaneList::Panes, p[2], true).is_null());
             assert_eq!(near(PaneList::Panes, p[2], false), p[1]);
@@ -6725,8 +6718,8 @@ mod tests {
             assert_eq!(seen, [p[0], p[2]]);
 
             // Take the stack apart as `window_destroy_panes` does.
-            while !window_last_pane_first(w).is_null() {
-                window_pane_stack_remove_id(wid, pane_id_of(window_last_pane_first(w)));
+            while let Some(item) = pane_list_first(wid, PaneList::LastPanes) {
+                window_pane_stack_remove_id(wid, item.id);
             }
             assert!(ptrs(last_panes()).is_empty());
             assert!(!(*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
@@ -6963,12 +6956,15 @@ mod tests {
             // for the remove with the other window.
             window_pane_stack_push_id(window_id_of(a), pane_id_of(p[0]));
             window_pane_stack_remove_id(window_id_of(b), pane_id_of(p[0]));
-            assert!(window_last_pane_first(a).is_null());
+            assert!(pane_list_first(window_id_of(a), PaneList::LastPanes).is_none());
             assert!(!(*p[0]).flags.intersects(window_pane_flags::PANE_VISITED));
             // A pane that is not marked is left as it is.
             window_pane_list_insert(a, PaneList::LastPanes, p[0], PaneListPos::Head);
             window_pane_stack_remove_id(window_id_of(a), pane_id_of(p[0]));
-            assert_eq!(window_last_pane_first(a), p[0]);
+            assert_eq!(
+                pane_list_first(window_id_of(a), PaneList::LastPanes).map_or(null_mut(), item_ptr),
+                p[0]
+            );
         }
     }
 }
