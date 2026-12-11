@@ -53,30 +53,12 @@ pub unsafe fn strdup(cs: *const u8) -> *mut u8 {
     unsafe { ::libc::strdup(cs.cast()).cast() }
 }
 
-pub unsafe fn strndup(cs: *const u8, n: usize) -> *mut u8 {
-    unsafe {
-        let duplen = strnlen(cs, n);
-        let out = malloc(duplen + 1) as *mut u8;
-
-        for i in 0..duplen {
-            *out.add(i) = *cs.add(i);
-        }
-        *out.add(duplen) = 0;
-
-        out
-    }
-}
-
 pub unsafe fn strlen(cs: *const u8) -> usize {
     unsafe { ::libc::strlen(cs.cast()) }
 }
 
 pub unsafe fn strnlen(cs: *const u8, maxlen: usize) -> usize {
     unsafe { ::libc::strnlen(cs.cast(), maxlen) }
-}
-
-pub unsafe fn strpbrk(cs: *const u8, ct: *const u8) -> *mut u8 {
-    unsafe { ::libc::strpbrk(cs.cast(), ct.cast()).cast() }
 }
 
 pub unsafe fn strrchr(cs: *const u8, c: c_int) -> *mut u8 {

@@ -35,7 +35,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::compat::b64::{b64_ntop, b64_pton};
-use crate::libc::{strchr, strpbrk, strtol};
 use crate::options_::{
     options_get_number_, options_get_only, options_remove_or_default, options_set_number,
 };
@@ -2832,22 +2831,31 @@ pub(crate) fn input_fire_pane_title_changed(wp: PaneId, title: &[u8]) {
 
 /// OSC terminator (ST) received.
 unsafe fn input_exit_osc(ictx: &mut input_ctx) {
-    unsafe {
-        let sctx = &raw mut ictx.ctx;
-        let wp = ictx.wp;
-        let mut p = ictx.input_buf.as_ptr();
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        return;
+    }
+    // The handlers read the string that was collected as bytes, so the string leaves the parser
+    // for the call.
+    let buf = std::mem::take(&mut ictx.input_buf);
+    // SAFETY: the caller gives a parser with a started screen write context.
+    unsafe { input_osc_bytes(ictx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
+    ictx.input_buf = buf;
+}
 
-        if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
-            return;
-        }
-        if ictx.input_len() < 1 || *p < b'0' || *p > b'9' {
+/// OSC terminator (ST) received, with the string that was collected: the number of the sequence,
+/// then (after a semicolon, or nothing) the argument.
+unsafe fn input_osc_bytes(ictx: &mut input_ctx, data: &[u8]) {
+    unsafe {
+        let wp = ictx.wp;
+
+        if !data.first().is_some_and(u8::is_ascii_digit) {
             return;
         }
 
         log_debug!(
             "{}: \"{}\" (end {})",
             "input_exit_osc",
-            _s(p.cast::<u8>()),
+            _b(data),
             if ictx.input_end == input_end_type::INPUT_END_ST {
                 "ST"
             } else {
@@ -2855,53 +2863,46 @@ unsafe fn input_exit_osc(ictx: &mut input_ctx) {
             }
         );
 
-        let mut option: u32 = 0;
-        while *p >= b'0' && *p <= b'9' {
-            option = option.saturating_mul(10).saturating_add((*p - b'0') as u32);
-            p = p.add(1);
-        }
-        if *p != b';' && *p != b'\0' {
-            return;
-        }
-        if *p == b';' {
-            p = p.add(1);
-        }
+        let digits = data.iter().take_while(|b| b.is_ascii_digit()).count();
+        let option = data[..digits].iter().fold(0u32, |option, b| {
+            option.saturating_mul(10).saturating_add((b - b'0') as u32)
+        });
+        let p = match data.get(digits) {
+            Some(b';') => &data[digits + 1..],
+            None => &[][..],
+            Some(_) => return,
+        };
 
         match option {
             0 | 2 => {
                 if !wp.is_null()
                     && options_get_number_((*wp).options_ptr(), "allow-set-title") != 0
-                    && screen_set_title(&mut *(*sctx).s, CStr::from_ptr(p.cast()).to_bytes(), true)
+                    && screen_set_title(&mut *ictx.ctx.s, p, true)
                 {
-                    input_fire_pane_title_changed(
-                        pane_id_of(wp),
-                        CStr::from_ptr(p.cast()).to_bytes(),
-                    );
+                    input_fire_pane_title_changed(pane_id_of(wp), p);
                     server_redraw_window_borders((*wp).window);
                     server_status_window((*wp).window);
                 }
             }
-            4 => input_osc_4(ictx, p.cast()),
+            4 => input_osc_4(ictx, p),
             7 => {
-                if !wp.is_null()
-                    && screen_set_path(&mut *(*sctx).s, CStr::from_ptr(p.cast()).to_bytes(), true)
-                {
+                if !wp.is_null() && screen_set_path(&mut *ictx.ctx.s, p, true) {
                     server_redraw_window_borders((*wp).window);
                     server_status_window((*wp).window);
                 }
             }
-            8 => input_osc_8(ictx, p.cast()),
-            9 => input_osc_9(ictx, p.cast()),
-            10 => input_osc_10(ictx, p.cast()),
-            11 => input_osc_11(ictx, p.cast()),
-            12 => input_osc_12(ictx, p.cast()),
-            52 => input_osc_52(ictx, p.cast()),
-            104 => input_osc_104(ictx, p.cast()),
-            110 => input_osc_110(ictx, p.cast()),
-            111 => input_osc_111(ictx, p.cast()),
-            112 => input_osc_112(ictx, p.cast()),
-            133 => input_osc_133(ictx, p.cast()),
-            7501 => input_osc_7501(ictx, p.cast()),
+            8 => input_osc_8(ictx, p),
+            9 => input_osc_9(ictx, p),
+            10 => input_osc_10(ictx, p),
+            11 => input_osc_11(ictx, p),
+            12 => input_osc_12(ictx, p),
+            52 => input_osc_52(ictx, p),
+            104 => input_osc_104(ictx, p),
+            110 => input_osc_110(ictx, p),
+            111 => input_osc_111(ictx, p),
+            112 => input_osc_112(ictx, p),
+            133 => input_osc_133(ictx, p),
+            7501 => input_osc_7501(ictx, p),
             _ => log_debug!("{}: unknown '{}'", "input_exit_osc", option),
         }
     }
@@ -3096,24 +3097,18 @@ unsafe fn input_osc_colour_reply(
 }
 
 /// Handle the OSC 4 sequence for setting (multiple) palette entries.
-unsafe fn input_osc_4(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_4(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
-        // char *copy, *s, *next = NULL;
-        // long idx;
-        // int c, bad = 0, redraw = 0;
         let mut c;
-        let mut next = null_mut();
         let mut bad = false;
         let mut redraw = false;
 
-        let mut s: *mut u8 = xstrdup(p).as_ptr();
-        let copy = s;
-        while !s.is_null() && *s != b'\0' {
-            let idx = strtol(s, &raw mut next, 10);
+        let mut rest = Some(p);
+        while let Some(s) = rest.filter(|s| !s.is_empty()) {
+            let (idx, used) = input_strtol(s);
 
-            let tmp = *next;
-            next = next.add(1);
-            if tmp != b';' {
+            let after = &s[used..];
+            if after.first() != Some(&b';') {
                 bad = true;
                 break;
             }
@@ -3122,89 +3117,116 @@ unsafe fn input_osc_4(ictx: &mut input_ctx, p: *const u8) {
                 break;
             }
 
-            s = strsep(&raw mut next, c!(";"));
-            if streq_(s, "?") {
+            // The colour is up to the next semicolon, and the next entry follows it.
+            let after = &after[1..];
+            let (token, next) = match after.iter().position(|&b| b == b';') {
+                Some(i) => (&after[..i], Some(&after[i + 1..])),
+                None => (after, None),
+            };
+            rest = next;
+            if token == b"?" {
                 c = colour_palette_get(ptr_to_ref(ictx.palette), idx as i32 | COLOUR_FLAG_256);
                 if c != -1 {
                     input_osc_colour_reply(ictx, true, 4, idx as i32, c, ictx.input_end);
-                    s = next;
                     continue;
                 }
                 input_add_request(ictx, input_request_type::INPUT_REQUEST_PALETTE, idx as i32);
-                s = next;
                 continue;
             }
-            c = colour_parse_x11(cstr_bytes(s).unwrap_or_default());
+            c = colour_parse_x11(token);
             if c == -1 {
-                s = next;
                 continue;
             }
             if colour_palette_set(ptr_to_mut_ref(ictx.palette), idx as i32, c) != 0 {
                 redraw = true;
             }
-            s = next;
         }
         if bad {
-            log_debug!("bad OSC 4: {}", _s(p));
+            log_debug!("bad OSC 4: {}", _b(p));
         }
         if redraw {
             screen_write_fullredraw(&raw mut ictx.ctx);
         }
-        free_(copy);
     }
 }
 
+/// Read a decimal number from the start of `s` as C `strtol` with base 10 does: it skips the white
+/// space before it, takes a sign, saturates at the ends of the range, and gives the number of bytes
+/// that it used (none if there are no digits).
+fn input_strtol(s: &[u8]) -> (i64, usize) {
+    let mut i = s
+        .iter()
+        .take_while(|b| b.is_ascii_whitespace() || **b == 0x0b)
+        .count();
+    let negative = match s.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let digits = s[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return (0, 0);
+    }
+    let mut n: i64 = 0;
+    for &d in &s[i..i + digits] {
+        let d = i64::from(d - b'0');
+        n = if negative {
+            n.saturating_mul(10).saturating_sub(d)
+        } else {
+            n.saturating_mul(10).saturating_add(d)
+        };
+    }
+    (n, i + digits)
+}
+
 /// Handle the OSC 8 sequence for embedding hyperlinks.
-unsafe fn input_osc_8(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_8(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let hl: Option<HyperlinksId> = (*ictx.ctx.s).hyperlinks;
         let gc = &raw mut ictx.cell.cell;
 
-        let mut id: *mut u8 = null_mut();
+        let mut id: Option<&[u8]> = None;
 
         'bad: {
             let mut start = p;
-            let mut end: *mut u8;
-            while {
-                end = strpbrk(start, c!(":;"));
-                !end.is_null()
-            } {
-                if end.offset_from_unsigned(start) >= 4 && libc::strncmp(start, c!("id="), 3) == 0 {
-                    if !id.is_null() {
+            let mut uri = None;
+            while let Some(end) = start.iter().position(|&b| b == b':' || b == b';') {
+                if end >= 4 && start.starts_with(b"id=") {
+                    if id.is_some() {
                         break 'bad;
                     }
-                    id = xstrndup(start.add(3), end.offset_from_unsigned(start) - 3).as_ptr();
+                    id = Some(&start[3..end]);
                 }
 
                 // The first ; is the end of parameters and start of the URI.
-                if *end == b';' {
+                if start[end] == b';' {
+                    uri = Some(&start[end + 1..]);
                     break;
                 }
-                start = end.add(1);
+                start = &start[end + 1..];
             }
-            if end.is_null() || *end != b';' {
+            let Some(uri) = uri else {
                 break 'bad;
-            }
-            let uri = end.add(1);
-            if *uri == b'\0' {
+            };
+            if uri.is_empty() {
                 (*gc).link = 0;
-                free_(id);
                 return;
             }
-            (*gc).link = hl.map_or(0, |hl| {
-                hyperlinks_put(hl, CStr::from_ptr(uri.cast()).to_bytes(), cstr_bytes(id))
-            });
-            if id.is_null() {
-                log_debug!("hyperlink (anonymous) {} = {}", _s(uri), (*gc).link);
-            } else {
-                log_debug!("hyperlink (id={}) {} = {}", _s(id), _s(uri), (*gc).link);
+            (*gc).link = hl.map_or(0, |hl| hyperlinks_put(hl, uri, id));
+            match id {
+                None => log_debug!("hyperlink (anonymous) {} = {}", _b(uri), (*gc).link),
+                Some(id) => log_debug!("hyperlink (id={}) {} = {}", _b(id), _b(uri), (*gc).link),
             }
-            free_(id);
             return;
         }
         // bad:
-        log_debug!("bad OSC 8 {}", _s(p.cast::<u8>()));
-        free_(id);
+        log_debug!("bad OSC 8 {}", _b(p));
     }
 }
 
@@ -3254,9 +3276,7 @@ fn input_osc_9_parse(p: &[u8]) -> Option<(progress_bar_state, i32)> {
 }
 
 /// Handle the OSC 9;4 sequence for progress bars.
-unsafe fn input_osc_9(ictx: &mut input_ctx, p: *const u8) {
-    // SAFETY: p is a NUL terminated string in the input buffer.
-    let arg = unsafe { std::slice::from_raw_parts(p, strlen(p)) };
+unsafe fn input_osc_9(ictx: &mut input_ctx, arg: &[u8]) {
     match input_osc_9_parse(arg) {
         Some((state, progress)) => unsafe { input_set_progress_bar(ictx, state, progress) },
         None => log_debug!("bad OSC 9;4 {}", String::from_utf8_lossy(arg)),
@@ -3264,13 +3284,13 @@ unsafe fn input_osc_9(ictx: &mut input_ctx, p: *const u8) {
 }
 
 /// Handle the OSC 10 sequence for setting and querying foreground colour.
-unsafe fn input_osc_10(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_10(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
         let mut defaults: grid_cell = zeroed();
         let mut c;
 
-        if streq_(p, "?") {
+        if p == b"?" {
             if wp.is_null() {
                 return;
             }
@@ -3287,9 +3307,9 @@ unsafe fn input_osc_10(ictx: &mut input_ctx, p: *const u8) {
             return;
         }
 
-        c = colour_parse_x11(cstr_bytes(p).unwrap_or_default());
+        c = colour_parse_x11(p);
         if c == -1 {
-            log_debug!("bad OSC 10: {}", _s(p));
+            log_debug!("bad OSC 10: {}", _b(p));
             return;
         }
         if !ictx.palette.is_null() {
@@ -3303,11 +3323,11 @@ unsafe fn input_osc_10(ictx: &mut input_ctx, p: *const u8) {
 }
 
 /// Handle the OSC 110 sequence for resetting foreground colour.
-unsafe fn input_osc_110(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_110(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
 
-        if *p != b'\0' {
+        if !p.is_empty() {
             return;
         }
 
@@ -3322,11 +3342,11 @@ unsafe fn input_osc_110(ictx: &mut input_ctx, p: *const u8) {
 }
 
 /// Handle the OSC 11 sequence for setting and querying background colour.
-unsafe fn input_osc_11(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_11(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
 
-        if streq_(p, "?") {
+        if p == b"?" {
             if wp.is_null() {
                 return;
             }
@@ -3334,9 +3354,9 @@ unsafe fn input_osc_11(ictx: &mut input_ctx, p: *const u8) {
             return;
         }
 
-        let c = colour_parse_x11(cstr_bytes(p).unwrap_or_default());
+        let c = colour_parse_x11(p);
         if c == -1 {
-            log_debug!("bad OSC 11: {}", _s(p));
+            log_debug!("bad OSC 11: {}", _b(p));
             return;
         }
         if !ictx.palette.is_null() {
@@ -3351,11 +3371,11 @@ unsafe fn input_osc_11(ictx: &mut input_ctx, p: *const u8) {
 }
 
 /// Handle the OSC 111 sequence for resetting background colour.
-unsafe fn input_osc_111(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_111(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
 
-        if *p != b'\0' {
+        if !p.is_empty() {
             return;
         }
         if !ictx.palette.is_null() {
@@ -3370,12 +3390,12 @@ unsafe fn input_osc_111(ictx: &mut input_ctx, p: *const u8) {
 }
 
 /// Handle the OSC 12 sequence for setting and querying cursor colour.
-unsafe fn input_osc_12(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_12(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
         let mut c;
 
-        if streq_(p, "?") {
+        if p == b"?" {
             if !wp.is_null() {
                 c = (*ictx.ctx.s).ccolour;
                 if c == -1 {
@@ -3386,9 +3406,9 @@ unsafe fn input_osc_12(ictx: &mut input_ctx, p: *const u8) {
             return;
         }
 
-        c = colour_parse_x11(cstr_bytes(p).unwrap_or_default());
+        c = colour_parse_x11(p);
         if c == -1 {
-            log_debug!("bad OSC 12: {}", _s(p));
+            log_debug!("bad OSC 12: {}", _b(p));
             return;
         }
         screen_set_cursor_colour(&mut *ictx.ctx.s, c);
@@ -3396,9 +3416,9 @@ unsafe fn input_osc_12(ictx: &mut input_ctx, p: *const u8) {
 }
 
 /// Handle the OSC 112 sequence for resetting cursor colour.
-unsafe fn input_osc_112(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_112(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
-        if *p == b'\0' {
+        if p.is_empty() {
             // no arguments allowed
             screen_set_cursor_colour(&mut *ictx.ctx.s, -1);
         }
@@ -3452,9 +3472,7 @@ unsafe fn input_fire_command_event(wp: *mut window_pane, name: &str) {
 }
 
 /// Parse the OSC 133 D exit status.
-unsafe fn input_osc_133_exit_status(p: *const u8) -> i32 {
-    // SAFETY: p is the NUL terminated string of the sequence.
-    let s = unsafe { std::slice::from_raw_parts(p, strlen(p)) };
+fn input_osc_133_exit_status(s: &[u8]) -> i32 {
     if s.get(1) != Some(&b';') || s.len() < 3 {
         return 0;
     }
@@ -3470,7 +3488,7 @@ unsafe fn input_osc_133_exit_status(p: *const u8) -> i32 {
 }
 
 /// Handle the OSC 133 sequence.
-unsafe fn input_osc_133(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_133(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
         let s = ictx.ctx.s;
@@ -3482,7 +3500,7 @@ unsafe fn input_osc_133(ictx: &mut input_ctx, p: *const u8) {
             gl = grid_get_line(&mut *gd, line);
         }
 
-        match *p {
+        match p.first().copied().unwrap_or(0) {
             b'A' | b'N' => {
                 if !gl.is_null() {
                     (*gl).osc133_data = osc133_data::default();
@@ -3496,9 +3514,8 @@ unsafe fn input_osc_133(ictx: &mut input_ctx, p: *const u8) {
             }
             b'P' => {
                 if !gl.is_null() {
-                    let arg = CStr::from_ptr(p.cast()).to_bytes();
-                    match arg.windows(4).position(|w| w == b";k=s") {
-                        Some(i) if matches!(arg.get(i + 4), None | Some(b';')) => {
+                    match p.windows(4).position(|w| w == b";k=s") {
+                        Some(i) if matches!(p.get(i + 4), None | Some(b';')) => {
                             (*gl).flags |= grid_line_flag::SECOND_PROMPT;
                         }
                         _ => (*gl).flags |= grid_line_flag::START_PROMPT,
@@ -3547,10 +3564,9 @@ unsafe fn input_osc_133(ictx: &mut input_ctx, p: *const u8) {
 /// Handle the OSC 7501 sequence (Program Status, retmux only): "?" asks if the terminal knows the
 /// protocol, and the reply is the same query with the terminator of the query (all five states
 /// and all three kinds). Else the program reports its state to the agents of the pane.
-unsafe fn input_osc_7501(ictx: &mut input_ctx, p: *const u8) {
-    // SAFETY: p is the NUL terminated string of the sequence. The pane is null or valid.
+unsafe fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
+    // SAFETY: the pane is null or valid.
     unsafe {
-        let payload = std::slice::from_raw_parts(p, strlen(p));
         if payload == b"?" {
             let end = if ictx.input_end == input_end_type::INPUT_END_BEL {
                 c!("\x07")
@@ -3598,58 +3614,48 @@ unsafe fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
 /// clip.
 unsafe fn input_osc_52_parse(
     ictx: &mut input_ctx,
-    p: *const u8,
+    p: &[u8],
     clip: &mut [u8; 13],
 ) -> Option<(*mut u8, i32)> {
     let __func__ = "input_osc_52_parse";
 
     unsafe {
-        let allow: *const u8 = c!("cpqs01234567");
+        let allow = b"cpqs01234567";
         let mut j = 0;
 
         if options_get_number_(GLOBAL_OPTIONS, "set-clipboard") != 2 {
             return None;
         }
 
-        let mut end = strchr(p, b';' as i32);
-        if end.is_null() {
+        // The clipboards are before the first semicolon, and the data is after it.
+        let semi = p.iter().position(|&b| b == b';')?;
+        let end = &p[semi + 1..];
+        if end.is_empty() {
             return None;
         }
-        end = end.add(1);
-        if *end == b'\0' {
-            return None;
-        }
-        log_debug!("{}: {}", __func__, _s(end));
+        log_debug!("{}: {}", __func__, _b(end));
 
-        let mut i = 0;
-        while p.add(i) != end {
-            if !strchr(allow, *p.add(i) as i32).is_null()
-                && strchr(clip.as_ptr(), *p.add(i) as i32).is_null()
-            {
-                clip[j] = *p.add(i);
+        for &b in &p[..=semi] {
+            if allow.contains(&b) && !clip[..j].contains(&b) {
+                clip[j] = b;
                 j += 1;
             }
-            i += 1;
         }
         // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, clip);
 
-        if streq_(end, "?") {
+        if end == b"?" {
             input_osc_52_reply(ictx, clip[0]);
             return None;
         }
 
-        if strlen(end) == 0 {
-            return None;
-        }
-
-        let decoded = b64_pton(cstr_bytes(end).unwrap_or_default())?;
+        let decoded = b64_pton(end)?;
         let outlen = decoded.len() as i32;
         Some((xstrdup_bytes(&decoded).as_ptr(), outlen))
     }
 }
 
 /// Handle the OSC 52 sequence for setting the clipboard.
-unsafe fn input_osc_52(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
         let mut ctx: screen_write_ctx = zeroed();
@@ -3679,22 +3685,22 @@ unsafe fn input_osc_52(ictx: &mut input_ctx, p: *const u8) {
 }
 
 /// Handle the OSC 104 sequence for unsetting (multiple) palette entries.
-unsafe fn input_osc_104(ictx: &mut input_ctx, p: *const u8) {
+unsafe fn input_osc_104(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let mut bad = false;
         let mut redraw = false;
 
-        if *p == b'\0' {
+        if p.is_empty() {
             colour_palette_clear(NonNull::new(ictx.palette).map(|e| &mut *e.as_ptr()));
             screen_write_fullredraw(&raw mut ictx.ctx);
             return;
         }
 
-        let copy: *mut u8 = xstrdup(p).as_ptr();
-        let mut s: *mut u8 = copy;
-        while *s != b'\0' {
-            let idx = strtol(s, &raw mut s, 10);
-            if *s != b'\0' && *s != b';' {
+        let mut s = p;
+        while !s.is_empty() {
+            let (idx, used) = input_strtol(s);
+            s = &s[used..];
+            if !s.is_empty() && s[0] != b';' {
                 bad = true;
                 break;
             }
@@ -3705,17 +3711,16 @@ unsafe fn input_osc_104(ictx: &mut input_ctx, p: *const u8) {
             if colour_palette_set(ptr_to_mut_ref(ictx.palette), idx as i32, -1) != 0 {
                 redraw = true;
             }
-            if *s == b';' {
-                s = s.add(1);
+            if let Some(rest) = s.strip_prefix(b";") {
+                s = rest;
             }
         }
         if bad {
-            log_debug!("bad OSC 104: {}", _s(p));
+            log_debug!("bad OSC 104: {}", _b(p));
         }
         if redraw {
             screen_write_fullredraw(&raw mut ictx.ctx);
         }
-        free_(copy);
     }
 }
 
@@ -4140,14 +4145,7 @@ mod tests {
             (b"D;\xff", 255),
             (b"Dx7", 0),
         ] {
-            let mut z = seq.to_vec();
-            z.push(0);
-            // SAFETY: z is NUL terminated.
-            assert_eq!(
-                unsafe { input_osc_133_exit_status(z.as_ptr()) },
-                want,
-                "{seq:?}"
-            );
+            assert_eq!(input_osc_133_exit_status(seq), want, "{seq:?}");
         }
     }
 
@@ -4363,6 +4361,19 @@ mod tests {
         );
         assert_eq!(sgr(b"38;2;10;20;30"), (0, rgb, 8, 8));
         assert_eq!(sgr(b"48;5;7"), (0, 8, 7 | COLOUR_FLAG_256, 8));
+    }
+
+    #[test]
+    fn strtol_reads_a_number_like_c() {
+        assert_eq!(input_strtol(b"12;3"), (12, 2));
+        assert_eq!(input_strtol(b"  +7x"), (7, 4));
+        assert_eq!(input_strtol(b"-5"), (-5, 2));
+        assert_eq!(input_strtol(b"x1"), (0, 0));
+        assert_eq!(input_strtol(b""), (0, 0));
+        assert_eq!(input_strtol(b"-"), (0, 0));
+        assert_eq!(input_strtol(b";"), (0, 0));
+        assert_eq!(input_strtol(b"99999999999999999999;"), (i64::MAX, 20));
+        assert_eq!(input_strtol(b"-99999999999999999999"), (i64::MIN, 21));
     }
 
     /// The bytes that the string collector of the parser holds, and the byte after them.
