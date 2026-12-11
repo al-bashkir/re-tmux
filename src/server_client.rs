@@ -455,92 +455,141 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
     }
 }
 
-/// Lost a client.
+/// Run `f` on a client of the table (live or closed) to change it. The scope lasts for `f` only:
+/// `f` calls no server code. It gives none if the client is gone.
+fn client_update<R>(id: ClientId, f: impl FnOnce(&mut client) -> R) -> Option<R> {
+    with_state(|st| st.clients.with_mut_any(id, f))
+}
+
+/// Lost a client (adapter for the callers that hold a client pointer).
+///
+/// # Safety
+/// `c` is a client in the table.
 pub unsafe fn server_client_lost(c: *mut client) {
+    // SAFETY: as the caller says.
+    server_client_lost_id(unsafe { client_id_of(c) });
+}
+
+/// Lost a client. The steps are in the order of C; the descriptors are closed where C closes them.
+pub fn server_client_lost_id(id: ClientId) {
+    let c = client_ptr_any(id);
+    if c.is_null() {
+        return;
+    }
+    // SAFETY: the server runs on one thread, and only it reads or writes `CFG_CLIENT`.
     unsafe {
         if CFG_CLIENT == c {
             CFG_CLIENT = null_mut();
         }
-        (*c).flags |= client_flag::DEAD;
+    }
+    client_update(id, |c| c.flags |= client_flag::DEAD);
 
-        server_client_clear_overlay(client_id_of(c));
-        status_prompt_clear_id(client_id_of(c));
-        status_message_clear_id(client_id_of(c));
+    server_client_clear_overlay(id);
+    status_prompt_clear_id(id);
+    status_message_clear_id(id);
 
-        file_lost_client(client_id_of(c), libc::EINTR);
+    file_lost_client(id, libc::EINTR);
 
-        with_state(|s| s.clients.close(ClientId((*c).id)));
-        log_debug!("lost client {:p}", c);
+    with_state(|s| s.clients.close(id));
+    log_debug!("lost client {:p}", c);
 
+    // The entry is closed, not freed: the client holds a reference to itself until the unref at
+    // the end, so `c` is valid for all the calls below, and no scope is open.
+    // SAFETY: as above.
+    unsafe {
         cmd_wait_for_client_lost(c);
         cmdq_next(c);
+    }
 
-        if (*c).flags.intersects(client_flag::ATTACHED) {
-            server_client_attached_lost(c);
-            events_fire_client("client-detached", client_id_of(c));
-        }
-        if !(*c).name.is_null()
-            && (*c)
-                .flags
-                .intersects(client_flag::CONTROL | client_flag::TERMINAL)
-        {
-            events_fire_client("client-closed", client_id_of(c));
-        }
+    let flags_of = || client_fields::with_client(id, |c| c.flags).unwrap_or(client_flag::empty());
+    if flags_of().intersects(client_flag::ATTACHED) {
+        // SAFETY: as above.
+        unsafe { server_client_attached_lost(c) };
+        events_fire_client("client-detached", id);
+    }
+    let named = client_fields::with_client(id, |c| !c.name.is_null()) == Some(true);
+    if named && flags_of().intersects(client_flag::CONTROL | client_flag::TERMINAL) {
+        events_fire_client("client-closed", id);
+    }
 
-        if (*c).flags.intersects(client_flag::CONTROL) {
-            control_stop(c);
-        }
-        if (*c).flags.intersects(client_flag::TERMINAL) {
-            tty_free(&raw mut (*c).tty);
-        }
-        drop((*c).ttyname.take());
+    if flags_of().intersects(client_flag::CONTROL) {
+        // SAFETY: as above.
+        unsafe { control_stop(c) };
+    }
+    if flags_of().intersects(client_flag::TERMINAL) {
+        // SAFETY: as above; the terminal is a field of the client.
+        unsafe { tty_free(&raw mut (*c).tty) };
+    }
+    let term_type = client_update(id, |c| {
+        drop(c.ttyname.take());
+        drop(c.term_name.take());
+        drop(c.term_caps.take());
+        std::mem::replace(&mut c.term_type, null_mut())
+    })
+    .unwrap_or(null_mut());
+    // SAFETY: the type string was made by xstrdup and nothing else holds it.
+    unsafe { free_(term_type) };
 
-        drop((*c).term_name.take());
-        free_((*c).term_type);
-        drop((*c).term_caps.take());
-
+    // SAFETY: as above.
+    unsafe {
         status_free(c);
         input_cancel_requests(c);
-
-        drop((*c).title.take());
-        drop((*c).path.take());
-        drop((*c).cwd.take());
-        drop((*c).exit_session.take());
-        drop((*c).exit_message.take());
-
-        (*c).repeat_timer.del();
-        (*c).click_timer.del();
-        (*c).exit_timer.del();
-        (*c).cycle_timer.del();
-
-        key_bindings_unref_table((*c).keytable);
-
-        (*c).message_timer.del();
-
-        format_lost_client(client_id_of(c));
-        environ_free((*c).environ);
-
-        let peer = client_peer_ptr(&*c);
-        if !peer.is_null() {
-            proc_remove_peer(peer);
-        }
-        (*c).peer = None;
-
-        if (*c).out_fd != -1 {
-            libc::close((*c).out_fd);
-        }
-        if (*c).fd != -1 {
-            libc::close((*c).fd);
-            (*c).fd = -1;
-        }
-        server_client_unref(c);
-
-        server_add_accept(0); // may be more file descriptors now
-
-        recalculate_sizes();
-        server_check_unattached();
-        server_update_socket();
     }
+
+    let keytable = client_update(id, |c| {
+        drop(c.title.take());
+        drop(c.path.take());
+        drop(c.cwd.take());
+        drop(c.exit_session.take());
+        drop(c.exit_message.take());
+
+        c.repeat_timer.del();
+        c.click_timer.del();
+        c.exit_timer.del();
+        c.cycle_timer.del();
+        c.keytable
+    })
+    .unwrap_or(null_mut());
+
+    // SAFETY: the client holds a reference to its key table until this unref.
+    unsafe { key_bindings_unref_table(keytable) };
+
+    client_update(id, |c| c.message_timer.del());
+
+    format_lost_client(id);
+    // SAFETY: the environment of a client is owned by it, and nothing uses it after this.
+    unsafe { environ_free(client_update(id, |c| c.environ).unwrap_or(null_mut())) };
+
+    let peer = client_fields::with_client(id, client_peer_ptr).unwrap_or(null_mut());
+    if !peer.is_null() {
+        // SAFETY: the peer is the one of the client in the table of peers.
+        unsafe { proc_remove_peer(peer) };
+    }
+    let (out_fd, fd) = client_update(id, |c| {
+        c.peer = None;
+        (c.out_fd, c.fd)
+    })
+    .unwrap_or((-1, -1));
+
+    if out_fd != -1 {
+        // SAFETY: the descriptor is open and owned by the client.
+        unsafe { libc::close(out_fd) };
+    }
+    if fd != -1 {
+        // SAFETY: as above.
+        unsafe { libc::close(fd) };
+        client_update(id, |c| c.fd = -1);
+    }
+    // SAFETY: `c` is valid until the unref (see above).
+    unsafe { server_client_unref(c) };
+
+    server_add_accept(0); // may be more file descriptors now
+
+    recalculate_sizes();
+    server_check_unattached();
+    // SAFETY: the function reads the tables and the socket path of the server, and the server
+    // thread is the only one that runs.
+    unsafe { server_update_socket() };
 }
 
 /// Remove reference from a client.

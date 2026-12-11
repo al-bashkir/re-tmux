@@ -493,7 +493,6 @@ pub unsafe fn server_loop() -> i32 {
     }
 }
 
-#[expect(unsafe_code)]
 fn server_send_exit() {
     cmd_wait_for_flush();
 
@@ -503,9 +502,8 @@ fn server_send_exit() {
                 .with_any(id, |c| c.flags.intersects(client_flag::SUSPENDED))
         });
         if suspended == Some(true) {
-            // SAFETY: the pointer is the one of the live client that the cursor gave. The client
-            // can go away in this call: the next step looks it up again.
-            unsafe { server_client_lost(client_ptr_any(id)) };
+            // The client can go away in this call: the next step looks it up again.
+            server_client_lost_id(id);
         } else {
             with_state(|st| {
                 st.clients.with_mut_any(id, |c| {
