@@ -2109,7 +2109,9 @@ struct tty_term {
     acs: [[u8; 2]; c_uchar::MAX as usize + 1],
 
     codes: Vec<TtyCode>,
-    expand_context: ExpandContext,
+    /// The variables of the expansion of the capabilities. A `RefCell` so that the readers take
+    /// `&tty_term`.
+    expand_context: std::cell::RefCell<ExpandContext>,
     flags: term_flags,
 }
 

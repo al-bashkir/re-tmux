@@ -40,8 +40,7 @@ fn cmd_show_messages_terminal_lines(args: &args, item: CmdqItemId) -> Vec<String
     let mut lines = Vec::new();
     let mut n = 0u32;
     // SAFETY: the terminals, the clients of their ttys and the client `tc` are valid for this walk:
-    // it calls no code that frees one of them, and it prints nothing. `tty_term_describe` gives a
-    // C string that is valid until its next call, and it is copied at once.
+    // it calls no code that frees one of them, and it prints nothing.
     unsafe {
         for term in all_terms_newest_first().into_iter().map(NonNull::as_ptr) {
             if args.has(b't') && !tc.is_null() && term != (*tc).tty.term {
@@ -58,7 +57,7 @@ fn cmd_show_messages_terminal_lines(args: &args, item: CmdqItemId) -> Vec<String
             for i in 0..tty_term_ncodes() {
                 lines.push(format!(
                     "{}",
-                    _s(tty_term_describe(term, tty_code_code::try_from(i).unwrap())),
+                    _b(&(&*term).describe(tty_code_code::try_from(i).unwrap())),
                 ));
             }
         }

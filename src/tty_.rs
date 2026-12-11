@@ -551,12 +551,7 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
 
         tty_raw(
             tty,
-            &tty_term_string_ii(
-                (*tty).term,
-                tty_code_code::TTYC_CSR,
-                0,
-                ws.ws_row as i32 - 1,
-            ),
+            &(&*(*tty).term).string_ii(tty_code_code::TTYC_CSR, 0, ws.ws_row as i32 - 1),
         );
         if tty_acs_needed(tty) {
             tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMACS));
@@ -570,10 +565,7 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
             if tty_term_has((*tty).term, tty_code_code::TTYC_SE) {
                 tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_SE));
             } else if tty_term_has((*tty).term, tty_code_code::TTYC_SS) {
-                tty_raw(
-                    tty,
-                    &tty_term_string_i((*tty).term, tty_code_code::TTYC_SS, 0),
-                );
+                tty_raw(tty, &(&*(*tty).term).string_i(tty_code_code::TTYC_SS, 0));
             }
         }
         if (*tty).ccolour != -1 {
@@ -696,7 +688,7 @@ pub unsafe fn tty_putcode_i(tty: *mut tty, code: tty_code_code, a: i32) {
         if a < 0 {
             return;
         }
-        tty_puts_(tty, &tty_term_string_i((*tty).term, code, a));
+        tty_puts_(tty, &(&*(*tty).term).string_i(code, a));
     }
 }
 
@@ -705,7 +697,7 @@ pub unsafe fn tty_putcode_ii(tty: *mut tty, code: tty_code_code, a: i32, b: i32)
         if a < 0 || b < 0 {
             return;
         }
-        tty_puts_(tty, &tty_term_string_ii((*tty).term, code, a, b));
+        tty_puts_(tty, &(&*(*tty).term).string_ii(code, a, b));
     }
 }
 
@@ -714,14 +706,17 @@ pub unsafe fn tty_putcode_iii(tty: *mut tty, code: tty_code_code, a: i32, b: i32
         if a < 0 || b < 0 || c < 0 {
             return;
         }
-        tty_puts_(tty, &tty_term_string_iii((*tty).term, code, a, b, c));
+        tty_puts_(tty, &(&*(*tty).term).string_iii(code, a, b, c));
     }
 }
 
 pub unsafe fn tty_putcode_s(tty: *mut tty, code: tty_code_code, a: *const u8) {
     unsafe {
         if !a.is_null() {
-            tty_puts_(tty, &tty_term_string_s((*tty).term, code, a));
+            tty_puts_(
+                tty,
+                &(&*(*tty).term).string_s(code, CStr::from_ptr(a.cast()).to_bytes()),
+            );
         }
     }
 }
@@ -729,7 +724,14 @@ pub unsafe fn tty_putcode_s(tty: *mut tty, code: tty_code_code, a: *const u8) {
 pub unsafe fn tty_putcode_ss(tty: *mut tty, code: tty_code_code, a: *const u8, b: *const u8) {
     unsafe {
         if !a.is_null() && !b.is_null() {
-            tty_puts_(tty, &tty_term_string_ss((*tty).term, code, a, b));
+            tty_puts_(
+                tty,
+                &(&*(*tty).term).string_ss(
+                    code,
+                    CStr::from_ptr(a.cast()).to_bytes(),
+                    CStr::from_ptr(b.cast()).to_bytes(),
+                ),
+            );
         }
     }
 }
@@ -3741,6 +3743,53 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
             evtimer_add(&raw mut (*tty).clipboard_timer, &tv);
         }
     }
+}
+
+/// Does the terminal have the capability (adapter for the code that holds a pointer to the
+/// terminal).
+///
+/// # Safety
+/// `term` points to a terminal of the table.
+pub unsafe fn tty_term_has(term: *mut tty_term, code: tty_code_code) -> bool {
+    // SAFETY: as the caller says.
+    unsafe { (&*term).has(code) }
+}
+
+/// Does the terminal have the capability with this name (adapter, see `tty_term_has`).
+///
+/// # Safety
+/// `term` points to a terminal of the table.
+pub unsafe fn tty_term_has_name(term: *mut tty_term, name: &str) -> bool {
+    // SAFETY: as the caller says.
+    unsafe { (&*term).has_name(name) }
+}
+
+/// The string of the capability (adapter, see `tty_term_has`). It is valid until the terminal
+/// changes or goes: the caller uses it at once.
+///
+/// # Safety
+/// `term` points to a terminal of the table.
+pub unsafe fn tty_term_string<'a>(term: *mut tty_term, code: tty_code_code) -> &'a [u8] {
+    // SAFETY: as the caller says.
+    unsafe { (&*term).string(code) }
+}
+
+/// The number of the capability (adapter, see `tty_term_has`).
+///
+/// # Safety
+/// `term` points to a terminal of the table.
+pub unsafe fn tty_term_number(term: *mut tty_term, code: tty_code_code) -> i32 {
+    // SAFETY: as the caller says.
+    unsafe { (&*term).number(code) }
+}
+
+/// The flag of the capability (adapter, see `tty_term_has`).
+///
+/// # Safety
+/// `term` points to a terminal of the table.
+pub unsafe fn tty_term_flag(term: *mut tty_term, code: tty_code_code) -> i32 {
+    // SAFETY: as the caller says.
+    unsafe { (&*term).flag(code) }
 }
 
 /// Read the terminfo entry of the terminal `name` as a C array of "code=value" strings (adapter
