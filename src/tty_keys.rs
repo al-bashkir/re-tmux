@@ -3258,4 +3258,185 @@ mod tests {
             check_named(e.key);
         }
     }
+
+    /// A small generator of numbers (a linear congruential one), so that a run gives the same
+    /// input every time.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            self.next() as usize % n
+        }
+    }
+
+    /// Replies and keys of the terminal: the generator cuts them, joins them and changes bytes.
+    const SAMPLES: [&[u8]; 24] = [
+        b"\x1b]52;c;Zm9v\x07",
+        b"\x1b]52;;Zm9v\x1b\\",
+        b"\x1b[?2026;1$y",
+        b"\x1b[?62;4;21;28;52c",
+        b"\x1b[>84;0;0c",
+        b"\x1bP>|XTerm(370)\x1b\\",
+        b"\x1b]10;rgb:ff/00/00\x1b\\",
+        b"\x1b]11;#00ff00\x07",
+        b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\",
+        b"\x1b[8;30;100t",
+        b"\x1b[4;480;800t",
+        b"\x1b[M #\"",
+        b"\x1b[<0;10;5M",
+        b"\x1b[<64;10;5m",
+        b"\x1b[27;5;97~",
+        b"\x1b[97;5u",
+        b"\x1b[1;5A",
+        b"\x1bOA",
+        b"\x1b[200~",
+        b"\x1b[201~",
+        b"\x1b[?997;1n",
+        b"\x1b\x1b[A",
+        b"\xc3\xa9",
+        b"\xf0\x9f\x98\x80",
+    ];
+
+    /// Bytes that start, end or separate the sequences above.
+    const PIECES: &[u8] = b"\x1b[]OP>?<Mmctuy~;|$\\\x07\x00 0123456789-+xA";
+
+    /// The next input: a sample cut short or with a changed byte, or sample after sample, or bytes
+    /// from the pieces, or any bytes.
+    fn generate(rng: &mut Lcg) -> Vec<u8> {
+        let mut buf = Vec::new();
+        match rng.below(4) {
+            0 => {
+                let s = SAMPLES[rng.below(SAMPLES.len())];
+                buf.extend(&s[..rng.below(s.len() + 1)]);
+            }
+            1 => {
+                for _ in 0..1 + rng.below(3) {
+                    buf.extend(SAMPLES[rng.below(SAMPLES.len())]);
+                }
+            }
+            2 => {
+                for _ in 0..rng.below(80) {
+                    buf.push(PIECES[rng.below(PIECES.len())]);
+                }
+            }
+            _ => {
+                for _ in 0..rng.below(80) {
+                    buf.push(rng.next() as u8);
+                }
+            }
+        }
+        // Change a byte, or add 200 bytes, so that there are inputs that are over the limits of
+        // the sequences.
+        if !buf.is_empty() && rng.below(3) == 0 {
+            let at = rng.below(buf.len());
+            buf[at] = PIECES[rng.below(PIECES.len())];
+        }
+        if rng.below(32) == 0 {
+            for _ in 0..200 {
+                buf.push(PIECES[rng.below(PIECES.len())]);
+            }
+        }
+        buf
+    }
+
+    /// The tree of the default keys that need no terminal.
+    fn default_tree() -> Option<Box<tty_key>> {
+        let mut tree = None;
+        for e in &TTY_DEFAULT_RAW_KEYS {
+            tty_keys_add(&mut tree, e.string.to_bytes(), e.key);
+        }
+        for e in &TTY_DEFAULT_XTERM_KEYS {
+            for (j, m) in TTY_DEFAULT_XTERM_MODIFIERS.iter().enumerate().skip(2) {
+                let mut s = e.template.to_bytes().to_vec();
+                match s.iter().position(|&b| b == b'_') {
+                    Some(at) => s[at] = b'0' + j as u8,
+                    None => s.push(b'0' + j as u8),
+                }
+                tty_keys_add(&mut tree, &s, e.key | m);
+            }
+        }
+        tree
+    }
+
+    /// Run the parsers on `rounds` inputs: none stops, and the size of a reply is not more than the
+    /// length of its input.
+    fn parse_generated_bytes(seed: u64, rounds: usize) {
+        let mut rng = Lcg(seed);
+        let mut tree = default_tree();
+
+        for _ in 0..rounds {
+            let buf = generate(&mut rng);
+            let len = buf.len();
+            let used = |size: usize| assert!(size <= len, "{size} > {len} for {buf:?}");
+
+            if let Ok((size, _)) = tty_keys_da_parse(&buf, b'?') {
+                used(size);
+            }
+            if let Ok((size, _)) = tty_keys_da_parse(&buf, b'>') {
+                used(size);
+            }
+            if let Ok((size, _)) = tty_keys_sync_parse(&buf) {
+                used(size);
+            }
+            if let Ok((size, _)) = tty_keys_xda_parse(&buf) {
+                used(size);
+            }
+            if let Ok(r) = tty_keys_colours_parse(&buf) {
+                used(r.size);
+            }
+            if let Ok(r) = tty_keys_winsz_parse(&buf) {
+                match r {
+                    WinszReply::Chars { size, .. } | WinszReply::Pixels { size, .. } => used(size),
+                    WinszReply::Unknown(_) => (),
+                }
+            }
+            if let Ok((size, number, modifiers)) = tty_keys_extended_key_parse(&buf) {
+                used(size);
+                let _ = tty_keys_extended_key_code(number, modifiers, 0x7f);
+                let _ = tty_keys_extended_key_code(number, modifiers, libc::_POSIX_VDISABLE);
+            }
+            if let Ok(r) = tty_keys_mouse_parse(&buf) {
+                used(r.size);
+            }
+            if let Ok(r) = tty_keys_clipboard_parse(&buf) {
+                used(r.size);
+            }
+            if let palette_parse::Yes { size, .. } = tty_keys_palette_parse(&buf) {
+                used(size);
+            }
+            // The key lookup, and the lookup of the key without its escape.
+            let (matched, _) = tty_keys_find(&mut tree, &buf);
+            used(matched);
+            if let [b'\x1b', rest @ ..] = &buf[..] {
+                let (matched, _) = tty_keys_find(&mut tree, rest);
+                assert!(
+                    matched <= rest.len(),
+                    "{matched} > {} for {rest:?}",
+                    rest.len()
+                );
+            }
+            let _ = tty_keys_partial_paste_end(&buf);
+        }
+    }
+
+    #[test]
+    fn generated_bytes_do_not_stop_the_parsers() {
+        parse_generated_bytes(1, 20_000);
+    }
+
+    #[test]
+    #[ignore = "long: run with --ignored"]
+    fn generated_bytes_do_not_stop_the_parsers_long() {
+        for seed in 2..12 {
+            parse_generated_bytes(seed, 500_000);
+        }
+    }
 }
