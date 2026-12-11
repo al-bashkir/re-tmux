@@ -363,8 +363,7 @@ pub unsafe fn server_start(
     let _ = sigprocmask_set(&oldset);
 
     if log_get_level() > 1 {
-        // SAFETY: the server has one thread, and nothing else uses the log descriptor.
-        unsafe { tty_create_log() };
+        tty_create_log();
     }
 
     // TODO pledge

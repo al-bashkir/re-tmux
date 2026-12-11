@@ -17,7 +17,10 @@ use crate::options_::*;
 use crate::*;
 use crate::{colour::colour_split_rgb, compat::b64::b64_ntop};
 
-static mut TTY_LOG_FD: i32 = -1;
+thread_local! {
+    /// The file that gets a copy of all the output (`tmux-out-PID.log`) while the log is on.
+    static TTY_LOG: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
+}
 
 #[inline]
 unsafe fn tty_use_margin(tty: *const tty) -> bool {
@@ -49,27 +52,19 @@ fn TTY_BLOCK_STOP(sx: u32, sy: u32) -> u32 {
     (sx.wrapping_mul(sy) / 8).wrapping_add(1)
 }
 
-pub unsafe fn tty_create_log() {
-    unsafe {
-        use std::os::fd::IntoRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
+/// Open the file that gets a copy of all the output. No file (the open fails) means no log. The
+/// descriptor is not inherited by a child: std opens a file with `O_CLOEXEC`.
+pub fn tty_create_log() {
+    use std::os::unix::fs::OpenOptionsExt;
 
-        if let Ok(file) = std::fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .open(format!("tmux-out-{}.log", std::process::id()))
-        {
-            TTY_LOG_FD = file.into_raw_fd();
-        } else {
-            TTY_LOG_FD = -1;
-        }
-
-        if TTY_LOG_FD != -1 && libc::fcntl(TTY_LOG_FD, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
-            fatal("fcntl failed");
-        }
-    }
+    let file = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(format!("tmux-out-{}.log", std::process::id()))
+        .ok();
+    TTY_LOG.with_borrow_mut(|log| *log = file);
 }
 
 /// The descriptor of a client, or None if it has none: `client.fd` is a plain number until the
@@ -801,36 +796,37 @@ pub unsafe fn tty_putcode_ss(tty: &mut tty, code: tty_code_code, a: &[u8], b: &[
 }
 
 /// Add bytes to the output of the tty, or count them as discarded when the client is blocked.
-pub unsafe fn tty_add(tty: &mut tty, buf: &[u8]) {
-    unsafe {
-        if tty.flags.intersects(tty_flags::TTY_BLOCK) {
-            tty.discarded += buf.len();
-            return;
-        }
+pub fn tty_add(tty: &mut tty, buf: &[u8]) {
+    use std::io::Write;
 
-        if let Some(out) = tty.out.as_mut() {
-            out.add(buf);
-        }
-        // log_debug("%s: %.*s", (*c).name, (int)len, buf);
-        tty.written += buf.len();
+    if tty.flags.intersects(tty_flags::TTY_BLOCK) {
+        tty.discarded += buf.len();
+        return;
+    }
 
-        if TTY_LOG_FD != -1 {
-            libc::write(TTY_LOG_FD, buf.as_ptr().cast(), buf.len());
+    if let Some(out) = tty.out.as_mut() {
+        out.add(buf);
+    }
+    // log_debug("%s: %.*s", (*c).name, (int)len, buf);
+    tty.written += buf.len();
+
+    // One write, as C does: a short write or an error is ignored.
+    TTY_LOG.with_borrow(|log| {
+        if let Some(mut file) = log.as_ref() {
+            let _ = file.write(buf);
         }
-        if tty.flags.intersects(tty_flags::TTY_STARTED)
-            && let Some(event_out) = &tty.event_out
-            && !event_out.pending(EV_WRITE)
-        {
-            event_out.add(None);
-        }
+    });
+    if tty.flags.intersects(tty_flags::TTY_STARTED)
+        && let Some(event_out) = &tty.event_out
+        && !event_out.pending(EV_WRITE)
+    {
+        event_out.add(None);
     }
 }
 
-pub unsafe fn tty_puts_(tty: &mut tty, s: &[u8]) {
-    unsafe {
-        if !s.is_empty() {
-            tty_add(tty, s);
-        }
+pub fn tty_puts_(tty: &mut tty, s: &[u8]) {
+    if !s.is_empty() {
+        tty_add(tty, s);
     }
 }
 
@@ -1813,8 +1809,14 @@ pub unsafe fn tty_draw_pane(tty: *mut tty, ctx: *const tty_ctx, py: u32) {
     }
 }
 
-pub unsafe fn tty_check_codeset(tty: *mut tty, gc: *const grid_cell) -> *const grid_cell {
-    static mut NEW: grid_cell = unsafe { zeroed() };
+/// The cell to draw for a cell on this terminal: `gc` itself if the terminal can show it, else the
+/// cell with a character of the alternate character set or underscores, made in `new`. The result
+/// points to `gc` or to `new`.
+pub unsafe fn tty_check_codeset(
+    tty: *mut tty,
+    gc: *const grid_cell,
+    new: &mut grid_cell,
+) -> *const grid_cell {
     unsafe {
         // Characters less than 0x7f are always fine, no matter what.
         if (*gc).data.size == 1 && (*gc).data.data[0] < 0x7f {
@@ -1828,28 +1830,23 @@ pub unsafe fn tty_check_codeset(tty: *mut tty, gc: *const grid_cell) -> *const g
         if (*(*tty).client).flags.intersects(client_flag::UTF8) {
             return gc;
         }
-        memcpy__(&raw mut NEW, gc);
+        memcpy__(&raw mut *new, gc);
 
         // See if this can be mapped to an ACS character.
         let c = tty_acs_reverse_get(&(*gc).data.data, (*gc).data.size as usize);
         if c != -1 {
-            let new_data = &raw mut NEW.data;
-            utf8_set(&mut *new_data, c as u8);
-            NEW.attr |= grid_attr::GRID_ATTR_CHARSET;
-            return &raw const NEW;
+            utf8_set(&mut new.data, c as u8);
+            new.attr |= grid_attr::GRID_ATTR_CHARSET;
+            return &raw const *new;
         }
 
         // Replace by the right number of underscores.
-        NEW.data.size = (*gc).data.width;
-        if NEW.data.size > UTF8_SIZE as u8 {
-            NEW.data.size = UTF8_SIZE as u8;
+        new.data.size = (*gc).data.width;
+        if new.data.size > UTF8_SIZE as u8 {
+            new.data.size = UTF8_SIZE as u8;
         }
-        libc::memset(
-            (&raw mut NEW.data.data).cast(),
-            b'_' as i32,
-            NEW.data.size as usize,
-        );
-        &raw const NEW
+        new.data.data[..new.data.size as usize].fill(b'_');
+        &raw const *new
     }
 }
 
@@ -2789,7 +2786,8 @@ pub unsafe fn tty_cell(tty: *mut tty, gc: *const grid_cell, style_ctx: *const tt
         }
 
         // Check the output codeset and apply attributes.
-        let gcp = tty_check_codeset(tty, gc);
+        let mut codeset: grid_cell = zeroed();
+        let gcp = tty_check_codeset(tty, gc, &mut codeset);
         tty_attributes(tty, gcp, style_ctx);
 
         // If it is a single character, write with putc to handle ACS.

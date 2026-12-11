@@ -165,6 +165,8 @@ pub unsafe fn tty_draw_line(
         let gd = screen_grid(s);
         let mut gc: grid_cell = zeroed();
         let mut ngc: grid_cell = zeroed();
+        // The cell that `tty_check_codeset` makes when the terminal cannot show a cell.
+        let mut codeset: grid_cell = zeroed();
         let mut last: grid_cell = zeroed();
         let mut wrapped = false;
         let mut buf = [0u8; 1000];
@@ -310,7 +312,7 @@ pub unsafe fn tty_draw_line(
                             gcp = &raw const gc;
                         } else {
                             // Update for codeset if needed.
-                            gcp = tty_check_codeset(tty, &raw const gc);
+                            gcp = tty_check_codeset(tty, &raw const gc, &mut codeset);
 
                             // And for selection.
                             if (*gcp).flags.intersects(grid_flag::SELECTED) {
