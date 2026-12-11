@@ -1401,4 +1401,175 @@ mod tests {
             assert!(c.control_state.is_none());
         }
     }
+
+    /// Give a client a control state with no events and a pane (ID 5) with one block of 10 bytes
+    /// that was queued at the time `t`. A guard block is open, so a notification is deferred and
+    /// no event is needed to write it.
+    ///
+    /// # Safety
+    /// `c` is a zeroed client.
+    unsafe fn client_with_block(c: &mut client, t: u64) {
+        // SAFETY: the caller gives a zeroed client. The state is in its box, so the heads that
+        // point to themselves stay valid.
+        unsafe {
+            c.control_state = Some(ControlState::new());
+            let cs = control_state_ptr(c);
+            tailq_init(&raw mut (*cs).pending_list);
+            tailq_init(&raw mut (*cs).all_blocks);
+            tailq_init(&raw mut (*cs).deferred);
+            (*cs).guard_depth = 1;
+
+            let mut cp = control_pane::new(5, window_pane_offset { used: 0 });
+            tailq_init(&raw mut cp.blocks);
+            let cp_ptr = &raw mut *cp;
+            (*cs).panes.insert(5, cp);
+
+            let cb = xcalloc_::<control_block>(1).as_ptr();
+            (*cb).size = 10;
+            (*cb).t = t;
+            tailq_insert_tail::<_, discr_all_entry>(&raw mut (*cs).all_blocks, cb);
+            tailq_insert_tail::<_, discr_entry>(&raw mut (*cp_ptr).blocks, cb);
+        }
+    }
+
+    /// The pane (ID 5) of the client, as a pointer.
+    ///
+    /// # Safety
+    /// `c` has a control state that has the pane.
+    unsafe fn test_pane(c: &mut client) -> *mut control_pane {
+        // SAFETY: the caller gives a state with the pane.
+        unsafe { &raw mut **(*control_state_ptr(c)).panes.get_mut(&5).unwrap() }
+    }
+
+    /// `control_check_age` for the pane (ID 5) of the client.
+    ///
+    /// # Safety
+    /// `c` has a control state that has the pane, and `wp` is a pane that has the ID 5.
+    unsafe fn check_age(c: &mut client, wp: *mut window_pane) -> i32 {
+        // SAFETY: the caller gives a state with the pane.
+        unsafe {
+            let cp = test_pane(c);
+            control_check_age(c, wp, cp)
+        }
+    }
+
+    /// Whether the pane (ID 5) has no queued block.
+    ///
+    /// # Safety
+    /// `c` has a control state that has the pane.
+    unsafe fn pane_blocks_empty(c: &mut client) -> bool {
+        // SAFETY: the caller gives a state with the pane.
+        unsafe { tailq_empty(&raw mut (*test_pane(c)).blocks) }
+    }
+
+    /// The flags of the pane (ID 5).
+    ///
+    /// # Safety
+    /// `c` has a control state that has the pane.
+    unsafe fn pane_flags(c: &mut client) -> i32 {
+        // SAFETY: the caller gives a state with the pane.
+        unsafe { (*test_pane(c)).flags }
+    }
+
+    /// Take the first block off the list of the pane (ID 5; it stays in the list of the client).
+    ///
+    /// # Safety
+    /// `c` has a control state that has the pane, and the pane has a block.
+    unsafe fn forget_first_pane_block(c: &mut client) {
+        // SAFETY: the caller gives a state with the pane and a block.
+        unsafe {
+            let cp = test_pane(c);
+            tailq_remove::<_, discr_entry>(&raw mut (*cp).blocks, (*cp).blocks.tqh_first);
+        }
+    }
+
+    /// Whether the client has no queued block.
+    ///
+    /// # Safety
+    /// `c` has a control state.
+    unsafe fn all_blocks_empty(c: &mut client) -> bool {
+        // SAFETY: the caller gives a state.
+        unsafe { tailq_empty(&raw mut (*control_state_ptr(c)).all_blocks) }
+    }
+
+    /// The text of the first line that is deferred for the client.
+    ///
+    /// # Safety
+    /// `c` has a control state.
+    unsafe fn first_deferred(c: &mut client) -> Option<Vec<u8>> {
+        // SAFETY: the caller gives a state, and its lines are C strings.
+        unsafe {
+            let cl = (*control_state_ptr(c)).deferred.tqh_first;
+            (!cl.is_null()).then(|| CStr::from_ptr((*cl).line.cast()).to_bytes().to_vec())
+        }
+    }
+
+    // The age of the first block of a pane decides what a control client gets: nothing if it is
+    // small, a pause of the pane (a client with pause-after) or an exit (a client without it).
+    #[test]
+    fn control_check_age_pauses_or_ends_a_client_that_is_behind() {
+        let mut wp = MaybeUninit::<window_pane>::uninit();
+        // SAFETY: only the ID of the pane is read, and it is written here.
+        unsafe { (&raw mut (*wp.as_mut_ptr()).id).write(5) };
+        let wp = wp.as_mut_ptr();
+        // SAFETY: the clients are zeroed and each one is stopped at the end (it has no events).
+        unsafe {
+            let now = get_timer();
+            // No blocks, or a block that is not older than now, is no age.
+            let mut c: client = zeroed();
+            c.flags = client_flag::CONTROL;
+            client_with_block(&mut c, now + 100_000);
+            assert_eq!(check_age(&mut c, wp), 0);
+            assert!(!pane_blocks_empty(&mut c));
+            forget_first_pane_block(&mut c);
+            assert_eq!(check_age(&mut c, wp), 0);
+            control_stop(&raw mut c);
+
+            // With pause-after: a block that is younger than the pause age stays.
+            let mut c: client = zeroed();
+            c.flags = client_flag::CONTROL | client_flag::CONTROL_PAUSEAFTER;
+            c.pause_age = 100_000;
+            client_with_block(&mut c, now - 1);
+            assert_eq!(check_age(&mut c, wp), 0);
+            assert_eq!(pane_flags(&mut c), 0);
+            assert!(!pane_blocks_empty(&mut c));
+            assert!(first_deferred(&mut c).is_none());
+            // The pause age is passed (the block is at least 1 ms old): the pane is paused, its
+            // blocks go, and the client is told.
+            c.pause_age = 1;
+            assert_eq!(check_age(&mut c, wp), 1);
+            assert_eq!(pane_flags(&mut c), CONTROL_PANE_PAUSED);
+            assert!(pane_blocks_empty(&mut c));
+            assert!(all_blocks_empty(&mut c));
+            assert_eq!(first_deferred(&mut c).as_deref(), Some(&b"%pause %5"[..]));
+            assert!(!c.flags.intersects(client_flag::EXIT));
+            control_stop(&raw mut c);
+
+            // Without pause-after: a block under the maximum age stays.
+            let mut c: client = zeroed();
+            c.flags = client_flag::CONTROL;
+            client_with_block(&mut c, now - 1);
+            assert_eq!(check_age(&mut c, wp), 0);
+            assert!(!c.flags.intersects(client_flag::EXIT));
+            control_stop(&raw mut c);
+
+            // A block over the maximum age ends the client with a message and drops its blocks.
+            // The clock counts from the start of the host: a host that is up for less than the
+            // maximum age has no such block.
+            if now > CONTROL_MAXIMUM_AGE + 10 {
+                let mut c: client = zeroed();
+                c.flags = client_flag::CONTROL;
+                client_with_block(&mut c, now - CONTROL_MAXIMUM_AGE - 10);
+                assert_eq!(check_age(&mut c, wp), 1);
+                assert!(c.flags.intersects(client_flag::EXIT));
+                assert_eq!(CStr::from_ptr(c.exit_message.cast()), c"too far behind");
+                assert_eq!(pane_flags(&mut c), 0);
+                assert!(pane_blocks_empty(&mut c));
+                assert!(all_blocks_empty(&mut c));
+                assert!(first_deferred(&mut c).is_none());
+                free_(c.exit_message);
+                control_stop(&raw mut c);
+            }
+        }
+    }
 }
