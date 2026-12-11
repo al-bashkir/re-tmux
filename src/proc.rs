@@ -83,24 +83,24 @@ pub(crate) fn peer_ptr(id: PeerId) -> *mut tmuxpeer {
     with_state(|st| st.peers.find(id)).map_or(null_mut(), NonNull::as_ptr)
 }
 
-/// Call the dispatcher of a peer. `msg` is null when the peer is lost or has an error. No table
+/// Call the dispatcher of a peer. `msg` is none when the peer is lost or has an error. No table
 /// scope is open while the dispatcher runs: it can remove the peer.
-fn peer_dispatch(id: PeerId, msg: *mut imsg) {
+fn peer_dispatch(id: PeerId, msg: Option<&mut Imsg>) {
     let Some(dispatch) = with_state(|st| st.peers.with(id, |peer| peer.dispatch)) else {
         return;
     };
     match dispatch {
-        PeerDispatch::ServerClient(c) => {
-            let c = client_ptr_any(c);
-            // A client that is gone gets nothing (C would use the freed client).
-            if !c.is_null() {
-                // SAFETY: the pointer is of a client in the table, and `msg` is null or points to
-                // a message that lives for the call.
-                unsafe { server_client_dispatch(msg, c.cast()) };
+        PeerDispatch::ServerClient(c) => server_client_dispatch(c, msg),
+        PeerDispatch::Client => match msg {
+            // The view points to the data of `msg`, which lives for the call.
+            Some(msg) => {
+                let mut view = imsg_view(msg);
+                // SAFETY: `view` is a valid message for the call.
+                unsafe { client_dispatch(&raw mut view, null_mut()) }
             }
-        }
-        // SAFETY: `msg` is null or points to a message that lives for the call.
-        PeerDispatch::Client => unsafe { client_dispatch(msg, null_mut()) },
+            // SAFETY: a null message is the lost peer.
+            None => unsafe { client_dispatch(null_mut(), null_mut()) },
+        },
     }
 }
 
@@ -118,11 +118,11 @@ pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) 
         match with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.read())) {
             None => return,
             Some(Err(Errno(e))) if e != EAGAIN => {
-                peer_dispatch(id, null_mut());
+                peer_dispatch(id, None);
                 return;
             }
             Some(Ok(0)) => {
-                peer_dispatch(id, null_mut());
+                peer_dispatch(id, None);
                 return;
             }
             _ => {}
@@ -131,7 +131,7 @@ pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) 
             let mut msg = match with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.get())) {
                 None => return,
                 Some(Err(_)) => {
-                    peer_dispatch(id, null_mut());
+                    peer_dispatch(id, None);
                     return;
                 }
                 Some(Ok(None)) => break,
@@ -146,8 +146,7 @@ pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) 
                 break;
             }
 
-            let mut view = imsg_view(&mut msg);
-            peer_dispatch(id, &raw mut view);
+            peer_dispatch(id, Some(&mut msg));
 
             // The dispatcher can have removed the peer.
             if peer_ptr(id).is_null() {
@@ -162,7 +161,7 @@ pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) 
             None => return,
             Some(Ok(true) | Err(Errno(EAGAIN))) => {}
             Some(_) => {
-                peer_dispatch(id, null_mut());
+                peer_dispatch(id, None);
                 return;
             }
         }
@@ -175,7 +174,7 @@ pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) 
     }) {
         None => return,
         Some(true) => {
-            peer_dispatch(id, null_mut());
+            peer_dispatch(id, None);
             return;
         }
         Some(false) => {}
@@ -198,12 +197,6 @@ fn imsg_view(msg: &mut Imsg) -> imsg {
             msg.data.as_mut_ptr().cast()
         },
     }
-}
-
-/// Take the fd out of a message (-1 when it has none or it was taken before).
-pub unsafe fn imsg_get_fd(imsg: *mut imsg) -> i32 {
-    // SAFETY: the caller gives a valid message.
-    unsafe { std::ptr::replace(&raw mut (*imsg).fd, -1) }
 }
 
 /// The libevent callback of the signal events of a process: `arg` has the index of the process, and

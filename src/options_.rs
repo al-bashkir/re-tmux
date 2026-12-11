@@ -1294,15 +1294,6 @@ pub fn options_get_user<'a>(oo: &'a options, name: &str) -> Option<&'a [u8]> {
     }
 }
 
-/// The command option `name` (adapter for old callers; see `options::command`).
-///
-/// # Safety
-/// `oo` points to valid options.
-pub unsafe fn options_get_command(oo: *mut options, name: &str) -> *const cmd_list {
-    // SAFETY: as the caller says.
-    unsafe { (*oo).command(name) }.map_or(null(), Rc::as_ptr)
-}
-
 /// The number option `name` (adapter for old callers; see `options::number`).
 ///
 /// # Safety

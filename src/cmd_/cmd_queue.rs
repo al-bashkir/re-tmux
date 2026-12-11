@@ -1039,24 +1039,6 @@ pub unsafe fn cmdq_get_callback_raw(
     cmdq_make_callback(name, Box::new(callback)).1
 }
 
-/// The callback that shows an error (its bytes, also when they are not valid UTF-8).
-fn cmdq_error_callback(error: Vec<u8>) -> CmdqCallback {
-    Box::new(move |id| {
-        cmdq_error_bytes_id(id, &error);
-        cmd_retval::CMD_RETURN_NORMAL
-    })
-}
-
-/// An error item for a C string (adapter for the callers that hold a C string).
-///
-/// # Safety
-/// `error` is a C string.
-pub unsafe fn cmdq_get_error(error: *const u8) -> NonNull<cmdq_item> {
-    // SAFETY: as the caller says.
-    let error = unsafe { CStr::from_ptr(error.cast()) }.to_bytes().to_vec();
-    cmdq_make_callback("cmdq_error_callback", cmdq_error_callback(error)).1
-}
-
 /// Run the callback of an item. An item that has none (or is gone) does nothing.
 fn cmdq_fire_callback(id: CmdqItemId) -> cmd_retval {
     let callback = with_state(|st| st.cmdq_items.with_mut(id, |item| item.callback.take()));
@@ -1262,22 +1244,6 @@ pub fn cmdq_print_bytes_id(item: CmdqItemId, msg: &[u8]) {
     }
 }
 
-macro_rules! cmdq_error {
-   ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_queue::cmdq_error_($item, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmdq_error;
-
-/// Report an error (adapter for the callers that hold an item pointer).
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_error_(item: *mut cmdq_item, args: std::fmt::Arguments) {
-    // SAFETY: as the caller says.
-    unsafe { cmdq_error_bytes(item, args.to_string().as_bytes()) }
-}
-
 macro_rules! cmdq_error_id {
    ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
         crate::cmd_::cmd_queue::cmdq_error_id_($item, format_args!($fmt $(, $args)*))
@@ -1288,15 +1254,6 @@ pub(crate) use cmdq_error_id;
 /// Report an error of the command of an item.
 pub fn cmdq_error_id_(item: CmdqItemId, args: std::fmt::Arguments) {
     cmdq_error_bytes_id(item, args.to_string().as_bytes());
-}
-
-/// Report an error (adapter for the callers that hold an item pointer).
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_error_bytes(item: *mut cmdq_item, text: &[u8]) {
-    // SAFETY: as the caller says.
-    cmdq_error_bytes_id(unsafe { cmdq_item_id_of(item) }, text);
 }
 
 /// Report an error of the command of an item.

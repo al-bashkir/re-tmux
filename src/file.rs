@@ -724,23 +724,6 @@ pub fn file_has_unsent(c: ClientId) -> bool {
     .unwrap_or(false)
 }
 
-/// The data of a message (not the header), for the functions that handle the messages of the
-/// client process.
-///
-/// # Safety
-/// `imsg` points to a message that is valid for the call.
-pub unsafe fn imsg_payload<'a>(imsg: *mut imsg) -> &'a [u8] {
-    // SAFETY: the caller gives a valid message: `data` points to `hdr.len` minus the header
-    // bytes (it can be null when there are none).
-    unsafe {
-        let len = ((*imsg).hdr.len as usize).saturating_sub(IMSG_HEADER_SIZE);
-        if len == 0 || (*imsg).data.is_null() {
-            return &[];
-        }
-        std::slice::from_raw_parts((*imsg).data.cast(), len)
-    }
-}
-
 /// The `i32` field number `n` of a message.
 fn msg_field(msg: &[u8], n: usize) -> Option<i32> {
     let bytes = msg.get(n * 4..n * 4 + 4)?;

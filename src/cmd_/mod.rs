@@ -465,40 +465,6 @@ pub unsafe fn cmd_pack_argv(argc: c_int, argv: *mut *mut u8, buf: *mut u8, len: 
     }
 }
 
-/// Unpack `argc` strings from `buf` of `len` bytes into a new C vector (adapter for the server).
-/// `argv` is not changed when the result is not 0.
-///
-/// # Safety
-///
-/// `buf` has `len` bytes that can be written, and `argv` is valid for a write.
-pub unsafe fn cmd_unpack_argv(
-    buf: *mut u8,
-    len: usize,
-    argc: c_int,
-    argv: *mut *mut *mut u8,
-) -> c_int {
-    if argc == 0 {
-        return 0;
-    }
-    if !(0..=1000).contains(&argc) || len == 0 {
-        return -1;
-    }
-    // SAFETY: as the caller says; `len` is not 0, so `buf` is not null.
-    let buf = unsafe { std::slice::from_raw_parts_mut(buf, len) };
-    let Ok(strings) = argv_unpack(buf, argc) else {
-        return -1;
-    };
-
-    let out = xcalloc_::<*mut u8>(argc as usize).as_ptr();
-    for (i, s) in strings.iter().enumerate() {
-        // SAFETY: `out` has `argc` entries, and `strings` has `argc` strings.
-        unsafe { *out.add(i) = xstrdup_bytes(s).as_ptr() };
-    }
-    // SAFETY: the caller gives a valid `argv`.
-    unsafe { *argv = out };
-    0
-}
-
 /// Copy a C vector, with a null at the end.
 ///
 /// # Safety
@@ -522,7 +488,7 @@ pub unsafe fn cmd_copy_argv(argc: c_int, argv: *const *mut u8) -> *mut *mut u8 {
     new_argv
 }
 
-/// Free a C vector from `cmd_copy_argv` or `cmd_unpack_argv`.
+/// Free a C vector from `cmd_copy_argv`.
 ///
 /// # Safety
 ///
@@ -1001,22 +967,14 @@ mod test {
 
     /// Unpack `buf` (kept as is) as `argc` arguments: the return value and the arguments.
     fn unpack(buf: &[u8], argc: c_int) -> (c_int, Vec<String>) {
-        let mut copy = buf.to_vec();
-        let mut argv: *mut *mut u8 = null_mut();
-        // SAFETY: copy is a writable buffer of the length passed; the arguments are freed.
-        unsafe {
-            let rc = cmd_unpack_argv(copy.as_mut_ptr(), copy.len(), argc, &raw mut argv);
-            let args = if rc == 0 && argc > 0 {
-                (0..argc as usize)
-                    .map(|i| cstr_to_str(*argv.add(i)).into_owned())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if rc == 0 {
-                cmd_free_argv(argc, argv);
-            }
-            (rc, args)
+        match argv_unpack(&mut buf.to_vec(), argc) {
+            Ok(argv) => (
+                0,
+                argv.iter()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect(),
+            ),
+            Err(ArgvError) => (-1, Vec::new()),
         }
     }
 

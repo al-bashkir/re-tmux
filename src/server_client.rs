@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::options_::*;
 use crate::*;
-use crate::{compat::imsg::IMSG_HEADER_SIZE, options_::options_get_number_};
+use crate::{compat::imsg::Imsg, options_::options_get_number_};
 
 /// What an overlay does for a client. Each function gets the ID of the data of the overlay (a
 /// popup): the overlay finds it in the table when it runs.
@@ -2986,24 +2986,44 @@ unsafe fn server_client_set_progress_bar(c: *mut client) {
     }
 }
 
-/// Dispatch message from client.
-pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
+/// Dispatch a message from a client. `msg` is none when the peer of the client is lost or has an
+/// error. A client that is gone gets nothing (C would use the freed client).
+pub fn server_client_dispatch(id: ClientId, msg: Option<&mut Imsg>) {
+    let Some(flags) = client_fields::with_client(id, |c| c.flags) else {
+        return;
+    };
+    if flags.intersects(client_flag::DEAD) {
+        return;
+    }
+
+    let c = client_ptr_any(id);
+    let Some(msg) = msg else {
+        // SAFETY: `c` is the pointer of a client in the table, which is not freed while it is in
+        // the table.
+        unsafe { server_client_lost(c) };
+        return;
+    };
+
+    // SAFETY: as above.
+    unsafe { server_client_dispatch_message(c, msg) };
+
+    // The fd of a message that nobody took stays open, as in tmux 3.8.
+    if let Some(fd) = msg.fd.take() {
+        let _ = std::os::fd::IntoRawFd::into_raw_fd(fd);
+    }
+}
+
+/// Handle a message of a client (see `server_client_dispatch`).
+///
+/// # Safety
+/// `c` is a client in the table.
+unsafe fn server_client_dispatch_message(c: *mut client, msg: &mut Imsg) {
     unsafe {
-        let c: *mut client = arg.cast();
-
-        if (*c).flags.intersects(client_flag::DEAD) {
-            return;
-        }
-
-        if imsg.is_null() {
-            server_client_lost(c);
-            return;
-        }
-
-        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
+        let id = client_id_of(c);
+        let datalen = msg.data.len();
 
         // A type which is not known is ignored, as for the types handled elsewhere.
-        let Ok(type_) = msgtype::try_from((*imsg).hdr.type_) else {
+        let Ok(type_) = msgtype::try_from(msg.hdr.type_) else {
             return;
         };
         // A message which is not valid disconnects the client, the server does not exit.
@@ -3021,12 +3041,12 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                 | msgtype::MSG_IDENTIFY_TERMINFO
                 | msgtype::MSG_IDENTIFY_TTYNAME
                 | msgtype::MSG_IDENTIFY_DONE => {
-                    if server_client_dispatch_identify(c, imsg) != 0 {
+                    if server_client_dispatch_identify(id, msg) != 0 {
                         break 'bad;
                     }
                 }
                 msgtype::MSG_COMMAND => {
-                    if server_client_dispatch_command(c, imsg) != 0 {
+                    if server_client_dispatch_command(id, msg) != 0 {
                         break 'bad;
                     }
                 }
@@ -3099,14 +3119,12 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                 | msgtype::MSG_WRITE_DONE
                 | msgtype::MSG_READ
                 | msgtype::MSG_READ_DONE => {
-                    let id = client_id_of(c);
-                    // SAFETY: libevent gave a valid message for the call of this function.
-                    let msg = imsg_payload(imsg);
+                    let data = &msg.data;
                     let error = match type_ {
-                        msgtype::MSG_WRITE_READY => file_write_ready(id, msg),
-                        msgtype::MSG_WRITE_DONE => file_write_done(id, msg),
-                        msgtype::MSG_READ => file_read_data(id, msg),
-                        _ => file_read_done(id, msg),
+                        msgtype::MSG_WRITE_READY => file_write_ready(id, data),
+                        msgtype::MSG_WRITE_DONE => file_write_done(id, data),
+                        msgtype::MSG_READ => file_read_data(id, data),
+                        _ => file_read_done(id, data),
                     };
                     if error != 0 {
                         break 'bad;
@@ -3118,272 +3136,294 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
             return;
         }
 
-        log_debug!("client {:p} invalid message type {}", c, (*imsg).hdr.type_);
+        log_debug!("client {:p} invalid message type {}", c, msg.hdr.type_);
         client_kill_peer(&*c);
     }
 }
 
 /// Callback when command is not allowed.
-pub unsafe fn server_client_read_only(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    unsafe {
-        cmdq_error!(item, "client is read-only");
-        cmd_retval::CMD_RETURN_ERROR
-    }
+fn server_client_read_only(item: CmdqItemId) -> cmd_retval {
+    cmdq_error_id!(item, "client is read-only");
+    cmd_retval::CMD_RETURN_ERROR
 }
 
 /// Callback for default command.
-unsafe fn server_client_default_command(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let c = cmdq_get_client(item);
-        let cmdlist =
-            options_get_command(GLOBAL_OPTIONS, "default-client-command") as *mut cmd_list;
+fn server_client_default_command(item: CmdqItemId) -> cmd_retval {
+    let Some(c) = cmdq_get_client_id(item) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(cmdlist) = options_read(&[OptionsOwner::Server], |sets| {
+        sets.first()
+            .and_then(|oo| oo.command("default-client-command"))
+            .cloned()
+    })
+    .flatten() else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        let new_item = if (*c).flags.intersects(client_flag::READONLY)
-            && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
-        {
-            cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr()
-        } else {
-            cmdq_get_command(cmdlist, null_mut())
-        };
-        cmdq_insert_after(item, new_item);
-        cmd_retval::CMD_RETURN_NORMAL
-    }
+    let read_only = client_fields::with_client(c, |c| c.flags.intersects(client_flag::READONLY))
+        .unwrap_or(false);
+    let new_item = if read_only && !cmdlist.all_have(cmd_flag::CMD_READONLY) {
+        cmdq_new_callback("server_client_read_only", server_client_read_only)
+    } else {
+        cmdq_new_commands(&cmdlist, None)
+    };
+    cmdq_insert_after_id(item, new_item);
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Callback when command is done.
-pub unsafe fn server_client_command_done(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let c = cmdq_get_client(item);
+fn server_client_command_done(item: CmdqItemId) -> cmd_retval {
+    let Some(id) = cmdq_get_client_id(item) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(flags) = client_fields::with_client(id, |c| c.flags) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        if !(*c).flags.intersects(client_flag::ATTACHED) {
-            (*c).flags |= client_flag::EXIT;
-        } else if !(*c).flags.intersects(client_flag::EXIT) {
-            if (*c).flags.intersects(client_flag::CONTROL) {
+    if !flags.intersects(client_flag::ATTACHED) {
+        with_state(|st| {
+            st.clients
+                .with_mut_any(id, |c| c.flags |= client_flag::EXIT)
+        });
+    } else if !flags.intersects(client_flag::EXIT) {
+        let c = client_ptr_any(id);
+        // SAFETY: `c` is the pointer of a client in the table.
+        unsafe {
+            if flags.intersects(client_flag::CONTROL) {
                 control_ready(c);
             }
             tty_send_requests(&raw mut (*c).tty);
         }
-        cmd_retval::CMD_RETURN_NORMAL
     }
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Handle command message. Returns 0, or -1 if the message is not valid.
-pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) -> i32 {
-    unsafe {
-        let mut data: msg_command = zeroed();
-        let buf;
-        let len: usize;
-        // Not set until the argument vector is unpacked, since cmd_unpack_argv frees it on failure.
-        let mut argc = 0;
-        let mut argv: *mut *mut u8 = null_mut();
-        let cause: *mut u8;
-        let new_item;
-
-        'error: {
-            if (*c).flags.intersects(client_flag::EXIT) {
-                return 0;
-            }
-
-            if ((*imsg).hdr.len as usize) - IMSG_HEADER_SIZE < size_of::<msg_command>() {
-                return -1;
-            }
-            memcpy__(&raw mut data, (*imsg).data.cast());
-
-            buf = (*imsg).data.cast::<u8>().add(size_of::<msg_command>());
-            len = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE - size_of::<msg_command>();
-            if len > 0 && *buf.add(len - 1) != b'\0' {
-                return -1;
-            }
-
-            if cmd_unpack_argv(buf, len, data.argc, &raw mut argv) != 0 {
-                cause = xstrdup(c!("command too long")).as_ptr();
-                break 'error;
-            }
-            argc = data.argc;
-
-            if argc == 0 {
-                new_item = cmdq_get_callback!(server_client_default_command, null_mut()).as_ptr();
-            } else {
-                let mut values = args_from_vector(argc, argv);
-                let cmdlist = match cmd_parse_from_arguments(values.as_mut_ptr(), argc as u32, None)
-                {
-                    Ok(cmdlist) => cmdlist,
-                    Err(err) => {
-                        cause = err;
-                        break 'error;
-                    }
-                };
-                drop(values);
-                cmd_free_argv(argc, argv);
-
-                if (*c).flags.intersects(client_flag::READONLY)
-                    && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
-                {
-                    new_item = cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr();
-                } else {
-                    new_item = cmdq_get_command(cmdlist, null_mut());
-                }
-                cmd_list_free(cmdlist);
-            }
-            cmdq_append(c, new_item);
-            cmdq_append(
-                c,
-                cmdq_get_callback!(server_client_command_done, null_mut()).as_ptr(),
-            );
-
-            return 0;
-        }
-        // error:
-        cmd_free_argv(argc, argv);
-
-        cmdq_append(c, cmdq_get_error(cause).as_ptr());
-        free_(cause);
-
-        (*c).flags |= client_flag::EXIT;
-        0
+fn server_client_dispatch_command(id: ClientId, msg: &Imsg) -> i32 {
+    if client_fields::with_client(id, |c| c.flags.intersects(client_flag::EXIT)).unwrap_or(true) {
+        return 0;
     }
+
+    // The data is the number of arguments and then the arguments as C strings.
+    let Some((head, args)) = msg.data.split_first_chunk::<{ size_of::<msg_command>() }>() else {
+        return -1;
+    };
+    let argc = i32::from_ne_bytes(*head);
+    if args.last().is_some_and(|&last| last != b'\0') {
+        return -1;
+    }
+
+    let parsed = argv_unpack(&mut args.to_vec(), argc)
+        .map_err(|_| b"command too long".to_vec())
+        .and_then(|argv| {
+            if argv.is_empty() {
+                return Ok(cmdq_new_callback(
+                    "server_client_default_command",
+                    server_client_default_command,
+                ));
+            }
+            let values: Vec<args_value> = argv.iter().map(|arg| args_value::string(arg)).collect();
+            let cmdlist = cmd_parse_arguments(&values, None)?;
+            let read_only =
+                client_fields::with_client(id, |c| c.flags.intersects(client_flag::READONLY))
+                    .unwrap_or(false);
+            Ok(if read_only && !cmdlist.all_have(cmd_flag::CMD_READONLY) {
+                cmdq_new_callback("server_client_read_only", server_client_read_only)
+            } else {
+                cmdq_new_commands(&cmdlist, None)
+            })
+        });
+
+    match parsed {
+        Ok(new_item) => {
+            cmdq_append_id(Some(id), new_item);
+            cmdq_append_id(
+                Some(id),
+                cmdq_new_callback("server_client_command_done", server_client_command_done),
+            );
+        }
+        Err(cause) => {
+            let error = cmdq_new_callback("cmdq_error_callback", move |item| {
+                cmdq_error_bytes_id(item, &cause);
+                cmd_retval::CMD_RETURN_NORMAL
+            });
+            cmdq_append_id(Some(id), error);
+            with_state(|st| {
+                st.clients
+                    .with_mut_any(id, |c| c.flags |= client_flag::EXIT)
+            });
+        }
+    }
+    0
+}
+
+/// A message of the identification of a client, checked: the numbers and the strings that it
+/// carries. A string is the bytes before the first NUL.
+enum Identify<'a> {
+    Features(i32),
+    Flags(u64),
+    Term(&'a [u8]),
+    Terminfo(&'a [u8]),
+    TtyName(&'a [u8]),
+    Cwd(&'a [u8]),
+    Environ(&'a [u8]),
+    Stdin,
+    Stdout,
+    ClientPid(i32),
+    Done,
+    /// A type that is not an identify message: it is ignored.
+    Other,
+}
+
+/// Check an identify message and read what it carries. None if the message is not valid.
+fn identify_parse(type_: u32, data: &[u8]) -> Option<Identify<'_>> {
+    // The data of a string ends with a NUL: it is not empty, and its last byte is the NUL.
+    let string = || {
+        data.last()
+            .is_some_and(|&last| last == b'\0')
+            .then(|| until_nul(data))
+    };
+    let number = |size: usize| (data.len() == size).then_some(data);
+    let none = || data.is_empty().then_some(());
+
+    Some(match msgtype::try_from(type_) {
+        Ok(msgtype::MSG_IDENTIFY_FEATURES) => Identify::Features(i32::from_ne_bytes(
+            number(size_of::<i32>())?.try_into().ok()?,
+        )),
+        // The flags are a number of 32 bits that C widens with its sign.
+        Ok(msgtype::MSG_IDENTIFY_FLAGS) => {
+            Identify::Flags(i32::from_ne_bytes(number(size_of::<i32>())?.try_into().ok()?) as u64)
+        }
+        Ok(msgtype::MSG_IDENTIFY_LONGFLAGS) => Identify::Flags(u64::from_ne_bytes(
+            number(size_of::<u64>())?.try_into().ok()?,
+        )),
+        Ok(msgtype::MSG_IDENTIFY_TERM) => Identify::Term(string()?),
+        Ok(msgtype::MSG_IDENTIFY_TERMINFO) => Identify::Terminfo(string()?),
+        Ok(msgtype::MSG_IDENTIFY_TTYNAME) => Identify::TtyName(string()?),
+        Ok(msgtype::MSG_IDENTIFY_CWD) => Identify::Cwd(string()?),
+        Ok(msgtype::MSG_IDENTIFY_STDIN) => {
+            none()?;
+            Identify::Stdin
+        }
+        Ok(msgtype::MSG_IDENTIFY_STDOUT) => {
+            none()?;
+            Identify::Stdout
+        }
+        Ok(msgtype::MSG_IDENTIFY_ENVIRON) => Identify::Environ(string()?),
+        Ok(msgtype::MSG_IDENTIFY_CLIENTPID) => Identify::ClientPid(i32::from_ne_bytes(
+            number(size_of::<i32>())?.try_into().ok()?,
+        )),
+        Ok(msgtype::MSG_IDENTIFY_DONE) => Identify::Done,
+        _ => Identify::Other,
+    })
 }
 
 /// Handle identify message. Returns 0, or -1 if the message is not valid.
-pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -> i32 {
-    unsafe {
-        let mut feat: i32 = 0;
-        let mut flags: i32 = 0;
-        let mut longflags: u64 = 0;
+fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
+    match client_fields::with_client(id, |c| c.flags.intersects(client_flag::IDENTIFIED)) {
+        Some(false) => {}
+        _ => return -1,
+    }
 
-        if (*c).flags.intersects(client_flag::IDENTIFIED) {
-            return -1;
-        }
+    let Some(identify) = identify_parse(msg.hdr.type_, &msg.data) else {
+        return -1;
+    };
 
-        let data = (*imsg).data;
-        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-        // The data of a string is not null when it is not empty, and ends with a NUL.
-        let bad_string = datalen == 0 || *data.cast::<u8>().add(datalen - 1) != b'\0';
-        // The string of a good message: the bytes before the first NUL, as xstrdup copies them.
-        let text: &[u8] = if bad_string {
-            &[]
-        } else {
-            until_nul(std::slice::from_raw_parts(data.cast::<u8>(), datalen))
-        };
+    // The string of the directory is checked outside the scope of the client.
+    let cwd = match identify {
+        Identify::Cwd(text) => Some(identify_cwd(text)),
+        _ => None,
+    };
+    let fd = match identify {
+        Identify::Stdin | Identify::Stdout => Some(
+            msg.fd
+                .take()
+                .map_or(-1, std::os::fd::IntoRawFd::into_raw_fd),
+        ),
+        _ => None,
+    };
 
-        match msgtype::try_from((*imsg).hdr.type_) {
-            Ok(msgtype::MSG_IDENTIFY_FEATURES) => {
-                if datalen != size_of::<i32>() {
-                    return -1;
-                }
-                memcpy__(&raw mut feat, data.cast());
-                (*c).term_features |= feat;
-                // log_debug("client %p IDENTIFY_FEATURES %s", c, tty_get_features(feat));
-            }
-            Ok(msgtype::MSG_IDENTIFY_FLAGS) => {
-                if datalen != size_of::<i32>() {
-                    return -1;
-                }
-                memcpy__(&raw mut flags, data.cast());
-                (*c).flags |= client_flag::from_bits_truncate(flags as u64);
-                // log_debug("client %p IDENTIFY_FLAGS %#x", c, flags);
-            }
-            Ok(msgtype::MSG_IDENTIFY_LONGFLAGS) => {
-                if datalen != size_of::<u64>() {
-                    return -1;
-                }
-                memcpy__(&raw mut longflags, data.cast());
-                (*c).flags |= client_flag::from_bits_truncate(longflags);
-                // log_debug("client %p IDENTIFY_LONGFLAGS %#llx", c, (unsigned long long)longflags);
-            }
-            Ok(msgtype::MSG_IDENTIFY_TERM) => {
-                if bad_string {
-                    return -1;
-                }
-                (*c).term_name = Some(text.into());
-                // log_debug("client %p IDENTIFY_TERM %s", c, data);
-            }
-            Ok(msgtype::MSG_IDENTIFY_TERMINFO) => {
-                if bad_string {
-                    return -1;
-                }
-                let mut caps = (*c).term_caps.take().map_or_else(Vec::new, Vec::from);
+    with_state(|st| {
+        st.clients.with_mut_any(id, |c| match identify {
+            Identify::Features(features) => c.term_features |= features,
+            Identify::Flags(bits) => c.flags |= client_flag::from_bits_truncate(bits),
+            Identify::Term(text) => c.term_name = Some(text.into()),
+            Identify::Terminfo(text) => {
+                let mut caps = c.term_caps.take().map_or_else(Vec::new, Vec::from);
                 caps.push(text.into());
-                (*c).term_caps = Some(caps.into_boxed_slice());
-                // log_debug("client %p IDENTIFY_TERMINFO %s", c, data);
+                c.term_caps = Some(caps.into_boxed_slice());
             }
-            Ok(msgtype::MSG_IDENTIFY_TTYNAME) => {
-                if bad_string {
-                    return -1;
-                }
-                (*c).ttyname = Some(text.into());
-                // log_debug("client %p IDENTIFY_TTYNAME %s", c, data);
+            Identify::TtyName(text) => c.ttyname = Some(text.into()),
+            Identify::Cwd(_) => c.cwd = cwd.map(Into::into),
+            Identify::Stdin => c.fd = fd.unwrap_or(-1),
+            Identify::Stdout => c.out_fd = fd.unwrap_or(-1),
+            Identify::Environ(text) => {
+                // SAFETY: the environment of a client is made with the client and freed with it.
+                unsafe { (*c.environ).put(text, environ_flags::empty()) };
             }
-            Ok(msgtype::MSG_IDENTIFY_CWD) => {
-                if bad_string {
-                    return -1;
-                }
-                (*c).cwd = Some(if libc::access(data.cast(), libc::X_OK) == 0 {
-                    text.into()
-                } else if let Some(home) = find_home() {
-                    home.to_bytes().into()
-                } else {
-                    Box::from(*b"/")
-                });
-                // log_debug("client %p IDENTIFY_CWD %s", c, data);
+            Identify::ClientPid(pid) => {
+                c.pid = pid;
+                log_debug!(
+                    "client {:p} IDENTIFY_CLIENTPID {}",
+                    std::ptr::from_ref(c),
+                    c.pid
+                );
             }
-            Ok(msgtype::MSG_IDENTIFY_STDIN) => {
-                if datalen != 0 {
-                    return -1;
-                }
-                (*c).fd = imsg_get_fd(imsg);
-                // log_debug("client %p IDENTIFY_STDIN %d", c, (*c).fd);
-            }
-            Ok(msgtype::MSG_IDENTIFY_STDOUT) => {
-                if datalen != 0 {
-                    return -1;
-                }
-                (*c).out_fd = imsg_get_fd(imsg);
-                // log_debug("client %p IDENTIFY_STDOUT %d", c, (*c).out_fd);
-            }
-            Ok(msgtype::MSG_IDENTIFY_ENVIRON) => {
-                if bad_string {
-                    return -1;
-                }
-                if !libc::strchr(data.cast(), b'=' as i32).is_null() {
-                    environ_put((*c).environ, data.cast(), environ_flags::empty());
-                }
-                // log_debug("client %p IDENTIFY_ENVIRON %s", c, data);
-            }
-            Ok(msgtype::MSG_IDENTIFY_CLIENTPID) => {
-                if datalen != size_of::<i32>() {
-                    return -1;
-                }
-                memcpy__(&raw mut (*c).pid, data.cast());
-                log_debug!("client {:p} IDENTIFY_CLIENTPID {}", c, (*c).pid);
-            }
-            _ => (),
-        }
+            Identify::Done | Identify::Other => {}
+        })
+    });
 
-        if (*imsg).hdr.type_ != msgtype::MSG_IDENTIFY_DONE as u32 {
-            return 0;
-        }
-        (*c).flags |= client_flag::IDENTIFIED;
+    if matches!(identify, Identify::Done) {
+        server_client_identify_done(id);
+    }
+    0
+}
 
-        if (*c).term_name.as_deref().is_none_or(<[u8]>::is_empty) {
-            (*c).term_name = Some(Box::from(*b"unknown"));
-        }
+/// The directory that a client gives: it, if it can be entered, else the home directory, else the
+/// root.
+fn identify_cwd(text: &[u8]) -> Vec<u8> {
+    // SAFETY: `path` is a C string for the call.
+    let enter = CString::new(text)
+        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0);
+    if enter {
+        text.to_vec()
+    } else if let Some(home) = find_home() {
+        home.to_bytes().to_vec()
+    } else {
+        b"/".to_vec()
+    }
+}
 
-        // Other code compares the name of the terminal, so it is never null (C 3.8 allows null).
-        let ttyname = (*c).ttyname.get_or_insert_default();
-        let name = if ttyname.is_empty() {
-            format_nul!("client-{}", (*c).pid)
-        } else {
-            xstrdup_bytes(ttyname).as_ptr()
-        };
-        (*c).name = name;
-        // log_debug("client %p name is %s", c, (*c).name);
+/// The end of the identification: the client gets its name and its terminal, and the first client
+/// loads the configuration.
+fn server_client_identify_done(id: ClientId) {
+    let name_set = with_state(|st| {
+        st.clients.with_mut_any(id, |c| {
+            c.flags |= client_flag::IDENTIFIED;
 
-        // #[cfg(feature = "cygwin")] // I don't think rust even works on cygwin
-        // {
-        //     (*c).fd = open((*c).ttyname, O_RDWR | O_NOCTTY);
-        // }
+            if c.term_name.as_deref().is_none_or(<[u8]>::is_empty) {
+                c.term_name = Some(Box::from(*b"unknown"));
+            }
 
+            // Other code compares the name of the terminal, so it is never null (C 3.8 allows
+            // null).
+            let ttyname = c.ttyname.get_or_insert_default();
+            c.name = if ttyname.is_empty() {
+                format_nul!("client-{}", c.pid)
+            } else {
+                xstrdup_bytes(ttyname).as_ptr()
+            };
+        })
+    });
+    if name_set.is_none() {
+        return;
+    }
+
+    let c = client_ptr_any(id);
+    // SAFETY: `c` is the pointer of a client in the table. These functions are old code that holds
+    // the pointer.
+    unsafe {
         if (*c).flags.intersects(client_flag::CONTROL) {
             control_start(c);
         } else if (*c).fd != -1 {
@@ -3399,35 +3439,35 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
             }
             (*c).out_fd = -1;
         }
-        if (*c)
-            .flags
-            .intersects(client_flag::CONTROL | client_flag::TERMINAL)
-        {
-            events_fire_client("client-created", client_id_of(c));
-        }
+    }
+    let flags = client_fields::with_client(id, |c| c.flags).unwrap_or_else(client_flag::empty);
+    if flags.intersects(client_flag::CONTROL | client_flag::TERMINAL) {
+        events_fire_client("client-created", id);
+    }
 
-        // If pasting has taken too long, turn it off. (As in C 3.8 this runs only when the client
-        // is identified, when it cannot be pasting yet.)
-        if (*c)
-            .flags
-            .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
-            && current_time() - (*c).paste_time > CLIENT_PASTE_TIME_LIMIT
-        {
-            log_debug!("{}: paste time limit exceeded", _s((*c).name));
-            (*c).flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
-        }
+    // If pasting has taken too long, turn it off. (As in C 3.8 this runs only when the client
+    // is identified, when it cannot be pasting yet.)
+    with_state(|st| {
+        st.clients.with_mut_any(id, |c| {
+            if c.flags
+                .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
+                && current_time() - c.paste_time > CLIENT_PASTE_TIME_LIMIT
+            {
+                // SAFETY: the name is a C string that the client has from the lines above.
+                log_debug!("{}: paste time limit exceeded", unsafe { _s(c.name) });
+                c.flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
+            }
+        })
+    });
 
-        // If this is the first client, load configuration files. Any later
-        // clients are allowed to continue with their command even if the
-        // config has not been loaded - they might have been run from inside it
-        if !(*c).flags.intersects(client_flag::EXIT)
-            && !CFG_FINISHED.load(atomic::Ordering::Acquire)
-            && NonNull::new(c) == with_state(|s| s.clients.first_live())
-        {
-            start_cfg();
-        }
-
-        0
+    // If this is the first client, load configuration files. Any later
+    // clients are allowed to continue with their command even if the
+    // config has not been loaded - they might have been run from inside it
+    if !client_fields::with_client(id, |c| c.flags.intersects(client_flag::EXIT)).unwrap_or(true)
+        && !CFG_FINISHED.load(atomic::Ordering::Acquire)
+        && with_state(|s| s.clients.next_live(None)).map(|(first, _)| first) == Some(id)
+    {
+        start_cfg();
     }
 }
 
@@ -3812,6 +3852,7 @@ unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compat::imsg::{IMSG_HEADER_SIZE, ImsgHdr};
 
     /// The ranges of the line `py`, from `px` for `nx` cells, outside of an overlay at 10,5 of
     /// 20x3 cells, as (start, length) pairs.
@@ -3906,18 +3947,24 @@ mod tests {
         assert!(!server_client_ranges_is_empty(&r));
     }
 
+    /// A message with `data`.
+    fn message(type_: u32, data: &[u8]) -> Imsg {
+        Imsg {
+            hdr: ImsgHdr {
+                type_,
+                len: (IMSG_HEADER_SIZE + data.len()) as u32,
+                peerid: 0,
+                pid: 0,
+            },
+            fd: None,
+            data: data.to_vec(),
+        }
+    }
+
     /// Make an imsg header of `type_` with no data, and dispatch it to a blank client.
     fn dispatch_no_data(type_: u32) {
-        // SAFETY: an all-zero client is a valid blank client (no flags, no session) and the
-        // messages used here are ignored or rejected before they use anything else of it.
-        unsafe {
-            let mut c: client = zeroed();
-            let mut m: imsg = zeroed();
-            m.hdr.type_ = type_;
-            m.hdr.len = IMSG_HEADER_SIZE as u32;
-            m.fd = -1;
-            server_client_dispatch(&raw mut m, (&raw mut c).cast());
-        }
+        let c = blank_client();
+        server_client_dispatch(c.key, Some(&mut message(type_, &[])));
     }
 
     #[test]
@@ -3926,13 +3973,45 @@ mod tests {
         dispatch_no_data(0xffff_ffff);
     }
 
-    /// A blank client without a terminal, as before its identify messages.
-    fn blank_client() -> Box<client> {
+    /// A blank client without a terminal, as before its identify messages. It is in the table of
+    /// clients while it lives. It has the EXIT flag, so that the first identified client does not
+    /// load the configuration.
+    struct Blank {
+        key: ClientId,
+        c: Box<client>,
+    }
+
+    impl std::ops::Deref for Blank {
+        type Target = client;
+        fn deref(&self) -> &client {
+            &self.c
+        }
+    }
+
+    impl std::ops::DerefMut for Blank {
+        fn deref_mut(&mut self) -> &mut client {
+            &mut self.c
+        }
+    }
+
+    impl Drop for Blank {
+        fn drop(&mut self) {
+            with_state(|st| st.clients.remove_raw(self.key));
+        }
+    }
+
+    fn blank_client() -> Blank {
+        static NEXT: AtomicU64 = AtomicU64::new(1000);
         // SAFETY: an all-zero client is a valid blank client.
         let mut c: Box<client> = unsafe { Box::new(zeroed()) };
+        let key = ClientId(NEXT.fetch_add(1, atomic::Ordering::Relaxed));
+        c.id = key.0;
         c.fd = -1;
         c.out_fd = -1;
-        c
+        c.flags = client_flag::EXIT;
+        // SAFETY: the pointer is of a live box, and the entry goes before the box is dropped.
+        with_state(|st| unsafe { st.clients.insert_raw(key, NonNull::from(&mut *c)) });
+        Blank { key, c }
     }
 
     #[test]
@@ -3949,42 +4028,32 @@ mod tests {
     }
 
     /// Dispatch an identify message of `type_` with `data` to `c`: the return value.
-    fn identify(c: &mut client, type_: msgtype, data: &[u8]) -> i32 {
-        // SAFETY: the imsg only points to data, which lives until the call returns.
-        unsafe {
-            let mut m: imsg = zeroed();
-            m.hdr.type_ = type_ as u32;
-            m.hdr.len = (IMSG_HEADER_SIZE + data.len()) as u32;
-            m.fd = -1;
-            if !data.is_empty() {
-                m.data = data.as_ptr().cast_mut().cast();
-            }
-            server_client_dispatch_identify(c, &raw mut m)
-        }
+    fn identify(c: &Blank, type_: msgtype, data: &[u8]) -> i32 {
+        server_client_dispatch_identify(c.key, &mut message(type_ as u32, data))
     }
 
     #[test]
     fn identify_rejects_bad_strings_and_sizes() {
-        let mut c = blank_client();
+        let c = blank_client();
         // No NUL at the end, and no data at all (the data pointer is null).
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b""), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b""), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_ENVIRON, b"A=b"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERMINFO, b""), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_TERM, b"xterm"), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_TTYNAME, b""), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_CWD, b""), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_ENVIRON, b"A=b"), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_TERMINFO, b""), -1);
         // A wrong size for a number, or data where there must be none.
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_FLAGS, b"\0"), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_FLAGS, b"\0"), -1);
         assert_eq!(
-            identify(&mut c, msgtype::MSG_IDENTIFY_FEATURES, b"\0\0"),
+            identify(&c,msgtype::MSG_IDENTIFY_FEATURES, b"\0\0"),
             -1
         );
         assert_eq!(
-            identify(&mut c, msgtype::MSG_IDENTIFY_LONGFLAGS, b"\0\0\0\0"),
+            identify(&c,msgtype::MSG_IDENTIFY_LONGFLAGS, b"\0\0\0\0"),
             -1
         );
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CLIENTPID, b"\0"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDIN, b"\0"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDOUT, b"\0"), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_CLIENTPID, b"\0"), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_STDIN, b"\0"), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_STDOUT, b"\0"), -1);
         // None of them identified the client.
         assert!(!c.flags.intersects(client_flag::IDENTIFIED));
     }
@@ -3994,31 +4063,31 @@ mod tests {
         // SAFETY: the name strings are set by the dispatch and are NUL-terminated.
         unsafe {
             // No TERM message, then an empty one: both are "unknown".
-            let mut c = blank_client();
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+            let c = blank_client();
+            assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_DONE, b""), 0);
             assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
             // The name of the client comes from the process ID with no terminal name.
             assert_eq!(cstr_to_str(c.name), "client-0");
             free_identified(&c);
 
-            let mut c = blank_client();
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
+            let c = blank_client();
+            assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
             assert_eq!(
-                identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"),
+                identify(&c,msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"),
                 0
             );
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+            assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_DONE, b""), 0);
             assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
             assert_eq!(cstr_to_str(c.name), "/dev/x");
             free_identified(&c);
 
-            let mut c = blank_client();
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+            let c = blank_client();
+            assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
+            assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_DONE, b""), 0);
             assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
             // A message after the end of the identification is out of order.
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
+            assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
+            assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_DONE, b""), -1);
             assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
             free_identified(&c);
         }
@@ -4045,13 +4114,13 @@ mod tests {
 
     #[test]
     fn identify_terminfo_keeps_each_capability_in_order() {
-        let mut c = blank_client();
+        let c = blank_client();
         assert!(caps_of(&c).is_empty());
         for cap in [&b"am\0"[..], b"cup=\x1b[%i%p1%d;%p2%dH\0", b"x\0y\0", b"\0"] {
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERMINFO, cap), 0);
+            assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_TERMINFO, cap), 0);
         }
         // An empty string is kept, a message that does not end with a NUL is not.
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERMINFO, b"ab"), -1);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_TERMINFO, b"ab"), -1);
         assert_eq!(
             caps_of(&c),
             [
@@ -4071,10 +4140,10 @@ mod tests {
 
     #[test]
     fn the_directory_of_a_client_with_no_session_is_its_cwd_or_the_home() {
-        let mut c = blank_client();
+        let c = blank_client();
         let home = find_home().map_or(b"/".to_vec(), |home| home.to_bytes().to_vec());
         assert_eq!(get_cwd(&c), home);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b"/tmp\0"), 0);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_CWD, b"/tmp\0"), 0);
         assert_eq!(get_cwd(&c), b"/tmp");
         // SAFETY: the strings are null or were allocated by the dispatch.
         unsafe { free_identified(&c) };
@@ -4082,15 +4151,15 @@ mod tests {
 
     #[test]
     fn identify_cwd_is_the_directory_or_the_home() {
-        let mut c = blank_client();
+        let c = blank_client();
         assert_eq!(cwd_of(&c), None);
         // A directory that can be entered is kept.
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b"/\0"), 0);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_CWD, b"/\0"), 0);
         assert_eq!(cwd_of(&c), Some(b"/".to_vec()));
         // One that cannot is the home directory, or the root without one.
         let want = find_home().map_or(b"/".to_vec(), |home| home.to_bytes().to_vec());
         assert_eq!(
-            identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b"/no/such/directory\0"),
+            identify(&c,msgtype::MSG_IDENTIFY_CWD, b"/no/such/directory\0"),
             0
         );
         assert_eq!(cwd_of(&c), Some(want));
@@ -4100,21 +4169,21 @@ mod tests {
 
     #[test]
     fn identify_strings_stop_at_the_first_nul() {
-        let mut c = blank_client();
+        let c = blank_client();
         assert_eq!(
-            identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xt\0erm\0"),
+            identify(&c,msgtype::MSG_IDENTIFY_TERM, b"xt\0erm\0"),
             0
         );
         assert_eq!(term_name_of(&c), Some(b"xt".to_vec()));
         // A new message replaces the string.
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), 0);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), 0);
         assert_eq!(term_name_of(&c), Some(b"vt100".to_vec()));
         assert_eq!(
-            identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/a\0b\0"),
+            identify(&c,msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/a\0b\0"),
             0
         );
         assert_eq!(ttyname_of(&c), Some(b"/dev/a".to_vec()));
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b"/\0x\0"), 0);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_CWD, b"/\0x\0"), 0);
         assert_eq!(cwd_of(&c), Some(b"/".to_vec()));
         // SAFETY: the strings are null or were allocated by the dispatch.
         unsafe { free_identified(&c) };
@@ -4122,9 +4191,9 @@ mod tests {
 
     #[test]
     fn identify_done_makes_an_empty_tty_name_when_none_came() {
-        let mut c = blank_client();
+        let c = blank_client();
         assert_eq!(ttyname_of(&c), None);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+        assert_eq!(identify(&c,msgtype::MSG_IDENTIFY_DONE, b""), 0);
         assert_eq!(ttyname_of(&c), Some(Vec::new()));
         // SAFETY: the strings are null or were allocated by the dispatch.
         unsafe { free_identified(&c) };
