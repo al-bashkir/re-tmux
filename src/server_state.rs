@@ -26,7 +26,7 @@ use crate::job_::job;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
-    client, client_flag, cmd_find_state, cmdq_item, cmdq_list, key_table, menu_data,
+    client, client_flag, cmd_find_state, cmdq_item, cmdq_list, input_request, key_table, menu_data,
     mode_tree_data, popup_data, prompt, session, session_group, tmuxpeer, tmuxproc, window,
     window_mode_entry, window_pane, winlink,
 };
@@ -112,6 +112,12 @@ pub struct PopupId(pub u64);
 /// shown to a user). A peer that is gone has no entry, so its ID finds nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerId(pub u64);
+
+/// Internal ID of an input request (a query of a pane to the terminal of a client, or a reply that
+/// waits for such a query), from a counter that never repeats (never shown to a user). A request
+/// that is gone has no entry, so its ID finds nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestId(pub u64);
 
 /// An ID that fits in the bits of a pointer, for the argument of a libevent callback (see
 /// `id_bits`).
@@ -908,6 +914,12 @@ pub struct ServerState {
     pub terms: Table<TermId, crate::tty_term>,
     /// The ID of the next terminal description. It is 64-bit, so it does not wrap in practice.
     pub next_term: Cell<u64>,
+    /// The input requests (see `input.rs`). The parser that holds a request lists its ID, and so
+    /// does the client that is asked, each in the order the requests were made. A request stays in
+    /// the table until `input_free_request` removes it.
+    pub requests: Table<RequestId, input_request>,
+    /// The ID of the next input request. It is 64-bit, so it does not wrap in practice.
+    pub next_request: Cell<u64>,
 }
 
 impl ServerState {
@@ -962,6 +974,8 @@ impl ServerState {
             images: RefCell::new(ImageStore::new()),
             terms: Table::new(),
             next_term: Cell::new(0),
+            requests: Table::new(),
+            next_request: Cell::new(0),
         }
     }
 
@@ -1240,6 +1254,15 @@ pub fn take_next_popup_id() -> PopupId {
         let id = st.next_popup.get();
         st.next_popup.set(id + 1);
         PopupId(id)
+    })
+}
+
+/// Take the ID of a new input request. Each call gives the next ID, and an ID is never used twice.
+pub fn take_next_request_id() -> RequestId {
+    with_state(|st| {
+        let id = st.next_request.get();
+        st.next_request.set(id + 1);
+        RequestId(id)
     })
 }
 

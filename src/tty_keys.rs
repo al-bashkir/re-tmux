@@ -1960,7 +1960,7 @@ unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
                 .flags
                 .intersects(tty_flags::TTY_OSC52QUERY | tty_flags::TTY_WINSIZEQUERY)
             || !(*tty).flags.contains(TTY_ALL_REQUEST_FLAGS)
-            || !tailq_empty(&raw mut (*c).input_requests)
+            || input_client_has_requests(client_id_of(c))
         {
             log_debug!("{}: increasing delay (active query)", _s((*c).name));
             delay = delay.max(500);

@@ -200,7 +200,7 @@ use crate::{
     },
     cmd_parse::*,
     colour::*,
-    compat::{imsg::imsg, queue::*, *},
+    compat::{imsg::imsg, *},
     control::{control_write, *},
     control_notify::*,
     control_state::*,
@@ -355,10 +355,6 @@ const unsafe fn ptr_to_mut_ref<'a, T>(value: *mut T) -> Option<&'a mut T> {
         }
     }
 }
-
-// discriminant structs
-struct discr_centry;
-struct discr_entry;
 
 /// Minimum and maximum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
@@ -2837,8 +2833,6 @@ struct client {
     theme: client_theme,
     /// The terminal colour for each theme colour, 8 (default) if none.
     theme_colours: [i32; COLOUR_THEME_COUNT],
-
-    input_requests: tailq_head<input_request>,
 
     flags: client_flag,
 

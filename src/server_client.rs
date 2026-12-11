@@ -220,9 +220,6 @@ fn client_new(id: u64) -> Box<client> {
     c.flags |= client_flag::FOCUSED;
 
     c.click_wp = -1;
-
-    // SAFETY: the head is valid for writes. The list points into the box, which does not move.
-    unsafe { tailq_init(&raw mut c.input_requests) };
     c
 }
 

@@ -63,11 +63,13 @@ pub struct input_request_clipboard_data {
     pub clip: u8,
 }
 
-/// Request sent by a pane.
-#[repr(C)]
+/// Request sent by a pane. It is in the table of requests (see `ServerState.requests`), in the list
+/// of its parser and, if a client is asked, in the list of that client.
 pub struct input_request {
-    c: *mut client,
-    ictx: *mut input_ctx,
+    /// The client that is asked (none for a reply that waits).
+    c: Option<ClientId>,
+    /// What owns the parser that holds the request.
+    owner: InputOwner,
 
     type_: input_request_type,
     idx: i32,
@@ -75,23 +77,9 @@ pub struct input_request {
     /// The terminator of the query of the pane, used for the reply.
     end: input_end_type,
     /// A reply that waits for the requests before it (type `INPUT_REQUEST_QUEUE`).
-    data: *mut u8,
-
-    entry: tailq_entry<input_request>,
-    centry: tailq_entry<input_request>,
+    data: Option<Vec<u8>>,
 }
 const INPUT_REQUEST_TIMEOUT: u64 = 500;
-
-impl Entry<input_request, discr_entry> for input_request {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<input_request> {
-        unsafe { &raw mut (*this).entry }
-    }
-}
-impl Entry<input_request, discr_centry> for input_request {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<input_request> {
-        unsafe { &raw mut (*this).centry }
-    }
-}
 
 // Input parser cell.
 #[repr(C)]
@@ -193,8 +181,8 @@ pub struct input_ctx {
     owner: InputOwner,
     ground_timer: Timer,
 
-    requests: tailq_head<input_request>,
-    request_count: u32,
+    /// The requests of the parser, the oldest first.
+    requests: Vec<RequestId>,
     request_timer: Timer,
 
     /// All input received since we were last in the ground state. Sent to control clients on connection.
@@ -1116,8 +1104,7 @@ pub unsafe fn input_init(
             state: &INPUT_STATE_GROUND,
             owner,
             ground_timer: Timer::new(),
-            requests: zeroed(),
-            request_count: 0,
+            requests: Vec::new(),
             request_timer: Timer::new(),
             since_ground: Vec::new(),
         });
@@ -1134,8 +1121,6 @@ pub unsafe fn input_init(
             InputOwner::Copy(id) => ictx.ground_timer.set(input_ground_timer_copy, id_bits(id)),
         }
 
-        tailq_init(&raw mut ictx.requests);
-
         input_reset(&raw mut *ictx, 0);
         ictx
     }
@@ -1145,21 +1130,15 @@ pub unsafe fn input_init(
 /// stops.
 impl Drop for input_ctx {
     fn drop(&mut self) {
-        let ictx: *mut input_ctx = self;
-        // SAFETY: `ictx` is `self`, which is valid. The requests that the parser holds are in its
-        // list and in the list of their client, and the pane (if any) is alive: the owner drops
-        // the parser before it frees the pane.
-        unsafe {
-            for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
-                .map(NonNull::as_ptr)
-                .collect::<Vec<_>>()
-            {
-                input_free_request(ir);
-            }
-            // The timers delete their events when they are dropped with the parser.
-
-            screen_write_stop_sync((*ictx).wp);
+        // The requests of the parser go: out of the table and out of the list of their client.
+        for id in std::mem::take(&mut self.requests) {
+            input_remove_request(id);
         }
+        // The timers delete their events when they are dropped with the parser.
+
+        // SAFETY: `wp` is null or the pane of the parser, which is alive: the owner drops the
+        // parser before it frees the pane.
+        unsafe { screen_write_stop_sync(self.wp) };
     }
 }
 
@@ -1422,13 +1401,13 @@ macro_rules! input_reply {
 }
 
 /// Send reply.
-unsafe fn input_send_reply(ictx: *mut input_ctx, reply: *const u8) {
+unsafe fn input_send_reply(ictx: *mut input_ctx, reply: &[u8]) {
     unsafe {
         let bev = (*ictx).event;
 
         if !bev.is_null() {
-            log_debug!("input_send_reply: {}", _s(reply));
-            bufferevent_write(bev, reply.cast(), strlen(reply.cast()));
+            log_debug!("input_send_reply: {}", String::from_utf8_lossy(reply));
+            bufferevent_write(bev, reply.as_ptr().cast(), reply.len());
         }
     }
 }
@@ -1436,14 +1415,13 @@ unsafe fn input_send_reply(ictx: *mut input_ctx, reply: *const u8) {
 /// Reply to terminal query.
 unsafe fn input_reply_(ictx: *mut input_ctx, add: bool, args: std::fmt::Arguments) {
     unsafe {
-        let reply = crate::xmalloc::format_nul_(args);
+        let reply = args.to_string().into_bytes();
 
-        if add && !tailq_empty(&raw mut (*ictx).requests) {
-            let ir = input_make_request(ictx, input_request_type::INPUT_REQUEST_QUEUE);
-            (*ir).data = reply;
+        if add && !(*ictx).requests.is_empty() {
+            let id = input_make_request(ictx, input_request_type::INPUT_REQUEST_QUEUE);
+            with_state(|st| st.requests.with_mut(id, |ir| ir.data = Some(reply)));
         } else {
-            input_send_reply(ictx, reply);
-            free_(reply);
+            input_send_reply(ictx, &reply);
         }
     }
 }
@@ -3761,21 +3739,61 @@ unsafe fn input_request_timer_callback(ictx: *mut input_ctx) {
     unsafe {
         let t = get_timer();
 
-        for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            if (*ir).t >= t.saturating_sub(INPUT_REQUEST_TIMEOUT) {
+        for id in (*ictx).requests.clone() {
+            let Some(ir) = input_request_fields(id) else {
+                continue;
+            };
+            if ir.t >= t.saturating_sub(INPUT_REQUEST_TIMEOUT) {
                 continue;
             }
-            if (*ir).type_ == input_request_type::INPUT_REQUEST_QUEUE {
-                input_send_reply((*ir).ictx, (*ir).data);
+            if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
+                input_send_queued_reply(ictx, id);
             }
-            input_free_request(ir);
+            input_free_request(id);
         }
-        if (*ictx).request_count != 0 {
+        if !(*ictx).requests.is_empty() {
             input_start_request_timer(ictx);
         }
+    }
+}
+
+/// The fields of a request that a reader needs (a copy: the request is not borrowed).
+#[derive(Clone, Copy)]
+struct InputRequestFields {
+    type_: input_request_type,
+    idx: i32,
+    t: u64,
+    end: input_end_type,
+    owner: InputOwner,
+}
+
+fn input_request_fields(id: RequestId) -> Option<InputRequestFields> {
+    with_state(|st| {
+        st.requests.with(id, |ir| InputRequestFields {
+            type_: ir.type_,
+            idx: ir.idx,
+            t: ir.t,
+            end: ir.end,
+            owner: ir.owner,
+        })
+    })
+}
+
+/// Send the reply that the request `id` holds (type `INPUT_REQUEST_QUEUE`).
+unsafe fn input_send_queued_reply(ictx: *mut input_ctx, id: RequestId) {
+    let data = with_state(|st| st.requests.with_mut(id, |ir| ir.data.take())).flatten();
+    if let Some(data) = data {
+        // SAFETY: the caller gives a valid parser.
+        unsafe { input_send_reply(ictx, &data) };
+    }
+}
+
+/// The parser of an owner, if the owner has one (the owner holds it at the same address).
+fn input_of_owner(owner: InputOwner) -> Option<*mut input_ctx> {
+    match owner {
+        InputOwner::Pane(id) => input_of_pane(id),
+        InputOwner::Popup(id) => input_of_popup(id),
+        InputOwner::Copy(id) => window_copy_input_ptr(id),
     }
 }
 
@@ -3793,40 +3811,65 @@ unsafe fn input_start_request_timer(ictx: *mut input_ctx) {
 }
 
 /// Create a request.
-unsafe fn input_make_request(
-    ictx: *mut input_ctx,
-    type_: input_request_type,
-) -> *mut input_request {
+unsafe fn input_make_request(ictx: *mut input_ctx, type_: input_request_type) -> RequestId {
     unsafe {
-        let ir: *mut input_request = xcalloc_::<input_request>(1).as_ptr();
-        (*ir).type_ = type_;
-        (*ir).ictx = ictx;
-        (*ir).t = get_timer();
+        let id = take_next_request_id();
+        let ir = Box::new(input_request {
+            c: None,
+            owner: (*ictx).owner,
+            type_,
+            idx: 0,
+            t: get_timer(),
+            end: input_end_type::INPUT_END_ST,
+            data: None,
+        });
+        with_state(|st| st.requests.insert(id, ir, 0));
 
-        (*ictx).request_count += 1;
-        if (*ictx).request_count == 1 {
+        (*ictx).requests.push(id);
+        if (*ictx).requests.len() == 1 {
             input_start_request_timer(ictx);
         }
-        tailq_insert_tail::<_, discr_entry>(&raw mut (*ictx).requests, ir);
 
-        ir
+        id
     }
 }
 
-/// Free a request.
-unsafe fn input_free_request(ir: *mut input_request) {
-    unsafe {
-        let ictx = (*ir).ictx;
+/// Take a request out of the table and out of the list of its client (not out of the list of its
+/// parser).
+fn input_remove_request(id: RequestId) -> Option<Box<input_request>> {
+    with_state(|st| st.requests.remove(id))
+}
 
-        if !(*ir).c.is_null() {
-            tailq_remove::<_, discr_centry>(&raw mut (*(*ir).c).input_requests, ir);
+/// The requests that wait for a reply of a client, the oldest first (the IDs only grow, so their
+/// order is the order in which the requests were made).
+fn input_client_requests(cid: ClientId) -> Vec<RequestId> {
+    let mut list = Vec::new();
+    with_state(|st| {
+        let mut after = None;
+        while let Some((id, p)) = st.requests.next_live(after) {
+            // SAFETY: a request is valid while it is in the table, and nothing writes it here.
+            if unsafe { p.as_ref() }.c == Some(cid) {
+                list.push(id);
+            }
+            after = Some(id);
         }
+    });
+    list
+}
 
-        (*ictx).request_count -= 1;
-        tailq_remove::<_, discr_entry>(&raw mut (*ictx).requests, ir);
+/// True if a request waits for a reply of the client.
+pub fn input_client_has_requests(cid: ClientId) -> bool {
+    !input_client_requests(cid).is_empty()
+}
 
-        free_((*ir).data);
-        free_(ir);
+/// Free a request.
+fn input_free_request(id: RequestId) {
+    let Some(ir) = input_remove_request(id) else {
+        return;
+    };
+    if let Some(ictx) = input_of_owner(ir.owner) {
+        // SAFETY: the owner holds the parser and keeps it where it is.
+        unsafe { (*ictx).requests.retain(|r| *r != id) };
     }
 }
 
@@ -3862,11 +3905,15 @@ unsafe fn input_add_request(ictx: *mut input_ctx, type_: input_request_type, idx
             return -1;
         }
 
-        let ir = input_make_request(ictx, type_);
-        (*ir).c = c;
-        (*ir).idx = idx;
-        (*ir).end = (*ictx).input_end;
-        tailq_insert_tail::<_, discr_centry>(&raw mut (*c).input_requests, ir);
+        let id = input_make_request(ictx, type_);
+        let end = (*ictx).input_end;
+        with_state(|st| {
+            st.requests.with_mut(id, |ir| {
+                ir.c = Some(client_id_of(c));
+                ir.idx = idx;
+                ir.end = end;
+            })
+        });
 
         match type_ {
             input_request_type::INPUT_REQUEST_PALETTE => {
@@ -3885,18 +3932,25 @@ unsafe fn input_add_request(ictx: *mut input_ctx, type_: input_request_type, idx
 }
 
 /// Handle a palette reply.
-unsafe fn input_request_palette_reply(ir: *mut input_request, data: *mut c_void) {
+unsafe fn input_request_palette_reply(
+    ictx: *mut input_ctx,
+    ir: InputRequestFields,
+    data: *mut c_void,
+) {
     unsafe {
         let pd = data as *mut input_request_palette_data;
 
-        input_osc_colour_reply((*ir).ictx, false, 4, (*pd).idx, (*pd).c, (*ir).end);
+        input_osc_colour_reply(ictx, false, 4, (*pd).idx, (*pd).c, ir.end);
     }
 }
 
 /// Handle a clipboard reply.
-unsafe fn input_request_clipboard_reply(ir: *mut input_request, data: *mut c_void) {
+unsafe fn input_request_clipboard_reply(
+    ictx: *mut input_ctx,
+    ir: InputRequestFields,
+    data: *mut c_void,
+) {
     unsafe {
-        let ictx = (*ir).ictx;
         let cd = data as *mut input_request_clipboard_data;
 
         let state = options_get_number_(GLOBAL_OPTIONS, "get-clipboard");
@@ -3909,7 +3963,7 @@ unsafe fn input_request_clipboard_reply(ir: *mut input_request, data: *mut c_voi
             paste_add(null(), copy, (*cd).len);
         }
 
-        if (*ir).idx == input_end_type::INPUT_END_BEL as i32 {
+        if ir.idx == input_end_type::INPUT_END_BEL as i32 {
             input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x07"), (*cd).clip);
         } else {
             input_reply_clipboard(
@@ -3927,68 +3981,68 @@ unsafe fn input_request_clipboard_reply(ir: *mut input_request, data: *mut c_voi
 pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, data: *mut c_void) {
     unsafe {
         let pd = data as *mut input_request_palette_data;
-        let mut found: *mut input_request = null_mut();
+        let mut found: Option<(RequestId, InputRequestFields)> = None;
 
         // Requests of the client before the one that is answered are dropped.
-        for ir in tailq_foreach::<_, discr_centry>(&raw mut (*c).input_requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            if (*ir).type_ != type_ {
-                input_free_request(ir);
+        for id in input_client_requests(client_id_of(c)) {
+            let Some(ir) = input_request_fields(id) else {
+                continue;
+            };
+            if ir.type_ != type_ {
+                input_free_request(id);
                 continue;
             }
             if type_ == input_request_type::INPUT_REQUEST_PALETTE {
-                if (*pd).idx != (*ir).idx {
-                    input_free_request(ir);
+                if (*pd).idx != ir.idx {
+                    input_free_request(id);
                     continue;
                 }
-                found = ir;
+                found = Some((id, ir));
                 break;
             }
             if type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
-                found = ir;
+                found = Some((id, ir));
                 break;
             }
         }
-        if found.is_null() {
+        let Some((found, found_fields)) = found else {
             return;
-        }
+        };
+        // The parser that holds a request is alive: it frees its requests when it goes.
+        let Some(ictx) = input_of_owner(found_fields.owner) else {
+            return;
+        };
 
         // Send the queued replies before it, then its own reply and the queued
         // replies that follow it.
         let mut complete = false;
-        for ir in tailq_foreach::<_, discr_entry>(&raw mut (*(*found).ictx).requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            if complete && (*ir).type_ != input_request_type::INPUT_REQUEST_QUEUE {
+        for id in (*ictx).requests.clone() {
+            let Some(ir) = input_request_fields(id) else {
+                continue;
+            };
+            if complete && ir.type_ != input_request_type::INPUT_REQUEST_QUEUE {
                 break;
             }
-            if (*ir).type_ == input_request_type::INPUT_REQUEST_QUEUE {
-                input_send_reply((*ir).ictx, (*ir).data);
-            } else if ir == found {
-                if (*ir).type_ == input_request_type::INPUT_REQUEST_PALETTE {
-                    input_request_palette_reply(ir, data);
-                } else if (*ir).type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
-                    input_request_clipboard_reply(ir, data);
+            if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
+                input_send_queued_reply(ictx, id);
+            } else if id == found {
+                if ir.type_ == input_request_type::INPUT_REQUEST_PALETTE {
+                    input_request_palette_reply(ictx, ir, data);
+                } else if ir.type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
+                    input_request_clipboard_reply(ictx, ir, data);
                 }
                 complete = true;
             }
-            input_free_request(ir);
+            input_free_request(id);
         }
     }
 }
 
 /// Cancel pending requests for client.
 pub unsafe fn input_cancel_requests(c: *mut client) {
-    unsafe {
-        for ir in tailq_foreach::<_, discr_centry>(&raw mut (*c).input_requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            input_free_request(ir);
-        }
+    // SAFETY: the caller gives a valid client.
+    for id in input_client_requests(unsafe { client_id_of(c) }) {
+        input_free_request(id);
     }
 }
 
