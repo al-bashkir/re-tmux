@@ -186,6 +186,45 @@ pub unsafe fn server_client_is_default_key_table(c: *mut client, table: *mut key
     unsafe { libc::strcmp((*table).name_ptr(), server_client_get_key_table(c)) == 0 }
 }
 
+/// Make a client that is not in the table yet: the plain fields of a client that has just
+/// connected. The table owns the box from `server_client_create` until `server_client_free`, and
+/// the box does not move, so old code can keep the pointer.
+fn client_new(id: u64) -> Box<client> {
+    // SAFETY: all zero bytes are a valid client: the fields that need more are written below, and
+    // the fields that have a drop glue (the timers, the lists and the options of boxes) are
+    // empty at zero, so the drop of the box is sound.
+    let mut c = unsafe { xcalloc_box::<client>() };
+    c.references = 1;
+    c.id = id;
+
+    // SAFETY: `creation_time` is valid for writes.
+    if unsafe { libc::gettimeofday(&raw mut c.creation_time, null_mut()) } != 0 {
+        fatal("gettimeofday failed");
+    }
+    c.activity_time = c.creation_time;
+
+    c.environ = environ_create().as_ptr();
+
+    c.fd = -1;
+    c.out_fd = -1;
+
+    // SAFETY: the field is valid for writes, and the zero bytes of the map are not dropped.
+    unsafe { std::ptr::write(&raw mut c.files, client_files::new()) };
+
+    c.tty.sx = 80;
+    c.tty.sy = 24;
+    c.theme_colours = [8; COLOUR_THEME_COUNT];
+    c.theme = client_theme::THEME_UNKNOWN;
+
+    c.flags |= client_flag::FOCUSED;
+
+    c.click_wp = -1;
+
+    // SAFETY: the head is valid for writes. The list points into the box, which does not move.
+    unsafe { tailq_init(&raw mut c.input_requests) };
+    c
+}
+
 /// Create a new client.
 pub unsafe fn server_client_create(fd: i32) -> *mut client {
     static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(0);
@@ -193,32 +232,12 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
     unsafe {
         setblocking(fd, 0);
 
-        let cn = xcalloc_::<client>(1);
-        let c: *mut client = cn.as_ptr();
-        (*c).references = 1;
-        (*c).id = NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed);
-        (*c).peer = proc_add_peer(fd, PeerDispatch::ServerClient(ClientId((*c).id)));
-
-        if libc::gettimeofday(&raw mut (*c).creation_time, null_mut()) != 0 {
-            fatal("gettimeofday failed");
-        }
-        memcpy__(&raw mut (*c).activity_time, &raw mut (*c).creation_time);
-
-        (*c).environ = environ_create().as_ptr();
-
-        (*c).fd = -1;
-        (*c).out_fd = -1;
-
-        // The memory is zeroed, so write the map in place (no drop of what is there).
-        std::ptr::write(&raw mut (*c).files, client_files::new());
-
-        (*c).tty.sx = 80;
-        (*c).tty.sy = 24;
-        (*c).theme_colours = [8; COLOUR_THEME_COUNT];
-        (*c).theme = client_theme::THEME_UNKNOWN;
+        let mut cn = client_new(NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed));
+        let id = cn.id;
+        cn.peer = proc_add_peer(fd, PeerDispatch::ServerClient(ClientId(id)));
+        let c: *mut client = with_state(|s| s.clients.insert(ClientId(id), cn, 0)).as_ptr();
 
         status_init(c);
-        (*c).flags |= client_flag::FOCUSED;
 
         (*c).keytable = key_bindings_get_table(c!("root"), true);
         key_bindings_ref_table((*c).keytable);
@@ -239,13 +258,7 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
             NonNull::new_unchecked(c),
         );
 
-        (*c).click_wp = -1;
-
-        tailq_init(&raw mut (*c).input_requests);
-
-        // SAFETY: `cn` is the client just allocated, valid until server_client_free calls remove.
-        with_state(|s| s.clients.insert_raw(ClientId((*c).id), cn));
-        cmdq_new(ClientId((*c).id));
+        cmdq_new(ClientId(id));
         log_debug!("new client {:p}", c);
         c
     }
@@ -571,9 +584,10 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
             cmdq_free(id);
             free_((*c).name.cast_mut());
             free_((*c).user.cast_mut());
-            let removed = with_state(|s| s.clients.remove_raw(id));
-            debug_assert_eq!(removed, NonNull::new(c));
-            free_(c);
+            let removed = with_state(|s| s.clients.remove(id));
+            debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, c)));
+            // The box is the owner: this is the free of the client.
+            drop(removed);
         }
     }
 }

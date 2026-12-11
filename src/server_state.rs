@@ -3,8 +3,8 @@
 //! A table owns its objects: `insert` takes a `Box` and `remove` gives it back, so the caller
 //! drops it at the point where C frees the object. The table keeps a raw pointer from
 //! `Box::into_raw`, so the raw pointers of old code stay valid. `insert` runs where the object is
-//! linked, `close` where it is unlinked and `remove` right before the free. The client table
-//! keeps raw pointers (`insert_raw`, `remove_raw`): its structs are made from zero bytes.
+//! linked, `close` where it is unlinked and `remove` right before the free. The tests of the
+//! tables keep fake pointers (`insert_raw`, `remove_raw`).
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::cell::Cell;
@@ -275,12 +275,13 @@ impl<K: Ord + Copy, T> Table<K, T> {
     }
 
     /// Add a live entry for an object that the table does not own: the caller allocates and frees
-    /// it (adapter for the client table, whose structs are made from zero bytes). `remove` panics
+    /// it (adapter for the tests, which keep structs made from zero bytes). `remove` panics
     /// on such an entry, `remove_raw` gives the pointer back.
     ///
     /// # Safety
     /// `ptr` points to a `T` that is initialized before any `with` or `with_mut` on this ID, and
     /// stays valid until `remove_raw(id)` returns.
+    #[cfg(test)]
     pub unsafe fn insert_raw(&self, id: K, ptr: NonNull<T>) {
         self.add_entry(id, ptr, false, 0);
     }
@@ -328,6 +329,7 @@ impl<K: Ord + Copy, T> Table<K, T> {
 
     /// End the entry of an object that `insert_raw` added, and give its pointer back. Every build
     /// panics while any `with` or `with_mut` of any table runs.
+    #[cfg(test)]
     pub fn remove_raw(&self, id: K) -> Option<NonNull<T>> {
         self.take_entry(id).map(|(ptr, _)| ptr)
     }
