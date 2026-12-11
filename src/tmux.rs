@@ -312,24 +312,27 @@ unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
     }
 }
 
-pub unsafe fn shell_argv0(shell: *const u8, is_login: c_int) -> *mut u8 {
-    unsafe {
-        let slash = strrchr(shell, b'/' as _);
-        let name = if !slash.is_null() && *slash.add(1) != b'\0' {
-            slash.add(1)
-        } else {
-            shell
-        };
-
-        // The name is bytes: they are kept, also when they are not valid UTF-8.
-        let name = CStr::from_ptr(name.cast()).to_bytes();
-        let argv0 = if is_login != 0 {
-            [b"-".as_slice(), name].concat()
-        } else {
-            name.to_vec()
-        };
-        crate::xmalloc::xstrdup_bytes(&argv0).as_ptr()
+/// The name that a shell gets as `argv[0]`: the part of the path after the last "/" (the whole path
+/// when nothing is after it), with "-" before it for a login shell. The bytes are kept, also when
+/// they are not valid UTF-8. The path ends at its first NUL byte.
+pub fn shell_argv0_bytes(shell: &[u8], is_login: bool) -> Vec<u8> {
+    let shell = until_nul(shell);
+    let name = match shell.iter().rposition(|&b| b == b'/') {
+        Some(slash) if slash + 1 < shell.len() => &shell[slash + 1..],
+        _ => shell,
+    };
+    if is_login {
+        [b"-".as_slice(), name].concat()
+    } else {
+        name.to_vec()
     }
+}
+
+/// (adapter for the callers that hold the shell as a C string and want a malloc'ed one)
+pub unsafe fn shell_argv0(shell: *const u8, is_login: c_int) -> *mut u8 {
+    // SAFETY: the caller gives a NUL-terminated string.
+    let shell = unsafe { CStr::from_ptr(shell.cast()) }.to_bytes();
+    crate::xmalloc::xstrdup_bytes(&shell_argv0_bytes(shell, is_login != 0)).as_ptr()
 }
 
 /// Make reads and writes on `fd` block (`state` is not 0) or not (`state` is 0). An error is
@@ -706,6 +709,21 @@ mod tests {
 
     fn clean(name: &[u8], untrusted: bool) -> Option<String> {
         clean_name_bytes(name, untrusted)
+    }
+
+    #[test]
+    fn shell_argv0_is_the_name_after_the_last_slash() {
+        assert_eq!(shell_argv0_bytes(b"/bin/sh", false), b"sh");
+        assert_eq!(shell_argv0_bytes(b"/bin/sh", true), b"-sh");
+        assert_eq!(shell_argv0_bytes(b"sh", false), b"sh");
+        assert_eq!(shell_argv0_bytes(b"sh", true), b"-sh");
+        // A path that ends with a slash, and a slash alone, give the whole path.
+        assert_eq!(shell_argv0_bytes(b"/bin/", false), b"/bin/");
+        assert_eq!(shell_argv0_bytes(b"/", true), b"-/");
+        assert_eq!(shell_argv0_bytes(b"", false), b"");
+        // The bytes are kept, and the path ends at a NUL byte.
+        assert_eq!(shell_argv0_bytes(b"/a\xe9/b\x80", false), b"b\x80");
+        assert_eq!(shell_argv0_bytes(b"/bin/sh\0/x", false), b"sh");
     }
 
     // : and . are allowed in every name; # is kept unless it starts #( in an untrusted name.

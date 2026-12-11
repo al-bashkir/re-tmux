@@ -11,8 +11,19 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The client process: it connects to the server (and starts it when it has to), tells the server
+//! who it is, sends the command, and handles the messages of the server until the server is done.
+//! The state of the process is in one struct (`ClientProcess`). What is still unsafe is marked
+//! with `expect(unsafe_code)`: the raw arguments and the C globals of the start (`client_main`),
+//! the start of the server from the client process (`client_connect`), the process and the files
+//! of `proc.rs` and `file.rs` that take pointers, the change of the environment before the exec,
+//! and the dispatcher of the peer, which gets a pointer to the message.
+#![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::RefCell;
-use std::io::Write;
+use std::ffi::OsStr;
+use std::io::{IsTerminal, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 
@@ -23,8 +34,7 @@ use crate::compat::{
 use crate::libc::{
     CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENOENT, HUPCL, ICRNL, IXANY, LOCK_EX, LOCK_NB,
     O_CREAT, O_WRONLY, ONLCR, OPOST, SIGCHLD, SIGCONT, SIGHUP, SIGTERM, SIGTSTP, SIGWINCH,
-    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG, close,
-    execl, getppid, isatty, kill, strerror, strlen, strsignal, waitpid,
+    STDERR_FILENO, STDIN_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG, close, strlen,
 };
 use crate::options_::options_free;
 use crate::server_state::PeerId;
@@ -130,6 +140,7 @@ fn client_send_with(type_: msgtype, fd: Option<OwnedFd>, data: &[u8]) -> Result<
 }
 
 /// End the loop of the client process, after the queues of its peers are written.
+#[expect(unsafe_code)]
 fn client_proc_exit() {
     // SAFETY: the process comes from `proc_start`, which never frees it.
     unsafe { proc_exit(client_proc()) };
@@ -199,6 +210,7 @@ fn client_get_lock(lockfile: &CStr) -> ClientLock {
 /// # Safety
 /// The process has one thread, and the client process is started (`client_main` did it): the
 /// server is made from it. `base` is the event base of the client process.
+#[expect(unsafe_code)]
 pub unsafe fn client_connect(
     base: *mut event_base,
     path: &[u8],
@@ -314,14 +326,23 @@ pub fn client_exit_message() -> Vec<u8> {
     })
 }
 
-unsafe fn client_exit() {
-    unsafe {
-        if file_write_left(client_files_ptr()) == 0 {
-            proc_exit(client_proc());
-        }
+/// End the client when no file of a command is left to write.
+#[expect(unsafe_code)]
+fn client_exit() {
+    // SAFETY: the map is the one of the client process, and nothing else uses it while the
+    // function runs.
+    if unsafe { file_write_left(client_files_ptr()) } == 0 {
+        client_proc_exit();
     }
 }
 
+/// Run the client: connect to the server (and start it if needed), send who the client is and
+/// its command, and handle the messages until the server is done. The result is the exit status.
+///
+/// # Safety
+/// The process has one thread, and the globals of `tmux_main` are set. `argv` has `argc` strings
+/// that end with a NUL byte, and `base` is the event base of the process.
+#[expect(unsafe_code)]
 pub unsafe extern "C-unwind" fn client_main(
     base: *mut event_base,
     argc: i32,
@@ -329,6 +350,8 @@ pub unsafe extern "C-unwind" fn client_main(
     mut flags: client_flag,
     feat: i32,
 ) -> i32 {
+    // SAFETY: as the caller says. The function works with the C globals of the startup, the
+    // raw argument vector, and the lists of the terminal code, which are not safe types.
     unsafe {
         let data: *mut msg_command;
         let fd;
@@ -439,7 +462,7 @@ pub unsafe extern "C-unwind" fn client_main(
             }
         */
 
-        if isatty(STDIN_FILENO) != 0
+        if std::io::stdin().is_terminal()
             && !termname.is_empty()
             && tty_term_read_list(
                 termname.as_ptr().cast(),
@@ -549,9 +572,9 @@ pub unsafe extern "C-unwind" fn client_main(
                 _ = std::io::stdout().write_all(&text);
             }
 
-            let ppid = getppid();
+            let ppid = std::os::unix::process::parent_id() as pid_t;
             if exit_type == msgtype::MSG_DETACHKILL && ppid > 1 {
-                kill(ppid, SIGHUP);
+                let _ = sys::kill(ppid, SIGHUP);
             }
         } else if flags.intersects(client_flag::CONTROL) {
             if exit_reason != client_exitreason::CLIENT_EXIT_NONE {
@@ -578,9 +601,7 @@ pub unsafe extern "C-unwind" fn client_main(
         }
 
         // Restore the streams to blocking.
-        setblocking(STDIN_FILENO, 1);
-        setblocking(STDOUT_FILENO, 1);
-        setblocking(STDERR_FILENO, 1);
+        client_streams_blocking();
 
         // The wait for the exit of a control client can run the dispatcher of the peer.
         with_client(|c| c.exit_val)
@@ -634,100 +655,97 @@ fn client_send_identify(ttynam: &CStr, termname: &CStr, caps: &[&CStr], cwd: &CS
 
 /// Run `shell -c shellcmd` in place of the client process. `shell` and `shellcmd` are the bytes of
 /// C strings: they end at the first NUL byte. With no `shellcmd` the argument list ends after `-c`.
-unsafe fn client_exec(shell: &[u8], shellcmd: Option<&[u8]>) {
-    unsafe {
-        let shell = CString::new(until_nul(shell)).unwrap_or_default();
-        let shellcmd = shellcmd.map(|s| CString::new(until_nul(s)).unwrap_or_default());
-        log_debug!(
-            "shell {}, command {}",
-            _b(shell.to_bytes()),
-            _b(shellcmd
-                .as_deref()
-                .map_or(b"(null)".as_slice(), CStr::to_bytes))
-        );
-        let argv0 = shell_argv0(
-            shell.as_ptr().cast(),
-            client_flags().intersects(client_flag::LOGIN) as c_int,
-        );
+#[expect(unsafe_code)]
+fn client_exec(shell: &[u8], shellcmd: Option<&[u8]>) {
+    let shell = CString::new(until_nul(shell)).unwrap_or_default();
+    let shellcmd = shellcmd.map(|s| CString::new(until_nul(s)).unwrap_or_default());
+    log_debug!(
+        "shell {}, command {}",
+        _b(shell.to_bytes()),
+        _b(shellcmd
+            .as_deref()
+            .map_or(b"(null)".as_slice(), CStr::to_bytes))
+    );
+    let argv0 = shell_argv0_bytes(
+        shell.to_bytes(),
+        client_flags().intersects(client_flag::LOGIN),
+    );
+    let argv0 = CString::new(argv0).unwrap_or_default();
 
-        std::env::set_var("SHELL", cstr_to_os(shell.as_ptr().cast()));
+    // SAFETY: the process has one thread, so nothing reads the environment while it changes.
+    unsafe { std::env::set_var("SHELL", OsStr::from_bytes(shell.to_bytes())) };
 
-        proc_clear_signals(client_proc(), 1);
+    // SAFETY: the process comes from `proc_start`, which never frees it.
+    unsafe { proc_clear_signals(client_proc(), 1) };
 
-        setblocking(STDIN_FILENO, 1);
-        setblocking(STDOUT_FILENO, 1);
-        setblocking(STDERR_FILENO, 1);
-        closefrom(STDERR_FILENO + 1);
+    client_streams_blocking();
+    // SAFETY: closes the descriptors above the standard ones; the process owns them and the exec
+    // follows.
+    unsafe { closefrom(STDERR_FILENO + 1) };
 
-        execl(
-            shell.as_ptr(),
-            argv0.cast(),
-            c"-c".as_ptr(),
-            shellcmd.as_ref().map_or(null(), |s| s.as_ptr()),
-            null_mut::<c_void>(),
-        );
-        fatal("execl failed");
-    }
+    let mut args = vec![argv0.as_c_str(), c"-c"];
+    args.extend(shellcmd.as_deref());
+    // The call returns only when the shell cannot be run.
+    let _ = sys::execv(&shell, &args);
+    fatal("execl failed");
 }
 
-unsafe fn client_signal(sig: i32) {
-    unsafe {
-        let mut status: i32 = 0;
-        let mut pid: pid_t;
+/// Make the standard streams block again: the server can have made them not block, for the
+/// files of a command. C ignores the errors.
+fn client_streams_blocking() {
+    let _ = sys::setblocking(std::io::stdin().as_fd(), true);
+    let _ = sys::setblocking(std::io::stdout().as_fd(), true);
+    let _ = sys::setblocking(std::io::stderr().as_fd(), true);
+}
 
-        log_debug!("{}: {}", "client_signal", _s(strsignal(sig).cast::<u8>()));
-        if sig == SIGCHLD {
-            loop {
-                pid = waitpid(WAIT_ANY, &raw mut status, WNOHANG);
-                if pid == 0 {
-                    break;
-                }
-                if pid == -1 {
-                    if errno!() == ECHILD {
-                        break;
+fn client_signal(sig: i32) {
+    log_debug!("{}: {}", "client_signal", _b(&sys::strsignal(sig)));
+    if sig == SIGCHLD {
+        loop {
+            match sys::waitpid(WAIT_ANY, WNOHANG) {
+                Ok(None) | Err(Errno(ECHILD)) => break,
+                Ok(Some(_)) => {}
+                Err(e) => log_debug!("waitpid failed: {}", e),
+            }
+        }
+    } else if !with_client(|c| c.attached) {
+        if sig == SIGTERM || sig == SIGHUP {
+            client_proc_exit();
+        }
+    } else {
+        match sig {
+            SIGHUP => {
+                with_client(|c| {
+                    c.exit_reason = client_exitreason::CLIENT_EXIT_LOST_TTY;
+                    c.exit_val = 1;
+                });
+                let _ = client_send(msgtype::MSG_EXITING, &[]);
+            }
+            SIGTERM => {
+                with_client(|c| {
+                    if !c.suspended {
+                        c.exit_reason = client_exitreason::CLIENT_EXIT_TERMINATED;
                     }
-                    log_debug!("waitpid failed: {}", strerror(errno!()));
-                }
+                    c.exit_val = 1;
+                });
+                let _ = client_send(msgtype::MSG_EXITING, &[]);
             }
-        } else if !with_client(|c| c.attached) {
-            if sig == SIGTERM || sig == SIGHUP {
-                proc_exit(client_proc());
+            SIGWINCH => {
+                let _ = client_send(msgtype::MSG_RESIZE, &[]);
             }
-        } else {
-            match sig {
-                SIGHUP => {
-                    with_client(|c| {
-                        c.exit_reason = client_exitreason::CLIENT_EXIT_LOST_TTY;
-                        c.exit_val = 1;
-                    });
-                    let _ = client_send(msgtype::MSG_EXITING, &[]);
+            SIGCONT => {
+                if sigaction(SIGTSTP, SignalAction::Ignore).is_err() {
+                    fatal("sigaction failed");
                 }
-                SIGTERM => {
-                    with_client(|c| {
-                        if !c.suspended {
-                            c.exit_reason = client_exitreason::CLIENT_EXIT_TERMINATED;
-                        }
-                        c.exit_val = 1;
-                    });
-                    let _ = client_send(msgtype::MSG_EXITING, &[]);
-                }
-                SIGWINCH => {
-                    let _ = client_send(msgtype::MSG_RESIZE, &[]);
-                }
-                SIGCONT => {
-                    if sigaction(SIGTSTP, SignalAction::Ignore).is_err() {
-                        fatal("sigaction failed");
-                    }
-                    let _ = client_send(msgtype::MSG_WAKEUP, &[]);
-                    with_client(|c| c.suspended = false);
-                }
-                _ => (),
+                let _ = client_send(msgtype::MSG_WAKEUP, &[]);
+                with_client(|c| c.suspended = false);
             }
+            _ => (),
         }
     }
 }
 
-unsafe fn client_file_check_cb(
+fn client_file_check_cb(
     _c: *mut client,
     _path: *mut u8,
     _error: i32,
@@ -735,10 +753,8 @@ unsafe fn client_file_check_cb(
     _buffer: *mut evbuffer,
     _data: *mut c_void,
 ) {
-    unsafe {
-        if with_client(|c| c.exit_flag) {
-            client_exit();
-        }
+    if with_client(|c| c.exit_flag) {
+        client_exit();
     }
 }
 
@@ -756,6 +772,7 @@ impl ServerMessage {
     ///
     /// # Safety
     /// `imsg` is a message of the peer: its data is null or has `len - IMSG_HEADER_SIZE` bytes.
+    #[expect(unsafe_code)]
     unsafe fn from_imsg(imsg: *const imsg) -> ServerMessage {
         // SAFETY: as the caller says.
         unsafe {
@@ -791,6 +808,7 @@ fn client_lost() {
 ///
 /// # Safety
 /// `imsg` is null or a message of the peer that lives for the call.
+#[expect(unsafe_code)]
 pub(crate) unsafe fn client_dispatch(imsg: *mut imsg, _arg: *mut c_void) {
     if imsg.is_null() {
         client_lost();
@@ -850,6 +868,7 @@ fn client_dispatch_exit_message(data: &[u8]) {
 ///
 /// # Safety
 /// `imsg` is a message of the peer that lives for the call.
+#[expect(unsafe_code)]
 unsafe fn client_dispatch_wait(msg: &ServerMessage, imsg: *mut imsg) {
     // static mut PLEDGE_APPLIED: i32 = 0;
 
@@ -872,8 +891,7 @@ unsafe fn client_dispatch_wait(msg: &ServerMessage, imsg: *mut imsg) {
         msgtype::MSG_EXIT | msgtype::MSG_SHUTDOWN => {
             client_dispatch_exit_message(data);
             with_client(|c| c.exit_flag = true);
-            // SAFETY: the client process is started, and the files are its own.
-            unsafe { client_exit() };
+            client_exit();
         }
         msgtype::MSG_READY => {
             if !data.is_empty() {
@@ -904,15 +922,14 @@ unsafe fn client_dispatch_wait(msg: &ServerMessage, imsg: *mut imsg) {
 
             // SAFETY: SHELL_COMMAND is set before the client starts, and nothing changes it.
             let shellcmd = unsafe { cstr_bytes(SHELL_COMMAND) };
-            // SAFETY: the process has one thread.
-            unsafe { client_exec(data, shellcmd) };
+            client_exec(data, shellcmd);
         }
         msgtype::MSG_DETACH | msgtype::MSG_DETACHKILL => {
             let _ = client_send(msgtype::MSG_EXITING, &[]);
         }
         msgtype::MSG_EXITED => client_proc_exit(),
-        // SAFETY: for the calls to the files below: the map is the one of the client process, the
-        // peer is the one of the server, and `imsg` is the message of the caller.
+        // SAFETY: the map is the one of the client process, the peer is the one of the server, and
+        // `imsg` is the message of the caller. The same holds for the file calls below.
         msgtype::MSG_READ_OPEN => unsafe {
             file_read_open(
                 client_files_ptr(),
@@ -924,7 +941,9 @@ unsafe fn client_dispatch_wait(msg: &ServerMessage, imsg: *mut imsg) {
                 null_mut(),
             );
         },
+        // SAFETY: as for MSG_READ_OPEN.
         msgtype::MSG_READ_CANCEL => unsafe { file_read_cancel(client_files_ptr(), imsg) },
+        // SAFETY: as for MSG_READ_OPEN.
         msgtype::MSG_WRITE_OPEN => unsafe {
             file_write_open(
                 client_files_ptr(),
@@ -936,7 +955,9 @@ unsafe fn client_dispatch_wait(msg: &ServerMessage, imsg: *mut imsg) {
                 null_mut(),
             );
         },
+        // SAFETY: as for MSG_READ_OPEN.
         msgtype::MSG_WRITE => unsafe { file_write_data(client_files_ptr(), imsg) },
+        // SAFETY: as for MSG_READ_OPEN.
         msgtype::MSG_WRITE_CLOSE => unsafe { file_write_close(client_files_ptr(), imsg) },
         msgtype::MSG_OLDSTDERR | msgtype::MSG_OLDSTDIN | msgtype::MSG_OLDSTDOUT => {
             c_eprintln!("server version is too old for client");
@@ -1039,6 +1060,7 @@ fn client_dispatch_attached(msg: &ServerMessage) {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code)]
 mod tests {
     use super::*;
 

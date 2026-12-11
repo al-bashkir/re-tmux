@@ -332,6 +332,19 @@ pub(crate) fn system(command: &std::ffi::CStr) -> libc::c_int {
     unsafe { libc::system(command.as_ptr()) }
 }
 
+/// Run a program in place of this process (`execv`): `path` is the file (no search in `PATH`), and
+/// `args` is the list of arguments, with the name of the program first. It returns only when the
+/// program could not be run, and the result is the errno. The descriptors that are not
+/// close-on-exec stay open in the program.
+pub(crate) fn execv(path: &std::ffi::CStr, args: &[&std::ffi::CStr]) -> Errno {
+    let mut argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    // SAFETY: the path is a NUL-terminated string, and argv is a list of NUL-terminated strings
+    // that ends with a null pointer; the strings live for the call.
+    unsafe { libc::execv(path.as_ptr(), argv.as_ptr()) };
+    Errno::last()
+}
+
 /// An all-zero `termios`: a plain set of numbers that has no meaning until it is filled.
 pub(crate) fn termios_zeroed() -> libc::termios {
     // SAFETY: termios is a plain C struct of integers and an array of integers, so all zero bits
@@ -818,6 +831,26 @@ mod tests {
         let back = tcgetattr(slave.as_fd()).unwrap();
         assert_eq!(back.c_lflag, saved.c_lflag);
         assert_eq!(back.c_iflag, saved.c_iflag);
+    }
+
+    #[test]
+    fn execv_returns_the_errno_when_it_cannot_run_the_program() {
+        let dir = test_dir("execv");
+        assert_eq!(
+            execv(&c_path(&dir.join("none")), &[c"none"]),
+            Errno(libc::ENOENT)
+        );
+        // A file that is not executable.
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"x").unwrap();
+        assert_eq!(execv(&c_path(&plain), &[c"plain"]), Errno(libc::EACCES));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn system_gives_the_status_of_the_command() {
+        assert_eq!(system(c"exit 3"), 3 << 8);
+        assert_eq!(system(c"true"), 0);
     }
 
     /// A directory for one test, with the name of the test and the process.
