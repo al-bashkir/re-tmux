@@ -535,30 +535,30 @@ pub unsafe fn proc_toggle_log(tp: *mut tmuxproc) {
     log_toggle(unsafe { &(*tp).name });
 }
 
-/// On success, the PID of the child process is returned in the parent, and 0 is returned in the child.
-pub unsafe fn proc_fork_and_daemon(fd: *mut i32) -> pid_t {
+/// Make a socket pair and fork. In the parent, the result is the PID of the child and the parent
+/// end of the pair; in the child (which then becomes a daemon), it is 0 and the child end.
+///
+/// # Safety
+/// The process has one thread (see `sys::fork`).
+pub unsafe fn proc_fork_and_daemon() -> (pid_t, OwnedFd) {
     let Ok((parent_end, child_end)) = crate::sys::socketpair() else {
         fatal("socketpair failed")
     };
 
-    // SAFETY: the server and the client process have one thread.
+    // SAFETY: the caller says that the process has one thread.
     match unsafe { crate::sys::fork() } {
         Err(_) => fatal("fork failed"),
         Ok(0) => {
             drop(parent_end);
-            // SAFETY: the caller gives a place for an int.
-            unsafe { *fd = child_end.into_raw_fd() };
             // SAFETY: the process has one thread, and daemon takes no pointer.
             if unsafe { crate::compat::daemon(1, 0) } != 0 {
                 fatal("daemon failed");
             }
-            0
+            (0, child_end)
         }
         Ok(pid) => {
             drop(child_end);
-            // SAFETY: the caller gives a place for an int.
-            unsafe { *fd = parent_end.into_raw_fd() };
-            pid
+            (pid, parent_end)
         }
     }
 }

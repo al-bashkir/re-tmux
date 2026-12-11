@@ -260,6 +260,15 @@ extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_voi
     with_state(|st| st.server.tidy.get().map(|tidy| tidy.add(Some(&tv))));
 }
 
+/// Start the server. Unless `NOFORK` is set, the process forks: the parent (the client) gets its
+/// end of the socket pair, and the child (the server) never returns. The order is fixed: block all
+/// signals, fork, then in the server child clear the signals of the client process, make the
+/// process of the server with its signals, and only then restore the mask.
+///
+/// # Safety
+/// The process has one thread; `client` is the process of the client (from `proc_start`) and `base`
+/// its event base; `lockfd` is -1 or a lock file that is open, with `lockfile` its malloc'ed path,
+/// which this function frees (the caller does not use them after the call).
 pub unsafe fn server_start(
     client: *mut tmuxproc,
     flags: client_flag,
@@ -267,143 +276,171 @@ pub unsafe fn server_start(
     lockfd: c_int,
     lockfile: *mut u8,
 ) -> c_int {
-    unsafe {
-        let mut fd = 0;
+    let mut cause: *mut u8 = null_mut();
+    let tv: timeval = timeval {
+        tv_sec: 3600,
+        tv_usec: 0,
+    };
 
-        let mut c: *mut client = null_mut();
-        let mut cause: *mut u8 = null_mut();
-        let tv: timeval = timeval {
-            tv_sec: 3600,
-            tv_usec: 0,
-        };
+    // C ignores the results of the calls of the mask; a mask that could not be read is empty,
+    // as the zeroed set of C.
+    let oldset = sigprocmask_block_all().unwrap_or_default();
 
-        // C ignores the results of the calls of the mask; a mask that could not be read is empty,
-        // as the zeroed set of C.
-        let oldset = sigprocmask_block_all().unwrap_or_default();
-
-        if !flags.intersects(client_flag::NOFORK) && proc_fork_and_daemon(&raw mut fd) != 0 {
+    // The end of the socket pair that is the first client of the server (not with NOFORK).
+    let mut client_fd = None;
+    if !flags.intersects(client_flag::NOFORK) {
+        // SAFETY: the caller says that the process has one thread.
+        let (pid, fd) = unsafe { proc_fork_and_daemon() };
+        if pid != 0 {
             // in parent process i.e. client
             let _ = sigprocmask_set(&oldset);
-            return fd;
+            return fd.into_raw_fd();
+        }
+        client_fd = Some(fd);
+    }
+
+    // The hook writes the panic of the server to a file and to the log.
+    std::panic::set_hook(Box::new(|panic_info| {
+        use std::fmt::Write;
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let location = panic_info.location();
+
+        let mut err_str = String::new();
+
+        if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
+            _ = write!(&mut err_str, "panic! {s:?}\n{backtrace:#?}");
+            log_debug!(
+                "panic{}: {s}",
+                location.map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
+            );
+        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
+            _ = write!(&mut err_str, "panic! {s:?}\n{backtrace:#?}");
+            log_debug!(
+                "panic{}: {s}",
+                location.map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
+            );
         }
 
-        std::panic::set_hook(Box::new(|panic_info| {
-            use std::fmt::Write;
-            let backtrace = std::backtrace::Backtrace::force_capture();
-            let location = panic_info.location();
+        log_close();
 
-            let mut err_str = String::new();
-
-            if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-                _ = write!(&mut err_str, "panic! {s:?}\n{backtrace:#?}");
-                log_debug!(
-                    "panic{}: {s}",
-                    location.map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
-                );
-            } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
-                _ = write!(&mut err_str, "panic! {s:?}\n{backtrace:#?}");
-                log_debug!(
-                    "panic{}: {s}",
-                    location.map_or_default(|loc| format!(" at {}:{}", loc.file(), loc.line()))
-                );
-            }
-
-            log_close();
-
-            if let Err(err) =
-                std::fs::write(format!("server-panic-{}.txt", std::process::id()), err_str)
-            {
-                c_eprintln!("error in panic handler! {err}");
-            }
-        }));
-
-        // now in child process i.e. server
-        proc_clear_signals(client, 0);
-        with_state(|st| st.server.client_flags.set(flags));
-
-        if event_reinit(base) != 0 {
-            fatalx("event_reinit failed");
+        if let Err(err) =
+            std::fs::write(format!("server-panic-{}.txt", std::process::id()), err_str)
+        {
+            c_eprintln!("error in panic handler! {err}");
         }
-        let server = proc_start(c"server");
-        with_state(|st| st.server.proc.set(server));
+    }));
 
-        proc_set_signals(server, Some(server_signal));
-        let _ = sigprocmask_set(&oldset);
+    // now in child process i.e. server
+    // SAFETY: the caller gives the process of the client, which is never freed.
+    unsafe { proc_clear_signals(client, 0) };
+    with_state(|st| st.server.client_flags.set(flags));
 
-        if log_get_level() > 1 {
-            tty_create_log();
-        }
+    // SAFETY: the caller gives the event base of the client process, and the events of the
+    // client are not used by the server.
+    if unsafe { event_reinit(base) } != 0 {
+        fatalx("event_reinit failed");
+    }
+    let server = proc_start(c"server");
+    with_state(|st| st.server.proc.set(server));
 
-        // TODO pledge
+    // SAFETY: `server` is the process that proc_start made, which is never freed.
+    unsafe { proc_set_signals(server, Some(server_signal)) };
+    let _ = sigprocmask_set(&oldset);
 
-        input_key_build();
-        utf8_update_width_cache(&options_global_array("codepoint-widths"));
-        key_bindings_init();
-        control_build_events();
-        hooks_build_events();
-        agents_init();
-        persist_init();
-        bar_init();
-        let mut started: timeval = zeroed();
-        gettimeofday(&raw mut started, null_mut());
-        set_start_time(started);
+    if log_get_level() > 1 {
+        // SAFETY: the server has one thread, and nothing else uses the log descriptor.
+        unsafe { tty_create_log() };
+    }
 
-        let socket_fd = if cfg!(feature = "systemd") {
-            // TODO we could be truncating important bits
-            crate::compat::systemd::systemd_create_socket(flags.bits() as i32, &raw mut cause)
-        } else {
-            server_create_socket(flags, &raw mut cause)
-        };
-        if socket_fd != -1 {
-            // SAFETY: the socket code gave a new open descriptor that nothing else owns.
-            server_set_socket(socket_fd);
-            server_update_socket();
-        }
-        if !flags.intersects(client_flag::NOFORK) {
-            c = server_client_create(fd);
-        } else {
-            options_set_number(GLOBAL_OPTIONS, "exit-empty", 0);
-        }
+    // TODO pledge
 
-        if lockfd >= 0 {
+    // SAFETY: the server has one thread, and this runs once, before the first client.
+    unsafe { input_key_build() };
+    utf8_update_width_cache(&options_global_array("codepoint-widths"));
+    key_bindings_init();
+    control_build_events();
+    hooks_build_events();
+    agents_init();
+    persist_init();
+    bar_init();
+    // C ignores the result: the time is zero if the call fails.
+    set_start_time(now().unwrap_or(timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    }));
+
+    let socket_fd = if cfg!(feature = "systemd") {
+        // TODO we could be truncating important bits
+        crate::compat::systemd::systemd_create_socket(flags.bits() as i32, &raw mut cause)
+    } else {
+        // SAFETY: `cause` is a place for a pointer, which the function sets when it fails.
+        unsafe { server_create_socket(flags, &raw mut cause) }
+    };
+    if socket_fd != -1 {
+        // SAFETY: the socket code gave a new open descriptor that nothing else owns.
+        unsafe { server_set_socket(socket_fd) };
+        // SAFETY: the server has one thread.
+        unsafe { server_update_socket() };
+    }
+    let mut c: *mut client = null_mut();
+    if let Some(fd) = client_fd {
+        // SAFETY: the client takes the descriptor and closes it when it is lost.
+        c = unsafe { server_client_create(fd.into_raw_fd()) };
+    } else {
+        // SAFETY: the global options are valid after `options_init`.
+        unsafe { options_set_number(GLOBAL_OPTIONS, "exit-empty", 0) };
+    }
+
+    if lockfd >= 0 {
+        // SAFETY: the caller says that `lockfile` is a malloc'ed path and `lockfd` an open
+        // descriptor, and that it does not use them after this call.
+        unsafe {
             unlink(lockfile);
             free_(lockfile);
             close(lockfd);
         }
+    }
 
-        if !cause.is_null() {
-            if !c.is_null() {
+    if !cause.is_null() {
+        if !c.is_null() {
+            // SAFETY: `c` is the client that was just made, and `cause` is a malloc'ed text
+            // that the client takes.
+            unsafe {
                 (*c).exit_message = cause;
                 (*c).retval = 1;
                 (*c).flags |= client_flag::EXIT;
-            } else {
-                let text = [cstr_bytes(cause).unwrap_or_default(), b"\n"].concat();
-                _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
-                libc::exit(1);
             }
+        } else {
+            // SAFETY: `cause` is a C string that the socket code made.
+            let text = [unsafe { cstr_bytes(cause) }.unwrap_or_default(), b"\n"].concat();
+            _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
+            // SAFETY: exit takes no pointer.
+            unsafe { libc::exit(1) };
         }
-
-        let mut tidy = Timer::new();
-        tidy.set(server_tidy_event, null_mut());
-        with_state(|st| {
-            // The timer is set once: server_start runs once in a process.
-            if st.server.tidy.set(tidy).is_ok()
-                && let Some(tidy) = st.server.tidy.get()
-            {
-                tidy.add(Some(&tv));
-            }
-        });
-
-        server_acl_init();
-
-        server_add_accept(0);
-        proc_loop(server, Some(server_loop));
-
-        job_kill_all();
-        prompt_save_history();
-
-        libc::exit(0)
     }
+
+    let mut tidy = Timer::new();
+    tidy.set(server_tidy_event, null_mut());
+    with_state(|st| {
+        // The timer is set once: server_start runs once in a process.
+        if st.server.tidy.set(tidy).is_ok()
+            && let Some(tidy) = st.server.tidy.get()
+        {
+            tidy.add(Some(&tv));
+        }
+    });
+
+    server_acl_init();
+
+    server_add_accept(0);
+    // SAFETY: `server` is the process that proc_start made, which is never freed.
+    unsafe { proc_loop(server, Some(server_loop)) };
+
+    job_kill_all();
+    prompt_save_history();
+
+    // SAFETY: exit takes no pointer.
+    unsafe { libc::exit(0) }
 }
 
 pub unsafe fn server_loop() -> i32 {
