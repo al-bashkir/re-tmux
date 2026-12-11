@@ -341,8 +341,7 @@ pub unsafe fn server_start(
 
     // TODO pledge
 
-    // SAFETY: the server has one thread, and this runs once, before the first client.
-    unsafe { input_key_build() };
+    input_key_build();
     utf8_update_width_cache(&options_global_array("codepoint-widths"));
     key_bindings_init();
     control_build_events();
