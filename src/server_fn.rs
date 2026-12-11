@@ -467,11 +467,7 @@ pub fn server_client_suspend_id(c: ClientId) {
 
 /// Tell a client to run a shell command in its place (adapter for the client code).
 pub fn server_client_exec_id(c: ClientId, cmd: &CStr) {
-    let c = client_ptr_any(c);
-    if !c.is_null() {
-        // SAFETY: the table gave the pointer of a client just now, and `cmd` is a C string.
-        unsafe { server_client_exec(c, cmd.as_ptr().cast()) };
-    }
+    server_client_exec(c, cmd.to_bytes());
 }
 
 /// Tell a client that it is ready, if it is not a control client (adapter for the client code).

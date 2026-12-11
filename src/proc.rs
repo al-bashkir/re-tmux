@@ -502,14 +502,8 @@ pub unsafe fn proc_remove_peer(peer: *mut tmuxpeer) {
 }
 
 /// Make the peer bad: it gets no more messages, and it is lost when its queue is written.
-fn proc_kill_peer_id(id: PeerId) {
+pub(crate) fn proc_kill_peer_id(id: PeerId) {
     with_state(|st| st.peers.with_mut(id, |peer| peer.flags |= PEER_BAD));
-}
-
-/// (adapter for callers that hold the peer by pointer)
-pub unsafe fn proc_kill_peer(peer: *mut tmuxpeer) {
-    // SAFETY: the caller gives a peer of the table.
-    proc_kill_peer_id(unsafe { (*peer).id });
 }
 
 /// Write the queue of the peer until it is empty or a write fails.
