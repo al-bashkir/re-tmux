@@ -2186,10 +2186,13 @@ struct tty {
     rleft: u32,
     rright: u32,
 
-    event_in: event,
-    in_: *mut evbuffer,
-    event_out: event,
-    out: *mut evbuffer,
+    /// The read event, the bytes read and not used yet, the write event and the bytes to write.
+    /// They are made when the tty opens (`tty_open`) and dropped when it closes (`tty_close`).
+    /// Their callbacks carry the ID of the client.
+    event_in: Option<Event>,
+    in_: Option<EvBuffer>,
+    event_out: Option<Event>,
+    out: Option<EvBuffer>,
     timer: event,
     discarded: usize,
 

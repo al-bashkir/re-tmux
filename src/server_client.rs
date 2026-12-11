@@ -3171,7 +3171,7 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
         // If there is outstanding data, defer the redraw until it has been
         // consumed. We can just add a timer to get out of the event loop and
         // end up back here.
-        let n = EVBUFFER_LENGTH((*tty).out);
+        let n = (*tty).out_len();
         if n != 0 || (*tty).flags.intersects(tty_flags::TTY_BLOCK) {
             if n != 0 {
                 log_debug!("{}: redraw deferred ({} left)", _s((*c).name), n);
@@ -3259,7 +3259,7 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
         // were written.
         (*c).flags &=
             !(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS | client_flag::STATUSFORCE);
-        (*c).redraw = EVBUFFER_LENGTH((*tty).out);
+        (*c).redraw = (*tty).out_len();
         log_debug!("{}: redraw added {} bytes", _s((*c).name), (*c).redraw);
     }
 }

@@ -121,7 +121,7 @@ pub unsafe fn tty_resize(tty: *mut tty) {
             }
 
             if (xpixel == 0 || ypixel == 0)
-                && !(*tty).out.is_null()
+                && (*tty).out.is_some()
                 && !(*tty).flags.intersects(tty_flags::TTY_WINSIZEQUERY)
                 && (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE)
             {
@@ -149,21 +149,55 @@ pub unsafe fn tty_set_size(tty: *mut tty, sx: u32, sy: u32, xpixel: u32, ypixel:
     }
 }
 
-pub unsafe extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_void) {
+/// The tty of a client: the pointer is null if the client is gone (adapter for the callbacks,
+/// which get the ID of the client).
+fn tty_of_client(id: ClientId) -> *mut tty {
+    let c = client_ptr_any(id);
+    if c.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the table gave the pointer of a client entry, which lives until the client is freed,
+    // and `tty_close` deletes the events of the tty before that. No reference is made.
+    unsafe { &raw mut (*c).tty }
+}
+
+impl tty {
+    /// The number of bytes in the output buffer: 0 if the tty is not open.
+    pub fn out_len(&self) -> usize {
+        self.out.as_ref().map_or(0, EvBuffer::len)
+    }
+
+    /// The input buffer for the libevent calls of the key code: null if the tty is not open.
+    pub fn in_ptr(&self) -> *mut evbuffer {
+        self.in_.as_ref().map_or(null_mut(), EvBuffer::as_ptr)
+    }
+}
+
+pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_void) {
+    let tty = tty_of_client(id_from_bits(data));
+    if tty.is_null() {
+        return;
+    }
+    // SAFETY: `tty` is the tty of a client that is not freed (see `tty_of_client`), and its
+    // client is that client.
     unsafe {
-        let tty = data as *mut tty;
         let c = (*tty).client;
         let name = (*c).name;
-        let size = EVBUFFER_LENGTH((*tty).in_);
+        let Some(in_) = (*tty).in_.as_ref().map(EvBuffer::as_ptr) else {
+            return;
+        };
+        let size = EVBUFFER_LENGTH(in_);
 
-        let nread = evbuffer_read((*tty).in_, (*c).fd, -1);
+        let nread = evbuffer_read(in_, (*c).fd, -1);
         if nread == 0 || nread == -1 {
             if nread == 0 {
                 log_debug!("{}: read closed", _s(name));
             } else {
                 log_debug!("{}: read error: {}", _s(name), strerror(errno!()));
             }
-            event_del(&raw mut (*tty).event_in);
+            if let Some(event_in) = &(*tty).event_in {
+                event_in.del();
+            }
             server_client_lost((*tty).client);
             return;
         }
@@ -200,7 +234,7 @@ pub unsafe extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, tty: 
 pub unsafe fn tty_block_maybe(tty: *mut tty) -> i32 {
     unsafe {
         let c = (*tty).client;
-        let size = EVBUFFER_LENGTH((*tty).out);
+        let size = (*tty).out_len();
         let tv = libc::timeval {
             tv_sec: 0,
             tv_usec: TTY_BLOCK_INTERVAL,
@@ -223,7 +257,9 @@ pub unsafe fn tty_block_maybe(tty: *mut tty) -> i32 {
 
         // log_debug("%s: can't keep up, %zu discarded", (*c).name, size);
 
-        evbuffer_drain((*tty).out, size);
+        if let Some(out) = (*tty).out.as_mut() {
+            out.drain(size);
+        }
         (*c).discarded += size;
 
         (*tty).discarded = 0;
@@ -232,13 +268,20 @@ pub unsafe fn tty_block_maybe(tty: *mut tty) -> i32 {
     }
 }
 
-pub unsafe extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c_void) {
+pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c_void) {
+    let tty = tty_of_client(id_from_bits(data));
+    if tty.is_null() {
+        return;
+    }
+    // SAFETY: `tty` is the tty of a client that is not freed (see `tty_of_client`), and its
+    // client is that client.
     unsafe {
-        let tty = data as *mut tty;
         let c = (*tty).client;
-        let _size = EVBUFFER_LENGTH((*tty).out);
+        let Some(out) = (*tty).out.as_ref().map(EvBuffer::as_ptr) else {
+            return;
+        };
 
-        let nwrite: i32 = evbuffer_write((*tty).out, (*c).fd);
+        let nwrite: i32 = evbuffer_write(out, (*c).fd);
         if nwrite == -1 {
             return;
         }
@@ -260,8 +303,10 @@ pub unsafe extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data:
             return;
         }
 
-        if EVBUFFER_LENGTH((*tty).out) != 0 {
-            event_add(&raw mut (*tty).event_out, null_mut());
+        if (*tty).out_len() != 0
+            && let Some(event_out) = &(*tty).event_out
+        {
+            event_out.add(None);
         }
     }
 }
@@ -282,29 +327,20 @@ pub unsafe fn tty_open(tty: *mut tty, cause: *mut *mut u8) -> i32 {
             | tty_flags::TTY_BLOCK
             | tty_flags::TTY_TIMER);
 
-        event_set(
-            &raw mut (*tty).event_in,
-            (*c).fd,
+        // SAFETY: the descriptor of the client is open while its tty is open: the events go before
+        // it is closed (`tty_close`).
+        let fd = std::os::fd::BorrowedFd::borrow_raw((*c).fd);
+        let bits = id_bits(client_id_of(c));
+        (*tty).event_in = Some(Event::new_fd(
+            fd,
             EV_PERSIST | EV_READ,
-            Some(tty_read_callback),
-            tty.cast(),
-        );
-        (*tty).in_ = evbuffer_new();
-        if (*tty).in_.is_null() {
-            fatal("out of memory");
-        }
+            tty_read_callback,
+            bits,
+        ));
+        (*tty).in_ = Some(EvBuffer::new());
 
-        event_set(
-            &raw mut (*tty).event_out,
-            (*c).fd,
-            EV_WRITE,
-            Some(tty_write_callback),
-            tty.cast(),
-        );
-        (*tty).out = evbuffer_new();
-        if (*tty).out.is_null() {
-            fatal("out of memory");
-        }
+        (*tty).event_out = Some(Event::new_fd(fd, EV_WRITE, tty_write_callback, bits));
+        (*tty).out = Some(EvBuffer::new());
 
         evtimer_set(
             &raw mut (*tty).clipboard_timer,
@@ -371,7 +407,9 @@ pub unsafe fn tty_start_tty(tty: *mut tty) {
         let mut tio: libc::termios = zeroed();
 
         setblocking((*c).fd, 0);
-        event_add(&raw mut (*tty).event_in, null_mut());
+        if let Some(event_in) = &(*tty).event_in {
+            event_in.add(None);
+        }
 
         memcpy__(&raw mut tio, &raw const (*tty).tio);
         tio.c_iflag &= !(libc::IXON
@@ -540,8 +578,12 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
         event_del(&raw mut (*tty).timer);
         (*tty).flags &= !tty_flags::TTY_BLOCK;
 
-        event_del(&raw mut (*tty).event_in);
-        event_del(&raw mut (*tty).event_out);
+        if let Some(event_in) = &(*tty).event_in {
+            event_in.del();
+        }
+        if let Some(event_out) = &(*tty).event_out {
+            event_out.del();
+        }
 
         // Be flexible about error handling and try not kill the server just
         // because the fd is invalid. Things like ssh -t can easily leave us
@@ -612,10 +654,10 @@ pub unsafe fn tty_close(tty: *mut tty) {
         tty_stop_tty(tty);
 
         if (*tty).flags.intersects(tty_flags::TTY_OPENED) {
-            evbuffer_free((*tty).in_);
-            event_del(&raw mut (*tty).event_in);
-            evbuffer_free((*tty).out);
-            event_del(&raw mut (*tty).event_out);
+            (*tty).in_ = None;
+            (*tty).event_in = None;
+            (*tty).out = None;
+            (*tty).event_out = None;
 
             tty_term_free((*tty).term);
             tty_keys_free(&mut *tty);
@@ -749,7 +791,13 @@ pub unsafe fn tty_add(tty: *mut tty, buf: *const u8, len: usize) {
             return;
         }
 
-        evbuffer_add((*tty).out, buf.cast(), len);
+        if let Some(out) = (*tty).out.as_mut() {
+            out.add(if len == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(buf, len)
+            });
+        }
         // log_debug("%s: %.*s", (*c).name, (int)len, buf);
         (*c).written += len;
 
@@ -757,9 +805,10 @@ pub unsafe fn tty_add(tty: *mut tty, buf: *const u8, len: usize) {
             libc::write(TTY_LOG_FD, buf.cast(), len);
         }
         if (*tty).flags.intersects(tty_flags::TTY_STARTED)
-            && event_pending(&raw mut (*tty).event_out, EV_WRITE, null_mut()) == 0
+            && let Some(event_out) = &(*tty).event_out
+            && !event_out.pending(EV_WRITE)
         {
-            event_add(&raw mut (*tty).event_out, null_mut());
+            event_out.add(None);
         }
     }
 }

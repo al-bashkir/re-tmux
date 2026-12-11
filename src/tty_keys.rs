@@ -1984,19 +1984,23 @@ unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
 /// goes to the client when nothing of the input is held any more.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty, and `tty.in_` its input buffer.
+/// `tty.client` is the valid client of the tty.
 #[expect(unsafe_code)]
 pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
     unsafe {
         let c = (*tty).client;
 
         // Get key buffer.
-        let len = EVBUFFER_LENGTH((*tty).in_);
+        let in_ = (*tty).in_ptr();
+        if in_.is_null() {
+            return 0;
+        }
+        let len = EVBUFFER_LENGTH(in_);
         if len == 0 {
             return 0;
         }
         // SAFETY: the buffer holds `len` bytes. The slice is not used after the buffer is drained.
-        let input = std::slice::from_raw_parts(EVBUFFER_DATA((*tty).in_), len);
+        let input = std::slice::from_raw_parts(EVBUFFER_DATA(in_), len);
         // log_debug("%s: keys are %zu (%.*s)", (*c).name, len, (int)len, buf);
 
         // If the client has no session, there is nowhere to send input.
@@ -2004,7 +2008,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
             log_debug!("{}: discard keys with no session", _s((*c).name));
             (*tty).key_timer.del();
             (*tty).flags &= !tty_flags::TTY_TIMER;
-            evbuffer_drain((*tty).in_, len);
+            evbuffer_drain(in_, len);
             return 1;
         }
 
@@ -2025,7 +2029,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                 }
                 Step::Discard { size } => {
                     // Remove data from buffer.
-                    evbuffer_drain((*tty).in_, size);
+                    evbuffer_drain(in_, size);
                     return 1;
                 }
                 Step::Key { key, size, m } => {
@@ -2048,7 +2052,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
 
         // Remove data from buffer, as C does before the key goes to the client: the handler can
         // lose the client and its terminal.
-        evbuffer_drain((*tty).in_, size);
+        evbuffer_drain(in_, size);
 
         // Check for focus events.
         if key == keyc::KEYC_FOCUS_OUT as u64 {
