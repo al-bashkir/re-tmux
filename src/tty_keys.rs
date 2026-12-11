@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(unsafe_code)]
+
 use crate::compat::b64::b64_pton;
 use crate::options_::*;
 use crate::*;
@@ -855,6 +857,7 @@ fn tty_keys_add1(mut tkp: &mut Option<Box<tty_key>>, mut s: &[u8], key: key_code
 ///
 /// # Safety
 /// `tty.term` is the valid terminal of the tty, and the global options are valid.
+#[expect(unsafe_code)]
 pub unsafe fn tty_keys_build(tty: &mut tty) {
     // Free the old tree.
     tty.key_tree = None;
@@ -970,6 +973,7 @@ fn tty_keys_partial_paste_end(buf: &[u8]) -> bool {
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_next1(tty: *mut tty, buf: &[u8], expired: bool) -> Reply<(key_code, usize)> {
     unsafe {
         let c = (*tty).client;
@@ -1591,6 +1595,7 @@ fn tty_keys_clipboard_parse(buf: &[u8]) -> Reply<ClipboardReply> {
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_winsz(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         // If we did not request this, ignore it.
@@ -1660,6 +1665,7 @@ enum Step {
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty, and `input` is not empty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bool) -> Step {
     unsafe {
         let c = (*tty).client;
@@ -1928,6 +1934,7 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
     unsafe {
         let c = (*tty).client;
@@ -1985,6 +1992,7 @@ unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty, and `tty.in_` its input buffer.
+#[expect(unsafe_code)]
 pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
     unsafe {
         let c = (*tty).client;
@@ -2086,6 +2094,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
 }
 
 /// Key timer callback. The argument holds the ID of the client.
+#[expect(unsafe_code)]
 extern "C-unwind" fn tty_keys_callback(_fd: i32, _events: i16, arg: *mut c_void) {
     let c = client_ptr_any(id_from_bits(arg));
     if c.is_null() {
@@ -2106,6 +2115,7 @@ extern "C-unwind" fn tty_keys_callback(_fd: i32, _events: i16, arg: *mut c_void)
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_extended_key(tty: *mut tty, buf: &[u8]) -> Reply<(usize, key_code)> {
     unsafe {
         let (size, number, modifiers) = tty_keys_extended_key_parse(buf)?;
@@ -2142,6 +2152,7 @@ enum Mouse {
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_mouse(tty: *mut tty, buf: &[u8], m: &mut mouse_event) -> Reply<Mouse> {
     unsafe {
         let seq = tty_keys_mouse_parse(buf)?;
@@ -2182,6 +2193,7 @@ unsafe fn tty_keys_mouse(tty: *mut tty, buf: &[u8], m: &mut mouse_event) -> Repl
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_clipboard(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         let reply = tty_keys_clipboard_parse(buf)?;
@@ -2219,6 +2231,7 @@ unsafe fn tty_keys_clipboard(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         let c = (*tty).client;
@@ -2244,6 +2257,7 @@ unsafe fn tty_keys_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> 
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_sync(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         let c = (*tty).client;
@@ -2272,6 +2286,7 @@ unsafe fn tty_keys_sync(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_device_attributes2(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         let c = (*tty).client;
@@ -2299,6 +2314,7 @@ unsafe fn tty_keys_device_attributes2(tty: *mut tty, buf: &[u8]) -> Reply<usize>
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_extended_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         let c = (*tty).client;
@@ -2327,6 +2343,7 @@ unsafe fn tty_keys_extended_device_attributes(tty: *mut tty, buf: &[u8]) -> Repl
 ///
 /// # Safety
 /// `fg` and `bg` are valid for a write (they can be fields of the tty).
+#[expect(unsafe_code)]
 unsafe fn tty_keys_colours_reply(
     tty: *mut tty,
     buf: &[u8],
@@ -2353,6 +2370,7 @@ unsafe fn tty_keys_colours_reply(
 ///
 /// # Safety
 /// `buf` is valid for reads of `len` bytes, and `size`, `fg` and `bg` are valid for a write.
+#[expect(unsafe_code)]
 pub unsafe fn tty_keys_colours(
     tty: *mut tty,
     buf: *const u8,
@@ -2449,6 +2467,7 @@ fn tty_keys_palette_parse(buf: &[u8]) -> palette_parse {
 ///
 /// # Safety
 /// `tty.client` is the valid client of the tty.
+#[expect(unsafe_code)]
 unsafe fn tty_keys_palette(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         match tty_keys_palette_parse(buf) {
@@ -2480,6 +2499,7 @@ unsafe fn tty_keys_palette(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code)]
 mod tests {
     use super::*;
 
