@@ -2385,7 +2385,10 @@ unsafe fn input_csi_dispatch_winops(ictx: &mut input_ctx) {
                         0 | 2 => {
                             screen_pop_title(&mut *s);
                             if !wp.is_null() {
-                                input_fire_pane_title_changed(wp, (*s).title_ptr());
+                                input_fire_pane_title_changed(
+                                    pane_id_of(wp),
+                                    CStr::from_ptr((*s).title_ptr().cast()).to_bytes(),
+                                );
                                 server_redraw_window_borders(w);
                                 server_status_window(w);
                             }
@@ -2667,15 +2670,12 @@ fn input_enter_dcs(ictx: &mut input_ctx) {
 }
 
 /// Handle DECRQSS query.
-unsafe fn input_handle_decrqss(ictx: &mut input_ctx) -> i32 {
+unsafe fn input_handle_decrqss(ictx: &mut input_ctx, data: &[u8]) -> i32 {
     unsafe {
         let wp = ictx.wp;
-        let sctx = &raw mut ictx.ctx;
-        let buf = ictx.input_buf.as_ptr();
-        let len = ictx.input_len();
-        let s = (*sctx).s;
+        let s = ictx.ctx.s;
 
-        if len < 3 || *buf.add(1) != b' ' || *buf.add(2) != b'q' {
+        if data.len() < 3 || data[1] != b' ' || data[2] != b'q' {
             // Unrecognized DECRQSS: send DCS 0 $ r Pt ST.
             input_reply!(ictx, "\x1bP0$r\x1b\\");
             return 0;
@@ -2743,18 +2743,23 @@ unsafe fn input_handle_decrqss(ictx: &mut input_ctx) -> i32 {
     }
 }
 
-/// DCS terminator (ST) received.
+/// DCS terminator (ST) received. The handler reads the string that was collected as bytes, so the
+/// string leaves the parser for the call.
 unsafe fn input_dcs_dispatch(ictx: &mut input_ctx) -> i32 {
+    let buf = std::mem::take(&mut ictx.input_buf);
+    // SAFETY: the caller gives a parser with a started screen write context.
+    let rc = unsafe { input_dcs_bytes(ictx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
+    ictx.input_buf = buf;
+    rc
+}
+
+/// DCS terminator (ST) received, with the string that was collected.
+unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
     unsafe {
         let func = "input_dcs_dispatch";
 
         let wp = ictx.wp;
-        let sctx = &raw mut ictx.ctx;
-        let buf = ictx.input_buf.as_ptr();
-        let len = ictx.input_len();
-
-        let prefix = c"tmux;";
-        let prefixlen: u32 = 5;
+        let len = data.len();
 
         let oo = if wp.is_null() {
             GLOBAL_W_OPTIONS
@@ -2769,8 +2774,8 @@ unsafe fn input_dcs_dispatch(ictx: &mut input_ctx) -> i32 {
 
         // DCS sequences with intermediate byte '$' (includes DECRQSS). DCS '$' is currently only
         // used by DECRQSS: DCS $ q Pt ST.
-        if ictx.interm_len == 1 && ictx.interm_buf[0] == b'$' && len >= 1 && *buf == b'q' {
-            return input_handle_decrqss(ictx);
+        if ictx.interm_len == 1 && ictx.interm_buf[0] == b'$' && data.first() == Some(&b'q') {
+            return input_handle_decrqss(ictx, data);
         }
 
         #[cfg(feature = "sixel")]
@@ -2778,17 +2783,14 @@ unsafe fn input_dcs_dispatch(ictx: &mut input_ctx) -> i32 {
             use crate::image_sixel::sixel_parse;
             use crate::screen_write::screen_write_sixelimage;
 
-            if !wp.is_null() && *buf == b'q' && ictx.interm_len == 0 {
+            if !wp.is_null() && data.first() == Some(&b'q') && ictx.interm_len == 0 {
                 let w = (*wp).window;
                 if input_split(&mut *ictx).is_err() {
                     return 0;
                 }
                 let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
-                // SAFETY: input_buf holds len bytes (adapter for sixel_parse: the end of the
-                // slice reads as the NUL that follows input_buf).
-                let data = std::slice::from_raw_parts(buf, len);
                 if let Some(si) = sixel_parse(data, p2, (*w).xpixel, (*w).ypixel) {
-                    screen_write_sixelimage(sctx, si, ictx.cell.cell.bg as _);
+                    screen_write_sixelimage(&raw mut ictx.ctx, si, ictx.cell.cell.bg as _);
                 }
             }
         }
@@ -2797,15 +2799,13 @@ unsafe fn input_dcs_dispatch(ictx: &mut input_ctx) -> i32 {
         if allow_passthrough == 0 {
             return 0;
         }
-        log_debug!("{}: \"{}\"", func, _s(buf.cast::<u8>()));
+        log_debug!("{}: \"{}\"", func, _b(data));
 
-        if len >= prefixlen as usize
-            && libc::strncmp(buf.cast(), prefix.as_ptr().cast(), prefixlen as usize) == 0
-        {
+        if let Some(rest) = data.strip_prefix(b"tmux;") {
             screen_write_rawstring(
-                sctx,
-                buf.add(prefixlen as usize).cast_mut(), // read only
-                len as u32 - prefixlen,
+                &raw mut ictx.ctx,
+                rest.as_ptr().cast_mut(), // read only
+                rest.len() as u32,
                 (allow_passthrough == 2) as i32,
             );
         }
@@ -2824,16 +2824,10 @@ fn input_enter_osc(ictx: &mut input_ctx) {
 }
 
 /// Fire the event for a new title of a pane, with the title that was set.
-pub(crate) unsafe fn input_fire_pane_title_changed(wp: *mut window_pane, title: *const u8) {
-    unsafe {
-        let mut ep = events_pane_payload(pane_id_of(wp));
-        event_payload_set_string(
-            &mut ep,
-            "new_title",
-            CStr::from_ptr(title.cast()).to_bytes(),
-        );
-        events_fire("pane-title-changed", ep);
-    }
+pub(crate) fn input_fire_pane_title_changed(wp: PaneId, title: &[u8]) {
+    let mut ep = events_pane_payload(wp);
+    event_payload_set_string(&mut ep, "new_title", title);
+    events_fire("pane-title-changed", ep);
 }
 
 /// OSC terminator (ST) received.
@@ -2879,7 +2873,10 @@ unsafe fn input_exit_osc(ictx: &mut input_ctx) {
                     && options_get_number_((*wp).options_ptr(), "allow-set-title") != 0
                     && screen_set_title(&mut *(*sctx).s, CStr::from_ptr(p.cast()).to_bytes(), true)
                 {
-                    input_fire_pane_title_changed(wp, p.cast());
+                    input_fire_pane_title_changed(
+                        pane_id_of(wp),
+                        CStr::from_ptr(p.cast()).to_bytes(),
+                    );
                     server_redraw_window_borders((*wp).window);
                     server_status_window((*wp).window);
                 }
@@ -2921,24 +2918,27 @@ fn input_enter_apc(ictx: &mut input_ctx) {
 
 /// APC terminator (ST) received.
 unsafe fn input_exit_apc(ictx: &mut input_ctx) {
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        return;
+    }
+    let buf = std::mem::take(&mut ictx.input_buf);
+    // SAFETY: the caller gives a parser with a started screen write context.
+    unsafe { input_apc_bytes(ictx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
+    ictx.input_buf = buf;
+}
+
+/// APC terminator (ST) received, with the string that was collected: it is the title.
+unsafe fn input_apc_bytes(ictx: &mut input_ctx, title: &[u8]) {
     unsafe {
-        let sctx = &raw mut ictx.ctx;
         let wp = ictx.wp;
 
-        if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
-            return;
-        }
-        log_debug!("input_exit_apc: \"{}\"", _s(ictx.input_buf.as_ptr()));
+        log_debug!("input_exit_apc: \"{}\"", _b(title));
 
         if !wp.is_null()
             && options_get_number_((*wp).options_ptr(), "allow-set-title") != 0
-            && screen_set_title(
-                &mut *(*sctx).s,
-                CStr::from_ptr(ictx.input_buf.as_ptr().cast()).to_bytes(),
-                true,
-            )
+            && screen_set_title(&mut *ictx.ctx.s, title, true)
         {
-            input_fire_pane_title_changed(wp, ictx.input_buf.as_ptr());
+            input_fire_pane_title_changed(pane_id_of(wp), title);
             server_redraw_window_borders((*wp).window);
             server_status_window((*wp).window);
         }
