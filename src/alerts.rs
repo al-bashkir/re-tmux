@@ -349,7 +349,7 @@ fn alerts_set_message(wl: WinlinkId, type_: &str, option: &str) {
         ) {
             // SAFETY: the table holds the client, and nothing frees it before this call ends. The
             // tty is written by the tty code (adapter for tty_.rs).
-            unsafe { tty_putcode(&raw mut (*c.as_ptr()).tty, tty_code_code::TTYC_BEL) };
+            unsafe { tty_putcode(&mut (*c.as_ptr()).tty, tty_code_code::TTYC_BEL) };
         }
         if matches!(visual, Some(Ok(visual_option::VISUAL_OFF))) {
             continue;

@@ -2196,6 +2196,8 @@ struct tty {
     out: Option<EvBuffer>,
     timer: Timer,
     discarded: usize,
+    /// The number of bytes that were added to the output (`client_written`).
+    written: usize,
 
     tio: termios,
     /// The ranges of `tty_check_overlay_range` when there is no overlay, made when first used.
@@ -2814,7 +2816,6 @@ struct client {
     ttyname: Option<Box<[u8]>>,
     tty: tty,
 
-    written: usize,
     discarded: usize,
     redraw: usize,
 

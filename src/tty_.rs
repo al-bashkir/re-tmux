@@ -77,7 +77,7 @@ pub unsafe fn tty_create_log() {
 ///
 /// # Safety
 /// `c` points to a client, and its descriptor is open as long as the result is used.
-unsafe fn client_fd<'a>(c: *const client) -> Option<std::os::fd::BorrowedFd<'a>> {
+pub unsafe fn client_fd<'a>(c: *const client) -> Option<std::os::fd::BorrowedFd<'a>> {
     // SAFETY: as the caller says; a negative number is no descriptor.
     unsafe {
         let fd = (*c).fd;
@@ -141,7 +141,7 @@ pub unsafe fn tty_resize(tty: *mut tty) {
                 && !(*tty).flags.intersects(tty_flags::TTY_WINSIZEQUERY)
                 && (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE)
             {
-                tty_puts_(tty, b"\x1b[18t\x1b[14t");
+                tty_puts_(&mut *tty, b"\x1b[18t\x1b[14t");
                 (*tty).flags |= tty_flags::TTY_WINSIZEQUERY;
             }
         } else {
@@ -450,56 +450,56 @@ pub unsafe fn tty_start_tty(tty: *mut tty) {
         }
 
         if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
-            tty_putcode(tty, tty_code_code::TTYC_SMCUP);
-            tty_putcode(tty, tty_code_code::TTYC_CLEAR);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_SMCUP);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_CLEAR);
         } else {
             tty_putcode_ii(
-                tty,
+                &mut *tty,
                 tty_code_code::TTYC_CSR,
                 0,
                 (*tty).sy.wrapping_sub(1) as i32,
             );
             tty_putcode_ii(
-                tty,
+                &mut *tty,
                 tty_code_code::TTYC_CUP,
                 0,
                 (*tty).sy.wrapping_sub(1) as i32,
             );
             if tty_term_has((*tty).term, tty_code_code::TTYC_INDN) {
                 tty_putcode_i(
-                    tty,
+                    &mut *tty,
                     tty_code_code::TTYC_INDN,
                     (*tty).sy.wrapping_add(1) as i32,
                 );
             } else if tty_term_has((*tty).term, tty_code_code::TTYC_IND) {
                 for _ in 0..(*tty).sy.wrapping_add(1) {
-                    tty_putcode(tty, tty_code_code::TTYC_IND);
+                    tty_putcode(&mut *tty, tty_code_code::TTYC_IND);
                 }
             } else {
-                tty_putcode(tty, tty_code_code::TTYC_CLEAR);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_CLEAR);
             }
         }
-        tty_putcode(tty, tty_code_code::TTYC_SMKX);
+        tty_putcode(&mut *tty, tty_code_code::TTYC_SMKX);
 
         if tty_acs_needed(tty) {
             // log_debug("%s: using capabilities for ACS", (*c).name);
-            tty_putcode(tty, tty_code_code::TTYC_ENACS);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_ENACS);
         } else {
             // log_debug("%s: using UTF-8 for ACS", (*c).name);
         }
 
-        tty_putcode(tty, tty_code_code::TTYC_CNORM);
+        tty_putcode(&mut *tty, tty_code_code::TTYC_CNORM);
         if tty_term_has((*tty).term, tty_code_code::TTYC_KMOUS) {
-            tty_puts(tty, c!("\x1b[?1000l\x1b[?1002l\x1b[?1003l"));
-            tty_puts(tty, c!("\x1b[?1006l\x1b[?1005l"));
+            tty_puts_(&mut *tty, b"\x1b[?1000l\x1b[?1002l\x1b[?1003l");
+            tty_puts_(&mut *tty, b"\x1b[?1006l\x1b[?1005l");
         }
         if tty_term_has((*tty).term, tty_code_code::TTYC_ENBP) {
-            tty_putcode(tty, tty_code_code::TTYC_ENBP);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_ENBP);
         }
 
         if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
             // Subscribe to theme changes and request theme now.
-            tty_puts(tty, c!("\x1b[?2031h\x1b[?996n"));
+            tty_puts_(&mut *tty, b"\x1b[?2031h\x1b[?996n");
         }
 
         tty_start_start_timer(tty);
@@ -525,18 +525,18 @@ pub unsafe fn tty_send_requests(tty: *mut tty) {
 
         if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
             if !(*tty).flags.intersects(tty_flags::TTY_HAVEDA) {
-                tty_puts(tty, c!("\x1b[c"));
+                tty_puts_(&mut *tty, b"\x1b[c");
             }
             if !(*tty).flags.intersects(tty_flags::TTY_HAVEDA2) {
-                tty_puts(tty, c!("\x1b[>c"));
+                tty_puts_(&mut *tty, b"\x1b[>c");
             }
             if !(*tty).flags.intersects(tty_flags::TTY_HAVEXDA) {
-                tty_puts(tty, c!("\x1b[>q"));
+                tty_puts_(&mut *tty, b"\x1b[>q");
             }
             if !(*tty).flags.intersects(tty_flags::TTY_HAVESYNC) {
-                tty_puts(tty, c!("\x1b[?2026$p"));
+                tty_puts_(&mut *tty, b"\x1b[?2026$p");
             }
-            tty_puts(tty, c!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\"));
+            tty_puts_(&mut *tty, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
             (*tty).flags |= tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG;
         } else {
             (*tty).flags |= TTY_ALL_REQUEST_FLAGS;
@@ -568,7 +568,7 @@ pub unsafe fn tty_repeat_requests(tty: *mut tty, force: bool) {
         (*tty).last_requests = t;
 
         if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
-            tty_puts(tty, c!("\x1b]10;?\x1b\\\x1b]11;?\x1b\\"));
+            tty_puts_(&mut *tty, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
             (*tty).flags |= tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG;
         }
         tty_start_start_timer(tty);
@@ -611,52 +611,52 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
         }
 
         tty_raw(
-            tty,
+            fd,
             &(&*(*tty).term).string_ii(tty_code_code::TTYC_CSR, 0, ws.ws_row as i32 - 1),
         );
         if tty_acs_needed(tty) {
-            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMACS));
+            tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_RMACS));
         }
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_SGR0));
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMKX));
+        tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_SGR0));
+        tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_RMKX));
         if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
-            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
+            tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
         }
         if (*tty).cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT {
             if tty_term_has((*tty).term, tty_code_code::TTYC_SE) {
-                tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_SE));
+                tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_SE));
             } else if tty_term_has((*tty).term, tty_code_code::TTYC_SS) {
-                tty_raw(tty, &(&*(*tty).term).string_i(tty_code_code::TTYC_SS, 0));
+                tty_raw(fd, &(&*(*tty).term).string_i(tty_code_code::TTYC_SS, 0));
             }
         }
         if (*tty).ccolour != -1 {
-            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CR));
+            tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_CR));
         }
 
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CNORM));
+        tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_CNORM));
         if tty_term_has((*tty).term, tty_code_code::TTYC_KMOUS) {
-            tty_raw(tty, b"\x1b[?1000l\x1b[?1002l\x1b[?1003l");
-            tty_raw(tty, b"\x1b[?1006l\x1b[?1005l");
+            tty_raw(fd, b"\x1b[?1000l\x1b[?1002l\x1b[?1003l");
+            tty_raw(fd, b"\x1b[?1006l\x1b[?1005l");
         }
         if tty_term_has((*tty).term, tty_code_code::TTYC_DSBP) {
-            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSBP));
+            tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_DSBP));
         }
 
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSESC));
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSFCS));
-        tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSEKS));
+        tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_DSESC));
+        tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_DSFCS));
+        tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_DSEKS));
 
         if tty_use_margin(tty) {
-            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_DSMG));
+            tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_DSMG));
         }
         if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
-            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_RMCUP));
+            tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_RMCUP));
         } else {
-            tty_raw(tty, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
+            tty_raw(fd, tty_term_string((*tty).term, tty_code_code::TTYC_CLEAR));
         }
 
         if (*(*tty).term).flags.intersects(term_flags::TERM_VT100LIKE) {
-            tty_raw(tty, b"\x1b[?2031l");
+            tty_raw(fd, b"\x1b[?2031l");
         }
 
         setblocking((*c).fd, 1);
@@ -704,15 +704,24 @@ pub unsafe fn tty_update_features(tty: *mut tty) {
         }
 
         if tty_use_margin(tty) {
-            tty_putcode(tty, tty_code_code::TTYC_ENMG);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_ENMG);
         }
         if options_get_number_(GLOBAL_OPTIONS, "extended-keys") != 0 {
-            tty_puts_(tty, tty_term_string((*tty).term, tty_code_code::TTYC_ENEKS));
+            tty_puts_(
+                &mut *tty,
+                tty_term_string((*tty).term, tty_code_code::TTYC_ENEKS),
+            );
         }
         if options_get_number_(GLOBAL_OPTIONS, "focus-events") != 0 {
-            tty_puts_(tty, tty_term_string((*tty).term, tty_code_code::TTYC_ENFCS));
+            tty_puts_(
+                &mut *tty,
+                tty_term_string((*tty).term, tty_code_code::TTYC_ENFCS),
+            );
         }
-        tty_puts_(tty, tty_term_string((*tty).term, tty_code_code::TTYC_ENESC));
+        tty_puts_(
+            &mut *tty,
+            tty_term_string((*tty).term, tty_code_code::TTYC_ENESC),
+        );
 
         // Features might have changed since the first draw during attach. For
         // example, this happens when DA responses are received.
@@ -722,108 +731,94 @@ pub unsafe fn tty_update_features(tty: *mut tty) {
     }
 }
 
-pub unsafe fn tty_raw(tty: *mut tty, mut s: &[u8]) {
-    unsafe {
-        let c = (*tty).client;
-
-        for _ in 0..5 {
-            let n = libc::write((*c).fd, s.as_ptr().cast(), s.len());
-            if n >= 0 {
-                s = &s[n as usize..];
+/// Write the bytes straight to the descriptor of the terminal, up to 5 tries: the output buffer
+/// is not used. It is for the codes that restore the terminal when the tty stops.
+pub fn tty_raw(fd: std::os::fd::BorrowedFd<'_>, mut s: &[u8]) {
+    for _ in 0..5 {
+        match sys::write(fd, s) {
+            Ok(n) => {
+                s = &s[n..];
                 if s.is_empty() {
                     break;
                 }
-            } else if n == -1 && errno!() != libc::EAGAIN {
-                break;
             }
-            libc::usleep(100);
+            Err(e) if e.0 != libc::EAGAIN => break,
+            Err(_) => {}
         }
+        std::thread::sleep(std::time::Duration::from_micros(100));
     }
 }
 
-pub unsafe fn tty_putcode(tty: *mut tty, code: tty_code_code) {
+pub unsafe fn tty_putcode(tty: &mut tty, code: tty_code_code) {
     unsafe {
-        tty_puts_(tty, tty_term_string((*tty).term, code));
+        let term = tty.term;
+        tty_puts_(tty, tty_term_string(term, code));
     }
 }
 
-pub unsafe fn tty_putcode_i(tty: *mut tty, code: tty_code_code, a: i32) {
+pub unsafe fn tty_putcode_i(tty: &mut tty, code: tty_code_code, a: i32) {
     unsafe {
         if a < 0 {
             return;
         }
-        tty_puts_(tty, &(&*(*tty).term).string_i(code, a));
+        let term = tty.term;
+        tty_puts_(tty, &(&*term).string_i(code, a));
     }
 }
 
-pub unsafe fn tty_putcode_ii(tty: *mut tty, code: tty_code_code, a: i32, b: i32) {
+pub unsafe fn tty_putcode_ii(tty: &mut tty, code: tty_code_code, a: i32, b: i32) {
     unsafe {
         if a < 0 || b < 0 {
             return;
         }
-        tty_puts_(tty, &(&*(*tty).term).string_ii(code, a, b));
+        let term = tty.term;
+        tty_puts_(tty, &(&*term).string_ii(code, a, b));
     }
 }
 
-pub unsafe fn tty_putcode_iii(tty: *mut tty, code: tty_code_code, a: i32, b: i32, c: i32) {
+pub unsafe fn tty_putcode_iii(tty: &mut tty, code: tty_code_code, a: i32, b: i32, c: i32) {
     unsafe {
         if a < 0 || b < 0 || c < 0 {
             return;
         }
-        tty_puts_(tty, &(&*(*tty).term).string_iii(code, a, b, c));
+        let term = tty.term;
+        tty_puts_(tty, &(&*term).string_iii(code, a, b, c));
     }
 }
 
-pub unsafe fn tty_putcode_s(tty: *mut tty, code: tty_code_code, a: *const u8) {
+pub unsafe fn tty_putcode_s(tty: &mut tty, code: tty_code_code, a: &[u8]) {
     unsafe {
-        if !a.is_null() {
-            tty_puts_(
-                tty,
-                &(&*(*tty).term).string_s(code, CStr::from_ptr(a.cast()).to_bytes()),
-            );
-        }
+        let term = tty.term;
+        tty_puts_(tty, &(&*term).string_s(code, a));
     }
 }
 
-pub unsafe fn tty_putcode_ss(tty: *mut tty, code: tty_code_code, a: *const u8, b: *const u8) {
+pub unsafe fn tty_putcode_ss(tty: &mut tty, code: tty_code_code, a: &[u8], b: &[u8]) {
     unsafe {
-        if !a.is_null() && !b.is_null() {
-            tty_puts_(
-                tty,
-                &(&*(*tty).term).string_ss(
-                    code,
-                    CStr::from_ptr(a.cast()).to_bytes(),
-                    CStr::from_ptr(b.cast()).to_bytes(),
-                ),
-            );
-        }
+        let term = tty.term;
+        tty_puts_(tty, &(&*term).string_ss(code, a, b));
     }
 }
 
-pub unsafe fn tty_add(tty: *mut tty, buf: *const u8, len: usize) {
+/// Add bytes to the output of the tty, or count them as discarded when the client is blocked.
+pub unsafe fn tty_add(tty: &mut tty, buf: &[u8]) {
     unsafe {
-        let c = (*tty).client;
-
-        if (*tty).flags.intersects(tty_flags::TTY_BLOCK) {
-            (*tty).discarded += len;
+        if tty.flags.intersects(tty_flags::TTY_BLOCK) {
+            tty.discarded += buf.len();
             return;
         }
 
-        if let Some(out) = (*tty).out.as_mut() {
-            out.add(if len == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(buf, len)
-            });
+        if let Some(out) = tty.out.as_mut() {
+            out.add(buf);
         }
         // log_debug("%s: %.*s", (*c).name, (int)len, buf);
-        (*c).written += len;
+        tty.written += buf.len();
 
         if TTY_LOG_FD != -1 {
-            libc::write(TTY_LOG_FD, buf.cast(), len);
+            libc::write(TTY_LOG_FD, buf.as_ptr().cast(), buf.len());
         }
-        if (*tty).flags.intersects(tty_flags::TTY_STARTED)
-            && let Some(event_out) = &(*tty).event_out
+        if tty.flags.intersects(tty_flags::TTY_STARTED)
+            && let Some(event_out) = &tty.event_out
             && !event_out.pending(EV_WRITE)
         {
             event_out.add(None);
@@ -831,89 +826,81 @@ pub unsafe fn tty_add(tty: *mut tty, buf: *const u8, len: usize) {
     }
 }
 
-pub unsafe fn tty_puts(tty: *mut tty, s: *const u8) {
-    unsafe {
-        if *s != b'\0' {
-            tty_add(tty, s, strlen(s));
-        }
-    }
-}
-
-pub unsafe fn tty_puts_(tty: *mut tty, s: &[u8]) {
+pub unsafe fn tty_puts_(tty: &mut tty, s: &[u8]) {
     unsafe {
         if !s.is_empty() {
-            tty_add(tty, s.as_ptr(), s.len());
+            tty_add(tty, s);
         }
     }
 }
 
-pub unsafe fn tty_putc(tty: *mut tty, ch: u8) {
+pub unsafe fn tty_putc(tty: &mut tty, ch: u8) {
     unsafe {
-        if (*(*tty).term).flags.intersects(term_flags::TERM_NOAM)
+        if (*tty.term).flags.intersects(term_flags::TERM_NOAM)
             && ch >= 0x20
             && ch != 0x7f
-            && (*tty).cy == (*tty).sy - 1
-            && (*tty).cx + 1 >= (*tty).sx
+            && tty.cy == tty.sy - 1
+            && tty.cx + 1 >= tty.sx
         {
             return;
         }
 
-        if (*tty).cell.attr.intersects(grid_attr::GRID_ATTR_CHARSET) {
+        if tty.cell.attr.intersects(grid_attr::GRID_ATTR_CHARSET) {
             let acs = tty_acs_get(tty, ch);
             if !acs.is_null() {
-                tty_add(tty, acs, strlen(acs));
+                tty_add(tty, CStr::from_ptr(acs.cast()).to_bytes());
             } else {
-                tty_add(tty, (&raw const ch).cast(), 1);
+                tty_add(tty, &[ch]);
             }
         } else {
-            tty_add(tty, (&raw const ch).cast(), 1);
+            tty_add(tty, &[ch]);
         }
 
         if ch >= 0x20 && ch != 0x7f {
-            if (*tty).cx >= (*tty).sx {
-                (*tty).cx = 1;
-                if (*tty).cy != (*tty).rlower {
-                    (*tty).cy += 1;
+            if tty.cx >= tty.sx {
+                tty.cx = 1;
+                if tty.cy != tty.rlower {
+                    tty.cy += 1;
                 }
 
                 // On !am terminals, force the cursor position to where
                 // we think it should be after a line wrap - this means
                 // it works on sensible terminals as well.
-                if (*(*tty).term).flags.intersects(term_flags::TERM_NOAM) {
-                    tty_putcode_ii(
-                        tty,
-                        tty_code_code::TTYC_CUP,
-                        (*tty).cy as i32,
-                        (*tty).cx as i32,
-                    );
+                if (*tty.term).flags.intersects(term_flags::TERM_NOAM) {
+                    let (cy, cx) = (tty.cy as i32, tty.cx as i32);
+                    tty_putcode_ii(tty, tty_code_code::TTYC_CUP, cy, cx);
                 }
             } else {
-                (*tty).cx += 1;
+                tty.cx += 1;
             }
         }
     }
 }
 
-pub unsafe fn tty_putn(tty: *mut tty, buf: *const c_void, mut len: usize, width: u32) {
+/// Add the bytes of a cell to the output and move the cursor over its width.
+pub unsafe fn tty_putn(tty: &mut tty, mut buf: &[u8], width: u32) {
     unsafe {
-        if (*(*tty).term).flags.intersects(term_flags::TERM_NOAM)
-            && (*tty).cy == (*tty).sy - 1
-            && (*tty).cx as usize + len >= (*tty).sx as usize
+        if (*tty.term).flags.intersects(term_flags::TERM_NOAM)
+            && tty.cy == tty.sy - 1
+            && tty.cx as usize + buf.len() >= tty.sx as usize
         {
-            len = ((*tty).sx - (*tty).cx - 1) as usize;
+            // C reads the length from a u_int that can wrap here (the cursor is past the last
+            // column): it cannot be longer than the bytes that there are.
+            let keep = tty.sx.wrapping_sub(tty.cx).wrapping_sub(1) as usize;
+            buf = &buf[..keep.min(buf.len())];
         }
 
-        tty_add(tty, buf.cast(), len);
-        if (*tty).cx + width > (*tty).sx {
-            (*tty).cx = ((*tty).cx + width) - (*tty).sx;
-            if (*tty).cx <= (*tty).sx {
-                (*tty).cy += 1;
+        tty_add(tty, buf);
+        if tty.cx + width > tty.sx {
+            tty.cx = (tty.cx + width) - tty.sx;
+            if tty.cx <= tty.sx {
+                tty.cy += 1;
             } else {
-                (*tty).cx = u32::MAX;
-                (*tty).cy = u32::MAX;
+                tty.cx = u32::MAX;
+                tty.cy = u32::MAX;
             }
         } else {
-            (*tty).cx += width;
+            tty.cx += width;
         }
     }
 }
@@ -923,11 +910,11 @@ pub unsafe fn tty_set_italics(tty: *mut tty) {
         if tty_term_has((*tty).term, tty_code_code::TTYC_SITM) {
             let s = options_get_string_(GLOBAL_OPTIONS, "default-terminal");
             if !streq_(s, "screen") && libc::strncmp(s, c!("screen-"), 7) != 0 {
-                tty_putcode(tty, tty_code_code::TTYC_SITM);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_SITM);
                 return;
             }
         }
-        tty_putcode(tty, tty_code_code::TTYC_SMSO);
+        tty_putcode(&mut *tty, tty_code_code::TTYC_SMSO);
     }
 }
 
@@ -939,9 +926,9 @@ pub unsafe fn tty_set_title(tty: *mut tty, title: *const u8) {
             return;
         }
 
-        tty_putcode(tty, tty_code_code::TTYC_TSL);
-        tty_puts(tty, title);
-        tty_putcode(tty, tty_code_code::TTYC_FSL);
+        tty_putcode(&mut *tty, tty_code_code::TTYC_TSL);
+        tty_puts_(&mut *tty, CStr::from_ptr(title.cast()).to_bytes());
+        tty_putcode(&mut *tty, tty_code_code::TTYC_FSL);
     }
 }
 
@@ -949,7 +936,7 @@ pub unsafe fn tty_set_progress_bar(tty: *mut tty, pb: *const progress_bar) {
     unsafe {
         if tty_term_has((*tty).term, tty_code_code::TTYC_SPB) {
             tty_putcode_ii(
-                tty,
+                &mut *tty,
                 tty_code_code::TTYC_SPB,
                 (*pb).state as i32,
                 (*pb).progress,
@@ -966,16 +953,14 @@ pub unsafe fn tty_set_path(tty: *mut tty, title: *const u8) {
             return;
         }
 
-        tty_putcode(tty, tty_code_code::TTYC_SWD);
-        tty_puts(tty, title);
-        tty_putcode(tty, tty_code_code::TTYC_FSL);
+        tty_putcode(&mut *tty, tty_code_code::TTYC_SWD);
+        tty_puts_(&mut *tty, CStr::from_ptr(title.cast()).to_bytes());
+        tty_putcode(&mut *tty, tty_code_code::TTYC_FSL);
     }
 }
 
 pub unsafe fn tty_force_cursor_colour(tty: *mut tty, mut c: i32) {
     unsafe {
-        let mut s: [u8; 13] = [0; 13];
-
         if c != -1 {
             c = tty_map_theme_colour(tty, c);
             c = colour_force_rgb(c);
@@ -984,11 +969,11 @@ pub unsafe fn tty_force_cursor_colour(tty: *mut tty, mut c: i32) {
             return;
         }
         if c == -1 {
-            tty_putcode(tty, tty_code_code::TTYC_CR);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_CR);
         } else {
             let (r, g, b) = colour_split_rgb(c);
-            _ = xsnprintf_!((&raw mut s).cast(), 13, "rgb:{:02x}/{:02x}/{:02x}", r, g, b,);
-            tty_putcode_s(tty, tty_code_code::TTYC_CS, (&raw const s).cast::<u8>());
+            let s = format!("rgb:{r:02x}/{g:02x}/{b:02x}");
+            tty_putcode_s(&mut *tty, tty_code_code::TTYC_CS, s.as_bytes());
         }
         (*tty).ccolour = c;
     }
@@ -1012,7 +997,7 @@ pub unsafe fn tty_update_cursor(tty: *mut tty, mode: mode_flag, s: *mut screen) 
         // If cursor is off, set as invisible.
         if !cmode.intersects(mode_flag::MODE_CURSOR) {
             if (*tty).mode.intersects(mode_flag::MODE_CURSOR) {
-                tty_putcode(tty, tty_code_code::TTYC_CIVIS);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_CIVIS);
             }
             return cmode;
         }
@@ -1048,53 +1033,53 @@ pub unsafe fn tty_update_cursor(tty: *mut tty, mode: mode_flag, s: *mut screen) 
         //
         // If no style, has been set (SCREEN_CURSOR_DEFAULT), then send cvvis
         // if either the blinking or very visible flags are set.
-        tty_putcode(tty, tty_code_code::TTYC_CNORM);
+        tty_putcode(&mut *tty, tty_code_code::TTYC_CNORM);
         match cstyle {
             screen_cursor_style::SCREEN_CURSOR_DEFAULT => {
                 if (*tty).cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT {
                     if tty_term_has((*tty).term, tty_code_code::TTYC_SE) {
-                        tty_putcode(tty, tty_code_code::TTYC_SE);
+                        tty_putcode(&mut *tty, tty_code_code::TTYC_SE);
                     } else {
-                        tty_putcode_i(tty, tty_code_code::TTYC_SS, 0);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_SS, 0);
                     }
                 }
                 if cmode.intersects(
                     mode_flag::MODE_CURSOR_BLINKING | mode_flag::MODE_CURSOR_VERY_VISIBLE,
                 ) {
-                    tty_putcode(tty, tty_code_code::TTYC_CVVIS);
+                    tty_putcode(&mut *tty, tty_code_code::TTYC_CVVIS);
                 }
             }
             screen_cursor_style::SCREEN_CURSOR_BLOCK => {
                 if tty_term_has((*tty).term, tty_code_code::TTYC_SS) {
                     if cmode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
-                        tty_putcode_i(tty, tty_code_code::TTYC_SS, 1);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_SS, 1);
                     } else {
-                        tty_putcode_i(tty, tty_code_code::TTYC_SS, 2);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_SS, 2);
                     }
                 } else if cmode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
-                    tty_putcode(tty, tty_code_code::TTYC_CVVIS);
+                    tty_putcode(&mut *tty, tty_code_code::TTYC_CVVIS);
                 }
             }
             screen_cursor_style::SCREEN_CURSOR_UNDERLINE => {
                 if tty_term_has((*tty).term, tty_code_code::TTYC_SS) {
                     if cmode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
-                        tty_putcode_i(tty, tty_code_code::TTYC_SS, 3);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_SS, 3);
                     } else {
-                        tty_putcode_i(tty, tty_code_code::TTYC_SS, 4);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_SS, 4);
                     }
                 } else if cmode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
-                    tty_putcode(tty, tty_code_code::TTYC_CVVIS);
+                    tty_putcode(&mut *tty, tty_code_code::TTYC_CVVIS);
                 }
             }
             screen_cursor_style::SCREEN_CURSOR_BAR => {
                 if tty_term_has((*tty).term, tty_code_code::TTYC_SS) {
                     if cmode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
-                        tty_putcode_i(tty, tty_code_code::TTYC_SS, 5);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_SS, 5);
                     } else {
-                        tty_putcode_i(tty, tty_code_code::TTYC_SS, 6);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_SS, 6);
                     }
                 } else if cmode.intersects(mode_flag::MODE_CURSOR_BLINKING) {
-                    tty_putcode(tty, tty_code_code::TTYC_CVVIS);
+                    tty_putcode(&mut *tty, tty_code_code::TTYC_CVVIS);
                 }
             }
         }
@@ -1136,16 +1121,16 @@ pub unsafe fn tty_update_mode(tty: *mut tty, mut mode: mode_flag, s: *mut screen
             // If the mouse modes have changed, clear then all and apply
             // again. There are differences in how terminals track the
             // various bits.
-            tty_puts(tty, c!("\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l"));
+            tty_puts_(&mut *tty, b"\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
             if mode.intersects(ALL_MOUSE_MODES) {
-                tty_puts(tty, c!("\x1b[?1006h"));
+                tty_puts_(&mut *tty, b"\x1b[?1006h");
             }
             if mode.intersects(mode_flag::MODE_MOUSE_ALL) {
-                tty_puts(tty, c!("\x1b[?1000h\x1b[?1002h\x1b[?1003h"));
+                tty_puts_(&mut *tty, b"\x1b[?1000h\x1b[?1002h\x1b[?1003h");
             } else if mode.intersects(mode_flag::MODE_MOUSE_BUTTON) {
-                tty_puts(tty, c!("\x1b[?1000h\x1b[?1002h"));
+                tty_puts_(&mut *tty, b"\x1b[?1000h\x1b[?1002h");
             } else if mode.intersects(mode_flag::MODE_MOUSE_STANDARD) {
-                tty_puts(tty, c!("\x1b[?1000h"));
+                tty_puts_(&mut *tty, b"\x1b[?1000h");
             }
         }
         (*tty).mode = mode;
@@ -1160,13 +1145,13 @@ pub unsafe fn tty_emulate_repeat(
 ) {
     unsafe {
         if tty_term_has((*tty).term, code) {
-            tty_putcode_i(tty, code, n as i32);
+            tty_putcode_i(&mut *tty, code, n as i32);
         } else {
             while {
                 n -= 1;
                 n > 0
             } {
-                tty_putcode(tty, code1);
+                tty_putcode(&mut *tty, code1);
             }
         }
     }
@@ -1174,19 +1159,15 @@ pub unsafe fn tty_emulate_repeat(
 
 pub unsafe fn tty_repeat_space(tty: *mut tty, mut n: u32) {
     const SIZEOF_S: usize = 500;
-    static mut S: [u8; SIZEOF_S] = [0; SIZEOF_S];
+    const S: [u8; SIZEOF_S] = [b' '; SIZEOF_S];
 
     unsafe {
-        if S[0] != b' ' {
-            libc::memset((&raw mut S).cast(), ' ' as i32, SIZEOF_S);
-        }
-
         while n > SIZEOF_S as u32 {
-            tty_putn(tty, (&raw mut S).cast(), SIZEOF_S, SIZEOF_S as u32);
+            tty_putn(&mut *tty, &S, SIZEOF_S as u32);
             n -= SIZEOF_S as u32;
         }
         if n != 0 {
-            tty_putn(tty, (&raw mut S).cast(), n as usize, n);
+            tty_putn(&mut *tty, &S[..n as usize], n);
         }
     }
 }
@@ -1504,21 +1485,21 @@ pub unsafe fn tty_clear_line(
             // Off the end of the line, use EL if available.
             if px + nx >= (*tty).sx && tty_term_has((*tty).term, tty_code_code::TTYC_EL) {
                 tty_cursor(tty, px, py);
-                tty_putcode(tty, tty_code_code::TTYC_EL);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_EL);
                 return;
             }
 
             // At the start of the line. Use EL1.
             if px == 0 && tty_term_has((*tty).term, tty_code_code::TTYC_EL1) {
                 tty_cursor(tty, px + nx - 1, py);
-                tty_putcode(tty, tty_code_code::TTYC_EL1);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_EL1);
                 return;
             }
 
             // Section of line. Use ECH if possible.
             if tty_term_has((*tty).term, tty_code_code::TTYC_ECH) {
                 tty_cursor(tty, px, py);
-                tty_putcode_i(tty, tty_code_code::TTYC_ECH, nx as i32);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_ECH, nx as i32);
                 return;
             }
         }
@@ -1691,7 +1672,7 @@ pub unsafe fn tty_clear_area(
                 && tty_term_has((*tty).term, tty_code_code::TTYC_ED)
             {
                 tty_cursor(tty, 0, py);
-                tty_putcode(tty, tty_code_code::TTYC_ED);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_ED);
                 return;
             }
 
@@ -1710,7 +1691,10 @@ pub unsafe fn tty_clear_area(
                     py + ny,
                     px + nx,
                 );
-                tty_puts(tty, (&raw const tmp).cast());
+                tty_puts_(
+                    &mut *tty,
+                    CStr::from_ptr((&raw const tmp).cast()).to_bytes(),
+                );
                 return;
             }
 
@@ -1723,7 +1707,7 @@ pub unsafe fn tty_clear_area(
             {
                 tty_region(tty, py, py + ny - 1);
                 tty_margin_off(tty);
-                tty_putcode_i(tty, tty_code_code::TTYC_INDN, ny as i32);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_INDN, ny as i32);
                 return;
             }
 
@@ -1737,7 +1721,7 @@ pub unsafe fn tty_clear_area(
             {
                 tty_region(tty, py, py + ny - 1);
                 tty_margin(tty, px, px + nx - 1);
-                tty_putcode_i(tty, tty_code_code::TTYC_INDN, ny as i32);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_INDN, ny as i32);
                 return;
             }
         }
@@ -1989,7 +1973,7 @@ pub unsafe fn tty_sync_start(tty: *mut tty) {
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_SYNC) {
             // log_debug("%s sync start", (*(*tty).client).name);
-            tty_putcode_i(tty, tty_code_code::TTYC_SYNC, 1);
+            tty_putcode_i(&mut *tty, tty_code_code::TTYC_SYNC, 1);
         }
     }
 }
@@ -2006,7 +1990,7 @@ pub unsafe fn tty_sync_end(tty: *mut tty) {
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_SYNC) {
             // log_debug("%s sync end", (*(*tty).client).name);
-            tty_putcode_i(tty, tty_code_code::TTYC_SYNC, 2);
+            tty_putcode_i(&mut *tty, tty_code_code::TTYC_SYNC, 2);
         }
     }
 }
@@ -2251,9 +2235,9 @@ pub unsafe fn tty_cmd_reverseindex(tty: *mut tty, ctx: *const tty_ctx) {
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).orupper);
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_RI) {
-            tty_putcode(tty, tty_code_code::TTYC_RI);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_RI);
         } else {
-            tty_putcode_i(tty, tty_code_code::TTYC_RIN, 1);
+            tty_putcode_i(&mut *tty, tty_code_code::TTYC_RIN, 1);
         }
     }
 }
@@ -2288,7 +2272,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
                 tty_cursor(tty, (*tty).rright, (*tty).rlower);
             }
             for _ in 0..(*ctx).data.n() {
-                tty_putc(tty, b'\n');
+                tty_putc(&mut *tty, b'\n');
             }
         } else {
             if (*tty).cy == u32::MAX {
@@ -2296,7 +2280,7 @@ pub unsafe fn tty_cmd_scrollup(tty: *mut tty, ctx: *const tty_ctx) {
             } else {
                 tty_cursor(tty, 0, (*tty).cy);
             }
-            tty_putcode_i(tty, tty_code_code::TTYC_INDN, (*ctx).data.n() as i32);
+            tty_putcode_i(&mut *tty, tty_code_code::TTYC_INDN, (*ctx).data.n() as i32);
         }
     }
 }
@@ -2328,10 +2312,10 @@ pub unsafe fn tty_cmd_scrolldown(tty: *mut tty, ctx: *const tty_ctx) {
         tty_cursor_pane(tty, ctx, (*ctx).ocx, (*ctx).orupper);
 
         if tty_term_has((*tty).term, tty_code_code::TTYC_RIN) {
-            tty_putcode_i(tty, tty_code_code::TTYC_RIN, (*ctx).data.n() as i32);
+            tty_putcode_i(&mut *tty, tty_code_code::TTYC_RIN, (*ctx).data.n() as i32);
         } else {
             for _ in 0..(*ctx).data.n() {
-                tty_putcode(tty, tty_code_code::TTYC_RI);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_RI);
             }
         }
     }
@@ -2422,7 +2406,7 @@ pub unsafe fn tty_cmd_alignmenttest(tty: *mut tty, ctx: *const tty_ctx) {
         for j in 0..(*ctx).sy {
             tty_cursor_pane(tty, ctx, 0, j);
             for _ in 0..(*ctx).sx {
-                tty_putc(tty, b'E');
+                tty_putc(&mut *tty, b'E');
             }
         }
     }
@@ -2546,9 +2530,11 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
                 let cx = rr.px - (*ctx).xoff + (*ctx).wox;
                 tty_cursor_pane_unless_wrap(tty, ctx, cx, (*ctx).ocy);
                 tty_putn(
-                    tty,
-                    cp.add(rr.px as usize - px as usize).cast(),
-                    rr.nx as usize,
+                    &mut *tty,
+                    std::slice::from_raw_parts(
+                        cp.add(rr.px as usize - px as usize).cast(),
+                        rr.nx as usize,
+                    ),
                     rr.nx,
                 );
             }
@@ -2610,12 +2596,17 @@ pub unsafe fn tty_set_selection(tty: *mut tty, flags: *const u8, buf: *const u8,
             // SAFETY: the caller gives len bytes at buf.
             std::slice::from_raw_parts(buf, len)
         };
-        let encoded = xstrdup_bytes(&b64_ntop(data)).as_ptr();
+        let encoded = b64_ntop(data);
 
         (*tty).flags |= tty_flags::TTY_NOBLOCK;
-        tty_putcode_ss(tty, tty_code_code::TTYC_MS, flags, encoded);
-
-        free_(encoded);
+        if !flags.is_null() {
+            tty_putcode_ss(
+                &mut *tty,
+                tty_code_code::TTYC_MS,
+                CStr::from_ptr(flags.cast()).to_bytes(),
+                until_nul(encoded.as_ref()),
+            );
+        }
     }
 }
 
@@ -2625,7 +2616,14 @@ pub unsafe fn tty_cmd_rawstring(tty: *mut tty, ctx: *const tty_ctx) {
             return;
         };
         (*tty).flags |= tty_flags::TTY_NOBLOCK;
-        tty_add(tty, data, size);
+        tty_add(
+            &mut *tty,
+            if size == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(data, size)
+            },
+        );
         tty_invalidate(tty);
     }
 }
@@ -2706,7 +2704,7 @@ pub unsafe fn tty_cmd_sixelimage(tty: *mut tty, ctx: *const tty_ctx) {
             tty_cursor(tty, x, y);
 
             (*tty).flags |= tty_flags::TTY_NOBLOCK;
-            tty_add(tty, data.as_ptr(), data.len());
+            tty_add(&mut *tty, &data);
             tty_invalidate(tty);
         }
     }
@@ -2759,15 +2757,14 @@ pub unsafe fn tty_cell(tty: *mut tty, gc: *const grid_cell, style_ctx: *const tt
             if (*gcp).data.data[0] < 0x20 || (*gcp).data.data[0] == 0x7f {
                 return;
             }
-            tty_putc(tty, (*gcp).data.data[0]);
+            tty_putc(&mut *tty, (*gcp).data.data[0]);
             return;
         }
 
         // Write the data.
         tty_putn(
-            tty,
-            (&raw const (*gcp).data.data).cast(),
-            (*gcp).data.size as usize,
+            &mut *tty,
+            &(&(*gcp).data.data)[..(*gcp).data.size as usize],
             (*gcp).data.width as u32,
         );
     }
@@ -2779,12 +2776,12 @@ pub unsafe fn tty_reset(tty: *mut tty) {
 
         if !grid_cells_equal(&*gc, &GRID_DEFAULT_CELL) {
             if (*gc).link != 0 {
-                tty_putcode_ss(tty, tty_code_code::TTYC_HLS, c!(""), c!(""));
+                tty_putcode_ss(&mut *tty, tty_code_code::TTYC_HLS, b"", b"");
             }
             if (*gc).attr.intersects(grid_attr::GRID_ATTR_CHARSET) && tty_acs_needed(tty) {
-                tty_putcode(tty, tty_code_code::TTYC_RMACS);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_RMACS);
             }
-            tty_putcode(tty, tty_code_code::TTYC_SGR0);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_SGR0);
             memcpy__(gc, &raw const GRID_DEFAULT_CELL);
         }
         memcpy__(&raw mut (*tty).last_cell, &raw const GRID_DEFAULT_CELL);
@@ -2805,9 +2802,9 @@ pub unsafe fn tty_invalidate(tty: *mut tty) {
 
         if (*tty).flags.intersects(tty_flags::TTY_STARTED) {
             if tty_use_margin(tty) {
-                tty_putcode(tty, tty_code_code::TTYC_ENMG);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_ENMG);
             }
-            tty_putcode(tty, tty_code_code::TTYC_SGR0);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_SGR0);
 
             (*tty).mode = mode_flag::all();
             tty_update_mode(tty, mode_flag::MODE_CURSOR, null_mut());
@@ -2865,7 +2862,7 @@ pub unsafe fn tty_region(tty: *mut tty, rupper: u32, rlower: u32) {
         }
 
         tty_putcode_ii(
-            tty,
+            &mut *tty,
             tty_code_code::TTYC_CSR,
             (*tty).rupper as i32,
             (*tty).rlower as i32,
@@ -2914,7 +2911,7 @@ pub unsafe fn tty_margin(tty: *mut tty, rleft: u32, rright: u32) {
         }
 
         tty_putcode_ii(
-            tty,
+            &mut *tty,
             tty_code_code::TTYC_CSR,
             (*tty).rupper as i32,
             (*tty).rlower as i32,
@@ -2924,9 +2921,14 @@ pub unsafe fn tty_margin(tty: *mut tty, rleft: u32, rright: u32) {
         (*tty).rright = rright;
 
         if rleft == 0 && rright == (*tty).sx - 1 {
-            tty_putcode(tty, tty_code_code::TTYC_CLMG);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_CLMG);
         } else {
-            tty_putcode_ii(tty, tty_code_code::TTYC_CMG, rleft as i32, rright as i32);
+            tty_putcode_ii(
+                &mut *tty,
+                tty_code_code::TTYC_CMG,
+                rleft as i32,
+                rright as i32,
+            );
         }
         (*tty).cx = u32::MAX;
         (*tty).cy = u32::MAX;
@@ -3001,7 +3003,7 @@ pub unsafe fn tty_cursor(tty: *mut tty, mut cx: u32, cy: u32) {
 
                 // Move to home position (0, 0).
                 if cx == 0 && cy == 0 && tty_term_has(term, tty_code_code::TTYC_HOME) {
-                    tty_putcode(tty, tty_code_code::TTYC_HOME);
+                    tty_putcode(&mut *tty, tty_code_code::TTYC_HOME);
                     break 'out;
                 }
 
@@ -3011,8 +3013,8 @@ pub unsafe fn tty_cursor(tty: *mut tty, mut cx: u32, cy: u32) {
                     && thisy != (*tty).rlower
                     && (!tty_use_margin(tty) || (*tty).rleft == 0)
                 {
-                    tty_putc(tty, b'\r');
-                    tty_putc(tty, b'\n');
+                    tty_putc(&mut *tty, b'\r');
+                    tty_putc(&mut *tty, b'\n');
                     break 'out;
                 }
 
@@ -3022,20 +3024,20 @@ pub unsafe fn tty_cursor(tty: *mut tty, mut cx: u32, cy: u32) {
 
                     // To left edge.
                     if cx == 0 && (!tty_use_margin(tty) || (*tty).rleft == 0) {
-                        tty_putc(tty, b'\r');
+                        tty_putc(&mut *tty, b'\r');
                         break 'out;
                     }
 
                     // One to the left.
                     // TODO underflows on debug rust
                     if cx == thisx.wrapping_sub(1) && tty_term_has(term, tty_code_code::TTYC_CUB1) {
-                        tty_putcode(tty, tty_code_code::TTYC_CUB1);
+                        tty_putcode(&mut *tty, tty_code_code::TTYC_CUB1);
                         break 'out;
                     }
 
                     // One to the right.
                     if cx == thisx + 1 && tty_term_has(term, tty_code_code::TTYC_CUF1) {
-                        tty_putcode(tty, tty_code_code::TTYC_CUF1);
+                        tty_putcode(&mut *tty, tty_code_code::TTYC_CUF1);
                         break 'out;
                     }
 
@@ -3045,24 +3047,24 @@ pub unsafe fn tty_cursor(tty: *mut tty, mut cx: u32, cy: u32) {
                     // Use HPA if change is larger than absolute, otherwise move
                     // the cursor with CUB/CUF.
                     if change.unsigned_abs() > cx && tty_term_has(term, tty_code_code::TTYC_HPA) {
-                        tty_putcode_i(tty, tty_code_code::TTYC_HPA, cx as i32);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_HPA, cx as i32);
                         break 'out;
                     } else if change > 0
                         && tty_term_has(term, tty_code_code::TTYC_CUB)
                         && !tty_use_margin(tty)
                     {
                         if change == 2 && tty_term_has(term, tty_code_code::TTYC_CUB1) {
-                            tty_putcode(tty, tty_code_code::TTYC_CUB1);
-                            tty_putcode(tty, tty_code_code::TTYC_CUB1);
+                            tty_putcode(&mut *tty, tty_code_code::TTYC_CUB1);
+                            tty_putcode(&mut *tty, tty_code_code::TTYC_CUB1);
                             break 'out;
                         }
-                        tty_putcode_i(tty, tty_code_code::TTYC_CUB, change);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_CUB, change);
                         break 'out;
                     } else if change < 0
                         && tty_term_has(term, tty_code_code::TTYC_CUF)
                         && !tty_use_margin(tty)
                     {
-                        tty_putcode_i(tty, tty_code_code::TTYC_CUF, -change);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_CUF, -change);
                         break 'out;
                     }
                 } else if cx == thisx {
@@ -3073,7 +3075,7 @@ pub unsafe fn tty_cursor(tty: *mut tty, mut cx: u32, cy: u32) {
                         && cy + 1 == thisy // note avoids underflow in dev
                         && tty_term_has(term, tty_code_code::TTYC_CUU1)
                     {
-                        tty_putcode(tty, tty_code_code::TTYC_CUU1);
+                        tty_putcode(&mut *tty, tty_code_code::TTYC_CUU1);
                         break 'out;
                     }
 
@@ -3082,7 +3084,7 @@ pub unsafe fn tty_cursor(tty: *mut tty, mut cx: u32, cy: u32) {
                         && cy == thisy + 1
                         && tty_term_has(term, tty_code_code::TTYC_CUD1)
                     {
-                        tty_putcode(tty, tty_code_code::TTYC_CUD1);
+                        tty_putcode(&mut *tty, tty_code_code::TTYC_CUD1);
                         break 'out;
                     }
 
@@ -3096,21 +3098,21 @@ pub unsafe fn tty_cursor(tty: *mut tty, mut cx: u32, cy: u32) {
                         || (change > 0 && cy as i32 - change < (*tty).rupper as i32)
                     {
                         if tty_term_has(term, tty_code_code::TTYC_VPA) {
-                            tty_putcode_i(tty, tty_code_code::TTYC_VPA, cy as i32);
+                            tty_putcode_i(&mut *tty, tty_code_code::TTYC_VPA, cy as i32);
                             break 'out;
                         }
                     } else if change > 0 && tty_term_has(term, tty_code_code::TTYC_CUU) {
-                        tty_putcode_i(tty, tty_code_code::TTYC_CUU, change);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_CUU, change);
                         break 'out;
                     } else if change < 0 && tty_term_has(term, tty_code_code::TTYC_CUD) {
-                        tty_putcode_i(tty, tty_code_code::TTYC_CUD, -change);
+                        tty_putcode_i(&mut *tty, tty_code_code::TTYC_CUD, -change);
                         break 'out;
                     }
                 }
             } // absolute:
 
             // Absolute movement.
-            tty_putcode_ii(tty, tty_code_code::TTYC_CUP, cy as i32, cx as i32);
+            tty_putcode_ii(&mut *tty, tty_code_code::TTYC_CUP, cy as i32, cx as i32);
         } // out:
         (*tty).cx = cx;
         (*tty).cy = cy;
@@ -3134,12 +3136,12 @@ pub unsafe fn tty_hyperlink(tty: *mut tty, gc: *const grid_cell, hl: Option<Hype
             hyperlinks_get(hl, (*gc).link)
         };
         match link {
-            None => tty_putcode_ss(tty, tty_code_code::TTYC_HLS, c!(""), c!("")),
+            None => tty_putcode_ss(&mut *tty, tty_code_code::TTYC_HLS, b"", b""),
             Some(link) => tty_putcode_ss(
-                tty,
+                &mut *tty,
                 tty_code_code::TTYC_HLS,
-                link.external_id.as_ptr().cast(),
-                link.uri.as_ptr().cast(),
+                link.external_id.to_bytes(),
+                link.uri.to_bytes(),
             ),
         }
     }
@@ -3278,48 +3280,48 @@ pub unsafe fn tty_attributes(tty: *mut tty, gc: *const grid_cell, style_ctx: *co
 
         // Set the attributes.
         if changed.intersects(grid_attr::GRID_ATTR_BRIGHT) {
-            tty_putcode(tty, tty_code_code::TTYC_BOLD);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_BOLD);
         }
         if changed.intersects(grid_attr::GRID_ATTR_DIM) {
-            tty_putcode(tty, tty_code_code::TTYC_DIM);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_DIM);
         }
         if changed.intersects(grid_attr::GRID_ATTR_ITALICS) {
             tty_set_italics(tty);
         }
         if changed.intersects(GRID_ATTR_ALL_UNDERSCORE) {
             if changed.intersects(grid_attr::GRID_ATTR_UNDERSCORE) {
-                tty_putcode(tty, tty_code_code::TTYC_SMUL);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_SMUL);
             } else if changed.intersects(grid_attr::GRID_ATTR_UNDERSCORE_2) {
-                tty_putcode_i(tty, tty_code_code::TTYC_SMULX, 2);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_SMULX, 2);
             } else if changed.intersects(grid_attr::GRID_ATTR_UNDERSCORE_3) {
-                tty_putcode_i(tty, tty_code_code::TTYC_SMULX, 3);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_SMULX, 3);
             } else if changed.intersects(grid_attr::GRID_ATTR_UNDERSCORE_4) {
-                tty_putcode_i(tty, tty_code_code::TTYC_SMULX, 4);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_SMULX, 4);
             } else if changed.intersects(grid_attr::GRID_ATTR_UNDERSCORE_5) {
-                tty_putcode_i(tty, tty_code_code::TTYC_SMULX, 5);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_SMULX, 5);
             }
         }
         if changed.intersects(grid_attr::GRID_ATTR_BLINK) {
-            tty_putcode(tty, tty_code_code::TTYC_BLINK);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_BLINK);
         }
         if changed.intersects(grid_attr::GRID_ATTR_REVERSE) {
             if tty_term_has((*tty).term, tty_code_code::TTYC_REV) {
-                tty_putcode(tty, tty_code_code::TTYC_REV);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_REV);
             } else if tty_term_has((*tty).term, tty_code_code::TTYC_SMSO) {
-                tty_putcode(tty, tty_code_code::TTYC_SMSO);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_SMSO);
             }
         }
         if changed.intersects(grid_attr::GRID_ATTR_HIDDEN) {
-            tty_putcode(tty, tty_code_code::TTYC_INVIS);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_INVIS);
         }
         if changed.intersects(grid_attr::GRID_ATTR_STRIKETHROUGH) {
-            tty_putcode(tty, tty_code_code::TTYC_SMXX);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_SMXX);
         }
         if changed.intersects(grid_attr::GRID_ATTR_OVERLINE) {
-            tty_putcode(tty, tty_code_code::TTYC_SMOL);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_SMOL);
         }
         if changed.intersects(grid_attr::GRID_ATTR_CHARSET) && tty_acs_needed(tty) {
-            tty_putcode(tty, tty_code_code::TTYC_SMACS);
+            tty_putcode(&mut *tty, tty_code_code::TTYC_SMACS);
         }
 
         // Set hyperlink if any.
@@ -3347,11 +3349,11 @@ pub unsafe fn tty_colours(tty: *mut tty, gc: *const grid_cell) {
                 tty_reset(tty);
             } else {
                 if COLOUR_DEFAULT((*gc).fg) && !COLOUR_DEFAULT((*tc).fg) {
-                    tty_puts(tty, c!("\x1b[39m"));
+                    tty_puts_(&mut *tty, b"\x1b[39m");
                     (*tc).fg = (*gc).fg;
                 }
                 if COLOUR_DEFAULT((*gc).bg) && !COLOUR_DEFAULT((*tc).bg) {
-                    tty_puts(tty, c!("\x1b[49m"));
+                    tty_puts_(&mut *tty, b"\x1b[49m");
                     (*tc).bg = (*gc).bg;
                 }
             }
@@ -3573,15 +3575,15 @@ pub unsafe fn tty_colours_fg(tty: *mut tty, gc: *const grid_cell) {
             if (*gc).fg >= 90 && (*gc).fg <= 97 {
                 if (*(*tty).term).flags.intersects(term_flags::TERM_256COLOURS) {
                     _ = xsnprintf_!((&raw mut s).cast(), sizeof_s, "\x1b[{}m", (*gc).fg,);
-                    tty_puts(tty, (&raw const s).cast());
+                    tty_puts_(&mut *tty, CStr::from_ptr((&raw const s).cast()).to_bytes());
                 } else {
-                    tty_putcode_i(tty, tty_code_code::TTYC_SETAF, (*gc).fg - 90 + 8);
+                    tty_putcode_i(&mut *tty, tty_code_code::TTYC_SETAF, (*gc).fg - 90 + 8);
                 }
                 break 'save;
             }
 
             // Otherwise set the foreground colour.
-            tty_putcode_i(tty, tty_code_code::TTYC_SETAF, (*gc).fg);
+            tty_putcode_i(&mut *tty, tty_code_code::TTYC_SETAF, (*gc).fg);
         } // save:
 
         // Save the new values in the terminal current cell.
@@ -3609,15 +3611,15 @@ pub unsafe fn tty_colours_bg(tty: *mut tty, gc: *const grid_cell) {
             if (*gc).bg >= 90 && (*gc).bg <= 97 {
                 if (*(*tty).term).flags.intersects(term_flags::TERM_256COLOURS) {
                     _ = xsnprintf_!((&raw mut s).cast(), sizeof_s, "\x1b[{}m", (*gc).bg + 10,);
-                    tty_puts(tty, (&raw const s).cast());
+                    tty_puts_(&mut *tty, CStr::from_ptr((&raw const s).cast()).to_bytes());
                 } else {
-                    tty_putcode_i(tty, tty_code_code::TTYC_SETAB, (*gc).bg - 90 + 8);
+                    tty_putcode_i(&mut *tty, tty_code_code::TTYC_SETAB, (*gc).bg - 90 + 8);
                 }
                 break 'save;
             }
 
             // Otherwise set the background colour.
-            tty_putcode_i(tty, tty_code_code::TTYC_SETAB, (*gc).bg);
+            tty_putcode_i(&mut *tty, tty_code_code::TTYC_SETAB, (*gc).bg);
         } //save:
 
         // Save the new values in the terminal current cell.
@@ -3633,7 +3635,7 @@ pub unsafe fn tty_colours_us(tty: *mut tty, gc: *const grid_cell) {
         'save: {
             // Clear underline colour.
             if COLOUR_DEFAULT((*gc).us) {
-                tty_putcode(tty, tty_code_code::TTYC_OL);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_OL);
                 break 'save;
             }
 
@@ -3645,7 +3647,7 @@ pub unsafe fn tty_colours_us(tty: *mut tty, gc: *const grid_cell) {
                     c -= 82;
                 }
                 tty_putcode_i(
-                    tty,
+                    &mut *tty,
                     tty_code_code::TTYC_SETULC1,
                     c as i32 & !COLOUR_FLAG_256,
                 );
@@ -3660,11 +3662,11 @@ pub unsafe fn tty_colours_us(tty: *mut tty, gc: *const grid_cell) {
             // Write the colour. Only use setal if the RGB flag is set because the
             // non-RGB version may be wrong.
             if tty_term_has((*tty).term, tty_code_code::TTYC_SETULC) {
-                tty_putcode_i(tty, tty_code_code::TTYC_SETULC, c as i32);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_SETULC, c as i32);
             } else if tty_term_has((*tty).term, tty_code_code::TTYC_SETAL)
                 && tty_term_has((*tty).term, tty_code_code::TTYC_RGB)
             {
-                tty_putcode_i(tty, tty_code_code::TTYC_SETAL, c as i32);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_SETAL, c as i32);
             }
         } // save:
 
@@ -3677,9 +3679,9 @@ pub unsafe fn tty_try_colour(tty: *mut tty, colour: i32, type_: *const u8) -> i3
     unsafe {
         if colour & COLOUR_FLAG_256 != 0 {
             if *type_ == b'3' && tty_term_has((*tty).term, tty_code_code::TTYC_SETAF) {
-                tty_putcode_i(tty, tty_code_code::TTYC_SETAF, colour & 0xff);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_SETAF, colour & 0xff);
             } else if tty_term_has((*tty).term, tty_code_code::TTYC_SETAB) {
-                tty_putcode_i(tty, tty_code_code::TTYC_SETAB, colour & 0xff);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_SETAB, colour & 0xff);
             }
             return 0;
         }
@@ -3688,7 +3690,7 @@ pub unsafe fn tty_try_colour(tty: *mut tty, colour: i32, type_: *const u8) -> i3
             let (r, g, b) = colour_split_rgb(colour & 0xffffff);
             if *type_ == b'3' && tty_term_has((*tty).term, tty_code_code::TTYC_SETRGBF) {
                 tty_putcode_iii(
-                    tty,
+                    &mut *tty,
                     tty_code_code::TTYC_SETRGBF,
                     r as i32,
                     g as i32,
@@ -3696,7 +3698,7 @@ pub unsafe fn tty_try_colour(tty: *mut tty, colour: i32, type_: *const u8) -> i3
                 );
             } else if tty_term_has((*tty).term, tty_code_code::TTYC_SETRGBB) {
                 tty_putcode_iii(
-                    tty,
+                    &mut *tty,
                     tty_code_code::TTYC_SETRGBB,
                     r as i32,
                     g as i32,
@@ -3810,7 +3812,7 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
         if (*tty).flags.intersects(tty_flags::TTY_STARTED)
             && !(*tty).flags.intersects(tty_flags::TTY_OSC52QUERY)
         {
-            tty_putcode_ss(tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
+            tty_putcode_ss(&mut *tty, tty_code_code::TTYC_MS, b"", b"?");
             (*tty).flags |= tty_flags::TTY_OSC52QUERY;
             (*tty).clipboard_timer.add(Some(&tv));
         }

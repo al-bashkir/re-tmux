@@ -51,21 +51,21 @@ unsafe fn tty_draw_line_clear(
                 && tty_term_has((*tty).term, tty_code_code::TTYC_EL)
             {
                 tty_cursor(tty, px, py);
-                tty_putcode(tty, tty_code_code::TTYC_EL);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_EL);
                 return;
             }
 
             // At the start of the line. Use EL1.
             if px == 0 && tty_term_has((*tty).term, tty_code_code::TTYC_EL1) {
                 tty_cursor(tty, px + nx - 1, py);
-                tty_putcode(tty, tty_code_code::TTYC_EL1);
+                tty_putcode(&mut *tty, tty_code_code::TTYC_EL1);
                 return;
             }
 
             // Section of line. Use ECH if possible.
             if tty_term_has((*tty).term, tty_code_code::TTYC_ECH) {
                 tty_cursor(tty, px, py);
-                tty_putcode_i(tty, tty_code_code::TTYC_ECH, nx as i32);
+                tty_putcode_i(&mut *tty, tty_code_code::TTYC_ECH, nx as i32);
                 return;
             }
         }
@@ -77,8 +77,8 @@ unsafe fn tty_draw_line_clear(
             tty_cursor(tty, px, py);
         }
         match nx {
-            1 => tty_putc(tty, b' '),
-            2 => tty_putn(tty, c!("  ").cast(), 2, 2),
+            1 => tty_putc(&mut *tty, b' '),
+            2 => tty_putn(&mut *tty, b"  ", 2),
             _ => tty_repeat_space(tty, nx),
         }
     }
@@ -360,10 +360,10 @@ pub unsafe fn tty_draw_line(
                             tty_cursor(tty, atx + i - width, aty);
                         }
                         if !last.attr.intersects(grid_attr::GRID_ATTR_CHARSET) {
-                            tty_putn(tty, buf.as_ptr().cast(), len, width);
+                            tty_putn(&mut *tty, &buf[..len], width);
                         } else {
                             for &b in &buf[..len] {
-                                tty_putc(tty, b);
+                                tty_putc(&mut *tty, b);
                             }
                         }
                         len = 0;

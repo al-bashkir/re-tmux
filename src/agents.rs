@@ -967,7 +967,7 @@ unsafe fn notify_terminal(c: *mut client, text: &[u8]) {
         if let Some(osc) = terminal_osc(&info)
             && (*c).tty.flags.intersects(tty_flags::TTY_STARTED)
         {
-            tty_puts_(&raw mut (*c).tty, &osc_sequence(osc, text));
+            tty_puts_(&mut (*c).tty, &osc_sequence(osc, text));
         }
     }
 }

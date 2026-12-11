@@ -4042,12 +4042,11 @@ unsafe fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx
 
         match type_ {
             input_request_type::INPUT_REQUEST_PALETTE => {
-                let s = format_nul!("\x1b]4;{};?\x1b\\", idx);
-                tty_puts(&raw mut (*c).tty, s);
-                free_(s);
+                let s = format!("\x1b]4;{idx};?\x1b\\");
+                tty_puts_(&mut (*c).tty, s.as_bytes());
             }
             input_request_type::INPUT_REQUEST_CLIPBOARD => {
-                tty_putcode_ss(&raw mut (*c).tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
+                tty_putcode_ss(&mut (*c).tty, tty_code_code::TTYC_MS, b"", b"?");
             }
             input_request_type::INPUT_REQUEST_QUEUE => (),
         }

@@ -372,7 +372,7 @@ impl redraw_draw_ctx<'_> {
     /// Write a string of C (`tty_puts`).
     fn puts(&self, s: *const u8) {
         // SAFETY: the tty is valid (see above), and the caller gives a C string with a nul.
-        unsafe { tty_puts(self.tty, s) };
+        unsafe { tty_puts_(&mut *self.tty, CStr::from_ptr(s.cast()).to_bytes()) };
     }
 }
 

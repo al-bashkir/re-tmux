@@ -1669,7 +1669,7 @@ pub fn format_cb_client_width(ft: &format_tree) -> format_table_type {
 }
 
 pub fn format_cb_client_written(ft: &format_tree) -> format_table_type {
-    ft.with_client(|c| format!("{}", c.written).into())
+    ft.with_client(|c| format!("{}", c.tty.written).into())
         .unwrap_or_default()
 }
 

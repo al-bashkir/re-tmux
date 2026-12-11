@@ -451,6 +451,18 @@ pub(crate) fn tiocgwinsz(fd: BorrowedFd<'_>) -> Result<libc::winsize, Errno> {
     Ok(ws)
 }
 
+/// Write bytes to a file descriptor (`write`). The result is the number of bytes written, which
+/// can be less than the length of `data`.
+pub(crate) fn write(fd: BorrowedFd<'_>, data: &[u8]) -> Result<usize, Errno> {
+    // SAFETY: the pointer and the length are those of `data`, which is valid for reads for the
+    // call; the descriptor is open while it is borrowed.
+    let n = unsafe { libc::write(fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
+    if n == -1 {
+        return Err(Errno::last());
+    }
+    Ok(n as usize)
+}
+
 /// Throw away the data that was written to the terminal of a file descriptor and not sent
 /// (`tcflush`). `queue` is `TCIFLUSH`, `TCOFLUSH` or `TCIOFLUSH`.
 pub(crate) fn tcflush(fd: BorrowedFd<'_>, queue: libc::c_int) -> Result<(), Errno> {
@@ -752,6 +764,18 @@ mod tests {
             tcflush(read.as_fd(), libc::TCOFLUSH),
             Err(Errno(libc::ENOTTY))
         );
+    }
+
+    #[test]
+    fn write_gives_the_number_of_bytes_and_the_errno() {
+        let (mut read, write_end) = std::io::pipe().unwrap();
+        assert_eq!(write(write_end.as_fd(), b"abc"), Ok(3));
+        let mut got = [0u8; 3];
+        read.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"abc");
+        // The read end is not open for writing: the write fails with EBADF. (A closed reader would
+        // give EPIPE, but a child that another test forks can still hold the read end.)
+        assert_eq!(write(read.as_fd(), b"x"), Err(Errno(libc::EBADF)));
     }
 
     #[test]
