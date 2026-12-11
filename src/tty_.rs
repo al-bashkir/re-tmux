@@ -166,16 +166,13 @@ pub unsafe fn tty_set_size(tty_ptr: *mut tty, sx: u32, sy: u32, xpixel: u32, ypi
     tty.ypixel = ypixel;
 }
 
-/// The tty of a client: the pointer is null if the client is gone (adapter for the callbacks,
-/// which get the ID of the client).
-fn tty_of_client(id: ClientId) -> *mut tty {
-    let c = client_ptr_any(id);
-    if c.is_null() {
-        return null_mut();
-    }
-    // SAFETY: the table gave the pointer of a client entry, which lives until the client is freed,
-    // and `tty_close` deletes the events of the tty before that. No reference is made.
-    unsafe { &raw mut (*c).tty }
+/// The client of an event of its tty: none if the client is gone. The callbacks get the ID of the
+/// client in their argument. The entry of the table lives until the client is freed, and
+/// `tty_close` deletes the events of the tty before that, so a callback that runs has a client
+/// that is not freed. No reference is made: each callback makes its own, for as short a time as it
+/// can, and none is held across a call that can lose the client.
+fn tty_event_client(data: *mut c_void) -> Option<NonNull<client>> {
+    NonNull::new(client_ptr_any(id_from_bits(data)))
 }
 
 impl tty {
@@ -305,15 +302,15 @@ impl tty {
 }
 
 pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let tty_ptr = tty_of_client(id_from_bits(data));
-    if tty_ptr.is_null() {
+    let Some(c) = tty_event_client(data) else {
         return;
-    }
-    // SAFETY: `tty_ptr` is the tty of a client that is not freed (see `tty_of_client`), and its
-    // client is that client.
-    unsafe {
-        let tty = &mut *tty_ptr;
-        let c = tty.client;
+    };
+    let c = c.as_ptr();
+    // The read, in a block of its own: the reference to the tty ends before the client is lost or
+    // the keys run (both can reach the client by other paths).
+    // SAFETY: `c` is a client that is not freed (see `tty_event_client`).
+    let lost = unsafe {
+        let tty = &mut (*c).tty;
         let name = (*c).name;
         let Some(in_) = tty.in_.as_ref().map(EvBuffer::as_ptr) else {
             return;
@@ -330,43 +327,49 @@ pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_
             if let Some(event_in) = &tty.event_in {
                 event_in.del();
             }
-            server_client_lost(tty.client);
+            true
+        } else {
+            log_debug!("{}: read {} bytes (already {})", _s(name), nread, size);
+            false
+        }
+    };
+    // SAFETY: as above. The client is lost as in C: it is closed here, and the tty is not used
+    // again by this function. Each call of the key code gets the tty by a new pointer.
+    unsafe {
+        if lost {
+            server_client_lost(c);
             return;
         }
-        log_debug!("{}: read {} bytes (already {})", _s(name), nread, size);
-
-        while tty_keys_next(tty) != 0 {}
+        while tty_keys_next(&raw mut (*c).tty) != 0 {}
     }
 }
 
 pub extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let tty_ptr = tty_of_client(id_from_bits(data));
-    if tty_ptr.is_null() {
+    let Some(c) = tty_event_client(data) else {
+        return;
+    };
+    // SAFETY: `c` is a client that is not freed (see `tty_event_client`). The function calls no
+    // server code (the invalidate only writes the output of the tty), so nothing reaches the
+    // client by another path while this reference lives.
+    let c = unsafe { &mut *c.as_ptr() };
+    let tty = &mut c.tty;
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: TTY_BLOCK_INTERVAL,
+    };
+
+    // log_debug("%s: %zu discarded", (*c).name, tty.discarded);
+
+    c.flags |= CLIENT_ALLREDRAWFLAGS;
+    c.discarded += tty.discarded;
+
+    if tty.discarded < TTY_BLOCK_STOP(tty.sx, tty.sy) as usize {
+        tty.flags &= !tty_flags::TTY_BLOCK;
+        tty_invalidate_(tty);
         return;
     }
-    // SAFETY: `tty_ptr` is the tty of a client that is not freed (see `tty_of_client`), and its
-    // client is that client.
-    unsafe {
-        let tty = &mut *tty_ptr;
-        let c = tty.client;
-        let tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: TTY_BLOCK_INTERVAL,
-        };
-
-        // log_debug("%s: %zu discarded", (*c).name, tty.discarded);
-
-        (*c).flags |= CLIENT_ALLREDRAWFLAGS;
-        (*c).discarded += tty.discarded;
-
-        if tty.discarded < TTY_BLOCK_STOP(tty.sx, tty.sy) as usize {
-            tty.flags &= !tty_flags::TTY_BLOCK;
-            tty_invalidate_(tty);
-            return;
-        }
-        tty.discarded = 0;
-        tty.timer.add(Some(&tv));
-    }
+    tty.discarded = 0;
+    tty.timer.add(Some(&tv));
 }
 
 pub unsafe fn tty_block_maybe(tty: &mut tty) -> i32 {
@@ -407,15 +410,15 @@ pub unsafe fn tty_block_maybe(tty: &mut tty) -> i32 {
 }
 
 pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let tty_ptr = tty_of_client(id_from_bits(data));
-    if tty_ptr.is_null() {
+    let Some(c) = tty_event_client(data) else {
         return;
-    }
-    // SAFETY: `tty_ptr` is the tty of a client that is not freed (see `tty_of_client`), and its
-    // client is that client.
+    };
+    let c = c.as_ptr();
+    // SAFETY: `c` is a client that is not freed (see `tty_event_client`). The function calls no
+    // server code, so nothing reaches the client by another path while the reference to its tty
+    // lives.
     unsafe {
-        let tty = &mut *tty_ptr;
-        let c = tty.client;
+        let tty = &mut (*c).tty;
         let Some(out) = tty.out.as_ref().map(EvBuffer::as_ptr) else {
             return;
         };
@@ -496,24 +499,23 @@ pub unsafe fn tty_open(tty_ptr: *mut tty, cause: *mut *mut u8) -> i32 {
 }
 
 pub extern "C-unwind" fn tty_start_timer_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let tty_ptr = tty_of_client(id_from_bits(data));
-    if tty_ptr.is_null() {
+    let Some(c) = tty_event_client(data) else {
         return;
-    }
-    // SAFETY: `tty_ptr` is the tty of a client that is not freed (see `tty_of_client`), and its
-    // client is that client.
+    };
+    // SAFETY: `c` is a client that is not freed (see `tty_event_client`), and the tty is a part
+    // of it. No reference to the tty lives across `tty_update_features`, which takes a pointer.
     unsafe {
-        let tty = &mut *tty_ptr;
-        log_debug!("{}: start timer fired", tty.client_name());
-        if !tty
+        let tty = &raw mut (*c.as_ptr()).tty;
+        log_debug!("{}: start timer fired", (*tty).client_name());
+        if !(*tty)
             .flags
             .intersects(tty_flags::TTY_HAVEDA | tty_flags::TTY_HAVEDA2 | tty_flags::TTY_HAVEXDA)
         {
             tty_update_features(tty);
         }
-        tty.flags |= TTY_ALL_REQUEST_FLAGS;
+        (*tty).flags |= TTY_ALL_REQUEST_FLAGS;
 
-        tty.flags &= !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG);
+        (*tty).flags &= !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG);
     }
 }
 
@@ -3739,15 +3741,13 @@ impl tty_ctx {
 }
 
 pub extern "C-unwind" fn tty_clipboard_query_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let tty_ptr = tty_of_client(id_from_bits(data));
-    if tty_ptr.is_null() {
+    let Some(c) = tty_event_client(data) else {
         return;
-    }
-    // SAFETY: `tty_ptr` is the tty of a client that is not freed (see `tty_of_client`).
-    unsafe {
-        let tty = &mut *tty_ptr;
-        tty.flags &= !tty_flags::TTY_OSC52QUERY;
-    }
+    };
+    // SAFETY: `c` is a client that is not freed (see `tty_event_client`), and nothing else uses it
+    // during this write of one flag.
+    let c = unsafe { &mut *c.as_ptr() };
+    c.tty.flags &= !tty_flags::TTY_OSC52QUERY;
 }
 
 pub unsafe fn tty_clipboard_query(tty_ptr: *mut tty) {
