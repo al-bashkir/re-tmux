@@ -72,9 +72,25 @@ pub unsafe fn tty_create_log() {
     }
 }
 
+/// The descriptor of a client, or None if it has none: `client.fd` is a plain number until the
+/// client owns it.
+///
+/// # Safety
+/// `c` points to a client, and its descriptor is open as long as the result is used.
+unsafe fn client_fd<'a>(c: *const client) -> Option<std::os::fd::BorrowedFd<'a>> {
+    // SAFETY: as the caller says; a negative number is no descriptor.
+    unsafe {
+        let fd = (*c).fd;
+        (fd >= 0).then(|| std::os::fd::BorrowedFd::borrow_raw(fd))
+    }
+}
+
 pub unsafe fn tty_init(tty: *mut tty, c: *mut client) -> i32 {
     unsafe {
-        if libc::isatty((*c).fd) == 0 {
+        let Some(fd) = client_fd(c) else {
+            return -1;
+        };
+        if !sys::isatty(fd) {
             return -1;
         }
 
@@ -87,8 +103,9 @@ pub unsafe fn tty_init(tty: *mut tty, c: *mut client) -> i32 {
         (*tty).bg = -1;
         (*tty).mouse_last_pane = -1;
 
-        if libc::tcgetattr((*c).fd, &raw mut (*tty).tio) != 0 {
-            return -1;
+        match sys::tcgetattr(fd) {
+            Ok(tio) => (*tty).tio = tio,
+            Err(_) => return -1,
         }
 
         0
@@ -98,13 +115,12 @@ pub unsafe fn tty_init(tty: *mut tty, c: *mut client) -> i32 {
 pub unsafe fn tty_resize(tty: *mut tty) {
     unsafe {
         let c = (*tty).client;
-        let mut ws: libc::winsize = zeroed();
         let mut sx: u32;
         let mut sy: u32;
         let xpixel: u32;
         let ypixel: u32;
 
-        if libc::ioctl((*c).fd, libc::TIOCGWINSZ, &raw mut ws) != -1 {
+        if let Some(ws) = client_fd(c).and_then(|fd| sys::tiocgwinsz(fd).ok()) {
             sx = ws.ws_col as u32;
             if let Some(v) = (ws.ws_xpixel as u32).checked_div(sx) {
                 xpixel = v;
@@ -404,14 +420,13 @@ unsafe fn tty_start_start_timer(tty: *mut tty) {
 pub unsafe fn tty_start_tty(tty: *mut tty) {
     unsafe {
         let c = (*tty).client;
-        let mut tio: libc::termios = zeroed();
 
         setblocking((*c).fd, 0);
         if let Some(event_in) = &(*tty).event_in {
             event_in.add(None);
         }
 
-        memcpy__(&raw mut tio, &raw const (*tty).tio);
+        let mut tio = (*tty).tio;
         tio.c_iflag &= !(libc::IXON
             | libc::IXOFF
             | libc::ICRNL
@@ -432,8 +447,10 @@ pub unsafe fn tty_start_tty(tty: *mut tty) {
             | libc::ISIG);
         tio.c_cc[libc::VMIN] = 1;
         tio.c_cc[libc::VTIME] = 0;
-        if libc::tcsetattr((*c).fd, libc::TCSANOW, &raw mut tio) == 0 {
-            libc::tcflush((*c).fd, libc::TCOFLUSH);
+        if let Some(fd) = client_fd(c)
+            && sys::tcsetattr(fd, libc::TCSANOW, &tio).is_ok()
+        {
+            let _ = sys::tcflush(fd, libc::TCOFLUSH);
         }
 
         if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
@@ -565,7 +582,6 @@ pub unsafe fn tty_repeat_requests(tty: *mut tty, force: bool) {
 pub unsafe fn tty_stop_tty(tty: *mut tty) {
     unsafe {
         let c = (*tty).client;
-        let ws: libc::winsize = zeroed();
 
         if !(*tty).flags.intersects(tty_flags::TTY_STARTED) {
             return;
@@ -588,10 +604,13 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
         // Be flexible about error handling and try not kill the server just
         // because the fd is invalid. Things like ssh -t can easily leave us
         // with a dead tty.
-        if libc::ioctl((*c).fd, libc::TIOCGWINSZ, &ws) == -1 {
+        let Some(fd) = client_fd(c) else {
             return;
-        }
-        if libc::tcsetattr((*c).fd, libc::TCSANOW, &(*tty).tio) == -1 {
+        };
+        let Ok(ws) = sys::tiocgwinsz(fd) else {
+            return;
+        };
+        if sys::tcsetattr(fd, libc::TCSANOW, &(*tty).tio).is_err() {
             return;
         }
 

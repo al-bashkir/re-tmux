@@ -429,6 +429,38 @@ pub(crate) fn tcsetattr(
     Ok(())
 }
 
+/// Is the file descriptor a terminal (`isatty`)?
+pub(crate) fn isatty(fd: BorrowedFd<'_>) -> bool {
+    // SAFETY: isatty takes an int and no pointer; the descriptor is open while it is borrowed.
+    unsafe { libc::isatty(fd.as_raw_fd()) != 0 }
+}
+
+/// The size of the terminal of a file descriptor (`ioctl` `TIOCGWINSZ`).
+pub(crate) fn tiocgwinsz(fd: BorrowedFd<'_>) -> Result<libc::winsize, Errno> {
+    let mut ws = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ writes one winsize through the pointer, and ws is a winsize that lives for
+    // the call; the descriptor is open while it is borrowed.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGWINSZ, &raw mut ws) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(ws)
+}
+
+/// Throw away the data that was written to the terminal of a file descriptor and not sent
+/// (`tcflush`). `queue` is `TCIFLUSH`, `TCOFLUSH` or `TCIOFLUSH`.
+pub(crate) fn tcflush(fd: BorrowedFd<'_>, queue: libc::c_int) -> Result<(), Errno> {
+    // SAFETY: tcflush takes two ints and no pointer; the descriptor is open while it is borrowed.
+    if unsafe { libc::tcflush(fd.as_raw_fd(), queue) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
 /// Make a mode raw (`cfmakeraw`): the fields that it changes are the ones of the C function.
 pub(crate) fn cfmakeraw(tio: &mut libc::termios) {
     // SAFETY: tio is a termios that lives for the call, and the call changes it.
@@ -709,6 +741,17 @@ mod tests {
         assert_eq!(tcgetpgrp(read.as_fd()), Err(Errno(libc::ENOTTY)));
         #[cfg(target_os = "linux")]
         assert_eq!(tiocgsid(read.as_fd()), Err(Errno(libc::ENOTTY)));
+    }
+
+    #[test]
+    fn a_pipe_is_no_terminal() {
+        let (read, _write) = std::io::pipe().unwrap();
+        assert!(!isatty(read.as_fd()));
+        assert_eq!(tiocgwinsz(read.as_fd()).err(), Some(Errno(libc::ENOTTY)));
+        assert_eq!(
+            tcflush(read.as_fd(), libc::TCOFLUSH),
+            Err(Errno(libc::ENOTTY))
+        );
     }
 
     #[test]
