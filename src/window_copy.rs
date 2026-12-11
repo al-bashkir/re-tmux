@@ -87,6 +87,33 @@ pub fn window_copy_input_ptr(id: ModeId) -> Option<*mut input_ctx> {
     }
 }
 
+/// Take the input parser out of the view mode `id` for a parse (see `input_take`). None if the
+/// mode is not a view mode that has a parser.
+pub fn window_copy_input_take(id: ModeId) -> Option<Box<input_ctx>> {
+    let wme = window_copy_entry(id)?;
+    // SAFETY: the entry is in the table, so it is valid; nothing else uses it here.
+    match unsafe { &mut (*wme.as_ptr()).mode_data } {
+        ModeData::Copy(data) => data.ictx.take(),
+        _ => None,
+    }
+}
+
+/// Give the parser back to the view mode `id` after a parse. The parser comes back if the mode
+/// cannot take it (the mode is gone, or has a parser).
+pub fn window_copy_input_put(id: ModeId, ictx: Box<input_ctx>) -> Option<Box<input_ctx>> {
+    let Some(wme) = window_copy_entry(id) else {
+        return Some(ictx);
+    };
+    // SAFETY: as in `window_copy_input_take`.
+    match unsafe { &mut (*wme.as_ptr()).mode_data } {
+        ModeData::Copy(data) if data.ictx.is_none() => {
+            data.ictx = Some(ictx);
+            None
+        }
+        _ => Some(ictx),
+    }
+}
+
 /// Run `f` on the data of the copy mode or view mode `id` and on the grid that it copies from (the
 /// grid of the base screen of the pane, or the grid of its own screen). It gives none if the mode
 /// has no data or no grid yet, or is gone.
@@ -1503,17 +1530,14 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
         }
         let old_cy = (*backing).cy;
         match add {
-            WindowCopyAdd::Parsed(mut text) => {
-                if let Some(ictx) = (*data).ictx.as_deref_mut() {
-                    input_parse_screen(
-                        ictx,
-                        backing,
-                        Some(window_copy_init_ctx_cb),
-                        data.cast(),
-                        text.as_mut_ptr(),
-                        text.len(),
-                    );
-                }
+            WindowCopyAdd::Parsed(text) => {
+                input_parse_screen(
+                    InputOwner::Copy((*wme).id),
+                    backing,
+                    Some(window_copy_init_ctx_cb),
+                    data.cast(),
+                    &text,
+                );
             }
             WindowCopyAdd::Plain(args) => {
                 memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);

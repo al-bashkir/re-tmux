@@ -1196,7 +1196,7 @@ unsafe fn restore_panes(r: &Restore, w: *mut window, sw: &SavedWindow, made: &[M
                 .and_then(|name| r.texts.get(name))
                 .map_or(&[][..], Vec::as_slice);
             let bytes = replay_text(m.note.as_deref(), text);
-            input_parse_buffer(m.wp, bytes.as_ptr(), bytes.len());
+            input_parse_buffer(pane_id_of(m.wp), &bytes);
             if let Some(line) = r.line(m.saved, &m.cwd) {
                 type_line(m.wp, &line);
             }

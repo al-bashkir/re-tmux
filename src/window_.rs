@@ -2780,7 +2780,7 @@ extern "C-unwind" fn window_pane_read_callback(_bufev: *mut bufferevent, data: *
                 control_write_output(c, wp);
             }
         }
-        input_parse_pane(wp);
+        input_parse_pane(id_from_bits(data));
         bufferevent_disable((*wp).event, EV_READ);
     }
 }
@@ -4837,9 +4837,7 @@ pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, 
         } else {
             let len = call.buffer.len();
             let data = call.buffer.data();
-            // SAFETY: the pane is live (checked above) and nothing frees it in the parse. `data`
-            // is valid for `len` bytes until the buffer changes, which is after the call.
-            unsafe { input_parse_buffer(pane_ptr(wp), data.as_ptr(), len) };
+            input_parse_buffer(wp, data);
             call.buffer.drain(len);
         }
     });

@@ -622,16 +622,13 @@ impl JobHandler for PopupJobHandler {
         unsafe {
             let c = popup_client_ptr(&*pd);
             (*c).overlay_clip = false;
-            if let Some(ictx) = (*pd).ictx.as_deref_mut() {
-                input_parse_screen(
-                    ictx,
-                    &raw mut (*pd).s,
-                    Some(popup_init_ctx_cb),
-                    pd.cast(),
-                    data.as_ptr(),
-                    data.len(),
-                );
-            }
+            input_parse_screen(
+                InputOwner::Popup(self.popup),
+                &raw mut (*pd).s,
+                Some(popup_init_ctx_cb),
+                pd.cast(),
+                &data,
+            );
             (*c).overlay_clip = true;
         }
     }

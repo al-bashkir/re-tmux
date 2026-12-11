@@ -1197,94 +1197,166 @@ pub unsafe fn input_set_state(ictx: *mut input_ctx, itr: &'static input_transiti
     }
 }
 
-/// Parse data.
-fn input_parse(ictx: *mut input_ctx, buf: *const u8, len: usize) {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        // The state of the last search, and the transition that it found.
-        let mut state: Option<&'static input_state> = None;
-        let mut found: Option<&'static input_transition> = None;
-        let mut off = 0usize;
+/// The parser of an owner, taken out of the owner for a parse. The owner has no parser while the
+/// parse runs, so nothing else reaches the parser then: the readers of the parser of an owner (the
+/// timers of the parser, `input_pending` for `capture-pane -P`, `input_reset_pane` for `send-keys
+/// -R`, the free of the pane, the popup and the view mode, and the respawn of a pane) all run from
+/// the event loop or the command queue, and a parse does not return to either: it runs the
+/// handlers of the parser, and these call only the sinks of events, the tty and the screen. The
+/// parser of an owner that has none (a pane that has no pty) gives none.
+fn input_take(owner: InputOwner) -> Option<Box<input_ctx>> {
+    match owner {
+        InputOwner::Pane(id) => {
+            with_state(|st| st.panes.with_mut_any(id, |p| p.ictx.take())).flatten()
+        }
+        InputOwner::Popup(id) => {
+            with_state(|st| st.popups.with_mut(id, |pd| pd.ictx.take())).flatten()
+        }
+        InputOwner::Copy(id) => window_copy_input_take(id),
+    }
+}
 
-        // Parse the input.
-        while off < len {
-            let ch = *buf.add(off) as i32;
-            (*ictx).ch = ch;
-            off += 1;
-
-            // Find the transition.
-            let current: &'static input_state = (*ictx).state;
-            let same = state.is_some_and(|state| std::ptr::eq(state, current));
-            let itr = match found.filter(|itr| same && ch >= itr.first && ch <= itr.last) {
-                Some(itr) => itr,
+/// Give the parser back to its owner after the parse. An owner that is gone (it is not, see
+/// `input_take`) cannot take it: the parser stays allocated and nothing frees it, since its pane
+/// pointer may be dangling by then.
+fn input_put(owner: InputOwner, ictx: Box<input_ctx>) {
+    let rest = match owner {
+        InputOwner::Pane(id) => with_state(|st| {
+            st.panes.with_mut_any(id, |p| match p.ictx {
                 None => {
-                    let Some(itr) = current
-                        .transitions
-                        .and_then(|ts| ts.iter().find(|t| ch >= t.first && ch <= t.last))
-                    else {
-                        /* No transition? Eh? */
-                        fatalx("no transition from state");
-                    };
-                    itr
+                    p.ictx = Some(ictx);
+                    None
                 }
-            };
-            found = Some(itr);
-            state = Some(current);
+                Some(_) => Some(ictx),
+            })
+        })
+        .unwrap_or(None),
+        InputOwner::Popup(id) => with_state(|st| {
+            st.popups.with_mut(id, |pd| match pd.ictx {
+                None => {
+                    pd.ictx = Some(ictx);
+                    None
+                }
+                Some(_) => Some(ictx),
+            })
+        })
+        .unwrap_or(None),
+        InputOwner::Copy(id) => window_copy_input_put(id, ictx),
+    };
+    if let Some(ictx) = rest {
+        log_debug!("input_put: the owner of the parser is gone");
+        Box::leak(ictx);
+    }
+}
 
-            // Any state except print stops the current collection. This is
-            // an optimization to avoid checking if the attributes have
-            // changed for every character. It will stop unnecessarily for
-            // sequences that don't make a terminal change, but they should
-            // be the minority.
-            if !itr.handler_is_input_print {
-                screen_write_collect_end(sctx);
-            }
+/// Parse data.
+///
+/// # Safety
+/// The screen write context of the parser is started.
+unsafe fn input_parse(ictx: &mut input_ctx, buf: &[u8]) {
+    // The state of the last search, and the transition that it found.
+    let mut state: Option<&'static input_state> = None;
+    let mut found: Option<&'static input_transition> = None;
 
-            // Execute the handler, if any. Don't switch state if it
-            // returns non-zero.
-            if let Some(handler) = itr.handler
-                && handler(ictx) != 0
-            {
-                continue;
-            }
+    // Parse the input.
+    for &byte in buf {
+        let ch = byte as i32;
+        ictx.ch = ch;
 
-            // And switch state, if necessary.
-            if itr.state.is_some() {
-                input_set_state(ictx, itr);
+        // Find the transition.
+        let current: &'static input_state = ictx.state;
+        let same = state.is_some_and(|state| std::ptr::eq(state, current));
+        let itr = match found.filter(|itr| same && ch >= itr.first && ch <= itr.last) {
+            Some(itr) => itr,
+            None => {
+                let Some(itr) = current
+                    .transitions
+                    .and_then(|ts| ts.iter().find(|t| ch >= t.first && ch <= t.last))
+                else {
+                    /* No transition? Eh? */
+                    fatalx("no transition from state");
+                };
+                itr
             }
+        };
+        found = Some(itr);
+        state = Some(current);
 
-            // If not in ground state, save input.
-            if !std::ptr::eq((*ictx).state, &INPUT_STATE_GROUND) {
-                (*ictx).since_ground.push((*ictx).ch as u8);
-            }
+        // Any state except print stops the current collection. This is
+        // an optimization to avoid checking if the attributes have
+        // changed for every character. It will stop unnecessarily for
+        // sequences that don't make a terminal change, but they should
+        // be the minority.
+        if !itr.handler_is_input_print {
+            // SAFETY: the caller started the context.
+            unsafe { screen_write_collect_end(&raw mut ictx.ctx) };
+        }
+
+        // Execute the handler, if any. Don't switch state if it
+        // returns non-zero.
+        // SAFETY: the caller started the context, which the handlers use.
+        if let Some(handler) = itr.handler
+            && unsafe { handler(&raw mut *ictx) } != 0
+        {
+            continue;
+        }
+
+        // And switch state, if necessary.
+        if itr.state.is_some() {
+            // SAFETY: as above.
+            unsafe { input_set_state(&raw mut *ictx, itr) };
+        }
+
+        // If not in ground state, save input.
+        if !std::ptr::eq(ictx.state, &INPUT_STATE_GROUND) {
+            ictx.since_ground.push(ictx.ch as u8);
         }
     }
 }
 
 /// Parse input from pane.
-pub unsafe fn input_parse_pane(wp: *mut window_pane) {
+pub fn input_parse_pane(id: PaneId) {
+    let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
+        return;
+    };
+    // SAFETY: the table gave the pointer of a live pane, and nothing frees it here. The data is in
+    // the input of the event of the pane, which the parse does not change (its replies go to the
+    // output).
     unsafe {
         let mut new_size: usize = 0;
         let new_data = window_pane_get_new_data(wp, &raw mut (*wp).offset, &raw mut new_size);
         if new_size != 0 {
             (*wp).last_output_time = libc::time(null_mut());
         }
-        input_parse_buffer(wp, new_data.cast(), new_size);
+        let data: &[u8] = if new_size == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(new_data.cast::<u8>(), new_size)
+        };
+        input_parse_buffer(id, data);
         window_pane_update_used_data(wp, &raw mut (*wp).offset, new_size);
     }
 }
 
 /// Parse given input.
-pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usize) {
+pub fn input_parse_buffer(id: PaneId, buf: &[u8]) {
+    let owner = InputOwner::Pane(id);
+    // A pane without a parser has no pty: there is nothing to parse (C reads a null pointer).
+    let Some(mut boxed) = input_take(owner) else {
+        return;
+    };
+    if !buf.is_empty() {
+        input_parse_pane_buffer(&mut boxed, buf);
+    }
+    input_put(owner, boxed);
+}
+
+/// Parse the input of a pane with its parser (taken out of the pane).
+fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
+    // SAFETY: the pane of the parser is live: the parser is taken out of a live pane, and nothing
+    // frees the pane in the parse (see `input_take`).
     unsafe {
-        // A pane without a parser has no pty: there is nothing to parse (C reads a null pointer).
-        let Some(ictx) = (*wp).ictx.as_deref_mut().map(|ictx| ictx as *mut input_ctx) else {
-            return;
-        };
-        let sctx = &raw mut (*ictx).ctx;
-        if len == 0 {
-            return;
-        }
+        let wp = ictx.wp;
 
         (*wp).output_generation = (*wp).output_generation.wrapping_add(1);
         window_update_activity(window_id_of((*wp).window));
@@ -1301,39 +1373,44 @@ pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usiz
 
         // NULL wp if there is a mode set as don't want to update the tty.
         if window_pane_mode_first(wp).is_null() {
-            screen_write_start_pane(sctx, wp, &raw mut (*wp).base);
+            screen_write_start_pane(&raw mut ictx.ctx, wp, &raw mut (*wp).base);
         } else {
-            screen_write_start(sctx, &raw mut (*wp).base);
+            screen_write_start(&raw mut ictx.ctx, &raw mut (*wp).base);
         }
 
         // log_debug!("{}: %%{} {}, {} bytes: %.*s", "input_parse_buffer", (*wp).id, (*ictx).state).name, len, (int)len, buf);
 
-        input_parse(ictx, buf, len);
-        screen_write_stop(sctx);
+        input_parse(ictx, buf);
+        screen_write_stop(&raw mut ictx.ctx);
     }
 }
 
-/// Parse given input for screen.
+/// Parse given input for the screen `s` of an owner (a popup or a view mode). `cb` and `arg` start
+/// the screen write context.
+///
+/// # Safety
+/// `s` is valid for the parse, and `cb` can use `arg` for it.
 pub unsafe fn input_parse_screen(
-    ictx_ref: &mut input_ctx,
+    owner: InputOwner,
     s: *mut screen,
     cb: screen_write_init_ctx_cb,
     arg: *mut c_void,
-    buf: *const u8,
-    len: usize,
+    buf: &[u8],
 ) {
-    unsafe {
-        let ictx: *mut input_ctx = ictx_ref;
-        let sctx: *mut screen_write_ctx = &raw mut (*ictx).ctx;
-
-        if len == 0 {
-            return;
-        }
-
-        screen_write_start_callback(sctx, s, cb, arg);
-        input_parse(ictx, buf, len);
-        screen_write_stop(sctx);
+    if buf.is_empty() {
+        return;
     }
+    let Some(mut ictx) = input_take(owner) else {
+        return;
+    };
+    // SAFETY: the caller gives the screen and the callback, and the context is started for the
+    // parse.
+    unsafe {
+        screen_write_start_callback(&raw mut ictx.ctx, s, cb, arg);
+        input_parse(&mut ictx, buf);
+        screen_write_stop(&raw mut ictx.ctx);
+    }
+    input_put(owner, ictx);
 }
 
 /// Split the parameter list (if any). An error stops the split: the parameters before it stay.
