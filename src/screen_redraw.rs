@@ -319,7 +319,10 @@ impl redraw_draw_ctx<'_> {
     fn overlay_ranges(&self, x: u32, y: u32, n: u32) -> Vec<visible_range> {
         // SAFETY: the tty is valid (see above), and the overlay gives ranges that live until the
         // next call, which is after the copy.
-        unsafe { (*tty_check_overlay_range(self.tty, x, y, n)).ranges.clone() }
+        unsafe {
+            let n = tty_check_overlay_range(&mut *self.tty, x, y, n);
+            (*self.tty).ranges()[..n].to_vec()
+        }
     }
 
     /// Draw a line of a screen on the tty (`tty_draw_line`).
@@ -344,7 +347,7 @@ impl redraw_draw_ctx<'_> {
     /// Write a cell (`tty_cell`).
     fn cell(&self, gc: &grid_cell) {
         // SAFETY: the tty is valid (see above), and `gc` is a cell.
-        unsafe { tty_cell(self.tty, gc, null()) };
+        unsafe { tty_cell(&mut *self.tty, gc, None) };
     }
 
     /// Draw a line of a screen on the part of the tty that the overlay leaves visible
@@ -358,7 +361,7 @@ impl redraw_draw_ctx<'_> {
     fn start(&self) {
         // SAFETY: the tty is valid (see above).
         unsafe {
-            tty_sync_start(self.tty);
+            tty_sync_start(&mut *self.tty);
             tty_update_mode(self.tty, (*self.tty).mode & !CURSOR_MODES, null_mut());
         }
     }

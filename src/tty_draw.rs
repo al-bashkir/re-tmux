@@ -44,7 +44,7 @@ unsafe fn tty_draw_line_clear(
         if !(*(*tty).client).overlay_clip
             && !wrapped
             && nx >= 10
-            && !tty_fake_bce(tty, defaults, bg)
+            && !tty_fake_bce(&*tty, &*defaults, bg)
         {
             // Off the end of the line, use EL if available.
             if px.saturating_add(nx) >= (*tty).sx
@@ -79,7 +79,7 @@ unsafe fn tty_draw_line_clear(
         match nx {
             1 => tty_putc(&mut *tty, b' '),
             2 => tty_putn(&mut *tty, b"  ", 2),
-            _ => tty_repeat_space(tty, nx),
+            _ => tty_repeat_space(&mut *tty, nx),
         }
     }
 }
@@ -127,7 +127,8 @@ pub unsafe fn tty_draw_line_visible(
 ) {
     unsafe {
         // Copy the ranges: drawing a line can ask the overlay again, which changes them.
-        let ranges = (*tty_check_overlay_range(tty, atx, aty, nx)).ranges.clone();
+        let n = tty_check_overlay_range(&mut *tty, atx, aty, nx);
+        let ranges = (&*tty).ranges()[..n].to_vec();
         for rr in ranges {
             if rr.nx != 0 {
                 tty_draw_line(tty, s, px + (rr.px - atx), py, rr.nx, rr.px, aty, style_ctx);
@@ -213,7 +214,7 @@ pub unsafe fn tty_draw_line(
         // Start with the default cell as the last cell.
         memcpy__(&raw mut last, &raw const GRID_DEFAULT_CELL);
         last.bg = (*defaults).bg;
-        tty_default_attributes(tty, 8, style_ctx);
+        tty_default_attributes(&mut *tty, 8, Some(&*style_ctx));
 
         'out: {
             // If there is padding at the start, we must have truncated a wide character. Clear
@@ -248,7 +249,7 @@ pub unsafe fn tty_draw_line(
                     }
                     bg
                 };
-                tty_attributes(tty, &raw const last, style_ctx);
+                tty_attributes(&mut *tty, &last, Some(&*style_ctx));
                 log_debug!("tty_draw_line: clearing {} padding cells", cx);
                 tty_draw_line_clear(tty, atx, aty, cx, defaults, bg as u32, false);
                 if cx == ex {
@@ -312,7 +313,7 @@ pub unsafe fn tty_draw_line(
                             gcp = &raw const gc;
                         } else {
                             // Update for codeset if needed.
-                            gcp = tty_check_codeset(tty, &raw const gc, &mut codeset);
+                            gcp = tty_check_codeset(&*tty, &gc, &mut codeset);
 
                             // And for selection.
                             if (*gcp).flags.intersects(grid_flag::SELECTED) {
@@ -345,7 +346,7 @@ pub unsafe fn tty_draw_line(
                 // If the state has changed, flush any collected data.
                 if next_state != current_state {
                     if current_state == tty_draw_line_state::Empty {
-                        tty_attributes(tty, &raw const last, style_ctx);
+                        tty_attributes(&mut *tty, &last, Some(&*style_ctx));
                         tty_draw_line_clear(
                             tty,
                             atx + last_i,
@@ -357,7 +358,7 @@ pub unsafe fn tty_draw_line(
                         );
                         wrapped = false;
                     } else if next_state != tty_draw_line_state::Same && len != 0 {
-                        tty_attributes(tty, &raw const last, style_ctx);
+                        tty_attributes(&mut *tty, &last, Some(&*style_ctx));
                         if atx + i - width != 0 || !wrapped {
                             tty_cursor(tty, atx + i - width, aty);
                         }
