@@ -177,7 +177,7 @@ pub struct input_ctx {
 
     flags: input_flags,
 
-    state: *const input_state,
+    state: &'static input_state,
 
     ground_timer: event,
 
@@ -963,7 +963,7 @@ unsafe extern "C-unwind" fn input_ground_timer_callback(
         log_debug!(
             "{}: {} expired",
             "input_ground_timer_callback",
-            _s((*(*ictx.as_ptr()).state).name.as_ptr())
+            _s((*ictx.as_ptr()).state.name.as_ptr())
         );
         input_reset(ictx.as_ptr(), 0);
     }
@@ -1064,7 +1064,7 @@ pub unsafe fn input_init(
             ch: 0,
             last: zeroed(),
             flags: input_flags::empty(),
-            state: &raw const INPUT_STATE_GROUND,
+            state: &INPUT_STATE_GROUND,
             ground_timer: zeroed(),
             requests: zeroed(),
             request_count: 0,
@@ -1134,7 +1134,7 @@ pub unsafe fn input_reset(ictx: *mut input_ctx, clear: i32) {
 
         input_clear(ictx);
 
-        (*ictx).state = &raw const INPUT_STATE_GROUND;
+        (*ictx).state = &INPUT_STATE_GROUND;
         (*ictx).flags = input_flags::empty();
     }
 }
@@ -1159,15 +1159,19 @@ pub fn input_pending(ictx: &input_ctx) -> &[u8] {
     &ictx.since_ground
 }
 
-pub unsafe fn input_set_state(ictx: *mut input_ctx, itr: *const input_transition) {
+/// Leave the state of the parser and enter the state of the transition (a transition without a
+/// state keeps the state, and enters it again).
+pub unsafe fn input_set_state(ictx: *mut input_ctx, itr: &'static input_transition) {
     unsafe {
-        if let Some(exit) = (*(*ictx).state).exit {
+        if let Some(exit) = (*ictx).state.exit {
             exit(ictx);
         }
 
-        (*ictx).state = (*itr).state.map_or_default(|e| &raw const *e);
+        if let Some(state) = itr.state {
+            (*ictx).state = state;
+        }
 
-        if let Some(enter) = (*(*ictx).state).enter {
+        if let Some(enter) = (*ictx).state.enter {
             enter(ictx);
         }
     }
@@ -1177,58 +1181,60 @@ pub unsafe fn input_set_state(ictx: *mut input_ctx, itr: *const input_transition
 fn input_parse(ictx: *mut input_ctx, buf: *const u8, len: usize) {
     unsafe {
         let sctx = &raw mut (*ictx).ctx;
-        let mut state: *const input_state = null();
-        let mut itr: Option<&input_transition> = None;
+        // The state of the last search, and the transition that it found.
+        let mut state: Option<&'static input_state> = None;
+        let mut found: Option<&'static input_transition> = None;
         let mut off = 0usize;
 
         // Parse the input.
         while off < len {
-            (*ictx).ch = *buf.add(off) as i32;
+            let ch = *buf.add(off) as i32;
+            (*ictx).ch = ch;
             off += 1;
 
             // Find the transition.
-            if (*ictx).state != state
-                || itr.is_none()
-                || (*ictx).ch < itr.as_ref().unwrap().first
-                || (*ictx).ch > itr.as_ref().unwrap().last
-            {
-                itr = (*(*ictx).state)
-                    .transitions
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .find(|&itr| (*ictx).ch >= itr.first && (*ictx).ch <= itr.last);
-
-                if itr.is_none() {
-                    fatalx("no transition from state");
-                } /* No transition? Eh? */
-            }
-            state = (*ictx).state;
+            let current: &'static input_state = (*ictx).state;
+            let same = state.is_some_and(|state| std::ptr::eq(state, current));
+            let itr = match found.filter(|itr| same && ch >= itr.first && ch <= itr.last) {
+                Some(itr) => itr,
+                None => {
+                    let Some(itr) = current
+                        .transitions
+                        .and_then(|ts| ts.iter().find(|t| ch >= t.first && ch <= t.last))
+                    else {
+                        /* No transition? Eh? */
+                        fatalx("no transition from state");
+                    };
+                    itr
+                }
+            };
+            found = Some(itr);
+            state = Some(current);
 
             // Any state except print stops the current collection. This is
             // an optimization to avoid checking if the attributes have
             // changed for every character. It will stop unnecessarily for
             // sequences that don't make a terminal change, but they should
             // be the minority.
-            if !itr.as_ref().unwrap().handler_is_input_print {
+            if !itr.handler_is_input_print {
                 screen_write_collect_end(sctx);
             }
 
             // Execute the handler, if any. Don't switch state if it
             // returns non-zero.
-            if let Some(handler) = itr.as_ref().unwrap().handler
+            if let Some(handler) = itr.handler
                 && handler(ictx) != 0
             {
                 continue;
             }
 
             // And switch state, if necessary.
-            if itr.as_ref().unwrap().state.is_some() {
-                input_set_state(ictx, itr.map_or_default(|e| &raw const *e));
+            if itr.state.is_some() {
+                input_set_state(ictx, itr);
             }
 
             // If not in ground state, save input.
-            if (*ictx).state != &raw const INPUT_STATE_GROUND {
+            if !std::ptr::eq((*ictx).state, &INPUT_STATE_GROUND) {
                 (*ictx).since_ground.push((*ictx).ch as u8);
             }
         }
