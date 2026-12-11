@@ -11,6 +11,27 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The output to the terminal of a client: the commands of the screen writer (`tty_cmd_*`), the
+//! drawing of cells and lines, the colours and attributes, the cursor, region and margins, and the
+//! life of the tty (open, start, stop, close, the events of the descriptor).
+//!
+//! The output functions take `&mut tty` and bytes and are safe. What is still unsafe is marked
+//! with `expect(unsafe_code)`:
+//! - the reads of the client through the back pointer of the tty (the tty is a part of the client,
+//!   so one field is read through a raw pointer, and no reference to the whole client is made),
+//!   and the terminal of the tty, which the table of terminals owns;
+//! - the context of a command (`tty_ctx`): its screen and cell are raw pointers, and the data of
+//!   the cell commands, the raw string and the selection are raw bytes;
+//! - the walk over the clients (`tty_write`, `tty_write_one`), the targets of a command, and the
+//!   code of the panes and popups that gets raw pointers;
+//! - the life of the tty and its events (`tty_init` to `tty_free`, the callbacks of the libevent
+//!   events), the window offset, and the client features;
+//! - the adapters that keep a raw tty pointer for the code of the client, the keys, the options and
+//!   the input (`tty_reset`, `tty_cursor`, `tty_set_title`, `tty_set_selection` and the like), and
+//!   the adapters for the terminal table (`tty_term_*`);
+//! - the tests that build a tty from zero bytes.
+#![deny(unsafe_code)]
+
 use std::ops::ControlFlow;
 
 use crate::options_::*;
@@ -72,6 +93,7 @@ pub fn tty_create_log() {
 ///
 /// # Safety
 /// `c` points to a client, and its descriptor is open as long as the result is used.
+#[expect(unsafe_code)]
 pub unsafe fn client_fd<'a>(c: *const client) -> Option<std::os::fd::BorrowedFd<'a>> {
     // SAFETY: as the caller says; a negative number is no descriptor.
     unsafe {
@@ -80,6 +102,7 @@ pub unsafe fn client_fd<'a>(c: *const client) -> Option<std::os::fd::BorrowedFd<
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_init(tty_ptr: *mut tty, c: *mut client) -> i32 {
     unsafe {
         let Some(fd) = client_fd(c) else {
@@ -108,6 +131,7 @@ pub unsafe fn tty_init(tty_ptr: *mut tty, c: *mut client) -> i32 {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_resize(tty_ptr: *mut tty) {
     unsafe {
         let tty = &mut *tty_ptr;
@@ -157,6 +181,7 @@ pub unsafe fn tty_resize(tty_ptr: *mut tty) {
 ///
 /// # Safety
 /// `tty` points to a tty.
+#[expect(unsafe_code)]
 pub unsafe fn tty_set_size(tty_ptr: *mut tty, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
     // SAFETY: as the caller says.
     let tty = unsafe { &mut *tty_ptr };
@@ -193,6 +218,7 @@ impl tty {
 
     /// The terminal of an open tty. A tty that is not open has none: C reads a null pointer
     /// there, and so the program stops here.
+    #[expect(unsafe_code)]
     pub fn term(&self) -> &tty_term {
         // SAFETY: the terminal of a tty is in the table of terminals from `tty_open` to
         // `tty_close`, which takes it out and clears the pointer, and the table does not move it.
@@ -218,6 +244,7 @@ impl tty {
     /// follow are read through the back pointer, one field each: the tty is a part of the client,
     /// so no reference to the whole client is made. A tty with no client (not initialised) gives
     /// the value of an empty client.
+    #[expect(unsafe_code)]
     pub fn client_overlay_clip(&self) -> bool {
         // SAFETY: the client of an initialised tty is valid (it owns the tty), and the read of one
         // field makes no reference.
@@ -225,6 +252,7 @@ impl tty {
     }
 
     /// The overlay of the client, if it clips.
+    #[expect(unsafe_code)]
     pub fn client_overlay(&self) -> Option<(&'static overlay_ops, PopupId)> {
         if self.client.is_null() {
             return None;
@@ -238,6 +266,7 @@ impl tty {
     }
 
     /// Does the client show UTF-8?
+    #[expect(unsafe_code)]
     pub fn client_utf8(&self) -> bool {
         // SAFETY: as `client_overlay_clip`.
         !self.client.is_null()
@@ -245,6 +274,7 @@ impl tty {
     }
 
     /// The theme of the client.
+    #[expect(unsafe_code)]
     pub fn client_theme(&self) -> client_theme {
         if self.client.is_null() {
             return client_theme::THEME_UNKNOWN;
@@ -254,6 +284,7 @@ impl tty {
     }
 
     /// The colour that the client has for the theme colour `n`, or None for no client.
+    #[expect(unsafe_code)]
     pub fn client_theme_colour(&self, n: usize) -> Option<i32> {
         if n >= COLOUR_THEME_COUNT || self.client.is_null() {
             return None;
@@ -270,6 +301,7 @@ impl tty {
     }
 
     /// The name of the client, for the log.
+    #[expect(unsafe_code)]
     pub fn client_name(&self) -> DisplayCStrPtr {
         if self.client.is_null() {
             return DisplayCStrPtr(null());
@@ -285,6 +317,7 @@ impl tty {
     }
 
     /// The bytes to output in place of the ACS character `ch` (up to the first NUL), or None.
+    #[expect(unsafe_code)]
     pub fn acs_get(&mut self, ch: u8) -> Option<[u8; 4]> {
         if self.acs_needed() {
             let acs = self.term().acs[ch as usize];
@@ -301,6 +334,7 @@ impl tty {
     }
 }
 
+#[expect(unsafe_code)]
 pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_void) {
     let Some(c) = tty_event_client(data) else {
         return;
@@ -344,6 +378,7 @@ pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_
     }
 }
 
+#[expect(unsafe_code)]
 pub extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, data: *mut c_void) {
     let Some(c) = tty_event_client(data) else {
         return;
@@ -372,6 +407,7 @@ pub extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, data: *mut c
     tty.timer.add(Some(&tv));
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_block_maybe(tty: &mut tty) -> i32 {
     unsafe {
         let c = tty.client;
@@ -409,6 +445,7 @@ pub unsafe fn tty_block_maybe(tty: &mut tty) -> i32 {
     }
 }
 
+#[expect(unsafe_code)]
 pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c_void) {
     let Some(c) = tty_event_client(data) else {
         return;
@@ -453,6 +490,7 @@ pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_open(tty_ptr: *mut tty, cause: *mut *mut u8) -> i32 {
     unsafe {
         // The terminal keeps this pointer to the tty, so it comes from the one that the caller gave.
@@ -498,6 +536,7 @@ pub unsafe fn tty_open(tty_ptr: *mut tty, cause: *mut *mut u8) -> i32 {
     }
 }
 
+#[expect(unsafe_code)]
 pub extern "C-unwind" fn tty_start_timer_callback(_fd: i32, _events: i16, data: *mut c_void) {
     let Some(c) = tty_event_client(data) else {
         return;
@@ -530,6 +569,7 @@ fn tty_start_start_timer(tty: &tty) {
     tty.start_timer.add(Some(&tv));
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_start_tty(tty_ptr: *mut tty) {
     unsafe {
         let tty = &mut *tty_ptr;
@@ -631,6 +671,7 @@ pub unsafe fn tty_start_tty(tty_ptr: *mut tty) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_send_requests(tty_ptr: *mut tty) {
     unsafe {
         let tty = &mut *tty_ptr;
@@ -660,6 +701,7 @@ pub unsafe fn tty_send_requests(tty_ptr: *mut tty) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_repeat_requests(tty_ptr: *mut tty, force: bool) {
     unsafe {
         let tty = &mut *tty_ptr;
@@ -691,6 +733,7 @@ pub unsafe fn tty_repeat_requests(tty_ptr: *mut tty, force: bool) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_stop_tty(tty_ptr: *mut tty) {
     unsafe {
         let tty = &mut *tty_ptr;
@@ -780,6 +823,7 @@ pub unsafe fn tty_stop_tty(tty_ptr: *mut tty) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_close(tty_ptr: *mut tty) {
     unsafe {
         let tty = &mut *tty_ptr;
@@ -800,6 +844,7 @@ pub unsafe fn tty_close(tty_ptr: *mut tty) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_free(tty_ptr: *mut tty) {
     unsafe {
         tty_close(tty_ptr);
@@ -814,6 +859,7 @@ pub unsafe fn tty_free(tty_ptr: *mut tty) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_update_features(tty_ptr: *mut tty) {
     unsafe {
         let tty = &mut *tty_ptr;
@@ -860,6 +906,7 @@ pub fn tty_raw(fd: std::os::fd::BorrowedFd<'_>, mut s: &[u8]) {
     }
 }
 
+#[expect(unsafe_code)]
 pub fn tty_putcode(tty: &mut tty, code: tty_code_code) {
     // The capability string is in the terminal, and the output is in the tty: they are two
     // parts of the tty, but the borrow checker sees one.
@@ -1003,6 +1050,7 @@ pub fn tty_putn(tty: &mut tty, mut buf: &[u8], width: u32) {
     }
 }
 
+#[expect(unsafe_code)]
 pub fn tty_set_italics(tty: &mut tty) {
     if tty.has(tty_code_code::TTYC_SITM) {
         // SAFETY: the global options are valid, and the string is used at once.
@@ -1033,6 +1081,7 @@ pub fn tty_set_title_(tty: &mut tty, title: &[u8]) {
 ///
 /// # Safety
 /// `tty` points to a tty, and `title` is a C string.
+#[expect(unsafe_code)]
 pub unsafe fn tty_set_title(tty: *mut tty, title: *const u8) {
     // SAFETY: as the caller says.
     unsafe { tty_set_title_(&mut *tty, CStr::from_ptr(title.cast()).to_bytes()) }
@@ -1049,6 +1098,7 @@ pub fn tty_set_progress_bar_(tty: &mut tty, pb: progress_bar) {
 ///
 /// # Safety
 /// `tty` points to a tty, and `pb` to a progress bar.
+#[expect(unsafe_code)]
 pub unsafe fn tty_set_progress_bar(tty: *mut tty, pb: *const progress_bar) {
     // SAFETY: as the caller says.
     unsafe { tty_set_progress_bar_(&mut *tty, *pb) }
@@ -1070,6 +1120,7 @@ pub fn tty_set_path_(tty: &mut tty, path: &[u8]) {
 ///
 /// # Safety
 /// `tty` points to a tty, and `path` is a C string.
+#[expect(unsafe_code)]
 pub unsafe fn tty_set_path(tty: *mut tty, path: *const u8) {
     // SAFETY: as the caller says.
     unsafe { tty_set_path_(&mut *tty, CStr::from_ptr(path.cast()).to_bytes()) }
@@ -1204,6 +1255,7 @@ pub fn tty_update_cursor(tty: &mut tty, mode: mode_flag, s: Option<&screen>) -> 
 ///
 /// # Safety
 /// `tty` points to a tty, and `s` to a screen or is null.
+#[expect(unsafe_code)]
 pub unsafe fn tty_update_mode(tty: *mut tty, mode: mode_flag, s: *mut screen) {
     // SAFETY: as the caller says.
     unsafe { tty_update_mode_(&mut *tty, mode, s.as_ref()) }
@@ -1280,6 +1332,7 @@ pub fn tty_repeat_space(tty: &mut tty, mut n: u32) {
 }
 
 /// What offset should this window be drawn at?
+#[expect(unsafe_code)]
 pub unsafe fn tty_window_offset(
     tty_ptr: *mut tty,
     ox: *mut u32,
@@ -1299,6 +1352,7 @@ pub unsafe fn tty_window_offset(
 }
 
 /// What offset should this window be drawn at?
+#[expect(unsafe_code)]
 pub unsafe fn tty_window_offset1(
     tty_ptr: *mut tty,
     ox: *mut u32,
@@ -1377,6 +1431,7 @@ pub unsafe fn tty_window_offset1(
 }
 
 /// Update stored offsets for a window and redraw if necessary.
+#[expect(unsafe_code)]
 pub unsafe fn tty_update_window_offset(w: *mut window) {
     unsafe {
         for c in all_clients().map(NonNull::as_ptr) {
@@ -1391,6 +1446,7 @@ pub unsafe fn tty_update_window_offset(w: *mut window) {
 }
 
 /// Update stored offsets for a client and redraw if necessary.
+#[expect(unsafe_code)]
 pub unsafe fn tty_update_client_offset(c: *mut client) {
     unsafe {
         let mut ox: u32 = 0;
@@ -1456,6 +1512,7 @@ pub fn tty_fake_bce(tty: &tty, gc: &grid_cell, bg: u32) -> bool {
 ///
 /// Used when CSR not supported, or window is a pane that doesn't
 /// take up the full width of the terminal.
+#[expect(unsafe_code)]
 pub fn tty_redraw_region(tty: &mut tty, ctx: &tty_ctx) {
     // If region is large, schedule a redraw.
     // In most cases this is likely to be followed by some more scrolling.
@@ -1889,6 +1946,7 @@ pub fn tty_check_overlay_range(tty: &mut tty, px: u32, py: u32, nx: u32) -> usiz
 
 /// Update context for client (the image commands of a pane).
 #[cfg(feature = "sixel")]
+#[expect(unsafe_code)]
 unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: &mut tty_ctx, c: &mut client) -> i32 {
     unsafe {
         if (*(*c.session).curw).window != (*wp).window {
@@ -1925,6 +1983,7 @@ unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: &mut tty_ctx, c: &m
 }
 
 #[cfg(feature = "sixel")]
+#[expect(unsafe_code)]
 pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane) {
     unsafe {
         use crate::server_state::with_images;
@@ -1995,6 +2054,7 @@ pub fn tty_sync_end_(tty: &mut tty) {
 ///
 /// # Safety
 /// `tty` points to a tty.
+#[expect(unsafe_code)]
 pub unsafe fn tty_sync_end(tty: *mut tty) {
     // SAFETY: as the caller says.
     unsafe { tty_sync_end_(&mut *tty) }
@@ -2026,6 +2086,7 @@ pub fn tty_client_ready(ctx: &tty_ctx, c: &client) -> bool {
 impl TtyTarget {
     /// Mark the object for a full redraw (what a command does when it cannot draw only a part).
     /// An object that is gone is not marked.
+    #[expect(unsafe_code)]
     pub unsafe fn redraw(self) {
         // SAFETY: as the caller says; the table gives the pointer of an object that is not freed
         // while the command runs.
@@ -2042,6 +2103,7 @@ impl TtyTarget {
 
     /// Fit the context to the client: 1 if the client shows the object (the context is set for
     /// it), 0 if it does not, -1 to stop the walk over the clients.
+    #[expect(unsafe_code)]
     fn set_client(self, ctx: &mut tty_ctx, c: &mut client) -> i32 {
         // SAFETY: the client has a session (`tty_client_ready` checked it), and the pane pointers
         // come from the table: an object that is gone gives null, which the callee checks, and
@@ -2064,6 +2126,7 @@ impl TtyTarget {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_write(cmdfn: unsafe fn(&mut client, &tty_ctx), ctx: *mut tty_ctx) {
     unsafe {
         let target = (*ctx).target;
@@ -2097,6 +2160,7 @@ pub unsafe fn tty_write(cmdfn: unsafe fn(&mut client, &tty_ctx), ctx: *mut tty_c
 
 /// Only write to the incoming tty instead of every client.
 #[cfg(feature = "sixel")]
+#[expect(unsafe_code)]
 pub unsafe fn tty_write_one(
     cmdfn: unsafe fn(&mut client, &tty_ctx),
     c: *mut client,
@@ -2392,6 +2456,7 @@ pub fn tty_cmd_clearscreen(c: &mut client, ctx: &tty_ctx) {
     tty_clear_pane_area(tty, ctx, py, ny, px, nx, ctx.bg);
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx) {
     unsafe {
         let tty = &mut c.tty;
@@ -2471,6 +2536,7 @@ pub fn tty_cmd_cell(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx) {
     unsafe {
         let tty = &mut c.tty;
@@ -2560,6 +2626,7 @@ pub fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_cmd_setselection(c: &mut client, ctx: &tty_ctx) {
     if let tty_ctx_data::Sel { clip, data, size } = ctx.data {
         // SAFETY: the context of a selection command gives a C string for the clipboards (or
@@ -2604,6 +2671,7 @@ pub fn tty_set_selection_(tty: &mut tty, flags: Option<&[u8]>, data: &[u8]) {
 ///
 /// # Safety
 /// `tty` points to a tty, `flags` is null or a C string, and `buf` is null or has `len` bytes.
+#[expect(unsafe_code)]
 pub unsafe fn tty_set_selection(tty: *mut tty, flags: *const u8, buf: *const u8, len: usize) {
     // SAFETY: as the caller says.
     unsafe {
@@ -2617,6 +2685,7 @@ pub unsafe fn tty_set_selection(tty: *mut tty, flags: *const u8, buf: *const u8,
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_cmd_rawstring(c: &mut client, ctx: &tty_ctx) {
     unsafe {
         let tty = &mut c.tty;
@@ -2780,6 +2849,7 @@ pub fn tty_reset_(tty: &mut tty) {
 ///
 /// # Safety
 /// `tty` points to a tty.
+#[expect(unsafe_code)]
 pub unsafe fn tty_reset(tty: *mut tty) {
     // SAFETY: as the caller says.
     unsafe { tty_reset_(&mut *tty) }
@@ -2818,6 +2888,7 @@ pub fn tty_invalidate_(tty: &mut tty) {
 ///
 /// # Safety
 /// `tty` points to a tty.
+#[expect(unsafe_code)]
 pub unsafe fn tty_invalidate(tty: *mut tty) {
     // SAFETY: as the caller says.
     unsafe { tty_invalidate_(&mut *tty) }
@@ -2832,6 +2903,7 @@ pub fn tty_region_off_(tty: &mut tty) {
 ///
 /// # Safety
 /// `tty` points to a tty.
+#[expect(unsafe_code)]
 pub unsafe fn tty_region_off(tty: *mut tty) {
     // SAFETY: as the caller says.
     unsafe { tty_region_off_(&mut *tty) }
@@ -2889,6 +2961,7 @@ pub fn tty_margin_off_(tty: &mut tty) {
 ///
 /// # Safety
 /// `tty` points to a tty.
+#[expect(unsafe_code)]
 pub unsafe fn tty_margin_off(tty: *mut tty) {
     // SAFETY: as the caller says.
     unsafe { tty_margin_off_(&mut *tty) }
@@ -2971,6 +3044,7 @@ pub fn tty_cursor_pane(tty: &mut tty, ctx: &tty_ctx, cx: u32, cy: u32) {
 ///
 /// # Safety
 /// `tty` points to a tty.
+#[expect(unsafe_code)]
 pub unsafe fn tty_cursor(tty: *mut tty, cx: u32, cy: u32) {
     // SAFETY: as the caller says.
     unsafe { tty_cursor_(&mut *tty, cx, cy) }
@@ -3671,6 +3745,7 @@ pub fn tty_try_colour(tty: &mut tty, colour: i32, type_: u8) -> i32 {
     -1
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn tty_window_default_style(gc: *mut grid_cell, wp: *mut window_pane) {
     unsafe {
         memcpy__(gc, &raw const GRID_DEFAULT_CELL);
@@ -3679,6 +3754,7 @@ pub unsafe fn tty_window_default_style(gc: *mut grid_cell, wp: *mut window_pane)
     }
 }
 
+#[expect(unsafe_code)]
 unsafe fn tty_style_changed(wp: *mut window_pane) {
     unsafe {
         let oo = (*wp).options_ptr();
@@ -3713,6 +3789,7 @@ unsafe fn tty_style_changed(wp: *mut window_pane) {
 
 /// Get the default colours of a pane. If `dim` is not null, it is set to the dim percentage of
 /// the pane style.
+#[expect(unsafe_code)]
 pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane, dim: *mut u32) {
     unsafe {
         if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
@@ -3749,6 +3826,7 @@ pub fn tty_default_attributes(tty: &mut tty, bg: u32, style_ctx: Option<&tty_sty
 
 impl tty_style_ctx {
     /// The default cell of the pane.
+    #[expect(unsafe_code)]
     pub fn defaults(&self) -> &grid_cell {
         // SAFETY: the pointer of a style context is not null and points to a cell that lives for
         // the whole drawing (the field says so).
@@ -3756,6 +3834,7 @@ impl tty_style_ctx {
     }
 
     /// The palette of the pane, if it has one.
+    #[expect(unsafe_code)]
     pub fn palette(&self) -> Option<&colour_palette> {
         // SAFETY: the pointer is null or points to a palette that lives for the whole drawing.
         unsafe { ptr_to_ref(self.palette) }
@@ -3764,6 +3843,7 @@ impl tty_style_ctx {
 
 impl tty_ctx {
     /// The screen of the command.
+    #[expect(unsafe_code)]
     pub fn screen(&self) -> &screen {
         // SAFETY: the code that makes the context sets the screen, and the screen lives while the
         // command runs (the context is made for one write).
@@ -3771,12 +3851,14 @@ impl tty_ctx {
     }
 
     /// The cell of a cell command.
+    #[expect(unsafe_code)]
     pub fn cell(&self) -> &grid_cell {
         // SAFETY: a cell command is given a cell that lives while the command runs.
         unsafe { self.cell.as_ref() }.expect("the context has no cell")
     }
 }
 
+#[expect(unsafe_code)]
 pub extern "C-unwind" fn tty_clipboard_query_callback(_fd: i32, _events: i16, data: *mut c_void) {
     let Some(c) = tty_event_client(data) else {
         return;
@@ -3808,6 +3890,7 @@ pub fn tty_clipboard_query_(tty: &mut tty) {
 ///
 /// # Safety
 /// `tty` points to a tty.
+#[expect(unsafe_code)]
 pub unsafe fn tty_clipboard_query(tty: *mut tty) {
     // SAFETY: as the caller says.
     unsafe { tty_clipboard_query_(&mut *tty) }
@@ -3817,6 +3900,7 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
 ///
 /// # Safety
 /// The global options are valid.
+#[expect(unsafe_code)]
 pub unsafe fn tty_option_strings(option: &str) -> Vec<Vec<u8>> {
     let mut strings = Vec::new();
     // SAFETY: as the caller says. The option entry, its items and their strings are valid until
@@ -3837,6 +3921,7 @@ pub unsafe fn tty_option_strings(option: &str) -> Vec<Vec<u8>> {
 /// environment and its features are not rewritten).
 struct TermHost(*mut client);
 
+#[expect(unsafe_code)]
 impl TermClient for TermHost {
     fn name(&self) -> Vec<u8> {
         // SAFETY: the client of a tty that opens is valid, and its name is a C string.
@@ -3878,6 +3963,7 @@ impl TermClient for TermHost {
 ///
 /// # Safety
 /// `tty` is the tty of a client, and `cause` can be written.
+#[expect(unsafe_code)]
 pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> *mut tty_term {
     // SAFETY: as the caller says. The capabilities are C strings that the client owns.
     unsafe {
@@ -3905,6 +3991,7 @@ pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> *mut tty_t
 ///
 /// # Safety
 /// `term` points to a terminal of the table.
+#[expect(unsafe_code)]
 pub unsafe fn tty_term_free(term: *mut tty_term) {
     // SAFETY: as the caller says.
     let id = unsafe { (*term).id };
@@ -3918,6 +4005,7 @@ pub unsafe fn tty_term_free(term: *mut tty_term) {
 ///
 /// # Safety
 /// `term` points to a terminal of the table.
+#[expect(unsafe_code)]
 pub unsafe fn tty_term_has(term: *mut tty_term, code: tty_code_code) -> bool {
     // SAFETY: as the caller says.
     unsafe { (&*term).has(code) }
@@ -3927,6 +4015,7 @@ pub unsafe fn tty_term_has(term: *mut tty_term, code: tty_code_code) -> bool {
 ///
 /// # Safety
 /// `term` points to a terminal of the table.
+#[expect(unsafe_code)]
 pub unsafe fn tty_term_has_name(term: *mut tty_term, name: &str) -> bool {
     // SAFETY: as the caller says.
     unsafe { (&*term).has_name(name) }
@@ -3937,6 +4026,7 @@ pub unsafe fn tty_term_has_name(term: *mut tty_term, name: &str) -> bool {
 ///
 /// # Safety
 /// `term` points to a terminal of the table.
+#[expect(unsafe_code)]
 pub unsafe fn tty_term_string<'a>(term: *mut tty_term, code: tty_code_code) -> &'a [u8] {
     // SAFETY: as the caller says.
     unsafe { (&*term).string(code) }
@@ -3946,6 +4036,7 @@ pub unsafe fn tty_term_string<'a>(term: *mut tty_term, code: tty_code_code) -> &
 ///
 /// # Safety
 /// `term` points to a terminal of the table.
+#[expect(unsafe_code)]
 pub unsafe fn tty_term_number(term: *mut tty_term, code: tty_code_code) -> i32 {
     // SAFETY: as the caller says.
     unsafe { (&*term).number(code) }
@@ -3957,6 +4048,7 @@ pub unsafe fn tty_term_number(term: *mut tty_term, code: tty_code_code) -> i32 {
 ///
 /// # Safety
 /// `name` is a C string, and `caps`, `ncaps` and `cause` can be written.
+#[expect(unsafe_code)]
 pub unsafe fn tty_term_read_list(
     name: *const u8,
     _fd: i32,
@@ -3994,6 +4086,7 @@ pub unsafe fn tty_term_read_list(
 /// # Safety
 /// `caps` and its `ncaps` strings are from `tty_term_read_list` or from `xstrdup`, or `caps` is
 /// null and `ncaps` is 0.
+#[expect(unsafe_code)]
 pub unsafe fn tty_term_free_list(caps: *mut *mut u8, ncaps: u32) {
     // SAFETY: as the caller says.
     unsafe {
@@ -4007,6 +4100,7 @@ pub unsafe fn tty_term_free_list(caps: *mut *mut u8, ncaps: u32) {
 /// Decode the vis(3) escapes of the text (as `strunvis` does, up to the first NUL byte of the
 /// text and of the result). None if the text does not decode (adapter for `strunvis`, which has
 /// no safe form).
+#[expect(unsafe_code)]
 pub fn tty_term_unvis(text: &[u8]) -> Option<Vec<u8>> {
     let src = CString::new(until_nul(text)).ok()?;
     // The decoded text is never longer than the text, and `strunvis` adds a NUL.
@@ -4035,6 +4129,7 @@ mod tests {
     }
 
     /// Colour of `tty_check_fg` for a 256-colour `fg` on `bg`, on a terminal with `colours` colours.
+    #[expect(unsafe_code)]
     fn check_fg(colours: i32, fg: i32, bg: i32) -> i32 {
         // SAFETY: the zero tty is only read for its term.
         unsafe {
@@ -4085,6 +4180,7 @@ mod tests {
 
     /// Is the bright attribute of the terminal cell still set after `tty_colours_fg` moves the
     /// cell from the foreground colour `old` to `new`? It is gone only if the terminal was reset.
+    #[expect(unsafe_code)]
     fn bright_kept_by_fg_change(old: i32, new: i32) -> bool {
         // SAFETY: the terminal has no code, so no code is written, and the zero tty is only read
         // for its term and its cell.
