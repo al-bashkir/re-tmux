@@ -827,37 +827,6 @@ pub fn mouse_at(wp: PaneId, m: &mouse_event, last: bool) -> Option<(u32, u32)> {
     mouse_at_in(place, m, last)
 }
 
-/// `mouse_at` for a pane pointer (adapter for the callers that hold the pane): the result is 0 and
-/// the column and line are in `xp` and `yp` (when they are not null), or -1.
-///
-/// # Safety
-///
-/// `wp` is a live or closed pane and `m` a valid mouse event.
-pub unsafe fn cmd_mouse_at(
-    wp: *mut window_pane,
-    m: *mut mouse_event,
-    xp: *mut c_uint,
-    yp: *mut c_uint,
-    last: c_int,
-) -> c_int {
-    // SAFETY: as the caller says.
-    let (wp, m) = unsafe { (pane_id_of(wp), &*m) };
-    let Some((x, y)) = mouse_at(wp, m, last != 0) else {
-        return -1;
-    };
-
-    // SAFETY: the caller gives valid pointers, or null.
-    unsafe {
-        if !xp.is_null() {
-            *xp = x;
-        }
-        if !yp.is_null() {
-            *yp = y;
-        }
-    }
-    0
-}
-
 /// The session of a mouse event, and its winlink: the current one, or the one that shows the
 /// window of the event. There is no result if the event is not valid or has no session, or if its
 /// session or window is gone. The winlink is none if the session has no current winlink, or does

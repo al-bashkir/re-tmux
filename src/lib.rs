@@ -3128,9 +3128,6 @@ impl SyncCharPtr {
     const fn new(value: &'static CStr) -> Self {
         Self(value.as_ptr().cast())
     }
-    const fn from_ptr(value: *const u8) -> Self {
-        Self(value)
-    }
     const fn as_ptr(&self) -> *const u8 {
         self.0
     }

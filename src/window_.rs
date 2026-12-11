@@ -3529,13 +3529,7 @@ fn window_pane_copy_paste(id: PaneId, buf: &[u8]) {
 
 fn window_pane_copy_key(id: PaneId, key: key_code) {
     for other in synchronized_panes(id) {
-        let wp = pane_ptr_any(other);
-        if wp.is_null() {
-            continue;
-        }
-        // SAFETY: the table gave the pointer of a pane that it holds, and no pane is removed
-        // between the lookup and the call.
-        unsafe { input_key_pane(wp, key, null_mut()) };
+        input_key_pane(other, key, None);
     }
 }
 
@@ -3637,10 +3631,8 @@ pub unsafe fn window_pane_key_id(
         return 0;
     }
 
-    let wp = pane_ptr_any(id);
-    // SAFETY: the table gave the pointer of a pane that it holds. `m` is null or valid (the
-    // caller). A mouse key has a non-null `m` (checked above).
-    if wp.is_null() || unsafe { input_key_pane(wp, key, m) } != 0 {
+    // SAFETY: `m` is null or valid (the caller). A mouse key has a non-null `m` (checked above).
+    if input_key_pane(id, key, unsafe { m.as_ref() }) != 0 {
         return -1;
     }
 

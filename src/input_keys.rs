@@ -11,10 +11,17 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The bytes that a key sends to a program. `input_key_bytes` makes them from the mode of a screen
+//! and the options, and has no side effect; the functions of a pane find its mode by ID and write
+//! the bytes with `window_pane_write_id`. `input_key` is the only unsafe code of the file: it is
+//! the adapter for the code that holds a screen and a buffer event (`job_.rs`).
+#![deny(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use crate::options_::options_get_number_;
+use crate::format_ptr::with_pane_screen;
+use crate::options_::options_global_number;
 use crate::*;
 
 /// A default key and the bytes that it sends. In the bytes of a key that has
@@ -199,350 +206,398 @@ pub fn input_key_build() {
     }
 }
 
-/// Translate a key code into an output key sequence for a pane.
-pub unsafe fn input_key_pane(wp: *mut window_pane, key: key_code, m: *mut mouse_event) -> i32 {
-    unsafe {
-        if log_get_level() != 0 {
-            log_debug!(
-                "writing key 0x{:x} ({}) to %{}",
-                key,
-                _b(&key_string_lookup_key(key, 1)),
-                (*wp).id
-            );
-        }
+/// What a key sends to a program, and whether the key can be sent. C writes the bytes that come
+/// before it finds that the key cannot be sent (the escape of a meta key), so a key that cannot be
+/// sent can have bytes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct KeyBytes {
+    pub bytes: Vec<u8>,
+    pub sent: bool,
+}
 
-        if KEYC_IS_MOUSE(key) {
-            if !m.is_null() && (*m).wp != -1 && (*m).wp as u32 == (*wp).id {
-                input_key_mouse(wp, m);
-            }
-            return 0;
-        }
-        input_key((*wp).screen, (*wp).event, key)
+/// The options that decide the bytes of a key.
+pub struct KeyOptions {
+    /// The key that `backspace` sends.
+    pub backspace: key_code,
+    /// `extended-keys-format`: 1 is the `~` form, any other value the `u` form.
+    pub extended_keys_format: i64,
+}
+
+/// The options that decide the bytes of a key, from the global options.
+fn input_key_options() -> KeyOptions {
+    KeyOptions {
+        backspace: options_global_number("backspace") as key_code,
+        extended_keys_format: options_global_number("extended-keys-format"),
     }
 }
 
-pub unsafe fn input_key_write(
-    from: *const u8,
-    bev: *mut bufferevent,
-    data: *const u8,
-    size: usize,
-) {
-    unsafe {
-        log_debug!("input_key_write {0}: {2:1$}", _s(from), size, _s(data));
-        bufferevent_write(bev, data.cast(), size);
-    }
+/// The mode of the screen that a pane shows. None if the pane is gone.
+fn input_key_pane_mode(id: PaneId) -> Option<mode_flag> {
+    with_state(|st| st.panes.with_any(id, |p| with_pane_screen(p, |s| s.mode))).flatten()
 }
 
-pub unsafe fn input_key_extended(bev: *mut bufferevent, mut key: key_code) -> i32 {
-    let __func__ = c!("input_key_extended");
-    unsafe {
-        let sizeof_tmp = 64;
-        let mut tmp = MaybeUninit::<[u8; 64]>::uninit();
-
-        const KEYC_SHIFT_OR_META: u64 = KEYC_SHIFT | KEYC_META;
-        const KEYC_SHIFT_OR_CTRL: u64 = KEYC_SHIFT | KEYC_CTRL;
-        const KEYC_META_OR_CTRL: u64 = KEYC_META | KEYC_CTRL;
-        const KEYC_SHIFT_OR_META_OR_CTRL: u64 = KEYC_SHIFT | KEYC_META | KEYC_CTRL;
-
-        let modifier = match key & KEYC_MASK_MODIFIERS {
-            KEYC_SHIFT => b'2',
-            KEYC_META => b'3',
-            KEYC_SHIFT_OR_META => b'4',
-            KEYC_CTRL => b'5',
-            KEYC_SHIFT_OR_CTRL => b'6',
-            KEYC_META_OR_CTRL => b'7',
-            KEYC_SHIFT_OR_META_OR_CTRL => b'8',
-            _ => return -1,
-        };
-
-        if KEYC_IS_UNICODE(key) {
-            let ud = utf8_to_data((key & KEYC_MASK_KEY) as u32);
-            if let Some(wc) = utf8_towc(&ud) {
-                key = wc as u64;
-            } else {
-                return -1;
-            }
-        } else {
-            key &= KEYC_MASK_KEY;
-        }
-
-        if options_get_number_(GLOBAL_OPTIONS, "extended-keys-format") == 1 {
-            _ = xsnprintf_!(
-                tmp.as_mut_ptr().cast(),
-                sizeof_tmp,
-                "\x1b[27;{};{}~",
-                modifier as char,
-                key,
-            );
-        } else {
-            _ = xsnprintf_!(
-                tmp.as_mut_ptr().cast(),
-                sizeof_tmp,
-                "\x1b[{};{}u",
-                key,
-                modifier as char,
-            );
-        }
-
-        input_key_write(
-            __func__,
-            bev,
-            tmp.as_ptr().cast(),
-            strlen(tmp.as_ptr().cast()),
+/// Translate a key code into an output key sequence for a pane. The result is 0, or -1 if the key
+/// cannot be sent or the pane is gone.
+pub fn input_key_pane(id: PaneId, key: key_code, m: Option<&mouse_event>) -> i32 {
+    if log_get_level() != 0 {
+        log_debug!(
+            "writing key 0x{:x} ({}) to %{}",
+            key,
+            _b(&key_string_lookup_key(key, 1)),
+            id.0
         );
-        0
     }
+
+    if KEYC_IS_MOUSE(key) {
+        if let Some(m) = m
+            && m.wp != -1
+            && m.wp as u32 == id.0
+        {
+            input_key_mouse(id, m);
+        }
+        return 0;
+    }
+    input_key_id(id, key)
 }
 
-#[expect(
-    clippy::manual_c_str_literals,
-    reason = "false positive if c string contains NUL"
-)]
-static STANDARD_MAP: [SyncCharPtr; 2] = [
-    SyncCharPtr::from_ptr(c!("1!9(0)=+;:'\",<.>/-8? 2")),
-    SyncCharPtr::from_ptr(b"119900=+;;'',,..\x1f\x1f\x7f\x7f\0\0\0".as_ptr().cast()),
-];
+/// Translate a key code into an output key sequence and write it to a pane. The result is 0, or -1
+/// if the key cannot be sent or the pane is gone.
+pub fn input_key_id(id: PaneId, key: key_code) -> i32 {
+    let Some(mode) = input_key_pane_mode(id) else {
+        return -1;
+    };
+    let out = input_key_bytes(mode, key, &input_key_options());
+    if !out.bytes.is_empty() {
+        log_debug!("input_key_write input_key: {}", _b(&out.bytes));
+        window_pane_write_id(id, &out.bytes);
+    }
+    if out.sent { 0 } else { -1 }
+}
+
+/// Translate a key code into an output key sequence and write it to a buffer event (adapter for
+/// the code that holds a screen and a buffer event). The result is 0, or -1 if the key cannot be
+/// sent.
+///
+/// # Safety
+/// `s` is a valid screen and `bev` a valid buffer event.
+#[expect(unsafe_code)]
+pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, key: key_code) -> i32 {
+    // SAFETY: the caller gives a valid screen.
+    let mode = unsafe { (*s).mode };
+    let out = input_key_bytes(mode, key, &input_key_options());
+    if !out.bytes.is_empty() {
+        log_debug!("input_key_write input_key: {}", _b(&out.bytes));
+        // SAFETY: the caller gives a valid buffer event; the bytes are valid for their length.
+        unsafe { bufferevent_write(bev, out.bytes.as_ptr().cast(), out.bytes.len()) };
+    }
+    if out.sent { 0 } else { -1 }
+}
+
+/// Add the extended form of a key (modifyOtherKeys or CSI u). False if the key cannot be sent in
+/// it.
+fn input_key_extended(out: &mut Vec<u8>, mut key: key_code, format: i64) -> bool {
+    use std::io::Write;
+
+    const KEYC_SHIFT_OR_META: u64 = KEYC_SHIFT | KEYC_META;
+    const KEYC_SHIFT_OR_CTRL: u64 = KEYC_SHIFT | KEYC_CTRL;
+    const KEYC_META_OR_CTRL: u64 = KEYC_META | KEYC_CTRL;
+    const KEYC_SHIFT_OR_META_OR_CTRL: u64 = KEYC_SHIFT | KEYC_META | KEYC_CTRL;
+
+    let modifier = match key & KEYC_MASK_MODIFIERS {
+        KEYC_SHIFT => b'2',
+        KEYC_META => b'3',
+        KEYC_SHIFT_OR_META => b'4',
+        KEYC_CTRL => b'5',
+        KEYC_SHIFT_OR_CTRL => b'6',
+        KEYC_META_OR_CTRL => b'7',
+        KEYC_SHIFT_OR_META_OR_CTRL => b'8',
+        _ => return false,
+    };
+
+    if KEYC_IS_UNICODE(key) {
+        let ud = utf8_to_data((key & KEYC_MASK_KEY) as u32);
+        let Some(wc) = utf8_towc(&ud) else {
+            return false;
+        };
+        key = wc as u64;
+    } else {
+        key &= KEYC_MASK_KEY;
+    }
+
+    // A write to a vector does not fail.
+    _ = if format == 1 {
+        write!(out, "\x1b[27;{};{}~", modifier as char, key)
+    } else {
+        write!(out, "\x1b[{};{}u", key, modifier as char)
+    };
+    true
+}
+
+/// The byte that Ctrl turns a key into in the standard mode, for the keys that are not turned into
+/// C0 control codes. C looks the key up in a string of the keys and takes the byte at the same
+/// place in a string of the bytes; it compares the low eight bits of the key, and the end of the
+/// string matches the key 0 (the byte of that place is NUL).
+fn input_key_standard_map(c: u8) -> Option<u8> {
+    const MAP: [(u8, u8); 22] = [
+        (b'1', b'1'),
+        (b'!', b'1'),
+        (b'9', b'9'),
+        (b'(', b'9'),
+        (b'0', b'0'),
+        (b')', b'0'),
+        (b'=', b'='),
+        (b'+', b'+'),
+        (b';', b';'),
+        (b':', b';'),
+        (b'\'', b'\''),
+        (b'"', b'\''),
+        (b',', b','),
+        (b'<', b','),
+        (b'.', b'.'),
+        (b'>', b'.'),
+        (b'/', 0x1f),
+        (b'-', 0x1f),
+        (b'8', 0x7f),
+        (b'?', 0x7f),
+        (b' ', 0),
+        (b'2', 0),
+    ];
+    if c == 0 {
+        return Some(0);
+    }
+    MAP.iter().find(|&&(from, _)| from == c).map(|&(_, to)| to)
+}
 
 /// Outputs the key in the "standard" mode. This is by far the most
 /// complicated output mode, with a lot of remapping in order to
 /// emulate quirks of terminals that today can be only found in museums.
-pub unsafe fn input_key_vt10x(bev: *mut bufferevent, mut key: key_code) -> i32 {
-    let __func__ = c!("input_key_vt10x");
-    unsafe {
-        let mut ud: utf8_data = zeroed(); // TODO use uninit
+/// False if the key cannot be sent (the escape of a meta key is added first).
+fn input_key_vt10x(out: &mut Vec<u8>, mut key: key_code) -> bool {
+    log_debug!("input_key_vt10x: key in {}", key);
 
-        log_debug!("{}: key in {}", _s(__func__), key);
-
-        if key & KEYC_META != 0 {
-            input_key_write(__func__, bev, c!("\x1b"), 1);
-        }
-
-        /*
-         * There's no way to report modifiers for unicode keys in standard mode
-         * so lose the modifiers.
-         */
-        if KEYC_IS_UNICODE(key) {
-            ud = utf8_to_data(key as u32);
-            input_key_write(__func__, bev, ud.data.as_ptr().cast(), ud.size as usize);
-            return 0;
-        }
-
-        /*
-         * Prevent TAB, CR and LF from being swallowed by the C0 remapping
-         * logic.
-         */
-        let onlykey: key_code = key & KEYC_MASK_KEY;
-        if onlykey == b'\r' as u64 || onlykey == b'\n' as u64 || onlykey == b'\t' as u64 {
-            key &= !KEYC_CTRL;
-        }
-
-        /*
-         * Convert keys with Ctrl modifier into corresponding C0 control codes,
-         * with the exception of *some* keys, which are remapped into printable
-         * ASCII characters.
-         *
-         * There is no special handling for Shift modifier, which is pretty
-         * much redundant anyway, as no terminal will send <base key>|SHIFT,
-         * but only <shifted key>|SHIFT.
-         */
-        if key & KEYC_CTRL != 0 {
-            let p = libc::strchr(STANDARD_MAP[0].as_ptr(), onlykey as i32);
-            key = if !p.is_null() {
-                *STANDARD_MAP[1]
-                    .as_ptr()
-                    .add(p.addr() - STANDARD_MAP[0].as_ptr().addr()) as u64
-            } else if onlykey >= b'3' as u64 && onlykey <= b'7' as u64 {
-                onlykey - b'\x18' as u64
-            } else if onlykey >= b'@' as u64 && onlykey <= b'~' as u64 {
-                onlykey & 0x1f
-            } else {
-                return -1;
-            };
-        }
-
-        log_debug!("{}: key out {}", _s(__func__), key);
-
-        ud.data[0] = (key & 0x7f) as u8;
-        input_key_write(__func__, bev, ud.data.as_ptr().cast(), 1);
-
-        0
+    if key & KEYC_META != 0 {
+        out.push(b'\x1b');
     }
+
+    /*
+     * There's no way to report modifiers for unicode keys in standard mode
+     * so lose the modifiers.
+     */
+    if KEYC_IS_UNICODE(key) {
+        let ud = utf8_to_data(key as u32);
+        out.extend_from_slice(&ud.data[..ud.size as usize]);
+        return true;
+    }
+
+    /*
+     * Prevent TAB, CR and LF from being swallowed by the C0 remapping
+     * logic.
+     */
+    let onlykey: key_code = key & KEYC_MASK_KEY;
+    if onlykey == b'\r' as u64 || onlykey == b'\n' as u64 || onlykey == b'\t' as u64 {
+        key &= !KEYC_CTRL;
+    }
+
+    /*
+     * Convert keys with Ctrl modifier into corresponding C0 control codes,
+     * with the exception of *some* keys, which are remapped into printable
+     * ASCII characters.
+     *
+     * There is no special handling for Shift modifier, which is pretty
+     * much redundant anyway, as no terminal will send <base key>|SHIFT,
+     * but only <shifted key>|SHIFT.
+     */
+    if key & KEYC_CTRL != 0 {
+        key = if let Some(to) = input_key_standard_map(onlykey as u8) {
+            to as u64
+        } else if (b'3' as u64..=b'7' as u64).contains(&onlykey) {
+            onlykey - b'\x18' as u64
+        } else if (b'@' as u64..=b'~' as u64).contains(&onlykey) {
+            onlykey & 0x1f
+        } else {
+            return false;
+        };
+    }
+
+    log_debug!("input_key_vt10x: key out {}", key);
+
+    out.push((key & 0x7f) as u8);
+    true
 }
 
-/// Pick keys that are reported as vt10x keys in modifyOtherKeys=1 mode.
-pub unsafe fn input_key_mode1(bev: *mut bufferevent, key: key_code) -> i32 {
-    unsafe {
-        log_debug!("{}: key in {}", "input_key_mode1", key);
+/// Pick keys that are reported as vt10x keys in modifyOtherKeys=1 mode. False if the key is not
+/// one of them.
+fn input_key_mode1(out: &mut Vec<u8>, key: key_code) -> bool {
+    log_debug!("{}: key in {}", "input_key_mode1", key);
 
-        // A regular or shifted key + Meta.
-        if (key & (KEYC_CTRL | KEYC_META)) == KEYC_META {
-            return input_key_vt10x(bev, key);
+    // A regular or shifted key + Meta.
+    if (key & (KEYC_CTRL | KEYC_META)) == KEYC_META {
+        return input_key_vt10x(out, key);
+    }
+
+    // As per https://invisible-island.net/xterm/modified-keys-us-pc105.html.
+    let onlykey = key & KEYC_MASK_KEY;
+    if key & KEYC_CTRL != 0
+        && (onlykey == ' ' as u64
+            || onlykey == '/' as u64
+            || onlykey == '@' as u64
+            || onlykey == '^' as u64
+            || (b'2' as u64..=b'8' as u64).contains(&onlykey)
+            || (b'@' as u64..=b'~' as u64).contains(&onlykey))
+    {
+        return input_key_vt10x(out, key);
+    }
+
+    false
+}
+
+/// The bytes that a key sends to a program that runs on a screen with the mode `mode`. A mouse
+/// key, a key that stands for no bytes and a paste key where the program has not asked for bracketed
+/// paste give no bytes, and are sent.
+pub fn input_key_bytes(mode: mode_flag, key: key_code, options: &KeyOptions) -> KeyBytes {
+    let mut bytes = Vec::new();
+    let sent = input_key_encode(&mut bytes, mode, key, options);
+    KeyBytes { bytes, sent }
+}
+
+/// Add the bytes of a key to `out`. False if the key cannot be sent.
+fn input_key_encode(
+    out: &mut Vec<u8>,
+    mode: mode_flag,
+    mut key: key_code,
+    options: &KeyOptions,
+) -> bool {
+    // Mouse keys need a pane.
+    if KEYC_IS_MOUSE(key) {
+        return true;
+    }
+
+    // Literal keys go as themselves (can't be more than eight bits).
+    if key & KEYC_LITERAL != 0 {
+        out.push(key as u8);
+        return true;
+    }
+
+    // Is this backspace?
+    if (key & KEYC_MASK_KEY) == keyc::KEYC_BSPACE as u64 {
+        let newkey = options.backspace;
+        log_debug!("input_key: key 0x{:x} is backspace -> 0x{:x}", key, newkey);
+        if (key & KEYC_MASK_MODIFIERS) == 0 {
+            // 255 stands for no byte, as it does in C.
+            let mut byte = 255;
+            if (newkey & KEYC_MASK_MODIFIERS) == 0 {
+                byte = newkey as u8;
+            } else if (newkey & KEYC_MASK_MODIFIERS) == KEYC_CTRL {
+                let newkey = newkey & KEYC_MASK_KEY;
+                if newkey == b'?' as u64 {
+                    byte = 0x7f;
+                } else if (b'@' as u64..=b'_' as u64).contains(&newkey) {
+                    byte = (newkey - 0x40) as u8;
+                } else if (b'a' as u64..=b'z' as u64).contains(&newkey) {
+                    byte = (newkey - 0x60) as u8;
+                }
+            }
+            if byte != 255 {
+                out.push(byte);
+            }
+            return true;
         }
+        key = newkey | (key & (KEYC_MASK_FLAGS | KEYC_MASK_MODIFIERS));
+    }
 
-        // As per https://invisible-island.net/xterm/modified-keys-us-pc105.html.
-        let onlykey = key & KEYC_MASK_KEY;
-        if key & KEYC_CTRL != 0
-            && (onlykey == ' ' as u64
-                || onlykey == '/' as u64
-                || onlykey == '@' as u64
-                || onlykey == '^' as u64
-                || (onlykey >= '2' as u64 && onlykey <= '8' as u64)
-                || (onlykey >= '@' as u64 && onlykey <= '~' as u64))
+    // Is this backtab?
+    if (key & KEYC_MASK_KEY) == keyc::KEYC_BTAB as u64 {
+        if mode.intersects(mode_flag::MODE_KEYS_EXTENDED_2) {
+            // When in xterm extended mode, remap into S-Tab.
+            key = '\x09' as u64 | (key & !KEYC_MASK_KEY) | KEYC_SHIFT;
+        } else {
+            // Otherwise clear modifiers.
+            key &= !KEYC_MASK_MODIFIERS;
+        }
+    }
+
+    // A trivial case, that is a 7-bit key, excluding C0 control characters
+    // that can't be entered from the keyboard, and no modifiers; or a UTF-8
+    // key and no modifiers.
+    if (key & !KEYC_MASK_KEY) == 0 {
+        if key == c0::C0_HT as u64
+            || key == c0::C0_CR as u64
+            || key == c0::C0_ESC as u64
+            || (0x20..=0x7f).contains(&key)
         {
-            return input_key_vt10x(bev, key);
+            out.push(key as u8);
+            return true;
+        }
+        if KEYC_IS_UNICODE(key) {
+            let ud = utf8_to_data(key as u32);
+            out.extend_from_slice(&ud.data[..ud.size as usize]);
+            return true;
         }
     }
 
-    -1
-}
+    // Look up the standard VT10x keys in the tree. If not in application
+    // keypad or cursor mode, remove the respective flags from the key.
+    if !mode.intersects(mode_flag::MODE_KKEYPAD) {
+        key &= !KEYC_KEYPAD;
+    }
+    if !mode.intersects(mode_flag::MODE_KCURSOR) {
+        key &= !KEYC_CURSOR;
+    }
+    let mut ike = input_key_get(key);
+    if ike.is_none() && (key & KEYC_META != 0) && (!key & KEYC_IMPLIED_META != 0) {
+        ike = input_key_get(key & !KEYC_META);
+    }
+    if ike.is_none() && (key & KEYC_CURSOR != 0) {
+        ike = input_key_get(key & !KEYC_CURSOR);
+    }
+    if ike.is_none() && (key & KEYC_KEYPAD != 0) {
+        ike = input_key_get(key & !KEYC_KEYPAD);
+    }
+    if let Some(data) = ike {
+        log_debug!("input_key: found key 0x{}: \"{}\"", key, _b(data));
+        if KEYC_IS_PASTE(key) && !mode.intersects(mode_flag::MODE_BRACKETPASTE) {
+            return true;
+        }
+        if (key & KEYC_META != 0) && (!key & KEYC_IMPLIED_META != 0) {
+            out.push(b'\x1b');
+        }
+        out.extend_from_slice(data);
+        return true;
+    }
 
-/// Translate a key code into an output key sequence.
-pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code) -> i32 {
-    let __func__ = c!("input_key");
-    unsafe {
-        let mut ud: utf8_data = zeroed();
+    // Ignore internal function key codes.
+    if KEYC_IS_USER(key) || KEYC_IS_SPECIAL(key) || KEYC_IS_MOUSE(key) {
+        log_debug!("input_key: ignoring key 0x{}", key);
+        return true;
+    }
 
-        // Mouse keys need a pane.
-        if KEYC_IS_MOUSE(key) {
-            return 0;
+    // No builtin key sequence; construct an extended key sequence
+    // depending on the client mode.
+    //
+    // If something invalid reaches here, an invalid output may be
+    // produced. For example Ctrl-Shift-2 is invalid (as there's
+    // no way to enter it). The correct form is Ctrl-Shift-@, at
+    // least in US English keyboard layout.
+    match mode & EXTENDED_KEY_MODES {
+        mode_flag::MODE_KEYS_EXTENDED_2 =>
+        /*
+         * The simplest mode to handle - *all* modified keys are
+         * reported in the extended form.
+         */
+        {
+            input_key_extended(out, key, options.extended_keys_format)
         }
-
-        // Literal keys go as themselves (can't be more than eight bits).
-        if key & KEYC_LITERAL != 0 {
-            ud.data[0] = key as u8;
-            input_key_write(__func__, bev, ud.data.as_ptr().cast(), 1);
-            return 0;
-        }
-
-        // Is this backspace?
-        if (key & KEYC_MASK_KEY) == keyc::KEYC_BSPACE as u64 {
-            let newkey = options_get_number_(GLOBAL_OPTIONS, "backspace") as key_code;
-            log_debug!(
-                "{}: key 0x{:x} is backspace -> 0x{:x}",
-                _s(__func__),
-                key,
-                newkey
-            );
-            if (key & KEYC_MASK_MODIFIERS) == 0 {
-                ud.data[0] = 255;
-                if (newkey & KEYC_MASK_MODIFIERS) == 0 {
-                    ud.data[0] = newkey as u8;
-                } else if (newkey & KEYC_MASK_MODIFIERS) == KEYC_CTRL {
-                    let newkey = newkey & KEYC_MASK_KEY;
-                    if newkey == b'?' as u64 {
-                        ud.data[0] = 0x7f;
-                    } else if (b'@' as u64..=b'_' as u64).contains(&newkey) {
-                        ud.data[0] = (newkey - 0x40) as u8;
-                    } else if (b'a' as u64..=b'z' as u64).contains(&newkey) {
-                        ud.data[0] = (newkey - 0x60) as u8;
-                    }
-                }
-                if ud.data[0] != 255 {
-                    input_key_write(__func__, bev, ud.data.as_ptr().cast(), 1);
-                }
-                return 0;
-            }
-            key = newkey | (key & (KEYC_MASK_FLAGS | KEYC_MASK_MODIFIERS));
-        }
-
-        // Is this backtab?
-        if (key & KEYC_MASK_KEY) == keyc::KEYC_BTAB as u64 {
-            if (*s).mode.intersects(mode_flag::MODE_KEYS_EXTENDED_2) {
-                // When in xterm extended mode, remap into S-Tab.
-                key = '\x09' as u64 | (key & !KEYC_MASK_KEY) | KEYC_SHIFT;
-            } else {
-                // Otherwise clear modifiers.
-                key &= !KEYC_MASK_MODIFIERS;
-            }
-        }
-
-        // A trivial case, that is a 7-bit key, excluding C0 control characters
-        // that can't be entered from the keyboard, and no modifiers; or a UTF-8
-        // key and no modifiers.
-        if (key & !KEYC_MASK_KEY) == 0 {
-            if key == c0::C0_HT as u64
-                || key == c0::C0_CR as u64
-                || key == c0::C0_ESC as u64
-                || (0x20..=0x7f).contains(&key)
-            {
-                ud.data[0] = key as u8;
-                input_key_write(__func__, bev, ud.data.as_ptr().cast(), 1);
-                return 0;
-            }
-            if KEYC_IS_UNICODE(key) {
-                ud = utf8_to_data(key as u32);
-                input_key_write(__func__, bev, ud.data.as_ptr().cast(), ud.size as usize);
-                return 0;
-            }
-        }
-
-        // Look up the standard VT10x keys in the tree. If not in application
-        // keypad or cursor mode, remove the respective flags from the key.
-        if !(*s).mode.intersects(mode_flag::MODE_KKEYPAD) {
-            key &= !KEYC_KEYPAD;
-        }
-        if !(*s).mode.intersects(mode_flag::MODE_KCURSOR) {
-            key &= !KEYC_CURSOR;
-        }
-        let mut ike = input_key_get(key);
-        if ike.is_none() && (key & KEYC_META != 0) && (!key & KEYC_IMPLIED_META != 0) {
-            ike = input_key_get(key & !KEYC_META);
-        }
-        if ike.is_none() && (key & KEYC_CURSOR != 0) {
-            ike = input_key_get(key & !KEYC_CURSOR);
-        }
-        if ike.is_none() && (key & KEYC_KEYPAD != 0) {
-            ike = input_key_get(key & !KEYC_KEYPAD);
-        }
-        if let Some(data) = ike {
-            log_debug!("{}: found key 0x{}: \"{}\"", _s(__func__), key, _b(data));
-            if KEYC_IS_PASTE(key) && !(*s).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
-                return 0;
-            }
-            if (key & KEYC_META != 0) && (!key & KEYC_IMPLIED_META != 0) {
-                input_key_write(__func__, bev, c!("\x1b"), 1);
-            }
-            input_key_write(__func__, bev, data.as_ptr(), data.len());
-            return 0;
-        }
-
-        // Ignore internal function key codes.
-        if KEYC_IS_USER(key) || KEYC_IS_SPECIAL(key) || KEYC_IS_MOUSE(key) {
-            log_debug!("{}: ignoring key 0x{}", _s(__func__), key);
-            return 0;
-        }
-
-        // No builtin key sequence; construct an extended key sequence
-        // depending on the client mode.
-        //
-        // If something invalid reaches here, an invalid output may be
-        // produced. For example Ctrl-Shift-2 is invalid (as there's
-        // no way to enter it). The correct form is Ctrl-Shift-@, at
-        // least in US English keyboard layout.
-        match (*s).mode & EXTENDED_KEY_MODES {
-            mode_flag::MODE_KEYS_EXTENDED_2 =>
+        mode_flag::MODE_KEYS_EXTENDED => {
             /*
-             * The simplest mode to handle - *all* modified keys are
-             * reported in the extended form.
+             * Some keys are still reported in standard mode, to maintain
+             * compatibility with applications unaware of extended keys.
              */
-            {
-                input_key_extended(bev, key)
-            }
-            mode_flag::MODE_KEYS_EXTENDED => {
-                /*
-                 * Some keys are still reported in standard mode, to maintain
-                 * compatibility with applications unaware of extended keys.
-                 */
-                if input_key_mode1(bev, key) == -1 {
-                    return input_key_extended(bev, key);
-                }
-                0
-            }
-            _ =>
-            /* The standard mode. */
-            {
-                input_key_vt10x(bev, key)
-            }
+            input_key_mode1(out, key) || input_key_extended(out, key, options.extended_keys_format)
+        }
+        _ =>
+        /* The standard mode. */
+        {
+            input_key_vt10x(out, key)
         }
     }
 }
@@ -633,34 +688,25 @@ pub fn input_key_get_mouse(mode: mode_flag, m: &mouse_event, x: u32, y: u32) -> 
 }
 
 /// Translate mouse and output.
-pub unsafe fn input_key_mouse(wp: *mut window_pane, m: *mut mouse_event) {
-    let __func__ = c!("input_key_mouse");
-    unsafe {
-        let s = (*wp).screen;
-        let mut x = 0;
-        let mut y = 0;
-
-        // Ignore events if no mouse mode or the pane is not visible.
-        if (*m).ignore != 0 || !(*s).mode.intersects(ALL_MOUSE_MODES) {
-            return;
-        }
-        if cmd_mouse_at(wp, m, &raw mut x, &raw mut y, 0) != 0 {
-            return;
-        }
-        if !window_pane_is_visible(wp) {
-            return;
-        }
-        let Some(buf) = input_key_get_mouse((*s).mode, &*m, x, y) else {
-            return;
-        };
-        log_debug!(
-            "writing mouse {1:0$} to %{2}",
-            buf.len(),
-            _b(&buf),
-            (*wp).id
-        );
-        input_key_write(__func__, (*wp).event, buf.as_ptr(), buf.len());
+pub fn input_key_mouse(id: PaneId, m: &mouse_event) {
+    // Ignore events if no mouse mode or the pane is not visible.
+    let Some(mode) = input_key_pane_mode(id) else {
+        return;
+    };
+    if m.ignore != 0 || !mode.intersects(ALL_MOUSE_MODES) {
+        return;
     }
+    let Some((x, y)) = mouse_at(id, m, false) else {
+        return;
+    };
+    if !window_pane_is_visible_id(id) {
+        return;
+    }
+    let Some(buf) = input_key_get_mouse(mode, m, x, y) else {
+        return;
+    };
+    log_debug!("writing mouse {1:0$} to %{2}", buf.len(), _b(&buf), id.0);
+    window_pane_write_id(id, &buf);
 }
 
 #[cfg(test)]
@@ -812,5 +858,168 @@ mod tests {
         for key in [b'a' as u64, 0x7f, 0xe9, 0x10ffff, b'a' as u64 | KEYC_CTRL] {
             assert!(!(KEYC_IS_USER(key) || KEYC_IS_SPECIAL(key) || KEYC_IS_MOUSE(key)));
         }
+    }
+
+    /// The bytes of a key, and whether it is sent, with `backspace` sending DEL.
+    fn bytes_with(
+        mode: mode_flag,
+        key: key_code,
+        backspace: key_code,
+        format: i64,
+    ) -> (Vec<u8>, bool) {
+        let options = KeyOptions {
+            backspace,
+            extended_keys_format: format,
+        };
+        let out = input_key_bytes(mode, key, &options);
+        (out.bytes, out.sent)
+    }
+
+    fn bytes(mode: mode_flag, key: key_code) -> (Vec<u8>, bool) {
+        bytes_with(mode, key, 0x7f, 0)
+    }
+
+    #[test]
+    fn plain_literal_and_internal_keys() {
+        let none = mode_flag::empty();
+        assert_eq!(bytes(none, b'a' as u64), (b"a".to_vec(), true));
+        assert_eq!(bytes(none, b'\r' as u64), (b"\r".to_vec(), true));
+        // A key of a character that is not ASCII is the packed character (`utf8_char`).
+        let mut ud = utf8_data::new([], 0, 0, 0);
+        utf8_open(&mut ud, 0xc3);
+        utf8_append(&mut ud, 0xa9);
+        let (_, uc) = utf8_from_data(&ud);
+        assert_eq!(bytes(none, uc as u64), (b"\xc3\xa9".to_vec(), true));
+        assert_eq!(bytes(none, KEYC_LITERAL | 0x41), (b"A".to_vec(), true));
+        // Keys that stand for no bytes are sent as nothing.
+        assert_eq!(bytes(none, KEYC_MOUSEDOWN1_PANE), (Vec::new(), true));
+        assert_eq!(bytes(none, keyc::KEYC_ANY as u64), (Vec::new(), true));
+        assert_eq!(bytes(none, KEYC_USER + 3), (Vec::new(), true));
+    }
+
+    #[test]
+    fn backspace_follows_the_option() {
+        let none = mode_flag::empty();
+        let bspace = keyc::KEYC_BSPACE as u64;
+        assert_eq!(bytes(none, bspace), (vec![0x7f], true));
+        assert_eq!(
+            bytes_with(none, bspace, b'h' as u64 | KEYC_CTRL, 0),
+            (vec![8], true)
+        );
+        assert_eq!(
+            bytes_with(none, bspace, b'?' as u64 | KEYC_CTRL, 0),
+            (vec![0x7f], true)
+        );
+        assert_eq!(
+            bytes_with(none, bspace, b'@' as u64 | KEYC_CTRL, 0),
+            (vec![0], true)
+        );
+        // The byte 255 stands for no byte, as in C: the key sends nothing.
+        assert_eq!(bytes_with(none, bspace, 255, 0), (Vec::new(), true));
+        // A key with a modifier is the key of the option with that modifier.
+        assert_eq!(
+            bytes_with(none, bspace | KEYC_CTRL, b'b' as u64, 0),
+            (vec![2], true)
+        );
+    }
+
+    #[test]
+    fn table_keys_with_the_modes() {
+        let none = mode_flag::empty();
+        let up = keyc::KEYC_UP as u64;
+        assert_eq!(bytes(none, up), (b"\x1b[A".to_vec(), true));
+        // The cursor flag is dropped unless the screen is in cursor mode.
+        assert_eq!(bytes(none, up | KEYC_CURSOR), (b"\x1b[A".to_vec(), true));
+        assert_eq!(
+            bytes(mode_flag::MODE_KCURSOR, up | KEYC_CURSOR),
+            (b"\x1bOA".to_vec(), true)
+        );
+        assert_eq!(
+            bytes(none, keyc::KEYC_F1 as u64),
+            (b"\x1bOP".to_vec(), true)
+        );
+        // Meta that the table has no entry for is an escape and the key.
+        assert_eq!(bytes(none, up | KEYC_META), (b"\x1b\x1b[A".to_vec(), true));
+        assert_eq!(bytes(none, up | KEYC_CTRL), (b"\x1b[1;5A".to_vec(), true));
+        // The paste keys are for bracketed paste only.
+        let start = keyc::KEYC_PASTE_START as u64;
+        assert_eq!(bytes(none, start), (Vec::new(), true));
+        assert_eq!(
+            bytes(mode_flag::MODE_BRACKETPASTE, start),
+            (b"\x1b[200~".to_vec(), true)
+        );
+        // Back tab: the modifiers go, or it is shift and tab in the extended mode.
+        let btab = keyc::KEYC_BTAB as u64;
+        assert_eq!(bytes(none, btab), (b"\x1b[Z".to_vec(), true));
+        assert_eq!(
+            bytes(mode_flag::MODE_KEYS_EXTENDED_2, btab),
+            (b"\x1b[9;2u".to_vec(), true)
+        );
+    }
+
+    #[test]
+    fn standard_mode_ctrl_and_meta() {
+        let none = mode_flag::empty();
+        let ctrl = |c: u8| bytes(none, c as u64 | KEYC_CTRL);
+        assert_eq!(ctrl(b'a'), (vec![1], true));
+        assert_eq!(ctrl(b'['), (vec![0x1b], true));
+        // The keys that are in the map of the mode.
+        assert_eq!(ctrl(b'2'), (vec![0], true));
+        assert_eq!(ctrl(b' '), (vec![0], true));
+        assert_eq!(ctrl(b'/'), (vec![0x1f], true));
+        assert_eq!(ctrl(b'-'), (vec![0x1f], true));
+        assert_eq!(ctrl(b'?'), (vec![0x7f], true));
+        assert_eq!(ctrl(b'8'), (vec![0x7f], true));
+        assert_eq!(ctrl(b'1'), (b"1".to_vec(), true));
+        assert_eq!(ctrl(b'!'), (b"1".to_vec(), true));
+        // 3 to 7 are the codes 0x1b to 0x1f.
+        assert_eq!(ctrl(b'3'), (vec![0x1b], true));
+        assert_eq!(ctrl(b'7'), (vec![0x1f], true));
+        // The key 0 is in the map too (C finds the end of the string).
+        assert_eq!(bytes(none, KEYC_CTRL), (vec![0], true));
+        // Tab, return and line feed keep their bytes.
+        assert_eq!(ctrl(b'\r'), (vec![13], true));
+        // Meta adds an escape.
+        assert_eq!(
+            bytes(none, b'a' as u64 | KEYC_META),
+            (b"\x1ba".to_vec(), true)
+        );
+        assert_eq!(
+            bytes(none, b'a' as u64 | KEYC_META | KEYC_CTRL),
+            (vec![0x1b, 1], true)
+        );
+        // A key with no form is not sent, but its escape has gone.
+        assert_eq!(
+            bytes(none, 0x7f | KEYC_META | KEYC_CTRL),
+            (vec![0x1b], false)
+        );
+        assert_eq!(bytes(none, 0x7f | KEYC_CTRL), (Vec::new(), false));
+    }
+
+    #[test]
+    fn extended_modes() {
+        let ext2 = mode_flag::MODE_KEYS_EXTENDED_2;
+        let ext1 = mode_flag::MODE_KEYS_EXTENDED;
+        let ctrl_a = b'a' as u64 | KEYC_CTRL;
+        // Extended 2: every modified key is in the extended form (the `u` form, or `~`).
+        assert_eq!(bytes(ext2, ctrl_a), (b"\x1b[97;5u".to_vec(), true));
+        assert_eq!(
+            bytes_with(ext2, ctrl_a, 0x7f, 1),
+            (b"\x1b[27;5;97~".to_vec(), true)
+        );
+        assert_eq!(
+            bytes(ext2, b'a' as u64 | KEYC_SHIFT | KEYC_META | KEYC_CTRL),
+            (b"\x1b[97;8u".to_vec(), true)
+        );
+        // Extended 1: some keys stay in the standard form.
+        assert_eq!(bytes(ext1, ctrl_a), (vec![1], true));
+        assert_eq!(
+            bytes(ext1, b'a' as u64 | KEYC_META),
+            (b"\x1ba".to_vec(), true)
+        );
+        assert_eq!(
+            bytes(ext1, b'1' as u64 | KEYC_CTRL),
+            (b"\x1b[49;5u".to_vec(), true)
+        );
     }
 }
