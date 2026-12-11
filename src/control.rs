@@ -12,172 +12,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::collections::{BTreeMap, VecDeque};
-
 use crate::*;
-
-/// A block in the queue of a control client. It is the output of a pane (`size` bytes of the
-/// buffer of the pane, queued at the time `t`), or a line of text (`line`, and `size` is 0) that
-/// waits behind the output that was queued before it.
-pub struct ControlBlock {
-    pub size: usize,
-    pub line: Option<Vec<u8>>,
-    pub t: u64,
-}
-
-pub const CONTROL_PANE_OFF: i32 = 1;
-pub const CONTROL_PANE_PAUSED: i32 = 2;
-
-/// What a control client has for a pane.
-pub struct ControlPane {
-    pub pane: u32,
-
-    pub offset: window_pane_offset,
-    pub queued: window_pane_offset,
-
-    pub flags: i32,
-
-    /// The pane is in the list of the panes that have output to write (`ControlState::pending`).
-    pub pending: bool,
-
-    /// The output blocks of the pane, in the order that they were queued, by sequence number (see
-    /// `ControlState::all_blocks`).
-    pub blocks: VecDeque<u64>,
-}
-
-impl ControlPane {
-    /// A pane that starts at `offset`. It is in a box that does not move: `control_pane_offset`
-    /// gives a pointer to its offset.
-    fn new(pane: u32, offset: window_pane_offset) -> Box<Self> {
-        Box::new(Self {
-            pane,
-            offset,
-            queued: offset,
-            flags: 0,
-            pending: false,
-            blocks: VecDeque::new(),
-        })
-    }
-}
-
-/// The state of a control client. The client owns it from `control_start` to `control_stop`.
-pub struct ControlState {
-    /// The panes by ID (the order of the IDs).
-    pub panes: BTreeMap<u32, Box<ControlPane>>,
-    /// The window sizes that the client set, by window ID.
-    pub windows: BTreeMap<u32, (u32, u32)>,
-
-    /// The panes that have output to write, in the order that they got it.
-    pub pending: VecDeque<u32>,
-
-    /// All blocks that wait to be written, by sequence number: the order of the numbers is the
-    /// order of the queue. A block is also in the list of its pane when it is output, and it goes
-    /// from the middle of the queue when its pane drops it, so the queue is a map and not a
-    /// `VecDeque`.
-    pub all_blocks: BTreeMap<u64, ControlBlock>,
-    /// The sequence number of the next block.
-    next_block: u64,
-    pub queued_reply_bytes: usize,
-
-    /// Reads the commands of the client. It writes to the client too, in a client that has one
-    /// descriptor (`-CC`).
-    pub read_event: Option<BufferEvent>,
-    /// Writes to the client, in a client that has an output descriptor of its own. In a `-CC`
-    /// client it is none: the read event writes (see `write_event`).
-    pub write_event: Option<BufferEvent>,
-
-    pub subs: *mut monitor_set,
-
-    /// Depth of open %begin/%end guard blocks and notifications deferred until the outermost
-    /// block closes.
-    pub guard_depth: i32,
-    /// Notification lines that wait for the guard block to close (a notification must never
-    /// appear inside the %begin/%end of a command).
-    pub deferred: VecDeque<Vec<u8>>,
-}
-
-impl ControlState {
-    /// A state with no panes, blocks or events.
-    fn new() -> Box<Self> {
-        Box::new(Self {
-            panes: BTreeMap::new(),
-            windows: BTreeMap::new(),
-            pending: VecDeque::new(),
-            all_blocks: BTreeMap::new(),
-            next_block: 0,
-            queued_reply_bytes: 0,
-            read_event: None,
-            write_event: None,
-            subs: null_mut(),
-            guard_depth: 0,
-            deferred: VecDeque::new(),
-        })
-    }
-
-    /// Add a block at the end of the queue. It gives the sequence number of the block.
-    fn push_block(&mut self, block: ControlBlock) -> u64 {
-        let seq = self.next_block;
-        self.next_block = self.next_block.wrapping_add(1);
-        self.all_blocks.insert(seq, block);
-        seq
-    }
-
-    /// Take a block out of the queue (`control_free_block`). The bytes that a line block held are
-    /// no more queued reply bytes.
-    fn remove_block(&mut self, seq: u64) -> Option<ControlBlock> {
-        let block = self.all_blocks.remove(&seq)?;
-        if block.size == 0
-            && let Some(line) = &block.line
-        {
-            let size = line.len() + 1;
-            if self.queued_reply_bytes > size {
-                self.queued_reply_bytes -= size;
-            } else {
-                self.queued_reply_bytes = 0;
-            }
-        }
-        Some(block)
-    }
-
-    /// Drop the queued output blocks of a pane (`control_discard_pane`).
-    fn discard_pane(&mut self, pane: u32) {
-        let blocks = match self.panes.get_mut(&pane) {
-            Some(cp) => std::mem::take(&mut cp.blocks),
-            None => return,
-        };
-        for seq in blocks {
-            self.remove_block(seq);
-        }
-    }
-
-    /// The first block of the queue is a line (not output).
-    fn first_block_is_line(&self) -> bool {
-        self.all_blocks
-            .first_key_value()
-            .is_some_and(|(_, block)| block.size == 0)
-    }
-
-    /// The bufferevent that writes to the client.
-    fn write_event(&self) -> &BufferEvent {
-        match self.write_event.as_ref().or(self.read_event.as_ref()) {
-            Some(bev) => bev,
-            None => fatalx("control client has no event"),
-        }
-    }
-}
-
-/// Low and high watermarks.
-pub const CONTROL_BUFFER_LOW: i32 = 512;
-pub const CONTROL_BUFFER_HIGH: i32 = 8192;
-
-/// Minimum to write to each client.
-pub const CONTROL_WRITE_MINIMUM: i32 = 32;
-
-/// Maximum age for clients that are not using pause mode.
-pub const CONTROL_MAXIMUM_AGE: u64 = 300000;
-
-/// Maximum buffered command replies for a client that is not reading.
-pub const CONTROL_MAXIMUM_REPLY_BUFFER: usize = 64 * 1024 * 1024;
 
 pub const CONTROL_IGNORE_FLAGS: client_flag =
     client_flag::CONTROL_NOOUTPUT.union(CLIENT_UNATTACHEDFLAGS);
@@ -625,44 +460,29 @@ pub fn control_notify_write_bytes_id(c: ClientId, text: &[u8]) {
     }
 }
 
+/// Check the age of the first block of a pane of a client: the state decides (see
+/// `ControlState::check_age`), and this tells the client. Returns 1 if the pane is paused or the
+/// client ends.
 pub unsafe fn control_check_age(c: *mut client, wp: *mut window_pane, cp: *mut ControlPane) -> i32 {
-    let __func__ = "control_check_age";
+    // SAFETY: the caller gives a valid client that has a control state, a pane of that client, and
+    // the window pane of it.
     unsafe {
         let cs = control_state_ptr(c);
-        let Some(first) = (*cp).blocks.front() else {
-            return 0;
-        };
-        let Some(block_t) = (*cs).all_blocks.get(first).map(|block| block.t) else {
-            return 0;
-        };
-        let t = get_timer();
-        if block_t >= t {
-            return 0;
-        }
+        let pause_age = (*c)
+            .flags
+            .intersects(client_flag::CONTROL_PAUSEAFTER)
+            .then(|| u64::from((*c).pause_age));
+        let name = cstr_bytes((*c).name).unwrap_or(b"(null)");
 
-        let age = t - block_t;
-        log_debug!(
-            "{}: {}: %%{} is {} behind",
-            __func__,
-            _s((*c).name),
-            (*wp).id,
-            age as c_ulonglong,
-        );
-
-        if (*c).flags.intersects(client_flag::CONTROL_PAUSEAFTER) {
-            if age < (*c).pause_age as u64 {
-                return 0;
+        match (*cs).check_age((*cp).pane, get_timer(), pause_age, name) {
+            None => return 0,
+            Some(AgeCheck::Paused) => {
+                control_notify_write!(c, "%pause %{}", (*wp).id);
             }
-            (*cp).flags |= CONTROL_PANE_PAUSED;
-            control_discard_pane(c, cp);
-            control_notify_write!(c, "%pause %{}", (*wp).id);
-        } else {
-            if age < CONTROL_MAXIMUM_AGE {
-                return 0;
+            Some(AgeCheck::Behind) => {
+                (*c).exit_message = xstrdup_(c"too far behind").as_ptr();
+                (*c).flags |= client_flag::EXIT;
             }
-            (*c).exit_message = xstrdup_(c"too far behind").as_ptr();
-            (*c).flags |= client_flag::EXIT;
-            control_discard(c);
         }
     }
 
@@ -816,14 +636,6 @@ extern "C-unwind" fn control_error_callback(
     }
 }
 
-/// The first line of the input: its text (it ends at the first NUL, as a C string does) and the
-/// number of bytes that it takes with its LF. None while the input has no LF. An empty text means
-/// that the client is done.
-fn control_split_line(input: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let end = input.iter().position(|&b| b == b'\n')?;
-    Some((until_nul(&input[..end]).to_vec(), end + 1))
-}
-
 /// Queue the command line of a control client.
 ///
 /// # Safety
@@ -941,47 +753,16 @@ pub unsafe fn control_wait_exit(fd: i32) {
     }
 }
 
+/// Write the lines at the front of the queue of a client.
 fn control_flush_all_blocks(c: ClientId) {
-    let __func__ = "control_flush_all_blocks";
     let Some(c) = control_client(c) else {
         return;
     };
     let c = c.as_ptr();
     // SAFETY: `control_client` gave a client of the table that has a control state.
     unsafe {
-        let cs = control_state_ptr(c);
-
-        // The lines at the front of the queue go out, in the order of the queue.
-        while (*cs).first_block_is_line() {
-            let Some((seq, _)) = (*cs).all_blocks.first_key_value() else {
-                break;
-            };
-            let Some(block) = (*cs).remove_block(*seq) else {
-                break;
-            };
-            let line = block.line.unwrap_or_default();
-            log_debug!(
-                "{}: {}: flushing line: {}",
-                __func__,
-                _s((*c).name),
-                _b(&line)
-            );
-
-            (*cs).write_event().write(&line);
-            (*cs).write_event().write(b"\n");
-        }
-    }
-}
-
-/// Add bytes of the output of a pane to a message. A byte below a space and a backslash are
-/// written as a backslash and three octal digits; the other bytes go as they are.
-fn control_escape_into(message: &mut Vec<u8>, data: &[u8]) {
-    for &byte in data {
-        if byte < b' ' || byte == b'\\' {
-            message.extend_from_slice(format!("\\{byte:03o}").as_bytes());
-        } else {
-            message.push(byte);
-        }
+        let name = cstr_bytes((*c).name).unwrap_or(b"(null)");
+        (*control_state_ptr(c)).flush_lines(name);
     }
 }
 
@@ -1260,29 +1041,21 @@ pub unsafe fn control_ready(c: *mut client) {
     }
 }
 
+/// Drop the queued output of all the panes of a client and stop reading its commands. A client
+/// that has no control state is left as it is (C reads a null pointer: AGENTS rule 2).
 pub unsafe fn control_discard(c: *mut client) {
-    unsafe {
-        let cs = control_state_ptr(c);
-        let panes: Vec<u32> = (*cs).panes.keys().copied().collect();
-        for pane in panes {
-            (*cs).discard_pane(pane);
-        }
-        if let Some(bev) = (*cs).read_event.as_ref() {
-            bev.disable(EV_READ);
-        }
+    // SAFETY: the caller gives a valid client.
+    if let Some(cs) = unsafe { (*c).control_state.as_deref_mut() } {
+        cs.discard();
     }
 }
 
-/// Discard all tmux-owned queued control blocks and stop writing.
+/// Discard all tmux-owned queued control blocks and stop writing. A client that has no control
+/// state is left as it is.
 pub unsafe fn control_discard_all(c: *mut client) {
-    unsafe {
-        let cs = control_state_ptr(c);
-
-        control_discard(c);
-        // `control_discard` took the output blocks out: only lines are left.
-        (*cs).all_blocks.clear();
-        (*cs).queued_reply_bytes = 0;
-        (*cs).write_event().disable(EV_WRITE);
+    // SAFETY: the caller gives a valid client.
+    if let Some(cs) = unsafe { (*c).control_state.as_deref_mut() } {
+        cs.discard_all();
     }
 }
 
@@ -1437,70 +1210,6 @@ mod tests {
             stop_client(&mut c);
             assert!(c.control_state.is_none());
         }
-    }
-
-    #[test]
-    fn control_split_line_cuts_at_the_lf_and_ends_the_text_at_a_nul() {
-        assert_eq!(control_split_line(b""), None);
-        assert_eq!(control_split_line(b"abc"), None);
-        assert_eq!(control_split_line(b"abc\ndef"), Some((b"abc".to_vec(), 4)));
-        assert_eq!(control_split_line(b"\nabc"), Some((vec![], 1)));
-        // A line that starts with a NUL has no text: it ends the client, as an empty line does.
-        assert_eq!(control_split_line(b"\0abc\n"), Some((vec![], 5)));
-        assert_eq!(control_split_line(b"ab\0c\nx"), Some((b"ab".to_vec(), 5)));
-        // Only the LF ends a line.
-        assert_eq!(control_split_line(b"a\r\n"), Some((b"a\r".to_vec(), 3)));
-    }
-
-    /// Split `rounds` random inputs: no input may panic, and the pieces must add up to the input.
-    /// The parser is not run here: it reads the global options, which a unit test has not set up.
-    fn split_random_inputs(rounds: usize) {
-        const ALPHABET: &[u8] = b"\n\n\0\r a\\\"';{}$%#-\xff\xc3";
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 33) as usize
-        };
-        for _ in 0..rounds {
-            let len = next() % 120;
-            let input: Vec<u8> = (0..len)
-                .map(|_| ALPHABET[next() % ALPHABET.len()])
-                .collect();
-            let mut rest = &input[..];
-            while let Some((text, used)) = control_split_line(rest) {
-                assert!(used >= 1 && used <= rest.len());
-                assert_eq!(rest[used - 1], b'\n');
-                assert!(!text.contains(&b'\n') && !text.contains(&0));
-                assert!(rest.starts_with(&text));
-                rest = &rest[used..];
-            }
-            assert!(!rest.contains(&b'\n'));
-        }
-    }
-
-    #[test]
-    fn splitting_and_parsing_random_input_does_not_panic() {
-        split_random_inputs(2_000);
-    }
-
-    #[test]
-    #[ignore = "long: 300000 random inputs"]
-    fn splitting_and_parsing_a_lot_of_random_input_does_not_panic() {
-        split_random_inputs(300_000);
-    }
-
-    // A byte below a space and a backslash are octal escapes; DEL and the bytes above it are not.
-    #[test]
-    fn control_escape_into_writes_octal_for_control_bytes_and_backslash() {
-        let mut message = b"%output %1 ".to_vec();
-        control_escape_into(&mut message, b"a\\b\x01\n\x1f \x7f\xffz");
-        assert_eq!(message, b"%output %1 a\\134b\\001\\012\\037 \x7f\xffz");
-        let mut all: Vec<u8> = Vec::new();
-        control_escape_into(&mut all, &(0..=255).collect::<Vec<u8>>());
-        // 33 escapes of 4 bytes (0 to 31, and the backslash), and 223 bytes as they are.
-        assert_eq!(all.len(), 32 * 4 + 4 + (256 - 33));
     }
 
     /// The ID of the client that `client_with_block` puts in the table.

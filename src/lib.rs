@@ -72,6 +72,7 @@ cfg_pub_mods! {
     mod compat;
     mod control;
     mod control_notify;
+    mod control_state;
     mod environ_;
     mod events;
     mod events_payload;
@@ -202,6 +203,7 @@ use crate::{
     compat::{imsg::imsg, queue::*, strtonum, tree::*, *}, /* strtonum need to disambiguate from libc on macos */
     control::{control_write, *},
     control_notify::*,
+    control_state::*,
     environ_::*,
     events::*,
     events_payload::*,
