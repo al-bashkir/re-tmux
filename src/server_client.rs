@@ -128,8 +128,9 @@ pub unsafe fn server_client_check_nested(c: *mut client) -> bool {
             return false;
         }
 
+        let ttyname = (*c).ttyname.as_deref().unwrap_or_default();
         for wp in all_panes() {
-            if libc::strcmp((&raw const (*wp.as_ptr()).tty) as _, (*c).ttyname) == 0 {
+            if until_nul(&(*wp.as_ptr()).tty) == ttyname {
                 return true;
             }
         }
@@ -273,27 +274,29 @@ pub unsafe fn server_client_open(c: *mut client, cause: *mut *mut u8) -> i32 {
             return 0;
         }
 
-        if libc::strcmp((*c).ttyname, ttynam) == 0
+        let ttyname = (*c).ttyname.as_deref().unwrap_or_default();
+        let same = |p: *const u8| cstr_bytes(p) == Some(ttyname);
+        if same(ttynam)
             || ((libc::isatty(libc::STDIN_FILENO) != 0
                 && ({
                     ttynam = libc::ttyname(libc::STDIN_FILENO);
                     !ttynam.is_null()
                 })
-                && libc::strcmp((*c).ttyname, ttynam) == 0)
+                && same(ttynam))
                 || (libc::isatty(libc::STDOUT_FILENO) != 0
                     && ({
                         ttynam = libc::ttyname(libc::STDOUT_FILENO);
                         !ttynam.is_null()
                     })
-                    && libc::strcmp((*c).ttyname, ttynam) == 0)
+                    && same(ttynam))
                 || (libc::isatty(libc::STDERR_FILENO) != 0
                     && ({
                         ttynam = libc::ttyname(libc::STDERR_FILENO);
                         !ttynam.is_null()
                     })
-                    && libc::strcmp((*c).ttyname, ttynam) == 0))
+                    && same(ttynam)))
         {
-            *cause = format_nul!("can't use {}", _s((*c).ttyname));
+            *cause = format_nul!("can't use {}", _b(ttyname));
             return -1;
         }
 
@@ -476,20 +479,20 @@ pub unsafe fn server_client_lost(c: *mut client) {
         if (*c).flags.intersects(client_flag::TERMINAL) {
             tty_free(&raw mut (*c).tty);
         }
-        free_((*c).ttyname);
+        drop((*c).ttyname.take());
 
-        free_((*c).term_name);
+        drop((*c).term_name.take());
         free_((*c).term_type);
         tty_term_free_list((*c).term_caps, (*c).term_ncaps);
 
         status_free(c);
         input_cancel_requests(c);
 
-        free_((*c).title);
-        free_((*c).path);
-        free_((*c).cwd.cast_mut()); // TODO cast away const
-        free_((*c).exit_session);
-        free_((*c).exit_message);
+        drop((*c).title.take());
+        drop((*c).path.take());
+        drop((*c).cwd.take());
+        drop((*c).exit_session.take());
+        drop((*c).exit_message.take());
 
         evtimer_del(&raw mut (*c).repeat_timer);
         evtimer_del(&raw mut (*c).click_timer);
@@ -583,7 +586,7 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
             drop(std::mem::take(&mut (*c).message_timer));
             cmdq_free(id);
             free_((*c).name.cast_mut());
-            free_((*c).user.cast_mut());
+            drop((*c).user.take());
             let removed = with_state(|s| s.clients.remove(id));
             debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, c)));
             // The box is the owner: this is the free of the client.
@@ -620,7 +623,7 @@ pub unsafe fn server_client_detach(c: *mut client, msgtype: msgtype) {
 
         (*c).exit_type = exit_type::CLIENT_EXIT_DETACH;
         (*c).exit_msgtype = msgtype;
-        (*c).exit_session = xstrdup__(&(*s).name);
+        (*c).exit_session = Some(until_nul((*s).name.as_bytes()).into());
     }
 }
 
@@ -2645,8 +2648,6 @@ pub unsafe extern "C-unwind" fn server_client_exit_timer(
 /// Check if client should be exited, abandoning buffered output if forced.
 pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
     unsafe {
-        let name = (*c).exit_session;
-
         if (*c)
             .flags
             .intersects(client_flag::DEAD | client_flag::EXITED)
@@ -2679,34 +2680,32 @@ pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
 
         match (*c).exit_type {
             exit_type::CLIENT_EXIT_RETURN => {
-                let msize = if !(*c).exit_message.is_null() {
-                    strlen((*c).exit_message) + 1
-                } else {
-                    0
-                };
-                let size = size_of::<i32>() + msize;
-                let data = xmalloc(size).as_ptr();
-                libc::memcpy(data, (&raw mut (*c).retval).cast(), size_of::<i32>());
-                if !(*c).exit_message.is_null() {
-                    libc::memcpy(
-                        data.add(size_of::<i32>()).cast(),
-                        (*c).exit_message.cast(),
-                        msize,
-                    );
+                let mut data = (*c).retval.to_ne_bytes().to_vec();
+                if let Some(message) = &(*c).exit_message {
+                    data.extend_from_slice(message);
+                    data.push(b'\0');
                 }
-                proc_send((*c).peer, msgtype::MSG_EXIT, -1, data, size);
-                free_(data);
+                proc_send(
+                    (*c).peer,
+                    msgtype::MSG_EXIT,
+                    -1,
+                    data.as_ptr().cast(),
+                    data.len(),
+                );
             }
             exit_type::CLIENT_EXIT_SHUTDOWN => {
                 proc_send((*c).peer, msgtype::MSG_SHUTDOWN, -1, null(), 0);
             }
             exit_type::CLIENT_EXIT_DETACH => {
+                // C reads a null name here and stops; the name is set with the exit type.
+                let mut name = (*c).exit_session.as_deref().unwrap_or_default().to_vec();
+                name.push(b'\0');
                 proc_send(
                     (*c).peer,
                     (*c).exit_msgtype,
                     -1,
-                    name.cast(),
-                    libc::strlen(name) + 1,
+                    name.as_ptr().cast(),
+                    name.len(),
                 );
             }
         }
@@ -2924,10 +2923,10 @@ pub unsafe fn server_client_set_title(c: *mut client) {
         format_defaults(ft, c, None, None, None);
 
         let title = format_expand_time(ft, template);
-        if (*c).title.is_null() || libc::strcmp(title, (*c).title) != 0 {
-            free_((*c).title);
-            (*c).title = xstrdup(title).as_ptr();
-            tty_set_title(&raw mut (*c).tty, (*c).title);
+        let text = cstr_bytes(title).unwrap_or_default();
+        if (*c).title.as_deref() != Some(text) {
+            (*c).title = Some(text.into());
+            tty_set_title(&raw mut (*c).tty, title);
         }
         free_(title);
 
@@ -2945,10 +2944,10 @@ pub unsafe fn server_client_set_path(c: *mut client) {
         }
         let path = (*(*(*(*s).curw).window).active).base.path_ptr();
         let path = if path.is_null() { c!("") } else { path };
-        if (*c).path.is_null() || libc::strcmp(path, (*c).path) != 0 {
-            free_((*c).path);
-            (*c).path = xstrdup(path).as_ptr();
-            tty_set_path(&raw mut (*c).tty, (*c).path);
+        let text = cstr_bytes(path).unwrap_or_default();
+        if (*c).path.as_deref() != Some(text) {
+            (*c).path = Some(text.into());
+            tty_set_path(&raw mut (*c).tty, path);
         }
     }
 }
@@ -3245,6 +3244,12 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
         let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
         // The data of a string is not null when it is not empty, and ends with a NUL.
         let bad_string = datalen == 0 || *data.cast::<u8>().add(datalen - 1) != b'\0';
+        // The string of a good message: the bytes before the first NUL, as xstrdup copies them.
+        let text: &[u8] = if bad_string {
+            &[]
+        } else {
+            until_nul(std::slice::from_raw_parts(data.cast::<u8>(), datalen))
+        };
 
         match msgtype::try_from((*imsg).hdr.type_) {
             Ok(msgtype::MSG_IDENTIFY_FEATURES) => {
@@ -3275,8 +3280,7 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
                 if bad_string {
                     return -1;
                 }
-                free_((*c).term_name);
-                (*c).term_name = xstrdup(data.cast()).as_ptr();
+                (*c).term_name = Some(text.into());
                 // log_debug("client %p IDENTIFY_TERM %s", c, data);
             }
             Ok(msgtype::MSG_IDENTIFY_TERMINFO) => {
@@ -3293,22 +3297,20 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
                 if bad_string {
                     return -1;
                 }
-                free_((*c).ttyname);
-                (*c).ttyname = xstrdup(data.cast()).as_ptr();
+                (*c).ttyname = Some(text.into());
                 // log_debug("client %p IDENTIFY_TTYNAME %s", c, data);
             }
             Ok(msgtype::MSG_IDENTIFY_CWD) => {
                 if bad_string {
                     return -1;
                 }
-                free_((*c).cwd.cast_mut());
-                if libc::access(data.cast(), libc::X_OK) == 0 {
-                    (*c).cwd = xstrdup(data.cast()).as_ptr();
+                (*c).cwd = Some(if libc::access(data.cast(), libc::X_OK) == 0 {
+                    text.into()
                 } else if let Some(home) = find_home() {
-                    (*c).cwd = xstrdup_(home).as_ptr();
+                    home.to_bytes().into()
                 } else {
-                    (*c).cwd = xstrdup(c!("/")).as_ptr();
-                }
+                    Box::from(*b"/")
+                });
                 // log_debug("client %p IDENTIFY_CWD %s", c, data);
             }
             Ok(msgtype::MSG_IDENTIFY_STDIN) => {
@@ -3349,19 +3351,16 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
         }
         (*c).flags |= client_flag::IDENTIFIED;
 
-        if (*c).term_name.is_null() || *(*c).term_name == b'\0' {
-            free_((*c).term_name);
-            (*c).term_name = xstrdup(c!("unknown")).as_ptr();
+        if (*c).term_name.as_deref().is_none_or(<[u8]>::is_empty) {
+            (*c).term_name = Some(Box::from(*b"unknown"));
         }
 
         // Other code compares the name of the terminal, so it is never null (C 3.8 allows null).
-        if (*c).ttyname.is_null() {
-            (*c).ttyname = xstrdup(c!("")).as_ptr();
-        }
-        let name = if *(*c).ttyname != b'\0' {
-            xstrdup((*c).ttyname).as_ptr()
-        } else {
+        let ttyname = (*c).ttyname.get_or_insert_default();
+        let name = if ttyname.is_empty() {
             format_nul!("client-{}", (*c).pid)
+        } else {
+            xstrdup_bytes(ttyname).as_ptr()
         };
         (*c).name = name;
         // log_debug("client %p name is %s", c, (*c).name);
@@ -3439,26 +3438,44 @@ pub unsafe fn server_client_dispatch_shell(c: *mut client) -> i32 {
 }
 
 /// Get client working directory.
-pub unsafe fn server_client_get_cwd(c: *const client, s: *const session) -> *const u8 {
-    unsafe {
-        if !CFG_FINISHED.load(atomic::Ordering::Acquire) && !CFG_CLIENT.is_null() {
-            (*CFG_CLIENT).cwd
-        } else if !c.is_null() && (*c).session.is_null() && !(*c).cwd.is_null() {
-            (*c).cwd
+///
+/// The result is a copy. C gives a null pointer when the client that loads the configuration has no
+/// working directory (and its callers stop on it): a client that is identified always has one, so
+/// here a client with none passes the choice on to the next place.
+///
+/// # Safety
+/// `c` and `s` are null or point to a valid client and session.
+pub unsafe fn server_client_get_cwd(c: *const client, s: *const session) -> CString {
+    // SAFETY: the caller gives valid pointers or null.
+    let cwd: Vec<u8> = unsafe {
+        if !CFG_FINISHED.load(atomic::Ordering::Acquire)
+            && !CFG_CLIENT.is_null()
+            && let Some(cwd) = &(*CFG_CLIENT).cwd
+        {
+            cwd.to_vec()
+        } else if !c.is_null()
+            && (*c).session.is_null()
+            && let Some(cwd) = &(*c).cwd
+        {
+            cwd.to_vec()
         } else if !s.is_null() && !(*s).cwd_ptr().is_null() {
-            (*s).cwd_ptr()
+            CStr::from_ptr((*s).cwd_ptr().cast()).to_bytes().to_vec()
         } else if !c.is_null()
             && let session = (*c).session
             && !session.is_null()
             && !(*session).cwd_ptr().is_null()
         {
-            (*session).cwd_ptr()
+            CStr::from_ptr((*session).cwd_ptr().cast())
+                .to_bytes()
+                .to_vec()
         } else if let Some(home) = find_home() {
-            home.as_ptr().cast()
+            home.to_bytes().to_vec()
         } else {
-            c!("/")
+            b"/".to_vec()
         }
-    }
+    };
+    // The bytes come from C strings and have no NUL.
+    CString::new(cwd).unwrap_or_default()
 }
 
 /// Get control client flags.
@@ -3960,7 +3977,7 @@ mod tests {
             // No TERM message, then an empty one: both are "unknown".
             let mut c = blank_client();
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-            assert_eq!(cstr_to_str(c.term_name), "unknown");
+            assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
             // The name of the client comes from the process ID with no terminal name.
             assert_eq!(cstr_to_str(c.name), "client-0");
             free_identified(&c);
@@ -3972,43 +3989,37 @@ mod tests {
                 0
             );
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-            assert_eq!(cstr_to_str(c.term_name), "unknown");
+            assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
             assert_eq!(cstr_to_str(c.name), "/dev/x");
             free_identified(&c);
 
             let mut c = blank_client();
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-            assert_eq!(cstr_to_str(c.term_name), "xterm");
+            assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
             // A message after the end of the identification is out of order.
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
             assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
-            assert_eq!(cstr_to_str(c.term_name), "xterm");
+            assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
             free_identified(&c);
         }
     }
 
     /// The directory, terminal name and tty name that the identify messages stored in `c`.
     fn cwd_of(c: &client) -> Option<Vec<u8>> {
-        // SAFETY: the string is null or a C string that the dispatch made.
-        unsafe { cstr_bytes(c.cwd) }.map(<[u8]>::to_vec)
+        c.cwd.as_deref().map(<[u8]>::to_vec)
     }
     fn term_name_of(c: &client) -> Option<Vec<u8>> {
-        // SAFETY: the string is null or a C string that the dispatch made.
-        unsafe { cstr_bytes(c.term_name) }.map(<[u8]>::to_vec)
+        c.term_name.as_deref().map(<[u8]>::to_vec)
     }
     fn ttyname_of(c: &client) -> Option<Vec<u8>> {
-        // SAFETY: the string is null or a C string that the dispatch made.
-        unsafe { cstr_bytes(c.ttyname) }.map(<[u8]>::to_vec)
+        c.ttyname.as_deref().map(<[u8]>::to_vec)
     }
 
     /// The directory that a command of `c` runs in (no session is given).
     fn get_cwd(c: &client) -> Vec<u8> {
-        // SAFETY: `c` is a valid client, and no session is given. The directory is a C string
-        // that is copied at once.
-        unsafe { CStr::from_ptr(server_client_get_cwd(c, null()).cast()) }
-            .to_bytes()
-            .to_vec()
+        // SAFETY: `c` is a valid client, and no session is given.
+        unsafe { server_client_get_cwd(c, null()) }.into_bytes()
     }
 
     #[test]
@@ -4074,12 +4085,7 @@ mod tests {
 
     /// Free the strings that the identify messages stored in `c`.
     unsafe fn free_identified(c: &client) {
-        // SAFETY: each one is null or was allocated by server_client_dispatch_identify.
-        unsafe {
-            free_(c.term_name);
-            free_(c.ttyname);
-            free_(c.name.cast_mut());
-            free_(c.cwd.cast_mut());
-        }
+        // SAFETY: the name is null or was allocated by server_client_dispatch_identify.
+        unsafe { free_(c.name.cast_mut()) };
     }
 }

@@ -3821,7 +3821,7 @@ pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> *mut tty_t
                     .to_vec()
             })
             .collect();
-        let name = cstr_bytes((*c).term_name).unwrap_or_default();
+        let name = (*c).term_name.as_deref().unwrap_or_default();
         match tty_term_create(&mut TermHost(c), name, &caps) {
             Ok(mut term) => {
                 term.tty = tty;

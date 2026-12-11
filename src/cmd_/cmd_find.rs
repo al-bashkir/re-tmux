@@ -14,7 +14,6 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use crate::libc::strcmp;
 use crate::*;
 
 static CMD_FIND_SESSION_TABLE: [[&str; 2]; 0] = [];
@@ -57,13 +56,13 @@ pub unsafe fn cmd_find_inside_pane(c: *mut client) -> Option<PaneId> {
     }
 
     // SAFETY: the client is valid.
-    let ttyname = unsafe { (*c).ttyname };
+    let ttyname = unsafe { (*c).ttyname.as_deref() }
+        .unwrap_or_default()
+        .to_vec();
     let mut found = all_pane_ids().find(|&wp| {
         with_state(|st| {
-            st.panes.with(wp, |wp| {
-                // SAFETY: the tty of a pane is a C string, and so is the tty name of a client.
-                wp.fd != -1 && unsafe { strcmp(wp.tty.as_ptr(), ttyname) } == 0
-            })
+            st.panes
+                .with(wp, |wp| wp.fd != -1 && until_nul(&wp.tty) == ttyname)
         }) == Some(true)
     });
 
@@ -1473,23 +1472,20 @@ fn cmd_find_client_matches(c: &client, target: &[u8]) -> bool {
     if client_session_id(c).is_none() {
         return false;
     }
-    // SAFETY: the name and the tty name of a client are C strings.
-    unsafe {
-        if cstr_bytes(c.name) == Some(target) {
-            return true;
-        }
-
-        if *c.ttyname == b'\0' {
-            return false;
-        }
-        if cstr_bytes(c.ttyname) == Some(target) {
-            return true;
-        }
-        if libc::strncmp(c.ttyname, _PATH_DEV, SIZEOF_PATH_DEV - 1) != 0 {
-            return false;
-        }
-        cstr_bytes(c.ttyname.add(SIZEOF_PATH_DEV - 1)) == Some(target)
+    // SAFETY: the name of a client is a C string.
+    if unsafe { cstr_bytes(c.name) } == Some(target) {
+        return true;
     }
+
+    let ttyname = c.ttyname.as_deref().unwrap_or_default();
+    if ttyname.is_empty() {
+        return false;
+    }
+    if ttyname == target {
+        return true;
+    }
+    // The tty name without "/dev/".
+    ttyname.strip_prefix(b"/dev/") == Some(target)
 }
 
 /// Find the client that a command names (`None` is the current client). No item, or an item

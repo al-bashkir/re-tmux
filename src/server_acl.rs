@@ -79,14 +79,12 @@ unsafe fn server_acl_check(c: *mut client) -> Option<server_acl_flags> {
 /// or not as their entry says.
 fn server_acl_update() {
     for c in all_clients().map(NonNull::as_ptr) {
-        // SAFETY: `all_clients` gives live clients, and the body adds and removes no client. The
-        // exit message of a client is a string from `xstrdup` or null (adapter for the client
-        // struct).
+        // SAFETY: `all_clients` gives live clients, and the body adds and removes no client
+        // (adapter for the client struct).
         unsafe {
             match server_acl_check(c) {
                 None => {
-                    free_((*c).exit_message);
-                    (*c).exit_message = xstrdup_(c"access not allowed").as_ptr();
+                    (*c).exit_message = Some(Box::from(*b"access not allowed"));
                     (*c).flags |= client_flag::EXIT;
                 }
                 Some(entry) if entry.contains(server_acl_flags::SERVER_ACL_READONLY) => {
@@ -352,8 +350,7 @@ mod tests {
 
     /// The exit message of a client.
     fn exit_message_of(c: &client) -> Option<Vec<u8>> {
-        // SAFETY: the message is null or a C string that the update made.
-        unsafe { cstr_bytes(c.exit_message) }.map(<[u8]>::to_vec)
+        c.exit_message.as_deref().map(<[u8]>::to_vec)
     }
 
     /// An update of the list ends a client that has no entry in it (here a client with no peer,
@@ -369,7 +366,5 @@ mod tests {
         with_state(|st| st.clients.remove_raw(id));
         assert!(c.flags.intersects(client_flag::EXIT));
         assert_eq!(exit_message_of(&c), Some(b"access not allowed".to_vec()));
-        // SAFETY: the message was made with xstrdup and nothing else holds it.
-        unsafe { free_(c.exit_message) };
     }
 }

@@ -328,10 +328,8 @@ const _PATH_TTY: *const u8 = c!("/dev/tty");
 const _PATH_BSHELL: *const u8 = c!("/bin/sh");
 const _PATH_BSHELL_STR: &str = "/bin/sh";
 const _PATH_DEFPATH: *const u8 = c!("/usr/bin:/bin");
-const _PATH_DEV: *const u8 = c!("/dev/");
 const _PATH_DEVNULL: *const u8 = c!("/dev/null");
 const _PATH_VI: &str = "/usr/bin/vi";
-const SIZEOF_PATH_DEV: usize = 6;
 const TTY_NAME_MAX: usize = 32;
 
 #[inline]
@@ -2777,7 +2775,12 @@ bitflags::bitflags! {
 struct client {
     name: *const u8,
     peer: *mut tmuxpeer,
-    user: *const u8,
+    /// The name of the user of the peer, made by the first format that asks for it. The strings of
+    /// a client (this one, `title`, `path`, `cwd`, `term_name`, `ttyname`, `exit_session` and
+    /// `exit_message`) are the bytes before the NUL of the C string, and none is the null pointer
+    /// of C. They are boxed slices: all zero bytes are none, as the client is made from zero
+    /// bytes.
+    user: Option<Box<[u8]>>,
 
     control_state: Option<Box<ControlState>>,
     pause_age: c_uint,
@@ -2794,19 +2797,19 @@ struct client {
 
     environ: *mut Environ,
 
-    title: *mut u8,
-    path: *mut u8,
-    cwd: *const u8,
+    title: Option<Box<[u8]>>,
+    path: Option<Box<[u8]>>,
+    cwd: Option<Box<[u8]>>,
     progress_bar: progress_bar,
 
-    term_name: *mut u8,
+    term_name: Option<Box<[u8]>>,
     term_features: c_int,
     term_nofeatures: c_int,
     term_type: *mut u8,
     term_caps: *mut *mut u8,
     term_ncaps: c_uint,
 
-    ttyname: *mut u8,
+    ttyname: Option<Box<[u8]>>,
     tty: tty,
 
     written: usize,
@@ -2839,8 +2842,8 @@ struct client {
 
     exit_type: exit_type,
     exit_msgtype: msgtype,
-    exit_session: *mut u8,
-    exit_message: *mut u8,
+    exit_session: Option<Box<[u8]>>,
+    exit_message: Option<Box<[u8]>>,
 
     keytable: *mut key_table,
     last_key: key_code,

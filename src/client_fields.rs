@@ -45,10 +45,10 @@ pub(crate) fn client_text(c: ClientId, which: ClientText) -> Option<Option<Vec<u
     with_client(c, |c| {
         let p: *const u8 = match which {
             ClientText::Name => c.name,
-            ClientText::User => c.user,
-            ClientText::TermName => c.term_name,
+            ClientText::User => return c.user.as_deref().map(<[u8]>::to_vec),
+            ClientText::TermName => return c.term_name.as_deref().map(<[u8]>::to_vec),
             ClientText::TermType => c.term_type,
-            ClientText::TtyName => c.ttyname,
+            ClientText::TtyName => return c.ttyname.as_deref().map(<[u8]>::to_vec),
             ClientText::KeyTable if c.keytable.is_null() => std::ptr::null(),
             // SAFETY: the client holds a reference to its key table, so the table is valid while
             // the client is in the table of clients, and its name is a C string that is not
@@ -56,8 +56,8 @@ pub(crate) fn client_text(c: ClientId, which: ClientText) -> Option<Option<Vec<u
             ClientText::KeyTable => unsafe { (*c.keytable).name_ptr() },
         };
         // SAFETY: the strings of a client are C strings that `server_client.rs` makes with the
-        // client and frees with it (`user` when the first format asks for it). The entry is in the
-        // table, so the client is not freed, and nothing writes a string while this runs.
+        // client and frees with it. The entry is in the table, so the client is not freed, and
+        // nothing writes a string while this runs.
         unsafe { cstr_bytes(p) }.map(<[u8]>::to_vec)
     })
 }
@@ -67,7 +67,7 @@ pub(crate) fn client_text(c: ClientId, which: ClientText) -> Option<Option<Vec<u
 pub(crate) fn client_set_user(c: ClientId, name: &[u8]) {
     with_state(|st| {
         st.clients
-            .with_mut_any(c, |c| c.user = xstrdup_bytes(name).as_ptr());
+            .with_mut_any(c, |c| c.user = Some(until_nul(name).into()));
     });
 }
 

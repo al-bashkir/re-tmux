@@ -962,7 +962,7 @@ unsafe fn notify_terminal(c: *mut client, text: &[u8]) {
             lc_terminal: client_env(c, c"LC_TERMINAL"),
             kitty: !client_env(c, c"KITTY_WINDOW_ID").is_empty(),
             term_type: cstr_bytes((*c).term_type).unwrap_or_default(),
-            term: cstr_bytes((*c).term_name).unwrap_or_default(),
+            term: (*c).term_name.as_deref().unwrap_or_default(),
         };
         if let Some(osc) = terminal_osc(&info)
             && (*c).tty.flags.intersects(tty_flags::TTY_STARTED)

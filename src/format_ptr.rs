@@ -1132,8 +1132,8 @@ mod client_not_identified_tests {
             ));
 
             c.name = c!("main").cast();
-            c.term_name = xstrdup(c!("xterm")).as_ptr();
-            c.ttyname = xstrdup(c!("/dev/pts/9")).as_ptr();
+            c.term_name = Some(Box::from(*b"xterm"));
+            c.ttyname = Some(Box::from(*b"/dev/pts/9"));
             assert!(
                 matches!(format_cb_client_name(&*ft), format_table_type::String(s) if s == "main")
             );
@@ -1143,8 +1143,6 @@ mod client_not_identified_tests {
             assert!(
                 matches!(format_cb_client_tty(&*ft), format_table_type::String(s) if s == "/dev/pts/9")
             );
-            free_(c.term_name);
-            free_(c.ttyname);
             format_free(ft);
             with_state(|st| st.clients.remove_raw(id));
         }

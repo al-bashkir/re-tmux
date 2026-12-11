@@ -591,7 +591,7 @@ unsafe fn start_run(id: u64, command: &[u8], mode: Mode, c: *mut client, now: In
                 null_mut(),
                 null_mut(),
                 null_mut(),
-                server_client_get_cwd(c, null()),
+                server_client_get_cwd(c, null()).as_ptr().cast(),
                 update,
                 complete,
                 None,

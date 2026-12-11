@@ -259,7 +259,7 @@ fn control_check_reply_buffer(c: ClientId, added: usize) -> bool {
             size
         );
         if !(*c).flags.intersects(client_flag::EXIT) {
-            (*c).exit_message = xstrdup_(c"too far behind").as_ptr();
+            (*c).exit_message = Some(Box::from(*b"too far behind"));
             (*c).flags |= client_flag::EXIT;
             control_discard(c);
         }
@@ -480,7 +480,7 @@ pub unsafe fn control_check_age(c: *mut client, wp: *mut window_pane, cp: *mut C
                 control_notify_write!(c, "%pause %{}", (*wp).id);
             }
             Some(AgeCheck::Behind) => {
-                (*c).exit_message = xstrdup_(c"too far behind").as_ptr();
+                (*c).exit_message = Some(Box::from(*b"too far behind"));
                 (*c).flags |= client_flag::EXIT;
             }
         }
@@ -1374,12 +1374,11 @@ mod tests {
                 client_with_block(&mut c, now - CONTROL_MAXIMUM_AGE - 10);
                 assert_eq!(check_age(&mut c, wp), 1);
                 assert!(c.flags.intersects(client_flag::EXIT));
-                assert_eq!(CStr::from_ptr(c.exit_message.cast()), c"too far behind");
+                assert_eq!(c.exit_message.as_deref(), Some(&b"too far behind"[..]));
                 assert_eq!(pane_flags(&mut c), 0);
                 assert!(pane_blocks_empty(&mut c));
                 assert!(all_blocks_empty(&mut c));
                 assert!(first_deferred(&mut c).is_none());
-                free_(c.exit_message);
                 stop_client(&mut c);
             }
         }

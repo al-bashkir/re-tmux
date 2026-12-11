@@ -396,9 +396,10 @@ pub unsafe fn server_start(
     if !cause.is_null() {
         if !c.is_null() {
             // SAFETY: `c` is the client that was just made, and `cause` is a malloc'ed text
-            // that the client takes.
+            // that the client gets as a copy.
             unsafe {
-                (*c).exit_message = cause;
+                (*c).exit_message = cstr_bytes(cause).map(Box::from);
+                free_(cause);
                 (*c).retval = 1;
                 (*c).flags |= client_flag::EXIT;
             }
@@ -603,7 +604,7 @@ extern "C-unwind" fn server_accept(_fd: i32, events: i16, _data: *mut c_void) {
     unsafe {
         let c = server_client_create(newfd.into_raw_fd());
         if server_acl_join(c) == 0 {
-            (*c).exit_message = xmalloc::xstrdup(c!("access not allowed")).cast().as_ptr();
+            (*c).exit_message = Some(Box::from(*b"access not allowed"));
             (*c).retval = 1;
             (*c).flags |= client_flag::EXIT;
         }

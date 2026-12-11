@@ -114,12 +114,6 @@ pub fn xstrdup_bytes(bytes: &[u8]) -> NonNull<u8> {
     out
 }
 
-pub fn xstrdup__(str: &str) -> *mut u8 {
-    let mut out = str.to_string();
-    out.push('\0');
-    out.leak().as_mut_ptr()
-}
-
 pub unsafe fn xstrndup(str: *const u8, maxlen: usize) -> NonNull<u8> {
     NonNull::new(unsafe { crate::libc::strndup(str, maxlen) }).unwrap_or_else(|| fatal("xstrndup"))
 }

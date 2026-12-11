@@ -502,9 +502,7 @@ unsafe fn spawn_cwd(
                 format_single_cstr(item, (*sc).cwd, c, ts, null_mut(), null_mut())
             };
             if *cwd != b'/' {
-                let mut joined = CStr::from_ptr(server_client_get_cwd(c, ts).cast())
-                    .to_bytes()
-                    .to_vec();
+                let mut joined = server_client_get_cwd(c, ts).into_bytes();
                 if *cwd != b'\0' {
                     joined.push(b'/');
                 }
@@ -516,7 +514,7 @@ unsafe fn spawn_cwd(
             }
             cwd
         } else if !flags.intersects(SPAWN_RESPAWN) {
-            xstrdup(server_client_get_cwd(c, ts)).as_ptr()
+            xstrdup_(&server_client_get_cwd(c, ts)).as_ptr()
         } else {
             null_mut()
         }

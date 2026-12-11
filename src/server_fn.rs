@@ -513,8 +513,8 @@ pub fn server_client_get_cwd_id(c: Option<ClientId>, s: Option<SessionId>) -> CS
     let c = c.map_or(null_mut(), client_ptr_any);
     let s = s.map_or(null_mut(), session_ptr_any);
     // SAFETY: the pointers are null or the ones of a client and a session that are in their
-    // tables. The result is a C string, which is copied before other code runs.
-    unsafe { CStr::from_ptr(server_client_get_cwd(c, s).cast()) }.to_owned()
+    // tables.
+    unsafe { server_client_get_cwd(c, s) }
 }
 
 /// Kill a pane. The last pane of a window kills the window.
