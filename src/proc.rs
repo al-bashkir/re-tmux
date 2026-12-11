@@ -79,7 +79,7 @@ pub enum PeerDispatch {
 
 /// The pointer of the peer with this ID, null when it is gone (adapter for the old code that holds
 /// peers by pointer, and for the log lines).
-fn peer_ptr(id: PeerId) -> *mut tmuxpeer {
+pub(crate) fn peer_ptr(id: PeerId) -> *mut tmuxpeer {
     with_state(|st| st.peers.find(id)).map_or(null_mut(), NonNull::as_ptr)
 }
 

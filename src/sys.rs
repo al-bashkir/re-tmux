@@ -325,6 +325,13 @@ pub(crate) fn unlink(path: &std::ffi::CStr) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Run a command with the shell and wait for it (`system`). The result is the wait status, or -1
+/// if the shell could not be started.
+pub(crate) fn system(command: &std::ffi::CStr) -> libc::c_int {
+    // SAFETY: the command is a NUL-terminated string that lives for the call.
+    unsafe { libc::system(command.as_ptr()) }
+}
+
 /// An all-zero `termios`: a plain set of numbers that has no meaning until it is filled.
 pub(crate) fn termios_zeroed() -> libc::termios {
     // SAFETY: termios is a plain C struct of integers and an array of integers, so all zero bits
