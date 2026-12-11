@@ -102,8 +102,12 @@ pub struct control_state {
     pub all_blocks: tailq_head<control_block>,
     pub queued_reply_bytes: usize,
 
-    pub read_event: *mut bufferevent,
-    pub write_event: *mut bufferevent,
+    /// Reads the commands of the client. It writes to the client too, in a client that has one
+    /// descriptor (`-CC`).
+    pub read_event: Option<BufferEvent>,
+    /// Writes to the client, in a client that has an output descriptor of its own. In a `-CC`
+    /// client it is none: the read event writes (see `write_event`).
+    pub write_event: Option<BufferEvent>,
 
     pub subs: *mut monitor_set,
 
@@ -111,6 +115,16 @@ pub struct control_state {
     /// block closes.
     pub guard_depth: i32,
     pub deferred: tailq_head<control_line>,
+}
+
+impl control_state {
+    /// The bufferevent that writes to the client.
+    fn write_event(&self) -> &BufferEvent {
+        match self.write_event.as_ref().or(self.read_event.as_ref()) {
+            Some(bev) => bev,
+            None => fatalx("control client has no event"),
+        }
+    }
 }
 
 /// Low and high watermarks.
@@ -338,8 +352,7 @@ pub unsafe fn control_pane_offset(
             *off = 1;
             return null_mut();
         }
-        *off = (EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cs).write_event)) >= CONTROL_BUFFER_LOW as usize)
-            as i32;
+        *off = ((*cs).write_event().output().len() >= CONTROL_BUFFER_LOW as usize) as i32;
         &raw mut (*cp).offset
     }
 }
@@ -398,7 +411,10 @@ unsafe fn control_check_reply_buffer(c: *mut client, added: usize) -> i32 {
         if (*c).flags.intersects(client_flag::CONTROL_DISCARD) {
             return 1;
         }
-        let size = EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cs).write_event))
+        let size = (*cs)
+            .write_event()
+            .output()
+            .len()
             .wrapping_add((*cs).queued_reply_bytes)
             .wrapping_add(added);
         if size < CONTROL_MAXIMUM_REPLY_BUFFER {
@@ -441,10 +457,12 @@ unsafe fn control_write_line(c: *mut client, line: *mut u8) {
                 _s(line)
             );
 
-            bufferevent_write((*cs).write_event, line.cast(), size - 1);
-            bufferevent_write((*cs).write_event, c!("\n").cast(), 1);
+            (*cs)
+                .write_event()
+                .write(std::slice::from_raw_parts(line, size - 1));
+            (*cs).write_event().write(b"\n");
 
-            bufferevent_enable((*cs).write_event, EV_WRITE);
+            (*cs).write_event().enable(EV_WRITE);
             free_(line);
             return;
         }
@@ -461,7 +479,7 @@ unsafe fn control_write_line(c: *mut client, line: *mut u8) {
             _s((*c).name),
             _s((*cb).line)
         );
-        bufferevent_enable((*cs).write_event, EV_WRITE);
+        (*cs).write_event().enable(EV_WRITE);
     }
 }
 
@@ -704,7 +722,7 @@ pub unsafe fn control_write_output(c: *mut client, wp: *mut window_pane) {
                 (*cp).pending_flag = 1;
                 (*cs).pending_count += 1;
             }
-            bufferevent_enable((*cs).write_event, EV_WRITE);
+            (*cs).write_event().enable(EV_WRITE);
             return;
         }
         // ignore:
@@ -747,25 +765,44 @@ pub unsafe fn control_read_only(item: *mut cmdq_item, _data: *mut c_void) -> cmd
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-pub unsafe extern "C-unwind" fn control_error_callback(
+/// The client of a control callback: the ID is in the bits of the argument. None if the client is
+/// gone or has no control state.
+fn control_callback_client(data: *mut c_void) -> Option<NonNull<client>> {
+    let c = NonNull::new(client_ptr_any(id_from_bits(data)))?;
+    // SAFETY: the table gave the pointer of a client entry, which lives until the client is freed,
+    // and `control_stop` stops the events before that.
+    unsafe { !(*c.as_ptr()).control_state.is_null() }.then_some(c)
+}
+
+extern "C-unwind" fn control_error_callback(
     _bufev: *mut bufferevent,
     _what: i16,
     data: *mut c_void,
 ) {
-    let c: *mut client = data.cast();
+    let Some(c) = control_callback_client(data) else {
+        return;
+    };
 
+    // SAFETY: see `control_callback_client`.
     unsafe {
-        (*c).flags |= client_flag::EXIT;
+        (*c.as_ptr()).flags |= client_flag::EXIT;
     }
 }
 
-pub unsafe extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
+extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
     let __func__ = "control_read_callback";
-    let c: *mut client = data.cast();
+    let Some(c) = control_callback_client(data) else {
+        return;
+    };
+    let c = c.as_ptr();
 
+    // SAFETY: see `control_callback_client`.
     unsafe {
         let cs = (*c).control_state;
-        let buffer = EVBUFFER_INPUT((*cs).read_event);
+        let Some(bev) = (*cs).read_event.as_ref() else {
+            return;
+        };
+        let buffer = bev.input().as_ptr();
 
         loop {
             let line = evbuffer_readln(buffer, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
@@ -813,7 +850,7 @@ pub unsafe fn control_all_done(c: *mut client) -> i32 {
         if !tailq_empty(&raw mut (*cs).all_blocks) {
             return 0;
         }
-        (EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cs).write_event)) == 0) as i32
+        (*cs).write_event().output().is_empty() as i32
     }
 }
 
@@ -878,8 +915,10 @@ pub unsafe fn control_flush_all_blocks(c: *mut client) {
                 _s((*cb).line)
             );
 
-            bufferevent_write((*cs).write_event, (*cb).line.cast(), strlen((*cb).line));
-            bufferevent_write((*cs).write_event, c!("\n").cast(), 1);
+            (*cs)
+                .write_event()
+                .write(std::slice::from_raw_parts((*cb).line, strlen((*cb).line)));
+            (*cs).write_event().write(b"\n");
             control_free_block(cs, cb);
         }
     }
@@ -943,7 +982,10 @@ pub unsafe fn control_write_data(c: *mut client, message: *mut evbuffer) {
         );
 
         evbuffer_add(message, c!("\n").cast(), 1);
-        bufferevent_write_buffer((*cs).write_event, message);
+        (*cs).write_event().write(std::slice::from_raw_parts(
+            EVBUFFER_DATA(message),
+            EVBUFFER_LENGTH(message),
+        ));
         evbuffer_free(message);
     }
 }
@@ -1020,22 +1062,26 @@ pub unsafe fn control_write_pending(c: *mut client, cp: *mut control_pane, limit
     }
 }
 
-pub unsafe extern "C-unwind" fn control_write_callback(
-    _bufev: *mut bufferevent,
-    data: *mut c_void,
-) {
+extern "C-unwind" fn control_write_callback(_bufev: *mut bufferevent, data: *mut c_void) {
+    let Some(c) = control_callback_client(data) else {
+        return;
+    };
+    let c = c.as_ptr();
+
+    // SAFETY: see `control_callback_client`.
     unsafe {
-        let c: *mut client = data.cast();
         let cs = (*c).control_state;
-        let evb = EVBUFFER_OUTPUT((*cs).write_event);
+        // The size of the output now. It is read each time: the writes below change it.
+        let cs_copy = cs;
+        let out_len = move || (*cs_copy).write_event().output().len();
 
         control_flush_all_blocks(c);
 
-        while EVBUFFER_LENGTH(evb) < CONTROL_BUFFER_HIGH as usize {
+        while out_len() < CONTROL_BUFFER_HIGH as usize {
             if (*cs).pending_count == 0 {
                 break;
             }
-            let space = CONTROL_BUFFER_HIGH as usize - EVBUFFER_LENGTH(evb);
+            let space = CONTROL_BUFFER_HIGH as usize - out_len();
             log_debug!(
                 "{}: {}: {} bytes available, {} panes",
                 "control_write_callback",
@@ -1052,7 +1098,7 @@ pub unsafe extern "C-unwind" fn control_write_callback(
             for cp in tailq_foreach::<_, discr_pending_entry>(&raw mut (*cs).pending_list)
                 .map(NonNull::as_ptr)
             {
-                if EVBUFFER_LENGTH(evb) >= CONTROL_BUFFER_HIGH as usize {
+                if out_len() >= CONTROL_BUFFER_HIGH as usize {
                     break;
                 }
                 if control_write_pending(c, cp, limit) != 0 {
@@ -1063,8 +1109,8 @@ pub unsafe extern "C-unwind" fn control_write_callback(
                 (*cs).pending_count -= 1;
             }
         }
-        if EVBUFFER_LENGTH(evb) == 0 {
-            bufferevent_disable((*cs).write_event, EV_WRITE);
+        if out_len() == 0 {
+            (*cs).write_event().disable(EV_WRITE);
         }
     }
 }
@@ -1116,43 +1162,43 @@ pub unsafe fn control_start(c: *mut client) {
         tailq_init(&raw mut (*cs).deferred);
         (*cs).subs = monitor_create_client(c, control_sub_change, null_mut());
 
-        (*cs).read_event = bufferevent_new(
-            (*c).fd,
+        let bits = id_bits(client_id_of(c));
+        // SAFETY: the descriptors of the client are open until `server_client_lost` closes them,
+        // which is after `control_stop` has dropped the events. A `-CC` client has no output
+        // descriptor (it is closed above).
+        (*cs).read_event = Some(BufferEvent::new(
+            std::os::fd::BorrowedFd::borrow_raw((*c).fd),
             Some(control_read_callback),
             Some(control_write_callback),
             Some(control_error_callback),
-            c.cast(),
-        );
-        if (*cs).read_event.is_null() {
-            fatalx("out of memory");
-        }
+            bits,
+        ));
 
-        if (*c).flags.intersects(client_flag::CONTROLCONTROL) {
-            (*cs).write_event = (*cs).read_event;
-        } else {
-            (*cs).write_event = bufferevent_new(
-                (*c).out_fd,
+        if !(*c).flags.intersects(client_flag::CONTROLCONTROL) {
+            (*cs).write_event = Some(BufferEvent::new(
+                std::os::fd::BorrowedFd::borrow_raw((*c).out_fd),
                 None,
                 Some(control_write_callback),
                 Some(control_error_callback),
-                c.cast(),
-            );
-            if (*cs).write_event.is_null() {
-                fatalx("out of memory");
-            }
+                bits,
+            ));
         }
-        bufferevent_setwatermark((*cs).write_event, EV_WRITE, CONTROL_BUFFER_LOW as usize, 0);
+        (*cs)
+            .write_event()
+            .set_watermark(EV_WRITE, CONTROL_BUFFER_LOW as usize, 0);
 
         if (*c).flags.intersects(client_flag::CONTROLCONTROL) {
-            bufferevent_write((*cs).write_event, c!("\x1bP1000p").cast(), 7);
-            bufferevent_enable((*cs).write_event, EV_WRITE);
+            (*cs).write_event().write(b"\x1bP1000p");
+            (*cs).write_event().enable(EV_WRITE);
         }
     }
 }
 
 pub unsafe fn control_ready(c: *mut client) {
     unsafe {
-        bufferevent_enable((*(*c).control_state).read_event, EV_READ);
+        if let Some(bev) = (*(*c).control_state).read_event.as_ref() {
+            bev.enable(EV_READ);
+        }
     }
 }
 
@@ -1162,7 +1208,9 @@ pub unsafe fn control_discard(c: *mut client) {
         for cp in rb_foreach(&raw mut (*cs).panes) {
             control_discard_pane(c, cp.as_ptr());
         }
-        bufferevent_disable((*cs).read_event, EV_READ);
+        if let Some(bev) = (*cs).read_event.as_ref() {
+            bev.disable(EV_READ);
+        }
     }
 }
 
@@ -1178,7 +1226,7 @@ pub unsafe fn control_discard_all(c: *mut client) {
             control_free_block(cs, cb);
         }
         (*cs).queued_reply_bytes = 0;
-        bufferevent_disable((*cs).write_event, EV_WRITE);
+        (*cs).write_event().disable(EV_WRITE);
     }
 }
 
@@ -1197,10 +1245,10 @@ pub unsafe fn control_stop(c: *mut client) {
             free_(cl);
         }
 
-        if !(*c).flags.intersects(client_flag::CONTROLCONTROL) {
-            bufferevent_free((*cs).write_event);
-        }
-        bufferevent_free((*cs).read_event);
+        // The drop frees the events: the write event first, as C does. A `-CC` client has no
+        // write event of its own.
+        (*cs).write_event = None;
+        (*cs).read_event = None;
 
         // The panes list their blocks, so reset them before the blocks are freed.
         control_reset_offsets(c);

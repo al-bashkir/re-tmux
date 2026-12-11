@@ -331,6 +331,130 @@ impl Drop for EvBuffer {
     }
 }
 
+/// The callback of a bufferevent when its input has data or its output has drained to the low
+/// watermark. The first argument is the bufferevent: it is not used, because the callback looks
+/// its object up by the ID in the bits of the second argument (see `id_bits`).
+pub type BufferEventDataCb = extern "C-unwind" fn(*mut bufferevent, *mut c_void);
+
+/// The callback of a bufferevent for an error or an end of file, with the same rule for the
+/// argument as `BufferEventDataCb`.
+pub type BufferEventErrorCb = extern "C-unwind" fn(*mut bufferevent, c_short, *mut c_void);
+
+/// A libevent bufferevent on a file descriptor: it reads the descriptor into an input buffer and
+/// writes an output buffer to it. The drop frees it (`bufferevent_free`). It does not own the
+/// descriptor: the owner keeps it open until the drop. The callbacks get an ID in the bits of the
+/// pointer, never an object pointer.
+pub struct BufferEvent {
+    bev: NonNull<bufferevent>,
+}
+
+impl BufferEvent {
+    /// A bufferevent for `fd`, with no event enabled (`bufferevent_new`). A callback that is
+    /// `None` is not called.
+    pub fn new(
+        fd: std::os::fd::BorrowedFd<'_>,
+        read: Option<BufferEventDataCb>,
+        write: Option<BufferEventDataCb>,
+        error: Option<BufferEventErrorCb>,
+        bits: *mut c_void,
+    ) -> Self {
+        use std::os::fd::AsRawFd;
+        // SAFETY: libevent calls the callbacks with the signature they have and does not read
+        // `bits`. A safe `extern "C-unwind" fn` is a valid `unsafe extern "C-unwind" fn`.
+        let bev = unsafe {
+            bufferevent_new(
+                fd.as_raw_fd(),
+                read.map(|cb| cb as unsafe extern "C-unwind" fn(*mut bufferevent, *mut c_void)),
+                write.map(|cb| cb as unsafe extern "C-unwind" fn(*mut bufferevent, *mut c_void)),
+                error.map(|cb| {
+                    cb as unsafe extern "C-unwind" fn(*mut bufferevent, c_short, *mut c_void)
+                }),
+                bits,
+            )
+        };
+        match NonNull::new(bev) {
+            Some(bev) => Self { bev },
+            None => crate::log::fatalx("out of memory"),
+        }
+    }
+
+    /// Enable `EV_READ`, `EV_WRITE` or both (`bufferevent_enable`).
+    pub fn enable(&self, events: c_short) {
+        // SAFETY: `bev` is valid until the drop.
+        unsafe { bufferevent_enable(self.bev.as_ptr(), events) };
+    }
+
+    /// Disable `EV_READ`, `EV_WRITE` or both (`bufferevent_disable`).
+    pub fn disable(&self, events: c_short) {
+        // SAFETY: `bev` is valid until the drop.
+        unsafe { bufferevent_disable(self.bev.as_ptr(), events) };
+    }
+
+    /// Set the watermarks for `events` (`bufferevent_setwatermark`).
+    pub fn set_watermark(&self, events: c_short, low: usize, high: usize) {
+        // SAFETY: `bev` is valid until the drop.
+        unsafe { bufferevent_setwatermark(self.bev.as_ptr(), events, low, high) };
+    }
+
+    /// Add bytes at the end of the output buffer (`bufferevent_write`). False if libevent cannot
+    /// grow the buffer.
+    pub fn write(&self, data: &[u8]) -> bool {
+        // SAFETY: `bev` is valid until the drop, and `data` is valid for its length.
+        unsafe { bufferevent_write(self.bev.as_ptr(), data.as_ptr().cast(), data.len()) == 0 }
+    }
+
+    /// The input buffer (`bufferevent_get_input`). It belongs to the bufferevent.
+    pub fn input(&self) -> EvBufferRef<'_> {
+        // SAFETY: `bev` is valid until the drop.
+        EvBufferRef::new(unsafe { bufferevent_get_input(self.bev.as_ptr()) })
+    }
+
+    /// The output buffer (`bufferevent_get_output`). It belongs to the bufferevent.
+    pub fn output(&self) -> EvBufferRef<'_> {
+        // SAFETY: `bev` is valid until the drop.
+        EvBufferRef::new(unsafe { bufferevent_get_output(self.bev.as_ptr()) })
+    }
+}
+
+impl Drop for BufferEvent {
+    fn drop(&mut self) {
+        // SAFETY: `bev` came from `bufferevent_new`, and nothing uses it after this.
+        unsafe { bufferevent_free(self.bev.as_ptr()) };
+    }
+}
+
+/// An evbuffer that a bufferevent owns. It is valid as long as the bufferevent is not dropped.
+pub struct EvBufferRef<'a> {
+    evb: NonNull<evbuffer>,
+    bev: std::marker::PhantomData<&'a BufferEvent>,
+}
+
+impl EvBufferRef<'_> {
+    fn new(evb: *mut evbuffer) -> Self {
+        match NonNull::new(evb) {
+            Some(evb) => Self {
+                evb,
+                bev: std::marker::PhantomData,
+            },
+            None => crate::log::fatalx("bufferevent has no buffer"),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        // SAFETY: the buffer is valid as long as the bufferevent is.
+        unsafe { evbuffer_get_length(self.evb.as_ptr()) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The evbuffer (adapter for old code that takes one).
+    pub fn as_ptr(&self) -> *mut evbuffer {
+        self.evb.as_ptr()
+    }
+}
+
 /// Run `cb` once, at the next loop pass, with an ID in the bits of the argument (`event_once` with
 /// no timeout). Nothing is allocated for the argument, so nothing leaks if the callback never
 /// runs. The callback looks the object up and does nothing if it is gone.
@@ -899,6 +1023,94 @@ mod tests {
         assert_eq!(buffer.data(), b"1-x");
         buffer.drain(3);
         assert!(buffer.is_empty());
+    }
+
+    thread_local! {
+        static READ_LEN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Takes the bytes of the input and gives their number.
+    extern "C-unwind" fn bev_read(bev: *mut bufferevent, arg: *mut c_void) {
+        // SAFETY: libevent gives the bufferevent of this callback, which is valid during the call.
+        unsafe {
+            let input = bufferevent_get_input(bev);
+            let len = evbuffer_get_length(input);
+            READ_LEN.set(READ_LEN.get() + len);
+            evbuffer_drain(input, len);
+        }
+        FIRED.set(FIRED.get() + arg.addr());
+    }
+
+    /// Adds the argument to the sum.
+    extern "C-unwind" fn bev_write(_bev: *mut bufferevent, arg: *mut c_void) {
+        FIRED.set(FIRED.get() + arg.addr());
+    }
+
+    /// Adds the argument and the events to the sum.
+    extern "C-unwind" fn bev_error(_bev: *mut bufferevent, what: c_short, arg: *mut c_void) {
+        FIRED.set(FIRED.get() + arg.addr() + usize::try_from(what).unwrap_or(0));
+    }
+
+    #[test]
+    fn a_bufferevent_writes_reads_and_calls_back_with_the_bits() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd;
+
+        let _base = lock_base();
+        FIRED.set(0);
+        READ_LEN.set(0);
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let bev = BufferEvent::new(
+            ours.as_fd(),
+            Some(bev_read),
+            Some(bev_write),
+            Some(bev_error),
+            std::ptr::without_provenance_mut(100),
+        );
+
+        // With no event enabled, a write waits in the output buffer.
+        assert!(bev.output().is_empty());
+        assert!(bev.write(b"ab\0c"));
+        assert_eq!(bev.output().len(), 4);
+        assert!(!bev.output().is_empty());
+        bev.set_watermark(EV_WRITE, 0, 0);
+        bev.enable(EV_WRITE);
+        // SAFETY: the loop runs the events of this thread only.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        let mut got = [0u8; 4];
+        theirs.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ab\0c");
+        assert!(bev.output().is_empty());
+        // The write callback ran when the output was empty again, with the bits.
+        assert_eq!(FIRED.get(), 100);
+        bev.disable(EV_WRITE);
+
+        // The read callback gets the bytes in the input buffer, with the bits.
+        bev.enable(EV_READ);
+        theirs.write_all(b"xyz").unwrap();
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        assert_eq!(READ_LEN.get(), 3);
+        assert_eq!(FIRED.get(), 200);
+        assert!(bev.input().is_empty());
+
+        // A disabled read gets no callback.
+        bev.disable(EV_READ);
+        theirs.write_all(b"q").unwrap();
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_NONBLOCK) };
+        assert_eq!(READ_LEN.get(), 3);
+
+        // An end of file calls the error callback.
+        bev.enable(EV_READ);
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        assert_eq!(READ_LEN.get(), 4);
+        drop(theirs);
+        // SAFETY: as above.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        assert!(FIRED.get() > 300);
+        drop(bev);
     }
 
     #[test]
