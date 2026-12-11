@@ -449,6 +449,31 @@ impl EvBufferRef<'_> {
         self.len() == 0
     }
 
+    /// The bytes of the buffer in one piece (`evbuffer_pullup` of all of them). `drain` takes
+    /// `&mut self`, so it cannot run while this slice is borrowed.
+    pub fn data(&self) -> &[u8] {
+        let len = self.len();
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: the pullup makes the first `len` bytes one piece, and they stay where they are
+        // until the buffer changes.
+        unsafe {
+            let ptr = evbuffer_pullup(self.evb.as_ptr(), -1);
+            if ptr.is_null() {
+                return &[];
+            }
+            std::slice::from_raw_parts(ptr, len)
+        }
+    }
+
+    /// Remove `len` bytes from the front of the buffer (`evbuffer_drain`).
+    pub fn drain(&mut self, len: usize) {
+        // SAFETY: the buffer is valid as long as the bufferevent is. The function drains at most
+        // what the buffer has.
+        unsafe { evbuffer_drain(self.evb.as_ptr(), len) };
+    }
+
     /// The evbuffer (adapter for old code that takes one).
     pub fn as_ptr(&self) -> *mut evbuffer {
         self.evb.as_ptr()
@@ -1111,6 +1136,29 @@ mod tests {
         unsafe { event_loop(EVLOOP_ONCE) };
         assert!(FIRED.get() > 300);
         drop(bev);
+    }
+
+    #[test]
+    fn the_input_of_a_bufferevent_is_read_in_one_piece_and_drained_from_the_front() {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+
+        let _base = lock_base();
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        // No read callback: the bytes wait in the input buffer.
+        let bev = BufferEvent::new(ours.as_fd(), None, None, None, std::ptr::null_mut());
+        assert!(bev.input().data().is_empty());
+        bev.enable(EV_READ);
+        theirs.write_all(b"ab\0cde").unwrap();
+        // SAFETY: the loop runs the events of this thread only.
+        unsafe { event_loop(EVLOOP_ONCE) };
+        assert_eq!(bev.input().data(), b"ab\0cde");
+        bev.input().drain(2);
+        assert_eq!(bev.input().data(), b"\0cde");
+        // A drain of more than the buffer has takes all of it.
+        bev.input().drain(100);
+        assert!(bev.input().is_empty());
+        assert!(bev.input().data().is_empty());
     }
 
     #[test]

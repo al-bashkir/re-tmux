@@ -763,6 +763,43 @@ extern "C-unwind" fn control_error_callback(
     }
 }
 
+/// The first line of the input: its text (it ends at the first NUL, as a C string does) and the
+/// number of bytes that it takes with its LF. None while the input has no LF. An empty text means
+/// that the client is done.
+fn control_split_line(input: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let end = input.iter().position(|&b| b == b'\n')?;
+    Some((until_nul(&input[..end]).to_vec(), end + 1))
+}
+
+/// Queue the command line of a control client.
+///
+/// # Safety
+/// `c` is a valid client.
+unsafe fn control_run_line(c: *mut client, text: &[u8]) {
+    // SAFETY: the caller gives a valid client.
+    unsafe {
+        let state = cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::CMDQ_STATE_CONTROL);
+        match cmd_parse_from_bytes(text, None) {
+            Err(err) => {
+                cmdq_append(c, cmdq_get_callback!(control_error, err).as_ptr());
+            }
+            Ok(cmdlist) => {
+                // A read-only client runs only read-only commands, as on the command line.
+                let item = if (*c).flags.intersects(client_flag::READONLY)
+                    && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
+                {
+                    cmdq_get_callback!(control_read_only, null_mut()).as_ptr()
+                } else {
+                    cmdq_get_command(cmdlist, state)
+                };
+                cmdq_append(c, item);
+                cmd_list_free(cmdlist);
+            }
+        }
+        cmdq_free_state(state);
+    }
+}
+
 extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
     let __func__ = "control_read_callback";
     let Some(c) = control_callback_client(data) else {
@@ -772,47 +809,27 @@ extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, data: *mut 
 
     // SAFETY: see `control_callback_client`.
     unsafe {
-        let cs = control_state_ptr(c);
-        let Some(bev) = (*cs).read_event.as_ref() else {
-            return;
-        };
-        let buffer = bev.input().as_ptr();
-
         loop {
-            let line = evbuffer_readln(buffer, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
-            if line.is_null() {
+            // One line at a time, as the commands that it queues may change the state.
+            let cs = control_state_ptr(c);
+            if cs.is_null() {
                 break;
             }
-            log_debug!("{}: {}: {}", __func__, _s((*c).name), _s(line));
-            if *line == b'\0' {
-                free_(line);
+            let Some(bev) = (*cs).read_event.as_ref() else {
+                break;
+            };
+            let mut input = bev.input();
+            let Some((text, used)) = control_split_line(input.data()) else {
+                break;
+            };
+            input.drain(used);
+
+            log_debug!("{}: {}: {}", __func__, _s((*c).name), _b(&text));
+            if text.is_empty() {
                 (*c).flags |= client_flag::EXIT;
                 break;
             }
-
-            let state =
-                cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::CMDQ_STATE_CONTROL);
-            match cmd_parse_from_bytes(CStr::from_ptr(line.cast()).to_bytes(), None) {
-                Err(err) => {
-                    cmdq_append(c, cmdq_get_callback!(control_error, err).as_ptr());
-                }
-                Ok(cmdlist) => {
-                    // A read-only client runs only read-only commands, as on the
-                    // command line.
-                    let item = if (*c).flags.intersects(client_flag::READONLY)
-                        && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
-                    {
-                        cmdq_get_callback!(control_read_only, null_mut()).as_ptr()
-                    } else {
-                        cmdq_get_command(cmdlist, state)
-                    };
-                    cmdq_append(c, item);
-                    cmd_list_free(cmdlist);
-                }
-            }
-            cmdq_free_state(state);
-
-            free_(line);
+            control_run_line(c, &text);
         }
     }
 }
@@ -1350,6 +1367,58 @@ mod tests {
             control_stop(&raw mut c);
             assert!(c.control_state.is_none());
         }
+    }
+
+    #[test]
+    fn control_split_line_cuts_at_the_lf_and_ends_the_text_at_a_nul() {
+        assert_eq!(control_split_line(b""), None);
+        assert_eq!(control_split_line(b"abc"), None);
+        assert_eq!(control_split_line(b"abc\ndef"), Some((b"abc".to_vec(), 4)));
+        assert_eq!(control_split_line(b"\nabc"), Some((vec![], 1)));
+        // A line that starts with a NUL has no text: it ends the client, as an empty line does.
+        assert_eq!(control_split_line(b"\0abc\n"), Some((vec![], 5)));
+        assert_eq!(control_split_line(b"ab\0c\nx"), Some((b"ab".to_vec(), 5)));
+        // Only the LF ends a line.
+        assert_eq!(control_split_line(b"a\r\n"), Some((b"a\r".to_vec(), 3)));
+    }
+
+    /// Split `rounds` random inputs: no input may panic, and the pieces must add up to the input.
+    /// The parser is not run here: it reads the global options, which a unit test has not set up.
+    fn split_random_inputs(rounds: usize) {
+        const ALPHABET: &[u8] = b"\n\n\0\r a\\\"';{}$%#-\xff\xc3";
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..rounds {
+            let len = next() % 120;
+            let input: Vec<u8> = (0..len)
+                .map(|_| ALPHABET[next() % ALPHABET.len()])
+                .collect();
+            let mut rest = &input[..];
+            while let Some((text, used)) = control_split_line(rest) {
+                assert!(used >= 1 && used <= rest.len());
+                assert_eq!(rest[used - 1], b'\n');
+                assert!(!text.contains(&b'\n') && !text.contains(&0));
+                assert!(rest.starts_with(&text));
+                rest = &rest[used..];
+            }
+            assert!(!rest.contains(&b'\n'));
+        }
+    }
+
+    #[test]
+    fn splitting_and_parsing_random_input_does_not_panic() {
+        split_random_inputs(2_000);
+    }
+
+    #[test]
+    #[ignore = "long: 300000 random inputs"]
+    fn splitting_and_parsing_a_lot_of_random_input_does_not_panic() {
+        split_random_inputs(300_000);
     }
 
     /// Give a client a control state with no events and a pane (ID 5) with one block of 10 bytes
