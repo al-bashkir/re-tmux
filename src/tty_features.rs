@@ -359,9 +359,12 @@ pub unsafe fn tty_feature_present(term: *mut tty_term, name: &str) -> bool {
     }
 }
 
-pub unsafe fn tty_apply_features(term: *mut tty_term) -> bool {
+/// Apply the features of the client `c` to its terminal. True if the terminal gets a new feature.
+///
+/// # Safety
+/// `c` is a client.
+pub unsafe fn tty_apply_features(c: *mut client, term: &mut tty_term) -> bool {
     unsafe {
-        let c = (*(*term).tty).client;
         let feat = (*c).term_features & !(*c).term_nofeatures;
         if feat == 0 {
             return false;
@@ -369,24 +372,24 @@ pub unsafe fn tty_apply_features(term: *mut tty_term) -> bool {
         log_debug!("applying terminal features: {}", tty_get_features(feat));
 
         for (i, tf) in TTY_FEATURES.iter().copied().enumerate() {
-            if ((*term).applied_features & (1 << i) != 0) || (!feat & (1 << i)) != 0 {
+            if (term.applied_features & (1 << i) != 0) || (!feat & (1 << i)) != 0 {
                 continue;
             }
 
             log_debug!("applying terminal feature: {}", tf.name);
             for capability in tf.capabilities {
                 log_debug!("adding capability: {}", capability);
-                tty_term_apply(&mut *term, capability.as_bytes(), true, tf.flags);
+                tty_term_apply(term, capability.as_bytes(), true, tf.flags);
             }
-            (*term).flags |= tf.flags & !term_flags::TERM_NOREPLACE;
+            term.flags |= tf.flags & !term_flags::TERM_NOREPLACE;
             if std::ptr::eq(tf, &TTY_FEATURE_UTF8) {
                 (*c).flags |= client_flag::UTF8;
             }
         }
-        if ((*term).applied_features | feat) == (*term).applied_features {
+        if (term.applied_features | feat) == term.applied_features {
             return false;
         }
-        (*term).applied_features |= feat;
+        term.applied_features |= feat;
     }
 
     true

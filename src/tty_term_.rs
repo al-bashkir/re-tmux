@@ -11,13 +11,14 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use terminfo_lean::expand::Parameter;
 use terminfo_lean::locate::{locate, search_directories};
 use terminfo_lean::parse::parse;
 
 use crate::compat::strnvis;
-use crate::libc::{fnmatch_bytes, strcspn};
-use crate::options_::*;
+use crate::libc::fnmatch_bytes;
 use crate::*;
 
 #[repr(i32)]
@@ -456,31 +457,26 @@ pub fn tty_term_apply(term: &mut tty_term, capabilities: &[u8], quiet: bool, fla
     }
 }
 
-pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
-    unsafe {
-        // Update capabilities from the option.
-        let o = options_get_only(GLOBAL_OPTIONS, "terminal-overrides");
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let ov = options_array_item_value(a);
-            let s = cstr_bytes((*ov).string_ptr()).unwrap_or_default();
+/// The first item of a list of overrides is a pattern for the name of a terminal, and the others
+/// are the capabilities for the terminals that match it. Give the capabilities of the list, if
+/// the name matches.
+fn tty_term_override_for<'a>(list: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut offset = 0;
+    let first = tty_term_override_next(list, &mut offset)?;
+    fnmatch_bytes(&first, name, 0).then(|| list.get(offset..).unwrap_or_default())
+}
 
-            let mut offset = 0;
-            if let Some(first) = tty_term_override_next(s, &mut offset)
-                && fnmatch_bytes(&first, &(*term).name, 0)
-            {
-                tty_term_apply(
-                    &mut *term,
-                    s.get(offset..).unwrap_or_default(),
-                    false,
-                    term_flags::empty(),
-                );
-            }
-            a = options_array_next(a);
+/// Update the capabilities of the terminal from the values of the option terminal-overrides (the
+/// strings of its array), then set the flags and tables that depend on them.
+pub fn tty_term_apply_overrides(term: &mut tty_term, overrides: &[Vec<u8>]) {
+    for list in overrides {
+        // C reads each string as a C string.
+        if let Some(capabilities) = tty_term_override_for(until_nul(list), &term.name) {
+            tty_term_apply(term, capabilities, false, term_flags::empty());
         }
-
-        tty_term_update(&mut *term);
     }
+
+    tty_term_update(term);
 }
 
 /// Set the flags that depend on the capabilities, make the ACS table and check the capability Ms.
@@ -596,155 +592,146 @@ fn tty_term_colorterm_feature(value: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub unsafe fn tty_term_create(
-    tty: *mut tty,
-    name: *mut u8,
-    caps: *mut *mut u8,
-    ncaps: u32,
-    cause: *mut *mut u8,
-) -> *mut tty_term {
-    unsafe {
-        let c = (*tty).client;
-        log_debug!("adding term {}", _s(name));
-        let term = insert_term(Box::new(tty_term::blank())).as_ptr();
-        (*term).tty = tty;
-        (*term).name = cstr_bytes(name).unwrap_or_default().to_vec();
-        'error: {
-            // Fill in codes.
-            for i in 0..ncaps as usize {
-                let namelen = strcspn(*caps.add(i), c!("="));
-                if namelen == 0 {
-                    continue;
-                }
-                let value = (*caps.add(i)).add(namelen + 1);
-
-                for (j, ent) in TTY_TERM_CODES.iter().enumerate() {
-                    if ent.name.to_bytes()
-                        != &cstr_bytes(*caps.add(i)).unwrap_or_default()[..namelen]
-                    {
-                        continue;
-                    }
-
-                    let code = &mut (&mut (*term).codes)[j];
-                    *code = TtyCode::None;
-                    match ent.type_ {
-                        tty_code_type::None => (),
-                        tty_code_type::String => {
-                            *code = TtyCode::String(tty_term_strip(
-                                cstr_bytes(value).unwrap_or_default(),
-                            ));
-                        }
-                        tty_code_type::Number => match strtonum(value, 0, i32::MAX) {
-                            Ok(n) => *code = TtyCode::Number(n),
-                            Err(errstr) => {
-                                log_debug!(
-                                    "{}: {}",
-                                    ent.name.to_string_lossy(),
-                                    errstr.to_string_lossy()
-                                );
-                            }
-                        },
-                        tty_code_type::Flag => *code = TtyCode::Flag(*value == b'1'),
-                    }
-                }
-            }
-
-            // Apply terminal features.
-            let o = options_get_only(GLOBAL_OPTIONS, "terminal-features");
-            let mut a = options_array_first(o);
-            while !a.is_null() {
-                let ov = options_array_item_value(a);
-                let s = cstr_bytes((*ov).string_ptr()).unwrap_or_default();
-
-                let mut offset = 0;
-                if let Some(first) = tty_term_override_next(s, &mut offset)
-                    && fnmatch_bytes(&first, &(*term).name, 0)
-                {
-                    tty_parse_client_features(c, s.get(offset..).unwrap_or_default(), b":");
-                }
-                a = options_array_next(a);
-            }
-
-            // Check for COLORTERM.
-            let envent = environ_find((*c).environ, c!("COLORTERM"));
-            if !envent.is_null()
-                && let Some(value) = (*envent).value()
-            {
-                log_debug!("{} COLORTERM={}", _s((*c).name), _b(value));
-                if let Some(feature) = tty_term_colorterm_feature(value) {
-                    tty_parse_client_features(c, feature.as_bytes(), b",");
-                }
-            }
-
-            // Apply overrides so any capabilities used for features are changed.
-            tty_term_apply_overrides(term);
-
-            // These are always required.
-            if !(&*term).has(tty_code_code::TTYC_CLEAR) {
-                *cause = format_nul!("terminal does not support clear");
-                break 'error;
-            }
-            if !(&*term).has(tty_code_code::TTYC_CUP) {
-                *cause = format_nul!("terminal does not support cup");
-                break 'error;
-            }
-
-            // If TERM has XT or clear starts with CSI then it is safe to assume
-            // the terminal is derived from the VT100. This controls whether device
-            // attributes requests are sent to get more information.
-            //
-            // This is a bit of a hack but there aren't that many alternatives.
-            // Worst case tmux will just fall back to using whatever terminfo(5)
-            // says without trying to correct anything that is missing.
-            //
-            // Also add few features that VT100-like terminals should either
-            // support or safely ignore.
-            let vt100like = (&*term).flag(tty_code_code::TTYC_XT) != 0
-                || (&*term)
-                    .string(tty_code_code::TTYC_CLEAR)
-                    .starts_with(b"\x1b[");
-            if vt100like {
-                (*term).flags |= term_flags::TERM_VT100LIKE;
-                tty_parse_client_features(c, b"bpaste,focus,title", b",");
-            }
-
-            // Add RGB feature if terminal has RGB colours.
-            if ((&*term).flag(tty_code_code::TTYC_TC) != 0 || (&*term).has(tty_code_code::TTYC_RGB))
-                && (!(&*term).has(tty_code_code::TTYC_SETRGBF)
-                    || !(&*term).has(tty_code_code::TTYC_SETRGBB))
-            {
-                tty_parse_client_features(c, b"RGB", b",");
-            }
-
-            // Apply the features and overrides again.
-            if tty_apply_features(term) {
-                tty_term_apply_overrides(term);
-            }
-
-            // Log the capabilities.
-            for i in 0..tty_term_ncodes() {
-                log_debug!(
-                    "{}{}",
-                    _s(name),
-                    _b(&(&*term).describe(tty_code_code::try_from(i).unwrap()))
-                );
-            }
-
-            return term;
-        }
-
-        // error:
-        tty_term_free(term);
-        null_mut()
-    }
+/// What `tty_term_create` asks of the client that the terminal is for (the client and its
+/// options and environment are not rewritten, so tty_.rs has an adapter for them).
+pub trait TermClient {
+    /// The name of the client, for the log.
+    fn name(&self) -> Vec<u8>;
+    /// The strings of the array of a global option.
+    fn option_strings(&self, option: &str) -> Vec<Vec<u8>>;
+    /// Add the features of the list (separated by `sep`) to the client.
+    fn parse_features(&mut self, features: &[u8], sep: &[u8]);
+    /// The value of COLORTERM in the environment of the client.
+    fn colorterm(&self) -> Option<Vec<u8>>;
+    /// Apply the features of the client to the terminal. True if the terminal gets a new one.
+    fn apply_features(&mut self, term: &mut tty_term) -> bool;
 }
 
-pub unsafe fn tty_term_free(term: *mut tty_term) {
-    unsafe {
-        log_debug!("removing term {}", _b(&(*term).name));
+/// Why `tty_term_create` does not give a terminal: the text of the error.
+const NO_CLEAR: &[u8] = b"terminal does not support clear";
+const NO_CUP: &[u8] = b"terminal does not support cup";
 
-        drop(remove_term((*term).id));
+/// Make the terminal `name` for a client from the list of "code=value" strings that the client
+/// sent. The terminal has no ID and no `tty` yet: the caller puts it in the table. A string without
+/// a '=' gives an empty value (C reads the bytes after the string there).
+pub fn tty_term_create(
+    client: &mut dyn TermClient,
+    name: &[u8],
+    caps: &[Vec<u8>],
+) -> Result<Box<tty_term>, Vec<u8>> {
+    log_debug!("adding term {}", _b(name));
+    let mut term = Box::new(tty_term::blank());
+    term.name = until_nul(name).to_vec();
+
+    // Fill in codes.
+    for cap in caps {
+        let cap = until_nul(cap);
+        let namelen = cap.iter().position(|&b| b == b'=').unwrap_or(cap.len());
+        if namelen == 0 {
+            continue;
+        }
+        let value = cap.get(namelen + 1..).unwrap_or_default();
+
+        for (ent, code) in TTY_TERM_CODES.iter().zip(term.codes.iter_mut()) {
+            if ent.name.to_bytes() != &cap[..namelen] {
+                continue;
+            }
+
+            *code = TtyCode::None;
+            match ent.type_ {
+                tty_code_type::None => (),
+                tty_code_type::String => *code = TtyCode::String(tty_term_strip(value)),
+                tty_code_type::Number => {
+                    let parsed = match std::str::from_utf8(value) {
+                        Ok(text) => strtonum_(text, 0, i32::MAX),
+                        Err(_) => Err(c"invalid"),
+                    };
+                    match parsed {
+                        Ok(n) => *code = TtyCode::Number(n),
+                        Err(errstr) => {
+                            log_debug!(
+                                "{}: {}",
+                                ent.name.to_string_lossy(),
+                                errstr.to_string_lossy()
+                            );
+                        }
+                    }
+                }
+                tty_code_type::Flag => *code = TtyCode::Flag(value.first() == Some(&b'1')),
+            }
+        }
     }
+
+    // Apply terminal features.
+    for list in client.option_strings("terminal-features") {
+        if let Some(features) = tty_term_override_for(until_nul(&list), &term.name) {
+            client.parse_features(features, b":");
+        }
+    }
+
+    // Check for COLORTERM.
+    if let Some(value) = client.colorterm() {
+        log_debug!("{} COLORTERM={}", _b(&client.name()), _b(&value));
+        if let Some(feature) = tty_term_colorterm_feature(&value) {
+            client.parse_features(feature.as_bytes(), b",");
+        }
+    }
+
+    // Apply overrides so any capabilities used for features are changed.
+    tty_term_apply_overrides(&mut term, &client.option_strings("terminal-overrides"));
+
+    // These are always required.
+    if !term.has(tty_code_code::TTYC_CLEAR) {
+        tty_term_drop(term);
+        return Err(NO_CLEAR.to_vec());
+    }
+    if !term.has(tty_code_code::TTYC_CUP) {
+        tty_term_drop(term);
+        return Err(NO_CUP.to_vec());
+    }
+
+    // If TERM has XT or clear starts with CSI then it is safe to assume
+    // the terminal is derived from the VT100. This controls whether device
+    // attributes requests are sent to get more information.
+    //
+    // This is a bit of a hack but there aren't that many alternatives.
+    // Worst case tmux will just fall back to using whatever terminfo(5)
+    // says without trying to correct anything that is missing.
+    //
+    // Also add few features that VT100-like terminals should either
+    // support or safely ignore.
+    if term.flag(tty_code_code::TTYC_XT) != 0
+        || term.string(tty_code_code::TTYC_CLEAR).starts_with(b"\x1b[")
+    {
+        term.flags |= term_flags::TERM_VT100LIKE;
+        client.parse_features(b"bpaste,focus,title", b",");
+    }
+
+    // Add RGB feature if terminal has RGB colours.
+    if (term.flag(tty_code_code::TTYC_TC) != 0 || term.has(tty_code_code::TTYC_RGB))
+        && (!term.has(tty_code_code::TTYC_SETRGBF) || !term.has(tty_code_code::TTYC_SETRGBB))
+    {
+        client.parse_features(b"RGB", b",");
+    }
+
+    // Apply the features and overrides again.
+    if client.apply_features(&mut term) {
+        tty_term_apply_overrides(&mut term, &client.option_strings("terminal-overrides"));
+    }
+
+    // Log the capabilities.
+    for i in 0..tty_term_ncodes() {
+        if let Ok(code) = tty_code_code::try_from(i) {
+            log_debug!("{}{}", _b(name), _b(&term.describe(code)));
+        }
+    }
+
+    Ok(term)
+}
+
+/// Drop a terminal that is out of the table.
+pub fn tty_term_drop(term: Box<tty_term>) {
+    log_debug!("removing term {}", _b(&term.name));
 }
 
 /// Why a terminal cannot be used: the error values of `setupterm` of ncurses, which tmux 3.8
@@ -1004,10 +991,8 @@ mod tests {
     use super::tty_term_colorterm_feature as feature;
     use super::tty_term_uses_two_params as two;
     use super::{SetupError, TtyCode, locate_error, setupterm_cause, tty_term_strip};
-    use crate::{
-        tty_code_code, tty_term, tty_term_flag, tty_term_has, tty_term_has_name, tty_term_number,
-        tty_term_string,
-    };
+    use super::{TermClient, tty_term_create};
+    use crate::{term_flags, tty_code_code, tty_term};
     use std::path::PathBuf;
 
     #[test]
@@ -1081,22 +1066,19 @@ mod tests {
         blank.codes[clear as usize] = TtyCode::String(b"\x1b[H".to_vec());
         blank.codes[colors as usize] = TtyCode::Number(256);
         blank.codes[am as usize] = TtyCode::Flag(false);
-        let term = &raw mut blank;
-        // SAFETY: `term` points to the local terminal, which lives to the end of the test.
-        unsafe {
-            assert!(tty_term_has(term, clear));
-            assert!(tty_term_has(term, am));
-            assert!(!tty_term_has(term, tty_code_code::TTYC_CUP));
-            assert_eq!(tty_term_string(term, clear), b"\x1b[H");
-            assert!(tty_term_string(term, tty_code_code::TTYC_CUP).is_empty());
-            assert_eq!(tty_term_number(term, colors), 256);
-            assert_eq!(tty_term_number(term, tty_code_code::TTYC_U8), 0);
-            assert_eq!(tty_term_flag(term, am), 0);
-            assert_eq!(tty_term_flag(term, tty_code_code::TTYC_XT), 0);
-            assert!(tty_term_has_name(term, "clear"));
-            assert!(!tty_term_has_name(term, "cup"));
-            assert!(!tty_term_has_name(term, "nosuchcode"));
-        }
+        let term = &blank;
+        assert!(term.has(clear));
+        assert!(term.has(am));
+        assert!(!term.has(tty_code_code::TTYC_CUP));
+        assert_eq!(term.string(clear), b"\x1b[H");
+        assert!(term.string(tty_code_code::TTYC_CUP).is_empty());
+        assert_eq!(term.number(colors), 256);
+        assert_eq!(term.number(tty_code_code::TTYC_U8), 0);
+        assert_eq!(term.flag(am), 0);
+        assert_eq!(term.flag(tty_code_code::TTYC_XT), 0);
+        assert!(term.has_name("clear"));
+        assert!(!term.has_name("cup"));
+        assert!(!term.has_name("nosuchcode"));
     }
 
     #[test]
@@ -1210,15 +1192,143 @@ mod tests {
         assert_eq!(term.codes[clear], TtyCode::String(b"z".to_vec()));
     }
 
+    /// A client that records what a terminal asks of it.
+    #[derive(Default)]
+    struct FakeClient {
+        terminal_features: Vec<Vec<u8>>,
+        terminal_overrides: Vec<Vec<u8>>,
+        colorterm: Option<Vec<u8>>,
+        /// The features that the terminal asked for: the text and the separator.
+        parsed: Vec<(Vec<u8>, Vec<u8>)>,
+    }
+
+    impl TermClient for FakeClient {
+        fn name(&self) -> Vec<u8> {
+            b"client".to_vec()
+        }
+
+        fn option_strings(&self, option: &str) -> Vec<Vec<u8>> {
+            match option {
+                "terminal-features" => self.terminal_features.clone(),
+                _ => self.terminal_overrides.clone(),
+            }
+        }
+
+        fn parse_features(&mut self, features: &[u8], sep: &[u8]) {
+            self.parsed.push((features.to_vec(), sep.to_vec()));
+        }
+
+        fn colorterm(&self) -> Option<Vec<u8>> {
+            self.colorterm.clone()
+        }
+
+        fn apply_features(&mut self, _term: &mut tty_term) -> bool {
+            false
+        }
+    }
+
+    fn caps(list: &[&[u8]]) -> Vec<Vec<u8>> {
+        list.iter().map(|cap| cap.to_vec()).collect()
+    }
+
+    #[test]
+    fn a_terminal_is_made_from_the_capabilities_of_the_client() {
+        let mut client = FakeClient::default();
+        let list = caps(&[
+            b"clear=\x1b[H\x1b[2J$<50>",
+            b"cup=\x1b[%i%p1%d;%p2%dH",
+            b"colors=256",
+            b"colors=x",
+            b"am=1",
+            b"xenl=1",
+            b"nosuchcode=1",
+            b"=empty",
+        ]);
+        let term = tty_term_create(&mut client, b"xterm", &list).unwrap();
+        assert_eq!(term.name, b"xterm");
+        let (clear, cup, colors, am) = (
+            tty_code_code::TTYC_CLEAR,
+            tty_code_code::TTYC_CUP,
+            tty_code_code::TTYC_COLORS,
+            tty_code_code::TTYC_AM,
+        );
+        assert_eq!(term.string(clear), b"\x1b[H\x1b[2J");
+        assert_eq!(term.string_ii(cup, 0, 1), b"\x1b[1;2H");
+        // A bad number leaves the capability missing, also after a good one (as C does).
+        assert!(!term.has(colors));
+        assert_eq!(term.flag(am), 1);
+        // The clear string starts with CSI: the terminal is like a VT100.
+        assert!(term.flags.contains(term_flags::TERM_VT100LIKE));
+        assert_eq!(
+            client.parsed,
+            [(b"bpaste,focus,title".to_vec(), b",".to_vec())]
+        );
+        // The ACS table is the default one, because the terminal has no acsc.
+        assert_eq!(term.acs[b'q' as usize][0], b'-');
+    }
+
+    #[test]
+    fn a_capability_without_an_equal_sign_has_an_empty_value() {
+        let mut client = FakeClient::default();
+        let list = caps(&[b"clear=\x1b[H", b"cup=x", b"am", b"colors", b"bel", b"Tc"]);
+        let term = tty_term_create(&mut client, b"vt", &list).unwrap();
+        assert_eq!(term.flag(tty_code_code::TTYC_AM), 0);
+        assert!(term.has(tty_code_code::TTYC_AM));
+        assert!(!term.has(tty_code_code::TTYC_COLORS));
+        assert!(term.has(tty_code_code::TTYC_BEL));
+        assert!(term.string(tty_code_code::TTYC_BEL).is_empty());
+        assert_eq!(term.flag(tty_code_code::TTYC_TC), 0);
+    }
+
+    #[test]
+    fn a_terminal_needs_clear_and_cup() {
+        let mut client = FakeClient::default();
+        let error = |list: &[&[u8]], client: &mut FakeClient| {
+            tty_term_create(client, b"vt", &caps(list)).err()
+        };
+        assert_eq!(
+            error(&[b"cup=x"], &mut client).as_deref(),
+            Some(&b"terminal does not support clear"[..])
+        );
+        assert_eq!(
+            error(&[b"clear=x"], &mut client).as_deref(),
+            Some(&b"terminal does not support cup"[..])
+        );
+        assert!(error(&[b"clear=x", b"cup=y"], &mut client).is_none());
+    }
+
+    #[test]
+    fn the_options_of_the_client_change_the_terminal() {
+        let mut client = FakeClient {
+            terminal_features: vec![b"xterm*:RGB:title".to_vec(), b"other*:mouse".to_vec()],
+            terminal_overrides: vec![b"xterm*:cup=a:am@".to_vec(), b"other*:cup=b".to_vec()],
+            colorterm: Some(b"truecolor".to_vec()),
+            ..FakeClient::default()
+        };
+        let list = caps(&[b"clear=x", b"cup=y", b"am=1"]);
+        let term = tty_term_create(&mut client, b"xterm-256color", &list).unwrap();
+        assert_eq!(term.string(tty_code_code::TTYC_CUP), b"a");
+        assert!(!term.has(tty_code_code::TTYC_AM));
+        // The terminal has no am: it is marked.
+        assert!(term.flags.contains(term_flags::TERM_NOAM));
+        assert_eq!(
+            client.parsed,
+            [
+                (b"RGB:title".to_vec(), b":".to_vec()),
+                (b"RGB".to_vec(), b",".to_vec()),
+            ]
+        );
+    }
+
     #[test]
     fn terms_are_listed_newest_first() {
-        use crate::{all_terms_newest_first, insert_term, remove_term};
+        use crate::{TermId, all_terms_newest_first, insert_term, remove_term};
         let a = insert_term(Box::new(tty_term::blank()));
         let b = insert_term(Box::new(tty_term::blank()));
         let c = insert_term(Box::new(tty_term::blank()));
         assert_eq!(all_terms_newest_first(), [c, b, a]);
-        // SAFETY: `b` is in the table, so its pointer is valid.
-        let id = unsafe { b.as_ref().id };
+        // The IDs come from a counter of this thread: a, b and c have 0, 1 and 2.
+        let id = TermId(1);
         assert!(remove_term(id).is_some());
         assert_eq!(all_terms_newest_first(), [c, a]);
         // A term that comes later is newer than all of them, also after a remove.

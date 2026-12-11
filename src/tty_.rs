@@ -266,7 +266,7 @@ pub unsafe fn tty_open(tty: *mut tty, cause: *mut *mut u8) -> i32 {
     unsafe {
         let c = (*tty).client;
 
-        (*tty).term = tty_term_create(tty, (*c).term_name, (*c).term_caps, (*c).term_ncaps, cause);
+        (*tty).term = tty_term_for_tty(tty, cause);
         if (*tty).term.is_null() {
             tty_close(tty);
             return -1;
@@ -635,8 +635,8 @@ pub unsafe fn tty_update_features(tty: *mut tty) {
     unsafe {
         let c = (*tty).client;
 
-        if tty_apply_features((*tty).term) {
-            tty_term_apply_overrides((*tty).term);
+        if tty_apply_features(c, &mut *(*tty).term) {
+            tty_term_apply_overrides(&mut *(*tty).term, &tty_option_strings("terminal-overrides"));
         }
 
         if tty_use_margin(tty) {
@@ -3742,6 +3742,108 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
             (*tty).flags |= tty_flags::TTY_OSC52QUERY;
             evtimer_add(&raw mut (*tty).clipboard_timer, &tv);
         }
+    }
+}
+
+/// The strings of the array of a global option (adapter for the options, which are not rewritten).
+///
+/// # Safety
+/// The global options are valid.
+pub unsafe fn tty_option_strings(option: &str) -> Vec<Vec<u8>> {
+    let mut strings = Vec::new();
+    // SAFETY: as the caller says. The option entry, its items and their strings are valid until
+    // the next change of the option, and each string is copied at once.
+    unsafe {
+        let o = options_get_only(GLOBAL_OPTIONS, option);
+        let mut a = options_array_first(o);
+        while !a.is_null() {
+            let ov = options_array_item_value(a);
+            strings.push(cstr_bytes((*ov).string_ptr()).unwrap_or_default().to_vec());
+            a = options_array_next(a);
+        }
+    }
+    strings
+}
+
+/// The client that a terminal is made for (adapter for `tty_term_create`: the client, its
+/// environment and its features are not rewritten).
+struct TermHost(*mut client);
+
+impl TermClient for TermHost {
+    fn name(&self) -> Vec<u8> {
+        // SAFETY: the client of a tty that opens is valid, and its name is a C string.
+        unsafe { cstr_bytes((*self.0).name) }
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    fn option_strings(&self, option: &str) -> Vec<Vec<u8>> {
+        // SAFETY: the global options are valid.
+        unsafe { tty_option_strings(option) }
+    }
+
+    fn parse_features(&mut self, features: &[u8], sep: &[u8]) {
+        // SAFETY: the client of a tty that opens is valid.
+        unsafe { tty_parse_client_features(self.0, features, sep) }
+    }
+
+    fn colorterm(&self) -> Option<Vec<u8>> {
+        // SAFETY: the client of a tty that opens is valid, and so is its environment.
+        unsafe {
+            let envent = environ_find((*self.0).environ, c!("COLORTERM"));
+            if envent.is_null() {
+                return None;
+            }
+            (*envent).value().map(<[u8]>::to_vec)
+        }
+    }
+
+    fn apply_features(&mut self, term: &mut tty_term) -> bool {
+        // SAFETY: the client of a tty that opens is valid.
+        unsafe { tty_apply_features(self.0, term) }
+    }
+}
+
+/// Make the terminal of a tty from the name and the capabilities that its client sent, and put it
+/// in the table. It gives null and the text of the error in `cause` (the caller frees it) if the
+/// terminal cannot be used.
+///
+/// # Safety
+/// `tty` is the tty of a client, and `cause` can be written.
+pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> *mut tty_term {
+    // SAFETY: as the caller says. The capabilities are C strings that the client owns.
+    unsafe {
+        let c = (*tty).client;
+        let caps: Vec<Vec<u8>> = (0..(*c).term_ncaps as usize)
+            .map(|i| {
+                cstr_bytes(*(*c).term_caps.add(i))
+                    .unwrap_or_default()
+                    .to_vec()
+            })
+            .collect();
+        let name = cstr_bytes((*c).term_name).unwrap_or_default();
+        match tty_term_create(&mut TermHost(c), name, &caps) {
+            Ok(mut term) => {
+                term.tty = tty;
+                insert_term(term).as_ptr()
+            }
+            Err(text) => {
+                *cause = xstrdup_bytes(&text).as_ptr();
+                null_mut()
+            }
+        }
+    }
+}
+
+/// Take the terminal out of the table and drop it.
+///
+/// # Safety
+/// `term` points to a terminal of the table.
+pub unsafe fn tty_term_free(term: *mut tty_term) {
+    // SAFETY: as the caller says.
+    let id = unsafe { (*term).id };
+    if let Some(term) = remove_term(id) {
+        tty_term_drop(term);
     }
 }
 
