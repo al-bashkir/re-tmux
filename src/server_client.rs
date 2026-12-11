@@ -354,7 +354,7 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
                 }
             }
             if !found.is_null() {
-                server_client_update_latest(found);
+                server_client_update_latest(client_id_of(found));
             }
         }
     }
@@ -1407,135 +1407,200 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
 }
 
 /// Is this a bracket paste key?
-pub unsafe fn server_client_is_bracket_paste(c: *mut client, key: key_code) -> bool {
-    unsafe {
-        if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
-            (*c).flags |= client_flag::BRACKETPASTING;
-            (*c).paste_time = current_time();
-            log_debug!("{}: bracket paste on", _s((*c).name));
-            return false;
-        }
-
-        if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
-            (*c).flags &= !client_flag::BRACKETPASTING;
-            log_debug!("{}: bracket paste off", _s((*c).name));
-            return false;
-        }
-
-        (*c).flags.intersects(client_flag::BRACKETPASTING)
+fn server_client_is_bracket_paste(c: ClientId, key: key_code) -> bool {
+    if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                c.flags |= client_flag::BRACKETPASTING;
+                c.paste_time = current_time();
+            })
+        });
+        log_debug!("{}: bracket paste on", _b(&client_name_bytes(c)));
+        return false;
     }
+
+    if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
+        with_state(|st| {
+            st.clients
+                .with_mut_any(c, |c| c.flags &= !client_flag::BRACKETPASTING)
+        });
+        log_debug!("{}: bracket paste off", _b(&client_name_bytes(c)));
+        return false;
+    }
+
+    client_fields::with_client(c, |c| c.flags.intersects(client_flag::BRACKETPASTING))
+        .unwrap_or(false)
+}
+
+/// Is the gap between two events (the activity time and the one before it) shorter than `t`
+/// milliseconds? C takes the seconds and the microseconds of the difference.
+fn server_client_is_fast(activity: timeval, last: timeval, t: i32) -> bool {
+    let mut sec = activity.tv_sec - last.tv_sec;
+    let mut usec = activity.tv_usec - last.tv_usec;
+    if usec < 0 {
+        sec -= 1;
+        usec += 1000000;
+    }
+    sec == 0 && usec < t as libc::suseconds_t * 1000
 }
 
 /// Is this fast enough to probably be a paste?
-pub unsafe fn server_client_is_assume_paste(c: *mut client) -> bool {
-    unsafe {
-        let s = (*c).session;
-        let mut tv: timeval = zeroed();
+fn server_client_is_assume_paste(c: ClientId) -> bool {
+    let Some((flags, session, activity, last, term)) = client_fields::with_client(c, |c| {
+        (
+            c.flags,
+            client_session_id(c),
+            c.activity_time,
+            c.last_activity_time,
+            c.tty.term,
+        )
+    }) else {
+        return false;
+    };
 
-        if (*c).flags.intersects(client_flag::BRACKETPASTING) {
-            return false;
-        }
-        let t: i32 = options_get_number_((*s).options_ptr(), "assume-paste-time") as i32;
-        if t == 0 {
-            return false;
-        }
-        if tty_term_has((*c).tty.term, tty_code_code::TTYC_ENBP) {
-            return false;
-        }
-
-        timersub(
-            &raw const (*c).activity_time,
-            &raw const (*c).last_activity_time,
-            &raw mut tv,
-        );
-        if tv.tv_sec == 0 && tv.tv_usec < t as libc::suseconds_t * 1000 {
-            if (*c).flags.intersects(client_flag::ASSUMEPASTING) {
-                return true;
-            }
-            (*c).flags |= client_flag::ASSUMEPASTING;
-            (*c).paste_time = current_time();
-            log_debug!("{}: assume paste on", _s((*c).name));
-            return false;
-        }
-        if (*c).flags.intersects(client_flag::ASSUMEPASTING) {
-            (*c).flags &= !client_flag::ASSUMEPASTING;
-            log_debug!("{}: assume paste off", _s((*c).name));
-        }
-
-        false
+    if flags.intersects(client_flag::BRACKETPASTING) {
+        return false;
     }
+    let t = session
+        .and_then(|s| {
+            options_read(&[OptionsOwner::Session(s)], |sets| {
+                sets.first().map(|oo| oo.number("assume-paste-time") as i32)
+            })
+            .flatten()
+        })
+        .unwrap_or(0);
+    if t == 0 {
+        return false;
+    }
+    // SAFETY: the terminal of a client is null or valid while the client is in the table.
+    if unsafe { tty_term_has(term, tty_code_code::TTYC_ENBP) } {
+        return false;
+    }
+
+    if server_client_is_fast(activity, last, t) {
+        if flags.intersects(client_flag::ASSUMEPASTING) {
+            return true;
+        }
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                c.flags |= client_flag::ASSUMEPASTING;
+                c.paste_time = current_time();
+            })
+        });
+        log_debug!("{}: assume paste on", _b(&client_name_bytes(c)));
+        return false;
+    }
+    if flags.intersects(client_flag::ASSUMEPASTING) {
+        with_state(|st| {
+            st.clients
+                .with_mut_any(c, |c| c.flags &= !client_flag::ASSUMEPASTING)
+        });
+        log_debug!("{}: assume paste off", _b(&client_name_bytes(c)));
+    }
+
+    false
 }
 
 /// Get repeat time.
-unsafe fn server_client_repeat_time(c: *mut client, bd: *mut key_binding) -> u32 {
-    unsafe {
-        let s = (*c).session;
-
-        if (*bd).flags & KEY_BINDING_REPEAT == 0 {
-            return 0;
-        }
-        let mut repeat = options_get_number_((*s).options_ptr(), "repeat-time") as u32;
-        if repeat == 0 {
-            return 0;
-        }
-        if !(*c).flags.intersects(client_flag::REPEAT) || (*bd).key != (*c).last_key {
-            let initial = options_get_number_((*s).options_ptr(), "initial-repeat-time") as u32;
-            if initial != 0 {
-                repeat = initial;
-            }
-        }
-        repeat
+fn server_client_repeat_time(c: ClientId, bd: &key_binding) -> u32 {
+    if bd.flags & KEY_BINDING_REPEAT == 0 {
+        return 0;
     }
+    let Some((session, repeating, last_key)) = client_fields::with_client(c, |c| {
+        (
+            client_session_id(c),
+            c.flags.intersects(client_flag::REPEAT),
+            c.last_key,
+        )
+    }) else {
+        return 0;
+    };
+    let Some((mut repeat, initial)) = session.and_then(|s| {
+        options_read(&[OptionsOwner::Session(s)], |sets| {
+            sets.first().map(|oo| {
+                (
+                    oo.number("repeat-time") as u32,
+                    oo.number("initial-repeat-time") as u32,
+                )
+            })
+        })
+        .flatten()
+    }) else {
+        return 0;
+    };
+
+    if repeat == 0 {
+        return 0;
+    }
+    if (!repeating || bd.key != last_key) && initial != 0 {
+        repeat = initial;
+    }
+    repeat
 }
 
 /// Has the latest client changed?
-pub unsafe fn server_client_update_latest(c: *mut client) {
-    unsafe {
-        if (*c).session.is_null() {
-            return;
-        }
-        let w = (*(*(*c).session).curw).window;
+fn server_client_update_latest(c: ClientId) {
+    let Some(w) = client_fields::client_window(c) else {
+        return;
+    };
 
-        if (*w).latest == c.cast() {
-            return;
-        }
-        (*w).latest = c.cast();
-
-        if window_size_option::try_from(
-            options_get_number_((*w).options_ptr(), "window-size") as i32
-        ) == Ok(window_size_option::WINDOW_SIZE_LATEST)
-        {
-            recalculate_size(window_id_of(w), false);
-        }
-
-        events_fire_client("client-active", client_id_of(c));
+    let ptr = client_ptr_any(c).cast::<c_void>();
+    let changed = with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            let changed = w.latest != ptr;
+            w.latest = ptr;
+            changed
+        })
+    });
+    if changed != Some(true) {
+        return;
     }
+
+    let size = options_read(&[OptionsOwner::Window(w)], |sets| {
+        sets.first().map(|oo| oo.number("window-size") as i32)
+    })
+    .flatten();
+    if size.map(window_size_option::try_from) == Some(Ok(window_size_option::WINDOW_SIZE_LATEST)) {
+        recalculate_size(w, false);
+    }
+
+    events_fire_client("client-active", c);
 }
 
 /// Handle data key input from client. This owns and can modify the key event it is given and is responsible for freeing it.
 /// Handle a key press which closes a dead pane.
-unsafe fn server_client_handle_dead_key(wp: *mut window_pane, key: key_code) -> bool {
-    unsafe {
-        if wp.is_null()
-            || !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
-            || KEYC_IS_MOUSE(key)
-            || KEYC_IS_PASTE(key)
-        {
-            return false;
-        }
-        let remain_on_exit = options_get_number_((*wp).options_ptr(), "remain-on-exit");
-        if remain_on_exit != 3 && remain_on_exit != 4 {
-            return false;
-        }
-        options_set_number((*wp).options_ptr(), "remain-on-exit", 0);
-        server_destroy_pane(wp, 0);
-        true
+fn server_client_handle_dead_key(wp: Option<PaneId>, key: key_code) -> bool {
+    let Some(wp) = wp else {
+        return false;
+    };
+    let exited = with_state(|st| {
+        st.panes
+            .with(wp, |p| p.flags.intersects(window_pane_flags::PANE_EXITED))
+    });
+    if exited != Some(true) || KEYC_IS_MOUSE(key) || KEYC_IS_PASTE(key) {
+        return false;
     }
+    let remain_on_exit = options_read(&[OptionsOwner::Pane(wp)], |sets| {
+        sets.first().map(|oo| oo.number("remain-on-exit"))
+    })
+    .flatten();
+    if remain_on_exit != Some(3) && remain_on_exit != Some(4) {
+        return false;
+    }
+    options_write(OptionsOwner::Pane(wp), |oo| {
+        oo.set_number("remain-on-exit", 0)
+    });
+    server_destroy_pane_id(wp, false);
+    true
 }
 
-pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
+/// The callback of the queue item of a key: it handles the key and frees the event.
+///
+/// # Safety
+/// `event` is a valid key event that this function frees, and `item` is the item of the callback.
+unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event) -> cmd_retval {
     unsafe {
-        let event = data as *mut key_event;
+        let item = cmdq_item_ptr(item_id);
         // The client of a key from send-keys -K is not the client of the queue.
         let ec = (*event).client;
         let c = if ec.is_null() {
@@ -1615,7 +1680,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                     }
 
                     // Forward if bracket pasting.
-                    if server_client_is_bracket_paste(c, key) {
+                    if server_client_is_bracket_paste(client_id_of(c), key) {
                         break 'paste_key;
                     }
 
@@ -1624,7 +1689,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                         && key != keyc::KEYC_FOCUS_IN as u64
                         && key != keyc::KEYC_FOCUS_OUT as u64
                         && (!key & KEYC_SENT) != 0
-                        && server_client_is_assume_paste(c)
+                        && server_client_is_assume_paste(client_id_of(c))
                     {
                         break 'paste_key;
                     }
@@ -1749,7 +1814,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
 
                                 // If this is a repeating key, start the timer. Otherwise reset
                                 // the client back to the root table.
-                                repeat = server_client_repeat_time(c, bd);
+                                repeat = server_client_repeat_time(client_id_of(c), &*bd);
                                 if repeat != 0 {
                                     (*c).flags |= client_flag::REPEAT;
                                     (*c).last_key = (*bd).key;
@@ -1829,7 +1894,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
                 } // forward_key:
                 // Not for a read-only client (C closes the pane before the check).
                 if !(*c).flags.intersects(client_flag::READONLY)
-                    && server_client_handle_dead_key(wp, key)
+                    && server_client_handle_dead_key((!wp.is_null()).then(|| pane_id_of(wp)), key)
                 {
                     break 'out;
                 }
@@ -1850,7 +1915,7 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
             key = KEYC_NONE;
         } // 'out:
         if !s.is_null() && key != keyc::KEYC_FOCUS_OUT as u64 {
-            server_client_update_latest(c);
+            server_client_update_latest(client_id_of(c));
         }
         if !ec.is_null() {
             server_client_unref(ec);
@@ -1915,146 +1980,223 @@ unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bo
     }
 }
 
-/// Handle a key event. With `after`, the key is run after that queue item (and the new item is
-/// given back in `next`) instead of at the end of the queue of the client.
-unsafe fn server_client_handle_key0(
+/// The keys that a dead pane, a modal pane or a pane that captures all keys get at once, not
+/// through the queue. It gives true if the pane took the key.
+///
+/// # Safety
+/// `c` is the pointer of a client in the table, which has the session `s`.
+unsafe fn server_client_handle_capture_key(
     c: *mut client,
-    event: *mut key_event,
-    after: *mut cmdq_item,
-    next: *mut *mut cmdq_item,
-) -> i32 {
+    s: SessionId,
+    event: &mut key_event,
+) -> bool {
+    // SAFETY: the pointers are the ones of the objects in the tables, and no scope is open.
     unsafe {
-        let s = (*c).session;
-
-        // Check the client is good to accept input.
-        if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-            return 0;
+        let s = session_ptr(s);
+        let capture = (*(*(*s).curw).window).active;
+        if server_client_handle_dead_key(
+            (!capture.is_null()).then(|| pane_id_of(capture)),
+            event.key,
+        ) {
+            return true;
+        }
+        if !capture.is_null()
+            && capture == (*(*capture).window).modal
+            && (*capture)
+                .flags
+                .intersects(window_pane_flags::PANE_CLOSEONCANCEL)
+            && (event.key == '\u{1b}' as key_code || event.key == ('c' as key_code | KEYC_CTRL))
+        {
+            server_kill_pane(capture);
+            return true;
+        }
+        if !capture.is_null()
+            && (*capture)
+                .flags
+                .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
+            && window_pane_mode_first(capture).is_null()
+            && !KEYC_IS_MOUSE(event.key)
+            && !(*capture).flags.intersects(window_pane_flags::PANE_EXITED)
+        {
+            window_pane_key(capture, c, s, (*s).curw, event.key, &raw mut event.m);
+            return true;
         }
 
-        // Handle theme reporting keys before overlays so they work even when a popup is open.
-        if (*event).key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
-            server_client_report_theme(c, client_theme::THEME_LIGHT);
-            return 0;
-        }
-        if (*event).key == keyc::KEYC_REPORT_DARK_THEME as u64 {
-            server_client_report_theme(c, client_theme::THEME_DARK);
-            return 0;
-        }
-
-        // Key presses in overlay mode, dead panes waiting for a key, modal cancel
-        // keys, panes capturing all keys and the command prompt are special cases.
-        // The queue might be blocked so they need to be processed immediately
-        // rather than queued.
-        if !(*c).flags.intersects(client_flag::READONLY) {
-            if (*c).message_string.is_some() {
-                if (*c).message_ignore_keys != 0 {
-                    return 0;
-                }
-                status_message_clear_id(client_id_of(c));
-            }
-            if let Some((ops, id)) = (*c).overlay {
-                let close = (ops.key)(client_id_of(c), id, &*event);
-                if close {
-                    server_client_clear_overlay(client_id_of(c));
-                }
-                return 0;
-            }
-
-            // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
-            // captures all keys get them at once, not through the queue.
-            let capture = (*(*(*s).curw).window).active;
-            if server_client_handle_dead_key(capture, (*event).key) {
-                return 0;
-            }
-            if !capture.is_null()
-                && capture == (*(*capture).window).modal
-                && (*capture)
-                    .flags
-                    .intersects(window_pane_flags::PANE_CLOSEONCANCEL)
-                && ((*event).key == '\u{1b}' as key_code
-                    || (*event).key == ('c' as key_code | KEYC_CTRL))
-            {
-                server_kill_pane(capture);
-                return 0;
-            }
-            if !capture.is_null()
-                && (*capture)
-                    .flags
-                    .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
-                && window_pane_mode_first(capture).is_null()
-                && !KEYC_IS_MOUSE((*event).key)
-                && !(*capture).flags.intersects(window_pane_flags::PANE_EXITED)
-            {
-                window_pane_key(capture, c, s, (*s).curw, (*event).key, &raw mut (*event).m);
-                return 0;
-            }
-
-            if server_client_handle_menu_key(&mut *c, &*event) {
-                return 0;
-            }
-            if !(*c).prompt.is_null() {
-                match status_prompt_key_id(client_id_of(c), (*event).key, Some((*event).m)) {
-                    prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
-                        return 0;
-                    }
-                    prompt_key_result::PROMPT_KEY_NOT_HANDLED
-                    | prompt_key_result::PROMPT_KEY_MOVE => (),
-                }
-            }
-
-            // A prompt of a pane: the active pane first, else a visible pane that has one. The
-            // keys of a read-only client never get here.
-            let w = (*(*s).curw).window;
-            let mut wp = (*w).active;
-            if wp.is_null() || !window_pane_has_prompt(wp) {
-                wp = window_panes(w)
-                    .map(NonNull::as_ptr)
-                    .find(|&loop_| window_pane_has_prompt(loop_) && window_pane_is_visible(loop_))
-                    .unwrap_or(null_mut());
-            }
-            if !wp.is_null() && window_pane_has_prompt(wp) && window_pane_is_visible(wp) {
-                match window_pane_prompt_key(wp, c, (*event).key, &raw mut (*event).m) {
-                    prompt_key_result::PROMPT_KEY_HANDLED
-                    | prompt_key_result::PROMPT_KEY_CLOSE
-                    | prompt_key_result::PROMPT_KEY_MOVE => return 0,
-                    prompt_key_result::PROMPT_KEY_NOT_HANDLED => {
-                        if KEYC_IS_MOUSE((*event).key) {
-                            return 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Add the key to the queue so it happens after any commands queued by previous keys.
-        let item = cmdq_get_callback!(server_client_key_callback, event.cast());
-        if !after.is_null() {
-            (*event).client = c;
-            (*c).references += 1;
-            let item = cmdq_insert_after(after, item.as_ptr());
-            if !next.is_null() {
-                *next = item;
-            }
-            return 1;
-        }
-        cmdq_append(c, item.as_ptr());
-        1
+        server_client_handle_menu_key(&mut *c, event)
     }
 }
 
-/// Handle a key event: queue it at the end of the queue of the client.
-pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) -> i32 {
-    unsafe { server_client_handle_key0(c, event, null_mut(), null_mut()) }
+/// A prompt of a pane: the active pane first, else a visible pane that has one. It gives true if
+/// the key is not to go on. The keys of a read-only client never get here.
+///
+/// # Safety
+/// `c` is the pointer of a client that has the session `s`.
+unsafe fn server_client_handle_pane_prompt_key(
+    c: *mut client,
+    s: SessionId,
+    event: &mut key_event,
+) -> bool {
+    // SAFETY: the pointers are the ones of the objects in the tables, and no scope is open.
+    unsafe {
+        let s = session_ptr(s);
+        let w = (*(*s).curw).window;
+        let mut wp = (*w).active;
+        if wp.is_null() || !window_pane_has_prompt(wp) {
+            wp = window_panes(w)
+                .map(NonNull::as_ptr)
+                .find(|&loop_| window_pane_has_prompt(loop_) && window_pane_is_visible(loop_))
+                .unwrap_or(null_mut());
+        }
+        if !wp.is_null() && window_pane_has_prompt(wp) && window_pane_is_visible(wp) {
+            match window_pane_prompt_key(wp, c, event.key, &raw mut event.m) {
+                prompt_key_result::PROMPT_KEY_HANDLED
+                | prompt_key_result::PROMPT_KEY_CLOSE
+                | prompt_key_result::PROMPT_KEY_MOVE => return true,
+                prompt_key_result::PROMPT_KEY_NOT_HANDLED => {
+                    if KEYC_IS_MOUSE(event.key) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
-/// Handle a key event: run it after a queue item (send-keys -K) and give back the last new item.
+/// Handle a key event. With `after`, the key is run after that queue item (and the new item is
+/// given back in `next`) instead of at the end of the queue of the client.
+///
+/// # Safety
+/// `event` is a valid key event that the queued callback frees.
+unsafe fn server_client_handle_key0(
+    id: ClientId,
+    event: *mut key_event,
+    after: Option<CmdqItemId>,
+    next: Option<&mut Option<CmdqItemId>>,
+) -> i32 {
+    // SAFETY: the caller gives a valid event. The reference ends before the event is queued.
+    let ev = unsafe { &mut *event };
+
+    // Check the client is good to accept input.
+    let Some((Some(s), flags)) =
+        client_fields::with_client(id, |c| (client_session_id(c), c.flags))
+    else {
+        return 0;
+    };
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+        return 0;
+    }
+    let c = client_ptr_any(id);
+
+    // Handle theme reporting keys before overlays so they work even when a popup is open.
+    if ev.key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
+        // SAFETY: `c` is the pointer of a client in the table.
+        unsafe { server_client_report_theme(c, client_theme::THEME_LIGHT) };
+        return 0;
+    }
+    if ev.key == keyc::KEYC_REPORT_DARK_THEME as u64 {
+        // SAFETY: as above.
+        unsafe { server_client_report_theme(c, client_theme::THEME_DARK) };
+        return 0;
+    }
+
+    // Key presses in overlay mode, dead panes waiting for a key, modal cancel
+    // keys, panes capturing all keys and the command prompt are special cases.
+    // The queue might be blocked so they need to be processed immediately
+    // rather than queued.
+    if !flags.intersects(client_flag::READONLY) {
+        let message = client_fields::with_client(id, |c| {
+            c.message_string.is_some().then_some(c.message_ignore_keys)
+        });
+        if let Some(Some(ignore)) = message {
+            if ignore != 0 {
+                return 0;
+            }
+            status_message_clear_id(id);
+        }
+        if let Some((ops, popup)) = client_fields::with_client(id, |c| c.overlay).flatten() {
+            let close = (ops.key)(id, popup, ev);
+            if close {
+                server_client_clear_overlay(id);
+            }
+            return 0;
+        }
+
+        // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
+        // captures all keys get them at once, not through the queue.
+        // SAFETY: `c` is the pointer of a client in the table, and `s` is its session.
+        if unsafe { server_client_handle_capture_key(c, s, ev) } {
+            return 0;
+        }
+        if client_fields::with_client(id, |c| !c.prompt.is_null()).unwrap_or(false) {
+            match status_prompt_key_id(id, ev.key, Some(ev.m)) {
+                prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
+                    return 0;
+                }
+                prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => {}
+            }
+        }
+
+        // SAFETY: as above.
+        if unsafe { server_client_handle_pane_prompt_key(c, s, ev) } {
+            return 0;
+        }
+    }
+
+    // Add the key to the queue so it happens after any commands queued by previous keys.
+    let item = cmdq_new_callback("server_client_key_callback", move |item| {
+        // SAFETY: the event is valid until this callback frees it, and the queue runs it once.
+        unsafe { server_client_key_callback(item, event) }
+    });
+    if let Some(after) = after {
+        ev.client = c;
+        with_state(|st| st.clients.with_mut_any(id, |c| c.references += 1));
+        let item = cmdq_insert_after_id(after, item);
+        if let Some(next) = next {
+            *next = item;
+        }
+        return 1;
+    }
+    cmdq_append_id(Some(id), item);
+    1
+}
+
+/// Handle a key event: queue it at the end of the queue of the client (adapter for the callers
+/// that hold a client pointer).
+///
+/// # Safety
+/// `c` is a client in the table, and `event` is a valid key event that the queued callback frees.
+pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) -> i32 {
+    // SAFETY: as the caller says.
+    unsafe { server_client_handle_key0(client_id_of(c), event, None, None) }
+}
+
+/// Handle a key event: run it after a queue item (send-keys -K) and give back the last new item
+/// (adapter for the callers that hold pointers).
+///
+/// # Safety
+/// `c` is a client in the table, `event` is a valid key event that the queued callback frees,
+/// `after` is an item in the queue, and `next` is null or valid for a write.
 pub unsafe fn server_client_handle_key_after(
     c: *mut client,
     event: *mut key_event,
     after: *mut cmdq_item,
     next: *mut *mut cmdq_item,
 ) -> i32 {
-    unsafe { server_client_handle_key0(c, event, after, next) }
+    // SAFETY: as the caller says.
+    unsafe {
+        let mut last = None;
+        let result = server_client_handle_key0(
+            client_id_of(c),
+            event,
+            (!after.is_null()).then(|| cmdq_item_id_of(after)),
+            (!next.is_null() && !after.is_null()).then_some(&mut last),
+        );
+        if !next.is_null() && !after.is_null() {
+            *next = last.map_or(null_mut(), cmdq_item_ptr);
+        }
+        result
+    }
 }
 
 /// Client functions that need to happen every loop.
@@ -3085,7 +3227,7 @@ fn server_client_dispatch_resize(id: ClientId) {
     // SAFETY: `c` is the pointer of a client in the table, and no scope is open: the functions are
     // old code that holds the client by pointer.
     let (old_sx, old_sy) = unsafe {
-        server_client_update_latest(c);
+        server_client_update_latest(id);
         let old = ((*c).tty.sx, (*c).tty.sy);
         tty_resize(&raw mut (*c).tty);
         tty_repeat_requests(&raw mut (*c).tty, false);
@@ -4198,6 +4340,31 @@ mod tests {
         assert_eq!(ttyname_of(&c), Some(Vec::new()));
         // SAFETY: the strings are null or were allocated by the dispatch.
         unsafe { free_identified(&c) };
+    }
+
+    #[test]
+    fn the_paste_keys_set_and_clear_the_bracket_paste_flag() {
+        let c = blank_client();
+        let (start, end) = (keyc::KEYC_PASTE_START as u64, keyc::KEYC_PASTE_END as u64);
+        assert!(!server_client_is_bracket_paste(c.key, 'a' as u64));
+        // The start key and the end key are not pasted themselves.
+        assert!(!server_client_is_bracket_paste(c.key, start));
+        assert!(c.flags.intersects(client_flag::BRACKETPASTING));
+        assert!(server_client_is_bracket_paste(c.key, 'a' as u64));
+        assert!(!server_client_is_bracket_paste(c.key, end));
+        assert!(!c.flags.intersects(client_flag::BRACKETPASTING));
+    }
+
+    #[test]
+    fn a_gap_shorter_than_the_paste_time_is_fast() {
+        let tv = |tv_sec, tv_usec| timeval { tv_sec, tv_usec };
+        assert!(server_client_is_fast(tv(5, 20_000), tv(5, 10_000), 20));
+        // The limit is not inside the range.
+        assert!(!server_client_is_fast(tv(5, 30_000), tv(5, 10_000), 20));
+        // The microseconds borrow from the seconds.
+        assert!(server_client_is_fast(tv(6, 5_000), tv(5, 990_000), 20));
+        // A gap of seconds is never fast.
+        assert!(!server_client_is_fast(tv(7, 0), tv(5, 0), 20_000));
     }
 
     /// Free the strings that the identify messages stored in `c`.

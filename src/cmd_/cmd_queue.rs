@@ -47,7 +47,7 @@ pub enum cmdq_type {
 
 /// An item of a command queue: a command, or a callback that runs in the order of the commands.
 /// The items are in `ServerState::cmdq_items` by ID. An item is in the queue of a client or in
-/// the global queue (`queue`) from `cmdq_append` or `cmdq_insert_after` to `cmdq_remove`.
+/// the global queue (`queue`) from `cmdq_append` or `cmdq_insert_after_id` to `cmdq_remove`.
 pub struct cmdq_item {
     /// The reference that the item holds on its client from the append to the remove. It is the
     /// first field, so it goes first when the item is dropped (as C gives the client back first).
@@ -520,17 +520,6 @@ pub fn cmdq_append_id(client: Option<ClientId>, first: CmdqItemId) -> Option<Cmd
         log_debug!("{} {}: {}", __func__, QueueName(client), LogItem(id));
     }
     with_queue(client, |queue| queue.list.back().copied())
-}
-
-/// Insert an item and the items that follow it in its chain after an item of a queue (adapter for
-/// the callers that hold item pointers). It gives the last item that it inserted.
-///
-/// # Safety
-/// `after` is an item that is in a queue, and `item` is an item that is not in a queue.
-pub unsafe fn cmdq_insert_after(after: *mut cmdq_item, item: *mut cmdq_item) -> *mut cmdq_item {
-    // SAFETY: as the caller says.
-    let (after, first) = unsafe { (cmdq_item_id_of(after), cmdq_item_id_of(item)) };
-    cmdq_insert_after_id(after, first).map_or(null_mut(), cmdq_item_ptr)
 }
 
 /// Insert an item and the items that follow it in its chain after an item of a queue. The items
