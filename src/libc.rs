@@ -65,10 +65,6 @@ pub unsafe fn strrchr(cs: *const u8, c: c_int) -> *mut u8 {
     unsafe { ::libc::strrchr(cs.cast(), c).cast() }
 }
 
-pub unsafe fn strchr(cs: *const u8, c: i32) -> *mut u8 {
-    unsafe { ::libc::strchr(cs.cast(), c).cast() }
-}
-
 pub unsafe fn strtol(s: *const u8, endp: *mut *mut u8, base: i32) -> i64 {
     unsafe { ::libc::strtol(s.cast(), endp.cast(), base) }
 }
