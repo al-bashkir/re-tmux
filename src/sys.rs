@@ -112,6 +112,73 @@ pub(crate) unsafe fn fork() -> Result<libc::pid_t, Errno> {
     Ok(pid)
 }
 
+/// What a signal does when it has no handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignalAction {
+    /// The signal is dropped (`SIG_IGN`).
+    Ignore,
+    /// The signal has its default action (`SIG_DFL`).
+    Default,
+}
+
+/// Set a signal to be ignored or to have its default action (`sigaction` with an empty mask and
+/// the flag `SA_RESTART`).
+pub(crate) fn sigaction(sig: libc::c_int, action: SignalAction) -> Result<(), Errno> {
+    // SAFETY: an all-zero sigaction is valid: no handler, no flags and an empty mask.
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: sa_mask is a sigset_t that lives for the call.
+    unsafe { libc::sigemptyset(&raw mut sa.sa_mask) };
+    sa.sa_flags = libc::SA_RESTART;
+    sa.sa_sigaction = match action {
+        SignalAction::Ignore => libc::SIG_IGN,
+        SignalAction::Default => libc::SIG_DFL,
+    };
+    // SAFETY: sa lives for the call, and the old action is not asked for (a null pointer).
+    if unsafe { libc::sigaction(sig, &raw const sa, std::ptr::null_mut()) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// A set of signals (`sigset_t`). The default is the empty set.
+pub(crate) struct SignalMask(libc::sigset_t);
+
+impl Default for SignalMask {
+    fn default() -> SignalMask {
+        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: sigemptyset sets the whole set through the pointer.
+        unsafe { libc::sigemptyset(set.as_mut_ptr()) };
+        // SAFETY: sigemptyset set the set just before.
+        SignalMask(unsafe { set.assume_init() })
+    }
+}
+
+/// Block all signals of this thread (`sigfillset` and `sigprocmask` with `SIG_BLOCK`). The result
+/// is the mask that was set before.
+pub(crate) fn sigprocmask_block_all() -> Result<SignalMask, Errno> {
+    let mut all = SignalMask::default();
+    // SAFETY: the set is a sigset_t that lives for the call.
+    unsafe { libc::sigfillset(&raw mut all.0) };
+    let mut old = SignalMask::default();
+    // SAFETY: both sets are sigset_t that live for the call, and the kernel only reads the first
+    // and writes the second.
+    if unsafe { libc::sigprocmask(libc::SIG_BLOCK, &raw const all.0, &raw mut old.0) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(old)
+}
+
+/// Set the mask of blocked signals of this thread to `mask` (`sigprocmask` with `SIG_SETMASK`).
+pub(crate) fn sigprocmask_set(mask: &SignalMask) -> Result<(), Errno> {
+    // SAFETY: the set is a sigset_t that lives for the call, and the old mask is not asked for (a
+    // null pointer).
+    if unsafe { libc::sigprocmask(libc::SIG_SETMASK, &raw const mask.0, std::ptr::null_mut()) } != 0
+    {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
 /// The size of the control message that carries one file descriptor.
 // SAFETY: CMSG_SPACE only does arithmetic on its argument.
 const ONE_FD_SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
@@ -338,5 +405,50 @@ mod tests {
             sendmsg(r.as_fd(), &[IoSlice::new(b"x")], None),
             Err(Errno(libc::ENOTSOCK))
         );
+    }
+
+    /// The handler that `sigaction` says the signal has now.
+    fn handler_of(sig: libc::c_int) -> libc::sighandler_t {
+        // SAFETY: an all-zero sigaction is valid.
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: a null new action only asks for the old one, which is written to `old`.
+        let rc = unsafe { libc::sigaction(sig, std::ptr::null(), &raw mut old) };
+        assert_eq!(rc, 0);
+        old.sa_sigaction
+    }
+
+    #[test]
+    fn sigaction_ignores_a_signal_and_gives_it_back_its_default() {
+        // SIGTTOU: the tests do not use it, and the end of the test sets it back.
+        assert_eq!(handler_of(libc::SIGTTOU), libc::SIG_DFL);
+        sigaction(libc::SIGTTOU, SignalAction::Ignore).unwrap();
+        assert_eq!(handler_of(libc::SIGTTOU), libc::SIG_IGN);
+        sigaction(libc::SIGTTOU, SignalAction::Default).unwrap();
+        assert_eq!(handler_of(libc::SIGTTOU), libc::SIG_DFL);
+        assert_eq!(
+            sigaction(-1, SignalAction::Ignore),
+            Err(Errno(libc::EINVAL))
+        );
+    }
+
+    /// True if the signal is blocked in this thread.
+    fn blocked(sig: libc::c_int) -> bool {
+        let mut now = SignalMask::default();
+        // SAFETY: a null new set only asks for the mask, which is written to `now`.
+        let rc = unsafe { libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut now.0) };
+        assert_eq!(rc, 0);
+        // SAFETY: the set is a valid sigset_t.
+        unsafe { libc::sigismember(&raw const now.0, sig) == 1 }
+    }
+
+    #[test]
+    fn block_all_gives_the_old_mask_and_set_brings_it_back() {
+        assert!(!blocked(libc::SIGUSR1));
+        let old = sigprocmask_block_all().unwrap();
+        assert!(blocked(libc::SIGUSR1));
+        assert!(blocked(libc::SIGTERM));
+        sigprocmask_set(&old).unwrap();
+        assert!(!blocked(libc::SIGUSR1));
+        assert!(!blocked(libc::SIGTERM));
     }
 }

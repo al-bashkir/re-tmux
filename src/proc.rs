@@ -16,30 +16,40 @@ use crate::compat::{
     imsg::{Imsg, ImsgBuf, ImsgHdr},
     setproctitle_,
 };
-use crate::event_::{signal_add, signal_set};
+use crate::event_::Event;
 use crate::libc::{
-    EAGAIN, SA_RESTART, SIG_DFL, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT,
-    SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, gid_t, sigaction, sigemptyset,
-    uname, utsname,
+    EAGAIN, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
+    SIGUSR1, SIGUSR2, SIGWINCH, gid_t, uname, utsname,
 };
-use crate::sys::Errno;
+use crate::sys::{Errno, SignalAction, sigaction};
 use crate::*;
+use std::cell::RefCell;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 pub struct tmuxproc {
     pub name: CString,
     pub exit: i32,
 
-    pub signalcb: Option<unsafe fn(i32)>,
+    /// The place of the signal callback of this process in `SIGNAL_CBS`. The signal events carry
+    /// it as their argument.
+    index: usize,
+    /// The events of the signals in `PROC_SIGNALS`, in that order. There are none until
+    /// `proc_set_signals`.
+    signals: Vec<Event>,
+}
 
-    pub ev_sigint: event,
-    pub ev_sighup: event,
-    pub ev_sigchld: event,
-    pub ev_sigcont: event,
-    pub ev_sigterm: event,
-    pub ev_sigusr1: event,
-    pub ev_sigusr2: event,
-    pub ev_sigwinch: event,
+/// The signals that a process catches with an event, in the order of C `proc_set_signals`.
+const PROC_SIGNALS: [i32; 8] = [
+    SIGINT, SIGHUP, SIGCHLD, SIGCONT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
+];
+
+/// The function that handles a signal of a process (`server_signal`, `client_signal`).
+type SignalCb = unsafe fn(i32);
+
+thread_local! {
+    /// The signal callbacks of the processes of `proc_start`, by `tmuxproc.index`: the signal
+    /// events carry the index, not a pointer to the process.
+    static SIGNAL_CBS: RefCell<Vec<Option<SignalCb>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub const PEER_BAD: i32 = 0x1;
@@ -196,11 +206,14 @@ pub unsafe fn imsg_get_fd(imsg: *mut imsg) -> i32 {
     unsafe { std::ptr::replace(&raw mut (*imsg).fd, -1) }
 }
 
-pub unsafe extern "C-unwind" fn proc_signal_cb(signo: i32, _events: i16, arg: *mut c_void) {
-    unsafe {
-        let tp = arg as *mut tmuxproc;
-
-        ((*tp).signalcb.unwrap())(signo);
+/// The libevent callback of the signal events of a process: `arg` has the index of the process, and
+/// the callback of the process gets the signal. No borrow is open while it runs.
+extern "C-unwind" fn proc_signal_cb(signo: i32, _events: i16, arg: *mut c_void) {
+    let cb = SIGNAL_CBS.with_borrow(|cbs| cbs.get(arg.addr()).copied().flatten());
+    if let Some(cb) = cb {
+        // SAFETY: the callbacks are `server_signal` and `client_signal`: they run in the event loop
+        // of the process, as C runs them.
+        unsafe { cb(signo) };
     }
 }
 
@@ -333,19 +346,16 @@ pub fn proc_start(name: &CStr) -> *mut tmuxproc {
             log_debug!("using utf8proc {}", _s(utf8proc_version()));
         }
 
-        // The events are zeroed, as xcalloc gave them. Nothing frees the process, as in C.
+        let index = SIGNAL_CBS.with_borrow_mut(|cbs| {
+            cbs.push(None);
+            cbs.len() - 1
+        });
+        // Nothing frees the process, as in C.
         Box::into_raw(Box::new(tmuxproc {
             name: name.to_owned(),
             exit: 0,
-            signalcb: None,
-            ev_sigint: zeroed(),
-            ev_sighup: zeroed(),
-            ev_sigchld: zeroed(),
-            ev_sigcont: zeroed(),
-            ev_sigterm: zeroed(),
-            ev_sigusr1: zeroed(),
-            ev_sigusr2: zeroed(),
-            ev_sigwinch: zeroed(),
+            index,
+            signals: Vec::new(),
         }))
     }
 }
@@ -388,111 +398,53 @@ pub unsafe fn proc_exit(tp: *mut tmuxproc) {
     unsafe { (*tp).exit = 1 };
 }
 
-pub unsafe fn proc_set_signals(tp: *mut tmuxproc, signalcb: Option<unsafe fn(i32)>) {
-    unsafe {
-        let mut sa: sigaction = zeroed();
+pub unsafe fn proc_set_signals(tp: *mut tmuxproc, signalcb: Option<SignalCb>) {
+    // SAFETY: the caller gives a process from proc_start, which is never freed, and no other
+    // reference to it is live.
+    let proc = unsafe { &mut *tp };
+    SIGNAL_CBS.with_borrow_mut(|cbs| {
+        if let Some(slot) = cbs.get_mut(proc.index) {
+            *slot = signalcb;
+        }
+    });
 
-        (*tp).signalcb = signalcb;
-
-        sigemptyset(&raw mut sa.sa_mask);
-        sa.sa_flags = SA_RESTART;
-        sa.sa_sigaction = SIG_IGN;
-
-        sigaction(SIGPIPE, &sa, null_mut());
-        sigaction(SIGTSTP, &sa, null_mut());
-        sigaction(SIGTTIN, &sa, null_mut());
-        sigaction(SIGTTOU, &sa, null_mut());
-        sigaction(SIGQUIT, &sa, null_mut());
-
-        signal_set(
-            &raw mut (*tp).ev_sigint,
-            SIGINT,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigint, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sighup,
-            SIGHUP,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sighup, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigchld,
-            SIGCHLD,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigchld, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigcont,
-            SIGCONT,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigcont, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigterm,
-            SIGTERM,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigterm, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigusr1,
-            SIGUSR1,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigusr1, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigusr2,
-            SIGUSR2,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigusr2, null_mut());
-        signal_set(
-            &raw mut (*tp).ev_sigwinch,
-            SIGWINCH,
-            Some(proc_signal_cb),
-            tp.cast(),
-        );
-        signal_add(&raw mut (*tp).ev_sigwinch, null_mut());
+    // C ignores the results of sigaction here and in proc_clear_signals.
+    for sig in [SIGPIPE, SIGTSTP, SIGTTIN, SIGTTOU, SIGQUIT] {
+        let _ = sigaction(sig, SignalAction::Ignore);
     }
+
+    // Each event is made and added before the next one, as C does. The events of an earlier call
+    // are deleted and freed when they are replaced.
+    let mut signals = Vec::with_capacity(PROC_SIGNALS.len());
+    for sig in PROC_SIGNALS {
+        let ev = Event::new_signal(
+            sig,
+            proc_signal_cb,
+            std::ptr::without_provenance_mut(proc.index),
+        );
+        ev.add(None);
+        signals.push(ev);
+    }
+    proc.signals = signals;
 }
 
 pub unsafe fn proc_clear_signals(tp: *mut tmuxproc, defaults: i32) {
-    unsafe {
-        let mut sa: sigaction = zeroed();
+    // SAFETY: the caller gives a process from proc_start, which is never freed, and no other
+    // reference to it is live.
+    let proc = unsafe { &*tp };
 
-        sigemptyset(&raw mut sa.sa_mask);
-        sa.sa_flags = SA_RESTART;
-        sa.sa_sigaction = SIG_DFL;
+    let _ = sigaction(SIGPIPE, SignalAction::Default);
+    let _ = sigaction(SIGTSTP, SignalAction::Default);
 
-        sigaction(SIGPIPE, &raw mut sa, null_mut());
-        sigaction(SIGTSTP, &raw mut sa, null_mut());
+    for ev in &proc.signals {
+        ev.del();
+    }
 
-        event_del(&raw mut (*tp).ev_sigint);
-        event_del(&raw mut (*tp).ev_sighup);
-        event_del(&raw mut (*tp).ev_sigchld);
-        event_del(&raw mut (*tp).ev_sigcont);
-        event_del(&raw mut (*tp).ev_sigterm);
-        event_del(&raw mut (*tp).ev_sigusr1);
-        event_del(&raw mut (*tp).ev_sigusr2);
-        event_del(&raw mut (*tp).ev_sigwinch);
-
-        if defaults != 0 {
-            sigaction(SIGINT, &sa, null_mut());
-            sigaction(SIGQUIT, &sa, null_mut());
-            sigaction(SIGHUP, &sa, null_mut());
-            sigaction(SIGCHLD, &sa, null_mut());
-            sigaction(SIGCONT, &sa, null_mut());
-            sigaction(SIGTERM, &sa, null_mut());
-            sigaction(SIGUSR1, &sa, null_mut());
-            sigaction(SIGUSR2, &sa, null_mut());
-            sigaction(SIGWINCH, &sa, null_mut());
+    if defaults != 0 {
+        for sig in [
+            SIGINT, SIGQUIT, SIGHUP, SIGCHLD, SIGCONT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH,
+        ] {
+            let _ = sigaction(sig, SignalAction::Default);
         }
     }
 }

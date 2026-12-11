@@ -17,12 +17,13 @@ use std::collections::VecDeque;
 use crate::compat::ACCESSPERMS;
 use crate::libc::{
     AF_UNIX, ECHILD, ENAMETOOLONG, S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IXGRP, S_IXOTH,
-    S_IXUSR, SIG_BLOCK, SIG_SETMASK, SIGCONT, SIGTTIN, SIGTTOU, SOCK_STREAM, WIFEXITED,
-    WIFSIGNALED, WIFSTOPPED, WNOHANG, WSTOPSIG, WUNTRACED, accept, bind, chmod, close,
-    gettimeofday, kill, killpg, listen, sigfillset, sigprocmask, sigset_t, sockaddr_storage,
-    sockaddr_un, socket, socklen_t, stat, strerror, strsignal, umask, unlink, waitpid,
+    S_IXUSR, SIGCONT, SIGTTIN, SIGTTOU, SOCK_STREAM, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WNOHANG,
+    WSTOPSIG, WUNTRACED, accept, bind, chmod, close, gettimeofday, kill, killpg, listen,
+    sockaddr_storage, sockaddr_un, socket, socklen_t, stat, strerror, strsignal, umask, unlink,
+    waitpid,
 };
 use crate::options_::*;
+use crate::sys::{sigprocmask_block_all, sigprocmask_set};
 use crate::*;
 
 pub static mut SERVER_PROC: *mut tmuxproc = null_mut();
@@ -256,8 +257,6 @@ pub unsafe fn server_start(
 ) -> c_int {
     unsafe {
         let mut fd = 0;
-        let mut set: sigset_t = zeroed();
-        let mut oldset: sigset_t = zeroed();
 
         let mut c: *mut client = null_mut();
         let mut cause: *mut u8 = null_mut();
@@ -266,12 +265,13 @@ pub unsafe fn server_start(
             tv_usec: 0,
         };
 
-        sigfillset(&raw mut set);
-        sigprocmask(SIG_BLOCK, &raw const set, &raw mut oldset);
+        // C ignores the results of the calls of the mask; a mask that could not be read is empty,
+        // as the zeroed set of C.
+        let oldset = sigprocmask_block_all().unwrap_or_default();
 
         if !flags.intersects(client_flag::NOFORK) && proc_fork_and_daemon(&raw mut fd) != 0 {
             // in parent process i.e. client
-            sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
+            let _ = sigprocmask_set(&oldset);
             return fd;
         }
 
@@ -315,7 +315,7 @@ pub unsafe fn server_start(
         SERVER_PROC = proc_start(c"server");
 
         proc_set_signals(SERVER_PROC, Some(server_signal));
-        sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
+        let _ = sigprocmask_set(&oldset);
 
         if log_get_level() > 1 {
             tty_create_log();

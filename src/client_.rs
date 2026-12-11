@@ -19,14 +19,14 @@ use crate::compat::{
 };
 use crate::libc::{
     AF_UNIX, CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENAMETOOLONG, ENOENT, HUPCL, ICRNL,
-    IXANY, LOCK_EX, LOCK_NB, O_CREAT, O_WRONLY, ONLCR, OPOST, SA_RESTART, SIG_DFL, SIG_IGN,
-    SIGCHLD, SIGCONT, SIGHUP, SIGTERM, SIGTSTP, SIGWINCH, SOCK_STREAM, STDERR_FILENO, STDIN_FILENO,
-    STDOUT_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG, cfgetispeed, cfgetospeed, cfmakeraw,
-    cfsetispeed, cfsetospeed, close, connect, dup, execl, flock, getppid, isatty, kill, memcpy,
-    memset, open, sigaction, sigemptyset, sockaddr, sockaddr_un, socket, strerror, strlen,
-    strsignal, system, tcgetattr, tcsetattr, unlink, waitpid,
+    IXANY, LOCK_EX, LOCK_NB, O_CREAT, O_WRONLY, ONLCR, OPOST, SIGCHLD, SIGCONT, SIGHUP, SIGTERM,
+    SIGTSTP, SIGWINCH, SOCK_STREAM, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TCSAFLUSH, TCSANOW,
+    VMIN, VTIME, WNOHANG, cfgetispeed, cfgetospeed, cfmakeraw, cfsetispeed, cfsetospeed, close,
+    connect, dup, execl, flock, getppid, isatty, kill, memcpy, open, sockaddr, sockaddr_un, socket,
+    strerror, strlen, strsignal, system, tcgetattr, tcsetattr, unlink, waitpid,
 };
 use crate::options_::options_free;
+use crate::sys::{SignalAction, sigaction};
 use crate::*;
 
 pub static mut CLIENT_PROC: *mut tmuxproc = null_mut();
@@ -589,7 +589,6 @@ unsafe fn client_exec(shell: *mut u8, shellcmd: *mut u8) {
 
 unsafe fn client_signal(sig: i32) {
     unsafe {
-        let mut sigact: sigaction = zeroed();
         let mut status: i32 = 0;
         let mut pid: pid_t;
 
@@ -629,11 +628,7 @@ unsafe fn client_signal(sig: i32) {
                     proc_send(CLIENT_PEER, msgtype::MSG_RESIZE, -1, null_mut(), 0);
                 }
                 SIGCONT => {
-                    memset(&raw mut sigact as _, 0, size_of::<sigaction>());
-                    sigemptyset(&raw mut sigact.sa_mask);
-                    sigact.sa_flags = SA_RESTART;
-                    sigact.sa_sigaction = SIG_IGN;
-                    if sigaction(SIGTSTP, &raw mut sigact, null_mut()) != 0 {
+                    if sigaction(SIGTSTP, SignalAction::Ignore).is_err() {
                         fatal("sigaction failed");
                     }
                     proc_send(CLIENT_PEER, msgtype::MSG_WAKEUP, -1, null_mut(), 0);
@@ -818,7 +813,6 @@ unsafe fn client_dispatch_wait(imsg: *mut imsg) {
 #[expect(clippy::deref_addrof)]
 unsafe fn client_dispatch_attached(imsg: *mut imsg) {
     unsafe {
-        let mut sigact: sigaction = zeroed();
         let data: *mut u8 = (*imsg).data as _;
         let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
 
@@ -895,11 +889,7 @@ unsafe fn client_dispatch_attached(imsg: *mut imsg) {
                     fatalx("bad MSG_SUSPEND size");
                 }
 
-                memset(&raw mut sigact as _, 0, size_of::<sigaction>());
-                sigemptyset(&raw mut sigact.sa_mask);
-                sigact.sa_flags = SA_RESTART;
-                sigact.sa_sigaction = SIG_DFL;
-                if sigaction(SIGTSTP, &raw mut sigact, null_mut()) != 0 {
+                if sigaction(SIGTSTP, SignalAction::Default).is_err() {
                     fatal("sigaction failed");
                 }
                 CLIENT_SUSPENDED = 1;
