@@ -29,7 +29,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use crate::compat::{
     WAIT_ANY, closefrom,
-    imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE, imsg},
+    imsg::{IMSG_HEADER_SIZE, Imsg, MAX_IMSGSIZE, imsg},
 };
 use crate::libc::{
     CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENOENT, HUPCL, ICRNL, IXANY, LOCK_EX, LOCK_NB,
@@ -768,26 +768,12 @@ struct ServerMessage {
 }
 
 impl ServerMessage {
-    /// Copy a message of the peer (adapter for the dispatcher of the peer, which gets a pointer).
-    ///
-    /// # Safety
-    /// `imsg` is a message of the peer: its data is null or has `len - IMSG_HEADER_SIZE` bytes.
-    #[expect(unsafe_code)]
-    unsafe fn from_imsg(imsg: *const imsg) -> ServerMessage {
-        // SAFETY: as the caller says.
-        unsafe {
-            let hdr = (*imsg).hdr;
-            let len = (hdr.len as usize).saturating_sub(IMSG_HEADER_SIZE);
-            let data = if len == 0 || (*imsg).data.is_null() {
-                Vec::new()
-            } else {
-                std::slice::from_raw_parts((*imsg).data.cast::<u8>(), len).to_vec()
-            };
-            ServerMessage {
-                type_: hdr.type_,
-                peerid: hdr.peerid,
-                data,
-            }
+    /// Copy a message of the peer.
+    fn from_imsg(msg: &Imsg) -> ServerMessage {
+        ServerMessage {
+            type_: msg.hdr.type_,
+            peerid: msg.hdr.peerid,
+            data: msg.data.clone(),
         }
     }
 }
@@ -804,24 +790,23 @@ fn client_lost() {
     client_proc_exit();
 }
 
-/// The dispatcher of the peer of the server: `imsg` is null when the peer is lost or has an error.
-///
-/// # Safety
-/// `imsg` is null or a message of the peer that lives for the call.
+/// The dispatcher of the peer of the server: `msg` is none when the peer is lost or has an error.
 #[expect(unsafe_code)]
-pub(crate) unsafe fn client_dispatch(imsg: *mut imsg, _arg: *mut c_void) {
-    if imsg.is_null() {
+pub(crate) fn client_dispatch(msg: Option<&mut Imsg>) {
+    let Some(msg) = msg else {
         client_lost();
         return;
-    }
+    };
 
-    // SAFETY: as the caller says.
-    let msg = unsafe { ServerMessage::from_imsg(imsg) };
+    let copy = ServerMessage::from_imsg(msg);
+    // The view takes the fd of the message, also when the client shows a session, as before.
+    let mut view = imsg_view(msg);
     if with_client(|c| c.attached) {
-        client_dispatch_attached(&msg);
+        client_dispatch_attached(&copy);
     } else {
-        // SAFETY: as the caller says.
-        unsafe { client_dispatch_wait(&msg, imsg) };
+        // SAFETY: `view` is the view of `msg`, which lives for the call, and its data is not
+        // changed meanwhile.
+        unsafe { client_dispatch_wait(&copy, &raw mut view) };
     }
 }
 
@@ -1076,28 +1061,25 @@ mod tests {
 
     #[test]
     fn a_message_is_copied_from_the_message_of_the_peer() {
-        let mut data = *b"abc\0";
-        let mut view = imsg {
+        let mut peer_msg = Imsg {
             hdr: crate::compat::imsg::ImsgHdr {
                 type_: msgtype::MSG_DETACH as u32,
-                len: (IMSG_HEADER_SIZE + data.len()) as u32,
+                len: (IMSG_HEADER_SIZE + 4) as u32,
                 peerid: 0x1208,
                 pid: 0,
             },
-            fd: -1,
-            data: data.as_mut_ptr().cast(),
+            fd: None,
+            data: b"abc\0".to_vec(),
         };
-        // SAFETY: the message has 4 bytes of data, which live for the call.
-        let msg = unsafe { ServerMessage::from_imsg(&raw const view) };
+        let msg = ServerMessage::from_imsg(&peer_msg);
         assert_eq!(msg.type_, msgtype::MSG_DETACH as u32);
         assert_eq!(msg.peerid, 0x1208);
         assert_eq!(msg.data, b"abc\0");
 
-        // A message with no data has a null pointer and a length of the header.
-        view.hdr.len = IMSG_HEADER_SIZE as u32;
-        view.data = null_mut();
-        // SAFETY: as above, with no data.
-        let msg = unsafe { ServerMessage::from_imsg(&raw const view) };
+        // A message with no data has a length of the header.
+        peer_msg.hdr.len = IMSG_HEADER_SIZE as u32;
+        peer_msg.data = Vec::new();
+        let msg = ServerMessage::from_imsg(&peer_msg);
         assert!(msg.data.is_empty());
     }
 

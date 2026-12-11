@@ -92,16 +92,7 @@ fn peer_dispatch(id: PeerId, msg: Option<&mut Imsg>) {
     };
     match dispatch {
         PeerDispatch::ServerClient(c) => server_client_dispatch(c, msg),
-        PeerDispatch::Client => match msg {
-            // The view points to the data of `msg`, which lives for the call.
-            Some(msg) => {
-                let mut view = imsg_view(msg);
-                // SAFETY: `view` is a valid message for the call.
-                unsafe { client_dispatch(&raw mut view, null_mut()) }
-            }
-            // SAFETY: a null message is the lost peer.
-            None => unsafe { client_dispatch(null_mut(), null_mut()) },
-        },
+        PeerDispatch::Client => client_dispatch(msg),
     }
 }
 
@@ -188,7 +179,7 @@ pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) 
 /// The view points to the data of `msg`, so it is valid while `msg` lives and is not changed. The
 /// fd of `msg` goes into the view as a number and stays open until the dispatcher takes it with
 /// `imsg_get_fd`; one that nobody takes stays open, as in tmux 3.8.
-fn imsg_view(msg: &mut Imsg) -> imsg {
+pub(crate) fn imsg_view(msg: &mut Imsg) -> imsg {
     imsg {
         hdr: msg.hdr,
         fd: msg.fd.take().map_or(-1, IntoRawFd::into_raw_fd),
