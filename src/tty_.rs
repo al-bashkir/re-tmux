@@ -1017,44 +1017,62 @@ pub fn tty_set_italics(tty: &mut tty) {
     tty_putcode(tty, tty_code_code::TTYC_SMSO);
 }
 
-pub unsafe fn tty_set_title(tty_ptr: *mut tty, title: *const u8) {
-    unsafe {
-        let tty = &mut *tty_ptr;
-        if !tty.has(tty_code_code::TTYC_TSL) || !tty.has(tty_code_code::TTYC_FSL) {
-            return;
-        }
+/// Set the title of the terminal to the bytes `title`.
+pub fn tty_set_title_(tty: &mut tty, title: &[u8]) {
+    if !tty.has(tty_code_code::TTYC_TSL) || !tty.has(tty_code_code::TTYC_FSL) {
+        return;
+    }
 
-        tty_putcode(tty, tty_code_code::TTYC_TSL);
-        tty_puts_(tty, CStr::from_ptr(title.cast()).to_bytes());
-        tty_putcode(tty, tty_code_code::TTYC_FSL);
+    tty_putcode(tty, tty_code_code::TTYC_TSL);
+    tty_puts_(tty, title);
+    tty_putcode(tty, tty_code_code::TTYC_FSL);
+}
+
+/// Set the title of the terminal (adapter for the code of the client, which holds the tty and
+/// the title as pointers).
+///
+/// # Safety
+/// `tty` points to a tty, and `title` is a C string.
+pub unsafe fn tty_set_title(tty: *mut tty, title: *const u8) {
+    // SAFETY: as the caller says.
+    unsafe { tty_set_title_(&mut *tty, CStr::from_ptr(title.cast()).to_bytes()) }
+}
+
+/// Set the progress bar of the terminal.
+pub fn tty_set_progress_bar_(tty: &mut tty, pb: progress_bar) {
+    if tty.has(tty_code_code::TTYC_SPB) {
+        tty_putcode_ii(tty, tty_code_code::TTYC_SPB, pb.state as i32, pb.progress);
     }
 }
 
-pub unsafe fn tty_set_progress_bar(tty_ptr: *mut tty, pb: *const progress_bar) {
-    unsafe {
-        let tty = &mut *tty_ptr;
-        if tty.has(tty_code_code::TTYC_SPB) {
-            tty_putcode_ii(
-                tty,
-                tty_code_code::TTYC_SPB,
-                (*pb).state as i32,
-                (*pb).progress,
-            );
-        }
-    }
+/// Set the progress bar of the terminal (adapter for the code of the client).
+///
+/// # Safety
+/// `tty` points to a tty, and `pb` to a progress bar.
+pub unsafe fn tty_set_progress_bar(tty: *mut tty, pb: *const progress_bar) {
+    // SAFETY: as the caller says.
+    unsafe { tty_set_progress_bar_(&mut *tty, *pb) }
 }
 
-pub unsafe fn tty_set_path(tty_ptr: *mut tty, title: *const u8) {
-    unsafe {
-        let tty = &mut *tty_ptr;
-        if !tty.has(tty_code_code::TTYC_SWD) || !tty.has(tty_code_code::TTYC_FSL) {
-            return;
-        }
-
-        tty_putcode(tty, tty_code_code::TTYC_SWD);
-        tty_puts_(tty, CStr::from_ptr(title.cast()).to_bytes());
-        tty_putcode(tty, tty_code_code::TTYC_FSL);
+/// Set the path of the terminal to the bytes `path`.
+pub fn tty_set_path_(tty: &mut tty, path: &[u8]) {
+    if !tty.has(tty_code_code::TTYC_SWD) || !tty.has(tty_code_code::TTYC_FSL) {
+        return;
     }
+
+    tty_putcode(tty, tty_code_code::TTYC_SWD);
+    tty_puts_(tty, path);
+    tty_putcode(tty, tty_code_code::TTYC_FSL);
+}
+
+/// Set the path of the terminal (adapter for the code of the client, which holds the tty and the
+/// path as pointers).
+///
+/// # Safety
+/// `tty` points to a tty, and `path` is a C string.
+pub unsafe fn tty_set_path(tty: *mut tty, path: *const u8) {
+    // SAFETY: as the caller says.
+    unsafe { tty_set_path_(&mut *tty, CStr::from_ptr(path.cast()).to_bytes()) }
 }
 
 pub fn tty_force_cursor_colour(tty: &mut tty, mut c: i32) {
@@ -2543,40 +2561,59 @@ pub fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx) {
 }
 
 pub unsafe fn tty_cmd_setselection(c: &mut client, ctx: &tty_ctx) {
-    unsafe {
-        if let tty_ctx_data::Sel { clip, data, size } = ctx.data {
-            tty_set_selection(&raw mut c.tty, clip, data, size);
+    if let tty_ctx_data::Sel { clip, data, size } = ctx.data {
+        // SAFETY: the context of a selection command gives a C string for the clipboards (or
+        // null) and `size` bytes of data (or null), which live while the command runs.
+        unsafe {
+            let clip = (!clip.is_null()).then(|| CStr::from_ptr(clip.cast()).to_bytes());
+            let data = if data.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(data, size)
+            };
+            tty_set_selection_(&mut c.tty, clip, data);
         }
     }
 }
 
-pub unsafe fn tty_set_selection(tty_ptr: *mut tty, flags: *const u8, buf: *const u8, len: usize) {
-    unsafe {
-        let tty = &mut *tty_ptr;
-        if !tty.flags.intersects(tty_flags::TTY_STARTED) {
-            return;
-        }
-        if !tty.has(tty_code_code::TTYC_MS) {
-            return;
-        }
+/// Send the clipboard `data` to the terminal for the clipboards `flags` (none: nothing is sent,
+/// but the output is marked as not to block).
+pub fn tty_set_selection_(tty: &mut tty, flags: Option<&[u8]>, data: &[u8]) {
+    if !tty.flags.intersects(tty_flags::TTY_STARTED) {
+        return;
+    }
+    if !tty.has(tty_code_code::TTYC_MS) {
+        return;
+    }
 
-        let data: &[u8] = if buf.is_null() {
+    let encoded = b64_ntop(data);
+
+    tty.flags |= tty_flags::TTY_NOBLOCK;
+    if let Some(flags) = flags {
+        tty_putcode_ss(
+            tty,
+            tty_code_code::TTYC_MS,
+            flags,
+            until_nul(encoded.as_ref()),
+        );
+    }
+}
+
+/// Send clipboard data to the terminal (adapter for the code that holds the tty and the data as
+/// pointers).
+///
+/// # Safety
+/// `tty` points to a tty, `flags` is null or a C string, and `buf` is null or has `len` bytes.
+pub unsafe fn tty_set_selection(tty: *mut tty, flags: *const u8, buf: *const u8, len: usize) {
+    // SAFETY: as the caller says.
+    unsafe {
+        let flags = (!flags.is_null()).then(|| CStr::from_ptr(flags.cast()).to_bytes());
+        let data = if buf.is_null() {
             &[]
         } else {
-            // SAFETY: the caller gives len bytes at buf.
             std::slice::from_raw_parts(buf, len)
         };
-        let encoded = b64_ntop(data);
-
-        tty.flags |= tty_flags::TTY_NOBLOCK;
-        if !flags.is_null() {
-            tty_putcode_ss(
-                tty,
-                tty_code_code::TTYC_MS,
-                CStr::from_ptr(flags.cast()).to_bytes(),
-                until_nul(encoded.as_ref()),
-            );
-        }
+        tty_set_selection_(&mut *tty, flags, data);
     }
 }
 
@@ -3750,22 +3787,30 @@ pub extern "C-unwind" fn tty_clipboard_query_callback(_fd: i32, _events: i16, da
     c.tty.flags &= !tty_flags::TTY_OSC52QUERY;
 }
 
-pub unsafe fn tty_clipboard_query(tty_ptr: *mut tty) {
-    unsafe {
-        let tty = &mut *tty_ptr;
-        let tv = libc::timeval {
-            tv_sec: TTY_QUERY_TIMEOUT as i64,
-            tv_usec: 0,
-        };
+/// Ask the terminal for its clipboard.
+pub fn tty_clipboard_query_(tty: &mut tty) {
+    let tv = libc::timeval {
+        tv_sec: TTY_QUERY_TIMEOUT as i64,
+        tv_usec: 0,
+    };
 
-        if tty.flags.intersects(tty_flags::TTY_STARTED)
-            && !tty.flags.intersects(tty_flags::TTY_OSC52QUERY)
-        {
-            tty_putcode_ss(tty, tty_code_code::TTYC_MS, b"", b"?");
-            tty.flags |= tty_flags::TTY_OSC52QUERY;
-            tty.clipboard_timer.add(Some(&tv));
-        }
+    if tty.flags.intersects(tty_flags::TTY_STARTED)
+        && !tty.flags.intersects(tty_flags::TTY_OSC52QUERY)
+    {
+        tty_putcode_ss(tty, tty_code_code::TTYC_MS, b"", b"?");
+        tty.flags |= tty_flags::TTY_OSC52QUERY;
+        tty.clipboard_timer.add(Some(&tv));
     }
+}
+
+/// Ask the terminal for its clipboard (adapter for the code of the client, which holds the tty by
+/// pointer).
+///
+/// # Safety
+/// `tty` points to a tty.
+pub unsafe fn tty_clipboard_query(tty: *mut tty) {
+    // SAFETY: as the caller says.
+    unsafe { tty_clipboard_query_(&mut *tty) }
 }
 
 /// The strings of the array of a global option (adapter for the options, which are not rewritten).
