@@ -1035,100 +1035,608 @@ unsafe fn tty_keys_next1(
     }
 }
 
-// Process window size change escape sequences.
-unsafe fn tty_keys_winsz(tty: *mut tty, buf: *const u8, len: usize, size: *mut usize) -> i32 {
+/// Why a parser of a reply of the terminal gives no reply.
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+enum Stop {
+    /// The input is not this reply.
+    No,
+    /// The input is the start of this reply: more input is needed.
+    Partial,
+}
+
+/// The result of a parser of a reply of the terminal: the reply, or why there is none.
+type Reply<T> = Result<T, Stop>;
+
+/// Skip `prefix` at the start of `buf`. The input is not the reply at the first byte that is not
+/// the byte of the prefix, and it is the start of the reply if it ends first.
+fn tty_keys_prefix<'a>(buf: &'a [u8], prefix: &[u8]) -> Reply<&'a [u8]> {
+    for (i, &want) in prefix.iter().enumerate() {
+        match buf.get(i) {
+            None => return Err(Stop::Partial),
+            Some(&b) if b != want => return Err(Stop::No),
+            Some(_) => (),
+        }
+    }
+    buf.get(prefix.len()..).ok_or(Stop::Partial)
+}
+
+/// The number that `strtoul(s, &end, 10)` reads, and the number of bytes it uses; none if there is
+/// no number (C gives 0 and `end` is `s`). It skips white space and takes a sign, and a number
+/// that does not fit gives `ULONG_MAX`, as in the C and the UTF-8 locales of glibc.
+fn tty_keys_strtoul(s: &[u8]) -> Option<(u64, usize)> {
+    let mut at = s
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'..=b'\r'))
+        .count();
+    let negative = s.get(at) == Some(&b'-');
+    if matches!(s.get(at), Some(b'-' | b'+')) {
+        at += 1;
+    }
+    let digits = s[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let mut value: Option<u64> = Some(0);
+    for &b in &s[at..at + digits] {
+        value = value
+            .and_then(|v| v.checked_mul(10))
+            .and_then(|v| v.checked_add(u64::from(b - b'0')));
+    }
+    let value = match value {
+        None => u64::MAX,
+        Some(v) if negative => v.wrapping_neg(),
+        Some(v) => v,
+    };
+    Some((value, at + digits))
+}
+
+/// What `sscanf(s, "%u")` reads: the number as the `unsigned int` of C stores it, and the number
+/// of bytes it uses.
+fn tty_keys_scan_u(s: &[u8]) -> Option<(u32, usize)> {
+    tty_keys_strtoul(s).map(|(value, used)| (value as u32, used))
+}
+
+/// What `sscanf(s, "<prefix>%u;%u")` reads when it gives 2, where `prefix` is plain text.
+fn tty_keys_scan_uu(s: &[u8], prefix: &[u8]) -> Option<(u32, u32)> {
+    let s = s.strip_prefix(prefix)?;
+    let (first, used) = tty_keys_scan_u(s)?;
+    let s = s[used..].strip_prefix(b";")?;
+    let (second, _) = tty_keys_scan_u(s)?;
+    Some((first, second))
+}
+
+/// A reply of the terminal to the primary or secondary device attributes request: the size of the
+/// reply and the numbers in it. `marker` is the byte after `\x1b[`: `?` or `>`. Only a reply that
+/// ends in c is one, so a reply of another kind (such as a theme report) is not taken for it.
+fn tty_keys_da_parse(buf: &[u8], marker: u8) -> Reply<(usize, Vec<u32>)> {
+    let rest = tty_keys_prefix(buf, &[b'\x1b', b'[', marker])?;
+    if rest.is_empty() {
+        return Err(Stop::Partial);
+    }
+
+    // Copy the rest up to a c.
+    for i in 0..128 {
+        let b = *rest.get(i).ok_or(Stop::Partial)?;
+        if b.is_ascii_lowercase() {
+            if b != b'c' {
+                return Err(Stop::No);
+            }
+            // Convert all arguments to numbers: C reads the text up to a NUL.
+            let params = until_nul(&rest[..i])
+                .split(|&b| b == b';')
+                .take(32)
+                .map(|token| match tty_keys_strtoul(token) {
+                    Some((value, used)) if used == token.len() => value as u32,
+                    _ => 0,
+                })
+                .collect();
+            return Ok((4 + i, params));
+        }
+    }
+    Err(Stop::No)
+}
+
+/// The features that the numbers of a primary device attributes reply give (a level from 1 to 5,
+/// then the codes of the features).
+fn tty_keys_da_features(params: &[u32]) -> Vec<&'static [u8]> {
+    if !matches!(params.first(), Some(61..=65)) {
+        return Vec::new();
+    }
+    params[1..]
+        .iter()
+        .filter_map(|p| match p {
+            4 => Some(&b"sixel"[..]),
+            21 => Some(b"margins"),
+            28 => Some(b"rectfill"),
+            52 => Some(b"clipboard"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The terminal that the first number of a secondary device attributes reply names. C takes the
+/// low byte of the number, so 77, 84 and 85 (and the numbers that end like them) are M, T and U.
+fn tty_keys_da2_terminal(params: &[u32]) -> Option<&'static CStr> {
+    match params.first().map(|&p| p as u8) {
+        Some(b'M') => Some(c"mintty"),
+        Some(b'T') => Some(c"tmux"),
+        Some(b'U') => Some(c"rxvt-unicode"),
+        _ => None,
+    }
+}
+
+/// A synchronized update mode reply, \x1b[?2026;Ps$y: the size and Ps.
+fn tty_keys_sync_parse(buf: &[u8]) -> Reply<(usize, u8)> {
+    const PREFIX: &[u8] = b"\x1b[?2026;";
+
+    let rest = tty_keys_prefix(buf, PREFIX)?;
+    let (&status, rest) = rest.split_first().ok_or(Stop::Partial)?;
+    if !(b'0'..=b'4').contains(&status) {
+        return Err(Stop::No);
+    }
+    tty_keys_prefix(rest, b"$y")?;
+    Ok((PREFIX.len() + 3, status - b'0'))
+}
+
+/// An extended device attributes reply, \x1bP>|text\x1b\: the size and the text, up to its first
+/// NUL as C reads it.
+fn tty_keys_xda_parse(buf: &[u8]) -> Reply<(usize, &[u8])> {
+    let rest = tty_keys_prefix(buf, b"\x1bP>|")?;
+    if rest.is_empty() {
+        return Err(Stop::Partial);
+    }
+
+    // Copy the rest up to \x1b\.
+    for i in 0..127 {
+        let b = *rest.get(i).ok_or(Stop::Partial)?;
+        if i > 0 && rest[i - 1] == b'\x1b' && b == b'\\' {
+            return Ok((5 + i, until_nul(&rest[..i - 1])));
+        }
+    }
+    Err(Stop::No)
+}
+
+/// The terminal that the text of an extended device attributes reply starts with. C compares as
+/// many bytes as the name has, but 7 for `"WezTerm "` (no space is needed).
+fn tty_keys_xda_terminal(text: &[u8]) -> Option<&'static CStr> {
+    const TERMINALS: [(&[u8], &CStr); 8] = [
+        (b"iTerm2 ", c"iTerm2"),
+        (b"tmux ", c"tmux"),
+        (b"XTerm(", c"XTerm"),
+        (b"mintty ", c"mintty"),
+        (b"foot(", c"foot"),
+        (b"WezTerm", c"WezTerm"),
+        (b"ghostty ", c"ghostty"),
+        (b"Rio ", c"Rio"),
+    ];
+    TERMINALS
+        .iter()
+        .find(|(prefix, _)| text.starts_with(prefix))
+        .map(|&(_, name)| name)
+}
+
+/// A foreground or background colour reply, \x1b]10;colour or \x1b]11;colour, ended by \x1b\ or
+/// \x07.
+#[derive(Debug, Eq, PartialEq)]
+struct ColoursReply {
+    /// The size of the reply.
+    size: usize,
+    /// The reply is the foreground colour (10), not the background colour (11).
+    fg: bool,
+    /// The colour, none if the reply has no colour or the colour is not valid.
+    colour: Option<i32>,
+}
+
+fn tty_keys_colours_parse(buf: &[u8]) -> Reply<ColoursReply> {
+    // The start is always \x1b]1 and 0 or 1 and ;.
+    let rest = tty_keys_prefix(buf, b"\x1b]1")?;
+    let (&which, rest) = rest.split_first().ok_or(Stop::Partial)?;
+    if which != b'0' && which != b'1' {
+        return Err(Stop::No);
+    }
+    let rest = tty_keys_prefix(rest, b";")?;
+    if rest.is_empty() {
+        return Err(Stop::Partial);
+    }
+
+    // Copy the rest up to \x1b\ or \x07.
+    for i in 0..127 {
+        let b = *rest.get(i).ok_or(Stop::Partial)?;
+        if (i > 0 && rest[i - 1] == b'\x1b' && b == b'\\') || b == b'\x07' {
+            let mut text = &rest[..i];
+            if let Some(&b'\x1b') = text.last() {
+                text = &text[..i - 1];
+            }
+            let colour = if i == 0 { -1 } else { colour_parse_x11(text) };
+            return Ok(ColoursReply {
+                size: 6 + i,
+                fg: which == b'0',
+                colour: (colour != -1).then_some(colour),
+            });
+        }
+    }
+    Err(Stop::No)
+}
+
+/// A window size reply: \x1b[8;rows;columnst in characters, or \x1b[4;height;widtht in pixels.
+#[derive(Debug, Eq, PartialEq)]
+enum WinszReply {
+    /// The size in characters.
+    Chars { size: usize, sx: u32, sy: u32 },
+    /// The size in pixels.
+    Pixels {
+        size: usize,
+        xpixel: u32,
+        ypixel: u32,
+    },
+    /// A reply of the right form that is neither: the text between \x1b[ and t.
+    Unknown(Vec<u8>),
+}
+
+fn tty_keys_winsz_parse(buf: &[u8]) -> Reply<WinszReply> {
+    // First two bytes are always \x1b[.
+    let rest = tty_keys_prefix(buf, b"\x1b[")?;
+    if rest.is_empty() {
+        return Err(Stop::Partial);
+    }
+
+    // Stop at either 't' or anything that isn't a number or ';'. The text is at most 61 bytes.
+    let mut end = 2;
+    while end < buf.len() && end != 64 {
+        if buf[end] == b't' || !(buf[end].is_ascii_digit() || buf[end] == b';') {
+            break;
+        }
+        end += 1;
+    }
+    if end == buf.len() {
+        return Err(Stop::Partial);
+    }
+    if end == 64 || buf[end] != b't' {
+        return Err(Stop::No);
+    }
+    let text = &buf[2..end];
+
+    // Try to parse the window size sequence.
+    if let Some((sy, sx)) = tty_keys_scan_uu(text, b"8;") {
+        Ok(WinszReply::Chars {
+            size: end + 1,
+            sx,
+            sy,
+        })
+    } else if let Some((ypixel, xpixel)) = tty_keys_scan_uu(text, b"4;") {
+        Ok(WinszReply::Pixels {
+            size: end + 1,
+            xpixel,
+            ypixel,
+        })
+    } else {
+        Ok(WinszReply::Unknown(text.to_vec()))
+    }
+}
+
+/// The key of an extended key sequence, with the keys that C has for a number and the modifiers.
+/// `bspace` is the erase character of the terminal (VERASE). None if the number is not a
+/// character.
+fn tty_keys_extended_key_code(
+    number: u32,
+    mut modifiers: u32,
+    bspace: libc::cc_t,
+) -> Option<key_code> {
+    let mut nkey: key_code = if bspace != libc::_POSIX_VDISABLE && number == bspace as u32 {
+        keyc::KEYC_BSPACE as key_code
+    } else {
+        number as key_code
+    };
+
+    // Convert UTF-32 codepoint into internal representation.
+    if nkey != keyc::KEYC_BSPACE as key_code && (nkey & !0x7f) != 0 {
+        let mut ud = utf8_data::new([], 0, 0, 0);
+        if utf8_fromwc(nkey as wchar_t, &mut ud) != utf8_state::UTF8_DONE {
+            return None;
+        }
+        let (state, uc) = utf8_from_data(&ud);
+        if state != utf8_state::UTF8_DONE {
+            return None;
+        }
+        nkey = uc as key_code;
+    }
+
+    // Update the modifiers.
+    if modifiers > 0 {
+        modifiers -= 1;
+        if (modifiers & 1) != 0 {
+            nkey |= KEYC_SHIFT;
+        }
+        if (modifiers & 2) != 0 {
+            nkey |= KEYC_META | KEYC_IMPLIED_META; /* Alt */
+        }
+        if (modifiers & 4) != 0 {
+            nkey |= KEYC_CTRL;
+        }
+        if (modifiers & 8) != 0 {
+            nkey |= KEYC_META | KEYC_IMPLIED_META; /* Meta */
+        }
+    }
+
+    // Convert S-Tab into Backtab.
+    if (nkey & KEYC_MASK_KEY) == b'\x09' as key_code && (nkey & KEYC_SHIFT) != 0 {
+        nkey = (keyc::KEYC_BTAB as u64) | (nkey & !KEYC_MASK_KEY & !KEYC_SHIFT);
+    }
+
+    // Deal with the Shift modifier when present alone. The problem is that
+    // in mode 2 some terminals would report shifted keys, like S-a, as
+    // just A, and some as S-A.
+    //
+    // Because we need an unambiguous internal representation, and because
+    // restoring the Shift modifier when it's missing would require knowing
+    // the keyboard layout, and because S-A would cause a lot of issues
+    // downstream, we choose to lose the Shift for all printable
+    // characters.
+    //
+    // That still leaves some ambiguity, such as C-S-A vs. C-A, but that's
+    // OK, and applications can handle that.
+    let onlykey: key_code = nkey & KEYC_MASK_KEY;
+    if ((onlykey > 0x20 && onlykey < 0x7f) || KEYC_IS_UNICODE(nkey))
+        && (nkey & KEYC_MASK_MODIFIERS) == KEYC_SHIFT
+    {
+        nkey &= !KEYC_SHIFT;
+    }
+
+    Some(nkey)
+}
+
+/// An extended key sequence: \x1b[27;m;k~ or \x1b[k;mu, where k is the key as a number and m is a
+/// modifier. The size of the sequence, k and m.
+fn tty_keys_extended_key_parse(buf: &[u8]) -> Reply<(usize, u32, u32)> {
+    // First two bytes are always \x1b[.
+    let rest = tty_keys_prefix(buf, b"\x1b[")?;
+    if rest.is_empty() {
+        return Err(Stop::Partial);
+    }
+
+    // Look for a terminator. Stop at either '~' or anything that isn't a
+    // number or ';'. The text is at most 61 bytes.
+    let mut end = 2;
+    while end < buf.len() && end != 64 {
+        if buf[end] == b'~' || !(buf[end].is_ascii_digit() || buf[end] == b';') {
+            break;
+        }
+        end += 1;
+    }
+    if end == buf.len() {
+        return Err(Stop::Partial);
+    }
+    if end == 64 || (buf[end] != b'~' && buf[end] != b'u') {
+        return Err(Stop::No);
+    }
+    let text = &buf[2..end];
+
+    // Try to parse either form of key.
+    let (number, modifiers) = if buf[end] == b'~' {
+        let (modifiers, number) = tty_keys_scan_uu(text, b"27;").ok_or(Stop::No)?;
+        (number, modifiers)
+    } else {
+        tty_keys_scan_uu(text, b"").ok_or(Stop::No)?
+    };
+    Ok((end + 1, number, modifiers))
+}
+
+/// A mouse sequence: its size and the event in it.
+#[derive(Debug, Eq, PartialEq)]
+struct MouseSeq {
+    /// The size of the sequence.
+    size: usize,
+    /// The sequence is the SGR form (\x1b[<), not the old one (\x1b[M).
+    sgr: bool,
+    /// The event, none for a sequence that is dropped (a button or position that is out of range,
+    /// or the release of a wheel).
+    event: Option<MouseFields>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct MouseFields {
+    x: u32,
+    y: u32,
+    b: u32,
+    sgr_type: u8,
+    sgr_b: u32,
+}
+
+/// Read the digits of a number at `at` up to a byte for which `end` is true: the number (it wraps
+/// as the `u_int` of C does) and the byte. `at` is after that byte.
+fn tty_keys_mouse_number(buf: &[u8], at: &mut usize, end: impl Fn(u8) -> bool) -> Reply<(u32, u8)> {
+    let mut number: u32 = 0;
+    loop {
+        let ch = *buf.get(*at).ok_or(Stop::Partial)?;
+        *at += 1;
+        if end(ch) {
+            return Ok((number, ch));
+        }
+        if !ch.is_ascii_digit() {
+            return Err(Stop::No);
+        }
+        number = number.wrapping_mul(10).wrapping_add(u32::from(ch - b'0'));
+    }
+}
+
+/// Standard mouse sequences are \x1b[M followed by three characters indicating button, X and Y,
+/// all based at 32 with 1,1 top-left.
+///
+/// UTF-8 mouse sequences are similar but the three are expressed as UTF-8 characters.
+///
+/// SGR extended mouse sequences are \x1b[< followed by three numbers in decimal and separated by
+/// semicolons indicating button, X and Y. A trailing 'M' is click or scroll and trailing 'm'
+/// release. All are based at 0 with 1,1 top-left.
+fn tty_keys_mouse_parse(buf: &[u8]) -> Reply<MouseSeq> {
+    // First two bytes are always \x1b[.
+    let rest = tty_keys_prefix(buf, b"\x1b[")?;
+
+    // Third byte is M in old standard (and UTF-8 extension which we do not
+    // support), < in SGR extension.
+    match rest.first().ok_or(Stop::Partial)? {
+        b'M' => {
+            // Read the three inputs.
+            let &[b, x, y] = buf.get(3..6).ok_or(Stop::Partial)? else {
+                return Err(Stop::Partial);
+            };
+            let (b, x, y) = (u32::from(b), u32::from(x), u32::from(y));
+
+            // Check and return the mouse input.
+            let event =
+                (b >= MOUSE_PARAM_BTN_OFF && x >= MOUSE_PARAM_POS_OFF && y >= MOUSE_PARAM_POS_OFF)
+                    .then(|| MouseFields {
+                        x: x - MOUSE_PARAM_POS_OFF,
+                        y: y - MOUSE_PARAM_POS_OFF,
+                        b: b - MOUSE_PARAM_BTN_OFF,
+                        sgr_type: b' ',
+                        sgr_b: 0,
+                    });
+            Ok(MouseSeq {
+                size: 6,
+                sgr: false,
+                event,
+            })
+        }
+        b'<' => {
+            // Read the three inputs.
+            let mut at = 3;
+            let (sgr_b, _) = tty_keys_mouse_number(buf, &mut at, |ch| ch == b';')?;
+            let (x, _) = tty_keys_mouse_number(buf, &mut at, |ch| ch == b';')?;
+            let (y, sgr_type) = tty_keys_mouse_number(buf, &mut at, |ch| ch == b'M' || ch == b'm')?;
+
+            // Check and return the mouse input. Some terminals (like PuTTY 0.63)
+            // mistakenly send button-release events for scroll-wheel button-press
+            // event. Discard it before it reaches any program running inside
+            // tmux.
+            let event =
+                (x >= 1 && y >= 1 && !(sgr_type == b'm' && MOUSE_WHEEL(sgr_b))).then(|| {
+                    MouseFields {
+                        x: x - 1,
+                        y: y - 1,
+                        // Type is M for press, m for release.
+                        b: if sgr_type == b'm' { 3 } else { sgr_b },
+                        sgr_type,
+                        sgr_b,
+                    }
+                });
+            Ok(MouseSeq {
+                size: at,
+                sgr: true,
+                event,
+            })
+        }
+        _ => Err(Stop::No),
+    }
+}
+
+/// An OSC 52 clipboard reply, \x1b]52;clipboards;base64 ended by \x07 or \x1b\.
+#[derive(Debug, Eq, PartialEq)]
+struct ClipboardReply {
+    /// The size of the reply.
+    size: usize,
+    /// The clipboard that was used, 0 if none or more than one is named, and the data that the
+    /// reply carries, none if there is none or it is not base64.
+    data: Option<(u8, Vec<u8>)>,
+}
+
+fn tty_keys_clipboard_parse(buf: &[u8]) -> Reply<ClipboardReply> {
+    // First five bytes are always \x1b]52;.
+    let rest = tty_keys_prefix(buf, b"\x1b]52;")?;
+    if rest.is_empty() {
+        return Err(Stop::Partial);
+    }
+
+    // Find the terminator if any: its start is `end` in `rest`, and `terminator` is its length.
+    let (end, terminator) = (0..rest.len())
+        .find_map(|i| {
+            if rest[i] == b'\x07' {
+                Some((i, 1))
+            } else if i > 0 && rest[i - 1] == b'\x1b' && rest[i] == b'\\' {
+                Some((i, 2))
+            } else {
+                None
+            }
+        })
+        .ok_or(Stop::Partial)?;
+    let size = 5 + end + 1;
+    // The data ends where the terminator starts.
+    let mut rest = &rest[..end + 1 - terminator];
+
+    // Save which clipboard was used from the second argument. If more than one is specified
+    // (should not happen), ignore the argument.
+    let mut clip = 0;
+    if let [first, b';', ..] = rest
+        && *first != b';'
+    {
+        clip = *first;
+    }
+
+    // Skip the second argument.
+    while let Some((&first, tail)) = rest.split_first()
+        && first != b';'
+    {
+        rest = tail;
+    }
+    if rest.len() < 2 {
+        return Ok(ClipboardReply { size, data: None });
+    }
+    // The base64 text is read as a C string: up to the first NUL.
+    let text = until_nul(&rest[1..]);
+
+    // Convert from base64.
+    Ok(ClipboardReply {
+        size,
+        data: b64_pton(text).map(|decoded| (clip, decoded)),
+    })
+}
+
+/// Process window size change escape sequences.
+///
+/// # Safety
+/// `tty.client` is the valid client of the tty.
+unsafe fn tty_keys_winsz(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
-        let c = (*tty).client;
-        let mut tmp: [u8; 64] = [0; 64];
-        let (mut sx, mut sy, mut xpixel, mut ypixel): (u32, u32, u32, u32) = (0, 0, 0, 0);
-
-        *size = 0;
-
         // If we did not request this, ignore it.
         if !(*tty).flags.intersects(tty_flags::TTY_WINSIZEQUERY) {
-            return -1;
+            return Err(Stop::No);
         }
 
-        // First two bytes are always \033[.
-        if *buf != b'\x1b' {
-            return -1;
-        }
-        if len == 1 {
-            return 1;
-        }
-        if *buf.add(1) != b'[' {
-            return -1;
-        }
-        if len == 2 {
-            return 1;
-        }
-
-        // Stop at either 't' or anything that isn't a number or ';'.
-        let mut end = 2;
-        while end < len && end != tmp.len() {
-            if *buf.add(end) == b't' {
-                break;
+        match tty_keys_winsz_parse(buf)? {
+            WinszReply::Chars { size, sx, sy } => {
+                // Window size in characters.
+                tty_set_size(tty, sx, sy, (*tty).xpixel, (*tty).ypixel);
+                Ok(size)
             }
-            if !(*buf.add(end)).is_ascii_digit() && *buf.add(end) != b';' {
-                break;
+            WinszReply::Pixels {
+                size,
+                xpixel,
+                ypixel,
+            } => {
+                // Window size in pixels.
+                let char_x = if xpixel != 0 && (*tty).sx != 0 {
+                    xpixel / (*tty).sx
+                } else {
+                    0
+                };
+                let char_y = if ypixel != 0 && (*tty).sy != 0 {
+                    ypixel / (*tty).sy
+                } else {
+                    0
+                };
+                tty_set_size(tty, (*tty).sx, (*tty).sy, char_x, char_y);
+                tty_invalidate(tty);
+
+                (*tty).flags &= !tty_flags::TTY_WINSIZEQUERY;
+                Ok(size)
             }
-            end += 1;
-        }
-        if end == len {
-            return 1;
-        }
-        if end == tmp.len() || *buf.add(end) != b't' {
-            return -1;
-        }
-
-        // Copy to the buffer.
-        std::ptr::copy_nonoverlapping(buf.add(2), tmp.as_mut_ptr(), end - 2);
-        tmp[end - 2] = b'\0';
-
-        // Try to parse the window size sequence.
-        if libc::sscanf(
-            tmp.as_ptr().cast(),
-            c"8;%u;%u".as_ptr(),
-            &raw mut sy,
-            &raw mut sx,
-        ) == 2
-        {
-            // Window size in characters.
-            tty_set_size(tty, sx, sy, (*tty).xpixel, (*tty).ypixel);
-
-            *size = end + 1;
-            0
-        } else if libc::sscanf(
-            tmp.as_ptr().cast(),
-            c"4;%u;%u".as_ptr(),
-            &raw mut ypixel,
-            &raw mut xpixel,
-        ) == 2
-        {
-            // Window size in pixels.
-            let char_x = if xpixel != 0 && (*tty).sx != 0 {
-                xpixel / (*tty).sx
-            } else {
-                0
-            };
-            let char_y = if ypixel != 0 && (*tty).sy != 0 {
-                ypixel / (*tty).sy
-            } else {
-                0
-            };
-            tty_set_size(tty, (*tty).sx, (*tty).sy, char_x, char_y);
-            tty_invalidate(tty);
-
-            (*tty).flags &= !tty_flags::TTY_WINSIZEQUERY;
-            *size = end + 1;
-            0
-        } else {
-            log_debug!(
-                "{}: unrecognized window size sequence: {}",
-                _s((*c).name),
-                _s(tmp.as_ptr())
-            );
-            -1
+            WinszReply::Unknown(text) => {
+                log_debug!(
+                    "{}: unrecognized window size sequence: {}",
+                    _s((*(*tty).client).name),
+                    _b(&text)
+                );
+                Err(Stop::No)
+            }
         }
     }
 }
@@ -1152,6 +1660,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         if len == 0 {
             return 0;
         }
+        let input = std::slice::from_raw_parts(buf, len);
         // log_debug("%s: keys are %zu (%.*s)", (*c).name, len, (int)len, buf);
 
         // If the client has no session, there is nowhere to send input.
@@ -1174,82 +1683,75 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                             start = false;
 
                             // Is this a clipboard response?
-                            match tty_keys_clipboard(tty, buf.cast(), len, &raw mut size) {
-                                0 => {
+                            match tty_keys_clipboard(tty, input) {
+                                Ok(n) => {
                                     // yes
+                                    size = n;
                                     key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
-                                -1 => (),                // no, or not valid
-                                1 => break 'partial_key, // partial
-                                _ => (),
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => break 'partial_key,
                             }
 
                             // Is this a synchronized update mode response?
-                            match tty_keys_sync(tty, buf.cast(), len, &raw mut size) {
-                                0 => {
+                            match tty_keys_sync(tty, input) {
+                                Ok(n) => {
                                     // yes
+                                    size = n;
                                     key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
-                                -1 => (),                // no, or not valid
-                                1 => break 'partial_key, // partial
-                                _ => (),
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => break 'partial_key,
                             }
 
                             // Is this a primary device attributes response?
-                            match tty_keys_device_attributes(tty, buf.cast(), len, &raw mut size) {
-                                0 =>
-                                // yes
-                                {
+                            match tty_keys_device_attributes(tty, input) {
+                                Ok(n) => {
+                                    // yes
+                                    size = n;
                                     key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
-                                -1 => (),                // no, or not valid
-                                1 => break 'partial_key, // partial
-                                _ => (),
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => break 'partial_key,
                             }
 
                             // Is this a secondary device attributes response?
-                            match tty_keys_device_attributes2(tty, buf.cast(), len, &raw mut size) {
-                                0 => {
+                            match tty_keys_device_attributes2(tty, input) {
+                                Ok(n) => {
                                     // yes
+                                    size = n;
                                     key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
-                                -1 => (),                // no, or not valid
-                                1 => break 'partial_key, // partial
-                                _ => (),
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => break 'partial_key,
                             }
 
                             // Is this an extended device attributes response?
-                            match tty_keys_extended_device_attributes(
-                                tty,
-                                buf.cast(),
-                                len,
-                                &raw mut size,
-                            ) {
-                                0 => {
+                            match tty_keys_extended_device_attributes(tty, input) {
+                                Ok(n) => {
                                     // yes
+                                    size = n;
                                     key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
-                                -1 => (), // no, or not valid
-                                1 => break 'partial_key,
-                                _ => (),
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => break 'partial_key,
                             }
 
                             // Is this a colours response?
-                            match tty_keys_colours(
+                            match tty_keys_colours_reply(
                                 tty,
-                                buf.cast(),
-                                len,
-                                &raw mut size,
+                                input,
                                 &raw mut (*tty).fg,
                                 &raw mut (*tty).bg,
                             ) {
-                                0 => {
+                                Ok(n) => {
                                     // yes
+                                    size = n;
                                     key = KEYC_UNKNOWN;
                                     if (*tty).bg != bg {
                                         server_client_update_theme_colours(c);
@@ -1257,74 +1759,67 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                                     session_theme_changed_ptr((*(*tty).client).session);
                                     break 'complete_key;
                                 }
-                                -1 => (), // no, or not valid
-                                1 => {
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => {
                                     if (*tty).bg != bg {
                                         server_client_update_theme_colours(c);
                                     }
                                     session_theme_changed_ptr((*(*tty).client).session);
                                     break 'partial_key;
                                 }
-                                _ => (),
                             }
 
                             // Is this a palette response?
-                            match tty_keys_palette(tty, buf.cast(), len, &raw mut size) {
-                                0 => {
+                            match tty_keys_palette(tty, input) {
+                                Ok(n) => {
                                     // yes
+                                    size = n;
                                     key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
-                                -1 => (), // no, or not valid
-                                1 => break 'partial_key,
-                                _ => (),
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => break 'partial_key,
                             }
 
                             // Is this a mouse key press?
-                            #[expect(unused_assignments)]
-                            match tty_keys_mouse(tty, buf.cast(), len, &raw mut size, &raw mut m) {
-                                0 => {
+                            match tty_keys_mouse(tty, input, &mut m) {
+                                Ok(Mouse::Event(n)) => {
                                     // yes
+                                    size = n;
                                     key = keyc::KEYC_MOUSE as u64;
                                     break 'complete_key;
                                 }
-                                -1 => (), // no, or not valid
-                                -2 => {
+                                Ok(Mouse::Dropped(n)) => {
                                     // yes, but we don't care.
-                                    key = keyc::KEYC_MOUSE as u64;
+                                    size = n;
                                     break 'discard_key;
                                 }
-                                1 => break 'partial_key,
-                                _ => (),
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => break 'partial_key,
                             }
 
                             // Is this an extended key press?
-                            match tty_keys_extended_key(
-                                tty,
-                                buf.cast(),
-                                len,
-                                &raw mut size,
-                                &raw mut key,
-                            ) {
-                                0 => {
+                            match tty_keys_extended_key(tty, input) {
+                                Ok((n, nkey)) => {
                                     // yes
+                                    size = n;
+                                    key = nkey;
                                     break 'complete_key;
                                 }
-                                -1 => (), // no, or not valid
-                                1 => break 'partial_key,
-                                _ => (),
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => break 'partial_key,
                             }
 
                             // Check for window size query.
-                            match tty_keys_winsz(tty, buf.cast(), len, &raw mut size) {
-                                0 => {
+                            match tty_keys_winsz(tty, input) {
+                                Ok(n) => {
                                     // yes
+                                    size = n;
                                     key = KEYC_UNKNOWN;
                                     break 'complete_key;
                                 }
-                                -1 => (), // no, or not valid
-                                1 => break 'partial_key,
-                                _ => (),
+                                Err(Stop::No) => (), // no, or not valid
+                                Err(Stop::Partial) => break 'partial_key,
                             }
                         } // if start
 
@@ -1548,627 +2043,157 @@ unsafe extern "C-unwind" fn tty_keys_callback(_fd: i32, _events: i16, tty: NonNu
     }
 }
 
-/// Handle extended key input. This has two forms: \x1b[27;m;k~ and \x1b[k;mu,
-/// where k is key as a number and m is a modifier. Returns 0 for success, -1
-/// for failure, 1 for partial;
-unsafe fn tty_keys_extended_key(
-    tty: *mut tty,
-    buf: *const u8,
-    len: usize,
-    size: *mut usize,
-    key: *mut key_code,
-) -> i32 {
+/// Handle extended key input: the size and the key. This has two forms: \x1b[27;m;k~ and
+/// \x1b[k;mu, where k is key as a number and m is a modifier.
+///
+/// # Safety
+/// `tty.client` is the valid client of the tty.
+unsafe fn tty_keys_extended_key(tty: *mut tty, buf: &[u8]) -> Reply<(usize, key_code)> {
     unsafe {
-        let c = (*tty).client;
-        let mut end: usize = 2;
-        let mut number: u32 = 0;
-        let mut modifiers: u32 = 0;
-        const SIZE_OF_TMP: usize = 64;
-        let mut tmp: [u8; 64] = [0; 64];
-
-        let mut ud: utf8_data = zeroed();
-
-        *size = 0;
-
-        // First two bytes are always \x1b[.
-        if *buf != b'\x1b' {
-            return -1;
-        }
-        if len == 1 {
-            return 1;
-        }
-        if *buf.add(1) != b'[' {
-            return -1;
-        }
-        if len == 2 {
-            return 1;
-        }
-
-        // Look for a terminator. Stop at either '~' or anything that isn't a
-        // number or ';'.
-        while end < len && end != SIZE_OF_TMP {
-            if *buf.add(end) == b'~' {
-                break;
-            }
-            if !(*buf.add(end)).is_ascii_digit() && *buf.add(end) != b';' {
-                break;
-            }
-            end += 1;
-        }
-        if end == len {
-            return 1;
-        }
-        if end == SIZE_OF_TMP || (*buf.add(end) != b'~' && *buf.add(end) != b'u') {
-            return -1;
-        }
-
-        // Copy to the buffer.
-        libc::memcpy(tmp.as_mut_ptr().cast(), buf.add(2).cast(), end - 2);
-        tmp[end - 2] = 0;
-
-        // Try to parse either form of key.
-        if *buf.add(end) == b'~' {
-            if libc::sscanf(
-                tmp.as_ptr().cast(),
-                c"27;%u;%u".as_ptr(),
-                &raw mut modifiers,
-                &raw mut number,
-            ) != 2
-            {
-                return -1;
-            }
-        } else if libc::sscanf(
-            tmp.as_ptr().cast(),
-            c"%u;%u".as_ptr(),
-            &raw mut number,
-            &raw mut modifiers,
-        ) != 2
-        {
-            return -1;
-        }
-        *size = end + 1;
+        let (size, number, modifiers) = tty_keys_extended_key_parse(buf)?;
 
         // Store the key.
-
         let bspace: libc::cc_t = (*tty).tio.c_cc[libc::VERASE];
-
-        let mut nkey: key_code = if bspace != libc::_POSIX_VDISABLE && number == bspace as u32 {
-            keyc::KEYC_BSPACE as key_code
-        } else {
-            number as key_code
-        };
-
-        // Convert UTF-32 codepoint into internal representation.
-        if nkey != keyc::KEYC_BSPACE as key_code && (nkey & !0x7f) != 0 {
-            if utf8_fromwc(nkey as wchar_t, &mut ud) != utf8_state::UTF8_DONE {
-                return -1;
-            }
-            let (state, uc) = utf8_from_data(&ud);
-            if state != utf8_state::UTF8_DONE {
-                return -1;
-            }
-            nkey = uc as key_code;
-        }
-
-        // Update the modifiers.
-        if modifiers > 0 {
-            modifiers -= 1;
-            if (modifiers & 1) != 0 {
-                nkey |= KEYC_SHIFT;
-            }
-            if (modifiers & 2) != 0 {
-                nkey |= KEYC_META | KEYC_IMPLIED_META; /* Alt */
-            }
-            if (modifiers & 4) != 0 {
-                nkey |= KEYC_CTRL;
-            }
-            if (modifiers & 8) != 0 {
-                nkey |= KEYC_META | KEYC_IMPLIED_META; /* Meta */
-            }
-        }
-
-        // Convert S-Tab into Backtab.
-        if (nkey & KEYC_MASK_KEY) == b'\x09' as key_code && (nkey & KEYC_SHIFT) != 0 {
-            nkey = (keyc::KEYC_BTAB as u64) | (nkey & !KEYC_MASK_KEY & !KEYC_SHIFT);
-        }
-
-        // Deal with the Shift modifier when present alone. The problem is that
-        // in mode 2 some terminals would report shifted keys, like S-a, as
-        // just A, and some as S-A.
-        //
-        // Because we need an unambiguous internal representation, and because
-        // restoring the Shift modifier when it's missing would require knowing
-        // the keyboard layout, and because S-A would cause a lot of issues
-        // downstream, we choose to lose the Shift for all printable
-        // characters.
-        //
-        // That still leaves some ambiguity, such as C-S-A vs. C-A, but that's
-        // OK, and applications can handle that.
-        let onlykey: key_code = nkey & KEYC_MASK_KEY;
-        if ((onlykey > 0x20 && onlykey < 0x7f) || KEYC_IS_UNICODE(nkey))
-            && (nkey & KEYC_MASK_MODIFIERS) == KEYC_SHIFT
-        {
-            nkey &= !KEYC_SHIFT;
-        }
+        let nkey = tty_keys_extended_key_code(number, modifiers, bspace).ok_or(Stop::No)?;
 
         if log_get_level() != 0 {
             log_debug!(
-                "{0}: extended key {2:1$} is {3:#x} ({4})",
-                _s((*c).name),
-                *size,
-                _s(buf),
+                "{}: extended key {} is {:#x} ({})",
+                _s((*(*tty).client).name),
+                _b(buf.get(..size).unwrap_or_default()),
                 nkey,
                 _b(&key_string_lookup_key(nkey, 1))
             );
         }
 
-        *key = nkey;
-        0
+        Ok((size, nkey))
     }
 }
 
-/// Handle mouse key input. Returns 0 for success, -1 for failure, 1 for partial
-/// (probably a mouse sequence but need more data), -2 if an invalid mouse
-/// sequence.
-unsafe fn tty_keys_mouse(
-    tty: *mut tty,
-    buf: *const u8,
-    len: usize,
-    size: *mut usize,
-    m: *mut mouse_event,
-) -> i32 {
+/// The mouse event of a sequence that was handled: its size.
+enum Mouse {
+    /// The event is in the `mouse_event`.
+    Event(usize),
+    /// The sequence is a mouse sequence that is not used: a button or position out of range, or
+    /// the release of the wheel.
+    Dropped(usize),
+}
+
+/// Handle mouse key input. The reply is the size of a mouse sequence, with its event in `m`, or
+/// that it is a mouse sequence that is dropped.
+///
+/// # Safety
+/// `tty.client` is the valid client of the tty.
+unsafe fn tty_keys_mouse(tty: *mut tty, buf: &[u8], m: &mut mouse_event) -> Reply<Mouse> {
     unsafe {
-        let c = (*tty).client;
-        let mut x: u32 = 0;
-        let mut y: u32 = 0;
-        let mut b: u32 = 0;
-        let mut sgr_b: u32 = 0;
-        let mut sgr_type: u8 = b' ';
-        let mut ch: u8;
-
-        // Standard mouse sequences are \x1b[M followed by three characters
-        // indicating button, X and Y, all based at 32 with 1,1 top-left.
-        //
-        // UTF-8 mouse sequences are similar but the three are expressed as
-        // UTF-8 characters.
-        //
-        // SGR extended mouse sequences are \x1b[< followed by three numbers in
-        // decimal and separated by semicolons indicating button, X and Y. A
-        // trailing 'M' is click or scroll and trailing 'm' release. All are
-        // based at 0 with 1,1 top-left.
-
-        *size = 0;
-
-        // First two bytes are always \x1b[.
-        if *buf != b'\x1b' {
-            return -1;
-        }
-        if len == 1 {
-            return 1;
-        }
-        if *buf.add(1) != b'[' {
-            return -1;
-        }
-        if len == 2 {
-            return 1;
-        }
-
-        // Third byte is M in old standard (and UTF-8 extension which we do not
-        // support), < in SGR extension.
-        if *buf.add(2) == b'M' {
-            // Read the three inputs.
-            *size = 3;
-            for i in 0..3 {
-                if len <= *size {
-                    return 1;
-                }
-                ch = *buf.add(*size);
-                *size += 1;
-                if i == 0 {
-                    b = ch as u32;
-                } else if i == 1 {
-                    x = ch as u32;
-                } else {
-                    y = ch as u32;
-                }
-            }
-            log_debug!("{0}: mouse input: {2:1$}", _s((*c).name), *size, _s(buf));
-
-            // Check and return the mouse input.
-            if b < MOUSE_PARAM_BTN_OFF || x < MOUSE_PARAM_POS_OFF || y < MOUSE_PARAM_POS_OFF {
-                return -2;
-            }
-            b -= MOUSE_PARAM_BTN_OFF;
-            x -= MOUSE_PARAM_POS_OFF;
-            y -= MOUSE_PARAM_POS_OFF;
-        } else if *buf.add(2) == b'<' {
-            // Read the three inputs.
-            *size = 3;
-            loop {
-                if len <= *size {
-                    return 1;
-                }
-                ch = *buf.add(*size);
-                *size += 1;
-                if ch == b';' {
-                    break;
-                }
-                if !ch.is_ascii_digit() {
-                    return -1;
-                }
-                // Numbers from the terminal wrap as the u_int of C does.
-                sgr_b = sgr_b.wrapping_mul(10).wrapping_add((ch - b'0') as u32);
-            }
-            loop {
-                if len <= *size {
-                    return 1;
-                }
-                ch = *buf.add(*size);
-                *size += 1;
-                if ch == b';' {
-                    break;
-                }
-                if !ch.is_ascii_digit() {
-                    return -1;
-                }
-                x = x.wrapping_mul(10).wrapping_add((ch - b'0') as u32);
-            }
-            loop {
-                if len <= *size {
-                    return 1;
-                }
-                ch = *buf.add(*size);
-                *size += 1;
-                if ch == b'M' || ch == b'm' {
-                    break;
-                }
-                if !ch.is_ascii_digit() {
-                    return -1;
-                }
-                y = y.wrapping_mul(10).wrapping_add((ch - b'0') as u32);
-            }
-            log_debug!(
-                "{0}: mouse input (SGR): {2:1$}",
-                _s((*c).name),
-                *size,
-                _s(buf)
-            );
-
-            // Check and return the mouse input.
-            if x < 1 || y < 1 {
-                return -2;
-            }
-            x -= 1;
-            y -= 1;
-            b = sgr_b;
-
-            // Type is M for press, m for release.
-            sgr_type = ch;
-            if sgr_type == b'm' {
-                b = 3;
-            }
-
-            // Some terminals (like PuTTY 0.63) mistakenly send
-            // button-release events for scroll-wheel button-press event.
-            // Discard it before it reaches any program running inside
-            // tmux.
-            if sgr_type == b'm' && MOUSE_WHEEL(sgr_b) {
-                return -2;
-            }
-        } else {
-            return -1;
-        }
+        let seq = tty_keys_mouse_parse(buf)?;
+        log_debug!(
+            "{}: {}: {}",
+            _s((*(*tty).client).name),
+            if seq.sgr {
+                "mouse input (SGR)"
+            } else {
+                "mouse input"
+            },
+            _b(buf.get(..seq.size).unwrap_or_default())
+        );
+        let Some(e) = seq.event else {
+            return Ok(Mouse::Dropped(seq.size));
+        };
 
         // Fill mouse event.
-        (*m).lx = (*tty).mouse_last_x;
-        (*m).x = x;
-        (*m).ly = (*tty).mouse_last_y;
-        (*m).y = y;
-        (*m).lb = (*tty).mouse_last_b;
-        (*m).b = b;
-        (*m).sgr_type = sgr_type as u32;
-        (*m).sgr_b = sgr_b;
+        m.lx = (*tty).mouse_last_x;
+        m.x = e.x;
+        m.ly = (*tty).mouse_last_y;
+        m.y = e.y;
+        m.lb = (*tty).mouse_last_b;
+        m.b = e.b;
+        m.sgr_type = e.sgr_type as u32;
+        m.sgr_b = e.sgr_b;
 
         // Update last mouse state.
-        (*tty).mouse_last_x = x;
-        (*tty).mouse_last_y = y;
-        (*tty).mouse_last_b = b;
+        (*tty).mouse_last_x = e.x;
+        (*tty).mouse_last_y = e.y;
+        (*tty).mouse_last_b = e.b;
 
-        0
+        Ok(Mouse::Event(seq.size))
     }
 }
 
-// Handle OSC 52 clipboard input. Returns 0 for success, -1 for failure, 1 for
-// partial.
-
-unsafe fn tty_keys_clipboard(
-    tty: *mut tty,
-    mut buf: *const u8,
-    len: usize,
-    size: *mut usize,
-) -> i32 {
+/// Handle OSC 52 clipboard input.
+///
+/// # Safety
+/// `tty.client` is the valid client of the tty.
+unsafe fn tty_keys_clipboard(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
-        let c = (*tty).client;
-        let mut end: usize;
-        let mut terminator: usize = 0;
-        let mut clip: u8 = 0;
-
-        *size = 0;
-
-        // First five bytes are always \x1b]52;.
-        if *buf != b'\x1b' {
-            return -1;
-        }
-        if len == 1 {
-            return 1;
-        }
-        if *buf.add(1) != b']' {
-            return -1;
-        }
-        if len == 2 {
-            return 1;
-        }
-        if *buf.add(2) != b'5' {
-            return -1;
-        }
-        if len == 3 {
-            return 1;
-        }
-        if *buf.add(3) != b'2' {
-            return -1;
-        }
-        if len == 4 {
-            return 1;
-        }
-        if *buf.add(4) != b';' {
-            return -1;
-        }
-        if len == 5 {
-            return 1;
-        }
-
-        // Find the terminator if any.
-        end = 5;
-        while end < len {
-            if *buf.add(end) == b'\x07' {
-                terminator = 1;
-                break;
-            }
-            if end > 5 && *buf.add(end - 1) == b'\x1b' && *buf.add(end) == b'\\' {
-                terminator = 2;
-                break;
-            }
-            end += 1;
-        }
-        if end == len {
-            return 1;
-        }
-        *size = end + 1;
-
-        // Skip the initial part.
-        buf = buf.add(5);
-        end -= 5;
-
-        // Adjust end so that it points to the start of the terminator.
-        end -= terminator - 1;
-
-        // Save which clipboard was used from the second argument. If more than one is specified
-        // (should not happen), ignore the argument.
-        if end >= 2 && *buf != b';' && *buf.add(1) == b';' {
-            clip = *buf;
-        }
-
-        // Skip the second argument.
-        while end != 0 && *buf != b';' {
-            buf = buf.add(1);
-            end -= 1;
-        }
-        if end == 0 || end == 1 {
-            return 0;
-        }
-        buf = buf.add(1);
-        end -= 1;
-
-        // It has to be a string so copy it.
-        let copy: *mut u8 = xmalloc(end + 1).as_ptr().cast();
-        libc::memcpy(copy.cast(), buf.cast(), end);
-        *copy.add(end) = b'\0';
-
-        // Convert from base64.
-        let needed: usize = end.div_ceil(4) * 3;
-        if needed == 0 {
-            free_(copy);
-            return 0;
-        }
-        let Some(decoded) = b64_pton(cstr_bytes(copy).unwrap_or_default()) else {
-            free_(copy);
-            return 0;
+        let reply = tty_keys_clipboard_parse(buf)?;
+        let Some((clip, decoded)) = reply.data else {
+            return Ok(reply.size);
         };
-        free_(copy);
-        let outlen = decoded.len() as i32;
         let out = xstrdup_bytes(&decoded).as_ptr();
-
-        // log_debug( c!("%s: %.*s\0"), __func__, outlen, out);
 
         // Set reply if any.
         let mut cd = input_request_clipboard_data {
             buf: out,
-            len: outlen as usize,
+            len: decoded.len(),
             clip,
         };
         input_request_reply(
-            c,
+            (*tty).client,
             input_request_type::INPUT_REQUEST_CLIPBOARD,
             (&raw mut cd).cast(),
         );
 
         // Create a buffer if requested.
         if (*tty).flags.intersects(tty_flags::TTY_OSC52QUERY) {
-            paste_add(null_mut(), out, outlen as usize);
+            paste_add(null_mut(), out, decoded.len());
             evtimer_del(&raw mut (*tty).clipboard_timer);
             (*tty).flags &= !tty_flags::TTY_OSC52QUERY;
         } else {
             free_(out);
         }
 
-        0
+        Ok(reply.size)
     }
 }
 
-// Handle primary device attributes input. Returns 0 for success, -1 for
-// failure, 1 for partial.
-
-unsafe fn tty_keys_device_attributes(
-    tty: *mut tty,
-    buf: *const u8,
-    len: usize,
-    size: *mut usize,
-) -> i32 {
+/// Handle primary device attributes input.
+///
+/// # Safety
+/// `tty.client` is the valid client of the tty.
+unsafe fn tty_keys_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         let c = (*tty).client;
-        let mut n: u32 = 0;
-        let mut tmp: [u8; 128] = [0; 128];
-        let mut endptr: *mut u8 = null_mut();
-        let mut p: [u32; 32] = [0; 32];
 
-        *size = 0;
         if (*tty).flags.intersects(tty_flags::TTY_HAVEDA) {
-            return -1;
+            return Err(Stop::No);
         }
-
-        // First three bytes are always \x1b[?.
-        if *buf != b'\x1b' {
-            return -1;
-        }
-        if len == 1 {
-            return 1;
-        }
-        if *buf.add(1) != b'[' {
-            return -1;
-        }
-        if len == 2 {
-            return 1;
-        }
-        if *buf.add(2) != b'?' {
-            return -1;
-        }
-        if len == 3 {
-            return 1;
-        }
-
-        // Copy the rest up to a c.
-        let mut found = false;
-        let mut i: usize = 0;
-        for j in 0..tmp.len() {
-            i = j;
-            if 3 + i == len {
-                return 1;
-            }
-            if (*buf.add(3 + i)).is_ascii_lowercase() {
-                found = true;
-                break;
-            }
-            tmp[i] = *buf.add(3 + i);
-        }
-        // Only accept c, so a reply of another kind (such as a theme report) is not taken for DA.
-        if !found || *buf.add(3 + i) != b'c' {
-            return -1;
-        }
-        tmp[i] = b'\0';
-        *size = 4 + i;
-
-        // Convert all arguments to numbers.
-        let mut cp = tmp.as_mut_ptr();
-        let mut next: *mut u8;
-        while {
-            next = strsep(&raw mut cp, c!(";"));
-            !next.is_null()
-        } {
-            p[n as usize] = libc::strtoul(next, &raw mut endptr, 10) as u32;
-            if *endptr != b'\0' {
-                p[n as usize] = 0;
-            }
-            n += 1;
-            if n == p.len() as u32 {
-                break;
-            }
-        }
+        let (size, params) = tty_keys_da_parse(buf, b'?')?;
 
         // Add terminal features.
-        if matches!(p[0], 61..=65) {
-            // level 1-5
-            for i in 1..n {
-                // log_debug( c!("%s: DA feature: %d\0"), (*c).name, p[i as usize]);
-                if p[i as usize] == 4 {
-                    tty_parse_client_features(c, b"sixel", b",");
-                }
-                if p[i as usize] == 21 {
-                    tty_parse_client_features(c, b"margins", b",");
-                }
-                if p[i as usize] == 28 {
-                    tty_parse_client_features(c, b"rectfill", b",");
-                }
-                if p[i as usize] == 52 {
-                    tty_parse_client_features(c, b"clipboard", b",");
-                }
-            }
+        for feature in tty_keys_da_features(&params) {
+            tty_parse_client_features(c, feature, b",");
         }
-        // log_debug( c!("%s: received primary DA %.*s\0"), (*c).name, *size as i32, buf);
 
         tty_update_features(tty);
         (*tty).flags |= tty_flags::TTY_HAVEDA;
 
-        0
+        Ok(size)
     }
 }
 
-/// Handle a synchronized update mode response. Returns 0 for success, -1 for failure, 1 for
-/// partial.
-unsafe fn tty_keys_sync(tty: *mut tty, buf: *const u8, len: usize, size: *mut usize) -> i32 {
-    // The response is always \033[?2026;Ps$y.
-    const PREFIX: &[u8] = b"\x1b[?2026;";
-
+/// Handle a synchronized update mode response.
+///
+/// # Safety
+/// `tty.client` is the valid client of the tty.
+unsafe fn tty_keys_sync(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         let c = (*tty).client;
 
-        *size = 0;
         if (*tty).flags.intersects(tty_flags::TTY_HAVESYNC) {
-            return -1;
+            return Err(Stop::No);
         }
-
-        let mut i = 0;
-        while i < PREFIX.len() {
-            if i == len {
-                return 1;
-            }
-            if *buf.add(i) != PREFIX[i] {
-                return -1;
-            }
-            i += 1;
-        }
-        if i == len {
-            return 1;
-        }
-        if !(b'0'..=b'4').contains(&*buf.add(i)) {
-            return -1;
-        }
-        let status = *buf.add(i) - b'0';
-        i += 1;
-        if i == len {
-            return 1;
-        }
-        if *buf.add(i) != b'$' {
-            return -1;
-        }
-        i += 1;
-        if i == len {
-            return 1;
-        }
-        if *buf.add(i) != b'y' {
-            return -1;
-        }
-        i += 1;
-        *size = i;
+        let (size, status) = tty_keys_sync_parse(buf)?;
 
         if matches!(status, 1..=3) {
             tty_parse_client_features(c, b"sync", b",");
@@ -2177,215 +2202,99 @@ unsafe fn tty_keys_sync(tty: *mut tty, buf: *const u8, len: usize, size: *mut us
         log_debug!(
             "{}: received DECRPM {}",
             _s((*c).name),
-            String::from_utf8_lossy(std::slice::from_raw_parts(buf, *size))
+            _b(buf.get(..size).unwrap_or_default())
         );
         (*tty).flags |= tty_flags::TTY_HAVESYNC;
 
-        0
+        Ok(size)
     }
 }
 
-/// Handle secondary device attributes input. Returns 0 for success, -1 for failure, 1 for partial.
-unsafe fn tty_keys_device_attributes2(
-    tty: *mut tty,
-    buf: *const u8,
-    len: usize,
-    size: *mut usize,
-) -> i32 {
+/// Handle secondary device attributes input.
+///
+/// # Safety
+/// `tty.client` is the valid client of the tty.
+unsafe fn tty_keys_device_attributes2(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         let c = (*tty).client;
-        let mut n: u32 = 0;
-        let mut tmp: [u8; 128] = [0; 128];
-        let mut endptr: *mut u8 = null_mut();
-        let mut p: [u32; 32] = [0; 32];
 
-        *size = 0;
         if (*tty).flags.intersects(tty_flags::TTY_HAVEDA2) {
-            return -1;
+            return Err(Stop::No);
         }
-
-        // First three bytes are always \x1b[>.
-        if *buf != b'\x1b' {
-            return -1;
-        }
-        if len == 1 {
-            return 1;
-        }
-        if *buf.add(1) != b'[' {
-            return -1;
-        }
-        if len == 2 {
-            return 1;
-        }
-        if *buf.add(2) != b'>' {
-            return -1;
-        }
-        if len == 3 {
-            return 1;
-        }
-
-        // Copy the rest up to a c.
-        let mut found = false;
-        let mut i: usize = 0;
-        for j in 0..tmp.len() {
-            i = j;
-            if 3 + i == len {
-                return 1;
-            }
-            if (*buf.add(3 + i)).is_ascii_lowercase() {
-                found = true;
-                break;
-            }
-            tmp[i] = *buf.add(3 + i);
-        }
-        // Only accept c, so a reply of another kind (such as a theme report) is not taken for DA.
-        if !found || *buf.add(3 + i) != b'c' {
-            return -1;
-        }
-        tmp[i] = b'\0';
-        *size = 4 + i;
-
-        // Convert all arguments to numbers.
-        let mut cp = tmp.as_mut_ptr();
-        let mut next: *mut u8;
-        while {
-            next = strsep(&raw mut cp, c!(";"));
-            !next.is_null()
-        } {
-            p[n as usize] = libc::strtoul(next, &raw mut endptr, 10) as u32;
-            if *endptr != b'\0' {
-                p[n as usize] = 0;
-            }
-            n += 1;
-            if n == p.len() as u32 {
-                break;
-            }
-        }
+        let (size, params) = tty_keys_da_parse(buf, b'>')?;
 
         // Add terminal features. We add DECSLRM and DECFRA for some
         // identification codes here, notably 64 will catch VT520, even though
         // we can't use level 5 from DA because of VTE.
-        match p[0] as u8 {
-            b'M' => {
-                // mintty
-                tty_default_features(c, c!("mintty"), 0);
-            }
-            b'T' => {
-                // tmux
-                tty_default_features(c, c!("tmux"), 0);
-            }
-            b'U' => {
-                // rxvt-unicode
-                tty_default_features(c, c!("rxvt-unicode"), 0);
-            }
-            _ => {}
+        if let Some(name) = tty_keys_da2_terminal(&params) {
+            tty_default_features(c, name.as_ptr().cast(), 0);
         }
-        // log_debug( c!("%s: received secondary DA %.*s\0"), (*c).name, *size as i32, buf);
 
         tty_update_features(tty);
         (*tty).flags |= tty_flags::TTY_HAVEDA2;
 
-        0
+        Ok(size)
     }
 }
 
-// Handle extended device attributes input. Returns 0 for success, -1 for
-// failure, 1 for partial.
-
-unsafe fn tty_keys_extended_device_attributes(
-    tty: *mut tty,
-    buf: *const u8,
-    len: usize,
-    size: *mut usize,
-) -> i32 {
+/// Handle extended device attributes input.
+///
+/// # Safety
+/// `tty.client` is the valid client of the tty.
+unsafe fn tty_keys_extended_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
         let c = (*tty).client;
-        let mut i: usize = 0;
-        let mut tmp: [u8; 128] = [0; 128];
 
-        *size = 0;
         if (*tty).flags.intersects(tty_flags::TTY_HAVEXDA) {
-            return -1;
+            return Err(Stop::No);
         }
-
-        // First four bytes are always \x1bP>|.
-        if *buf != b'\x1b' {
-            return -1;
-        }
-        if len == 1 {
-            return 1;
-        }
-        if *buf.add(1) != b'P' {
-            return -1;
-        }
-        if len == 2 {
-            return 1;
-        }
-        if *buf.add(2) != b'>' {
-            return -1;
-        }
-        if len == 3 {
-            return 1;
-        }
-        if *buf.add(3) != b'|' {
-            return -1;
-        }
-        if len == 4 {
-            return 1;
-        }
-
-        // Copy the rest up to \x1b\.
-        let mut found = false;
-        for j in 0..tmp.len() - 1 {
-            i = j;
-            if 4 + i == len {
-                return 1;
-            }
-            if *buf.add(4 + i - 1) == b'\x1b' && *buf.add(4 + i) == b'\\' {
-                found = true;
-                break;
-            }
-            tmp[i] = *buf.add(4 + i);
-        }
-        if !found {
-            return -1;
-        }
-        tmp[i - 1] = b'\0';
-        *size = 5 + i;
+        let (size, text) = tty_keys_xda_parse(buf)?;
 
         // Add terminal features.
-        if libc::strncmp(tmp.as_ptr(), c!("iTerm2 "), 7) == 0 {
-            tty_default_features(c, c!("iTerm2"), 0);
-        } else if libc::strncmp(tmp.as_ptr(), c!("tmux "), 5) == 0 {
-            tty_default_features(c, c!("tmux"), 0);
-        } else if libc::strncmp(tmp.as_ptr(), c!("XTerm("), 6) == 0 {
-            tty_default_features(c, c!("XTerm"), 0);
-        } else if libc::strncmp(tmp.as_ptr(), c!("mintty "), 7) == 0 {
-            tty_default_features(c, c!("mintty"), 0);
-        } else if libc::strncmp(tmp.as_ptr(), c!("foot("), 5) == 0 {
-            tty_default_features(c, c!("foot"), 0);
-        } else if libc::strncmp(tmp.as_ptr(), c!("WezTerm "), 7) == 0 {
-            tty_default_features(c, c!("WezTerm"), 0);
-        } else if libc::strncmp(tmp.as_ptr(), c!("ghostty "), 8) == 0 {
-            tty_default_features(c, c!("ghostty"), 0);
-        } else if libc::strncmp(tmp.as_ptr(), c!("Rio "), 4) == 0 {
-            tty_default_features(c, c!("Rio"), 0);
+        if let Some(name) = tty_keys_xda_terminal(text) {
+            tty_default_features(c, name.as_ptr().cast(), 0);
         }
-        // log_debug( c!("%s: received extended DA %.*s\0"), (*c).name, *size as i32, buf);
 
         free_((*c).term_type);
-        (*c).term_type = xstrdup(tmp.as_ptr()).as_ptr();
+        (*c).term_type = xstrdup_bytes(text).as_ptr();
 
         tty_update_features(tty);
         (*tty).flags |= tty_flags::TTY_HAVEXDA;
 
-        0
+        Ok(size)
     }
 }
 
-// Handle foreground or background input. Returns 0 for success, -1 for
-// failure, 1 for partial.
+/// Handle foreground or background input: the size of the reply. The colour goes to `fg` or `bg`.
+///
+/// # Safety
+/// `fg` and `bg` are valid for a write (they can be fields of the tty).
+unsafe fn tty_keys_colours_reply(
+    tty: *mut tty,
+    buf: &[u8],
+    fg: *mut i32,
+    bg: *mut i32,
+) -> Reply<usize> {
+    unsafe {
+        let reply = tty_keys_colours_parse(buf)?;
+        if let Some(colour) = reply.colour {
+            if reply.fg {
+                *fg = colour;
+                (*tty).flags &= !tty_flags::TTY_WAITFG;
+            } else {
+                *bg = colour;
+                (*tty).flags &= !tty_flags::TTY_WAITBG;
+            }
+        }
+        Ok(reply.size)
+    }
+}
 
+/// Handle foreground or background input. Returns 0 for success, -1 for failure, 1 for partial
+/// (adapter for `server_fn.rs`).
+///
+/// # Safety
+/// `buf` is valid for reads of `len` bytes, and `size`, `fg` and `bg` are valid for a write.
 pub unsafe fn tty_keys_colours(
     tty: *mut tty,
     buf: *const u8,
@@ -2395,94 +2304,15 @@ pub unsafe fn tty_keys_colours(
     bg: *mut i32,
 ) -> i32 {
     unsafe {
-        let c = (*tty).client;
-        let mut tmp: [u8; 128] = [0; 128];
-
         *size = 0;
-
-        // First four bytes are always \x1b]1 and 0 or 1 and ;.
-        if *buf != b'\x1b' {
-            return -1;
-        }
-        if len == 1 {
-            return 1;
-        }
-        if *buf.add(1) != b']' {
-            return -1;
-        }
-        if len == 2 {
-            return 1;
-        }
-        if *buf.add(2) != b'1' {
-            return -1;
-        }
-        if len == 3 {
-            return 1;
-        }
-        if *buf.add(3) != b'0' && *buf.add(3) != b'1' {
-            return -1;
-        }
-        if len == 4 {
-            return 1;
-        }
-        if *buf.add(4) != b';' {
-            return -1;
-        }
-        if len == 5 {
-            return 1;
-        }
-
-        let mut found = false;
-        let mut i: usize = 0;
-        // Copy the rest up to \x1b\ or \x07.
-        for j in 0..tmp.len() - 1 {
-            i = j;
-            if 5 + i == len {
-                return 1;
+        match tty_keys_colours_reply(tty, std::slice::from_raw_parts(buf, len), fg, bg) {
+            Ok(n) => {
+                *size = n;
+                0
             }
-            if *buf.add(5 + i - 1) == b'\x1b' && *buf.add(5 + i) == b'\\' {
-                found = true;
-                break;
-            }
-            if *buf.add(5 + i) == b'\x07' {
-                found = true;
-                break;
-            }
-            tmp[i] = *buf.add(5 + i);
+            Err(Stop::No) => -1,
+            Err(Stop::Partial) => 1,
         }
-        if !found {
-            return -1;
-        }
-        *size = 6 + i;
-        if i == 0 {
-            return 0;
-        }
-        if tmp[i - 1] == b'\x1b' {
-            tmp[i - 1] = b'\0';
-        } else {
-            tmp[i] = b'\0';
-        }
-
-        let n: i32 = colour_parse_x11(&tmp);
-        if n != -1 && *buf.add(3) == b'0' {
-            if !c.is_null() {
-                // log_debug( c!("%s fg is %s\0"), (*c).name, colour_tostring(n));
-            } else {
-                // log_debug( c!("fg is %s\0"), colour_tostring(n));
-            }
-            *fg = n;
-            (*tty).flags &= !tty_flags::TTY_WAITFG;
-        } else if n != -1 {
-            if !c.is_null() {
-                // log_debug( c!("%s bg is %s\0"), (*c).name, colour_tostring(n));
-            } else {
-                // log_debug( c!("bg is %s\0"), colour_tostring(n));
-            }
-            *bg = n;
-            (*tty).flags &= !tty_flags::TTY_WAITBG;
-        }
-
-        0
     }
 }
 
@@ -2557,28 +2387,26 @@ fn tty_keys_palette_parse(buf: &[u8]) -> palette_parse {
     palette_parse::Partial
 }
 
-/// Handle OSC 4 palette colour responses. Returns 0 for success, -1 for failure, 1 for partial.
-unsafe fn tty_keys_palette(tty: *mut tty, buf: *const u8, len: usize, size: *mut usize) -> i32 {
+/// Handle OSC 4 palette colour responses.
+///
+/// # Safety
+/// `tty.client` is the valid client of the tty.
+unsafe fn tty_keys_palette(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
-        *size = 0;
-
-        // SAFETY: buf is the input buffer of the terminal, len bytes long.
-        match tty_keys_palette_parse(std::slice::from_raw_parts(buf, len)) {
-            palette_parse::No => -1,
-            palette_parse::Partial => 1,
+        match tty_keys_palette_parse(buf) {
+            palette_parse::No => Err(Stop::No),
+            palette_parse::Partial => Err(Stop::Partial),
             palette_parse::Yes {
-                size: n,
+                size,
                 idx,
                 mut text,
             } => {
-                *size = n;
-
                 // Work out the colour.
                 text.truncate(text.iter().position(|&b| b == 0).unwrap_or(text.len()));
                 text.push(0);
                 let c = colour_parse_x11(&text);
                 if c == -1 {
-                    return 0;
+                    return Ok(size);
                 }
                 let mut pd = input_request_palette_data { idx, c };
                 input_request_reply(
@@ -2587,7 +2415,7 @@ unsafe fn tty_keys_palette(tty: *mut tty, buf: *const u8, len: usize, size: *mut
                     (&raw mut pd).cast(),
                 );
 
-                0
+                Ok(size)
             }
         }
     }
@@ -2669,6 +2497,15 @@ mod tests {
         assert_eq!(tty_keys_palette_parse(&long), palette_parse::No);
     }
 
+    /// The C result of a handler of a reply (0, -1 or 1) and the size (0 if there is no reply).
+    fn code(reply: Reply<usize>) -> (i32, usize) {
+        match reply {
+            Ok(size) => (0, size),
+            Err(Stop::No) => (-1, 0),
+            Err(Stop::Partial) => (1, 0),
+        }
+    }
+
     /// Run `tty_keys_winsz` on `input` for a tty of 80x24 cells.
     fn winsz(input: &[u8], query: bool) -> (i32, usize, tty) {
         // SAFETY: an all-zero tty is a valid blank tty; the zero client is only used for logging.
@@ -2681,8 +2518,7 @@ mod tests {
             if query {
                 t.flags |= tty_flags::TTY_WINSIZEQUERY;
             }
-            let mut size = 99;
-            let rc = tty_keys_winsz(&raw mut t, input.as_ptr(), input.len(), &raw mut size);
+            let (rc, size) = code(tty_keys_winsz(&raw mut t, input));
             (rc, size, t)
         }
     }
@@ -2695,11 +2531,10 @@ mod tests {
             let mut c: client = zeroed();
             let mut t: tty = zeroed();
             t.client = &raw mut c;
-            let mut size = 99;
             if secondary {
-                tty_keys_device_attributes2(&raw mut t, input.as_ptr(), input.len(), &raw mut size)
+                code(tty_keys_device_attributes2(&raw mut t, input)).0
             } else {
-                tty_keys_device_attributes(&raw mut t, input.as_ptr(), input.len(), &raw mut size)
+                code(tty_keys_device_attributes(&raw mut t, input)).0
             }
         }
     }
@@ -2716,8 +2551,7 @@ mod tests {
             if have {
                 t.flags |= tty_flags::TTY_HAVESYNC;
             }
-            let mut size = 99;
-            let rc = tty_keys_sync(&raw mut t, input.as_ptr(), input.len(), &raw mut size);
+            let (rc, size) = code(tty_keys_sync(&raw mut t, input));
             (rc, size, t)
         }
     }
@@ -2783,6 +2617,484 @@ mod tests {
         assert_eq!(winsz(b"x", true).0, -1);
         assert_eq!(winsz(b"\x1b[8;3x", true).0, -1);
         assert_eq!(winsz(b"\x1b[9;3;4t", true).0, -1);
+    }
+
+    #[test]
+    fn strtoul_is_the_one_of_libc() {
+        // What libc gives for a text, and for `sscanf(text, "%u")`.
+        fn libc_strtoul(s: &[u8]) -> Option<(u64, usize)> {
+            let c = std::ffi::CString::new(s).unwrap();
+            let mut end: *mut u8 = std::ptr::null_mut();
+            // SAFETY: `c` is a C string and `end` is valid for a write.
+            let value = unsafe { ::libc::strtoul(c.as_ptr(), (&raw mut end).cast(), 10) };
+            // SAFETY: `end` points into `c`.
+            let used = unsafe { end.cast_const().offset_from(c.as_ptr().cast()) } as usize;
+            (used != 0).then_some((value as u64, used))
+        }
+        fn libc_scan_u(s: &[u8]) -> Option<u32> {
+            let c = std::ffi::CString::new(s).unwrap();
+            let mut value: u32 = 0;
+            // SAFETY: `c` is a C string and `value` is valid for a write.
+            let n = unsafe { libc::sscanf(c.as_ptr(), c"%u".as_ptr(), &raw mut value) };
+            (n == 1).then_some(value)
+        }
+        let texts: [&[u8]; 28] = [
+            b"",
+            b"0",
+            b"7",
+            b"62;4",
+            b"  12",
+            b"\t\n\x0b\x0c\r5",
+            b"+5",
+            b"-5",
+            b"-0",
+            b"- 5",
+            b"x5",
+            b"5x",
+            b"0x10",
+            b"007",
+            b"4294967295",
+            b"4294967296",
+            b"4294967297",
+            b"18446744073709551615",
+            b"18446744073709551616",
+            b"-18446744073709551615",
+            b"-18446744073709551616",
+            b"99999999999999999999999",
+            b"-99999999999999999999999",
+            b"\x0b",
+            b"+",
+            b"-",
+            b" ",
+            b"1;2",
+        ];
+        for text in texts {
+            assert_eq!(tty_keys_strtoul(text), libc_strtoul(text), "{text:?}");
+            assert_eq!(
+                tty_keys_scan_u(text).map(|(value, _)| value),
+                libc_scan_u(text),
+                "{text:?}"
+            );
+        }
+        // Texts made of a few kinds of bytes, in a fixed order of generation.
+        let alphabet = b" +-09;x";
+        let mut state: u32 = 12345;
+        for _ in 0..2000 {
+            let mut text = Vec::new();
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            for _ in 0..(state >> 16) % 24 {
+                state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                text.push(alphabet[(state >> 16) as usize % alphabet.len()]);
+            }
+            assert_eq!(tty_keys_strtoul(&text), libc_strtoul(&text), "{text:?}");
+            assert_eq!(
+                tty_keys_scan_u(&text).map(|(value, _)| value),
+                libc_scan_u(&text),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_two_numbers_is_sscanf() {
+        let libc_scan = |s: &[u8], format: &CStr| {
+            let c = std::ffi::CString::new(s).unwrap();
+            let (mut a, mut b) = (0u32, 0u32);
+            // SAFETY: `c` and `format` are C strings and the two pointers are valid for a write.
+            let n = unsafe { libc::sscanf(c.as_ptr(), format.as_ptr(), &raw mut a, &raw mut b) };
+            (n == 2).then_some((a, b))
+        };
+        for (text, prefix, format) in [
+            (&b"8;30;100"[..], &b"8;"[..], c"8;%u;%u"),
+            (b"8;30", b"8;", c"8;%u;%u"),
+            (b"8;30;", b"8;", c"8;%u;%u"),
+            (b"8;;1", b"8;", c"8;%u;%u"),
+            (b"9;3;4", b"8;", c"8;%u;%u"),
+            (b"4;480;800;1", b"4;", c"4;%u;%u"),
+            (b"27;5;65", b"27;", c"27;%u;%u"),
+            (b"27;5", b"27;", c"27;%u;%u"),
+            (b"270;5;65", b"27;", c"27;%u;%u"),
+            (b"65;5", b"", c"%u;%u"),
+            (b"65", b"", c"%u;%u"),
+            (b"65;", b"", c"%u;%u"),
+            (b";5", b"", c"%u;%u"),
+            (b"4294967296;4294967297", b"", c"%u;%u"),
+            (b"99999999999999999999;1", b"", c"%u;%u"),
+        ] {
+            assert_eq!(
+                tty_keys_scan_uu(text, prefix),
+                libc_scan(text, format),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_is_no_or_partial() {
+        assert_eq!(tty_keys_prefix(b"\x1b[A", b"\x1b["), Ok(&b"A"[..]));
+        assert_eq!(tty_keys_prefix(b"\x1b[", b"\x1b["), Ok(&b""[..]));
+        assert_eq!(tty_keys_prefix(b"\x1b", b"\x1b["), Err(Stop::Partial));
+        assert_eq!(tty_keys_prefix(b"", b"\x1b["), Err(Stop::Partial));
+        assert_eq!(tty_keys_prefix(b"\x1bO", b"\x1b["), Err(Stop::No));
+        assert_eq!(tty_keys_prefix(b"x\x1b", b"\x1b["), Err(Stop::No));
+    }
+
+    #[test]
+    fn da_parse() {
+        assert_eq!(
+            tty_keys_da_parse(b"\x1b[?62;4;21;28;52cxy", b'?'),
+            Ok((17, vec![62, 4, 21, 28, 52]))
+        );
+        assert_eq!(tty_keys_da_parse(b"\x1b[?c", b'?'), Ok((4, vec![0])));
+        assert_eq!(
+            tty_keys_da_parse(b"\x1b[>84;0;0c", b'>'),
+            Ok((10, vec![84, 0, 0]))
+        );
+        // A number that is not all digits is 0, a big one is the u_int that C takes from it.
+        assert_eq!(
+            tty_keys_da_parse(b"\x1b[?6;;99999999999;-1;+7; 8;9 ;0X1c", b'?'),
+            Ok((34, vec![6, 0, 1_215_752_191, 0xffff_ffff, 7, 8, 0, 0]))
+        );
+        // The marker has to be the one asked for, and only c ends the reply.
+        assert_eq!(tty_keys_da_parse(b"\x1b[>1c", b'?'), Err(Stop::No));
+        assert_eq!(tty_keys_da_parse(b"\x1b[?997;1n", b'?'), Err(Stop::No));
+        assert_eq!(tty_keys_da_parse(b"\x1b[?62;4", b'?'), Err(Stop::Partial));
+        assert_eq!(tty_keys_da_parse(b"\x1b[?", b'?'), Err(Stop::Partial));
+        assert_eq!(tty_keys_da_parse(b"", b'?'), Err(Stop::Partial));
+        // No letter in 128 bytes is not a reply, and more than 32 numbers are cut.
+        let mut long = b"\x1b[?".to_vec();
+        long.extend([b'1'; 128]);
+        long.push(b'c');
+        assert_eq!(tty_keys_da_parse(&long, b'?'), Err(Stop::No));
+        let mut many = b"\x1b[?".to_vec();
+        for n in 0..40 {
+            many.extend(format!("{n};").bytes());
+        }
+        many.push(b'c');
+        let (size, params) = tty_keys_da_parse(&many, b'?').unwrap();
+        assert_eq!((size, params.len(), params[31]), (many.len(), 32, 31));
+    }
+
+    #[test]
+    fn da_features_and_terminals() {
+        assert_eq!(
+            tty_keys_da_features(&[64, 4, 7, 21, 28, 52, 4]),
+            [
+                &b"sixel"[..],
+                b"margins",
+                b"rectfill",
+                b"clipboard",
+                b"sixel"
+            ]
+        );
+        // Only a level from 61 to 65 gives features.
+        assert!(tty_keys_da_features(&[60, 4]).is_empty());
+        assert!(tty_keys_da_features(&[66, 4]).is_empty());
+        assert!(tty_keys_da_features(&[]).is_empty());
+        assert_eq!(tty_keys_da2_terminal(&[77]), Some(c"mintty"));
+        assert_eq!(tty_keys_da2_terminal(&[84, 1]), Some(c"tmux"));
+        assert_eq!(tty_keys_da2_terminal(&[85 + 256]), Some(c"rxvt-unicode"));
+        assert_eq!(tty_keys_da2_terminal(&[1, 77]), None);
+        assert_eq!(tty_keys_da2_terminal(&[]), None);
+    }
+
+    #[test]
+    fn sync_parse() {
+        assert_eq!(tty_keys_sync_parse(b"\x1b[?2026;1$yx"), Ok((11, 1)));
+        assert_eq!(tty_keys_sync_parse(b"\x1b[?2026;5$y"), Err(Stop::No));
+        assert_eq!(tty_keys_sync_parse(b"\x1b[?2026;1$"), Err(Stop::Partial));
+        assert_eq!(tty_keys_sync_parse(b"\x1b[?2027;1$y"), Err(Stop::No));
+    }
+
+    #[test]
+    fn xda_parse() {
+        assert_eq!(
+            tty_keys_xda_parse(b"\x1bP>|XTerm(370)\x1b\\x"),
+            Ok((16, &b"XTerm(370)"[..]))
+        );
+        // C reads the text up to a NUL.
+        assert_eq!(
+            tty_keys_xda_parse(b"\x1bP>|ab\0cd\x1b\\"),
+            Ok((11, &b"ab"[..]))
+        );
+        assert_eq!(tty_keys_xda_parse(b"\x1bP>|\x1b\\"), Ok((6, &b""[..])));
+        assert_eq!(tty_keys_xda_parse(b"\x1bP>|abc\x1b"), Err(Stop::Partial));
+        assert_eq!(tty_keys_xda_parse(b"\x1bP>x"), Err(Stop::No));
+        assert_eq!(tty_keys_xda_parse(b"\x1bP>|"), Err(Stop::Partial));
+        // No end in 127 bytes.
+        let mut long = b"\x1bP>|".to_vec();
+        long.extend([b'a'; 200]);
+        assert_eq!(tty_keys_xda_parse(&long), Err(Stop::No));
+        for (text, name) in [
+            (&b"iTerm2 3.5"[..], Some(c"iTerm2")),
+            (b"tmux 3.8", Some(c"tmux")),
+            (b"XTerm(370)", Some(c"XTerm")),
+            (b"mintty 3.6", Some(c"mintty")),
+            (b"foot(1.2)", Some(c"foot")),
+            (b"WezTerm 2024", Some(c"WezTerm")),
+            (b"WezTermX", Some(c"WezTerm")),
+            (b"ghostty 1.0", Some(c"ghostty")),
+            (b"Rio 0.1", Some(c"Rio")),
+            (b"iTerm2", None),
+            (b"tmux", None),
+            (b"xterm(1)", None),
+            (b"", None),
+        ] {
+            assert_eq!(tty_keys_xda_terminal(text), name, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn colours_parse() {
+        let reply = |size, fg, colour| Ok(ColoursReply { size, fg, colour });
+        assert_eq!(
+            tty_keys_colours_parse(b"\x1b]10;rgb:ff/00/00\x1b\\z"),
+            reply(19, true, Some(colour_parse_x11(b"rgb:ff/00/00\0")))
+        );
+        assert_eq!(
+            tty_keys_colours_parse(b"\x1b]11;#00ff00\x07z"),
+            reply(13, false, Some(colour_parse_x11(b"#00ff00\0")))
+        );
+        // A colour that is not valid, and no colour.
+        assert_eq!(
+            tty_keys_colours_parse(b"\x1b]11;notacolour\x07"),
+            reply(16, false, None)
+        );
+        assert_eq!(
+            tty_keys_colours_parse(b"\x1b]10;\x07"),
+            reply(6, true, None)
+        );
+        assert_eq!(
+            tty_keys_colours_parse(b"\x1b]10;\x1b\\"),
+            reply(7, true, None)
+        );
+        assert_eq!(tty_keys_colours_parse(b"\x1b]12;x\x07"), Err(Stop::No));
+        assert_eq!(tty_keys_colours_parse(b"\x1b]10"), Err(Stop::Partial));
+        assert_eq!(tty_keys_colours_parse(b"\x1b]10;"), Err(Stop::Partial));
+        assert_eq!(tty_keys_colours_parse(b"\x1b]10;rgb:"), Err(Stop::Partial));
+        assert_eq!(
+            tty_keys_colours_parse(b"\x1b]10;rgb:\x1b"),
+            Err(Stop::Partial)
+        );
+        let mut long = b"\x1b]10;".to_vec();
+        long.extend([b'a'; 200]);
+        assert_eq!(tty_keys_colours_parse(&long), Err(Stop::No));
+    }
+
+    #[test]
+    fn winsz_parse() {
+        assert_eq!(
+            tty_keys_winsz_parse(b"\x1b[8;30;100tx"),
+            Ok(WinszReply::Chars {
+                size: 11,
+                sx: 100,
+                sy: 30
+            })
+        );
+        assert_eq!(
+            tty_keys_winsz_parse(b"\x1b[4;480;800t"),
+            Ok(WinszReply::Pixels {
+                size: 12,
+                xpixel: 800,
+                ypixel: 480
+            })
+        );
+        assert_eq!(
+            tty_keys_winsz_parse(b"\x1b[9;3;4t"),
+            Ok(WinszReply::Unknown(b"9;3;4".to_vec()))
+        );
+        assert_eq!(tty_keys_winsz_parse(b"\x1b[8;3"), Err(Stop::Partial));
+        assert_eq!(tty_keys_winsz_parse(b"\x1b["), Err(Stop::Partial));
+        assert_eq!(tty_keys_winsz_parse(b"\x1b[8;3x"), Err(Stop::No));
+        assert_eq!(tty_keys_winsz_parse(b"x"), Err(Stop::No));
+        // At most 61 bytes between \x1b[ and t.
+        let mut long = b"\x1b[".to_vec();
+        long.extend([b'1'; 61]);
+        long.push(b't');
+        assert!(matches!(
+            tty_keys_winsz_parse(&long),
+            Ok(WinszReply::Unknown(_))
+        ));
+        let mut longer = b"\x1b[".to_vec();
+        longer.extend([b'1'; 62]);
+        longer.push(b't');
+        assert_eq!(tty_keys_winsz_parse(&longer), Err(Stop::No));
+    }
+
+    #[test]
+    fn extended_key_parse() {
+        assert_eq!(
+            tty_keys_extended_key_parse(b"\x1b[27;5;97~x"),
+            Ok((10, 97, 5))
+        );
+        assert_eq!(tty_keys_extended_key_parse(b"\x1b[97;5ux"), Ok((7, 97, 5)));
+        assert_eq!(
+            tty_keys_extended_key_parse(b"\x1b[97;5"),
+            Err(Stop::Partial)
+        );
+        assert_eq!(tty_keys_extended_key_parse(b"\x1b["), Err(Stop::Partial));
+        assert_eq!(tty_keys_extended_key_parse(b"\x1b[97u"), Err(Stop::No));
+        assert_eq!(tty_keys_extended_key_parse(b"\x1b[28;5;97~"), Err(Stop::No));
+        assert_eq!(tty_keys_extended_key_parse(b"\x1b[97;5A"), Err(Stop::No));
+        assert_eq!(tty_keys_extended_key_parse(b"\x1bOA"), Err(Stop::No));
+        // At most 61 bytes between \x1b[ and the end.
+        let mut long = b"\x1b[".to_vec();
+        long.extend([b'1'; 59]);
+        long.extend(b";1u");
+        assert_eq!(tty_keys_extended_key_parse(&long).map(|k| k.0), Ok(64));
+        let mut longer = b"\x1b[".to_vec();
+        longer.extend([b'1'; 60]);
+        longer.extend(b";1u");
+        assert_eq!(tty_keys_extended_key_parse(&longer), Err(Stop::No));
+    }
+
+    #[test]
+    fn extended_key_code() {
+        const NONE: libc::cc_t = libc::_POSIX_VDISABLE;
+        let key = |number, modifiers| tty_keys_extended_key_code(number, modifiers, NONE);
+        assert_eq!(key(97, 0), Some(97));
+        assert_eq!(key(97, 1), Some(97));
+        // Shift alone is lost for a printable character, and kept for another one.
+        assert_eq!(key(97, 2), Some(97));
+        assert_eq!(key(13, 2), Some(13 | KEYC_SHIFT));
+        assert_eq!(key(97, 5), Some(97 | KEYC_CTRL));
+        assert_eq!(key(97, 3), Some(97 | KEYC_META | KEYC_IMPLIED_META));
+        assert_eq!(key(97, 9), Some(97 | KEYC_META | KEYC_IMPLIED_META));
+        // S-Tab is Backtab.
+        assert_eq!(key(9, 2), Some(keyc::KEYC_BTAB as key_code));
+        assert_eq!(key(9, 6), Some(keyc::KEYC_BTAB as key_code | KEYC_CTRL));
+        // The erase character of the terminal is Backspace.
+        assert_eq!(
+            tty_keys_extended_key_code(127, 1, 127),
+            Some(keyc::KEYC_BSPACE as key_code)
+        );
+    }
+
+    #[test]
+    fn mouse_parse() {
+        let fields = |x, y, b, sgr_type, sgr_b| {
+            Some(MouseFields {
+                x,
+                y,
+                b,
+                sgr_type,
+                sgr_b,
+            })
+        };
+        // Old form: three bytes, with the offsets of 32 and 33.
+        assert_eq!(
+            tty_keys_mouse_parse(b"\x1b[M #\"z"),
+            Ok(MouseSeq {
+                size: 6,
+                sgr: false,
+                event: fields(2, 1, 0, b' ', 0)
+            })
+        );
+        // A button or position below the offset is dropped.
+        assert_eq!(
+            tty_keys_mouse_parse(b"\x1b[M\x1f#\""),
+            Ok(MouseSeq {
+                size: 6,
+                sgr: false,
+                event: None
+            })
+        );
+        assert_eq!(
+            tty_keys_mouse_parse(b"\x1b[M #\x20"),
+            Ok(MouseSeq {
+                size: 6,
+                sgr: false,
+                event: None
+            })
+        );
+        // SGR form: press, release, and a release of the wheel.
+        assert_eq!(
+            tty_keys_mouse_parse(b"\x1b[<0;10;5Mz"),
+            Ok(MouseSeq {
+                size: 10,
+                sgr: true,
+                event: fields(9, 4, 0, b'M', 0)
+            })
+        );
+        assert_eq!(
+            tty_keys_mouse_parse(b"\x1b[<2;10;5m"),
+            Ok(MouseSeq {
+                size: 10,
+                sgr: true,
+                event: fields(9, 4, 3, b'm', 2)
+            })
+        );
+        assert_eq!(
+            tty_keys_mouse_parse(b"\x1b[<64;10;5m"),
+            Ok(MouseSeq {
+                size: 11,
+                sgr: true,
+                event: None
+            })
+        );
+        assert_eq!(
+            tty_keys_mouse_parse(b"\x1b[<64;10;5M").map(|m| m.event.is_some()),
+            Ok(true)
+        );
+        // A position of 0 is dropped.
+        assert_eq!(
+            tty_keys_mouse_parse(b"\x1b[<0;0;5M").map(|m| m.event),
+            Ok(None)
+        );
+        // A number that is too big wraps as a u_int does.
+        assert_eq!(
+            tty_keys_mouse_parse(b"\x1b[<4294967297;2;3M").map(|m| m.event),
+            Ok(fields(1, 2, 1, b'M', 1))
+        );
+        assert_eq!(tty_keys_mouse_parse(b"\x1b[M #"), Err(Stop::Partial));
+        assert_eq!(tty_keys_mouse_parse(b"\x1b[<0;10"), Err(Stop::Partial));
+        assert_eq!(tty_keys_mouse_parse(b"\x1b[<0;1x;5M"), Err(Stop::No));
+        assert_eq!(tty_keys_mouse_parse(b"\x1b[<"), Err(Stop::Partial));
+        assert_eq!(tty_keys_mouse_parse(b"\x1b["), Err(Stop::Partial));
+        assert_eq!(tty_keys_mouse_parse(b"\x1b[A"), Err(Stop::No));
+    }
+
+    #[test]
+    fn clipboard_parse() {
+        let reply = |size, data: Option<(u8, &[u8])>| {
+            Ok(ClipboardReply {
+                size,
+                data: data.map(|(clip, data)| (clip, data.to_vec())),
+            })
+        };
+        assert_eq!(
+            tty_keys_clipboard_parse(b"\x1b]52;c;Zm9v\x07x"),
+            reply(12, Some((b'c', b"foo")))
+        );
+        assert_eq!(
+            tty_keys_clipboard_parse(b"\x1b]52;;Zm9v\x1b\\"),
+            reply(12, Some((0, b"foo")))
+        );
+        // More than one clipboard is none.
+        assert_eq!(
+            tty_keys_clipboard_parse(b"\x1b]52;cp;Zm9v\x07"),
+            reply(13, Some((0, b"foo")))
+        );
+        // The text is cut at a NUL, and has to be base64.
+        assert_eq!(
+            tty_keys_clipboard_parse(b"\x1b]52;c;Zm9v\0YmFy\x07"),
+            reply(17, Some((b'c', b"foo")))
+        );
+        assert_eq!(
+            tty_keys_clipboard_parse(b"\x1b]52;c;!!!!\x07"),
+            reply(12, None)
+        );
+        // No text.
+        assert_eq!(tty_keys_clipboard_parse(b"\x1b]52;c;\x07"), reply(8, None));
+        assert_eq!(tty_keys_clipboard_parse(b"\x1b]52;c\x07"), reply(7, None));
+        assert_eq!(tty_keys_clipboard_parse(b"\x1b]52;\x07"), reply(6, None));
+        assert_eq!(
+            tty_keys_clipboard_parse(b"\x1b]52;c;Zm9v"),
+            Err(Stop::Partial)
+        );
+        assert_eq!(tty_keys_clipboard_parse(b"\x1b]52;"), Err(Stop::Partial));
+        assert_eq!(tty_keys_clipboard_parse(b"\x1b]5"), Err(Stop::Partial));
+        assert_eq!(tty_keys_clipboard_parse(b"\x1b]53;"), Err(Stop::No));
     }
 
     fn tree(keys: &[(&[u8], key_code)]) -> Option<Box<tty_key>> {

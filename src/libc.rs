@@ -95,6 +95,7 @@ pub unsafe fn strtol(s: *const u8, endp: *mut *mut u8, base: i32) -> i64 {
     unsafe { ::libc::strtol(s.cast(), endp.cast(), base) }
 }
 
+#[cfg(all(test, feature = "sixel"))]
 pub unsafe fn strtoul(s: *const u8, endp: *mut *mut u8, base: i32) -> u64 {
     unsafe { ::libc::strtoul(s.cast(), endp.cast(), base) }
 }
