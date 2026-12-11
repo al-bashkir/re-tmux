@@ -127,7 +127,7 @@ pub unsafe fn popup_redraw(id: PopupId) {
 
 /// Fit the context to the client if the client is the one of the popup: 1 if it is, 0 if it is
 /// not (or the popup is gone). `ttyctx` is valid for writes.
-pub unsafe fn popup_set_client(id: PopupId, ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
+pub unsafe fn popup_set_client(id: PopupId, ttyctx: &mut tty_ctx, c: &mut client) -> i32 {
     let pd = popup_ptr(id);
     if pd.is_null() {
         return 0;
@@ -136,28 +136,28 @@ pub unsafe fn popup_set_client(id: PopupId, ttyctx: *mut tty_ctx, c: *mut client
     unsafe {
         let pc = popup_client_ptr(&*pd);
 
-        if c != pc {
+        if !std::ptr::eq(&raw const *c, pc) {
             return 0;
         }
         if (*pc).flags.intersects(client_flag::REDRAWOVERLAY) {
             return 0;
         }
 
-        (*ttyctx).wox = 0;
-        (*ttyctx).woy = 0;
-        (*ttyctx).wsx = (*c).tty.sx;
-        (*ttyctx).wsy = (*c).tty.sy;
+        ttyctx.wox = 0;
+        ttyctx.woy = 0;
+        ttyctx.wsx = c.tty.sx;
+        ttyctx.wsy = c.tty.sy;
 
         if (*pd).border_lines == box_lines::BOX_LINES_NONE {
-            (*ttyctx).xoff = (*pd).px;
-            (*ttyctx).rxoff = (*pd).px;
-            (*ttyctx).yoff = (*pd).py;
-            (*ttyctx).ryoff = (*pd).py;
+            ttyctx.xoff = (*pd).px;
+            ttyctx.rxoff = (*pd).px;
+            ttyctx.yoff = (*pd).py;
+            ttyctx.ryoff = (*pd).py;
         } else {
-            (*ttyctx).xoff = (*pd).px + 1;
-            (*ttyctx).rxoff = (*pd).px + 1;
-            (*ttyctx).yoff = (*pd).py + 1;
-            (*ttyctx).ryoff = (*pd).py + 1;
+            ttyctx.xoff = (*pd).px + 1;
+            ttyctx.rxoff = (*pd).px + 1;
+            ttyctx.yoff = (*pd).py + 1;
+            ttyctx.ryoff = (*pd).py + 1;
         }
 
         1

@@ -1887,9 +1887,9 @@ pub unsafe fn tty_check_overlay_range(
 
 /// Update context for client (the image commands of a pane).
 #[cfg(feature = "sixel")]
-unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
+unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: &mut tty_ctx, c: &mut client) -> i32 {
     unsafe {
-        if (*(*(*c).session).curw).window != (*wp).window {
+        if (*(*c.session).curw).window != (*wp).window {
             return 0;
         }
         if (*wp).layout_cell.is_none() {
@@ -1898,24 +1898,24 @@ unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: *mut tty_ctx, c: *m
 
         // Set the properties relevant to the current client.
         if tty_window_offset(
-            &raw mut (*c).tty,
-            &raw mut (*ttyctx).wox,
-            &raw mut (*ttyctx).woy,
-            &raw mut (*ttyctx).wsx,
-            &raw mut (*ttyctx).wsy,
+            &raw mut c.tty,
+            &raw mut ttyctx.wox,
+            &raw mut ttyctx.woy,
+            &raw mut ttyctx.wsx,
+            &raw mut ttyctx.wsy,
         ) != 0
         {
-            (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+            ttyctx.flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         } else {
-            (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+            ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         }
 
-        (*ttyctx).xoff = (*ttyctx).rxoff.wrapping_add(sidebar_width(&*c));
+        ttyctx.xoff = ttyctx.rxoff.wrapping_add(sidebar_width(c));
 
-        (*ttyctx).yoff = (*wp).yoff as u32;
-        (*ttyctx).ryoff = (*wp).yoff as u32;
+        ttyctx.yoff = (*wp).yoff as u32;
+        ttyctx.ryoff = (*wp).yoff as u32;
         if status_at_line(c) == 0 {
-            (*ttyctx).yoff += status_line_size(c);
+            ttyctx.yoff += status_line_size(c);
         }
 
         1
@@ -1992,32 +1992,27 @@ pub unsafe fn tty_sync_end(tty: *mut tty) {
     }
 }
 
-pub unsafe fn tty_client_ready(ctx: *const tty_ctx, c: *mut client) -> bool {
-    unsafe {
-        if (*c).session.is_null() || (*c).tty.term.is_null() {
-            return false;
-        }
-        if (*c).flags.intersects(client_flag::SUSPENDED) {
-            return false;
-        }
-
-        // If invisible panes are allowed (used for passthrough), don't care if
-        // redrawing or frozen.
-        if (*ctx)
-            .flags
-            .intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES)
-        {
-            return true;
-        }
-
-        if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
-            return false;
-        }
-        if (*c).tty.flags.intersects(tty_flags::TTY_FREEZE) {
-            return false;
-        }
-        true
+pub fn tty_client_ready(ctx: &tty_ctx, c: &client) -> bool {
+    if c.session.is_null() || c.tty.term.is_null() {
+        return false;
     }
+    if c.flags.intersects(client_flag::SUSPENDED) {
+        return false;
+    }
+
+    // If invisible panes are allowed (used for passthrough), don't care if
+    // redrawing or frozen.
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES) {
+        return true;
+    }
+
+    if c.flags.intersects(client_flag::REDRAWWINDOW) {
+        return false;
+    }
+    if c.tty.flags.intersects(tty_flags::TTY_FREEZE) {
+        return false;
+    }
+    true
 }
 
 impl TtyTarget {
@@ -2039,15 +2034,22 @@ impl TtyTarget {
 
     /// Fit the context to the client: 1 if the client shows the object (the context is set for
     /// it), 0 if it does not, -1 to stop the walk over the clients.
-    unsafe fn set_client(self, ctx: *mut tty_ctx, c: *mut client) -> i32 {
-        // SAFETY: as the caller says: `ctx` is valid for writes, and `c` is a client that has a
-        // session.
+    fn set_client(self, ctx: &mut tty_ctx, c: &mut client) -> i32 {
+        // SAFETY: the client has a session (`tty_client_ready` checked it), and the pane pointers
+        // come from the table: an object that is gone gives null, which the callee checks, and
+        // the others are not freed while the command runs.
         unsafe {
             match self {
                 TtyTarget::None => 0,
-                TtyTarget::Pane(id) => screen_write_set_client(pane_ptr_any(id), ctx, c),
+                TtyTarget::Pane(id) => match pane_ptr_any(id) {
+                    wp if wp.is_null() => 0,
+                    wp => screen_write_set_client(wp, ctx, c),
+                },
                 #[cfg(feature = "sixel")]
-                TtyTarget::PaneImage(id) => tty_image_set_client(pane_ptr_any(id), ctx, c),
+                TtyTarget::PaneImage(id) => match pane_ptr_any(id) {
+                    wp if wp.is_null() => 0,
+                    wp => tty_image_set_client(wp, ctx, c),
+                },
                 TtyTarget::Popup(id) => popup_set_client(id, ctx, c),
             }
         }
@@ -2065,14 +2067,21 @@ pub unsafe fn tty_write(cmdfn: unsafe fn(*mut tty, *const tty_ctx), ctx: *mut tt
         // adds, closes and removes no client, as the plain TAILQ_FOREACH of C assumes.
         for_each_client(|c| {
             let c = c.as_ptr();
-            if tty_client_ready(ctx, c) {
-                let state = target.set_client(ctx, c);
-                if state == -1 {
-                    return ControlFlow::Break(());
+            // The one block that makes a reference to the client. It ends before the command
+            // runs: the command reaches the client through the pointer of its tty. The walk gives
+            // a client of the table, which nothing frees during it, and `ctx` is valid for writes
+            // (the caller says so).
+            let state = {
+                if !tty_client_ready(&*ctx, &*c) {
+                    return ControlFlow::Continue(());
                 }
-                if state != 0 {
-                    cmdfn(&raw mut (*c).tty, ctx);
-                }
+                target.set_client(&mut *ctx, &mut *c)
+            };
+            if state == -1 {
+                return ControlFlow::Break(());
+            }
+            if state != 0 {
+                cmdfn(&raw mut (*c).tty, ctx);
             }
             ControlFlow::Continue(())
         });
@@ -2087,7 +2096,9 @@ pub unsafe fn tty_write_one(
     ctx: *mut tty_ctx,
 ) {
     unsafe {
-        if (*ctx).target.set_client(ctx, c) == 1 {
+        // The reference to the client ends before the command runs.
+        let state = (*ctx).target.set_client(&mut *ctx, &mut *c);
+        if state == 1 {
             cmdfn(&raw mut (*c).tty, ctx);
         }
     }

@@ -285,23 +285,23 @@ pub unsafe fn screen_write_redraw(wp: *mut window_pane) {
 /// `wp` points to a pane, `ttyctx` is valid for writes, and `c` is a client that has a session.
 pub unsafe fn screen_write_set_client(
     wp: *mut window_pane,
-    ttyctx: *mut tty_ctx,
-    c: *mut client,
+    ttyctx: &mut tty_ctx,
+    c: &mut client,
 ) -> i32 {
     // SAFETY: as the caller says (the target is a pane only when `screen_write_initctx` found one
     // in the context).
     unsafe {
-        if (*ttyctx)
+        if ttyctx
             .flags
             .intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES)
         {
-            if session_has((*c).session, (*wp).window) {
+            if session_has(c.session, (*wp).window) {
                 return 1;
             }
             return 0;
         }
 
-        if (*(*(*c).session).curw).window != (*wp).window {
+        if (*(*c.session).curw).window != (*wp).window {
             return 0;
         }
         if (*wp).layout_cell.is_none() {
@@ -314,7 +314,7 @@ pub unsafe fn screen_write_set_client(
         {
             return -1;
         }
-        if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
+        if c.flags.intersects(client_flag::REDRAWWINDOW) {
             // Redraw is already deferred to redraw the window - redraw this
             // one also when that happens.
             // log_debug("%s: adding %%%u to deferred redraw", __func__, (*wp).id);
@@ -323,28 +323,28 @@ pub unsafe fn screen_write_set_client(
         }
 
         if tty_window_offset(
-            &raw mut (*c).tty,
-            &raw mut (*ttyctx).wox,
-            &raw mut (*ttyctx).woy,
-            &raw mut (*ttyctx).wsx,
-            &raw mut (*ttyctx).wsy,
+            &raw mut c.tty,
+            &raw mut ttyctx.wox,
+            &raw mut ttyctx.woy,
+            &raw mut ttyctx.wsx,
+            &raw mut ttyctx.wsy,
         ) != 0
         {
-            (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+            ttyctx.flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         } else {
-            (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+            ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         }
 
         // The sidebar takes columns of the terminal as the status lines take rows. The offset is
         // signed (a floating pane can be partly outside the window): the sum wraps.
-        (*ttyctx).rxoff = (*wp).xoff as u32;
-        (*ttyctx).xoff = ((*wp).xoff as u32).wrapping_add(sidebar_width(&*c));
+        ttyctx.rxoff = (*wp).xoff as u32;
+        ttyctx.xoff = ((*wp).xoff as u32).wrapping_add(sidebar_width(c));
 
-        (*ttyctx).ryoff = (*wp).yoff as u32;
-        (*ttyctx).yoff = (*wp).yoff as u32;
+        ttyctx.ryoff = (*wp).yoff as u32;
+        ttyctx.yoff = (*wp).yoff as u32;
 
         if status_at_line(c) == 0 {
-            (*ttyctx).yoff += status_line_size(c);
+            ttyctx.yoff += status_line_size(c);
         }
 
         1
