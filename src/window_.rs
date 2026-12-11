@@ -3495,14 +3495,18 @@ pub fn window_pane_bracket_paste_id(id: PaneId) -> bool {
     .unwrap_or(false)
 }
 
-/// Write bytes to the pty of a pane. Nothing if the pane is gone.
+/// Write bytes to the pty of a pane. Nothing if the pane is gone, or its pty is closed (the pane
+/// has no event then).
 pub fn window_pane_write_id(id: PaneId, buf: &[u8]) {
-    let Some(event) = with_state(|st| st.panes.with_any(id, |p| p.event)) else {
+    let Some(event) =
+        with_state(|st| st.panes.with_any(id, |p| p.event)).filter(|event| !event.is_null())
+    else {
         return;
     };
-    // SAFETY: `event` is the field `event` of the pane (the buffer event of its pty: the pty code
-    // sets it before the pane reads, and clears it when the pty closes), and `buf` is valid for
-    // its length.
+    // SAFETY: `event` is the field `event` of the pane, and it is not null: it is the buffer event
+    // of the pty (the pty code sets it before the pane reads, and sets it to null when the pty
+    // closes, and the pane frees the buffer event at the same time), and `buf` is valid for its
+    // length.
     unsafe { bufferevent_write(event, buf.as_ptr().cast(), buf.len()) };
 }
 
