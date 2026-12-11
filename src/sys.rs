@@ -325,6 +325,75 @@ pub(crate) fn unlink(path: &std::ffi::CStr) -> Result<(), Errno> {
     Ok(())
 }
 
+/// An all-zero `termios`: a plain set of numbers that has no meaning until it is filled.
+pub(crate) fn termios_zeroed() -> libc::termios {
+    // SAFETY: termios is a plain C struct of integers and an array of integers, so all zero bits
+    // are a valid value.
+    unsafe { std::mem::zeroed() }
+}
+
+/// The mode of the terminal of a file descriptor (`tcgetattr`).
+pub(crate) fn tcgetattr(fd: BorrowedFd<'_>) -> Result<libc::termios, Errno> {
+    let mut tio = termios_zeroed();
+    // SAFETY: tio is a termios that lives for the call, and the call writes it; the descriptor is
+    // open while it is borrowed.
+    if unsafe { libc::tcgetattr(fd.as_raw_fd(), &raw mut tio) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(tio)
+}
+
+/// Set the mode of the terminal of a file descriptor (`tcsetattr`). `action` is `TCSANOW`,
+/// `TCSADRAIN` or `TCSAFLUSH`.
+pub(crate) fn tcsetattr(
+    fd: BorrowedFd<'_>,
+    action: libc::c_int,
+    tio: &libc::termios,
+) -> Result<(), Errno> {
+    // SAFETY: tio is a termios that lives for the call, and the call only reads it; the
+    // descriptor is open while it is borrowed.
+    if unsafe { libc::tcsetattr(fd.as_raw_fd(), action, &raw const *tio) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// Make a mode raw (`cfmakeraw`): the fields that it changes are the ones of the C function.
+pub(crate) fn cfmakeraw(tio: &mut libc::termios) {
+    // SAFETY: tio is a termios that lives for the call, and the call changes it.
+    unsafe { libc::cfmakeraw(&raw mut *tio) };
+}
+
+/// The input speed of a mode (`cfgetispeed`).
+pub(crate) fn cfgetispeed(tio: &libc::termios) -> libc::speed_t {
+    // SAFETY: tio is a termios that lives for the call, and the call only reads it.
+    unsafe { libc::cfgetispeed(&raw const *tio) }
+}
+
+/// The output speed of a mode (`cfgetospeed`).
+pub(crate) fn cfgetospeed(tio: &libc::termios) -> libc::speed_t {
+    // SAFETY: tio is a termios that lives for the call, and the call only reads it.
+    unsafe { libc::cfgetospeed(&raw const *tio) }
+}
+
+/// Set the input speed of a mode (`cfsetispeed`).
+pub(crate) fn cfsetispeed(tio: &mut libc::termios, speed: libc::speed_t) -> Result<(), Errno> {
+    // SAFETY: tio is a termios that lives for the call, and the call changes it.
+    if unsafe { libc::cfsetispeed(&raw mut *tio, speed) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// Set the output speed of a mode (`cfsetospeed`).
+pub(crate) fn cfsetospeed(tio: &mut libc::termios, speed: libc::speed_t) -> Result<(), Errno> {
+    // SAFETY: tio is a termios that lives for the call, and the call changes it.
+    if unsafe { libc::cfsetospeed(&raw mut *tio, speed) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
 /// The size of the control message that carries one file descriptor.
 // SAFETY: CMSG_SPACE only does arithmetic on its argument.
 const ONE_FD_SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
@@ -680,6 +749,68 @@ mod tests {
         sigprocmask_set(&old).unwrap();
         assert!(!blocked(libc::SIGUSR1));
         assert!(!blocked(libc::SIGTERM));
+    }
+
+    /// The two ends of a new pseudo-terminal: the master and the slave.
+    fn openpty() -> (OwnedFd, OwnedFd) {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: the two ints live for the call, and the null pointers ask for no name, mode or
+        // size.
+        let rc = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: openpty made the two descriptors, and nothing else owns them.
+        unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
+    }
+
+    #[test]
+    fn tcgetattr_gives_enotty_for_a_pipe() {
+        let (read, _write) = std::io::pipe().unwrap();
+        assert_eq!(tcgetattr(read.as_fd()).err(), Some(Errno(libc::ENOTTY)));
+        assert_eq!(
+            tcsetattr(read.as_fd(), libc::TCSANOW, &termios_zeroed()),
+            Err(Errno(libc::ENOTTY))
+        );
+    }
+
+    #[test]
+    fn a_mode_is_read_made_raw_set_and_read_back_with_its_speed() {
+        let (_master, slave) = openpty();
+        let saved = tcgetattr(slave.as_fd()).unwrap();
+        assert_ne!(saved.c_lflag & libc::ICANON, 0);
+        let (ispeed, ospeed) = (cfgetispeed(&saved), cfgetospeed(&saved));
+
+        let mut tio = termios_zeroed();
+        cfmakeraw(&mut tio);
+        tio.c_iflag = libc::ICRNL | libc::IXANY;
+        tio.c_oflag = libc::OPOST | libc::ONLCR;
+        tio.c_cflag = libc::CREAD | libc::CS8 | libc::HUPCL;
+        tio.c_cc[libc::VMIN] = 1;
+        tio.c_cc[libc::VTIME] = 0;
+        assert_eq!(cfsetispeed(&mut tio, ispeed), Ok(()));
+        assert_eq!(cfsetospeed(&mut tio, ospeed), Ok(()));
+        assert_eq!(tcsetattr(slave.as_fd(), libc::TCSANOW, &tio), Ok(()));
+
+        let now = tcgetattr(slave.as_fd()).unwrap();
+        assert_eq!(now.c_lflag & (libc::ICANON | libc::ECHO | libc::ISIG), 0);
+        assert_eq!(
+            now.c_iflag & (libc::ICRNL | libc::IXANY),
+            libc::ICRNL | libc::IXANY
+        );
+        assert_eq!(now.c_cc[libc::VMIN], 1);
+        assert_eq!((cfgetispeed(&now), cfgetospeed(&now)), (ispeed, ospeed));
+
+        assert_eq!(tcsetattr(slave.as_fd(), libc::TCSAFLUSH, &saved), Ok(()));
+        let back = tcgetattr(slave.as_fd()).unwrap();
+        assert_eq!(back.c_lflag, saved.c_lflag);
+        assert_eq!(back.c_iflag, saved.c_iflag);
     }
 
     /// A directory for one test, with the name of the test and the process.

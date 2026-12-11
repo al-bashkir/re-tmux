@@ -22,9 +22,8 @@ use crate::compat::{
 use crate::libc::{
     CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENOENT, HUPCL, ICRNL, IXANY, LOCK_EX, LOCK_NB,
     O_CREAT, O_WRONLY, ONLCR, OPOST, SIGCHLD, SIGCONT, SIGHUP, SIGTERM, SIGTSTP, SIGWINCH,
-    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG,
-    cfgetispeed, cfgetospeed, cfmakeraw, cfsetispeed, cfsetospeed, close, dup, execl, getppid,
-    isatty, kill, memcpy, strerror, strlen, strsignal, system, tcgetattr, tcsetattr, waitpid,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG, close,
+    dup, execl, getppid, isatty, kill, memcpy, strerror, strlen, strsignal, system, waitpid,
 };
 use crate::options_::options_free;
 use crate::sys::{self, Errno, SignalAction, UnixAddr, sigaction};
@@ -306,8 +305,8 @@ pub unsafe extern "C-unwind" fn client_main(
         let fd;
         let mut ttynam: *const u8;
         let msg: msgtype;
-        let mut tio: termios = zeroed();
-        let mut saved_tio: termios = zeroed();
+        // The mode of the terminal before a -CC client made it raw.
+        let mut saved_tio: Option<termios> = None;
         let mut caps: *mut *mut u8 = null_mut();
         let mut cause: *mut u8 = null_mut();
         let mut ncaps: u32 = 0;
@@ -434,11 +433,15 @@ pub unsafe extern "C-unwind" fn client_main(
         environ_free(GLOBAL_ENVIRON);
 
         if client_flags().intersects(client_flag::CONTROLCONTROL) {
-            if tcgetattr(STDIN_FILENO, &raw mut saved_tio) != 0 {
-                c_eprintln!("tcgetattr failed: {}", strerror(errno!()));
-                return 1;
-            }
-            cfmakeraw(&raw mut tio);
+            let saved = match sys::tcgetattr(std::io::stdin().as_fd()) {
+                Ok(saved) => saved,
+                Err(e) => {
+                    c_eprintln!("tcgetattr failed: {}", e);
+                    return 1;
+                }
+            };
+            let mut tio = sys::termios_zeroed();
+            sys::cfmakeraw(&mut tio);
             tio.c_iflag = ICRNL | IXANY;
             tio.c_oflag = OPOST | ONLCR;
             #[cfg(feature = "nokerninfo")]
@@ -448,9 +451,11 @@ pub unsafe extern "C-unwind" fn client_main(
             tio.c_cflag = CREAD | CS8 | HUPCL;
             tio.c_cc[VMIN] = 1;
             tio.c_cc[VTIME] = 0;
-            cfsetispeed(&raw mut tio, cfgetispeed(&raw mut saved_tio));
-            cfsetospeed(&raw mut tio, cfgetospeed(&raw mut saved_tio));
-            tcsetattr(STDIN_FILENO, TCSANOW, &tio);
+            // C ignores the results of the calls that set the speed and the mode.
+            let _ = sys::cfsetispeed(&mut tio, sys::cfgetispeed(&saved));
+            let _ = sys::cfsetospeed(&mut tio, sys::cfgetospeed(&saved));
+            let _ = sys::tcsetattr(std::io::stdin().as_fd(), TCSANOW, &tio);
+            saved_tio = Some(saved);
         }
 
         client_send_identify(ttynam, &termname, caps, ncaps, cwd, feat);
@@ -493,8 +498,10 @@ pub unsafe extern "C-unwind" fn client_main(
             with_client(|c| (c.exit_type, c.exit_reason, c.attached, c.flags));
 
         if exit_type == msgtype::MSG_EXEC {
-            if flags.intersects(client_flag::CONTROLCONTROL) {
-                tcsetattr(STDOUT_FILENO, TCSAFLUSH, &saved_tio);
+            if flags.intersects(client_flag::CONTROLCONTROL)
+                && let Some(saved) = &saved_tio
+            {
+                let _ = sys::tcsetattr(std::io::stdout().as_fd(), TCSAFLUSH, saved);
             }
             let (shell, cmd) = with_client(|c| (c.exec_shell.take(), c.exec_cmd.take()));
             client_exec(&shell.unwrap_or_default(), cmd.as_deref());
@@ -525,7 +532,9 @@ pub unsafe extern "C-unwind" fn client_main(
             if client_flags().intersects(client_flag::CONTROLCONTROL) {
                 _ = std::io::stdout().lock().write(b"\x1b\\");
                 // flush stdout
-                tcsetattr(STDOUT_FILENO, TCSAFLUSH, &raw mut saved_tio);
+                if let Some(saved) = &saved_tio {
+                    let _ = sys::tcsetattr(std::io::stdout().as_fd(), TCSAFLUSH, saved);
+                }
             }
         } else if exit_reason != client_exitreason::CLIENT_EXIT_NONE {
             let text = [client_exit_message().as_slice(), b"\n"].concat();
