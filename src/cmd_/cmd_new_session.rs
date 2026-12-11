@@ -207,7 +207,13 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let client = c.and_then(|c| {
         with_state(|st| {
             st.clients.with_any(c, |c| {
-                (c.fd, c.flags, c.tty.sx, c.tty.sy, client_session_id(c))
+                (
+                    c.fd_raw(),
+                    c.flags,
+                    c.tty.sx,
+                    c.tty.sy,
+                    client_session_id(c),
+                )
             })
         })
     });

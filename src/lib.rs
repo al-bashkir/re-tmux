@@ -2804,8 +2804,13 @@ struct client {
     pause_age: c_uint,
 
     pid: pid_t,
-    fd: c_int,
-    out_fd: c_int,
+    /// The input descriptor of the client (its stdin, from the identify messages), or none. The
+    /// client owns it: it closes when the field is dropped or taken. The fields are boxed because
+    /// all zero bytes are none, as the client is made from zero bytes (a bare `Option<OwnedFd>` is
+    /// none at -1, and at zero it would own descriptor 0).
+    fd: Option<Box<std::os::fd::OwnedFd>>,
+    /// The output descriptor of the client (its stdout), or none: see `fd`.
+    out_fd: Option<Box<std::os::fd::OwnedFd>>,
     retval: c_int,
 
     creation_time: timeval,
@@ -2909,6 +2914,23 @@ struct client {
 
     /// The agents sidebar (`src/agent_sidebar.rs`). All zero means hidden.
     agent_sidebar: AgentSidebar,
+}
+
+impl client {
+    /// The number of the input descriptor, or -1 if there is none (for the readers that take a
+    /// number, as in C). The client still owns the descriptor.
+    fn fd_raw(&self) -> c_int {
+        self.fd
+            .as_deref()
+            .map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
+    }
+
+    /// The number of the output descriptor, or -1 if there is none: see `fd_raw`.
+    fn out_fd_raw(&self) -> c_int {
+        self.out_fd
+            .as_deref()
+            .map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
+    }
 }
 
 /// Monitor.

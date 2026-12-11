@@ -219,9 +219,6 @@ fn client_new(id: u64) -> Box<client> {
 
     c.environ = environ_create().as_ptr();
 
-    c.fd = -1;
-    c.out_fd = -1;
-
     // SAFETY: the field is valid for writes, and the zero bytes of the map are not dropped.
     unsafe { std::ptr::write(&raw mut c.files, client_files::new()) };
 
@@ -577,21 +574,15 @@ pub fn server_client_lost_id(id: ClientId) {
     // SAFETY: the environment of a client is owned by it, and nothing uses it after this.
     unsafe { environ_free(client_update(id, |c| c.environ).unwrap_or(null_mut())) };
 
-    let (peer, out_fd, fd) =
-        client_update(id, |c| (c.peer, c.out_fd, c.fd)).unwrap_or((None, -1, -1));
-    if let Some(peer) = peer {
+    if let Some(peer) = client_update(id, |c| c.peer).flatten() {
         proc_remove_peer(peer);
     }
     client_update(id, |c| c.peer = None);
 
-    if out_fd != -1 {
-        // SAFETY: the descriptor is open and owned by the client.
-        unsafe { libc::close(out_fd) };
-    }
-    if fd != -1 {
-        // SAFETY: as above.
-        unsafe { libc::close(fd) };
-        client_update(id, |c| c.fd = -1);
+    // The descriptors close here, the output one first, as in C.
+    if let Some((out_fd, fd)) = client_update(id, |c| (c.out_fd.take(), c.fd.take())) {
+        drop(out_fd);
+        drop(fd);
     }
     // SAFETY: `c` is valid until the unref (see above).
     unsafe { server_client_unref(c) };
@@ -3471,10 +3462,10 @@ fn server_client_dispatch_exiting(id: ClientId) {
 /// The client is back from a suspend: its terminal starts again.
 #[expect(unsafe_code)]
 fn server_client_dispatch_wakeup(id: ClientId) {
-    let Some((suspended, fd, session)) = client_fields::with_client(id, |c| {
+    let Some((suspended, has_fd, session)) = client_fields::with_client(id, |c| {
         (
             c.flags.intersects(client_flag::SUSPENDED),
-            c.fd,
+            c.fd.is_some(),
             client_session_id(c),
         )
     }) else {
@@ -3489,7 +3480,7 @@ fn server_client_dispatch_wakeup(id: ClientId) {
     });
 
     // The client has exited already.
-    let Some(session) = session.filter(|_| fd != -1) else {
+    let Some(session) = session.filter(|_| has_fd) else {
         return;
     };
 
@@ -3708,12 +3699,9 @@ fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
         Identify::Cwd(text) => Some(identify_cwd(text)),
         _ => None,
     };
+    // The client owns the descriptor of the message from here.
     let fd = match identify {
-        Identify::Stdin | Identify::Stdout => Some(
-            msg.fd
-                .take()
-                .map_or(-1, std::os::fd::IntoRawFd::into_raw_fd),
-        ),
+        Identify::Stdin | Identify::Stdout => msg.fd.take().map(Box::new),
         _ => None,
     };
 
@@ -3729,8 +3717,18 @@ fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
             }
             Identify::TtyName(text) => c.ttyname = Some(text.into()),
             Identify::Cwd(_) => c.cwd = cwd.map(Into::into),
-            Identify::Stdin => c.fd = fd.unwrap_or(-1),
-            Identify::Stdout => c.out_fd = fd.unwrap_or(-1),
+            Identify::Stdin => {
+                // As tmux 3.8: the earlier descriptor is not closed.
+                if let Some(old) = std::mem::replace(&mut c.fd, fd) {
+                    std::mem::forget(*old);
+                }
+            }
+            Identify::Stdout => {
+                // As tmux 3.8: the earlier descriptor is not closed.
+                if let Some(old) = std::mem::replace(&mut c.out_fd, fd) {
+                    std::mem::forget(*old);
+                }
+            }
             Identify::Environ(text) => {
                 // SAFETY: the environment of a client is made with the client and freed with it.
                 unsafe { (*c.environ).put(text, environ_flags::empty()) };
@@ -3801,18 +3799,14 @@ fn server_client_identify_done(id: ClientId) {
     unsafe {
         if (*c).flags.intersects(client_flag::CONTROL) {
             control_start(c);
-        } else if (*c).fd != -1 {
+        } else if (*c).fd.is_some() {
             if tty_init(&raw mut (*c).tty, c) != 0 {
-                libc::close((*c).fd);
-                (*c).fd = -1;
+                drop((*c).fd.take());
             } else {
                 tty_resize(&raw mut (*c).tty);
                 (*c).flags |= client_flag::TERMINAL;
             }
-            if (*c).out_fd != -1 {
-                libc::close((*c).out_fd);
-            }
-            (*c).out_fd = -1;
+            drop((*c).out_fd.take());
         }
     }
     let flags = client_fields::with_client(id, |c| c.flags).unwrap_or_else(client_flag::empty);
@@ -4386,8 +4380,6 @@ mod tests {
         let mut c: Box<client> = unsafe { Box::new(zeroed()) };
         let key = ClientId(NEXT.fetch_add(1, atomic::Ordering::Relaxed));
         c.id = key.0;
-        c.fd = -1;
-        c.out_fd = -1;
         c.flags = client_flag::EXIT;
         // SAFETY: the pointer is of a live box, and the entry goes before the box is dropped.
         with_state(|st| unsafe { st.clients.insert_raw(key, NonNull::from(&mut *c)) });

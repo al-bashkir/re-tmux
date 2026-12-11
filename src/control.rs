@@ -987,12 +987,11 @@ unsafe fn control_sub_change(change: *mut monitor_change, _data: *mut c_void) {
 pub unsafe fn control_start(c: *mut client) {
     unsafe {
         if (*c).flags.intersects(client_flag::CONTROLCONTROL) {
-            libc::close((*c).out_fd);
-            (*c).out_fd = -1;
+            drop((*c).out_fd.take());
         } else {
-            setblocking((*c).out_fd, 0);
+            setblocking((*c).out_fd_raw(), 0);
         }
-        setblocking((*c).fd, 0);
+        setblocking((*c).fd_raw(), 0);
 
         (*c).control_state = Some(ControlState::new());
         let cs = control_state_ptr(c);
@@ -1003,7 +1002,7 @@ pub unsafe fn control_start(c: *mut client) {
         // which is after `control_stop` has dropped the events. A `-CC` client has no output
         // descriptor (it is closed above).
         (*cs).read_event = Some(BufferEvent::new(
-            std::os::fd::BorrowedFd::borrow_raw((*c).fd),
+            std::os::fd::BorrowedFd::borrow_raw((*c).fd_raw()),
             Some(control_read_callback),
             Some(control_write_callback),
             Some(control_error_callback),
@@ -1012,7 +1011,7 @@ pub unsafe fn control_start(c: *mut client) {
 
         if !(*c).flags.intersects(client_flag::CONTROLCONTROL) {
             (*cs).write_event = Some(BufferEvent::new(
-                std::os::fd::BorrowedFd::borrow_raw((*c).out_fd),
+                std::os::fd::BorrowedFd::borrow_raw((*c).out_fd_raw()),
                 None,
                 Some(control_write_callback),
                 Some(control_error_callback),

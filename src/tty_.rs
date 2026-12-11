@@ -88,8 +88,8 @@ pub fn tty_create_log() {
     TTY_LOG.with_borrow_mut(|log| *log = file);
 }
 
-/// The descriptor of a client, or None if it has none: `client.fd` is a plain number until the
-/// client owns it.
+/// The descriptor of a client, or None if it has none: the client owns it, and this borrow has no
+/// lifetime of its own.
 ///
 /// # Safety
 /// `c` points to a client, and its descriptor is open as long as the result is used.
@@ -97,7 +97,7 @@ pub fn tty_create_log() {
 pub unsafe fn client_fd<'a>(c: *const client) -> Option<std::os::fd::BorrowedFd<'a>> {
     // SAFETY: as the caller says; a negative number is no descriptor.
     unsafe {
-        let fd = (*c).fd;
+        let fd = (*c).fd_raw();
         (fd >= 0).then(|| std::os::fd::BorrowedFd::borrow_raw(fd))
     }
 }
@@ -351,7 +351,7 @@ pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_
         };
         let size = EVBUFFER_LENGTH(in_);
 
-        let nread = evbuffer_read(in_, (*c).fd, -1);
+        let nread = evbuffer_read(in_, (*c).fd_raw(), -1);
         if nread == 0 || nread == -1 {
             if nread == 0 {
                 log_debug!("{}: read closed", _s(name));
@@ -460,7 +460,7 @@ pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c
             return;
         };
 
-        let nwrite: i32 = evbuffer_write(out, (*c).fd);
+        let nwrite: i32 = evbuffer_write(out, (*c).fd_raw());
         if nwrite == -1 {
             return;
         }
@@ -512,7 +512,7 @@ pub unsafe fn tty_open(tty_ptr: *mut tty, cause: *mut *mut u8) -> i32 {
 
         // SAFETY: the descriptor of the client is open while its tty is open: the events go before
         // it is closed (`tty_close`).
-        let fd = std::os::fd::BorrowedFd::borrow_raw((*c).fd);
+        let fd = std::os::fd::BorrowedFd::borrow_raw((*c).fd_raw());
         let bits = id_bits(client_id_of(c));
         tty.event_in = Some(Event::new_fd(
             fd,
@@ -575,7 +575,7 @@ pub unsafe fn tty_start_tty(tty_ptr: *mut tty) {
         let tty = &mut *tty_ptr;
         let c = tty.client;
 
-        setblocking((*c).fd, 0);
+        setblocking((*c).fd_raw(), 0);
         if let Some(event_in) = &tty.event_in {
             event_in.add(None);
         }
@@ -819,7 +819,7 @@ pub unsafe fn tty_stop_tty(tty_ptr: *mut tty) {
             tty_raw(fd, b"\x1b[?2031l");
         }
 
-        setblocking((*c).fd, 1);
+        setblocking((*c).fd_raw(), 1);
     }
 }
 
