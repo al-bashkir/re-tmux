@@ -32,6 +32,12 @@
 //!
 //! - Special handling for ESC inside a DCS to allow arbitrary byte sequences to
 //!   be passed to the underlying terminals.
+//!
+//! The unsafe code of the file is in the items with `expect(unsafe_code)`: the handlers that
+//! write to the screen (the screen write functions take raw pointers), the code that reads a pane
+//! and its window by pointer, and the C-shaped types of the parser.
+#![deny(unsafe_code)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::compat::b64::{b64_ntop, b64_pton};
@@ -921,6 +927,7 @@ static INPUT_STATE_CONSUME_ST_TABLE: [input_transition; 7] = concat_array(
     ],
 );
 
+#[expect(unsafe_code)]
 fn input_table_compare(ictx: &input_ctx, entry: &input_table_entry) -> std::cmp::Ordering {
     ictx.ch.cmp(&entry.ch).then_with(|| {
         // SAFETY: the buffer of the intermediates has a NUL after its bytes (the collector keeps
@@ -935,6 +942,7 @@ fn input_table_compare(ictx: &input_ctx, entry: &input_table_entry) -> std::cmp:
 }
 
 /// Stop UTF-8 and enter an invalid character.
+#[expect(unsafe_code)]
 unsafe fn input_stop_utf8(ictx: &mut input_ctx) {
     static REPLACEMENT_CHARACTER: utf8_data = utf8_data::new(*b"\xef\xbf\xbd", 3, 3, 1);
 
@@ -952,6 +960,7 @@ unsafe fn input_stop_utf8(ictx: &mut input_ctx) {
 /// Timer
 ///
 /// if this expires then have been waiting for a terminator for too long, so reset to ground.
+#[expect(unsafe_code)]
 fn input_ground_timer_callback(ictx: Option<*mut input_ctx>) {
     // The owner is gone if the parser is: the timer goes with the parser, so this is only a check.
     let Some(ptr) = ictx else {
@@ -1028,6 +1037,7 @@ fn input_reset_cell(ictx: &mut input_ctx) {
 }
 
 /// Save screen state.
+#[expect(unsafe_code)]
 unsafe fn input_save_state(ictx: &mut input_ctx) {
     unsafe {
         let sctx: *mut screen_write_ctx = &raw mut ictx.ctx;
@@ -1041,6 +1051,7 @@ unsafe fn input_save_state(ictx: &mut input_ctx) {
 }
 
 /// Restore screen state.
+#[expect(unsafe_code)]
 unsafe fn input_restore_state(ictx: &mut input_ctx) {
     unsafe {
         let sctx: *mut screen_write_ctx = &raw mut ictx.ctx;
@@ -1057,6 +1068,7 @@ unsafe fn input_restore_state(ictx: &mut input_ctx) {
 
 /// Initialise input parser. The owner (a pane, a popup or a copy mode) holds the box, and drops
 /// it to destroy the parser; its address stays the same while the owner holds it.
+#[expect(unsafe_code)]
 pub unsafe fn input_init(
     wp: *mut window_pane,
     palette: *mut colour_palette,
@@ -1122,6 +1134,7 @@ pub unsafe fn input_init(
 /// Destroy input parser: its requests, its timers and its buffers go, and a sync mode of its pane
 /// stops.
 impl Drop for input_ctx {
+    #[expect(unsafe_code)]
     fn drop(&mut self) {
         // The requests of the parser go: out of the table and out of the list of their client.
         for id in std::mem::take(&mut self.requests) {
@@ -1137,6 +1150,7 @@ impl Drop for input_ctx {
 
 // Reset input state and clear screen.
 
+#[expect(unsafe_code)]
 pub unsafe fn input_reset(ictx: &mut input_ctx, clear: i32) {
     unsafe {
         let sctx = &raw mut ictx.ctx;
@@ -1162,6 +1176,7 @@ pub unsafe fn input_reset(ictx: &mut input_ctx, clear: i32) {
 }
 
 /// Reset the parser of a pane (no parser, nothing to reset).
+#[expect(unsafe_code)]
 pub fn input_reset_pane(id: PaneId, clear: i32) {
     if let Some(ictx) = input_of_pane(id) {
         // SAFETY: the pane owns the parser and keeps it at the same address while the pane is in
@@ -1177,6 +1192,7 @@ pub fn input_pending(ictx: &input_ctx) -> &[u8] {
 
 /// Leave the state of the parser and enter the state of the transition (a transition without a
 /// state keeps the state, and enters it again).
+#[expect(unsafe_code)]
 pub unsafe fn input_set_state(ictx: &mut input_ctx, itr: &'static input_transition) {
     unsafe {
         if let Some(exit) = ictx.state.exit {
@@ -1249,6 +1265,7 @@ fn input_put(owner: InputOwner, ictx: Box<input_ctx>) {
 ///
 /// # Safety
 /// The screen write context of the parser is started.
+#[expect(unsafe_code)]
 unsafe fn input_parse(ictx: &mut input_ctx, buf: &[u8]) {
     // The state of the last search, and the transition that it found.
     let mut state: Option<&'static input_state> = None;
@@ -1311,6 +1328,7 @@ unsafe fn input_parse(ictx: &mut input_ctx, buf: &[u8]) {
 }
 
 /// Parse input from pane.
+#[expect(unsafe_code)]
 pub fn input_parse_pane(id: PaneId) {
     let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
         return;
@@ -1348,6 +1366,7 @@ pub fn input_parse_buffer(id: PaneId, buf: &[u8]) {
 }
 
 /// Parse the input of a pane with its parser (taken out of the pane).
+#[expect(unsafe_code)]
 fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
     // SAFETY: the pane of the parser is live: the parser is taken out of a live pane, and nothing
     // frees the pane in the parse (see `input_take`).
@@ -1386,6 +1405,7 @@ fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
 ///
 /// # Safety
 /// `s` is valid for the parse, and `cb` can use `arg` for it.
+#[expect(unsafe_code)]
 pub unsafe fn input_parse_screen(
     owner: InputOwner,
     s: *mut screen,
@@ -1521,6 +1541,7 @@ fn input_ground(ictx: &mut input_ctx) {
 }
 
 /// Output this character to the screen.
+#[expect(unsafe_code)]
 unsafe fn input_print(ictx: &mut input_ctx) -> i32 {
     unsafe {
         let sctx = &raw mut ictx.ctx;
@@ -1598,6 +1619,7 @@ fn input_input(ictx: &mut input_ctx) -> i32 {
 }
 
 /// Execute C0 control sequence.
+#[expect(unsafe_code)]
 unsafe fn input_c0_dispatch(ictx: &mut input_ctx) -> i32 {
     let func = "input_c0_dispatch";
     unsafe {
@@ -1687,6 +1709,7 @@ unsafe fn input_c0_dispatch(ictx: &mut input_ctx) -> i32 {
 }
 
 /// Execute escape sequence.
+#[expect(unsafe_code)]
 unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
     let __func__ = "input_esc_dispatch";
     unsafe {
@@ -1756,6 +1779,7 @@ unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
 }
 
 /// Execute control sequence.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
     let __func__ = "input_csi_dispatch";
     unsafe {
@@ -2141,6 +2165,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
 }
 
 /// Handle CSI RM.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_rm(ictx: &mut input_ctx) {
     unsafe {
         let sctx = &raw mut ictx.ctx;
@@ -2157,6 +2182,7 @@ unsafe fn input_csi_dispatch_rm(ictx: &mut input_ctx) {
 }
 
 /// Handle CSI private RM.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_rm_private(ictx: &mut input_ctx) {
     unsafe {
         let sctx = &raw mut ictx.ctx;
@@ -2209,6 +2235,7 @@ unsafe fn input_csi_dispatch_rm_private(ictx: &mut input_ctx) {
 }
 
 /// Handle CSI SM.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_sm(ictx: &mut input_ctx) {
     unsafe {
         let sctx = &raw mut ictx.ctx;
@@ -2229,6 +2256,7 @@ unsafe fn input_csi_dispatch_sm(ictx: &mut input_ctx) {
 }
 
 /// Handle CSI private SM.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_sm_private(ictx: &mut input_ctx) {
     unsafe {
         let sctx = &raw mut ictx.ctx;
@@ -2315,6 +2343,7 @@ fn input_csi_dispatch_sm_graphics(ictx: &mut input_ctx) {
 }
 
 /// Handle CSI window operations.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_winops(ictx: &mut input_ctx) {
     unsafe {
         let s = ictx.ctx.s;
@@ -2407,6 +2436,7 @@ unsafe fn input_csi_dispatch_winops(ictx: &mut input_ctx) {
 }
 
 /// Helper for 256 colour SGR.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_sgr_256_do(ictx: &mut input_ctx, fgbg: i32, c: i32) -> i32 {
     unsafe {
         let gc = &raw mut ictx.cell.cell;
@@ -2431,6 +2461,7 @@ unsafe fn input_csi_dispatch_sgr_256_do(ictx: &mut input_ctx, fgbg: i32, c: i32)
 }
 
 /// Handle CSI SGR for 256 colours.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_sgr_256(ictx: &mut input_ctx, fgbg: i32, i: *mut u32) {
     unsafe {
         let c = input_get(ictx, (*i) + 1, 0, -1);
@@ -2441,6 +2472,7 @@ unsafe fn input_csi_dispatch_sgr_256(ictx: &mut input_ctx, fgbg: i32, i: *mut u3
 }
 
 /// Helper for RGB colour SGR.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_sgr_rgb_do(
     ictx: &mut input_ctx,
     fgbg: i32,
@@ -2467,6 +2499,7 @@ unsafe fn input_csi_dispatch_sgr_rgb_do(
 }
 
 /// Handle CSI SGR for RGB colours.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_sgr_rgb(ictx: &mut input_ctx, fgbg: i32, i: *mut u32) {
     unsafe {
         let r = input_get(ictx, (*i) + 1, 0, -1);
@@ -2499,6 +2532,7 @@ fn input_sgr_colon_fields(s: &[u8]) -> Option<([i32; 8], usize)> {
 }
 
 /// Handle CSI SGR with a ISO parameter.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_sgr_colon(ictx: &mut input_ctx, mut i: u32) {
     unsafe {
         let gc = &raw mut ictx.cell.cell;
@@ -2573,6 +2607,7 @@ unsafe fn input_csi_dispatch_sgr_colon(ictx: &mut input_ctx, mut i: u32) {
 }
 
 /// Handle CSI SGR.
+#[expect(unsafe_code)]
 unsafe fn input_csi_dispatch_sgr(ictx: &mut input_ctx) {
     unsafe {
         let gc = &raw mut ictx.cell.cell;
@@ -2669,6 +2704,7 @@ fn input_enter_dcs(ictx: &mut input_ctx) {
 }
 
 /// Handle DECRQSS query.
+#[expect(unsafe_code)]
 unsafe fn input_handle_decrqss(ictx: &mut input_ctx, data: &[u8]) -> i32 {
     unsafe {
         let wp = ictx.wp;
@@ -2744,6 +2780,7 @@ unsafe fn input_handle_decrqss(ictx: &mut input_ctx, data: &[u8]) -> i32 {
 
 /// DCS terminator (ST) received. The handler reads the string that was collected as bytes, so the
 /// string leaves the parser for the call.
+#[expect(unsafe_code)]
 unsafe fn input_dcs_dispatch(ictx: &mut input_ctx) -> i32 {
     let buf = std::mem::take(&mut ictx.input_buf);
     // SAFETY: the caller gives a parser with a started screen write context.
@@ -2753,6 +2790,7 @@ unsafe fn input_dcs_dispatch(ictx: &mut input_ctx) -> i32 {
 }
 
 /// DCS terminator (ST) received, with the string that was collected.
+#[expect(unsafe_code)]
 unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
     unsafe {
         let func = "input_dcs_dispatch";
@@ -2830,6 +2868,7 @@ pub(crate) fn input_fire_pane_title_changed(wp: PaneId, title: &[u8]) {
 }
 
 /// OSC terminator (ST) received.
+#[expect(unsafe_code)]
 unsafe fn input_exit_osc(ictx: &mut input_ctx) {
     if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
         return;
@@ -2844,6 +2883,7 @@ unsafe fn input_exit_osc(ictx: &mut input_ctx) {
 
 /// OSC terminator (ST) received, with the string that was collected: the number of the sequence,
 /// then (after a semicolon, or nothing) the argument.
+#[expect(unsafe_code)]
 unsafe fn input_osc_bytes(ictx: &mut input_ctx, data: &[u8]) {
     unsafe {
         let wp = ictx.wp;
@@ -2918,6 +2958,7 @@ fn input_enter_apc(ictx: &mut input_ctx) {
 }
 
 /// APC terminator (ST) received.
+#[expect(unsafe_code)]
 unsafe fn input_exit_apc(ictx: &mut input_ctx) {
     if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
         return;
@@ -2929,6 +2970,7 @@ unsafe fn input_exit_apc(ictx: &mut input_ctx) {
 }
 
 /// APC terminator (ST) received, with the string that was collected: it is the title.
+#[expect(unsafe_code)]
 unsafe fn input_apc_bytes(ictx: &mut input_ctx, title: &[u8]) {
     unsafe {
         let wp = ictx.wp;
@@ -2956,6 +2998,7 @@ fn input_enter_rename(ictx: &mut input_ctx) {
 }
 
 /// Rename terminator (ST) received.
+#[expect(unsafe_code)]
 unsafe fn input_exit_rename(ictx: &mut input_ctx) {
     unsafe {
         let wp = ictx.wp;
@@ -2998,6 +3041,7 @@ unsafe fn input_exit_rename(ictx: &mut input_ctx) {
 }
 
 /// Open UTF-8 character.
+#[expect(unsafe_code)]
 unsafe fn input_top_bit_set(ictx: &mut input_ctx) -> i32 {
     unsafe {
         let sctx = &raw mut ictx.ctx;
@@ -3036,6 +3080,7 @@ unsafe fn input_top_bit_set(ictx: &mut input_ctx) -> i32 {
 }
 
 /// Reply to a colour request.
+#[expect(unsafe_code)]
 unsafe fn input_osc_colour_reply(
     ictx: &mut input_ctx,
     add: bool,
@@ -3097,6 +3142,7 @@ unsafe fn input_osc_colour_reply(
 }
 
 /// Handle the OSC 4 sequence for setting (multiple) palette entries.
+#[expect(unsafe_code)]
 unsafe fn input_osc_4(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let mut c;
@@ -3186,6 +3232,7 @@ fn input_strtol(s: &[u8]) -> (i64, usize) {
 }
 
 /// Handle the OSC 8 sequence for embedding hyperlinks.
+#[expect(unsafe_code)]
 unsafe fn input_osc_8(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let hl: Option<HyperlinksId> = (*ictx.ctx.s).hyperlinks;
@@ -3231,6 +3278,7 @@ unsafe fn input_osc_8(ictx: &mut input_ctx, p: &[u8]) {
 }
 
 /// Set the progress bar of the screen and redraw the borders and the status line.
+#[expect(unsafe_code)]
 unsafe fn input_set_progress_bar(ictx: &mut input_ctx, state: progress_bar_state, p: i32) {
     unsafe {
         screen_set_progress_bar(&mut *ictx.ctx.s, state, p);
@@ -3276,6 +3324,7 @@ fn input_osc_9_parse(p: &[u8]) -> Option<(progress_bar_state, i32)> {
 }
 
 /// Handle the OSC 9;4 sequence for progress bars.
+#[expect(unsafe_code)]
 unsafe fn input_osc_9(ictx: &mut input_ctx, arg: &[u8]) {
     match input_osc_9_parse(arg) {
         Some((state, progress)) => unsafe { input_set_progress_bar(ictx, state, progress) },
@@ -3284,6 +3333,7 @@ unsafe fn input_osc_9(ictx: &mut input_ctx, arg: &[u8]) {
 }
 
 /// Handle the OSC 10 sequence for setting and querying foreground colour.
+#[expect(unsafe_code)]
 unsafe fn input_osc_10(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
@@ -3323,6 +3373,7 @@ unsafe fn input_osc_10(ictx: &mut input_ctx, p: &[u8]) {
 }
 
 /// Handle the OSC 110 sequence for resetting foreground colour.
+#[expect(unsafe_code)]
 unsafe fn input_osc_110(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
@@ -3342,6 +3393,7 @@ unsafe fn input_osc_110(ictx: &mut input_ctx, p: &[u8]) {
 }
 
 /// Handle the OSC 11 sequence for setting and querying background colour.
+#[expect(unsafe_code)]
 unsafe fn input_osc_11(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
@@ -3371,6 +3423,7 @@ unsafe fn input_osc_11(ictx: &mut input_ctx, p: &[u8]) {
 }
 
 /// Handle the OSC 111 sequence for resetting background colour.
+#[expect(unsafe_code)]
 unsafe fn input_osc_111(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
@@ -3390,6 +3443,7 @@ unsafe fn input_osc_111(ictx: &mut input_ctx, p: &[u8]) {
 }
 
 /// Handle the OSC 12 sequence for setting and querying cursor colour.
+#[expect(unsafe_code)]
 unsafe fn input_osc_12(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
@@ -3416,6 +3470,7 @@ unsafe fn input_osc_12(ictx: &mut input_ctx, p: &[u8]) {
 }
 
 /// Handle the OSC 112 sequence for resetting cursor colour.
+#[expect(unsafe_code)]
 unsafe fn input_osc_112(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         if p.is_empty() {
@@ -3426,6 +3481,7 @@ unsafe fn input_osc_112(ictx: &mut input_ctx, p: &[u8]) {
 }
 
 /// Fire an OSC 133 command event, with the status, the times and the duration of the command.
+#[expect(unsafe_code)]
 unsafe fn input_fire_command_event(wp: *mut window_pane, name: &str) {
     unsafe {
         let tstart = (*wp).cmd_start_time;
@@ -3488,6 +3544,7 @@ fn input_osc_133_exit_status(s: &[u8]) -> i32 {
 }
 
 /// Handle the OSC 133 sequence.
+#[expect(unsafe_code)]
 unsafe fn input_osc_133(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
@@ -3564,6 +3621,7 @@ unsafe fn input_osc_133(ictx: &mut input_ctx, p: &[u8]) {
 /// Handle the OSC 7501 sequence (Program Status, retmux only): "?" asks if the terminal knows the
 /// protocol, and the reply is the same query with the terminator of the query (all five states
 /// and all three kinds). Else the program reports its state to the agents of the pane.
+#[expect(unsafe_code)]
 unsafe fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
     // SAFETY: the pane is null or valid.
     unsafe {
@@ -3581,6 +3639,7 @@ unsafe fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
 }
 
 /// Handle OSC 52 reply.
+#[expect(unsafe_code)]
 unsafe fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
     unsafe {
         let state = options_get_number_(GLOBAL_OPTIONS, "get-clipboard");
@@ -3612,6 +3671,7 @@ unsafe fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
 /// Parse and decode OSC 52 clipboard data. Returns None on failure or if handled as a query. On
 /// success, returns the decoded data and its length (the caller owns the allocation) and fills
 /// clip.
+#[expect(unsafe_code)]
 unsafe fn input_osc_52_parse(
     ictx: &mut input_ctx,
     p: &[u8],
@@ -3655,6 +3715,7 @@ unsafe fn input_osc_52_parse(
 }
 
 /// Handle the OSC 52 sequence for setting the clipboard.
+#[expect(unsafe_code)]
 unsafe fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
@@ -3685,6 +3746,7 @@ unsafe fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
 }
 
 /// Handle the OSC 104 sequence for unsetting (multiple) palette entries.
+#[expect(unsafe_code)]
 unsafe fn input_osc_104(ictx: &mut input_ctx, p: &[u8]) {
     unsafe {
         let mut bad = false;
@@ -3724,6 +3786,7 @@ unsafe fn input_osc_104(ictx: &mut input_ctx, p: &[u8]) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn input_reply_clipboard(
     owner: InputOwner,
     buf: *const u8,
@@ -3776,6 +3839,7 @@ pub fn input_set_buffer_size(buffer_size: usize) {
 }
 
 /// The request timer of a pane fired: remove the requests that are too old.
+#[expect(unsafe_code)]
 extern "C-unwind" fn input_request_timer_pane(_fd: c_int, _events: c_short, arg: *mut c_void) {
     if let Some(ictx) = input_of_pane(id_from_bits(arg)) {
         // SAFETY: the pane holds the parser and keeps it where it is. The loop calls a timer with
@@ -3785,6 +3849,7 @@ extern "C-unwind" fn input_request_timer_pane(_fd: c_int, _events: c_short, arg:
 }
 
 /// Request timer. Remove any requests that are too old.
+#[expect(unsafe_code)]
 unsafe fn input_request_timer_callback(ictx: &mut input_ctx) {
     unsafe {
         let t = get_timer();
@@ -3858,6 +3923,7 @@ fn input_start_request_timer(ictx: &input_ctx) {
 }
 
 /// Create a request.
+#[expect(unsafe_code)]
 fn input_make_request(ictx: &mut input_ctx, type_: input_request_type) -> RequestId {
     {
         let id = take_next_request_id();
@@ -3890,6 +3956,7 @@ fn input_remove_request(id: RequestId) -> Option<Box<input_request>> {
 
 /// The requests that wait for a reply of a client, the oldest first (the IDs only grow, so their
 /// order is the order in which the requests were made).
+#[expect(unsafe_code)]
 fn input_client_requests(cid: ClientId) -> Vec<RequestId> {
     let mut list = Vec::new();
     with_state(|st| {
@@ -3911,6 +3978,7 @@ pub fn input_client_has_requests(cid: ClientId) -> bool {
 }
 
 /// Free a request.
+#[expect(unsafe_code)]
 fn input_free_request(id: RequestId) {
     let Some(ir) = input_remove_request(id) else {
         return;
@@ -3930,6 +3998,7 @@ fn input_free_request_in(ictx: &mut input_ctx, id: RequestId) {
 }
 
 /// Add a request.
+#[expect(unsafe_code)]
 unsafe fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) -> i32 {
     unsafe {
         let wp = ictx.wp;
@@ -3988,6 +4057,7 @@ unsafe fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx
 }
 
 /// Handle a palette reply.
+#[expect(unsafe_code)]
 unsafe fn input_request_palette_reply(
     ictx: &mut input_ctx,
     ir: InputRequestFields,
@@ -4001,6 +4071,7 @@ unsafe fn input_request_palette_reply(
 }
 
 /// Handle a clipboard reply.
+#[expect(unsafe_code)]
 unsafe fn input_request_clipboard_reply(ir: InputRequestFields, data: *mut c_void) {
     unsafe {
         let cd = data as *mut input_request_clipboard_data;
@@ -4024,6 +4095,7 @@ unsafe fn input_request_clipboard_reply(ir: InputRequestFields, data: *mut c_voi
 }
 
 /// Handle a reply to a request.
+#[expect(unsafe_code)]
 pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, data: *mut c_void) {
     unsafe {
         let pd = data as *mut input_request_palette_data;
@@ -4086,6 +4158,7 @@ pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, dat
 }
 
 /// Cancel pending requests for client.
+#[expect(unsafe_code)]
 pub unsafe fn input_cancel_requests(c: *mut client) {
     // SAFETY: the caller gives a valid client.
     for id in input_client_requests(unsafe { client_id_of(c) }) {
@@ -4094,6 +4167,7 @@ pub unsafe fn input_cancel_requests(c: *mut client) {
 }
 
 /// Reply to CSI ? 996 n with the current theme of the pane, if there is one.
+#[expect(unsafe_code)]
 unsafe fn input_report_current_theme(ictx: &mut input_ctx) {
     unsafe {
         let wp = ictx.wp;
@@ -4205,6 +4279,7 @@ mod tests {
 
     /// A parser with no pane, client or screen: only the parameter and string code runs on it. Its
     /// owner is a mode that is not in the table, so a timer of it would find nothing.
+    #[expect(unsafe_code)]
     fn parser() -> Box<input_ctx> {
         // SAFETY: all the pointers are null: nothing reads a pane, a client or a palette.
         unsafe {
@@ -4306,6 +4381,7 @@ mod tests {
 
     /// The fields of the cell that SGR `text` makes from the default cell, with the attributes as
     /// bits.
+    #[expect(unsafe_code)]
     fn sgr(text: &[u8]) -> (u16, i32, i32, i32) {
         let mut parsed = parser();
         assert_eq!(split(&mut parsed, text).0, 0);
@@ -4568,6 +4644,7 @@ mod no_panic_tests {
     }
 
     /// Parse `streams` byte streams, each in pieces, on a new parser and a new screen.
+    #[expect(unsafe_code)]
     fn parse_streams(streams: usize) {
         // SAFETY: this is the child process: nothing else sets the globals or uses libevent. The
         // entries of the options table live as long as the process.
