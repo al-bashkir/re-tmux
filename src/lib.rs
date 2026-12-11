@@ -2228,8 +2228,24 @@ struct tty {
     key_tree: Option<Box<tty_key>>,
 }
 
-type tty_ctx_redraw_cb = Option<unsafe fn(*const tty_ctx)>;
-type tty_ctx_set_client_cb = Option<unsafe fn(*mut tty_ctx, *mut client) -> i32>;
+/// The object that a `tty_ctx` draws for. `tty_write` asks it which clients get a command (and
+/// how the context fits each client), and a command that has to redraw everything asks it to
+/// mark itself for a redraw. It names the object by ID: the object can be gone when the command
+/// runs.
+#[derive(Copy, Clone)]
+#[repr(u32)]
+enum TtyTarget {
+    /// No object: no client gets the command. All zero bits, as in a zeroed `tty_ctx`.
+    #[expect(dead_code, reason = "only made by zeroing the tty_ctx")]
+    None,
+    /// A pane, drawn by the screen writer.
+    Pane(PaneId),
+    /// A pane, for the image commands: they have no redraw.
+    #[cfg(feature = "sixel")]
+    PaneImage(PaneId),
+    /// A popup.
+    Popup(PopupId),
+}
 
 bitflags::bitflags! {
     /// Special values of a `tty_ctx`.
@@ -2287,9 +2303,7 @@ impl tty_ctx_data {
 struct tty_ctx {
     s: *mut screen,
 
-    redraw_cb: tty_ctx_redraw_cb,
-    set_client_cb: tty_ctx_set_client_cb,
-    arg: *mut c_void,
+    target: TtyTarget,
 
     cell: *const grid_cell,
     flags: tty_ctx_flags,

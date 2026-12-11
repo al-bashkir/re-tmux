@@ -112,19 +112,28 @@ fn popup_client_ptr(pd: &popup_data) -> *mut client {
     client_ptr_any(pd.c.id())
 }
 
-pub unsafe fn popup_redraw_cb(ttyctx: *const tty_ctx) {
-    // SAFETY: `arg` is the popup that `popup_init_ctx_cb` set, which is in the table while its job
-    // writes; the client is valid because the popup holds a reference to it.
+/// Redraw the overlay of the client of a popup. A popup that is gone is not redrawn.
+pub unsafe fn popup_redraw(id: PopupId) {
+    let pd = popup_ptr(id);
+    if pd.is_null() {
+        return;
+    }
+    // SAFETY: `pd` is the popup in the table (the target of a `tty_ctx` is set while the job of the
+    // popup writes); the client is valid because the popup holds a reference to it.
     unsafe {
-        let pd = (*ttyctx).arg.cast::<popup_data>();
         (*popup_client_ptr(&*pd)).flags |= client_flag::REDRAWOVERLAY;
     }
 }
 
-pub unsafe fn popup_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
-    // SAFETY: as `popup_redraw_cb`; `c` is a client of the table.
+/// Fit the context to the client if the client is the one of the popup: 1 if it is, 0 if it is
+/// not (or the popup is gone). `ttyctx` is valid for writes.
+pub unsafe fn popup_set_client(id: PopupId, ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
+    let pd = popup_ptr(id);
+    if pd.is_null() {
+        return 0;
+    }
+    // SAFETY: as `popup_redraw`; `c` is a client of the table.
     unsafe {
-        let pd = (*ttyctx).arg.cast::<popup_data>();
         let pc = popup_client_ptr(&*pd);
 
         if c != pc {
@@ -155,18 +164,22 @@ pub unsafe fn popup_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
     }
 }
 
+/// The callback that sets up the `tty_ctx` of a popup. The `arg` of the context carries the ID of
+/// the popup (`id_bits`).
 pub unsafe fn popup_init_ctx_cb(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx) {
-    // SAFETY: as `popup_redraw_cb`.
+    // SAFETY: as `popup_redraw`: the job of the popup writes, so the popup is in the table.
     unsafe {
-        let pd = (*ctx).arg.cast::<popup_data>();
+        let id: PopupId = id_from_bits((*ctx).arg);
+        let pd = popup_ptr(id);
+        if pd.is_null() {
+            return;
+        }
 
         memcpy__(&raw mut (*ttyctx).defaults, &raw const (*pd).defaults);
         (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         (*ttyctx).style_ctx.defaults = &raw const (*ttyctx).defaults;
         (*ttyctx).style_ctx.palette = &raw const (*pd).palette;
-        (*ttyctx).redraw_cb = Some(popup_redraw_cb);
-        (*ttyctx).set_client_cb = Some(popup_set_client_cb);
-        (*ttyctx).arg = pd.cast();
+        (*ttyctx).target = TtyTarget::Popup(id);
     }
 }
 
@@ -626,7 +639,7 @@ impl JobHandler for PopupJobHandler {
                 InputOwner::Popup(self.popup),
                 &raw mut (*pd).s,
                 Some(popup_init_ctx_cb),
-                pd.cast(),
+                id_bits(self.popup),
                 &data,
             );
             (*c).overlay_clip = true;

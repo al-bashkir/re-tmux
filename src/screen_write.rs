@@ -266,27 +266,31 @@ unsafe fn screen_write_set_cursor(ctx: *mut screen_write_ctx, mut cx: i32, mut c
     }
 }
 
-/// Do a full redraw.
-unsafe fn screen_write_redraw_cb(ttyctx: *const tty_ctx) {
-    // SAFETY: tty_write calls this with the tty_ctx that screen_write_initctx set up: its `arg` is
-    // null or the pane of the context.
+/// Do a full redraw of the pane of a context: the pane pointer is null if the pane is gone.
+///
+/// # Safety
+/// `wp` is null or points to a pane.
+pub unsafe fn screen_write_redraw(wp: *mut window_pane) {
+    // SAFETY: as the caller says.
     unsafe {
-        let wp: *mut window_pane = (*ttyctx).arg.cast();
-
         if !wp.is_null() {
             (*wp).flags |= window_pane_flags::PANE_REDRAW;
         }
     }
 }
 
-/// Update context for client.
-unsafe fn screen_write_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
-    // SAFETY: tty_write calls this with the tty_ctx that screen_write_initctx set up (it set `arg`
-    // to the pane of the context, which is not null when it set this callback) and with a client
-    // that has a session.
+/// Update context for client. `wp` is the pane of the context (`TtyTarget::Pane`).
+///
+/// # Safety
+/// `wp` points to a pane, `ttyctx` is valid for writes, and `c` is a client that has a session.
+pub unsafe fn screen_write_set_client(
+    wp: *mut window_pane,
+    ttyctx: *mut tty_ctx,
+    c: *mut client,
+) -> i32 {
+    // SAFETY: as the caller says (the target is a pane only when `screen_write_initctx` found one
+    // in the context).
     unsafe {
-        let wp: *mut window_pane = (*ttyctx).arg.cast();
-
         if (*ttyctx)
             .flags
             .intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES)
@@ -641,7 +645,6 @@ unsafe fn screen_write_initctx(
                 }
             }
         } else {
-            (*ttyctx).redraw_cb = Some(screen_write_redraw_cb);
             if !(*ctx).wp.is_null() {
                 tty_default_colours(
                     &raw mut (*ttyctx).defaults,
@@ -649,8 +652,7 @@ unsafe fn screen_write_initctx(
                     &raw mut (*ttyctx).style_ctx.dim,
                 );
                 (*ttyctx).style_ctx.palette = &raw mut (*(*ctx).wp).palette;
-                (*ttyctx).set_client_cb = Some(screen_write_set_client_cb);
-                (*ttyctx).arg = (*ctx).wp.cast();
+                (*ttyctx).target = TtyTarget::Pane(pane_id_of((*ctx).wp));
             }
         }
 
@@ -813,8 +815,8 @@ pub fn screen_write_pane_cursormove(wp: PaneId, x: i32, y: i32) {
 /// the context when it is dropped.
 ///
 /// Such a context never reaches a terminal or another object: a write that goes to the terminals
-/// goes through `tty_write`, and that does nothing when the `tty_ctx` has no `set_client_cb`.
-/// `screen_write_initctx` sets that callback only from the callback of the context or from its
+/// goes through `tty_write`, and that does nothing when the `tty_ctx` has no target.
+/// `screen_write_initctx` sets a target only from the callback of the context or from its
 /// pane, and the writer has neither. The functions that the writer calls (`screen_write_start`,
 /// `screen_write_cell`, `screen_write_clearendofline`, `screen_write_clearscreen`,
 /// `screen_write_cursormove`, `screen_write_putc`, `screen_write_vnputs_`,
@@ -2853,9 +2855,7 @@ pub unsafe fn screen_write_fullredraw(ctx: *mut screen_write_ctx) {
         screen_write_collect_flush(ctx, 0, "screen_write_fullredraw");
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
-        if let Some(redraw_cb) = ttyctx.redraw_cb {
-            redraw_cb(&raw const ttyctx);
-        }
+        ttyctx.target.redraw();
     }
 }
 
@@ -3889,9 +3889,7 @@ pub unsafe fn screen_write_alternateon(
         }
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
-        if let Some(redraw_cb) = ttyctx.redraw_cb {
-            redraw_cb(&raw const ttyctx);
-        }
+        ttyctx.target.redraw();
     }
 }
 
@@ -3920,9 +3918,7 @@ pub unsafe fn screen_write_alternateoff(
         }
 
         screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
-        if let Some(redraw_cb) = ttyctx.redraw_cb {
-            redraw_cb(&raw mut ttyctx);
-        }
+        ttyctx.target.redraw();
     }
 }
 
@@ -3934,7 +3930,7 @@ mod tests {
     fn tty_ctx_data_zeroed_is_no_count() {
         let ttyctx = screen_write_new_ttyctx();
         assert_eq!(ttyctx.data.n(), 0);
-        assert!(ttyctx.set_client_cb.is_none() && ttyctx.redraw_cb.is_none());
+        assert!(matches!(ttyctx.target, TtyTarget::None));
         assert_eq!(tty_ctx_data::N(7).n(), 7);
         assert_eq!(
             tty_ctx_data::Data {

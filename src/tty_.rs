@@ -1361,7 +1361,7 @@ pub unsafe fn tty_redraw_region(tty: *mut tty, ctx: *const tty_ctx) {
                 .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
         {
             log_debug!("tty_redraw_region: {} large region redraw", _s((*c).name));
-            (*ctx).redraw_cb.unwrap()(ctx);
+            (*ctx).target.redraw();
             return;
         }
 
@@ -1885,12 +1885,10 @@ pub unsafe fn tty_check_overlay_range(
     }
 }
 
-/// Update context for client.
+/// Update context for client (the image commands of a pane).
 #[cfg(feature = "sixel")]
-pub unsafe fn tty_set_client_cb(ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
+unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: *mut tty_ctx, c: *mut client) -> i32 {
     unsafe {
-        let wp: *mut window_pane = (*ttyctx).arg.cast();
-
         if (*(*(*c).session).curw).window != (*wp).window {
             return 0;
         }
@@ -1953,8 +1951,7 @@ pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane) {
             ttyctx.sy = (*wp).sy;
 
             ttyctx.data = tty_ctx_data::Image(id);
-            ttyctx.arg = wp.cast();
-            ttyctx.set_client_cb = Some(tty_set_client_cb);
+            ttyctx.target = TtyTarget::PaneImage(pane_id_of(wp));
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
             tty_write_one(tty_cmd_sixelimage, c, &raw mut ttyctx);
         }
@@ -2023,18 +2020,53 @@ pub unsafe fn tty_client_ready(ctx: *const tty_ctx, c: *mut client) -> bool {
     }
 }
 
+impl TtyTarget {
+    /// Mark the object for a full redraw (what a command does when it cannot draw only a part).
+    /// An object that is gone is not marked.
+    pub unsafe fn redraw(self) {
+        // SAFETY: as the caller says; the table gives the pointer of an object that is not freed
+        // while the command runs.
+        unsafe {
+            match self {
+                TtyTarget::None => {}
+                TtyTarget::Pane(id) => screen_write_redraw(pane_ptr_any(id)),
+                #[cfg(feature = "sixel")]
+                TtyTarget::PaneImage(_) => {}
+                TtyTarget::Popup(id) => popup_redraw(id),
+            }
+        }
+    }
+
+    /// Fit the context to the client: 1 if the client shows the object (the context is set for
+    /// it), 0 if it does not, -1 to stop the walk over the clients.
+    unsafe fn set_client(self, ctx: *mut tty_ctx, c: *mut client) -> i32 {
+        // SAFETY: as the caller says: `ctx` is valid for writes, and `c` is a client that has a
+        // session.
+        unsafe {
+            match self {
+                TtyTarget::None => 0,
+                TtyTarget::Pane(id) => screen_write_set_client(pane_ptr_any(id), ctx, c),
+                #[cfg(feature = "sixel")]
+                TtyTarget::PaneImage(id) => tty_image_set_client(pane_ptr_any(id), ctx, c),
+                TtyTarget::Popup(id) => popup_set_client(id, ctx, c),
+            }
+        }
+    }
+}
+
 pub unsafe fn tty_write(cmdfn: unsafe fn(*mut tty, *const tty_ctx), ctx: *mut tty_ctx) {
     unsafe {
-        let Some(set_client_cb) = (*ctx).set_client_cb else {
+        let target = (*ctx).target;
+        if matches!(target, TtyTarget::None) {
             return;
-        };
+        }
 
         // One borrow for the whole walk, not one per step: this runs for each drawn cell. Drawing
         // adds, closes and removes no client, as the plain TAILQ_FOREACH of C assumes.
         for_each_client(|c| {
             let c = c.as_ptr();
             if tty_client_ready(ctx, c) {
-                let state = set_client_cb(ctx, c);
+                let state = target.set_client(ctx, c);
                 if state == -1 {
                     return ControlFlow::Break(());
                 }
@@ -2055,10 +2087,7 @@ pub unsafe fn tty_write_one(
     ctx: *mut tty_ctx,
 ) {
     unsafe {
-        let Some(set_client_cb) = (*ctx).set_client_cb else {
-            return;
-        };
-        if set_client_cb(ctx, c) == 1 {
+        if (*ctx).target.set_client(ctx, c) == 1 {
             cmdfn(&raw mut (*c).tty, ctx);
         }
     }
@@ -2390,7 +2419,7 @@ pub unsafe fn tty_cmd_alignmenttest(tty: *mut tty, ctx: *const tty_ctx) {
             .intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
             || (*c).overlay_clip
         {
-            (*ctx).redraw_cb.unwrap()(ctx);
+            (*ctx).target.redraw();
             return;
         }
 
@@ -2509,7 +2538,7 @@ pub unsafe fn tty_cmd_cells(tty: *mut tty, ctx: *const tty_ctx) {
             {
                 tty_draw_pane(tty, ctx, (*ctx).ocy);
             } else {
-                (*ctx).redraw_cb.unwrap()(ctx);
+                (*ctx).target.redraw();
             }
             return;
         }
