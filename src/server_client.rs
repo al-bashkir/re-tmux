@@ -483,7 +483,7 @@ pub unsafe fn server_client_lost(c: *mut client) {
 
         drop((*c).term_name.take());
         free_((*c).term_type);
-        tty_term_free_list((*c).term_caps, (*c).term_ncaps);
+        drop((*c).term_caps.take());
 
         status_free(c);
         input_cancel_requests(c);
@@ -3287,10 +3287,9 @@ pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -
                 if bad_string {
                     return -1;
                 }
-                (*c).term_caps =
-                    xreallocarray_((*c).term_caps, (*c).term_ncaps as usize + 1).as_ptr();
-                *(*c).term_caps.add((*c).term_ncaps as usize) = xstrdup(data.cast()).as_ptr();
-                (*c).term_ncaps += 1;
+                let mut caps = (*c).term_caps.take().map_or_else(Vec::new, Vec::from);
+                caps.push(text.into());
+                (*c).term_caps = Some(caps.into_boxed_slice());
                 // log_debug("client %p IDENTIFY_TERMINFO %s", c, data);
             }
             Ok(msgtype::MSG_IDENTIFY_TTYNAME) => {
@@ -4018,12 +4017,10 @@ mod tests {
 
     /// The capabilities that the identify messages stored in `c`, in the order they came.
     fn caps_of(c: &client) -> Vec<Vec<u8>> {
-        // SAFETY: the array has `term_ncaps` strings that the dispatch made.
-        unsafe {
-            (0..c.term_ncaps as usize)
-                .map(|i| cstr_bytes(*c.term_caps.add(i)).unwrap_or_default().to_vec())
-                .collect()
-        }
+        c.term_caps
+            .iter()
+            .flat_map(|caps| caps.iter().map(|cap| cap.to_vec()))
+            .collect()
     }
 
     #[test]
@@ -4044,8 +4041,6 @@ mod tests {
                 Vec::new()
             ]
         );
-        // SAFETY: the strings are null or were allocated by the dispatch.
-        unsafe { tty_term_free_list(c.term_caps, c.term_ncaps) };
     }
 
     /// The directory that a command of `c` runs in (no session is given).

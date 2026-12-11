@@ -3814,12 +3814,10 @@ pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> *mut tty_t
     // SAFETY: as the caller says. The capabilities are C strings that the client owns.
     unsafe {
         let c = (*tty).client;
-        let caps: Vec<Vec<u8>> = (0..(*c).term_ncaps as usize)
-            .map(|i| {
-                cstr_bytes(*(*c).term_caps.add(i))
-                    .unwrap_or_default()
-                    .to_vec()
-            })
+        let caps: Vec<Vec<u8>> = (*c)
+            .term_caps
+            .iter()
+            .flat_map(|caps| caps.iter().map(|cap| cap.to_vec()))
             .collect();
         let name = (*c).term_name.as_deref().unwrap_or_default();
         match tty_term_create(&mut TermHost(c), name, &caps) {

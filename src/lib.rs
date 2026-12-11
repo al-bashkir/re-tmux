@@ -2806,8 +2806,9 @@ struct client {
     term_features: c_int,
     term_nofeatures: c_int,
     term_type: *mut u8,
-    term_caps: *mut *mut u8,
-    term_ncaps: c_uint,
+    /// The capabilities that the terminal sent, in the order they came (each is the bytes before
+    /// the NUL of the C string). None for no capability: all zero bytes are none.
+    term_caps: Option<Box<[Box<[u8]>]>>,
 
     ttyname: Option<Box<[u8]>>,
     tty: tty,

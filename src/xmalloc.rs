@@ -77,23 +77,6 @@ pub unsafe fn xreallocarray_old<T>(ptr: *mut T, nmemb: usize, size: usize) -> No
     }
 }
 
-pub unsafe fn xreallocarray_<T>(ptr: *mut T, nmemb: usize) -> NonNull<T> {
-    let size = size_of::<T>();
-    unsafe {
-        if nmemb == 0 || size == 0 {
-            fatalx("xreallocarray: zero size");
-        }
-
-        match NonNull::new(reallocarray(ptr as _, nmemb, size)) {
-            None => fatal(&format!(
-                "xreallocarray: allocating {} bytes",
-                size.wrapping_mul(nmemb)
-            )),
-            Some(new_ptr) => new_ptr.cast(),
-        }
-    }
-}
-
 pub unsafe fn xstrdup(str: *const u8) -> NonNull<u8> {
     NonNull::new(unsafe { crate::libc::strdup(str) }).unwrap_or_else(|| fatal("xstrdup"))
 }
