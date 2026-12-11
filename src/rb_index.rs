@@ -14,7 +14,7 @@
 #![forbid(unsafe_code)]
 //! An ordered map as a red-black tree in an arena.
 //!
-//! The tree has the shape that the tree of `compat/tree.rs` (C `tree.h`) has after the same
+//! The tree has the shape that the red-black tree of C tmux (`tree.h`) has after the same
 //! inserts and removes: the code of `insert` and `remove` follows `RB_INSERT_COLOR`, `RB_REMOVE`
 //! and `RB_REMOVE_COLOR` step by step. So `root` is the node that C has at the root. The order of
 //! that root is visible: tmux removes the winlinks of a killed session one by one from the root of
