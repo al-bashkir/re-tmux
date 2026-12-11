@@ -33,16 +33,20 @@ const TTY_BLOCK_INTERVAL: libc::suseconds_t = 100_000; // 100 millis
 const TTY_QUERY_TIMEOUT: i32 = 5;
 const TTY_REQUEST_LIMIT: i32 = 30;
 
+/// The output size at which a client that cannot keep up is blocked. C `u_int` arithmetic: a very
+/// large terminal wraps.
 #[expect(non_snake_case)]
 #[inline]
-unsafe fn TTY_BLOCK_START(tty: *const tty) -> u32 {
-    unsafe { 1 + ((*tty).sx * (*tty).sy) * 8 }
+fn TTY_BLOCK_START(sx: u32, sy: u32) -> u32 {
+    sx.wrapping_mul(sy).wrapping_mul(8).wrapping_add(1)
 }
 
+/// The number of discarded bytes under which a blocked client is let go. C `u_int` arithmetic: a
+/// very large terminal wraps.
 #[expect(non_snake_case)]
 #[inline]
-unsafe fn TTY_BLOCK_STOP(tty: *const tty) -> u32 {
-    unsafe { 1 + ((*tty).sx * (*tty).sy) / 8 }
+fn TTY_BLOCK_STOP(sx: u32, sy: u32) -> u32 {
+    (sx.wrapping_mul(sy) / 8).wrapping_add(1)
 }
 
 pub unsafe fn tty_create_log() {
@@ -183,7 +187,7 @@ pub unsafe extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, tty: 
         (*c).flags |= CLIENT_ALLREDRAWFLAGS;
         (*c).discarded += (*tty).discarded;
 
-        if (*tty).discarded < TTY_BLOCK_STOP(tty) as usize {
+        if (*tty).discarded < TTY_BLOCK_STOP((*tty).sx, (*tty).sy) as usize {
             (*tty).flags &= !tty_flags::TTY_BLOCK;
             tty_invalidate(tty);
             return;
@@ -208,7 +212,7 @@ pub unsafe fn tty_block_maybe(tty: *mut tty) -> i32 {
             return 0;
         }
 
-        if size < TTY_BLOCK_START(tty) as usize {
+        if size < TTY_BLOCK_START((*tty).sx, (*tty).sy) as usize {
             return 0;
         }
 
@@ -4064,6 +4068,23 @@ mod tests {
     #[test]
     fn a_bright_aixterm_colour_is_kept_for_another_bright_aixterm_colour() {
         assert!(bright_kept_by_fg_change(91, 92));
+    }
+
+    #[test]
+    fn the_block_sizes_wrap_as_in_c() {
+        assert_eq!(TTY_BLOCK_START(80, 24), 1 + 80 * 24 * 8);
+        assert_eq!(TTY_BLOCK_STOP(80, 24), 1 + 80 * 24 / 8);
+        // 30000 x 30000 overflows u_int in C: the products wrap.
+        let area = 30000u32.wrapping_mul(30000);
+        assert_eq!(
+            TTY_BLOCK_START(30000, 30000),
+            area.wrapping_mul(8).wrapping_add(1)
+        );
+        assert_eq!(TTY_BLOCK_STOP(30000, 30000), (area / 8).wrapping_add(1));
+        // The sum wraps too: 536870911 x 8 + 1 does not fit in u_int.
+        assert_eq!(TTY_BLOCK_START(0x1fff_ffff, 1), 0xffff_fff9);
+        assert_eq!(TTY_BLOCK_START(0x2000_0000, 1), 1);
+        assert_eq!(TTY_BLOCK_STOP(u32::MAX, 1), 0x2000_0000);
     }
 
     #[test]
