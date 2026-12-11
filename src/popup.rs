@@ -314,7 +314,7 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
         // The popup draws its own cells: nothing hides them.
         (*c).overlay_clip = false;
         for i in 0..sy {
-            tty_draw_line_visible(&raw mut (*c).tty, &mut s, 0, i, sx, px, py + i, &style_ctx);
+            tty_draw_line_visible(&mut (*c).tty, &s, 0, i, sx, px, py + i, Some(&style_ctx));
         }
         (*c).overlay_clip = true;
     }

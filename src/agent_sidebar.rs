@@ -800,7 +800,7 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         screen_write_stop(&raw mut ctx);
 
         for y in 0..rows {
-            tty_draw_line_visible(tty, &raw mut screen, 0, y, w, 0, top + y, null());
+            tty_draw_line_visible(&mut *tty, &screen, 0, y, w, 0, top + y, None);
         }
         screen_free(&mut screen);
     }

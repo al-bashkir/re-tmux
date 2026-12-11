@@ -335,7 +335,7 @@ impl redraw_draw_ctx<'_> {
     ) {
         // SAFETY: the tty is valid (see above), and the caller gives a screen that is valid for
         // the call and a null or valid style context.
-        unsafe { tty_draw_line(self.tty, s, px, py, n, x, y, style_ctx) };
+        unsafe { tty_draw_line(&mut *self.tty, &*s, px, py, n, x, y, ptr_to_ref(style_ctx)) };
     }
 
     /// Move the cursor (`tty_cursor`).
@@ -354,7 +354,7 @@ impl redraw_draw_ctx<'_> {
     /// (`tty_draw_line_visible`).
     fn draw_line_visible(&self, s: *mut screen, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
         // SAFETY: the tty is valid (see above), and `s` is a screen that is valid for the call.
-        unsafe { tty_draw_line_visible(self.tty, s, px, py, n, x, y, null()) };
+        unsafe { tty_draw_line_visible(&mut *self.tty, &*s, px, py, n, x, y, None) };
     }
 
     /// Begin the draw: start the synchronized update and hide the cursor.

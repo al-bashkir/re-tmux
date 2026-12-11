@@ -221,14 +221,14 @@ impl tty {
     /// follow are read through the back pointer, one field each: the tty is a part of the client,
     /// so no reference to the whole client is made. A tty with no client (not initialised) gives
     /// the value of an empty client.
-    fn client_overlay_clip(&self) -> bool {
+    pub fn client_overlay_clip(&self) -> bool {
         // SAFETY: the client of an initialised tty is valid (it owns the tty), and the read of one
         // field makes no reference.
         !self.client.is_null() && unsafe { (&raw const (*self.client).overlay_clip).read() }
     }
 
     /// The overlay of the client, if it clips.
-    fn client_overlay(&self) -> Option<(&'static overlay_ops, PopupId)> {
+    pub fn client_overlay(&self) -> Option<(&'static overlay_ops, PopupId)> {
         if self.client.is_null() {
             return None;
         }
@@ -241,14 +241,14 @@ impl tty {
     }
 
     /// Does the client show UTF-8?
-    fn client_utf8(&self) -> bool {
+    pub fn client_utf8(&self) -> bool {
         // SAFETY: as `client_overlay_clip`.
         !self.client.is_null()
             && unsafe { (&raw const (*self.client).flags).read() }.intersects(client_flag::UTF8)
     }
 
     /// The theme of the client.
-    fn client_theme(&self) -> client_theme {
+    pub fn client_theme(&self) -> client_theme {
         if self.client.is_null() {
             return client_theme::THEME_UNKNOWN;
         }
@@ -257,7 +257,7 @@ impl tty {
     }
 
     /// The colour that the client has for the theme colour `n`, or None for no client.
-    fn client_theme_colour(&self, n: usize) -> Option<i32> {
+    pub fn client_theme_colour(&self, n: usize) -> Option<i32> {
         if n >= COLOUR_THEME_COUNT || self.client.is_null() {
             return None;
         }
@@ -273,7 +273,7 @@ impl tty {
     }
 
     /// The name of the client, for the log.
-    fn client_name(&self) -> DisplayCStrPtr {
+    pub fn client_name(&self) -> DisplayCStrPtr {
         if self.client.is_null() {
             return DisplayCStrPtr(null());
         }
@@ -282,13 +282,13 @@ impl tty {
     }
 
     /// Should this terminal use ACS in place of UTF-8 line drawing (as `tty_acs_needed`)?
-    fn acs_needed(&self) -> bool {
+    pub fn acs_needed(&self) -> bool {
         (self.has(tty_code_code::TTYC_U8) && self.number(tty_code_code::TTYC_U8) == 0)
             || !self.client_utf8()
     }
 
     /// The bytes to output in place of the ACS character `ch` (up to the first NUL), or None.
-    fn acs_get(&mut self, ch: u8) -> Option<[u8; 4]> {
+    pub fn acs_get(&mut self, ch: u8) -> Option<[u8; 4]> {
         if self.acs_needed() {
             let acs = self.term().acs[ch as usize];
             return (acs[0] != 0).then_some([acs[0], acs[1], 0, 0]);
@@ -1457,8 +1457,7 @@ pub fn tty_redraw_region(tty: &mut tty, ctx: &tty_ctx) {
         ctx.orlower
     );
     for i in ctx.orupper..=ctx.orlower {
-        // SAFETY: the screen of the context is valid while the command runs.
-        unsafe { tty_draw_pane(tty, ctx, i) };
+        tty_draw_pane(tty, ctx, i);
     }
 }
 
@@ -1777,33 +1776,31 @@ pub fn tty_clear_pane_area(
     }
 }
 
-pub unsafe fn tty_draw_pane(tty: &mut tty, ctx: &tty_ctx, py: u32) {
-    unsafe {
-        let s = ctx.s;
-        let nx = ctx.sx;
-        let mut i: u32 = 0;
-        let mut x: u32 = 0;
-        let mut rx: u32 = 0;
-        let mut ry: u32 = 0;
+pub fn tty_draw_pane(tty: &mut tty, ctx: &tty_ctx, py: u32) {
+    let s = ctx.screen();
+    let nx = ctx.sx;
+    let mut i: u32 = 0;
+    let mut x: u32 = 0;
+    let mut rx: u32 = 0;
+    let mut ry: u32 = 0;
 
-        // log_debug("%s: %s %u", __func__, (*tty.client).name, py);
+    // log_debug("%s: %s %u", __func__, (*tty.client).name, py);
 
-        if !ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
-            tty_draw_line_visible(
-                tty,
-                s,
-                0,
-                py,
-                nx,
-                ctx.xoff,
-                ctx.yoff + py,
-                &raw const ctx.style_ctx,
-            );
-            return;
-        }
-        if tty_clamp_line(tty, ctx, 0, py, nx, &mut i, &mut x, &mut rx, &mut ry) {
-            tty_draw_line_visible(tty, s, i, py, rx, x, ry, &raw const ctx.style_ctx);
-        }
+    if !ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) {
+        tty_draw_line_visible(
+            tty,
+            s,
+            0,
+            py,
+            nx,
+            ctx.xoff,
+            ctx.yoff + py,
+            Some(&ctx.style_ctx),
+        );
+        return;
+    }
+    if tty_clamp_line(tty, ctx, 0, py, nx, &mut i, &mut x, &mut rx, &mut ry) {
+        tty_draw_line_visible(tty, s, i, py, rx, x, ry, Some(&ctx.style_ctx));
     }
 }
 
@@ -2094,58 +2091,54 @@ pub unsafe fn tty_write_one(
     }
 }
 
-pub unsafe fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx) {
-    unsafe {
-        let tty = &mut c.tty;
+pub fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx) {
+    let tty = &mut c.tty;
 
-        if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
-            || !tty_full_width(tty, ctx)
-            || tty_fake_bce(tty, &ctx.defaults, ctx.bg)
-            || (!tty.has(tty_code_code::TTYC_ICH) && !tty.has(tty_code_code::TTYC_ICH1))
-            || c.overlay_clip
-        {
-            tty_draw_pane(tty, ctx, ctx.ocy);
-            return;
-        }
-
-        tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
-
-        tty_cursor_pane(tty, ctx, ctx.ocx, ctx.ocy);
-
-        tty_emulate_repeat(
-            tty,
-            tty_code_code::TTYC_ICH,
-            tty_code_code::TTYC_ICH1,
-            ctx.data.n(),
-        );
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        || !tty_full_width(tty, ctx)
+        || tty_fake_bce(tty, &ctx.defaults, ctx.bg)
+        || (!tty.has(tty_code_code::TTYC_ICH) && !tty.has(tty_code_code::TTYC_ICH1))
+        || c.overlay_clip
+    {
+        tty_draw_pane(tty, ctx, ctx.ocy);
+        return;
     }
+
+    tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
+
+    tty_cursor_pane(tty, ctx, ctx.ocx, ctx.ocy);
+
+    tty_emulate_repeat(
+        tty,
+        tty_code_code::TTYC_ICH,
+        tty_code_code::TTYC_ICH1,
+        ctx.data.n(),
+    );
 }
 
-pub unsafe fn tty_cmd_deletecharacter(c: &mut client, ctx: &tty_ctx) {
-    unsafe {
-        let tty = &mut c.tty;
+pub fn tty_cmd_deletecharacter(c: &mut client, ctx: &tty_ctx) {
+    let tty = &mut c.tty;
 
-        if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
-            || !tty_full_width(tty, ctx)
-            || tty_fake_bce(tty, &ctx.defaults, ctx.bg)
-            || (!tty.has(tty_code_code::TTYC_DCH) && !tty.has(tty_code_code::TTYC_DCH1))
-            || c.overlay_clip
-        {
-            tty_draw_pane(tty, ctx, ctx.ocy);
-            return;
-        }
-
-        tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
-
-        tty_cursor_pane(tty, ctx, ctx.ocx, ctx.ocy);
-
-        tty_emulate_repeat(
-            tty,
-            tty_code_code::TTYC_DCH,
-            tty_code_code::TTYC_DCH1,
-            ctx.data.n(),
-        );
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        || !tty_full_width(tty, ctx)
+        || tty_fake_bce(tty, &ctx.defaults, ctx.bg)
+        || (!tty.has(tty_code_code::TTYC_DCH) && !tty.has(tty_code_code::TTYC_DCH1))
+        || c.overlay_clip
+    {
+        tty_draw_pane(tty, ctx, ctx.ocy);
+        return;
     }
+
+    tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
+
+    tty_cursor_pane(tty, ctx, ctx.ocx, ctx.ocy);
+
+    tty_emulate_repeat(
+        tty,
+        tty_code_code::TTYC_DCH,
+        tty_code_code::TTYC_DCH1,
+        ctx.data.n(),
+    );
 }
 
 pub fn tty_cmd_clearcharacter(c: &mut client, ctx: &tty_ctx) {
@@ -2402,61 +2395,59 @@ pub unsafe fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
-pub unsafe fn tty_cmd_cell(c: &mut client, ctx: &tty_ctx) {
-    unsafe {
-        let tty = &mut c.tty;
-        let gcp = ctx.cell;
-        let s = ctx.s;
-        let mut vis: u32 = 0;
+pub fn tty_cmd_cell(c: &mut client, ctx: &tty_ctx) {
+    let tty = &mut c.tty;
+    let gcp = ctx.cell();
+    let s = ctx.screen();
+    let mut vis: u32 = 0;
 
-        // u_int sums as in C: they wrap for a cell outside the view, which returns below.
-        let px = ctx.xoff.wrapping_add(ctx.ocx).wrapping_sub(ctx.wox);
-        let py = ctx.yoff.wrapping_add(ctx.ocy).wrapping_sub(ctx.woy);
-        if !tty_is_visible(tty, ctx, ctx.ocx, ctx.ocy, 1, 1)
-            || ((*gcp).data.width == 1 && !tty_check_overlay(tty, px, py))
-        {
+    // u_int sums as in C: they wrap for a cell outside the view, which returns below.
+    let px = ctx.xoff.wrapping_add(ctx.ocx).wrapping_sub(ctx.wox);
+    let py = ctx.yoff.wrapping_add(ctx.ocy).wrapping_sub(ctx.woy);
+    if !tty_is_visible(tty, ctx, ctx.ocx, ctx.ocy, 1, 1)
+        || (gcp.data.width == 1 && !tty_check_overlay(tty, px, py))
+    {
+        return;
+    }
+
+    // Handle partially obstructed wide characters.
+    if gcp.data.width > 1 {
+        tty_check_overlay_range(tty, px, py, gcp.data.width as u32);
+        for rr in tty.ranges() {
+            vis += rr.nx;
+        }
+        if vis < gcp.data.width as u32 {
+            tty_draw_line_visible(
+                tty,
+                s,
+                s.cx,
+                s.cy,
+                gcp.data.width as u32,
+                px,
+                py,
+                Some(&ctx.style_ctx),
+            );
             return;
         }
+    }
 
-        // Handle partially obstructed wide characters.
-        if (*gcp).data.width > 1 {
-            tty_check_overlay_range(tty, px, py, (*gcp).data.width as u32);
-            for rr in tty.ranges() {
-                vis += rr.nx;
-            }
-            if vis < (*gcp).data.width as u32 {
-                tty_draw_line_visible(
-                    tty,
-                    s,
-                    (*s).cx,
-                    (*s).cy,
-                    (*gcp).data.width as u32,
-                    px,
-                    py,
-                    &raw const ctx.style_ctx,
-                );
-                return;
-            }
-        }
+    if ctx.xoff + ctx.ocx - ctx.wox > tty.sx - 1
+        && ctx.ocy == ctx.orlower
+        && tty_full_width(tty, ctx)
+    {
+        tty_region_pane(tty, ctx, ctx.orupper, ctx.orlower);
+    }
 
-        if ctx.xoff + ctx.ocx - ctx.wox > tty.sx - 1
-            && ctx.ocy == ctx.orlower
-            && tty_full_width(tty, ctx)
-        {
-            tty_region_pane(tty, ctx, ctx.orupper, ctx.orlower);
-        }
+    tty_margin_off_(tty);
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
+        tty_invalidate_(tty);
+    }
+    tty_cursor_pane_unless_wrap(tty, ctx, ctx.ocx, ctx.ocy);
 
-        tty_margin_off_(tty);
-        if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
-            tty_invalidate_(tty);
-        }
-        tty_cursor_pane_unless_wrap(tty, ctx, ctx.ocx, ctx.ocy);
+    tty_cell(tty, gcp, Some(&ctx.style_ctx));
 
-        tty_cell(tty, &*ctx.cell, Some(&ctx.style_ctx));
-
-        if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
-            tty_invalidate_(tty);
-        }
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
+        tty_invalidate_(tty);
     }
 }
 
@@ -2493,7 +2484,7 @@ pub unsafe fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx) {
 
         tty_margin_off_(tty);
         tty_cursor_pane_unless_wrap(tty, ctx, ctx.ocx, ctx.ocy);
-        tty_attributes(tty, &*ctx.cell, Some(&ctx.style_ctx));
+        tty_attributes(tty, ctx.cell(), Some(&ctx.style_ctx));
 
         // Get tty position from pane position for overlay check.
         let px = ctx.xoff + ctx.ocx - ctx.wox;
@@ -2521,33 +2512,31 @@ pub unsafe fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx) {
 
 /// Redraw a line of `ctx.data.n()` cells of the pane from `ocx,ocy` as a line, the cells that are
 /// on the client and not under an overlay.
-pub unsafe fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx) {
-    unsafe {
-        let tty = &mut c.tty;
-        let (mut i, mut x, mut rx, mut ry) = (0, 0, 0, 0);
+pub fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx) {
+    let tty = &mut c.tty;
+    let (mut i, mut x, mut rx, mut ry) = (0, 0, 0, 0);
 
-        if tty_clamp_line(
+    if tty_clamp_line(
+        tty,
+        ctx,
+        ctx.ocx,
+        ctx.ocy,
+        ctx.data.n(),
+        &mut i,
+        &mut x,
+        &mut rx,
+        &mut ry,
+    ) {
+        tty_draw_line_visible(
             tty,
-            ctx,
-            ctx.ocx,
+            ctx.screen(),
+            ctx.ocx + i,
             ctx.ocy,
-            ctx.data.n(),
-            &mut i,
-            &mut x,
-            &mut rx,
-            &mut ry,
-        ) {
-            tty_draw_line_visible(
-                tty,
-                ctx.s,
-                ctx.ocx + i,
-                ctx.ocy,
-                rx,
-                x,
-                ry,
-                &raw const ctx.style_ctx,
-            );
-        }
+            rx,
+            x,
+            ry,
+            Some(&ctx.style_ctx),
+        );
     }
 }
 
@@ -3721,16 +3710,31 @@ pub fn tty_default_attributes(tty: &mut tty, bg: u32, style_ctx: Option<&tty_sty
 
 impl tty_style_ctx {
     /// The default cell of the pane.
-    fn defaults(&self) -> &grid_cell {
+    pub fn defaults(&self) -> &grid_cell {
         // SAFETY: the pointer of a style context is not null and points to a cell that lives for
         // the whole drawing (the field says so).
         unsafe { &*self.defaults }
     }
 
     /// The palette of the pane, if it has one.
-    fn palette(&self) -> Option<&colour_palette> {
+    pub fn palette(&self) -> Option<&colour_palette> {
         // SAFETY: the pointer is null or points to a palette that lives for the whole drawing.
         unsafe { ptr_to_ref(self.palette) }
+    }
+}
+
+impl tty_ctx {
+    /// The screen of the command.
+    pub fn screen(&self) -> &screen {
+        // SAFETY: the code that makes the context sets the screen, and the screen lives while the
+        // command runs (the context is made for one write).
+        unsafe { self.s.as_ref() }.expect("the context has no screen")
+    }
+
+    /// The cell of a cell command.
+    pub fn cell(&self) -> &grid_cell {
+        // SAFETY: a cell command is given a cell that lives while the command runs.
+        unsafe { self.cell.as_ref() }.expect("the context has no cell")
     }
 }
 
