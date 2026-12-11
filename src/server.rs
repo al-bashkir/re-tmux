@@ -33,14 +33,9 @@ use crate::sys::{self, Errno, sigprocmask_block_all, sigprocmask_set};
 use crate::*;
 
 /// The process of the server. It is made by `server_start`, before any code that asks for it runs
-/// (C reads a null pointer before that and crashes). The state of the server keeps it as a
-/// pointer, so this is the one place that makes a reference of it.
-#[expect(unsafe_code)]
+/// (C reads a null pointer before that and crashes).
 pub fn server_proc() -> &'static tmuxproc {
-    let tp = with_state(|st| st.server.proc.get());
-    // SAFETY: the pointer is null, or `server_start` set it from `proc_start`, which leaks the
-    // process: it is never freed or moved.
-    unsafe { tp.as_ref() }.unwrap_or_else(|| fatalx("the server has no process"))
+    with_state(|st| st.server.proc.get()).unwrap_or_else(|| fatalx("the server has no process"))
 }
 
 /// True once a signal told the server to exit.
@@ -362,7 +357,7 @@ pub unsafe fn server_start(
         fatalx("event_reinit failed");
     }
     let server = proc_start(c"server");
-    with_state(|st| st.server.proc.set(std::ptr::from_ref(server).cast_mut()));
+    with_state(|st| st.server.proc.set(Some(server)));
 
     proc_set_signals(server, Some(server_signal));
     let _ = sigprocmask_set(&oldset);

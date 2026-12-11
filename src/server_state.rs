@@ -760,8 +760,8 @@ impl<L: IdList> Iterator for IdWalk<L> {
 /// belong to them. A borrow of a field lasts for one step: no code that runs while it lasts calls
 /// libevent or other server code.
 pub struct ServerRuntime {
-    /// The process of the server (null before `server_start` makes it). `proc_start` never frees it.
-    pub proc: Cell<*mut tmuxproc>,
+    /// The process of the server (none before `server_start` makes it). `proc_start` never frees it.
+    pub proc: Cell<Option<&'static tmuxproc>>,
     /// The socket that clients connect to (none if it was not made). It is the only owner of the
     /// descriptor: it closes when the socket is replaced and when the thread ends.
     pub socket: RefCell<Option<OwnedFd>>,
@@ -782,7 +782,7 @@ pub struct ServerRuntime {
 impl ServerRuntime {
     const fn new() -> Self {
         Self {
-            proc: Cell::new(std::ptr::null_mut()),
+            proc: Cell::new(None),
             socket: RefCell::new(None),
             client_flags: Cell::new(client_flag::empty()),
             exit: Cell::new(false),
