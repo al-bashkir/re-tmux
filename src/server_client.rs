@@ -3988,6 +3988,90 @@ mod tests {
         }
     }
 
+    /// The directory, terminal name and tty name that the identify messages stored in `c`.
+    fn cwd_of(c: &client) -> Option<Vec<u8>> {
+        // SAFETY: the string is null or a C string that the dispatch made.
+        unsafe { cstr_bytes(c.cwd) }.map(<[u8]>::to_vec)
+    }
+    fn term_name_of(c: &client) -> Option<Vec<u8>> {
+        // SAFETY: the string is null or a C string that the dispatch made.
+        unsafe { cstr_bytes(c.term_name) }.map(<[u8]>::to_vec)
+    }
+    fn ttyname_of(c: &client) -> Option<Vec<u8>> {
+        // SAFETY: the string is null or a C string that the dispatch made.
+        unsafe { cstr_bytes(c.ttyname) }.map(<[u8]>::to_vec)
+    }
+
+    /// The directory that a command of `c` runs in (no session is given).
+    fn get_cwd(c: &client) -> Vec<u8> {
+        // SAFETY: `c` is a valid client, and no session is given. The directory is a C string
+        // that is copied at once.
+        unsafe { CStr::from_ptr(server_client_get_cwd(c, null()).cast()) }
+            .to_bytes()
+            .to_vec()
+    }
+
+    #[test]
+    fn the_directory_of_a_client_with_no_session_is_its_cwd_or_the_home() {
+        let mut c = blank_client();
+        let home = find_home().map_or(b"/".to_vec(), |home| home.to_bytes().to_vec());
+        assert_eq!(get_cwd(&c), home);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b"/tmp\0"), 0);
+        assert_eq!(get_cwd(&c), b"/tmp");
+        // SAFETY: the strings are null or were allocated by the dispatch.
+        unsafe { free_identified(&c) };
+    }
+
+    #[test]
+    fn identify_cwd_is_the_directory_or_the_home() {
+        let mut c = blank_client();
+        assert_eq!(cwd_of(&c), None);
+        // A directory that can be entered is kept.
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b"/\0"), 0);
+        assert_eq!(cwd_of(&c), Some(b"/".to_vec()));
+        // One that cannot is the home directory, or the root without one.
+        let want = find_home().map_or(b"/".to_vec(), |home| home.to_bytes().to_vec());
+        assert_eq!(
+            identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b"/no/such/directory\0"),
+            0
+        );
+        assert_eq!(cwd_of(&c), Some(want));
+        // SAFETY: the strings are null or were allocated by the dispatch.
+        unsafe { free_identified(&c) };
+    }
+
+    #[test]
+    fn identify_strings_stop_at_the_first_nul() {
+        let mut c = blank_client();
+        assert_eq!(
+            identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xt\0erm\0"),
+            0
+        );
+        assert_eq!(term_name_of(&c), Some(b"xt".to_vec()));
+        // A new message replaces the string.
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), 0);
+        assert_eq!(term_name_of(&c), Some(b"vt100".to_vec()));
+        assert_eq!(
+            identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/a\0b\0"),
+            0
+        );
+        assert_eq!(ttyname_of(&c), Some(b"/dev/a".to_vec()));
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b"/\0x\0"), 0);
+        assert_eq!(cwd_of(&c), Some(b"/".to_vec()));
+        // SAFETY: the strings are null or were allocated by the dispatch.
+        unsafe { free_identified(&c) };
+    }
+
+    #[test]
+    fn identify_done_makes_an_empty_tty_name_when_none_came() {
+        let mut c = blank_client();
+        assert_eq!(ttyname_of(&c), None);
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+        assert_eq!(ttyname_of(&c), Some(Vec::new()));
+        // SAFETY: the strings are null or were allocated by the dispatch.
+        unsafe { free_identified(&c) };
+    }
+
     /// Free the strings that the identify messages stored in `c`.
     unsafe fn free_identified(c: &client) {
         // SAFETY: each one is null or was allocated by server_client_dispatch_identify.

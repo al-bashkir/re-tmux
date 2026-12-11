@@ -349,4 +349,27 @@ mod tests {
         server_acl_allow(1234, USER);
         assert!(readonly(user_of(1234, UNKNOWN)), "allow keeps the flags");
     }
+
+    /// The exit message of a client.
+    fn exit_message_of(c: &client) -> Option<Vec<u8>> {
+        // SAFETY: the message is null or a C string that the update made.
+        unsafe { cstr_bytes(c.exit_message) }.map(<[u8]>::to_vec)
+    }
+
+    /// An update of the list ends a client that has no entry in it (here a client with no peer,
+    /// which has no user), with the message that C gives.
+    #[test]
+    fn an_update_ends_a_client_with_no_entry() {
+        // SAFETY: an all-zero client is a valid blank client with no peer and no session.
+        let mut c: Box<client> = unsafe { xcalloc_box() };
+        let id = ClientId(1);
+        // SAFETY: the pointer is of a live box, and the entry goes before the box is dropped.
+        with_state(|st| unsafe { st.clients.insert_raw(id, NonNull::from(&mut *c)) });
+        server_acl_update();
+        with_state(|st| st.clients.remove_raw(id));
+        assert!(c.flags.intersects(client_flag::EXIT));
+        assert_eq!(exit_message_of(&c), Some(b"access not allowed".to_vec()));
+        // SAFETY: the message was made with xstrdup and nothing else holds it.
+        unsafe { free_(c.exit_message) };
+    }
 }
