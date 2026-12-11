@@ -11,14 +11,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::{
-    imsg::{Imsg, ImsgBuf, ImsgHdr},
-    setproctitle_,
-};
+use crate::compat::imsg::{Imsg, ImsgBuf, ImsgHdr};
 use crate::event_::Event;
+use crate::format_ptr::socket_path;
 use crate::libc::{
     EAGAIN, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
-    SIGUSR1, SIGUSR2, SIGWINCH, gid_t, uname, utsname,
+    SIGUSR1, SIGUSR2, SIGWINCH, gid_t,
 };
 use crate::sys::{self, Errno, SignalAction, sigaction};
 use crate::*;
@@ -296,54 +294,55 @@ pub unsafe fn proc_send(
     }
 }
 
+/// Start a process of this name: open its log, set its title and log what it runs on. The base of
+/// libevent is made before this.
 pub fn proc_start(name: &CStr) -> &'static tmuxproc {
-    unsafe {
-        log_open(name);
-        let name_ptr: *const u8 = name.as_ptr().cast();
-        setproctitle_(c"%s (%s)".as_ptr().cast(), name_ptr, SOCKET_PATH);
+    log_open(name);
+    // The path of the socket is a C string, or null before the start sets it.
+    let socket_path = socket_path();
+    let socket_c = socket_path
+        .as_deref()
+        .and_then(|path| CString::new(path).ok());
+    sys::setproctitle(name, socket_c.as_deref());
 
-        let mut u = MaybeUninit::<utsname>::uninit();
-        if uname(u.as_mut_ptr()) < 0 {
-            memset0(u.as_mut_ptr());
-        }
-        let u = u.as_mut_ptr();
+    // C zeroes the fields when the call fails.
+    let u = sys::uname().unwrap_or_default();
 
-        log_debug!(
-            "{} started ({}): version {}, socket {}, protocol {}",
-            _s(name_ptr),
-            std::process::id(),
-            getversion(),
-            _s(SOCKET_PATH),
-            PROTOCOL_VERSION,
-        );
-        log_debug!(
-            "on {} {} {}",
-            _s((*u).sysname.as_ptr()),
-            _s((*u).release.as_ptr()),
-            _s((*u).version.as_ptr()),
-        );
-        log_debug!(
-            "using libevent {} {}",
-            _s(event_get_version()),
-            _s(event_get_method())
-        );
-        #[cfg(feature = "utf8proc")]
-        {
-            log_debug!("using utf8proc {}", _s(utf8proc_version()));
-        }
-
-        let index = SIGNAL_CBS.with_borrow_mut(|cbs| {
-            cbs.push(None);
-            cbs.len() - 1
-        });
-        // Nothing frees the process, as in C.
-        Box::leak(Box::new(tmuxproc {
-            name: name.to_owned(),
-            exit: Cell::new(false),
-            index,
-            signals: RefCell::new(Vec::new()),
-        }))
+    log_debug!(
+        "{} started ({}): version {}, socket {}, protocol {}",
+        _b(name.to_bytes()),
+        std::process::id(),
+        getversion(),
+        _b(socket_path.as_deref().unwrap_or(b"(null)")),
+        PROTOCOL_VERSION,
+    );
+    log_debug!(
+        "on {} {} {}",
+        _b(&u.sysname),
+        _b(&u.release),
+        _b(&u.version),
+    );
+    log_debug!(
+        "using libevent {} {}",
+        _b(&sys::event_version()),
+        _b(&sys::event_method())
+    );
+    #[cfg(feature = "utf8proc")]
+    {
+        log_debug!("using utf8proc {}", _b(&sys::utf8proc_version()));
     }
+
+    let index = SIGNAL_CBS.with_borrow_mut(|cbs| {
+        cbs.push(None);
+        cbs.len() - 1
+    });
+    // Nothing frees the process, as in C.
+    Box::leak(Box::new(tmuxproc {
+        name: name.to_owned(),
+        exit: Cell::new(false),
+        index,
+        signals: RefCell::new(Vec::new()),
+    }))
 }
 
 /// Run the event loop of the process until `proc_exit`, or until `loopcb` gives a result that is

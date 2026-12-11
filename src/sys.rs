@@ -587,6 +587,93 @@ fn first_received_fd(msg: &libc::msghdr) -> Option<OwnedFd> {
     first
 }
 
+/// The fields of `uname` that the log shows, as bytes without the NUL byte.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Uname {
+    pub(crate) sysname: Vec<u8>,
+    pub(crate) release: Vec<u8>,
+    pub(crate) version: Vec<u8>,
+}
+
+/// The name, the release and the version of the operating system (`uname`).
+pub(crate) fn uname() -> Result<Uname, Errno> {
+    let mut name = std::mem::MaybeUninit::<libc::utsname>::zeroed();
+    // SAFETY: uname writes one utsname through the pointer, and `name` has room for one.
+    if unsafe { libc::uname(name.as_mut_ptr()) } == -1 {
+        return Err(Errno::last());
+    }
+    // SAFETY: the memory was zeroed, which is a valid utsname (arrays of integers), and uname
+    // wrote into it.
+    let name = unsafe { name.assume_init() };
+    // A field is a C string: it ends at the first NUL byte, or at the end of the array. The type
+    // of its characters is `i8` or `u8` as the platform says.
+    fn text(field: &[impl Copy + Into<i64>]) -> Vec<u8> {
+        field
+            .iter()
+            .map(|&c| c.into())
+            .take_while(|&c| c != 0)
+            .map(|c| c as u8)
+            .collect()
+    }
+    Ok(Uname {
+        sysname: text(&name.sysname),
+        release: text(&name.release),
+        version: text(&name.version),
+    })
+}
+
+/// Set the title of the process from the name of the process and the path of the socket
+/// (`setproctitle` of the form `%s (%s)`; a missing path is written as `(null)`).
+pub(crate) fn setproctitle(name: &std::ffi::CStr, socket_path: Option<&std::ffi::CStr>) {
+    // SAFETY: `name` is a C string, and the path is a C string or null, for the whole call. The
+    // call keeps neither.
+    unsafe {
+        crate::compat::setproctitle_(
+            c"%s (%s)".as_ptr().cast(),
+            name.as_ptr().cast(),
+            socket_path.map_or(std::ptr::null(), |path| path.as_ptr().cast()),
+        );
+    }
+}
+
+/// The version of libevent (`event_get_version`), without the NUL byte.
+pub(crate) fn event_version() -> Vec<u8> {
+    // SAFETY: the call takes no argument and gives a C string that libevent owns and never frees,
+    // or null.
+    unsafe { c_string(crate::event_::event_get_version()) }
+}
+
+/// The name of the method that libevent uses (`event_get_method`), without the NUL byte. It needs
+/// the base of libevent that `event_init` made.
+pub(crate) fn event_method() -> Vec<u8> {
+    // SAFETY: as for `event_version`; the base of libevent is made first.
+    unsafe { c_string(crate::event_::event_get_method()) }
+}
+
+/// The bytes of a C string, or none for null.
+///
+/// # Safety
+/// `ptr` is null or a C string that is valid for the call.
+unsafe fn c_string(ptr: *const u8) -> Vec<u8> {
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: as the caller says.
+    unsafe { std::ffi::CStr::from_ptr(ptr.cast()) }
+        .to_bytes()
+        .to_vec()
+}
+
+/// The version of utf8proc (`utf8proc_version`), without the NUL byte.
+#[cfg(feature = "utf8proc")]
+pub(crate) fn utf8proc_version() -> Vec<u8> {
+    unsafe extern "C" {
+        fn utf8proc_version() -> *const u8;
+    }
+    // SAFETY: the call takes no argument and gives a C string that the library owns.
+    unsafe { c_string(utf8proc_version()) }
+}
+
 /// Run one pass of the event loop of libevent (`event_loop` with `EVLOOP_ONCE`): it waits for an
 /// event and runs the callbacks of the events that are ready. The result is 0, or -1 for an error
 /// (C callers ignore it).
@@ -635,6 +722,30 @@ mod tests {
         assert_eq!(&got, b"ab");
         a.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"cd");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uname_gives_the_fields_of_the_system_without_the_nul_byte() {
+        let name = uname().unwrap();
+        assert_eq!(name.sysname, b"Linux");
+        let release = std::fs::read("/proc/sys/kernel/osrelease").unwrap();
+        assert_eq!(name.release, release.trim_ascii_end());
+        assert!(!name.version.is_empty());
+    }
+
+    #[test]
+    fn the_version_of_libevent_is_a_text() {
+        assert!(event_version().iter().all(u8::is_ascii_graphic));
+        assert!(!event_version().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setproctitle_names_the_thread_with_the_name_and_the_path() {
+        setproctitle(c"ab", Some(c"s"));
+        let comm = std::fs::read("/proc/thread-self/comm").unwrap();
+        assert_eq!(comm, b"tmux: ab (s)\n");
     }
 
     #[test]
