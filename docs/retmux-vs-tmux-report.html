@@ -125,7 +125,6 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px
     <code>-O</code> in the list commands keeps the list order for equal keys (the qsort order of tmux 3.8 is not fixed);
     a tiled pane under a floating pane that clears from the start of the screen to the cursor (<code>ESC [ 1 J</code>): retmux redraws the cleared cells on the client, tmux 3.8 leaves the old cells on the terminal until the next redraw (the pane contents are the same);
     <code>style_tostring</code> writes <code>range=control|N</code> (debug log only);
-    <code>getdtablecount</code> counts one more file descriptor (the directory it reads; log only);
     an option name that cannot be parsed (for example <code>status-format[]</code> or <code>status-format[0</code>, with a bad array index): tmux 3.8 reads an int that it did not set, and can say <code>ambiguous option: NAME</code>; retmux says <code>invalid option: NAME</code> (<code>options_match_name</code> has a unit test for these names; the regress scripts do not pin the text, because the result of tmux 3.8 depends on memory);
     <code>load-buffer -w</code> gives back its reference to the client after a read error or an empty file; tmux 3.8 gives it back only when the read gave bytes, so the client stays referenced (a leak that nothing shows; <code>fec1a95d</code>);
     a client with no session: <code>status_at_line_in</code> gives -1 (no status line) where tmux 3.8 reads a null pointer (<code>843c1c7b</code>);
