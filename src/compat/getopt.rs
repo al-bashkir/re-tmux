@@ -129,3 +129,172 @@ pub unsafe fn getopt(nargc: i32, nargv: *const *mut u8, ostr: *const u8) -> Opti
         Some(OPTOPT)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{CStr, CString};
+
+    /// What one call of the reader gives. The number is the index of the first word that the
+    /// reader has not used up (`optind`) after the call.
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        Flag(u8, i32),
+        Arg(u8, Vec<u8>, i32),
+        Unknown(u8),
+        Missing(u8),
+        End(i32),
+    }
+
+    fn flag(c: u8, optind: i32) -> Step {
+        Step::Flag(c, optind)
+    }
+
+    fn arg(c: u8, value: &[u8], optind: i32) -> Step {
+        Step::Arg(c, value.to_vec(), optind)
+    }
+
+    /// The options of tmux.
+    const TMUX: &CStr = c"2c:CDdf:hlL:NqS:T:uUvV";
+
+    /// Read the words after the program name until the end or the first error, as `tmux_main`
+    /// does (it stops at an error).
+    fn scan(words: &[&[u8]], ostr: &CStr) -> Vec<Step> {
+        let owned: Vec<CString> = std::iter::once(&b"tmux"[..])
+            .chain(words.iter().copied())
+            .map(|w| CString::new(w).unwrap())
+            .collect();
+        let argv: Vec<*mut u8> = owned.iter().map(|w| w.as_ptr().cast_mut().cast()).collect();
+        let argc = i32::try_from(argv.len()).unwrap();
+        let mut steps = Vec::new();
+        // SAFETY: `argv` has `argc` C strings that live until the end of the function, and `ostr`
+        // is a C string. The statics are the state of the reader: this is the only test that uses
+        // them, so no other thread reads or writes them.
+        unsafe {
+            OPTERR = 0;
+            OPTIND = 1;
+            OPTRESET = 1;
+            loop {
+                let step = match getopt(argc, argv.as_ptr(), ostr.as_ptr().cast()) {
+                    None => Step::End(OPTIND),
+                    Some(b'?') => {
+                        let takes_argument = ostr
+                            .to_bytes()
+                            .windows(2)
+                            .any(|pair| pair[0] == OPTOPT && pair[1] == b':');
+                        if takes_argument && OPTOPT != b':' {
+                            Step::Missing(OPTOPT)
+                        } else {
+                            Step::Unknown(OPTOPT)
+                        }
+                    }
+                    Some(c) if OPTARG.is_null() => Step::Flag(c, OPTIND),
+                    Some(c) => {
+                        Step::Arg(c, CStr::from_ptr(OPTARG.cast()).to_bytes().to_vec(), OPTIND)
+                    }
+                };
+                let stop = matches!(step, Step::End(_) | Step::Unknown(_) | Step::Missing(_));
+                steps.push(step);
+                if stop {
+                    break;
+                }
+            }
+        }
+        steps
+    }
+
+    fn check(words: &[&[u8]], want: Vec<Step>) {
+        assert_eq!(scan(words, TMUX), want, "{words:?}");
+    }
+
+    // The reader keeps its state in statics, so the cases run one after the other in one test.
+    #[test]
+    fn option_rules() {
+        // No words, and a first word that is not an option (also an empty one).
+        check(&[], vec![Step::End(1)]);
+        check(&[b"list-sessions"], vec![Step::End(1)]);
+        check(&[b""], vec![Step::End(1)]);
+        // Options are read in order, each word at a time or each letter of a cluster.
+        check(
+            &[b"-l", b"-u"],
+            vec![flag(b'l', 2), flag(b'u', 3), Step::End(3)],
+        );
+        check(&[b"-lu"], vec![flag(b'l', 1), flag(b'u', 2), Step::End(2)]);
+        check(
+            &[b"-lu", b"-N"],
+            vec![flag(b'l', 1), flag(b'u', 2), flag(b'N', 3), Step::End(3)],
+        );
+        // The letters d and U are in the list: the reader gives them, and tmux does nothing with
+        // them.
+        check(&[b"-d"], vec![flag(b'd', 2), Step::End(2)]);
+        check(&[b"-U"], vec![flag(b'U', 2), Step::End(2)]);
+        // The argument is in the same word, or in the next word.
+        check(&[b"-Lfoo"], vec![arg(b'L', b"foo", 2), Step::End(2)]);
+        check(&[b"-L", b"foo"], vec![arg(b'L', b"foo", 3), Step::End(3)]);
+        check(
+            &[b"-lLfoo"],
+            vec![flag(b'l', 1), arg(b'L', b"foo", 2), Step::End(2)],
+        );
+        check(
+            &[b"-lL", b"foo"],
+            vec![flag(b'l', 1), arg(b'L', b"foo", 3), Step::End(3)],
+        );
+        check(
+            &[b"-L", b"a", b"-L", b"b"],
+            vec![arg(b'L', b"a", 3), arg(b'L', b"b", 5), Step::End(5)],
+        );
+        // The next word is the argument also when it looks like an option, or when it is empty.
+        check(&[b"-L", b"-V"], vec![arg(b'L', b"-V", 3), Step::End(3)]);
+        check(&[b"-L", b"--"], vec![arg(b'L', b"--", 3), Step::End(3)]);
+        check(&[b"-L", b""], vec![arg(b'L', b"", 3), Step::End(3)]);
+        // The rest of the word is the argument also when it holds more option letters.
+        check(&[b"-cl"], vec![arg(b'c', b"l", 2), Step::End(2)]);
+        // The bytes of an argument are kept.
+        check(
+            &[b"-L\xe9\x80"],
+            vec![arg(b'L', b"\xe9\x80", 2), Step::End(2)],
+        );
+        // The first word that is not an option ends the options: no word after it is read, also
+        // when it starts with "-" (there is no permutation, and no "+" or POSIXLY_CORRECT).
+        check(&[b"-l", b"new", b"-V"], vec![flag(b'l', 2), Step::End(2)]);
+        check(&[b"list-sessions", b"-V"], vec![Step::End(1)]);
+        check(
+            &[b"-L", b"x", b"list-sessions", b"-V"],
+            vec![arg(b'L', b"x", 3), Step::End(3)],
+        );
+        // "--" ends the options and is not left in the rest.
+        check(&[b"--"], vec![Step::End(2)]);
+        check(&[b"--", b"-V"], vec![Step::End(2)]);
+        check(&[b"-l", b"--", b"-V"], vec![flag(b'l', 2), Step::End(3)]);
+        check(
+            &[b"-L", b"x", b"--", b"new"],
+            vec![arg(b'L', b"x", 3), Step::End(4)],
+        );
+        // A lone "-" is a word that is not an option.
+        check(&[b"-"], vec![Step::End(1)]);
+        check(&[b"-l", b"-", b"-V"], vec![flag(b'l', 2), Step::End(2)]);
+        // A "-" inside a cluster ends the options at that word: the letters before it are read.
+        check(&[b"-l-"], vec![flag(b'l', 1), Step::End(1)]);
+        check(&[b"-l-u"], vec![flag(b'l', 1), Step::End(1)]);
+        // A missing argument.
+        check(&[b"-L"], vec![Step::Missing(b'L')]);
+        check(&[b"-lL"], vec![flag(b'l', 1), Step::Missing(b'L')]);
+        check(&[b"-l", b"-c"], vec![flag(b'l', 2), Step::Missing(b'c')]);
+        check(&[b"-S"], vec![Step::Missing(b'S')]);
+        // An unknown option, also after known ones, and a letter of the list that is ':'.
+        check(&[b"-Z"], vec![Step::Unknown(b'Z')]);
+        check(&[b"-lZ"], vec![flag(b'l', 1), Step::Unknown(b'Z')]);
+        check(&[b"-l", b"-Z"], vec![flag(b'l', 2), Step::Unknown(b'Z')]);
+        check(&[b"-ZV"], vec![Step::Unknown(b'Z')]);
+        check(&[b"-:"], vec![Step::Unknown(b':')]);
+        check(&[b"-?"], vec![Step::Unknown(b'?')]);
+        check(&[b"-\xe9"], vec![Step::Unknown(0xe9)]);
+        // A long option is the unknown option "-".
+        check(&[b"--version"], vec![Step::Unknown(b'-')]);
+        check(
+            &[b"-l", b"--help"],
+            vec![flag(b'l', 2), Step::Unknown(b'-')],
+        );
+        check(&[b"-V"], vec![flag(b'V', 2), Step::End(2)]);
+    }
+}
