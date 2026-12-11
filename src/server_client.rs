@@ -4016,6 +4016,38 @@ mod tests {
         c.ttyname.as_deref().map(<[u8]>::to_vec)
     }
 
+    /// The capabilities that the identify messages stored in `c`, in the order they came.
+    fn caps_of(c: &client) -> Vec<Vec<u8>> {
+        // SAFETY: the array has `term_ncaps` strings that the dispatch made.
+        unsafe {
+            (0..c.term_ncaps as usize)
+                .map(|i| cstr_bytes(*c.term_caps.add(i)).unwrap_or_default().to_vec())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn identify_terminfo_keeps_each_capability_in_order() {
+        let mut c = blank_client();
+        assert!(caps_of(&c).is_empty());
+        for cap in [&b"am\0"[..], b"cup=\x1b[%i%p1%d;%p2%dH\0", b"x\0y\0", b"\0"] {
+            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERMINFO, cap), 0);
+        }
+        // An empty string is kept, a message that does not end with a NUL is not.
+        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERMINFO, b"ab"), -1);
+        assert_eq!(
+            caps_of(&c),
+            [
+                b"am".to_vec(),
+                b"cup=\x1b[%i%p1%d;%p2%dH".to_vec(),
+                b"x".to_vec(),
+                Vec::new()
+            ]
+        );
+        // SAFETY: the strings are null or were allocated by the dispatch.
+        unsafe { tty_term_free_list(c.term_caps, c.term_ncaps) };
+    }
+
     /// The directory that a command of `c` runs in (no session is given).
     fn get_cwd(c: &client) -> Vec<u8> {
         // SAFETY: `c` is a valid client, and no session is given.
