@@ -252,6 +252,35 @@ extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_voi
     with_state(|st| st.server.tidy.get().map(|tidy| tidy.add(Some(&tv))));
 }
 
+/// Make a socket pair and fork. In the parent, the result is the PID of the child and the parent
+/// end of the pair; in the child (which then becomes a daemon), it is 0 and the child end.
+///
+/// # Safety
+/// The process has one thread (see `sys::fork`).
+#[expect(unsafe_code)]
+unsafe fn server_fork_and_daemon() -> (pid_t, OwnedFd) {
+    let Ok((parent_end, child_end)) = sys::socketpair() else {
+        fatal("socketpair failed")
+    };
+
+    // SAFETY: the caller says that the process has one thread.
+    match unsafe { sys::fork() } {
+        Err(_) => fatal("fork failed"),
+        Ok(0) => {
+            drop(parent_end);
+            // SAFETY: the process has one thread, and daemon takes no pointer.
+            if unsafe { crate::compat::daemon(1, 0) } != 0 {
+                fatal("daemon failed");
+            }
+            (0, child_end)
+        }
+        Ok(pid) => {
+            drop(child_end);
+            (pid, parent_end)
+        }
+    }
+}
+
 /// Start the server. Unless `NOFORK` is set, the process forks: the parent (the client) gets its
 /// end of the socket pair, and the child (the server) never returns. The order is fixed: block all
 /// signals, fork, then in the server child clear the signals of the client process, make the
@@ -283,7 +312,7 @@ pub unsafe fn server_start(
     let mut client_fd = None;
     if !flags.intersects(client_flag::NOFORK) {
         // SAFETY: the caller says that the process has one thread.
-        let (pid, fd) = unsafe { proc_fork_and_daemon() };
+        let (pid, fd) = unsafe { server_fork_and_daemon() };
         if pid != 0 {
             // in parent process i.e. client
             let _ = sigprocmask_set(&oldset);

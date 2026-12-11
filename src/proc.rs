@@ -479,34 +479,6 @@ pub fn proc_toggle_log(tp: &tmuxproc) {
     log_toggle(&tp.name);
 }
 
-/// Make a socket pair and fork. In the parent, the result is the PID of the child and the parent
-/// end of the pair; in the child (which then becomes a daemon), it is 0 and the child end.
-///
-/// # Safety
-/// The process has one thread (see `sys::fork`).
-pub unsafe fn proc_fork_and_daemon() -> (pid_t, OwnedFd) {
-    let Ok((parent_end, child_end)) = crate::sys::socketpair() else {
-        fatal("socketpair failed")
-    };
-
-    // SAFETY: the caller says that the process has one thread.
-    match unsafe { crate::sys::fork() } {
-        Err(_) => fatal("fork failed"),
-        Ok(0) => {
-            drop(parent_end);
-            // SAFETY: the process has one thread, and daemon takes no pointer.
-            if unsafe { crate::compat::daemon(1, 0) } != 0 {
-                fatal("daemon failed");
-            }
-            (0, child_end)
-        }
-        Ok(pid) => {
-            drop(child_end);
-            (pid, parent_end)
-        }
-    }
-}
-
 /// The user of the peer: `-1` as an unsigned number when the system did not tell it, none when the
 /// peer is gone.
 pub(crate) fn proc_peer_uid(id: PeerId) -> Option<uid_t> {
