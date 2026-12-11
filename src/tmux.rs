@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::compat::getopt::{OPTARG, OPTIND, getopt};
+use crate::compat::getopt::{GetOpt, Opt};
 use crate::compat::{S_ISDIR, fdforkpty::getptmfd, getprogname::getprogname};
 use crate::libc::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, LC_CTYPE, LC_TIME, S_IRWXU, X_OK, access,
@@ -524,59 +524,67 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), true);
         expand_paths(RETMUX_CONF, &mut RETMUX_CFG_FILES.lock().unwrap(), true);
 
-        while let Some(opt) = getopt(argc, argv.cast(), c!("2c:CDdf:hlL:NqS:T:uUvV")) {
+        // SAFETY: `argv` has `argc` C strings, as the caller says.
+        let words: Vec<Vec<u8>> = (0..usize::try_from(argc).unwrap_or(0))
+            .map(|i| CStr::from_ptr((*argv.add(i)).cast()).to_bytes().to_vec())
+            .collect();
+        let mut options = GetOpt::new(words, b"2c:CDdf:hlL:NqS:T:uUvV");
+        for opt in options.by_ref() {
             match opt {
-                b'2' => tty_parse_features(b"256", b":,", &mut feat, None),
-                b'c' => SHELL_COMMAND = OPTARG.cast(),
-                b'D' => flags |= client_flag::NOFORK,
-                b'C' => {
+                Opt::Flag(b'2') => tty_parse_features(b"256", b":,", &mut feat, None),
+                Opt::Arg(b'c', value) => SHELL_COMMAND = xstrdup_bytes(&value).as_ptr(),
+                Opt::Flag(b'D') => flags |= client_flag::NOFORK,
+                Opt::Flag(b'C') => {
                     if flags.intersects(client_flag::CONTROL) {
                         flags |= client_flag::CONTROLCONTROL;
                     } else {
                         flags |= client_flag::CONTROL;
                     }
                 }
-                b'f' => {
+                Opt::Arg(b'f', value) => {
                     if fflag == 0 {
                         fflag = 1;
                         CFG_FILES.lock().unwrap().clear();
                         RETMUX_CFG_FILES.lock().unwrap().clear();
                     }
-                    CFG_FILES
-                        .lock()
-                        .unwrap()
-                        .push(CStr::from_ptr(OPTARG.cast()).to_owned());
+                    // An argument of a command line has no NUL byte.
+                    if let Ok(file) = CString::new(value) {
+                        CFG_FILES.lock().unwrap().push(file);
+                    }
                     CFG_QUIET.store(false, atomic::Ordering::Relaxed);
                 }
-                b'h' => usage(0),
-                b'V' => {
+                Opt::Flag(b'h') => usage(0),
+                Opt::Flag(b'V') => {
                     c_println!("tmux {}", getversion());
                     std::process::exit(0);
                 }
-                b'l' => flags |= client_flag::LOGIN,
-                b'L' => {
+                Opt::Flag(b'l') => flags |= client_flag::LOGIN,
+                Opt::Arg(b'L', value) => {
                     free(label as _);
-                    label = xstrdup(OPTARG.cast()).cast().as_ptr();
+                    label = xstrdup_bytes(&value).as_ptr();
                 }
-                b'N' => flags |= client_flag::NOSTARTSERVER,
-                b'q' => (),
-                b'S' => {
+                Opt::Flag(b'N') => flags |= client_flag::NOSTARTSERVER,
+                Opt::Flag(b'q') => (),
+                Opt::Arg(b'S', value) => {
                     free(path as _);
-                    path = xstrdup(OPTARG.cast()).cast().as_ptr();
+                    path = xstrdup_bytes(&value).as_ptr();
                 }
-                b'T' => tty_parse_features(
-                    cstr_bytes(OPTARG.cast()).unwrap_or_default(),
-                    b":,",
-                    &mut feat,
-                    None,
-                ),
-                b'u' => flags |= client_flag::UTF8,
-                b'v' => log_add_level(),
+                Opt::Arg(b'T', value) => tty_parse_features(&value, b":,", &mut feat, None),
+                Opt::Flag(b'u') => flags |= client_flag::UTF8,
+                Opt::Flag(b'v') => log_add_level(),
+                Opt::Unknown(_) | Opt::Missing(_) => {
+                    if let Some(text) = opt.error_text() {
+                        _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
+                    }
+                    usage(1)
+                }
                 _ => usage(1),
             }
         }
-        argc -= OPTIND;
-        argv = argv.add(OPTIND as usize);
+        // The words that the scan did not use up are the command.
+        let used = options.optind();
+        argc -= i32::try_from(used).unwrap_or(argc);
+        argv = argv.add(used);
 
         if !SHELL_COMMAND.is_null() && argc != 0 {
             usage(1);
