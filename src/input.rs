@@ -4074,4 +4074,209 @@ mod tests {
             );
         }
     }
+
+    /// A parser with no pane, client or screen: only the parameter and string code runs on it.
+    fn parser() -> Box<input_ctx> {
+        // SAFETY: all the pointers are null: nothing reads a pane, a client or an event.
+        unsafe { input_init(null_mut(), null_mut(), null_mut(), null_mut()) }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Param {
+        Missing,
+        Number(i32),
+        Text(Vec<u8>),
+    }
+    use Param::*;
+
+    /// Split `text` as the parameters of a sequence. Gives the result of the split (0 or -1) and
+    /// the parameters that the parser holds after it.
+    fn split(ictx: &mut input_ctx, text: &[u8]) -> (i32, Vec<Param>) {
+        ictx.param_buf[..text.len()].copy_from_slice(text);
+        ictx.param_buf[text.len()] = 0;
+        ictx.param_len = text.len();
+        // SAFETY: `ictx` is a parser that `input_init` made.
+        let rc = unsafe { input_split(ictx) };
+        let list = (0..ictx.param_list_len as usize)
+            .map(|i| {
+                let ip = &ictx.param_list[i];
+                // SAFETY: the type says which member of the union is set, and a string is a C
+                // string.
+                unsafe {
+                    match ip.type_ {
+                        input_param_type::INPUT_MISSING => Missing,
+                        input_param_type::INPUT_NUMBER => Number(ip.union_.num),
+                        input_param_type::INPUT_STRING => {
+                            Text(CStr::from_ptr(ip.union_.str.cast()).to_bytes().to_vec())
+                        }
+                    }
+                }
+            })
+            .collect();
+        (rc, list)
+    }
+
+    #[test]
+    fn split_numbers_and_missing() {
+        let mut ictx = parser();
+        assert_eq!(split(&mut ictx, b""), (0, vec![]));
+        assert_eq!(
+            split(&mut ictx, b"1;22;333"),
+            (0, vec![Number(1), Number(22), Number(333)])
+        );
+        assert_eq!(split(&mut ictx, b";"), (0, vec![Missing, Missing]));
+        assert_eq!(split(&mut ictx, b"1;"), (0, vec![Number(1), Missing]));
+        assert_eq!(split(&mut ictx, b";5"), (0, vec![Missing, Number(5)]));
+        assert_eq!(split(&mut ictx, b"007"), (0, vec![Number(7)]));
+        assert_eq!(split(&mut ictx, b"2147483647"), (0, vec![Number(i32::MAX)]));
+    }
+
+    #[test]
+    fn split_strings() {
+        let mut ictx = parser();
+        assert_eq!(split(&mut ictx, b"4:3"), (0, vec![Text(b"4:3".to_vec())]));
+        assert_eq!(
+            split(&mut ictx, b"38:2::1:2:3;1"),
+            (0, vec![Text(b"38:2::1:2:3".to_vec()), Number(1)])
+        );
+        assert_eq!(
+            split(&mut ictx, b"1;4:3;"),
+            (0, vec![Number(1), Text(b"4:3".to_vec()), Missing])
+        );
+        // A new split drops the strings of the one before.
+        assert_eq!(split(&mut ictx, b""), (0, vec![]));
+    }
+
+    #[test]
+    fn split_errors() {
+        let mut ictx = parser();
+        // A number that is too large stops the split: the parameters before it stay.
+        assert_eq!(split(&mut ictx, b"2147483648"), (-1, vec![]));
+        assert_eq!(split(&mut ictx, b"1;99999999999"), (-1, vec![Number(1)]));
+
+        // 23 parameters fit. The 24th is stored, and then the split stops with an error.
+        let ones = |n: usize| vec!["1"; n].join(";").into_bytes();
+        let (rc, list) = split(&mut ictx, &ones(23));
+        assert_eq!((rc, list.len()), (0, 23));
+        let (rc, list) = split(&mut ictx, &ones(24));
+        assert_eq!((rc, list.len()), (-1, 24));
+        assert!(list.iter().all(|p| *p == Number(1)));
+    }
+
+    #[test]
+    fn get_values() {
+        let mut ictx = parser();
+        assert_eq!(split(&mut ictx, b"5;;4:3;0").0, 0);
+        let p: *mut input_ctx = &mut *ictx;
+        let get = |i, min, def| {
+            // SAFETY: `p` is a parser that `input_init` made.
+            unsafe { input_get(p, i, min, def) }
+        };
+        assert_eq!(get(0, 1, 9), 5);
+        assert_eq!(get(0, 7, 9), 7);
+        assert_eq!(get(1, 0, 9), 9);
+        assert_eq!(get(2, 0, 9), -1);
+        assert_eq!(get(3, 0, 9), 0);
+        assert_eq!(get(3, 1, 9), 1);
+        assert_eq!(get(4, 0, 9), 9);
+    }
+
+    /// The fields of the cell that SGR `text` makes from the default cell, with the attributes as
+    /// bits.
+    fn sgr(text: &[u8]) -> (u16, i32, i32, i32) {
+        let mut parsed = parser();
+        assert_eq!(split(&mut parsed, text).0, 0);
+        let ictx: *mut input_ctx = &mut *parsed;
+        // SAFETY: `ictx` is a parser that `input_init` made.
+        unsafe {
+            input_csi_dispatch_sgr(ictx);
+            let gc = &(*ictx).cell.cell;
+            (gc.attr.bits(), gc.fg, gc.bg, gc.us)
+        }
+    }
+
+    #[test]
+    fn sgr_with_colons() {
+        let none = sgr(b"");
+        assert_eq!(none, (0, 8, 8, 8));
+        let attr = |a: grid_attr| (a.bits(), 8, 8, 8);
+        assert_eq!(sgr(b"4:0"), none);
+        assert_eq!(sgr(b"4:1"), attr(grid_attr::GRID_ATTR_UNDERSCORE));
+        assert_eq!(sgr(b"4:2"), attr(grid_attr::GRID_ATTR_UNDERSCORE_2));
+        assert_eq!(sgr(b"4:3"), attr(grid_attr::GRID_ATTR_UNDERSCORE_3));
+        assert_eq!(sgr(b"4:4"), attr(grid_attr::GRID_ATTR_UNDERSCORE_4));
+        assert_eq!(sgr(b"4:5"), attr(grid_attr::GRID_ATTR_UNDERSCORE_5));
+        assert_eq!(sgr(b"4:9"), none);
+        assert_eq!(sgr(b"4:1:2"), none);
+
+        let rgb = colour_join_rgb(10, 20, 30);
+        assert_eq!(sgr(b"38:2::10:20:30"), (0, rgb, 8, 8));
+        assert_eq!(sgr(b"38:2:10:20:30"), (0, rgb, 8, 8));
+        assert_eq!(sgr(b"48:2::10:20:30"), (0, 8, rgb, 8));
+        assert_eq!(sgr(b"58:2::10:20:30"), (0, 8, 8, rgb));
+        assert_eq!(sgr(b"38:5:200"), (0, 200 | COLOUR_FLAG_256, 8, 8));
+        assert_eq!(sgr(b"48:5:200"), (0, 8, 200 | COLOUR_FLAG_256, 8));
+        assert_eq!(sgr(b"58:5:200"), (0, 8, 8, 200 | COLOUR_FLAG_256));
+        assert_eq!(sgr(b"38:5:300"), none);
+        assert_eq!(sgr(b"38:5"), none);
+        assert_eq!(sgr(b"38:2:1:2"), none);
+        assert_eq!(sgr(b"38:2:300:2:3"), none);
+        // Eight fields or more, a field that is not a number: nothing changes.
+        assert_eq!(sgr(b"38:2::1:2:3:4:5"), none);
+        assert_eq!(sgr(b"1:2:3:4:5:6:7:8:9"), none);
+        assert_eq!(sgr(b"4:x"), none);
+        assert_eq!(sgr(b"4:-1"), none);
+        // Colons and plain parameters mix.
+        assert_eq!(
+            sgr(b"1;4:3;31"),
+            (
+                (grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_UNDERSCORE_3).bits(),
+                1,
+                8,
+                8
+            )
+        );
+        assert_eq!(sgr(b"38;2;10;20;30"), (0, rgb, 8, 8));
+        assert_eq!(sgr(b"48;5;7"), (0, 8, 7 | COLOUR_FLAG_256, 8));
+    }
+
+    /// The bytes that the string collector of the parser holds, and the byte after them.
+    fn collected(ictx: &input_ctx) -> (Vec<u8>, u8) {
+        // SAFETY: the buffer has `input_len` bytes, and the NUL after them.
+        unsafe {
+            (
+                std::slice::from_raw_parts(ictx.input_buf, ictx.input_len).to_vec(),
+                *ictx.input_buf.add(ictx.input_len),
+            )
+        }
+    }
+
+    #[test]
+    fn collected_string_ends_with_nul_and_ground_shrinks() {
+        let mut ictx = parser();
+        let p: *mut input_ctx = &mut *ictx;
+        assert_eq!(collected(&ictx), (vec![], 0));
+        // SAFETY: `p` is a parser that `input_init` made.
+        unsafe {
+            for b in b"abc" {
+                (*p).ch = *b as i32;
+                assert_eq!(input_input(p), 0);
+            }
+            assert_eq!(collected(&ictx), (b"abc".to_vec(), 0));
+
+            input_clear(p);
+            assert_eq!(collected(&ictx), (vec![], 0));
+            assert_eq!(ictx.input_space, INPUT_BUF_START);
+
+            // The buffer doubles for 40 bytes, and the ground state makes it small again.
+            for _ in 0..40 {
+                (*p).ch = b'x' as i32;
+                assert_eq!(input_input(p), 0);
+            }
+            assert_eq!(collected(&ictx), (vec![b'x'; 40], 0));
+            assert_eq!(ictx.input_space, 64);
+            input_ground(p);
+            assert_eq!(ictx.input_space, INPUT_BUF_START);
+        }
+    }
 }
