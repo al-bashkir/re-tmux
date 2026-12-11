@@ -393,14 +393,19 @@ pub unsafe fn control_pause_pane(c: *mut client, wp: *mut window_pane) {
 }
 
 /// Check if the replies buffered for a client, including one about to be added, have grown too
-/// large and kill it if so. Returns 1 if further output for the client should be dropped.
-unsafe fn control_check_reply_buffer(c: *mut client, added: usize) -> i32 {
+/// large and kill it if so. Returns true if further output for the client should be dropped.
+fn control_check_reply_buffer(c: ClientId, added: usize) -> bool {
     let __func__ = "control_check_reply_buffer";
+    let Some(c) = control_client(c) else {
+        return true;
+    };
+    let c = c.as_ptr();
+    // SAFETY: `control_client` gave a client of the table that has a control state.
     unsafe {
         let cs = control_state_ptr(c);
 
         if (*c).flags.intersects(client_flag::CONTROL_DISCARD) {
-            return 1;
+            return true;
         }
         let size = (*cs)
             .write_event()
@@ -409,7 +414,7 @@ unsafe fn control_check_reply_buffer(c: *mut client, added: usize) -> i32 {
             .wrapping_add((*cs).queued_reply_bytes)
             .wrapping_add(added);
         if size < CONTROL_MAXIMUM_REPLY_BUFFER {
-            return 0;
+            return false;
         }
 
         log_debug!(
@@ -424,19 +429,29 @@ unsafe fn control_check_reply_buffer(c: *mut client, added: usize) -> i32 {
             control_discard(c);
         }
         (*c).flags |= client_flag::CONTROL_DISCARD;
-        1
+        true
     }
 }
 
+/// The client of an ID that has a control state, or none.
+fn control_client(c: ClientId) -> Option<NonNull<client>> {
+    let (c, has_state) = control_state_of(c);
+    if has_state { NonNull::new(c) } else { None }
+}
+
 /// Write an already-formatted line (it has no NUL), queueing it behind %output if needed.
-unsafe fn control_write_line(c: *mut client, line: Vec<u8>) {
+fn control_write_line(c: ClientId, line: Vec<u8>) {
+    let size = line.len() + 1;
+    if control_check_reply_buffer(c, size) {
+        return;
+    }
+    let Some(c) = control_client(c) else {
+        return;
+    };
+    let c = c.as_ptr();
+    // SAFETY: `control_client` gave a client of the table that has a control state.
     unsafe {
         let cs = control_state_ptr(c);
-        let size = line.len() + 1;
-
-        if control_check_reply_buffer(c, size) != 0 {
-            return;
-        }
 
         if (*cs).all_blocks.is_empty() {
             log_debug!(
@@ -470,13 +485,13 @@ unsafe fn control_write_line(c: *mut client, line: Vec<u8>) {
 }
 
 /// Flush notifications that were deferred while a guard block was open.
-unsafe fn control_flush_deferred(c: *mut client) {
-    unsafe {
-        let cs = control_state_ptr(c);
-
-        while let Some(line) = (*cs).deferred.pop_front() {
-            control_write_line(c, line);
-        }
+fn control_flush_deferred(c: ClientId) {
+    // One line at a time: no borrow of the queue is open while a line is written.
+    while let Some(line) = control_client(c).and_then(|cl| {
+        // SAFETY: `control_client` gave a client of the table that has a control state.
+        unsafe { (*control_state_ptr(cl.as_ptr())).deferred.pop_front() }
+    }) {
+        control_write_line(c, line);
     }
 }
 
@@ -496,24 +511,16 @@ pub unsafe fn control_write_(c: *mut client, args: std::fmt::Arguments) {
 
 /// Write a line as it is, without a check that it is valid UTF-8. The line ends at the first NUL.
 pub unsafe fn control_write_bytes(c: *mut client, msg: &[u8]) {
-    unsafe {
-        if (*c).control_state.is_none() {
-            return;
-        }
-
-        control_write_line(c, until_nul(msg).to_vec());
-    }
+    // SAFETY: the caller gives a valid client.
+    control_write_bytes_id(unsafe { client_id_of(c) }, msg);
 }
 
-/// `control_write_bytes` for a client by ID (nothing happens if the client is gone).
+/// `control_write_bytes` for a client by ID (nothing happens if the client is gone or has no
+/// control state).
 pub fn control_write_bytes_id(c: ClientId, msg: &[u8]) {
-    let c = client_ptr_any(c);
-    if c.is_null() {
-        return;
+    if control_client(c).is_some() {
+        control_write_line(c, until_nul(msg).to_vec());
     }
-    // SAFETY: the table gave the pointer of a live or closed client just now, and the memory of
-    // a client stays valid while it is in the table.
-    unsafe { control_write_bytes(c, msg) };
 }
 
 /// Write a %begin, %end or %error guard around the output of a command. This is the only place
@@ -527,22 +534,40 @@ pub unsafe fn control_write_guard(
     number: u32,
     flags: i32,
 ) {
+    // SAFETY: the caller gives a valid client and a C string.
     unsafe {
-        let cs = control_state_ptr(c);
-        if cs.is_null() {
-            return;
-        }
-
-        let begin = libc::strcmp(guard, c!("begin")) == 0;
-        if begin {
-            (*cs).guard_depth += 1;
-        }
-
-        control_write_line(
-            c,
-            format!("%{} {} {} {}", _s(guard), t, number, flags).into_bytes(),
+        control_write_guard_id(
+            client_id_of(c),
+            CStr::from_ptr(guard.cast()).to_bytes(),
+            t,
+            number,
+            flags,
         );
+    }
+}
 
+/// `control_write_guard` for a client by ID (nothing happens if the client is gone or has no
+/// control state).
+pub fn control_write_guard_id(c: ClientId, guard: &[u8], t: time_t, number: u32, flags: i32) {
+    let Some(cl) = control_client(c) else {
+        return;
+    };
+    // SAFETY: `control_client` gave a client of the table that has a control state.
+    let cs = unsafe { control_state_ptr(cl.as_ptr()) };
+
+    let begin = guard == b"begin";
+    if begin {
+        // SAFETY: as above.
+        unsafe { (*cs).guard_depth += 1 };
+    }
+
+    let mut line = b"%".to_vec();
+    line.extend_from_slice(guard);
+    line.extend_from_slice(format!(" {t} {number} {flags}").as_bytes());
+    control_write_line(c, line);
+
+    // SAFETY: as above: the line does not drop the state (only `control_stop` does).
+    unsafe {
         if !begin && (*cs).guard_depth > 0 {
             (*cs).guard_depth -= 1;
             if (*cs).guard_depth == 0 {
@@ -569,12 +594,20 @@ pub unsafe fn control_notify_write_(c: *mut client, args: std::fmt::Arguments) {
 /// Write a notification line as it is, also when it is not valid UTF-8. The line ends at the
 /// first NUL.
 pub unsafe fn control_notify_write_bytes(c: *mut client, text: &[u8]) {
-    unsafe {
-        let cs = control_state_ptr(c);
-        if cs.is_null() {
-            return;
-        }
+    // SAFETY: the caller gives a valid client.
+    control_notify_write_bytes_id(unsafe { client_id_of(c) }, text);
+}
 
+/// `control_notify_write_bytes` for a client by ID (nothing happens if the client is gone or has
+/// no control state).
+pub fn control_notify_write_bytes_id(c: ClientId, text: &[u8]) {
+    let Some(cl) = control_client(c) else {
+        return;
+    };
+    let cl = cl.as_ptr();
+    // SAFETY: `control_client` gave a client of the table that has a control state.
+    unsafe {
+        let cs = control_state_ptr(cl);
         let line = until_nul(text).to_vec();
 
         if (*cs).guard_depth == 0 {
@@ -585,7 +618,7 @@ pub unsafe fn control_notify_write_bytes(c: *mut client, text: &[u8]) {
         log_debug!(
             "{}: {}: deferring notification: {}",
             "control_notify_write",
-            _s((*c).name),
+            _s((*cl).name),
             _b(&line)
         );
         (*cs).deferred.push_back(line);
@@ -636,8 +669,28 @@ pub unsafe fn control_check_age(c: *mut client, wp: *mut window_pane, cp: *mut C
     1
 }
 
+/// `control_write_output_id` for a client and a pane that the caller holds as pointers.
+///
+/// # Safety
+/// `c` and `wp` point to a live or closed client and pane.
 pub unsafe fn control_write_output(c: *mut client, wp: *mut window_pane) {
+    // SAFETY: the caller gives a valid client and pane.
+    unsafe { control_write_output_id(client_id_of(c), pane_id_of(wp)) };
+}
+
+/// Queue the new output of a pane for a control client. Nothing happens if the client or the pane
+/// is gone, or the client has no control state.
+pub fn control_write_output_id(c: ClientId, wp: PaneId) {
     let __func__ = "control_write_output";
+    let Some(c) = control_client(c) else {
+        return;
+    };
+    let c = c.as_ptr();
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: the tables gave a client that has a control state and a live or closed pane.
     unsafe {
         let cs = control_state_ptr(c);
         let cp: *mut ControlPane;
@@ -888,8 +941,13 @@ pub unsafe fn control_wait_exit(fd: i32) {
     }
 }
 
-pub unsafe fn control_flush_all_blocks(c: *mut client) {
+fn control_flush_all_blocks(c: ClientId) {
     let __func__ = "control_flush_all_blocks";
+    let Some(c) = control_client(c) else {
+        return;
+    };
+    let c = c.as_ptr();
+    // SAFETY: `control_client` gave a client of the table that has a control state.
     unsafe {
         let cs = control_state_ptr(c);
 
@@ -915,92 +973,97 @@ pub unsafe fn control_flush_all_blocks(c: *mut client) {
     }
 }
 
-pub unsafe fn control_append_data(
+/// Add bytes of the output of a pane to a message. A byte below a space and a backslash are
+/// written as a backslash and three octal digits; the other bytes go as they are.
+fn control_escape_into(message: &mut Vec<u8>, data: &[u8]) {
+    for &byte in data {
+        if byte < b' ' || byte == b'\\' {
+            message.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+        } else {
+            message.push(byte);
+        }
+    }
+}
+
+/// Add `size` bytes of the new output of a pane to the message of a client (a new message has the
+/// %output or %extended-output start).
+unsafe fn control_append_data(
     c: *mut client,
     cp: *mut ControlPane,
     age: u64,
-    mut message: *mut evbuffer,
+    message: Option<Vec<u8>>,
     wp: *mut window_pane,
     size: usize,
-) -> *mut evbuffer {
+) -> Vec<u8> {
+    // SAFETY: the caller gives a valid client, pane of the client, and window pane.
     unsafe {
-        if message.is_null() {
-            message = evbuffer_new();
-            if message.is_null() {
-                fatalx("out of memory");
-            }
+        let mut message = message.unwrap_or_else(|| {
             if (*c).flags.intersects(client_flag::CONTROL_PAUSEAFTER) {
-                evbuffer_add_printf!(message, "%extended-output %{} {} : ", (*wp).id, age);
+                format!("%extended-output %{} {} : ", (*wp).id, age).into_bytes()
             } else {
-                evbuffer_add_printf!(message, "%output %{} ", (*wp).id);
+                format!("%output %{} ", (*wp).id).into_bytes()
             }
-        }
+        });
 
         let mut new_size = 0usize;
-        let new_data: *mut c_uchar =
+        let new_data: *const u8 =
             window_pane_get_new_data(wp, &raw mut (*cp).offset, &raw mut new_size).cast();
         if new_size < size {
             fatalx_!("not enough data: {} < {}", new_size, size);
         }
-        let mut i = 0;
-        while i < size {
-            if *new_data.add(i) < b' ' || *new_data.add(i) == b'\\' {
-                evbuffer_add_printf!(message, "\\{:03o}", *new_data.add(i) as i32);
-            } else {
-                // Add a run of printable bytes in one call.
-                let start = i;
-                while i + 1 < size && *new_data.add(i + 1) >= b' ' && *new_data.add(i + 1) != b'\\'
-                {
-                    i += 1;
-                }
-                evbuffer_add(message, new_data.add(start).cast(), i - start + 1);
-            }
-            i += 1;
+        if size != 0 {
+            control_escape_into(&mut message, std::slice::from_raw_parts(new_data, size));
         }
         window_pane_update_used_data(wp, &raw mut (*cp).offset, size);
         message
     }
 }
 
-pub unsafe fn control_write_data(c: *mut client, message: *mut evbuffer) {
+/// Write a message of output to the client, with its end of line.
+fn control_write_data(c: ClientId, mut message: Vec<u8>) {
+    let Some(c) = control_client(c) else {
+        return;
+    };
+    let c = c.as_ptr();
+    // SAFETY: `control_client` gave a client of the table that has a control state.
     unsafe {
         let cs = control_state_ptr(c);
 
-        log_debug!(
-            "control_write_data: {}: {}",
-            _s((*c).name),
-            evbuffer_to_string(message),
-        );
+        log_debug!("control_write_data: {}: {}", _s((*c).name), _b(&message));
 
-        evbuffer_add(message, c!("\n").cast(), 1);
-        (*cs).write_event().write(std::slice::from_raw_parts(
-            EVBUFFER_DATA(message),
-            EVBUFFER_LENGTH(message),
-        ));
-        evbuffer_free(message);
+        message.push(b'\n');
+        (*cs).write_event().write(&message);
     }
 }
 
-pub unsafe fn control_write_pending(c: *mut client, cp: *mut ControlPane, limit: usize) -> i32 {
+/// Write the output that waits for a pane of a client, up to `limit` bytes. Returns true if the
+/// pane has more.
+fn control_write_pending(id: ClientId, pane: u32, limit: usize) -> bool {
+    let Some(c) = control_client(id) else {
+        return false;
+    };
+    let c = c.as_ptr();
+    // SAFETY: `control_client` gave a client of the table that has a control state. The pane is
+    // in a box of the state that does not move until `control_reset_offsets`.
     unsafe {
         let cs = control_state_ptr(c);
-        let mut message: *mut evbuffer = null_mut();
+        let Some(cp) = (*cs).panes.get_mut(&pane).map(|cp| &raw mut **cp) else {
+            return false;
+        };
+        let mut message: Option<Vec<u8>> = None;
         let mut used = 0;
         let t = get_timer();
 
         let wp = control_window_pane(c, (*cp).pane);
         if wp.is_none() || (*wp.unwrap().as_ptr()).fd == -1 {
             (*cs).discard_pane((*cp).pane);
-            control_flush_all_blocks(c);
-            return 0;
+            control_flush_all_blocks(id);
+            return false;
         }
 
         while used != limit && !(*cp).blocks.is_empty() {
             if control_check_age(c, transmute_ptr(wp), cp) != 0 {
-                if !message.is_null() {
-                    evbuffer_free(message);
-                }
-                message = null_mut();
+                message = None;
                 break;
             }
 
@@ -1027,25 +1090,31 @@ pub unsafe fn control_write_pending(c: *mut client, cp: *mut ControlPane, limit:
             block.size -= size;
             let done = block.size == 0;
 
-            message = control_append_data(c, cp, age, message, transmute_ptr(wp), size);
+            message = Some(control_append_data(
+                c,
+                cp,
+                age,
+                message,
+                transmute_ptr(wp),
+                size,
+            ));
 
             if done {
                 (*cp).blocks.pop_front();
                 (*cs).remove_block(seq);
 
                 if (*cs).first_block_is_line() {
-                    if !message.is_null() {
-                        control_write_data(c, message);
-                        message = null_mut();
+                    if let Some(message) = message.take() {
+                        control_write_data(id, message);
                     }
-                    control_flush_all_blocks(c);
+                    control_flush_all_blocks(id);
                 }
             }
         }
-        if !message.is_null() {
-            control_write_data(c, message);
+        if let Some(message) = message {
+            control_write_data(id, message);
         }
-        !(*cp).blocks.is_empty() as i32
+        !(*cp).blocks.is_empty()
     }
 }
 
@@ -1057,12 +1126,13 @@ extern "C-unwind" fn control_write_callback(_bufev: *mut bufferevent, data: *mut
 
     // SAFETY: see `control_callback_client`.
     unsafe {
+        let id = client_id_of(c);
         let cs = control_state_ptr(c);
         // The size of the output now. It is read each time: the writes below change it.
         let cs_copy = cs;
         let out_len = move || (*cs_copy).write_event().output().len();
 
-        control_flush_all_blocks(c);
+        control_flush_all_blocks(id);
 
         while out_len() < CONTROL_BUFFER_HIGH as usize {
             let pending_count = (*cs).pending.len();
@@ -1092,10 +1162,10 @@ extern "C-unwind" fn control_write_callback(_bufev: *mut bufferevent, data: *mut
                 let Some(cp) = (*cs).panes.get_mut(&pane).map(|cp| &raw mut **cp) else {
                     continue;
                 };
-                if control_write_pending(c, cp, limit) != 0 {
+                if control_write_pending(id, pane, limit) {
                     continue;
                 }
-                (*cs).pending.retain(|&id| id != pane);
+                (*cs).pending.retain(|&queued| queued != pane);
                 (*cp).pending = false;
             }
         }
@@ -1364,7 +1434,7 @@ mod tests {
         unsafe {
             let mut c: client = zeroed();
             c.flags = client_flag::CONTROL;
-            control_stop(&raw mut c);
+            stop_client(&mut c);
             assert!(c.control_state.is_none());
         }
     }
@@ -1421,10 +1491,41 @@ mod tests {
         split_random_inputs(300_000);
     }
 
+    // A byte below a space and a backslash are octal escapes; DEL and the bytes above it are not.
+    #[test]
+    fn control_escape_into_writes_octal_for_control_bytes_and_backslash() {
+        let mut message = b"%output %1 ".to_vec();
+        control_escape_into(&mut message, b"a\\b\x01\n\x1f \x7f\xffz");
+        assert_eq!(message, b"%output %1 a\\134b\\001\\012\\037 \x7f\xffz");
+        let mut all: Vec<u8> = Vec::new();
+        control_escape_into(&mut all, &(0..=255).collect::<Vec<u8>>());
+        // 33 escapes of 4 bytes (0 to 31, and the backslash), and 223 bytes as they are.
+        assert_eq!(all.len(), 32 * 4 + 4 + (256 - 33));
+    }
+
+    /// The ID of the client that `client_with_block` puts in the table.
+    const TEST_CLIENT: u64 = 7;
+
+    /// Stop a client and take it out of the table (nothing happens to the table if it is not in).
+    fn stop_client(c: &mut client) {
+        // SAFETY: the client has no events, and its state is dropped here.
+        unsafe { control_stop(c) };
+        with_state(|st| st.clients.remove_raw(ClientId(TEST_CLIENT)));
+    }
+
     /// Give a client a control state with no events and a pane (ID 5) with one block of 10 bytes
     /// that was queued at the time `t`. A guard block is open, so a notification is deferred and
     /// no event is needed to write it.
     fn client_with_block(c: &mut client, t: u64) {
+        // The client is in the table of this thread, so that the code that looks a client up by
+        // ID finds it. `stop_client` takes it out.
+        c.id = TEST_CLIENT;
+        // SAFETY: the client is not dereferenced through the table before its fields are set,
+        // and `stop_client` ends the entry before the client goes out of scope.
+        with_state(|st| unsafe {
+            st.clients
+                .insert_raw(ClientId(TEST_CLIENT), NonNull::from(&mut *c));
+        });
         let mut state = ControlState::new();
         state.guard_depth = 1;
         let mut cp = ControlPane::new(5, window_pane_offset { used: 0 });
@@ -1525,7 +1626,7 @@ mod tests {
             assert!(!pane_blocks_empty(&mut c));
             forget_first_pane_block(&mut c);
             assert_eq!(check_age(&mut c, wp), 0);
-            control_stop(&raw mut c);
+            stop_client(&mut c);
 
             // With pause-after: a block that is younger than the pause age stays.
             let mut c: client = zeroed();
@@ -1545,7 +1646,7 @@ mod tests {
             assert!(all_blocks_empty(&mut c));
             assert_eq!(first_deferred(&mut c).as_deref(), Some(&b"%pause %5"[..]));
             assert!(!c.flags.intersects(client_flag::EXIT));
-            control_stop(&raw mut c);
+            stop_client(&mut c);
 
             // Without pause-after: a block under the maximum age stays.
             let mut c: client = zeroed();
@@ -1553,7 +1654,7 @@ mod tests {
             client_with_block(&mut c, now - 1);
             assert_eq!(check_age(&mut c, wp), 0);
             assert!(!c.flags.intersects(client_flag::EXIT));
-            control_stop(&raw mut c);
+            stop_client(&mut c);
 
             // A block over the maximum age ends the client with a message and drops its blocks.
             // The clock counts from the start of the host: a host that is up for less than the
@@ -1570,7 +1671,7 @@ mod tests {
                 assert!(all_blocks_empty(&mut c));
                 assert!(first_deferred(&mut c).is_none());
                 free_(c.exit_message);
-                control_stop(&raw mut c);
+                stop_client(&mut c);
             }
         }
     }
