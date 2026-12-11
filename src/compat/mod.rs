@@ -1,6 +1,5 @@
 pub mod b64;
 pub mod fdforkpty;
-pub mod getdtablecount;
 pub mod getopt;
 pub mod getprogname;
 pub mod imsg;
