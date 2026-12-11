@@ -13,15 +13,17 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::ffi::OsStr;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use crate::compat::getopt::{GetOpt, Opt};
-use crate::compat::{S_ISDIR, fdforkpty::getptmfd, getprogname::getprogname};
+use crate::compat::{fdforkpty::getptmfd, getprogname::getprogname};
 use crate::libc::{
-    CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, LC_CTYPE, LC_TIME, S_IRWXU, X_OK, access,
-    clock_gettime, getpwuid, getuid, lstat, mkdir, nl_langinfo, setlocale, stat, strchr, strerror,
-    strncmp, strrchr, timespec,
+    CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, LC_CTYPE, LC_TIME, X_OK, access,
+    clock_gettime, getpwuid, getuid, nl_langinfo, setlocale, strerror_text, strrchr, timespec,
 };
 use crate::options_::{options, options_create, options_default, options_set_number};
 use crate::*;
@@ -146,170 +148,119 @@ unsafe fn areshell(shell: &CStr) -> bool {
     }
 }
 
-unsafe fn expand_path(path: *const u8, home: Option<&CStr>) -> Option<CString> {
-    unsafe {
-        if strncmp(path, c!("~/"), 2) == 0 {
-            return Some(
-                CString::new(
-                    [
-                        home?.to_bytes(),
-                        CStr::from_ptr(path.add(1).cast()).to_bytes(),
-                    ]
-                    .concat(),
-                )
-                .unwrap(),
-            );
-        }
-
-        if *path == b'$' {
-            let mut end: *const u8 = strchr(path, b'/' as i32).cast();
-            let name = if end.is_null() {
-                xstrdup(path.add(1)).cast().as_ptr()
-            } else {
-                xstrndup(path.add(1), end.addr() - path.addr() - 1)
-                    .cast()
-                    .as_ptr()
-            };
-            let value = environ_find(GLOBAL_ENVIRON, name);
-            free_(name);
-            if value.is_null() {
-                return None;
-            }
-            if end.is_null() {
-                end = c!("");
-            }
-            // A removed variable has no value, which C prints as "(null)".
-            let value = (*value).value().unwrap_or(b"(null)");
-            return Some(
-                CString::new([value, CStr::from_ptr(end.cast()).to_bytes()].concat()).unwrap(),
-            );
-        }
-
-        Some(CStr::from_ptr(path.cast()).to_owned())
+/// Expand the start of a path of a list of paths (the home directory for "~/", the value of a
+/// variable of the global environment for "$NAME", which ends at the first "/"). `None` if there
+/// is no home directory or no such variable.
+fn expand_path(path: &[u8], home: Option<&[u8]>) -> Option<Vec<u8>> {
+    if path.starts_with(b"~/") {
+        return Some([home?, &path[1..]].concat());
     }
+
+    if let Some(rest) = path.strip_prefix(b"$") {
+        let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+        let (name, tail) = rest.split_at(end);
+        // SAFETY: GLOBAL_ENVIRON is null or the table that `tmux_main` made, which is never freed.
+        // Only the main thread reads it, and nothing changes it while this function runs.
+        let env = unsafe { GLOBAL_ENVIRON.as_ref() }?;
+        let value = env.find(name)?;
+        // A removed variable has no value, which C prints as "(null)".
+        return Some([value.value().unwrap_or(b"(null)"), tail].concat());
+    }
+
+    Some(path.to_vec())
 }
 
-unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, no_realpath: bool) {
-    unsafe {
-        let home = find_home();
-        let mut path: CString;
+/// The paths of a list that ends each path at ":". Each path is expanded, made absolute with
+/// `realpath` (not with `no_realpath`) and kept once, in the order of the list. A path that fails
+/// is left out.
+fn expand_paths(s: &str, paths: &mut Vec<CString>, no_realpath: bool) {
+    let home = find_home().map(CStr::to_bytes);
+    let func = "expand_paths";
 
-        let func = "expand_paths";
+    paths.clear();
 
-        paths.clear();
+    for next in s.as_bytes().split(|&b| b == b':') {
+        let Some(expanded) = expand_path(next, home) else {
+            log_debug!("{func}: invalid path: {}", _b(next));
+            continue;
+        };
 
-        let mut next: *const u8;
-        let mut tmp: *mut u8 = xstrdup__(s);
-        let copy = tmp;
-        while {
-            next = strsep(&raw mut tmp as _, c!(":").cast());
-            !next.is_null()
-        } {
-            let Some(expanded) = expand_path(next, home) else {
-                log_debug!("{func}: invalid path: {}", _s(next));
-                continue;
-            };
-
-            if no_realpath {
-                path = expanded;
-            } else {
-                match PathBuf::from(cstr_to_os(expanded.as_ptr().cast())).canonicalize() {
-                    Ok(resolved) => {
-                        path = CString::new(std::os::unix::ffi::OsStringExt::into_vec(
-                            resolved.into_os_string(),
-                        ))
-                        .unwrap();
-                        // free_(expanded);
-                    }
-                    Err(_) => {
-                        log_debug!(
-                            "{func}: realpath(\"{}\") failed: {}",
-                            expanded.to_string_lossy(),
-                            strerror(errno!()),
-                        );
-                        continue;
-                    }
+        let path = if no_realpath {
+            expanded
+        } else {
+            match std::fs::canonicalize(OsStr::from_bytes(&expanded)) {
+                Ok(resolved) => resolved.into_os_string().into_vec(),
+                Err(error) => {
+                    log_debug!(
+                        "{func}: realpath(\"{}\") failed: {}",
+                        _b(&expanded),
+                        strerror_text(error.raw_os_error().unwrap_or(0)),
+                    );
+                    continue;
                 }
             }
+        };
+        // The text of a list and a variable of the environment have no NUL byte.
+        let Ok(path) = CString::new(path) else {
+            continue;
+        };
 
-            if paths.contains(&path) {
-                log_debug!("{func}: duplicate path: {}", path.to_string_lossy());
-                // free_(path);
-                continue;
-            }
-
-            paths.push(path);
+        if paths.contains(&path) {
+            log_debug!("{func}: duplicate path: {}", _b(path.to_bytes()));
+            continue;
         }
-        free_(copy);
+
+        paths.push(path);
     }
 }
 
-unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
+/// The text of an error of a system call on the directory of the socket, with its `strerror` text.
+fn directory_error(what: &[u8], dir: &[u8], error: &std::io::Error) -> Vec<u8> {
+    let reason = strerror_text(error.raw_os_error().unwrap_or(0));
+    [what, dir, b" (", reason.as_bytes(), b")"].concat()
+}
+
+/// The path of the socket of a label (the label "default" if there is none), in the directory of
+/// the user: `TMUX_TMPDIR` (or the next path of the list of directories) and `retmux-UID`, which
+/// is made here with the mode 0700. The error is the text for the user: the directory could not be
+/// made or read, it is not a directory, or it has another owner or a mode that others can use.
+/// The bytes of the paths are kept, also when they are not valid UTF-8.
+fn make_label(label: Option<&[u8]>) -> Result<Vec<u8>, Vec<u8>> {
+    let label = label.unwrap_or(b"default");
+    let uid = crate::sys::getuid();
+
     let mut paths: Vec<CString> = Vec::new();
-    let base: *mut u8;
-    let mut sb: stat = unsafe { zeroed() }; // TODO use uninit
+    expand_paths(TMUX_SOCK, &mut paths, false);
+    // There can be only one socket: the first path.
+    let Some(path) = paths.first() else {
+        return Err(b"no suitable socket path".to_vec());
+    };
 
-    unsafe {
-        'fail: {
-            *cause = null_mut();
-            if label.is_null() {
-                label = c!("default");
-            }
-            let uid = getuid();
-
-            expand_paths(TMUX_SOCK, &mut paths, false);
-            if paths.is_empty() {
-                *cause = format_nul!("no suitable socket path");
-                return null_mut();
-            }
-
-            paths.truncate(1);
-            let mut path = paths.pop().unwrap(); // can only have one socket!
-
-            base = xstrdup_bytes(&[path.to_bytes(), format!("/retmux-{uid}").as_bytes()].concat())
-                .as_ptr();
-            // The directory is bytes: the text of an error and the path keep them.
-            let base_bytes = CStr::from_ptr(base.cast()).to_bytes();
-            let text = |parts: &[&[u8]]| xstrdup_bytes(&parts.concat()).as_ptr();
-            if mkdir(base.cast(), S_IRWXU) != 0 && errno!() != EEXIST {
-                *cause = text(&[
-                    b"couldn't create directory ",
-                    base_bytes,
-                    b" (",
-                    strerror(errno!()).as_bytes(),
-                    b")",
-                ]);
-                break 'fail;
-            }
-            if lstat(base.cast(), &raw mut sb) != 0 {
-                *cause = text(&[
-                    b"couldn't read directory ",
-                    base_bytes,
-                    b" (",
-                    strerror(errno!()).as_bytes(),
-                    b")",
-                ]);
-                break 'fail;
-            }
-            if !S_ISDIR(sb.st_mode) {
-                *cause = text(&[base_bytes, b" is not a directory"]);
-                break 'fail;
-            }
-            if sb.st_uid != uid || (sb.st_mode & TMUX_SOCK_PERM) != 0 {
-                *cause = text(&[b"directory ", base_bytes, b" has unsafe permissions"]);
-                break 'fail;
-            }
-            path =
-                CString::new([base_bytes, b"/", CStr::from_ptr(label.cast()).to_bytes()].concat())
-                    .unwrap();
-            free_(base);
-            return path.into_raw().cast();
-        }
-
-        // fail:
-        free_(base);
-        null_mut()
+    let base = [path.to_bytes(), format!("/retmux-{uid}").as_bytes()].concat();
+    let dir = OsStr::from_bytes(&base);
+    if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(dir)
+        && error.raw_os_error() != Some(EEXIST)
+    {
+        return Err(directory_error(
+            b"couldn't create directory ",
+            &base,
+            &error,
+        ));
     }
+    // The directory itself, not what a link points to.
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Err(directory_error(b"couldn't read directory ", &base, &error));
+        }
+    };
+    if !meta.is_dir() {
+        return Err([base.as_slice(), b" is not a directory"].concat());
+    }
+    if meta.uid() != uid || (meta.mode() & TMUX_SOCK_PERM) != 0 {
+        return Err([b"directory ".as_slice(), &base, b" has unsafe permissions"].concat());
+    }
+    Ok([base.as_slice(), b"/", label].concat())
 }
 
 /// The name that a shell gets as `argv[0]`: the part of the path after the last "/" (the whole path
@@ -479,7 +430,6 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
     // before any other thread: the globals that it sets have no other reader or writer yet. The
     // pointers that it passes on point to C strings that live until the process ends.
     unsafe {
-        let mut cause: *mut u8 = null_mut();
         let mut path: *const u8 = null_mut();
         let mut label: *mut u8 = null_mut();
         let mut feat: i32 = 0;
@@ -682,14 +632,14 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
             path = xstrdup_bytes(&s[..end]).as_ptr();
         }
         if path.is_null() {
-            path = make_label(label.cast(), &raw mut cause);
-            if path.is_null() {
-                if !cause.is_null() {
-                    let line = [CStr::from_ptr(cause.cast()).to_bytes(), b"\n"].concat();
+            let wanted = (!label.is_null()).then(|| CStr::from_ptr(label.cast()).to_bytes());
+            match make_label(wanted) {
+                Ok(made) => path = xstrdup_bytes(&made).as_ptr(),
+                Err(cause) => {
+                    let line = [cause.as_slice(), b"\n"].concat();
                     _ = std::io::Write::write_all(&mut std::io::stderr(), &line);
-                    free(cause as _);
+                    std::process::exit(1);
                 }
-                std::process::exit(1);
             }
             flags |= client_flag::DEFAULTSOCKET;
         }

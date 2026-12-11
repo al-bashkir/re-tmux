@@ -325,6 +325,12 @@ pub(crate) fn unlink(path: &std::ffi::CStr) -> Result<(), Errno> {
     Ok(())
 }
 
+/// The user id of the process (`getuid`).
+pub(crate) fn getuid() -> libc::uid_t {
+    // SAFETY: getuid takes no argument and cannot fail.
+    unsafe { libc::getuid() }
+}
+
 /// Run a command with the shell and wait for it (`system`). The result is the wait status, or -1
 /// if the shell could not be started.
 pub(crate) fn system(command: &std::ffi::CStr) -> libc::c_int {
@@ -926,6 +932,15 @@ mod tests {
 
         assert_eq!(unlink(&path), Ok(()));
         assert_eq!(unlink(&path), Err(Errno(libc::ENOENT)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn getuid_gives_the_user_of_the_process() {
+        // The owner of a file that this process makes is the user of the process.
+        let dir = test_dir("uid");
+        let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap());
+        assert_eq!(getuid(), owner);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
