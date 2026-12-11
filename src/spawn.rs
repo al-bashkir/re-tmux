@@ -972,7 +972,7 @@ unsafe fn spawn_process(
             }
 
             // Clean up file descriptors and signals and update the environment.
-            proc_clear_signals(SERVER_PROC, 1);
+            proc_clear_signals(server_proc(), 1);
             closefrom(STDERR_FILENO + 1);
             sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
             log_close();

@@ -8,12 +8,15 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::cell::Cell;
+use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
+use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+use crate::event_::{Event, Timer};
 use crate::events::EventSinks;
 use crate::hooks::HookMonitors;
 use crate::hyperlinks_::HyperlinkStore;
@@ -23,8 +26,9 @@ use crate::job_::job;
 use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
-    client, cmd_find_state, cmdq_item, cmdq_list, key_table, menu_data, mode_tree_data, popup_data,
-    prompt, session, session_group, tmuxpeer, window, window_mode_entry, window_pane, winlink,
+    client, client_flag, cmd_find_state, cmdq_item, cmdq_list, key_table, menu_data,
+    mode_tree_data, popup_data, prompt, session, session_group, tmuxpeer, tmuxproc, window,
+    window_mode_entry, window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -744,7 +748,46 @@ impl<L: IdList> Iterator for IdWalk<L> {
     }
 }
 
+/// The state of the server process (see `server.rs`): its process, its socket and the events that
+/// belong to them. A borrow of a field lasts for one step: no code that runs while it lasts calls
+/// libevent or other server code.
+pub struct ServerRuntime {
+    /// The process of the server (null before `server_start` makes it). `proc_start` never frees it.
+    pub proc: Cell<*mut tmuxproc>,
+    /// The socket that clients connect to (none if it was not made). It is the only owner of the
+    /// descriptor: it closes when the socket is replaced and when the thread ends.
+    pub socket: RefCell<Option<OwnedFd>>,
+    /// The flags of the client that started the server, for the new socket of SIGUSR1.
+    pub client_flags: Cell<client_flag>,
+    /// True once the server was told to exit by a signal.
+    pub exit: Cell<bool>,
+    /// The timer of the hourly tidy (set once, by `server_start`).
+    pub tidy: OnceCell<Timer>,
+    /// The event that waits for a client to connect to the socket (none until `server_add_accept`
+    /// makes it).
+    pub accept: RefCell<Option<Event>>,
+    /// The result of the last check of `server_update_socket`: 1 if a session was attached, 0 if
+    /// not, -1 before the first check.
+    pub last_attached: Cell<i32>,
+}
+
+impl ServerRuntime {
+    const fn new() -> Self {
+        Self {
+            proc: Cell::new(std::ptr::null_mut()),
+            socket: RefCell::new(None),
+            client_flags: Cell::new(client_flag::empty()),
+            exit: Cell::new(false),
+            tidy: OnceCell::new(),
+            accept: RefCell::new(None),
+            last_attached: Cell::new(-1),
+        }
+    }
+}
+
 pub struct ServerState {
+    /// The process, socket and timers of the server.
+    pub server: ServerRuntime,
     pub windows: Table<WindowId, window>,
     pub panes: Table<PaneId, window_pane>,
     pub sessions: Table<SessionId, session>,
@@ -868,6 +911,7 @@ pub struct ServerState {
 impl ServerState {
     pub const fn new() -> Self {
         Self {
+            server: ServerRuntime::new(),
             windows: Table::new(),
             panes: Table::new(),
             sessions: Table::new(),

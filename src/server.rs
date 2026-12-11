@@ -13,6 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
 use crate::compat::ACCESSPERMS;
 use crate::libc::{
@@ -26,11 +27,27 @@ use crate::options_::*;
 use crate::sys::{sigprocmask_block_all, sigprocmask_set};
 use crate::*;
 
-pub static mut SERVER_PROC: *mut tmuxproc = null_mut();
-pub static mut SERVER_FD: c_int = -1;
-pub static mut SERVER_CLIENT_FLAGS: client_flag = client_flag::empty();
-pub static mut SERVER_EXIT: c_int = 0;
-pub static mut SERVER_EV_TIDY: event = unsafe { zeroed() };
+/// The process of the server (null before `server_start`).
+pub fn server_proc() -> *mut tmuxproc {
+    with_state(|st| st.server.proc.get())
+}
+
+/// True once a signal told the server to exit.
+fn server_exit() -> bool {
+    with_state(|st| st.server.exit.get())
+}
+
+/// Make `fd`, which `server_create_socket` or the systemd code gave, the socket of the server. The
+/// old socket closes here (C closes it after it made the new one).
+///
+/// # Safety
+/// `fd` is an open descriptor that nothing else owns or closes.
+unsafe fn server_set_socket(fd: c_int) {
+    // SAFETY: the caller gives up `fd`.
+    let new = unsafe { OwnedFd::from_raw_fd(fd) };
+    let old = with_state(|st| st.server.socket.replace(Some(new)));
+    drop(old);
+}
 
 /// The message log: the messages in the order that they were added, and the number of the next
 /// one. The numbers wrap like the C `u_int` counter.
@@ -82,10 +99,6 @@ thread_local! {
     /// The time of the start of the last pass of the server loop, in seconds (0 before the
     /// first pass).
     static CURRENT_TIME: Cell<time_t> = const { Cell::new(0) };
-
-    /// The event that waits for a client to connect to the socket of the server (none until
-    /// `server_add_accept` sets it).
-    static ACCEPT_EVENT: RefCell<Option<Event>> = const { RefCell::new(None) };
 }
 
 /// The time of the start of the last pass of the server loop, in seconds (0 before the first
@@ -223,7 +236,7 @@ pub unsafe fn server_create_socket(flags: client_flag, cause: *mut *mut u8) -> c
 }
 
 /// Tidy up every hour.
-unsafe extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_void) {
+extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_void) {
     let tv = timeval {
         tv_sec: 3600,
         tv_usec: 0,
@@ -244,8 +257,8 @@ unsafe extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mu
             "server_tidy_event",
             get_timer() - t
         );
-        event_add(&raw mut SERVER_EV_TIDY, &raw const tv);
     }
+    with_state(|st| st.server.tidy.get().map(|tidy| tidy.add(Some(&tv))));
 }
 
 pub unsafe fn server_start(
@@ -307,14 +320,15 @@ pub unsafe fn server_start(
 
         // now in child process i.e. server
         proc_clear_signals(client, 0);
-        SERVER_CLIENT_FLAGS = flags;
+        with_state(|st| st.server.client_flags.set(flags));
 
         if event_reinit(base) != 0 {
             fatalx("event_reinit failed");
         }
-        SERVER_PROC = proc_start(c"server");
+        let server = proc_start(c"server");
+        with_state(|st| st.server.proc.set(server));
 
-        proc_set_signals(SERVER_PROC, Some(server_signal));
+        proc_set_signals(server, Some(server_signal));
         let _ = sigprocmask_set(&oldset);
 
         if log_get_level() > 1 {
@@ -335,14 +349,15 @@ pub unsafe fn server_start(
         gettimeofday(&raw mut started, null_mut());
         set_start_time(started);
 
-        if cfg!(feature = "systemd") {
+        let socket_fd = if cfg!(feature = "systemd") {
             // TODO we could be truncating important bits
-            SERVER_FD =
-                crate::compat::systemd::systemd_create_socket(flags.bits() as i32, &raw mut cause);
+            crate::compat::systemd::systemd_create_socket(flags.bits() as i32, &raw mut cause)
         } else {
-            SERVER_FD = server_create_socket(flags, &raw mut cause);
-        }
-        if SERVER_FD != -1 {
+            server_create_socket(flags, &raw mut cause)
+        };
+        if socket_fd != -1 {
+            // SAFETY: the socket code gave a new open descriptor that nothing else owns.
+            server_set_socket(socket_fd);
             server_update_socket();
         }
         if !flags.intersects(client_flag::NOFORK) {
@@ -369,13 +384,21 @@ pub unsafe fn server_start(
             }
         }
 
-        evtimer_set_no_args(&raw mut SERVER_EV_TIDY, server_tidy_event);
-        evtimer_add(&raw mut SERVER_EV_TIDY, &raw const tv);
+        let mut tidy = Timer::new();
+        tidy.set(server_tidy_event, null_mut());
+        with_state(|st| {
+            // The timer is set once: server_start runs once in a process.
+            if st.server.tidy.set(tidy).is_ok()
+                && let Some(tidy) = st.server.tidy.get()
+            {
+                tidy.add(Some(&tv));
+            }
+        });
 
         server_acl_init();
 
         server_add_accept(0);
-        proc_loop(SERVER_PROC, Some(server_loop));
+        proc_loop(server, Some(server_loop));
 
         job_kill_all();
         prompt_save_history();
@@ -406,7 +429,7 @@ pub unsafe fn server_loop() -> i32 {
         #[cfg(debug_assertions)]
         graph_check();
 
-        if options_get_number_(GLOBAL_OPTIONS, "exit-empty") == 0 && SERVER_EXIT == 0 {
+        if options_get_number_(GLOBAL_OPTIONS, "exit-empty") == 0 && !server_exit() {
             return 0;
         }
 
@@ -461,7 +484,6 @@ unsafe fn server_send_exit() {
 }
 
 pub unsafe fn server_update_socket() {
-    static mut LAST: c_int = -1;
     unsafe {
         let mut sb: stat = zeroed(); // TODO remove unecessary init
 
@@ -473,8 +495,8 @@ pub unsafe fn server_update_socket() {
             }
         }
 
-        if n != LAST {
-            LAST = n;
+        if n != with_state(|st| st.server.last_attached.get()) {
+            with_state(|st| st.server.last_attached.set(n));
 
             if stat(SOCKET_PATH.cast(), &raw mut sb) != 0 {
                 return;
@@ -521,7 +543,7 @@ extern "C-unwind" fn server_accept(fd: i32, events: i16, _data: *mut c_void) {
             }
         }
 
-        if SERVER_EXIT != 0 {
+        if server_exit() {
             close(newfd);
             return;
         }
@@ -534,35 +556,36 @@ extern "C-unwind" fn server_accept(fd: i32, events: i16, _data: *mut c_void) {
     }
 }
 
-pub unsafe fn server_add_accept(timeout: c_int) {
-    unsafe {
-        let tv = timeval {
-            tv_sec: timeout as i64,
-            tv_usec: 0,
-        };
+pub fn server_add_accept(timeout: c_int) {
+    let tv = timeval {
+        tv_sec: timeout as i64,
+        tv_usec: 0,
+    };
 
-        if SERVER_FD == -1 {
-            return;
-        }
-
-        // C deletes the event if it was set, then sets it again. The drop of the old event
-        // deletes it (also when this runs in the callback of that event: libevent does not use
-        // an event again after its callback).
-        drop(ACCEPT_EVENT.take());
-
-        // SAFETY: SERVER_FD is the open socket of the server, and the event does not own it.
-        let fd = std::os::fd::BorrowedFd::borrow_raw(SERVER_FD);
-        let ev = if timeout == 0 {
-            let ev = Event::new_fd(fd, EV_READ, server_accept, null_mut());
-            ev.add(None);
-            ev
-        } else {
-            let ev = Event::new_fd(fd, EV_TIMEOUT, server_accept, null_mut());
-            ev.add(Some(&tv));
-            ev
-        };
-        ACCEPT_EVENT.set(Some(ev));
+    if with_state(|st| st.server.socket.borrow().is_none()) {
+        return;
     }
+
+    // C deletes the event if it was set, then sets it again. The drop of the old event
+    // deletes it (also when this runs in the callback of that event: libevent does not use
+    // an event again after its callback).
+    let old = with_state(|st| st.server.accept.take());
+    drop(old);
+
+    // The event does not own the socket: the runtime keeps it open while the event is added.
+    let flags = if timeout == 0 { EV_READ } else { EV_TIMEOUT };
+    let ev = with_state(|st| {
+        st.server
+            .socket
+            .borrow()
+            .as_ref()
+            .map(|fd| Event::new_fd(fd.as_fd(), flags, server_accept, null_mut()))
+    });
+    let Some(ev) = ev else {
+        return;
+    };
+    ev.add(if timeout == 0 { None } else { Some(&tv) });
+    with_state(|st| st.server.accept.replace(Some(ev)));
 }
 
 /// Signal handler.
@@ -573,25 +596,28 @@ unsafe fn server_signal(sig: i32) {
             libc::SIGINT | libc::SIGTERM => {
                 // First: the sessions that server_send_exit closes must not be saved as closed.
                 persist_stop();
-                SERVER_EXIT = 1;
+                with_state(|st| st.server.exit.set(true));
                 server_send_exit();
             }
             libc::SIGCHLD => server_child_signal(),
             libc::SIGUSR1 => {
-                ACCEPT_EVENT.with_borrow(|ev| {
-                    if let Some(ev) = ev {
-                        ev.del();
-                    }
-                });
-                let fd = server_create_socket(SERVER_CLIENT_FLAGS, null_mut());
+                // Delete the accept event: take it out, so that no borrow lasts across the call.
+                let ev = with_state(|st| st.server.accept.take());
+                if let Some(ev) = &ev {
+                    ev.del();
+                }
+                with_state(|st| st.server.accept.replace(ev));
+                let flags = with_state(|st| st.server.client_flags.get());
+                let fd = server_create_socket(flags, null_mut());
                 if fd != -1 {
-                    close(SERVER_FD);
-                    SERVER_FD = fd;
+                    // SAFETY: server_create_socket gave a new open descriptor that nothing else
+                    // owns. The old socket closes here, as C closes it.
+                    server_set_socket(fd);
                     server_update_socket();
                 }
                 server_add_accept(0);
             }
-            libc::SIGUSR2 => proc_toggle_log(SERVER_PROC),
+            libc::SIGUSR2 => proc_toggle_log(server_proc()),
             _ => {
                 // nop
             }

@@ -87,7 +87,7 @@ unsafe fn cmd_pipe_pane_child(
     // SAFETY: the caller says this is the child. All the calls are on the descriptors that the
     // child owns, and the child ends with `execl` or `_exit`.
     unsafe {
-        proc_clear_signals(SERVER_PROC, 1);
+        proc_clear_signals(server_proc(), 1);
         sigprocmask(SIG_SETMASK, oldset, null_mut());
         close(pipe_fd[0]);
 

@@ -155,7 +155,7 @@ unsafe fn job_child(args: &JobChild, env: &mut Environ, oldset: &sigset_t) -> ! 
     // SAFETY: as the caller says; the server process is single-threaded, and the calls take only
     // valid file descriptors, strings and pointers of this function.
     unsafe {
-        proc_clear_signals(SERVER_PROC, 1);
+        proc_clear_signals(server_proc(), 1);
         sigprocmask(SIG_SETMASK, oldset, null_mut());
 
         if let Some(cwd) = args.cwd {
