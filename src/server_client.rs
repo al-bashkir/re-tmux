@@ -2253,85 +2253,116 @@ pub unsafe fn server_client_handle_key_after(
 }
 
 /// Client functions that need to happen every loop.
-pub unsafe fn server_client_loop() {
-    unsafe {
-        // Check for window resize. This is done before redrawing.
-        for w in all_windows().map(NonNull::as_ptr) {
-            server_client_check_window_resize(w);
-        }
+pub fn server_client_loop() {
+    // Check for window resize. This is done before redrawing.
+    for w in all_window_ids() {
+        server_client_check_window_resize(w);
+    }
 
-        // Notify modes that pane styles may have changed.
-        for w in all_windows().map(NonNull::as_ptr) {
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
-                    window_pane_mode_style_changed(wp);
+    // Notify modes that pane styles may have changed.
+    for w in all_window_ids() {
+        for wp in window_pane_ids_with_flags(w, window_pane_flags::PANE_STYLECHANGED) {
+            // SAFETY: the pane is a pane of the table that was found just now, and no scope is
+            // open.
+            unsafe { window_pane_mode_style_changed(pane_ptr_any(wp)) };
+        }
+    }
+
+    // Check clients.
+    for c in all_client_ids() {
+        let ptr = client_ptr_any(c);
+        if ptr.is_null() {
+            continue;
+        }
+        // SAFETY: the pointer is the one of the client in the table.
+        unsafe { server_client_check_exit(ptr, 0) };
+        if client_fields::client_window(c).is_some() {
+            server_client_check_modes(c);
+            server_client_check_redraw(c);
+            // SAFETY: as above; the client has a session with a current window.
+            unsafe { server_client_reset_state(ptr) };
+        }
+    }
+
+    // Any windows will have been redrawn as part of clients, so clear their flags now.
+    for w in all_window_ids() {
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            let Some((fd, queued)) =
+                with_state(|st| st.panes.with(wp, |p| (p.fd, !p.resize_queue.is_empty())))
+            else {
+                continue;
+            };
+            if fd != -1 {
+                // The queue is empty almost always: skip the lookup of the pane then.
+                if queued {
+                    server_client_check_pane_resize(wp);
                 }
+                server_client_check_pane_buffer(wp);
             }
+            with_state(|st| {
+                st.panes.with_mut(wp, |p| {
+                    p.flags &= !(window_pane_flags::PANE_REDRAW
+                        | window_pane_flags::PANE_REDRAWSCROLLBAR
+                        | window_pane_flags::PANE_ACTIVITY);
+                })
+            });
         }
+        check_window_name(w);
+    }
 
-        // Check clients.
-        for c in all_clients().map(NonNull::as_ptr) {
-            server_client_check_exit(c, 0);
-            if !(*c).session.is_null() && !(*(*c).session).curw.is_null() {
-                server_client_check_modes(c);
-                server_client_check_redraw(c);
-                server_client_reset_state(c);
-            }
-        }
-
-        // Any windows will have been redrawn as part of clients, so clear their flags now.
-        for w in all_windows().map(NonNull::as_ptr) {
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                if (*wp).fd != -1 {
-                    // The queue is empty almost always: skip the lookup of the pane then.
-                    if !(*wp).resize_queue.is_empty() {
-                        server_client_check_pane_resize(PaneId((*wp).id));
-                    }
-                    server_client_check_pane_buffer(wp);
-                }
-                (*wp).flags &= !(window_pane_flags::PANE_REDRAW
-                    | window_pane_flags::PANE_REDRAWSCROLLBAR
-                    | window_pane_flags::PANE_ACTIVITY);
-            }
-            check_window_name(window_id_of(w));
-        }
-
-        // Send theme updates.
-        for w in all_windows().map(NonNull::as_ptr) {
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                window_pane_send_theme_update(wp);
-            }
+    // Send theme updates.
+    for w in all_window_ids() {
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            window_pane_send_theme_update_id(wp);
         }
     }
 }
 
+/// The panes of a window (in list order) that have one of the flags. It makes no vector for a
+/// window that has none, so the loop that asks for every window does not allocate.
+fn window_pane_ids_with_flags(w: WindowId, flags: window_pane_flags) -> Vec<PaneId> {
+    with_state(|st| {
+        st.windows.with(w, |win| {
+            win.panes
+                .iter()
+                .filter(|i| st.panes.with(i.id, |p| p.flags.intersects(flags)) == Some(true))
+                .map(|i| i.id)
+                .collect()
+        })
+    })
+    .unwrap_or_default()
+}
+
 /// Check if window needs to be resized.
-pub unsafe fn server_client_check_window_resize(w: *mut window) {
-    unsafe {
-        if !(*w).flags.intersects(window_flag::RESIZE) {
-            return;
-        }
-
-        if !window_winlinks(w)
-            .map(NonNull::as_ptr)
-            .any(|wl| (*(*wl).session).attached != 0 && (*(*wl).session).curw == wl)
-        {
-            return;
-        }
-
-        log_debug!(
-            "{}: resizing window @{}",
-            "server_client_check_window_resize",
-            (*w).id
-        );
-        resize_window(
-            window_id_of(w),
-            (*w).new_sx,
-            (*w).new_sy,
-            (*w).new_xpixel as i32,
-            (*w).new_ypixel as i32,
-        );
+pub fn server_client_check_window_resize(w: WindowId) {
+    let Some((flags, sx, sy, xpixel, ypixel)) = with_state(|st| {
+        st.windows.with(w, |w| {
+            (w.flags, w.new_sx, w.new_sy, w.new_xpixel, w.new_ypixel)
+        })
+    }) else {
+        return;
+    };
+    if !flags.intersects(window_flag::RESIZE) {
+        return;
     }
+
+    // Is the window the current window of an attached session?
+    let shown = window_winlink_ids(w).any(|wl| {
+        winlink_session(wl).is_some_and(|s| {
+            session_curw(s) == Some(wl)
+                && with_state(|st| st.sessions.with_any(s, |s| s.attached != 0)) == Some(true)
+        })
+    });
+    if !shown {
+        return;
+    }
+
+    log_debug!(
+        "{}: resizing window @{}",
+        "server_client_check_window_resize",
+        w.0
+    );
+    resize_window(w, sx, sy, xpixel as i32, ypixel as i32);
 }
 
 /// Resize timer event (`arg` has the ID of the pane in the bits, see `id_bits`). A pane that is
@@ -2435,7 +2466,20 @@ pub fn server_client_check_pane_resize(id: PaneId) {
 }
 
 /// Check pane buffer size.
-pub unsafe fn server_client_check_pane_buffer(wp: *mut window_pane) {
+fn server_client_check_pane_buffer(id: PaneId) {
+    let wp = pane_ptr(id);
+    if wp.is_null() {
+        return;
+    }
+    // SAFETY: the pointer is the one of a live pane in the table, and no scope is open.
+    unsafe { server_client_trim_pane_buffer(wp) }
+}
+
+/// Drain what every client has used from the buffer of a pane and stop or go on reading it.
+///
+/// # Safety
+/// `wp` is a live pane.
+unsafe fn server_client_trim_pane_buffer(wp: *mut window_pane) {
     unsafe {
         let evb = EVBUFFER_INPUT((*wp).event);
         let mut minimum: usize;
@@ -2916,43 +2960,61 @@ pub unsafe extern "C-unwind" fn server_client_redraw_timer(_fd: i32, _events: i1
 
 // Check if modes need to be updated. Only modes in the current window are
 // updated and it is done when the status line is redrawn.
-pub unsafe fn server_client_check_modes(c: *mut client) {
-    unsafe {
-        let w = (*(*(*c).session).curw).window;
-
-        if (*c)
-            .flags
-            .intersects(client_flag::CONTROL | client_flag::SUSPENDED)
-        {
-            return;
-        }
-        if !(*c).flags.intersects(client_flag::REDRAWSTATUS) {
-            return;
-        }
-        for wp in window_panes(w).map(NonNull::as_ptr) {
-            window_pane_mode_update(wp);
+fn server_client_check_modes(c: ClientId) {
+    let Some(flags) = client_fields::with_client(c, |c| c.flags) else {
+        return;
+    };
+    if flags.intersects(client_flag::CONTROL | client_flag::SUSPENDED) {
+        return;
+    }
+    if !flags.intersects(client_flag::REDRAWSTATUS) {
+        return;
+    }
+    let Some(w) = client_fields::client_window(c) else {
+        return;
+    };
+    for wp in window_pane_ids_of(w, PaneList::Panes) {
+        let ptr = pane_ptr(wp);
+        if !ptr.is_null() {
+            // SAFETY: the pointer is the one of a live pane in the table, and no scope is open.
+            unsafe { window_pane_mode_update(ptr) };
         }
     }
 }
 
 /// Check if any panes need to be redrawn.
-unsafe fn server_client_any_pane_redraw(c: *mut client) -> bool {
-    unsafe {
-        let w = (*(*(*c).session).curw).window;
-
-        if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
-            return true;
-        }
-        window_panes(w).map(NonNull::as_ptr).any(|wp| {
-            (*wp).flags.intersects(
-                window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
-            )
-        })
+fn server_client_any_pane_redraw(c: ClientId) -> bool {
+    if client_fields::with_client(c, |c| c.flags.intersects(client_flag::REDRAWWINDOW))
+        == Some(true)
+    {
+        return true;
     }
+    let Some(w) = client_fields::client_window(c) else {
+        return false;
+    };
+    !window_pane_ids_with_flags(
+        w,
+        window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
+    )
+    .is_empty()
 }
 
 /// Check for client redraws.
-pub unsafe fn server_client_check_redraw(c: *mut client) {
+fn server_client_check_redraw(id: ClientId) {
+    let c = client_ptr_any(id);
+    if c.is_null() || client_fields::client_window(id).is_none() {
+        return;
+    }
+    // SAFETY: the client is in the table with a session and a current window (just checked), and
+    // the redraw does not free a client.
+    unsafe { server_client_redraw_client(c, id) }
+}
+
+/// Check for client redraws.
+///
+/// # Safety
+/// `c` is the client with the ID `id`, which has a session and a current window.
+unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
     static mut EV: event = unsafe { zeroed() };
     unsafe {
         let s = (*c).session;
@@ -3007,7 +3069,7 @@ pub unsafe fn server_client_check_redraw(c: *mut client) {
         let needed = (*c)
             .flags
             .intersects(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS)
-            || server_client_any_pane_redraw(c);
+            || server_client_any_pane_redraw(id);
         if !needed {
             (*c).flags &= !client_flag::STATUSFORCE;
             return;

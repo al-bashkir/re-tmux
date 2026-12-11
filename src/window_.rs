@@ -485,18 +485,6 @@ pub fn session_lastw_ids(s: SessionId) -> impl Iterator<Item = WinlinkId> {
     IdWalk::new(WinlinkList(WinlinkListOwner::Session(s)))
 }
 
-/// The winlinks that show a window, in the order of the links (adapter for the old loops over
-/// `w.winlinks`). The walk has the next winlink before the body of a loop runs (see `IdWalk`).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-pub unsafe fn window_winlinks(w: *const window) -> impl Iterator<Item = NonNull<winlink>> {
-    // SAFETY: the caller gives a valid window. The walk asks the table for the winlinks, so it
-    // does not keep the pointer.
-    window_winlink_ids(WindowId(unsafe { (*w).id }))
-        .filter_map(|id| with_state(|st| st.winlinks.find(id)))
-}
-
 /// The winlink on the top of the stack of the last windows of a session, or null if the stack is
 /// empty (adapter for the old code that reads `s.lastw`).
 ///
@@ -5546,19 +5534,6 @@ pub fn window_pane_send_theme_update_id(id: PaneId) {
             log_debug!("window_pane_send_theme_update: %{} unknown theme", id.0);
         }
     }
-}
-
-/// Tell the pane about a change of theme (adapter for the old callers that have a pointer). A
-/// null pane gets nothing.
-///
-/// # Safety
-/// `wp` is null, or a live or closed pane.
-pub unsafe fn window_pane_send_theme_update(wp: *mut window_pane) {
-    if wp.is_null() {
-        return;
-    }
-    // SAFETY: the caller gives a valid pane, and `wp` is not null here.
-    window_pane_send_theme_update_id(unsafe { pane_id_of(wp) });
 }
 
 /// Get the range at a position of the pane border status line, if there is one there.
