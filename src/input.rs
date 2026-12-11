@@ -136,6 +136,16 @@ enum input_end_type {
     INPUT_END_BEL,
 }
 
+/// What owns a parser. The timers of the parser carry the ID, and look the owner up when they
+/// fire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputOwner {
+    Pane(PaneId),
+    Popup(PopupId),
+    /// The view mode of a pane (an entry of the modes).
+    Copy(ModeId),
+}
+
 /// Input parser context.
 #[repr(C)]
 pub struct input_ctx {
@@ -179,11 +189,13 @@ pub struct input_ctx {
 
     state: &'static input_state,
 
-    ground_timer: event,
+    /// What owns the parser: the timers carry its ID.
+    owner: InputOwner,
+    ground_timer: Timer,
 
     requests: tailq_head<input_request>,
     request_count: u32,
-    request_timer: event,
+    request_timer: Timer,
 
     /// All input received since we were last in the ground state. Sent to control clients on connection.
     since_ground: Vec<u8>,
@@ -954,19 +966,55 @@ unsafe fn input_stop_utf8(ictx: *mut input_ctx) {
 /// Timer
 ///
 /// if this expires then have been waiting for a terminator for too long, so reset to ground.
-unsafe extern "C-unwind" fn input_ground_timer_callback(
-    _fd: i32,
-    _events: i16,
-    ictx: NonNull<input_ctx>,
-) {
+fn input_ground_timer_callback(ictx: Option<*mut input_ctx>) {
+    // The owner is gone if the parser is: the timer goes with the parser, so this is only a check.
+    let Some(ictx) = ictx else {
+        return;
+    };
+    // SAFETY: the owner holds the parser and keeps it where it is. The loop calls a timer with no
+    // scope of a table open.
     unsafe {
         log_debug!(
             "{}: {} expired",
             "input_ground_timer_callback",
-            _s((*ictx.as_ptr()).state.name.as_ptr())
+            _s((*ictx).state.name.as_ptr())
         );
-        input_reset(ictx.as_ptr(), 0);
+        input_reset(ictx, 0);
     }
+}
+
+/// The parser of a pane, a popup or a view mode. The timer of each kind of owner has its own small
+/// callback, which gets the ID of the owner.
+extern "C-unwind" fn input_ground_timer_pane(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    input_ground_timer_callback(input_of_pane(id_from_bits(arg)));
+}
+
+extern "C-unwind" fn input_ground_timer_popup(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    input_ground_timer_callback(input_of_popup(id_from_bits(arg)));
+}
+
+extern "C-unwind" fn input_ground_timer_copy(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    input_ground_timer_callback(window_copy_input_ptr(id_from_bits(arg)));
+}
+
+/// The parser of a pane, if the pane has one (the pane holds it at the same address).
+fn input_of_pane(id: PaneId) -> Option<*mut input_ctx> {
+    with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            p.ictx.as_deref_mut().map(|ictx| ictx as *mut input_ctx)
+        })
+    })
+    .flatten()
+}
+
+/// The parser of a popup, if it has one (the popup holds it at the same address).
+fn input_of_popup(id: PopupId) -> Option<*mut input_ctx> {
+    with_state(|st| {
+        st.popups.with_mut(id, |pd| {
+            pd.ictx.as_deref_mut().map(|ictx| ictx as *mut input_ctx)
+        })
+    })
+    .flatten()
 }
 
 /// Start the timer.
@@ -977,8 +1025,8 @@ unsafe fn input_start_ground_timer(ictx: *mut input_ctx) {
             tv_usec: 0,
         };
 
-        event_del(&raw mut (*ictx).ground_timer);
-        event_add(&raw mut (*ictx).ground_timer, &raw const tv);
+        (*ictx).ground_timer.del();
+        (*ictx).ground_timer.add(Some(&tv));
     }
 }
 
@@ -1031,11 +1079,12 @@ pub unsafe fn input_init(
     bev: *mut bufferevent,
     palette: *mut colour_palette,
     c: *mut client,
+    owner: InputOwner,
 ) -> Box<input_ctx> {
     unsafe {
-        // The fields that C types make (the screen write context, the cells, the UTF-8 data and the
-        // events) are plain data, for which all zero bytes are the state of C `xcalloc`.
-        let ictx = Box::into_raw(Box::new(input_ctx {
+        // The fields that C types make (the screen write context, the cells and the UTF-8 data)
+        // are plain data, for which all zero bytes are the state of C `xcalloc`.
+        let mut ictx = Box::new(input_ctx {
             wp,
             event: bev,
             ctx: zeroed(),
@@ -1065,28 +1114,30 @@ pub unsafe fn input_init(
             last: zeroed(),
             flags: input_flags::empty(),
             state: &INPUT_STATE_GROUND,
-            ground_timer: zeroed(),
+            owner,
+            ground_timer: Timer::new(),
             requests: zeroed(),
             request_count: 0,
-            request_timer: zeroed(),
+            request_timer: Timer::new(),
             since_ground: Vec::new(),
-        }));
+        });
 
-        evtimer_set(
-            &raw mut (*ictx).ground_timer,
-            input_ground_timer_callback,
-            NonNull::new(ictx).unwrap(),
-        );
+        // Only a pane asks the terminal of a client for something (a request), so only a pane has
+        // a request timer.
+        match owner {
+            InputOwner::Pane(id) => {
+                ictx.ground_timer.set(input_ground_timer_pane, id_bits(id));
+                ictx.request_timer
+                    .set(input_request_timer_pane, id_bits(id));
+            }
+            InputOwner::Popup(id) => ictx.ground_timer.set(input_ground_timer_popup, id_bits(id)),
+            InputOwner::Copy(id) => ictx.ground_timer.set(input_ground_timer_copy, id_bits(id)),
+        }
 
-        tailq_init(&raw mut (*ictx).requests);
-        evtimer_set(
-            &raw mut (*ictx).request_timer,
-            input_request_timer_callback,
-            NonNull::new(ictx).unwrap(),
-        );
+        tailq_init(&raw mut ictx.requests);
 
-        input_reset(ictx, 0);
-        Box::from_raw(ictx)
+        input_reset(&raw mut *ictx, 0);
+        ictx
     }
 }
 
@@ -1105,8 +1156,7 @@ impl Drop for input_ctx {
             {
                 input_free_request(ir);
             }
-            event_del(&raw mut (*ictx).request_timer);
-            event_del(&raw mut (*ictx).ground_timer);
+            // The timers delete their events when they are dropped with the parser.
 
             screen_write_stop_sync((*ictx).wp);
         }
@@ -1141,13 +1191,7 @@ pub unsafe fn input_reset(ictx: *mut input_ctx, clear: i32) {
 
 /// Reset the parser of a pane (no parser, nothing to reset).
 pub fn input_reset_pane(id: PaneId, clear: i32) {
-    let ictx = with_state(|st| {
-        st.panes.with_mut(id, |p| {
-            p.ictx.as_deref_mut().map(|ictx| ictx as *mut input_ctx)
-        })
-    })
-    .flatten();
-    if let Some(ictx) = ictx {
+    if let Some(ictx) = input_of_pane(id) {
         // SAFETY: the pane owns the parser and keeps it at the same address while the pane is in
         // the table. Nothing frees the pane or its parser during the reset.
         unsafe { input_reset(ictx, clear) };
@@ -1407,7 +1451,7 @@ unsafe fn input_reply_(ictx: *mut input_ctx, add: bool, args: std::fmt::Argument
 /// Clear saved state.
 unsafe fn input_clear(ictx: *mut input_ctx) {
     unsafe {
-        event_del(&raw mut (*ictx).ground_timer);
+        (*ictx).ground_timer.del();
 
         (*ictx).interm_buf[0] = b'\0';
         (*ictx).interm_len = 0;
@@ -1427,7 +1471,7 @@ unsafe fn input_clear(ictx: *mut input_ctx) {
 /// Reset for ground state.
 unsafe fn input_ground(ictx: *mut input_ctx) {
     unsafe {
-        event_del(&raw mut (*ictx).ground_timer);
+        (*ictx).ground_timer.del();
         (*ictx).since_ground.clear();
         (*ictx).since_ground.shrink_to(INPUT_BUF_START);
 
@@ -3703,14 +3747,18 @@ pub fn input_set_buffer_size(buffer_size: usize) {
     INPUT_BUFFER_SIZE.store(buffer_size, Ordering::Relaxed);
 }
 
+/// The request timer of a pane fired: remove the requests that are too old.
+extern "C-unwind" fn input_request_timer_pane(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    if let Some(ictx) = input_of_pane(id_from_bits(arg)) {
+        // SAFETY: the pane holds the parser and keeps it where it is. The loop calls a timer with
+        // no scope of a table open.
+        unsafe { input_request_timer_callback(ictx) };
+    }
+}
+
 /// Request timer. Remove any requests that are too old.
-unsafe extern "C-unwind" fn input_request_timer_callback(
-    _fd: i32,
-    _events: i16,
-    ictx: NonNull<input_ctx>,
-) {
+unsafe fn input_request_timer_callback(ictx: *mut input_ctx) {
     unsafe {
-        let ictx = ictx.as_ptr();
         let t = get_timer();
 
         for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
@@ -3739,8 +3787,8 @@ unsafe fn input_start_request_timer(ictx: *mut input_ctx) {
             tv_usec: 100000,
         };
 
-        event_del(&raw mut (*ictx).request_timer);
-        event_add(&raw mut (*ictx).request_timer, &raw const tv);
+        (*ictx).request_timer.del();
+        (*ictx).request_timer.add(Some(&tv));
     }
 }
 
@@ -4061,10 +4109,19 @@ mod tests {
         }
     }
 
-    /// A parser with no pane, client or screen: only the parameter and string code runs on it.
+    /// A parser with no pane, client or screen: only the parameter and string code runs on it. Its
+    /// owner is a mode that is not in the table, so a timer of it would find nothing.
     fn parser() -> Box<input_ctx> {
         // SAFETY: all the pointers are null: nothing reads a pane, a client or an event.
-        unsafe { input_init(null_mut(), null_mut(), null_mut(), null_mut()) }
+        unsafe {
+            input_init(
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                InputOwner::Copy(ModeId(0)),
+            )
+        }
     }
 
     #[derive(Debug, PartialEq)]

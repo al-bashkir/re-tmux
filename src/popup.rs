@@ -883,6 +883,7 @@ pub fn popup_display(
             job_event_ptr(job),
             &raw mut pd.palette,
             client_ptr_any(cid),
+            InputOwner::Popup(id),
         )
     });
 
