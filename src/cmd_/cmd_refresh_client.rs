@@ -198,19 +198,15 @@ fn cmd_refresh_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             };
 
             if args.has(b'c') {
-                with_state(|st| {
-                    st.clients
-                        .with_mut(tc, |c| c.pan_window = std::ptr::null_mut())
-                });
+                with_state(|st| st.clients.with_mut(tc, |c| c.pan_window = None));
             } else {
                 let Some((w, wsx, wsy)) = cmd_refresh_client_window(tc) else {
                     return cmd_retval::CMD_RETURN_NORMAL;
                 };
-                let w = window_ptr_any(w);
                 with_state(|st| {
                     st.clients.with_mut(tc, |c| {
-                        if c.pan_window != w.cast() {
-                            c.pan_window = w.cast();
+                        if c.pan_window != Some(w) {
+                            c.pan_window = Some(w);
                             c.pan_ox = c.tty.oox;
                             c.pan_oy = c.tty.ooy;
                         }

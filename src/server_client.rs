@@ -226,6 +226,41 @@ fn client_new(id: u64) -> Box<client> {
     c
 }
 
+/// Queue a message for the peer of a client, with no fd: 0, or -1 when it is not queued. A client
+/// with no peer (it is lost) gets nothing: C passes a null peer to `proc_send` and crashes.
+pub(crate) fn client_peer_send(c: &client, type_: msgtype, data: &[u8]) -> i32 {
+    let Some(peer) = c.peer else {
+        return -1;
+    };
+    proc_send_id(peer, type_, None, data).map_or(-1, |()| 0)
+}
+
+/// The peer of a client as a pointer, null if it has none or it is gone (adapter for the peer
+/// calls that take a pointer).
+pub(crate) fn client_peer_ptr(c: &client) -> *mut tmuxpeer {
+    c.peer.map_or(null_mut(), peer_ptr)
+}
+
+/// Make the peer of a client bad (`proc_kill_peer`). A client with no peer has nothing to kill.
+pub(crate) fn client_kill_peer(c: &client) {
+    let peer = client_peer_ptr(c);
+    if !peer.is_null() {
+        // SAFETY: `peer` is a peer of the table.
+        unsafe { proc_kill_peer(peer) };
+    }
+}
+
+/// The user of the peer of a client, or `uid_t::MAX` (the unknown user, as for a peer that is
+/// gone) if it has none. C passes a null peer to `proc_get_peer_uid` and crashes.
+pub(crate) fn client_peer_uid_or_unknown(c: &client) -> uid_t {
+    let peer = client_peer_ptr(c);
+    if peer.is_null() {
+        return uid_t::MAX;
+    }
+    // SAFETY: `peer` is a peer of the table.
+    unsafe { proc_get_peer_uid(peer) }
+}
+
 /// Create a new client.
 pub unsafe fn server_client_create(fd: i32) -> *mut client {
     static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(0);
@@ -235,7 +270,7 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
 
         let mut cn = client_new(NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed));
         let id = cn.id;
-        cn.peer = proc_add_peer(fd, PeerDispatch::ServerClient(ClientId(id)));
+        cn.peer = Some((*proc_add_peer(fd, PeerDispatch::ServerClient(ClientId(id)))).id);
         let c: *mut client = with_state(|s| s.clients.insert(ClientId(id), cn, 0)).as_ptr();
 
         status_init(c);
@@ -497,8 +532,11 @@ pub unsafe fn server_client_lost(c: *mut client) {
         format_lost_client(client_id_of(c));
         environ_free((*c).environ);
 
-        proc_remove_peer((*c).peer);
-        (*c).peer = null_mut();
+        let peer = client_peer_ptr(&*c);
+        if !peer.is_null() {
+            proc_remove_peer(peer);
+        }
+        (*c).peer = None;
 
         if (*c).out_fd != -1 {
             libc::close((*c).out_fd);
@@ -597,7 +635,7 @@ pub unsafe fn server_client_suspend(c: *mut client) {
 
         tty_stop_tty(&raw mut (*c).tty);
         (*c).flags |= client_flag::SUSPENDED;
-        proc_send((*c).peer, msgtype::MSG_SUSPEND, -1, null_mut(), 0);
+        client_peer_send(&*c, msgtype::MSG_SUSPEND, &[]);
     }
 }
 
@@ -641,12 +679,10 @@ pub unsafe fn server_client_exec(c: *mut client, cmd: *const u8) {
         libc::memcpy(msg.cast(), cmd.cast(), cmdsize);
         libc::memcpy(msg.add(cmdsize).cast(), shell.cast(), shellsize);
 
-        proc_send(
-            (*c).peer,
+        client_peer_send(
+            &*c,
             msgtype::MSG_EXEC,
-            -1,
-            msg.cast(),
-            cmdsize + shellsize,
+            std::slice::from_raw_parts(msg, cmdsize + shellsize),
         );
         free_(msg);
     }
@@ -2679,28 +2715,16 @@ pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
                     data.extend_from_slice(message);
                     data.push(b'\0');
                 }
-                proc_send(
-                    (*c).peer,
-                    msgtype::MSG_EXIT,
-                    -1,
-                    data.as_ptr().cast(),
-                    data.len(),
-                );
+                client_peer_send(&*c, msgtype::MSG_EXIT, &data);
             }
             exit_type::CLIENT_EXIT_SHUTDOWN => {
-                proc_send((*c).peer, msgtype::MSG_SHUTDOWN, -1, null(), 0);
+                client_peer_send(&*c, msgtype::MSG_SHUTDOWN, &[]);
             }
             exit_type::CLIENT_EXIT_DETACH => {
                 // C reads a null name here and stops; the name is set with the exit type.
                 let mut name = (*c).exit_session.as_deref().unwrap_or_default().to_vec();
                 name.push(b'\0');
-                proc_send(
-                    (*c).peer,
-                    (*c).exit_msgtype,
-                    -1,
-                    name.as_ptr().cast(),
-                    name.len(),
-                );
+                client_peer_send(&*c, (*c).exit_msgtype, &name);
             }
         }
     }
@@ -3037,7 +3061,7 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
                     server_client_set_session(c, null_mut());
                     recalculate_sizes();
                     tty_close(&raw mut (*c).tty);
-                    proc_send((*c).peer, msgtype::MSG_EXITED, -1, null_mut(), 0);
+                    client_peer_send(&*c, msgtype::MSG_EXITED, &[]);
                 }
                 msgtype::MSG_WAKEUP | msgtype::MSG_UNLOCK => {
                     if datalen != 0 {
@@ -3098,7 +3122,7 @@ pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
         }
 
         log_debug!("client {:p} invalid message type {}", c, (*imsg).hdr.type_);
-        proc_kill_peer((*c).peer);
+        client_kill_peer(&*c);
     }
 }
 
@@ -3417,15 +3441,13 @@ pub unsafe fn server_client_dispatch_shell(c: *mut client) -> i32 {
         if !checkshell_(shell) {
             shell = _PATH_BSHELL;
         }
-        proc_send(
-            (*c).peer,
+        client_peer_send(
+            &*c,
             msgtype::MSG_SHELL,
-            -1,
-            shell.cast(),
-            strlen(shell) + 1,
+            std::slice::from_raw_parts(shell, strlen(shell) + 1),
         );
 
-        proc_kill_peer((*c).peer);
+        client_kill_peer(&*c);
         0
     }
 }
@@ -3545,13 +3567,7 @@ pub unsafe fn server_client_set_flags(c: *mut client, flags: *const u8) {
             }
         }
         free_(copy);
-        proc_send(
-            (*c).peer,
-            msgtype::MSG_FLAGS,
-            -1,
-            (&raw mut (*c).flags).cast(),
-            size_of::<client_flag>(),
-        );
+        client_peer_send(&*c, msgtype::MSG_FLAGS, &(*c).flags.bits().to_ne_bytes());
     }
 }
 
@@ -3920,6 +3936,19 @@ mod tests {
         c.fd = -1;
         c.out_fd = -1;
         c
+    }
+
+    #[test]
+    fn a_client_with_no_peer_gets_no_message_and_has_no_user() {
+        let c = blank_client();
+        // All zero bytes are none for the peer and the pan window.
+        assert_eq!(c.peer, None);
+        assert_eq!(c.pan_window, None);
+        // C passes the null peer to proc_send and proc_get_peer_uid and crashes.
+        assert_eq!(client_peer_send(&c, msgtype::MSG_READY, &[]), -1);
+        assert!(client_peer_ptr(&c).is_null());
+        assert_eq!(client_peer_uid_or_unknown(&c), uid_t::MAX);
+        client_kill_peer(&c);
     }
 
     /// Dispatch an identify message of `type_` with `data` to `c`: the return value.

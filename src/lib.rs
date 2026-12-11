@@ -2774,7 +2774,9 @@ bitflags::bitflags! {
 #[repr(C)]
 struct client {
     name: *const u8,
-    peer: *mut tmuxpeer,
+    /// The peer of the client in the peers table: none before the client has one and after it is
+    /// lost. All zero bytes are none.
+    peer: Option<PeerId>,
     /// The name of the user of the peer, made by the first format that asks for it. The strings of
     /// a client (this one, `title`, `path`, `cwd`, `term_name`, `ttyname`, `exit_session` and
     /// `exit_message`) are the bytes before the NUL of the C string, and none is the null pointer
@@ -2874,7 +2876,8 @@ struct client {
 
     references: c_int,
 
-    pan_window: *mut c_void,
+    /// The window that `pan_ox` and `pan_oy` are for, or none. All zero bytes are none.
+    pan_window: Option<WindowId>,
     pan_ox: c_uint,
     pan_oy: c_uint,
 

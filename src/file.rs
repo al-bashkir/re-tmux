@@ -163,20 +163,16 @@ fn client_flags_of(c: ClientId) -> client_flag {
     with_state(|st| st.clients.with_any(c, |c| c.flags)).unwrap_or_else(client_flag::empty)
 }
 
-/// The peer of a client, null if the client is lost.
-fn client_peer(c: ClientId) -> *mut tmuxpeer {
-    with_state(|st| st.clients.with_any(c, |c| c.peer)).unwrap_or(null_mut())
+/// The peer of a client, none if the client is lost.
+fn client_peer(c: ClientId) -> Option<PeerId> {
+    with_state(|st| st.clients.with_any(c, |c| c.peer)).flatten()
 }
 
 /// Send a message to the peer of a client. -1 if the client has no peer (it is lost).
 fn file_send(c: ClientId, type_: msgtype, msg: &[u8]) -> i32 {
-    let peer = client_peer(c);
-    if peer.is_null() {
-        return -1;
-    }
-    // SAFETY: `server_client_lost` removes the peer and sets the field to null, so a peer that is
-    // not null is valid. `msg` is valid for its length.
-    unsafe { proc_send(peer, type_, -1, msg.as_ptr().cast(), msg.len()) }
+    client_peer(c).map_or(-1, |peer| {
+        proc_send_id(peer, type_, None, msg).map_or(-1, |()| 0)
+    })
 }
 
 /// The bytes of a message that has these `i32` fields (the messages of the files have no other

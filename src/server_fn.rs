@@ -307,13 +307,7 @@ pub unsafe fn server_lock_client_id(c: ClientId) {
         );
 
         (*c).flags |= client_flag::SUSPENDED;
-        proc_send(
-            (*c).peer,
-            msgtype::MSG_LOCK,
-            -1,
-            cmd.as_ptr().cast(),
-            cmd.len(),
-        );
+        client_peer_send(&*c, msgtype::MSG_LOCK, &cmd);
     }
 }
 
@@ -490,7 +484,7 @@ pub fn server_client_send_ready_id(c: ClientId) {
     // lost is valid.
     unsafe {
         if !(*c).flags.intersects(client_flag::CONTROL) {
-            proc_send((*c).peer, msgtype::MSG_READY, -1, null(), 0);
+            client_peer_send(&*c, msgtype::MSG_READY, &[]);
         }
     }
 }
@@ -504,7 +498,7 @@ pub fn server_client_is_other_user_id(c: ClientId) -> bool {
     }
     // SAFETY: the table gave the pointer of a client just now. The peer of a client that is not
     // lost is valid. `getuid` has no precondition.
-    unsafe { proc_get_peer_uid((*c).peer) != libc::getuid() }
+    unsafe { client_peer_uid_or_unknown(&*c) != libc::getuid() }
 }
 
 /// The working directory for a new session or a new window of a client: the directory of the

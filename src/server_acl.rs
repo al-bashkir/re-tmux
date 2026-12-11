@@ -67,10 +67,11 @@ fn server_acl_check_ids(uid: uid_t, gid: gid_t) -> Option<server_acl_flags> {
 unsafe fn server_acl_check(c: *mut client) -> Option<server_acl_flags> {
     // SAFETY: the caller gives a live client, and its peer is valid when it is not null.
     let (uid, gid) = unsafe {
-        if (*c).peer.is_null() {
+        let peer = client_peer_ptr(&*c);
+        if peer.is_null() {
             return None;
         }
-        (proc_get_peer_uid((*c).peer), proc_get_peer_gid((*c).peer))
+        (proc_get_peer_uid(peer), proc_get_peer_gid(peer))
     };
     server_acl_check_ids(uid, gid)
 }
