@@ -251,6 +251,28 @@ pub(crate) fn client_peer_ptr(c: &client) -> *mut tmuxpeer {
     c.peer.map_or(null_mut(), peer_ptr)
 }
 
+/// The user of a peer (`-1` as an unsigned number when it is not known, or the peer is gone)
+/// (adapter for the callers that hold the peer by pointer: they get it from `client_peer_ptr`).
+///
+/// # Safety
+/// `peer` is a peer of the table.
+#[expect(unsafe_code)]
+pub unsafe fn proc_get_peer_uid(peer: *const tmuxpeer) -> uid_t {
+    // SAFETY: as the caller says.
+    proc_peer_uid(unsafe { (*peer).id }).unwrap_or(-1i32 as uid_t)
+}
+
+/// The group of a peer (`-1` as an unsigned number when it is not known, or the peer is gone)
+/// (adapter, as `proc_get_peer_uid`).
+///
+/// # Safety
+/// `peer` is a peer of the table.
+#[expect(unsafe_code)]
+pub unsafe fn proc_get_peer_gid(peer: *const tmuxpeer) -> gid_t {
+    // SAFETY: as the caller says.
+    proc_peer_gid(unsafe { (*peer).id }).unwrap_or(-1i32 as gid_t)
+}
+
 /// The user of the peer of a client, or `uid_t::MAX` (the unknown user, as for a peer that is
 /// gone) if it has none. C passes a null peer to `proc_get_peer_uid` and crashes.
 pub(crate) fn client_peer_uid_or_unknown(c: &client) -> uid_t {

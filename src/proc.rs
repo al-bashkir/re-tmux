@@ -11,6 +11,10 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The peers of a process (the sockets to the other processes of retmux), their messages, and the
+//! process itself: its signals and its loop.
+#![forbid(unsafe_code)]
+
 use crate::compat::imsg::{Imsg, ImsgBuf, ImsgHdr};
 use crate::event_::Event;
 use crate::format_ptr::socket_path;
@@ -21,7 +25,7 @@ use crate::libc::{
 use crate::sys::{self, Errno, SignalAction, sigaction};
 use crate::*;
 use std::cell::{Cell, RefCell};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, IntoRawFd, OwnedFd};
 
 /// A process of retmux: the client, or the server. `proc_start` makes it and never frees it, so the
 /// functions that take it get a `&'static` reference.
@@ -257,34 +261,6 @@ pub fn proc_send_id(
     Ok(())
 }
 
-/// Queue a message for the peer, with a pointer and a length and an fd number (-1 for none): 0, or
-/// -1 when it is not queued (adapter for the callers that hold the peer by pointer).
-pub unsafe fn proc_send(
-    peer: *mut tmuxpeer,
-    type_: msgtype,
-    fd: i32,
-    buf: *const c_void,
-    len: usize,
-) -> i32 {
-    unsafe {
-        // A bad peer leaves the fd open, as C does.
-        if (*peer).flags & PEER_BAD != 0 {
-            return -1;
-        }
-        let data = if len == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(buf.cast::<u8>(), len)
-        };
-        // SAFETY: the caller gives up an fd that is open (-1 for none) to the queue.
-        let fd = (fd != -1).then(|| OwnedFd::from_raw_fd(fd));
-        match proc_send_id((*peer).id, type_, fd, data) {
-            Ok(()) => 0,
-            Err(_) => -1,
-        }
-    }
-}
-
 /// Start a process of this name: open its log, set its title and log what it runs on. The base of
 /// libevent is made before this.
 pub fn proc_start(name: &CStr) -> &'static tmuxproc {
@@ -487,18 +463,6 @@ pub(crate) fn proc_peer_uid(id: PeerId) -> Option<uid_t> {
 
 /// The group of the peer: `-1` as an unsigned number when the system did not tell it, none when
 /// the peer is gone.
-fn proc_peer_gid(id: PeerId) -> Option<gid_t> {
+pub(crate) fn proc_peer_gid(id: PeerId) -> Option<gid_t> {
     with_state(|st| st.peers.with(id, |peer| peer.gid))
-}
-
-/// (adapter for callers that hold the peer by pointer)
-pub unsafe fn proc_get_peer_uid(peer: *const tmuxpeer) -> uid_t {
-    // SAFETY: the caller gives a peer of the table.
-    proc_peer_uid(unsafe { (*peer).id }).unwrap_or(-1i32 as uid_t)
-}
-
-/// (adapter for callers that hold the peer by pointer)
-pub unsafe fn proc_get_peer_gid(peer: *const tmuxpeer) -> gid_t {
-    // SAFETY: the caller gives a peer of the table.
-    proc_peer_gid(unsafe { (*peer).id }).unwrap_or(-1i32 as gid_t)
 }

@@ -124,6 +124,40 @@ fn client_peer() -> *mut tmuxpeer {
     with_client(|c| c.peer).map_or(null_mut(), peer_ptr)
 }
 
+/// Queue a message for the peer, with a pointer and a length and an fd number (-1 for none): 0, or
+/// -1 when it is not queued (adapter for the functions of `file.rs`, which hold the peer of the
+/// client process by pointer: they get it from `client_peer`).
+///
+/// # Safety
+/// `peer` is a peer of the table, `buf` is valid for `len` bytes, and `fd` is -1 or an open
+/// descriptor that the caller gives up to the queue.
+#[expect(unsafe_code)]
+pub unsafe fn proc_send(
+    peer: *mut tmuxpeer,
+    type_: msgtype,
+    fd: i32,
+    buf: *const c_void,
+    len: usize,
+) -> i32 {
+    // SAFETY: as the caller says.
+    unsafe {
+        // A bad peer leaves the fd open, as C does.
+        if (*peer).flags & PEER_BAD != 0 {
+            return -1;
+        }
+        let data = if len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(buf.cast::<u8>(), len)
+        };
+        let fd = (fd != -1).then(|| OwnedFd::from_raw_fd(fd));
+        match proc_send_id((*peer).id, type_, fd, data) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+}
+
 /// Queue a message for the server. An error is an `Errno`: the peer is bad, or it is gone.
 fn client_send(type_: msgtype, data: &[u8]) -> Result<(), Errno> {
     client_send_with(type_, None, data)
