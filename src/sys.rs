@@ -331,6 +331,38 @@ pub(crate) fn getuid() -> libc::uid_t {
     unsafe { libc::getuid() }
 }
 
+/// Set the file creation mask and give the old one (`umask`).
+pub(crate) fn umask(mask: libc::mode_t) -> libc::mode_t {
+    // SAFETY: umask takes a mode and cannot fail.
+    unsafe { libc::umask(mask) }
+}
+
+/// Give a socket the address `addr` (`bind`, with the size of a whole `sockaddr_un`).
+pub(crate) fn bind(sock: BorrowedFd<'_>, addr: &UnixAddr) -> Result<(), Errno> {
+    // SAFETY: the address is a sockaddr_un that lives for the call, and the length is its size;
+    // the descriptor is open while it is borrowed.
+    let rc = unsafe {
+        libc::bind(
+            sock.as_raw_fd(),
+            (&raw const addr.0).cast(),
+            size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// Make a bound socket take connections (`listen`) with a queue of `backlog` connections.
+pub(crate) fn listen(sock: BorrowedFd<'_>, backlog: libc::c_int) -> Result<(), Errno> {
+    // SAFETY: listen takes two ints and no pointer; the descriptor is open while it is borrowed.
+    if unsafe { libc::listen(sock.as_raw_fd(), backlog) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
 /// Run a command with the shell and wait for it (`system`). The result is the wait status, or -1
 /// if the shell could not be started.
 pub(crate) fn system(command: &std::ffi::CStr) -> libc::c_int {
@@ -942,5 +974,35 @@ mod tests {
         let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap());
         assert_eq!(getuid(), owner);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bind_and_listen_make_a_socket_that_connect_reaches() {
+        let dir = test_dir("bind");
+        let path = dir.join("s");
+        let path_bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+        let addr = UnixAddr::new(path_bytes).unwrap();
+        let server = socket_unix_stream().unwrap();
+        // The file is made by bind, and nobody takes connections before listen.
+        assert_eq!(bind(server.as_fd(), &addr), Ok(()));
+        assert!(path.exists());
+        assert_eq!(
+            connect(socket_unix_stream().unwrap().as_fd(), &addr),
+            Err(Errno(libc::ECONNREFUSED))
+        );
+        assert_eq!(listen(server.as_fd(), 128), Ok(()));
+        let client = socket_unix_stream().unwrap();
+        assert_eq!(connect(client.as_fd(), &addr), Ok(()));
+        // The name is taken: a second bind fails with EADDRINUSE.
+        let other = socket_unix_stream().unwrap();
+        assert_eq!(bind(other.as_fd(), &addr), Err(Errno(libc::EADDRINUSE)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn umask_gives_the_old_mask() {
+        // The mask is one of the process: the test puts it back at once.
+        let old = umask(0o077);
+        assert_eq!(umask(old), 0o077);
     }
 }

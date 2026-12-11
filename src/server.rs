@@ -17,10 +17,9 @@ use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
 
 use crate::compat::ACCESSPERMS;
 use crate::libc::{
-    AF_UNIX, ECHILD, ENAMETOOLONG, S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IXGRP, S_IXOTH,
-    S_IXUSR, SIGCONT, SIGTTIN, SIGTTOU, SOCK_STREAM, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WNOHANG,
-    WSTOPSIG, WUNTRACED, bind, chmod, close, gettimeofday, listen, sockaddr_un, socket, stat,
-    strerror, umask, unlink,
+    ECHILD, S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IXGRP, S_IXOTH, S_IXUSR, SIGCONT,
+    SIGTTIN, SIGTTOU, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WNOHANG, WSTOPSIG, WUNTRACED, chmod,
+    close, gettimeofday, stat, unlink,
 };
 use crate::options_::*;
 use crate::sys::{self, Errno, sigprocmask_block_all, sigprocmask_set};
@@ -36,14 +35,9 @@ fn server_exit() -> bool {
     with_state(|st| st.server.exit.get())
 }
 
-/// Make `fd`, which `server_create_socket` or the systemd code gave, the socket of the server. The
+/// Make `new`, which `server_create_socket` or the systemd code gave, the socket of the server. The
 /// old socket closes here (C closes it after it made the new one).
-///
-/// # Safety
-/// `fd` is an open descriptor that nothing else owns or closes.
-unsafe fn server_set_socket(fd: c_int) {
-    // SAFETY: the caller gives up `fd`.
-    let new = unsafe { OwnedFd::from_raw_fd(fd) };
+fn server_set_socket(new: OwnedFd) {
     let old = with_state(|st| st.server.socket.replace(Some(new)));
     drop(old);
 }
@@ -170,68 +164,47 @@ pub unsafe fn server_check_marked() -> bool {
     marked_state().is_valid()
 }
 
-pub unsafe fn server_create_socket(flags: client_flag, cause: *mut *mut u8) -> c_int {
-    unsafe {
-        'fail: {
-            let mut sa: sockaddr_un = zeroed();
-            sa.sun_family = AF_UNIX as _;
-            let size = strlcpy(
-                sa.sun_path.as_mut_ptr().cast(),
-                SOCKET_PATH,
-                size_of_val(&sa.sun_path),
-            );
-            if size >= size_of_val(&sa.sun_path) {
-                errno!() = ENAMETOOLONG;
-                break 'fail;
-            }
-            unlink(sa.sun_path.as_ptr().cast());
-
-            let fd = socket(AF_UNIX, SOCK_STREAM, 0);
-            if fd == -1 {
-                break 'fail;
-            }
-
-            let mask = if flags.intersects(client_flag::DEFAULTSOCKET) {
-                umask(S_IXUSR | S_IXGRP | S_IRWXO)
-            } else {
-                umask(S_IXUSR | S_IRWXG | S_IRWXO)
-            };
-
-            let saved_errno: c_int;
-            if bind(fd, &raw const sa as _, size_of::<sockaddr_un>() as _) == -1 {
-                saved_errno = errno!();
-                umask(mask);
-                close(fd);
-                errno!() = saved_errno;
-                break 'fail;
-            }
-            umask(mask);
-
-            if listen(fd, 128) == -1 {
-                saved_errno = errno!();
-                close(fd);
-                errno!() = saved_errno;
-                break 'fail;
-            }
-            setblocking(fd, 0);
-
-            return fd;
+/// Make the socket of the server at the socket path: remove what is there, make a socket with the
+/// umask of the kind of the path (a label, with `DEFAULTSOCKET`, or a path), bind it, and listen
+/// with a queue of 128. The result is the open socket, which does not block, or the text for the
+/// client with the error of the call that failed (`ENAMETOOLONG` is not for the user: the client
+/// cannot connect to such a path, and it stops before the server starts).
+pub fn server_create_socket(flags: client_flag) -> Result<OwnedFd, Vec<u8>> {
+    // SAFETY: SOCKET_PATH is set once by `tmux_main`, before the server starts, and it is never
+    // changed or freed after that.
+    let path = unsafe { cstr_bytes(SOCKET_PATH) }.unwrap_or_default();
+    let made = (|| -> Result<OwnedFd, Errno> {
+        let addr = sys::UnixAddr::new(path)?;
+        // C ignores the result: there is often nothing to remove.
+        if let Ok(old) = CString::new(path) {
+            let _ = sys::unlink(&old);
         }
 
-        // fail:
-        if !cause.is_null() {
-            // The path is bytes: they are kept, also when they are not valid UTF-8.
-            let reason = format!(" ({})", strerror(errno!()));
-            let text = [
-                b"error creating ".as_slice(),
-                CStr::from_ptr(SOCKET_PATH.cast()).to_bytes(),
-                reason.as_bytes(),
-            ]
-            .concat();
-            *cause = crate::xmalloc::xstrdup_bytes(&text).as_ptr();
-        }
-        -1
-    }
+        let fd = sys::socket_unix_stream()?;
+
+        let old_mask = sys::umask(if flags.intersects(client_flag::DEFAULTSOCKET) {
+            S_IXUSR | S_IXGRP | S_IRWXO
+        } else {
+            S_IXUSR | S_IRWXG | S_IRWXO
+        });
+        let bound = sys::bind(fd.as_fd(), &addr);
+        sys::umask(old_mask);
+        bound?;
+
+        sys::listen(fd.as_fd(), 128)?;
+        // C ignores the result.
+        let _ = sys::setblocking(fd.as_fd(), false);
+        Ok(fd)
+    })();
+    made.map_err(|error: Errno| {
+        // The path is bytes: they are kept, also when they are not valid UTF-8.
+        [
+            b"error creating ".as_slice(),
+            path,
+            format!(" ({error})").as_bytes(),
+        ]
+        .concat()
+    })
 }
 
 /// Tidy up every hour.
@@ -369,16 +342,22 @@ pub unsafe fn server_start(
         tv_usec: 0,
     }));
 
-    let socket_fd = if cfg!(feature = "systemd") {
+    let socket = if cfg!(feature = "systemd") {
         // TODO we could be truncating important bits
-        crate::compat::systemd::systemd_create_socket(flags.bits() as i32, &raw mut cause)
+        let fd = crate::compat::systemd::systemd_create_socket(flags.bits() as i32, &raw mut cause);
+        // SAFETY: the systemd code gave a new open descriptor that nothing else owns, or -1.
+        (fd != -1).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
     } else {
-        // SAFETY: `cause` is a place for a pointer, which the function sets when it fails.
-        unsafe { server_create_socket(flags, &raw mut cause) }
+        match server_create_socket(flags) {
+            Ok(fd) => Some(fd),
+            Err(text) => {
+                cause = xstrdup_bytes(&text).as_ptr();
+                None
+            }
+        }
     };
-    if socket_fd != -1 {
-        // SAFETY: the socket code gave a new open descriptor that nothing else owns.
-        unsafe { server_set_socket(socket_fd) };
+    if let Some(socket) = socket {
+        server_set_socket(socket);
         // SAFETY: the server has one thread.
         unsafe { server_update_socket() };
     }
@@ -665,12 +644,10 @@ fn server_signal(sig: i32) {
             }
             with_state(|st| st.server.accept.replace(ev));
             let flags = with_state(|st| st.server.client_flags.get());
-            // SAFETY: a null cause asks for no text.
-            let fd = unsafe { server_create_socket(flags, null_mut()) };
-            if fd != -1 {
-                // SAFETY: server_create_socket gave a new open descriptor that nothing else
-                // owns. The old socket closes here, as C closes it.
-                unsafe { server_set_socket(fd) };
+            // The error is not shown: the old socket stays when a new one cannot be made.
+            if let Ok(socket) = server_create_socket(flags) {
+                // The old socket closes here, as C closes it.
+                server_set_socket(socket);
                 // SAFETY: the server has one thread.
                 unsafe { server_update_socket() };
             }
