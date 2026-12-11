@@ -361,17 +361,11 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if args.has(b'R') {
-        let ictx = with_state(|st| {
-            st.panes.with_mut(wp, |p| {
-                colour_palette_clear(Some(&mut p.palette));
-                p.ictx
-            })
+        with_state(|st| {
+            st.panes
+                .with_mut(wp, |p| colour_palette_clear(Some(&mut p.palette)))
         });
-        if let Some(ictx) = ictx {
-            // SAFETY: `ictx` is the input context of the pane, which the pane owns while it is in
-            // the table.
-            unsafe { input_reset(ictx, 1) };
-        }
+        input_reset_pane(wp, 1);
         with_state(|st| {
             st.panes.with_mut(wp, |p| {
                 p.flags |= window_pane_flags::PANE_STYLECHANGED

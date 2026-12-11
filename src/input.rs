@@ -1021,24 +1021,25 @@ unsafe fn input_restore_state(ictx: *mut input_ctx) {
     }
 }
 
-/// Initialise input parser.
+/// Initialise input parser. The owner (a pane, a popup or a copy mode) holds the box, and drops
+/// it to destroy the parser; its address stays the same while the owner holds it.
 pub unsafe fn input_init(
     wp: *mut window_pane,
     bev: *mut bufferevent,
     palette: *mut colour_palette,
     c: *mut client,
-) -> *mut input_ctx {
+) -> Box<input_ctx> {
     unsafe {
-        let ictx = Box::into_raw(Box::new(input_ctx {
-            wp,
-            event: bev,
-            palette,
-            c,
-            input_space: INPUT_BUF_START,
-            input_buf: xmalloc(INPUT_BUF_START).as_ptr().cast(),
-            since_ground: evbuffer_new(),
-            ..zeroed()
-        }));
+        // A parser that implements Drop cannot be made with `..zeroed()`: all its fields are plain
+        // data (pointers, integers, events), for which zero is the C calloc state.
+        let ictx = Box::into_raw(Box::new(zeroed::<input_ctx>()));
+        (*ictx).wp = wp;
+        (*ictx).event = bev;
+        (*ictx).palette = palette;
+        (*ictx).c = c;
+        (*ictx).input_space = INPUT_BUF_START;
+        (*ictx).input_buf = xmalloc(INPUT_BUF_START).as_ptr().cast();
+        (*ictx).since_ground = evbuffer_new();
 
         if (*ictx).since_ground.is_null() {
             fatalx("out of memory");
@@ -1058,34 +1059,39 @@ pub unsafe fn input_init(
         );
 
         input_reset(ictx, 0);
-        ictx
+        Box::from_raw(ictx)
     }
 }
 
-/// Destroy input parser.
-pub unsafe fn input_free(ictx: *mut input_ctx) {
-    unsafe {
-        for i in 0..(*ictx).param_list_len {
-            if (*ictx).param_list[i as usize].type_ == input_param_type::INPUT_STRING {
-                free_((*ictx).param_list[i as usize].union_.str);
+/// Destroy input parser: its requests, its timers and its buffers go, and a sync mode of its pane
+/// stops.
+impl Drop for input_ctx {
+    fn drop(&mut self) {
+        let ictx: *mut input_ctx = self;
+        // SAFETY: `ictx` is `self`, which is valid. The requests that the parser holds are in its
+        // list and in the list of their client, and the pane (if any) is alive: the owner drops
+        // the parser before it frees the pane.
+        unsafe {
+            for i in 0..(*ictx).param_list_len {
+                if (*ictx).param_list[i as usize].type_ == input_param_type::INPUT_STRING {
+                    free_((*ictx).param_list[i as usize].union_.str);
+                }
             }
+
+            for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
+                .map(NonNull::as_ptr)
+                .collect::<Vec<_>>()
+            {
+                input_free_request(ir);
+            }
+            event_del(&raw mut (*ictx).request_timer);
+
+            free_((*ictx).input_buf);
+            evbuffer_free((*ictx).since_ground);
+            event_del(&raw mut (*ictx).ground_timer);
+
+            screen_write_stop_sync((*ictx).wp);
         }
-
-        for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            input_free_request(ir);
-        }
-        event_del(&raw mut (*ictx).request_timer);
-
-        free_((*ictx).input_buf);
-        evbuffer_free((*ictx).since_ground);
-        event_del(&raw mut (*ictx).ground_timer);
-
-        screen_write_stop_sync((*ictx).wp);
-
-        free_(ictx);
     }
 }
 
@@ -1115,9 +1121,24 @@ pub unsafe fn input_reset(ictx: *mut input_ctx, clear: i32) {
     }
 }
 
+/// Reset the parser of a pane (no parser, nothing to reset).
+pub fn input_reset_pane(id: PaneId, clear: i32) {
+    let ictx = with_state(|st| {
+        st.panes.with_mut(id, |p| {
+            p.ictx.as_deref_mut().map(|ictx| ictx as *mut input_ctx)
+        })
+    })
+    .flatten();
+    if let Some(ictx) = ictx {
+        // SAFETY: the pane owns the parser and keeps it at the same address while the pane is in
+        // the table. Nothing frees the pane or its parser during the reset.
+        unsafe { input_reset(ictx, clear) };
+    }
+}
+
 /// Return pending data.
-pub unsafe fn input_pending(ictx: *mut input_ctx) -> *mut evbuffer {
-    unsafe { (*ictx).since_ground }
+pub unsafe fn input_pending(ictx: &input_ctx) -> *mut evbuffer {
+    ictx.since_ground
 }
 
 pub unsafe fn input_set_state(ictx: *mut input_ctx, itr: *const input_transition) {
@@ -1212,7 +1233,10 @@ pub unsafe fn input_parse_pane(wp: *mut window_pane) {
 /// Parse given input.
 pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usize) {
     unsafe {
-        let ictx = (*wp).ictx;
+        // A pane without a parser has no pty: there is nothing to parse (C reads a null pointer).
+        let Some(ictx) = (*wp).ictx.as_deref_mut().map(|ictx| ictx as *mut input_ctx) else {
+            return;
+        };
         let sctx = &raw mut (*ictx).ctx;
         if len == 0 {
             return;
@@ -1247,7 +1271,7 @@ pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usiz
 
 /// Parse given input for screen.
 pub unsafe fn input_parse_screen(
-    ictx: *mut input_ctx,
+    ictx_ref: &mut input_ctx,
     s: *mut screen,
     cb: screen_write_init_ctx_cb,
     arg: *mut c_void,
@@ -1255,6 +1279,7 @@ pub unsafe fn input_parse_screen(
     len: usize,
 ) {
     unsafe {
+        let ictx: *mut input_ctx = ictx_ref;
         let sctx: *mut screen_write_ctx = &raw mut (*ictx).ctx;
 
         if len == 0 {

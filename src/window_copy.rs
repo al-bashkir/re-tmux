@@ -312,7 +312,7 @@ pub struct window_copy_mode_data {
 
     backing: *mut screen,
     backing_written: i32, // backing display started
-    ictx: *mut input_ctx,
+    ictx: Option<Box<input_ctx>>,
 
     /// Snapshot of the counters of the grid that the backing screen was copied from.
     sync_added: u32,
@@ -409,7 +409,7 @@ impl window_copy_mode_data {
             screen,
             backing: null_mut(),
             backing_written: 0,
-            ictx: null_mut(),
+            ictx: None,
             sync_added: 0,
             sync_collected: 0,
             sync_generation: 0,
@@ -1377,7 +1377,7 @@ fn window_copy_view_mode_init(
 
         (*data).backing = Box::leak(Box::new(zeroed())) as *mut screen;
         screen_init((*data).backing, sx, screen_size_y(base), u32::MAX);
-        (*data).ictx = input_init(null_mut(), null_mut(), null_mut(), null_mut());
+        (*data).ictx = Some(input_init(null_mut(), null_mut(), null_mut(), null_mut()));
         (*data).mx = (*data).cx;
         (*data).my = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         (*data).showmark = 0;
@@ -1402,9 +1402,7 @@ fn window_copy_mode_free(id: ModeId) {
         data.dragtimer.del();
         data.refresh_timer.del();
 
-        if !data.ictx.is_null() {
-            input_free(data.ictx);
-        }
+        drop(data.ictx.take());
         screen_free(&mut *data.backing);
         free_(data.backing);
 
@@ -1488,14 +1486,18 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
         }
         let old_cy = (*backing).cy;
         match add {
-            WindowCopyAdd::Parsed(mut text) => input_parse_screen(
-                (*data).ictx,
-                backing,
-                Some(window_copy_init_ctx_cb),
-                data.cast(),
-                text.as_mut_ptr(),
-                text.len(),
-            ),
+            WindowCopyAdd::Parsed(mut text) => {
+                if let Some(ictx) = (*data).ictx.as_deref_mut() {
+                    input_parse_screen(
+                        ictx,
+                        backing,
+                        Some(window_copy_init_ctx_cb),
+                        data.cast(),
+                        text.as_mut_ptr(),
+                        text.len(),
+                    );
+                }
+            }
             WindowCopyAdd::Plain(args) => {
                 memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
                 screen_write_vnputs_(&raw mut backing_ctx, 0, &raw const gc, args);

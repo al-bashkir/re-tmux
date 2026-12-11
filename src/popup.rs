@@ -60,7 +60,7 @@ pub struct popup_data {
 
     /// The program of the popup; none when it has ended (or did not start).
     pub job: Option<JobId>,
-    pub ictx: *mut input_ctx,
+    pub ictx: Option<Box<input_ctx>>,
     pub status: i32,
     pub cb: Option<PopupCloseCb>,
 
@@ -357,11 +357,7 @@ fn popup_free_data(pd: Box<popup_data>) {
     if let Some(job) = job {
         job_free_id(job);
     }
-    if !ictx.is_null() {
-        // SAFETY: `ictx` is the context that `input_init` made for this popup, and nothing uses it
-        // after this: the popup is out of the table and its job is gone.
-        unsafe { input_free(ictx) };
-    }
+    drop(ictx);
 
     screen_free(&mut s);
     colour_palette_free(Some(&mut palette));
@@ -626,14 +622,16 @@ impl JobHandler for PopupJobHandler {
         unsafe {
             let c = popup_client_ptr(&*pd);
             (*c).overlay_clip = false;
-            input_parse_screen(
-                (*pd).ictx,
-                &raw mut (*pd).s,
-                Some(popup_init_ctx_cb),
-                pd.cast(),
-                data.as_ptr(),
-                data.len(),
-            );
+            if let Some(ictx) = (*pd).ictx.as_deref_mut() {
+                input_parse_screen(
+                    ictx,
+                    &raw mut (*pd).s,
+                    Some(popup_init_ctx_cb),
+                    pd.cast(),
+                    data.as_ptr(),
+                    data.len(),
+                );
+            }
             (*c).overlay_clip = true;
         }
     }
@@ -842,7 +840,7 @@ pub fn popup_display(
         defaults,
         palette,
         job: None,
-        ictx: null_mut(),
+        ictx: None,
         status: 128 + SIGHUP,
         cb,
         px,
@@ -879,14 +877,14 @@ pub fn popup_display(
     // SAFETY: the event is the one of the job, the client is in the table (the popup holds a
     // reference to it), and the palette is in the box of the popup, which stays where it is until
     // `popup_free_data` frees the context first.
-    pd.ictx = unsafe {
+    pd.ictx = Some(unsafe {
         input_init(
             null_mut(),
             job_event_ptr(job),
             &raw mut pd.palette,
             client_ptr_any(cid),
         )
-    };
+    });
 
     with_state(|st| st.popups.insert(id, pd, 0));
     server_client_set_overlay(cid, &POPUP_OVERLAY, id);

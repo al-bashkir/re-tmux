@@ -544,10 +544,7 @@ unsafe fn spawn_reset_pane(wp: PaneId) {
         }
         window_pane_reset_mode_all(wp);
         screen_reinit(&mut (*wp).base);
-        if !(*wp).ictx.is_null() {
-            input_free((*wp).ictx);
-            (*wp).ictx = null_mut();
-        }
+        drop((*wp).ictx.take());
 
         // The old buffer is gone and the new one starts empty, so
         // offsets into the old buffer no longer mean anything. Reset

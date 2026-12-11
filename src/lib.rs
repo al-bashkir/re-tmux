@@ -1583,7 +1583,9 @@ struct window_pane {
     sync_dirty: *mut u8,
     sync_dirty_size: u32,
 
-    ictx: *mut input_ctx,
+    /// The input parser of the pty of the pane. The pane drops it in `window_pane_destroy`, before
+    /// the pane itself goes (its drop writes to the pane).
+    ictx: Option<Box<input_ctx>>,
 
     cached_gc: grid_cell,
     cached_active_gc: grid_cell,

@@ -2404,7 +2404,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         sync_timer: Timer::new(),
         sync_dirty: null_mut(),
         sync_dirty_size: 0,
-        ictx: null_mut(),
+        ictx: None,
         cached_gc: grid_cell::ZERO,
         cached_active_gc: grid_cell::ZERO,
         cached_dim: 0,
@@ -2657,11 +2657,9 @@ unsafe fn window_pane_destroy_id(id: PaneId) {
             });
             close(fd);
         }
-        let ictx = with_state(|s| s.panes.with_any(id, |p| p.ictx)).unwrap_or(null_mut());
-        if !ictx.is_null() {
-            input_free(ictx);
-            with_state(|s| s.panes.with_mut_any(id, |p| p.ictx = null_mut()));
-        }
+        // The parser goes out of the table first: its drop calls server code.
+        let ictx = with_state(|s| s.panes.with_mut_any(id, |p| p.ictx.take())).flatten();
+        drop(ictx);
 
         let pipe = with_state(|s| {
             s.panes.with_any(id, |p| {
@@ -2833,7 +2831,7 @@ pub fn window_pane_set_event_id(id: PaneId) {
             fatalx("out of memory");
         }
         (*wp).event = event;
-        (*wp).ictx = input_init(wp, event, &raw mut (*wp).palette, null_mut());
+        (*wp).ictx = Some(input_init(wp, event, &raw mut (*wp).palette, null_mut()));
 
         bufferevent_enable(event, EV_READ | EV_WRITE);
     }
@@ -3219,14 +3217,11 @@ pub fn window_pane_with_screen_id<R>(
 pub fn window_pane_pending_id(id: PaneId) -> Option<Vec<u8>> {
     with_state(|st| {
         st.panes.with_any(id, |p| {
-            if p.ictx.is_null() {
-                return None;
-            }
-            // SAFETY: the input context of a pane is valid while the pane is in the table, and
-            // its buffer holds `EVBUFFER_LENGTH` bytes at `EVBUFFER_DATA`. The bytes are copied
-            // here.
+            let ictx = p.ictx.as_deref()?;
+            // SAFETY: the buffer of the parser holds `EVBUFFER_LENGTH` bytes at `EVBUFFER_DATA`. The
+            // bytes are copied here.
             unsafe {
-                let pending = input_pending(p.ictx);
+                let pending = input_pending(ictx);
                 if pending.is_null() {
                     return None;
                 }
