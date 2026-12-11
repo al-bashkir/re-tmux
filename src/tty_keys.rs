@@ -20,29 +20,40 @@ use crate::*;
 // into a ternary tree.
 
 // A key tree entry.
-#[repr(C)]
 pub struct tty_key {
     ch: u8,
     key: key_code,
 
-    left: *mut tty_key,
-    right: *mut tty_key,
+    left: Option<Box<tty_key>>,
+    right: Option<Box<tty_key>>,
 
-    next: *mut tty_key,
+    next: Option<Box<tty_key>>,
+}
+
+impl Drop for tty_key {
+    /// Free the subtrees one node at a time: a key string of any length makes a chain of `next`
+    /// nodes that is as long, and a drop that recurses would use the stack for each of them.
+    fn drop(&mut self) {
+        let mut todo: Vec<Box<tty_key>> = Vec::new();
+        todo.extend(self.left.take());
+        todo.extend(self.right.take());
+        todo.extend(self.next.take());
+        while let Some(mut tk) = todo.pop() {
+            todo.extend(tk.left.take());
+            todo.extend(tk.right.take());
+            todo.extend(tk.next.take());
+        }
+    }
 }
 
 /// Default raw keys.
-#[repr(C)]
 struct tty_default_key_raw {
-    string: SyncCharPtr,
+    string: &'static CStr,
     key: key_code,
 }
 impl tty_default_key_raw {
     const fn new(string: &'static CStr, key: key_code) -> Self {
-        Self {
-            string: SyncCharPtr::new(string),
-            key,
-        }
+        Self { string, key }
     }
 }
 
@@ -209,15 +220,14 @@ static TTY_DEFAULT_RAW_KEYS: [tty_default_key_raw; 102] = [
 ];
 
 /// Default xterm keys.
-#[repr(C)]
 struct tty_default_key_xterm {
-    template: SyncCharPtr,
+    template: &'static CStr,
     key: key_code,
 }
 impl tty_default_key_xterm {
     const fn new(template: &'static CStr, key: keyc) -> Self {
         Self {
-            template: SyncCharPtr::new(template),
+            template,
             key: key as key_code,
         }
     }
@@ -777,129 +787,129 @@ static TTY_DEFAULT_CODE_KEYS: [tty_default_key_code; 136] = [
 ];
 
 /// Add key to tree.
-unsafe fn tty_keys_add(tty: *mut tty, s: &[u8], key: key_code) {
-    unsafe {
-        let mut size: usize = 0;
+fn tty_keys_add(tree: &mut Option<Box<tty_key>>, s: &[u8], key: key_code) {
+    // An empty string is no key (a user key can be set to one; C reads past its end).
+    if s.is_empty() {
+        log_debug!("empty key string: 0x{:x}", key);
+        return;
+    }
 
-        // An empty string is no key (a user key can be set to one; C reads past its end).
-        if s.is_empty() {
-            log_debug!("empty key string: 0x{:x}", key);
-            return;
-        }
-
-        let keystr = key_string_lookup_key(key, 1);
-        let tk = tty_keys_find(tty, s.as_ptr(), s.len(), &raw mut size);
-        if tk.is_null() {
+    let keystr = key_string_lookup_key(key, 1);
+    match tty_keys_find(tree, s).1 {
+        None => {
             log_debug!(
                 "new key {}: 0x{:x} ({})",
                 String::from_utf8_lossy(s),
                 key,
                 _b(&keystr)
             );
-            tty_keys_add1(&raw mut (*tty).key_tree, s, key);
-        } else {
+            tty_keys_add1(tree, s, key);
+        }
+        Some(tk) => {
             log_debug!(
                 "replacing key {}: 0x{:x} ({})",
                 String::from_utf8_lossy(s),
                 key,
                 _b(&keystr)
             );
-            (*tk).key = key;
+            tk.key = key;
         }
     }
 }
 
-unsafe fn tty_keys_add_(tty: *mut tty, s: *const u8, key: key_code) {
-    unsafe {
-        let s = std::slice::from_raw_parts(s, strlen(s));
-        tty_keys_add(tty, s, key);
-    }
-}
-
-/// Add next node to the tree.
-unsafe fn tty_keys_add1(mut tkp: *mut *mut tty_key, mut s: &[u8], key: key_code) {
-    unsafe {
+/// Add the nodes of a key string (not empty) to the tree.
+fn tty_keys_add1(mut tkp: &mut Option<Box<tty_key>>, mut s: &[u8], key: key_code) {
+    while let Some(&ch) = s.first() {
         // Allocate a tree entry if there isn't one already.
-        let mut tk = *tkp;
-        if tk.is_null() {
-            *tkp = xcalloc1() as *mut tty_key;
-            tk = *tkp;
-            (*tk).ch = s[0];
-            (*tk).key = KEYC_UNKNOWN;
-        }
+        let tk = tkp.get_or_insert_with(|| {
+            Box::new(tty_key {
+                ch,
+                key: KEYC_UNKNOWN,
+                left: None,
+                right: None,
+                next: None,
+            })
+        });
 
-        tkp = match s[0].cmp(&(*tk).ch) {
+        match ch.cmp(&tk.ch) {
             cmp::Ordering::Equal => {
                 // Move forward in string.
                 s = &s[1..];
 
                 // If this is the end of the string, no more is necessary.
                 if s.is_empty() {
-                    (*tk).key = key;
+                    tk.key = key;
                     return;
                 }
 
                 // Use the child tree for the next character.
-                &raw mut (*tk).next
+                tkp = &mut tk.next;
             }
-            cmp::Ordering::Less => &raw mut (*tk).left,
-            cmp::Ordering::Greater => &raw mut (*tk).right,
-        };
-
-        // And recurse to add it.
-        tty_keys_add1(tkp, s, key);
+            cmp::Ordering::Less => tkp = &mut tk.left,
+            cmp::Ordering::Greater => tkp = &mut tk.right,
+        }
     }
 }
 
 /// Initialise a key tree from the table.
-pub unsafe fn tty_keys_build(tty: *mut tty) {
+///
+/// # Safety
+/// `tty.term` is the valid terminal of the tty, and the global options are valid.
+pub unsafe fn tty_keys_build(tty: &mut tty) {
+    // Free the old tree.
+    tty.key_tree = None;
+
+    for tdkx in &TTY_DEFAULT_XTERM_KEYS {
+        for (j, tty_default_xterm_modifiers_j) in TTY_DEFAULT_XTERM_MODIFIERS
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(2)
+        {
+            // The first _ of the template is the modifier.
+            let mut copy = tdkx.template.to_bytes().to_vec();
+            match copy.iter().position(|&b| b == b'_') {
+                Some(at) => copy[at] = b'0' + j as u8,
+                None => copy.push(b'0' + j as u8),
+            }
+
+            let key = tdkx.key | tty_default_xterm_modifiers_j;
+            tty_keys_add(&mut tty.key_tree, &copy, key);
+        }
+    }
+
+    for tdkr in &TTY_DEFAULT_RAW_KEYS {
+        let s = tdkr.string.to_bytes();
+        if !s.is_empty() {
+            tty_keys_add(&mut tty.key_tree, s, tdkr.key);
+        }
+    }
+
+    // SAFETY: the caller promises that the terminal is valid; the string lives as long as the
+    // terminal does and is only read here.
     unsafe {
-        let mut copy: [u8; 16] = [0; 16];
-
-        if !(*tty).key_tree.is_null() {
-            tty_keys_free(tty);
-        }
-        (*tty).key_tree = null_mut();
-
-        for tdkx in &TTY_DEFAULT_XTERM_KEYS {
-            for (j, tty_default_xterm_modifiers_j) in TTY_DEFAULT_XTERM_MODIFIERS
-                .iter()
-                .copied()
-                .enumerate()
-                .skip(2)
-            {
-                strlcpy(
-                    copy.as_mut_ptr(),
-                    tdkx.template.as_ptr(),
-                    size_of::<[u8; 16]>(),
-                );
-                copy[libc::strcspn(copy.as_ptr(), c!("_"))] = b'0' + j as u8;
-
-                let key = tdkx.key | tty_default_xterm_modifiers_j;
-                tty_keys_add_(tty, copy.as_ptr(), key);
-            }
-        }
-
-        for tdkr in &TTY_DEFAULT_RAW_KEYS {
-            let s = tdkr.string.as_ptr();
-            if *s != 0 {
-                tty_keys_add_(tty, s, tdkr.key);
-            }
-        }
-
         for tdkc in &TTY_DEFAULT_CODE_KEYS {
-            let s = tty_term_string((*tty).term, tdkc.code);
+            let s = tty_term_string(tty.term, tdkc.code);
             if !s.is_empty() {
-                tty_keys_add(tty, s, tdkc.key);
+                tty_keys_add(&mut tty.key_tree, s, tdkc.key);
             }
         }
+    }
 
+    // SAFETY: the global options and the option entry are valid; the string of an item is valid
+    // while no option is set, and tty_keys_add copies what it needs.
+    unsafe {
         let o = options_get(&mut *GLOBAL_OPTIONS, "user-keys");
         if !o.is_null() {
             for i in 0..=KEYC_NUSER as u32 {
                 let ov = options_array_get_index(o, i);
-                if !ov.is_null() {
-                    tty_keys_add_(tty, (*ov).string_ptr(), KEYC_USER + i as u64);
+                if ov.is_null() {
+                    continue;
+                }
+                let s = (*ov).string_ptr();
+                if !s.is_null() {
+                    let s = std::slice::from_raw_parts(s, strlen(s));
+                    tty_keys_add(&mut tty.key_tree, s, KEYC_USER + i as u64);
                 }
             }
         }
@@ -907,81 +917,45 @@ pub unsafe fn tty_keys_build(tty: *mut tty) {
 }
 
 /// Free the entire key tree.
-pub unsafe fn tty_keys_free(tty: *mut tty) {
-    unsafe {
-        tty_keys_free1((*tty).key_tree);
-    }
+pub fn tty_keys_free(tty: &mut tty) {
+    tty.key_tree = None;
 }
 
-/// Free a single key.
-unsafe fn tty_keys_free1(tk: *mut tty_key) {
-    unsafe {
-        if !(*tk).next.is_null() {
-            tty_keys_free1((*tk).next);
-        }
-        if !(*tk).left.is_null() {
-            tty_keys_free1((*tk).left);
-        }
-        if !(*tk).right.is_null() {
-            tty_keys_free1((*tk).right);
-        }
-        free_(tk);
-    }
-}
-
-/// Lookup a key in the tree.
-pub unsafe fn tty_keys_find(
-    tty: *mut tty,
-    buf: *const u8,
-    len: usize,
-    size: *mut usize,
-) -> *mut tty_key {
-    unsafe {
-        *size = 0;
-        tty_keys_find1((*tty).key_tree, buf, len, size)
-    }
-}
-
-unsafe fn tty_keys_find1(
-    mut tk: *mut tty_key,
-    mut buf: *const u8,
-    mut len: usize,
-    size: *mut usize,
-) -> *mut tty_key {
-    unsafe {
+/// Lookup a key in the tree: how many bytes of `buf` matched (also when no node is found), and
+/// the node. A node is found when `buf` is used up, or at a leaf that has a key.
+fn tty_keys_find<'a>(
+    tree: &'a mut Option<Box<tty_key>>,
+    mut buf: &[u8],
+) -> (usize, Option<&'a mut tty_key>) {
+    let mut size = 0;
+    let mut cur = tree.as_deref_mut();
+    while let Some(tk) = cur {
         // If no data, no match
-        if len == 0 {
-            return null_mut();
-        }
-
-        // If the node is NULL, this is the end of the tree. No match
-        if tk.is_null() {
-            return null_mut();
-        }
+        let Some((&ch, rest)) = buf.split_first() else {
+            break;
+        };
 
         // Pick the next in the sequence
-        tk = match (*tk).ch.cmp(&*buf) {
+        match tk.ch.cmp(&ch) {
             cmp::Ordering::Equal => {
                 // Move forward in the string
-                buf = buf.add(1);
-                len -= 1;
-                *size += 1;
+                buf = rest;
+                size += 1;
 
                 // At the end of the string, return the current node
-                if len == 0 || ((*tk).next.is_null() && (*tk).key != KEYC_UNKNOWN) {
-                    return tk;
+                if buf.is_empty() || (tk.next.is_none() && tk.key != KEYC_UNKNOWN) {
+                    return (size, Some(tk));
                 }
 
                 // Move into the next tree for the following character
-                (*tk).next
+                cur = tk.next.as_deref_mut();
             }
-            cmp::Ordering::Greater => (*tk).left,
-            cmp::Ordering::Less => (*tk).right,
-        };
-
-        // Move to the next in the tree
-        tty_keys_find1(tk, buf, len, size)
+            cmp::Ordering::Greater => cur = tk.left.as_deref_mut(),
+            cmp::Ordering::Less => cur = tk.right.as_deref_mut(),
+        }
     }
+    // If the node is NULL, this is the end of the tree. No match
+    (size, None)
 }
 
 /// Is the buffer the start of a bracketed paste end key, but not all of it?
@@ -1007,20 +981,21 @@ unsafe fn tty_keys_next1(
         // log_debug!("{}: next key is {} (%.*s) (expired=%d)", _s((*c).name), len, len as i32, buf, expired);
 
         // Is this a known key?
-        let tk = tty_keys_find(tty, buf, len, size);
-        if !tk.is_null() && (*tk).key != KEYC_UNKNOWN {
-            let mut tk1 = tk;
-            loop {
-                log_debug!("{}: keys in list: %#{}", _s((*c).name), (*tk1).key);
-                tk1 = (*tk1).next;
-                if tk1.is_null() {
-                    break;
-                }
+        let (matched, tk) =
+            tty_keys_find(&mut (*tty).key_tree, std::slice::from_raw_parts(buf, len));
+        *size = matched;
+        if let Some(tk) = tk
+            && tk.key != KEYC_UNKNOWN
+        {
+            let mut tk1 = Some(&*tk);
+            while let Some(k) = tk1 {
+                log_debug!("{}: keys in list: %#{}", _s((*c).name), k.key);
+                tk1 = k.next.as_deref();
             }
-            if !(*tk).next.is_null() && expired == 0 {
+            if tk.next.is_some() && expired == 0 {
                 return 1;
             }
-            *key = (*tk).key;
+            *key = tk.key;
             if (*key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
                 (*tty).flags |= tty_flags::TTY_BRACKETPASTE;
             } else if (*key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
@@ -2808,6 +2783,82 @@ mod tests {
         assert_eq!(winsz(b"x", true).0, -1);
         assert_eq!(winsz(b"\x1b[8;3x", true).0, -1);
         assert_eq!(winsz(b"\x1b[9;3;4t", true).0, -1);
+    }
+
+    fn tree(keys: &[(&[u8], key_code)]) -> Option<Box<tty_key>> {
+        let mut tree = None;
+        for &(s, key) in keys {
+            tty_keys_add(&mut tree, s, key);
+        }
+        tree
+    }
+
+    /// The key that `tty_keys_find` finds for `s`, and how many bytes matched.
+    fn find(tree: &mut Option<Box<tty_key>>, s: &[u8]) -> (usize, Option<key_code>) {
+        let (size, tk) = tty_keys_find(tree, s);
+        (size, tk.map(|tk| tk.key))
+    }
+
+    #[test]
+    fn tree_find_longest_and_partial() {
+        let mut t = tree(&[
+            (b"\x1b[A", 1),
+            (b"\x1b[B", 2),
+            (b"\x1b[1;5A", 3),
+            (b"\x1bOA", 4),
+        ]);
+        assert_eq!(find(&mut t, b"\x1b[A"), (3, Some(1)));
+        assert_eq!(find(&mut t, b"\x1b[B"), (3, Some(2)));
+        assert_eq!(find(&mut t, b"\x1bOA"), (3, Some(4)));
+        assert_eq!(find(&mut t, b"\x1b[1;5A"), (6, Some(3)));
+        // A leaf that has a key ends the match, with the rest of the input left over.
+        assert_eq!(find(&mut t, b"\x1b[Axyz"), (3, Some(1)));
+        // The input ends inside the tree: the node has no key yet.
+        assert_eq!(find(&mut t, b"\x1b["), (2, Some(KEYC_UNKNOWN)));
+        assert_eq!(find(&mut t, b"\x1b[1;"), (4, Some(KEYC_UNKNOWN)));
+        // No match: how far the input matched, and no node. An empty input matches nothing.
+        assert_eq!(find(&mut t, b"\x1b[C"), (2, None));
+        assert_eq!(find(&mut t, b"x"), (0, None));
+        assert_eq!(find(&mut t, b""), (0, None));
+        assert_eq!(find(&mut None, b"x"), (0, None));
+    }
+
+    #[test]
+    fn tree_add_replaces_as_c_does() {
+        // The same string again gives the key a new value.
+        let mut t = tree(&[(b"ab", 1), (b"ab", 2)]);
+        assert_eq!(find(&mut t, b"ab"), (2, Some(2)));
+        // A prefix of a key is the node of that key: its key is set.
+        tty_keys_add(&mut t, b"a", 3);
+        assert_eq!(find(&mut t, b"a"), (1, Some(3)));
+        assert_eq!(find(&mut t, b"ab"), (2, Some(2)));
+        // A string that goes on after a leaf that has a key finds that leaf, so it replaces the key
+        // of the leaf and adds no node.
+        let mut t = tree(&[(b"ab", 1), (b"abc", 2)]);
+        assert_eq!(find(&mut t, b"ab"), (2, Some(2)));
+        assert_eq!(find(&mut t, b"abc"), (2, Some(2)));
+        // An empty string adds nothing.
+        tty_keys_add(&mut t, b"", 9);
+        assert_eq!(find(&mut t, b"ab"), (2, Some(2)));
+    }
+
+    #[test]
+    fn tree_siblings_in_any_order() {
+        let keys: Vec<(&[u8], key_code)> =
+            vec![(b"m", 1), (b"c", 2), (b"x", 3), (b"a", 4), (b"d", 5)];
+        let mut t = tree(&keys);
+        for &(s, key) in &keys {
+            assert_eq!(find(&mut t, s), (1, Some(key)));
+        }
+        assert_eq!(find(&mut t, b"b"), (0, None));
+    }
+
+    #[test]
+    fn tree_long_key_does_not_use_the_stack() {
+        let long = vec![b'a'; 1_000_000];
+        let mut t = tree(&[(&long, 7)]);
+        assert_eq!(find(&mut t, &long), (long.len(), Some(7)));
+        drop(t);
     }
 
     // Every key in the default tables is a key of the new layout with a name.

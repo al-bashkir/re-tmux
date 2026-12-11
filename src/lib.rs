@@ -2223,7 +2223,7 @@ struct tty {
     mouse_drag_release: Option<unsafe fn(*mut client, *mut mouse_event)>,
 
     key_timer: event,
-    key_tree: *mut tty_key,
+    key_tree: Option<Box<tty_key>>,
 }
 
 type tty_ctx_redraw_cb = Option<unsafe fn(*const tty_ctx)>;

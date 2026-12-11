@@ -319,7 +319,7 @@ pub unsafe fn tty_open(tty: *mut tty, cause: *mut *mut u8) -> i32 {
         );
 
         tty_start_tty(tty);
-        tty_keys_build(tty);
+        tty_keys_build(&mut *tty);
 
         0
     }
@@ -616,7 +616,7 @@ pub unsafe fn tty_close(tty: *mut tty) {
             event_del(&raw mut (*tty).event_out);
 
             tty_term_free((*tty).term);
-            tty_keys_free(tty);
+            tty_keys_free(&mut *tty);
 
             (*tty).flags &= !tty_flags::TTY_OPENED;
         }
