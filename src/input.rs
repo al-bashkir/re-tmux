@@ -102,25 +102,18 @@ struct input_cell {
     g1set: i32, // 1 if ACS
 }
 
-#[repr(i32)]
-#[derive(Eq, PartialEq)]
-enum input_param_type {
-    INPUT_MISSING,
-    INPUT_NUMBER,
-    INPUT_STRING,
-}
-#[repr(C)]
-union input_param_union {
-    num: i32,
-    str: *mut u8,
+/// Input parser argument.
+#[derive(Debug, PartialEq)]
+enum InputParam {
+    /// An empty field, as in the first one of `CSI ;5 H`.
+    Missing,
+    Number(i32),
+    /// A field with colons, as in `38:2::1:2:3` (the bytes, without a NUL).
+    String(Vec<u8>),
 }
 
-/// Input parser argument.
-#[repr(C)]
-struct input_param {
-    type_: input_param_type,
-    union_: input_param_union,
-}
+/// The most parameters that a sequence can have.
+const INPUT_PARAMS: usize = 24;
 
 const INPUT_BUF_START: usize = 32;
 pub const INPUT_BUF_DEFAULT_SIZE: usize = 1048576;
@@ -165,12 +158,15 @@ pub struct input_ctx {
     param_buf: [u8; 64],
     param_len: usize,
 
-    input_buf: *mut u8,
-    input_len: usize,
+    /// The string that a DCS, OSC, APC or rename sequence collects, and a NUL after it (the
+    /// handlers read it as a C string). It is never empty: it has at least the NUL.
+    input_buf: Vec<u8>,
+    /// The size that C allocates for the string: 32 bytes, doubled up to the limit of
+    /// `input-buffer-size`. It sets when the string is too long; the vector grows by itself.
     input_space: usize,
     input_end: input_end_type,
 
-    param_list: [input_param; 24],
+    param_list: [InputParam; INPUT_PARAMS],
     param_list_len: u32,
 
     utf8data: utf8_data,
@@ -190,7 +186,14 @@ pub struct input_ctx {
     request_timer: event,
 
     /// All input received since we were last in the ground state. Sent to control clients on connection.
-    since_ground: *mut evbuffer,
+    since_ground: Vec<u8>,
+}
+
+impl input_ctx {
+    /// The number of bytes in the collected string.
+    fn input_len(&self) -> usize {
+        self.input_buf.len().saturating_sub(1)
+    }
 }
 
 // Command table entry.
@@ -1030,20 +1033,44 @@ pub unsafe fn input_init(
     c: *mut client,
 ) -> Box<input_ctx> {
     unsafe {
-        // A parser that implements Drop cannot be made with `..zeroed()`: all its fields are plain
-        // data (pointers, integers, events), for which zero is the C calloc state.
-        let ictx = Box::into_raw(Box::new(zeroed::<input_ctx>()));
-        (*ictx).wp = wp;
-        (*ictx).event = bev;
-        (*ictx).palette = palette;
-        (*ictx).c = c;
-        (*ictx).input_space = INPUT_BUF_START;
-        (*ictx).input_buf = xmalloc(INPUT_BUF_START).as_ptr().cast();
-        (*ictx).since_ground = evbuffer_new();
-
-        if (*ictx).since_ground.is_null() {
-            fatalx("out of memory");
-        }
+        // The fields that C types make (the screen write context, the cells, the UTF-8 data and the
+        // events) are plain data, for which all zero bytes are the state of C `xcalloc`.
+        let ictx = Box::into_raw(Box::new(input_ctx {
+            wp,
+            event: bev,
+            ctx: zeroed(),
+            palette,
+            c,
+            cell: zeroed(),
+            old_cell: zeroed(),
+            old_cx: 0,
+            old_cy: 0,
+            old_mode: mode_flag::empty(),
+            interm_buf: [0; 4],
+            interm_len: 0,
+            param_buf: [0; 64],
+            param_len: 0,
+            input_buf: {
+                let mut buf = Vec::with_capacity(INPUT_BUF_START);
+                buf.push(0);
+                buf
+            },
+            input_space: INPUT_BUF_START,
+            input_end: input_end_type::INPUT_END_ST,
+            param_list: [const { InputParam::Missing }; INPUT_PARAMS],
+            param_list_len: 0,
+            utf8data: zeroed(),
+            utf8started: 0,
+            ch: 0,
+            last: zeroed(),
+            flags: input_flags::empty(),
+            state: &raw const INPUT_STATE_GROUND,
+            ground_timer: zeroed(),
+            requests: zeroed(),
+            request_count: 0,
+            request_timer: zeroed(),
+            since_ground: Vec::new(),
+        }));
 
         evtimer_set(
             &raw mut (*ictx).ground_timer,
@@ -1072,12 +1099,6 @@ impl Drop for input_ctx {
         // list and in the list of their client, and the pane (if any) is alive: the owner drops
         // the parser before it frees the pane.
         unsafe {
-            for i in 0..(*ictx).param_list_len {
-                if (*ictx).param_list[i as usize].type_ == input_param_type::INPUT_STRING {
-                    free_((*ictx).param_list[i as usize].union_.str);
-                }
-            }
-
             for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
                 .map(NonNull::as_ptr)
                 .collect::<Vec<_>>()
@@ -1085,9 +1106,6 @@ impl Drop for input_ctx {
                 input_free_request(ir);
             }
             event_del(&raw mut (*ictx).request_timer);
-
-            free_((*ictx).input_buf);
-            evbuffer_free((*ictx).since_ground);
             event_del(&raw mut (*ictx).ground_timer);
 
             screen_write_stop_sync((*ictx).wp);
@@ -1136,9 +1154,9 @@ pub fn input_reset_pane(id: PaneId, clear: i32) {
     }
 }
 
-/// Return pending data.
-pub unsafe fn input_pending(ictx: &input_ctx) -> *mut evbuffer {
-    ictx.since_ground
+/// Return pending data: the input since the parser was last in the ground state.
+pub fn input_pending(ictx: &input_ctx) -> &[u8] {
+    &ictx.since_ground
 }
 
 pub unsafe fn input_set_state(ictx: *mut input_ctx, itr: *const input_transition) {
@@ -1211,7 +1229,7 @@ fn input_parse(ictx: *mut input_ctx, buf: *const u8, len: usize) {
 
             // If not in ground state, save input.
             if (*ictx).state != &raw const INPUT_STATE_GROUND {
-                evbuffer_add((*ictx).since_ground, (&raw const (*ictx).ch).cast(), 1);
+                (*ictx).since_ground.push((*ictx).ch as u8);
             }
         }
     }
@@ -1292,86 +1310,56 @@ pub unsafe fn input_parse_screen(
     }
 }
 
-/// Split the parameter list (if any).
-unsafe fn input_split(ictx: *mut input_ctx) -> i32 {
-    unsafe {
-        // const char *errstr;
-        // char *ptr, *out;
-        // struct input_param *ip;
-        // u_int i;
+/// Split the parameter list (if any). An error stops the split: the parameters before it stay.
+fn input_split(ictx: &mut input_ctx) -> Result<(), ()> {
+    // The strings of the last split go.
+    let old = ictx.param_list_len as usize;
+    ictx.param_list[..old].fill_with(|| InputParam::Missing);
+    ictx.param_list_len = 0;
 
-        for i in 0..(*ictx).param_list_len {
-            if (*ictx).param_list[i as usize].type_ == input_param_type::INPUT_STRING {
-                free_((*ictx).param_list[i as usize].union_.str);
-            }
-        }
-        (*ictx).param_list_len = 0;
-
-        if (*ictx).param_len == 0 {
-            return 0;
-        }
-
-        let mut ip = &raw mut (*ictx).param_list[0];
-
-        let mut out;
-
-        let mut ptr: *mut u8 = (&raw mut (*ictx).param_buf).cast();
-        while {
-            out = strsep(&raw mut ptr, c!(";"));
-            !out.is_null()
-        } {
-            if *out == b'\0' {
-                (*ip).type_ = input_param_type::INPUT_MISSING;
-            } else if !libc::strchr(out, b':' as i32).is_null() {
-                (*ip).type_ = input_param_type::INPUT_STRING;
-                (*ip).union_.str = xstrdup(out).as_ptr();
-            } else {
-                (*ip).type_ = input_param_type::INPUT_NUMBER;
-                (*ip).union_.num = match strtonum(out, 0, i32::MAX) {
-                    Ok(n) => n,
-                    Err(_errstr) => return -1,
-                };
-            }
-            (*ictx).param_list_len += 1;
-            if (*ictx).param_list_len == (*ictx).param_list.len() as u32 {
-                return -1;
-            }
-            ip = &raw mut (*ictx).param_list[(*ictx).param_list_len as usize];
-        }
-
-        for i in 0..(*ictx).param_list_len {
-            ip = &raw mut (*ictx).param_list[i as usize];
-            match (*ip).type_ {
-                input_param_type::INPUT_MISSING => {
-                    log_debug!("parameter {}: missing", i);
-                }
-                input_param_type::INPUT_STRING => {
-                    log_debug!("parameter {}: string {}", i, _s((*ip).union_.str));
-                }
-                input_param_type::INPUT_NUMBER => {
-                    log_debug!("parameter {}: number {}", i, (*ip).union_.num);
-                }
-            }
-        }
-
-        0
+    if ictx.param_len == 0 {
+        return Ok(());
     }
+
+    // The collector stores the bytes of the parameters (digits, `:` and `;`) and a NUL after them.
+    for field in ictx.param_buf[..ictx.param_len].split(|&b| b == b';') {
+        let param = if field.is_empty() {
+            InputParam::Missing
+        } else if field.contains(&b':') {
+            InputParam::String(field.to_vec())
+        } else {
+            let number = std::str::from_utf8(field).map_err(|_| ())?;
+            InputParam::Number(strtonum_(number, 0, i32::MAX).map_err(|_| ())?)
+        };
+        ictx.param_list[ictx.param_list_len as usize] = param;
+        ictx.param_list_len += 1;
+        if ictx.param_list_len as usize == INPUT_PARAMS {
+            return Err(());
+        }
+    }
+
+    for (i, param) in ictx.param_list[..ictx.param_list_len as usize]
+        .iter()
+        .enumerate()
+    {
+        match param {
+            InputParam::Missing => log_debug!("parameter {}: missing", i),
+            InputParam::String(s) => log_debug!("parameter {}: string {}", i, _b(s)),
+            InputParam::Number(n) => log_debug!("parameter {}: number {}", i, n),
+        }
+    }
+
+    Ok(())
 }
 
 /// Get an argument or return default value.
 pub unsafe fn input_get(ictx: *mut input_ctx, validx: u32, minval: i32, defval: i32) -> i32 {
-    unsafe {
-        if validx >= (*ictx).param_list_len {
-            return defval;
-        }
-        let ip = &raw mut (*ictx).param_list[validx as usize];
-        if (*ip).type_ == input_param_type::INPUT_MISSING {
-            return defval;
-        }
-        if (*ip).type_ == input_param_type::INPUT_STRING {
-            return -1;
-        }
-        (*ip).union_.num.max(minval)
+    // SAFETY: the caller gives a valid parser.
+    let (list, len) = unsafe { (&(*ictx).param_list, (*ictx).param_list_len) };
+    match list.get(validx as usize).filter(|_| validx < len) {
+        None | Some(InputParam::Missing) => defval,
+        Some(InputParam::String(_)) => -1,
+        Some(InputParam::Number(n)) => (*n).max(minval),
     }
 }
 
@@ -1421,8 +1409,8 @@ unsafe fn input_clear(ictx: *mut input_ctx) {
         (*ictx).param_buf[0] = b'\0';
         (*ictx).param_len = 0;
 
-        *(*ictx).input_buf = b'\0';
-        (*ictx).input_len = 0;
+        (*ictx).input_buf.clear();
+        (*ictx).input_buf.push(0);
 
         (*ictx).input_end = input_end_type::INPUT_END_ST;
 
@@ -1434,11 +1422,15 @@ unsafe fn input_clear(ictx: *mut input_ctx) {
 unsafe fn input_ground(ictx: *mut input_ctx) {
     unsafe {
         event_del(&raw mut (*ictx).ground_timer);
-        evbuffer_drain((*ictx).since_ground, EVBUFFER_LENGTH((*ictx).since_ground));
+        (*ictx).since_ground.clear();
+        (*ictx).since_ground.shrink_to(INPUT_BUF_START);
 
         if (*ictx).input_space > INPUT_BUF_START {
             (*ictx).input_space = INPUT_BUF_START;
-            (*ictx).input_buf = xrealloc_((*ictx).input_buf, INPUT_BUF_START).as_ptr();
+            // The string is not read in the ground state (C cuts it with realloc).
+            (*ictx).input_buf.clear();
+            (*ictx).input_buf.push(0);
+            (*ictx).input_buf.shrink_to(INPUT_BUF_START);
         }
     }
 }
@@ -1508,18 +1500,19 @@ unsafe fn input_parameter(ictx: *mut input_ctx) -> i32 {
 unsafe fn input_input(ictx: *mut input_ctx) -> i32 {
     unsafe {
         let mut available: usize = (*ictx).input_space;
-        while (*ictx).input_len + 1 >= available {
+        while (*ictx).input_len() + 1 >= available {
             available *= 2;
             if available > INPUT_BUFFER_SIZE.load(Ordering::Relaxed) {
                 (*ictx).flags |= input_flags::INPUT_DISCARD;
                 return 0;
             }
-            (*ictx).input_buf = xrealloc_((*ictx).input_buf, available).as_ptr();
             (*ictx).input_space = available;
         }
-        *(*ictx).input_buf.add((*ictx).input_len) = (*ictx).ch as u8;
-        (*ictx).input_len += 1;
-        *(*ictx).input_buf.add((*ictx).input_len) = b'\0';
+        // The byte takes the place of the NUL, and a new NUL follows it.
+        let buf = &mut (*ictx).input_buf;
+        buf.pop();
+        buf.push((*ictx).ch as u8);
+        buf.push(0);
 
         0
     }
@@ -1705,7 +1698,7 @@ unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
             _s((&raw const (*ictx).param_buf).cast::<u8>())
         );
 
-        if input_split(ictx) != 0 {
+        if input_split(&mut *ictx).is_err() {
             return 0;
         }
 
@@ -2406,49 +2399,36 @@ unsafe fn input_csi_dispatch_sgr_rgb(ictx: *mut input_ctx, fgbg: i32, i: *mut u3
     }
 }
 
+/// The fields of a colon list as numbers (-1 for an empty field) and how many there are. None if a
+/// field is not a number, or if the list has eight fields or more: SGR does nothing then.
+fn input_sgr_colon_fields(s: &[u8]) -> Option<([i32; 8], usize)> {
+    let mut n = 0;
+    let mut p: [i32; 8] = [-1; 8];
+
+    for field in s.split(|&b| b == b':') {
+        if !field.is_empty() {
+            let number = std::str::from_utf8(field).ok()?;
+            p[n] = strtonum_(number, 0, i32::MAX).ok()?;
+        }
+        n += 1;
+        if n == p.len() {
+            return None;
+        }
+        log_debug!("input_csi_dispatch_sgr_colon: {} = {}", n - 1, p[n - 1]);
+    }
+    Some((p, n))
+}
+
 /// Handle CSI SGR with a ISO parameter.
 unsafe fn input_csi_dispatch_sgr_colon(ictx: *mut input_ctx, mut i: u32) {
-    let __func__ = "input_csi_dispatch_sgr_colon";
     unsafe {
         let gc = &raw mut (*ictx).cell.cell;
-        let s = (*ictx).param_list[i as usize].union_.str;
-
-        let mut n = 0;
-        let mut p: [i32; 8] = [-1; 8];
-
-        let mut ptr = xstrdup(s).as_ptr();
-        let copy = ptr;
-        let mut out: *mut u8;
-        while {
-            out = strsep(&raw mut ptr, c!(":"));
-            !out.is_null()
-        } {
-            if *out != b'\0' {
-                match strtonum(out, 0, i32::MAX) {
-                    Ok(x) => {
-                        p[n] = x;
-                        n += 1;
-                    }
-                    Err(_) => {
-                        free_(copy);
-                        return;
-                    }
-                }
-
-                if n == p.len() {
-                    free_(copy);
-                    return;
-                }
-            } else {
-                n += 1;
-                if n == p.len() {
-                    free_(copy);
-                    return;
-                }
-            }
-            log_debug!("{}: {} = {}", __func__, n - 1, p[n - 1]);
-        }
-        free_(copy);
+        let InputParam::String(s) = &(*ictx).param_list[i as usize] else {
+            return;
+        };
+        let Some((p, n)) = input_sgr_colon_fields(s) else {
+            return;
+        };
 
         if n == 0 {
             return;
@@ -2525,7 +2505,7 @@ unsafe fn input_csi_dispatch_sgr(ictx: *mut input_ctx) {
 
         let mut i: u32 = 0;
         while i < (*ictx).param_list_len {
-            if (*ictx).param_list[i as usize].type_ == input_param_type::INPUT_STRING {
+            if matches!((*ictx).param_list[i as usize], InputParam::String(_)) {
                 input_csi_dispatch_sgr_colon(ictx, i);
                 i += 1;
                 continue;
@@ -2618,8 +2598,8 @@ unsafe fn input_handle_decrqss(ictx: *mut input_ctx) -> i32 {
     unsafe {
         let wp = (*ictx).wp;
         let sctx = &raw mut (*ictx).ctx;
-        let buf = (*ictx).input_buf;
-        let len = (*ictx).input_len;
+        let buf = (*ictx).input_buf.as_ptr();
+        let len = (*ictx).input_len();
         let s = (*sctx).s;
 
         if len < 3 || *buf.add(1) != b' ' || *buf.add(2) != b'q' {
@@ -2697,8 +2677,8 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
 
         let wp = (*ictx).wp;
         let sctx = &raw mut (*ictx).ctx;
-        let buf = (*ictx).input_buf;
-        let len = (*ictx).input_len;
+        let buf = (*ictx).input_buf.as_ptr();
+        let len = (*ictx).input_len();
 
         let prefix = c"tmux;";
         let prefixlen: u32 = 5;
@@ -2727,7 +2707,7 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
 
             if !wp.is_null() && *buf == b'q' && (*ictx).interm_len == 0 {
                 let w = (*wp).window;
-                if input_split(ictx) != 0 {
+                if input_split(&mut *ictx).is_err() {
                     return 0;
                 }
                 let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
@@ -2751,7 +2731,7 @@ unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
         {
             screen_write_rawstring(
                 sctx,
-                buf.add(prefixlen as usize),
+                buf.add(prefixlen as usize).cast_mut(), // read only
                 len as u32 - prefixlen,
                 (allow_passthrough == 2) as i32,
             );
@@ -2790,12 +2770,12 @@ unsafe fn input_exit_osc(ictx: *mut input_ctx) {
     unsafe {
         let sctx = &raw mut (*ictx).ctx;
         let wp = (*ictx).wp;
-        let mut p = (*ictx).input_buf;
+        let mut p = (*ictx).input_buf.as_ptr();
 
         if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
             return;
         }
-        if (*ictx).input_len < 1 || *p < b'0' || *p > b'9' {
+        if (*ictx).input_len() < 1 || *p < b'0' || *p > b'9' {
             return;
         }
 
@@ -2879,17 +2859,17 @@ unsafe fn input_exit_apc(ictx: *mut input_ctx) {
         if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
             return;
         }
-        log_debug!("input_exit_apc: \"{}\"", _s((*ictx).input_buf.cast::<u8>()));
+        log_debug!("input_exit_apc: \"{}\"", _s((*ictx).input_buf.as_ptr()));
 
         if !wp.is_null()
             && options_get_number_((*wp).options_ptr(), "allow-set-title") != 0
             && screen_set_title(
                 &mut *(*sctx).s,
-                CStr::from_ptr((*ictx).input_buf.cast()).to_bytes(),
+                CStr::from_ptr((*ictx).input_buf.as_ptr().cast()).to_bytes(),
                 true,
             )
         {
-            input_fire_pane_title_changed(wp, (*ictx).input_buf.cast());
+            input_fire_pane_title_changed(wp, (*ictx).input_buf.as_ptr());
             server_redraw_window_borders((*wp).window);
             server_status_window((*wp).window);
         }
@@ -2924,15 +2904,15 @@ unsafe fn input_exit_rename(ictx: *mut input_ctx) {
         log_debug!(
             "{}: \"{}\"",
             "input_exit_rename",
-            _s((*ictx).input_buf.cast::<u8>())
+            _s((*ictx).input_buf.as_ptr())
         );
 
-        if !utf8_isvalid(CStr::from_ptr((*ictx).input_buf.cast()).to_bytes()) {
+        if !utf8_isvalid(CStr::from_ptr((*ictx).input_buf.as_ptr().cast()).to_bytes()) {
             return;
         }
         let w = (*wp).window;
 
-        if (*ictx).input_len == 0 {
+        if (*ictx).input_len() == 0 {
             if let Some(o) = NonNull::new(options_get_only((*w).options_ptr(), "automatic-rename"))
             {
                 _ = options_remove_or_default(o.as_ptr(), None);
@@ -2942,7 +2922,7 @@ unsafe fn input_exit_rename(ictx: *mut input_ctx) {
             }
         } else {
             options_set_number((*w).options_ptr(), "automatic-rename", 0);
-            window_set_name(w, (*ictx).input_buf.cast(), true);
+            window_set_name(w, (*ictx).input_buf.as_ptr(), true);
         }
         server_redraw_window_borders(w);
         server_status_window(w);
@@ -4095,22 +4075,13 @@ mod tests {
         ictx.param_buf[..text.len()].copy_from_slice(text);
         ictx.param_buf[text.len()] = 0;
         ictx.param_len = text.len();
-        // SAFETY: `ictx` is a parser that `input_init` made.
-        let rc = unsafe { input_split(ictx) };
-        let list = (0..ictx.param_list_len as usize)
-            .map(|i| {
-                let ip = &ictx.param_list[i];
-                // SAFETY: the type says which member of the union is set, and a string is a C
-                // string.
-                unsafe {
-                    match ip.type_ {
-                        input_param_type::INPUT_MISSING => Missing,
-                        input_param_type::INPUT_NUMBER => Number(ip.union_.num),
-                        input_param_type::INPUT_STRING => {
-                            Text(CStr::from_ptr(ip.union_.str.cast()).to_bytes().to_vec())
-                        }
-                    }
-                }
+        let rc = if input_split(ictx).is_ok() { 0 } else { -1 };
+        let list = ictx.param_list[..ictx.param_list_len as usize]
+            .iter()
+            .map(|ip| match ip {
+                InputParam::Missing => Missing,
+                InputParam::Number(n) => Number(*n),
+                InputParam::String(s) => Text(s.clone()),
             })
             .collect();
         (rc, list)
@@ -4242,13 +4213,8 @@ mod tests {
 
     /// The bytes that the string collector of the parser holds, and the byte after them.
     fn collected(ictx: &input_ctx) -> (Vec<u8>, u8) {
-        // SAFETY: the buffer has `input_len` bytes, and the NUL after them.
-        unsafe {
-            (
-                std::slice::from_raw_parts(ictx.input_buf, ictx.input_len).to_vec(),
-                *ictx.input_buf.add(ictx.input_len),
-            )
-        }
+        let len = ictx.input_len();
+        (ictx.input_buf[..len].to_vec(), ictx.input_buf[len])
     }
 
     #[test]

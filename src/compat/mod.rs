@@ -27,7 +27,7 @@ pub use setproctitle::setproctitle_;
 pub use strlcat::strlcat;
 #[cfg(target_os = "macos")]
 pub use strlcpy::strlcpy;
-pub use strtonum::{strtonum, strtonum_};
+pub use strtonum::strtonum_;
 pub use unvis::strunvis;
 pub use vis::*;
 

@@ -3217,21 +3217,7 @@ pub fn window_pane_with_screen_id<R>(
 pub fn window_pane_pending_id(id: PaneId) -> Option<Vec<u8>> {
     with_state(|st| {
         st.panes.with_any(id, |p| {
-            let ictx = p.ictx.as_deref()?;
-            // SAFETY: the buffer of the parser holds `EVBUFFER_LENGTH` bytes at `EVBUFFER_DATA`. The
-            // bytes are copied here.
-            unsafe {
-                let pending = input_pending(ictx);
-                if pending.is_null() {
-                    return None;
-                }
-                // An empty buffer can have a null pointer for its data.
-                let len = EVBUFFER_LENGTH(pending);
-                if len == 0 {
-                    return Some(Vec::new());
-                }
-                Some(std::slice::from_raw_parts(EVBUFFER_DATA(pending), len).to_vec())
-            }
+            p.ictx.as_deref().map(|ictx| input_pending(ictx).to_vec())
         })
     })
     .flatten()
