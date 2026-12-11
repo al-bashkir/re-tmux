@@ -89,8 +89,9 @@ pub unsafe fn getopt(nargc: i32, nargv: *const *mut u8, ostr: *const u8) -> Opti
                 OPTIND += 1;
             }
             if OPTERR != 0 && *ostr != b':' {
-                let tmp = OPTOPT;
-                crate::c_eprintln!("retmux: unknown option -- {}", tmp as char);
+                // The byte is written as it is, also when it is not ASCII (C writes it with %c).
+                let text = [b"retmux: unknown option -- ".as_slice(), &[OPTOPT, b'\n']].concat();
+                _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
             }
             return Some(b'?');
         }
