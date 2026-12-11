@@ -114,7 +114,7 @@ pub struct client_file {
     path: Vec<u8>,
     /// The peer for the messages of a file of the client process. A file of the server side sends
     /// to the peer that its client has now (none once the client is lost).
-    peer: *mut tmuxpeer,
+    peer: Option<PeerId>,
     /// The map that holds this file, for a file of the client process.
     tree: *mut client_files,
     stream: i32,
@@ -171,6 +171,14 @@ fn client_peer(c: ClientId) -> Option<PeerId> {
 /// Send a message to the peer of a client. -1 if the client has no peer (it is lost).
 fn file_send(c: ClientId, type_: msgtype, msg: &[u8]) -> i32 {
     client_peer(c).map_or(-1, |peer| {
+        proc_send_id(peer, type_, None, msg).map_or(-1, |()| 0)
+    })
+}
+
+/// Send a message to a peer (of the client process). -1 if there is no peer or the message is not
+/// queued; a bad peer gets nothing and keeps no fd, as the message has none.
+fn peer_send(peer: Option<PeerId>, type_: msgtype, msg: &[u8]) -> i32 {
+    peer.map_or(-1, |peer| {
         proc_send_id(peer, type_, None, msg).map_or(-1, |()| 0)
     })
 }
@@ -237,7 +245,7 @@ fn file_new(c: Option<ClientId>, stream: i32, handler: Option<FileHandler>) -> c
         handler,
         buffer: EvBuffer::new(),
         path: Vec::new(),
-        peer: null_mut(),
+        peer: None,
         tree: null_mut(),
         stream,
         event: null_mut(),
@@ -845,7 +853,7 @@ unsafe fn file_find(files: *mut client_files, stream: i32) -> *mut client_file {
 /// `files` points to a map that is valid and that nothing else uses now, and that lives as long
 /// as the file. `peer` is the peer of the client process.
 unsafe fn file_create_with_peer(
-    peer: *mut tmuxpeer,
+    peer: Option<PeerId>,
     files: *mut client_files,
     stream: c_int,
     handler: Option<FileHandler>,
@@ -937,17 +945,9 @@ unsafe fn file_write_finished(cf: *mut client_file) {
             (*cf).fd = -1;
         }
 
-        let msg = msg_write_done {
-            stream: (*cf).stream,
-            error: (*cf).error,
-        };
-        proc_send(
-            (*cf).peer,
-            msgtype::MSG_WRITE_DONE,
-            -1,
-            &raw const msg as *const c_void,
-            size_of::<msg_write_done>(),
-        );
+        let msg = msg_bytes(&[(*cf).stream, (*cf).error], b"");
+        debug_assert_eq!(msg.len(), size_of::<msg_write_done>());
+        peer_send((*cf).peer, msgtype::MSG_WRITE_DONE, &msg);
 
         file_check(cf);
         file_free(cf);
@@ -1017,11 +1017,12 @@ pub unsafe extern "C-unwind" fn file_write_callback(_bev: *mut bufferevent, arg:
 /// Open a file for writing for the server (a message `MSG_WRITE_OPEN`), and tell the server.
 ///
 /// # Safety
-/// `files` points to the map of the client process, `peer` to its peer and `imsg` to a message
-/// that is valid for the call. `cb` is valid to call with `cbdata` for as long as the file lives.
+/// `files` points to the map of the client process and `imsg` to a message that is valid for the
+/// call. `cb` is valid to call with `cbdata` for as long as the file lives. `peer` is the peer of
+/// the client process.
 pub unsafe fn file_write_open(
     files: *mut client_files,
-    peer: *mut tmuxpeer,
+    peer: Option<PeerId>,
     imsg: *mut imsg,
     allow_streams: i32,
     close_received: i32,
@@ -1092,18 +1093,9 @@ pub unsafe fn file_write_open(
             break 'reply;
         }
         // reply:
-        let reply: msg_write_ready = msg_write_ready {
-            stream: (*msg).stream,
-            error,
-        };
-
-        proc_send(
-            peer,
-            msgtype::MSG_WRITE_READY,
-            -1,
-            &raw const reply as _,
-            size_of::<msg_write_ready>(),
-        );
+        let reply = msg_bytes(&[(*msg).stream, error], b"");
+        debug_assert_eq!(reply.len(), size_of::<msg_write_ready>());
+        peer_send(peer, msgtype::MSG_WRITE_READY, &reply);
     }
 }
 
@@ -1178,16 +1170,11 @@ pub unsafe extern "C-unwind" fn file_read_error_callback(
 
         log_debug!("read error file {}", (*cf).stream);
 
-        let msg: msg_read_done = msg_read_done {
-            stream: (*cf).stream,
-            error: if what & EVBUFFER_ERROR != 0 { EIO } else { 0 },
-        };
-        proc_send(
+        let error = if what & EVBUFFER_ERROR != 0 { EIO } else { 0 };
+        peer_send(
             (*cf).peer,
             msgtype::MSG_READ_DONE,
-            -1,
-            &raw const msg as *const c_void,
-            size_of::<msg_read_done>(),
+            &msg_bytes(&[(*cf).stream, error], b""),
         );
 
         bufferevent_free((*cf).event);
@@ -1229,13 +1216,7 @@ pub unsafe extern "C-unwind" fn file_read_callback(_bev: *mut bufferevent, arg: 
                 size_of::<msg_read_data>(),
             ));
             msg.extend_from_slice(std::slice::from_raw_parts(bdata, bsize));
-            proc_send(
-                (*cf).peer,
-                msgtype::MSG_READ,
-                -1,
-                msg.as_ptr().cast(),
-                msglen,
-            );
+            peer_send((*cf).peer, msgtype::MSG_READ, &msg);
 
             evbuffer_drain(EVBUFFER_INPUT((*cf).event), bsize);
         }
@@ -1246,11 +1227,12 @@ pub unsafe extern "C-unwind" fn file_read_callback(_bev: *mut bufferevent, arg: 
 /// it fails.
 ///
 /// # Safety
-/// `files` points to the map of the client process, `peer` to its peer and `imsg` to a message
-/// that is valid for the call. `cb` is valid to call with `cbdata` for as long as the file lives.
+/// `files` points to the map of the client process and `imsg` to a message that is valid for the
+/// call. `cb` is valid to call with `cbdata` for as long as the file lives. `peer` is the peer of
+/// the client process.
 pub unsafe fn file_read_open(
     files: *mut client_files,
-    peer: *mut tmuxpeer,
+    peer: Option<PeerId>,
     imsg: *mut imsg,
     allow_streams: c_int,
     close_received: c_int,
@@ -1322,16 +1304,10 @@ pub unsafe fn file_read_open(
             return;
         }
         // reply:
-        let reply = msg_read_done {
-            stream: (*msg).stream,
-            error,
-        };
-        proc_send(
+        peer_send(
             peer,
             msgtype::MSG_READ_DONE,
-            -1,
-            &raw const reply as _,
-            size_of::<msg_read_done>(),
+            &msg_bytes(&[(*msg).stream, error], b""),
         );
     }
 }

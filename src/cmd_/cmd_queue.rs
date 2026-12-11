@@ -804,11 +804,7 @@ fn cmdq_add_message(item: CmdqItemId, cmd: &cmd) {
 
     // The user of the peer, if it is not the user of the server.
     let mut user = String::new();
-    let peer = peer.map_or(std::ptr::null_mut(), peer_ptr);
-    if !peer.is_null() {
-        // SAFETY: the peer of a client that is not lost is valid (`server_client_lost` takes it
-        // away).
-        let uid = unsafe { proc_get_peer_uid(peer) };
+    if let Some(uid) = peer.and_then(proc_peer_uid) {
         // SAFETY: `getuid` has no precondition.
         if uid != uid_t::MAX && uid != unsafe { getuid() } {
             // SAFETY: `getpwuid` gives null or an entry with a C string for the name.

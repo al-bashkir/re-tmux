@@ -60,8 +60,6 @@ pub const PEER_BAD: i32 = 0x1;
 
 /// A socket to the other process. The peers are in `ServerState.peers`, by ID.
 pub struct tmuxpeer {
-    pub id: PeerId,
-
     pub ibuf: ImsgBuf,
     /// The event of the socket of `ibuf`: none until `proc_update_event`.
     pub event: Option<Event>,
@@ -401,7 +399,6 @@ pub fn proc_add_peer(fd: OwnedFd, dispatch: PeerDispatch) -> PeerId {
         st.peers.insert(
             id,
             Box::new(tmuxpeer {
-                id,
                 ibuf,
                 event: None,
                 uid,

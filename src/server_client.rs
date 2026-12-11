@@ -245,34 +245,6 @@ pub(crate) fn client_peer_send(c: &client, type_: msgtype, data: &[u8]) -> i32 {
     proc_send_id(peer, type_, None, data).map_or(-1, |()| 0)
 }
 
-/// The peer of a client as a pointer, null if it has none or it is gone (adapter for the peer
-/// calls that take a pointer).
-pub(crate) fn client_peer_ptr(c: &client) -> *mut tmuxpeer {
-    c.peer.map_or(null_mut(), peer_ptr)
-}
-
-/// The user of a peer (`-1` as an unsigned number when it is not known, or the peer is gone)
-/// (adapter for the callers that hold the peer by pointer: they get it from `client_peer_ptr`).
-///
-/// # Safety
-/// `peer` is a peer of the table.
-#[expect(unsafe_code)]
-pub unsafe fn proc_get_peer_uid(peer: *const tmuxpeer) -> uid_t {
-    // SAFETY: as the caller says.
-    proc_peer_uid(unsafe { (*peer).id }).unwrap_or(-1i32 as uid_t)
-}
-
-/// The group of a peer (`-1` as an unsigned number when it is not known, or the peer is gone)
-/// (adapter, as `proc_get_peer_uid`).
-///
-/// # Safety
-/// `peer` is a peer of the table.
-#[expect(unsafe_code)]
-pub unsafe fn proc_get_peer_gid(peer: *const tmuxpeer) -> gid_t {
-    // SAFETY: as the caller says.
-    proc_peer_gid(unsafe { (*peer).id }).unwrap_or(-1i32 as gid_t)
-}
-
 /// The user of the peer of a client, or `uid_t::MAX` (the unknown user, as for a peer that is
 /// gone) if it has none. C passes a null peer to `proc_get_peer_uid` and crashes.
 pub(crate) fn client_peer_uid_or_unknown(c: &client) -> uid_t {
@@ -4430,7 +4402,6 @@ mod tests {
         assert_eq!(c.pan_window, None);
         // C passes the null peer to proc_send and proc_get_peer_uid and crashes.
         assert_eq!(client_peer_send(&c, msgtype::MSG_READY, &[]), -1);
-        assert!(client_peer_ptr(&c).is_null());
         assert_eq!(client_peer_uid_or_unknown(&c), uid_t::MAX);
         client_kill(c.key);
     }
