@@ -138,7 +138,6 @@ pub enum InputOwner {
 #[repr(C)]
 pub struct input_ctx {
     wp: *mut window_pane,
-    event: *mut bufferevent,
     ctx: screen_write_ctx,
     palette: *mut colour_palette,
     c: *mut client,
@@ -1064,7 +1063,6 @@ unsafe fn input_restore_state(ictx: *mut input_ctx) {
 /// it to destroy the parser; its address stays the same while the owner holds it.
 pub unsafe fn input_init(
     wp: *mut window_pane,
-    bev: *mut bufferevent,
     palette: *mut colour_palette,
     c: *mut client,
     owner: InputOwner,
@@ -1074,7 +1072,6 @@ pub unsafe fn input_init(
         // are plain data, for which all zero bytes are the state of C `xcalloc`.
         let mut ictx = Box::new(input_ctx {
             wp,
-            event: bev,
             ctx: zeroed(),
             palette,
             c,
@@ -1402,14 +1399,10 @@ macro_rules! input_reply {
 
 /// Send reply.
 unsafe fn input_send_reply(ictx: *mut input_ctx, reply: &[u8]) {
-    unsafe {
-        let bev = (*ictx).event;
-
-        if !bev.is_null() {
-            log_debug!("input_send_reply: {}", String::from_utf8_lossy(reply));
-            bufferevent_write(bev, reply.as_ptr().cast(), reply.len());
-        }
-    }
+    // SAFETY: the caller gives a valid parser.
+    let owner = unsafe { (*ictx).owner };
+    log_debug!("input_send_reply: {}", String::from_utf8_lossy(reply));
+    input_write(owner, reply);
 }
 
 /// Reply to terminal query.
@@ -3540,9 +3533,9 @@ unsafe fn input_osc_52_reply(ictx: *mut input_ctx, clip: u8) {
             let mut len: usize = 0;
             let buf = paste_buffer_data(pb, &raw mut len);
             if (*ictx).input_end == input_end_type::INPUT_END_BEL {
-                input_reply_clipboard((*ictx).event, buf, len, c!("\x07"), clip);
+                input_reply_clipboard((*ictx).owner, buf, len, b"\x07", clip);
             } else {
-                input_reply_clipboard((*ictx).event, buf, len, c!("\x1b\\"), clip);
+                input_reply_clipboard((*ictx).owner, buf, len, b"\x1b\\", clip);
             }
             return;
         }
@@ -3686,32 +3679,43 @@ unsafe fn input_osc_104(ictx: *mut input_ctx, p: *const u8) {
 }
 
 pub unsafe fn input_reply_clipboard(
-    bev: *mut bufferevent,
+    owner: InputOwner,
     buf: *const u8,
     len: usize,
-    end: *const u8,
+    end: &[u8],
     clip: u8,
 ) {
-    unsafe {
-        let mut encoded = Vec::new();
+    let mut reply = b"\x1b]52;".to_vec();
 
-        if !buf.is_null() && len != 0 {
-            if len >= (i32::MAX as usize * 3 / 4) - 1 {
-                return;
+    let mut encoded = Vec::new();
+    if !buf.is_null() && len != 0 {
+        if len >= (i32::MAX as usize * 3 / 4) - 1 {
+            return;
+        }
+        // SAFETY: the caller gives len bytes at buf.
+        encoded = b64_ntop(unsafe { std::slice::from_raw_parts(buf, len) });
+    }
+
+    if clip != 0 {
+        reply.push(clip);
+    }
+    reply.push(b';');
+    reply.extend_from_slice(&encoded);
+    reply.extend_from_slice(end);
+    input_write(owner, &reply);
+}
+
+/// Write a reply to what the owner of the parser reads from: the pty of a pane or the job of a
+/// popup. A view mode has no program to write to, and an owner that is gone gets nothing.
+fn input_write(owner: InputOwner, reply: &[u8]) {
+    match owner {
+        InputOwner::Pane(id) => window_pane_write_id(id, reply),
+        InputOwner::Popup(id) => {
+            if let Some(Some(job)) = with_state(|st| st.popups.with(id, |pd| pd.job)) {
+                job_write_id(job, reply);
             }
-            // SAFETY: the caller gives len bytes at buf.
-            encoded = b64_ntop(std::slice::from_raw_parts(buf, len));
         }
-
-        bufferevent_write(bev, c!("\x1b]52;").cast(), 5);
-        if clip != 0 {
-            bufferevent_write(bev, (&raw const clip).cast(), 1);
-        }
-        bufferevent_write(bev, c!(";").cast(), 1);
-        if !encoded.is_empty() {
-            bufferevent_write(bev, encoded.as_ptr().cast(), encoded.len());
-        }
-        bufferevent_write(bev, end.cast(), strlen(end));
+        InputOwner::Copy(_) => (),
     }
 }
 
@@ -3945,11 +3949,7 @@ unsafe fn input_request_palette_reply(
 }
 
 /// Handle a clipboard reply.
-unsafe fn input_request_clipboard_reply(
-    ictx: *mut input_ctx,
-    ir: InputRequestFields,
-    data: *mut c_void,
-) {
+unsafe fn input_request_clipboard_reply(ir: InputRequestFields, data: *mut c_void) {
     unsafe {
         let cd = data as *mut input_request_clipboard_data;
 
@@ -3964,15 +3964,9 @@ unsafe fn input_request_clipboard_reply(
         }
 
         if ir.idx == input_end_type::INPUT_END_BEL as i32 {
-            input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x07"), (*cd).clip);
+            input_reply_clipboard(ir.owner, (*cd).buf, (*cd).len, b"\x07", (*cd).clip);
         } else {
-            input_reply_clipboard(
-                (*ictx).event,
-                (*cd).buf,
-                (*cd).len,
-                c!("\x1b\\"),
-                (*cd).clip,
-            );
+            input_reply_clipboard(ir.owner, (*cd).buf, (*cd).len, b"\x1b\\", (*cd).clip);
         }
     }
 }
@@ -4029,7 +4023,7 @@ pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, dat
                 if ir.type_ == input_request_type::INPUT_REQUEST_PALETTE {
                     input_request_palette_reply(ictx, ir, data);
                 } else if ir.type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
-                    input_request_clipboard_reply(ictx, ir, data);
+                    input_request_clipboard_reply(ir, data);
                 }
                 complete = true;
             }
@@ -4166,10 +4160,9 @@ mod tests {
     /// A parser with no pane, client or screen: only the parameter and string code runs on it. Its
     /// owner is a mode that is not in the table, so a timer of it would find nothing.
     fn parser() -> Box<input_ctx> {
-        // SAFETY: all the pointers are null: nothing reads a pane, a client or an event.
+        // SAFETY: all the pointers are null: nothing reads a pane, a client or a palette.
         unsafe {
             input_init(
-                null_mut(),
                 null_mut(),
                 null_mut(),
                 null_mut(),

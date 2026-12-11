@@ -711,13 +711,6 @@ pub fn job_send_key(id: JobId, s: &mut screen, key: key_code) {
     unsafe { input_key(s, event, key) };
 }
 
-/// The buffered event of a job, null if the job is gone (adapter for the input context of a popup,
-/// which holds the event to write its replies to the job). The event is valid until the job is
-/// freed.
-pub fn job_event_ptr(id: JobId) -> *mut bufferevent {
-    with_state(|s| s.jobs.with(id, |job| job.event)).unwrap_or(null_mut())
-}
-
 /// Take the first line that the job has written and nobody read yet (`evbuffer_readline`: any run
 /// of CR and LF ends a line), without its end, up to its first NUL byte as a C string. It gives
 /// nothing if no line is complete, or if the job is gone.

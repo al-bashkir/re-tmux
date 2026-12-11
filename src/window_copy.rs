@@ -1393,7 +1393,6 @@ fn window_copy_view_mode_init(
             null_mut(),
             null_mut(),
             null_mut(),
-            null_mut(),
             InputOwner::Copy(id),
         ));
         (*data).mx = (*data).cx;

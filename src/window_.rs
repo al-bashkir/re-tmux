@@ -2833,7 +2833,6 @@ pub fn window_pane_set_event_id(id: PaneId) {
         (*wp).event = event;
         (*wp).ictx = Some(input_init(
             wp,
-            event,
             &raw mut (*wp).palette,
             null_mut(),
             InputOwner::Pane(id),
