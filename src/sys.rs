@@ -241,6 +241,90 @@ pub(crate) fn accept(sock: BorrowedFd<'_>) -> Result<OwnedFd, Errno> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// A new Unix stream socket (`socket` of `AF_UNIX`, `SOCK_STREAM`, protocol 0).
+pub(crate) fn socket_unix_stream() -> Result<OwnedFd, Errno> {
+    // SAFETY: socket takes three ints and no pointer.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd == -1 {
+        return Err(Errno::last());
+    }
+    // SAFETY: socket made the descriptor, and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The address of a Unix socket (`sockaddr_un`).
+pub(crate) struct UnixAddr(libc::sockaddr_un);
+
+impl UnixAddr {
+    /// The address of the socket at `path`, which ends at its first NUL byte. `ENAMETOOLONG` if
+    /// the path does not fit in the address with its NUL byte.
+    pub(crate) fn new(path: &[u8]) -> Result<UnixAddr, Errno> {
+        let path = crate::until_nul(path);
+        // SAFETY: an all-zero sockaddr_un is valid: family 0 and a path of NUL bytes.
+        let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        if path.len() >= sa.sun_path.len() {
+            return Err(Errno(libc::ENAMETOOLONG));
+        }
+        for (to, from) in sa.sun_path.iter_mut().zip(path) {
+            *to = *from as _;
+        }
+        Ok(UnixAddr(sa))
+    }
+}
+
+/// Connect a socket to a Unix socket (`connect`, with the size of a whole `sockaddr_un`).
+pub(crate) fn connect(sock: BorrowedFd<'_>, addr: &UnixAddr) -> Result<(), Errno> {
+    // SAFETY: the address is a sockaddr_un that lives for the call, and the length is its size;
+    // the descriptor is open while it is borrowed.
+    let rc = unsafe {
+        libc::connect(
+            sock.as_raw_fd(),
+            (&raw const addr.0).cast(),
+            size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// Open a file (`open`). The descriptor is not close-on-exec unless `flags` says so.
+pub(crate) fn open(
+    path: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> Result<OwnedFd, Errno> {
+    // SAFETY: the path is a NUL-terminated string that lives for the call; the mode is passed as
+    // an unsigned int, as a variadic argument needs.
+    let fd = unsafe { libc::open(path.as_ptr(), flags, libc::c_uint::from(mode)) };
+    if fd == -1 {
+        return Err(Errno::last());
+    }
+    // SAFETY: open made the descriptor, and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Lock or unlock a file (`flock`). `op` is `LOCK_EX`, `LOCK_SH` or `LOCK_UN`, with `LOCK_NB`
+/// not to wait.
+pub(crate) fn flock(fd: BorrowedFd<'_>, op: libc::c_int) -> Result<(), Errno> {
+    // SAFETY: flock takes two ints and no pointer; the descriptor is open while it is borrowed.
+    if unsafe { libc::flock(fd.as_raw_fd(), op) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// Remove a name from the file system (`unlink`).
+pub(crate) fn unlink(path: &std::ffi::CStr) -> Result<(), Errno> {
+    // SAFETY: the path is a NUL-terminated string that lives for the call.
+    if unsafe { libc::unlink(path.as_ptr()) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
 /// The size of the control message that carries one file descriptor.
 // SAFETY: CMSG_SPACE only does arithmetic on its argument.
 const ONE_FD_SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
@@ -596,5 +680,81 @@ mod tests {
         sigprocmask_set(&old).unwrap();
         assert!(!blocked(libc::SIGUSR1));
         assert!(!blocked(libc::SIGTERM));
+    }
+
+    /// A directory for one test, with the name of the test and the process.
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("retmux-sys-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn c_path(path: &std::path::Path) -> std::ffi::CString {
+        std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).unwrap()
+    }
+
+    #[test]
+    fn connect_gives_enoent_econnrefused_or_a_connection() {
+        let dir = test_dir("connect");
+        let path = dir.join("sock");
+        let addr = UnixAddr::new(&c_path(&path).into_bytes()).unwrap();
+
+        let sock = socket_unix_stream().unwrap();
+        assert_eq!(connect(sock.as_fd(), &addr), Err(Errno(libc::ENOENT)));
+
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let sock = socket_unix_stream().unwrap();
+        assert_eq!(connect(sock.as_fd(), &addr), Ok(()));
+        let (mut peer, _) = listener.accept().unwrap();
+        std::fs::File::from(sock).write_all(b"x").unwrap();
+        let mut got = [0u8; 1];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"x");
+
+        // The socket file stays when the listener goes: nobody listens on it.
+        drop(listener);
+        let sock = socket_unix_stream().unwrap();
+        assert_eq!(connect(sock.as_fd(), &addr), Err(Errno(libc::ECONNREFUSED)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unix_addr_takes_a_path_shorter_than_the_address_and_ends_it_at_a_nul() {
+        let size = std::mem::size_of_val(&UnixAddr::new(b"a").unwrap().0.sun_path);
+        assert!(UnixAddr::new(&vec![b'a'; size - 1]).is_ok());
+        assert_eq!(
+            UnixAddr::new(&vec![b'a'; size]).err(),
+            Some(Errno(libc::ENAMETOOLONG))
+        );
+        let mut long = vec![b'a'; size];
+        long[3] = 0;
+        assert!(UnixAddr::new(&long).is_ok());
+        // The bytes are kept as they are.
+        let addr = UnixAddr::new(b"\x80\xe9").unwrap();
+        let head: Vec<u8> = addr.0.sun_path[..3].iter().map(|&c| c as u8).collect();
+        assert_eq!(head, [0x80, 0xe9, 0]);
+    }
+
+    #[test]
+    fn open_flock_and_unlink_work_on_a_lock_file() {
+        let dir = test_dir("lock");
+        let path = c_path(&dir.join("a.lock"));
+        assert_eq!(
+            open(&path, libc::O_WRONLY, 0).err(),
+            Some(Errno(libc::ENOENT))
+        );
+        let first = open(&path, libc::O_WRONLY | libc::O_CREAT, 0o600).unwrap();
+        let second = open(&path, libc::O_WRONLY | libc::O_CREAT, 0o600).unwrap();
+        assert_eq!(flock(first.as_fd(), libc::LOCK_EX | libc::LOCK_NB), Ok(()));
+        assert_eq!(
+            flock(second.as_fd(), libc::LOCK_EX | libc::LOCK_NB),
+            Err(Errno(libc::EAGAIN))
+        );
+        assert_eq!(flock(first.as_fd(), libc::LOCK_UN), Ok(()));
+        assert_eq!(flock(second.as_fd(), libc::LOCK_EX), Ok(()));
+
+        assert_eq!(unlink(&path), Ok(()));
+        assert_eq!(unlink(&path), Err(Errno(libc::ENOENT)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

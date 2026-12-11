@@ -13,21 +13,21 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::cell::RefCell;
 use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 use crate::compat::{
     WAIT_ANY, closefrom,
     imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE, imsg},
 };
 use crate::libc::{
-    AF_UNIX, CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENAMETOOLONG, ENOENT, HUPCL, ICRNL,
-    IXANY, LOCK_EX, LOCK_NB, O_CREAT, O_WRONLY, ONLCR, OPOST, SIGCHLD, SIGCONT, SIGHUP, SIGTERM,
-    SIGTSTP, SIGWINCH, SOCK_STREAM, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TCSAFLUSH, TCSANOW,
-    VMIN, VTIME, WNOHANG, cfgetispeed, cfgetospeed, cfmakeraw, cfsetispeed, cfsetospeed, close,
-    connect, dup, execl, flock, getppid, isatty, kill, memcpy, open, sockaddr, sockaddr_un, socket,
-    strerror, strlen, strsignal, system, tcgetattr, tcsetattr, unlink, waitpid,
+    CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENOENT, HUPCL, ICRNL, IXANY, LOCK_EX, LOCK_NB,
+    O_CREAT, O_WRONLY, ONLCR, OPOST, SIGCHLD, SIGCONT, SIGHUP, SIGTERM, SIGTSTP, SIGWINCH,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG,
+    cfgetispeed, cfgetospeed, cfmakeraw, cfsetispeed, cfsetospeed, close, dup, execl, getppid,
+    isatty, kill, memcpy, strerror, strlen, strsignal, system, tcgetattr, tcsetattr, waitpid,
 };
 use crate::options_::options_free;
-use crate::sys::{SignalAction, sigaction};
+use crate::sys::{self, Errno, SignalAction, UnixAddr, sigaction};
 use crate::*;
 
 #[repr(i32)]
@@ -117,120 +117,144 @@ fn client_files_ptr() -> *mut client_files {
     CLIENT_FILES.with(RefCell::as_ptr)
 }
 
-pub unsafe fn client_get_lock(lockfile: *mut u8) -> i32 {
-    unsafe {
-        log_debug!("lock file is {}", _s(lockfile));
+/// What `client_get_lock` found.
+enum ClientLock {
+    /// The lock file is open. It is locked, or the lock failed with an error other than "busy".
+    Held(OwnedFd),
+    /// Another process held the lock and has let it go: the client connects again.
+    Waited,
+    /// The lock file could not be opened.
+    Failed,
+}
 
-        let lockfd = open(lockfile, O_WRONLY | O_CREAT, 0o600);
-        if lockfd == -1 {
-            log_debug!("open failed: {}", strerror(errno!()));
-            return -1;
+impl ClientLock {
+    /// The number of the result in C: the descriptor, or -1 or -2.
+    fn code(&self) -> i32 {
+        match self {
+            ClientLock::Held(fd) => fd.as_raw_fd(),
+            ClientLock::Waited => -2,
+            ClientLock::Failed => -1,
         }
-
-        if flock(lockfd, LOCK_EX | LOCK_NB) == -1 {
-            log_debug!("flock failed: {}", strerror(errno!()));
-            if errno!() != EAGAIN {
-                return lockfd;
-            }
-            while flock(lockfd, LOCK_EX) == -1 && errno!() == EINTR {}
-            close(lockfd);
-            return -2;
-        }
-        log_debug!("flock succeeded");
-
-        lockfd
     }
 }
 
-pub unsafe fn client_connect(base: *mut event_base, path: *const u8, flags: client_flag) -> i32 {
-    unsafe {
-        let mut sa: sockaddr_un = zeroed();
-        let mut fd;
-        let mut lockfd = -1;
-        let mut locked: i32 = 0;
-        let mut lockfile: *mut u8 = null_mut();
+/// Take the lock of the file that guards the start of the server. A lock that another process
+/// holds is waited for, and then let go.
+fn client_get_lock(lockfile: &CStr) -> ClientLock {
+    log_debug!("lock file is {}", _b(lockfile.to_bytes()));
 
-        sa.sun_family = AF_UNIX as libc::sa_family_t;
-        let size = strlcpy(&raw mut sa.sun_path as _, path, size_of_val(&sa.sun_path));
-        if size >= size_of_val(&sa.sun_path) {
-            errno!() = ENAMETOOLONG;
-            return -1;
+    let lockfd = match sys::open(lockfile, O_WRONLY | O_CREAT, 0o600) {
+        Ok(fd) => fd,
+        Err(e) => {
+            log_debug!("open failed: {}", e);
+            return ClientLock::Failed;
         }
-        log_debug!("socket is {}", _s(path));
+    };
 
-        'failed: {
-            'retry: loop {
-                fd = socket(AF_UNIX, SOCK_STREAM, 0);
-                if fd == -1 {
-                    return -1;
-                }
-
-                log_debug!("trying connect");
-                if connect(
-                    fd,
-                    &raw const sa as *const sockaddr,
-                    size_of::<sockaddr_un>() as u32,
-                ) == -1
-                {
-                    log_debug!("connect failed: {}", strerror(errno!()));
-                    if errno!() != ECONNREFUSED && errno!() != ENOENT {
-                        break 'failed;
-                    }
-                    if flags.intersects(client_flag::NOSTARTSERVER) {
-                        break 'failed;
-                    }
-                    if !flags.intersects(client_flag::STARTSERVER) {
-                        break 'failed;
-                    }
-                    close(fd);
-
-                    if locked == 0 {
-                        let name = [CStr::from_ptr(path.cast()).to_bytes(), b".lock"].concat();
-                        lockfile = xstrdup_bytes(&name).as_ptr();
-                        lockfd = client_get_lock(lockfile);
-                        if lockfd < 0 {
-                            log_debug!("didn't get lock ({})", lockfd);
-
-                            free_(lockfile);
-                            lockfile = null_mut();
-
-                            if lockfd == -2 {
-                                continue 'retry;
-                            }
-                        }
-                        log_debug!("got lock ({})", lockfd);
-
-                        locked = 1;
-                        continue 'retry;
-                    }
-
-                    if lockfd >= 0 && unlink(path) != 0 && errno!() != ENOENT {
-                        free_(lockfile);
-                        close(lockfd);
-                        return -1;
-                    }
-                    fd = server_start(client_proc(), flags, base, lockfd, lockfile);
-                }
-
-                break 'retry;
-            }
-
-            if locked != 0 && lockfd >= 0 {
-                free_(lockfile);
-                close(lockfd);
-            }
-            setblocking(fd, 0);
-            return fd;
+    if let Err(e) = sys::flock(lockfd.as_fd(), LOCK_EX | LOCK_NB) {
+        log_debug!("flock failed: {}", e);
+        if e.0 != EAGAIN {
+            return ClientLock::Held(lockfd);
         }
-
-        // failed:
-        if locked != 0 {
-            free_(lockfile as _);
-            close(lockfd);
-        }
-        close(fd);
-        -1
+        while sys::flock(lockfd.as_fd(), LOCK_EX) == Err(Errno(EINTR)) {}
+        return ClientLock::Waited;
     }
+    log_debug!("flock succeeded");
+
+    ClientLock::Held(lockfd)
+}
+
+/// Connect to the server at `path` (bytes up to the first NUL), and start the server when the
+/// flags say so and nobody listens. The socket is not blocking. The error is the errno of the
+/// call that failed.
+///
+/// # Safety
+/// The process has one thread, and the client process is started (`client_main` did it): the
+/// server is made from it. `base` is the event base of the client process.
+pub unsafe fn client_connect(
+    base: *mut event_base,
+    path: &[u8],
+    flags: client_flag,
+) -> Result<OwnedFd, Errno> {
+    let path = until_nul(path);
+    let addr = UnixAddr::new(path)?;
+    log_debug!("socket is {}", _b(path));
+    let path_c = CString::new(path).unwrap_or_default();
+    let lockname = CString::new([path, b".lock"].concat()).unwrap_or_default();
+
+    let mut locked = false;
+    let mut lockfd: Option<OwnedFd> = None;
+    let sock = loop {
+        let sock = sys::socket_unix_stream()?;
+
+        log_debug!("trying connect");
+        let Err(e) = sys::connect(sock.as_fd(), &addr) else {
+            break sock;
+        };
+        log_debug!("connect failed: {}", e);
+        if e.0 != ECONNREFUSED && e.0 != ENOENT {
+            return Err(e);
+        }
+        if flags.intersects(client_flag::NOSTARTSERVER) {
+            return Err(e);
+        }
+        if !flags.intersects(client_flag::STARTSERVER) {
+            return Err(e);
+        }
+        drop(sock);
+
+        if !locked {
+            let lock = client_get_lock(&lockname);
+            if !matches!(lock, ClientLock::Held(_)) {
+                log_debug!("didn't get lock ({})", lock.code());
+
+                if matches!(lock, ClientLock::Waited) {
+                    continue;
+                }
+            }
+            log_debug!("got lock ({})", lock.code());
+            lockfd = match lock {
+                ClientLock::Held(fd) => Some(fd),
+                ClientLock::Waited | ClientLock::Failed => None,
+            };
+
+            locked = true;
+            continue;
+        }
+
+        if lockfd.is_some()
+            && let Err(e) = sys::unlink(&path_c)
+            && e.0 != ENOENT
+        {
+            return Err(e);
+        }
+        // The server frees the path of the lock file and closes the lock file in the server
+        // process, and does not return there; here they are freed and closed after the call.
+        let lockfile = if lockfd.is_some() {
+            xstrdup_bytes(lockname.to_bytes()).as_ptr()
+        } else {
+            null_mut()
+        };
+        let raw = lockfd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        // SAFETY: the process has one thread. `client_proc` is the process of the client, `base`
+        // its event base, and `raw` is -1 or the lock file, which is open, with `lockfile` its
+        // malloc'ed path; the call keeps neither, and they are freed or closed below.
+        let fd = unsafe { server_start(client_proc(), flags, base, raw, lockfile) };
+        // SAFETY: `lockfile` is null or the malloc'ed path made above.
+        unsafe { free_(lockfile) };
+        if fd == -1 {
+            return Err(Errno(
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+            ));
+        }
+        // SAFETY: `server_start` gives an open descriptor that nothing else owns.
+        break unsafe { OwnedFd::from_raw_fd(fd) };
+    };
+
+    drop(lockfd);
+    // C ignores the result.
+    let _ = sys::setblocking(sock.as_fd(), false);
+    Ok(sock)
 }
 
 /// The text of the reason that the client exits, as bytes.
@@ -319,6 +343,8 @@ pub unsafe extern "C-unwind" fn client_main(
         with_client(|c| c.flags = client_flags_now);
         log_debug!("flags are {:#x}", client_flags_now.bits() as c_ulonglong);
 
+        let socket_path = CStr::from_ptr(SOCKET_PATH.cast()).to_bytes();
+
         // #ifdef HAVE_SYSTEMD
         #[cfg(feature = "systemd")]
         {
@@ -326,28 +352,35 @@ pub unsafe extern "C-unwind" fn client_main(
                 fn systemd_activated() -> i32;
             }
             if systemd_activated() != 0 {
-                fd = server_start(proc_, flags, base, 0, null_mut());
+                let started = server_start(proc_, flags, base, 0, null_mut());
+                fd = if started == -1 {
+                    Err(Errno(errno!()))
+                } else {
+                    Ok(OwnedFd::from_raw_fd(started))
+                };
             } else {
-                fd = client_connect(base, SOCKET_PATH, client_flags_now);
+                fd = client_connect(base, socket_path, client_flags_now);
             }
         }
         #[cfg(not(feature = "systemd"))]
         {
-            fd = client_connect(base, SOCKET_PATH, client_flags_now);
+            fd = client_connect(base, socket_path, client_flags_now);
         }
-        if fd == -1 {
-            // The path is bytes: they are written as they are, also when they are not UTF-8.
-            let path = CStr::from_ptr(SOCKET_PATH.cast()).to_bytes();
-            let text = if errno!() == ECONNREFUSED {
-                [b"no server running on ", path, b"\n"].concat()
-            } else {
-                let cause = format!(" ({})\n", strerror(errno!()));
-                [b"error connecting to ", path, cause.as_bytes()].concat()
-            };
-            _ = std::io::stderr().write_all(&text);
-            return 1;
-        }
-        let peer = proc_add_peer(fd, PeerDispatch::Client);
+        let fd = match fd {
+            Ok(fd) => fd,
+            Err(Errno(e)) => {
+                // The path is bytes: they are written as they are, also when they are not UTF-8.
+                let text = if e == ECONNREFUSED {
+                    [b"no server running on ", socket_path, b"\n"].concat()
+                } else {
+                    let cause = format!(" ({})\n", Errno(e));
+                    [b"error connecting to ", socket_path, cause.as_bytes()].concat()
+                };
+                _ = std::io::stderr().write_all(&text);
+                return 1;
+            }
+        };
+        let peer = proc_add_peer(fd.into_raw_fd(), PeerDispatch::Client);
         with_client(|c| c.peer = peer);
 
         let cwd = find_cwd().map(|e| {
