@@ -604,9 +604,7 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
 
 pub unsafe fn tty_close(tty: *mut tty) {
     unsafe {
-        if event_initialized(&raw mut (*tty).key_timer) != 0 {
-            evtimer_del(&raw mut (*tty).key_timer);
-        }
+        (*tty).key_timer.del();
         tty_stop_tty(tty);
 
         if (*tty).flags.intersects(tty_flags::TTY_OPENED) {
@@ -627,6 +625,8 @@ pub unsafe fn tty_free(tty: *mut tty) {
     unsafe {
         tty_close(tty);
 
+        // Drop the key timer: it frees its event.
+        (*tty).key_timer = Timer::new();
         (*tty).r = None;
     }
 }

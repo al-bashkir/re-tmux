@@ -2222,7 +2222,7 @@ struct tty {
     mouse_drag_update: Option<unsafe fn(*mut client, *mut mouse_event)>,
     mouse_drag_release: Option<unsafe fn(*mut client, *mut mouse_event)>,
 
-    key_timer: event,
+    key_timer: Timer,
     key_tree: Option<Box<tty_key>>,
 }
 

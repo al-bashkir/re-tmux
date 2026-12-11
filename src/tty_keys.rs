@@ -1969,17 +1969,10 @@ unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
         tv.tv_usec = ((delay % 1000) * 1000) as libc::suseconds_t;
 
         // Start the timer: its argument is the ID of the client, which the callback looks up.
-        if event_initialized(&raw const (*tty).key_timer) != 0 {
-            evtimer_del(&raw mut (*tty).key_timer);
-        }
-        event_set(
-            &raw mut (*tty).key_timer,
-            -1,
-            0,
-            Some(tty_keys_callback),
-            id_bits(client_id_of(c)),
-        );
-        evtimer_add(&raw mut (*tty).key_timer, &raw const tv);
+        (*tty)
+            .key_timer
+            .set(tty_keys_callback, id_bits(client_id_of(c)));
+        (*tty).key_timer.add(Some(&tv));
 
         (*tty).flags |= tty_flags::TTY_TIMER;
     }
@@ -2009,9 +2002,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         // If the client has no session, there is nowhere to send input.
         if (*c).session.is_null() {
             log_debug!("{}: discard keys with no session", _s((*c).name));
-            if event_initialized(&raw const (*tty).key_timer) != 0 {
-                evtimer_del(&raw mut (*tty).key_timer);
-            }
+            (*tty).key_timer.del();
             (*tty).flags &= !tty_flags::TTY_TIMER;
             evbuffer_drain((*tty).in_, len);
             return 1;
@@ -2023,9 +2014,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                 Step::Partial => {
                     // If timer is going, check for expiration.
                     if (*tty).flags.intersects(tty_flags::TTY_TIMER) {
-                        if evtimer_initialized(&raw mut (*tty).key_timer)
-                            && evtimer_pending(&raw mut (*tty).key_timer, null_mut()) == 0
-                        {
+                        if (*tty).key_timer.initialized() && !(*tty).key_timer.pending() {
                             (replies, expired) = (false, true);
                             continue;
                         }
@@ -2054,9 +2043,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         };
 
         // Remove key timer.
-        if event_initialized(&raw const (*tty).key_timer) != 0 {
-            evtimer_del(&raw mut (*tty).key_timer);
-        }
+        (*tty).key_timer.del();
         (*tty).flags &= !tty_flags::TTY_TIMER;
 
         // Remove data from buffer, as C does before the key goes to the client: the handler can
