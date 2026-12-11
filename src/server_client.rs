@@ -11,6 +11,13 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The clients of the server: the messages that they send, their keys and mouse events, the
+//! loop that redraws them and resizes the windows, and the loss of a client. What is still unsafe
+//! is marked with `expect(unsafe_code)`: the functions that take or give raw pointers of clients,
+//! sessions, windows and panes (the tty code, the key tables and bindings, the screen redraw and
+//! the old callers of the adapters), and the C globals.
+#![deny(unsafe_code)]
+
 use crate::options_::*;
 use crate::*;
 use crate::{compat::imsg::Imsg, options_::options_get_number_};
@@ -121,6 +128,7 @@ pub fn server_client_overlay_range(
 }
 
 /// Check if this client is inside this server.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_check_nested(c: *mut client) -> bool {
     unsafe {
         let envent = environ_find((*c).environ, c!("TMUX"));
@@ -139,6 +147,7 @@ pub unsafe fn server_client_check_nested(c: *mut client) -> bool {
 }
 
 /// Set client key table.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_set_key_table(c: *mut client, mut name: *const u8) {
     unsafe {
         if name.is_null() {
@@ -154,6 +163,7 @@ pub unsafe fn server_client_set_key_table(c: *mut client, mut name: *const u8) {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn server_client_key_table_activity_diff(c: *mut client) -> u64 {
     unsafe {
         let mut diff: libc::timeval = zeroed();
@@ -167,6 +177,7 @@ pub unsafe fn server_client_key_table_activity_diff(c: *mut client) -> u64 {
 }
 
 /// Get default key table.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_get_key_table(c: *mut client) -> *const u8 {
     unsafe {
         let s = (*c).session;
@@ -183,6 +194,7 @@ pub unsafe fn server_client_get_key_table(c: *mut client) -> *const u8 {
 }
 
 /// Is this table the default key table?
+#[expect(unsafe_code)]
 pub unsafe fn server_client_is_default_key_table(c: *mut client, table: *mut key_table) -> bool {
     unsafe { libc::strcmp((*table).name_ptr(), server_client_get_key_table(c)) == 0 }
 }
@@ -190,6 +202,7 @@ pub unsafe fn server_client_is_default_key_table(c: *mut client, table: *mut key
 /// Make a client that is not in the table yet: the plain fields of a client that has just
 /// connected. The table owns the box from `server_client_create` until `server_client_free`, and
 /// the box does not move, so old code can keep the pointer.
+#[expect(unsafe_code)]
 fn client_new(id: u64) -> Box<client> {
     // SAFETY: all zero bytes are a valid client: the fields that need more are written below, and
     // the fields that have a drop glue (the timers, the lists and the options of boxes) are
@@ -240,6 +253,7 @@ pub(crate) fn client_peer_ptr(c: &client) -> *mut tmuxpeer {
 
 /// The user of the peer of a client, or `uid_t::MAX` (the unknown user, as for a peer that is
 /// gone) if it has none. C passes a null peer to `proc_get_peer_uid` and crashes.
+#[expect(unsafe_code)]
 pub(crate) fn client_peer_uid_or_unknown(c: &client) -> uid_t {
     let peer = client_peer_ptr(c);
     if peer.is_null() {
@@ -250,6 +264,7 @@ pub(crate) fn client_peer_uid_or_unknown(c: &client) -> uid_t {
 }
 
 /// Create a new client.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_create(fd: i32) -> *mut client {
     static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -280,6 +295,7 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
 }
 
 /// Open client terminal if needed.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_open(c: *mut client, cause: *mut *mut u8) -> i32 {
     unsafe {
         let mut ttynam = _PATH_TTY;
@@ -329,6 +345,7 @@ pub unsafe fn server_client_open(c: *mut client, cause: *mut *mut u8) -> i32 {
 }
 
 /// Lost an attached client.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_attached_lost(c: *mut client) {
     unsafe {
         log_debug!("lost attached client {:p}", c);
@@ -361,6 +378,7 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
 }
 
 /// Add the session, window, window index and pane of the target of a client event to a payload.
+#[expect(unsafe_code)]
 unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
     unsafe {
         if !fs.w_ptr().is_null() {
@@ -378,6 +396,7 @@ unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) 
 }
 
 /// Fire the event for a client that is attached to another session, with the old and new session.
+#[expect(unsafe_code)]
 unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) {
     unsafe {
         let mut ep = event_payload_create();
@@ -399,6 +418,7 @@ unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) 
 }
 
 /// Fire the event for a resized client, with the size before and after.
+#[expect(unsafe_code)]
 unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
     unsafe {
         let mut ep = event_payload_create();
@@ -420,6 +440,7 @@ unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
 }
 
 /// Set client session.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
     unsafe {
         let old = (*c).session;
@@ -465,12 +486,14 @@ fn client_update<R>(id: ClientId, f: impl FnOnce(&mut client) -> R) -> Option<R>
 ///
 /// # Safety
 /// `c` is a client in the table.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_lost(c: *mut client) {
     // SAFETY: as the caller says.
     server_client_lost_id(unsafe { client_id_of(c) });
 }
 
 /// Lost a client. The steps are in the order of C; the descriptors are closed where C closes them.
+#[expect(unsafe_code)]
 pub fn server_client_lost_id(id: ClientId) {
     let c = client_ptr_any(id);
     if c.is_null() {
@@ -593,6 +616,7 @@ pub fn server_client_lost_id(id: ClientId) {
 }
 
 /// Remove reference from a client.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_unref(c: *mut client) {
     unsafe {
         log_debug!("unref client {:p} ({} references)", c, (*c).references);
@@ -608,6 +632,7 @@ pub unsafe fn server_client_unref(c: *mut client) {
 /// A held ID of a client counts in the `references` field of the client: the table entry has no
 /// count, and the free comes from `server_client_unref` at the last reference, as in C (adapter
 /// for the code that keeps the count in the client).
+#[expect(unsafe_code)]
 impl Counted for ClientId {
     fn add_ref(self, _from: &'static str) {
         let c = client_ptr_any(self);
@@ -630,6 +655,7 @@ impl Counted for ClientId {
 /// reference again is freed when that reference goes. When the references go 0, 1, 0, the free is
 /// scheduled twice: the second call finds no client and does nothing. C frees the queue on each
 /// call, so it frees it twice, or stops on a queue that is not empty yet.
+#[expect(unsafe_code)]
 pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: *mut c_void) {
     // SAFETY: `arg` comes from id_arg in server_client_unref, and libevent calls this once for it.
     let id: ClientId = unsafe { take_id_arg(arg) };
@@ -662,6 +688,7 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
 }
 
 /// Suspend a client.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_suspend(c: *mut client) {
     unsafe {
         let s: *mut session = (*c).session;
@@ -677,6 +704,7 @@ pub unsafe fn server_client_suspend(c: *mut client) {
 }
 
 /// Detach a client.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_detach(c: *mut client, msgtype: msgtype) {
     unsafe {
         let s = (*c).session;
@@ -722,6 +750,7 @@ pub fn server_client_exec(c: ClientId, cmd: &[u8]) {
 }
 
 /// Is this point inside the area of an auto-hide scrollbar that reacts to the mouse?
+#[expect(unsafe_code)]
 unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64) -> bool {
     unsafe {
         let w = (*wp).window;
@@ -754,6 +783,7 @@ unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64
 
 /// Show the auto-hide scrollbars the mouse is over, and start the timer of the others, when the
 /// mouse moves.
+#[expect(unsafe_code)]
 unsafe fn server_client_update_scrollbar_hover(
     c: *mut client,
     type_: key_code_type,
@@ -780,6 +810,7 @@ unsafe fn server_client_update_scrollbar_hover(
 }
 
 /// Work out where a position in the window is: pane, scrollbar, border or nowhere.
+#[expect(unsafe_code)]
 unsafe fn server_client_check_mouse_in_pane(
     wp: *mut window_pane,
     px: u32,
@@ -1095,6 +1126,7 @@ fn mouse_key_modifiers(b: u32) -> key_code {
 }
 
 /// Check for mouse keys.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -> key_code {
     unsafe {
         let m = &raw mut (*event).m;
@@ -1547,6 +1579,7 @@ fn server_client_is_fast(activity: timeval, last: timeval, t: i32) -> bool {
 }
 
 /// Is this fast enough to probably be a paste?
+#[expect(unsafe_code)]
 fn server_client_is_assume_paste(c: ClientId) -> bool {
     let Some((flags, session, activity, last, term)) = client_fields::with_client(c, |c| {
         (
@@ -1700,6 +1733,7 @@ fn server_client_handle_dead_key(wp: Option<PaneId>, key: key_code) -> bool {
 ///
 /// # Safety
 /// `event` is a valid key event that this function frees, and `item` is the item of the callback.
+#[expect(unsafe_code)]
 unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event) -> cmd_retval {
     unsafe {
         let item = cmdq_item_ptr(item_id);
@@ -2053,6 +2087,7 @@ fn mouse_to_window(m: &mut mouse_event, ox: u32, oy: u32) {
 }
 
 /// Handle a key event for the menu of the window, if there is one.
+#[expect(unsafe_code)]
 unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bool {
     // SAFETY: the client has a session with a current window; the pointers that the other
     // functions get are made from the references, and the window is found again after the key.
@@ -2087,6 +2122,7 @@ unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bo
 ///
 /// # Safety
 /// `c` is the pointer of a client in the table, which has the session `s`.
+#[expect(unsafe_code)]
 unsafe fn server_client_handle_capture_key(
     c: *mut client,
     s: SessionId,
@@ -2133,6 +2169,7 @@ unsafe fn server_client_handle_capture_key(
 ///
 /// # Safety
 /// `c` is the pointer of a client that has the session `s`.
+#[expect(unsafe_code)]
 unsafe fn server_client_handle_pane_prompt_key(
     c: *mut client,
     s: SessionId,
@@ -2170,6 +2207,7 @@ unsafe fn server_client_handle_pane_prompt_key(
 ///
 /// # Safety
 /// `event` is a valid key event that the queued callback frees.
+#[expect(unsafe_code)]
 unsafe fn server_client_handle_key0(
     id: ClientId,
     event: *mut key_event,
@@ -2268,6 +2306,7 @@ unsafe fn server_client_handle_key0(
 ///
 /// # Safety
 /// `c` is a client in the table, and `event` is a valid key event that the queued callback frees.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) -> i32 {
     // SAFETY: as the caller says.
     unsafe { server_client_handle_key0(client_id_of(c), event, None, None) }
@@ -2279,6 +2318,7 @@ pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) ->
 /// # Safety
 /// `c` is a client in the table, `event` is a valid key event that the queued callback frees,
 /// `after` is an item in the queue, and `next` is null or valid for a write.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_handle_key_after(
     c: *mut client,
     event: *mut key_event,
@@ -2302,6 +2342,7 @@ pub unsafe fn server_client_handle_key_after(
 }
 
 /// Client functions that need to happen every loop.
+#[expect(unsafe_code)]
 pub fn server_client_loop() {
     // Check for window resize. This is done before redrawing.
     for w in all_window_ids() {
@@ -2515,6 +2556,7 @@ pub fn server_client_check_pane_resize(id: PaneId) {
 }
 
 /// Check pane buffer size.
+#[expect(unsafe_code)]
 fn server_client_check_pane_buffer(id: PaneId) {
     let wp = pane_ptr(id);
     if wp.is_null() {
@@ -2528,6 +2570,7 @@ fn server_client_check_pane_buffer(id: PaneId) {
 ///
 /// # Safety
 /// `wp` is a live pane.
+#[expect(unsafe_code)]
 unsafe fn server_client_trim_pane_buffer(wp: *mut window_pane) {
     unsafe {
         let evb = EVBUFFER_INPUT((*wp).event);
@@ -2628,6 +2671,7 @@ unsafe fn server_client_trim_pane_buffer(wp: *mut window_pane) {
 
 /// Move the cursor for the prompt of a pane. Returns false if the pane has no prompt. The cursor
 /// of the pane is off; it is on only when the cursor of the prompt can be seen.
+#[expect(unsafe_code)]
 unsafe fn server_client_prompt_cursor(
     c: *mut client,
     wp: *mut window_pane,
@@ -2679,6 +2723,7 @@ unsafe fn server_client_prompt_cursor(
 ///
 /// `tty_region/tty_reset/tty_update_mode` already take care of not resetting
 /// things that are already in their default state.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_reset_state(c: *mut client) {
     unsafe {
         let tty = &raw mut (*c).tty;
@@ -2861,6 +2906,7 @@ fn timer_client(arg: *mut c_void) -> *mut client {
 }
 
 /// Repeat time callback.
+#[expect(unsafe_code)]
 extern "C-unwind" fn server_client_repeat_timer(_fd: i32, _events: i16, arg: *mut c_void) {
     unsafe {
         let c = timer_client(arg);
@@ -2877,6 +2923,7 @@ extern "C-unwind" fn server_client_repeat_timer(_fd: i32, _events: i16, arg: *mu
 }
 
 /// Double-click callback.
+#[expect(unsafe_code)]
 extern "C-unwind" fn server_client_click_timer(_fd: i32, _events: i16, arg: *mut c_void) {
     unsafe {
         let c = timer_client(arg);
@@ -2903,6 +2950,7 @@ extern "C-unwind" fn server_client_click_timer(_fd: i32, _events: i16, arg: *mut
 }
 
 /// Start client exit timer.
+#[expect(unsafe_code)]
 unsafe fn server_client_start_exit_timer(c: *mut client) {
     unsafe {
         let tv = libc::timeval {
@@ -2917,6 +2965,7 @@ unsafe fn server_client_start_exit_timer(c: *mut client) {
 }
 
 /// Exit timer has expired: stop waiting for the client.
+#[expect(unsafe_code)]
 extern "C-unwind" fn server_client_exit_timer(_fd: i32, _events: i16, arg: *mut c_void) {
     unsafe {
         let c = timer_client(arg);
@@ -2948,6 +2997,7 @@ extern "C-unwind" fn server_client_exit_timer(_fd: i32, _events: i16, arg: *mut 
 }
 
 /// Check if client should be exited, abandoning buffered output if forced.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
     unsafe {
         if (*c)
@@ -3003,12 +3053,14 @@ pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
 }
 
 /// Redraw timer callback.
+#[expect(unsafe_code)]
 pub unsafe extern "C-unwind" fn server_client_redraw_timer(_fd: i32, _events: i16, _: *mut c_void) {
     log_debug!("redraw timer fired");
 }
 
 // Check if modes need to be updated. Only modes in the current window are
 // updated and it is done when the status line is redrawn.
+#[expect(unsafe_code)]
 fn server_client_check_modes(c: ClientId) {
     let Some(flags) = client_fields::with_client(c, |c| c.flags) else {
         return;
@@ -3049,6 +3101,7 @@ fn server_client_any_pane_redraw(c: ClientId) -> bool {
 }
 
 /// Check for client redraws.
+#[expect(unsafe_code)]
 fn server_client_check_redraw(id: ClientId) {
     let c = client_ptr_any(id);
     if c.is_null() || client_fields::client_window(id).is_none() {
@@ -3063,6 +3116,7 @@ fn server_client_check_redraw(id: ClientId) {
 ///
 /// # Safety
 /// `c` is the client with the ID `id`, which has a session and a current window.
+#[expect(unsafe_code)]
 unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
     static mut EV: event = unsafe { zeroed() };
     unsafe {
@@ -3221,6 +3275,7 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
 }
 
 /// Set client title.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_set_title(c: *mut client) {
     unsafe {
         let s = (*c).session;
@@ -3243,6 +3298,7 @@ pub unsafe fn server_client_set_title(c: *mut client) {
 }
 
 /// Set client path.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_set_path(c: *mut client) {
     unsafe {
         let s = (*c).session;
@@ -3261,6 +3317,7 @@ pub unsafe fn server_client_set_path(c: *mut client) {
 }
 
 /// Set client progress bar.
+#[expect(unsafe_code)]
 unsafe fn server_client_set_progress_bar(c: *mut client) {
     unsafe {
         let s = (*c).session;
@@ -3281,6 +3338,7 @@ unsafe fn server_client_set_progress_bar(c: *mut client) {
 
 /// Dispatch a message from a client. `msg` is none when the peer of the client is lost or has an
 /// error. A client that is gone gets nothing (C would use the freed client).
+#[expect(unsafe_code)]
 pub fn server_client_dispatch(id: ClientId, msg: Option<&mut Imsg>) {
     let Some(flags) = client_fields::with_client(id, |c| c.flags) else {
         return;
@@ -3381,6 +3439,7 @@ fn client_kill(c: ClientId) {
 }
 
 /// The client has a new size: a control client has none, so it is left as it is.
+#[expect(unsafe_code)]
 fn server_client_dispatch_resize(id: ClientId) {
     if client_fields::with_client(id, |c| c.flags.intersects(client_flag::CONTROL)).unwrap_or(true)
     {
@@ -3409,6 +3468,7 @@ fn server_client_dispatch_resize(id: ClientId) {
 }
 
 /// The client is exiting: it leaves its session, its terminal is closed, and it is told.
+#[expect(unsafe_code)]
 fn server_client_dispatch_exiting(id: ClientId) {
     server_client_set_session_id(id, None);
     recalculate_sizes();
@@ -3419,6 +3479,7 @@ fn server_client_dispatch_exiting(id: ClientId) {
 }
 
 /// The client is back from a suspend: its terminal starts again.
+#[expect(unsafe_code)]
 fn server_client_dispatch_wakeup(id: ClientId) {
     let Some((suspended, fd, session)) = client_fields::with_client(id, |c| {
         (
@@ -3493,6 +3554,7 @@ fn server_client_default_command(item: CmdqItemId) -> cmd_retval {
 }
 
 /// Callback when command is done.
+#[expect(unsafe_code)]
 fn server_client_command_done(item: CmdqItemId) -> cmd_retval {
     let Some(id) = cmdq_get_client_id(item) else {
         return cmd_retval::CMD_RETURN_NORMAL;
@@ -3640,6 +3702,7 @@ fn identify_parse(type_: u32, data: &[u8]) -> Option<Identify<'_>> {
 }
 
 /// Handle identify message. Returns 0, or -1 if the message is not valid.
+#[expect(unsafe_code)]
 fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
     match client_fields::with_client(id, |c| c.flags.intersects(client_flag::IDENTIFIED)) {
         Some(false) => {}
@@ -3702,6 +3765,7 @@ fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
 
 /// The directory that a client gives: it, if it can be entered, else the home directory, else the
 /// root.
+#[expect(unsafe_code)]
 fn identify_cwd(text: &[u8]) -> Vec<u8> {
     // SAFETY: `path` is a C string for the call.
     let enter = CString::new(text)
@@ -3717,6 +3781,7 @@ fn identify_cwd(text: &[u8]) -> Vec<u8> {
 
 /// The end of the identification: the client gets its name and its terminal, and the first client
 /// loads the configuration.
+#[expect(unsafe_code)]
 fn server_client_identify_done(id: ClientId) {
     let name_set = with_state(|st| {
         st.clients.with_mut_any(id, |c| {
@@ -3813,6 +3878,7 @@ fn server_client_dispatch_shell(id: ClientId) -> i32 {
 ///
 /// # Safety
 /// `c` and `s` are null or point to a valid client and session.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_get_cwd(c: *const client, s: *const session) -> CString {
     // SAFETY: the caller gives valid pointers or null.
     let cwd: Vec<u8> = unsafe {
@@ -3847,6 +3913,7 @@ pub unsafe fn server_client_get_cwd(c: *const client, s: *const session) -> CStr
 }
 
 /// Get control client flags.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_control_flags(c: *mut client, next: *const u8) -> client_flag {
     unsafe {
         if streq_(next, "pause-after") {
@@ -3873,6 +3940,7 @@ pub unsafe fn server_client_control_flags(c: *mut client, next: *const u8) -> cl
 }
 
 /// Set client flags.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_set_flags(c: *mut client, flags: *const u8) {
     unsafe {
         let mut next;
@@ -3925,6 +3993,7 @@ pub unsafe fn server_client_set_flags(c: *mut client, flags: *const u8) {
 }
 
 /// Get client flags. This is only flags useful to show to users.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
     unsafe {
         const SIZEOF_S: usize = 256;
@@ -3983,6 +4052,7 @@ pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
 }
 
 /// Remove pane from client state.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_remove_pane(wp: *mut window_pane) {
     unsafe {
         for c in all_clients().map(NonNull::as_ptr) {
@@ -3996,6 +4066,7 @@ pub unsafe fn server_client_remove_pane(wp: *mut window_pane) {
 }
 
 /// Print to a client.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer) {
     unsafe {
         let data = EVBUFFER_DATA(evb);
@@ -4091,6 +4162,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
 }
 
 /// Update the theme colours of a client from the server options.
+#[expect(unsafe_code)]
 pub unsafe fn server_client_update_theme_colours(c: *mut client) {
     unsafe {
         if c.is_null() {
@@ -4138,6 +4210,7 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
 }
 
 /// A client terminal has reported its theme.
+#[expect(unsafe_code)]
 unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
     unsafe {
         let old = (*c).theme;
@@ -4166,6 +4239,7 @@ unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code)]
 mod tests {
     use super::*;
     use crate::compat::imsg::{IMSG_HEADER_SIZE, ImsgHdr};
