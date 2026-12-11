@@ -2788,7 +2788,6 @@ struct client {
     pid: pid_t,
     fd: c_int,
     out_fd: c_int,
-    event: event,
     retval: c_int,
 
     creation_time: timeval,
@@ -2820,13 +2819,13 @@ struct client {
     /// The cached scene of the window the client draws (see `screen_redraw.rs`).
     redraw_scene: Option<Box<redraw_scene>>,
 
-    repeat_timer: event,
+    repeat_timer: Timer,
 
-    click_timer: event,
+    click_timer: Timer,
     click_loc: c_int,
     click_wp: c_int,
 
-    exit_timer: event,
+    exit_timer: Timer,
     click_button: c_uint,
     click_event: mouse_event,
 

@@ -243,21 +243,12 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
         (*c).keytable = key_bindings_get_table(c!("root"), true);
         key_bindings_ref_table((*c).keytable);
 
-        evtimer_set(
-            &raw mut (*c).repeat_timer,
-            server_client_repeat_timer,
-            NonNull::new_unchecked(c),
-        );
-        evtimer_set(
-            &raw mut (*c).click_timer,
-            server_client_click_timer,
-            NonNull::new_unchecked(c),
-        );
-        evtimer_set(
-            &raw mut (*c).exit_timer,
-            server_client_exit_timer,
-            NonNull::new_unchecked(c),
-        );
+        (*c).repeat_timer
+            .set(server_client_repeat_timer, id_bits(ClientId(id)));
+        (*c).click_timer
+            .set(server_client_click_timer, id_bits(ClientId(id)));
+        (*c).exit_timer
+            .set(server_client_exit_timer, id_bits(ClientId(id)));
 
         cmdq_new(ClientId(id));
         log_debug!("new client {:p}", c);
@@ -494,9 +485,9 @@ pub unsafe fn server_client_lost(c: *mut client) {
         drop((*c).exit_session.take());
         drop((*c).exit_message.take());
 
-        evtimer_del(&raw mut (*c).repeat_timer);
-        evtimer_del(&raw mut (*c).click_timer);
-        evtimer_del(&raw mut (*c).exit_timer);
+        (*c).repeat_timer.del();
+        (*c).click_timer.del();
+        (*c).exit_timer.del();
         (*c).cycle_timer.del();
 
         key_bindings_unref_table((*c).keytable);
@@ -995,7 +986,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 log_debug!("up at {},{}", x, y);
             } else {
                 if (*c).flags.intersects(client_flag::DOUBLECLICK) {
-                    evtimer_del(&raw mut (*c).click_timer);
+                    (*c).click_timer.del();
                     (*c).flags &= !client_flag::DOUBLECLICK;
                     type_ = key_code_type::KEYC_TYPE_SECONDCLICK;
                     x = (*m).x;
@@ -1004,7 +995,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     log_debug!("second-click at {},{}", x, y);
                     (*c).flags |= client_flag::TRIPLECLICK;
                 } else if (*c).flags.intersects(client_flag::TRIPLECLICK) {
-                    evtimer_del(&raw mut (*c).click_timer);
+                    (*c).click_timer.del();
                     (*c).flags &= !client_flag::TRIPLECLICK;
                     type_ = key_code_type::KEYC_TYPE_TRIPLECLICK;
                     x = (*m).x;
@@ -1265,8 +1256,8 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 log_debug!("click timer started");
                 tv.tv_sec = KEYC_CLICK_TIMEOUT as i64 / 1000;
                 tv.tv_usec = ((KEYC_CLICK_TIMEOUT % 1000) * 1000) as libc::suseconds_t;
-                evtimer_del(&raw mut (*c).click_timer);
-                evtimer_add(&raw mut (*c).click_timer, &raw const tv);
+                (*c).click_timer.del();
+                (*c).click_timer.add(Some(&tv));
             }
         }
 
@@ -1745,8 +1736,8 @@ pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void
 
                                     tv.tv_sec = (repeat / 1000) as libc::time_t;
                                     tv.tv_usec = (repeat % 1000) as libc::suseconds_t * 1000;
-                                    evtimer_del(&raw mut (*c).repeat_timer);
-                                    evtimer_add(&raw mut (*c).repeat_timer, &tv);
+                                    (*c).repeat_timer.del();
+                                    (*c).repeat_timer.add(Some(&tv));
                                 } else {
                                     (*c).flags &= !client_flag::REPEAT;
                                     server_client_set_key_table(c, null_mut());
@@ -2555,14 +2546,19 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
     }
 }
 
+/// The client of a timer callback (`arg` has its ID in the bits, see `id_bits`), or null if it is
+/// gone. The timers are deleted in `server_client_lost`, so a client is there when one fires.
+fn timer_client(arg: *mut c_void) -> *mut client {
+    client_ptr_any(id_from_bits(arg))
+}
+
 /// Repeat time callback.
-pub unsafe extern "C-unwind" fn server_client_repeat_timer(
-    _fd: i32,
-    _events: i16,
-    c: NonNull<client>,
-) {
+extern "C-unwind" fn server_client_repeat_timer(_fd: i32, _events: i16, arg: *mut c_void) {
     unsafe {
-        let c = c.as_ptr();
+        let c = timer_client(arg);
+        if c.is_null() {
+            return;
+        }
 
         if (*c).flags.intersects(client_flag::REPEAT) {
             server_client_set_key_table(c, null_mut());
@@ -2573,13 +2569,12 @@ pub unsafe extern "C-unwind" fn server_client_repeat_timer(
 }
 
 /// Double-click callback.
-pub unsafe extern "C-unwind" fn server_client_click_timer(
-    _fd: i32,
-    _events: i16,
-    c: NonNull<client>,
-) {
+extern "C-unwind" fn server_client_click_timer(_fd: i32, _events: i16, arg: *mut c_void) {
     unsafe {
-        let c = c.as_ptr();
+        let c = timer_client(arg);
+        if c.is_null() {
+            return;
+        }
         log_debug!("click timer expired");
 
         if (*c).flags.intersects(client_flag::TRIPLECLICK) {
@@ -2607,20 +2602,19 @@ unsafe fn server_client_start_exit_timer(c: *mut client) {
             tv_usec: 0,
         };
 
-        if evtimer_pending(&raw mut (*c).exit_timer, null_mut()) == 0 {
-            evtimer_add(&raw mut (*c).exit_timer, &raw const tv);
+        if !(*c).exit_timer.pending() {
+            (*c).exit_timer.add(Some(&tv));
         }
     }
 }
 
 /// Exit timer has expired: stop waiting for the client.
-pub unsafe extern "C-unwind" fn server_client_exit_timer(
-    _fd: i32,
-    _events: i16,
-    c: NonNull<client>,
-) {
+extern "C-unwind" fn server_client_exit_timer(_fd: i32, _events: i16, arg: *mut c_void) {
     unsafe {
-        let c = c.as_ptr();
+        let c = timer_client(arg);
+        if c.is_null() {
+            return;
+        }
 
         if (*c)
             .flags
@@ -2675,7 +2669,7 @@ pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
         }
         (*c).flags |= client_flag::EXITED;
 
-        evtimer_del(&raw mut (*c).exit_timer);
+        (*c).exit_timer.del();
         server_client_start_exit_timer(c);
 
         match (*c).exit_type {
