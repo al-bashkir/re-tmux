@@ -999,6 +999,52 @@ fn mouse_step(m: &mouse_event, key: key_code, state: &MouseState) -> Option<Mous
     Some(step)
 }
 
+/// Does an event that continues a click sequence (a second or a third click) start the sequence
+/// again? It does if its button, its place or its pane is not the one of the click before.
+/// `event` and `last` are (button, place, pane).
+fn click_sequence_resets(
+    type_: key_code_type,
+    event: (u32, i32, i32),
+    last: (u32, i32, i32),
+) -> bool {
+    type_ != key_code_type::KEYC_TYPE_MOUSEDOWN && event != last
+}
+
+/// The number of the button in a mouse key. A move has no button: its `b` is 0, which is
+/// `MOUSE_BUTTON_1`, and the keys of the moves have button 0.
+fn mouse_key_button(type_: key_code_type, b: u32) -> u32 {
+    if type_ == key_code_type::KEYC_TYPE_MOUSEMOVE {
+        return 0;
+    }
+    match MOUSE_BUTTONS(b) {
+        crate::MOUSE_BUTTON_1 => 1,
+        crate::MOUSE_BUTTON_2 => 2,
+        crate::MOUSE_BUTTON_3 => 3,
+        crate::MOUSE_BUTTON_6 => 6,
+        crate::MOUSE_BUTTON_7 => 7,
+        crate::MOUSE_BUTTON_8 => 8,
+        crate::MOUSE_BUTTON_9 => 9,
+        crate::MOUSE_BUTTON_10 => 10,
+        crate::MOUSE_BUTTON_11 => 11,
+        _ => 0,
+    }
+}
+
+/// The modifier bits that a mouse key gets from the button bits of its event.
+fn mouse_key_modifiers(b: u32) -> key_code {
+    let mut key = 0;
+    if b & MOUSE_MASK_META != 0 {
+        key |= KEYC_META;
+    }
+    if b & MOUSE_MASK_CTRL != 0 {
+        key |= KEYC_CTRL;
+    }
+    if b & MOUSE_MASK_SHIFT != 0 {
+        key |= KEYC_SHIFT;
+    }
+    key
+}
+
 /// Check for mouse keys.
 pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -> key_code {
     unsafe {
@@ -1289,11 +1335,11 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 | key_code_type::KEYC_TYPE_SECONDCLICK
                 | key_code_type::KEYC_TYPE_TRIPLECLICK
         ) {
-            if type_ != key_code_type::KEYC_TYPE_MOUSEDOWN
-                && ((*m).b != (*c).click_button
-                    || loc as i32 != (*c).click_loc
-                    || (*m).wp != (*c).click_wp)
-            {
+            if click_sequence_resets(
+                type_,
+                ((*m).b, loc as i32, (*m).wp),
+                ((*c).click_button, (*c).click_loc, (*c).click_wp),
+            ) {
                 type_ = key_code_type::KEYC_TYPE_MOUSEDOWN;
                 log_debug!("click sequence reset at {},{}", x, y);
                 (*c).flags &= !client_flag::TRIPLECLICK;
@@ -1399,37 +1445,11 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         }
 
         if key == KEYC_UNKNOWN {
-            // Adjust the button number. A move has no button: b is 0 here, which
-            // is MOUSE_BUTTON_1, and KEYC_MOUSEMOVE_* are the keys with button 0.
-            let bn = if type_ == key_code_type::KEYC_TYPE_MOUSEMOVE {
-                0
-            } else {
-                match MOUSE_BUTTONS(b) {
-                    crate::MOUSE_BUTTON_1 => 1,
-                    crate::MOUSE_BUTTON_2 => 2,
-                    crate::MOUSE_BUTTON_3 => 3,
-                    crate::MOUSE_BUTTON_6 => 6,
-                    crate::MOUSE_BUTTON_7 => 7,
-                    crate::MOUSE_BUTTON_8 => 8,
-                    crate::MOUSE_BUTTON_9 => 9,
-                    crate::MOUSE_BUTTON_10 => 10,
-                    crate::MOUSE_BUTTON_11 => 11,
-                    _ => 0,
-                }
-            };
-            key = KEYC_MAKE_MOUSE_KEY(type_, bn, loc);
+            key = KEYC_MAKE_MOUSE_KEY(type_, mouse_key_button(type_, b), loc);
         }
 
         // Apply modifiers if any.
-        if b & MOUSE_MASK_META != 0 {
-            key |= KEYC_META;
-        }
-        if b & MOUSE_MASK_CTRL != 0 {
-            key |= KEYC_CTRL;
-        }
-        if b & MOUSE_MASK_SHIFT != 0 {
-            key |= KEYC_SHIFT;
-        }
+        key |= mouse_key_modifiers(b);
 
         if log_get_level() != 0 {
             log_debug!("mouse key is {}", _b(&key_string_lookup_key(key, 1)));
@@ -4510,6 +4530,52 @@ mod tests {
         let mv = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
         assert!(mv.type_ == key_code_type::KEYC_TYPE_MOUSEMOVE);
         assert_eq!(mv.b, 0);
+    }
+
+    #[test]
+    fn a_click_sequence_goes_on_only_for_the_same_button_place_and_pane() {
+        let second = key_code_type::KEYC_TYPE_SECONDCLICK;
+        let last = (MOUSE_BUTTON_1, 3, 7);
+        assert!(!click_sequence_resets(second, last, last));
+        assert!(click_sequence_resets(second, (MOUSE_BUTTON_2, 3, 7), last));
+        assert!(click_sequence_resets(second, (MOUSE_BUTTON_1, 4, 7), last));
+        assert!(click_sequence_resets(second, (MOUSE_BUTTON_1, 3, 8), last));
+        // A down starts a sequence, so it never starts it again.
+        let down = key_code_type::KEYC_TYPE_MOUSEDOWN;
+        assert!(!click_sequence_resets(down, (MOUSE_BUTTON_2, 0, 0), last));
+    }
+
+    #[test]
+    fn the_button_of_a_mouse_key_has_its_number_and_a_move_has_none() {
+        let down = key_code_type::KEYC_TYPE_MOUSEDOWN;
+        assert_eq!(mouse_key_button(down, MOUSE_BUTTON_1), 1);
+        assert_eq!(mouse_key_button(down, MOUSE_BUTTON_3), 3);
+        assert_eq!(mouse_key_button(down, crate::MOUSE_BUTTON_11), 11);
+        // The modifier and drag bits are not part of the button.
+        assert_eq!(
+            mouse_key_button(down, MOUSE_BUTTON_1 | MOUSE_MASK_CTRL | MOUSE_MASK_DRAG),
+            1
+        );
+        // A button that has no key gives 0 (the wheel is one).
+        assert_eq!(mouse_key_button(down, MOUSE_WHEEL_UP), 0);
+        assert_eq!(
+            mouse_key_button(key_code_type::KEYC_TYPE_MOUSEMOVE, MOUSE_BUTTON_3),
+            0
+        );
+    }
+
+    #[test]
+    fn the_modifier_bits_of_a_mouse_event_are_the_modifiers_of_its_key() {
+        assert_eq!(mouse_key_modifiers(MOUSE_BUTTON_1), 0);
+        assert_eq!(mouse_key_modifiers(MOUSE_MASK_META), KEYC_META);
+        assert_eq!(
+            mouse_key_modifiers(MOUSE_MASK_CTRL | MOUSE_MASK_SHIFT),
+            KEYC_CTRL | KEYC_SHIFT
+        );
+        assert_eq!(
+            mouse_key_modifiers(MOUSE_MASK_META | MOUSE_MASK_CTRL | MOUSE_MASK_SHIFT),
+            KEYC_META | KEYC_CTRL | KEYC_SHIFT
+        );
     }
 
     #[test]
