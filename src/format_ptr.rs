@@ -587,15 +587,6 @@ pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Argum
     unsafe { (*ft).set_entry(key.as_bytes(), format_entry::from_vec(value)) };
 }
 
-/// Is this true? (adapter for the callers that hold a C string)
-///
-/// # Safety
-/// `s` is null or a C string.
-pub unsafe fn format_true(s: *const u8) -> bool {
-    // SAFETY: as the caller says; the second byte is read only if the first is not NUL.
-    unsafe { !s.is_null() && *s != b'\0' && (*s != b'0' || *s.add(1) != b'\0') }
-}
-
 /// Expand the keys in a template, passing through `strftime` first (adapter for the callers that
 /// hold C strings).
 ///

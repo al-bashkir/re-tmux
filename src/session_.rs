@@ -225,18 +225,6 @@ impl Counted for SessionId {
     }
 }
 
-/// Add a reference to a session (adapter for the callers that have a session pointer).
-pub unsafe fn session_add_ref(s: *mut session, from: *const u8) {
-    // SAFETY: the caller gives a live or closed session and a C string.
-    unsafe { session_add_ref_id(SessionId((*s).id), _s(from)) };
-}
-
-/// Remove a reference from a session (adapter for the callers that have a session pointer).
-pub unsafe fn session_remove_ref(s: *mut session, from: *const u8) {
-    // SAFETY: the caller gives a live or closed session and a C string.
-    unsafe { session_remove_ref_id(SessionId((*s).id), _s(from)) };
-}
-
 /// Free a session that has no references (`arg` has its ID in the bits, see `id_bits`). A session
 /// with a reference again is freed when that reference goes. When the references go 0, 1, 0, the
 /// free is scheduled twice: the second call finds no session and does nothing (C reads freed

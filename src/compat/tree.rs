@@ -81,12 +81,6 @@ pub trait GetEntry<T, D = ()> {
     fn cmp(this: &Self, other: &Self) -> std::cmp::Ordering;
 }
 
-pub const unsafe fn rb_init<T>(head: *mut rb_head<T>) {
-    unsafe {
-        (*head).rbh_root = null_mut();
-    }
-}
-
 pub const fn rb_initializer<T>() -> rb_head<T> {
     rb_head {
         rbh_root: null_mut(),
@@ -200,9 +194,6 @@ unsafe fn rb_set_root<T>(head: *mut rb_head<T>, value: *mut T) {
     unsafe { (*head).rbh_root = value }
 }
 
-pub unsafe fn rb_empty<T>(head: *const rb_head<T>) -> bool {
-    unsafe { (*head).rbh_root.is_null() }
-}
 unsafe fn rb_set<T, D>(elm: *mut T, parent: *mut T)
 where
     T: GetEntry<T, D>,
@@ -365,6 +356,10 @@ where
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the tree remove with it")
+)]
 unsafe fn rb_remove_color<T, D>(head: *mut rb_head<T>, mut parent: *mut T, mut elm: *mut T)
 where
     T: GetEntry<T, D>,
@@ -446,6 +441,10 @@ where
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tests of the tree remove with it")
+)]
 pub unsafe fn rb_remove<T, D>(head: *mut rb_head<T>, mut elm: *mut T) -> *mut T
 where
     T: GetEntry<T, D>,
