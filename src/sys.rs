@@ -112,6 +112,55 @@ pub(crate) unsafe fn fork() -> Result<libc::pid_t, Errno> {
     Ok(pid)
 }
 
+/// Wait for a child process (`waitpid`). The result is the pid and the status of a child that
+/// changed state, or `None` if `flags` has `WNOHANG` and no child changed state.
+pub(crate) fn waitpid(
+    pid: libc::pid_t,
+    flags: libc::c_int,
+) -> Result<Option<(libc::pid_t, libc::c_int)>, Errno> {
+    let mut status: libc::c_int = 0;
+    // SAFETY: status is an int that lives for the call, and the call writes one int to it.
+    let found = unsafe { libc::waitpid(pid, &raw mut status, flags) };
+    match found {
+        -1 => Err(Errno::last()),
+        0 => Ok(None),
+        pid => Ok(Some((pid, status))),
+    }
+}
+
+/// Send a signal to a process (`kill`).
+pub(crate) fn kill(pid: libc::pid_t, sig: libc::c_int) -> Result<(), Errno> {
+    // SAFETY: kill takes two ints and no pointer.
+    if unsafe { libc::kill(pid, sig) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// Send a signal to all the processes of a process group (`killpg`).
+pub(crate) fn killpg(pgrp: libc::pid_t, sig: libc::c_int) -> Result<(), Errno> {
+    // SAFETY: killpg takes two ints and no pointer.
+    if unsafe { libc::killpg(pgrp, sig) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// The text of a signal (`strsignal`), copied: the C function gives a buffer that the next call
+/// can change.
+pub(crate) fn strsignal(sig: libc::c_int) -> Vec<u8> {
+    // SAFETY: strsignal takes an int. It gives null or a C string that stays valid until the next
+    // call of strsignal; it is copied at once, and the server has one thread.
+    let text = unsafe { libc::strsignal(sig) };
+    if text.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the text is not null, so it is a C string.
+    unsafe { std::ffi::CStr::from_ptr(text) }
+        .to_bytes()
+        .to_vec()
+}
+
 /// What a signal does when it has no handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SignalAction {
@@ -418,6 +467,66 @@ mod tests {
             sendmsg(r.as_fd(), &[IoSlice::new(b"x")], None),
             Err(Errno(libc::ENOTSOCK))
         );
+    }
+
+    /// The pid of a child of the test that runs `script` with `sh`. The test waits for it with
+    /// `waitpid`.
+    fn child(script: &str) -> libc::pid_t {
+        let child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        // The `Child` does not wait on drop: the test does.
+        std::mem::forget(child);
+        pid
+    }
+
+    #[test]
+    fn waitpid_gives_the_status_of_a_child_and_none_while_it_runs() {
+        // The pid of the child, not -1: other tests have children too.
+        let pid = child("exit 3");
+        let (got, status) = waitpid(pid, 0).unwrap().unwrap();
+        assert_eq!(got, pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 3);
+        assert_eq!(waitpid(pid, 0), Err(Errno(libc::ECHILD)));
+
+        let pid = child("sleep 100");
+        assert_eq!(waitpid(pid, libc::WNOHANG), Ok(None));
+        kill(pid, libc::SIGKILL).unwrap();
+        let (got, status) = waitpid(pid, 0).unwrap().unwrap();
+        assert_eq!(got, pid);
+        assert!(libc::WIFSIGNALED(status));
+        assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+    }
+
+    #[test]
+    fn waitpid_gives_a_stopped_child_with_wuntraced() {
+        let pid = child("kill -STOP $$; exit 0");
+        let (got, status) = waitpid(pid, libc::WUNTRACED).unwrap().unwrap();
+        assert_eq!(got, pid);
+        assert!(libc::WIFSTOPPED(status));
+        assert_eq!(libc::WSTOPSIG(status), libc::SIGSTOP);
+        kill(pid, libc::SIGCONT).unwrap();
+        let (_, status) = waitpid(pid, 0).unwrap().unwrap();
+        assert!(libc::WIFEXITED(status));
+    }
+
+    #[test]
+    fn kill_and_killpg_give_esrch_for_no_process() {
+        // The pid of a child that was waited for is not in use by this test any more.
+        let pid = child("exit 0");
+        waitpid(pid, 0).unwrap();
+        assert_eq!(kill(pid, 0), Err(Errno(libc::ESRCH)));
+        assert_eq!(killpg(pid, 0), Err(Errno(libc::ESRCH)));
+        assert_eq!(kill(-1000000000, 0), Err(Errno(libc::ESRCH)));
+    }
+
+    #[test]
+    fn strsignal_gives_the_text_of_the_signal() {
+        assert_eq!(strsignal(libc::SIGTERM), b"Terminated");
+        assert_eq!(strsignal(libc::SIGCONT), b"Continued");
     }
 
     #[test]

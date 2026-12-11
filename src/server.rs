@@ -19,8 +19,8 @@ use crate::compat::ACCESSPERMS;
 use crate::libc::{
     AF_UNIX, ECHILD, ENAMETOOLONG, S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IXGRP, S_IXOTH,
     S_IXUSR, SIGCONT, SIGTTIN, SIGTTOU, SOCK_STREAM, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WNOHANG,
-    WSTOPSIG, WUNTRACED, bind, chmod, close, gettimeofday, kill, killpg, listen, sockaddr_un,
-    socket, stat, strerror, strsignal, umask, unlink, waitpid,
+    WSTOPSIG, WUNTRACED, bind, chmod, close, gettimeofday, listen, sockaddr_un, socket, stat,
+    strerror, umask, unlink,
 };
 use crate::options_::*;
 use crate::sys::{self, Errno, sigprocmask_block_all, sigprocmask_set};
@@ -499,23 +499,38 @@ pub unsafe fn server_loop() -> i32 {
     }
 }
 
-unsafe fn server_send_exit() {
-    unsafe {
-        cmd_wait_for_flush();
+fn server_send_exit() {
+    cmd_wait_for_flush();
 
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).flags.intersects(client_flag::SUSPENDED) {
-                server_client_lost(c);
-            } else {
-                (*c).flags |= client_flag::EXIT;
-                (*c).exit_type = exit_type::CLIENT_EXIT_SHUTDOWN;
-            }
-            client_store_session(c, null_mut());
+    for id in all_client_ids() {
+        let suspended = with_state(|st| {
+            st.clients
+                .with_any(id, |c| c.flags.intersects(client_flag::SUSPENDED))
+        });
+        if suspended == Some(true) {
+            // SAFETY: the pointer is the one of the live client that the cursor gave. The client
+            // can go away in this call: the next step looks it up again.
+            unsafe { server_client_lost(client_ptr_any(id)) };
+        } else {
+            with_state(|st| {
+                st.clients.with_mut_any(id, |c| {
+                    c.flags |= client_flag::EXIT;
+                    c.exit_type = exit_type::CLIENT_EXIT_SHUTDOWN;
+                })
+            });
         }
+        // C writes the session of the client that server_client_lost can have freed: here a
+        // client that is gone is not changed (the same as `client_store_session` with null).
+        with_state(|st| {
+            st.clients.with_mut_any(id, |c| {
+                c.session = null_mut();
+                c.session_id = None;
+            })
+        });
+    }
 
-        for s in all_sessions().map(NonNull::as_ptr) {
-            session_destroy(s, 1, c!("server_send_exit"));
-        }
+    for id in all_session_ids() {
+        session_destroy_id(id, true, "server_send_exit");
     }
 }
 
@@ -632,113 +647,115 @@ pub fn server_add_accept(timeout: c_int) {
 }
 
 /// Signal handler.
-unsafe fn server_signal(sig: i32) {
-    unsafe {
-        log_debug!("{}: {}", "server_signal", _s(strsignal(sig).cast::<u8>()));
-        match sig {
-            libc::SIGINT | libc::SIGTERM => {
-                // First: the sessions that server_send_exit closes must not be saved as closed.
-                persist_stop();
-                with_state(|st| st.server.exit.set(true));
-                server_send_exit();
+fn server_signal(sig: i32) {
+    log_debug!("{}: {}", "server_signal", _b(&sys::strsignal(sig)));
+    match sig {
+        libc::SIGINT | libc::SIGTERM => {
+            // First: the sessions that server_send_exit closes must not be saved as closed.
+            persist_stop();
+            with_state(|st| st.server.exit.set(true));
+            server_send_exit();
+        }
+        libc::SIGCHLD => server_child_signal(),
+        libc::SIGUSR1 => {
+            // Delete the accept event: take it out, so that no borrow lasts across the call.
+            let ev = with_state(|st| st.server.accept.take());
+            if let Some(ev) = &ev {
+                ev.del();
             }
-            libc::SIGCHLD => server_child_signal(),
-            libc::SIGUSR1 => {
-                // Delete the accept event: take it out, so that no borrow lasts across the call.
-                let ev = with_state(|st| st.server.accept.take());
-                if let Some(ev) = &ev {
-                    ev.del();
-                }
-                with_state(|st| st.server.accept.replace(ev));
-                let flags = with_state(|st| st.server.client_flags.get());
-                let fd = server_create_socket(flags, null_mut());
-                if fd != -1 {
-                    // SAFETY: server_create_socket gave a new open descriptor that nothing else
-                    // owns. The old socket closes here, as C closes it.
-                    server_set_socket(fd);
-                    server_update_socket();
-                }
-                server_add_accept(0);
+            with_state(|st| st.server.accept.replace(ev));
+            let flags = with_state(|st| st.server.client_flags.get());
+            // SAFETY: a null cause asks for no text.
+            let fd = unsafe { server_create_socket(flags, null_mut()) };
+            if fd != -1 {
+                // SAFETY: server_create_socket gave a new open descriptor that nothing else
+                // owns. The old socket closes here, as C closes it.
+                unsafe { server_set_socket(fd) };
+                // SAFETY: the server has one thread.
+                unsafe { server_update_socket() };
             }
-            libc::SIGUSR2 => proc_toggle_log(server_proc()),
-            _ => {
-                // nop
-            }
+            server_add_accept(0);
+        }
+        // SAFETY: the process of the server is made before its signals are set.
+        libc::SIGUSR2 => unsafe { proc_toggle_log(server_proc()) },
+        _ => {
+            // nop
         }
     }
 }
 
 // handle SIGCHLD
 
-unsafe fn server_child_signal() {
-    let mut status = 0i32;
-    unsafe {
-        loop {
-            let pid: pid_t = waitpid(
-                crate::compat::WAIT_ANY,
-                &raw mut status,
-                WNOHANG | WUNTRACED,
-            );
-            match pid {
-                -1 => {
-                    if errno!() == ECHILD {
-                        return;
-                    }
-                    fatal("waitpid failed");
-                }
-                0 => return,
-                _ => {
-                    if WIFSTOPPED(status) {
-                        server_child_stopped(pid, status);
-                    } else if WIFEXITED(status) || WIFSIGNALED(status) {
-                        server_child_exited(pid, status);
-                    }
+fn server_child_signal() {
+    loop {
+        match sys::waitpid(crate::compat::WAIT_ANY, WNOHANG | WUNTRACED) {
+            Err(Errno(ECHILD)) | Ok(None) => return,
+            Err(_) => fatal("waitpid failed"),
+            Ok(Some((pid, status))) => {
+                if WIFSTOPPED(status) {
+                    server_child_stopped(pid, status);
+                } else if WIFEXITED(status) || WIFSIGNALED(status) {
+                    server_child_exited(pid, status);
                 }
             }
         }
     }
 }
 
-unsafe fn server_child_exited(pid: pid_t, status: i32) {
-    unsafe {
-        for w in all_windows().map(NonNull::as_ptr) {
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                if (*wp).pid == pid {
-                    (*wp).status = status;
-                    (*wp).flags |= window_pane_flags::PANE_STATUSREADY;
-
-                    log_debug!("%%{} exited", (*wp).id);
-                    (*wp).flags |= window_pane_flags::PANE_EXITED;
-
-                    window_pane_wait_finish_id(PaneId((*wp).id));
-                    spawn_editor_finish(wp);
-
-                    if window_pane_destroy_ready(wp) {
-                        server_destroy_pane(wp, 1);
-                    }
-                    break;
-                }
-            }
-        }
-        job_check_died(pid, status);
-    }
+/// The process of a pane (a pane that is gone has none).
+fn pane_pid(id: PaneId) -> Option<pid_t> {
+    with_state(|st| st.panes.with_any(id, |wp| wp.pid))
 }
 
-unsafe fn server_child_stopped(pid: pid_t, status: i32) {
-    unsafe {
-        if WSTOPSIG(status) == SIGTTIN || WSTOPSIG(status) == SIGTTOU {
-            return;
-        }
+fn server_child_exited(pid: pid_t, status: i32) {
+    for w in all_window_ids() {
+        for id in window_pane_ids_of(w, PaneList::Panes) {
+            if pane_pid(id) != Some(pid) {
+                continue;
+            }
+            with_state(|st| {
+                st.panes.with_mut_any(id, |wp| {
+                    wp.status = status;
+                    wp.flags |= window_pane_flags::PANE_STATUSREADY;
+                })
+            });
 
-        for w in all_windows().map(NonNull::as_ptr) {
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                if (*wp).pid == pid && killpg(pid, SIGCONT) != 0 {
-                    kill(pid, SIGCONT);
-                }
+            log_debug!("%%{} exited", id.0);
+            with_state(|st| {
+                st.panes
+                    .with_mut_any(id, |wp| wp.flags |= window_pane_flags::PANE_EXITED)
+            });
+
+            // SAFETY: the wait item of a pane is null or valid and not continued yet.
+            unsafe { window_pane_wait_finish_id(id) };
+            let wp = pane_ptr_any(id);
+            if !wp.is_null() {
+                // SAFETY: the table gave the pointer of a live or closed pane just now.
+                unsafe { spawn_editor_finish(wp) };
+            }
+
+            if window_pane_destroy_ready_id(id) {
+                server_destroy_pane_id(id, true);
+            }
+            break;
+        }
+    }
+    job_check_died(pid, status);
+}
+
+fn server_child_stopped(pid: pid_t, status: i32) {
+    if WSTOPSIG(status) == SIGTTIN || WSTOPSIG(status) == SIGTTOU {
+        return;
+    }
+
+    for w in all_window_ids() {
+        for id in window_pane_ids_of(w, PaneList::Panes) {
+            if pane_pid(id) == Some(pid) && sys::killpg(pid, SIGCONT).is_err() {
+                let _ = sys::kill(pid, SIGCONT);
             }
         }
-        job_check_died(pid, status);
     }
+    job_check_died(pid, status);
 }
 
 macro_rules! server_add_message {

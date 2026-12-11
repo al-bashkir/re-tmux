@@ -310,17 +310,6 @@ pub fn session_destroy_id(s: SessionId, notify: bool, from: impl std::fmt::Displ
     session_remove_ref_id(s, "session_destroy");
 }
 
-/// Destroy a session (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `s` points to a live or closed session, and `from` to a C string.
-pub unsafe fn session_destroy(s: *mut session, notify: i32, from: *const u8) {
-    // SAFETY: the caller gives a valid session and a C string.
-    session_destroy_id(SessionId(unsafe { (*s).id }), notify != 0, unsafe {
-        _s(from)
-    });
-}
-
 /// Lock session if it has timed out (`arg` has the ID of the session in the bits, see `id_bits`).
 /// A session that is gone is not locked.
 extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, arg: *mut c_void) {
