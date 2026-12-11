@@ -456,13 +456,17 @@ pub fn getversion() -> &'static str {
     crate::TMUX_VERSION
 }
 
-/// Entrypoint for tmux binary
+/// Entrypoint for tmux binary. `args` are the words of the command line, the program name first.
 ///
-/// # Safety
-///
-/// This code is work in progress. There is no guarantee that the code is safe.
-/// This function should only be called by the tmux binary crate to start tmux.
-pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u8) {
+/// It runs the client and ends the process. It is for the binary, once, before it makes a thread:
+/// a second call panics.
+pub fn tmux_main(args: Vec<CString>) -> ! {
+    static STARTED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+    assert!(
+        !STARTED.swap(true, atomic::Ordering::SeqCst),
+        "tmux_main is called once"
+    );
+
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         // Keep the "panicked at" message on stderr, or client panics are silent.
@@ -471,8 +475,10 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         _ = std::fs::write("client-panic.txt", format!("{panic_info}\n{backtrace:#?}"));
     }));
 
+    // SAFETY: the function runs once (the check above), in the thread that the binary starts with,
+    // before any other thread: the globals that it sets have no other reader or writer yet. The
+    // pointers that it passes on point to C strings that live until the process ends.
     unsafe {
-        // setproctitle_init(argc, argv.cast(), env.cast());
         let mut cause: *mut u8 = null_mut();
         let mut path: *const u8 = null_mut();
         let mut label: *mut u8 = null_mut();
@@ -497,7 +503,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         setlocale(LC_TIME, c!(""));
         tzset();
 
-        if **argv == b'-' {
+        if args.first().and_then(|name| name.to_bytes().first()) == Some(&b'-') {
             flags = client_flag::LOGIN;
         }
 
@@ -524,10 +530,7 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), true);
         expand_paths(RETMUX_CONF, &mut RETMUX_CFG_FILES.lock().unwrap(), true);
 
-        // SAFETY: `argv` has `argc` C strings, as the caller says.
-        let words: Vec<Vec<u8>> = (0..usize::try_from(argc).unwrap_or(0))
-            .map(|i| CStr::from_ptr((*argv.add(i)).cast()).to_bytes().to_vec())
-            .collect();
+        let words: Vec<Vec<u8>> = args.iter().map(|word| word.to_bytes().to_vec()).collect();
         let mut options = GetOpt::new(words, b"2c:CDdf:hlL:NqS:T:uUvV");
         for opt in options.by_ref() {
             match opt {
@@ -582,14 +585,12 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
             }
         }
         // The words that the scan did not use up are the command.
-        let used = options.optind();
-        argc -= i32::try_from(used).unwrap_or(argc);
-        argv = argv.add(used);
+        let command = args.get(options.optind()..).unwrap_or_default();
 
-        if !SHELL_COMMAND.is_null() && argc != 0 {
+        if !SHELL_COMMAND.is_null() && !command.is_empty() {
             usage(1);
         }
-        if flags.intersects(client_flag::NOFORK) && argc != 0 {
+        if flags.intersects(client_flag::NOFORK) && !command.is_empty() {
             usage(1);
         }
 
@@ -696,18 +697,31 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         free_(label);
 
         // The retmux commands that run here and need no server (src/persist_saves.rs).
-        // SAFETY: argv has argc C strings; path is the NUL terminated socket path set above.
-        let args: Vec<Vec<u8>> = (0..usize::try_from(argc).unwrap_or(0))
-            .filter_map(|i| cstr_bytes(*argv.add(i)).map(<[u8]>::to_vec))
+        // SAFETY: path is the NUL terminated socket path set above.
+        let words: Vec<Vec<u8>> = command
+            .iter()
+            .map(|word| word.to_bytes().to_vec())
             .collect();
         if let Some(socket) = cstr_bytes(path)
-            && let Some(status) = crate::persist_saves::client_command(&args, socket)
+            && let Some(status) = crate::persist_saves::client_command(&words, socket)
         {
             std::process::exit(status);
         }
 
-        // Pass control to the client.
-        std::process::exit(client_main(osdep_event_init(), argc, argv, flags, feat))
+        // Pass control to the client: its argv is the command, and it lives until the process ends.
+        let mut argv: Vec<*mut u8> = command
+            .iter()
+            .map(|word| word.as_ptr().cast_mut().cast())
+            .collect();
+        argv.push(null_mut());
+        let argc = i32::try_from(command.len()).unwrap_or(i32::MAX);
+        std::process::exit(client_main(
+            osdep_event_init(),
+            argc,
+            argv.as_mut_ptr(),
+            flags,
+            feat,
+        ))
     }
 }
 
