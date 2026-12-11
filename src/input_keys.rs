@@ -11,141 +11,125 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
 use crate::options_::options_get_number_;
 use crate::*;
 
-// Entry in the key tree.
-pub struct input_key_entry {
-    pub key: key_code,
-    pub data: *const u8,
-
-    pub entry: rb_entry<input_key_entry>,
+/// A default key and the bytes that it sends. In the bytes of a key that has
+/// `KEYC_BUILD_MODIFIERS`, the first `_` stands for the digit of the modifiers.
+struct DefaultKey {
+    key: key_code,
+    data: &'static [u8],
 }
-pub type input_key_tree = rb_head<input_key_entry>;
 
-impl input_key_entry {
+impl DefaultKey {
     const fn new(key: key_code, data: &'static CStr) -> Self {
         Self {
             key,
-            data: data.as_ptr().cast(),
-            entry: unsafe { zeroed() },
+            data: data.to_bytes(),
         }
     }
 }
 
-/// Input key comparison function.
-pub fn input_key_cmp(ike1: &input_key_entry, ike2: &input_key_entry) -> cmp::Ordering {
-    ike1.key.cmp(&ike2.key)
-}
-
-RB_GENERATE!(
-    input_key_tree,
-    input_key_entry,
-    entry,
-    discr_entry,
-    input_key_cmp
-);
-static mut INPUT_KEY_TREE: input_key_tree = rb_initializer();
-
-const INPUT_KEY_DEFAULTS_LEN: usize = 85;
-
-static mut INPUT_KEY_DEFAULTS: [input_key_entry; 85] = [
+const INPUT_KEY_DEFAULTS: [DefaultKey; 85] = [
     // Paste keys.
-    input_key_entry::new(keyc::KEYC_PASTE_START as u64, c"\x1b[200~"),
-    input_key_entry::new(
+    DefaultKey::new(keyc::KEYC_PASTE_START as u64, c"\x1b[200~"),
+    DefaultKey::new(
         keyc::KEYC_PASTE_START as u64 | KEYC_IMPLIED_META,
         c"\x1b[200~",
     ),
-    input_key_entry::new(keyc::KEYC_PASTE_END as u64, c"\x1b[201~"),
-    input_key_entry::new(
+    DefaultKey::new(keyc::KEYC_PASTE_END as u64, c"\x1b[201~"),
+    DefaultKey::new(
         keyc::KEYC_PASTE_END as u64 | KEYC_IMPLIED_META,
         c"\x1b[201~",
     ),
     // Function keys.
-    input_key_entry::new(keyc::KEYC_F1 as u64, c"\x1bOP"),
-    input_key_entry::new(keyc::KEYC_F2 as u64, c"\x1bOQ"),
-    input_key_entry::new(keyc::KEYC_F3 as u64, c"\x1bOR"),
-    input_key_entry::new(keyc::KEYC_F4 as u64, c"\x1bOS"),
-    input_key_entry::new(keyc::KEYC_F5 as u64, c"\x1b[15~"),
-    input_key_entry::new(keyc::KEYC_F6 as u64, c"\x1b[17~"),
-    input_key_entry::new(keyc::KEYC_F7 as u64, c"\x1b[18~"),
-    input_key_entry::new(keyc::KEYC_F8 as u64, c"\x1b[19~"),
-    input_key_entry::new(keyc::KEYC_F9 as u64, c"\x1b[20~"),
-    input_key_entry::new(keyc::KEYC_F10 as u64, c"\x1b[21~"),
-    input_key_entry::new(keyc::KEYC_F11 as u64, c"\x1b[23~"),
-    input_key_entry::new(keyc::KEYC_F12 as u64, c"\x1b[24~"),
-    input_key_entry::new(keyc::KEYC_IC as u64, c"\x1b[2~"),
-    input_key_entry::new(keyc::KEYC_DC as u64, c"\x1b[3~"),
-    input_key_entry::new(keyc::KEYC_HOME as u64, c"\x1b[1~"),
-    input_key_entry::new(keyc::KEYC_END as u64, c"\x1b[4~"),
-    input_key_entry::new(keyc::KEYC_NPAGE as u64, c"\x1b[6~"),
-    input_key_entry::new(keyc::KEYC_PPAGE as u64, c"\x1b[5~"),
-    input_key_entry::new(keyc::KEYC_BTAB as u64, c"\x1b[Z"),
+    DefaultKey::new(keyc::KEYC_F1 as u64, c"\x1bOP"),
+    DefaultKey::new(keyc::KEYC_F2 as u64, c"\x1bOQ"),
+    DefaultKey::new(keyc::KEYC_F3 as u64, c"\x1bOR"),
+    DefaultKey::new(keyc::KEYC_F4 as u64, c"\x1bOS"),
+    DefaultKey::new(keyc::KEYC_F5 as u64, c"\x1b[15~"),
+    DefaultKey::new(keyc::KEYC_F6 as u64, c"\x1b[17~"),
+    DefaultKey::new(keyc::KEYC_F7 as u64, c"\x1b[18~"),
+    DefaultKey::new(keyc::KEYC_F8 as u64, c"\x1b[19~"),
+    DefaultKey::new(keyc::KEYC_F9 as u64, c"\x1b[20~"),
+    DefaultKey::new(keyc::KEYC_F10 as u64, c"\x1b[21~"),
+    DefaultKey::new(keyc::KEYC_F11 as u64, c"\x1b[23~"),
+    DefaultKey::new(keyc::KEYC_F12 as u64, c"\x1b[24~"),
+    DefaultKey::new(keyc::KEYC_IC as u64, c"\x1b[2~"),
+    DefaultKey::new(keyc::KEYC_DC as u64, c"\x1b[3~"),
+    DefaultKey::new(keyc::KEYC_HOME as u64, c"\x1b[1~"),
+    DefaultKey::new(keyc::KEYC_END as u64, c"\x1b[4~"),
+    DefaultKey::new(keyc::KEYC_NPAGE as u64, c"\x1b[6~"),
+    DefaultKey::new(keyc::KEYC_PPAGE as u64, c"\x1b[5~"),
+    DefaultKey::new(keyc::KEYC_BTAB as u64, c"\x1b[Z"),
     // Arrow keys.
-    input_key_entry::new(keyc::KEYC_UP as u64 | KEYC_CURSOR, c"\x1bOA"),
-    input_key_entry::new(keyc::KEYC_DOWN as u64 | KEYC_CURSOR, c"\x1bOB"),
-    input_key_entry::new(keyc::KEYC_RIGHT as u64 | KEYC_CURSOR, c"\x1bOC"),
-    input_key_entry::new(keyc::KEYC_LEFT as u64 | KEYC_CURSOR, c"\x1bOD"),
-    input_key_entry::new(keyc::KEYC_UP as u64, c"\x1b[A"),
-    input_key_entry::new(keyc::KEYC_DOWN as u64, c"\x1b[B"),
-    input_key_entry::new(keyc::KEYC_RIGHT as u64, c"\x1b[C"),
-    input_key_entry::new(keyc::KEYC_LEFT as u64, c"\x1b[D"),
+    DefaultKey::new(keyc::KEYC_UP as u64 | KEYC_CURSOR, c"\x1bOA"),
+    DefaultKey::new(keyc::KEYC_DOWN as u64 | KEYC_CURSOR, c"\x1bOB"),
+    DefaultKey::new(keyc::KEYC_RIGHT as u64 | KEYC_CURSOR, c"\x1bOC"),
+    DefaultKey::new(keyc::KEYC_LEFT as u64 | KEYC_CURSOR, c"\x1bOD"),
+    DefaultKey::new(keyc::KEYC_UP as u64, c"\x1b[A"),
+    DefaultKey::new(keyc::KEYC_DOWN as u64, c"\x1b[B"),
+    DefaultKey::new(keyc::KEYC_RIGHT as u64, c"\x1b[C"),
+    DefaultKey::new(keyc::KEYC_LEFT as u64, c"\x1b[D"),
     // Keypad keys.
-    input_key_entry::new(keyc::KEYC_KP_SLASH as u64 | KEYC_KEYPAD, c"\x1bOo"),
-    input_key_entry::new(keyc::KEYC_KP_STAR as u64 | KEYC_KEYPAD, c"\x1bOj"),
-    input_key_entry::new(keyc::KEYC_KP_MINUS as u64 | KEYC_KEYPAD, c"\x1bOm"),
-    input_key_entry::new(keyc::KEYC_KP_SEVEN as u64 | KEYC_KEYPAD, c"\x1bOw"),
-    input_key_entry::new(keyc::KEYC_KP_EIGHT as u64 | KEYC_KEYPAD, c"\x1bOx"),
-    input_key_entry::new(keyc::KEYC_KP_NINE as u64 | KEYC_KEYPAD, c"\x1bOy"),
-    input_key_entry::new(keyc::KEYC_KP_PLUS as u64 | KEYC_KEYPAD, c"\x1bOk"),
-    input_key_entry::new(keyc::KEYC_KP_FOUR as u64 | KEYC_KEYPAD, c"\x1bOt"),
-    input_key_entry::new(keyc::KEYC_KP_FIVE as u64 | KEYC_KEYPAD, c"\x1bOu"),
-    input_key_entry::new(keyc::KEYC_KP_SIX as u64 | KEYC_KEYPAD, c"\x1bOv"),
-    input_key_entry::new(keyc::KEYC_KP_ONE as u64 | KEYC_KEYPAD, c"\x1bOq"),
-    input_key_entry::new(keyc::KEYC_KP_TWO as u64 | KEYC_KEYPAD, c"\x1bOr"),
-    input_key_entry::new(keyc::KEYC_KP_THREE as u64 | KEYC_KEYPAD, c"\x1bOs"),
-    input_key_entry::new(keyc::KEYC_KP_ENTER as u64 | KEYC_KEYPAD, c"\x1bOM"),
-    input_key_entry::new(keyc::KEYC_KP_ZERO as u64 | KEYC_KEYPAD, c"\x1bOp"),
-    input_key_entry::new(keyc::KEYC_KP_PERIOD as u64 | KEYC_KEYPAD, c"\x1bOn"),
-    input_key_entry::new(keyc::KEYC_KP_SLASH as u64, c"/"),
-    input_key_entry::new(keyc::KEYC_KP_STAR as u64, c"*"),
-    input_key_entry::new(keyc::KEYC_KP_MINUS as u64, c"-"),
-    input_key_entry::new(keyc::KEYC_KP_SEVEN as u64, c"7"),
-    input_key_entry::new(keyc::KEYC_KP_EIGHT as u64, c"8"),
-    input_key_entry::new(keyc::KEYC_KP_NINE as u64, c"9"),
-    input_key_entry::new(keyc::KEYC_KP_PLUS as u64, c"+"),
-    input_key_entry::new(keyc::KEYC_KP_FOUR as u64, c"4"),
-    input_key_entry::new(keyc::KEYC_KP_FIVE as u64, c"5"),
-    input_key_entry::new(keyc::KEYC_KP_SIX as u64, c"6"),
-    input_key_entry::new(keyc::KEYC_KP_ONE as u64, c"1"),
-    input_key_entry::new(keyc::KEYC_KP_TWO as u64, c"2"),
-    input_key_entry::new(keyc::KEYC_KP_THREE as u64, c"3"),
-    input_key_entry::new(keyc::KEYC_KP_ENTER as u64, c"\n"),
-    input_key_entry::new(keyc::KEYC_KP_ZERO as u64, c"0"),
-    input_key_entry::new(keyc::KEYC_KP_PERIOD as u64, c"."),
+    DefaultKey::new(keyc::KEYC_KP_SLASH as u64 | KEYC_KEYPAD, c"\x1bOo"),
+    DefaultKey::new(keyc::KEYC_KP_STAR as u64 | KEYC_KEYPAD, c"\x1bOj"),
+    DefaultKey::new(keyc::KEYC_KP_MINUS as u64 | KEYC_KEYPAD, c"\x1bOm"),
+    DefaultKey::new(keyc::KEYC_KP_SEVEN as u64 | KEYC_KEYPAD, c"\x1bOw"),
+    DefaultKey::new(keyc::KEYC_KP_EIGHT as u64 | KEYC_KEYPAD, c"\x1bOx"),
+    DefaultKey::new(keyc::KEYC_KP_NINE as u64 | KEYC_KEYPAD, c"\x1bOy"),
+    DefaultKey::new(keyc::KEYC_KP_PLUS as u64 | KEYC_KEYPAD, c"\x1bOk"),
+    DefaultKey::new(keyc::KEYC_KP_FOUR as u64 | KEYC_KEYPAD, c"\x1bOt"),
+    DefaultKey::new(keyc::KEYC_KP_FIVE as u64 | KEYC_KEYPAD, c"\x1bOu"),
+    DefaultKey::new(keyc::KEYC_KP_SIX as u64 | KEYC_KEYPAD, c"\x1bOv"),
+    DefaultKey::new(keyc::KEYC_KP_ONE as u64 | KEYC_KEYPAD, c"\x1bOq"),
+    DefaultKey::new(keyc::KEYC_KP_TWO as u64 | KEYC_KEYPAD, c"\x1bOr"),
+    DefaultKey::new(keyc::KEYC_KP_THREE as u64 | KEYC_KEYPAD, c"\x1bOs"),
+    DefaultKey::new(keyc::KEYC_KP_ENTER as u64 | KEYC_KEYPAD, c"\x1bOM"),
+    DefaultKey::new(keyc::KEYC_KP_ZERO as u64 | KEYC_KEYPAD, c"\x1bOp"),
+    DefaultKey::new(keyc::KEYC_KP_PERIOD as u64 | KEYC_KEYPAD, c"\x1bOn"),
+    DefaultKey::new(keyc::KEYC_KP_SLASH as u64, c"/"),
+    DefaultKey::new(keyc::KEYC_KP_STAR as u64, c"*"),
+    DefaultKey::new(keyc::KEYC_KP_MINUS as u64, c"-"),
+    DefaultKey::new(keyc::KEYC_KP_SEVEN as u64, c"7"),
+    DefaultKey::new(keyc::KEYC_KP_EIGHT as u64, c"8"),
+    DefaultKey::new(keyc::KEYC_KP_NINE as u64, c"9"),
+    DefaultKey::new(keyc::KEYC_KP_PLUS as u64, c"+"),
+    DefaultKey::new(keyc::KEYC_KP_FOUR as u64, c"4"),
+    DefaultKey::new(keyc::KEYC_KP_FIVE as u64, c"5"),
+    DefaultKey::new(keyc::KEYC_KP_SIX as u64, c"6"),
+    DefaultKey::new(keyc::KEYC_KP_ONE as u64, c"1"),
+    DefaultKey::new(keyc::KEYC_KP_TWO as u64, c"2"),
+    DefaultKey::new(keyc::KEYC_KP_THREE as u64, c"3"),
+    DefaultKey::new(keyc::KEYC_KP_ENTER as u64, c"\n"),
+    DefaultKey::new(keyc::KEYC_KP_ZERO as u64, c"0"),
+    DefaultKey::new(keyc::KEYC_KP_PERIOD as u64, c"."),
     // Keys with an embedded modifier.
-    input_key_entry::new(keyc::KEYC_F1 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_P"),
-    input_key_entry::new(keyc::KEYC_F2 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_Q"),
-    input_key_entry::new(keyc::KEYC_F3 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_R"),
-    input_key_entry::new(keyc::KEYC_F4 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_S"),
-    input_key_entry::new(keyc::KEYC_F5 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[15;_~"),
-    input_key_entry::new(keyc::KEYC_F6 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[17;_~"),
-    input_key_entry::new(keyc::KEYC_F7 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[18;_~"),
-    input_key_entry::new(keyc::KEYC_F8 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[19;_~"),
-    input_key_entry::new(keyc::KEYC_F9 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[20;_~"),
-    input_key_entry::new(keyc::KEYC_F10 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[21;_~"),
-    input_key_entry::new(keyc::KEYC_F11 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[23;_~"),
-    input_key_entry::new(keyc::KEYC_F12 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[24;_~"),
-    input_key_entry::new(keyc::KEYC_UP as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_A"),
-    input_key_entry::new(keyc::KEYC_DOWN as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_B"),
-    input_key_entry::new(keyc::KEYC_RIGHT as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_C"),
-    input_key_entry::new(keyc::KEYC_LEFT as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_D"),
-    input_key_entry::new(keyc::KEYC_HOME as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_H"),
-    input_key_entry::new(keyc::KEYC_END as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_F"),
-    input_key_entry::new(keyc::KEYC_PPAGE as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[5;_~"),
-    input_key_entry::new(keyc::KEYC_NPAGE as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[6;_~"),
-    input_key_entry::new(keyc::KEYC_IC as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[2;_~"),
-    input_key_entry::new(keyc::KEYC_DC as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[3;_~"),
+    DefaultKey::new(keyc::KEYC_F1 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_P"),
+    DefaultKey::new(keyc::KEYC_F2 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_Q"),
+    DefaultKey::new(keyc::KEYC_F3 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_R"),
+    DefaultKey::new(keyc::KEYC_F4 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_S"),
+    DefaultKey::new(keyc::KEYC_F5 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[15;_~"),
+    DefaultKey::new(keyc::KEYC_F6 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[17;_~"),
+    DefaultKey::new(keyc::KEYC_F7 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[18;_~"),
+    DefaultKey::new(keyc::KEYC_F8 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[19;_~"),
+    DefaultKey::new(keyc::KEYC_F9 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[20;_~"),
+    DefaultKey::new(keyc::KEYC_F10 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[21;_~"),
+    DefaultKey::new(keyc::KEYC_F11 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[23;_~"),
+    DefaultKey::new(keyc::KEYC_F12 as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[24;_~"),
+    DefaultKey::new(keyc::KEYC_UP as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_A"),
+    DefaultKey::new(keyc::KEYC_DOWN as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_B"),
+    DefaultKey::new(keyc::KEYC_RIGHT as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_C"),
+    DefaultKey::new(keyc::KEYC_LEFT as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_D"),
+    DefaultKey::new(keyc::KEYC_HOME as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_H"),
+    DefaultKey::new(keyc::KEYC_END as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[1;_F"),
+    DefaultKey::new(keyc::KEYC_PPAGE as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[5;_~"),
+    DefaultKey::new(keyc::KEYC_NPAGE as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[6;_~"),
+    DefaultKey::new(keyc::KEYC_IC as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[2;_~"),
+    DefaultKey::new(keyc::KEYC_DC as u64 | KEYC_BUILD_MODIFIERS, c"\x1b[3;_~"),
 ];
 
 static INPUT_KEY_MODIFIERS: [key_code; 9] = [
@@ -160,65 +144,58 @@ static INPUT_KEY_MODIFIERS: [key_code; 9] = [
     KEYC_SHIFT | KEYC_META | KEYC_IMPLIED_META | KEYC_CTRL,
 ];
 
-/// Look for key in tree.
-pub unsafe fn input_key_get(key: key_code) -> *mut input_key_entry {
-    unsafe {
-        let mut entry = MaybeUninit::<input_key_entry>::uninit();
-        (*entry.as_mut_ptr()).key = key;
-        rb_find(&raw mut INPUT_KEY_TREE, entry.as_mut_ptr())
-    }
-}
-
-pub unsafe fn input_key_split2(c: u32, dst: *mut u8) -> usize {
-    unsafe {
-        if c > 0x7f {
-            *dst = (c >> 6) as u8 | 0xc0;
-            *dst.add(1) = (c as u8 & 0x3f) | 0x80;
-
-            2
-        } else {
-            *dst = c as u8;
-
-            1
-        }
-    }
-}
-
-#[expect(clippy::needless_range_loop)]
-/// Build input key tree.
-pub unsafe extern "C-unwind" fn input_key_build() {
-    unsafe {
-        for i in 0..INPUT_KEY_DEFAULTS_LEN {
-            let ike = &raw mut INPUT_KEY_DEFAULTS[i];
-            if !(*ike).key & KEYC_BUILD_MODIFIERS != 0 {
-                rb_insert(&raw mut INPUT_KEY_TREE, ike);
+/// The key table: the bytes that a key sends, by key code (the order of the codes). The keys that
+/// have `KEYC_BUILD_MODIFIERS` are there once for each modifier.
+fn input_key_table() -> &'static BTreeMap<key_code, Vec<u8>> {
+    static TABLE: OnceLock<BTreeMap<key_code, Vec<u8>>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = BTreeMap::new();
+        for ike in &INPUT_KEY_DEFAULTS {
+            if !ike.key & KEYC_BUILD_MODIFIERS != 0 {
+                table.entry(ike.key).or_insert_with(|| ike.data.to_vec());
                 continue;
             }
 
-            for (j, input_key_modifiers_j) in
-                INPUT_KEY_MODIFIERS.iter().copied().enumerate().skip(2)
-            {
-                let key = (*ike).key & !KEYC_BUILD_MODIFIERS;
-                let data = xstrdup((*ike).data).as_ptr();
-                *data.add(libc::strcspn(data, c!("_"))) = b'0' + j as u8;
-
-                let new = xcalloc1::<input_key_entry>();
-                new.key = key | input_key_modifiers_j;
-                new.data = data;
-                rb_insert(&raw mut INPUT_KEY_TREE, new);
+            for (j, modifiers) in INPUT_KEY_MODIFIERS.iter().copied().enumerate().skip(2) {
+                let mut data = ike.data.to_vec();
+                if let Some(at) = data.iter().position(|&b| b == b'_') {
+                    data[at] = b'0' + j as u8;
+                }
+                table
+                    .entry((ike.key & !KEYC_BUILD_MODIFIERS) | modifiers)
+                    .or_insert(data);
             }
         }
+        table
+    })
+}
 
-        for ike in rb_foreach(&raw mut INPUT_KEY_TREE).map(NonNull::as_ptr) {
-            log_debug!(
-                "{}:{} : 0x{:x} ({}) is {}",
-                file!(),
-                line!(),
-                (*ike).key,
-                _b(&key_string_lookup_key((*ike).key, 1)),
-                _s((*ike).data)
-            );
-        }
+/// Look for key in the table.
+pub fn input_key_get(key: key_code) -> Option<&'static [u8]> {
+    input_key_table().get(&key).map(Vec::as_slice)
+}
+
+/// Add the bytes of a coordinate of the UTF-8 mouse protocol.
+fn input_key_split2(c: u32, dst: &mut Vec<u8>) {
+    if c > 0x7f {
+        dst.push((c >> 6) as u8 | 0xc0);
+        dst.push((c as u8 & 0x3f) | 0x80);
+    } else {
+        dst.push(c as u8);
+    }
+}
+
+/// Build the key table.
+pub fn input_key_build() {
+    for (&key, data) in input_key_table() {
+        log_debug!(
+            "{}:{} : 0x{:x} ({}) is {}",
+            file!(),
+            line!(),
+            key,
+            _b(&key_string_lookup_key(key, 1)),
+            _b(data)
+        );
     }
 }
 
@@ -423,7 +400,6 @@ pub unsafe fn input_key_mode1(bev: *mut bufferevent, key: key_code) -> i32 {
 pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code) -> i32 {
     let __func__ = c!("input_key");
     unsafe {
-        let mut ike: *mut input_key_entry = null_mut();
         let mut ud: utf8_data = zeroed();
 
         // Mouse keys need a pane.
@@ -508,32 +484,25 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
         if !(*s).mode.intersects(mode_flag::MODE_KCURSOR) {
             key &= !KEYC_CURSOR;
         }
-        if ike.is_null() {
-            ike = input_key_get(key);
-        }
-        if ike.is_null() && (key & KEYC_META != 0) && (!key & KEYC_IMPLIED_META != 0) {
+        let mut ike = input_key_get(key);
+        if ike.is_none() && (key & KEYC_META != 0) && (!key & KEYC_IMPLIED_META != 0) {
             ike = input_key_get(key & !KEYC_META);
         }
-        if ike.is_null() && (key & KEYC_CURSOR != 0) {
+        if ike.is_none() && (key & KEYC_CURSOR != 0) {
             ike = input_key_get(key & !KEYC_CURSOR);
         }
-        if ike.is_null() && (key & KEYC_KEYPAD != 0) {
+        if ike.is_none() && (key & KEYC_KEYPAD != 0) {
             ike = input_key_get(key & !KEYC_KEYPAD);
         }
-        if !ike.is_null() {
-            log_debug!(
-                "{}: found key 0x{}: \"{}\"",
-                _s(__func__),
-                key,
-                _s((*ike).data)
-            );
+        if let Some(data) = ike {
+            log_debug!("{}: found key 0x{}: \"{}\"", _s(__func__), key, _b(data));
             if KEYC_IS_PASTE(key) && !(*s).mode.intersects(mode_flag::MODE_BRACKETPASTE) {
                 return 0;
             }
             if (key & KEYC_META != 0) && (!key & KEYC_IMPLIED_META != 0) {
                 input_key_write(__func__, bev, c!("\x1b"), 1);
             }
-            input_key_write(__func__, bev, (*ike).data, strlen((*ike).data));
+            input_key_write(__func__, bev, data.as_ptr(), data.len());
             return 0;
         }
 
@@ -578,113 +547,89 @@ pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, mut key: key_code
     }
 }
 
-#[expect(static_mut_refs, reason = "FIXME")]
-/// Get mouse event string.
-pub unsafe fn input_key_get_mouse(
-    s: *mut screen,
-    m: *mut mouse_event,
-    x: u32,
-    y: u32,
-    rbuf: *mut *const u8,
-    rlen: *mut usize,
-) -> i32 {
+/// Get the mouse event string for a screen with the mode `mode`: the bytes, or none if the event
+/// is discarded in this mode.
+pub fn input_key_get_mouse(mode: mode_flag, m: &mouse_event, x: u32, y: u32) -> Option<Vec<u8>> {
     use std::io::Write;
-    static mut BUF: [u8; 40] = [0; 40];
 
-    unsafe {
-        let sizeof_buf = 40;
-        *rbuf = null_mut();
-        *rlen = 0;
-
-        // If this pane is not in button or all mode, discard motion events.
-        if MOUSE_DRAG((*m).b) && !(*s).mode.intersects(MOTION_MOUSE_MODES) {
-            return 0;
-        }
-        if !(*s).mode.intersects(ALL_MOUSE_MODES) {
-            return 0;
-        }
-
-        // If this event is a release event and not in all mode, discard it.
-        // In SGR mode we can tell absolutely because a release is normally
-        // shown by the last character. Without SGR, we check if the last
-        // buttons was also a release.
-        if (*m).sgr_type != b' ' as u32 {
-            if MOUSE_DRAG((*m).sgr_b)
-                && MOUSE_RELEASE((*m).sgr_b)
-                && !(*s).mode.intersects(mode_flag::MODE_MOUSE_ALL)
-            {
-                return 0;
-            }
-        } else if MOUSE_DRAG((*m).b)
-            && MOUSE_RELEASE((*m).b)
-            && MOUSE_RELEASE((*m).lb)
-            && !(*s).mode.intersects(mode_flag::MODE_MOUSE_ALL)
-        {
-            return 0;
-        }
-
-        // Use the SGR (1006) extension only if the application requested it
-        // and the underlying terminal also sent the event in this format (this
-        // is because an old style mouse release event cannot be converted into
-        // the new SGR format, since the released button is unknown). Otherwise
-        // pretend that tmux doesn't speak this extension, and fall back to the
-        // UTF-8 (1005) extension if the application requested, or to the
-        // legacy format.
-        let mut len: usize;
-        if (*m).sgr_type != ' ' as u32 && (*s).mode.intersects(mode_flag::MODE_MOUSE_SGR) {
-            len = xsnprintf_!(
-                &raw mut BUF as *mut u8,
-                sizeof_buf,
-                "\x1b[<{};{};{}{}",
-                (*m).sgr_b,
-                x.wrapping_add(1),
-                y.wrapping_add(1),
-                (*m).sgr_type as u8 as char,
-            )
-            .unwrap() as usize;
-        } else if (*s).mode.intersects(mode_flag::MODE_MOUSE_UTF8) {
-            if (*m).b > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_BTN_OFF)
-                || x > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_POS_OFF)
-                || y > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_POS_OFF)
-            {
-                return 0;
-            }
-            len = BUF.as_mut_slice().write(b"\x1b[M").unwrap();
-            len += input_key_split2((*m).b + MOUSE_PARAM_BTN_OFF, &raw mut BUF[len] as _);
-            len += input_key_split2(x + MOUSE_PARAM_POS_OFF, &raw mut BUF[len] as _);
-            len += input_key_split2(y + MOUSE_PARAM_POS_OFF, &raw mut BUF[len] as _);
-        } else {
-            if (*m).b + MOUSE_PARAM_BTN_OFF > MOUSE_PARAM_MAX {
-                return 0;
-            }
-
-            len = BUF.as_mut_slice().write(b"\x1b[M").unwrap();
-            BUF[len] = ((*m).b + MOUSE_PARAM_BTN_OFF) as u8;
-            len += 1;
-
-            // The incoming x and y may be out of the range which can be
-            // supported by the "normal" mouse protocol. Clamp the
-            // coordinates to the supported range.
-            if x.wrapping_add(MOUSE_PARAM_POS_OFF) > MOUSE_PARAM_MAX {
-                BUF[len] = MOUSE_PARAM_MAX as u8;
-                len += 1;
-            } else {
-                BUF[len] = x.wrapping_add(MOUSE_PARAM_POS_OFF) as u8;
-                len += 1;
-            }
-            if y.wrapping_add(MOUSE_PARAM_POS_OFF) > MOUSE_PARAM_MAX {
-                BUF[len] = MOUSE_PARAM_MAX as u8;
-                len += 1;
-            } else {
-                BUF[len] = y.wrapping_add(MOUSE_PARAM_POS_OFF) as u8;
-                len += 1;
-            }
-        }
-
-        *rbuf = &raw const BUF as *const u8;
-        *rlen = len;
+    // If this pane is not in button or all mode, discard motion events.
+    if MOUSE_DRAG(m.b) && !mode.intersects(MOTION_MOUSE_MODES) {
+        return None;
     }
-    1
+    if !mode.intersects(ALL_MOUSE_MODES) {
+        return None;
+    }
+
+    // If this event is a release event and not in all mode, discard it.
+    // In SGR mode we can tell absolutely because a release is normally
+    // shown by the last character. Without SGR, we check if the last
+    // buttons was also a release.
+    if m.sgr_type != b' ' as u32 {
+        if MOUSE_DRAG(m.sgr_b)
+            && MOUSE_RELEASE(m.sgr_b)
+            && !mode.intersects(mode_flag::MODE_MOUSE_ALL)
+        {
+            return None;
+        }
+    } else if MOUSE_DRAG(m.b)
+        && MOUSE_RELEASE(m.b)
+        && MOUSE_RELEASE(m.lb)
+        && !mode.intersects(mode_flag::MODE_MOUSE_ALL)
+    {
+        return None;
+    }
+
+    // Use the SGR (1006) extension only if the application requested it
+    // and the underlying terminal also sent the event in this format (this
+    // is because an old style mouse release event cannot be converted into
+    // the new SGR format, since the released button is unknown). Otherwise
+    // pretend that tmux doesn't speak this extension, and fall back to the
+    // UTF-8 (1005) extension if the application requested, or to the
+    // legacy format.
+    let mut buf = Vec::with_capacity(40);
+    if m.sgr_type != ' ' as u32 && mode.intersects(mode_flag::MODE_MOUSE_SGR) {
+        // A write to a vector does not fail.
+        _ = write!(
+            buf,
+            "\x1b[<{};{};{}{}",
+            m.sgr_b,
+            x.wrapping_add(1),
+            y.wrapping_add(1),
+            m.sgr_type as u8 as char,
+        );
+    } else if mode.intersects(mode_flag::MODE_MOUSE_UTF8) {
+        if m.b > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_BTN_OFF)
+            || x > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_POS_OFF)
+            || y > (MOUSE_PARAM_UTF8_MAX - MOUSE_PARAM_POS_OFF)
+        {
+            return None;
+        }
+        buf.extend_from_slice(b"\x1b[M");
+        input_key_split2(m.b + MOUSE_PARAM_BTN_OFF, &mut buf);
+        input_key_split2(x + MOUSE_PARAM_POS_OFF, &mut buf);
+        input_key_split2(y + MOUSE_PARAM_POS_OFF, &mut buf);
+    } else {
+        if m.b.wrapping_add(MOUSE_PARAM_BTN_OFF) > MOUSE_PARAM_MAX {
+            return None;
+        }
+
+        buf.extend_from_slice(b"\x1b[M");
+        buf.push(m.b.wrapping_add(MOUSE_PARAM_BTN_OFF) as u8);
+
+        // The incoming x and y may be out of the range which can be
+        // supported by the "normal" mouse protocol. Clamp the
+        // coordinates to the supported range.
+        for pos in [x, y] {
+            let pos = pos.wrapping_add(MOUSE_PARAM_POS_OFF);
+            buf.push(if pos > MOUSE_PARAM_MAX {
+                MOUSE_PARAM_MAX as u8
+            } else {
+                pos as u8
+            });
+        }
+    }
+
+    Some(buf)
 }
 
 /// Translate mouse and output.
@@ -694,8 +639,6 @@ pub unsafe fn input_key_mouse(wp: *mut window_pane, m: *mut mouse_event) {
         let s = (*wp).screen;
         let mut x = 0;
         let mut y = 0;
-        let mut buf = null();
-        let mut len: usize = 0;
 
         // Ignore events if no mouse mode or the pane is not visible.
         if (*m).ignore != 0 || !(*s).mode.intersects(ALL_MOUSE_MODES) {
@@ -707,11 +650,16 @@ pub unsafe fn input_key_mouse(wp: *mut window_pane, m: *mut mouse_event) {
         if !window_pane_is_visible(wp) {
             return;
         }
-        if input_key_get_mouse(s, m, x, y, &raw mut buf, &raw mut len) == 0 {
+        let Some(buf) = input_key_get_mouse((*s).mode, &*m, x, y) else {
             return;
-        }
-        log_debug!("writing mouse {1:0$} to %{2}", len, _s(buf), (*wp).id);
-        input_key_write(__func__, (*wp).event, buf, len);
+        };
+        log_debug!(
+            "writing mouse {1:0$} to %{2}",
+            buf.len(),
+            _b(&buf),
+            (*wp).id
+        );
+        input_key_write(__func__, (*wp).event, buf.as_ptr(), buf.len());
     }
 }
 
@@ -721,14 +669,7 @@ mod tests {
 
     #[test]
     fn default_keys_have_names() {
-        // SAFETY: the table has INPUT_KEY_DEFAULTS_LEN entries and nothing writes it while the tests run.
-        let defaults = unsafe {
-            std::slice::from_raw_parts(
-                (&raw const INPUT_KEY_DEFAULTS).cast::<input_key_entry>(),
-                INPUT_KEY_DEFAULTS_LEN,
-            )
-        };
-        for ike in defaults {
+        for ike in &INPUT_KEY_DEFAULTS {
             let key = ike.key;
             assert_eq!(
                 key & !(KEYC_MASK_KEY | KEYC_MASK_MODIFIERS | KEYC_MASK_FLAGS),
@@ -739,6 +680,116 @@ mod tests {
             let s = String::from_utf8_lossy(&key_string_lookup_key(base, 0)).into_owned();
             assert!(!s.starts_with("Invalid#"), "key {key:#x} is {s}");
         }
+    }
+
+    #[test]
+    fn key_table_has_the_modifier_forms() {
+        // The keys with an embedded modifier are in the table once for each modifier, the others
+        // once.
+        let built = INPUT_KEY_DEFAULTS
+            .iter()
+            .filter(|ike| ike.key & KEYC_BUILD_MODIFIERS != 0)
+            .count();
+        assert_eq!(built, 22);
+        assert_eq!(
+            input_key_table().len(),
+            INPUT_KEY_DEFAULTS.len() - built + built * 7
+        );
+        // The code order is the order of the walk.
+        assert!(input_key_table().keys().is_sorted());
+
+        let f1 = keyc::KEYC_F1 as u64;
+        let f5 = keyc::KEYC_F5 as u64;
+        let up = keyc::KEYC_UP as u64;
+        assert_eq!(input_key_get(f1), Some(&b"\x1bOP"[..]));
+        assert_eq!(input_key_get(f1 | KEYC_BUILD_MODIFIERS), None);
+        assert_eq!(input_key_get(f5 | KEYC_SHIFT), Some(&b"\x1b[15;2~"[..]));
+        assert_eq!(
+            input_key_get(f5 | KEYC_META | KEYC_IMPLIED_META),
+            Some(&b"\x1b[15;3~"[..])
+        );
+        assert_eq!(input_key_get(up | KEYC_CTRL), Some(&b"\x1b[1;5A"[..]));
+        assert_eq!(
+            input_key_get(up | KEYC_SHIFT | KEYC_META | KEYC_IMPLIED_META | KEYC_CTRL),
+            Some(&b"\x1b[1;8A"[..])
+        );
+        assert_eq!(input_key_get(up | KEYC_CURSOR), Some(&b"\x1bOA"[..]));
+        assert_eq!(input_key_get(up), Some(&b"\x1b[A"[..]));
+        assert_eq!(
+            input_key_get(keyc::KEYC_KP_ZERO as u64 | KEYC_KEYPAD),
+            Some(&b"\x1bOp"[..])
+        );
+        assert_eq!(input_key_get(b'a' as u64), None);
+    }
+
+    fn mouse(b: u32, sgr_type: u8, sgr_b: u32) -> mouse_event {
+        mouse_event {
+            b,
+            sgr_type: sgr_type as u32,
+            sgr_b,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mouse_string_per_protocol() {
+        let standard = mode_flag::MODE_MOUSE_STANDARD;
+        let legacy = mouse(0, b' ', 0);
+        // No mouse mode, no event.
+        assert_eq!(input_key_get_mouse(mode_flag::empty(), &legacy, 1, 2), None);
+        // The legacy form, with the coordinates clamped.
+        assert_eq!(
+            input_key_get_mouse(standard, &legacy, 1, 2),
+            Some(b"\x1b[M\x20\x22\x23".to_vec())
+        );
+        assert_eq!(
+            input_key_get_mouse(standard, &legacy, 300, 2),
+            Some(b"\x1b[M\x20\xff\x23".to_vec())
+        );
+        assert_eq!(
+            input_key_get_mouse(standard, &mouse(224, b' ', 0), 1, 2),
+            None
+        );
+        // A drag is for the modes with motion only.
+        assert_eq!(
+            input_key_get_mouse(standard, &mouse(32, b' ', 0), 1, 2),
+            None
+        );
+        assert_eq!(
+            input_key_get_mouse(mode_flag::MODE_MOUSE_BUTTON, &mouse(32, b' ', 0), 1, 2),
+            Some(b"\x1b[M\x40\x22\x23".to_vec())
+        );
+        // The release of a drag is for the all mode only.
+        let release = mouse_event {
+            lb: 3,
+            ..mouse(35, b' ', 0)
+        };
+        assert_eq!(
+            input_key_get_mouse(mode_flag::MODE_MOUSE_BUTTON, &release, 1, 2),
+            None
+        );
+        assert!(input_key_get_mouse(mode_flag::MODE_MOUSE_ALL, &release, 1, 2).is_some());
+        // The SGR form, only when the application and the terminal use it.
+        let sgr = standard | mode_flag::MODE_MOUSE_SGR;
+        assert_eq!(
+            input_key_get_mouse(sgr, &mouse(0, b'M', 0), 0, 0),
+            Some(b"\x1b[<0;1;1M".to_vec())
+        );
+        assert_eq!(
+            input_key_get_mouse(sgr, &mouse(3, b'm', 3), 9, 19),
+            Some(b"\x1b[<3;10;20m".to_vec())
+        );
+        assert_eq!(
+            input_key_get_mouse(standard, &mouse(0, b'M', 0), 1, 2),
+            Some(b"\x1b[M\x20\x22\x23".to_vec())
+        );
+        // The UTF-8 form.
+        let utf8 = standard | mode_flag::MODE_MOUSE_UTF8;
+        assert_eq!(
+            input_key_get_mouse(utf8, &mouse(0, b' ', 0), 100, 2),
+            Some(b"\x1b[M\x20\xc2\x85\x23".to_vec())
+        );
+        assert_eq!(input_key_get_mouse(utf8, &legacy, 0x7ff - 0x20, 2), None);
     }
 
     #[test]

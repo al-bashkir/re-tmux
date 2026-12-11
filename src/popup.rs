@@ -571,24 +571,8 @@ fn popup_key_step(pd: &mut popup_data, tsx: u32, tsy: u32, event: &key_event) ->
                     m.y.wrapping_sub(pd.py).wrapping_sub(1),
                 )
             };
-            let mut mouse = *m;
-            let mut buf = null();
-            let mut len = 0;
-            // SAFETY: the screen and the event are valid, and `buf` and `len` are valid for
-            // writes. On success `buf` points to `len` bytes of a static buffer, which are
-            // copied before anything else uses it.
-            let bytes = unsafe {
-                (input_key_get_mouse(
-                    &raw mut pd.s,
-                    &raw mut mouse,
-                    px,
-                    py,
-                    &raw mut buf,
-                    &raw mut len,
-                ) != 0)
-                    .then(|| std::slice::from_raw_parts(buf, len).to_vec())
-            };
-            return bytes.map_or(PopupKey::Done, |bytes| PopupKey::Mouse(job, bytes));
+            return input_key_get_mouse(pd.s.mode, m, px, py)
+                .map_or(PopupKey::Done, |bytes| PopupKey::Mouse(job, bytes));
         }
         // The bytes of the key depend on the mode of the screen of the popup.
         job_send_key(job, &mut pd.s, event.key);

@@ -7,7 +7,6 @@ pub mod imsg_buffer;
 pub mod queue;
 pub mod reallocarray;
 pub mod systemd;
-pub mod tree;
 
 mod closefrom;
 mod daemon;
