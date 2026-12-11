@@ -39,6 +39,59 @@ pub struct overlay_ops {
     pub resize: fn(PopupId),
 }
 
+/// What the mouse does on each move while a client drags (set by the command or the mode that
+/// begins the drag). `Off` is zero, so a client made from zero bytes has no drag.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum MouseDragUpdate {
+    #[default]
+    Off = 0,
+    /// move-pane -M: move the floating pane.
+    MovePane,
+    /// resize-pane -M of a floating pane: resize or move it.
+    ResizeFloating,
+    /// resize-pane -M of a tiled pane: resize the cells at the border.
+    ResizeTiled,
+    /// new-pane -M: size the new floating pane.
+    NewPane,
+    /// Copy mode: move the end of the selection.
+    CopyMode,
+}
+
+impl MouseDragUpdate {
+    /// Run the update for a move of the mouse. `Off` does nothing.
+    pub fn run(self, c: ClientId, m: &mouse_event) {
+        match self {
+            Self::Off => {}
+            Self::MovePane => cmd_join_pane::cmd_join_pane_mouse_move(c, m),
+            Self::ResizeFloating => cmd_resize_pane::cmd_resize_pane_mouse_move_floating(c, m),
+            Self::ResizeTiled => cmd_resize_pane::cmd_resize_pane_mouse_tiled(c, m),
+            Self::NewPane => cmd_split_window::cmd_split_window_mouse_move(c, m),
+            Self::CopyMode => window_copy_drag_update(Some(c), m),
+        }
+    }
+}
+
+/// What the mouse does when a client ends a drag. `Off` is zero (see `MouseDragUpdate`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum MouseDragRelease {
+    #[default]
+    Off = 0,
+    /// Copy mode: end the selection.
+    CopyMode,
+}
+
+impl MouseDragRelease {
+    /// Run the release for the end of the drag. `Off` does nothing.
+    pub fn run(self, c: ClientId, m: &mouse_event) {
+        match self {
+            Self::Off => {}
+            Self::CopyMode => window_copy_drag_release(Some(c), m),
+        }
+    }
+}
+
 /// Set an overlay on client.
 pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: PopupId) {
     if client_fields::with_client(c, |cl| cl.overlay.is_some()).unwrap_or(false) {
@@ -1324,8 +1377,8 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         (*m).w = (*(*wp).window).id as i32;
                     } else {
                         server_client_update_scrollbar_hover(c, type_, -1, -1);
-                        (*c).tty.mouse_drag_update = None;
-                        (*c).tty.mouse_drag_release = None;
+                        (*c).tty.mouse_drag_update = MouseDragUpdate::Off;
+                        (*c).tty.mouse_drag_release = MouseDragRelease::Off;
                         (*c).tty.mouse_drag_flag = 0;
                         (*c).tty.mouse_scrolling_flag = 0;
                         (*c).tty.mouse_slider_mpos = -1;
@@ -1434,12 +1487,12 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 | key_code_type::KEYC_TYPE_TRIPLECLICK
         ) && (*c).tty.mouse_drag_flag != 0
         {
-            if let Some(mouse_drag_release) = (*c).tty.mouse_drag_release {
-                mouse_drag_release(c, m);
-            }
+            // The event is copied: the release keeps no reference to it.
+            let ev = *m;
+            (*c).tty.mouse_drag_release.run(client_id_of(c), &ev);
 
-            (*c).tty.mouse_drag_update = None;
-            (*c).tty.mouse_drag_release = None;
+            (*c).tty.mouse_drag_update = MouseDragUpdate::Off;
+            (*c).tty.mouse_drag_release = MouseDragRelease::Off;
             (*c).tty.mouse_scrolling_flag = 0;
 
             // End a mouse drag by passing a MouseDragEnd key corresponding
@@ -1466,7 +1519,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             }
         }
         if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG {
-            if (*c).tty.mouse_drag_update.is_some() {
+            if (*c).tty.mouse_drag_update != MouseDragUpdate::Off {
                 key = keyc::KEYC_DRAGGING as u64;
             }
 
@@ -1777,7 +1830,10 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                         // Mouse drag is in progress, so fire the callback (now that
                         // the mouse event is valid).
                         if (key & KEYC_MASK_KEY) == keyc::KEYC_DRAGGING as u64 {
-                            (*c).tty.mouse_drag_update.unwrap()(c, m);
+                            // The key is KEYC_DRAGGING only when an update is set. The event is
+                            // copied: the update keeps no reference to it.
+                            let ev = *m;
+                            (*c).tty.mouse_drag_update.run(client_id_of(c), &ev);
                             break 'out;
                         }
                         (*event).key = key;
@@ -4042,7 +4098,7 @@ pub unsafe fn server_client_remove_pane(wp: *mut window_pane) {
         for c in all_clients().map(NonNull::as_ptr) {
             if (*c).tty.mouse_last_pane == (*wp).id as i32 {
                 (*c).tty.mouse_last_pane = -1;
-                (*c).tty.mouse_drag_update = None;
+                (*c).tty.mouse_drag_update = MouseDragUpdate::Off;
                 (*c).tty.mouse_scrolling_flag = 0;
             }
         }

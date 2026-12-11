@@ -300,30 +300,20 @@ fn cmd_join_pane_mouse_update(item: CmdqItemId) -> cmd_retval {
     window_redraw_active_switch_id(w, wp);
     window_set_active_pane_id(w, wp, true);
 
-    cmd_resize_pane_set_drag(c, Some(cmd_join_pane_mouse_drag));
+    cmd_resize_pane_set_drag(c, MouseDragUpdate::MovePane);
     cmd_join_pane_mouse_move(c, &m);
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-/// The callback of the mouse drag of a client that moves a floating pane (adapter for the mouse
-/// code of the client, which calls it with pointers).
-///
-/// # Safety
-/// `c` points to a live client and `m` to a valid mouse event.
-unsafe fn cmd_join_pane_mouse_drag(c: *mut client, m: *mut mouse_event) {
-    // SAFETY: as the caller says.
-    let (c, m) = unsafe { (client_id_of(c), *m) };
-    cmd_join_pane_mouse_move(c, &m);
-}
-
 /// Move the pane of a mouse drag by the distance the mouse moved. The offsets stay in the window:
 /// a client can send any position, and the tty code adds the pane offsets as unsigned numbers.
-fn cmd_join_pane_mouse_move(c: ClientId, m: &mouse_event) {
+/// This is the update of `MouseDragUpdate::MovePane`.
+pub fn cmd_join_pane_mouse_move(c: ClientId, m: &mouse_event) {
     let Some((wl, wp)) = mouse_window(m)
         .and_then(|(_, wl)| wl)
         .and_then(|wl| mouse_pane_in(wl, m).flatten().map(|wp| (wl, wp)))
     else {
-        cmd_resize_pane_set_drag(c, None);
+        cmd_resize_pane_set_drag(c, MouseDragUpdate::Off);
         return;
     };
     let Some(w) = winlink_window(wl) else {

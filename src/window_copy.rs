@@ -7431,8 +7431,8 @@ pub fn window_copy_start_drag(c: Option<ClientId>, m: &mouse_event) {
 
     with_state(|st| {
         st.clients.with_mut_any(c, |c| {
-            c.tty.mouse_drag_update = Some(window_copy_drag_update_tty);
-            c.tty.mouse_drag_release = Some(window_copy_drag_release_tty);
+            c.tty.mouse_drag_update = MouseDragUpdate::CopyMode;
+            c.tty.mouse_drag_release = MouseDragRelease::CopyMode;
         })
     });
 
@@ -7491,37 +7491,9 @@ pub fn window_copy_start_drag(c: Option<ClientId>, m: &mouse_event) {
     window_copy_drag_update(Some(c), m);
 }
 
-/// The function that the tty calls while the mouse drags in copy mode (adapter for the callbacks
-/// of the tty, which take pointers).
-///
-/// # Safety
-/// `c` is null or a valid client, and `m` is a valid mouse event.
-unsafe fn window_copy_drag_update_tty(c: *mut client, m: *mut mouse_event) {
-    if c.is_null() {
-        return;
-    }
-    // SAFETY: as the caller says. The event is copied: the functions below keep no reference to it.
-    let (c, m) = unsafe { (client_id_of(c), *m) };
-    window_copy_drag_update(Some(c), &m);
-}
-
-/// The function that the tty calls when the mouse drag ends in copy mode (adapter for the
-/// callbacks of the tty, which take pointers).
-///
-/// # Safety
-/// `c` is null or a valid client, and `m` is a valid mouse event.
-unsafe fn window_copy_drag_release_tty(c: *mut client, m: *mut mouse_event) {
-    if c.is_null() {
-        return;
-    }
-    // SAFETY: as the caller says. The event is copied: the functions below keep no reference to it.
-    let (c, m) = unsafe { (client_id_of(c), *m) };
-    window_copy_drag_release(Some(c), &m);
-}
-
 /// The mouse moves while it drags: move the cursor and the end of the selection to it, and scroll
 /// if it is at the top or at the bottom of the pane.
-fn window_copy_drag_update(c: Option<ClientId>, m: &mouse_event) {
+pub fn window_copy_drag_update(c: Option<ClientId>, m: &mouse_event) {
     let tv: libc::timeval = libc::timeval {
         tv_sec: 0,
         tv_usec: WINDOW_COPY_DRAG_REPEAT_TIME,
@@ -7560,7 +7532,7 @@ fn window_copy_drag_update(c: Option<ClientId>, m: &mouse_event) {
 }
 
 /// The drag of the mouse ends: stop the drag of the selection and the scroll at the border.
-fn window_copy_drag_release(c: Option<ClientId>, m: &mouse_event) {
+pub fn window_copy_drag_release(c: Option<ClientId>, m: &mouse_event) {
     if c.is_none() {
         return;
     }

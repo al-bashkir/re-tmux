@@ -195,11 +195,8 @@ pub fn cmd_resize_pane_item_mouse(item: CmdqItemId) -> Option<mouse_event> {
     Some(unsafe { (*cmdq_get_event(item)).m })
 }
 
-/// Set the function that a mouse drag of a client calls, or clear it.
-pub fn cmd_resize_pane_set_drag(
-    c: ClientId,
-    update: Option<unsafe fn(*mut client, *mut mouse_event)>,
-) {
+/// Set what a mouse drag of a client does on each move, or clear it (`Off`).
+pub fn cmd_resize_pane_set_drag(c: ClientId, update: MouseDragUpdate) {
     with_state(|st| {
         st.clients
             .with_mut_any(c, |c| c.tty.mouse_drag_update = update)
@@ -231,7 +228,7 @@ fn cmd_resize_pane_mouse_update(item: CmdqItemId, w: WindowId) -> cmd_retval {
     }
 
     if !layout_pane_is_floating(wp) {
-        cmd_resize_pane_set_drag(c, Some(cmd_resize_pane_mouse_resize_tiled));
+        cmd_resize_pane_set_drag(c, MouseDragUpdate::ResizeTiled);
         cmd_resize_pane_mouse_tiled(c, &m);
         return cmd_retval::CMD_RETURN_NORMAL;
     }
@@ -239,7 +236,7 @@ fn cmd_resize_pane_mouse_update(item: CmdqItemId, w: WindowId) -> cmd_retval {
     window_redraw_active_switch_id(w, wp);
     window_set_active_pane_id(w, wp, true);
 
-    cmd_resize_pane_set_drag(c, Some(cmd_resize_pane_mouse_resize_move_floating));
+    cmd_resize_pane_set_drag(c, MouseDragUpdate::ResizeFloating);
     cmd_resize_pane_mouse_move_floating(c, &m);
     cmd_retval::CMD_RETURN_NORMAL
 }
@@ -259,27 +256,17 @@ pub fn cmd_resize_pane_mouse_position(m: &mouse_event, x: u32, y: u32) -> (i64, 
     (x, y)
 }
 
-/// The callback of the mouse drag of a client that resizes or moves a floating pane (adapter for
-/// the mouse code of the client, which calls it with pointers).
-///
-/// # Safety
-/// `c` points to a live client and `m` to a valid mouse event.
-unsafe fn cmd_resize_pane_mouse_resize_move_floating(c: *mut client, m: *mut mouse_event) {
-    // SAFETY: as the caller says.
-    let (c, m) = unsafe { (client_id_of(c), *m) };
-    cmd_resize_pane_mouse_move_floating(c, &m);
-}
-
 /// Resize or move a floating pane (the pane the drag started in) with the mouse. A corner or border
-/// of the pane is dragged; the top border moves the pane.
-fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
+/// of the pane is dragged; the top border moves the pane. This is the update of
+/// `MouseDragUpdate::ResizeFloating`.
+pub fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
     let min = PANE_MINIMUM as i64;
 
     let Some((wl, wp)) = mouse_window(m)
         .and_then(|(_, wl)| wl)
         .and_then(|wl| mouse_pane_in(wl, m).flatten().map(|wp| (wl, wp)))
     else {
-        cmd_resize_pane_set_drag(c, None);
+        cmd_resize_pane_set_drag(c, MouseDragUpdate::Off);
         return;
     };
     let Some(w) = winlink_window(wl) else {
@@ -414,18 +401,9 @@ fn cmd_resize_pane_mouse_move_floating(c: ClientId, m: &mouse_event) {
     server_redraw_window_borders_id(w);
 }
 
-/// The callback of the mouse drag of a client that resizes the tiled panes (adapter for the mouse
-/// code of the client, which calls it with pointers).
-///
-/// # Safety
-/// `c` points to a live client and `m` to a valid mouse event.
-unsafe fn cmd_resize_pane_mouse_resize_tiled(c: *mut client, m: *mut mouse_event) {
-    // SAFETY: as the caller says.
-    let (c, m) = unsafe { (client_id_of(c), *m) };
-    cmd_resize_pane_mouse_tiled(c, &m);
-}
-
-fn cmd_resize_pane_mouse_tiled(c: ClientId, m: &mouse_event) {
+/// Resize the tiled panes at the border of a mouse drag. This is the update of
+/// `MouseDragUpdate::ResizeTiled`.
+pub fn cmd_resize_pane_mouse_tiled(c: ClientId, m: &mouse_event) {
     const OFFSETS: [[i32; 2]; 5] = [[0, 0], [0, 1], [1, 0], [0, -1], [-1, 0]];
     let mut ncells: u32 = 0;
     let mut cells = [None; OFFSETS.len()];
@@ -435,7 +413,7 @@ fn cmd_resize_pane_mouse_tiled(c: ClientId, m: &mouse_event) {
         .and_then(|(_, wl)| wl)
         .and_then(winlink_window)
     else {
-        cmd_resize_pane_set_drag(c, None);
+        cmd_resize_pane_set_drag(c, MouseDragUpdate::Off);
         return;
     };
 

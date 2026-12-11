@@ -355,24 +355,13 @@ fn cmd_split_window_set_drag(c: ClientId, new_wp: PaneId) {
         st.clients
             .with_mut_any(c, |c| c.tty.mouse_last_pane = new_wp.0 as i32)
     });
-    cmd_resize_pane_set_drag(c, Some(cmd_split_window_mouse_resize));
-}
-
-/// The callback of the mouse drag of a client that sizes the floating pane of new-pane -M (adapter
-/// for the mouse code of the client, which calls it with pointers).
-///
-/// # Safety
-/// `c` points to a live client and `m` to a valid mouse event.
-unsafe fn cmd_split_window_mouse_resize(c: *mut client, m: *mut mouse_event) {
-    // SAFETY: as the caller says.
-    let (c, m) = unsafe { (client_id_of(c), *m) };
-    cmd_split_window_mouse_move(c, &m);
+    cmd_resize_pane_set_drag(c, MouseDragUpdate::NewPane);
 }
 
 /// Size and move the floating pane that new-pane -M made so that it fills the rectangle between
 /// the place where the mouse drag started and the mouse. The sums are made in 64 bits and the
 /// results are kept in the window: a client can send any position.
-fn cmd_split_window_mouse_move(c: ClientId, m: &mouse_event) {
+pub fn cmd_split_window_mouse_move(c: ClientId, m: &mouse_event) {
     let Some((last_pane, drag_x, drag_y)) = with_state(|st| {
         st.clients.with_any(c, |c| {
             (
@@ -392,7 +381,7 @@ fn cmd_split_window_mouse_move(c: ClientId, m: &mouse_event) {
     let Some(wp) = wp.filter(|&wp| layout_pane_is_floating(wp)) else {
         with_state(|st| {
             st.clients
-                .with_mut_any(c, |c| c.tty.mouse_drag_update = None)
+                .with_mut_any(c, |c| c.tty.mouse_drag_update = MouseDragUpdate::Off)
         });
         return;
     };
