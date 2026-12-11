@@ -223,11 +223,16 @@ pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_
     }
 }
 
-pub unsafe extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, tty: NonNull<tty>) {
+pub extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, data: *mut c_void) {
+    let tty = tty_of_client(id_from_bits(data));
+    if tty.is_null() {
+        return;
+    }
+    // SAFETY: `tty` is the tty of a client that is not freed (see `tty_of_client`), and its
+    // client is that client.
     unsafe {
-        let tty = tty.as_ptr();
         let c = (*tty).client;
-        let mut tv = libc::timeval {
+        let tv = libc::timeval {
             tv_sec: 0,
             tv_usec: TTY_BLOCK_INTERVAL,
         };
@@ -243,7 +248,7 @@ pub unsafe extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, tty: 
             return;
         }
         (*tty).discarded = 0;
-        evtimer_add(&raw mut (*tty).timer, &raw mut tv);
+        (*tty).timer.add(Some(&tv));
     }
 }
 
@@ -279,7 +284,7 @@ pub unsafe fn tty_block_maybe(tty: *mut tty) -> i32 {
         (*c).discarded += size;
 
         (*tty).discarded = 0;
-        evtimer_add(&raw mut (*tty).timer, &raw const tv);
+        (*tty).timer.add(Some(&tv));
         1
     }
 }
@@ -358,21 +363,11 @@ pub unsafe fn tty_open(tty: *mut tty, cause: *mut *mut u8) -> i32 {
         (*tty).event_out = Some(Event::new_fd(fd, EV_WRITE, tty_write_callback, bits));
         (*tty).out = Some(EvBuffer::new());
 
-        evtimer_set(
-            &raw mut (*tty).clipboard_timer,
-            tty_clipboard_query_callback,
-            NonNull::new_unchecked(tty),
-        );
-        evtimer_set(
-            &raw mut (*tty).start_timer,
-            tty_start_timer_callback,
-            NonNull::new_unchecked(tty),
-        );
-        evtimer_set(
-            &raw mut (*tty).timer,
-            tty_timer_callback,
-            NonNull::new_unchecked(tty),
-        );
+        (*tty)
+            .clipboard_timer
+            .set(tty_clipboard_query_callback, bits);
+        (*tty).start_timer.set(tty_start_timer_callback, bits);
+        (*tty).timer.set(tty_timer_callback, bits);
 
         tty_start_tty(tty);
         tty_keys_build(&mut *tty);
@@ -381,13 +376,14 @@ pub unsafe fn tty_open(tty: *mut tty, cause: *mut *mut u8) -> i32 {
     }
 }
 
-pub unsafe extern "C-unwind" fn tty_start_timer_callback(
-    _fd: i32,
-    _events: i16,
-    tty: NonNull<tty>,
-) {
+pub extern "C-unwind" fn tty_start_timer_callback(_fd: i32, _events: i16, data: *mut c_void) {
+    let tty = tty_of_client(id_from_bits(data));
+    if tty.is_null() {
+        return;
+    }
+    // SAFETY: `tty` is the tty of a client that is not freed (see `tty_of_client`), and its
+    // client is that client.
     unsafe {
-        let tty = tty.as_ptr();
         let c = (*tty).client;
 
         log_debug!("{}: start timer fired", _s((*c).name));
@@ -412,8 +408,8 @@ unsafe fn tty_start_start_timer(tty: *mut tty) {
         };
 
         log_debug!("{}: start timer started", _s((*c).name));
-        evtimer_del(&raw mut (*tty).start_timer);
-        evtimer_add(&raw mut (*tty).start_timer, &raw const tv);
+        (*tty).start_timer.del();
+        (*tty).start_timer.add(Some(&tv));
     }
 }
 
@@ -588,10 +584,10 @@ pub unsafe fn tty_stop_tty(tty: *mut tty) {
         }
         (*tty).flags &= !tty_flags::TTY_STARTED;
 
-        evtimer_del(&raw mut (*tty).start_timer);
-        evtimer_del(&raw mut (*tty).clipboard_timer);
+        (*tty).start_timer.del();
+        (*tty).clipboard_timer.del();
 
-        event_del(&raw mut (*tty).timer);
+        (*tty).timer.del();
         (*tty).flags &= !tty_flags::TTY_BLOCK;
 
         if let Some(event_in) = &(*tty).event_in {
@@ -690,8 +686,11 @@ pub unsafe fn tty_free(tty: *mut tty) {
     unsafe {
         tty_close(tty);
 
-        // Drop the key timer: it frees its event.
+        // Drop the timers: each frees its event.
         (*tty).key_timer = Timer::new();
+        (*tty).start_timer = Timer::new();
+        (*tty).clipboard_timer = Timer::new();
+        (*tty).timer = Timer::new();
         (*tty).r = None;
     }
 }
@@ -3790,13 +3789,14 @@ pub unsafe fn tty_default_attributes(tty: *mut tty, bg: u32, style_ctx: *const t
     }
 }
 
-pub unsafe extern "C-unwind" fn tty_clipboard_query_callback(
-    _fd: i32,
-    _events: i16,
-    tty: NonNull<tty>,
-) {
+pub extern "C-unwind" fn tty_clipboard_query_callback(_fd: i32, _events: i16, data: *mut c_void) {
+    let tty = tty_of_client(id_from_bits(data));
+    if tty.is_null() {
+        return;
+    }
+    // SAFETY: `tty` is the tty of a client that is not freed (see `tty_of_client`).
     unsafe {
-        (*tty.as_ptr()).flags &= !tty_flags::TTY_OSC52QUERY;
+        (*tty).flags &= !tty_flags::TTY_OSC52QUERY;
     }
 }
 
@@ -3812,7 +3812,7 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
         {
             tty_putcode_ss(tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
             (*tty).flags |= tty_flags::TTY_OSC52QUERY;
-            evtimer_add(&raw mut (*tty).clipboard_timer, &tv);
+            (*tty).clipboard_timer.add(Some(&tv));
         }
     }
 }

@@ -2208,7 +2208,7 @@ unsafe fn tty_keys_clipboard(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
         // Create a buffer if requested.
         if (*tty).flags.intersects(tty_flags::TTY_OSC52QUERY) {
             paste_add(null_mut(), out, decoded.len());
-            evtimer_del(&raw mut (*tty).clipboard_timer);
+            (*tty).clipboard_timer.del();
             (*tty).flags &= !tty_flags::TTY_OSC52QUERY;
         } else {
             free_(out);

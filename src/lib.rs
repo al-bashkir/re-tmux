@@ -2155,8 +2155,9 @@ struct tty_style_ctx {
 #[repr(C)]
 struct tty {
     client: *mut client,
-    start_timer: event,
-    clipboard_timer: event,
+    /// The timers carry the ID of the client in their callbacks.
+    start_timer: Timer,
+    clipboard_timer: Timer,
     last_requests: time_t,
 
     sx: u32,
@@ -2193,7 +2194,7 @@ struct tty {
     in_: Option<EvBuffer>,
     event_out: Option<Event>,
     out: Option<EvBuffer>,
-    timer: event,
+    timer: Timer,
     discarded: usize,
 
     tio: termios,
