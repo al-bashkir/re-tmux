@@ -13,18 +13,17 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
 
 use crate::compat::ACCESSPERMS;
 use crate::libc::{
     AF_UNIX, ECHILD, ENAMETOOLONG, S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IXGRP, S_IXOTH,
     S_IXUSR, SIGCONT, SIGTTIN, SIGTTOU, SOCK_STREAM, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WNOHANG,
-    WSTOPSIG, WUNTRACED, accept, bind, chmod, close, gettimeofday, kill, killpg, listen,
-    sockaddr_storage, sockaddr_un, socket, socklen_t, stat, strerror, strsignal, umask, unlink,
-    waitpid,
+    WSTOPSIG, WUNTRACED, bind, chmod, close, gettimeofday, kill, killpg, listen, sockaddr_un,
+    socket, stat, strerror, strsignal, umask, unlink, waitpid,
 };
 use crate::options_::*;
-use crate::sys::{sigprocmask_block_all, sigprocmask_set};
+use crate::sys::{self, Errno, sigprocmask_block_all, sigprocmask_set};
 use crate::*;
 
 /// The process of the server (null before `server_start`).
@@ -520,34 +519,41 @@ pub unsafe fn server_update_socket() {
     }
 }
 
-extern "C-unwind" fn server_accept(fd: i32, events: i16, _data: *mut c_void) {
+extern "C-unwind" fn server_accept(_fd: i32, events: i16, _data: *mut c_void) {
+    server_add_accept(0);
+    if events & EV_READ == 0 {
+        return;
+    }
+
+    // The event waits on the socket of the server (the event is made again for each new socket).
+    let accepted = with_state(|st| {
+        st.server
+            .socket
+            .borrow()
+            .as_ref()
+            .map(|s| sys::accept(s.as_fd()))
+    });
+    let newfd = match accepted {
+        None => return,
+        Some(Ok(newfd)) => newfd,
+        Some(Err(Errno(libc::EAGAIN | libc::EINTR | libc::ECONNABORTED))) => return,
+        Some(Err(Errno(libc::ENFILE | libc::EMFILE))) => {
+            // Delete and don't try again for 1 second.
+            server_add_accept(1);
+            return;
+        }
+        Some(Err(_)) => fatal("accept failed"),
+    };
+
+    if server_exit() {
+        // The descriptor closes here.
+        drop(newfd);
+        return;
+    }
+    // SAFETY: the client takes the descriptor (it closes it when it is lost) and the new client is
+    // live; the server has one thread.
     unsafe {
-        let mut sa: sockaddr_storage = zeroed(); // TODO remove this init
-        let mut slen: socklen_t = size_of::<sockaddr_storage>() as socklen_t;
-
-        server_add_accept(0);
-        if events & EV_READ == 0 {
-            return;
-        }
-
-        let newfd = accept(fd, &raw mut sa as _, &raw mut slen);
-        if newfd == -1 {
-            match errno!() {
-                libc::EAGAIN | libc::EINTR | libc::ECONNABORTED => return,
-                libc::ENFILE | libc::EMFILE => {
-                    // Delete and don't try again for 1 second.
-                    server_add_accept(1);
-                    return;
-                }
-                _ => fatal("accept failed"),
-            }
-        }
-
-        if server_exit() {
-            close(newfd);
-            return;
-        }
-        let c = server_client_create(newfd);
+        let c = server_client_create(newfd.into_raw_fd());
         if server_acl_join(c) == 0 {
             (*c).exit_message = xmalloc::xstrdup(c!("access not allowed")).cast().as_ptr();
             (*c).retval = 1;

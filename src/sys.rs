@@ -179,6 +179,19 @@ pub(crate) fn sigprocmask_set(mask: &SignalMask) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Take one connection from the queue of a listening socket (`accept`, with no address asked for).
+/// The new descriptor is not close-on-exec and not non-blocking, as `accept` gives it.
+pub(crate) fn accept(sock: BorrowedFd<'_>) -> Result<OwnedFd, Errno> {
+    // SAFETY: null pointers for the address and its length ask for no address; the descriptor is
+    // open while it is borrowed.
+    let fd = unsafe { libc::accept(sock.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut()) };
+    if fd == -1 {
+        return Err(Errno::last());
+    }
+    // SAFETY: accept made the descriptor, and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// The size of the control message that carries one file descriptor.
 // SAFETY: CMSG_SPACE only does arithmetic on its argument.
 const ONE_FD_SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
@@ -405,6 +418,30 @@ mod tests {
             sendmsg(r.as_fd(), &[IoSlice::new(b"x")], None),
             Err(Errno(libc::ENOTSOCK))
         );
+    }
+
+    #[test]
+    fn accept_gives_the_connection_and_eagain_for_none() {
+        let dir = std::env::temp_dir().join(format!("retmux-accept-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(accept(listener.as_fd()).unwrap_err(), Errno(libc::EAGAIN));
+
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let mut server = std::fs::File::from(accept(listener.as_fd()).unwrap());
+        client.write_all(b"hi").unwrap();
+        let mut got = [0u8; 2];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hi");
+        assert_eq!(
+            accept(client.as_fd()).unwrap_err(),
+            Errno(libc::EINVAL),
+            "a connected socket does not listen"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     /// The handler that `sigaction` says the signal has now.
