@@ -357,10 +357,8 @@ const unsafe fn ptr_to_mut_ref<'a, T>(value: *mut T) -> Option<&'a mut T> {
 }
 
 // discriminant structs
-struct discr_all_entry;
 struct discr_centry;
 struct discr_entry;
-struct discr_pending_entry;
 
 /// Minimum and maximum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
