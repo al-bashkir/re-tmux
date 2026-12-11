@@ -2102,7 +2102,7 @@ bitflags::bitflags! {
 struct tty_term {
     /// Set by `insert_term`, when the table takes the terminal.
     id: TermId,
-    name: *mut u8,
+    name: Vec<u8>,
     tty: *mut tty,
     applied_features: i32,
 

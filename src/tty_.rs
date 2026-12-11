@@ -3743,9 +3743,88 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
     }
 }
 
+/// Read the terminfo entry of the terminal `name` as a C array of "code=value" strings (adapter
+/// for the client, which sends the array to the server). It gives 0, or -1 and the text of the
+/// error in `cause`. The caller frees `cause` and the array (`tty_term_free_list`).
+///
+/// # Safety
+/// `name` is a C string, and `caps`, `ncaps` and `cause` can be written.
+pub unsafe fn tty_term_read_list(
+    name: *const u8,
+    _fd: i32,
+    caps: *mut *mut *mut u8,
+    ncaps: *mut u32,
+    cause: *mut *mut u8,
+) -> i32 {
+    // SAFETY: as the caller says. The array is made with `xreallocarray` and its strings with
+    // `xstrdup_bytes`, which `tty_term_free_list` frees.
+    unsafe {
+        match tty_term_read_caps(CStr::from_ptr(name.cast()).to_bytes()) {
+            Ok(list) => {
+                *ncaps = 0;
+                *caps = null_mut();
+                for cap in &list {
+                    *caps =
+                        xreallocarray((*caps).cast(), (*ncaps) as usize + 1, size_of::<*mut u8>())
+                            .as_ptr()
+                            .cast();
+                    *(*caps).add(*ncaps as usize) = xstrdup_bytes(cap).as_ptr();
+                    (*ncaps) += 1;
+                }
+                0
+            }
+            Err(text) => {
+                *cause = xstrdup_bytes(&text).as_ptr();
+                -1
+            }
+        }
+    }
+}
+
+/// Free the array of `tty_term_read_list` (adapter for the client and for the server client).
+///
+/// # Safety
+/// `caps` and its `ncaps` strings are from `tty_term_read_list` or from `xstrdup`, or `caps` is
+/// null and `ncaps` is 0.
+pub unsafe fn tty_term_free_list(caps: *mut *mut u8, ncaps: u32) {
+    // SAFETY: as the caller says.
+    unsafe {
+        for i in 0..ncaps {
+            free_(*caps.add(i as usize));
+        }
+        free_(caps);
+    }
+}
+
+/// Decode the vis(3) escapes of the text (as `strunvis` does, up to the first NUL byte of the
+/// text and of the result). None if the text does not decode (adapter for `strunvis`, which has
+/// no safe form).
+pub fn tty_term_unvis(text: &[u8]) -> Option<Vec<u8>> {
+    let src = CString::new(until_nul(text)).ok()?;
+    // The decoded text is never longer than the text, and `strunvis` adds a NUL.
+    let mut dst = vec![0u8; src.as_bytes().len() + 1];
+    // SAFETY: `src` is a C string and `dst` has room for the decoded text and its NUL.
+    let n = unsafe { crate::compat::strunvis(dst.as_mut_ptr(), src.as_ptr().cast()) };
+    let n = usize::try_from(n).ok()?;
+    dst.truncate(n);
+    Some(dst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unvis_decodes_the_escapes() {
+        assert_eq!(
+            tty_term_unvis(b"a\\033[Hb").as_deref(),
+            Some(&b"a\x1b[Hb"[..])
+        );
+        assert_eq!(tty_term_unvis(b"plain").as_deref(), Some(&b"plain"[..]));
+        assert_eq!(tty_term_unvis(b"").as_deref(), Some(&b""[..]));
+        assert_eq!(tty_term_unvis(b"a\x80b").as_deref(), Some(&b"a\x80b"[..]));
+        assert_eq!(tty_term_unvis(b"x\\^Zy").as_deref(), Some(&b"x\x1ay"[..]));
+    }
 
     /// Colour of `tty_check_fg` for a 256-colour `fg` on `bg`, on a terminal with `colours` colours.
     fn check_fg(colours: i32, fg: i32, bg: i32) -> i32 {

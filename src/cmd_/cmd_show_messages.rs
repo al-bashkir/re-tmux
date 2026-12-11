@@ -50,7 +50,7 @@ fn cmd_show_messages_terminal_lines(args: &args, item: CmdqItemId) -> Vec<String
             lines.push(format!(
                 "Terminal {}: {} for {}, flags=0x{:x}:",
                 n,
-                _s((*term).name),
+                _b(&(*term).name),
                 _s((*(*(*term).tty).client).name),
                 (*term).flags,
             ));

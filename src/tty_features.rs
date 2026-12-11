@@ -376,7 +376,7 @@ pub unsafe fn tty_apply_features(term: *mut tty_term) -> bool {
             log_debug!("applying terminal feature: {}", tf.name);
             for capability in tf.capabilities {
                 log_debug!("adding capability: {}", capability);
-                tty_term_apply(term, capability.as_bytes(), 1, tf.flags);
+                tty_term_apply(&mut *term, capability.as_bytes(), true, tf.flags);
             }
             (*term).flags |= tf.flags & !term_flags::TERM_NOREPLACE;
             if std::ptr::eq(tf, &TTY_FEATURE_UTF8) {

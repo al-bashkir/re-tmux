@@ -15,8 +15,8 @@ use terminfo_lean::expand::Parameter;
 use terminfo_lean::locate::{locate, search_directories};
 use terminfo_lean::parse::parse;
 
-use crate::compat::{strnvis, strunvis};
-use crate::libc::{fnmatch, memset, strchr, strcmp, strcspn, strncmp};
+use crate::compat::strnvis;
+use crate::libc::{fnmatch_bytes, memset, strcspn};
 use crate::options_::*;
 use crate::*;
 
@@ -44,7 +44,7 @@ impl tty_term {
     pub fn blank() -> Self {
         Self {
             id: TermId(0),
-            name: null_mut(),
+            name: Vec::new(),
             tty: null_mut(),
             applied_features: 0,
             acs: [[0; 2]; c_uchar::MAX as usize + 1],
@@ -58,15 +58,12 @@ impl tty_term {
 #[repr(C)]
 pub struct tty_term_code_entry {
     pub type_: tty_code_type,
-    pub name: SyncCharPtr,
+    pub name: &'static CStr,
 }
 
 impl tty_term_code_entry {
     const fn new(type_: tty_code_type, name: &'static CStr) -> Self {
-        Self {
-            type_,
-            name: SyncCharPtr::new(name),
-        }
+        Self { type_, name }
     }
 }
 
@@ -75,7 +72,7 @@ static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
     let mut tmp: [tty_term_code_entry; 236] = [const {
         tty_term_code_entry {
             type_: tty_code_type::None,
-            name: SyncCharPtr::from_ptr(std::ptr::null()),
+            name: c"",
         }
     }; 236];
 
@@ -319,8 +316,13 @@ static TTY_TERM_CODES: [tty_term_code_entry; 236] = const {
     tmp
 };
 
-pub const unsafe fn tty_term_ncodes() -> u32 {
+pub const fn tty_term_ncodes() -> u32 {
     TTY_TERM_CODES.len() as u32
+}
+
+/// The name of a capability (kmous, Ms).
+fn code_name(code: tty_code_code) -> &'static [u8] {
+    TTY_TERM_CODES[code as usize].name.to_bytes()
 }
 
 /// The string without its padding (`$<5>`). The string ends at its first NUL byte, and a string
@@ -358,150 +360,119 @@ pub fn tty_term_strip(s: &[u8]) -> Vec<u8> {
     out
 }
 
-pub unsafe fn tty_term_override_next(s: &[u8], offset: *mut usize) -> *mut u8 {
-    const SIZEOF_VALUE: usize = 8192;
-    static mut VALUE: [u8; 8192] = [0; 8192];
+/// The next item of a list of overrides (items end at a ':', and "::" is a ':' in an item), and
+/// `offset` moves past it. None at the end of the list, and for an item of 8191 bytes or more
+/// (C stops there with its buffer).
+pub fn tty_term_override_next(s: &[u8], offset: &mut usize) -> Option<Vec<u8>> {
+    const LIMIT: usize = 8192 - 1;
 
-    unsafe {
-        let remaining = s.get(*offset..).unwrap_or(&[]);
-
-        if remaining.is_empty() {
-            return null_mut();
-        }
-
-        let mut n = 0;
-        let mut i = 0;
-
-        while i < remaining.len() && n < SIZEOF_VALUE - 1 {
-            if remaining[i] == b':' && remaining.get(i + 1) == Some(&b':') {
-                VALUE[n] = b':';
-                n += 1;
-                i += 2;
-            } else if remaining[i] == b':' {
-                break;
-            } else {
-                VALUE[n] = remaining[i];
-                n += 1;
-                i += 1;
-            }
-        }
-
-        if n >= SIZEOF_VALUE - 1 {
-            return null_mut();
-        }
-
-        *offset += if i < remaining.len() { i + 1 } else { i };
-        VALUE[n] = b'\0';
-
-        &raw mut VALUE as *mut u8
+    let remaining = s.get(*offset..).unwrap_or(&[]);
+    if remaining.is_empty() {
+        return None;
     }
+
+    let mut value = Vec::new();
+    let mut i = 0;
+    while i < remaining.len() && value.len() < LIMIT {
+        if remaining[i] == b':' && remaining.get(i + 1) == Some(&b':') {
+            value.push(b':');
+            i += 2;
+        } else if remaining[i] == b':' {
+            break;
+        } else {
+            value.push(remaining[i]);
+            i += 1;
+        }
+    }
+    if value.len() >= LIMIT {
+        return None;
+    }
+
+    *offset += if i < remaining.len() { i + 1 } else { i };
+    Some(value)
 }
 
-pub unsafe fn tty_term_apply(
-    term: *mut tty_term,
-    capabilities: &[u8],
-    quiet: i32,
-    flags: term_flags,
-) {
-    unsafe {
-        let mut offset = 0usize;
-        let mut cp;
-        let mut value;
-        let mut s;
+/// Apply a list of overrides ("name=value", "name@" to remove, "name" for a flag, separated by
+/// ':') to the terminal. A value has its vis(3) escapes decoded (as written, if it does not
+/// decode). With `TERM_NOREPLACE` a capability that the terminal has is not replaced.
+pub fn tty_term_apply(term: &mut tty_term, capabilities: &[u8], quiet: bool, flags: term_flags) {
+    let mut offset = 0usize;
 
-        let name = (*term).name;
+    while let Some(item) = tty_term_override_next(capabilities, &mut offset) {
+        // C reads the item as a C string.
+        let item = until_nul(&item);
+        if item.is_empty() {
+            continue;
+        }
 
-        while {
-            s = tty_term_override_next(capabilities, &raw mut offset);
-            !s.is_null()
-        } {
-            if *s == b'\0' {
+        let (name, value, remove) = if let Some(eq) = item.iter().position(|&b| b == b'=') {
+            let raw = &item[eq + 1..];
+            let value = tty_term_unvis(raw).unwrap_or_else(|| raw.to_vec());
+            (&item[..eq], value, false)
+        } else if let Some(name) = item.strip_suffix(b"@") {
+            (name, Vec::new(), true)
+        } else {
+            (item, Vec::new(), false)
+        };
+        let value = until_nul(&value);
+
+        if !quiet {
+            if remove {
+                log_debug!("{} override: {}@", _b(&term.name), _b(name));
+            } else if value.is_empty() {
+                log_debug!("{} override: {}", _b(&term.name), _b(name));
+            } else {
+                log_debug!("{} override: {}={}", _b(&term.name), _b(name), _b(value));
+            }
+        }
+
+        for (ent, code) in TTY_TERM_CODES.iter().zip(term.codes.iter_mut()) {
+            if name != ent.name.to_bytes() {
                 continue;
             }
-            value = null_mut();
-
-            let mut remove = 0;
-            cp = strchr(s, b'=' as i32);
-            if !cp.is_null() {
-                *cp = b'\0';
-                cp = cp.add(1);
-                value = xstrdup(cp).as_ptr();
-                if strunvis(value, cp) == -1 {
-                    free_(value);
-                    value = xstrdup(cp).as_ptr();
-                }
-            } else if *s.add(strlen(s) - 1) == b'@' {
-                *s.add(strlen(s) - 1) = b'\0';
-                remove = 1;
-            } else {
-                value = xstrdup_(c"").as_ptr();
+            if flags.intersects(term_flags::TERM_NOREPLACE) && *code != TtyCode::None {
+                continue;
             }
 
-            if quiet == 0 {
-                if remove != 0 {
-                    log_debug!("{} override: {}@", _s(name), _s(s));
-                } else if *value == b'\0' {
-                    log_debug!("{} override: {}", _s(name), _s(s));
-                } else {
-                    log_debug!("{} override: {}={}", _s(name), _s(s), _s(value));
-                }
+            if remove {
+                *code = TtyCode::None;
+                continue;
             }
-
-            for i in 0..tty_term_ncodes() {
-                let ent = &raw const TTY_TERM_CODES[i as usize];
-                if strcmp(s, (*ent).name.as_ptr()) != 0 {
-                    continue;
+            match ent.type_ {
+                tty_code_type::None => (),
+                tty_code_type::String => *code = TtyCode::String(value.to_vec()),
+                tty_code_type::Number => {
+                    let number = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|text| strtonum_(text, 0, i32::MAX).ok());
+                    let Some(n) = number else {
+                        break;
+                    };
+                    *code = TtyCode::Number(n);
                 }
-                let code = &mut (&mut (*term).codes)[i as usize];
-                if flags.intersects(term_flags::TERM_NOREPLACE) && *code != TtyCode::None {
-                    continue;
-                }
-
-                if remove != 0 {
-                    *code = TtyCode::None;
-                    continue;
-                }
-                match (*ent).type_ {
-                    tty_code_type::None => (),
-                    tty_code_type::String => {
-                        *code = TtyCode::String(cstr_bytes(value).unwrap_or_default().to_vec());
-                    }
-                    tty_code_type::Number => {
-                        let Ok(n) = strtonum(value, 0, i32::MAX) else {
-                            break;
-                        };
-                        *code = TtyCode::Number(n);
-                    }
-                    tty_code_type::Flag => *code = TtyCode::Flag(true),
-                }
+                tty_code_type::Flag => *code = TtyCode::Flag(true),
             }
-
-            free_(value);
         }
     }
 }
 
 pub unsafe fn tty_term_apply_overrides(term: *mut tty_term) {
-    let mut ov: *mut OptionsValue;
-    let mut s: *const u8;
-    let mut offset: usize;
-    let mut first: *mut u8;
-
     unsafe {
         // Update capabilities from the option.
         let o = options_get_only(GLOBAL_OPTIONS, "terminal-overrides");
         let mut a = options_array_first(o);
         while !a.is_null() {
-            ov = options_array_item_value(a);
-            s = (*ov).string_ptr();
+            let ov = options_array_item_value(a);
+            let s = cstr_bytes((*ov).string_ptr()).unwrap_or_default();
 
-            offset = 0;
-            first = tty_term_override_next(cstr_bytes(s).unwrap_or_default(), &raw mut offset);
-            if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
+            let mut offset = 0;
+            if let Some(first) = tty_term_override_next(s, &mut offset)
+                && fnmatch_bytes(&first, &(*term).name, 0)
+            {
                 tty_term_apply(
-                    term,
-                    cstr_bytes(s.add(offset)).unwrap_or_default(),
-                    0,
+                    &mut *term,
+                    s.get(offset..).unwrap_or_default(),
+                    false,
                     term_flags::empty(),
                 );
             }
@@ -640,7 +611,7 @@ pub unsafe fn tty_term_create(
         log_debug!("adding term {}", _s(name));
         let term = insert_term(Box::new(tty_term::blank())).as_ptr();
         (*term).tty = tty;
-        (*term).name = xstrdup(name).as_ptr();
+        (*term).name = cstr_bytes(name).unwrap_or_default().to_vec();
         'error: {
             // Fill in codes.
             for i in 0..ncaps as usize {
@@ -651,10 +622,9 @@ pub unsafe fn tty_term_create(
                 let value = (*caps.add(i)).add(namelen + 1);
 
                 for (j, ent) in TTY_TERM_CODES.iter().enumerate() {
-                    if strncmp(ent.name.as_ptr(), *caps.add(i), namelen) != 0 {
-                        continue;
-                    }
-                    if *ent.name.as_ptr().add(namelen) != b'\0' {
+                    if ent.name.to_bytes()
+                        != &cstr_bytes(*caps.add(i)).unwrap_or_default()[..namelen]
+                    {
                         continue;
                     }
 
@@ -672,7 +642,7 @@ pub unsafe fn tty_term_create(
                             Err(errstr) => {
                                 log_debug!(
                                     "{}: {}",
-                                    _s(ent.name.as_ptr()),
+                                    ent.name.to_string_lossy(),
                                     errstr.to_string_lossy()
                                 );
                             }
@@ -687,17 +657,13 @@ pub unsafe fn tty_term_create(
             let mut a = options_array_first(o);
             while !a.is_null() {
                 let ov = options_array_item_value(a);
-                let s = (*ov).string_ptr();
+                let s = cstr_bytes((*ov).string_ptr()).unwrap_or_default();
 
                 let mut offset = 0;
-                let first =
-                    tty_term_override_next(cstr_bytes(s).unwrap_or_default(), &raw mut offset);
-                if !first.is_null() && fnmatch(first, (*term).name, 0) == 0 {
-                    tty_parse_client_features(
-                        c,
-                        cstr_bytes(s.add(offset)).unwrap_or_default(),
-                        b":",
-                    );
+                if let Some(first) = tty_term_override_next(s, &mut offset)
+                    && fnmatch_bytes(&first, &(*term).name, 0)
+                {
+                    tty_parse_client_features(c, s.get(offset..).unwrap_or_default(), b":");
                 }
                 a = options_array_next(a);
             }
@@ -776,9 +742,8 @@ pub unsafe fn tty_term_create(
 
 pub unsafe fn tty_term_free(term: *mut tty_term) {
     unsafe {
-        log_debug!("removing term {}", _s((*term).name));
+        log_debug!("removing term {}", _b(&(*term).name));
 
-        free_((*term).name);
         drop(remove_term((*term).id));
     }
 }
@@ -816,87 +781,66 @@ fn locate_error(dirs: &[std::path::PathBuf]) -> SetupError {
     }
 }
 
-pub unsafe fn tty_term_read_list(
-    name: *const u8,
-    _fd: i32,
-    caps: *mut *mut *mut u8,
-    ncaps: *mut u32,
-    cause: *mut *mut u8,
-) -> i32 {
-    unsafe {
-        let fail = |error: SetupError| {
-            let name = CStr::from_ptr(name.cast()).to_bytes();
-            *cause = xstrdup_bytes(&setupterm_cause(error, name)).as_ptr();
-            -1
-        };
+/// Read the terminfo entry of the terminal `name` as a list of "code=value" strings, in the order
+/// of the table of codes. The error is the text that tmux 3.8 prints (it has the bytes of the
+/// name as they are).
+pub fn tty_term_read_caps(name: &[u8]) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt as _;
 
-        let Ok(terminfo_path) = locate(cstr_to_os(name)) else {
-            return fail(locate_error(&search_directories()));
-        };
+    let fail = |error: SetupError| Err(setupterm_cause(error, name));
 
-        let Ok(terminfo_buffer) = std::fs::read(terminfo_path) else {
-            return fail(SetupError::Unsuitable);
-        };
+    let Ok(terminfo_path) = locate(std::ffi::OsStr::from_bytes(name)) else {
+        return fail(locate_error(&search_directories()));
+    };
 
-        let Ok(terminfo) = parse(&terminfo_buffer) else {
-            return fail(SetupError::Unsuitable);
-        };
+    let Ok(terminfo_buffer) = std::fs::read(terminfo_path) else {
+        return fail(SetupError::Unsuitable);
+    };
 
-        // As setupterm of ncurses: a generic terminal is not suitable, and a hardcopy terminal
-        // is not used.
-        if terminfo.booleans.contains("gn") {
-            return fail(SetupError::Unsuitable);
-        }
-        if terminfo.booleans.contains("hc") {
-            return fail(SetupError::Hardcopy);
-        }
+    let Ok(terminfo) = parse(&terminfo_buffer) else {
+        return fail(SetupError::Unsuitable);
+    };
 
-        *ncaps = 0;
-        *caps = null_mut();
-
-        for ent in &TTY_TERM_CODES {
-            // The value has its bytes as they are (a string can have 8-bit bytes, as the 0x9b
-            // of xterm-8bit), and it ends at its first NUL, as a C string does.
-            let value: Vec<u8> = match ent.type_ {
-                tty_code_type::None => continue,
-                tty_code_type::String => {
-                    let Some(s) = terminfo.strings.get(&*cstr_to_str(ent.name.as_ptr())) else {
-                        continue;
-                    };
-                    until_nul(s).to_vec()
-                }
-                tty_code_type::Number => {
-                    let Some(n) = terminfo.numbers.get(&*cstr_to_str(ent.name.as_ptr())) else {
-                        continue;
-                    };
-                    n.to_string().into_bytes()
-                }
-                tty_code_type::Flag => {
-                    if !terminfo.booleans.contains(&*cstr_to_str(ent.name.as_ptr())) {
-                        continue;
-                    }
-                    b"1".to_vec()
-                }
-            };
-            *caps = xreallocarray((*caps).cast(), (*ncaps) as usize + 1, size_of::<*mut u8>())
-                .as_ptr()
-                .cast();
-            let cap = CStr::from_ptr(ent.name.as_ptr().cast()).to_bytes();
-            *(*caps).add(*ncaps as usize) = xstrdup_bytes(&[cap, b"=", &value].concat()).as_ptr();
-            (*ncaps) += 1;
-        }
-
-        0
+    // As setupterm of ncurses: a generic terminal is not suitable, and a hardcopy terminal
+    // is not used.
+    if terminfo.booleans.contains("gn") {
+        return fail(SetupError::Unsuitable);
     }
-}
-
-pub unsafe fn tty_term_free_list(caps: *mut *mut u8, ncaps: u32) {
-    unsafe {
-        for i in 0..ncaps {
-            free_(*caps.add(i as usize));
-        }
-        free_(caps);
+    if terminfo.booleans.contains("hc") {
+        return fail(SetupError::Hardcopy);
     }
+
+    let mut caps = Vec::new();
+    for ent in &TTY_TERM_CODES {
+        let Ok(key) = ent.name.to_str() else {
+            continue;
+        };
+        // The value has its bytes as they are (a string can have 8-bit bytes, as the 0x9b
+        // of xterm-8bit), and it ends at its first NUL, as a C string does.
+        let value: Vec<u8> = match ent.type_ {
+            tty_code_type::None => continue,
+            tty_code_type::String => {
+                let Some(s) = terminfo.strings.get(key) else {
+                    continue;
+                };
+                until_nul(s).to_vec()
+            }
+            tty_code_type::Number => {
+                let Some(n) = terminfo.numbers.get(key) else {
+                    continue;
+                };
+                n.to_string().into_bytes()
+            }
+            tty_code_type::Flag => {
+                if !terminfo.booleans.contains(key) {
+                    continue;
+                }
+                b"1".to_vec()
+            }
+        };
+        caps.push([ent.name.to_bytes(), b"=", &value].concat());
+    }
+    Ok(caps)
 }
 
 pub unsafe fn tty_term_has(term: *mut tty_term, code: tty_code_code) -> bool {
@@ -909,9 +853,7 @@ pub unsafe fn tty_term_has_name(term: *mut tty_term, name: &str) -> bool {
     unsafe {
         TTY_TERM_CODES
             .iter()
-            .position(|ent| {
-                !ent.name.as_ptr().is_null() && *cstr_to_str(ent.name.as_ptr()) == *name
-            })
+            .position(|ent| !ent.name.is_empty() && ent.name.to_bytes() == name.as_bytes())
             .is_some_and(|i| (&(*term).codes)[i] != TtyCode::None)
     }
 }
@@ -933,10 +875,7 @@ pub unsafe fn tty_term_string_i(term: *mut tty_term, code: tty_code_code, a: i32
         match (*term).expand_context.expand(x, &parameters) {
             Ok(buf) => buf,
             Err(err) => {
-                log_debug!(
-                    "could not expand {}: {err}",
-                    _s(TTY_TERM_CODES[code as usize].name),
-                );
+                log_debug!("could not expand {}: {err}", _b(code_name(code)),);
                 vec![]
             }
         }
@@ -955,10 +894,7 @@ pub unsafe fn tty_term_string_ii(
         match (*term).expand_context.expand(x, &parameters) {
             Ok(buf) => buf,
             Err(err) => {
-                log_debug!(
-                    "could not expand {}: {err}",
-                    _s(TTY_TERM_CODES[code as usize].name),
-                );
+                log_debug!("could not expand {}: {err}", _b(code_name(code)),);
                 vec![]
             }
         }
@@ -978,10 +914,7 @@ pub unsafe fn tty_term_string_iii(
         match (*term).expand_context.expand(x, &parameters) {
             Ok(buf) => buf,
             Err(err) => {
-                log_debug!(
-                    "could not expand {}: {err}",
-                    _s(TTY_TERM_CODES[code as usize].name),
-                );
+                log_debug!("could not expand {}: {err}", _b(code_name(code)),);
                 vec![]
             }
         }
@@ -998,10 +931,7 @@ pub unsafe fn tty_term_string_s(term: *mut tty_term, code: tty_code_code, a: *co
         match (*term).expand_context.expand(x, &parameters) {
             Ok(buf) => buf,
             Err(err) => {
-                log_debug!(
-                    "could not expand {}: {err}",
-                    _s(TTY_TERM_CODES[code as usize].name),
-                );
+                log_debug!("could not expand {}: {err}", _b(code_name(code)),);
                 vec![]
             }
         }
@@ -1050,7 +980,7 @@ pub unsafe fn tty_term_string_ss(
         if !tty_term_uses_two_params(x) {
             log_debug!(
                 "could not expand {}: not two parameters",
-                _s(TTY_TERM_CODES[code as usize].name),
+                _b(code_name(code)),
             );
             return vec![];
         }
@@ -1061,10 +991,7 @@ pub unsafe fn tty_term_string_ss(
         match (*term).expand_context.expand(x, &parameters) {
             Ok(buf) => buf,
             Err(err) => {
-                log_debug!(
-                    "could not expand {}: {err}",
-                    _s(TTY_TERM_CODES[code as usize].name),
-                );
+                log_debug!("could not expand {}: {err}", _b(code_name(code)),);
                 vec![]
             }
         }
@@ -1105,7 +1032,7 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
                     sizeof_s,
                     "{:4}: {}: [missing]",
                     code as u32,
-                    _s(TTY_TERM_CODES[code as usize].name),
+                    _b(code_name(code)),
                 );
             }
             TtyCode::String(value) => {
@@ -1122,7 +1049,7 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
                     sizeof_s,
                     "{:4}: {}: (string) {}",
                     code as u32,
-                    _s(TTY_TERM_CODES[code as usize].name),
+                    _b(code_name(code)),
                     _s(out.as_ptr()),
                 );
             }
@@ -1132,7 +1059,7 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
                     sizeof_s,
                     "{:4}: {}: (number) {}",
                     code as u32,
-                    _s(TTY_TERM_CODES[code as usize].name),
+                    _b(code_name(code)),
                     n,
                 );
             }
@@ -1142,7 +1069,7 @@ pub unsafe fn tty_term_describe(term: *mut tty_term, code: tty_code_code) -> *co
                     sizeof_s,
                     "{:4}: {}: (flag) {}",
                     code as u32,
-                    _s(TTY_TERM_CODES[code as usize].name),
+                    _b(code_name(code)),
                     flag
                 );
             }
@@ -1250,6 +1177,58 @@ mod tests {
             assert!(!tty_term_has_name(term, "cup"));
             assert!(!tty_term_has_name(term, "nosuchcode"));
         }
+    }
+
+    #[test]
+    fn override_items_are_split_at_a_colon() {
+        use super::tty_term_override_next as next;
+        let s = b"xterm*:clear=a::b:kf1@::x";
+        let mut offset = 0;
+        assert_eq!(next(s, &mut offset).as_deref(), Some(&b"xterm*"[..]));
+        assert_eq!(next(s, &mut offset).as_deref(), Some(&b"clear=a:b"[..]));
+        assert_eq!(next(s, &mut offset).as_deref(), Some(&b"kf1@:x"[..]));
+        assert_eq!(next(s, &mut offset), None);
+        assert_eq!(next(b"", &mut 0), None);
+        // An item of 8191 bytes or more ends the list.
+        assert_eq!(next(&[b'a'; 9000], &mut 0), None);
+        assert_eq!(next(&[b'a'; 8190], &mut 0).map(|v| v.len()), Some(8190));
+    }
+
+    #[test]
+    fn overrides_change_the_capabilities() {
+        use super::tty_term_apply as apply;
+        use crate::term_flags;
+        let (clear, colors, tc, am) = (
+            tty_code_code::TTYC_CLEAR as usize,
+            tty_code_code::TTYC_COLORS as usize,
+            tty_code_code::TTYC_TC as usize,
+            tty_code_code::TTYC_AM as usize,
+        );
+        let mut term = tty_term::blank();
+        term.codes[am] = TtyCode::Flag(true);
+        apply(
+            &mut term,
+            b"clear=\\033[H$<5>:colors=256:Tc:am@:nosuch=1::x",
+            true,
+            term_flags::empty(),
+        );
+        assert_eq!(term.codes[clear], TtyCode::String(b"\x1b[H$<5>".to_vec()));
+        assert_eq!(term.codes[colors], TtyCode::Number(256));
+        assert_eq!(term.codes[tc], TtyCode::Flag(true));
+        assert_eq!(term.codes[am], TtyCode::None);
+        // NOREPLACE keeps what the terminal has. A bad number stops the item and the next ones
+        // still apply.
+        apply(
+            &mut term,
+            b"clear=x:colors=y:colors=8:Tc",
+            true,
+            term_flags::TERM_NOREPLACE,
+        );
+        assert_eq!(term.codes[clear], TtyCode::String(b"\x1b[H$<5>".to_vec()));
+        assert_eq!(term.codes[colors], TtyCode::Number(256));
+        apply(&mut term, b"colors=y:clear=z", true, term_flags::empty());
+        assert_eq!(term.codes[colors], TtyCode::Number(256));
+        assert_eq!(term.codes[clear], TtyCode::String(b"z".to_vec()));
     }
 
     #[test]
