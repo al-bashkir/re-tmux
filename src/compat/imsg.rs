@@ -4,11 +4,10 @@ use core::ffi::{c_int, c_void};
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-use libc::{EAGAIN, EINTR, ERANGE, pid_t};
+use libc::{EINTR, ERANGE, pid_t};
 
-use super::getdtablecount::getdtablecount;
 use super::imsg_buffer::{MsgBuf, WBuf};
-use crate::sys::{Errno, RECVMSG_FD_ROOM, getdtablesize, recvmsg};
+use crate::sys::{Errno, recvmsg};
 
 pub const IBUF_READ_SIZE: usize = 65535;
 pub const IMSG_HEADER_SIZE: usize = size_of::<ImsgHdr>();
@@ -16,9 +15,6 @@ pub const MAX_IMSGSIZE: usize = 16384;
 
 /// The high bit of len on the wire says the message carries an fd (as in tmux 3.8).
 const IMSG_FD_MARK: u32 = 0x8000_0000;
-
-/// The fds that the table of the process must keep free before a read (C: `IMSG_FD_OVERHEAD`).
-const IMSG_FD_OVERHEAD: i32 = 0;
 
 /// The header of a message on the wire: four `u32` in native byte order.
 #[repr(C)]
@@ -97,15 +93,12 @@ impl ImsgBuf {
         self.fd.as_fd()
     }
 
-    /// Read what the socket has, once (C: `imsg_read`): the count of bytes, 0 at the end of the
-    /// stream. An fd that comes with the bytes is queued; the table of the process must have
-    /// room for it, else the error is `EAGAIN`.
+    /// Read what the socket has, once (C: `imsgbuf_read`): the count of bytes, 0 at the end of
+    /// the stream. An fd that comes with the bytes is queued. The read does not look at the room
+    /// in the table of fds (tmux 3.8 does not): a peer that is gone must give its end of stream
+    /// also when the table is full.
     pub fn read(&mut self) -> Result<usize, Errno> {
         loop {
-            if getdtablecount() + IMSG_FD_OVERHEAD + RECVMSG_FD_ROOM >= getdtablesize() {
-                return Err(Errno(EAGAIN));
-            }
-
             let room = self.r.get_mut(self.wpos..).unwrap_or_default();
             let (n, fd) = match recvmsg(self.fd.as_fd(), room) {
                 Err(Errno(EINTR)) => continue,

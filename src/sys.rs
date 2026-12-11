@@ -116,21 +116,6 @@ pub(crate) unsafe fn fork() -> Result<libc::pid_t, Errno> {
 // SAFETY: CMSG_SPACE only does arithmetic on its argument.
 const ONE_FD_SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
 
-// SAFETY: CMSG_SPACE only does arithmetic on its argument.
-const CMSG_HEADER_SPACE: usize = unsafe { libc::CMSG_SPACE(0) } as usize;
-
-/// The count of descriptors that the control message of `recvmsg` has room for, as C counts it
-/// in `imsg_read`: the data part of a message of one fd, with its padding, in ints. With the
-/// padding of a 64-bit system this is 2, and the most that `recvmsg` really takes is 1.
-pub(crate) const RECVMSG_FD_ROOM: i32 =
-    ((ONE_FD_SPACE - CMSG_HEADER_SPACE) / size_of::<libc::c_int>()) as i32;
-
-/// The size of the table of file descriptors of the process (`getdtablesize`).
-pub(crate) fn getdtablesize() -> i32 {
-    // SAFETY: getdtablesize takes no argument and has no precondition.
-    unsafe { libc::getdtablesize() }
-}
-
 /// The buffer of the control message of one file descriptor (a union, so that it is aligned for
 /// `cmsghdr`).
 #[repr(C)]
