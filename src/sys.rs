@@ -587,6 +587,15 @@ fn first_received_fd(msg: &libc::msghdr) -> Option<OwnedFd> {
     first
 }
 
+/// Run one pass of the event loop of libevent (`event_loop` with `EVLOOP_ONCE`): it waits for an
+/// event and runs the callbacks of the events that are ready. The result is 0, or -1 for an error
+/// (C callers ignore it).
+pub(crate) fn event_loop_once() -> libc::c_int {
+    // SAFETY: event_loop takes no pointer. Each callback that it runs was set by the code that
+    // added its event, and that code vouched for the argument of the callback.
+    unsafe { crate::event_::event_loop(crate::event_::EVLOOP_ONCE) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

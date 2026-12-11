@@ -58,7 +58,8 @@ pub enum client_exitreason {
 /// The state of the client process: the process and its peer (the server), the flags, and what
 /// the server told the client about how to exit.
 struct ClientProcess {
-    proc_: *mut tmuxproc,
+    /// The process of the client: `proc_start` makes it and never frees it.
+    proc_: Option<&'static tmuxproc>,
     /// The peer of the server, in the table of peers.
     peer: Option<PeerId>,
     flags: client_flag,
@@ -82,7 +83,7 @@ struct ClientProcess {
 impl ClientProcess {
     const fn new() -> ClientProcess {
         ClientProcess {
-            proc_: null_mut(),
+            proc_: None,
             peer: None,
             flags: client_flag::empty(),
             suspended: false,
@@ -111,8 +112,10 @@ fn with_client<R>(f: impl FnOnce(&mut ClientProcess) -> R) -> R {
     CLIENT.with_borrow_mut(f)
 }
 
-fn client_proc() -> *mut tmuxproc {
-    with_client(|c| c.proc_)
+/// The process of the client. `client_main` makes it before any code that asks for it runs (C reads
+/// a null pointer before that and crashes).
+fn client_proc() -> &'static tmuxproc {
+    with_client(|c| c.proc_).unwrap_or_else(|| fatalx("the client has no process"))
 }
 
 /// The peer of the server as a pointer, for the functions of `file.rs` that take it (adapter);
@@ -140,10 +143,8 @@ fn client_send_with(type_: msgtype, fd: Option<OwnedFd>, data: &[u8]) -> Result<
 }
 
 /// End the loop of the client process, after the queues of its peers are written.
-#[expect(unsafe_code)]
 fn client_proc_exit() {
-    // SAFETY: the process comes from `proc_start`, which never frees it.
-    unsafe { proc_exit(client_proc()) };
+    proc_exit(client_proc());
 }
 
 fn client_flags() -> client_flag {
@@ -386,7 +387,7 @@ pub unsafe extern "C-unwind" fn client_main(
         }
 
         let proc_ = proc_start(c"client");
-        with_client(|c| c.proc_ = proc_);
+        with_client(|c| c.proc_ = Some(proc_));
         proc_set_signals(proc_, Some(client_signal));
 
         let client_flags_now = flags | client_flag::WRITE_ACK;
@@ -675,8 +676,7 @@ fn client_exec(shell: &[u8], shellcmd: Option<&[u8]>) {
     // SAFETY: the process has one thread, so nothing reads the environment while it changes.
     unsafe { std::env::set_var("SHELL", OsStr::from_bytes(shell.to_bytes())) };
 
-    // SAFETY: the process comes from `proc_start`, which never frees it.
-    unsafe { proc_clear_signals(client_proc(), 1) };
+    proc_clear_signals(client_proc(), 1);
 
     client_streams_blocking();
     // SAFETY: closes the descriptors above the standard ones; the process owns them and the exec

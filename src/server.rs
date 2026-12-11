@@ -32,9 +32,15 @@ use crate::options_::*;
 use crate::sys::{self, Errno, sigprocmask_block_all, sigprocmask_set};
 use crate::*;
 
-/// The process of the server (null before `server_start`).
-pub fn server_proc() -> *mut tmuxproc {
-    with_state(|st| st.server.proc.get())
+/// The process of the server. It is made by `server_start`, before any code that asks for it runs
+/// (C reads a null pointer before that and crashes). The state of the server keeps it as a
+/// pointer, so this is the one place that makes a reference of it.
+#[expect(unsafe_code)]
+pub fn server_proc() -> &'static tmuxproc {
+    let tp = with_state(|st| st.server.proc.get());
+    // SAFETY: the pointer is null, or `server_start` set it from `proc_start`, which leaks the
+    // process: it is never freed or moved.
+    unsafe { tp.as_ref() }.unwrap_or_else(|| fatalx("the server has no process"))
 }
 
 /// True once a signal told the server to exit.
@@ -252,12 +258,12 @@ extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_voi
 /// process of the server with its signals, and only then restore the mask.
 ///
 /// # Safety
-/// The process has one thread; `client` is the process of the client (from `proc_start`) and `base`
-/// its event base; `lockfd` is -1 or a lock file that is open, with `lockfile` its malloc'ed path,
-/// which this function frees (the caller does not use them after the call).
+/// The process has one thread; `base` is the event base of the process of the client; `lockfd` is
+/// -1 or a lock file that is open, with `lockfile` its malloc'ed path, which this function frees
+/// (the caller does not use them after the call).
 #[expect(unsafe_code)]
 pub unsafe fn server_start(
-    client: *mut tmuxproc,
+    client: &tmuxproc,
     flags: client_flag,
     base: *mut event_base,
     lockfd: c_int,
@@ -318,8 +324,7 @@ pub unsafe fn server_start(
     }));
 
     // now in child process i.e. server
-    // SAFETY: the caller gives the process of the client, which is never freed.
-    unsafe { proc_clear_signals(client, 0) };
+    proc_clear_signals(client, 0);
     with_state(|st| st.server.client_flags.set(flags));
 
     // SAFETY: the caller gives the event base of the client process, and the events of the
@@ -328,10 +333,9 @@ pub unsafe fn server_start(
         fatalx("event_reinit failed");
     }
     let server = proc_start(c"server");
-    with_state(|st| st.server.proc.set(server));
+    with_state(|st| st.server.proc.set(std::ptr::from_ref(server).cast_mut()));
 
-    // SAFETY: `server` is the process that proc_start made, which is never freed.
-    unsafe { proc_set_signals(server, Some(server_signal)) };
+    proc_set_signals(server, Some(server_signal));
     let _ = sigprocmask_set(&oldset);
 
     if log_get_level() > 1 {
@@ -426,8 +430,7 @@ pub unsafe fn server_start(
     server_acl_init();
 
     server_add_accept(0);
-    // SAFETY: `server` is the process that proc_start made, which is never freed.
-    unsafe { proc_loop(server, Some(server_loop)) };
+    proc_loop(server, Some(server_loop));
 
     job_kill_all();
     prompt_save_history();
@@ -436,8 +439,12 @@ pub unsafe fn server_start(
     unsafe { libc::exit(0) }
 }
 
+/// What the server does after each pass of its event loop: run the queued commands and the checks
+/// of the clients. The result is not 0 when the server ends.
 #[expect(unsafe_code)]
-pub unsafe fn server_loop() -> i32 {
+fn server_loop() -> i32 {
+    // SAFETY: only `server_start` runs this, in the loop of the server, after the global options
+    // and the tables are made. The pointers that the body reads come from the tables just now.
     unsafe {
         set_current_time(libc::time(null_mut()));
 
@@ -670,8 +677,7 @@ fn server_signal(sig: i32) {
             }
             server_add_accept(0);
         }
-        // SAFETY: the process of the server is made before its signals are set.
-        libc::SIGUSR2 => unsafe { proc_toggle_log(server_proc()) },
+        libc::SIGUSR2 => proc_toggle_log(server_proc()),
         _ => {
             // nop
         }

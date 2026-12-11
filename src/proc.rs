@@ -22,19 +22,22 @@ use crate::libc::{
 };
 use crate::sys::{self, Errno, SignalAction, sigaction};
 use crate::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
+/// A process of retmux: the client, or the server. `proc_start` makes it and never frees it, so the
+/// functions that take it get a `&'static` reference.
 pub struct tmuxproc {
     pub name: CString,
-    pub exit: i32,
+    /// `proc_exit` was called: the loop ends.
+    exit: Cell<bool>,
 
     /// The place of the signal callback of this process in `SIGNAL_CBS`. The signal events carry
     /// it as their argument.
     index: usize,
     /// The events of the signals in `PROC_SIGNALS`, in that order. There are none until
     /// `proc_set_signals`.
-    signals: Vec<Event>,
+    signals: RefCell<Vec<Event>>,
 }
 
 /// The signals that a process catches with an event, in the order of C `proc_set_signals`.
@@ -43,7 +46,7 @@ const PROC_SIGNALS: [i32; 8] = [
 ];
 
 /// The function that handles a signal of a process (`server_signal`, `client_signal`).
-type SignalCb = unsafe fn(i32);
+type SignalCb = fn(i32);
 
 thread_local! {
     /// The signal callbacks of the processes of `proc_start`, by `tmuxproc.index`: the signal
@@ -204,9 +207,7 @@ fn imsg_view(msg: &mut Imsg) -> imsg {
 extern "C-unwind" fn proc_signal_cb(signo: i32, _events: i16, arg: *mut c_void) {
     let cb = SIGNAL_CBS.with_borrow(|cbs| cbs.get(arg.addr()).copied().flatten());
     if let Some(cb) = cb {
-        // SAFETY: the callbacks are `server_signal` and `client_signal`: they run in the event loop
-        // of the process, as C runs them.
-        unsafe { cb(signo) };
+        cb(signo);
     }
 }
 
@@ -295,7 +296,7 @@ pub unsafe fn proc_send(
     }
 }
 
-pub fn proc_start(name: &CStr) -> *mut tmuxproc {
+pub fn proc_start(name: &CStr) -> &'static tmuxproc {
     unsafe {
         log_open(name);
         let name_ptr: *const u8 = name.as_ptr().cast();
@@ -336,59 +337,50 @@ pub fn proc_start(name: &CStr) -> *mut tmuxproc {
             cbs.len() - 1
         });
         // Nothing frees the process, as in C.
-        Box::into_raw(Box::new(tmuxproc {
+        Box::leak(Box::new(tmuxproc {
             name: name.to_owned(),
-            exit: 0,
+            exit: Cell::new(false),
             index,
-            signals: Vec::new(),
+            signals: RefCell::new(Vec::new()),
         }))
     }
 }
 
-pub unsafe fn proc_loop(tp: *mut tmuxproc, loopcb: Option<unsafe fn() -> i32>) {
-    unsafe {
-        log_debug!("{} loop enter", (*tp).name.to_string_lossy());
-        match loopcb {
-            None => loop {
-                event_loop(EVLOOP_ONCE);
+/// Run the event loop of the process until `proc_exit`, or until `loopcb` gives a result that is
+/// not 0. `loopcb` runs after each pass of the loop.
+pub fn proc_loop(tp: &tmuxproc, loopcb: Option<fn() -> i32>) {
+    log_debug!("{} loop enter", tp.name.to_string_lossy());
+    loop {
+        sys::event_loop_once();
 
-                if (*tp).exit != 0 {
-                    break;
-                }
-            },
-            Some(loopcb) => loop {
-                event_loop(EVLOOP_ONCE);
-
-                if (*tp).exit != 0 {
-                    break;
-                }
-
-                if loopcb() != 0 {
-                    break;
-                }
-            },
+        if tp.exit.get() {
+            break;
         }
-        log_debug!("{} loop exit", (*tp).name.to_string_lossy());
+
+        if let Some(loopcb) = loopcb
+            && loopcb() != 0
+        {
+            break;
+        }
     }
+    log_debug!("{} loop exit", tp.name.to_string_lossy());
 }
 
-pub unsafe fn proc_exit(tp: *mut tmuxproc) {
+/// Write the queues of the peers and end the loop of the process.
+pub fn proc_exit(tp: &tmuxproc) {
     // The peers in ID order: the order they were added, as the C list of peers.
     let mut after = None;
     while let Some((id, _)) = with_state(|st| st.peers.next_live(after)) {
         let _ = with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.flush()));
         after = Some(id);
     }
-    // SAFETY: the caller gives a valid process.
-    unsafe { (*tp).exit = 1 };
+    tp.exit.set(true);
 }
 
-pub unsafe fn proc_set_signals(tp: *mut tmuxproc, signalcb: Option<SignalCb>) {
-    // SAFETY: the caller gives a process from proc_start, which is never freed, and no other
-    // reference to it is live.
-    let proc = unsafe { &mut *tp };
+/// Ignore the signals that the process does not use and catch the others with `signalcb`.
+pub fn proc_set_signals(tp: &tmuxproc, signalcb: Option<SignalCb>) {
     SIGNAL_CBS.with_borrow_mut(|cbs| {
-        if let Some(slot) = cbs.get_mut(proc.index) {
+        if let Some(slot) = cbs.get_mut(tp.index) {
             *slot = signalcb;
         }
     });
@@ -405,23 +397,21 @@ pub unsafe fn proc_set_signals(tp: *mut tmuxproc, signalcb: Option<SignalCb>) {
         let ev = Event::new_signal(
             sig,
             proc_signal_cb,
-            std::ptr::without_provenance_mut(proc.index),
+            std::ptr::without_provenance_mut(tp.index),
         );
         ev.add(None);
         signals.push(ev);
     }
-    proc.signals = signals;
+    drop(tp.signals.replace(signals));
 }
 
-pub unsafe fn proc_clear_signals(tp: *mut tmuxproc, defaults: i32) {
-    // SAFETY: the caller gives a process from proc_start, which is never freed, and no other
-    // reference to it is live.
-    let proc = unsafe { &*tp };
-
+/// Delete the signal events of the process and reset the signals that it ignores (and the ones that
+/// it catches, with `defaults`), for a child that runs other code.
+pub fn proc_clear_signals(tp: &tmuxproc, defaults: i32) {
     let _ = sigaction(SIGPIPE, SignalAction::Default);
     let _ = sigaction(SIGTSTP, SignalAction::Default);
 
-    for ev in &proc.signals {
+    for ev in tp.signals.borrow().iter() {
         ev.del();
     }
 
@@ -494,9 +484,9 @@ pub fn proc_flush_peer(id: PeerId) {
     let _ = with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.flush()));
 }
 
-pub unsafe fn proc_toggle_log(tp: *mut tmuxproc) {
-    // SAFETY: the caller gives a process from proc_start, which is never freed.
-    log_toggle(unsafe { &(*tp).name });
+/// Open the log if it is closed and close it if it is open.
+pub fn proc_toggle_log(tp: &tmuxproc) {
+    log_toggle(&tp.name);
 }
 
 /// Make a socket pair and fork. In the parent, the result is the PID of the child and the parent
