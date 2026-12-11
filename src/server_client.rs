@@ -889,6 +889,116 @@ unsafe fn server_client_check_mouse_in_pane(
     }
 }
 
+/// What the type of a mouse event depends on in the client: its click flags and the state of the
+/// drag that it has in its terminal.
+#[derive(Clone, Copy)]
+struct MouseState {
+    flags: client_flag,
+    drag_flag: i32,
+    drag_status: i32,
+    drag_x: u32,
+    drag_y: u32,
+}
+
+/// The type of a mouse event, the position and the button that its key uses, and what the client
+/// has to do about the event.
+#[derive(Clone, Copy)]
+struct MouseStep {
+    type_: key_code_type,
+    x: u32,
+    y: u32,
+    b: u32,
+    ignore: i32,
+    /// The flags of the client after the event (the click flags change).
+    flags: client_flag,
+    /// The timer of the click is to be deleted.
+    delete_click_timer: bool,
+    /// A drag starts: it does not come from the status line (yet).
+    clear_drag_status: bool,
+}
+
+/// Work out what a mouse event is (as `server_client_check_mouse` does at its start), with no
+/// effect on the client. None for a drag that did not move: it is not a key.
+fn mouse_step(m: &mouse_event, key: key_code, state: &MouseState) -> Option<MouseStep> {
+    let mut step = MouseStep {
+        type_: key_code_type::KEYC_TYPE_NOTYPE,
+        x: 0,
+        y: 0,
+        b: 0,
+        ignore: 0,
+        flags: state.flags,
+        delete_click_timer: false,
+        clear_drag_status: false,
+    };
+    let (x, y) = (m.x, m.y);
+
+    if key == keyc::KEYC_DOUBLECLICK as u64 {
+        step.type_ = key_code_type::KEYC_TYPE_DOUBLECLICK;
+        (step.x, step.y, step.b, step.ignore) = (x, y, m.b, 1);
+        log_debug!("double-click at {},{}", step.x, step.y);
+    } else if (m.sgr_type != b' ' as u32 && MOUSE_DRAG(m.sgr_b) && MOUSE_RELEASE(m.sgr_b))
+        || (m.sgr_type == b' ' as u32
+            && MOUSE_DRAG(m.b)
+            && MOUSE_RELEASE(m.b)
+            && MOUSE_RELEASE(m.lb))
+    {
+        step.type_ = key_code_type::KEYC_TYPE_MOUSEMOVE;
+        (step.x, step.y, step.b) = (x, y, 0);
+        log_debug!("move at {},{}", step.x, step.y);
+    } else if MOUSE_DRAG(m.b) {
+        step.type_ = key_code_type::KEYC_TYPE_MOUSEDRAG;
+        if state.drag_flag != 0 {
+            (step.x, step.y, step.b) = (x, y, m.b);
+            if x == m.lx && y == m.ly {
+                return None;
+            }
+            if state.drag_status != 0 {
+                (step.x, step.y) = (state.drag_x, state.drag_y);
+            }
+            log_debug!("drag update at {},{}", step.x, step.y);
+        } else {
+            (step.x, step.y, step.b) = (m.lx, m.ly, m.lb);
+            step.clear_drag_status = true;
+            log_debug!("drag start at {},{}", step.x, step.y);
+        }
+    } else if MOUSE_WHEEL(m.b) {
+        step.type_ = if (m.b & MOUSE_MASK_BUTTONS) == MOUSE_WHEEL_UP {
+            key_code_type::KEYC_TYPE_WHEELUP
+        } else {
+            key_code_type::KEYC_TYPE_WHEELDOWN
+        };
+        (step.x, step.y, step.b) = (x, y, m.b);
+        log_debug!("wheel at {},{}", step.x, step.y);
+    } else if MOUSE_RELEASE(m.b) {
+        step.type_ = key_code_type::KEYC_TYPE_MOUSEUP;
+        (step.x, step.y, step.b) = (x, y, m.lb);
+        if m.sgr_type == b'm' as u32 {
+            step.b = m.sgr_b;
+        }
+        log_debug!("up at {},{}", step.x, step.y);
+    } else if step.flags.intersects(client_flag::DOUBLECLICK) {
+        step.delete_click_timer = true;
+        step.flags &= !client_flag::DOUBLECLICK;
+        step.type_ = key_code_type::KEYC_TYPE_SECONDCLICK;
+        (step.x, step.y, step.b) = (x, y, m.b);
+        log_debug!("second-click at {},{}", step.x, step.y);
+        step.flags |= client_flag::TRIPLECLICK;
+    } else if step.flags.intersects(client_flag::TRIPLECLICK) {
+        step.delete_click_timer = true;
+        step.flags &= !client_flag::TRIPLECLICK;
+        step.type_ = key_code_type::KEYC_TYPE_TRIPLECLICK;
+        (step.x, step.y, step.b) = (x, y, m.b);
+        log_debug!("triple-click at {},{}", step.x, step.y);
+    } else {
+        // DOWN is the only remaining event type.
+        step.type_ = key_code_type::KEYC_TYPE_MOUSEDOWN;
+        (step.x, step.y, step.b) = (x, y, m.b);
+        log_debug!("down at {},{}", step.x, step.y);
+        step.flags |= client_flag::DOUBLECLICK;
+    }
+    Some(step)
+}
+
 /// Check for mouse keys.
 pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -> key_code {
     unsafe {
@@ -901,10 +1011,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         let mut wp: *mut window_pane = null_mut();
         let fwp: *mut window_pane;
 
-        // u_int x, y, b, sx, sy, px, py;
-        let mut x: u32 = 0;
-        let mut y: u32 = 0;
-        let mut b: u32 = 0;
+        // u_int sx, sy, px, py;
         let mut sx: u32 = 0;
         let mut sy: u32 = 0;
         let mut px: u32 = 0;
@@ -915,130 +1022,56 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         let mut sl_mpos: u32 = 0;
         let mut lwp: *mut window_pane = null_mut();
 
-        let mut ignore = 0;
-
         let mut key: key_code;
         let mut tv: libc::timeval = zeroed();
 
-        let mut type_ = key_code_type::KEYC_TYPE_NOTYPE;
         let mut loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE;
 
-        'have_event: {
-            log_debug!(
-                "{} mouse 0x{:02x} at {},{} (last {},{}) ({})",
-                _s((*c).name),
-                (*m).b,
-                (*m).x,
-                (*m).y,
-                (*m).lx,
-                (*m).ly,
-                (*c).tty.mouse_drag_flag
-            );
+        log_debug!(
+            "{} mouse 0x{:02x} at {},{} (last {},{}) ({})",
+            _s((*c).name),
+            (*m).b,
+            (*m).x,
+            (*m).y,
+            (*m).lx,
+            (*m).ly,
+            (*c).tty.mouse_drag_flag
+        );
 
-            // Find last pane, if any.
-            if (*c).tty.mouse_last_pane != -1 {
-                lwp = window_pane_find_by_id((*c).tty.mouse_last_pane as u32);
-                if !lwp.is_null() {
-                    log_debug!("{} mouse last pane %%{}", _s((*c).name), (*lwp).id);
-                }
+        // Find last pane, if any.
+        if (*c).tty.mouse_last_pane != -1 {
+            lwp = window_pane_find_by_id((*c).tty.mouse_last_pane as u32);
+            if !lwp.is_null() {
+                log_debug!("{} mouse last pane %%{}", _s((*c).name), (*lwp).id);
             }
-
-            // What type of event is this?
-            if (*event).key == keyc::KEYC_DOUBLECLICK as u64 {
-                type_ = key_code_type::KEYC_TYPE_DOUBLECLICK;
-                x = (*m).x;
-                y = (*m).y;
-                b = (*m).b;
-                ignore = 1;
-                log_debug!("double-click at {x},{y}");
-            } else if ((*m).sgr_type != b' ' as u32
-                && MOUSE_DRAG((*m).sgr_b)
-                && MOUSE_RELEASE((*m).sgr_b))
-                || ((*m).sgr_type == b' ' as u32
-                    && MOUSE_DRAG((*m).b)
-                    && MOUSE_RELEASE((*m).b)
-                    && MOUSE_RELEASE((*m).lb))
-            {
-                type_ = key_code_type::KEYC_TYPE_MOUSEMOVE;
-                x = (*m).x;
-                y = (*m).y;
-                b = 0;
-                log_debug!("move at {x},{y}");
-            } else if MOUSE_DRAG((*m).b) {
-                type_ = key_code_type::KEYC_TYPE_MOUSEDRAG;
-                if (*c).tty.mouse_drag_flag != 0 {
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).b;
-                    if x == (*m).lx && y == (*m).ly {
-                        return KEYC_UNKNOWN;
-                    }
-                    if (*c).tty.mouse_drag_status != 0 {
-                        x = (*c).tty.mouse_drag_x;
-                        y = (*c).tty.mouse_drag_y;
-                    }
-                    log_debug!("drag update at {x},{y}");
-                } else {
-                    x = (*m).lx;
-                    y = (*m).ly;
-                    b = (*m).lb;
-                    (*c).tty.mouse_drag_status = 0;
-                    log_debug!("drag start at {x},{y}");
-                }
-            } else if MOUSE_WHEEL((*m).b) {
-                type_ = if ((*m).b & MOUSE_MASK_BUTTONS) == MOUSE_WHEEL_UP {
-                    key_code_type::KEYC_TYPE_WHEELUP
-                } else {
-                    key_code_type::KEYC_TYPE_WHEELDOWN
-                };
-                x = (*m).x;
-                y = (*m).y;
-                b = (*m).b;
-                log_debug!("wheel at {},{}", x, y);
-            } else if MOUSE_RELEASE((*m).b) {
-                type_ = key_code_type::KEYC_TYPE_MOUSEUP;
-                x = (*m).x;
-                y = (*m).y;
-                b = (*m).lb;
-                if (*m).sgr_type == b'm' as u32 {
-                    b = (*m).sgr_b;
-                }
-                log_debug!("up at {},{}", x, y);
-            } else {
-                if (*c).flags.intersects(client_flag::DOUBLECLICK) {
-                    (*c).click_timer.del();
-                    (*c).flags &= !client_flag::DOUBLECLICK;
-                    type_ = key_code_type::KEYC_TYPE_SECONDCLICK;
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).b;
-                    log_debug!("second-click at {},{}", x, y);
-                    (*c).flags |= client_flag::TRIPLECLICK;
-                } else if (*c).flags.intersects(client_flag::TRIPLECLICK) {
-                    (*c).click_timer.del();
-                    (*c).flags &= !client_flag::TRIPLECLICK;
-                    type_ = key_code_type::KEYC_TYPE_TRIPLECLICK;
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).b;
-                    log_debug!("triple-click at {},{}", x, y);
-                    break 'have_event;
-                }
-
-                // DOWN is the only remaining event type.
-                if type_ == key_code_type::KEYC_TYPE_NOTYPE {
-                    type_ = key_code_type::KEYC_TYPE_MOUSEDOWN;
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).b;
-                    log_debug!("down at {},{}", x, y);
-                    (*c).flags |= client_flag::DOUBLECLICK;
-                }
-            }
-        } // have_event:
-        if type_ == key_code_type::KEYC_TYPE_NOTYPE {
-            return KEYC_UNKNOWN;
         }
+
+        // What type of event is this?
+        let state = MouseState {
+            flags: (*c).flags,
+            drag_flag: (*c).tty.mouse_drag_flag,
+            drag_status: (*c).tty.mouse_drag_status,
+            drag_x: (*c).tty.mouse_drag_x,
+            drag_y: (*c).tty.mouse_drag_y,
+        };
+        let Some(step) = mouse_step(&*m, (*event).key, &state) else {
+            return KEYC_UNKNOWN;
+        };
+        (*c).flags = step.flags;
+        if step.clear_drag_status {
+            (*c).tty.mouse_drag_status = 0;
+        }
+        if step.delete_click_timer {
+            (*c).click_timer.del();
+        }
+        let MouseStep {
+            mut type_,
+            x,
+            y,
+            b,
+            ignore,
+            ..
+        } = step;
 
         // Save the session.
         (*m).s = (*s).id as i32;
@@ -4353,6 +4386,130 @@ mod tests {
         assert!(server_client_is_bracket_paste(c.key, 'a' as u64));
         assert!(!server_client_is_bracket_paste(c.key, end));
         assert!(!c.flags.intersects(client_flag::BRACKETPASTING));
+    }
+
+    fn press(b: u32, x: u32, y: u32) -> mouse_event {
+        mouse_event {
+            b,
+            x,
+            y,
+            sgr_type: b' ' as u32,
+            ..Default::default()
+        }
+    }
+
+    fn idle() -> MouseState {
+        MouseState {
+            flags: client_flag::empty(),
+            drag_flag: 0,
+            drag_status: 0,
+            drag_x: 0,
+            drag_y: 0,
+        }
+    }
+
+    #[test]
+    fn a_press_is_a_down_that_starts_a_click_sequence_and_the_next_ones_continue_it() {
+        let m = press(MOUSE_BUTTON_1, 4, 2);
+        let down = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert!(down.type_ == key_code_type::KEYC_TYPE_MOUSEDOWN);
+        assert_eq!((down.x, down.y, down.b, down.ignore), (4, 2, 0, 0));
+        assert!(down.flags == client_flag::DOUBLECLICK);
+        assert!(!down.delete_click_timer);
+
+        let state = MouseState {
+            flags: down.flags,
+            ..idle()
+        };
+        let second = mouse_step(&m, keyc::KEYC_MOUSE as u64, &state).unwrap();
+        assert!(second.type_ == key_code_type::KEYC_TYPE_SECONDCLICK);
+        assert!(second.flags == client_flag::TRIPLECLICK);
+        assert!(second.delete_click_timer);
+
+        let state = MouseState {
+            flags: second.flags,
+            ..idle()
+        };
+        let third = mouse_step(&m, keyc::KEYC_MOUSE as u64, &state).unwrap();
+        assert!(third.type_ == key_code_type::KEYC_TYPE_TRIPLECLICK);
+        assert!(third.flags.is_empty());
+        assert!(third.delete_click_timer);
+    }
+
+    #[test]
+    fn a_double_click_event_is_ignored_by_the_pane_and_keeps_the_flags() {
+        let m = press(MOUSE_BUTTON_1, 1, 1);
+        let step = mouse_step(&m, keyc::KEYC_DOUBLECLICK as u64, &idle()).unwrap();
+        assert!(step.type_ == key_code_type::KEYC_TYPE_DOUBLECLICK);
+        assert_eq!(step.ignore, 1);
+        assert!(step.flags.is_empty());
+    }
+
+    #[test]
+    fn a_release_has_the_button_of_the_press_and_sgr_gives_its_own() {
+        let mut m = press(3, 7, 8);
+        m.lb = MOUSE_BUTTON_3;
+        let up = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert!(up.type_ == key_code_type::KEYC_TYPE_MOUSEUP);
+        assert_eq!(up.b, MOUSE_BUTTON_3);
+
+        m.sgr_type = b'm' as u32;
+        m.sgr_b = MOUSE_BUTTON_2;
+        let up = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert_eq!(up.b, MOUSE_BUTTON_2);
+    }
+
+    #[test]
+    fn a_drag_starts_at_the_last_position_and_is_no_key_if_it_did_not_move() {
+        let mut m = press(MOUSE_MASK_DRAG, 5, 5);
+        (m.lx, m.ly, m.lb) = (3, 4, MOUSE_BUTTON_1);
+        let start = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert!(start.type_ == key_code_type::KEYC_TYPE_MOUSEDRAG);
+        assert_eq!((start.x, start.y), (3, 4));
+        assert!(start.clear_drag_status);
+
+        let going = MouseState {
+            drag_flag: 1,
+            ..idle()
+        };
+        let update = mouse_step(&m, keyc::KEYC_MOUSE as u64, &going).unwrap();
+        assert_eq!((update.x, update.y), (5, 5));
+        assert!(!update.clear_drag_status);
+
+        // The drag that began on the status line goes on at the place that it began.
+        let from_status = MouseState {
+            drag_status: 1,
+            drag_x: 9,
+            drag_y: 0,
+            ..going
+        };
+        let update = mouse_step(&m, keyc::KEYC_MOUSE as u64, &from_status).unwrap();
+        assert_eq!((update.x, update.y), (9, 0));
+
+        (m.lx, m.ly) = (5, 5);
+        assert!(mouse_step(&m, keyc::KEYC_MOUSE as u64, &going).is_none());
+    }
+
+    #[test]
+    fn a_wheel_is_up_or_down_and_a_move_has_no_button() {
+        let up = mouse_step(
+            &press(MOUSE_WHEEL_UP, 1, 1),
+            keyc::KEYC_MOUSE as u64,
+            &idle(),
+        );
+        assert!(up.unwrap().type_ == key_code_type::KEYC_TYPE_WHEELUP);
+        let down = mouse_step(
+            &press(MOUSE_WHEEL_DOWN, 1, 1),
+            keyc::KEYC_MOUSE as u64,
+            &idle(),
+        );
+        assert!(down.unwrap().type_ == key_code_type::KEYC_TYPE_WHEELDOWN);
+
+        let mut m = press(MOUSE_MASK_DRAG | 3, 2, 2);
+        m.lb = 3;
+        let mv = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert!(mv.type_ == key_code_type::KEYC_TYPE_MOUSEMOVE);
+        assert_eq!(mv.b, 0);
     }
 
     #[test]
