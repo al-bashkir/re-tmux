@@ -11,6 +11,13 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The server process: its start, its loop, its socket, its signals and its message log. What is
+//! still unsafe is marked with `expect(unsafe_code)`: the functions that take or give raw pointers
+//! of sessions, windows, panes and clients (the marked pane, the loop, the accept and the exit of
+//! a pane), the start of the process (fork, the events and the process of `proc.rs`), the global
+//! options, and the path of the socket, which is a C global.
+#![deny(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -121,6 +128,7 @@ pub fn marked_wl() -> *mut winlink {
 }
 
 /// Set the winlink of the marked pane (adapter for old code that has a pointer).
+#[expect(unsafe_code)]
 pub fn set_marked_wl(wl: *mut winlink) {
     let mut marked = marked_state();
     // SAFETY: the caller gives a live winlink or null.
@@ -138,6 +146,7 @@ pub fn marked_s() -> *mut session {
     marked_state().s_ptr()
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn server_clear_marked() {
     set_marked_state(cmd_find_state {
         idx: -1,
@@ -145,6 +154,7 @@ pub unsafe fn server_clear_marked() {
     });
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn server_is_marked(s: *mut session, wl: *mut winlink, wp: *mut window_pane) -> bool {
     if s.is_null() || wl.is_null() || wp.is_null() {
         return false;
@@ -160,6 +170,7 @@ pub unsafe fn server_is_marked(s: *mut session, wl: *mut winlink, wp: *mut windo
     unsafe { server_check_marked() }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn server_check_marked() -> bool {
     marked_state().is_valid()
 }
@@ -169,6 +180,7 @@ pub unsafe fn server_check_marked() -> bool {
 /// with a queue of 128. The result is the open socket, which does not block, or the text for the
 /// client with the error of the call that failed (`ENAMETOOLONG` is not for the user: the client
 /// cannot connect to such a path, and it stops before the server starts).
+#[expect(unsafe_code)]
 pub fn server_create_socket(flags: client_flag) -> Result<OwnedFd, Vec<u8>> {
     // SAFETY: SOCKET_PATH is set once by `tmux_main`, before the server starts, and it is never
     // changed or freed after that.
@@ -208,6 +220,7 @@ pub fn server_create_socket(flags: client_flag) -> Result<OwnedFd, Vec<u8>> {
 }
 
 /// Tidy up every hour.
+#[expect(unsafe_code)]
 extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_void) {
     let tv = timeval {
         tv_sec: 3600,
@@ -242,6 +255,7 @@ extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_voi
 /// The process has one thread; `client` is the process of the client (from `proc_start`) and `base`
 /// its event base; `lockfd` is -1 or a lock file that is open, with `lockfile` its malloc'ed path,
 /// which this function frees (the caller does not use them after the call).
+#[expect(unsafe_code)]
 pub unsafe fn server_start(
     client: *mut tmuxproc,
     flags: client_flag,
@@ -422,6 +436,7 @@ pub unsafe fn server_start(
     unsafe { libc::exit(0) }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn server_loop() -> i32 {
     unsafe {
         set_current_time(libc::time(null_mut()));
@@ -478,6 +493,7 @@ pub unsafe fn server_loop() -> i32 {
     }
 }
 
+#[expect(unsafe_code)]
 fn server_send_exit() {
     cmd_wait_for_flush();
 
@@ -513,6 +529,7 @@ fn server_send_exit() {
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn server_update_socket() {
     unsafe {
         let mut sb: stat = zeroed(); // TODO remove unecessary init
@@ -550,6 +567,7 @@ pub unsafe fn server_update_socket() {
     }
 }
 
+#[expect(unsafe_code)]
 extern "C-unwind" fn server_accept(_fd: i32, events: i16, _data: *mut c_void) {
     server_add_accept(0);
     if events & EV_READ == 0 {
@@ -626,6 +644,7 @@ pub fn server_add_accept(timeout: c_int) {
 }
 
 /// Signal handler.
+#[expect(unsafe_code)]
 fn server_signal(sig: i32) {
     log_debug!("{}: {}", "server_signal", _b(&sys::strsignal(sig)));
     match sig {
@@ -684,6 +703,7 @@ fn pane_pid(id: PaneId) -> Option<pid_t> {
     with_state(|st| st.panes.with_any(id, |wp| wp.pid))
 }
 
+#[expect(unsafe_code)]
 fn server_child_exited(pid: pid_t, status: i32) {
     for w in all_window_ids() {
         for id in window_pane_ids_of(w, PaneList::Panes) {
@@ -742,6 +762,7 @@ macro_rules! server_add_message {
 }
 pub(crate) use server_add_message;
 /// Add a message to the log (adapter for the callers that have text).
+#[expect(unsafe_code)]
 pub unsafe fn server_add_message_(args: std::fmt::Arguments) {
     unsafe { server_add_message_bytes(args.to_string().as_bytes()) }
 }
@@ -750,6 +771,7 @@ pub unsafe fn server_add_message_(args: std::fmt::Arguments) {
 ///
 /// # Safety
 /// The global options are valid.
+#[expect(unsafe_code)]
 pub unsafe fn server_add_message_bytes(text: &[u8]) {
     // A C string ends at the first NUL byte.
     let msg = text.split(|&b| b == 0).next().unwrap_or_default().to_vec();
