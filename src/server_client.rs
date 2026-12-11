@@ -2643,7 +2643,7 @@ pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
             return;
         }
 
-        if (*c).flags.intersects(client_flag::CONTROL) && !(*c).control_state.is_null() {
+        if (*c).flags.intersects(client_flag::CONTROL) && (*c).control_state.is_some() {
             if force != 0 {
                 control_discard_all(c);
             } else {

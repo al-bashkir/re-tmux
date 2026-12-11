@@ -2777,7 +2777,7 @@ struct client {
     peer: *mut tmuxpeer,
     user: *const u8,
 
-    control_state: *mut control_state,
+    control_state: Option<Box<ControlState>>,
     pause_age: c_uint,
 
     pid: pid_t,

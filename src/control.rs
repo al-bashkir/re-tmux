@@ -12,6 +12,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+use std::collections::BTreeMap;
+
 use crate::*;
 
 #[repr(C)]
@@ -68,21 +70,26 @@ pub struct control_pane {
     pub pending_entry: tailq_entry<control_pane>,
 
     pub blocks: tailq_head<control_block>,
-
-    pub entry: rb_entry<control_pane>,
 }
-pub type control_panes = rb_head<control_pane>;
 
-/// Control client window size.
-#[repr(C)]
-pub struct control_window {
-    pub window: u32,
-    pub sx: u32,
-    pub sy: u32,
-
-    pub entry: rb_entry<control_window>,
+impl control_pane {
+    /// A pane that starts at `offset`. Its list of blocks is not set up: `tailq_init` sets it up
+    /// when the pane is in its place (the head points to itself).
+    fn new(pane: u32, offset: window_pane_offset) -> Box<Self> {
+        Box::new(Self {
+            pane,
+            offset,
+            queued: offset,
+            flags: 0,
+            pending_flag: 0,
+            pending_entry: tailq_entry::default(),
+            blocks: tailq_head {
+                tqh_first: null_mut(),
+                tqh_last: null_mut(),
+            },
+        })
+    }
 }
-pub type control_windows = rb_head<control_window>;
 
 impl Entry<control_pane, discr_pending_entry> for control_pane {
     unsafe fn entry(this: *mut Self) -> *mut tailq_entry<control_pane> {
@@ -90,10 +97,13 @@ impl Entry<control_pane, discr_pending_entry> for control_pane {
     }
 }
 
-#[repr(C)]
-pub struct control_state {
-    pub panes: control_panes,
-    pub windows: control_windows,
+/// The state of a control client. The client owns it from `control_start` to `control_stop`.
+/// The lists of blocks and panes point to each other, so the panes are in boxes that do not move.
+pub struct ControlState {
+    /// The panes by ID (the order of the IDs).
+    pub panes: BTreeMap<u32, Box<control_pane>>,
+    /// The window sizes that the client set, by window ID.
+    pub windows: BTreeMap<u32, (u32, u32)>,
 
     pub pending_list: tailq_head<control_pane>,
 
@@ -117,7 +127,31 @@ pub struct control_state {
     pub deferred: tailq_head<control_line>,
 }
 
-impl control_state {
+impl ControlState {
+    /// A state with no panes, blocks or events. The lists of blocks are not set up: `tailq_init`
+    /// sets them up when the state is in its box (a head points to itself).
+    fn new() -> Box<Self> {
+        fn head<T>() -> tailq_head<T> {
+            tailq_head {
+                tqh_first: null_mut(),
+                tqh_last: null_mut(),
+            }
+        }
+        Box::new(Self {
+            panes: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            pending_list: head(),
+            pending_count: 0,
+            all_blocks: head(),
+            queued_reply_bytes: 0,
+            read_event: None,
+            write_event: None,
+            subs: null_mut(),
+            guard_depth: 0,
+            deferred: head(),
+        })
+    }
+
     /// The bufferevent that writes to the client.
     fn write_event(&self) -> &BufferEvent {
         match self.write_event.as_ref().or(self.read_event.as_ref()) {
@@ -143,29 +177,17 @@ pub const CONTROL_MAXIMUM_REPLY_BUFFER: usize = 64 * 1024 * 1024;
 pub const CONTROL_IGNORE_FLAGS: client_flag =
     client_flag::CONTROL_NOOUTPUT.union(CLIENT_UNATTACHEDFLAGS);
 
-pub fn control_pane_cmp(cp1: &control_pane, cp2: &control_pane) -> cmp::Ordering {
-    cp1.pane.cmp(&cp2.pane)
+/// The state of a client as a pointer, or null if the client has none. The state is in a box, so
+/// the pointer is valid until `control_stop` drops it.
+///
+/// # Safety
+/// `c` points to a valid client.
+unsafe fn control_state_ptr(c: *mut client) -> *mut ControlState {
+    // SAFETY: the caller gives a valid client.
+    unsafe { (*c).control_state.as_deref_mut() }.map_or(null_mut(), std::ptr::from_mut)
 }
-RB_GENERATE!(
-    control_panes,
-    control_pane,
-    entry,
-    discr_entry,
-    control_pane_cmp
-);
 
-pub fn control_window_cmp(cw1: &control_window, cw2: &control_window) -> cmp::Ordering {
-    cw1.window.cmp(&cw2.window)
-}
-RB_GENERATE!(
-    control_windows,
-    control_window,
-    entry,
-    discr_entry,
-    control_window_cmp
-);
-
-pub unsafe fn control_free_block(cs: *mut control_state, cb: *mut control_block) {
+pub unsafe fn control_free_block(cs: *mut ControlState, cb: *mut control_block) {
     unsafe {
         if (*cb).size == 0 && !(*cb).line.is_null() {
             let size = strlen((*cb).line) + 1;
@@ -183,61 +205,43 @@ pub unsafe fn control_free_block(cs: *mut control_state, cb: *mut control_block)
 
 pub unsafe fn control_get_pane(c: *mut client, wp: *mut window_pane) -> *mut control_pane {
     unsafe {
-        let cs = (*c).control_state;
-        let mut cp = MaybeUninit::<control_pane>::uninit();
-        (*cp.as_mut_ptr()).pane = (*wp).id;
-        rb_find(&raw mut (*cs).panes, cp.as_mut_ptr())
+        let cs = control_state_ptr(c);
+        if cs.is_null() {
+            return null_mut();
+        }
+        (*cs)
+            .panes
+            .get_mut(&(*wp).id)
+            .map_or(null_mut(), |cp| &raw mut **cp)
     }
 }
 
 pub unsafe fn control_add_pane(c: *mut client, wp: *mut window_pane) -> NonNull<control_pane> {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         if let Some(cp) = NonNull::new(control_get_pane(c, wp)) {
             return cp;
         }
 
-        let cp = xcalloc_::<control_pane>(1);
-        (*cp.as_ptr()).pane = (*wp).id;
-        rb_insert(&raw mut (*cs).panes, cp.as_ptr());
+        let mut cp = control_pane::new((*wp).id, (*wp).offset);
+        // The box does not move: the head of the list points into it.
+        tailq_init(&raw mut cp.blocks);
+        let ptr = NonNull::from(&mut *cp);
+        (*cs).panes.insert((*wp).id, cp);
 
-        (*cp.as_ptr()).offset = (*wp).offset;
-        (*cp.as_ptr()).queued = (*wp).offset;
-        tailq_init(&raw mut (*cp.as_ptr()).blocks);
-
-        cp
-    }
-}
-
-/// Get window for this client.
-unsafe fn control_get_window(c: *mut client, window: u32) -> *mut control_window {
-    unsafe {
-        let cs = (*c).control_state;
-        if cs.is_null() {
-            return null_mut();
-        }
-        let mut cw = MaybeUninit::<control_window>::uninit();
-        (*cw.as_mut_ptr()).window = window;
-        rb_find(&raw mut (*cs).windows, cw.as_mut_ptr())
+        ptr
     }
 }
 
 /// Set window size for this client.
 pub unsafe fn control_set_window_size(c: *mut client, window: u32, sx: u32, sy: u32) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         if cs.is_null() {
             return;
         }
-        let mut cw = control_get_window(c, window);
-        if cw.is_null() {
-            cw = xcalloc_::<control_window>(1).as_ptr();
-            (*cw).window = window;
-            rb_insert(&raw mut (*cs).windows, cw);
-        }
-        (*cw).sx = sx;
-        (*cw).sy = sy;
+        (*cs).windows.insert(window, (sx, sy));
     }
 }
 
@@ -249,12 +253,15 @@ pub unsafe fn control_get_window_size(
     sy: *mut u32,
 ) -> bool {
     unsafe {
-        let cw = control_get_window(c, window);
-        if cw.is_null() {
+        let cs = control_state_ptr(c);
+        if cs.is_null() {
             return false;
         }
-        *sx = (*cw).sx;
-        *sy = (*cw).sy;
+        let Some(&(width, height)) = (*cs).windows.get(&window) else {
+            return false;
+        };
+        *sx = width;
+        *sy = height;
         true
     }
 }
@@ -262,21 +269,17 @@ pub unsafe fn control_get_window_size(
 /// Clear window size for this client.
 pub unsafe fn control_clear_window_size(c: *mut client, window: u32) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         if cs.is_null() {
             return;
         }
-        let cw = control_get_window(c, window);
-        if !cw.is_null() {
-            rb_remove(&raw mut (*cs).windows, cw);
-            free_(cw);
-        }
+        (*cs).windows.remove(&window);
     }
 }
 
 pub unsafe fn control_discard_pane(c: *mut client, cp: *mut control_pane) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         for cb in tailq_foreach::<_, discr_entry>(&raw mut (*cp).blocks).map(NonNull::as_ptr) {
             tailq_remove::<_, discr_entry>(&raw mut (*cp).blocks, cb);
@@ -289,7 +292,7 @@ pub unsafe fn control_discard_pane(c: *mut client, cp: *mut control_pane) {
 /// queued from the old buffer and start again from the pane's own offset.
 pub unsafe fn control_reset_pane(c: *mut client, wp: *mut window_pane) {
     unsafe {
-        if (*c).control_state.is_null() {
+        if control_state_ptr(c).is_null() {
             return;
         }
         let cp = control_get_pane(c, wp);
@@ -317,12 +320,14 @@ pub unsafe fn control_window_pane(c: *mut client, pane: u32) -> Option<NonNull<w
 
 pub unsafe fn control_reset_offsets(c: *mut client) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
+        if cs.is_null() {
+            return;
+        }
 
-        for cp in rb_foreach(&raw mut (*cs).panes).map(NonNull::as_ptr) {
-            control_discard_pane(c, cp);
-            rb_remove(&raw mut (*cs).panes, cp);
-            free_(cp);
+        // The panes go in the order of their IDs. The pane is out of the map while its blocks go.
+        while let Some((_, mut cp)) = (*cs).panes.pop_first() {
+            control_discard_pane(c, &raw mut *cp);
         }
 
         tailq_init(&raw mut (*cs).pending_list);
@@ -336,9 +341,9 @@ pub unsafe fn control_pane_offset(
     off: *mut i32,
 ) -> *mut window_pane_offset {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
-        if (*c).flags.intersects(client_flag::CONTROL_NOOUTPUT) {
+        if (*c).flags.intersects(client_flag::CONTROL_NOOUTPUT) || cs.is_null() {
             *off = 0;
             return null_mut();
         }
@@ -406,7 +411,7 @@ pub unsafe fn control_pause_pane(c: *mut client, wp: *mut window_pane) {
 unsafe fn control_check_reply_buffer(c: *mut client, added: usize) -> i32 {
     let __func__ = "control_check_reply_buffer";
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         if (*c).flags.intersects(client_flag::CONTROL_DISCARD) {
             return 1;
@@ -441,7 +446,7 @@ unsafe fn control_check_reply_buffer(c: *mut client, added: usize) -> i32 {
 /// %output if needed.
 unsafe fn control_write_line(c: *mut client, line: *mut u8) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         let size = strlen(line) + 1;
 
         if control_check_reply_buffer(c, size) != 0 {
@@ -486,7 +491,7 @@ unsafe fn control_write_line(c: *mut client, line: *mut u8) {
 /// Flush notifications that were deferred while a guard block was open.
 unsafe fn control_flush_deferred(c: *mut client) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         for cl in tailq_foreach(&raw mut (*cs).deferred).map(NonNull::as_ptr) {
             tailq_remove(&raw mut (*cs).deferred, cl);
@@ -513,7 +518,7 @@ pub unsafe fn control_write_(c: *mut client, args: std::fmt::Arguments) {
 /// Write a line as it is, without a check that it is valid UTF-8. The line ends at the first NUL.
 pub unsafe fn control_write_bytes(c: *mut client, msg: &[u8]) {
     unsafe {
-        if (*c).control_state.is_null() {
+        if (*c).control_state.is_none() {
             return;
         }
 
@@ -547,7 +552,7 @@ pub unsafe fn control_write_guard(
     flags: i32,
 ) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         if cs.is_null() {
             return;
         }
@@ -589,7 +594,7 @@ pub unsafe fn control_notify_write_(c: *mut client, args: std::fmt::Arguments) {
 /// first NUL.
 pub unsafe fn control_notify_write_bytes(c: *mut client, text: &[u8]) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         if cs.is_null() {
             return;
         }
@@ -664,7 +669,7 @@ pub unsafe fn control_check_age(
 pub unsafe fn control_write_output(c: *mut client, wp: *mut window_pane) {
     let __func__ = "control_write_output";
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         let cp: *mut control_pane;
         let mut new_size = 0usize;
 
@@ -771,7 +776,7 @@ fn control_callback_client(data: *mut c_void) -> Option<NonNull<client>> {
     let c = NonNull::new(client_ptr_any(id_from_bits(data)))?;
     // SAFETY: the table gave the pointer of a client entry, which lives until the client is freed,
     // and `control_stop` stops the events before that.
-    unsafe { !(*c.as_ptr()).control_state.is_null() }.then_some(c)
+    unsafe { (*c.as_ptr()).control_state.is_some() }.then_some(c)
 }
 
 extern "C-unwind" fn control_error_callback(
@@ -798,7 +803,7 @@ extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, data: *mut 
 
     // SAFETY: see `control_callback_client`.
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         let Some(bev) = (*cs).read_event.as_ref() else {
             return;
         };
@@ -845,7 +850,7 @@ extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, data: *mut 
 
 pub unsafe fn control_all_done(c: *mut client) -> i32 {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         if !tailq_empty(&raw mut (*cs).all_blocks) {
             return 0;
@@ -900,7 +905,7 @@ pub unsafe fn control_wait_exit(fd: i32) {
 pub unsafe fn control_flush_all_blocks(c: *mut client) {
     let __func__ = "control_flush_all_blocks";
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         for cb in
             tailq_foreach::<_, discr_all_entry>(&raw mut (*cs).all_blocks).map(NonNull::as_ptr)
@@ -973,7 +978,7 @@ pub unsafe fn control_append_data(
 
 pub unsafe fn control_write_data(c: *mut client, message: *mut evbuffer) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         log_debug!(
             "control_write_data: {}: {}",
@@ -992,7 +997,7 @@ pub unsafe fn control_write_data(c: *mut client, message: *mut evbuffer) {
 
 pub unsafe fn control_write_pending(c: *mut client, cp: *mut control_pane, limit: usize) -> i32 {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         let mut message: *mut evbuffer = null_mut();
         let mut used = 0;
         let mut size;
@@ -1070,7 +1075,7 @@ extern "C-unwind" fn control_write_callback(_bufev: *mut bufferevent, data: *mut
 
     // SAFETY: see `control_callback_client`.
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         // The size of the output now. It is read each time: the writes below change it.
         let cs_copy = cs;
         let out_len = move || (*cs_copy).write_event().output().len();
@@ -1153,10 +1158,9 @@ pub unsafe fn control_start(c: *mut client) {
         }
         setblocking((*c).fd, 0);
 
-        (*c).control_state = xcalloc_::<control_state>(1).as_ptr();
-        let cs = (*c).control_state;
-        rb_init(&raw mut (*cs).panes);
-        rb_init(&raw mut (*cs).windows);
+        (*c).control_state = Some(ControlState::new());
+        let cs = control_state_ptr(c);
+        // The state is in its box, which does not move: each head points to itself now.
         tailq_init(&raw mut (*cs).pending_list);
         tailq_init(&raw mut (*cs).all_blocks);
         tailq_init(&raw mut (*cs).deferred);
@@ -1196,7 +1200,10 @@ pub unsafe fn control_start(c: *mut client) {
 
 pub unsafe fn control_ready(c: *mut client) {
     unsafe {
-        if let Some(bev) = (*(*c).control_state).read_event.as_ref() {
+        let cs = control_state_ptr(c);
+        if !cs.is_null()
+            && let Some(bev) = (*cs).read_event.as_ref()
+        {
             bev.enable(EV_READ);
         }
     }
@@ -1204,9 +1211,12 @@ pub unsafe fn control_ready(c: *mut client) {
 
 pub unsafe fn control_discard(c: *mut client) {
     unsafe {
-        let cs = (*c).control_state;
-        for cp in rb_foreach(&raw mut (*cs).panes) {
-            control_discard_pane(c, cp.as_ptr());
+        let cs = control_state_ptr(c);
+        // The pointers are of boxes: discarding a pane does not change the map.
+        let panes: Vec<*mut control_pane> =
+            (*cs).panes.values_mut().map(|cp| &raw mut **cp).collect();
+        for cp in panes {
+            control_discard_pane(c, cp);
         }
         if let Some(bev) = (*cs).read_event.as_ref() {
             bev.disable(EV_READ);
@@ -1217,7 +1227,7 @@ pub unsafe fn control_discard(c: *mut client) {
 /// Discard all tmux-owned queued control blocks and stop writing.
 pub unsafe fn control_discard_all(c: *mut client) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         control_discard(c);
         for cb in
@@ -1232,7 +1242,7 @@ pub unsafe fn control_discard_all(c: *mut client) {
 
 pub unsafe fn control_stop(c: *mut client) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
         if cs.is_null() {
             return;
         }
@@ -1252,18 +1262,14 @@ pub unsafe fn control_stop(c: *mut client) {
 
         // The panes list their blocks, so reset them before the blocks are freed.
         control_reset_offsets(c);
-        for cw in rb_foreach(&raw mut (*cs).windows).map(NonNull::as_ptr) {
-            rb_remove(&raw mut (*cs).windows, cw);
-            free_(cw);
-        }
+        (*cs).windows.clear();
         for cb in
             tailq_foreach::<_, discr_all_entry>(&raw mut (*cs).all_blocks).map(NonNull::as_ptr)
         {
             control_free_block(cs, cb);
         }
 
-        (*c).control_state = null_mut();
-        free_(cs);
+        (*c).control_state = None;
     }
 }
 
@@ -1276,7 +1282,7 @@ pub unsafe fn control_add_sub(
     format: *const u8,
 ) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         monitor_add((*cs).subs, name, type_, id, format, MONITOR_NOTIFY_INITIAL);
     }
@@ -1285,7 +1291,7 @@ pub unsafe fn control_add_sub(
 /// Remove a subscription.
 pub unsafe fn control_remove_sub(c: *mut client, name: *mut u8) {
     unsafe {
-        let cs = (*c).control_state;
+        let cs = control_state_ptr(c);
 
         monitor_remove((*cs).subs, name);
     }
@@ -1297,7 +1303,7 @@ fn control_state_of(c: ClientId) -> (*mut client, bool) {
     let c = client_ptr_any(c);
     // SAFETY: the table gave the pointer of a client just now (or it is null), and nothing frees
     // the client while this reads one field.
-    let has_state = !c.is_null() && unsafe { !(*c).control_state.is_null() };
+    let has_state = !c.is_null() && unsafe { (*c).control_state.is_some() };
     (c, has_state)
 }
 
@@ -1392,7 +1398,7 @@ mod tests {
             let mut c: client = zeroed();
             c.flags = client_flag::CONTROL;
             control_stop(&raw mut c);
-            assert!(c.control_state.is_null());
+            assert!(c.control_state.is_none());
         }
     }
 }

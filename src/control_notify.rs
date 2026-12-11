@@ -25,7 +25,7 @@ fn control_client_session(id: ClientId) -> Option<Option<SessionId>> {
         st.clients.with(id, |c| {
             (c.flags.intersects(client_flag::CONTROL)
                 && !c.flags.intersects(client_flag::EXIT)
-                && !c.control_state.is_null())
+                && c.control_state.is_some())
             .then(|| client_session_id(c))
         })
     })
