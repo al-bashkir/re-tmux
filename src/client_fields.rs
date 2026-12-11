@@ -74,10 +74,7 @@ pub(crate) fn client_set_user(c: ClientId, name: &[u8]) {
 /// The user ID of the peer of a client: none if the client is gone or has no peer (a client that
 /// is not identified).
 pub(crate) fn client_peer_uid(c: ClientId) -> Option<uid_t> {
-    let peer = peer_ptr(with_client(c, |c| c.peer).flatten()?);
-    // SAFETY: a peer of a client is made with the client and freed with it, so it is valid while it
-    // is in the table, and `peer_ptr` gives null for a peer that is gone.
-    (!peer.is_null()).then(|| unsafe { proc_get_peer_uid(peer) })
+    proc_peer_uid(with_client(c, |c| c.peer).flatten()?)
 }
 
 /// The number of colours of the terminal of a client: none if the client is gone, its terminal is

@@ -24,7 +24,7 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 
 use crate::compat::{
@@ -430,9 +430,7 @@ pub unsafe extern "C-unwind" fn client_main(
                 return 1;
             }
         };
-        let peer = proc_add_peer(fd.into_raw_fd(), PeerDispatch::Client);
-        // SAFETY: `proc_add_peer` gives a peer of the table.
-        let peer_id = (*peer).id;
+        let peer_id = proc_add_peer(fd, PeerDispatch::Client);
         with_client(|c| c.peer = Some(peer_id));
 
         let cwd = find_cwd().map(|e| {
@@ -519,7 +517,9 @@ pub unsafe extern "C-unwind" fn client_main(
         client_send_identify(ttynam, &termname, &cap_list, cwd, feat);
         drop(cap_list);
         tty_term_free_list(caps, ncaps);
-        proc_flush_peer(client_peer());
+        if let Some(peer) = with_client(|c| c.peer) {
+            proc_flush_peer(peer);
+        }
 
         if msg == msgtype::MSG_COMMAND {
             let mut size = 0;

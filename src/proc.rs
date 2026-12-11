@@ -12,7 +12,6 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 use crate::compat::{
-    getpeereid,
     imsg::{Imsg, ImsgBuf, ImsgHdr},
     setproctitle_,
 };
@@ -21,10 +20,10 @@ use crate::libc::{
     EAGAIN, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
     SIGUSR1, SIGUSR2, SIGWINCH, gid_t, uname, utsname,
 };
-use crate::sys::{Errno, SignalAction, sigaction};
+use crate::sys::{self, Errno, SignalAction, sigaction};
 use crate::*;
 use std::cell::RefCell;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 pub struct tmuxproc {
     pub name: CString,
@@ -59,7 +58,8 @@ pub struct tmuxpeer {
     pub id: PeerId,
 
     pub ibuf: ImsgBuf,
-    pub event: event,
+    /// The event of the socket of `ibuf`: none until `proc_update_event`.
+    pub event: Option<Event>,
     pub uid: uid_t,
     pub gid: gid_t,
 
@@ -229,25 +229,17 @@ fn peer_check_version(id: PeerId, hdr: &ImsgHdr) -> bool {
 fn proc_update_event(id: PeerId) {
     with_state(|st| {
         st.peers.with_mut(id, |peer| {
-            // SAFETY: the event belongs to the peer, which the table keeps at one address while
-            // the peer is in it. libevent runs no callback in these calls.
-            unsafe {
-                event_del(&raw mut peer.event);
+            // The old event is deleted and freed first (C: event_del). libevent runs no callback
+            // in these calls.
+            peer.event = None;
 
-                let mut events: i16 = EV_READ;
-                if peer.ibuf.queued() > 0 {
-                    events |= EV_WRITE;
-                }
-                event_set(
-                    &raw mut peer.event,
-                    peer.ibuf.as_fd().as_raw_fd(),
-                    events,
-                    Some(proc_event_cb),
-                    id_bits(id),
-                );
-
-                event_add(&raw mut peer.event, null_mut());
+            let mut events: i16 = EV_READ;
+            if peer.ibuf.queued() > 0 {
+                events |= EV_WRITE;
             }
+            let ev = Event::new_fd(peer.ibuf.as_fd(), events, proc_event_cb, id_bits(id));
+            ev.add(None);
+            peer.event = Some(ev);
         })
     });
 }
@@ -442,62 +434,53 @@ pub unsafe fn proc_clear_signals(tp: *mut tmuxproc, defaults: i32) {
     }
 }
 
-pub unsafe fn proc_add_peer(fd: i32, dispatch: PeerDispatch) -> *mut tmuxpeer {
-    unsafe {
-        // SAFETY: the caller gives up the socket, which is open, to the peer.
-        let ibuf = ImsgBuf::new(OwnedFd::from_raw_fd(fd));
-        let id = take_next_peer_id();
-        // The event is zeroed, as xcalloc gave it. The table owns the peer: the pointer stays
-        // valid until `proc_remove_peer`.
-        let peer = with_state(|st| {
-            st.peers.insert(
+/// Add a peer for the socket `fd`, which the peer owns from here. The peer waits for a read. Its
+/// user and group are `-1` as unsigned numbers when the system does not tell them.
+pub fn proc_add_peer(fd: OwnedFd, dispatch: PeerDispatch) -> PeerId {
+    let fd_number = fd.as_raw_fd();
+    let (uid, gid) = sys::getpeereid(fd.as_fd()).unwrap_or((-1i32 as uid_t, -1i32 as gid_t));
+    let ibuf = ImsgBuf::new(fd);
+    let id = take_next_peer_id();
+    with_state(|st| {
+        st.peers.insert(
+            id,
+            Box::new(tmuxpeer {
                 id,
-                Box::new(tmuxpeer {
-                    id,
-                    ibuf,
-                    event: zeroed(),
-                    uid: 0,
-                    gid: 0,
-                    flags: 0,
-                    dispatch,
-                }),
-                0,
-            )
-        })
-        .as_ptr();
+                ibuf,
+                event: None,
+                uid,
+                gid,
+                flags: 0,
+                dispatch,
+            }),
+            0,
+        )
+    });
 
-        event_set(
-            &raw mut (*peer).event,
-            fd,
-            EV_READ,
-            Some(proc_event_cb),
-            id_bits(id),
-        );
+    log_debug!(
+        "add peer {:p}: {} ({:?})",
+        peer_ptr(id),
+        fd_number,
+        dispatch
+    );
 
-        if getpeereid(fd, &raw mut (*peer).uid, &raw mut (*peer).gid) != 0 {
-            (*peer).uid = -1i32 as uid_t;
-            (*peer).gid = -1i32 as gid_t;
-        }
-
-        log_debug!("add peer {:p}: {} ({:?})", peer, fd, dispatch);
-
-        proc_update_event(id);
-        peer
-    }
+    proc_update_event(id);
+    id
 }
 
-pub unsafe fn proc_remove_peer(peer: *mut tmuxpeer) {
-    unsafe {
-        // SAFETY: the caller gives a peer of the table.
-        let id = (*peer).id;
-        let removed = with_state(|st| st.peers.remove(id));
-        log_debug!("remove peer {:p}", peer);
+/// Remove the peer: its event is deleted, its queue is cleared, and its socket is closed. The
+/// pointer of the peer is not valid after this.
+pub fn proc_remove_peer(id: PeerId) {
+    let ptr = peer_ptr(id);
+    let removed = with_state(|st| st.peers.remove(id));
+    log_debug!("remove peer {:p}", ptr);
 
-        event_del(&raw mut (*peer).event);
-        (*peer).ibuf.clear();
+    if let Some(mut peer) = removed {
+        peer.event = None;
+        peer.ibuf.clear();
 
         // The peer owns its socket: dropping the peer closes it (C: close, then free).
-        drop(removed);
+        drop(peer);
     }
 }
 
@@ -507,14 +490,8 @@ pub(crate) fn proc_kill_peer_id(id: PeerId) {
 }
 
 /// Write the queue of the peer until it is empty or a write fails.
-fn proc_flush_peer_id(id: PeerId) {
+pub fn proc_flush_peer(id: PeerId) {
     let _ = with_state(|st| st.peers.with_mut(id, |peer| peer.ibuf.flush()));
-}
-
-/// (adapter for callers that hold the peer by pointer)
-pub unsafe fn proc_flush_peer(peer: *mut tmuxpeer) {
-    // SAFETY: the caller gives a peer of the table.
-    proc_flush_peer_id(unsafe { (*peer).id });
 }
 
 pub unsafe fn proc_toggle_log(tp: *mut tmuxproc) {
@@ -550,24 +527,26 @@ pub unsafe fn proc_fork_and_daemon() -> (pid_t, OwnedFd) {
     }
 }
 
-/// The user of the peer (`-1` as an unsigned number when it is not known, or the peer is gone).
-fn proc_peer_uid(id: PeerId) -> uid_t {
-    with_state(|st| st.peers.with(id, |peer| peer.uid)).unwrap_or(-1i32 as uid_t)
+/// The user of the peer: `-1` as an unsigned number when the system did not tell it, none when the
+/// peer is gone.
+pub(crate) fn proc_peer_uid(id: PeerId) -> Option<uid_t> {
+    with_state(|st| st.peers.with(id, |peer| peer.uid))
 }
 
-/// The group of the peer (`-1` as an unsigned number when it is not known, or the peer is gone).
-fn proc_peer_gid(id: PeerId) -> gid_t {
-    with_state(|st| st.peers.with(id, |peer| peer.gid)).unwrap_or(-1i32 as gid_t)
+/// The group of the peer: `-1` as an unsigned number when the system did not tell it, none when
+/// the peer is gone.
+fn proc_peer_gid(id: PeerId) -> Option<gid_t> {
+    with_state(|st| st.peers.with(id, |peer| peer.gid))
 }
 
 /// (adapter for callers that hold the peer by pointer)
 pub unsafe fn proc_get_peer_uid(peer: *const tmuxpeer) -> uid_t {
     // SAFETY: the caller gives a peer of the table.
-    proc_peer_uid(unsafe { (*peer).id })
+    proc_peer_uid(unsafe { (*peer).id }).unwrap_or(-1i32 as uid_t)
 }
 
 /// (adapter for callers that hold the peer by pointer)
 pub unsafe fn proc_get_peer_gid(peer: *const tmuxpeer) -> gid_t {
     // SAFETY: the caller gives a peer of the table.
-    proc_peer_gid(unsafe { (*peer).id })
+    proc_peer_gid(unsafe { (*peer).id }).unwrap_or(-1i32 as gid_t)
 }

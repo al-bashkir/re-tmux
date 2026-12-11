@@ -253,17 +253,14 @@ pub(crate) fn client_peer_ptr(c: &client) -> *mut tmuxpeer {
 
 /// The user of the peer of a client, or `uid_t::MAX` (the unknown user, as for a peer that is
 /// gone) if it has none. C passes a null peer to `proc_get_peer_uid` and crashes.
-#[expect(unsafe_code)]
 pub(crate) fn client_peer_uid_or_unknown(c: &client) -> uid_t {
-    let peer = client_peer_ptr(c);
-    if peer.is_null() {
-        return uid_t::MAX;
-    }
-    // SAFETY: `peer` is a peer of the table.
-    unsafe { proc_get_peer_uid(peer) }
+    c.peer.and_then(proc_peer_uid).unwrap_or(uid_t::MAX)
 }
 
 /// Create a new client.
+///
+/// # Safety
+/// `fd` is an open socket that nothing else owns: the peer of the client closes it.
 #[expect(unsafe_code)]
 pub unsafe fn server_client_create(fd: i32) -> *mut client {
     static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(0);
@@ -273,7 +270,10 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
 
         let mut cn = client_new(NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed));
         let id = cn.id;
-        cn.peer = Some((*proc_add_peer(fd, PeerDispatch::ServerClient(ClientId(id)))).id);
+        cn.peer = Some(proc_add_peer(
+            <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd),
+            PeerDispatch::ServerClient(ClientId(id)),
+        ));
         let c: *mut client = with_state(|s| s.clients.insert(ClientId(id), cn, 0)).as_ptr();
 
         status_init(c);
@@ -583,16 +583,12 @@ pub fn server_client_lost_id(id: ClientId) {
     // SAFETY: the environment of a client is owned by it, and nothing uses it after this.
     unsafe { environ_free(client_update(id, |c| c.environ).unwrap_or(null_mut())) };
 
-    let peer = client_fields::with_client(id, client_peer_ptr).unwrap_or(null_mut());
-    if !peer.is_null() {
-        // SAFETY: the peer is the one of the client in the table of peers.
-        unsafe { proc_remove_peer(peer) };
+    let (peer, out_fd, fd) =
+        client_update(id, |c| (c.peer, c.out_fd, c.fd)).unwrap_or((None, -1, -1));
+    if let Some(peer) = peer {
+        proc_remove_peer(peer);
     }
-    let (out_fd, fd) = client_update(id, |c| {
-        c.peer = None;
-        (c.out_fd, c.fd)
-    })
-    .unwrap_or((-1, -1));
+    client_update(id, |c| c.peer = None);
 
     if out_fd != -1 {
         // SAFETY: the descriptor is open and owned by the client.

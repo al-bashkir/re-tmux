@@ -97,6 +97,19 @@ pub(crate) fn socketpair() -> Result<(OwnedFd, OwnedFd), Errno> {
     Ok((first, second))
 }
 
+/// The user and the group of the process at the other end of a Unix socket (`getpeereid`; on Linux
+/// `SO_PEERCRED`, the ids that the process had when it connected).
+pub(crate) fn getpeereid(sock: BorrowedFd<'_>) -> Result<(libc::uid_t, libc::gid_t), Errno> {
+    let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+    // SAFETY: the call writes the user and the group only when it succeeds, and `uid` and `gid`
+    // are valid for a write for the call.
+    let rc = unsafe { crate::compat::getpeereid(sock.as_raw_fd(), &raw mut uid, &raw mut gid) };
+    if rc != 0 {
+        return Err(Errno::last());
+    }
+    Ok((uid, gid))
+}
+
 /// Make a child process (`fork`): the result is 0 in the child and the pid of the child in the
 /// parent. The child has copies of all the descriptors and signal handlers of the parent.
 ///
@@ -613,6 +626,16 @@ mod tests {
         assert_eq!(&got, b"ab");
         a.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"cd");
+    }
+
+    #[test]
+    fn getpeereid_gives_the_user_and_the_group_of_the_other_end() {
+        let (a, _b) = socketpair().unwrap();
+        // SAFETY: geteuid and getegid take no argument.
+        let ids = unsafe { (libc::geteuid(), libc::getegid()) };
+        assert_eq!(getpeereid(a.as_fd()), Ok(ids));
+        let (read, _write) = std::io::pipe().unwrap();
+        assert_eq!(getpeereid(read.as_fd()), Err(Errno(libc::ENOTSOCK)));
     }
 
     #[test]
