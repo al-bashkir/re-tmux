@@ -781,6 +781,12 @@ unsafe fn tty_keys_add(tty: *mut tty, s: &[u8], key: key_code) {
     unsafe {
         let mut size: usize = 0;
 
+        // An empty string is no key (a user key can be set to one; C reads past its end).
+        if s.is_empty() {
+            log_debug!("empty key string: 0x{:x}", key);
+            return;
+        }
+
         let keystr = key_string_lookup_key(key, 1);
         let tk = tty_keys_find(tty, s.as_ptr(), s.len(), &raw mut size);
         if tk.is_null() {
