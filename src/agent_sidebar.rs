@@ -912,7 +912,7 @@ unsafe fn switch_to(c: *mut client, entry: &Entry) {
 /// Switch the client to the entry. The pane, the window and the session are by ID: the command
 /// finds them when it runs, and fails with a message if they are gone.
 unsafe fn switch_client_to(c: *mut client, entry: &Entry) {
-    // SAFETY: the caller gives a valid client; the state and the error are freed here.
+    // SAFETY: the caller gives a valid client; the state is freed here.
     unsafe {
         let command = format!(
             "switch-client -Zt '${}:@{}.%{}'",
@@ -920,11 +920,8 @@ unsafe fn switch_client_to(c: *mut client, entry: &Entry) {
         );
         // Not mode_tree_run_command: it replaces %1 in the command, and the target has a pane ID.
         let state = cmdq_new_state(null(), null(), cmdq_state_flags::empty());
-        let mut error = null_mut();
-        if cmd_parse_and_append(&command, None, c, state, &mut error)
-            == cmd_parse_status::CMD_PARSE_ERROR
-        {
-            free_(error);
+        if let Ok(cmdlist) = cmd_parse_bytes(command.as_bytes(), None) {
+            cmdq_append_list(c, cmdlist, state);
         }
         cmdq_free_state(state);
     }

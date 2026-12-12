@@ -485,6 +485,23 @@ pub unsafe fn cmdq_append(c: *mut client, item: *mut cmdq_item) -> *mut cmdq_ite
     cmdq_append_id(client, first).map_or(null_mut(), cmdq_item_ptr)
 }
 
+/// Queue the commands of a parsed list for a client with the state `state` (adapter for the
+/// callers that hold a client pointer and a state pointer). The items hold the list, so the caller
+/// keeps no reference of its own.
+///
+/// # Safety
+/// `c` is null or a live or closed client, and `state` is a valid queue state.
+pub unsafe fn cmdq_append_list(c: *mut client, cmdlist: Rc<cmd_list>, state: *mut cmdq_state) {
+    let cmdlist = Rc::into_raw(cmdlist).cast_mut();
+    // SAFETY: the list has the reference that `into_raw` gave, and the caller gives a valid
+    // client and state.
+    unsafe {
+        let item = cmdq_get_command(cmdlist, state);
+        cmdq_append(c, item);
+        cmd_list_free(cmdlist);
+    }
+}
+
 /// Append an item and the items that follow it in its chain to the queue of a client (`None` for
 /// the global queue). Each item takes a reference to the client. It gives the last item of the
 /// queue.
@@ -1191,16 +1208,6 @@ pub(crate) use cmdq_print_id;
 /// Print a message to the client of an item.
 pub fn cmdq_print_id_(item: CmdqItemId, args: std::fmt::Arguments) {
     cmdq_print_bytes_id(item, args.to_string().as_bytes());
-}
-
-/// Print a message as it is, without a check that it is valid UTF-8 (adapter for the callers
-/// that hold an item pointer).
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_print_bytes(item: *mut cmdq_item, msg: &[u8]) {
-    // SAFETY: as the caller says.
-    cmdq_print_bytes_id(unsafe { cmdq_item_id_of(item) }, msg);
 }
 
 /// Print a message as it is, without a check that it is valid UTF-8.

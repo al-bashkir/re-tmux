@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::io::Read as _;
@@ -132,19 +132,15 @@ pub fn cmd_parse_print_commands(pi: &cmd_parse_input, cmdlist: &cmd_list) {
     let s = cmdlist.print(0);
 
     // The item is gone if its command ended while a string of it is parsed later.
-    let item = cmdq_item_ptr(item);
-    if item.is_null() {
+    if cmdq_item_ptr(item).is_null() {
         return;
     }
-    // SAFETY: the item is in the queue table, so the pointer is valid.
-    unsafe {
-        let line = pi.line.get().to_string();
-        let text = match pi.file {
-            Some(file) => [file, b":", line.as_bytes(), b": ", &s].concat(),
-            None => [line.as_bytes(), b": ", &s].concat(),
-        };
-        cmdq_print_bytes(item, &text);
-    }
+    let line = pi.line.get().to_string();
+    let text = match pi.file {
+        Some(file) => [file, b":", line.as_bytes(), b": ", &s].concat(),
+        None => [line.as_bytes(), b": ", &s].concat(),
+    };
+    cmdq_print_bytes_id(item, &text);
 }
 
 /// The text that the grammar needs from the format of an %if or %elif: expand it for the client
@@ -158,14 +154,7 @@ pub fn cmd_parse_expand_format(ps: &RefCell<cmd_parse_state>, fmt: &[u8]) -> Vec
     let fs = if pi.fs.is_valid() {
         pi.fs
     } else {
-        // SAFETY: the pointer is null or the one of a client entry that is in the table.
-        unsafe {
-            cmd_find_state::from_client(
-                pi.c.map_or(null_mut(), client_ptr_any),
-                cmd_find_flags::empty(),
-            )
-        }
-        .unwrap_or_default()
+        cmd_find_state::from_client_id(pi.c, cmd_find_flags::empty()).unwrap_or_default()
     };
     let mut ft = FormatTree::new(pi.c, pi.item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
     ft.defaults(pi.c, fs.s, fs.wl, fs.wp);
@@ -443,75 +432,6 @@ pub fn cmd_parse_arguments(
     cmd_parse_build_commands(&mut cmds, pi).map(Rc::new)
 }
 
-/// Give the list or the error of a parse to a caller that holds raw pointers: the list has one
-/// reference that the caller gives back with `cmd_list_free`, and the error is a C string that the
-/// caller frees.
-fn cmd_parse_raw_result(result: Result<Rc<cmd_list>, Vec<u8>>) -> cmd_parse_result {
-    match result {
-        Ok(cmdlist) => Ok(Rc::into_raw(cmdlist).cast_mut()),
-        Err(error) => Err(xstrdup_bytes(&error).as_ptr()),
-    }
-}
-
-/// Parse a command string, with the bytes that are not valid UTF-8 as they are (adapter for the
-/// callers that hold raw pointers; see `cmd_parse_bytes`).
-pub fn cmd_parse_from_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse_result {
-    cmd_parse_raw_result(cmd_parse_bytes(s, pi))
-}
-
-/// Parse a command string and queue it (adapter for the callers that have text).
-pub unsafe fn cmd_parse_and_append(
-    s: &str,
-    pi: Option<&cmd_parse_input>,
-    c: *mut client,
-    state: *mut cmdq_state,
-    error: *mut *mut u8,
-) -> cmd_parse_status {
-    // SAFETY: as the caller says.
-    unsafe { cmd_parse_and_append_bytes(s.as_bytes(), pi, c, state, error) }
-}
-
-/// Parse a command string and queue it (adapter for the callers that hold raw pointers). The
-/// bytes that are not valid UTF-8 stay as they are.
-///
-/// # Safety
-///
-/// `c` is null or a valid client, `state` is a valid queue state, and `error` is null or a valid
-/// pointer for the text of the error (a C string that the caller frees).
-pub unsafe fn cmd_parse_and_append_bytes(
-    s: &[u8],
-    pi: Option<&cmd_parse_input>,
-    c: *mut client,
-    state: *mut cmdq_state,
-    error: *mut *mut u8,
-) -> cmd_parse_status {
-    match cmd_parse_bytes(s, pi) {
-        Err(err) => {
-            let err = xstrdup_bytes(&err).as_ptr();
-            // SAFETY: the caller gives a valid `error` pointer or null.
-            unsafe {
-                if !error.is_null() {
-                    *error = err;
-                } else {
-                    free_(err);
-                }
-            }
-            cmd_parse_status::CMD_PARSE_ERROR
-        }
-        Ok(cmdlist) => {
-            let cmdlist = Rc::into_raw(cmdlist).cast_mut();
-            // SAFETY: the list has the reference that `into_raw` gave, and the caller gives a
-            // valid client and state.
-            unsafe {
-                let item = cmdq_get_command(cmdlist, state);
-                cmdq_append(c, item);
-                cmd_list_free(cmdlist);
-            }
-            cmd_parse_status::CMD_PARSE_SUCCESS
-        }
-    }
-}
-
 mod lexer {
     use std::cell::RefCell;
 
@@ -633,39 +553,20 @@ pub fn cmd_parse_assignment(
     Ok(())
 }
 
-/// Set a variable of the global environment from `NAME=value` (adapter: the global environment is a
-/// raw pointer).
+/// Set a variable of the global environment from `NAME=value`.
 fn cmd_parse_environ_put(var: &[u8], flags: environ_flags) {
-    // SAFETY: the global environment is null or the environment of the server, and nothing else
-    // uses it during the call.
-    if let Some(env) = unsafe { global_environ().as_mut() } {
-        env.put(var, flags);
-    }
+    with_global_environ(|env| env.put(var, flags));
 }
 
-/// The value of a variable of the global environment (adapter: the global environment is a raw
-/// pointer). A variable that is removed has no value.
+/// The value of a variable of the global environment. A variable that is removed has no value.
 fn yylex_environ_value(name: &[u8]) -> Option<Vec<u8>> {
-    // SAFETY: the global environment is null or the environment of the server, and nothing changes
-    // it while this reads it.
-    let env = unsafe { global_environ().as_ref() }?;
-    env.find(name)?.value().map(<[u8]>::to_vec)
+    with_global_environ(|env| env.find(name)?.value().map(<[u8]>::to_vec)).flatten()
 }
 
 /// The home directory from the password database: of the user `name`, or of the user of the
-/// process if `name` is empty (adapter for `getpwnam` and `getpwuid`).
+/// process if `name` is empty.
 fn yylex_passwd_home(name: &[u8]) -> Option<Vec<u8>> {
-    // SAFETY: the name is a C string. The record that `getpw*` gives is valid until the next call
-    // of one of them, and the directory is copied before that.
-    unsafe {
-        let pw = if name.is_empty() {
-            libc::getpwuid(libc::getuid())
-        } else {
-            libc::getpwnam(CString::new(name).ok()?.as_ptr())
-        };
-        let dir = NonNull::new(pw)?.as_ref().pw_dir;
-        Some(cstr_bytes(dir.cast())?.to_vec())
-    }
+    crate::libc::user_home(name)
 }
 
 /// A byte of the input, or `None` at the end of it.

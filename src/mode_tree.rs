@@ -2842,25 +2842,21 @@ pub fn mode_tree_run_command_bytes(
     let c = client.map_or(null_mut(), client_ptr_any);
     let fs = fs.map_or(null(), std::ptr::from_ref);
 
-    // SAFETY: `c` is null or a client of the table, and `fs` is null or valid for the call. The
-    // parser gives the error as a C string that is freed here.
+    // SAFETY: `c` is null or a client of the table, and `fs` is null or valid for the call.
     unsafe {
-        let mut error: *mut u8 = null_mut();
         let state = cmdq_new_state(fs, null(), cmdq_state_flags::empty());
-        let status = cmd_parse_and_append_bytes(command, None, c, state, &raw mut error);
-        if status == cmd_parse_status::CMD_PARSE_ERROR {
-            if !c.is_null() {
-                *error = (*error).to_ascii_uppercase();
-                status_message_set_bytes(
-                    c,
-                    -1,
-                    1,
-                    false,
-                    false,
-                    CStr::from_ptr(error.cast()).to_bytes(),
-                );
+        match cmd_parse_bytes(command, None) {
+            Err(mut error) => {
+                // The text of the error is a C string: it ends at its first NUL byte.
+                error.truncate(until_nul(&error).len());
+                if !c.is_null() {
+                    if let Some(first) = error.first_mut() {
+                        *first = first.to_ascii_uppercase();
+                    }
+                    status_message_set_bytes(c, -1, 1, false, false, &error);
+                }
             }
-            free_(error);
+            Ok(cmdlist) => cmdq_append_list(c, cmdlist, state),
         }
         cmdq_free_state(state);
     }

@@ -645,13 +645,6 @@ pub fn cmd_list_copy(cmdlist: &cmd_list, argv: &[&[u8]]) -> cmd_list {
     new_cmdlist
 }
 
-/// Whether every command of the list has one of the flags (adapter for the callers that hold
-/// `*mut cmd_list`).
-pub unsafe fn cmd_list_all_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool {
-    // SAFETY: the caller gives a live shared list.
-    unsafe { (*cmdlist).all_have(flag) }
-}
-
 /// The place of a mouse event in a pane that has the offsets `xoff` and `yoff` and the size `sx`
 /// and `sy`: the column and the line in the pane, or none if the event is not in the pane. The
 /// last event is the one before it (`last`). The window area starts after the sidebar; a drag that

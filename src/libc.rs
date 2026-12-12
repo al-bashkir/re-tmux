@@ -539,6 +539,23 @@ pub fn user_name(uid: uid_t) -> Option<Vec<u8>> {
     }
 }
 
+/// The home directory of the user of a name, or of the user of the process if the name is empty.
+/// None if the user is not known, has no home directory, or the name has a NUL byte.
+pub fn user_home(name: &[u8]) -> Option<Vec<u8>> {
+    // SAFETY: the name is a C string that lives through the call. The record that `getpw*` gives
+    // is null or valid until the next call of one of them, and the directory is copied before
+    // that.
+    unsafe {
+        let pw = if name.is_empty() {
+            ::libc::getpwuid(::libc::getuid())
+        } else {
+            ::libc::getpwnam(std::ffi::CString::new(name).ok()?.as_ptr())
+        };
+        let dir = std::ptr::NonNull::new(pw)?.as_ref().pw_dir;
+        (!dir.is_null()).then(|| std::ffi::CStr::from_ptr(dir).to_bytes().to_vec())
+    }
+}
+
 /// The ID and the login name of the user of a name, or none if the user is not known.
 pub fn user_by_name(name: &std::ffi::CStr) -> Option<(uid_t, Vec<u8>)> {
     // SAFETY: getpwnam takes a C string and gives null or a record that stays valid until the next

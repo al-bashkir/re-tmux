@@ -644,21 +644,24 @@ unsafe fn control_run_line(c: *mut client, text: &[u8]) {
     // SAFETY: the caller gives a valid client.
     unsafe {
         let state = cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::CMDQ_STATE_CONTROL);
-        match cmd_parse_from_bytes(text, None) {
+        match cmd_parse_bytes(text, None) {
             Err(err) => {
+                // The callback frees the text of the error.
+                let err = xstrdup_bytes(&err).as_ptr();
                 cmdq_append(c, cmdq_get_callback!(control_error, err).as_ptr());
             }
             Ok(cmdlist) => {
                 // A read-only client runs only read-only commands, as on the command line.
-                let item = if (*c).flags.intersects(client_flag::READONLY)
-                    && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
+                if (*c).flags.intersects(client_flag::READONLY)
+                    && !cmdlist.all_have(cmd_flag::CMD_READONLY)
                 {
-                    cmdq_get_callback!(control_read_only, null_mut()).as_ptr()
+                    cmdq_append(
+                        c,
+                        cmdq_get_callback!(control_read_only, null_mut()).as_ptr(),
+                    );
                 } else {
-                    cmdq_get_command(cmdlist, state)
-                };
-                cmdq_append(c, item);
-                cmd_list_free(cmdlist);
+                    cmdq_append_list(c, cmdlist, state);
+                }
             }
         }
         cmdq_free_state(state);
