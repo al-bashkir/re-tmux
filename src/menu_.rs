@@ -84,7 +84,7 @@ pub fn menu_add_items(
         let item = MenuItem {
             name: loop_.name.as_bytes(),
             key: loop_.key,
-            command: loop_.command_bytes(),
+            command: None,
         };
         menu_add_item(menu, Some(item), qitem, c, fs);
     }

@@ -990,10 +990,10 @@ fn mode_tree_prefix(ft: &FormatTree) -> String {
 }
 
 static MODE_TREE_MENU_ITEMS: [menu_item; 4] = [
-    menu_item::new("Scroll Left", '<' as u64, null_mut()),
-    menu_item::new("Scroll Right", '>' as u64, null_mut()),
-    menu_item::new("", KEYC_NONE, null_mut()),
-    menu_item::new("Cancel", 'q' as u64, null_mut()),
+    menu_item::new("Scroll Left", '<' as u64),
+    menu_item::new("Scroll Right", '>' as u64),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Cancel", 'q' as u64),
 ];
 
 /// The key of the item on a line: the one that the mode gives, or the number of the line (the

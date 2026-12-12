@@ -48,18 +48,18 @@ const WINDOW_TREE_DEFAULT_KEY_FORMAT: &str = concat!(
 );
 
 static WINDOW_TREE_MENU_ITEMS: [menu_item; 12] = [
-    menu_item::new("Select", b'\r' as key_code, null()),
-    menu_item::new("Expand", keyc::KEYC_RIGHT as key_code, null()),
-    menu_item::new("Mark", 'm' as key_code, null()),
-    menu_item::new("", KEYC_NONE, null()),
-    menu_item::new("Tag", b't' as key_code, null()),
-    menu_item::new("Tag All", b'\x14' as key_code, null()),
-    menu_item::new("Tag None", b'T' as key_code, null()),
-    menu_item::new("", KEYC_NONE, null()),
-    menu_item::new("Kill", b'x' as key_code, null()),
-    menu_item::new("Kill Tagged", b'X' as key_code, null()),
-    menu_item::new("", KEYC_NONE, null()),
-    menu_item::new("Cancel", b'q' as key_code, null()),
+    menu_item::new("Select", b'\r' as key_code),
+    menu_item::new("Expand", keyc::KEYC_RIGHT as key_code),
+    menu_item::new("Mark", 'm' as key_code),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Tag", b't' as key_code),
+    menu_item::new("Tag All", b'\x14' as key_code),
+    menu_item::new("Tag None", b'T' as key_code),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Kill", b'x' as key_code),
+    menu_item::new("Kill Tagged", b'X' as key_code),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Cancel", b'q' as key_code),
 ];
 
 pub static WINDOW_TREE_MODE: window_mode = window_mode {

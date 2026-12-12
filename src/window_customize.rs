@@ -34,17 +34,17 @@ static WINDOW_CUSTOMIZE_DEFAULT_FORMAT: &str = concat!(
 );
 
 static WINDOW_CUSTOMIZE_MENU_ITEMS: [menu_item; 11] = [
-    menu_item::new("Select", '\r' as key_code, null_mut()),
-    menu_item::new("Edit", 'e' as key_code, null_mut()),
-    menu_item::new("Expand", keyc::KEYC_RIGHT as key_code, null_mut()),
-    menu_item::new("", KEYC_NONE, null_mut()),
-    menu_item::new("Tag", 't' as key_code, null_mut()),
-    menu_item::new("Tag All", '\x14' as key_code, null_mut()),
-    menu_item::new("Tag None", 'T' as key_code, null_mut()),
-    menu_item::new("", KEYC_NONE, null_mut()),
-    menu_item::new("Changed Only", 'C' as key_code, null_mut()),
-    menu_item::new("", KEYC_NONE, null_mut()),
-    menu_item::new("Cancel", 'q' as key_code, null_mut()),
+    menu_item::new("Select", '\r' as key_code),
+    menu_item::new("Edit", 'e' as key_code),
+    menu_item::new("Expand", keyc::KEYC_RIGHT as key_code),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Tag", 't' as key_code),
+    menu_item::new("Tag All", '\x14' as key_code),
+    menu_item::new("Tag None", 'T' as key_code),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Changed Only", 'C' as key_code),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Cancel", 'q' as key_code),
 ];
 
 pub static WINDOW_CUSTOMIZE_MODE: window_mode = window_mode {

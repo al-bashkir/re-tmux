@@ -149,14 +149,14 @@ static WINDOW_CLIENT_INFO_LINES: &[&str] = &[
 ];
 
 static WINDOW_CLIENT_MENU_ITEMS: [menu_item; 8] = [
-    menu_item::new("Detach", b'd' as _, null()),
-    menu_item::new("Detach Tagged", b'D' as _, null()),
-    menu_item::new("", KEYC_NONE, null()),
-    menu_item::new("Tag", b't' as _, null()),
-    menu_item::new("Tag All", b'\x14' as _, null()),
-    menu_item::new("Tag None", b'T' as _, null()),
-    menu_item::new("", KEYC_NONE, null()),
-    menu_item::new("Cancel", b'q' as _, null()),
+    menu_item::new("Detach", b'd' as _),
+    menu_item::new("Detach Tagged", b'D' as _),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Tag", b't' as _),
+    menu_item::new("Tag All", b'\x14' as _),
+    menu_item::new("Tag None", b'T' as _),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Cancel", b'q' as _),
 ];
 
 pub static WINDOW_CLIENT_MODE: window_mode = window_mode {

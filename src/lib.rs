@@ -1329,27 +1329,18 @@ unsafe fn screen_hlimit(s: *const screen) -> u32 {
 }
 
 /// An item that code gives to a menu (adapter for the modes that have a static list of items with
-/// a name, a key and no command): the menu expands it into a `MenuEntry`.
-#[repr(C)]
+/// a name and a key, and no command): the menu expands it into a `MenuEntry`.
 #[derive(Default)]
 struct menu_item {
     name: Cow<'static, str>,
     key: key_code,
-    command: SyncCharPtr,
 }
 impl menu_item {
-    const fn new(name: &'static str, key: key_code, command: *const u8) -> Self {
+    const fn new(name: &'static str, key: key_code) -> Self {
         Self {
             name: Cow::Borrowed(name),
             key,
-            command: SyncCharPtr(command),
         }
-    }
-
-    /// The command of the item: none for a line or an item with no command.
-    fn command_bytes(&self) -> Option<&[u8]> {
-        // SAFETY: the command of a static item is null or a C string that lives for ever.
-        unsafe { cstr_bytes(self.command.as_ptr()) }
     }
 }
 
@@ -3264,16 +3255,15 @@ bitflags::bitflags! {
     }
 }
 
-unsafe impl Sync for SyncCharPtr {}
-#[repr(transparent)]
-#[derive(Copy, Clone, Default)]
-struct SyncCharPtr(*const u8);
+/// A static C string that a table of a `static` can hold, and that old code reads as a pointer.
+#[derive(Copy, Clone)]
+struct SyncCharPtr(&'static CStr);
 impl SyncCharPtr {
     const fn new(value: &'static CStr) -> Self {
-        Self(value.as_ptr().cast())
+        Self(value)
     }
     const fn as_ptr(&self) -> *const u8 {
-        self.0
+        self.0.as_ptr().cast()
     }
 }
 
@@ -3373,28 +3363,29 @@ macro_rules! function_name {
 }
 pub(crate) use function_name;
 
+/// The items of `a1`, then the items of `a2` (for a table of a `static`: the lengths are checked
+/// when the table is built). The two arrays have at least one item between them: the new array is
+/// filled with the first item before the copy.
 const fn concat_array<const N: usize, const M: usize, const O: usize, T: Copy>(
     a1: [T; N],
     a2: [T; M],
 ) -> [T; O] {
-    let mut out: [MaybeUninit<T>; O] = [MaybeUninit::uninit(); O];
+    assert!(N + M == O);
+    assert!(N + M > 0);
+
+    let mut out = [if N > 0 { a1[0] } else { a2[0] }; O];
 
     let mut i: usize = 0;
-    while i < a1.len() {
-        out[i].write(a1[i]);
+    while i < N {
+        out[i] = a1[i];
         i += 1;
     }
-    while i < a1.len() + a2.len() {
-        out[i].write(a2[i - a1.len()]);
+    while i < N + M {
+        out[i] = a2[i - N];
         i += 1;
     }
 
-    assert!(a1.len() + a2.len() == out.len());
-    assert!(i == out.len());
-
-    unsafe { std::mem::transmute_copy(&out) }
-    // TODO once stabilized switch to:
-    // unsafe { MaybeUninit::array_assume_init(out) }
+    out
 }
 
 pub(crate) fn i32_to_ordering(value: i32) -> std::cmp::Ordering {
@@ -3481,6 +3472,31 @@ trait Reverseable {
 impl Reverseable for cmp::Ordering {
     fn maybe_reverse(self, reversed: bool) -> Self {
         if reversed { self.reverse() } else { self }
+    }
+}
+
+#[cfg(test)]
+mod static_table_tests {
+    use super::*;
+
+    /// A table built when the program is compiled, as the tables of the input parser are.
+    static JOINED: [u8; 5] = concat_array([1, 2], [3, 4, 5]);
+    static JOINED_WITH_EMPTY: [u8; 3] = concat_array([], [7, 8, 9]);
+    static NAMES: [SyncCharPtr; 2] = [SyncCharPtr::new(c"first"), SyncCharPtr::new(c"second")];
+
+    #[test]
+    fn concat_array_keeps_the_items_in_order() {
+        assert_eq!(JOINED, [1, 2, 3, 4, 5]);
+        assert_eq!(JOINED_WITH_EMPTY, [7, 8, 9]);
+        let tail: [u8; 2] = concat_array([6, 5], []);
+        assert_eq!(tail, [6, 5]);
+    }
+
+    #[test]
+    fn a_static_c_string_gives_its_pointer() {
+        // SAFETY: the pointers are the ones of C strings that live for ever.
+        let names = NAMES.map(|name| unsafe { CStr::from_ptr(name.as_ptr().cast()) });
+        assert_eq!(names, [c"first", c"second"]);
     }
 }
 
