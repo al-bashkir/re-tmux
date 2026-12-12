@@ -316,8 +316,10 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         if !is_set {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
+        // A default that is a command is parsed before the write (it reads the aliases).
+        let command = options_default_command(&name);
         let removed = options_write(owner, |set| {
-            options_remove_or_default_name(set, &name, array_key)
+            options_remove_or_default_parsed(set, &name, array_key, command)
         });
         if let Some(Err(cause)) = removed {
             cmdq_error_bytes_id(item, &cause);

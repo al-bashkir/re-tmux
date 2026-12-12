@@ -232,7 +232,7 @@ use crate::{
     mode_tree::*,
     monitor::*,
     names::*,
-    options_::{options, options_box_ptr},
+    options_::options,
     options_table::*,
     osdep::*,
     paste::*,
@@ -1658,13 +1658,6 @@ impl window_pane {
         self.searchstr = CString::new(&s[..end]).ok();
     }
 
-    /// The options of the pane, or null after `window_pane_free` took them (adapter for the old
-    /// code that reads options through a raw pointer). The pointer is valid as long as the
-    /// options are in the field.
-    fn options_ptr(&self) -> *mut options {
-        options_box_ptr(&self.options)
-    }
-
     /// The options of the pane. A pane has them from its creation until `window_pane_free`, so
     /// this stops the process if they are gone.
     fn options_ref(&self) -> &options {
@@ -1790,13 +1783,6 @@ impl window {
     fn set_name_bytes(&mut self, name: &[u8]) {
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         self.name = CString::new(&name[..end]).unwrap_or_default();
-    }
-
-    /// The options of the window, or null after `window_destroy` took them (adapter for the old
-    /// code that reads options through a raw pointer). The pointer is valid as long as the
-    /// options are in the field.
-    fn options_ptr(&self) -> *mut options {
-        options_box_ptr(&self.options)
     }
 
     /// The options of the window. A window has them from its creation until `window_destroy`, so
@@ -1999,13 +1985,6 @@ struct session {
 }
 
 impl session {
-    /// The options of the session, or null after `session_free` took them (adapter for the old
-    /// code that reads options through a raw pointer). The pointer is valid as long as the
-    /// options are in the field.
-    fn options_ptr(&self) -> *mut options {
-        options_box_ptr(&self.options)
-    }
-
     /// The options of the session. A session has them from its creation until `session_free`, so
     /// this stops the process if they are gone.
     fn options_ref(&self) -> &options {

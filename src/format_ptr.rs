@@ -265,35 +265,16 @@ impl OptionsSource {
         options_read(&[self.owner()], |sets| f(sets[0]))
     }
 
-    /// The options, or none if the object is not in its table.
-    fn options(self) -> Option<NonNull<options>> {
-        let oo = match self {
-            Self::Global => global_options(),
-            Self::GlobalWindow => global_w_options(),
-            Self::GlobalSession => global_s_options(),
-            Self::Pane(wp) => with_state(|st| st.panes.with_any(wp, window_pane::options_ptr))?,
-            Self::Window(w) => with_state(|st| st.windows.with_any(w, window::options_ptr))?,
-            Self::Session(s) => with_state(|st| st.sessions.with_any(s, session::options_ptr))?,
-        };
-        NonNull::new(oo)
-    }
-
     /// The number of an option of these options (`options_get_number`), or none if the object is
     /// not in its table.
     pub(crate) fn number(self, name: &str) -> Option<i64> {
-        let oo = self.options()?;
-        // SAFETY: the options are those of an object that is in its table, or the global options,
-        // and nothing changes them during the read.
-        Some(options_get_number___(unsafe { oo.as_ref() }, name))
+        self.read(|oo| options_get_number___(oo, name))
     }
 
     /// The bytes of a string option of these options (`options_get_string`), or none if the
     /// object is not in its table.
     pub(crate) fn string(self, name: &str) -> Option<Vec<u8>> {
-        let oo = self.options()?;
-        // SAFETY: the options are those of an object that is in its table, or the global options,
-        // and nothing changes them during the read.
-        Some(unsafe { oo.as_ref() }.string(name))
+        self.read(|oo| oo.string(name))
     }
 
     /// Set `gc` to the default cell with the style option `name` of these options on it

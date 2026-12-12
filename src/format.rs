@@ -5452,6 +5452,9 @@ fn format_replace_key(es: &mut format_expand_state, key: &[u8]) -> Option<Vec<u8
 /// Expand the keys in a template with a tree, passing through `strftime` first if `time` is true.
 /// The template ends at its first NUL byte.
 pub(crate) fn format_expand_tree(ft: &format_tree, fmt: &[u8], time: bool) -> Vec<u8> {
+    // A format reads options: a debug build stops a caller that holds the options in a read or a
+    // write.
+    crate::options_::assert_no_options_scope("format_expand_tree");
     let flags = if time {
         format_expand_flags::FORMAT_EXPAND_TIME
     } else {

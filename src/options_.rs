@@ -531,14 +531,6 @@ unsafe fn options_free(oo: *mut options) {
     unsafe { drop(Box::from_raw(oo)) };
 }
 
-/// The pointer of the set of options that an object owns, or null if it has none (adapter for the
-/// old code that reads options through a raw pointer). It is valid as long as the set is in the
-/// field. The code that holds it uses it at once, with no other reference to the set alive.
-pub fn options_box_ptr(set: &Option<Box<options>>) -> *mut options {
-    set.as_deref()
-        .map_or(null_mut(), |oo| std::ptr::from_ref(oo).cast_mut())
-}
-
 /// Set the parent of a set of options.
 pub fn options_set_parent(oo: &mut options, parent: Option<OptionsOwner>) {
     oo.parent = parent;
@@ -713,6 +705,28 @@ pub unsafe fn options_default(
     oo: *mut options,
     oe: *const options_table_entry,
 ) -> *mut options_entry {
+    // SAFETY: the caller gives a valid set and a valid table entry.
+    unsafe { options_default_parsed(oo, oe, None) }
+}
+
+/// The list that the default value of a command option makes (none for another option). The parse
+/// reads the aliases from the options of the server, so a caller that is inside a write gets the
+/// list before the write and gives it to `options_default_parsed`.
+pub fn options_default_command(name: &[u8]) -> Option<Result<Rc<cmd_list>, Vec<u8>>> {
+    let oe = options_search(std::str::from_utf8(name).ok()?)?;
+    (oe.type_ == options_table_type::OPTIONS_TABLE_COMMAND
+        && oe.flags & OPTIONS_TABLE_IS_ARRAY == 0)
+        .then(|| cmd_parse_bytes(oe.default_str.unwrap_or_default().as_bytes(), None))
+}
+
+/// Make the entry with its default value, as `options_default`. `command` is the list that the
+/// default of a command option makes, if it was parsed before (else it is parsed here).
+#[expect(unsafe_code)]
+unsafe fn options_default_parsed(
+    oo: *mut options,
+    oe: *const options_table_entry,
+    command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
+) -> *mut options_entry {
     // SAFETY: the caller gives a valid set and a valid table entry. `options_empty` gives a valid
     // entry of the set.
     unsafe {
@@ -738,7 +752,8 @@ pub unsafe fn options_default(
             }
             options_table_type::OPTIONS_TABLE_COMMAND => {
                 let default = (*oe).default_str.unwrap_or_default();
-                if let Ok(cmdlist) = cmd_parse_bytes(default.as_bytes(), None) {
+                let parsed = command.unwrap_or_else(|| cmd_parse_bytes(default.as_bytes(), None));
+                if let Ok(cmdlist) = parsed {
                     (*o).value = OptionsValue::Command(cmdlist);
                 }
             }
@@ -1502,28 +1517,63 @@ impl OptionsOwner {
     }
 }
 
-/// The set of options of an owner, or none if its object is gone or has no set (adapter for the
-/// code that needs a pointer). It dereferences nothing.
-pub fn options_owner_ptr(owner: OptionsOwner) -> Option<*mut options> {
-    let oo = match owner {
-        OptionsOwner::Server => options_global_server(),
-        OptionsOwner::GlobalSession => options_global_session(),
-        OptionsOwner::GlobalWindow => options_global_window(),
-        OptionsOwner::Session(s) => with_state(|st| st.sessions.with_any(s, session::options_ptr))?,
-        OptionsOwner::Window(w) => with_state(|st| st.windows.with_any(w, window::options_ptr))?,
-        OptionsOwner::Pane(wp) => with_state(|st| st.panes.with_any(wp, window_pane::options_ptr))?,
-    };
-    (!oo.is_null()).then_some(oo)
+#[cfg(debug_assertions)]
+thread_local! {
+    /// How many options reads and writes are active (a debug build only). A format that is
+    /// expanded inside one could read the set that the write holds.
+    static OPTIONS_SCOPES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Counts an active read or write of options in a debug build, and ends the count on drop (also
+/// when the code in the scope panics). It does nothing in a release build.
+struct OptionsScope;
+
+impl OptionsScope {
+    fn new() -> Self {
+        #[cfg(debug_assertions)]
+        OPTIONS_SCOPES.set(OPTIONS_SCOPES.get() + 1);
+        Self
+    }
+}
+
+impl Drop for OptionsScope {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        OPTIONS_SCOPES.set(OPTIONS_SCOPES.get() - 1);
+    }
+}
+
+/// Stop a debug build that is inside a read or a write of options. The code that expands a format
+/// calls it first: a format reads options, so inside a write of the same table it would panic, and
+/// inside a read it would hold the table longer than the read needs. `what` names the caller.
+pub fn assert_no_options_scope(what: &str) {
+    #[cfg(debug_assertions)]
+    assert!(
+        OPTIONS_SCOPES.get() == 0,
+        "{what}: inside a read or a write of options"
+    );
+    #[cfg(not(debug_assertions))]
+    let _ = what;
 }
 
 /// Run a function on the set of options of an owner, in a scope of the table that holds the set
-/// (the global sets have one). The function gets no call if the object of the owner is gone or has
-/// no set. It reads the set and calls no code that changes a set or ends an object.
+/// (each global set has a table of its own). The function gets no call if the object of the owner
+/// is gone or has no set. It reads the set and calls no code that changes a set or ends an object.
 fn options_with_set<R>(owner: OptionsOwner, f: impl FnOnce(&options) -> R) -> Option<R> {
+    let _scope = OptionsScope::new();
     with_state(|st| match owner {
-        OptionsOwner::Server => st.global_sets.with(GlobalSet::Server, f),
-        OptionsOwner::GlobalSession => st.global_sets.with(GlobalSet::Session, f),
-        OptionsOwner::GlobalWindow => st.global_sets.with(GlobalSet::Window, f),
+        OptionsOwner::Server => st
+            .global_sets
+            .table(GlobalSet::Server)
+            .with(GlobalSet::Server, f),
+        OptionsOwner::GlobalSession => st
+            .global_sets
+            .table(GlobalSet::Session)
+            .with(GlobalSet::Session, f),
+        OptionsOwner::GlobalWindow => st
+            .global_sets
+            .table(GlobalSet::Window)
+            .with(GlobalSet::Window, f),
         OptionsOwner::Session(s) => st
             .sessions
             .with_any(s, |s| s.options.as_deref().map(f))
@@ -1540,26 +1590,40 @@ fn options_with_set<R>(owner: OptionsOwner, f: impl FnOnce(&options) -> R) -> Op
 }
 
 /// Run a function on the sets of options of some owners, in the order of the list. The function
-/// gets no call if one of the owners is gone. No scope of the table is open while it runs, and the
-/// function changes no object of the table: it reads the sets, and calls no code that sets an
-/// option or ends an object.
-#[expect(unsafe_code)]
+/// gets no call if one of the owners is gone. It runs inside a shared scope of the table of each
+/// owner (the global sets have a table each), so the sets stay as they are while it runs. The
+/// function reads the sets: it does not set or remove an option, expand a format, print or fire an
+/// event, and it ends no object.
+///
+/// # Panics
+/// If the function calls code that takes an exclusive scope of one of these tables (`options_write`
+/// of an owner of the same table, or the code that changes the object), or that ends an object. A
+/// debug build also panics if the function expands a format.
 pub fn options_read<R>(owners: &[OptionsOwner], f: impl FnOnce(&[&options]) -> R) -> Option<R> {
-    // One owner is the usual case: no list is made for it.
-    if let &[owner] = owners {
-        let oo = options_owner_ptr(owner)?;
-        // SAFETY: as below.
-        return Some(f(&[unsafe { &*oo }]));
+    match owners {
+        [] => Some(f(&[])),
+        // One owner is the usual case: no list is made for it.
+        [owner] => options_with_set(*owner, |set| f(&[set])),
+        _ => options_read_nested(owners, &[], f),
     }
-    let mut sets: Vec<&options> = Vec::with_capacity(owners.len());
-    for &owner in owners {
-        let oo = options_owner_ptr(owner)?;
-        // SAFETY: the set is owned by an object of the table (or it is a global set), so it is
-        // valid, and it stays valid while `f` runs because `f` ends no object (see above). Nothing
-        // changes the set while `f` runs: the changes go through `options_write`.
-        sets.push(unsafe { &*oo });
-    }
-    Some(f(&sets))
+}
+
+/// Take the scope of the first owner, then of the others in turn, and run the function on all the
+/// sets (`sets` has the ones that are taken already).
+fn options_read_nested<R>(
+    owners: &[OptionsOwner],
+    sets: &[&options],
+    f: impl FnOnce(&[&options]) -> R,
+) -> Option<R> {
+    let Some((&owner, rest)) = owners.split_first() else {
+        return Some(f(sets));
+    };
+    options_with_set(owner, |set| {
+        let mut all = sets.to_vec();
+        all.push(set);
+        options_read_nested(rest, &all, f)
+    })
+    .flatten()
 }
 
 /// The owner of the set that has the entry which `find_with` finds for a name: this owner, or
@@ -1579,16 +1643,46 @@ pub fn options_holder(mut owner: OptionsOwner, name: impl ByteName) -> Option<Op
 }
 
 /// Run a function on the set of options of an owner, to change it. The function gets no call if
-/// the owner is gone. No scope of the table is open while it runs, and the function ends no object
-/// and calls no code that does: it calls the methods of `options` that set and remove options. No
-/// reference of the set is open while it runs (the references of `options_read` end before). The
-/// options that `f` removed are ended after `f`, when the reference of the set has ended.
-#[expect(unsafe_code)]
+/// the owner is gone. It runs inside an exclusive scope of the table of the owner (each global set
+/// has a table of its own), so nothing else holds a reference to the set while it runs. The
+/// function calls the methods of `options` that set and remove options, and no code that expands a
+/// format, prints, fires an event, reads an object of the same table, or ends an object. The
+/// options that it removed are ended after it, when the scope has ended.
+///
+/// # Panics
+/// If a scope of the table of the owner is open when the function is called (a read of the same
+/// table, or another write), or if the function takes one. A debug build also panics if the
+/// function expands a format.
 pub fn options_write<R>(owner: OptionsOwner, f: impl FnOnce(&mut options) -> R) -> Option<R> {
-    let oo = options_owner_ptr(owner)?;
-    // SAFETY: the set is owned by an object of the table (or it is a global set), so it is valid,
-    // and nothing else holds a reference of it while `f` runs (see above).
-    let result = f(unsafe { &mut *oo });
+    let result = {
+        let _scope = OptionsScope::new();
+        with_state(|st| match owner {
+            OptionsOwner::Server => st
+                .global_sets
+                .table(GlobalSet::Server)
+                .with_mut(GlobalSet::Server, f),
+            OptionsOwner::GlobalSession => st
+                .global_sets
+                .table(GlobalSet::Session)
+                .with_mut(GlobalSet::Session, f),
+            OptionsOwner::GlobalWindow => st
+                .global_sets
+                .table(GlobalSet::Window)
+                .with_mut(GlobalSet::Window, f),
+            OptionsOwner::Session(s) => st
+                .sessions
+                .with_mut_any(s, |s| s.options.as_deref_mut().map(f))
+                .flatten(),
+            OptionsOwner::Window(w) => st
+                .windows
+                .with_mut_any(w, |w| w.options.as_deref_mut().map(f))
+                .flatten(),
+            OptionsOwner::Pane(wp) => st
+                .panes
+                .with_mut_any(wp, |wp| wp.options.as_deref_mut().map(f))
+                .flatten(),
+        })?
+    };
     options_release_removed();
     Some(result)
 }
@@ -1727,21 +1821,6 @@ fn options_scope_missing(what: &str, target: Option<&[u8]>) -> Vec<u8> {
         Some(target) => [format!("no such {what}: ").as_bytes(), until_nul(target)].concat(),
         None => format!("no current {what}").into_bytes(),
     }
-}
-
-/// The options of the global server options.
-fn options_global_server() -> *mut options {
-    global_options()
-}
-
-/// The options of the global session options.
-fn options_global_session() -> *mut options {
-    global_s_options()
-}
-
-/// The options of the global window options.
-fn options_global_window() -> *mut options {
-    global_w_options()
 }
 
 /// The owner of the options of the session of a find state, or none if it has none.
@@ -2388,11 +2467,22 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
 /// Unset an option of these options only (nothing if it is not here). With a key, remove that
 /// item of an array option. Else the global options get the default value, and other options lose
 /// the entry. The cause is the text of the error of the array.
-#[expect(unsafe_code)]
 pub fn options_remove_or_default_name(
     set: &mut options,
     name: impl ByteName,
     key: Option<&[u8]>,
+) -> Result<(), Vec<u8>> {
+    options_remove_or_default_parsed(set, name, key, None)
+}
+
+/// As `options_remove_or_default_name`. A caller that is inside a write gives the list that the
+/// default of a command option makes (see `options_default_command`).
+#[expect(unsafe_code)]
+pub fn options_remove_or_default_parsed(
+    set: &mut options,
+    name: impl ByteName,
+    key: Option<&[u8]>,
+    command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
 ) -> Result<(), Vec<u8>> {
     let name = name.byte_name();
     let oo: *mut options = set;
@@ -2406,7 +2496,7 @@ pub fn options_remove_or_default_name(
 
         let Some(key) = key else {
             if !(*o).tableentry.is_null() && options_is_global(oo) {
-                options_default(oo, (*o).tableentry);
+                options_default_parsed(oo, (*o).tableentry, command);
             } else {
                 options_remove(o);
             }
@@ -2428,12 +2518,14 @@ pub fn options_unset_found(
     let Some(holder) = options_holder(owner, name) else {
         return Ok(());
     };
+    // A default that is a command is parsed before the write (it reads the aliases).
+    let command = options_default_command(name);
     options_write(holder, |set| {
         // The entry can be found by its other name: it is unset by its own name.
         let Some(entry_name) = set.find_only(name).map(|o| o.name().to_vec()) else {
             return Ok(());
         };
-        options_remove_or_default_name(set, entry_name, key)
+        options_remove_or_default_parsed(set, entry_name, key, command)
     })
     .unwrap_or(Ok(()))
 }
@@ -2444,9 +2536,11 @@ pub fn options_unset_chain(owner: OptionsOwner, name: impl ByteName) {
     let name = name.byte_name();
     let mut next = Some(owner);
     while let Some(owner) = next {
+        // A default that is a command is parsed before the write (it reads the aliases).
+        let command = options_default_command(name);
         // The cause of an error does not matter here, as in C: only an array key gives one.
         next = options_write(owner, |set| {
-            _ = options_remove_or_default_name(set, name, None);
+            _ = options_remove_or_default_parsed(set, name, None, command);
             set.parent
         })
         .flatten();
@@ -2479,7 +2573,7 @@ mod tests {
     #[test]
     fn owned_options_give_the_set_and_none_is_null() {
         assert_eq!(size_of::<Option<Box<options>>>(), size_of::<*mut options>());
-        assert!(options_box_ptr(&None).is_null());
+        assert!(None::<Box<options>>.as_deref().is_none());
         // The parent is the global session set, which the server state owns.
         set_global_s_options(options::new_root());
         let child = Some(options::new(Some(OptionsOwner::GlobalSession)));
@@ -2492,7 +2586,7 @@ mod tests {
             options_with_set(parent, |set| std::ptr::from_ref(set).cast_mut()),
             Some(global_s_options())
         );
-        assert!(!options_box_ptr(&child).is_null());
+        assert!(child.as_deref().is_some());
         // SAFETY: the global set is valid.
         assert!(unsafe { &mut *global_s_options() }.tree.is_empty());
         drop(child);
@@ -2519,12 +2613,16 @@ mod tests {
     fn a_command_option_of_the_server_is_set_with_the_aliases_of_the_server() {
         // The parse of the command reads the aliases from the set that the write changes.
         set_global_options(options::new_root());
+        // SAFETY: the global set is valid, and no scope is open: nothing else uses it. The default
+        // of a command option is parsed, which reads the aliases from the same set.
+        unsafe {
+            options_default(global_options(), options_search("command-alias").unwrap());
+            options_default(
+                global_options(),
+                options_search("default-client-command").unwrap(),
+            );
+        }
         options_write(OptionsOwner::Server, |set| {
-            // SAFETY: the pointer comes from the reference of the set, which nothing else uses.
-            unsafe {
-                options_default(set, options_search("command-alias").unwrap());
-                options_default(set, options_search("default-client-command").unwrap());
-            }
             set.set_array("command-alias", Some(b"0"), b"mynew=new-session -d", false)
                 .unwrap();
         })
@@ -2546,6 +2644,86 @@ mod tests {
         .flatten();
         assert!(command.is_some());
         free_global_options();
+    }
+
+    #[test]
+    fn a_command_option_of_the_server_is_unset_with_the_aliases_of_the_server() {
+        // The default of a command option is parsed, which reads the aliases from the set that the
+        // unset changes: the parse is done before the write.
+        set_global_options(options::new_root());
+        // SAFETY: the global set is valid, and no scope is open: nothing else uses it.
+        unsafe {
+            options_default(global_options(), options_search("command-alias").unwrap());
+            options_default(
+                global_options(),
+                options_search("default-client-command").unwrap(),
+            );
+        }
+        let command = || {
+            options_read(&[OptionsOwner::Server], |sets| {
+                sets[0].command("default-client-command")
+            })
+            .flatten()
+        };
+        assert_eq!(
+            options_from_string_bytes(
+                OptionsOwner::Server,
+                options_search("default-client-command"),
+                "default-client-command",
+                Some(b"display-message -p one"),
+                false
+            ),
+            Some(Ok(()))
+        );
+        let set = command().unwrap();
+        options_unset_chain(OptionsOwner::Server, "default-client-command");
+        assert!(!Rc::ptr_eq(&command().unwrap(), &set));
+        assert_eq!(
+            options_unset_found(OptionsOwner::Server, "default-client-command", None),
+            Ok(())
+        );
+        free_global_options();
+    }
+
+    #[test]
+    #[should_panic(expected = "table already borrowed")]
+    fn a_write_inside_a_read_of_the_same_owner_panics() {
+        set_global_s_options(options::new_root());
+        options_read(&[OptionsOwner::GlobalSession], |_| {
+            options_write(OptionsOwner::GlobalSession, |set| {
+                set.set_string("@x", false, b"1");
+            });
+        });
+    }
+
+    #[test]
+    fn a_write_of_a_global_set_runs_inside_a_read_of_another_one() {
+        // A hook of the global session options is parsed with the aliases of the server options.
+        set_global_options(options::new_root());
+        set_global_s_options(options::new_root());
+        let seen = options_read(&[OptionsOwner::Server], |_| {
+            options_write(OptionsOwner::GlobalSession, |set| {
+                set.set_string("@x", false, b"1");
+                set.string("@x")
+            })
+        });
+        assert_eq!(seen, Some(Some(b"1".to_vec())));
+        // The same for a read of the two sets in turn.
+        let both = options_read(
+            &[OptionsOwner::Server, OptionsOwner::GlobalSession],
+            |sets| sets.len(),
+        );
+        assert_eq!(both, Some(2));
+        free_global_options();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "inside a read or a write of options")]
+    fn a_format_is_not_expanded_inside_a_read() {
+        set_global_s_options(options::new_root());
+        let ft = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
+        options_read(&[OptionsOwner::GlobalSession], |_| ft.expand(b"x"));
     }
 
     #[test]

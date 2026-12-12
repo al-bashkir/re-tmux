@@ -54,7 +54,7 @@ thread_local! {
 /// The global set of options of a kind (null before `tmux_main` makes it). The server state owns
 /// the set (adapter for the old code that reads options through a raw pointer).
 fn global_set_ptr(kind: GlobalSet) -> *mut options {
-    with_state(|st| st.global_sets.find(kind)).map_or(null_mut(), NonNull::as_ptr)
+    with_state(|st| st.global_sets.table(kind).find(kind)).map_or(null_mut(), NonNull::as_ptr)
 }
 
 /// The global server options (null before `tmux_main` makes them).
@@ -64,7 +64,11 @@ pub fn global_options() -> *mut options {
 
 /// Make the server state own the global server options.
 pub fn set_global_options(oo: Box<options>) {
-    with_state(|st| st.global_sets.insert(GlobalSet::Server, oo, 0));
+    with_state(|st| {
+        st.global_sets
+            .table(GlobalSet::Server)
+            .insert(GlobalSet::Server, oo, 0)
+    });
 }
 
 /// The global session options (null before `tmux_main` makes them).
@@ -74,7 +78,11 @@ pub fn global_s_options() -> *mut options {
 
 /// Make the server state own the global session options.
 pub fn set_global_s_options(oo: Box<options>) {
-    with_state(|st| st.global_sets.insert(GlobalSet::Session, oo, 0));
+    with_state(|st| {
+        st.global_sets
+            .table(GlobalSet::Session)
+            .insert(GlobalSet::Session, oo, 0)
+    });
 }
 
 /// The global window options (null before `tmux_main` makes them).
@@ -84,7 +92,11 @@ pub fn global_w_options() -> *mut options {
 
 /// Make the server state own the global window options.
 pub fn set_global_w_options(oo: Box<options>) {
-    with_state(|st| st.global_sets.insert(GlobalSet::Window, oo, 0));
+    with_state(|st| {
+        st.global_sets
+            .table(GlobalSet::Window)
+            .insert(GlobalSet::Window, oo, 0)
+    });
 }
 
 /// Free the global sets of options (`client_main` does it after the options are not needed any
@@ -92,7 +104,7 @@ pub fn set_global_w_options(oo: Box<options>) {
 /// names.
 pub fn free_global_options() {
     for kind in [GlobalSet::Server, GlobalSet::Session, GlobalSet::Window] {
-        drop(with_state(|st| st.global_sets.remove(kind)));
+        drop(with_state(|st| st.global_sets.table(kind).remove(kind)));
     }
 }
 

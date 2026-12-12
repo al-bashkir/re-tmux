@@ -45,6 +45,26 @@ pub enum GlobalSet {
     Window,
 }
 
+/// The global sets of options, each in a table of its own: a scope on one set does not stop the
+/// code that reads or writes another one (a write of the global session options parses a command,
+/// which reads the aliases of the global server options).
+pub struct GlobalSets {
+    tables: [Table<GlobalSet, options>; 3],
+}
+
+impl GlobalSets {
+    pub const fn new() -> Self {
+        Self {
+            tables: [Table::new(), Table::new(), Table::new()],
+        }
+    }
+
+    /// The table of the set of a kind.
+    pub fn table(&self, kind: GlobalSet) -> &Table<GlobalSet, options> {
+        &self.tables[kind as usize]
+    }
+}
+
 /// Internal ID of a client, from a counter: the order of the IDs is the order the clients arrived.
 /// It is 64-bit: it does not wrap in practice, so the order holds for the life of the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -812,7 +832,7 @@ pub struct ServerState {
     pub sessions: Table<SessionId, session>,
     /// The global sets of options: `tmux_main` makes them and `client_main` frees them (the table
     /// owns them in between; the sets of sessions and windows name them as their parent).
-    pub global_sets: Table<GlobalSet, options>,
+    pub global_sets: GlobalSets,
     /// Clients in arrival order.
     pub clients: Table<ClientId, client>,
     /// The key tables. The entry holds the references: one for the name index while the table is
@@ -943,7 +963,7 @@ impl ServerState {
             windows: Table::new(),
             panes: Table::new(),
             sessions: Table::new(),
-            global_sets: Table::new(),
+            global_sets: GlobalSets::new(),
             clients: Table::new(),
             key_tables: Table::new(),
             key_table_names: RefCell::new(BTreeMap::new()),
