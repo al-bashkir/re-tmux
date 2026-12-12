@@ -593,7 +593,7 @@ unsafe fn put_char(ctx: *mut screen_write_ctx, gc: &mut grid_cell, ch: char) {
     // SAFETY: the caller gives a valid context and the cell is a copy.
     unsafe {
         if ch.is_ascii() {
-            screen_write_putc(ctx, gc, ch as u8);
+            (*ctx).putc(gc, ch as u8);
         } else if let Some(ud) = utf8_data_of(ch) {
             gc.data = ud;
             (*ctx).cell(gc);
@@ -784,7 +784,7 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         // The border is the last column.
         ctx.cursormove(w as i32 - 1, 0, 0);
         let border = border_cell(c);
-        screen_write_vline(&raw mut ctx, rows, 0, 0, &raw const border);
+        ctx.vline(rows, 0, 0, Some(&border));
         // The scroll bar replaces the border below the title when not all agents fit.
         if entries.len() > page {
             let mut gc = border;

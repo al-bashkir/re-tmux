@@ -131,8 +131,7 @@ impl<'a> TreeCtx<'a> {
 
     /// Draw a box of `nx` by `ny` cells with the cursor at its corner.
     pub fn draw_box(&mut self, nx: u32, ny: u32, gc: &grid_cell) {
-        self.w
-            .draw_box(nx, ny, box_lines::BOX_LINES_DEFAULT, gc, None);
+        self.w.draw_box(nx, ny, box_lines::BOX_LINES_DEFAULT, gc);
     }
 
     /// Write text at the cursor with a cell.

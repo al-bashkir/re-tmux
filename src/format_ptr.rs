@@ -800,8 +800,8 @@ impl DrawCtx {
 
     /// Write the character `ch` with the cell `gc` (`screen_write_putc`).
     pub fn putc(&mut self, gc: &grid_cell, ch: u8) {
-        // SAFETY: the context is started (see `new`), and `gc` is a cell.
-        unsafe { screen_write_putc(self.ctx.as_ptr(), gc, ch) };
+        // SAFETY: the context is started (see `new`), and nothing else uses it during the call.
+        unsafe { self.ctx.as_mut() }.putc(gc, ch);
     }
 
     /// Clear the screen with the background colour `bg` (`screen_write_clearscreen`).
@@ -821,25 +821,16 @@ impl DrawCtx {
         gc: Option<&grid_cell>,
         title: Option<&[u8]>,
     ) {
-        // SAFETY: the context is started (see `new`), and `gc` is null or a cell.
-        unsafe {
-            screen_write_box(
-                self.ctx.as_ptr(),
-                nx,
-                ny,
-                lines,
-                gc.map_or(null(), std::ptr::from_ref),
-                None,
-            );
-        }
+        // SAFETY: the context is started (see `new`), and nothing else uses it during the call.
+        unsafe { self.ctx.as_mut() }.draw_box(nx, ny, lines, gc);
         if let Some(title) = title {
             self.box_title(nx, gc, title);
         }
     }
 
-    /// Draw the title of a box of `nx` cells that `screen_write_box` drew at the cursor. It takes
-    /// the title as bytes: `screen_write_box` takes a `str`, and the bytes of a title that are not
-    /// UTF-8 are data. The cursor stays where it was.
+    /// Draw the title of a box of `nx` cells that `draw_box` drew at the cursor. It takes the
+    /// title as bytes: the bytes of a title that are not UTF-8 are data. The cursor stays where
+    /// it was.
     fn box_title(&mut self, nx: u32, gc: Option<&grid_cell>, title: &[u8]) {
         let mut gc = gc.copied().unwrap_or(GRID_DEFAULT_CELL);
         gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
@@ -861,17 +852,8 @@ impl DrawCtx {
         lines: box_lines,
         gc: Option<&grid_cell>,
     ) {
-        // SAFETY: the context is started (see `new`), and `gc` is null or a cell.
-        unsafe {
-            screen_write_hline(
-                self.ctx.as_ptr(),
-                nx,
-                left,
-                right,
-                lines,
-                gc.map_or(null(), std::ptr::from_ref),
-            );
-        }
+        // SAFETY: the context is started (see `new`), and nothing else uses it during the call.
+        unsafe { self.ctx.as_mut() }.hline(nx, left, right, lines, gc);
     }
 }
 

@@ -740,17 +740,9 @@ pub fn screen_write_pane_setselection(wp: PaneId, buf: &[u8]) {
     let Some(mut ctx) = screen_write_start_pane_id(wp) else {
         return;
     };
-    // SAFETY: `buf` is valid for reads until the call ends, and `screen_write_setselection` only
-    // reads it (it keeps the pointer for the `tty_write` of that call).
-    unsafe {
-        screen_write_setselection(
-            &raw mut ctx,
-            c!(""),
-            buf.as_ptr().cast_mut(),
-            buf.len() as u32,
-        );
-        screen_write_stop(&raw mut ctx);
-    }
+    ctx.setselection(b"", buf);
+    // SAFETY: the context is the one that `screen_write_start_pane_id` made just now.
+    unsafe { screen_write_stop(&raw mut ctx) };
 }
 
 /// Move the cursor of a pane to a place of its screen and of its terminals (nothing happens if the
@@ -1060,6 +1052,49 @@ impl screen_write_ctx<'_> {
     fn global_number(name: &str) -> i64 {
         // SAFETY: the global options live as long as the process.
         unsafe { options_get_number_(global_options(), name) }
+    }
+
+    /// Does the option `alternate-screen` of the pane allow the alternate screen? Yes if the
+    /// context has no pane.
+    fn alternate_screen_allowed(&self) -> bool {
+        // SAFETY: `wp` is null or a valid pane (the start functions say so).
+        self.wp.is_null()
+            || unsafe { options_get_number_((*self.wp).options_ptr(), "alternate-screen") } != 0
+    }
+
+    /// The pane has switched to the alternate screen: its pending resizes are sent again, and the
+    /// layout and the borders are updated (nothing happens if the context has no pane).
+    fn pane_alternate_on(&self) {
+        let wp = self.wp;
+        if wp.is_null() {
+            return;
+        }
+        // SAFETY: `wp` is a valid pane (the start functions say so).
+        unsafe {
+            let pending = !(*wp).resize_queue.is_empty();
+            window_pane_clear_resizes_id(PaneId((*wp).id), false);
+            (*wp).resize_timer.del();
+            layout_fix_panes(window_id_of((*wp).window), None);
+            if pending || !(*wp).resize_queue.is_empty() {
+                window_pane_send_resize(wp, (*wp).sx, (*wp).sy);
+                window_pane_clear_resizes_id(PaneId((*wp).id), false);
+            }
+            server_redraw_window_borders((*wp).window);
+        }
+    }
+
+    /// The pane has switched back from the alternate screen: the layout and the borders are
+    /// updated (nothing happens if the context has no pane).
+    fn pane_alternate_off(&self) {
+        let wp = self.wp;
+        if wp.is_null() {
+            return;
+        }
+        // SAFETY: `wp` is a valid pane (the start functions say so).
+        unsafe {
+            layout_fix_panes(window_id_of((*wp).window), None);
+            server_redraw_window_borders((*wp).window);
+        }
     }
 
     /// Should the line `y` be drawn to the terminals? (See `should_draw_lines`.)
@@ -1927,16 +1962,12 @@ impl<'a> ScreenWriter<'a> {
     /// Write one byte at the cursor with a cell.
     #[inline]
     pub fn putc(&mut self, gc: &grid_cell, ch: u8) {
-        // SAFETY: as for `cell`.
-        unsafe { screen_write_putc(&raw mut self.ctx, gc, ch) };
+        self.ctx.putc(gc, ch);
     }
 
     /// Write a string at the cursor with a cell, as `screen_write_puts` does.
     pub fn puts(&mut self, gc: &grid_cell, text: &str) {
-        // SAFETY: as for `cell`.
-        unsafe {
-            screen_write_puts!(&raw mut self.ctx, gc, "{}", text);
-        }
+        screen_write_puts!(self.ctx, gc, "{}", text);
     }
 
     /// Draw a format that is expanded already, `available` cells wide, at the cursor, with a cell
@@ -1982,39 +2013,25 @@ impl<'a> ScreenWriter<'a> {
     }
 
     /// Draw a box of `nx` by `ny` cells with the cursor at its corner, as `screen_write_box` does.
-    pub fn draw_box(
-        &mut self,
-        nx: u32,
-        ny: u32,
-        lines: box_lines,
-        gc: &grid_cell,
-        title: Option<&str>,
-    ) {
-        // SAFETY: as for `cell`. `screen_write_box` writes cells and sets the cursor, and draws the
-        // title with `format_draw`.
-        unsafe { screen_write_box(&raw mut self.ctx, nx, ny, lines, gc, title) };
+    pub fn draw_box(&mut self, nx: u32, ny: u32, lines: box_lines, gc: &grid_cell) {
+        self.ctx.draw_box(nx, ny, lines, Some(gc));
     }
 
     /// Draw a horizontal line of `nx` cells to the right of the cursor, as `screen_write_hline`
     /// does.
     pub fn hline(&mut self, nx: u32, left: i32, right: i32, lines: box_lines, gc: &grid_cell) {
-        // SAFETY: as for `draw_box`.
-        unsafe { screen_write_hline(&raw mut self.ctx, nx, left, right, lines, gc) };
+        self.ctx.hline(nx, left, right, lines, Some(gc));
     }
 
     /// Draw a vertical line of `ny` cells below the cursor, as `screen_write_vline` does.
     pub fn vline(&mut self, ny: u32, top: i32, bottom: i32, gc: &grid_cell) {
-        // SAFETY: as for `draw_box`.
-        unsafe { screen_write_vline(&raw mut self.ctx, ny, top, bottom, gc) };
+        self.ctx.vline(ny, top, bottom, Some(gc));
     }
 
     /// Write bytes at the cursor with a cell, and stop after `max` cells (`-1` for no limit), as
     /// `screen_write_nputs` does with a C string.
     pub fn nputs(&mut self, max: isize, gc: &grid_cell, text: &[u8]) {
-        // SAFETY: as for `cell`.
-        unsafe {
-            screen_write_nputs!(&raw mut self.ctx, max, gc, "{}", _b(text));
-        }
+        screen_write_nputs!(self.ctx, max, gc, "{}", _b(text));
     }
 
     /// The mode flags of the screen, to change (the cursor is shown or hidden with them).
@@ -2077,14 +2094,169 @@ impl PromptCanvas for ScreenWriter<'_> {
     }
 }
 
-/// Write character.
-pub unsafe fn screen_write_putc(ctx: *mut screen_write_ctx, gcp: *const grid_cell, ch: u8) {
-    // SAFETY: the contract of the module (`gcp` is valid for reads).
-    unsafe {
+/// Characters, strings, lines and boxes.
+impl screen_write_ctx<'_> {
+    /// Write character.
+    pub fn putc(&mut self, gcp: &grid_cell, ch: u8) {
         let mut gc = *gcp;
 
         utf8_set(&mut gc.data, ch);
-        (*ctx).cell(&gc);
+        self.cell(&gc);
+    }
+
+    /// Write a string with a length limit (`maxlen` 0 or less: no limit). It is the function of
+    /// the `screen_write_puts`, `screen_write_nputs` and `screen_write_vnputs` macros.
+    pub(crate) fn vnputs(&mut self, maxlen: isize, gcp: &grid_cell, args: std::fmt::Arguments) {
+        let mut gc = *gcp;
+        let mut size: usize = 0;
+
+        let text = args.to_string();
+        let msg = screen_write_c_str(&text);
+
+        let mut i = 0;
+        while let Some(&ch) = msg.get(i) {
+            if ch > 0x7f {
+                match screen_write_read_utf8(msg, i) {
+                    (screen_write_utf8::Cut, _) => break,
+                    (screen_write_utf8::Invalid, next) => {
+                        i = next;
+                        continue;
+                    }
+                    (screen_write_utf8::Char(ud), next) => {
+                        i = next;
+                        gc.data = ud;
+                        if maxlen > 0 && size + gc.data.width as usize > maxlen as usize {
+                            while size < maxlen as usize {
+                                self.putc(&gc, b' ');
+                                size += 1;
+                            }
+                            break;
+                        }
+                        size += gc.data.width as usize;
+                        self.cell(&gc);
+                        continue;
+                    }
+                    (screen_write_utf8::Plain, _) => (),
+                }
+            }
+
+            if maxlen > 0 && size + 1 > maxlen as usize {
+                break;
+            }
+
+            if ch == b'\x01' {
+                gc.attr ^= grid_attr::GRID_ATTR_CHARSET;
+            } else if ch == b'\n' {
+                self.linefeed(false, 8);
+                self.carriagereturn();
+            } else if ch == b'\t' || (ch > 0x1f && ch < 0x7f) {
+                size += 1;
+                self.putc(&gc, ch);
+            }
+            i += 1;
+        }
+    }
+
+    /// Draw a horizontal line on screen. The cell `border_gc` is for the cells of the line (none:
+    /// the default cell).
+    pub fn hline(
+        &mut self,
+        nx: u32,
+        left: i32,
+        right: i32,
+        lines: box_lines,
+        border_gc: Option<&grid_cell>,
+    ) {
+        let (cx, cy) = self.cursor();
+
+        let mut gc = border_gc.copied().unwrap_or(GRID_DEFAULT_CELL);
+        gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+
+        if left != 0 {
+            screen_write_box_border_set(lines, cell_type::CELL_URD, &mut gc);
+        } else {
+            screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
+        }
+        self.cell(&gc);
+
+        screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
+        for _ in 1..(nx - 1) {
+            self.cell(&gc);
+        }
+
+        if right != 0 {
+            screen_write_box_border_set(lines, cell_type::CELL_ULD, &mut gc);
+        } else {
+            screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
+        }
+        self.cell(&gc);
+
+        self.set_cursor(cx as i32, cy as i32);
+    }
+
+    /// Draw a vertical line on screen. The cell `gc` is for the cells of the line (none: the
+    /// default cell).
+    pub fn vline(&mut self, ny: u32, top: i32, bottom: i32, gc: Option<&grid_cell>) {
+        let (cx, cy) = self.cursor();
+
+        let mut gc = gc.copied().unwrap_or(GRID_DEFAULT_CELL);
+        gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+
+        self.putc(&gc, if top != 0 { b'w' } else { b'x' });
+
+        for i in 1..(ny - 1) {
+            self.set_cursor(cx as i32, (cy + i) as i32);
+            self.putc(&gc, b'x');
+        }
+        self.set_cursor(cx as i32, (cy + ny - 1) as i32);
+        self.putc(&gc, if bottom != 0 { b'v' } else { b'x' });
+
+        self.set_cursor(cx as i32, cy as i32);
+    }
+
+    /// Draw a box on screen. The cell `gc` is for the cells of the box (none: the default cell).
+    /// The title is not drawn here: the format code draws it (`DrawCtx::box_`).
+    pub fn draw_box(&mut self, nx: u32, ny: u32, lines: box_lines, gc: Option<&grid_cell>) {
+        let (cx, cy) = self.cursor();
+
+        let mut gc = gc.copied().unwrap_or(GRID_DEFAULT_CELL);
+
+        gc.attr |= grid_attr::GRID_ATTR_CHARSET;
+        gc.flags |= grid_flag::NOPALETTE;
+
+        // Draw top border
+        screen_write_box_border_set(lines, cell_type::CELL_RD, &mut gc);
+        self.cell(&gc);
+        screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
+        for _ in 1..(nx - 1) {
+            self.cell(&gc);
+        }
+        screen_write_box_border_set(lines, cell_type::CELL_LD, &mut gc);
+        self.cell(&gc);
+
+        // Draw bottom border
+        self.set_cursor(cx as i32, (cy + ny - 1) as i32);
+        screen_write_box_border_set(lines, cell_type::CELL_RU, &mut gc);
+        self.cell(&gc);
+        screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
+        for _ in 1..(nx - 1) {
+            self.cell(&gc);
+        }
+        screen_write_box_border_set(lines, cell_type::CELL_LU, &mut gc);
+        self.cell(&gc);
+
+        // Draw sides
+        screen_write_box_border_set(lines, cell_type::CELL_UD, &mut gc);
+        for i in 1..(ny - 1) {
+            // left side
+            self.set_cursor(cx as i32, (cy + i) as i32);
+            self.cell(&gc);
+            // right side
+            self.set_cursor((cx + nx - 1) as i32, (cy + i) as i32);
+            self.cell(&gc);
+        }
+
+        self.set_cursor(cx as i32, cy as i32);
     }
 }
 
@@ -2197,69 +2369,10 @@ pub(crate) use screen_write_nputs;
 
 macro_rules! screen_write_vnputs {
    ($ctx:expr, $maxlen:expr, $gcp:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::screen_write::screen_write_vnputs_($ctx, $maxlen, $gcp, format_args!($fmt $(, $args)*))
+        $ctx.vnputs($maxlen, $gcp, format_args!($fmt $(, $args)*))
     };
 }
 pub(crate) use screen_write_vnputs;
-
-pub(crate) unsafe fn screen_write_vnputs_(
-    ctx: *mut screen_write_ctx,
-    maxlen: isize,
-    gcp: *const grid_cell,
-    args: std::fmt::Arguments,
-) {
-    // SAFETY: the contract of the module (`gcp` is valid for reads).
-    unsafe {
-        let mut gc = *gcp;
-        let mut size: usize = 0;
-
-        let text = args.to_string();
-        let msg = screen_write_c_str(&text);
-
-        let mut i = 0;
-        while let Some(&ch) = msg.get(i) {
-            if ch > 0x7f {
-                match screen_write_read_utf8(msg, i) {
-                    (screen_write_utf8::Cut, _) => break,
-                    (screen_write_utf8::Invalid, next) => {
-                        i = next;
-                        continue;
-                    }
-                    (screen_write_utf8::Char(ud), next) => {
-                        i = next;
-                        gc.data = ud;
-                        if maxlen > 0 && size + gc.data.width as usize > maxlen as usize {
-                            while size < maxlen as usize {
-                                screen_write_putc(ctx, &gc, b' ');
-                                size += 1;
-                            }
-                            break;
-                        }
-                        size += gc.data.width as usize;
-                        (*ctx).cell(&gc);
-                        continue;
-                    }
-                    (screen_write_utf8::Plain, _) => (),
-                }
-            }
-
-            if maxlen > 0 && size + 1 > maxlen as usize {
-                break;
-            }
-
-            if ch == b'\x01' {
-                gc.attr ^= grid_attr::GRID_ATTR_CHARSET;
-            } else if ch == b'\n' {
-                (*ctx).linefeed(false, 8);
-                (*ctx).carriagereturn();
-            } else if ch == b'\t' || (ch > 0x1f && ch < 0x7f) {
-                size += 1;
-                screen_write_putc(ctx, &gc, ch);
-            }
-            i += 1;
-        }
-    }
-}
 
 /// Copy from another screen but without the selection stuff. Assumes the target
 /// region is already big enough.
@@ -2354,164 +2467,6 @@ fn screen_write_box_border_set(lines: box_lines, cell_type: cell_type, gc: &mut 
             gc.attr |= grid_attr::GRID_ATTR_CHARSET;
             utf8_set(&mut gc.data, CELL_BORDERS[cell_type as usize]);
         }
-    }
-}
-
-/// Draw a horizontal line on screen.
-pub unsafe fn screen_write_hline(
-    ctx: *mut screen_write_ctx,
-    nx: u32,
-    left: i32,
-    right: i32,
-    lines: box_lines,
-    border_gc: *const grid_cell,
-) {
-    // SAFETY: the contract of the module (`border_gc` is null or valid for reads).
-    unsafe {
-        let s: *mut screen = (*ctx).s;
-        // u_int cx, cy, i;
-
-        let cx = (*s).cx;
-        let cy = (*s).cy;
-
-        let mut gc = if border_gc.is_null() {
-            GRID_DEFAULT_CELL
-        } else {
-            *border_gc
-        };
-        gc.attr |= grid_attr::GRID_ATTR_CHARSET;
-
-        if left != 0 {
-            screen_write_box_border_set(lines, cell_type::CELL_URD, &mut gc);
-        } else {
-            screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
-        }
-        (*ctx).cell(&gc);
-
-        screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
-        for _ in 1..(nx - 1) {
-            (*ctx).cell(&gc);
-        }
-
-        if right != 0 {
-            screen_write_box_border_set(lines, cell_type::CELL_ULD, &mut gc);
-        } else {
-            screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
-        }
-        (*ctx).cell(&gc);
-
-        (*ctx).set_cursor(cx as i32, cy as i32);
-    }
-}
-
-/// Draw a vertical line on screen.
-pub unsafe fn screen_write_vline(
-    ctx: *mut screen_write_ctx,
-    ny: u32,
-    top: i32,
-    bottom: i32,
-    gcp: *const grid_cell,
-) {
-    // SAFETY: the contract of the module (`gcp` is null or valid for reads).
-    unsafe {
-        let s = (*ctx).s;
-
-        let cx = (*s).cx;
-        let cy = (*s).cy;
-
-        let mut gc = if gcp.is_null() {
-            GRID_DEFAULT_CELL
-        } else {
-            *gcp
-        };
-        gc.attr |= grid_attr::GRID_ATTR_CHARSET;
-
-        screen_write_putc(ctx, &raw const gc, if top != 0 { b'w' } else { b'x' });
-
-        for i in 1..(ny - 1) {
-            (*ctx).set_cursor(cx as i32, (cy + i) as i32);
-            screen_write_putc(ctx, &raw const gc, b'x');
-        }
-        (*ctx).set_cursor(cx as i32, (cy + ny - 1) as i32);
-        screen_write_putc(ctx, &raw const gc, if bottom != 0 { b'v' } else { b'x' });
-
-        (*ctx).set_cursor(cx as i32, cy as i32);
-    }
-}
-
-/// Draw a box on screen.
-pub unsafe fn screen_write_box(
-    ctx: *mut screen_write_ctx,
-    nx: u32,
-    ny: u32,
-    lines: box_lines,
-    gcp: *const grid_cell,
-    title: Option<&str>,
-) {
-    // SAFETY: the contract of the module (`gcp` is null or valid for reads).
-    unsafe {
-        let s = (*ctx).s;
-
-        let cx = (*s).cx;
-        let cy = (*s).cy;
-
-        let mut gc = if gcp.is_null() {
-            GRID_DEFAULT_CELL
-        } else {
-            *gcp
-        };
-
-        gc.attr |= grid_attr::GRID_ATTR_CHARSET;
-        gc.flags |= grid_flag::NOPALETTE;
-
-        // Draw top border
-        screen_write_box_border_set(lines, cell_type::CELL_RD, &mut gc);
-        (*ctx).cell(&gc);
-        screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
-        for _ in 1..(nx - 1) {
-            (*ctx).cell(&gc);
-        }
-        screen_write_box_border_set(lines, cell_type::CELL_LD, &mut gc);
-        (*ctx).cell(&gc);
-
-        // Draw bottom border
-        (*ctx).set_cursor(cx as i32, (cy + ny - 1) as i32);
-        screen_write_box_border_set(lines, cell_type::CELL_RU, &mut gc);
-        (*ctx).cell(&gc);
-        screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
-        for _ in 1..(nx - 1) {
-            (*ctx).cell(&gc);
-        }
-        screen_write_box_border_set(lines, cell_type::CELL_LU, &mut gc);
-        (*ctx).cell(&gc);
-
-        // Draw sides
-        screen_write_box_border_set(lines, cell_type::CELL_UD, &mut gc);
-        for i in 1..(ny - 1) {
-            // left side
-            (*ctx).set_cursor(cx as i32, (cy + i) as i32);
-            (*ctx).cell(&gc);
-            // right side
-            (*ctx).set_cursor((cx + nx - 1) as i32, (cy + i) as i32);
-            (*ctx).cell(&gc);
-        }
-
-        if let Some(title) = title {
-            gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
-            (*ctx).cursormove((cx + 2) as i32, cy as i32, 0);
-            // C `u_int`: for a box of less than 4 columns the width wraps to a huge one, and the
-            // whole title is drawn (the screen cuts it at its edge).
-            format_draw(
-                ctx,
-                &raw const gc,
-                nx.wrapping_sub(4),
-                title.as_bytes(),
-                null_mut(),
-                0,
-            );
-        }
-
-        (*ctx).set_cursor(cx as i32, cy as i32);
     }
 }
 
@@ -3570,90 +3525,72 @@ impl screen_write_ctx<'_> {
     }
 }
 
-/// Set external clipboard.
-pub unsafe fn screen_write_setselection(
-    ctx: *mut screen_write_ctx,
-    flags: *const u8,
-    str: *mut u8,
-    len: u32,
-) {
-    // SAFETY: the contract of the module. `flags` and `str` (`len` bytes) stay valid for reads
-    // until the call ends: `ttyctx` only holds the pointers for the `tty_write` of this call.
-    unsafe {
+/// The selection, raw strings, images and the alternate screen.
+impl screen_write_ctx<'_> {
+    /// Set external clipboard: `clip` is the flags of the clipboards (a few bytes) and `data` is
+    /// what to set.
+    pub fn setselection(&mut self, clip: &[u8], data: &[u8]) {
         let mut ttyctx = screen_write_new_ttyctx();
 
-        screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
+        // The terminal code reads the flags as a C string, so they are a copy that ends in a NUL
+        // (the last byte of the copy stays 0).
+        let mut flags = [0u8; 16];
+        for (to, from) in flags.iter_mut().zip(clip.iter().take(15)) {
+            *to = *from;
+        }
+
+        self.initctx(&mut ttyctx, 0, 0);
         ttyctx.data = tty_ctx_data::Sel {
-            clip: flags,
-            data: str,
-            size: len as usize,
+            clip: flags.as_ptr(),
+            data: data.as_ptr(),
+            size: data.len(),
         };
 
-        tty_write(tty_cmd_setselection, &raw mut ttyctx);
+        self.tty_send(tty_cmd_setselection, &mut ttyctx);
     }
-}
 
-/// Write unmodified string.
-pub unsafe fn screen_write_rawstring(
-    ctx: *mut screen_write_ctx,
-    str: *mut u8,
-    len: u32,
-    allow_invisible_panes: i32,
-) {
-    // SAFETY: the contract of the module. `str` (`len` bytes) stays valid for reads until the call
-    // ends: `ttyctx` only holds the pointer for the `tty_write` of this call.
-    unsafe {
+    /// Write unmodified string.
+    pub fn rawstring(&mut self, data: &[u8], allow_invisible_panes: bool) {
         let mut ttyctx = screen_write_new_ttyctx();
 
-        screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
-        if allow_invisible_panes != 0 {
+        self.initctx(&mut ttyctx, 0, 0);
+        if allow_invisible_panes {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
         }
         ttyctx.data = tty_ctx_data::Data {
-            data: str,
-            size: len as usize,
+            data: data.as_ptr(),
+            size: data.len(),
         };
 
-        tty_write(tty_cmd_rawstring, &raw mut ttyctx);
+        self.tty_send(tty_cmd_rawstring, &mut ttyctx);
     }
-}
 
-/// Write a SIXEL image.
-#[cfg(feature = "sixel")]
-pub(crate) unsafe fn screen_write_sixelimage(
-    ctx: *mut screen_write_ctx,
-    mut si: Box<sixel_image>,
-    bg: u32,
-) {
-    use crate::image_::{image_scroll_up, image_store};
-    use crate::image_sixel::{sixel_scale, sixel_size_in_cells};
+    /// Write a SIXEL image.
+    #[cfg(feature = "sixel")]
+    pub(crate) fn sixelimage(&mut self, mut si: Box<sixel_image>, bg: u32) {
+        use crate::image_::{image_scroll_up, image_store};
+        use crate::image_sixel::{sixel_scale, sixel_size_in_cells};
 
-    // SAFETY: the contract of the module. The grid is used through `gd` for one call at a time, and
-    // no such reference is live across `screen_write_collect_scroll`, the cursor moves or
-    // `tty_write`.
-    unsafe {
-        let s = (*ctx).s;
-        let gd = screen_grid(s);
         let mut ttyctx = screen_write_new_ttyctx();
 
         let sx: u32;
         let mut sy: u32;
-        let cx: u32 = (*s).cx;
-        let cy: u32 = (*s).cy;
+        let (cx, cy) = self.cursor();
+        let (screen_sx, screen_sy) = self.size();
 
-        if screen_size_y(s) == 1 {
+        if screen_sy == 1 {
             return;
         }
 
         let (mut x, mut y) = sixel_size_in_cells(&si);
-        if x > screen_size_x(s) || y > screen_size_y(s) - 1 {
-            if x > screen_size_x(s) - cx {
-                sx = screen_size_x(s) - cx;
+        if x > screen_sx || y > screen_sy - 1 {
+            if x > screen_sx - cx {
+                sx = screen_sx - cx;
             } else {
                 sx = x;
             }
-            if y > screen_size_y(s) - 1 {
-                sy = screen_size_y(s) - 1;
+            if y > screen_sy - 1 {
+                sy = screen_sy - 1;
             } else {
                 sy = y;
             }
@@ -3668,101 +3605,73 @@ pub(crate) unsafe fn screen_write_sixelimage(
             si = new;
         }
 
-        sy = screen_size_y(s) - cy;
+        sy = screen_sy - cy;
         if sy <= y {
             let lines = y - sy + 1;
-            if image_scroll_up(&mut (*s).images, lines) && !(*ctx).wp.is_null() {
-                (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
+            if image_scroll_up(&mut self.screen_mut().images, lines) {
+                self.pane_redraw();
             }
             for _ in 0..lines {
-                grid_view_scroll_region_up(&mut *gd, 0, screen_size_y(s) - 1, bg);
-                (*ctx).collect_scroll(bg);
+                grid_view_scroll_region_up(self.screen_mut().grid_mut(), 0, screen_sy - 1, bg);
+                self.collect_scroll(bg);
             }
-            (*ctx).scrolled += lines;
+            self.scrolled += lines;
             if lines > cy {
-                (*ctx).cursormove(-1, 0, 0);
+                self.cursormove(-1, 0, 0);
             } else {
-                (*ctx).cursormove(-1, cy as i32 - lines as i32, 0);
+                self.cursormove(-1, cy as i32 - lines as i32, 0);
             }
         }
-        (*ctx).collect_flush(0, "screen_write_sixelimage");
+        self.collect_flush(0, "screen_write_sixelimage");
 
         log_debug!("before screen_write_initctx");
-        screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
+        self.initctx(&mut ttyctx, 0, 0);
         log_debug!("before image_store");
-        ttyctx.data = tty_ctx_data::Image(image_store(&mut (*s).images, (*s).cx, (*s).cy, si));
+        let s = self.screen_mut();
+        let (icx, icy) = (s.cx, s.cy);
+        ttyctx.data = tty_ctx_data::Image(image_store(&mut s.images, icx, icy, si));
 
         log_debug!("before tty_write");
-        tty_write(crate::tty_::tty_cmd_sixelimage, &raw mut ttyctx);
+        self.tty_send(crate::tty_::tty_cmd_sixelimage, &mut ttyctx);
 
         log_debug!("before screen_write_cursormove");
-        (*ctx).cursormove(0, (cy + y) as i32, 0);
+        self.cursormove(0, (cy + y) as i32, 0);
     }
-}
 
-/// Turn alternate screen on.
-pub unsafe fn screen_write_alternateon(
-    ctx: *mut screen_write_ctx,
-    gc: *mut grid_cell,
-    cursor: i32,
-) {
-    // SAFETY: the contract of the module (`gc` is valid for reads). The reference to the screen
-    // lives for the call of `screen_alternate_on` only.
-    unsafe {
+    /// Turn alternate screen on.
+    pub fn alternateon(&mut self, gc: &grid_cell, cursor: bool) {
         let mut ttyctx = screen_write_new_ttyctx();
-        let wp = (*ctx).wp;
 
-        if !wp.is_null() && options_get_number_((*wp).options_ptr(), "alternate-screen") == 0 {
+        if !self.alternate_screen_allowed() {
             return;
         }
 
-        (*ctx).collect_flush(0, "screen_write_alternateon");
-        if !screen_alternate_on(&mut *(*ctx).s, &*gc, cursor != 0) {
+        self.collect_flush(0, "screen_write_alternateon");
+        if !screen_alternate_on(self.screen_mut(), gc, cursor) {
             return;
         }
-        if !wp.is_null() {
-            let pending = !(*wp).resize_queue.is_empty();
-            window_pane_clear_resizes_id(PaneId((*wp).id), false);
-            (*wp).resize_timer.del();
-            layout_fix_panes(window_id_of((*wp).window), None);
-            if pending || !(*wp).resize_queue.is_empty() {
-                window_pane_send_resize(wp, (*wp).sx, (*wp).sy);
-                window_pane_clear_resizes_id(PaneId((*wp).id), false);
-            }
-            server_redraw_window_borders((*wp).window);
-        }
+        self.pane_alternate_on();
 
-        screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
-        ttyctx.target.redraw();
+        self.initctx(&mut ttyctx, 1, 0);
+        self.tty_redraw(&ttyctx);
     }
-}
 
-/// Turn alternate screen off.
-pub unsafe fn screen_write_alternateoff(
-    ctx: *mut screen_write_ctx,
-    gc: *mut grid_cell,
-    cursor: i32,
-) {
-    // SAFETY: the contract of the module (`gc` is valid for reads). The reference to the screen
-    // lives for the call of `screen_alternate_off` only.
-    unsafe {
+    /// Turn alternate screen off.
+    pub fn alternateoff(&mut self, gc: Option<&mut grid_cell>, cursor: bool) {
         let mut ttyctx = screen_write_new_ttyctx();
-        let wp = (*ctx).wp;
-        if !wp.is_null() && options_get_number_((*wp).options_ptr(), "alternate-screen") == 0 {
+
+        if !self.alternate_screen_allowed() {
             return;
         }
 
-        (*ctx).collect_flush(0, "screen_write_alternateoff");
-        if !screen_alternate_off(&mut *(*ctx).s, gc.as_mut(), cursor != 0) {
+        self.collect_flush(0, "screen_write_alternateoff");
+        if !screen_alternate_off(self.screen_mut(), gc, cursor) {
             return;
         }
-        if !wp.is_null() {
-            layout_fix_panes(window_id_of((*wp).window), None);
-            server_redraw_window_borders((*wp).window);
-        }
+        self.pane_alternate_off();
 
-        screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
-        ttyctx.target.redraw();
+        self.initctx(&mut ttyctx, 1, 0);
+        self.tty_redraw(&ttyctx);
     }
 }
 

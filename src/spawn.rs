@@ -1105,18 +1105,11 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
         memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
         let mut ctx = screen_write_start(s);
         ctx.cursormove(x as i32, y as i32, 0);
-        screen_write_box(
-            &raw mut ctx,
-            box_w,
-            box_h,
-            box_lines::BOX_LINES_DEFAULT,
-            &gc,
-            None,
-        );
+        ctx.draw_box(box_w, box_h, box_lines::BOX_LINES_DEFAULT, Some(&gc));
         ctx.cursormove(x as i32 + 1, y as i32 + 1, 0);
         ctx.clearcharacter(box_w - 2, gc.bg as u32);
         ctx.cursormove(text_x as i32, y as i32 + 1, 0);
-        screen_write_nputs!(&raw mut ctx, (box_w - 2) as isize, &raw mut gc, "{}", text);
+        screen_write_nputs!(ctx, (box_w - 2) as isize, &gc, "{}", text);
         screen_write_stop(&raw mut ctx);
     }
 }

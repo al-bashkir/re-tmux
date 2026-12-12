@@ -2223,8 +2223,8 @@ unsafe fn input_csi_dispatch_rm_private(ictx: &mut input_ctx) {
                 1004 => (*sctx).mode_clear(mode_flag::MODE_FOCUSON),
                 1005 => (*sctx).mode_clear(mode_flag::MODE_MOUSE_UTF8),
                 1006 => (*sctx).mode_clear(mode_flag::MODE_MOUSE_SGR),
-                47 | 1047 => screen_write_alternateoff(sctx, gc, 0),
-                1049 => screen_write_alternateoff(sctx, gc, 1),
+                47 | 1047 => (*sctx).alternateoff(gc.as_mut(), false),
+                1049 => (*sctx).alternateoff(gc.as_mut(), true),
                 2004 => (*sctx).mode_clear(mode_flag::MODE_BRACKETPASTE),
                 2031 => {
                     (*sctx).mode_clear(mode_flag::MODE_THEME_UPDATES);
@@ -2307,8 +2307,8 @@ unsafe fn input_csi_dispatch_sm_private(ictx: &mut input_ctx) {
                 1004 => (*sctx).mode_set(mode_flag::MODE_FOCUSON),
                 1005 => (*sctx).mode_set(mode_flag::MODE_MOUSE_UTF8),
                 1006 => (*sctx).mode_set(mode_flag::MODE_MOUSE_SGR),
-                47 | 1047 => screen_write_alternateon(sctx, gc, 0),
-                1049 => screen_write_alternateon(sctx, gc, 1),
+                47 | 1047 => (*sctx).alternateon(&*gc, false),
+                1049 => (*sctx).alternateon(&*gc, true),
                 2004 => (*sctx).mode_set(mode_flag::MODE_BRACKETPASTE),
                 2031 => {
                     (*sctx).mode_set(mode_flag::MODE_THEME_UPDATES);
@@ -2828,7 +2828,6 @@ unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
         #[cfg(feature = "sixel")]
         {
             use crate::image_sixel::sixel_parse;
-            use crate::screen_write::screen_write_sixelimage;
 
             if !wp.is_null() && data.first() == Some(&b'q') && ictx.interm_len == 0 {
                 let w = (*wp).window;
@@ -2837,7 +2836,7 @@ unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
                 }
                 let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
                 if let Some(si) = sixel_parse(data, p2, (*w).xpixel, (*w).ypixel) {
-                    screen_write_sixelimage(ictx.sctx(), si, ictx.cell.cell.bg as _);
+                    (*ictx.sctx()).sixelimage(si, ictx.cell.cell.bg as _);
                 }
             }
         }
@@ -2849,12 +2848,7 @@ unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
         log_debug!("{}: \"{}\"", func, _b(data));
 
         if let Some(rest) = data.strip_prefix(b"tmux;") {
-            screen_write_rawstring(
-                ictx.sctx(),
-                rest.as_ptr().cast_mut(), // read only
-                rest.len() as u32,
-                (allow_passthrough == 2) as i32,
-            );
+            (*ictx.sctx()).rawstring(rest, allow_passthrough == 2);
         }
 
         0
@@ -3746,7 +3740,7 @@ unsafe fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
         } else {
             // Normal window.
             let mut ctx = screen_write_start_pane(wp, null_mut());
-            screen_write_setselection(&raw mut ctx, clip.as_ptr(), out, outlen as u32);
+            ctx.setselection(&clip, std::slice::from_raw_parts(out, outlen as usize));
             screen_write_stop(&raw mut ctx);
             events_fire_pane("pane-set-clipboard", pane_id_of(wp));
             paste_add(null(), out, outlen as usize);

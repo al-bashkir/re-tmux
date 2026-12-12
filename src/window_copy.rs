@@ -1535,7 +1535,7 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
             }
             WindowCopyAdd::Plain(args) => {
                 memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-                screen_write_vnputs_(&raw mut backing_ctx, 0, &raw const gc, args);
+                backing_ctx.vnputs(0, &gc, args);
             }
         }
         screen_write_stop(&raw mut backing_ctx);
@@ -6120,7 +6120,7 @@ unsafe fn window_copy_write_one(
             let mut gc = grid_get_cell(gd, fx, fy);
             let draw = window_copy_cell_draw(&gc, fx, nx);
             if draw == CellDraw::Blank {
-                screen_write_putc(ctx, &GRID_DEFAULT_CELL, b' ');
+                (*ctx).putc(&GRID_DEFAULT_CELL, b' ');
                 continue;
             }
             (*data).update_style(gd, fx, fy, &mut gc, st, emacs);
@@ -6133,13 +6133,13 @@ unsafe fn window_copy_write_one(
                     if cy == py && cx <= px + fx {
                         gc.flags &= !grid_flag::PADDING;
                         (*ctx).cursormove((px + fx) as i32, py as i32, 0);
-                        screen_write_putc(ctx, &raw const gc, b' ');
+                        (*ctx).putc(&gc, b' ');
                     }
                 }
                 CellDraw::Tab(width) => {
                     gc.flags &= !grid_flag::TAB;
                     for _ in 0..width {
-                        screen_write_putc(ctx, &raw const gc, b' ');
+                        (*ctx).putc(&gc, b' ');
                     }
                 }
                 CellDraw::Cell => (*ctx).cell(&gc),
@@ -6368,12 +6368,12 @@ pub unsafe fn window_copy_write_line(
             let line_number = mode.number(py, (*data).cy, (*data).oy, hsize);
             (*ctx).cursormove(0, py as i32, 0);
             screen_write_nputs!(
-                ctx,
+                *ctx,
                 width as isize,
                 if current {
-                    &raw const st.current_number
+                    &st.current_number
                 } else {
-                    &raw const st.number
+                    &st.number
                 },
                 "{:>1$} ",
                 line_number,
@@ -6416,7 +6416,7 @@ pub unsafe fn window_copy_write_line(
                 py as i32,
                 0,
             );
-            screen_write_putc(ctx, &raw const GRID_DEFAULT_CELL, b'$');
+            (*ctx).putc(&GRID_DEFAULT_CELL, b'$');
         }
 
         format_free(ft);
