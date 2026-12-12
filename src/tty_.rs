@@ -1512,29 +1512,26 @@ pub fn tty_fake_bce(tty: &tty, gc: &grid_cell, bg: u32) -> bool {
 ///
 /// Used when CSR not supported, or window is a pane that doesn't
 /// take up the full width of the terminal.
-#[expect(unsafe_code)]
-pub fn tty_redraw_region(tty: &mut tty, ctx: &tty_ctx) {
+pub fn tty_redraw_region(c: &mut client, ctx: &tty_ctx) {
     // If region is large, schedule a redraw.
     // In most cases this is likely to be followed by some more scrolling.
-    if tty_large_region(tty, ctx) || ctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
+    if tty_large_region(&c.tty, ctx) || ctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
         log_debug!(
             "tty_redraw_region: {} large region redraw",
-            tty.client_name()
+            c.tty.client_name()
         );
-        // SAFETY: as the command that called this (the context is valid, and the object is not
-        // freed while the command runs).
-        unsafe { ctx.target.redraw() };
+        ctx.target.redraw_for(c);
         return;
     }
 
     log_debug!(
         "tty_redraw_region: {} small region redraw ({}-{})",
-        tty.client_name(),
+        c.tty.client_name(),
         ctx.orupper,
         ctx.orlower
     );
     for i in ctx.orupper..=ctx.orlower {
-        tty_draw_pane(tty, ctx, i);
+        tty_draw_pane(&mut c.tty, ctx, i);
     }
 }
 
@@ -2101,6 +2098,18 @@ impl TtyTarget {
         }
     }
 
+    /// Mark the object for a full redraw, for a command that draws to the client `c` (the command
+    /// of a tty has its client borrowed, so the popup of `c` is marked through it).
+    #[expect(unsafe_code)]
+    pub fn redraw_for(self, c: &mut client) {
+        match self {
+            TtyTarget::Popup(id) => popup_redraw_in(id, c),
+            // SAFETY: as the command that called this (the object is not freed while the command
+            // runs).
+            target => unsafe { target.redraw() },
+        }
+    }
+
     /// Fit the context to the client: 1 if the client shows the object (the context is set for
     /// it), 0 if it does not, -1 to stop the walk over the clients.
     #[expect(unsafe_code)]
@@ -2244,7 +2253,7 @@ pub fn tty_cmd_insertline(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(tty, ctx);
+        tty_redraw_region(c, ctx);
         return;
     }
 
@@ -2276,7 +2285,7 @@ pub fn tty_cmd_deleteline(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(tty, ctx);
+        tty_redraw_region(c, ctx);
         return;
     }
 
@@ -2312,7 +2321,7 @@ pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(tty, ctx);
+        tty_redraw_region(c, ctx);
         return;
     }
 
@@ -2340,7 +2349,7 @@ pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(tty, ctx);
+        tty_redraw_region(c, ctx);
         return;
     }
 
@@ -2380,7 +2389,7 @@ pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(tty, ctx);
+        tty_redraw_region(c, ctx);
         return;
     }
 
@@ -2456,26 +2465,23 @@ pub fn tty_cmd_clearscreen(c: &mut client, ctx: &tty_ctx) {
     tty_clear_pane_area(tty, ctx, py, ny, px, nx, ctx.bg);
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx) {
-    unsafe {
-        let tty = &mut c.tty;
+pub fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx) {
+    let tty = &mut c.tty;
 
-        if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) || c.overlay_clip {
-            ctx.target.redraw();
-            return;
-        }
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) || c.overlay_clip {
+        ctx.target.redraw_for(c);
+        return;
+    }
 
-        tty_attributes(tty, &GRID_DEFAULT_CELL, Some(&ctx.style_ctx));
+    tty_attributes(tty, &GRID_DEFAULT_CELL, Some(&ctx.style_ctx));
 
-        tty_region_pane(tty, ctx, 0, ctx.sy - 1);
-        tty_margin_off_(tty);
+    tty_region_pane(tty, ctx, 0, ctx.sy - 1);
+    tty_margin_off_(tty);
 
-        for j in 0..ctx.sy {
-            tty_cursor_pane(tty, ctx, 0, j);
-            for _ in 0..ctx.sx {
-                tty_putc(tty, b'E');
-            }
+    for j in 0..ctx.sy {
+        tty_cursor_pane(tty, ctx, 0, j);
+        for _ in 0..ctx.sx {
+            tty_putc(tty, b'E');
         }
     }
 }
@@ -2563,7 +2569,7 @@ pub unsafe fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx) {
             {
                 tty_draw_pane(tty, ctx, ctx.ocy);
             } else {
-                ctx.target.redraw();
+                ctx.target.redraw_for(c);
             }
             return;
         }

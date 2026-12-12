@@ -106,62 +106,61 @@ fn popup_ptr(id: PopupId) -> *mut popup_data {
     with_state(|st| st.popups.find(id)).map_or(null_mut(), NonNull::as_ptr)
 }
 
-/// The pointer of the client of a popup, null if its entry is gone (the client entry lives until
-/// the client is freed, and the popup holds a reference).
-fn popup_client_ptr(pd: &popup_data) -> *mut client {
-    client_ptr_any(pd.c.id())
+/// Redraw the overlay of the client of a popup. A popup that is gone is not redrawn. No client is
+/// in a scope of the table when this runs: a command of the tty, which has its client, calls
+/// `popup_redraw_in`.
+pub fn popup_redraw(id: PopupId) {
+    let Some(c) = popup_with(id, |pd| pd.c.id()) else {
+        return;
+    };
+    with_state(|st| {
+        st.clients
+            .with_mut_any(c, |c| c.flags |= client_flag::REDRAWOVERLAY)
+    });
 }
 
-/// Redraw the overlay of the client of a popup. A popup that is gone is not redrawn.
-pub unsafe fn popup_redraw(id: PopupId) {
-    let pd = popup_ptr(id);
-    if pd.is_null() {
-        return;
-    }
-    // SAFETY: `pd` is the popup in the table (the target of a `tty_ctx` is set while the job of the
-    // popup writes); the client is valid because the popup holds a reference to it.
-    unsafe {
-        (*popup_client_ptr(&*pd)).flags |= client_flag::REDRAWOVERLAY;
+/// Redraw the overlay of a client that a command of the tty draws to, if the client is the one of
+/// the popup (`popup_set_client` found that it is).
+pub fn popup_redraw_in(id: PopupId, c: &mut client) {
+    if popup_with(id, |pd| pd.c.id()) == Some(ClientId(c.id)) {
+        c.flags |= client_flag::REDRAWOVERLAY;
     }
 }
 
 /// Fit the context to the client if the client is the one of the popup: 1 if it is, 0 if it is
-/// not (or the popup is gone). `ttyctx` is valid for writes.
-pub unsafe fn popup_set_client(id: PopupId, ttyctx: &mut tty_ctx, c: &mut client) -> i32 {
-    let pd = popup_ptr(id);
-    if pd.is_null() {
+/// not (or the popup is gone).
+pub fn popup_set_client(id: PopupId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
+    let Some((pc, px, py, border_lines)) =
+        popup_with(id, |pd| (pd.c.id(), pd.px, pd.py, pd.border_lines))
+    else {
+        return 0;
+    };
+
+    if pc != ClientId(c.id) {
         return 0;
     }
-    // SAFETY: as `popup_redraw`; `c` is a client of the table.
-    unsafe {
-        let pc = popup_client_ptr(&*pd);
-
-        if !std::ptr::eq(&raw const *c, pc) {
-            return 0;
-        }
-        if (*pc).flags.intersects(client_flag::REDRAWOVERLAY) {
-            return 0;
-        }
-
-        ttyctx.wox = 0;
-        ttyctx.woy = 0;
-        ttyctx.wsx = c.tty.sx;
-        ttyctx.wsy = c.tty.sy;
-
-        if (*pd).border_lines == box_lines::BOX_LINES_NONE {
-            ttyctx.xoff = (*pd).px;
-            ttyctx.rxoff = (*pd).px;
-            ttyctx.yoff = (*pd).py;
-            ttyctx.ryoff = (*pd).py;
-        } else {
-            ttyctx.xoff = (*pd).px + 1;
-            ttyctx.rxoff = (*pd).px + 1;
-            ttyctx.yoff = (*pd).py + 1;
-            ttyctx.ryoff = (*pd).py + 1;
-        }
-
-        1
+    if c.flags.intersects(client_flag::REDRAWOVERLAY) {
+        return 0;
     }
+
+    ttyctx.wox = 0;
+    ttyctx.woy = 0;
+    ttyctx.wsx = c.tty.sx;
+    ttyctx.wsy = c.tty.sy;
+
+    if border_lines == box_lines::BOX_LINES_NONE {
+        ttyctx.xoff = px;
+        ttyctx.rxoff = px;
+        ttyctx.yoff = py;
+        ttyctx.ryoff = py;
+    } else {
+        ttyctx.xoff = px + 1;
+        ttyctx.rxoff = px + 1;
+        ttyctx.yoff = py + 1;
+        ttyctx.ryoff = py + 1;
+    }
+
+    1
 }
 
 /// The callback that sets up the `tty_ctx` of a popup. The `arg` of the context carries the ID of
@@ -293,32 +292,38 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
         return;
     };
 
-    let pd = popup_ptr(id);
-    let c = client_ptr_any(c);
-    if pd.is_null() || c.is_null() {
+    let palette = popup_with(id, |pd| &raw const pd.palette);
+    let cp = client_ptr_any(c);
+    let Some(palette) = palette.filter(|_| !cp.is_null()) else {
         screen_free(&mut s);
         return;
-    }
-    // SAFETY: `pd` is the popup in the table and `c` is its client. Nothing here frees either:
-    // the draw of the lines reaches no other server code than the overlay check of the popup,
-    // which finds the popup by its ID, and the popup is not in a scope of the table. The palette
-    // is in the box of the popup.
-    unsafe {
-        let style_ctx = tty_style_ctx {
-            defaults: &raw const defaults,
-            palette: &raw const (*pd).palette,
-            dim: 0,
-            hyperlinks: s.hyperlinks,
-        };
+    };
+    let style_ctx = tty_style_ctx {
+        defaults: &raw const defaults,
+        palette,
+        dim: 0,
+        hyperlinks: s.hyperlinks,
+    };
 
-        // The popup draws its own cells: nothing hides them.
-        (*c).overlay_clip = false;
+    // The popup draws its own cells: nothing hides them.
+    popup_set_overlay_clip(c, false);
+    // SAFETY: `cp` is the client in the table (the popup holds a reference to it), and `palette` is
+    // in the box of the popup. Nothing here frees either: the draw of the lines reaches no other
+    // server code than the overlay check of the popup, which finds the popup by its ID, and no
+    // scope of a table is open.
+    unsafe {
         for i in 0..sy {
-            tty_draw_line_visible(&mut (*c).tty, &s, 0, i, sx, px, py + i, Some(&style_ctx));
+            tty_draw_line_visible(&mut (*cp).tty, &s, 0, i, sx, px, py + i, Some(&style_ctx));
         }
-        (*c).overlay_clip = true;
     }
+    popup_set_overlay_clip(c, true);
     screen_free(&mut s);
+}
+
+/// Turn the clip of the overlay of a client on or off: the popup turns it off while it draws its
+/// own cells and while it parses the output of its job. A client that is gone is not changed.
+fn popup_set_overlay_clip(c: ClientId, clip: bool) {
+    with_state(|st| st.clients.with_mut_any(c, |c| c.overlay_clip = clip));
 }
 
 fn popup_free_cb(_c: ClientId, id: PopupId) {
@@ -625,25 +630,24 @@ impl JobHandler for PopupJobHandler {
         if data.is_empty() {
             return;
         }
-        let pd = popup_ptr(self.popup);
-        if pd.is_null() {
+        let Some((c, s)) = popup_with_mut(self.popup, |pd| (pd.c.id(), &raw mut pd.s)) else {
             return;
-        }
-        // SAFETY: `pd` is the popup in the table, and its client is valid (the popup holds a
-        // reference). The parse reaches the tty through the callbacks of the popup and the screen
-        // of the popup, and no scope of the table is open here. The data is valid for its length.
+        };
+        popup_set_overlay_clip(c, false);
+        // SAFETY: `s` is the screen of the popup in the table, which stays where it is until the
+        // popup is freed. The parse reaches the tty through the callbacks of the popup and the
+        // screen of the popup, and no scope of the table is open here. The callback finds the
+        // popup by the ID in `arg`. The data is valid for its length.
         unsafe {
-            let c = popup_client_ptr(&*pd);
-            (*c).overlay_clip = false;
             input_parse_screen(
                 InputOwner::Popup(self.popup),
-                &raw mut (*pd).s,
+                s,
                 Some(popup_init_ctx_cb),
                 id_bits(self.popup),
                 &data,
             );
-            (*c).overlay_clip = true;
         }
+        popup_set_overlay_clip(c, true);
     }
 
     fn complete(&self, job: JobId) {
