@@ -11,6 +11,14 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The start of the program: the globals of the process (options, environment, socket path, pty
+//! master, shell command), the checks of a shell, and `tmux_main`. What is still unsafe is marked
+//! with `expect(unsafe_code)`: the calls of libc that have no safe form here (`getpwuid`, `access`,
+//! `strrchr`, `clock_gettime`, `setlocale`, `nl_langinfo`, `tzset`), the readers of raw pointers of
+//! old code (the global environment, C strings), and `tmux_main`, which sets the globals once and
+//! passes C strings and raw pointers to `client_main`.
+#![deny(unsafe_code)]
+
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -131,7 +139,15 @@ pub fn usage(status: i32) -> ! {
     std::process::exit(status)
 }
 
+/// The default shell: `SHELL` or the one of the password entry, if it is one that `checkshell`
+/// takes, else `_PATH_BSHELL`.
+///
+/// # Safety
+/// The caller reads no password entry (`getpw*`) until this returns.
+#[expect(unsafe_code)]
 unsafe fn getshell() -> Cow<'static, CStr> {
+    // SAFETY: `getpwuid` gives null or a valid entry, whose `pw_shell` is null or a C string. The
+    // string is copied before the next call of `getpw*`. `_PATH_BSHELL` is a C string constant.
     unsafe {
         // The bytes of SHELL are kept, also when they are not valid UTF-8.
         if let Some(shell) = std::env::var_os("SHELL")
@@ -154,6 +170,7 @@ unsafe fn getshell() -> Cow<'static, CStr> {
 
 /// Is this path a shell that tmux may run? It has to be an absolute path of a file that the user
 /// can execute, and not the program itself. The path ends at its first NUL, as a C string does.
+#[expect(unsafe_code)]
 pub fn checkshell_bytes(shell: &[u8]) -> bool {
     // The bytes end before the first NUL, so there is no NUL inside.
     let Ok(shell) = CString::new(until_nul(shell)) else {
@@ -174,6 +191,7 @@ pub fn checkshell_bytes(shell: &[u8]) -> bool {
 ///
 /// # Safety
 /// `shell` is null or a C string.
+#[expect(unsafe_code)]
 pub unsafe fn checkshell_(shell: *const u8) -> bool {
     if shell.is_null() {
         return false;
@@ -182,7 +200,15 @@ pub unsafe fn checkshell_(shell: *const u8) -> bool {
     checkshell_bytes(unsafe { CStr::from_ptr(shell.cast()) }.to_bytes())
 }
 
+/// Is the name of this shell the name of the program itself?
+///
+/// # Safety
+/// `getprogname` gives a C string (it does, for the whole life of the process).
+#[expect(unsafe_code)]
 unsafe fn areshell(shell: &CStr) -> bool {
+    // SAFETY: `shell` is a C string, so `strrchr` gives null or a place inside it, and the byte
+    // after a "/" is inside it too (the NUL at most). `progname` is a C string, and a "-" in front
+    // of it is followed by at least the NUL.
     unsafe {
         let ptr = strrchr(shell.as_ptr().cast(), b'/' as c_int);
         let ptr = if !ptr.is_null() {
@@ -201,6 +227,7 @@ unsafe fn areshell(shell: &CStr) -> bool {
 /// Expand the start of a path of a list of paths (the home directory for "~/", the value of a
 /// variable of the global environment for "$NAME", which ends at the first "/"). `None` if there
 /// is no home directory or no such variable.
+#[expect(unsafe_code)]
 fn expand_path(path: &[u8], home: Option<&[u8]>) -> Option<Vec<u8>> {
     if path.starts_with(b"~/") {
         return Some([home?, &path[1..]].concat());
@@ -330,6 +357,10 @@ pub fn shell_argv0_bytes(shell: &[u8], is_login: bool) -> Vec<u8> {
 }
 
 /// (adapter for the callers that hold the shell as a C string and want a malloc'ed one)
+///
+/// # Safety
+/// `shell` is a C string.
+#[expect(unsafe_code)]
 pub unsafe fn shell_argv0(shell: *const u8, is_login: c_int) -> *mut u8 {
     // SAFETY: the caller gives a NUL-terminated string.
     let shell = unsafe { CStr::from_ptr(shell.cast()) }.to_bytes();
@@ -342,6 +373,7 @@ pub unsafe fn shell_argv0(shell: *const u8, is_login: c_int) -> *mut u8 {
 /// # Safety
 ///
 /// `fd` is an open descriptor, or it is negative.
+#[expect(unsafe_code)]
 pub unsafe fn setblocking(fd: c_int, state: c_int) {
     // A negative number is no descriptor, and `BorrowedFd` cannot hold it: `fcntl` refuses it.
     if fd < 0 {
@@ -352,7 +384,13 @@ pub unsafe fn setblocking(fd: c_int, state: c_int) {
     let _ = crate::sys::setblocking(fd, state != 0);
 }
 
+/// The time in milliseconds, from the monotonic clock (the real-time clock if that one fails).
+///
+/// # Safety
+/// None: the function has no requirement (it is `unsafe` for the callers that already are).
+#[expect(unsafe_code)]
 pub unsafe fn get_timer() -> u64 {
+    // SAFETY: `ts` is valid for a write, and `clock_gettime` keeps no pointer.
     unsafe {
         let mut ts: timespec = zeroed();
         // We want a timestamp in milliseconds suitable for time measurement,
@@ -392,6 +430,7 @@ pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
 /// allowed). Other characters that `clean_name` would change (for example with `utf8_stravis`)
 /// are allowed and fixed silently.
 #[cfg_attr(not(test), expect(dead_code, reason = "only the tests call it"))]
+#[expect(unsafe_code)]
 pub unsafe fn check_name(name: *const u8) -> bool {
     // SAFETY: the caller gives a C string.
     check_name_bytes(unsafe { CStr::from_ptr(name.cast()) }.to_bytes())
@@ -439,6 +478,7 @@ pub fn find_cwd() -> Option<PathBuf> {
 
 /// The home directory: `HOME` if it is set and not empty, else the one of the password entry of
 /// the user. The bytes of `HOME` are kept, also when they are not valid UTF-8.
+#[expect(unsafe_code)]
 pub fn find_home() -> Option<&'static CStr> {
     static HOME: OnceLock<Option<CString>> = OnceLock::new();
     HOME.get_or_init(|| match std::env::var_os("HOME") {
@@ -461,6 +501,7 @@ pub fn getversion() -> &'static str {
 ///
 /// It runs the client and ends the process. It is for the binary, once, before it makes a thread:
 /// a second call panics.
+#[expect(unsafe_code)]
 pub fn tmux_main(args: Vec<CString>) -> ! {
     static STARTED: atomic::AtomicBool = atomic::AtomicBool::new(false);
     assert!(
@@ -726,6 +767,7 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code)]
 mod tests {
     use super::*;
 
