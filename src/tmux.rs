@@ -68,38 +68,20 @@ unsafe fn getshell() -> Cow<'static, CStr> {
         // The bytes of SHELL are kept, also when they are not valid UTF-8.
         if let Some(shell) = std::env::var_os("SHELL")
             && let Ok(shell) = CString::new(shell.into_encoded_bytes())
-            && checkshell(Some(&shell))
+            && checkshell_bytes(shell.to_bytes())
         {
             return Cow::Owned(shell);
         }
 
         if let Some(pw) = NonNull::new(getpwuid(getuid()))
             && !(*pw.as_ptr()).pw_shell.is_null()
-            && checkshell(Some(CStr::from_ptr((*pw.as_ptr()).pw_shell)))
+            && checkshell_bytes(CStr::from_ptr((*pw.as_ptr()).pw_shell).to_bytes())
         {
             return Cow::Owned(CStr::from_ptr((*pw.as_ptr()).pw_shell).to_owned());
         }
 
         Cow::Borrowed(CStr::from_ptr(_PATH_BSHELL.cast()))
     }
-}
-
-pub unsafe fn checkshell(shell: Option<&CStr>) -> bool {
-    unsafe {
-        let Some(shell) = shell else {
-            return false;
-        };
-        if shell.to_bytes()[0] != b'/' {
-            return false;
-        }
-        if areshell(shell) {
-            return false;
-        }
-        if access(shell.as_ptr().cast(), X_OK) != 0 {
-            return false;
-        }
-    }
-    true
 }
 
 /// Is this path a shell that tmux may run? It has to be an absolute path of a file that the user
