@@ -894,24 +894,6 @@ pub unsafe fn args_strtonum_and_expand(
     }
 }
 
-/// Convert a string to a number which may be a percentage.
-pub unsafe fn args_string_percentage(
-    value: *const u8,
-    minval: i64,
-    maxval: i64,
-    curval: i64,
-    cause: *mut *mut u8,
-) -> i64 {
-    // SAFETY: the caller gives a valid C string and a valid `cause` out pointer.
-    unsafe {
-        let value = CStr::from_ptr(value.cast()).to_bytes();
-        args_result(
-            args_string_percentage_bytes(value, minval, maxval, curval),
-            cause,
-        )
-    }
-}
-
 /// A text as a number which may be a percentage, after `expand` has expanded the text (the number
 /// before the percent sign).
 fn args_percentage_expanded(

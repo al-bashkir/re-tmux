@@ -12,7 +12,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::layout_ops::{
     FloatingWindow, LayoutArgs, floating_args_parse, split_floating_geometry, tiled_size,
@@ -228,8 +228,7 @@ fn pane_scrollbar_size(wp: Option<PaneId>) -> (u32, u32) {
 pub(crate) fn layout_window_env(w: WindowId) -> Option<LayoutEnv> {
     let (sb, active) = with_state(|st| st.windows.with_any(w, |win| (win.sb, win.active_id)))?;
     let (sb_width, sb_pad) = pane_scrollbar_size(active);
-    // SAFETY: the table gives the pointer of a window, and the call reads its options only.
-    let status = unsafe { window_get_pane_status(window_ptr_any(w)) };
+    let status = window_get_pane_status_id(w);
     Some(LayoutEnv {
         status: pane_status::try_from(status).unwrap(),
         sb_always: sb == PANE_SCROLLBARS_ALWAYS,
@@ -257,24 +256,10 @@ pub fn layout_window_panes(w: WindowId) -> Vec<(PaneId, Option<LayoutCellId>)> {
 /// and the like), from 0 to `total`. Return none if the value is not valid.
 pub fn layout_option_percentage(w: WindowId, name: &str, total: u32) -> Option<u32> {
     let value = options_read(&[OptionsOwner::Window(w)], |sets| sets[0].string(name))?;
-    let value = CString::new(value).unwrap_or_default();
-    // SAFETY: `value` is a C string that lives through the call, and `cause` is a pointer that
-    // the call sets to null or to a new C string.
-    unsafe {
-        let mut cause: *mut u8 = null_mut();
-        let size = args_string_percentage(
-            value.as_ptr().cast(),
-            0,
-            total as i64,
-            total as i64,
-            &raw mut cause,
-        );
-        if cause.is_null() {
-            return Some(size as u32);
-        }
-        free_(cause);
-        None
-    }
+    // A value with a NUL byte inside was an empty C string here, which is not a number either.
+    args_string_percentage_bytes(&value, 0, total as i64, total as i64)
+        .ok()
+        .map(|size| size as u32)
 }
 
 /// Set the size of a window. The size in pixels is not changed.
@@ -295,12 +280,8 @@ fn layout_pane_env(w: WindowId, wp: PaneId) -> Option<LayoutEnv> {
 
 /// The setting `pane-border-lines` of a pane (adapter for the option code, which takes pointers).
 fn pane_lines_of(wp: PaneId) -> Option<pane_lines> {
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
-        return None;
-    }
-    // SAFETY: the table gives the pointer of a pane, and its window is valid.
-    Some(unsafe { window_pane_get_pane_lines(wp) })
+    with_state(|st| st.panes.get(wp))?;
+    Some(window_pane_get_pane_lines_id(wp))
 }
 
 /// Take the cell from each pane of the leaf cells that were freed, and the parent from its cell.
@@ -374,12 +355,7 @@ pub fn layout_search_by_border(w: WindowId, x: u32, y: u32) -> Option<LayoutCell
 /// Update cell offsets based on their sizes.
 pub fn layout_fix_offsets(w: WindowId) {
     assert_no_scope("layout_fix_offsets");
-    let w = window_ptr_any(w);
-    if w.is_null() {
-        return;
-    }
-    // SAFETY: the table gives the pointer of a window.
-    unsafe { (*w).layout.fix_offsets() };
+    with_tree(w, LayoutTree::fix_offsets);
 }
 
 /// Is an extra line needed for the pane status line? This is the case for the most upper or
@@ -396,80 +372,89 @@ pub fn layout_add_horizontal_border(
 /// Update pane offsets and sizes based on their cells.
 pub fn layout_fix_panes(wid: WindowId, skip: Option<PaneId>) {
     assert_no_scope("layout_fix_panes");
-    let w = window_ptr_any(wid);
-    if w.is_null() {
+    if with_state(|st| st.windows.get(wid)).is_none() {
         return;
     }
-    let skip = skip.map_or(null_mut(), pane_ptr_any);
-    // SAFETY: the table gives the pointer of a window and of the pane.
-    unsafe {
-        let root = layout_root(wid);
-        let mut changed = false;
+    let root = layout_root(wid);
+    let mut changed = false;
 
-        for wp in window_panes(w) {
-            let wp = wp.as_ptr();
-            let Some(lc) = (*wp).layout_cell else {
-                continue;
-            };
-            let Some(g) = layout_cell_geometry(wid, lc) else {
-                continue;
-            };
-            if wp == skip {
-                continue;
+    for wp in window_pane_ids_of(wid, PaneList::Panes) {
+        let Some(lc) = with_state(|st| st.panes.with_any(wp, |p| p.layout_cell)).flatten() else {
+            continue;
+        };
+        let Some(g) = layout_cell_geometry(wid, lc) else {
+            continue;
+        };
+        if Some(wp) == skip {
+            continue;
+        }
+
+        let Some((old_xoff, old_yoff, old_sx, old_sy)) = with_state(|st| {
+            st.panes.with_mut_any(wp, |p| {
+                let old = (p.xoff, p.yoff, p.sx, p.sy);
+                p.xoff = g.xoff;
+                p.yoff = g.yoff;
+                old
+            })
+        }) else {
+            continue;
+        };
+        let mut sx = g.sx;
+        let mut sy = g.sy;
+
+        let status: pane_status =
+            pane_status::try_from(window_pane_get_pane_status_id(wp)).unwrap();
+        let floating = layout_cell_flags(wid, lc).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0);
+        if !floating && layout_add_horizontal_border(wid, root, lc, status) {
+            if status == pane_status::PANE_STATUS_TOP {
+                with_state(|st| st.panes.with_mut_any(wp, |p| p.yoff += 1));
             }
-
-            let (old_xoff, old_yoff, old_sx, old_sy) = ((*wp).xoff, (*wp).yoff, (*wp).sx, (*wp).sy);
-
-            (*wp).xoff = g.xoff;
-            (*wp).yoff = g.yoff;
-            let mut sx = g.sx;
-            let mut sy = g.sy;
-
-            let status: pane_status =
-                pane_status::try_from(window_pane_get_pane_status(wp)).unwrap();
-            if !window_pane_is_floating(wp) && layout_add_horizontal_border(wid, root, lc, status) {
-                if status == pane_status::PANE_STATUS_TOP {
-                    (*wp).yoff += 1;
-                }
-                if sy > 1 {
-                    sy -= 1;
-                }
+            if sy > 1 {
+                sy -= 1;
             }
+        }
 
-            if window_pane_scrollbar_reserve(wp) {
-                let sb_w = (*wp).scrollbar_style.width.max(1);
-                let sb_pad = (*wp).scrollbar_style.pad.max(0);
-                if (*w).sb_pos == PANE_SCROLLBARS_LEFT {
-                    if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32 {
-                        (*wp).xoff = (*wp).xoff.wrapping_add(sx as i32 - PANE_MINIMUM as i32);
+        if window_pane_scrollbar_reserve_id(wp) {
+            let sb_pos = with_state(|st| st.windows.with_any(wid, |w| w.sb_pos));
+            with_state(|st| {
+                st.panes.with_mut_any(wp, |p| {
+                    let sb_w = p.scrollbar_style.width.max(1);
+                    let sb_pad = p.scrollbar_style.pad.max(0);
+                    if sb_pos == Some(PANE_SCROLLBARS_LEFT) {
+                        if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32
+                        {
+                            p.xoff = p.xoff.wrapping_add(sx as i32 - PANE_MINIMUM as i32);
+                            sx = PANE_MINIMUM;
+                        } else {
+                            sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
+                            p.xoff += sb_w + sb_pad;
+                        }
+                    } else if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad)
+                        < PANE_MINIMUM as i32
+                    {
+                        // sb_pos == PANE_SCROLLBARS_RIGHT
                         sx = PANE_MINIMUM;
                     } else {
                         sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
-                        (*wp).xoff += sb_w + sb_pad;
                     }
-                } else if (sx as i32).wrapping_sub(sb_w).wrapping_sub(sb_pad) < PANE_MINIMUM as i32
-                {
-                    // sb_pos == PANE_SCROLLBARS_RIGHT
-                    sx = PANE_MINIMUM;
-                } else {
-                    sx = sx.wrapping_sub(sb_w as u32).wrapping_sub(sb_pad as u32);
-                }
-                (*wp).flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
-            }
-
-            window_pane_resize(wp, sx, sy);
-
-            if (*wp).xoff != old_xoff
-                || (*wp).yoff != old_yoff
-                || (*wp).sx != old_sx
-                || (*wp).sy != old_sy
-            {
-                changed = true;
-            }
+                    p.flags |= window_pane_flags::PANE_REDRAWSCROLLBAR;
+                })
+            });
         }
-        if changed {
-            redraw_invalidate_scene(w);
+
+        window_pane_resize_id(wp, sx, sy);
+
+        let moved = with_state(|st| {
+            st.panes.with_any(wp, |p| {
+                p.xoff != old_xoff || p.yoff != old_yoff || p.sx != old_sx || p.sy != old_sy
+            })
+        });
+        if moved == Some(true) {
+            changed = true;
         }
+    }
+    if changed {
+        redraw_invalidate_scene_id(wid);
     }
 }
 
@@ -518,56 +503,52 @@ pub fn layout_free(w: WindowId, only_nodes: bool) {
 
 /// Move and resize floating panes so they stay inside the window.
 fn layout_clamp_floating_panes(wid: WindowId, sx: u32, sy: u32) {
-    let w = window_ptr_any(wid);
-    if w.is_null() {
+    if with_state(|st| st.windows.get(wid)).is_none() {
         return;
     }
-    // SAFETY: the table gives the pointer of a window, and `window_z_panes` gives its panes.
-    unsafe {
-        for wp in window_z_panes(w).map(NonNull::as_ptr) {
-            let Some((_, lc)) = layout_pane_cell(pane_id_of(wp)) else {
-                continue;
-            };
-            let (Some(flags), Some(mut g)) =
-                (layout_cell_flags(wid, lc), layout_cell_geometry(wid, lc))
-            else {
-                continue;
-            };
-            if flags & LAYOUT_CELL_FLOATING == 0 {
-                continue;
-            }
-            let pad = u32::from(window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE);
-
-            let mut csx = g.sx;
-            let mut avail = sx.saturating_sub(2 * pad);
-            if csx > avail {
-                csx = avail.max(PANE_MINIMUM);
-            }
-            let mut csy = g.sy;
-            avail = sy.saturating_sub(2 * pad);
-            if csy > avail {
-                csy = avail.max(PANE_MINIMUM);
-            }
-            g.sx = csx;
-            g.sy = csy;
-
-            // The sums are C unsigned (an offset below zero wraps and so is outside the window).
-            if (g.xoff as u32).wrapping_add(g.sx).wrapping_add(pad) > sx {
-                if g.sx.wrapping_add(2 * pad) >= sx {
-                    g.xoff = pad as i32;
-                } else {
-                    g.xoff = sx.wrapping_sub(g.sx).wrapping_sub(pad) as i32;
-                }
-            }
-            if (g.yoff as u32).wrapping_add(g.sy).wrapping_add(pad) > sy {
-                if g.sy.wrapping_add(2 * pad) >= sy {
-                    g.yoff = pad as i32;
-                } else {
-                    g.yoff = sy.wrapping_sub(g.sy).wrapping_sub(pad) as i32;
-                }
-            }
-            layout_set_cell_size(wid, lc, g.sx, g.sy, g.xoff, g.yoff);
+    for wp in window_pane_ids_of(wid, PaneList::ZIndex) {
+        let Some((_, lc)) = layout_pane_cell(wp) else {
+            continue;
+        };
+        let (Some(flags), Some(mut g)) =
+            (layout_cell_flags(wid, lc), layout_cell_geometry(wid, lc))
+        else {
+            continue;
+        };
+        if flags & LAYOUT_CELL_FLOATING == 0 {
+            continue;
         }
+        let pad = u32::from(window_pane_get_pane_lines_id(wp) != pane_lines::PANE_LINES_NONE);
+
+        let mut csx = g.sx;
+        let mut avail = sx.saturating_sub(2 * pad);
+        if csx > avail {
+            csx = avail.max(PANE_MINIMUM);
+        }
+        let mut csy = g.sy;
+        avail = sy.saturating_sub(2 * pad);
+        if csy > avail {
+            csy = avail.max(PANE_MINIMUM);
+        }
+        g.sx = csx;
+        g.sy = csy;
+
+        // The sums are C unsigned (an offset below zero wraps and so is outside the window).
+        if (g.xoff as u32).wrapping_add(g.sx).wrapping_add(pad) > sx {
+            if g.sx.wrapping_add(2 * pad) >= sx {
+                g.xoff = pad as i32;
+            } else {
+                g.xoff = sx.wrapping_sub(g.sx).wrapping_sub(pad) as i32;
+            }
+        }
+        if (g.yoff as u32).wrapping_add(g.sy).wrapping_add(pad) > sy {
+            if g.sy.wrapping_add(2 * pad) >= sy {
+                g.yoff = pad as i32;
+            } else {
+                g.yoff = sy.wrapping_sub(g.sy).wrapping_sub(pad) as i32;
+            }
+        }
+        layout_set_cell_size(wid, lc, g.sx, g.sy, g.xoff, g.yoff);
     }
 }
 

@@ -2915,15 +2915,6 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
     events_fire("pane-resized", ep);
 }
 
-/// Set the size of a pane (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_resize(wp: *mut window_pane, sx: u32, sy: u32) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_resize_id(unsafe { pane_id_of(wp) }, sx, sy);
-}
-
 /// Put a pane in a mode (adapter for the old callers that have pointers; see
 /// `window_pane_set_mode_id`).
 ///
@@ -5653,16 +5644,6 @@ pub fn window_get_pane_status_id(w: WindowId) -> i32 {
         }
         _ => pane_status::PANE_STATUS_OFF as i32,
     }
-}
-
-/// Get the pane-border-status setting of a window (adapter for the old callers that have a
-/// pointer).
-///
-/// # Safety
-/// `w` is a live or closed window.
-pub unsafe fn window_get_pane_status(w: *mut window) -> i32 {
-    // SAFETY: the caller gives a valid window.
-    window_get_pane_status_id(unsafe { window_id_of(w) })
 }
 
 /// Get the pane-border-status setting of a pane: a floating pane has its own.
