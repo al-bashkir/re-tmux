@@ -11,6 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+// No forbid: `control_window_size` calls `control_get_window_size`, which reads the raw control
+// state of a client, and `update_window_offset` calls `tty_update_window_offset`, which follows the
+// session pointers of the clients.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::libc::sscanf_size;
@@ -38,13 +41,7 @@ struct ClientName(ClientId);
 
 impl std::fmt::Display for ClientName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = with_state(|st| st.clients.with_any(self.0, |c| c.name)).unwrap_or(null());
-        // SAFETY: `name` is the name field of the client with this ID, read just now: a C
-        // string that the client code writes when it makes the client (before the client is in
-        // the table) and frees with the client. The client is in the table, and the formatting
-        // that follows runs no code that frees it.
-        let name = unsafe { _s(name) };
-        std::fmt::Display::fmt(&name, f)
+        std::fmt::Display::fmt(&String::from_utf8_lossy(&client_name_bytes(self.0)), f)
     }
 }
 
@@ -94,43 +91,34 @@ fn control_window_size(c: ClientId, w: WindowId) -> Option<(u32, u32)> {
 }
 
 /// The pane that a window is zoomed on, or none if it is not zoomed.
-///
-/// (adapter for the zoom code of window_.rs, which takes pointers)
+/// It is the lowest tiled pane in the z order.
 fn zoomed_pane(w: WindowId) -> Option<PaneId> {
-    let wp = window_ptr(w);
-    if wp.is_null() {
+    if with_state(|st| {
+        st.windows
+            .with(w, |win| win.flags.intersects(window_flag::ZOOMED))
+    }) != Some(true)
+    {
         return None;
     }
-    // SAFETY: `wp` is the pointer of a live window, from the table just now, and the call runs no
-    // other server code. The pane that the call gives is a pane of the window.
-    unsafe {
-        let zwp = window_zoomed_pane(wp);
-        (!zwp.is_null()).then(|| pane_id_of(zwp))
-    }
+    window_pane_ids_of(w, PaneList::ZIndex)
+        .into_iter()
+        .rev()
+        .find(|&wp| {
+            layout_pane_cell(wp).is_some_and(|(_, lc)| {
+                !layout_cell_flags(w, lc).is_some_and(|flags| flags & LAYOUT_CELL_FLOATING != 0)
+            })
+        })
 }
 
-/// Unzoom a window and fire the events of it.
-///
-/// (adapter for the zoom code of window_.rs, which takes pointers)
+/// Unzoom a window and fire the events of it. The caller holds no scope of a table.
 fn unzoom_window(w: WindowId) {
-    let wp = window_ptr(w);
-    if !wp.is_null() {
-        // SAFETY: `wp` is the pointer of a live window, from the table just now. The caller
-        // holds no scope of a table, as the events of the unzoom fire.
-        unsafe { window_unzoom(wp, 1) };
-    }
+    window_unzoom_id(w, true);
 }
 
-/// Zoom a window on a pane.
-///
-/// (adapter for the zoom code of window_.rs, which takes pointers)
+/// Zoom a window on a pane. The caller holds no scope of a table, as the zoom sets the active
+/// pane and fires its events.
 fn zoom_pane(wp: PaneId) {
-    let p = pane_ptr(wp);
-    if !p.is_null() {
-        // SAFETY: `p` is the pointer of a live pane, from the table just now. The caller holds
-        // no scope of a table, as the zoom sets the active pane and fires its events.
-        unsafe { window_zoom(p) };
-    }
+    window_zoom_id(wp);
 }
 
 /// Update the offsets of the clients that show a window, and redraw them if they changed.
