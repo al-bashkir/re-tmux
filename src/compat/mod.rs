@@ -11,7 +11,6 @@ mod closefrom;
 mod daemon;
 mod getpeereid;
 mod setproctitle;
-mod strlcat;
 // osdep_get_cwd of macOS is the last user.
 #[cfg(any(target_os = "macos", test))]
 mod strlcpy;
@@ -23,7 +22,6 @@ pub use closefrom::closefrom;
 pub use daemon::daemon;
 pub use getpeereid::getpeereid;
 pub use setproctitle::setproctitle_;
-pub use strlcat::strlcat;
 #[cfg(target_os = "macos")]
 pub use strlcpy::strlcpy;
 pub use strtonum::strtonum_;

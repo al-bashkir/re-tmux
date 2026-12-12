@@ -453,17 +453,6 @@ pub(crate) fn client_environ_items(c: ClientId) -> Option<Vec<LoopEnviron>> {
     with_client(c, |c| c.environ_ref().map(format_loop_environ_items)).flatten()
 }
 
-/// The flags of a client as the text of `client_flags`: none if the client is gone.
-pub(crate) fn client_flags_text(c: ClientId) -> Option<Vec<u8>> {
-    let c = client_ptr_any(c);
-    if c.is_null() {
-        return None;
-    }
-    // SAFETY: the pointer is the one of a client in the table. The function reads the flags of
-    // the client and gives a static text, which is copied before the next call.
-    Some(unsafe { cstr_bytes(server_client_get_flags(c)) }?.to_vec())
-}
-
 /// The name of the key table that a client uses when it has no prefix: none if the client is gone.
 pub(crate) fn client_default_key_table(c: ClientId) -> Option<Vec<u8>> {
     let c = client_ptr_any(c);

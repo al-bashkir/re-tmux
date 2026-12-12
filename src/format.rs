@@ -1540,7 +1540,7 @@ pub fn format_cb_client_discarded(ft: &format_tree) -> format_table_type {
 }
 
 pub fn format_cb_client_flags(ft: &format_tree) -> format_table_type {
-    ft.c.and_then(format_ptr::client_flags_text)
+    ft.with_client(server_client_get_flags)
         .map_or_default(|flags| format!("{}", _b(&flags)).into())
 }
 
