@@ -475,6 +475,31 @@ pub fn now() -> Option<timeval> {
     (unsafe { ::libc::gettimeofday(&raw mut tv, std::ptr::null_mut()) } == 0).then_some(tv)
 }
 
+/// The bytes of a message that libevent logs: its C string, or "(null)" for null.
+///
+/// # Safety
+/// `msg` is null, or a C string that is valid for the life of the result.
+unsafe fn log_message<'a>(msg: *const u8) -> &'a [u8] {
+    if msg.is_null() {
+        return b"(null)";
+    }
+    // SAFETY: as the caller says.
+    unsafe { std::ffi::CStr::from_ptr(msg.cast()) }.to_bytes()
+}
+
+/// The log callback of libevent: the message goes to the log file of retmux.
+unsafe extern "C-unwind" fn log_cb(_severity: c_int, msg: *const u8) {
+    // SAFETY: libevent gives a C string, which lives until the callback returns.
+    crate::log::log_event_message(unsafe { log_message(msg) });
+}
+
+/// Send the log messages of libevent to the log file of retmux (`true`), or to nowhere (`false`).
+pub fn event_log_to_file(on: bool) {
+    let cb: event_log_cb = if on { Some(log_cb) } else { None };
+    // SAFETY: `log_cb` has the signature that libevent wants for a log callback, and None removes it.
+    unsafe { event_set_log_callback(cb) };
+}
+
 #[expect(non_snake_case)]
 #[inline]
 pub unsafe fn EVBUFFER_LENGTH(x: *mut evbuffer) -> usize {
@@ -1096,5 +1121,15 @@ mod tests {
         assert!((0..1_000_000).contains(&tv.tv_usec));
         let later = now().unwrap();
         assert!((later.tv_sec, later.tv_usec) >= (tv.tv_sec, tv.tv_usec));
+    }
+
+    #[test]
+    fn a_log_message_of_libevent_is_its_c_string_or_null() {
+        // SAFETY: these are C strings and null, and they live for the whole test.
+        unsafe {
+            assert_eq!(log_message(c"a message".as_ptr().cast()), b"a message");
+            assert_eq!(log_message(c"bad \xff".as_ptr().cast()), b"bad \xff");
+            assert_eq!(log_message(std::ptr::null()), b"(null)");
+        }
     }
 }

@@ -11,9 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
-use std::io::BufWriter;
+use std::os::fd::OwnedFd;
 use std::{
     fs::File,
     io::{LineWriter, Write},
@@ -21,7 +21,7 @@ use std::{
 };
 
 use crate::compat::{vis__, vis_flags};
-use crate::event_::event_set_log_callback;
+use crate::event_::event_log_to_file;
 use crate::*;
 
 macro_rules! log_debug {
@@ -37,9 +37,10 @@ static LOG_OPEN: AtomicBool = AtomicBool::new(false);
 
 const DEFAULT_ORDERING: Ordering = Ordering::SeqCst;
 
-unsafe extern "C-unwind" fn log_event_cb(_severity: c_int, msg: *const u8) {
-    // SAFETY: libevent gives a C string.
-    unsafe { log_debug!("{}", _s(msg)) }
+/// A message that libevent logs (see `event_log_to_file`): the text, up to its first NUL byte;
+/// bytes that are not UTF-8 make it "%s-invalid-utf8".
+pub fn log_event_message(msg: &[u8]) {
+    log_debug!("{}", _b(msg));
 }
 
 pub fn log_add_level() {
@@ -79,8 +80,7 @@ pub fn log_open(name: &CStr) {
 
     *LOG_FILE.lock().unwrap() = Some(LineWriter::new(file));
     LOG_OPEN.store(true, DEFAULT_ORDERING);
-    // SAFETY: log_event_cb has the signature that libevent wants for a log callback.
-    unsafe { event_set_log_callback(Some(log_event_cb)) };
+    event_log_to_file(true);
 }
 
 pub fn log_toggle(name: &CStr) {
@@ -97,40 +97,17 @@ pub fn log_close() {
     // If we drop the file when it's already closed it will panic in debug mode.
     // Because of this and our use of fork, extra care has to be made when closing the file.
     // see std::sys::pal::unix::fs::debug_assert_fd_is_open;
-    use std::os::fd::AsRawFd;
     LOG_OPEN.store(false, DEFAULT_ORDERING);
     if let Some(mut old_handle) = LOG_FILE.lock().unwrap().take() {
         let _flush_err = old_handle.flush(); // TODO
         match old_handle.into_inner() {
-            Ok(file) => {
-                // SAFETY: the file is open and its owner is not dropped, so nothing closes the
-                // descriptor twice.
-                unsafe {
-                    libc::close(file.as_raw_fd());
-                    std::mem::forget(file);
-                }
-            }
-            Err(err) => {
-                let lw = err.into_inner();
-                // TODO this is invalid, and compiler version dependent, but prevents a memory leak
-                // need a way to properly get out the file and drop the buffer
-                // SAFETY: not sound (see the TODO above): it relies on the layout of the two
-                // writers, and it only forgets the file, so the descriptor is not closed twice.
-                unsafe {
-                    let bw = std::mem::transmute::<
-                        std::io::LineWriter<std::fs::File>,
-                        BufWriter<File>,
-                    >(lw);
-                    let (file, _) = bw.into_parts();
-                    std::mem::forget(file);
-                }
-            }
+            Ok(file) => crate::sys::close(OwnedFd::from(file)),
+            // The flush failed again. The writer is forgotten, as the file was: the descriptor
+            // stays open, and only the buffer is not freed.
+            Err(err) => std::mem::forget(err.into_inner()),
         }
 
-        // SAFETY: None removes the callback.
-        unsafe {
-            event_set_log_callback(None);
-        }
+        event_log_to_file(false);
     }
 }
 
@@ -272,18 +249,14 @@ mod tests {
     #[test]
     fn a_message_of_libevent_goes_to_the_log() {
         let text = with_log(c"unit-event", || {
-            // SAFETY: libevent gives a C string (or null); so do these calls.
-            unsafe {
-                log_event_cb(2, c"a message of libevent".as_ptr().cast());
-                log_event_cb(2, c"bad \xff byte".as_ptr().cast());
-                log_event_cb(2, std::ptr::null());
-            }
+            log_event_message(b"a message of libevent");
+            log_event_message(b"bad \xff byte");
         });
         let text = String::from_utf8_lossy(&text);
         // A line is "SECONDS.MICROS MESSAGE [FILE:LINE]". A message that is not UTF-8 is replaced.
+        // (The text "(null)" for a null message is tested in event_.rs.)
         assert!(text.contains(" a message of libevent ["), "{text}");
         assert!(text.contains(" %s-invalid-utf8 ["), "{text}");
-        assert!(text.contains(" (null) ["), "{text}");
     }
 
     #[test]

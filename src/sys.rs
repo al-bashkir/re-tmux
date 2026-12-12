@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::io::IoSlice;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 
 /// The errno of a call that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +336,15 @@ pub(crate) fn unlink(path: &std::ffi::CStr) -> Result<(), Errno> {
         return Err(Errno::last());
     }
     Ok(())
+}
+
+/// Close a descriptor (`close`). An error is not reported: the descriptor can be closed already
+/// (a child that closed every descriptor), and a caller can do nothing else. The owner of `fd`
+/// is gone, so the standard library does not close it a second time and does not stop on it.
+pub(crate) fn close(fd: OwnedFd) {
+    let raw = fd.into_raw_fd();
+    // SAFETY: `raw` is not owned by anything now, so this is the only close of it.
+    unsafe { libc::close(raw) };
 }
 
 /// The user id of the process (`getuid`).
@@ -745,6 +754,14 @@ mod tests {
 
         setblocking(fd, true).unwrap();
         assert_eq!(fd_flags(fd).unwrap(), before);
+    }
+
+    #[test]
+    fn close_ends_the_write_side_of_a_pipe() {
+        let (mut read, write) = std::io::pipe().unwrap();
+        close(OwnedFd::from(write));
+        // The reader sees the end of the file, so the descriptor is closed.
+        assert_eq!(read.read(&mut [0u8; 4]).unwrap(), 0);
     }
 
     #[test]
