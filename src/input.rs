@@ -964,7 +964,7 @@ unsafe fn input_stop_utf8(ictx: &mut input_ctx) {
 
         if ictx.utf8started != 0 {
             utf8_copy(&mut ictx.cell.cell.data, &REPLACEMENT_CHARACTER);
-            screen_write_collect_add(sctx, &raw mut ictx.cell.cell);
+            (*sctx).collect_add(&ictx.cell.cell);
         }
         ictx.utf8started = 0;
     }
@@ -1315,7 +1315,7 @@ unsafe fn input_parse(ictx: &mut input_ctx, buf: &[u8]) {
         // be the minority.
         if !itr.handler_is_input_print {
             // SAFETY: the caller started the context.
-            unsafe { screen_write_collect_end(ictx.sctx()) };
+            unsafe { (*ictx.sctx()).collect_end() };
         }
 
         // Execute the handler, if any. Don't switch state if it
@@ -1571,7 +1571,7 @@ unsafe fn input_print(ictx: &mut input_ctx) -> i32 {
         }
 
         utf8_set(&mut ictx.cell.cell.data, ictx.ch as u8);
-        screen_write_collect_add(sctx, &ictx.cell.cell);
+        (*sctx).collect_add(&ictx.cell.cell);
 
         utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
         ictx.flags |= input_flags::INPUT_LAST;
@@ -1697,7 +1697,7 @@ unsafe fn input_c0_dispatch(ictx: &mut input_ctx) -> i32 {
                     } else {
                         gc = grid_get_cell(&*screen_grid(s), (*s).cx, line);
                         grid_set_tab(&mut gc, width);
-                        screen_write_collect_add(sctx, &raw const gc);
+                        (*sctx).collect_add(&gc);
                     }
                 }
             }
@@ -2106,7 +2106,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                         }
                         utf8_copy(&mut ictx.cell.cell.data, &ictx.last);
                         for _ in 0..n {
-                            screen_write_collect_add(sctx, &raw const ictx.cell.cell);
+                            (*sctx).collect_add(&ictx.cell.cell);
                         }
                     }
                 }
@@ -3080,7 +3080,7 @@ unsafe fn input_top_bit_set(ictx: &mut input_ctx) -> i32 {
         // log_debug!("input_top_bit_set {} '%*s' (width {})", (*ud).size, (int)(*ud).size, (*ud).data, (*ud).width);
 
         utf8_copy(&mut ictx.cell.cell.data, &*ud);
-        screen_write_collect_add(sctx, &raw mut ictx.cell.cell);
+        (*sctx).collect_add(&ictx.cell.cell);
 
         utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
         ictx.flags |= input_flags::INPUT_LAST;

@@ -794,8 +794,8 @@ impl DrawCtx {
 
     /// Write a cell at the cursor (`screen_write_cell`).
     pub fn cell(&mut self, gc: &grid_cell) {
-        // SAFETY: the context is started (see `new`), and `gc` is a cell.
-        unsafe { screen_write_cell(self.ctx.as_ptr(), gc) };
+        // SAFETY: the context is started (see `new`), and nothing else uses it during the call.
+        unsafe { self.ctx.as_mut() }.cell(gc);
     }
 
     /// Write the character `ch` with the cell `gc` (`screen_write_putc`).

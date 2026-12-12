@@ -6142,7 +6142,7 @@ unsafe fn window_copy_write_one(
                         screen_write_putc(ctx, &raw const gc, b' ');
                     }
                 }
-                CellDraw::Cell => screen_write_cell(ctx, &raw mut gc),
+                CellDraw::Cell => (*ctx).cell(&gc),
             }
         }
     }

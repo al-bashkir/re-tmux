@@ -596,7 +596,7 @@ unsafe fn put_char(ctx: *mut screen_write_ctx, gc: &mut grid_cell, ch: char) {
             screen_write_putc(ctx, gc, ch as u8);
         } else if let Some(ud) = utf8_data_of(ch) {
             gc.data = ud;
-            screen_write_cell(ctx, gc);
+            (*ctx).cell(gc);
         }
     }
 }
