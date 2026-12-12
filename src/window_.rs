@@ -2407,7 +2407,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         pipe_pid: 0,
         pipe_event: null_mut(),
         pipe_offset: window_pane_offset { used: 0 },
-        screen: null_mut(),
+        screen: ShownScreen::Base,
         base: screen_new(sx, sy, hlimit),
         status_screen: screen_new(1, 1, 0),
         modes: Vec::new(),
@@ -2442,13 +2442,6 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
     // that window_pane_destroy removes.
     let wp = PaneId(id);
     with_state(|s| s.panes.insert(wp, wpn, 1));
-    // The pointers into the pane are set now that it has its place: the table keeps the Box on the
-    // heap until it gives the Box back.
-    with_state(|s| {
-        s.panes.with_mut_any(wp, |p| {
-            p.screen = &raw mut p.base;
-        })
-    });
     Some(wp)
 }
 
@@ -2508,7 +2501,7 @@ unsafe fn window_pane_free_modes(wp: *mut window_pane) {
     }
 
     // SAFETY: the caller gives a pane that the table holds.
-    unsafe { (*wp).screen = &raw mut (*wp).base };
+    unsafe { (*wp).screen = ShownScreen::Base };
 }
 
 /// The entry of a mode, or none if the mode is gone.
@@ -2545,7 +2538,8 @@ fn window_mode_entry_remove(mode: ModeId) {
     drop(with_state(|st| st.modes.remove(mode)));
 }
 
-/// Start the mode of an entry. The result is the screen of the mode, null if the mode cannot start.
+/// Start the mode of an entry. The result is false if the mode cannot start. A mode that starts has
+/// a screen (`window_mode_with_screen`).
 ///
 /// # Safety
 /// `wme` is an entry of the table. `item`, `fs` and `args` are null or valid for the `init` function
@@ -2555,7 +2549,7 @@ unsafe fn window_mode_init(
     item: *mut cmdq_item,
     fs: *mut cmd_find_state,
     args: *mut args,
-) -> *mut screen {
+) -> bool {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
     let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
     let item = (!item.is_null())
@@ -2563,7 +2557,57 @@ unsafe fn window_mode_init(
         .then(|| unsafe { cmdq_item_id_of(item) });
     // SAFETY: the caller gives a valid state and valid arguments if they are not null.
     let (fs, args) = unsafe { (fs.as_ref().copied(), args.as_ref()) };
-    (mode.ops.init)(id, item, fs, args).map_or(null_mut(), NonNull::as_ptr)
+    (mode.ops.init)(id, item, fs, args).is_some()
+}
+
+/// Run `f` on the screen of a mode (the screen that its pane shows while the mode is the first
+/// one). It gets no call if the mode is gone. `f` calls no server code.
+pub fn window_mode_with_screen(mode: ModeId, f: &mut dyn FnMut(&mut screen)) {
+    let Some(mode) = with_state(|st| st.modes.with_any(mode, |wme| (wme.mode, wme.id))) else {
+        return;
+    };
+    (mode.0.ops.with_screen)(mode.1, f);
+}
+
+/// Run `f` on the screen that a pane shows: its base screen, or the screen of its first mode. It
+/// gets no call if the mode is gone. `f` calls no server code.
+pub fn window_pane_with_shown_screen<R>(
+    wp: &window_pane,
+    f: impl FnOnce(&screen) -> R,
+) -> Option<R> {
+    match wp.screen {
+        ShownScreen::Base => Some(f(&wp.base)),
+        ShownScreen::Mode(mode) => {
+            let mut f = Some(f);
+            let mut out = None;
+            window_mode_with_screen(mode, &mut |s| {
+                if let Some(f) = f.take() {
+                    out = Some(f(s));
+                }
+            });
+            out
+        }
+    }
+}
+
+/// The pointer of the screen that a pane shows (adapter for the code that holds screen pointers).
+/// A pane whose mode is gone shows its base screen. The pointer is valid until the mode, or the
+/// pane, is freed.
+///
+/// # Safety
+/// `wp` points to a pane.
+pub unsafe fn window_pane_screen_ptr(wp: *mut window_pane) -> *mut screen {
+    // SAFETY: as the caller says.
+    let shown = unsafe { (*wp).screen };
+    if let ShownScreen::Mode(mode) = shown {
+        let mut found = null_mut();
+        window_mode_with_screen(mode, &mut |s| found = std::ptr::from_mut(s));
+        if !found.is_null() {
+            return found;
+        }
+    }
+    // SAFETY: as the caller says.
+    unsafe { &raw mut (*wp).base }
 }
 
 /// Run the `free` function of the mode of an entry.
@@ -3002,7 +3046,6 @@ pub fn window_pane_set_mode_id(
                         swp,
                         mode,
                         mode_data: ModeData::None,
-                        screen: null_mut(),
                         prefix: 1,
                         kill: false,
                     }),
@@ -3011,8 +3054,7 @@ pub fn window_pane_set_mode_id(
                 st.panes.with_mut_any(id, |p| p.modes.insert(0, mode_id));
                 wme
             });
-            (*wme.as_ptr()).screen = window_mode_init(wme, item, fs, args_ptr);
-            if (*wme.as_ptr()).screen.is_null() {
+            if !window_mode_init(wme, item, fs, args_ptr) {
                 with_state(|st| {
                     st.panes
                         .with_mut_any(id, |p| p.modes.retain(|&m| m != mode_id))
@@ -3023,7 +3065,7 @@ pub fn window_pane_set_mode_id(
             wme
         };
         (*wme.as_ptr()).kill = args.is_some_and(|a| a.has(b'k'));
-        (*wp).screen = (*wme.as_ptr()).screen;
+        (*wp).screen = ShownScreen::Mode((*wme.as_ptr()).id);
 
         window_pane_mode_redraw(id);
         window_fire_pane_mode_changed("pane-mode-entered", id, p, Some(name), true);
@@ -3084,12 +3126,12 @@ pub fn window_pane_reset_mode_id(id: PaneId) {
     let name = if let Some(next) = next {
         // SAFETY: `next` is the first entry of the modes of the pane (see above), and its mode
         // is a mode static.
-        let (screen, mode) = unsafe { ((*next.as_ptr()).screen, (*next.as_ptr()).mode) };
+        let (next_id, mode) = unsafe { ((*next.as_ptr()).id, (*next.as_ptr()).mode) };
         let name = mode.name;
         log_debug!("{}: next mode is {}", func, name);
         let size = with_state(|st| {
             st.panes.with_mut_any(id, |p| {
-                p.screen = screen;
+                p.screen = ShownScreen::Mode(next_id);
                 (p.sx, p.sy)
             })
         });
@@ -3104,7 +3146,7 @@ pub fn window_pane_reset_mode_id(id: PaneId) {
         with_state(|st| {
             st.panes.with_mut_any(id, |p| {
                 p.flags &= !window_pane_flags::PANE_UNSEENCHANGES;
-                p.screen = &raw mut p.base;
+                p.screen = ShownScreen::Base;
             })
         });
         None
@@ -3474,12 +3516,10 @@ fn synchronized_panes(id: PaneId) -> Vec<PaneId> {
 pub fn window_pane_bracket_paste_id(id: PaneId) -> bool {
     with_state(|st| {
         st.panes.with_any(id, |p| {
-            // SAFETY: `screen` of a pane is null, or points to its base screen or to the screen of
-            // its first mode, which live as long as the pane entry does.
-            unsafe { p.screen.as_ref() }
-                .is_some_and(|screen| screen.mode.intersects(mode_flag::MODE_BRACKETPASTE))
+            window_pane_with_shown_screen(p, |s| s.mode.intersects(mode_flag::MODE_BRACKETPASTE))
         })
     })
+    .flatten()
     .unwrap_or(false)
 }
 
@@ -4870,11 +4910,11 @@ pub unsafe fn window_pane_update_used_data(
 }
 
 pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
-    // SAFETY: the caller gives a live pane `wp`. `screen` is the screen that the pane shows: its
+    // SAFETY: the caller gives a live pane `wp`. The screen is the one that the pane shows: its
     // base screen, or the screen of its first mode, valid while the mode is in the list (the mode
     // code owns it), and nothing changes the modes during the call.
     unsafe {
-        screen_set_default_cursor(&mut *(*wp).screen, (*wp).options_ptr());
+        screen_set_default_cursor(&mut *window_pane_screen_ptr(wp), (*wp).options_ptr());
     }
 }
 
@@ -5480,23 +5520,19 @@ pub fn window_pane_send_theme_update_id(id: PaneId) {
     if window_pane_exited_id(id) {
         return;
     }
-    let Some((changed, screen)) = with_state(|st| {
+    let Some((changed, updates)) = with_state(|st| {
         st.panes.with_any(id, |p| {
             (
                 p.flags.intersects(window_pane_flags::PANE_THEMECHANGED),
-                p.screen,
+                window_pane_with_shown_screen(p, |s| {
+                    s.mode.intersects(mode_flag::MODE_THEME_UPDATES)
+                }),
             )
         })
     }) else {
         return;
     };
-    if !changed {
-        return;
-    }
-    // SAFETY: `screen` is the field `screen` of the pane: the base screen of the pane, or the
-    // screen of its first mode. The mode code owns that pointer and keeps it valid while the
-    // mode is in the list, and nothing between the read and this use sets or resets a mode.
-    if !unsafe { (*screen).mode }.intersects(mode_flag::MODE_THEME_UPDATES) {
+    if !changed || updates != Some(true) {
         return;
     }
 

@@ -1077,7 +1077,7 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
     // SAFETY: as the caller says. The screen is written by the screen code, which does not run
     // here.
     unsafe {
-        let s = (*wp).screen;
+        let s = window_pane_screen_ptr(wp);
         let sx = screen_size_x(s);
         let sy = screen_size_y(s);
         if sx == 0 || sy == 0 {

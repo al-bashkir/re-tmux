@@ -1401,12 +1401,13 @@ pub unsafe fn tty_window_offset1(
             return 1;
         }
 
-        if !(*(*wp).screen).mode.intersects(mode_flag::MODE_CURSOR) {
+        let shown = window_pane_screen_ptr(wp);
+        if !(*shown).mode.intersects(mode_flag::MODE_CURSOR) {
             *ox = 0;
             *oy = 0;
         } else {
-            cx = ((*wp).xoff as u32).wrapping_add((*(*wp).screen).cx);
-            cy = ((*wp).yoff as u32).wrapping_add((*(*wp).screen).cy);
+            cx = ((*wp).xoff as u32).wrapping_add((*shown).cx);
+            cy = ((*wp).yoff as u32).wrapping_add((*shown).cy);
 
             if cx < *sx {
                 *ox = 0;
@@ -1985,7 +1986,7 @@ pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane) {
     unsafe {
         use crate::server_state::with_images;
 
-        let s = (*wp).screen;
+        let s = window_pane_screen_ptr(wp);
         let mut n = 0;
         // Drawing an image does not change the list; an ID that the store does not know is no image.
         while let Some(&id) = (*s).images.as_deref().and_then(|list| list.get(n)) {

@@ -680,7 +680,7 @@ unsafe fn screen_write_initctx(
             // have to move.
             if !(*ctx).wp.is_null()
                 && ((*ctx).wp != (*(*(*ctx).wp).window).active
-                    || (*(*ctx).wp).screen != &raw mut (*(*ctx).wp).base)
+                    || (*(*ctx).wp).screen != ShownScreen::Base)
             {
                 (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_SYNC;
             } else {
@@ -733,7 +733,7 @@ pub unsafe fn screen_write_start_pane(
     // the pane is used) or a screen with a grid.
     unsafe {
         if s.is_null() {
-            s = (*wp).screen;
+            s = window_pane_screen_ptr(wp);
         }
         screen_write_init(ctx, s);
         (*ctx).wp = wp;

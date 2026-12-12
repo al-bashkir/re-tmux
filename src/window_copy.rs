@@ -33,6 +33,7 @@ pub static WINDOW_COPY_MODE: window_mode = window_mode {
         command: Some(window_copy_mode_command),
         formats: Some(window_copy_mode_formats),
         get_screen: Some(window_copy_mode_get_screen),
+        with_screen: window_copy_mode_with_screen,
         update: None,
         key: None,
     },
@@ -51,6 +52,7 @@ pub static WINDOW_VIEW_MODE: window_mode = window_mode {
         command: Some(window_copy_mode_command),
         formats: Some(window_copy_mode_formats),
         get_screen: Some(window_copy_mode_get_screen),
+        with_screen: window_copy_mode_with_screen,
         update: None,
         key: None,
     },
@@ -2043,6 +2045,18 @@ fn window_copy_mode_get_screen(id: ModeId) -> Option<NonNull<screen>> {
     let wme = window_copy_entry(id)?.as_ptr();
     // SAFETY: the entry is in the table, so its data is alive.
     NonNull::new(unsafe { (*window_copy_data(wme)).backing })
+}
+
+/// Run `f` on the screen that the pane shows while the mode is the first one (the screen of the
+/// mode, not its backing screen). `f` calls no server code.
+fn window_copy_mode_with_screen(id: ModeId, f: &mut dyn FnMut(&mut screen)) {
+    with_state(|st| {
+        st.modes.with_mut_any(id, |wme| {
+            if let ModeData::Copy(data) = &mut wme.mode_data {
+                f(&mut data.screen);
+            }
+        })
+    });
 }
 
 /// Add the format keys of the mode to a format tree.

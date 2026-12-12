@@ -2649,6 +2649,12 @@ pub fn mode_tree_start_ops(
     NonNull::new(screen.as_ptr())
 }
 
+/// Run `f` on the screen of the tree of a mode (the screen that its pane shows). It gets no call if
+/// the tree is gone. `f` calls no server code.
+pub fn mode_tree_with_screen(mode: ModeId, f: &mut dyn FnMut(&mut screen)) {
+    mode_tree_with_ref(mode, |t| f(&mut t.screen.borrow_mut()));
+}
+
 /// Run a function on the live tree of a mode, in a scope of the table: it is not run if the tree is
 /// gone. The function calls no other server code, and no function of the mode.
 fn mode_tree_with_mut<R>(mode: ModeId, f: impl FnOnce(&mut mode_tree_data) -> R) -> Option<R> {

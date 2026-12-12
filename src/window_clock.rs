@@ -32,6 +32,7 @@ pub static WINDOW_CLOCK_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
+        with_screen: window_clock_with_screen,
     },
 };
 
@@ -56,6 +57,12 @@ fn with_data<R>(mode: ModeId, f: impl FnOnce(&mut ClockMode) -> R) -> Option<R> 
         })
     })
     .flatten()
+}
+
+/// Run `f` on the screen of a clock mode (the screen that its pane shows). It gets no call if the
+/// mode is gone.
+fn window_clock_with_screen(mode: ModeId, f: &mut dyn FnMut(&mut screen)) {
+    with_data(mode, |data| f(&mut data.screen));
 }
 
 #[rustfmt::skip]

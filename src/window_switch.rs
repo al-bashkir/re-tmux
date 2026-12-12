@@ -49,6 +49,7 @@ pub static WINDOW_SWITCH_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
+        with_screen: window_switch_with_screen,
     },
 };
 
@@ -266,6 +267,16 @@ fn with_data<R>(mode: ModeId, f: impl FnOnce(&mut SwitchMode) -> R) -> Option<R>
         })
     })
     .flatten()
+}
+
+/// Run `f` on the screen of a switch mode (the screen that its pane shows). It gets no call if the
+/// mode is gone, or if it has no screen (it is out of the mode).
+fn window_switch_with_screen(mode: ModeId, f: &mut dyn FnMut(&mut screen)) {
+    with_data(mode, |data| {
+        if let Some(s) = data.screen.as_deref_mut() {
+            f(s);
+        }
+    });
 }
 
 /// A row for a session or window. The text is the format expanded for it: the names in it are

@@ -39,12 +39,7 @@ pub(crate) fn socket_path() -> Option<Vec<u8>> {
 /// Run `f` on the screen of a pane: its base screen, or the screen of its first mode. It gives
 /// none if the pane has no screen yet.
 pub(crate) fn with_pane_screen<R>(wp: &window_pane, f: impl FnOnce(&screen) -> R) -> Option<R> {
-    if wp.screen.is_null() {
-        return None;
-    }
-    // SAFETY: the screen of a pane is its base screen or the screen of its first mode, and the
-    // pane keeps both while it is in the table.
-    Some(f(unsafe { &*wp.screen }))
+    window_pane_with_shown_screen(wp, f)
 }
 
 /// The default colour of a pane, from `pick` (the foreground or the background of its default

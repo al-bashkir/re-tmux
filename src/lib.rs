@@ -1429,6 +1429,17 @@ struct ModeOps {
     >,
     formats: Option<fn(ModeId, &mut format_tree)>,
     get_screen: Option<fn(ModeId) -> Option<NonNull<screen>>>,
+    /// Run the function on the screen that the pane shows while the mode is the first one (it is
+    /// not the backing screen of `get_screen`). No call if the mode is gone, or has no screen.
+    with_screen: fn(ModeId, &mut dyn FnMut(&mut screen)),
+}
+
+/// The screen that a pane shows: its base screen, or the screen of its first mode (the mode owns
+/// that screen, and the mode code gives it out in a closure: `window_pane_with_shown_screen`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShownScreen {
+    Base,
+    Mode(ModeId),
 }
 
 /// Active window mode. The table `modes` of the server state owns it (see `ModeId`): the entry
@@ -1447,7 +1458,6 @@ struct window_mode_entry {
     /// scope of the table.
     mode_data: ModeData,
 
-    screen: *mut screen,
     prefix: u32,
 
     kill: bool,
@@ -1606,7 +1616,7 @@ struct window_pane {
     pipe_event: *mut bufferevent,
     pipe_offset: window_pane_offset,
 
-    screen: *mut screen,
+    screen: ShownScreen,
     base: screen,
 
     status_screen: screen,

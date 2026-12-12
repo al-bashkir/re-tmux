@@ -1288,7 +1288,7 @@ fn redraw_draw_pane_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: 
     }
     // SAFETY: the pointer is of a pane that is in the table, and its screen and palette are parts
     // of it that stay while the span is drawn.
-    let (s, palette) = unsafe { ((*wp).screen, &raw mut (*wp).palette) };
+    let (s, palette) = unsafe { (window_pane_screen_ptr(wp), &raw mut (*wp).palette) };
     let mut defaults = grid_cell::ZERO;
 
     // The pane can be smaller than the scene says if the scene is about to be rebuilt.
@@ -1469,7 +1469,7 @@ fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32
     }
     // SAFETY: the pointer is of a pane that is in the table, and its screen is a part of it that
     // stays while the span is drawn.
-    let s = unsafe { (*wp).screen };
+    let s = unsafe { window_pane_screen_ptr(wp) };
     let Some((gc, sb_w, sb_pad)) = with_state(|st| {
         st.panes.with_any(id, |p| {
             let style = &p.scrollbar_style;

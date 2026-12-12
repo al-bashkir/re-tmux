@@ -310,9 +310,7 @@ impl pane_snap {
                 zindex,
                 sx: p.sx,
                 sy: p.sy,
-                // SAFETY: the screen of a pane is its own screen or the screen of a mode of it,
-                // valid while the pane is.
-                title: unsafe { (*p.screen).title() }.to_vec(),
+                title: window_pane_with_shown_screen(p, |s| s.title().to_vec()).unwrap_or_default(),
             })
         })
     }

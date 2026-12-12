@@ -2799,7 +2799,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             }
             s = menu_screen(menu);
         } else if !wp.is_null() && (*c).prompt.is_null() {
-            s = (*wp).screen;
+            s = window_pane_screen_ptr(wp);
         } else {
             s = (*c).status.active;
         }
@@ -2900,9 +2900,9 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             if (*c).overlay.is_none() && (*w).menu.is_none() {
                 mode &= !ALL_MOUSE_MODES;
                 for loop_ in window_panes(w).map(NonNull::as_ptr) {
-                    if (*(*loop_).screen)
-                        .mode
-                        .intersects(mode_flag::MODE_MOUSE_ALL)
+                    if window_pane_with_shown_screen(&*loop_, |s| {
+                        s.mode.intersects(mode_flag::MODE_MOUSE_ALL)
+                    }) == Some(true)
                     {
                         mode |= mode_flag::MODE_MOUSE_ALL;
                     }

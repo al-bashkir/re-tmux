@@ -58,6 +58,7 @@ pub static WINDOW_BUFFER_MODE: window_mode = window_mode {
         command: None,
         formats: None,
         get_screen: None,
+        with_screen: mode_tree_with_screen,
     },
 };
 
