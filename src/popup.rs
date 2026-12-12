@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 use crate::format_ptr::{OptionsSource, ScreenDraw};
 use crate::menu_::menu_style_cell;
+use crate::options_::{OptionsOwner, options_read};
 use crate::*;
 
 bitflags::bitflags! {
@@ -834,11 +835,11 @@ pub fn popup_display(
     drop(ft);
 
     let mut scr = screen_new(jx, jy, 0);
-    // SAFETY: the global window options are set up when the server runs.
-    unsafe { screen_set_default_cursor(&mut scr, global_w_options()) };
     let mut palette = colour_palette_init();
-    // SAFETY: as above.
-    colour_palette_from_option(Some(&mut palette), unsafe { &*global_w_options() });
+    options_read(&[OptionsOwner::GlobalWindow], |sets| {
+        screen_set_default_cursor(&mut scr, sets[0]);
+        colour_palette_from_option(Some(&mut palette), sets[0]);
+    });
 
     let id = take_next_popup_id();
     let mut pd = Box::new(popup_data {

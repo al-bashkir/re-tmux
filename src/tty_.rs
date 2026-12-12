@@ -607,7 +607,7 @@ pub unsafe fn tty_start_tty(tty_ptr: *mut tty) {
             let _ = sys::tcflush(fd, libc::TCOFLUSH);
         }
 
-        if options_get_number_(global_options(), "clear-on-attach") != 0 {
+        if options_global_number("clear-on-attach") != 0 {
             tty_putcode(tty, tty_code_code::TTYC_SMCUP);
             tty_putcode(tty, tty_code_code::TTYC_CLEAR);
         } else {
@@ -779,7 +779,7 @@ pub unsafe fn tty_stop_tty(tty_ptr: *mut tty) {
         }
         tty_raw(fd, tty.term().string(tty_code_code::TTYC_SGR0));
         tty_raw(fd, tty.term().string(tty_code_code::TTYC_RMKX));
-        if options_get_number_(global_options(), "clear-on-attach") != 0 {
+        if options_global_number("clear-on-attach") != 0 {
             tty_raw(fd, tty.term().string(tty_code_code::TTYC_CLEAR));
         }
         if tty.cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT {
@@ -809,7 +809,7 @@ pub unsafe fn tty_stop_tty(tty_ptr: *mut tty) {
         if tty_use_margin(tty) {
             tty_raw(fd, tty.term().string(tty_code_code::TTYC_DSMG));
         }
-        if options_get_number_(global_options(), "clear-on-attach") != 0 {
+        if options_global_number("clear-on-attach") != 0 {
             tty_raw(fd, tty.term().string(tty_code_code::TTYC_RMCUP));
         } else {
             tty_raw(fd, tty.term().string(tty_code_code::TTYC_CLEAR));
@@ -872,10 +872,10 @@ pub unsafe fn tty_update_features(tty_ptr: *mut tty) {
         if tty_use_margin(tty) {
             tty_putcode(tty, tty_code_code::TTYC_ENMG);
         }
-        if options_get_number_(global_options(), "extended-keys") != 0 {
+        if options_global_number("extended-keys") != 0 {
             tty_putcode(tty, tty_code_code::TTYC_ENEKS);
         }
-        if options_get_number_(global_options(), "focus-events") != 0 {
+        if options_global_number("focus-events") != 0 {
             tty_putcode(tty, tty_code_code::TTYC_ENFCS);
         }
         tty_putcode(tty, tty_code_code::TTYC_ENESC);
@@ -1050,13 +1050,10 @@ pub fn tty_putn(tty: &mut tty, mut buf: &[u8], width: u32) {
     }
 }
 
-#[expect(unsafe_code)]
 pub fn tty_set_italics(tty: &mut tty) {
     if tty.has(tty_code_code::TTYC_SITM) {
-        // SAFETY: the global options are valid, and the string is used at once.
-        let s = unsafe { options_get_string_(global_options(), "default-terminal") };
-        // SAFETY: the option gives a C string.
-        let screen = unsafe { streq_(s, "screen") || libc::strncmp(s, c!("screen-"), 7) == 0 };
+        let s = options_global_string("default-terminal");
+        let screen = s == b"screen" || s.starts_with(b"screen-");
         if !screen {
             tty_putcode(tty, tty_code_code::TTYC_SITM);
             return;
@@ -3764,7 +3761,7 @@ pub unsafe fn tty_window_default_style(gc: *mut grid_cell, wp: *mut window_pane)
 #[expect(unsafe_code)]
 unsafe fn tty_style_changed(wp: *mut window_pane) {
     unsafe {
-        let oo = &*(*wp).options_ptr();
+        let oo = (*wp).options_ref();
 
         // log_debug("%%%u: style changed", (*wp).id);
         (*wp).flags &= !window_pane_flags::PANE_STYLECHANGED;

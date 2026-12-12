@@ -10,7 +10,7 @@ use std::{
     collections::BTreeMap,
 };
 
-use crate::options_::options_get_user;
+use crate::options_::{OptionsOwner, options_get_user, options_read};
 use crate::*;
 
 /// What an agent does.
@@ -266,13 +266,10 @@ const CHECK_MS: u64 = 1000;
 
 /// The value of the global user option `name`, if it is set.
 fn global_user_option(name: &str) -> Option<Vec<u8>> {
-    // SAFETY: the global session options are set when the server starts and never freed before it
-    // ends.
-    let oo = unsafe {
-        let global = global_s_options();
-        &*global
-    };
-    options_get_user(oo, name).map(<[u8]>::to_vec)
+    options_read(&[OptionsOwner::GlobalSession], |sets| {
+        options_get_user(sets[0], name).map(<[u8]>::to_vec)
+    })
+    .flatten()
 }
 
 /// The options of the agent search: @agents-names (the names that the user adds to the known
@@ -999,7 +996,7 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
         let text = notice_text(&name, &(*s).name, (*wl.as_ptr()).idx, pane, state);
         agents_fire_event(s, wl.as_ptr(), wp, &name, state);
         // The system channel is the server's own: the global option, once, with or without clients.
-        if notify_channels(options_get_user(&*global_s_options(), "@agents-notify")).system {
+        if notify_channels(global_user_option("@agents-notify").as_deref()).system {
             notify_system(&text);
         }
         // No client shows the window of the pane: the pane is not seen, or no message is made.

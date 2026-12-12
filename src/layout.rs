@@ -17,7 +17,7 @@
 use crate::layout_ops::{
     FloatingWindow, LayoutArgs, floating_args_parse, split_floating_geometry, tiled_size,
 };
-use crate::options_::options_get_string_;
+use crate::options_::{OptionsOwner, options_read};
 use crate::*;
 
 /// Initialize cell geometry to the sentinel values (none).
@@ -256,16 +256,21 @@ pub fn layout_window_panes(w: WindowId) -> Vec<(PaneId, Option<LayoutCellId>)> {
 /// The value of a window option that is a size or a percentage of `total` (`main-pane-height`
 /// and the like), from 0 to `total`. Return none if the value is not valid.
 pub fn layout_option_percentage(w: WindowId, name: &str, total: u32) -> Option<u32> {
-    let oo = with_state(|st| st.windows.with_any(w, window::options_ptr))?;
-    if oo.is_null() {
-        return None;
-    }
-    // SAFETY: the options belong to the window and no code that frees them runs here; the string
-    // is read before the options can change.
+    let value = options_read(&[OptionsOwner::Window(w)], |sets| {
+        sets[0].string(name).to_vec()
+    })?;
+    let value = CString::new(value).unwrap_or_default();
+    // SAFETY: `value` is a C string that lives through the call, and `cause` is a pointer that
+    // the call sets to null or to a new C string.
     unsafe {
-        let value = options_get_string_(oo, name);
         let mut cause: *mut u8 = null_mut();
-        let size = args_string_percentage(value, 0, total as i64, total as i64, &raw mut cause);
+        let size = args_string_percentage(
+            value.as_ptr().cast(),
+            0,
+            total as i64,
+            total as i64,
+            &raw mut cause,
+        );
         if cause.is_null() {
             return Some(size as u32);
         }

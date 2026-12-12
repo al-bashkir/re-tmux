@@ -254,18 +254,11 @@ pub fn screen_reset_tabs(s: &mut screen) {
     s.tabs = Some(tabs);
 }
 
-/// Set the default cursor colour and style of a screen from options (adapter for the callers that
-/// hold a pointer).
-///
-/// # Safety
-/// `oo` points to a valid options tree.
-pub unsafe fn screen_set_default_cursor(s: &mut screen, oo: *mut options) {
+/// Set the default cursor colour and style of a screen from options.
+pub fn screen_set_default_cursor(s: &mut screen, oo: &options) {
     let mut gc = GRID_DEFAULT_CELL;
-    // SAFETY: as the caller says; `gc` is a grid cell and there is no format tree.
-    let c: i32 = unsafe {
-        style_apply(&mut gc, &*oo, "cursor-colour", None);
-        options_get_number___::<i32>(&*oo, "cursor-style")
-    };
+    style_apply(&mut gc, oo, "cursor-colour", None);
+    let c: i32 = options_get_number___(oo, "cursor-style");
     s.default_ccolour = gc.fg;
 
     s.default_mode = mode_flag::empty();

@@ -1295,12 +1295,11 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
         let base = &raw mut (*wp).base;
 
         let mut screen = screen_new(screen_size_x(base), screen_size_y(base), 0);
-        screen_set_default_cursor(&mut screen, global_w_options());
-        let modekeys = modekey::try_from(options_get_number_(
-            (*(*wp).window).options_ptr(),
-            "mode-keys",
-        ) as i32)
-        .expect("invalid modekey");
+        options_read(&[OptionsOwner::GlobalWindow], |sets| {
+            screen_set_default_cursor(&mut screen, sets[0]);
+        });
+        let modekeys = modekey::try_from((*(*wp).window).options_ref().number("mode-keys") as i32)
+            .expect("invalid modekey");
 
         let mut data = Box::new(window_copy_mode_data::new(screen, modekeys));
         if !(*wp).searchstr_ptr().is_null() {
@@ -4617,10 +4616,7 @@ fn window_copy_mode_command(
         }
 
         if !command.to_bytes().starts_with(b"search-") && (*data).searchmark.is_some() {
-            let keys = modekey::try_from(options_get_number_(
-                (*(*wp).window).options_ptr(),
-                "mode-keys",
-            ) as i32);
+            let keys = modekey::try_from((*(*wp).window).options_ref().number("mode-keys") as i32);
             if clear == window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY
                 && keys == Ok(modekey::MODEKEY_VI)
             {
@@ -5933,8 +5929,8 @@ impl CopyStyles {
     /// numbers only if `numbers`.
     ///
     /// # Safety
-    /// `oo` and `ft` are valid.
-    unsafe fn new(oo: *mut options, ft: *mut format_tree, numbers: bool) -> Self {
+    /// `ft` is valid.
+    unsafe fn new(oo: &options, ft: *mut format_tree, numbers: bool) -> Self {
         let mut st = Self {
             position: GRID_DEFAULT_CELL,
             matched: GRID_DEFAULT_CELL,
@@ -5945,7 +5941,7 @@ impl CopyStyles {
             current_number: GRID_DEFAULT_CELL,
         };
         // SAFETY: as the caller says.
-        let (oo, ft) = unsafe { (&*oo, Some(&*ft)) };
+        let ft = unsafe { Some(&*ft) };
         style_apply(&mut st.position, oo, "copy-mode-position-style", ft);
         style_apply(&mut st.matched, oo, "copy-mode-match-style", ft);
         style_apply(&mut st.current, oo, "copy-mode-current-match-style", ft);
@@ -6341,7 +6337,7 @@ pub unsafe fn window_copy_write_line(
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
-        let oo: *mut options = (*(*wp).window).options_ptr();
+        let oo: &options = (*(*wp).window).options_ref();
         let sx = screen_size_x(s);
         let hsize = screen_hsize((*data).backing);
 

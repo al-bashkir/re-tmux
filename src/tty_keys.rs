@@ -1936,7 +1936,7 @@ unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
         let mut tv: timeval = zeroed();
 
         // Get the time period.
-        let mut delay = options_get_number___(&*global_options(), "escape-time");
+        let mut delay = options_global_number("escape-time");
         if delay == 0 {
             delay = 1;
         }

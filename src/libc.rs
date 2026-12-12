@@ -667,10 +667,6 @@ pub unsafe fn strcmp(cs: *const u8, ct: *const u8) -> i32 {
     unsafe { ::libc::strcmp(cs.cast(), ct.cast()) }
 }
 
-pub unsafe fn strncmp(cs: *const u8, ct: *const u8, n: usize) -> i32 {
-    unsafe { ::libc::strncmp(cs.cast(), ct.cast(), n) }
-}
-
 pub unsafe fn strcmp_(left: *const u8, right: &str) -> std::cmp::Ordering {
     unsafe {
         for (i, r_ch) in right.bytes().enumerate() {

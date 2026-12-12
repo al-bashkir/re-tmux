@@ -21,7 +21,9 @@ use crate::libc::{
     FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, gethostname, gettimeofday, ioctl, regcomp,
     regex_t, regexec, regfree, winsize,
 };
-use crate::options_::{OptionsOwner, options_get_number___, options_set_parent};
+use crate::options_::{
+    OptionsOwner, options_get_number___, options_global_number, options_set_parent,
+};
 #[cfg(feature = "utempter")]
 use crate::utempter::utempter_remove_record;
 use crate::*;
@@ -1279,7 +1281,7 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
     let lastptr = lastwp.map_or(null_mut(), pane_ptr_any);
     // SAFETY: the table gives pointers to a live window and panes (`lastptr` can be null).
     unsafe {
-        if options_get_number___::<i64>(&*global_options(), "focus-events") != 0 {
+        if options_global_number("focus-events") != 0 {
             window_pane_update_focus(lastptr);
             window_pane_update_focus(wpptr);
         }
@@ -2035,7 +2037,7 @@ fn pane_base_index(w: WindowId) -> u32 {
         return 0;
     }
     // SAFETY: the table gives a pointer to a live or closed window.
-    unsafe { options_get_number___::<u32>(&*(*wptr).options_ptr(), "pane-base-index") }
+    unsafe { options_get_number___::<u32>((*wptr).options_ref(), "pane-base-index") }
 }
 
 /// The ID of the window of a pane.
@@ -2413,14 +2415,13 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
     });
 
     // These do not depend on the place of the pane.
-    let oo = wpn.options_ptr();
-    // SAFETY: `oo` is the set of options that the pane owns, valid until the free of the pane.
-    unsafe {
-        let set = &*oo;
-        style_set_scrollbar_style_from_option(&mut wpn.scrollbar_style, set);
-        colour_palette_from_option(Some(&mut wpn.palette), set);
-        screen_set_default_cursor(&mut wpn.base, oo);
-    }
+    let set = wpn
+        .options
+        .as_deref()
+        .unwrap_or_else(|| fatalx("the pane has no options"));
+    style_set_scrollbar_style_from_option(&mut wpn.scrollbar_style, set);
+    colour_palette_from_option(Some(&mut wpn.palette), set);
+    screen_set_default_cursor(&mut wpn.base, set);
     wpn.sb_auto_timer
         .set(window_pane_scrollbar_timer, id_bits(PaneId(id)));
     if let Some(host) = host_name() {
@@ -4888,7 +4889,7 @@ pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
     // base screen, or the screen of its first mode, valid while the mode is in the list (the mode
     // code owns it), and nothing changes the modes during the call.
     unsafe {
-        screen_set_default_cursor(&mut *window_pane_screen_ptr(wp), (*wp).options_ptr());
+        screen_set_default_cursor(&mut *window_pane_screen_ptr(wp), (*wp).options_ref());
     }
 }
 

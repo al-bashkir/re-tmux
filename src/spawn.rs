@@ -569,7 +569,7 @@ unsafe fn spawn_set_command(sc: *const spawn_context, g: &Spawn, wp: PaneId, cwd
         // process. Work out the command and arguments and store the working
         // directory.
         if (*sc).argc == 0 && !g.flags.intersects(SPAWN_RESPAWN) {
-            cmd = options_get_string_((*s).options_ptr(), "default-command");
+            cmd = options_get_string_((*s).options_ref(), "default-command");
             if !cmd.is_null() && *cmd != b'\0' {
                 argc = 1;
                 argv = &raw mut cmd as *mut *mut u8;
@@ -811,7 +811,7 @@ unsafe fn spawn_process(
 
         // Then the shell. If respawning, use the old one.
         if !g.flags.intersects(SPAWN_RESPAWN) {
-            let mut tmp = options_get_string_((*s).options_ptr(), "default-shell");
+            let mut tmp = options_get_string_((*s).options_ref(), "default-shell");
             if !checkshell_(tmp) {
                 tmp = _PATH_BSHELL;
             }
@@ -957,7 +957,7 @@ unsafe fn spawn_process(
             if let Some(tio) = &(*s).tio {
                 memcpy__(now.c_cc.as_mut_ptr(), tio.c_cc.as_ptr());
             }
-            let key = options_get_number_(global_options(), "backspace") as u64;
+            let key = options_global_number("backspace") as u64;
             if key >= 0x7f {
                 now.c_cc[VERASE] = b'\x7f';
             } else {
@@ -1224,10 +1224,8 @@ pub unsafe fn spawn_editor(
         return null_mut();
     }
 
-    // SAFETY: the global options are valid, and "editor" is a string option.
-    let editor = unsafe { options_get_string_(global_options(), "editor") };
-    // SAFETY: as above, the string is a C string.
-    if unsafe { *editor } == b'\0' {
+    let editor = options_global_string("editor");
+    if editor.is_empty() {
         return null_mut();
     }
 
@@ -1283,8 +1281,8 @@ pub unsafe fn spawn_editor(
 
     // The command is the editor and the file, the same text as for the popup editor. The
     // file name has only letters and digits.
-    // SAFETY: `editor` is a C string.
-    let cmd = unsafe { format!("{} {}", _s(editor), (*es).path) };
+    // SAFETY: `es` is the state that was made above.
+    let cmd = unsafe { format!("{} {}", String::from_utf8_lossy(&editor), (*es).path) };
     // A C string ends at its first NUL.
     let cmd = CString::new(until_nul(cmd.as_bytes())).unwrap_or_default();
     let mut cmd_ptr: *mut u8 = cmd.as_ptr().cast_mut().cast();

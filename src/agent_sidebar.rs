@@ -5,7 +5,7 @@
 // the status line takes rows: the window area starts after them.
 use std::{cmp::min, collections::BTreeSet};
 
-use crate::options_::{options_get_number_, options_get_user};
+use crate::options_::options_get_user;
 use crate::*;
 
 /// The columns of the sidebar, the border included, when `@agents-width` is not a number above 0.
@@ -97,7 +97,7 @@ pub unsafe fn client_options<'a>(c: &client) -> &'a options {
             let global = global_s_options();
             &*global
         } else {
-            &*(*c.session).options_ptr()
+            (*c.session).options_ref()
         }
     }
 }
@@ -688,7 +688,7 @@ unsafe fn border_cell(c: *mut client) -> grid_cell {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
         let w = (*(*(*c).session).curw).window;
-        style_cell(c, &*(*w).options_ptr(), c"pane-border-style")
+        style_cell(c, (*w).options_ref(), c"pane-border-style")
     }
 }
 
@@ -1028,9 +1028,9 @@ pub unsafe fn agent_sidebar_key(c: *mut client, key: key_code) -> bool {
         }
         let mask = KEYC_MASK_KEY | KEYC_MASK_MODIFIERS;
         let key = key & mask;
-        let options = (*(*c).session).options_ptr();
-        if key == options_get_number_(options, "prefix") as key_code & mask
-            || key == options_get_number_(options, "prefix2") as key_code & mask
+        let options = (*(*c).session).options_ref();
+        if key == options.number("prefix") as key_code & mask
+            || key == options.number("prefix2") as key_code & mask
         {
             return false;
         }

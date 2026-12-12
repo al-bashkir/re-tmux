@@ -42,7 +42,7 @@ use std::{
 };
 
 use crate::options_::{
-    options_create_session, options_get_number___, options_get_user, options_release_removed,
+    options_create_session, options_get_user, options_release_removed,
     options_remove_or_default_name,
 };
 use crate::persist_state::{
@@ -336,10 +336,7 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
                 let mut window = SavedWindow {
                     index: (*wl).idx as u32,
                     name: (*w).name.to_bytes().to_vec(),
-                    auto_rename: options_get_number___::<i64>(
-                        &*(*w).options_ptr(),
-                        "automatic-rename",
-                    ) != 0,
+                    auto_rename: (*w).options_ref().number("automatic-rename") != 0,
                     layout: layout_dump(WindowId((*w).id), false, 0)
                         .unwrap_or_default()
                         .into_bytes(),

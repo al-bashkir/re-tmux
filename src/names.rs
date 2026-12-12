@@ -168,14 +168,16 @@ fn window_name_of_command(cmd: &[u8], shell: &[u8]) -> String {
 /// pane is gone.
 fn format_window_name(w: WindowId, active: PaneId) -> Option<Vec<u8>> {
     let (window, pane) = (window_ptr(w), pane_ptr(active));
-    let options = with_state(|st| st.windows.with(w, window::options_ptr))?;
-    if window.is_null() || pane.is_null() || options.is_null() {
+    let fmt = options_read(&[OptionsOwner::Window(w)], |sets| {
+        sets[0].string("automatic-rename-format").to_vec()
+    })?;
+    if window.is_null() || pane.is_null() {
         return None;
     }
+    let fmt = CString::new(fmt).unwrap_or_default();
 
     // SAFETY: the table gave `window` and `pane` just now. The format code only reads them, and
-    // nothing removes them while it runs. `options` are the options of the window, which stay as
-    // long as the window.
+    // nothing removes them while it runs.
     unsafe {
         let ft = format_create(
             null_mut(),
@@ -186,8 +188,7 @@ fn format_window_name(w: WindowId, active: PaneId) -> Option<Vec<u8>> {
         format_defaults_window(ft, window);
         format_defaults_pane(ft, pane);
 
-        let fmt = options_get_string_(options, "automatic-rename-format");
-        let name = format_expand(ft, fmt);
+        let name = format_expand(ft, fmt.as_ptr().cast());
 
         format_free(ft);
         let bytes = CStr::from_ptr(name.cast()).to_bytes().to_vec();

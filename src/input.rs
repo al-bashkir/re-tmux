@@ -42,8 +42,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::compat::b64::{b64_ntop, b64_pton};
 use crate::options_::{
-    options_get_number_, options_release_removed, options_remove_or_default_name,
-    options_set_number,
+    options_global_number, options_global_w_number, options_release_removed,
+    options_remove_or_default_name,
 };
 use crate::*;
 
@@ -1877,7 +1877,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
 
                     // Set the extended key reporting mode as per the client
                     // request, unless "extended-keys" is set to "off".
-                    let ek = options_get_number_(global_options(), "extended-keys");
+                    let ek = options_global_number("extended-keys");
                     if ek != 0 {
                         (*sctx).mode_clear(EXTENDED_KEY_MODES);
                         if m == 2 {
@@ -1896,7 +1896,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                     (*sctx).mode_clear(
                         mode_flag::MODE_KEYS_EXTENDED | mode_flag::MODE_KEYS_EXTENDED_2,
                     );
-                    if options_get_number_(global_options(), "extended-keys") == 2 {
+                    if options_global_number("extended-keys") == 2 {
                         (*sctx).mode_set(mode_flag::MODE_KEYS_EXTENDED);
                     }
                 }
@@ -2004,12 +2004,11 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                         {
                             set(mode_flag::MODE_CURSOR_BLINKING)
                         } else {
-                            let oo = if !ictx.wp.is_null() {
-                                (*ictx.wp).options_ptr()
+                            let p = if !ictx.wp.is_null() {
+                                (*ictx.wp).options_ref().number("cursor-style")
                             } else {
-                                global_w_options()
+                                options_global_w_number("cursor-style")
                             };
-                            let p = options_get_number_(oo, "cursor-style");
 
                             // Blink for 1, 3 and 5, steady for 0, 2, 4 and 6.
                             if p == 1 || p == 3 || p == 5 { 1 } else { 2 }
@@ -2762,12 +2761,11 @@ unsafe fn input_handle_decrqss(ictx: &mut input_ctx, data: &[u8]) -> i32 {
         } else {
             // No explicit runtime style: fall back to the configured cursor-style option (integer
             // Ps 0..6). Pane options inherit.
-            let oo = if !wp.is_null() {
-                (*wp).options_ptr()
+            let opt_ps = if !wp.is_null() {
+                (*wp).options_ref().number("cursor-style")
             } else {
-                global_w_options()
+                options_global_w_number("cursor-style")
             };
-            let opt_ps = options_get_number_(oo, "cursor-style");
 
             // Sanity clamp: valid Ps are 0..6 per DECSCUSR.
             if !(0..=6).contains(&opt_ps) {
@@ -2809,12 +2807,6 @@ unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
         let wp = ictx.wp;
         let len = data.len();
 
-        let oo = if wp.is_null() {
-            global_w_options()
-        } else {
-            (*wp).options_ptr()
-        };
-
         if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
             log_debug!("{}: {} bytes (discard)", func, len);
             return 0;
@@ -2842,7 +2834,11 @@ unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
             }
         }
 
-        let allow_passthrough = options_get_number_(oo, "allow-passthrough");
+        let allow_passthrough = if wp.is_null() {
+            options_global_w_number("allow-passthrough")
+        } else {
+            (*wp).options_ref().number("allow-passthrough")
+        };
         if allow_passthrough == 0 {
             return 0;
         }
@@ -2921,7 +2917,7 @@ unsafe fn input_osc_bytes(ictx: &mut input_ctx, data: &[u8]) {
         match option {
             0 | 2 => {
                 if !wp.is_null()
-                    && options_get_number_((*wp).options_ptr(), "allow-set-title") != 0
+                    && (*wp).options_ref().number("allow-set-title") != 0
                     && screen_set_title(&mut *ictx.sscreen(), p, true)
                 {
                     input_fire_pane_title_changed(pane_id_of(wp), p);
@@ -2983,7 +2979,7 @@ unsafe fn input_apc_bytes(ictx: &mut input_ctx, title: &[u8]) {
         log_debug!("input_exit_apc: \"{}\"", _b(title));
 
         if !wp.is_null()
-            && options_get_number_((*wp).options_ptr(), "allow-set-title") != 0
+            && (*wp).options_ref().number("allow-set-title") != 0
             && screen_set_title(&mut *ictx.sscreen(), title, true)
         {
             input_fire_pane_title_changed(pane_id_of(wp), title);
@@ -3014,7 +3010,7 @@ unsafe fn input_exit_rename(ictx: &mut input_ctx) {
         if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
             return;
         }
-        if options_get_number_((*ictx.wp).options_ptr(), "allow-rename") == 0 {
+        if (*ictx.wp).options_ref().number("allow-rename") == 0 {
             return;
         }
         log_debug!(
@@ -3033,11 +3029,13 @@ unsafe fn input_exit_rename(ictx: &mut input_ctx) {
                 _ = options_remove_or_default_name(oo, "automatic-rename", None);
                 options_release_removed();
             }
-            if options_get_number_((*w).options_ptr(), "automatic-rename") == 0 {
+            if (*w).options_ref().number("automatic-rename") == 0 {
                 window_set_name(w, c!(""), true);
             }
         } else {
-            options_set_number((*w).options_ptr(), "automatic-rename", 0);
+            if let Some(oo) = (*w).options.as_deref_mut() {
+                oo.set_number("automatic-rename", 0);
+            }
             window_set_name(w, ictx.input_buf.as_ptr(), true);
         }
         server_redraw_window_borders(w);
@@ -3647,7 +3645,7 @@ unsafe fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
 #[expect(unsafe_code)]
 unsafe fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
     unsafe {
-        let state = options_get_number_(global_options(), "get-clipboard");
+        let state = options_global_number("get-clipboard");
         if state == 0 {
             return;
         }
@@ -3688,7 +3686,7 @@ unsafe fn input_osc_52_parse(
         let allow = b"cpqs01234567";
         let mut j = 0;
 
-        if options_get_number_(global_options(), "set-clipboard") != 2 {
+        if options_global_number("set-clipboard") != 2 {
             return None;
         }
 
@@ -4079,7 +4077,7 @@ unsafe fn input_request_clipboard_reply(ir: InputRequestFields, data: *mut c_voi
     unsafe {
         let cd = data as *mut input_request_clipboard_data;
 
-        let state = options_get_number_(global_options(), "get-clipboard");
+        let state = options_global_number("get-clipboard");
         if state == 0 || state == 1 {
             return;
         }

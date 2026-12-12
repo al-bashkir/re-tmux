@@ -33,7 +33,7 @@ use crate::libc::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, LC_CTYPE, LC_TIME, X_OK, access,
     clock_gettime, getpwuid, getuid, nl_langinfo, setlocale, strerror_text, timespec,
 };
-use crate::options_::{options, options_default, options_set_number};
+use crate::options_::{OptionsOwner, options, options_default, options_write};
 use crate::*;
 
 thread_local! {
@@ -715,8 +715,12 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
             } else {
                 modekey::MODEKEY_EMACS
             };
-            options_set_number(global_s_options(), "status-keys", keys as _);
-            options_set_number(global_w_options(), "mode-keys", keys as _);
+            options_write(OptionsOwner::GlobalSession, |oo| {
+                oo.set_number("status-keys", keys as _)
+            });
+            options_write(OptionsOwner::GlobalWindow, |oo| {
+                oo.set_number("mode-keys", keys as _)
+            });
         }
 
         // If socket is specified on the command-line with -S or -L, it is

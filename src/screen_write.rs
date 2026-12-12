@@ -41,7 +41,7 @@
 
 use std::marker::PhantomData;
 
-use crate::options_::options_get_number_;
+use crate::options_::options_global_number;
 use crate::*;
 
 #[repr(i32)]
@@ -1036,16 +1036,14 @@ impl screen_write_ctx<'_> {
 
     /// The value of the number option `name` of the global options.
     fn global_number(name: &str) -> i64 {
-        // SAFETY: the global options live as long as the process.
-        unsafe { options_get_number_(global_options(), name) }
+        options_global_number(name)
     }
 
     /// Does the option `alternate-screen` of the pane allow the alternate screen? Yes if the
     /// context has no pane.
     fn alternate_screen_allowed(&self) -> bool {
         // SAFETY: `wp` is null or a valid pane (the start functions say so).
-        self.wp.is_null()
-            || unsafe { options_get_number_((*self.wp).options_ptr(), "alternate-screen") } != 0
+        self.wp.is_null() || unsafe { (*self.wp).options_ref().number("alternate-screen") } != 0
     }
 
     /// The pane has switched to the alternate screen: its pending resizes are sent again, and the
@@ -1131,8 +1129,7 @@ impl screen_write_ctx<'_> {
     /// if the context has no pane.
     fn scroll_on_clear(&self) -> bool {
         // SAFETY: `wp` is null or a valid pane (the start functions say so).
-        !self.wp.is_null()
-            && unsafe { options_get_number_((*self.wp).options_ptr(), "scroll-on-clear") } != 0
+        !self.wp.is_null() && unsafe { (*self.wp).options_ref().number("scroll-on-clear") } != 0
     }
 
     /// Redraw the terminals that the write context `ttyctx` is for, in full.

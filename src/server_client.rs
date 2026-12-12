@@ -20,9 +20,9 @@
 
 use std::cell::RefCell;
 
+use crate::compat::imsg::Imsg;
 use crate::options_::*;
 use crate::*;
-use crate::{compat::imsg::Imsg, options_::options_get_number_};
 
 /// What an overlay does for a client. Each function gets the ID of the data of the overlay (a
 /// popup): the overlay finds it in the table when it runs.
@@ -240,7 +240,7 @@ pub unsafe fn server_client_get_key_table(c: *mut client) -> *const u8 {
             return c!("root");
         }
 
-        let name = options_get_string_((*s).options_ptr(), "key-table");
+        let name = options_get_string_((*s).options_ref(), "key-table");
         if *name == b'\0' {
             return c!("root");
         }
@@ -1507,7 +1507,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
             key = KEYC_MOUSEMOVE_PANE;
             if !wp.is_null()
                 && wp != (*w).active
-                && options_get_number_((*s).options_ptr(), "focus-follows-mouse") != 0
+                && (*s).options_ref().number("focus-follows-mouse") != 0
             {
                 window_redraw_active_switch(w, wp);
                 window_set_active_pane(w, wp, 1);
@@ -1844,7 +1844,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                     wp = fs.wp_ptr();
 
                     // Forward mouse keys if disabled.
-                    if KEYC_IS_MOUSE(key) && options_get_number_((*s).options_ptr(), "mouse") == 0 {
+                    if KEYC_IS_MOUSE(key) && (*s).options_ref().number("mouse") == 0 {
                         break 'forward_key;
                     }
 
@@ -1902,8 +1902,8 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                     'table_changed: loop {
                         // The prefix always takes precedence and forces a switch to the prefix
                         // table, unless we are already there.
-                        prefix = options_get_number_((*s).options_ptr(), "prefix") as key_code;
-                        prefix2 = options_get_number_((*s).options_ptr(), "prefix2") as key_code;
+                        prefix = (*s).options_ref().number("prefix") as key_code;
+                        prefix2 = (*s).options_ref().number("prefix2") as key_code;
                         key0 = key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
                         if (key0 == (prefix & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS))
                             || key0 == (prefix2 & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS)))
@@ -1934,8 +1934,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
 
                             // If prefix-timeout is enabled and we're in the prefix table, see if
                             // the timeout has been exceeded. Revert to the root table if so.
-                            prefix_delay =
-                                options_get_number_(global_options(), "prefix-timeout") as u64;
+                            prefix_delay = options_global_number("prefix-timeout") as u64;
                             if prefix_delay > 0
                                 && streq_((*table).name_ptr(), "prefix")
                                 && server_client_key_table_activity_diff(c) > prefix_delay
@@ -2762,7 +2761,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         let w = (*(*(*c).session).curw).window;
         let wp = (*w).active;
         let mut s = null_mut();
-        let oo = (*(*c).session).options_ptr();
+        let oo = (*(*c).session).options_ref();
         let mut mode = mode_flag::empty();
         let mut pane_mode = mode_flag::empty();
         let mut cursor;
@@ -2894,7 +2893,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         // mode.
         // For focus-follows-mouse, we need all-motion mode to receive
         // movement events.
-        if options_get_number_(oo, "mouse") != 0 {
+        if oo.number("mouse") != 0 {
             if (*c).overlay.is_none() && (*w).menu.is_none() {
                 mode &= !ALL_MOUSE_MODES;
                 for loop_ in window_panes(w).map(NonNull::as_ptr) {
@@ -2906,7 +2905,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                     }
                 }
             }
-            if options_get_number_(oo, "focus-follows-mouse") != 0
+            if oo.number("focus-follows-mouse") != 0
                 || (*w).sb == PANE_SCROLLBARS_MODAL
                 || (*w).sb == PANE_SCROLLBARS_AUTOHIDE
             {
@@ -3283,7 +3282,7 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
         // Set titles etc and do the redraw if there are redraw flags (and we
         // aren't here just to redraw panes).
         if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
-            if options_get_number_((*s).options_ptr(), "set-titles") != 0 {
+            if (*s).options_ref().number("set-titles") != 0 {
                 server_client_set_title(c);
                 server_client_set_path(c);
             }
@@ -3314,7 +3313,7 @@ pub unsafe fn server_client_set_title(c: *mut client) {
     unsafe {
         let s = (*c).session;
 
-        let template = options_get_string_((*s).options_ptr(), "set-titles-string");
+        let template = options_get_string_((*s).options_ref(), "set-titles-string");
 
         let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::empty());
         format_defaults(ft, c, None, None, None);
@@ -4180,7 +4179,7 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
             return;
         }
 
-        let option = options_get_number_(global_options(), "theme");
+        let option = options_global_number("theme");
         if option == 1 {
             for i in 0..COLOUR_THEME_COUNT {
                 (*c).theme_colours[i] = colour_theme_terminal_colour(i as u32);
@@ -4206,8 +4205,8 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
             let Some(name) = colour_theme_option(i as u32, theme) else {
                 continue;
             };
-            let value = options_get_string(global_options(), name);
-            let expanded = format_expand(ft, value);
+            let value = CString::new(options_global_string(name)).unwrap_or_default();
+            let expanded = format_expand(ft, value.as_ptr().cast());
             let colour = colour_fromstring(&cstr_to_str(expanded));
             free_(expanded);
             if colour == -1 || colour & COLOUR_FLAG_THEME != 0 {

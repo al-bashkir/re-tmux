@@ -15,7 +15,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::libc::fnmatch_c;
@@ -88,8 +87,6 @@ pub struct options_array_item {
     /// item in the map of its option.
     key: Vec<u8>,
     value: OptionsValue,
-    /// The option that has this item (for `options_array_next`).
-    owner: *mut options_entry,
 }
 
 /// What an array key is.
@@ -919,7 +916,6 @@ unsafe fn options_array_new(o: *mut options_entry, key: &[u8]) -> *mut options_a
         let mut item = Box::new(options_array_item {
             key: key.to_vec(),
             value: OptionsValue::Unset,
-            owner: o,
         });
         let a = &raw mut *item;
         (*o).array.insert(map_key, item);
@@ -1113,39 +1109,6 @@ pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(),
     unsafe { options_array_assign_bytes(o, s.as_bytes()) }
 }
 
-pub unsafe fn options_array_first(o: *mut options_entry) -> *mut options_array_item {
-    // SAFETY: the caller gives a valid entry.
-    unsafe {
-        if !OPTIONS_IS_ARRAY(o) {
-            return null_mut();
-        }
-        match (*o).array.values_mut().next() {
-            Some(item) => &raw mut **item,
-            None => null_mut(),
-        }
-    }
-}
-
-/// The item after this one, in the order of the keys, or null. The item has to be in its option.
-pub unsafe fn options_array_next(a: *mut options_array_item) -> *mut options_array_item {
-    // SAFETY: the caller gives a valid item that is in its option, so its owner is valid.
-    unsafe {
-        let Some(key) = ArrayKey::parse(&(*a).key) else {
-            return null_mut();
-        };
-        let range = (Bound::Excluded(key), Bound::Unbounded);
-        match (*(*a).owner).array.range_mut(range).next() {
-            Some((_, item)) => &raw mut **item,
-            None => null_mut(),
-        }
-    }
-}
-
-pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut OptionsValue {
-    // SAFETY: the caller gives a valid item.
-    unsafe { &raw mut (*a).value }
-}
-
 pub unsafe fn options_is_array(o: *mut options_entry) -> bool {
     // SAFETY: the caller gives a valid entry.
     unsafe { OPTIONS_IS_ARRAY(o) }
@@ -1221,22 +1184,10 @@ pub fn options_match_name(
         .ok_or(OptionsMatchError::Unknown)
 }
 
-/// The string option `name` (adapter for old callers; see `options::string`).
-///
-/// # Safety
-/// `oo` points to valid options.
-pub unsafe fn options_get_string(oo: *mut options, name: &str) -> *const u8 {
-    // SAFETY: as the caller says.
-    unsafe { (*oo).string_ptr(name) }
-}
-
-/// The string option `name` (adapter for old callers; see `options::string`).
-///
-/// # Safety
-/// `oo` points to valid options.
-pub unsafe fn options_get_string_(oo: *const options, name: &str) -> *const u8 {
-    // SAFETY: as the caller says.
-    unsafe { (*oo).string_ptr(name) }
+/// The C string of the string option `name` (adapter for old callers that use the pointer; see
+/// `options::string`). It stays valid until the option is set.
+pub fn options_get_string_(oo: &options, name: &str) -> *const u8 {
+    oo.string_ptr(name)
 }
 
 /// The value of the user option `name` (it starts with @) in `oo` or a parent, None if it is not
@@ -1248,79 +1199,41 @@ pub fn options_get_user<'a>(oo: &'a options, name: &str) -> Option<&'a [u8]> {
     }
 }
 
-/// The number option `name` (adapter for old callers; see `options::number`).
-///
-/// # Safety
-/// `oo` points to valid options.
-unsafe fn options_get_number(oo: *mut options, name: &str) -> i64 {
-    // SAFETY: as the caller says.
-    unsafe { (*oo).number(name) }
+/// Read the global options of an owner (the server, session or window ones), or stop the process
+/// if they are not set up.
+fn options_read_global<R>(owner: OptionsOwner, f: impl FnOnce(&options) -> R) -> R {
+    options_read(&[owner], |sets| f(sets[0]))
+        .unwrap_or_else(|| fatalx("the global options are not set up"))
 }
 
-/// The number option `name` (adapter for old callers; see `options::number`).
-///
-/// # Safety
-/// `oo` points to valid options.
-pub unsafe fn options_get_number_(oo: *const options, name: &str) -> i64 {
-    // SAFETY: as the caller says.
-    unsafe { (*oo).number(name) }
-}
-
-/// The global options, for the readers below.
-fn options_global() -> *const options {
-    let oo = global_options();
-    if oo.is_null() {
-        fatalx_!("the global options are not set up");
-    }
-    oo
-}
-
-/// The value of a number option of the global options. It stops the process, as
-/// `options_get_number_`, for a name that is not an option or not a number.
+/// The value of a number option of the global options. It stops the process for a name that is
+/// not an option or not a number.
 pub fn options_global_number(name: &str) -> i64 {
-    // SAFETY: `options_global` gives a valid options tree, which lives as long as the process.
-    unsafe { (*options_global()).number(name) }
+    options_read_global(OptionsOwner::Server, |oo| oo.number(name))
 }
 
 /// The value of a number option of the global session options. It stops the process, as
-/// `options_get_number_`, for a name that is not an option or not a number.
+/// `options_global_number`.
 pub fn options_global_s_number(name: &str) -> i64 {
-    let oo = global_s_options();
-    if oo.is_null() {
-        fatalx_!("the global session options are not set up");
-    }
-    // SAFETY: `oo` is the valid options tree, which lives as long as the process.
-    unsafe { (*oo).number(name) }
+    options_read_global(OptionsOwner::GlobalSession, |oo| oo.number(name))
 }
 
 /// The value of a number option of the global window options. It stops the process, as
-/// `options_get_number_`, for a name that is not an option or not a number.
+/// `options_global_number`.
 pub fn options_global_w_number(name: &str) -> i64 {
-    let oo = global_w_options();
-    if oo.is_null() {
-        fatalx_!("the global window options are not set up");
-    }
-    // SAFETY: `oo` is the valid options tree, which lives as long as the process.
-    unsafe { (*oo).number(name) }
+    options_read_global(OptionsOwner::GlobalWindow, |oo| oo.number(name))
 }
 
-/// The bytes of a string option of the global options (up to the first NUL). It stops the process,
-/// as `options_get_string_`, for a name that is not an option or not a string.
+/// The bytes of a string option of the global options (up to the first NUL). It stops the process
+/// for a name that is not an option or not a string.
 pub fn options_global_string(name: &str) -> Vec<u8> {
-    // SAFETY: as above; the bytes are copied before any other code can change the option.
-    unsafe { (*options_global()).string(name).to_vec() }
+    options_read_global(OptionsOwner::Server, |oo| oo.string(name).to_vec())
 }
 
 /// The bytes of a string option of the global session options (up to the first NUL). It stops the
-/// process, as `options_get_string_`, for a name that is not an option or not a string.
+/// process, as `options_global_string`.
 pub fn options_global_s_string(name: &str) -> Vec<u8> {
-    let oo = global_s_options();
-    if oo.is_null() {
-        fatalx_!("the global session options are not set up");
-    }
-    // SAFETY: `oo` is the valid options tree, which lives as long as the process. The bytes are
-    // copied before any other code can change the option.
-    unsafe { (*oo).string(name).to_vec() }
+    options_read_global(OptionsOwner::GlobalSession, |oo| oo.string(name).to_vec())
 }
 
 /// A new set of options for a session: its parent is the global session options (adapter for the
@@ -1332,24 +1245,14 @@ pub fn options_create_session() -> Box<options> {
 /// The values of an array option of the global options, in order, each up to its first NUL. It
 /// stops the process, as `options_global_string`, for a name that is not an option.
 pub fn options_global_array(name: &str) -> Vec<Vec<u8>> {
-    // SAFETY: as above; an item of a string array option holds a valid C string, and it is copied
-    // before any other code can change the option.
-    unsafe {
-        // Stops the process when the global options are not set up.
-        options_global();
-        let o = options_get(&mut *global_options(), name);
-        if o.is_null() {
+    options_read_global(OptionsOwner::Server, |oo| {
+        let Some(o) = oo.find(name) else {
             fatalx_!("no option {name}");
-        }
-        let mut values = Vec::new();
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let s = (*options_array_item_value(a)).string_ptr();
-            values.push(CStr::from_ptr(s.cast()).to_bytes().to_vec());
-            a = options_array_next(a);
-        }
-        values
-    }
+        };
+        o.array_values()
+            .map(|value| value.bytes().unwrap_or_default().to_vec())
+            .collect()
+    })
 }
 
 /// panics if internally stored value is out of range of returned type
@@ -1708,18 +1611,6 @@ impl options_entry {
             return self.has_array_item(key) != defaults.has_array_item(key);
         }
         self.to_bytes(key, 0) != defaults.to_bytes(key, 0)
-    }
-}
-
-/// Set a number option (adapter for old callers; see `options::set_number`).
-///
-/// # Safety
-/// `oo` points to valid options.
-pub unsafe fn options_set_number(oo: *mut options, name: &str, value: i64) -> *mut options_entry {
-    // SAFETY: as the caller says.
-    unsafe {
-        let o = (*oo).set_number(name, value);
-        o.map_or(null_mut(), NonNull::as_ptr)
     }
 }
 
@@ -2172,7 +2063,7 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
                 if (*w).active.is_null() {
                     continue;
                 }
-                if options_get_number((*w).options_ptr(), name) != 0 {
+                if (*w).options_ref().number(name) != 0 {
                     (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
                 }
             }
@@ -2277,11 +2168,11 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
         for w in all_windows() {
             // SAFETY: as above, `w` is a live window.
             unsafe {
-                (*w.as_ptr()).sb =
-                    options_get_number_((*w.as_ptr()).options_ptr(), "pane-scrollbars") as i32;
-                (*w.as_ptr()).sb_pos =
-                    options_get_number_((*w.as_ptr()).options_ptr(), "pane-scrollbars-position")
-                        as i32;
+                (*w.as_ptr()).sb = (*w.as_ptr()).options_ref().number("pane-scrollbars") as i32;
+                (*w.as_ptr()).sb_pos = (*w.as_ptr())
+                    .options_ref()
+                    .number("pane-scrollbars-position")
+                    as i32;
                 layout_fix_panes(window_id_of(w.as_ptr()), None);
             }
         }
@@ -2313,8 +2204,7 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
         utf8_update_width_cache(&options_global_array("codepoint-widths"));
     }
     if name == "input-buffer-size" {
-        // SAFETY: the global options are set once at the start of the process and are not freed.
-        input_set_buffer_size(unsafe { options_get_number(global_options(), name) } as usize);
+        input_set_buffer_size(options_global_number(name) as usize);
     }
     if name == "history-limit" {
         for s in all_sessions() {
@@ -2668,7 +2558,6 @@ mod tests {
             // A child reads the options of its parent.
             assert_eq!(child.number("status-interval"), 15);
             assert_eq!(child.string("status-left"), b"[#{session_name}] ");
-            assert_eq!(options_get_number_(oo, "status-interval"), 15);
             assert_eq!(options_get_number___::<u32>(child, "status-interval"), 15);
 
             // A set makes the entry in the child from the entry of the parent, and not in the

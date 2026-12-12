@@ -16,7 +16,7 @@ use crate::bar_plugin::tool_result;
 #[cfg(target_os = "macos")]
 use crate::bar_tools::{PMSET_COMMAND, pmset_batteries};
 use crate::bar_tools::{TAILSCALE_COMMAND, tailscale_text};
-use crate::options_::{options_get_number___, options_get_user};
+use crate::options_::options_get_user;
 use crate::*;
 use std::cell::RefCell;
 #[cfg(not(target_os = "macos"))]
@@ -1591,9 +1591,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
         BarWord::SynchronizePanes => {
             // SAFETY: the client is valid; so is its window, with its options.
             let on = unsafe {
-                client_window(c).map(|w| {
-                    options_get_number___::<i64>(&*(*w).options_ptr(), "synchronize-panes") != 0
-                })
+                client_window(c).map(|w| (*w).options_ref().number("synchronize-panes") != 0)
             };
             let label = text_option(oo, &opt("label"), "Sync");
             match on {

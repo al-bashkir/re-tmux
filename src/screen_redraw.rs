@@ -45,7 +45,6 @@ use std::cmp::{max, min};
 use std::ops::RangeInclusive;
 
 use crate::format_ptr::OptionsSource;
-use crate::options_::*;
 use crate::*;
 
 // Type of span in the scene, the index in redraw_line.spans. The spans are drawn in this order.
@@ -1732,7 +1731,6 @@ unsafe fn redraw_set_draw_context<'a>(
     // SAFETY: the caller gives a valid client, whose session and window are valid.
     unsafe {
         let s = (*c).session;
-        let oo = (*s).options_ptr();
         let tty = &raw mut (*c).tty;
 
         let marked = if server_is_marked(s, (*s).curw, marked_wp()) {
@@ -1753,7 +1751,7 @@ unsafe fn redraw_set_draw_context<'a>(
             default_set: false,
             isolates: (*c).flags.intersects(client_flag::UTF8)
                 && tty_term_has((*tty).term, tty_code_code::TTYC_BIDI),
-            status_top: options_get_number_(oo, "status-position") == 0,
+            status_top: (*s).options_ref().number("status-position") == 0,
             tty_size: ((*tty).sx, (*tty).sy),
             status_screen: (*c).status.active,
             status_busy: (*c).message_string.is_some() || !(*c).prompt.is_null(),

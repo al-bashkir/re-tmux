@@ -406,8 +406,7 @@ pub unsafe fn server_start(
         // SAFETY: the client takes the descriptor and closes it when it is lost.
         c = unsafe { server_client_create(fd.into_raw_fd()) };
     } else {
-        // SAFETY: the global options are valid after `options_init`.
-        unsafe { options_set_number(global_options(), "exit-empty", 0) };
+        options_write(OptionsOwner::Server, |set| set.set_number("exit-empty", 0));
     }
 
     if lockfd >= 0 {
@@ -489,13 +488,11 @@ fn server_loop() -> i32 {
         #[cfg(debug_assertions)]
         graph_check();
 
-        if options_get_number_(global_options(), "exit-empty") == 0 && !server_exit() {
+        if options_global_number("exit-empty") == 0 && !server_exit() {
             return 0;
         }
 
-        if options_get_number_(global_options(), "exit-unattached") == 0
-            && all_sessions().next().is_some()
-        {
+        if options_global_number("exit-unattached") == 0 && all_sessions().next().is_some() {
             return 0;
         }
 
@@ -810,8 +807,7 @@ pub unsafe fn server_add_message_bytes(text: &[u8]) {
     };
     // SAFETY: `msg_time` is a valid timeval, and the time zone is not asked for.
     unsafe { gettimeofday(&raw mut msg_time, null_mut()) };
-    // SAFETY: the caller says that the global options are valid.
-    let limit = unsafe { options_get_number_(global_options(), "message-limit") } as u32;
+    let limit = options_global_number("message-limit") as u32;
     MESSAGE_LOG.with_borrow_mut(|log| log.add(msg, msg_time, limit));
 }
 

@@ -34,7 +34,7 @@ use crate::libc::{
     WSTOPSIG, close, dup2, execl, execvp, fork, ioctl, kill, killpg, open, shutdown, sigfillset,
     sigprocmask, sigset_t, socketpair, winsize,
 };
-use crate::options_::options_get_string_;
+use crate::options_::{OptionsOwner, options_global_s_string, options_read};
 use crate::server_state::{
     JobId, id_bits, id_from_bits, session_id_of, session_ptr_any, with_state,
 };
@@ -255,27 +255,28 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         e.copy_to(&mut env);
     }
 
-    let shell: *const u8 = if !spec.flags.intersects(job_flag::JOB_DEFAULTSHELL) {
-        _PATH_BSHELL
+    let configured = if spec.flags.intersects(job_flag::JOB_DEFAULTSHELL) {
+        // The options of the session, or the global ones if there is no session in the table.
+        let of_session = if session.is_null() {
+            None
+        } else {
+            spec.session.and_then(|s| {
+                options_read(&[OptionsOwner::Session(s)], |sets| {
+                    sets[0].string("default-shell").to_vec()
+                })
+            })
+        };
+        Some(of_session.unwrap_or_else(|| options_global_s_string("default-shell")))
     } else {
-        // SAFETY: a live session has its options, and the global options live until the server
-        // ends. `checkshell_` reads a C string or null.
-        unsafe {
-            let oo = if session.is_null() {
-                global_s_options()
-            } else {
-                (*session).options_ptr()
-            };
-            let shell = options_get_string_(oo, "default-shell");
-            if checkshell_(shell) {
-                shell
-            } else {
-                _PATH_BSHELL
-            }
-        }
+        None
     };
-    // SAFETY: `shell` is a C string (a constant or an option value) that nothing changes here.
-    let shell = unsafe { CStr::from_ptr(shell.cast()) }.to_owned();
+    let shell = match configured {
+        Some(shell) if checkshell_bytes(&shell) => {
+            CString::new(until_nul(&shell)).unwrap_or_default()
+        }
+        // SAFETY: `_PATH_BSHELL` is a constant C string.
+        _ => unsafe { CStr::from_ptr(_PATH_BSHELL.cast()) }.to_owned(),
+    };
     // SAFETY: `shell` is a C string. The result is a new C string that `argv0` copies and frees.
     let argv0 = unsafe {
         let argv0 = shell_argv0(shell.as_ptr().cast(), 0);

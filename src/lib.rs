@@ -1664,6 +1664,14 @@ impl window_pane {
     fn options_ptr(&self) -> *mut options {
         options_box_ptr(&self.options)
     }
+
+    /// The options of the pane. A pane has them from its creation until `window_pane_free`, so
+    /// this stops the process if they are gone.
+    fn options_ref(&self) -> &options {
+        self.options
+            .as_deref()
+            .unwrap_or_else(|| fatalx("the pane has no options"))
+    }
 }
 
 bitflags::bitflags! {
@@ -1789,6 +1797,14 @@ impl window {
     /// options are in the field.
     fn options_ptr(&self) -> *mut options {
         options_box_ptr(&self.options)
+    }
+
+    /// The options of the window. A window has them from its creation until `window_destroy`, so
+    /// this stops the process if they are gone.
+    fn options_ref(&self) -> &options {
+        self.options
+            .as_deref()
+            .unwrap_or_else(|| fatalx("the window has no options"))
     }
 }
 
@@ -1988,6 +2004,14 @@ impl session {
     /// options are in the field.
     fn options_ptr(&self) -> *mut options {
         options_box_ptr(&self.options)
+    }
+
+    /// The options of the session. A session has them from its creation until `session_free`, so
+    /// this stops the process if they are gone.
+    fn options_ref(&self) -> &options {
+        self.options
+            .as_deref()
+            .unwrap_or_else(|| fatalx("the session has no options"))
     }
 
     /// The working directory as a C string, or null after `session_destroy` (adapter for the old
