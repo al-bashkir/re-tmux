@@ -11,10 +11,10 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::cmd_::argv_stringify;
-use crate::format_ptr::pane_argv;
+use crate::format_ptr::{FormatTree, pane_argv};
 use crate::options_::*;
 use crate::*;
 
@@ -164,37 +164,28 @@ fn window_name_of_command(cmd: &[u8], shell: &[u8]) -> String {
 }
 
 /// Expand the format `automatic-rename-format` of a window with the formats of the window and of
-/// its active pane (adapter for the format code, which takes pointers). None if the window or the
-/// pane is gone.
+/// its active pane. None if the window or the pane is gone.
 fn format_window_name(w: WindowId, active: PaneId) -> Option<Vec<u8>> {
-    let (window, pane) = (window_ptr(w), pane_ptr(active));
     let fmt = options_read(&[OptionsOwner::Window(w)], |sets| {
         sets[0].string("automatic-rename-format")
     })?;
-    if window.is_null() || pane.is_null() {
+    if !with_state(|st| st.windows.find(w).is_some() && st.panes.find(active).is_some()) {
         return None;
     }
-    let fmt = CString::new(fmt).unwrap_or_default();
 
-    // SAFETY: the table gave `window` and `pane` just now. The format code only reads them, and
-    // nothing removes them while it runs.
-    unsafe {
-        let ft = format_create(
-            null_mut(),
-            null_mut(),
-            (FORMAT_WINDOW | w.0) as i32,
-            format_flags::empty(),
-        );
-        format_defaults_window(ft, window);
-        format_defaults_pane(ft, pane);
+    let mut ft = FormatTree::new(
+        None,
+        None,
+        (FORMAT_WINDOW | w.0) as i32,
+        format_flags::empty(),
+    );
+    ft.tree_mut().defaults_window(w);
+    ft.tree_mut().defaults_pane(active);
 
-        let name = format_expand(ft, fmt.as_ptr().cast());
-
-        format_free(ft);
-        let bytes = CStr::from_ptr(name.cast()).to_bytes().to_vec();
-        free_(name);
-        Some(bytes)
-    }
+    // The name ends at its first NUL byte, as the C string of the expansion did.
+    let mut name = ft.expand(&fmt);
+    name.truncate(until_nul(&name).len());
+    Some(name)
 }
 
 /// The name of a program, from its command line: the first word, without a quote, an `exec `, and

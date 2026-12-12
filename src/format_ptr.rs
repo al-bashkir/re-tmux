@@ -641,24 +641,6 @@ pub unsafe fn format_defaults(
     }
 }
 
-/// Set default format keys for a window (adapter for the callers that hold pointers).
-///
-/// # Safety
-/// `ft` is a valid tree, and `w` points to a live or closed window.
-pub unsafe fn format_defaults_window(ft: *mut format_tree, w: *mut window) {
-    // SAFETY: as the caller says.
-    unsafe { (*ft).defaults_window(window_id_of(w)) }
-}
-
-/// Set default format keys for a window pane (adapter for the callers that hold pointers).
-///
-/// # Safety
-/// `ft` is a valid tree, and `wp` points to a live or closed pane.
-pub unsafe fn format_defaults_pane(ft: *mut format_tree, wp: *mut window_pane) {
-    // SAFETY: as the caller says.
-    unsafe { (*ft).defaults_pane(pane_id_of(wp)) }
-}
-
 /// The write context that `format_draw` draws to (adapter for the callers that hold the pointer
 /// of a context that is started on the screen of a window, a menu, a prompt, a status line and so
 /// on). The context can have a pane or a callback: a write goes where it went before.
