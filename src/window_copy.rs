@@ -1332,7 +1332,6 @@ fn window_copy_mode_init(
     unsafe {
         let wp = (*wme).swp;
         let base = &raw mut (*wp).base;
-        let mut ctx: screen_write_ctx = zeroed();
         let mut cx = 0;
         let mut cy = 0;
 
@@ -1374,7 +1373,7 @@ fn window_copy_mode_init(
         (*data).my = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         (*data).showmark = 0;
 
-        screen_write_start(&raw mut ctx, &raw mut (*data).screen);
+        let mut ctx = screen_write_start(&raw mut (*data).screen);
         for i in 0..screen_size_y(&raw mut (*data).screen) {
             window_copy_write_line(wme, &raw mut ctx, i);
         }
@@ -1513,13 +1512,10 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
         let data = window_copy_data(wme);
         let backing: *mut screen = (*data).backing;
 
-        let mut backing_ctx: screen_write_ctx = zeroed();
-        let mut ctx: screen_write_ctx = zeroed();
-
         let mut gc: grid_cell = zeroed();
 
         let old_hsize = screen_hsize((*data).backing);
-        screen_write_start(&raw mut backing_ctx, backing);
+        let mut backing_ctx = screen_write_start(backing);
         if (*data).backing_written != 0 {
             // On the second or later line, do a CRLF before writing
             // (so it's on a new line).
@@ -1547,7 +1543,7 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
 
         (*data).oy += screen_hsize((*data).backing) - old_hsize;
 
-        screen_write_start_pane(&raw mut ctx, wp, &raw mut (*data).screen);
+        let mut ctx = screen_write_start_pane(wp, &raw mut (*data).screen);
 
         // If the history has changed, draw the top line.
         // (If there's any history at all, it has changed.)
@@ -2166,13 +2162,12 @@ pub unsafe fn window_copy_size_changed(wme: *mut window_mode_entry) {
     unsafe {
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
-        let mut ctx: screen_write_ctx = zeroed();
         let search = (*data).searchmark.is_some();
 
         window_copy_clear_selection((*wme).id);
         window_copy_clear_marks((*wme).id);
 
-        screen_write_start(&raw mut ctx, s);
+        let mut ctx = screen_write_start(s);
         window_copy_write_lines(wme, &raw mut ctx, 0, screen_size_y(s));
         screen_write_stop(&raw mut ctx);
 
@@ -6520,10 +6515,9 @@ pub fn window_copy_redraw_lines(id: ModeId, py: u32, ny: u32) {
     unsafe {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
-        let mut ctx: screen_write_ctx = zeroed();
 
         if window_copy_line_number_width((*wme).id) != 0 {
-            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
+            let mut ctx = screen_write_start(&raw mut (*data).screen);
             window_copy_write_lines_and_cursor(wme, &raw mut ctx, py, ny);
             screen_write_stop(&raw mut ctx);
             (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
@@ -6531,11 +6525,11 @@ pub fn window_copy_redraw_lines(id: ModeId, py: u32, ny: u32) {
         }
 
         // Under an overlay scrollbar the pane is redrawn by the scene, not written to the tty.
-        if window_pane_scrollbar_overlay_visible(wp) {
-            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
+        let mut ctx = if window_pane_scrollbar_overlay_visible(wp) {
+            screen_write_start(&raw mut (*data).screen)
         } else {
-            screen_write_start_pane(&raw mut ctx, wp, null_mut());
-        }
+            screen_write_start_pane(wp, null_mut())
+        };
         window_copy_write_lines_and_cursor(wme, &raw mut ctx, py, ny);
         screen_write_stop(&raw mut ctx);
 
@@ -7300,26 +7294,24 @@ fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
-        let mut ctx: screen_write_ctx = zeroed();
 
         if window_copy_cursor_line_active((*wme).id) {
             window_copy_redraw_screen((*wme).id);
             return;
         }
         let numbers = window_copy_line_numbers_active((*wme).id);
-        if numbers {
-            if window_copy_line_number_mode((*wme).id)
+        if numbers
+            && window_copy_line_number_mode((*wme).id)
                 != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
-            {
-                window_copy_redraw_screen((*wme).id);
-                return;
-            }
-            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
-        } else if window_pane_scrollbar_overlay_visible(wp) {
-            screen_write_start(&raw mut ctx, &raw mut (*data).screen);
-        } else {
-            screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        {
+            window_copy_redraw_screen((*wme).id);
+            return;
         }
+        let mut ctx = if numbers || window_pane_scrollbar_overlay_visible(wp) {
+            screen_write_start(&raw mut (*data).screen)
+        } else {
+            screen_write_start_pane(wp, null_mut())
+        };
         screen_write_cursormove(&raw mut ctx, 0, 0, 0);
         if up {
             screen_write_deleteline(&raw mut ctx, ny, 8);

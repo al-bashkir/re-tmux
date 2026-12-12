@@ -776,9 +776,8 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         }
 
         let mut screen: screen = zeroed();
-        let mut ctx: screen_write_ctx = zeroed();
         screen_init(&raw mut screen, w, rows, 0);
-        screen_write_start(&raw mut ctx, &raw mut screen);
+        let mut ctx = screen_write_start(&raw mut screen);
         for (y, row) in lines.iter().enumerate() {
             write_row(&raw mut ctx, y as u32, row);
         }

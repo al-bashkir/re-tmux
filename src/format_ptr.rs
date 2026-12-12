@@ -744,7 +744,7 @@ pub unsafe fn format_defaults_pane(ft: *mut format_tree, wp: *mut window_pane) {
 /// of a context that is started on the screen of a window, a menu, a prompt, a status line and so
 /// on). The context can have a pane or a callback: a write goes where it went before.
 pub struct DrawCtx {
-    ctx: NonNull<screen_write_ctx>,
+    ctx: NonNull<screen_write_ctx<'static>>,
 }
 
 impl DrawCtx {
@@ -756,8 +756,9 @@ impl DrawCtx {
     /// the value lives.
     pub unsafe fn new(ctx: *mut screen_write_ctx) -> Self {
         Self {
-            // SAFETY: the caller gives a pointer to a context, so it is not null.
-            ctx: unsafe { NonNull::new_unchecked(ctx) },
+            // SAFETY: the caller gives a pointer to a context, so it is not null. The lifetime of
+            // the context is the caller's duty (the value does not outlive it).
+            ctx: unsafe { NonNull::new_unchecked(ctx.cast::<screen_write_ctx<'static>>()) },
         }
     }
 
@@ -878,28 +879,23 @@ impl DrawCtx {
 /// `ScreenWriter`), and the value holds the screen for its whole life (the borrow). The drop stops
 /// the context. The value gives a `DrawCtx` that `format_draw_to` draws to.
 pub struct ScreenDraw<'a> {
-    ctx: NonNull<screen_write_ctx>,
+    ctx: NonNull<screen_write_ctx<'a>>,
     draw: DrawCtx,
-    screen: std::marker::PhantomData<&'a mut screen>,
 }
 
 impl<'a> ScreenDraw<'a> {
     /// Start writing to a screen. This panics if the screen has no grid (it is not initialised).
     pub fn start(s: &'a mut screen) -> Self {
         s.grid();
-        // SAFETY: all zero bytes are a valid context (`screen_write_init` sets it to zero bytes
-        // too).
-        let ctx: screen_write_ctx = unsafe { zeroed() };
+        // SAFETY: `s` has a grid (checked above), and the value keeps it borrowed until the drop,
+        // so nothing else changes or frees it.
+        let ctx = unsafe { screen_write_start(s) };
         let ctx = NonNull::from(Box::leak(Box::new(ctx)));
-        // SAFETY: `ctx` is valid for writes. `s` has a grid (checked above), and the value keeps it
-        // borrowed until the drop, so nothing else changes or frees it.
-        unsafe { screen_write_start(ctx.as_ptr(), s) };
         Self {
             ctx,
             // SAFETY: the context is started, its screen is valid and has a grid, and only this
             // value and its `DrawCtx` use it (the pointer is not given out).
             draw: unsafe { DrawCtx::new(ctx.as_ptr()) },
-            screen: std::marker::PhantomData,
         }
     }
 
@@ -1225,12 +1221,12 @@ mod draw_tests {
             }
         }
         // SAFETY: all zero bytes are a valid screen (as in screen_write.rs), and its grid is set
-        // before it is read; the context has no pane, so nothing is written to a terminal.
+        // before it is read; the context has no pane, so nothing is written to a terminal. `s`
+        // outlives the context.
         unsafe {
             let mut s: screen = zeroed();
             s.grid = Some(grid_create(sx, 1, 0));
-            let mut ctx: screen_write_ctx = zeroed();
-            ctx.s = &raw mut s;
+            let mut ctx = screen_write_start(&raw mut s);
             format_draw(
                 &raw mut ctx,
                 &GRID_DEFAULT_CELL,
@@ -1239,6 +1235,7 @@ mod draw_tests {
                 null_mut(),
                 0,
             );
+            screen_write_stop(&raw mut ctx);
             (0..sx)
                 .map(|x| grid_get_cell(&*screen_grid(&raw const s), x, 0).data.data[0])
                 .collect()

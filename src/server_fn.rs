@@ -720,16 +720,14 @@ fn server_draw_exit_format(wp: PaneId, format: &str, sx: u32, sy: u32) {
     if wp.is_null() {
         return;
     }
-    let mut ctx = MaybeUninit::<screen_write_ctx>::uninit();
-    let ctx = ctx.as_mut_ptr();
     let gc = GRID_DEFAULT_CELL;
 
     // SAFETY: the table gave the pointer of a live pane just now. Nothing in this block removes a
-    // pane: the screen write code only draws, and the format code reads. `ctx` is made by
-    // `screen_write_start_pane`, before any other call uses it. `expanded` is the string that
-    // `format_single` allocates, and it is freed once.
+    // pane: the screen write code only draws, and the format code reads. `expanded` is the string
+    // that `format_single` allocates, and it is freed once.
     unsafe {
-        screen_write_start_pane(ctx, wp, &raw mut (*wp).base);
+        let mut started = screen_write_start_pane(wp, &raw mut (*wp).base);
+        let ctx = &raw mut started;
         screen_write_scrollregion(ctx, 0, sy - 1);
         screen_write_cursormove(ctx, 0, sy as i32 - 1, 0);
         screen_write_linefeed(ctx, true, 8);

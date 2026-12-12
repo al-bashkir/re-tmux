@@ -19,8 +19,7 @@
 //! One contract is for every `unsafe fn` here that takes a context `ctx` or a pane `wp`. The
 //! unsafe blocks of these functions say "the contract of the module" for it.
 //!
-//! - `ctx` points to a context that `screen_write_start*` set up. (A context of zero bytes with
-//!   `s` set is valid too: it has no pane and no write list, as the unit tests make it.)
+//! - `ctx` points to a context that `screen_write_start*` made.
 //! - `ctx.s` points to a screen with a grid, and `ctx.wp` is null or points to a pane. None of
 //!   them is freed during the call.
 //! - The caller holds no reference to the context, the screen, its grid or the pane across the
@@ -546,19 +545,17 @@ unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_
 /// Redraw the lines that changed while the pane was in sync mode.
 unsafe fn screen_write_flush_dirty(wp: *mut window_pane) {
     // SAFETY: `wp` is a valid pane (the callers are the sync timer of the pane and its end of
-    // sync). The context is made here from zero bytes, as the module allows, and started with the
-    // base screen of the pane.
+    // sync). The context is started with the base screen of the pane.
     unsafe {
         if (*wp).sync_dirty.is_null() {
             return;
         }
 
         let s = &raw mut (*wp).base;
-        let mut ctx: screen_write_ctx = zeroed();
         let mut ttyctx = screen_write_new_ttyctx();
         let mut lines = 0;
 
-        screen_write_start_pane(&raw mut ctx, wp, s);
+        let mut ctx = screen_write_start_pane(wp, s);
         screen_write_initctx(&raw mut ctx, &raw mut ttyctx, 1, 1);
 
         // SAFETY: sync_dirty has sync_dirty_size bytes.
@@ -705,74 +702,73 @@ pub fn screen_write_make_list(s: &mut screen) {
     s.write_list = Some(Box::new(lines));
 }
 
-/// Set up for writing.
-unsafe fn screen_write_init(ctx: *mut screen_write_ctx, s: *mut screen) {
-    // SAFETY: `ctx` is valid for writes (it is set to zero bytes, a valid context) and `s` points
-    // to a screen with a grid (the callers' contract). No other reference to `s` is live.
+/// Set up for writing: a context with no pane and no target.
+///
+/// # Safety
+/// `s` points to a screen with a grid. The screen stays valid, and nothing else uses it, while the
+/// context (which has the lifetime that the caller gives it) writes.
+unsafe fn screen_write_init<'a>(s: *mut screen) -> screen_write_ctx<'a> {
+    // SAFETY: `s` points to a screen with a grid (the callers' contract). No other reference to
+    // `s` is live.
     unsafe {
-        memset0(ctx);
-
-        (*ctx).s = s;
-
         if (*s).write_list.is_none() {
             screen_write_make_list(&mut *s);
         }
-
-        (*ctx).scrolled = 0;
-        (*ctx).bg = 8;
+    }
+    screen_write_ctx {
+        wp: null_mut(),
+        s,
+        flags: 0,
+        target: WriteTarget::None,
+        item: screen_write_citem::default(),
+        scrolled: 0,
+        bg: 8,
+        screen: PhantomData,
     }
 }
 
 /// Initialize writing with a pane.
-pub unsafe fn screen_write_start_pane(
-    ctx: *mut screen_write_ctx,
+///
+/// # Safety
+/// `wp` is a valid pane, and `s` is null (then the screen of the pane is used) or a screen with a
+/// grid. For the rest, see `screen_write_init`.
+pub unsafe fn screen_write_start_pane<'a>(
     wp: *mut window_pane,
     mut s: *mut screen,
-) {
-    // SAFETY: `ctx` is valid for writes, `wp` is a valid pane, and `s` is null (then the screen of
-    // the pane is used) or a screen with a grid.
+) -> screen_write_ctx<'a> {
+    // SAFETY: as the caller says.
     unsafe {
         if s.is_null() {
             s = window_pane_screen_ptr(wp);
         }
-        screen_write_init(ctx, s);
-        (*ctx).wp = wp;
-        (*ctx).target = WriteTarget::Pane;
-
-        if log_get_level() != 0 {
-            // log_debug("%s: size %ux%u, pane %%%u (at %u,%u)", __func__, screen_size_x((*ctx).s), screen_size_y((*ctx).s), (*wp).id, (*wp).xoff, (*wp).yoff);
-        }
+        let mut ctx = screen_write_init(s);
+        ctx.wp = wp;
+        ctx.target = WriteTarget::Pane;
+        ctx
     }
 }
 
 /// Initialize writing with a target that has no pane.
-pub unsafe fn screen_write_start_target(
-    ctx: *mut screen_write_ctx,
+///
+/// # Safety
+/// `s` is a screen with a grid. For the rest, see `screen_write_init`.
+pub unsafe fn screen_write_start_target<'a>(
     s: *mut screen,
     target: WriteTarget,
-) {
-    // SAFETY: `ctx` is valid for writes and `s` is a screen with a grid.
-    unsafe {
-        screen_write_init(ctx, s);
-
-        (*ctx).target = target;
-
-        if log_get_level() != 0 {
-            // log_debug("%s: size %ux%u, with callback", __func__, screen_size_x((*ctx).s), screen_size_y((*ctx).s));
-        }
-    }
+) -> screen_write_ctx<'a> {
+    // SAFETY: as the caller says.
+    let mut ctx = unsafe { screen_write_init(s) };
+    ctx.target = target;
+    ctx
 }
 
 /// Initialize writing.
-pub unsafe fn screen_write_start(ctx: *mut screen_write_ctx, s: *mut screen) {
-    // SAFETY: `ctx` is valid for writes and `s` is a screen with a grid.
-    unsafe {
-        screen_write_init(ctx, s);
-
-        if log_get_level() != 0 {
-            // log_debug("%s: size %ux%u, no pane", __func__, screen_size_x((*ctx).s), screen_size_y((*ctx).s));
-        }
-    }
+///
+/// # Safety
+/// `s` is a screen with a grid. For the rest, see `screen_write_init`.
+pub unsafe fn screen_write_start<'a>(s: *mut screen) -> screen_write_ctx<'a> {
+    // SAFETY: as the caller says.
+    unsafe { screen_write_init(s) }
 }
 
 /// Finish writing.
@@ -791,12 +787,11 @@ pub fn screen_write_pane_setselection(wp: PaneId, buf: &[u8]) {
     if wp.is_null() {
         return;
     }
-    // SAFETY: all zero bytes are a valid context. `wp` is a pane of the table, so it is valid and
-    // so is its screen. `buf` is valid for reads until the call ends, and `screen_write_setselection`
-    // only reads it (it keeps the pointer for the `tty_write` of that call).
+    // SAFETY: `wp` is a pane of the table, so it is valid and so is its screen. `buf` is valid for
+    // reads until the call ends, and `screen_write_setselection` only reads it (it keeps the
+    // pointer for the `tty_write` of that call).
     unsafe {
-        let mut ctx: screen_write_ctx = zeroed();
-        screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        let mut ctx = screen_write_start_pane(wp, null_mut());
         screen_write_setselection(
             &raw mut ctx,
             c!(""),
@@ -814,11 +809,9 @@ pub fn screen_write_pane_cursormove(wp: PaneId, x: i32, y: i32) {
     if wp.is_null() {
         return;
     }
-    // SAFETY: all zero bytes are a valid context. `wp` is a pane of the table, so it is valid and
-    // so is its screen.
+    // SAFETY: `wp` is a pane of the table, so it is valid and so is its screen.
     unsafe {
-        let mut ctx: screen_write_ctx = zeroed();
-        screen_write_start_pane(&raw mut ctx, wp, null_mut());
+        let mut ctx = screen_write_start_pane(wp, null_mut());
         screen_write_cursormove(&raw mut ctx, x, y, 0);
         screen_write_stop(&raw mut ctx);
     }
@@ -846,8 +839,7 @@ pub fn screen_write_pane_cursormove(wp: PaneId, x: i32, y: i32) {
 /// and `format_draw`. They change the screen and its grid, write list, hyperlinks and images. They read the
 /// global option `variation-selector-always-wide` and write to the log.
 pub struct ScreenWriter<'a> {
-    ctx: screen_write_ctx,
-    screen: PhantomData<&'a mut screen>,
+    ctx: screen_write_ctx<'a>,
 }
 
 impl<'a> ScreenWriter<'a> {
@@ -856,16 +848,10 @@ impl<'a> ScreenWriter<'a> {
         // The panic is the one of `screen::grid`: every screen of the callers comes from
         // `screen_init`.
         s.grid();
-        // SAFETY: all zero bytes are a valid context (`screen_write_init` sets it to zero bytes
-        // too).
-        let mut ctx: screen_write_ctx = unsafe { zeroed() };
-        // SAFETY: `ctx` is valid for writes, and `s` is a screen with a grid (checked above) that
-        // the writer keeps borrowed until it is dropped, so nothing else changes or frees it.
-        unsafe { screen_write_start(&raw mut ctx, s) };
-        Self {
-            ctx,
-            screen: PhantomData,
-        }
+        // SAFETY: `s` is a screen with a grid (checked above) that the writer keeps borrowed until
+        // it is dropped, so nothing else changes or frees it.
+        let ctx = unsafe { screen_write_start(s) };
+        Self { ctx }
     }
 
     /// The screen that the writer writes to.
@@ -3916,9 +3902,9 @@ mod tests {
         unsafe {
             let mut s = line_screen(8, src);
             let mut d = line_screen(8, dst);
-            let mut ctx: screen_write_ctx = zeroed();
-            ctx.s = &raw mut d;
+            let mut ctx = screen_write_start(&raw mut d);
             screen_write_fast_copy(&raw mut ctx, &raw mut s, 0, 0, nx, 1);
+            screen_write_stop(&raw mut ctx);
             // The grids of `s` and `d` are dropped with them.
             line_text(&d, 8)
         }

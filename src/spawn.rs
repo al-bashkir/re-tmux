@@ -1103,8 +1103,7 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
 
         let mut gc: grid_cell = zeroed();
         memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        let mut ctx: screen_write_ctx = zeroed();
-        screen_write_start(&raw mut ctx, s);
+        let mut ctx = screen_write_start(s);
         screen_write_cursormove(&raw mut ctx, x as i32, y as i32, 0);
         screen_write_box(
             &raw mut ctx,

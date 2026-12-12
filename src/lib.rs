@@ -1233,13 +1233,12 @@ const SCREEN_WRITE_OBSCURED: i32 = 0x2;
 const SCREEN_WRITE_CHECKED_IF_OBSCURED: i32 = 0x4;
 
 /// What a screen write context writes to besides its screen: it sets up the `tty_ctx` of each
-/// write. All zero bytes are `None`.
-#[repr(u8)]
+/// write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum WriteTarget {
     /// No terminal: the context writes to the screen only (the context has no pane).
     #[default]
-    None = 0,
+    None,
     /// The terminals that show the pane of the context.
     Pane,
     /// The terminals that show a popup (the screen is the screen of the popup).
@@ -1248,9 +1247,10 @@ enum WriteTarget {
     Copy,
 }
 
-// Screen write context.
-#[repr(C)]
-struct screen_write_ctx {
+/// Screen write context: it writes to one screen, which it borrows for `'a`. A context that is made
+/// from a raw pointer (`screen_write_start` and the functions like it) has the lifetime that its
+/// caller gives it, and the caller keeps the screen valid and unused by others for that time.
+struct screen_write_ctx<'a> {
     wp: *mut window_pane,
     s: *mut screen,
 
@@ -1258,10 +1258,12 @@ struct screen_write_ctx {
 
     target: WriteTarget,
 
-    /// The item that the cells written next are collected in (all zero when it is empty).
+    /// The item that the cells written next are collected in (the default item when it is empty).
     item: screen_write_citem,
     scrolled: u32,
     bg: u32,
+
+    screen: std::marker::PhantomData<&'a mut screen>,
 }
 
 /// Box border lines option.
