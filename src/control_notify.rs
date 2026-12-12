@@ -13,8 +13,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
+use crate::format_ptr::FormatTree;
 use crate::*;
 
 /// Should this client be sent events? A control client that is not leaving and has its control
@@ -32,39 +33,18 @@ fn control_client_session(id: ClientId) -> Option<Option<SessionId>> {
     .flatten()
 }
 
-/// The name of a client as text, or "(null)" for a client with no name. It is the text that a
-/// `%s` of C gives for the name. The name of a client stays the same while the client lives, so
-/// the walk of the clients reads it once.
-fn control_client_name(id: ClientId) -> Vec<u8> {
-    with_state(|st| {
-        st.clients.with_any(id, |c| {
-            if c.name.is_null() {
-                b"(null)".to_vec()
-            } else {
-                // SAFETY: the name of a client is a C string that server_client.rs makes when it
-                // makes the client and frees when it frees the client. The entry is in the table,
-                // so the client is not freed, and nothing writes the name while this runs.
-                unsafe { CStr::from_ptr(c.name.cast()) }.to_bytes().to_vec()
-            }
-        })
-    })
-    .unwrap_or_else(|| b"(null)".to_vec())
-}
-
 /// Write a notification line to a control client, or defer it while a command of the client is
-/// running (adapter for control.rs, which writes through the client and its control state).
+/// running.
 fn control_notify_client(id: ClientId, args: std::fmt::Arguments) {
     control_notify_client_bytes(id, args.to_string().as_bytes());
 }
 
 /// `control_notify_client` for a line of bytes (the line is not changed when it is not valid UTF-8).
 fn control_notify_client_bytes(id: ClientId, line: &[u8]) {
-    let Some(c) = with_state(|st| st.clients.find(id)) else {
+    if with_state(|st| st.clients.find(id)).is_none() {
         return;
-    };
-    // SAFETY: the table holds the client, and nothing frees it before this call ends. The control
-    // state is a raw field that control.rs makes and frees; the write checks it for null.
-    unsafe { control_notify_write_bytes(c.as_ptr(), line) };
+    }
+    control_notify_write_bytes_id(id, line);
 }
 
 /// Write a notification line to a control client.
@@ -88,29 +68,21 @@ fn control_pane_mode_changed_cb(_name: &str, ep: &event_payload, _sink_data: *mu
 }
 
 /// Write the layout of a window to a control client: the line `%layout-change` with the format
-/// values of the window in the winlink (adapter for format.rs and control.rs, which take pointers).
+/// values of the window in the winlink. A session or a winlink that is not in the table gives no
+/// values.
 fn control_write_layout(c: ClientId, s: SessionId, wl: WinlinkId) {
-    let template = c!(
-        "%layout-change #{window_id} #{window_layout} #{window_visible_layout} #{window_raw_flags}"
-    );
+    const TEMPLATE: &[u8] =
+        b"%layout-change #{window_id} #{window_layout} #{window_visible_layout} #{window_raw_flags}";
 
-    let Some(c) = with_state(|st| st.clients.find(c)) else {
+    if with_state(|st| st.clients.find(c)).is_none() {
         return;
-    };
-    let s = NonNull::new(session_ptr_any(s));
-    let wl = NonNull::new(winlink_ptr(wl));
-    // SAFETY: the table holds the client, the session and the winlink (the pointers are of live
-    // or closed entries, and nothing frees them before this call ends). The format tree is made,
-    // used and freed here.
-    unsafe {
-        let ft = format_create(c.as_ptr(), null_mut(), FORMAT_NONE, format_flags::empty());
-        format_defaults(ft, c.as_ptr(), s, wl, None);
-        let cp = format_expand(ft, template);
-        format_free(ft);
-
-        control_notify_write_(c.as_ptr(), format_args!("{}", _s(cp)));
-        free_(cp);
     }
+    let s = with_state(|st| st.sessions.get(s)).map(|_| s);
+    let wl = with_state(|st| st.winlinks.find(wl)).map(|_| wl);
+    let mut ft = FormatTree::new(Some(c), None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(Some(c), s, wl, None);
+    let line = ft.expand(TEMPLATE);
+    control_notify_write_bytes_id(c, &line);
 }
 
 /// Notify control clients that window layout changed.
@@ -218,7 +190,7 @@ fn control_client_session_changed_cb(_name: &str, ep: &event_payload, _sink_data
     let Some(sname) = with_state(|st| st.sessions.with_any(s, |s| s.name.to_string())) else {
         return;
     };
-    let cname = control_client_name(cc);
+    let cname = client_name_bytes(cc);
 
     for c in all_client_ids() {
         let Some(Some(_)) = control_client_session(c) else {
@@ -244,7 +216,7 @@ fn control_client_detached_cb(_name: &str, ep: &event_payload, _sink_data: *mut 
     let Some(cc) = event_payload_get_client(ep, "client") else {
         return;
     };
-    let cname = control_client_name(cc);
+    let cname = client_name_bytes(cc);
     for c in all_client_ids() {
         if control_client_session(c).is_some() {
             notify!(c, "%client-detached {}", _b(&cname));
