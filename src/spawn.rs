@@ -468,10 +468,9 @@ pub fn spawn_pane_spec(spec: &mut PaneSpec) -> Result<PaneId, String> {
     }
 }
 
-/// The working directory of a new pane, a C string that the caller frees (null if the pane keeps
-/// the directory that it has). The directory of the command is expanded as a format, and a
-/// relative one is joined to the directory of the client (adapter for the format and the client
-/// code, which take pointers).
+/// The working directory of a new pane (none if the pane keeps the directory that it has). The
+/// directory of the command is expanded as a format, and a relative one is joined to the
+/// directory of the client (adapter for the format and the client code, which take pointers).
 ///
 /// # Safety
 /// `sc` points to a valid context; `item` is null or a valid item; `c` and `ts` are what
@@ -482,31 +481,32 @@ unsafe fn spawn_cwd(
     item: *mut cmdq_item,
     c: *mut client,
     ts: *mut session,
-) -> *mut u8 {
+) -> Option<CString> {
     // SAFETY: as the caller says.
     unsafe {
         if !(*sc).cwd.is_null() {
-            let mut cwd = if item.is_null() {
-                xstrdup((*sc).cwd).as_ptr()
+            let cwd = if item.is_null() {
+                CStr::from_ptr((*sc).cwd.cast()).to_owned()
             } else {
-                format_single_cstr(item, (*sc).cwd, c, ts, null_mut(), null_mut())
+                let expanded = format_single_cstr(item, (*sc).cwd, c, ts, null_mut(), null_mut());
+                let cwd = CStr::from_ptr(expanded.cast()).to_owned();
+                free_(expanded);
+                cwd
             };
-            if *cwd != b'/' {
-                let mut joined = server_client_get_cwd(c, ts).into_bytes();
-                if *cwd != b'\0' {
-                    joined.push(b'/');
-                }
-                joined.extend_from_slice(CStr::from_ptr(cwd.cast()).to_bytes());
-                joined.push(b'\0');
-                let new_cwd = xstrdup(joined.as_ptr()).as_ptr();
-                free_(cwd);
-                cwd = new_cwd;
+            if cwd.to_bytes().first() == Some(&b'/') {
+                return Some(cwd);
             }
-            cwd
+            let mut joined = server_client_get_cwd(c, ts).into_bytes();
+            if !cwd.to_bytes().is_empty() {
+                joined.push(b'/');
+            }
+            joined.extend_from_slice(cwd.to_bytes());
+            // The pieces are C strings: they have no NUL, so the conversion cannot fail.
+            Some(CString::new(joined).unwrap_or_default())
         } else if !flags.intersects(SPAWN_RESPAWN) {
-            xstrdup_(&server_client_get_cwd(c, ts)).as_ptr()
+            Some(server_client_get_cwd(c, ts))
         } else {
-            null_mut()
+            None
         }
     }
 }
@@ -554,8 +554,8 @@ unsafe fn spawn_reset_pane(wp: PaneId) {
 /// spawn code of the process, which reads them as C strings).
 ///
 /// # Safety
-/// `sc` points to a valid context; `cwd` is null or a C string that this call takes.
-unsafe fn spawn_set_command(sc: *const spawn_context, g: &Spawn, wp: PaneId, cwd: *mut u8) {
+/// `sc` points to a valid context.
+unsafe fn spawn_set_command(sc: *const spawn_context, g: &Spawn, wp: PaneId, cwd: Option<CString>) {
     let new_wp = pane_ptr_any(wp);
     let s = session_ptr_any(g.s);
     // SAFETY: the table gave the pane and the session just now. The arguments, the shell and the
@@ -581,9 +581,8 @@ unsafe fn spawn_set_command(sc: *const spawn_context, g: &Spawn, wp: PaneId, cwd
             argc = (*sc).argc;
             argv = (*sc).argv;
         }
-        if !cwd.is_null() {
-            (*new_wp).cwd = Some(CStr::from_ptr(cwd.cast()).to_owned());
-            free_(cwd);
+        if cwd.is_some() {
+            (*new_wp).cwd = cwd;
         }
 
         // Replace the stored arguments if there are new ones. If not, the
@@ -647,15 +646,11 @@ unsafe fn spawn_pane_graph(sc: *mut spawn_context, g: &Spawn) -> Result<PaneId, 
     let new_wp;
     if g.flags.intersects(SPAWN_RESPAWN) {
         let Some(wp0) = g.wp0 else {
-            // SAFETY: `cwd` is null or a C string that nothing else holds.
-            unsafe { free_(cwd) };
             return Err(String::new());
         };
         let active = with_state(|st| st.panes.with_any(wp0, |p| p.fd != -1)) == Some(true);
         if active && !g.flags.intersects(SPAWN_KILL) {
             let (idx, _) = window_pane_index_id(wp0);
-            // SAFETY: `cwd` is null or a C string that nothing else holds.
-            unsafe { free_(cwd) };
             return Err(format!(
                 "pane {}:{}.{} still active",
                 session_name(s),
@@ -681,8 +676,6 @@ unsafe fn spawn_pane_graph(sc: *mut spawn_context, g: &Spawn) -> Result<PaneId, 
             added
         };
         let Some(added) = added else {
-            // SAFETY: `cwd` is null or a C string that nothing else holds.
-            unsafe { free_(cwd) };
             return Err(String::new());
         };
         new_wp = added;
@@ -714,7 +707,7 @@ unsafe fn spawn_pane_graph(sc: *mut spawn_context, g: &Spawn) -> Result<PaneId, 
         }
     }
 
-    // SAFETY: as the caller says; `cwd` is null or a C string that this call takes.
+    // SAFETY: as the caller says.
     unsafe { spawn_set_command(sc, g, new_wp, cwd) };
 
     // SAFETY: as the caller says; `c` comes from the item or the context.
@@ -1021,10 +1014,14 @@ unsafe fn spawn_process(
         #[cfg(feature = "utempter")]
         {
             if !(*new_wp).flags.intersects(window_pane_flags::PANE_EMPTY) {
-                let cp = format_nul!("tmux({}).%{}", std::process::id() as c_long, (*new_wp).id);
-                utempter_add_record((*new_wp).fd, cp);
+                let cp = CString::new(format!(
+                    "tmux({}).%{}",
+                    std::process::id() as c_long,
+                    (*new_wp).id
+                ))
+                .unwrap_or_default();
+                utempter_add_record((*new_wp).fd, cp.as_ptr().cast());
                 kill(std::process::id() as i32, SIGCHLD);
-                free_(cp);
             }
         }
 
@@ -1286,8 +1283,11 @@ pub unsafe fn spawn_editor(
 
     // The command is the editor and the file, the same text as for the popup editor. The
     // file name has only letters and digits.
-    // SAFETY: `editor` is a C string; the command is a new C string that is freed below.
-    let mut cmd = unsafe { format_nul!("{} {}", _s(editor), (*es).path) };
+    // SAFETY: `editor` is a C string.
+    let cmd = unsafe { format!("{} {}", _s(editor), (*es).path) };
+    // A C string ends at its first NUL.
+    let cmd = CString::new(until_nul(cmd.as_bytes())).unwrap_or_default();
+    let mut cmd_ptr: *mut u8 = cmd.as_ptr().cast_mut().cast();
     let env = environ_create().as_ptr();
     // SAFETY: a context is valid with all zero bytes (no pointers, no flags, no cell).
     let mut sc: spawn_context = unsafe { zeroed() };
@@ -1297,7 +1297,7 @@ pub unsafe fn spawn_editor(
     sc.wp0 = active.map_or(null_mut(), pane_ptr_any);
     sc.set_cell(lc);
     sc.argc = 1;
-    sc.argv = &raw mut cmd;
+    sc.argv = &raw mut cmd_ptr;
     sc.environ = env;
     sc.idx = -1;
     sc.cwd = c!("/tmp/");
@@ -1307,11 +1307,9 @@ pub unsafe fn spawn_editor(
     let mut cause = null_mut();
     // SAFETY: the context is valid, and `cause` is a place for the error text.
     let wp = unsafe { spawn_pane(&raw mut sc, &raw mut cause) };
-    // SAFETY: `cmd`, `env` and `cause` are C strings and an environment that this function made.
-    unsafe {
-        free_(cmd);
-        environ_free(env);
-    }
+    // SAFETY: `env` is an environment that this function made.
+    unsafe { environ_free(env) };
+    drop(cmd);
     let Some(wp) = NonNull::new(wp).map(|wp| {
         // SAFETY: `spawn_pane` gave a valid pane.
         unsafe { pane_id_of(wp.as_ptr()) }
