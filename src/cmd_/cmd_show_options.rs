@@ -105,22 +105,24 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         };
-        // The scope found the owner a moment ago, so its options are there.
-        let Some(oo) = options_owner_ptr(owner) else {
+        // The scope found the owner a moment ago, so its options are there. The options are read
+        // first, and printed after.
+        let Some(output) = options_read(&[owner], |sets| {
+            if hooks && args.has(b'B') {
+                ShowOutput::Monitor(
+                    sets[0]
+                        .entries()
+                        .filter_map(cmd_show_hooks_monitor_line)
+                        .collect(),
+                )
+            } else {
+                ShowOutput::Options(cmd_show_options_all(args, hooks, scope, sets[0]))
+            }
+        }) else {
             return cmd_retval::CMD_RETURN_NORMAL;
         };
-        // SAFETY: the scope gives the global options or the options of an object of the target,
-        // which is live while this command runs. Printing changes no option.
-        let set = unsafe { &*oo };
-        if hooks && args.has(b'B') {
-            for o in set.entries() {
-                if let Some(line) = cmd_show_hooks_monitor_line(o) {
-                    cmd_show_hooks_print_monitor(args, item, &line);
-                }
-            }
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        return cmd_show_options_all(args, item, hooks, scope, set);
+        cmd_show_options_print_output(args, item, hooks, &output);
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
     let argument =
         format_single_from_target_bytes(item, args.string(0).map_or(&[][..], CStr::to_bytes));
@@ -149,15 +151,10 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             return cmd_retval::CMD_RETURN_ERROR;
         }
     };
-    let Some(oo) = options_owner_ptr(owner) else {
-        return cmd_retval::CMD_RETURN_NORMAL;
-    };
-    // SAFETY: as above.
-    let set = unsafe { &*oo };
     // The option of a parent is read in the walk, and printed after it.
     let output = |o: &options_entry, parent: bool| {
         if hooks && args.has(b'B') {
-            ShowOutput::Monitor(cmd_show_hooks_monitor_line(o))
+            ShowOutput::Monitor(cmd_show_hooks_monitor_line(o).into_iter().collect())
         } else {
             // An array with no item is not shown as inherited.
             let empty_array = array_key.is_none() && o.is_array() && o.array_keys().is_empty();
@@ -170,10 +167,13 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             ))
         }
     };
-    let output = match set.find_only(&name) {
+    let output = options_read(&[owner], |sets| match sets[0].find_only(&name) {
         Some(o) => Some(output(o, false)),
-        None if args.has(b'A') => set.find_with(&name, |o| output(o, true)),
+        None if args.has(b'A') => sets[0].find_with(&name, |o| output(o, true)),
         None => None,
+    });
+    let Some(output) = output else {
+        return cmd_retval::CMD_RETURN_NORMAL;
     };
     if let Some(output) = output {
         cmd_show_options_print_output(args, item, hooks, &output);
@@ -215,8 +215,8 @@ struct ShowLine {
 
 /// What a command prints for an option that it found.
 enum ShowOutput {
-    /// The subscription of a hook, or none if it has none.
-    Monitor(Option<ShowMonitorLine>),
+    /// The subscriptions of hooks.
+    Monitor(Vec<ShowMonitorLine>),
     /// The lines of an option.
     Options(Vec<ShowLine>),
 }
@@ -375,8 +375,8 @@ fn cmd_show_options_print_line(args: &args, item: CmdqItemId, hooks: bool, line:
 /// Print what a command found for an option.
 fn cmd_show_options_print_output(args: &args, item: CmdqItemId, hooks: bool, output: &ShowOutput) {
     match output {
-        ShowOutput::Monitor(line) => {
-            if let Some(line) = line {
+        ShowOutput::Monitor(lines) => {
+            for line in lines {
                 cmd_show_hooks_print_monitor(args, item, line);
             }
         }
@@ -388,29 +388,10 @@ fn cmd_show_options_print_output(args: &args, item: CmdqItemId, hooks: bool, out
     }
 }
 
-/// Print an option, or one item of an array option, or each item of an array option.
-fn cmd_show_options_print(
-    args: &args,
-    item: CmdqItemId,
-    hooks: bool,
-    o: &options_entry,
-    array_key: Option<&[u8]>,
-    parent: bool,
-) {
-    for line in cmd_show_options_lines(args, o, array_key, parent) {
-        cmd_show_options_print_line(args, item, hooks, &line);
-    }
-}
-
-/// Print each option of a set (the options that the set has, then the ones of the table that
-/// the scope has).
-fn cmd_show_options_all(
-    args: &args,
-    item: CmdqItemId,
-    hooks: bool,
-    scope: i32,
-    set: &options,
-) -> cmd_retval {
+/// The lines of each option of a set (the options that the set has, then the ones of the table
+/// that the scope has).
+fn cmd_show_options_all(args: &args, hooks: bool, scope: i32, set: &options) -> Vec<ShowLine> {
+    let mut all = Vec::new();
     for o in set.entries() {
         if o.table().is_none() {
             let name = o.name();
@@ -418,10 +399,10 @@ fn cmd_show_options_all(
                 is_user_option_name(name) && (hooks_is_event(name) || o.has_monitor());
             if !hooks {
                 if !is_user_hook || args.has(b'H') {
-                    cmd_show_options_print(args, item, hooks, o, None, false);
+                    all.extend(cmd_show_options_lines(args, o, None, false));
                 }
             } else if is_user_hook {
-                cmd_show_options_print(args, item, hooks, o, None, false);
+                all.extend(cmd_show_options_lines(args, o, None, false));
             }
         }
     }
@@ -437,7 +418,6 @@ fn cmd_show_options_all(
             continue;
         }
 
-        // The option of a parent is read in the walk, and printed after it.
         let lines = match set.find_only(oe.name) {
             Some(o) => cmd_show_options_lines(args, o, None, false),
             None if args.has(b'A') => {
@@ -448,9 +428,7 @@ fn cmd_show_options_all(
             }
             None => continue,
         };
-        for line in &lines {
-            cmd_show_options_print_line(args, item, hooks, line);
-        }
+        all.extend(lines);
     }
-    cmd_retval::CMD_RETURN_NORMAL
+    all
 }

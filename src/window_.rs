@@ -2420,7 +2420,8 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         .unwrap_or_else(|| fatalx("the pane has no options"));
     style_set_scrollbar_style_from_option(&mut wpn.scrollbar_style, set);
     colour_palette_from_option(Some(&mut wpn.palette), set);
-    screen_set_default_cursor(&mut wpn.base, set);
+    // The set of the new pane is empty: the options come from its window.
+    screen_set_default_cursor(&mut wpn.base, OptionsOwner::Window(w));
     wpn.sb_auto_timer
         .set(window_pane_scrollbar_timer, id_bits(PaneId(id)));
     if let Some(host) = host_name() {
@@ -4884,11 +4885,17 @@ pub unsafe fn window_pane_update_used_data(
 }
 
 pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
+    // SAFETY: the caller gives a live pane `wp`.
+    let id = unsafe { pane_id_of(wp) };
+    // The options are read before the screen is borrowed: the screen can be in the pane.
+    let Some(cursor) = screen_default_cursor(OptionsOwner::Pane(id)) else {
+        return;
+    };
     // SAFETY: the caller gives a live pane `wp`. The screen is the one that the pane shows: its
     // base screen, or the screen of its first mode, valid while the mode is in the list (the mode
     // code owns it), and nothing changes the modes during the call.
     unsafe {
-        screen_set_default_cursor(&mut *window_pane_screen_ptr(wp), (*wp).options_ref());
+        screen_apply_default_cursor(&mut *window_pane_screen_ptr(wp), cursor);
     }
 }
 

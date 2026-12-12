@@ -188,8 +188,7 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
             };
             set.set_string(&name, false, &command);
         });
-        // SAFETY: no reference to options is live here.
-        unsafe { options_push_changes(&name) };
+        options_changed(&name);
     }
 
     let s = if owner.is_global() { None } else { target.s };
@@ -263,28 +262,30 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             return cmd_retval::CMD_RETURN_ERROR;
         }
     };
-    // The scope found the owner a moment ago, so its options are there.
-    let Some(oo) = options_owner_ptr(owner) else {
+    let array_key = array_key.as_deref();
+
+    // Read what the checks and the change need. The scope found the owner a moment ago, so its
+    // options are there.
+    let Some((is_array, is_set, has_key, oe)) = options_read(&[owner], |sets| {
+        (
+            sets[0].is_array(&name),
+            sets[0].is_set(&name),
+            array_key.is_some_and(|key| sets[0].has_array_key(&name, key)),
+            sets[0].table_entry(&name),
+        )
+    }) else {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
 
-    // SAFETY: the scope gives the global options or the options of an object of the target, which
-    // is live while this command runs. The reference ends before `options_push_changes`.
-    let set = unsafe { &mut *oo };
-    let array_key = array_key.as_deref();
-
     // Check that array options and keys match up.
-    if array_key.is_some() && (is_user_option_name(&name) || !set.is_array(&name)) {
+    if array_key.is_some() && (is_user_option_name(&name) || !is_array) {
         cmdq_error_bytes_id(item, &[b"not an array: ", argument.as_slice()].concat());
         return cmd_retval::CMD_RETURN_ERROR;
     }
 
     // With -o, check this option is not already set.
     if !args.has(b'u') && args.has(b'o') {
-        let already = match array_key {
-            Some(key) => set.has_array_key(&name, key),
-            None => set.is_set(&name),
-        };
+        let already = if array_key.is_some() { has_key } else { is_set };
         if already {
             if args.has(b'q') {
                 return cmd_retval::CMD_RETURN_NORMAL;
@@ -294,36 +295,31 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         }
     }
 
-    // Change the option.
+    // Change the option. Each write ends the options that it removed.
     if args.has(b'U')
         && scope == OPTIONS_TABLE_WINDOW
         && let Some(w) = target.w
     {
         for wp in window_pane_ids_of(w, PaneList::Panes) {
-            let Some(po) = options_of_pane_id(wp) else {
-                continue;
-            };
-            // SAFETY: the options of a live pane. They are not the options of `set`, which are
-            // the options of a window.
-            let po = unsafe { &mut *po.as_ptr() };
-            if !po.is_set(&name) {
-                continue;
-            }
-            let removed = options_remove_or_default_name(po, &name, array_key);
-            options_release_removed();
-            if let Err(cause) = removed {
+            let removed = options_write(OptionsOwner::Pane(wp), |po| {
+                po.is_set(&name)
+                    .then(|| options_remove_or_default_name(po, &name, array_key))
+            })
+            .flatten();
+            if let Some(Err(cause)) = removed {
                 cmdq_error_bytes_id(item, &cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
     }
     if args.has(b'u') || args.has(b'U') {
-        if !set.is_set(&name) {
+        if !is_set {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        let removed = options_remove_or_default_name(set, &name, array_key);
-        options_release_removed();
-        if let Err(cause) = removed {
+        let removed = options_write(owner, |set| {
+            options_remove_or_default_name(set, &name, array_key)
+        });
+        if let Some(Err(cause)) = removed {
             cmdq_error_bytes_id(item, &cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -332,15 +328,15 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             cmdq_error_id!(item, "empty value");
             return cmd_retval::CMD_RETURN_ERROR;
         };
-        set.set_string(&name, append, value);
-        options_release_removed();
+        options_write(owner, |set| set.set_string(&name, append, value));
         if hook {
             hooks_add_event(&name);
         }
-    } else if array_key.is_none() && !set.is_array(&name) {
-        let oe = set.table_entry(&name);
+    } else if array_key.is_none() && !is_array {
         let oname = oe.map_or(name.as_slice(), |oe| oe.name.as_bytes());
-        if let Err(cause) = options_from_string_bytes(set, oe, oname, value.as_deref(), append) {
+        if let Some(Err(cause)) =
+            options_from_string_bytes(owner, oe, oname, value.as_deref(), append)
+        {
             cmdq_error_bytes_id(item, &cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -349,13 +345,13 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             cmdq_error_id!(item, "empty value");
             return cmd_retval::CMD_RETURN_ERROR;
         };
-        if let Err(cause) = set.set_array(&name, array_key, until_nul(value), append) {
+        let result = options_set_array(owner, &name, array_key, until_nul(value), append);
+        if let Some(Err(cause)) = result {
             cmdq_error_bytes_id(item, cause.to_bytes());
             return cmd_retval::CMD_RETURN_ERROR;
         }
     }
 
-    // SAFETY: no reference to options is live here.
-    unsafe { options_push_changes(&name) };
+    options_changed(&name);
     cmd_retval::CMD_RETURN_NORMAL
 }

@@ -254,15 +254,50 @@ pub fn screen_reset_tabs(s: &mut screen) {
     s.tabs = Some(tabs);
 }
 
-/// Set the default cursor colour and style of a screen from options.
-pub fn screen_set_default_cursor(s: &mut screen, oo: &options) {
+/// The default cursor colour and style that the options of an owner give: the colour (the
+/// foreground of the style `cursor-colour`) and the number of `cursor-style`.
+#[derive(Clone, Copy)]
+pub struct DefaultCursor {
+    colour: i32,
+    style: i32,
+}
+
+/// The default cursor of the options of an owner, or none if the owner is gone. The options are
+/// read first, and the colour is expanded after: no format expands while the options are read.
+pub fn screen_default_cursor(owner: OptionsOwner) -> Option<DefaultCursor> {
+    // A format in the colour expands with an empty tree, as `style_add` does with no tree.
+    let ft = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
+    let sy = options_style(owner, "cursor-colour", Some(ft.tree()))?;
     let mut gc = GRID_DEFAULT_CELL;
-    style_apply(&mut gc, oo, "cursor-colour", None);
-    let c: i32 = options_get_number___(oo, "cursor-style");
-    s.default_ccolour = gc.fg;
+    style_add_style(&mut gc, &sy.unwrap_or(STYLE_DEFAULT));
+    let style = options_read(&[owner], |sets| {
+        options_get_number___::<i32>(sets[0], "cursor-style")
+    })?;
+    Some(DefaultCursor {
+        colour: gc.fg,
+        style,
+    })
+}
+
+/// Set the default cursor colour and style of a screen.
+pub fn screen_apply_default_cursor(s: &mut screen, cursor: DefaultCursor) {
+    s.default_ccolour = cursor.colour;
 
     s.default_mode = mode_flag::empty();
-    screen_set_cursor_style(c as u32, &mut s.default_cstyle, &mut s.default_mode);
+    screen_set_cursor_style(
+        cursor.style as u32,
+        &mut s.default_cstyle,
+        &mut s.default_mode,
+    );
+}
+
+/// Set the default cursor colour and style of a screen from the options of an owner (nothing if
+/// the owner is gone). The screen is not an object of a table: it is not borrowed while the options
+/// are read.
+pub fn screen_set_default_cursor(s: &mut screen, owner: OptionsOwner) {
+    if let Some(cursor) = screen_default_cursor(owner) {
+        screen_apply_default_cursor(s, cursor);
+    }
 }
 
 /// Set screen cursor style and mode.
@@ -919,6 +954,29 @@ mod tests {
         assert!(s.grid.is_none() && s.saved_grid.is_none());
         assert!(std::ptr::eq(old.grid.as_deref().unwrap(), grid));
         assert!(std::ptr::eq(old.saved_grid.as_deref().unwrap(), saved));
+    }
+
+    // The colour of the cursor is a style that can have a format: it is expanded with an empty
+    // tree, and the cursor style is the number of the option.
+    #[test]
+    fn the_default_cursor_of_an_owner_expands_the_format_of_its_colour() {
+        set_global_w_options(options::new_root());
+        // SAFETY: the global set is valid, and no scope is open: nothing else uses it.
+        unsafe {
+            options_default(global_w_options(), options_search("cursor-colour").unwrap());
+            options_default(global_w_options(), options_search("cursor-style").unwrap());
+        }
+        let owner = OptionsOwner::GlobalWindow;
+        options_write(owner, |set| {
+            set.set_string("cursor-colour", false, b"#{?#{==:1,1},red,blue}");
+            set.set_number("cursor-style", 3);
+        })
+        .unwrap();
+        let cursor = screen_default_cursor(owner).unwrap();
+        assert_eq!((cursor.colour, cursor.style), (1, 3));
+        // An owner that is gone gives no cursor.
+        assert!(screen_default_cursor(OptionsOwner::Pane(PaneId(u32::MAX))).is_none());
+        free_global_options();
     }
 
     // After `screen_take` only the copy holds the tab stops and the selection.

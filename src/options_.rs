@@ -945,6 +945,23 @@ pub unsafe fn options_array_set_bytes(
     value: Option<&[u8]>,
     append: bool,
 ) -> Result<(), CString> {
+    // SAFETY: as the caller says.
+    unsafe { options_array_set_parsed(o, key, value, append, None) }
+}
+
+/// Like `options_array_set_bytes`, with the list that the value of an option of commands makes,
+/// if the caller parsed it before.
+///
+/// # Safety
+/// `o` points to a valid entry.
+#[expect(unsafe_code)]
+unsafe fn options_array_set_parsed(
+    o: *mut options_entry,
+    key: impl AsRef<[u8]>,
+    value: Option<&[u8]>,
+    append: bool,
+    command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
+) -> Result<(), CString> {
     let key = key.as_ref();
     // SAFETY: the caller gives a valid entry. An item that `options_array_item` or
     // `options_array_new` gives is valid until `options_array_free`, and the code frees none
@@ -968,7 +985,7 @@ pub unsafe fn options_array_set_bytes(
         };
 
         if OPTIONS_IS_COMMAND(o) {
-            let cmdlist = match cmd_parse_bytes(value, None) {
+            let cmdlist = match command.unwrap_or_else(|| cmd_parse_bytes(value, None)) {
                 Err(error) => return Err(CString::new(until_nul(&error)).unwrap_or_default()),
                 Ok(cmdlist) => cmdlist,
             };
@@ -1060,6 +1077,21 @@ unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
 /// `o` points to a valid entry that has a table entry.
 #[expect(unsafe_code)]
 pub unsafe fn options_array_assign_bytes(o: *mut options_entry, s: &[u8]) -> Result<(), CString> {
+    // SAFETY: as the caller says.
+    unsafe { options_array_assign_parsed(o, s, None) }
+}
+
+/// Like `options_array_assign_bytes`, with the list that the value of an option of commands
+/// makes, if the caller parsed it before.
+///
+/// # Safety
+/// `o` points to a valid entry that has a table entry.
+#[expect(unsafe_code)]
+unsafe fn options_array_assign_parsed(
+    o: *mut options_entry,
+    s: &[u8],
+    command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
+) -> Result<(), CString> {
     // SAFETY: the caller gives a valid entry that has a table entry (see `# Safety`).
     unsafe {
         let separator = (*(*o).tableentry).separator.unwrap_or(" ,");
@@ -1069,7 +1101,7 @@ pub unsafe fn options_array_assign_bytes(o: *mut options_entry, s: &[u8]) -> Res
                 return Ok(());
             }
             let i = options_array_free_index(o);
-            return options_array_set_bytes(o, i.to_string(), Some(s), false);
+            return options_array_set_parsed(o, i.to_string(), Some(s), false, command);
         }
 
         for piece in s
@@ -1394,13 +1426,27 @@ impl options {
     /// (it clears the array first unless `append`). The array is made here, with the table entry
     /// that the parents give, if it is not set yet. Give the text of the cause if the value or the
     /// key is not right.
-    #[expect(unsafe_code)]
+    #[cfg(test)]
     pub fn set_array(
         &mut self,
         name: impl ByteName,
         key: Option<&[u8]>,
         value: &[u8],
         append: bool,
+    ) -> Result<(), CString> {
+        self.set_array_parsed(name, key, value, append, None)
+    }
+
+    /// Like `set_array`, for an array option of commands with the list that the value makes, if
+    /// the caller parsed it before (see `options_set_array`).
+    #[expect(unsafe_code)]
+    pub fn set_array_parsed(
+        &mut self,
+        name: impl ByteName,
+        key: Option<&[u8]>,
+        value: &[u8],
+        append: bool,
+        command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
     ) -> Result<(), CString> {
         let name = name.byte_name();
         let Some(oe) = self.table_entry(name) else {
@@ -1414,12 +1460,12 @@ impl options {
                 o = options_empty(oo, oe);
             }
             match key {
-                Some(key) => options_array_set_bytes(o, key, Some(value), append),
+                Some(key) => options_array_set_parsed(o, key, Some(value), append, command),
                 None => {
                     if !append {
                         options_array_clear(o);
                     }
-                    options_array_assign_bytes(o, value)
+                    options_array_assign_parsed(o, value, command)
                 }
             }
         }
@@ -1431,11 +1477,6 @@ pub fn options_is_global(oo: *const options) -> bool {
     std::ptr::eq(oo, global_options())
         || std::ptr::eq(oo, global_s_options())
         || std::ptr::eq(oo, global_w_options())
-}
-
-/// The options of a pane, or None if the pane or its options are gone.
-pub fn options_of_pane_id(wp: PaneId) -> Option<NonNull<options>> {
-    with_state(|st| st.panes.with_any(wp, window_pane::options_ptr)).and_then(NonNull::new)
 }
 
 /// The owner of a set of options: a global set, or the object that has the set. It is a plain
@@ -1550,6 +1591,31 @@ pub fn options_write<R>(owner: OptionsOwner, f: impl FnOnce(&mut options) -> R) 
     let result = f(unsafe { &mut *oo });
     options_release_removed();
     Some(result)
+}
+
+/// Set the item of an array option of an owner (see `options::set_array`), or none if the owner
+/// is gone. The items of an array of commands are parsed before the set is written: the parse
+/// reads the aliases, and expands the formats of a `%if`, and both read options.
+pub fn options_set_array(
+    owner: OptionsOwner,
+    name: impl ByteName,
+    key: Option<&[u8]>,
+    value: &[u8],
+    append: bool,
+) -> Option<Result<(), CString>> {
+    let name = name.byte_name();
+    let is_command = options_read(&[owner], |sets| {
+        sets[0]
+            .table_entry(name)
+            .is_some_and(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_COMMAND)
+    })?;
+    let command = is_command.then(|| match key {
+        Some(_) => cmd_parse_bytes(value, None),
+        None => cmd_parse_bytes(until_nul(value), None),
+    });
+    options_write(owner, |set| {
+        set.set_array_parsed(name, key, value, append, command)
+    })
 }
 
 /// Tell the server that the option `name` changed: the code that depends on an option runs again
@@ -1681,19 +1747,19 @@ fn options_global_window() -> *mut options {
 /// The owner of the options of the session of a find state, or none if it has none.
 fn options_of_state_session(fs: &cmd_find_state) -> Option<OptionsOwner> {
     let owner = OptionsOwner::Session(fs.s?);
-    options_owner_ptr(owner).map(|_| owner)
+    options_read(&[owner], |_| owner)
 }
 
 /// The owner of the options of the window of the winlink of a find state, or none if it has none.
 fn options_of_state_window(fs: &cmd_find_state) -> Option<OptionsOwner> {
     let owner = OptionsOwner::Window(winlink_window(fs.wl?)?);
-    options_owner_ptr(owner).map(|_| owner)
+    options_read(&[owner], |_| owner)
 }
 
 /// The owner of the options of the pane of a find state, or none if it has none.
 fn options_of_state_pane(fs: &cmd_find_state) -> Option<OptionsOwner> {
     let owner = OptionsOwner::Pane(fs.wp?);
-    options_owner_ptr(owner).map(|_| owner)
+    options_read(&[owner], |_| owner)
 }
 
 /// The scope and the owner of the options of a window option, or the error text.
@@ -1789,66 +1855,89 @@ pub fn options_string_to_style(
     name: &str,
     ft: Option<&format_tree>,
 ) -> Option<style> {
-    /// What the walk of the options finds for a style option.
-    enum Found {
-        /// The style, which is kept by the entry (or none if the text is no style).
-        Style(Option<style>),
-        /// The text of a value with a format, which is expanded and parsed after the walk.
-        Format { text: Vec<u8>, is_colour: bool },
-    }
+    options_style_text(oo, name).and_then(|found| options_style_finish(found, ft))
+}
 
-    let parse = |sy: &mut style, text: &[u8], is_colour: bool| {
-        if is_colour {
-            style_parse_colour(sy, &GRID_DEFAULT_CELL, text)
-        } else {
-            style_parse(sy, &GRID_DEFAULT_CELL, text)
+/// What a read of the options finds for a style option: the style, or the text that makes it
+/// after the read (see `options_style_finish`).
+enum StyleText {
+    /// The style, which the entry keeps (or none if the text is no style).
+    Style(Option<style>),
+    /// The text of a value with a format, which is expanded and parsed after the read.
+    Format { text: Vec<u8>, is_colour: bool },
+}
+
+/// Find the style option `name` here or in a parent. A value with no format is parsed and kept by
+/// the entry here. A value with a format is only copied: it is expanded after the read. None if
+/// there is no such option, or it is no string.
+fn options_style_text(oo: &options, name: &str) -> Option<StyleText> {
+    oo.find_with(name, |o| {
+        if !o.is_string() {
+            return None;
         }
-    };
-    let found = oo
-        .find_with(name, |o| {
-            if !o.is_string() {
-                return None;
-            }
-            if o.cached.get() {
-                return Some(Found::Style(Some(o.style.get())));
-            }
-            let s = until_nul(o.value.bytes().unwrap_or_default());
-            let is_colour = o
-                .table()
-                .is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_COLOUR != 0);
-            log_debug!("{}: {} is '{}'", "options_string_to_style", name, _b(s));
+        if o.cached.get() {
+            return Some(StyleText::Style(Some(o.style.get())));
+        }
+        let s = until_nul(o.value.bytes().unwrap_or_default());
+        let is_colour = o
+            .table()
+            .is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_COLOUR != 0);
+        log_debug!("{}: {} is '{}'", "options_string_to_style", name, _b(s));
 
-            if s.windows(2).any(|pair| pair == b"#{") {
-                return Some(Found::Format {
-                    text: s.to_vec(),
-                    is_colour,
-                });
-            }
-            let mut sy = style::ZERO;
-            style_set(&mut sy, &GRID_DEFAULT_CELL);
-            o.cached.set(true);
-            let parsed = parse(&mut sy, s, is_colour);
-            o.style.set(sy);
-            Some(Found::Style(parsed.ok().map(|()| sy)))
-        })
-        .flatten()?;
+        if s.windows(2).any(|pair| pair == b"#{") {
+            return Some(StyleText::Format {
+                text: s.to_vec(),
+                is_colour,
+            });
+        }
+        let mut sy = style::ZERO;
+        style_set(&mut sy, &GRID_DEFAULT_CELL);
+        o.cached.set(true);
+        let parsed = options_style_parse(&mut sy, s, is_colour);
+        o.style.set(sy);
+        Some(StyleText::Style(parsed.ok().map(|()| sy)))
+    })
+    .flatten()
+}
 
-    // A value with a format is parsed on each call, and the entry does not keep it.
+fn options_style_parse(sy: &mut style, text: &[u8], is_colour: bool) -> Result<(), ()> {
+    if is_colour {
+        style_parse_colour(sy, &GRID_DEFAULT_CELL, text)
+    } else {
+        style_parse(sy, &GRID_DEFAULT_CELL, text)
+    }
+}
+
+/// The style of what `options_style_text` found. A value with a format is expanded with `ft` if
+/// there is one, and parsed on each call: the entry does not keep it.
+fn options_style_finish(found: StyleText, ft: Option<&format_tree>) -> Option<style> {
     match found {
-        Found::Style(sy) => sy,
-        Found::Format { text, is_colour } => {
+        StyleText::Style(sy) => sy,
+        StyleText::Format { text, is_colour } => {
             let mut sy = style::ZERO;
             style_set(&mut sy, &GRID_DEFAULT_CELL);
             let parsed = match ft {
                 Some(ft) => {
                     let expanded = format_expand_tree(ft, &text, false);
-                    parse(&mut sy, until_nul(&expanded), is_colour)
+                    options_style_parse(&mut sy, until_nul(&expanded), is_colour)
                 }
-                None => parse(&mut sy, &text, is_colour),
+                None => options_style_parse(&mut sy, &text, is_colour),
             };
             parsed.ok().map(|()| sy)
         }
     }
+}
+
+/// The style that the string option `name` of the options of an owner makes (see
+/// `options_string_to_style`). The options are read, and then the style is expanded and parsed:
+/// no format expands while the options are read. The first None is for an owner that is gone.
+pub fn options_style(
+    owner: OptionsOwner,
+    name: &str,
+    ft: Option<&format_tree>,
+) -> Option<Option<style>> {
+    let found = options_read(&[owner], |sets| options_style_text(sets[0], name))?;
+    Some(found.and_then(|found| options_style_finish(found, ft)))
 }
 
 /// An error text of `prefix` and `value`, with the bytes of the value as they are (`value` has
@@ -1981,15 +2070,40 @@ fn options_from_string_choice(
 /// check fails. Give the text of the cause if the value is not right. The value ends at its first
 /// NUL; no value is an error, except for a flag and a choice, which it toggles. A value that
 /// is not valid UTF-8 is a number or a colour that is not right, and a command with the
-/// characters U+FFFD in it.
+/// characters U+FFFD in it. The set of the owner is changed with `options_write`; the result is
+/// none if the owner is gone.
 pub fn options_from_string_bytes(
-    oo: &mut options,
+    owner: OptionsOwner,
     oe: Option<&options_table_entry>,
     name: impl ByteName,
     value: Option<&[u8]>,
     append: bool,
-) -> Result<(), Vec<u8>> {
+) -> Option<Result<(), Vec<u8>>> {
     let name = name.byte_name();
+    let value = value.map(until_nul);
+    // A command is parsed before the options are written: the parse reads the aliases from the
+    // options of the server, which can be the options that the write changes.
+    let command = match (oe, value) {
+        (Some(oe), Some(value)) if oe.type_ == options_table_type::OPTIONS_TABLE_COMMAND => {
+            Some(cmd_parse_bytes(value, None))
+        }
+        _ => None,
+    };
+    options_write(owner, |oo| {
+        options_from_string_set(oo, oe, name, value, append, command)
+    })
+}
+
+/// Set the option in a set, as `options_from_string_bytes`. `command` is the list that the value
+/// of a command option makes, if it was parsed before.
+fn options_from_string_set(
+    oo: &mut options,
+    oe: Option<&options_table_entry>,
+    name: &[u8],
+    value: Option<&[u8]>,
+    append: bool,
+    command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
+) -> Result<(), Vec<u8>> {
     let value = value.map(until_nul);
     let type_ = match oe {
         Some(oe) => oe.type_,
@@ -2056,7 +2170,7 @@ pub fn options_from_string_bytes(
         }
 
         (options_table_type::OPTIONS_TABLE_COMMAND, _, Some(value)) => {
-            match cmd_parse_bytes(value, None) {
+            match command.unwrap_or_else(|| cmd_parse_bytes(value, None)) {
                 Err(error) => Err(until_nul(&error).to_vec()),
                 Ok(cmdlist) => {
                     oo.set_command(name, cmdlist);
@@ -2402,6 +2516,62 @@ mod tests {
     }
 
     #[test]
+    fn a_command_option_of_the_server_is_set_with_the_aliases_of_the_server() {
+        // The parse of the command reads the aliases from the set that the write changes.
+        set_global_options(options::new_root());
+        options_write(OptionsOwner::Server, |set| {
+            // SAFETY: the pointer comes from the reference of the set, which nothing else uses.
+            unsafe {
+                options_default(set, options_search("command-alias").unwrap());
+                options_default(set, options_search("default-client-command").unwrap());
+            }
+            set.set_array("command-alias", Some(b"0"), b"mynew=new-session -d", false)
+                .unwrap();
+        })
+        .unwrap();
+        let oe = options_search("default-client-command");
+        assert_eq!(
+            options_from_string_bytes(
+                OptionsOwner::Server,
+                oe,
+                "default-client-command",
+                Some(b"mynew"),
+                false
+            ),
+            Some(Ok(()))
+        );
+        let command = options_read(&[OptionsOwner::Server], |sets| {
+            sets[0].command("default-client-command")
+        })
+        .flatten();
+        assert!(command.is_some());
+        free_global_options();
+    }
+
+    #[test]
+    fn a_hook_is_parsed_before_its_set_is_written() {
+        // The parse of a %if expands a format, which reads the set that the write changes.
+        set_global_s_options(options::new_root());
+        let owner = OptionsOwner::GlobalSession;
+        options_write(owner, |set| {
+            set.set_string("@x", false, b"1");
+            // SAFETY: the pointer comes from the reference of the set, which nothing else uses.
+            unsafe { options_default(set, options_search("after-new-window").unwrap()) };
+        })
+        .unwrap();
+        let text = b"%if #{==:#{@x},1}\nlist-keys\n%endif";
+        let result = options_set_array(owner, "after-new-window", Some(b"0"), text, false);
+        assert_eq!(result, Some(Ok(())));
+        let items = options_read(&[owner], |sets| {
+            sets[0]
+                .find_only("after-new-window")
+                .map(|o| o.array_keys().len())
+        });
+        assert_eq!(items, Some(Some(1)));
+        free_global_options();
+    }
+
+    #[test]
     fn a_removed_option_is_ended_when_the_code_that_removed_it_says_so() {
         let mut set = options::new_root();
         set.set_string("@x", false, b"v");
@@ -2461,6 +2631,33 @@ mod tests {
         assert!(options_string_to_style(&set, "@bad", None).is_some());
         // A name that is not there gives none.
         assert!(options_string_to_style(&set, "@missing", None).is_none());
+    }
+
+    #[test]
+    fn the_style_of_an_owner_is_read_first_and_expanded_after() {
+        set_global_s_options(options::new_root());
+        let owner = OptionsOwner::GlobalSession;
+        options_write(owner, |set| {
+            set.set_string("@plain", false, b"fg=red,bold");
+            set.set_string("@format", false, b"#{?#{==:a,a},fg=red,fg=blue},bold");
+        })
+        .unwrap();
+        let ft = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
+
+        let plain = options_style(owner, "@plain", Some(ft.tree()))
+            .unwrap()
+            .unwrap();
+        let format = options_style(owner, "@format", Some(ft.tree()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plain.gc.fg, 1);
+        assert!(format.gc.fg == plain.gc.fg && format.gc.attr == plain.gc.attr);
+        // A name that is not there gives no style; an owner that is gone gives no answer.
+        assert!(options_style(owner, "@missing", None).unwrap().is_none());
+        assert!(
+            options_style(OptionsOwner::Session(SessionId(u32::MAX)), "@plain", None).is_none()
+        );
+        free_global_options();
     }
 
     #[test]
@@ -2932,7 +3129,14 @@ mod tests {
                 options_default(oo, options_search(name).unwrap());
             }
             let set = |name: &str, value: Option<&[u8]>, append: bool| {
-                options_from_string_bytes(&mut *oo, options_search(name), name, value, append)
+                options_from_string_set(
+                    &mut *oo,
+                    options_search(name),
+                    name.as_bytes(),
+                    value,
+                    append,
+                    None,
+                )
             };
             let err = |text: &str| Err(text.as_bytes().to_vec());
 
@@ -3018,16 +3222,16 @@ mod tests {
             // A user option has no entry, and its name starts with @.
             (*oo).set_string("@u", false, b"a");
             assert_eq!(
-                options_from_string_bytes(&mut *oo, None, "@u", Some(b"x"), true),
+                options_from_string_set(&mut *oo, None, b"@u", Some(b"x"), true, None),
                 Ok(())
             );
             assert_eq!((*oo).string("@u"), b"ax");
             assert_eq!(
-                options_from_string_bytes(&mut *oo, None, "u", Some(b"x"), false),
+                options_from_string_set(&mut *oo, None, b"u", Some(b"x"), false, None),
                 err("bad option name")
             );
             assert_eq!(
-                options_from_string_bytes(&mut *oo, None, "@u", None, false),
+                options_from_string_set(&mut *oo, None, b"@u", None, false, None),
                 err("empty value")
             );
             options_free(oo);

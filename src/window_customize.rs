@@ -303,7 +303,7 @@ fn window_customize_levels(
         .iter()
         .filter_map(|&scope| {
             let owner = window_customize_get_owner(scope, fs)?;
-            options_owner_ptr(owner)?;
+            options_read(&[owner], |_| ())?;
             Some((scope, owner))
         })
         .collect()
@@ -2286,15 +2286,10 @@ fn window_customize_set_option_text(
         let Some(holder) = options_holder(owner, name) else {
             return Some(Ok(()));
         };
-        options_write(holder, |holder| {
-            holder
-                .set_array(name, Some(key.as_slice()), until_nul(value), false)
-                .map_err(CString::into_bytes)
-        })
+        options_set_array(holder, name, Some(key.as_slice()), until_nul(value), false)
+            .map(|result| result.map_err(CString::into_bytes))
     } else {
-        options_write(owner, |set| {
-            options_from_string_bytes(set, oe, name, Some(value), false)
-        })
+        options_from_string_bytes(owner, oe, name, Some(value), false)
     }
 }
 
@@ -2373,21 +2368,18 @@ impl PromptHandler for SetArrayKeyPrompt {
 
         let name = &item.name;
         let new_key = until_nul(text);
-        let moved = options_holder(owner, name)
-            .and_then(|holder| {
-                options_write(holder, |holder| {
-                    if holder.has_array_key(name, new_key) {
-                        return None;
-                    }
-                    let value = holder.find_only(name)?.to_bytes(Some(array_key), 0);
-                    Some(
-                        holder
-                            .set_array(name, Some(new_key), until_nul(&value), false)
-                            .map_err(CString::into_bytes),
-                    )
-                })
+        let moved = options_holder(owner, name).and_then(|holder| {
+            // The item with the new key is kept if there is one; else the value is copied.
+            let value = options_read(&[holder], |sets| {
+                if sets[0].has_array_key(name, new_key) {
+                    return None;
+                }
+                Some(sets[0].find_only(name)?.to_bytes(Some(array_key), 0))
             })
-            .flatten();
+            .flatten()?;
+            options_set_array(holder, name, Some(new_key), until_nul(&value), false)
+                .map(|result| result.map_err(CString::into_bytes))
+        });
         match moved {
             None => return prompt_result::PROMPT_CLOSE,
             Some(Err(cause)) => {

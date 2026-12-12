@@ -305,8 +305,13 @@ impl OptionsSource {
     )]
     pub(crate) fn style_apply(self, gc: &mut grid_cell, name: &CStr, ft: &mut FormatTree) -> bool {
         let name = name.to_string_lossy();
-        self.read(|oo| style_apply(gc, oo, &name, Some(ft.tree())))
-            .is_some()
+        // The options are read first, and the style is expanded after the read.
+        let Some(sy) = options_style(self.owner(), &name, Some(ft.tree())) else {
+            return false;
+        };
+        *gc = GRID_DEFAULT_CELL;
+        style_add_style(gc, &sy.unwrap_or(STYLE_DEFAULT));
+        true
     }
 }
 

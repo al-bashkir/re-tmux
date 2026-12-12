@@ -1295,9 +1295,7 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
         let base = &raw mut (*wp).base;
 
         let mut screen = screen_new(screen_size_x(base), screen_size_y(base), 0);
-        options_read(&[OptionsOwner::GlobalWindow], |sets| {
-            screen_set_default_cursor(&mut screen, sets[0]);
-        });
+        screen_set_default_cursor(&mut screen, OptionsOwner::GlobalWindow);
         let modekeys = modekey::try_from((*(*wp).window).options_ref().number("mode-keys") as i32)
             .expect("invalid modekey");
 

@@ -836,8 +836,8 @@ pub fn popup_display(
 
     let mut scr = screen_new(jx, jy, 0);
     let mut palette = colour_palette_init();
+    screen_set_default_cursor(&mut scr, OptionsOwner::GlobalWindow);
     options_read(&[OptionsOwner::GlobalWindow], |sets| {
-        screen_set_default_cursor(&mut scr, sets[0]);
         colour_palette_from_option(Some(&mut palette), sets[0]);
     });
 

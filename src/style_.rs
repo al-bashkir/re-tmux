@@ -469,6 +469,12 @@ pub fn style_add(gc: &mut grid_cell, oo: &options, name: &str, ft: Option<&forma
     };
 
     let sy = options_string_to_style(oo, name, Some(ft)).unwrap_or(STYLE_DEFAULT);
+    style_add_style(gc, &sy);
+    sy
+}
+
+/// Add a style to a cell: the colours that the style sets and its attributes.
+pub fn style_add_style(gc: &mut grid_cell, sy: &style) {
     if sy.gc.fg != 8 {
         gc.fg = sy.gc.fg;
     }
@@ -479,7 +485,6 @@ pub fn style_add(gc: &mut grid_cell, oo: &options, name: &str, ft: Option<&forma
         gc.us = sy.gc.us;
     }
     gc.attr |= sy.gc.attr;
-    sy
 }
 
 /// Set a cell to the default cell and add the style option `name` of the options to it (see
