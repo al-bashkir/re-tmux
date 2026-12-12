@@ -12,6 +12,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use crate::libc::starts_with_nocase;
@@ -49,10 +51,6 @@ pub const STYLE_DEFAULT: style = style {
 
     link: 0,
 };
-
-/// The default style in a place that has an address: `style_add` gives out a pointer to it for a
-/// style that cannot be found. The callers only read it.
-static STYLE_DEFAULT_ITEM: style = STYLE_DEFAULT;
 
 /// Set the string of a user range: the bytes of `s` up to its first NUL, but at most 15, and a
 /// NUL (as `strlcpy` into the 16 bytes of the style). The bytes after the NUL do not change.
@@ -457,53 +455,38 @@ pub fn style_link(sy: &style) -> Option<Rc<Link>> {
     style_hyperlink_get(sy.link)
 }
 
-pub unsafe fn style_add(
-    gc: *mut grid_cell,
-    oo: *mut options,
-    name: *const u8,
-    mut ft: *mut format_tree,
-) -> *mut style {
-    unsafe {
-        let mut ft0: *mut format_tree = null_mut();
+/// Add the style option `name` of the options to a cell: the colours that the style sets and its
+/// attributes. The formats of the style expand with `ft`, or with an empty tree if there is none.
+/// It gives the style (the default style if the option is not a style).
+pub fn style_add(gc: &mut grid_cell, oo: &options, name: &str, ft: Option<&format_tree>) -> style {
+    let ft0;
+    let ft = match ft {
+        Some(ft) => ft,
+        None => {
+            ft0 = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
+            ft0.tree()
+        }
+    };
 
-        if ft.is_null() {
-            ft0 = format_create(null_mut(), null_mut(), 0, format_flags::FORMAT_NOJOBS);
-            ft = ft0;
-        }
-
-        let mut sy = options_string_to_style(oo, &cstr_to_str(name), ft);
-        if sy.is_null() {
-            // The callers only read the style.
-            sy = (&raw const STYLE_DEFAULT_ITEM).cast_mut();
-        }
-        if (*sy).gc.fg != 8 {
-            (*gc).fg = (*sy).gc.fg;
-        }
-        if (*sy).gc.bg != 8 {
-            (*gc).bg = (*sy).gc.bg;
-        }
-        if (*sy).gc.us != 8 {
-            (*gc).us = (*sy).gc.us;
-        }
-        (*gc).attr |= (*sy).gc.attr;
-
-        if !ft0.is_null() {
-            format_free(ft0);
-        }
-        sy
+    let sy = options_string_to_style(oo, name, Some(ft)).unwrap_or(STYLE_DEFAULT);
+    if sy.gc.fg != 8 {
+        gc.fg = sy.gc.fg;
     }
+    if sy.gc.bg != 8 {
+        gc.bg = sy.gc.bg;
+    }
+    if sy.gc.us != 8 {
+        gc.us = sy.gc.us;
+    }
+    gc.attr |= sy.gc.attr;
+    sy
 }
 
-pub unsafe fn style_apply(
-    gc: *mut grid_cell,
-    oo: *mut options,
-    name: *const u8,
-    ft: *mut format_tree,
-) {
-    unsafe {
-        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        style_add(gc, oo, name, ft);
-    }
+/// Set a cell to the default cell and add the style option `name` of the options to it (see
+/// `style_add`).
+pub fn style_apply(gc: &mut grid_cell, oo: &options, name: &str, ft: Option<&format_tree>) {
+    *gc = GRID_DEFAULT_CELL;
+    style_add(gc, oo, name, ft);
 }
 
 /// Parse a single colour into a style.
@@ -534,45 +517,46 @@ pub fn style_copy(dst: &mut style, src: &style) {
     *dst = *src;
 }
 
-pub unsafe fn style_set_scrollbar_style_from_option(sb_style: *mut style, oo: *mut options) {
-    unsafe {
-        // The default of the option is the base: the style of the user only changes what it sets.
-        // SAFETY: the caller gives a valid style that nothing else uses now.
-        let sb = &mut *sb_style;
-        style_set(sb, &GRID_DEFAULT_CELL);
-        let o = options_get(&mut *oo, "pane-scrollbars-style");
-        if o.is_null() {
-            fatalx("missing pane-scrollbars-style");
-        }
-        let oe = options_table_entry(o);
-        let style = FormatTree::single(
-            None,
-            (*oe).default_str.unwrap_or_default().as_bytes(),
-            None,
-            None,
-            None,
-            None,
-        );
-        if style_parse(sb, &GRID_DEFAULT_CELL, &style).is_err() {
-            fatalx("bad pane-scrollbars-style default");
-        }
-
-        let s = options_get_string(oo, "pane-scrollbars-style");
-        if !s.is_null() {
-            let expanded =
-                FormatTree::single(None, cstr_to_str(s).as_bytes(), None, None, None, None);
-            if style_parse(sb, &GRID_DEFAULT_CELL, &expanded).is_err() {
-                _ = style_parse(sb, &GRID_DEFAULT_CELL, &style);
-            }
-        }
-        if sb.width < 1 {
-            sb.width = PANE_SCROLLBARS_DEFAULT_WIDTH;
-        }
-        if sb.pad < 0 {
-            sb.pad = PANE_SCROLLBARS_DEFAULT_PADDING;
-        }
-        utf8_set(&mut sb.gc.data, PANE_SCROLLBARS_CHARACTER);
+/// Set the scrollbar style from the options of a pane. The default of the option is the base: the
+/// style of the user only changes what it sets.
+pub fn style_set_scrollbar_style_from_option(sb: &mut style, oo: &options) {
+    style_set(sb, &GRID_DEFAULT_CELL);
+    let Some(o) = oo.find("pane-scrollbars-style") else {
+        fatalx("missing pane-scrollbars-style");
+    };
+    let Some(oe) = o.table() else {
+        fatalx("missing pane-scrollbars-style");
+    };
+    let style = FormatTree::single(
+        None,
+        oe.default_str.unwrap_or_default().as_bytes(),
+        None,
+        None,
+        None,
+        None,
+    );
+    if style_parse(sb, &GRID_DEFAULT_CELL, &style).is_err() {
+        fatalx("bad pane-scrollbars-style default");
     }
+
+    let expanded = FormatTree::single(
+        None,
+        oo.string("pane-scrollbars-style"),
+        None,
+        None,
+        None,
+        None,
+    );
+    if style_parse(sb, &GRID_DEFAULT_CELL, &expanded).is_err() {
+        _ = style_parse(sb, &GRID_DEFAULT_CELL, &style);
+    }
+    if sb.width < 1 {
+        sb.width = PANE_SCROLLBARS_DEFAULT_WIDTH;
+    }
+    if sb.pad < 0 {
+        sb.pad = PANE_SCROLLBARS_DEFAULT_PADDING;
+    }
+    utf8_set(&mut sb.gc.data, PANE_SCROLLBARS_CHARACTER);
 }
 
 /// Free style ranges.

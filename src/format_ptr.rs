@@ -299,14 +299,14 @@ impl OptionsSource {
     /// Set `gc` to the default cell with the style option `name` of these options on it
     /// (`style_apply`), and give `true`. The style expands its formats with `ft`. It gives `false`
     /// and leaves `gc` as it is if the object is not in its table.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the callers in other files hold the tree mutably"
+    )]
     pub(crate) fn style_apply(self, gc: &mut grid_cell, name: &CStr, ft: &mut FormatTree) -> bool {
-        let Some(oo) = self.options() else {
-            return false;
-        };
-        // SAFETY: the options are those of an object that is in its table, or the global options.
-        // `style_apply` reads them and the tree, and nothing else uses them during the call.
-        unsafe { style_apply(gc, oo.as_ptr(), name.as_ptr().cast(), ft.as_ptr()) };
-        true
+        let name = name.to_string_lossy();
+        self.read(|oo| style_apply(gc, oo, &name, Some(ft.tree())))
+            .is_some()
     }
 }
 
@@ -459,9 +459,7 @@ pub(crate) fn client_term_info(c: ClientId, flags: format_modifiers, name: &[u8]
 
 /// The escape sequence for a colour on the terminal of a client (`colour_toescape`).
 pub(crate) fn colour_escape(c: Option<ClientId>, colour: i32, bg: bool) -> Option<String> {
-    let c = c.map_or(null_mut(), client_ptr_any);
-    // SAFETY: the pointer is null or the one of a client in the table.
-    unsafe { colour_toescape(c, colour, bg) }
+    colour_toescape(c, colour, bg)
 }
 
 /// Callback for the cycle timer: redraw the status line (`arg` has the ID of the client in the

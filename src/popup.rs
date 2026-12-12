@@ -838,7 +838,7 @@ pub fn popup_display(
     unsafe { screen_set_default_cursor(&mut scr, global_w_options()) };
     let mut palette = colour_palette_init();
     // SAFETY: as above.
-    unsafe { colour_palette_from_option(Some(&mut palette), global_w_options()) };
+    colour_palette_from_option(Some(&mut palette), unsafe { &*global_w_options() });
 
     let id = take_next_popup_id();
     let mut pd = Box::new(popup_data {

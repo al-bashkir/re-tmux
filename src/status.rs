@@ -276,20 +276,11 @@ pub unsafe fn status_free(c: *mut client) {
 }
 
 /// The cell of `status-style`, then `status-fg` and `status-bg`.
-fn status_base_cell(oo: &options, ft: &mut FormatTree) -> grid_cell {
+fn status_base_cell(oo: &options, ft: &FormatTree) -> grid_cell {
     // SAFETY: an all-zero grid_cell is valid (it is a plain C struct); style_apply sets it.
     let mut gc: grid_cell = unsafe { zeroed() };
 
-    // SAFETY: `oo` is a live options tree; style_apply only reads it. The tree is valid, and
-    // nothing else uses it during the call (the reference is a mutable one).
-    unsafe {
-        style_apply(
-            &raw mut gc,
-            std::ptr::from_ref(oo).cast_mut(),
-            c!("status-style"),
-            ft.as_ptr(),
-        );
-    }
+    style_apply(&mut gc, oo, "status-style", Some(ft.tree()));
     let fg = oo.number("status-fg") as i32;
     if !COLOUR_DEFAULT(fg) {
         gc.fg = fg;
@@ -475,7 +466,7 @@ pub fn status_redraw(c: ClientId) -> i32 {
     // Set up default colour.
     // SAFETY: `oo` is the options of the session of the client. Nothing in this function frees a
     // session or its options.
-    let gc = status_base_cell(unsafe { &*oo }, &mut ft);
+    let gc = status_base_cell(unsafe { &*oo }, &ft);
 
     // Expand the status lines.
     // SAFETY: as above.
@@ -695,11 +686,10 @@ fn status_message_area(c: ClientId) -> (u32, u32) {
     // Get the width and the align of message-style.
     let style = status_session_options(c).and_then(|oo| {
         // SAFETY: `oo` is the options of the session of the client, and nothing in this function
-        // frees them. The style is cached in the option, and it is copied before any other code
-        // runs.
-        let sy = unsafe { options_string_to_style(oo, "message-style", null_mut()) };
-        // SAFETY: the result is null or the style in the option, which is valid.
-        unsafe { sy.as_ref() }.map(|sy| (sy.width, sy.width_percentage, sy.align))
+        // frees them.
+        let set = unsafe { &*oo };
+        options_string_to_style(set, "message-style", None)
+            .map(|sy| (sy.width, sy.width_percentage, sy.align))
     });
 
     // Get width from message-style's width directive.
@@ -827,8 +817,8 @@ pub fn status_message_redraw(c: ClientId) -> i32 {
     ft.defaults(Some(c), None, None, None);
     let mut gc: grid_cell = GRID_DEFAULT_CELL;
     // SAFETY: `oo` is the options of the session of the client, and nothing in this function frees
-    // them. The tree is valid, and nothing else uses it during the call.
-    unsafe { style_apply(&raw mut gc, oo, c!("message-style"), ft.as_ptr()) };
+    // them.
+    style_apply(&mut gc, unsafe { &*oo }, "message-style", Some(ft.tree()));
 
     // Set #{message} in the format tree. If styles should be ignored in the message
     // content, escape # characters so format_draw treats them as literal text.

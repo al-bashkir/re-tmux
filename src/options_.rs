@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::rc::Rc;
@@ -161,8 +161,9 @@ pub struct options_entry {
     value: OptionsValue,
     /// The items of an array option, which has no other value.
     array: options_array,
-    cached: i32,
-    style: style,
+    /// The style of the value is parsed and in `style` (see `options_string_to_style`).
+    cached: Cell<bool>,
+    style: Cell<style>,
     monitor_data: Option<HooksMonitorId>,
     fire_count: u32,
     fire_time: time_t,
@@ -817,8 +818,8 @@ unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
             tableentry: null(),
             value: OptionsValue::Unset,
             array: BTreeMap::new(),
-            cached: 0,
-            style: zeroed(),
+            cached: Cell::new(false),
+            style: Cell::new(style::ZERO),
             monitor_data: None,
             fire_count: 0,
             fire_time: 0,
@@ -885,11 +886,6 @@ impl options_entry {
     }
 }
 
-pub unsafe fn options_table_entry(o: *mut options_entry) -> *const options_table_entry {
-    // SAFETY: the caller gives a valid entry.
-    unsafe { (*o).tableentry }
-}
-
 /// Find an item by its key.
 unsafe fn options_array_find(o: *mut options_entry, key: &ArrayKey) -> *mut options_array_item {
     // SAFETY: the caller gives a valid entry.
@@ -953,21 +949,6 @@ pub unsafe fn options_array_clear(o: *mut options_entry) {
 
         // The items go in the order of their keys, as one by one.
         drop(std::mem::take(&mut (*o).array));
-    }
-}
-
-/// The value of the item with a numeric key, or null.
-pub unsafe fn options_array_get_index(o: *mut options_entry, idx: u32) -> *mut OptionsValue {
-    // SAFETY: the caller gives a valid entry, and the item that is found is valid.
-    unsafe {
-        if !options_is_array(o) {
-            return null_mut();
-        }
-        let a = options_array_find(o, &ArrayKey::Number(idx));
-        if a.is_null() {
-            return null_mut();
-        }
-        &raw mut (*a).value
     }
 }
 
@@ -1449,7 +1430,7 @@ impl options {
                 panic!("option {} is not a string", _b(name));
             }
             (*o).value = value;
-            (*o).cached = 0;
+            (*o).cached.set(false);
             NonNull::new(o)
         }
     }
@@ -1899,52 +1880,43 @@ pub fn options_scope_from_flags_state(
     }
 }
 
-pub unsafe fn options_string_to_style(
-    oo: *mut options,
+/// The style that a string option makes, or none if there is no such option, it is no string, or
+/// its value is no style. A value with no format is parsed once and then kept by the entry, even
+/// when it is no style (the next call gives the style that the failed parse left). A value with a
+/// format is parsed on each call, after it is expanded with `ft` if there is one.
+pub fn options_string_to_style(
+    oo: &options,
     name: &str,
-    ft: *mut format_tree,
-) -> *mut style {
-    let __func__ = c!("options_string_to_style");
-    // SAFETY: the caller gives valid options and, if it is not null, a valid format tree. The
-    // entry is valid and nothing frees it in this function. `s` is the C string of its value, and
-    // `__func__` is a C string. `format_expand` gives a new C string that `free_` frees.
-    unsafe {
-        let o = options_get(&mut *oo, name);
-        if o.is_null() || !OPTIONS_IS_STRING(o) {
-            return null_mut();
-        }
-
-        if (*o).cached != 0 {
-            return &mut (*o).style;
-        }
-        let s = (*o).value.string_ptr();
-        let oe = (*o).tableentry;
-        let is_colour = !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_COLOUR != 0;
-        log_debug!("{}: {} is '{}'", _s(__func__), name, _s(s));
-
-        style_set(&mut (*o).style, &GRID_DEFAULT_CELL);
-        (*o).cached = !cstr_to_str(s).contains("#{") as i32;
-
-        let parse = |text: *const u8| {
-            let text = cstr_bytes(text).unwrap_or_default();
-            if is_colour {
-                style_parse_colour(&mut (*o).style, &GRID_DEFAULT_CELL, text)
-            } else {
-                style_parse(&mut (*o).style, &GRID_DEFAULT_CELL, text)
-            }
-        };
-        if !ft.is_null() && (*o).cached == 0 {
-            let expanded = format_expand(ft, s);
-            let failed = parse(expanded).is_err();
-            free_(expanded);
-            if failed {
-                return null_mut();
-            }
-        } else if parse(s).is_err() {
-            return null_mut();
-        }
-        &mut (*o).style
+    ft: Option<&format_tree>,
+) -> Option<style> {
+    let o = oo.find(name).filter(|o| o.is_string())?;
+    if o.cached.get() {
+        return Some(o.style.get());
     }
+    let s = until_nul(o.value.bytes().unwrap_or_default());
+    let is_colour = o
+        .table()
+        .is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_COLOUR != 0);
+    log_debug!("{}: {} is '{}'", "options_string_to_style", name, _b(s));
+
+    let mut sy = style::ZERO;
+    style_set(&mut sy, &GRID_DEFAULT_CELL);
+    let has_format = s.windows(2).any(|pair| pair == b"#{");
+    o.cached.set(!has_format);
+
+    let parse = |sy: &mut style, text: &[u8]| {
+        if is_colour {
+            style_parse_colour(sy, &GRID_DEFAULT_CELL, text)
+        } else {
+            style_parse(sy, &GRID_DEFAULT_CELL, text)
+        }
+    };
+    let parsed = match ft {
+        Some(ft) if has_format => parse(&mut sy, until_nul(&format_expand_tree(ft, s, false))),
+        _ => parse(&mut sy, s),
+    };
+    o.style.set(sy);
+    parsed.ok().map(|()| sy)
 }
 
 /// An error text of `prefix` and `value`, with the bytes of the value as they are (`value` has
@@ -2290,7 +2262,11 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
     if name == "pane-colours" {
         for wp in all_panes().map(NonNull::as_ptr) {
             // SAFETY: as above, `wp` is a live pane.
-            unsafe { colour_palette_from_option(Some(&mut (*wp).palette), (*wp).options_ptr()) };
+            unsafe {
+                if let Some(oo) = (*wp).options.as_deref() {
+                    colour_palette_from_option(Some(&mut (*wp).palette), oo);
+                }
+            }
         }
     }
 
@@ -2322,10 +2298,9 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
         for wp in all_panes().map(NonNull::as_ptr) {
             // SAFETY: as above, `wp` is a live pane.
             unsafe {
-                style_set_scrollbar_style_from_option(
-                    &raw mut (*wp).scrollbar_style,
-                    (*wp).options_ptr(),
-                );
+                if let Some(oo) = (*wp).options.as_deref() {
+                    style_set_scrollbar_style_from_option(&mut (*wp).scrollbar_style, oo);
+                }
             }
         }
         for w in all_windows() {

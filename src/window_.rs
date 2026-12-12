@@ -1119,14 +1119,13 @@ pub fn window_pane_set_options_parent_id(wp: PaneId, w: WindowId) {
     });
 }
 
-/// Take the palette of a pane from its options (adapter for the colour code, which reads the
-/// options by pointer).
+/// Take the palette of a pane from its options.
 pub fn window_pane_palette_from_options_id(wp: PaneId) {
     with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
-            let oo = p.options_ptr();
-            // SAFETY: the options of the pane are valid while the pane is in the table.
-            unsafe { colour_palette_from_option(Some(&mut p.palette), oo) };
+            if let Some(oo) = p.options.as_deref() {
+                colour_palette_from_option(Some(&mut p.palette), oo);
+            }
         })
     });
 }
@@ -2417,8 +2416,9 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
     let oo = wpn.options_ptr();
     // SAFETY: `oo` is the set of options that the pane owns, valid until the free of the pane.
     unsafe {
-        style_set_scrollbar_style_from_option(&raw mut wpn.scrollbar_style, oo);
-        colour_palette_from_option(Some(&mut wpn.palette), oo);
+        let set = &*oo;
+        style_set_scrollbar_style_from_option(&mut wpn.scrollbar_style, set);
+        colour_palette_from_option(Some(&mut wpn.palette), set);
         screen_set_default_cursor(&mut wpn.base, oo);
     }
     wpn.sb_auto_timer

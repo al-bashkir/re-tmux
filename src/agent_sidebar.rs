@@ -638,12 +638,7 @@ pub(crate) unsafe fn style_cell(c: *mut client, oo: &options, name: &CStr) -> gr
     unsafe {
         let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
         let mut gc: grid_cell = zeroed();
-        style_apply(
-            &raw mut gc,
-            std::ptr::from_ref(oo).cast_mut(),
-            name.as_ptr().cast(),
-            ft,
-        );
+        style_apply(&mut gc, oo, &name.to_string_lossy(), Some(&*ft));
         format_free(ft);
         gc
     }

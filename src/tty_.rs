@@ -3764,7 +3764,7 @@ pub unsafe fn tty_window_default_style(gc: *mut grid_cell, wp: *mut window_pane)
 #[expect(unsafe_code)]
 unsafe fn tty_style_changed(wp: *mut window_pane) {
     unsafe {
-        let oo = (*wp).options_ptr();
+        let oo = &*(*wp).options_ptr();
 
         // log_debug("%%%u: style changed", (*wp).id);
         (*wp).flags &= !window_pane_flags::PANE_STYLECHANGED;
@@ -3779,16 +3779,16 @@ unsafe fn tty_style_changed(wp: *mut window_pane) {
 
         tty_window_default_style(&raw mut (*wp).cached_active_gc, wp);
         let sy = style_add(
-            &raw mut (*wp).cached_active_gc,
+            &mut (*wp).cached_active_gc,
             oo,
-            c!("window-active-style"),
-            ft,
+            "window-active-style",
+            Some(&*ft),
         );
-        (*wp).cached_active_dim = (*sy).dim as u32;
+        (*wp).cached_active_dim = sy.dim as u32;
 
         tty_window_default_style(&raw mut (*wp).cached_gc, wp);
-        let sy = style_add(&raw mut (*wp).cached_gc, oo, c!("window-style"), ft);
-        (*wp).cached_dim = (*sy).dim as u32;
+        let sy = style_add(&mut (*wp).cached_gc, oo, "window-style", Some(&*ft));
+        (*wp).cached_dim = sy.dim as u32;
 
         format_free(ft);
     }

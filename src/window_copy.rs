@@ -5944,32 +5944,21 @@ impl CopyStyles {
             number: GRID_DEFAULT_CELL,
             current_number: GRID_DEFAULT_CELL,
         };
-        // SAFETY: as the caller says; each cell is valid for writes.
-        unsafe {
-            style_apply(&raw mut st.position, oo, c!("copy-mode-position-style"), ft);
-            style_apply(&raw mut st.matched, oo, c!("copy-mode-match-style"), ft);
+        // SAFETY: as the caller says.
+        let (oo, ft) = unsafe { (&*oo, Some(&*ft)) };
+        style_apply(&mut st.position, oo, "copy-mode-position-style", ft);
+        style_apply(&mut st.matched, oo, "copy-mode-match-style", ft);
+        style_apply(&mut st.current, oo, "copy-mode-current-match-style", ft);
+        style_apply(&mut st.mark, oo, "copy-mode-mark-style", ft);
+        style_apply(&mut st.line, oo, "copy-mode-current-line-style", ft);
+        if numbers {
+            style_apply(&mut st.number, oo, "copy-mode-line-number-style", ft);
             style_apply(
-                &raw mut st.current,
+                &mut st.current_number,
                 oo,
-                c!("copy-mode-current-match-style"),
+                "copy-mode-current-line-number-style",
                 ft,
             );
-            style_apply(&raw mut st.mark, oo, c!("copy-mode-mark-style"), ft);
-            style_apply(&raw mut st.line, oo, c!("copy-mode-current-line-style"), ft);
-            if numbers {
-                style_apply(
-                    &raw mut st.number,
-                    oo,
-                    c!("copy-mode-line-number-style"),
-                    ft,
-                );
-                style_apply(
-                    &raw mut st.current_number,
-                    oo,
-                    c!("copy-mode-current-line-number-style"),
-                    ft,
-                );
-            }
         }
         for gc in [
             &mut st.position,

@@ -12,9 +12,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 
-use crate::options_::{options, options_array_first, options_array_get_index, options_get};
+use crate::options_::options;
 use crate::*;
 
 const COLOUR_FLAG_256: i32 = 0x01000000;
@@ -259,28 +261,29 @@ fn colour_to_sgr(mut colour: i32, bg: bool, flags: term_flags) -> Option<String>
 /// Convert colour to an SGR escape sequence for the terminal of a client (a theme colour is the
 /// one that the client has for it). With no client or no open terminal, the terminal has 256 and
 /// RGB colours.
-pub unsafe fn colour_toescape(c: *mut client, mut colour: i32, bg: bool) -> Option<String> {
-    unsafe {
-        let mut flags = term_flags::TERM_256COLOURS | term_flags::TERM_RGBCOLOURS;
+pub fn colour_toescape(c: Option<ClientId>, mut colour: i32, bg: bool) -> Option<String> {
+    let mut flags = term_flags::TERM_256COLOURS | term_flags::TERM_RGBCOLOURS;
 
-        if !c.is_null()
-            && (*c).tty.flags.intersects(tty_flags::TTY_OPENED)
-            && !(*c).tty.term.is_null()
-        {
-            flags = (*(*c).tty.term).flags;
-        }
-
-        if colour & COLOUR_FLAG_THEME != 0 {
-            let n = (colour & 0xff) as u32;
-            colour = if !c.is_null() && (n as usize) < COLOUR_THEME_COUNT {
-                (*c).theme_colours[n as usize]
-            } else {
-                colour_theme_terminal_colour(n)
-            };
-        }
-
-        colour_to_sgr(colour, bg, flags)
+    // The terminal flags and the theme colours of the client, if it is in its table.
+    let client = c.and_then(|c| {
+        with_client(c, |c| {
+            let open = c.tty.flags.intersects(tty_flags::TTY_OPENED) && !c.tty.term.is_null();
+            (open.then(|| c.tty.term().flags), c.theme_colours)
+        })
+    });
+    if let Some((Some(term), _)) = client {
+        flags = term;
     }
+
+    if colour & COLOUR_FLAG_THEME != 0 {
+        let n = (colour & 0xff) as u32;
+        colour = match client {
+            Some((_, theme)) if (n as usize) < COLOUR_THEME_COUNT => theme[n as usize],
+            _ => colour_theme_terminal_colour(n),
+        };
+    }
+
+    colour_to_sgr(colour, bg, flags)
 }
 
 /// Convert colour to a string.
@@ -1202,30 +1205,32 @@ pub fn colour_palette_set(p: Option<&mut colour_palette>, n: i32, c: i32) -> i32
     1
 }
 
-pub unsafe fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: *mut options) {
-    unsafe {
-        let Some(p) = p else {
-            return;
-        };
+/// Set the default palette of a palette from the option pane-colours of the options: none if the
+/// option has no item, else the colours of its items (an item has the number of its colour as its
+/// key, and a colour with no item is -1).
+pub fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: &options) {
+    let Some(p) = p else {
+        return;
+    };
 
-        let o = options_get(&mut *oo, "pane-colours");
+    let o = oo
+        .find("pane-colours")
+        .filter(|o| !o.array_keys().is_empty());
+    let Some(o) = o else {
+        p.default_palette.take();
+        return;
+    };
 
-        if options_array_first(o).is_null() {
-            p.default_palette.take();
-            return;
+    let palette = match &mut p.default_palette {
+        Some(palette) => {
+            palette.fill(-1);
+            palette
         }
-
-        match &mut p.default_palette {
-            None => p.default_palette = Some(vec![-1; 256].into_boxed_slice()),
-            Some(palette) => palette.fill(-1),
-        }
-
-        let palette = p.default_palette.as_mut().unwrap();
-        for (n, colour) in palette.iter_mut().enumerate() {
-            let ov = options_array_get_index(o, n as u32);
-            if !ov.is_null() {
-                *colour = (*ov).number() as i32;
-            }
+        None => p.default_palette.insert(vec![-1; 256].into_boxed_slice()),
+    };
+    for (n, colour) in palette.iter_mut().enumerate() {
+        if let Some(ov) = o.array_item(n as u32) {
+            *colour = ov.number() as i32;
         }
     }
 }
@@ -1339,10 +1344,7 @@ mod tests {
 
     #[test]
     fn theme_colour_with_no_client_is_its_terminal_colour() {
-        // SAFETY: a null client is allowed.
-        let sgr = unsafe {
-            colour_toescape(std::ptr::null_mut(), colour_fromstring("themegreen"), false)
-        };
+        let sgr = colour_toescape(None, colour_fromstring("themegreen"), false);
         assert_eq!(sgr.as_deref(), Some("\x1b[32m"));
     }
 
