@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 
@@ -245,46 +245,6 @@ pub fn event_payload_set_pane_id(ep: &mut event_payload, name: &str, wp: PaneId)
     event_payload_set_item(ep, name, event_payload_value::Pane(held));
 }
 
-/// Set a client item (adapter for the callers that have a client pointer). A null pointer sets
-/// nothing.
-pub unsafe fn event_payload_set_client(ep: &mut event_payload, name: &str, c: *mut client) {
-    if let Some(c) = NonNull::new(c) {
-        // SAFETY: the caller gives null or a valid client.
-        let id = unsafe { client_id_of(c.as_ptr()) };
-        event_payload_set_client_id(ep, name, id);
-    }
-}
-
-/// Set a session item (adapter for the callers that have a session pointer). A null pointer sets
-/// nothing.
-pub unsafe fn event_payload_set_session(ep: &mut event_payload, name: &str, s: *mut session) {
-    if let Some(s) = NonNull::new(s) {
-        // SAFETY: the caller gives null or a valid session.
-        let id = unsafe { session_id_of(s.as_ptr()) };
-        event_payload_set_session_id(ep, name, id);
-    }
-}
-
-/// Set a window item (adapter for the callers that have a window pointer). A null pointer sets
-/// nothing.
-pub unsafe fn event_payload_set_window(ep: &mut event_payload, name: &str, w: *mut window) {
-    if let Some(w) = NonNull::new(w) {
-        // SAFETY: the caller gives null or a valid window.
-        let id = unsafe { window_id_of(w.as_ptr()) };
-        event_payload_set_window_id(ep, name, id);
-    }
-}
-
-/// Set a pane item (adapter for the callers that have a pane pointer). A null pointer sets
-/// nothing.
-pub unsafe fn event_payload_set_pane(ep: &mut event_payload, name: &str, wp: *mut window_pane) {
-    if let Some(wp) = NonNull::new(wp) {
-        // SAFETY: the caller gives null or a valid pane.
-        let id = unsafe { pane_id_of(wp.as_ptr()) };
-        event_payload_set_pane_id(ep, name, id);
-    }
-}
-
 /// Set a command queue item: the payload does not own it.
 pub fn event_payload_set_cmdq_item_id(ep: &mut event_payload, name: &str, item: CmdqItemId) {
     event_payload_set_item(ep, name, event_payload_value::Item(item));
@@ -343,17 +303,7 @@ fn event_payload_item_print(value: &event_payload_value) -> Vec<u8> {
         event_payload_value::Time(t) => format!("{t}").into_bytes(),
         event_payload_value::Int(n) => format!("{n}").into_bytes(),
         event_payload_value::Uint(n) => format!("{n}").into_bytes(),
-        event_payload_value::Client(c) => {
-            let c = client_ptr_any(c.id());
-            // SAFETY: the value holds a reference, so the client is not freed.
-            let name = NonNull::new(c).map_or(null(), |c| unsafe { (*c.as_ptr()).name });
-            if name.is_null() {
-                b"(null)".to_vec()
-            } else {
-                // SAFETY: the name of a client is a C string.
-                unsafe { CStr::from_ptr(name.cast()) }.to_bytes().to_vec()
-            }
-        }
+        event_payload_value::Client(c) => client_name_bytes(c.id()),
         event_payload_value::Session(s) => format!("${}", s.id().0).into_bytes(),
         event_payload_value::Window(w) => format!("@{}", w.id().0).into_bytes(),
         event_payload_value::Pane(wp) => format!("%{}", wp.id().0).into_bytes(),

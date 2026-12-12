@@ -3495,13 +3495,13 @@ unsafe fn input_fire_command_event(wp: *mut window_pane, name: &str) {
         cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
         event_payload_set_target(&mut ep, &fs);
         if !fs.s_ptr().is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s_ptr());
+            event_payload_set_session_id(&mut ep, "session", session_id_of(fs.s_ptr()));
         }
         if !fs.wl_ptr().is_null() {
             event_payload_set_int(&mut ep, "window_index", (*fs.wl_ptr()).idx);
         }
-        event_payload_set_window(&mut ep, "window", (*wp).window);
-        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_window_id(&mut ep, "window", window_id_of((*wp).window));
+        event_payload_set_pane_id(&mut ep, "pane", pane_id_of(wp));
 
         if (*wp).cmd_status != -1 {
             event_payload_set_int(&mut ep, "command_status", (*wp).cmd_status);

@@ -738,10 +738,10 @@ unsafe fn agents_fire_event(
         let mut fs: cmd_find_state = zeroed();
         cmd_find_from_winlink_pane(&raw mut fs, wl, wp, cmd_find_flags::empty());
         event_payload_set_target(&mut ep, &fs);
-        event_payload_set_session(&mut ep, "session", s);
-        event_payload_set_window(&mut ep, "window", (*wl).window);
+        event_payload_set_session_id(&mut ep, "session", session_id_of(s));
+        event_payload_set_window_id(&mut ep, "window", window_id_of((*wl).window));
         event_payload_set_int(&mut ep, "window_index", (*wl).idx);
-        event_payload_set_pane(&mut ep, "pane", wp);
+        event_payload_set_pane_id(&mut ep, "pane", pane_id_of(wp));
         event_payload_set_string(&mut ep, "agent_name", name);
         event_payload_set_string(&mut ep, "agent_state", state.as_str().as_bytes());
         events_fire(agent_event(state), ep);

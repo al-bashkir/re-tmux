@@ -428,7 +428,7 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
 unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
     unsafe {
         if !fs.w_ptr().is_null() {
-            event_payload_set_window(ep, "window", fs.w_ptr());
+            event_payload_set_window_id(ep, "window", window_id_of(fs.w_ptr()));
         }
         if !fs.wl_ptr().is_null() {
             event_payload_set_int(ep, "window_index", (*fs.wl_ptr()).idx);
@@ -436,7 +436,7 @@ unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) 
             event_payload_set_int(ep, "window_index", fs.idx);
         }
         if !fs.wp_ptr().is_null() {
-            event_payload_set_pane(ep, "pane", fs.wp_ptr());
+            event_payload_set_pane_id(ep, "pane", pane_id_of(fs.wp_ptr()));
         }
     }
 }
@@ -450,13 +450,13 @@ unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) 
 
         cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
         event_payload_set_target(&mut ep, &fs);
-        event_payload_set_client(&mut ep, "client", c);
+        event_payload_set_client_id(&mut ep, "client", client_id_of(c));
         if !fs.s_ptr().is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s_ptr());
-            event_payload_set_session(&mut ep, "new_session", fs.s_ptr());
+            event_payload_set_session_id(&mut ep, "session", session_id_of(fs.s_ptr()));
+            event_payload_set_session_id(&mut ep, "new_session", session_id_of(fs.s_ptr()));
         }
         if !old.is_null() {
-            event_payload_set_session(&mut ep, "old_session", old);
+            event_payload_set_session_id(&mut ep, "old_session", session_id_of(old));
         }
         server_client_add_target(&mut ep, &fs);
         events_fire("client-session-changed", ep);
@@ -472,9 +472,9 @@ unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
 
         cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
         event_payload_set_target(&mut ep, &fs);
-        event_payload_set_client(&mut ep, "client", c);
+        event_payload_set_client_id(&mut ep, "client", client_id_of(c));
         if !fs.s_ptr().is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s_ptr());
+            event_payload_set_session_id(&mut ep, "session", session_id_of(fs.s_ptr()));
         }
         server_client_add_target(&mut ep, &fs);
         event_payload_set_uint(&mut ep, "width", (*c).tty.sx);
