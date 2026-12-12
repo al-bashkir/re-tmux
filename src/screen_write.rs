@@ -780,18 +780,33 @@ pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
     }
 }
 
+/// The context of the pane `id` for the screen that the pane shows, so a write goes to the
+/// terminals that show the pane. None if the pane is gone.
+///
+/// The screen is not taken out of the pane for the writes (a reader of it can run in the middle of
+/// a write: the tty code reads the cursor of the screen of the active pane for each client, and
+/// the events that a write fires run hooks and other sinks that read the pane). The context keeps
+/// a pointer to the screen, and the accessors `screen` and `screen_mut` are the only places that
+/// make a reference of it.
+fn screen_write_start_pane_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
+    let wp = pane_ptr_any(id);
+    if wp.is_null() {
+        return None;
+    }
+    // SAFETY: `wp` is a pane of the table, so it is valid and so is its screen. The pane stays in
+    // the table for the writes of the caller (the callers write once and stop at once).
+    Some(unsafe { screen_write_start_pane(wp, null_mut()) })
+}
+
 /// Set the external clipboard of the terminals that show a pane with `buf` (nothing happens if the
 /// pane is gone). The context is the one of the pane, so the write goes to its terminals.
 pub fn screen_write_pane_setselection(wp: PaneId, buf: &[u8]) {
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
+    let Some(mut ctx) = screen_write_start_pane_id(wp) else {
         return;
-    }
-    // SAFETY: `wp` is a pane of the table, so it is valid and so is its screen. `buf` is valid for
-    // reads until the call ends, and `screen_write_setselection` only reads it (it keeps the
-    // pointer for the `tty_write` of that call).
+    };
+    // SAFETY: `buf` is valid for reads until the call ends, and `screen_write_setselection` only
+    // reads it (it keeps the pointer for the `tty_write` of that call).
     unsafe {
-        let mut ctx = screen_write_start_pane(wp, null_mut());
         screen_write_setselection(
             &raw mut ctx,
             c!(""),
@@ -805,15 +820,37 @@ pub fn screen_write_pane_setselection(wp: PaneId, buf: &[u8]) {
 /// Move the cursor of a pane to a place of its screen and of its terminals (nothing happens if the
 /// pane is gone). The context is the one of the pane, so the write goes to its terminals.
 pub fn screen_write_pane_cursormove(wp: PaneId, x: i32, y: i32) {
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
+    let Some(mut ctx) = screen_write_start_pane_id(wp) else {
         return;
-    }
-    // SAFETY: `wp` is a pane of the table, so it is valid and so is its screen.
+    };
+    // SAFETY: the context is the one that `screen_write_start_pane_id` made just now.
     unsafe {
-        let mut ctx = screen_write_start_pane(wp, null_mut());
         screen_write_cursormove(&raw mut ctx, x, y, 0);
         screen_write_stop(&raw mut ctx);
+    }
+}
+
+/// The screen of a context. These two functions are the only place that makes a reference of
+/// `ctx.s`, so the references are a few lines long: no reference is live across a call that can
+/// reach the screen by another way (`tty_write`, a callback, or a read of the pane).
+#[expect(
+    unsafe_code,
+    reason = "the context holds the screen as a pointer, because other code (the tty, the pane) reads the screen during a write"
+)]
+impl screen_write_ctx<'_> {
+    /// The screen that the context writes to.
+    pub(crate) fn screen(&self) -> &screen {
+        // SAFETY: `s` is the screen that the context was made for: it has a grid, and it is valid
+        // for the whole life of the context (the contract of the start functions). `&self` means
+        // that the context makes no other reference of it now.
+        unsafe { &*self.s }
+    }
+
+    /// The screen that the context writes to, to change.
+    pub(crate) fn screen_mut(&mut self) -> &mut screen {
+        // SAFETY: as for `screen`, and `&mut self` means that the context makes no other
+        // reference of the screen now.
+        unsafe { &mut *self.s }
     }
 }
 
@@ -856,8 +893,7 @@ impl<'a> ScreenWriter<'a> {
 
     /// The screen that the writer writes to.
     pub fn screen(&self) -> &screen {
-        // SAFETY: `ctx.s` is the screen that the writer borrows for `'a` (set by `start`).
-        unsafe { &*self.ctx.s }
+        self.ctx.screen()
     }
 
     /// Write a cell at the cursor.
@@ -985,10 +1021,7 @@ impl<'a> ScreenWriter<'a> {
 
     /// The mode flags of the screen, to change (the cursor is shown or hidden with them).
     pub fn mode_mut(&mut self) -> &mut mode_flag {
-        // SAFETY: `ctx.s` is the screen that the writer borrows (set by `start`), and `&mut self`
-        // means that no other reference of it is live. The flags are plain bits that the context
-        // reads when it writes.
-        unsafe { &mut (*self.ctx.s).mode }
+        &mut self.ctx.screen_mut().mode
     }
 
     /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.
@@ -1023,14 +1056,10 @@ impl PromptCanvas for ScreenWriter<'_> {
     }
 
     fn set_default_cursor(&mut self, cstyle: screen_cursor_style, mode: mode_flag, ccolour: i32) {
-        // SAFETY: `ctx.s` is the screen that the writer borrows (set by `start`), and nothing else
-        // uses it during the writes.
-        unsafe {
-            let s = self.ctx.s;
-            (*s).default_cstyle = cstyle;
-            (*s).default_mode = mode;
-            (*s).default_ccolour = ccolour;
-        }
+        let s = self.ctx.screen_mut();
+        s.default_cstyle = cstyle;
+        s.default_mode = mode;
+        s.default_ccolour = ccolour;
     }
 
     fn cursormove(&mut self, px: i32, py: i32) {

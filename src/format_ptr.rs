@@ -763,8 +763,8 @@ impl DrawCtx {
     }
 
     fn screen(&self) -> &screen {
-        // SAFETY: the context is started (see `new`), so its screen is valid.
-        unsafe { &*self.ctx.as_ref().s }
+        // SAFETY: the context is started (see `new`), so it is valid.
+        unsafe { self.ctx.as_ref() }.screen()
     }
 
     /// The column and the line of the cursor of the screen.
