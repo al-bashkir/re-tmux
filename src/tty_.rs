@@ -4105,18 +4105,9 @@ pub unsafe fn tty_term_free_list(caps: *mut *mut u8, ncaps: u32) {
 }
 
 /// Decode the vis(3) escapes of the text (as `strunvis` does, up to the first NUL byte of the
-/// text and of the result). None if the text does not decode (adapter for `strunvis`, which has
-/// no safe form).
-#[expect(unsafe_code)]
+/// text). None if the text does not decode.
 pub fn tty_term_unvis(text: &[u8]) -> Option<Vec<u8>> {
-    let src = CString::new(until_nul(text)).ok()?;
-    // The decoded text is never longer than the text, and `strunvis` adds a NUL.
-    let mut dst = vec![0u8; src.as_bytes().len() + 1];
-    // SAFETY: `src` is a C string and `dst` has room for the decoded text and its NUL.
-    let n = unsafe { crate::compat::strunvis(dst.as_mut_ptr(), src.as_ptr().cast()) };
-    let n = usize::try_from(n).ok()?;
-    dst.truncate(n);
-    Some(dst)
+    crate::compat::strunvis(text)
 }
 
 #[cfg(test)]
