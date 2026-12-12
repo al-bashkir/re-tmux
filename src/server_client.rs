@@ -18,6 +18,8 @@
 //! the old callers of the adapters), and the C globals.
 #![deny(unsafe_code)]
 
+use std::cell::RefCell;
+
 use crate::options_::*;
 use crate::*;
 use crate::{compat::imsg::Imsg, options_::options_get_number_};
@@ -3081,9 +3083,13 @@ pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
     }
 }
 
+thread_local! {
+    /// The timer that ends the wait for the output of a client to go (one for all clients).
+    static REDRAW_TIMER: RefCell<Timer> = const { RefCell::new(Timer::new()) };
+}
+
 /// Redraw timer callback.
-#[expect(unsafe_code)]
-pub unsafe extern "C-unwind" fn server_client_redraw_timer(_fd: i32, _events: i16, _: *mut c_void) {
+extern "C-unwind" fn server_client_redraw_timer(_fd: i32, _events: i16, _: *mut c_void) {
     log_debug!("redraw timer fired");
 }
 
@@ -3145,7 +3151,6 @@ fn server_client_check_redraw(id: ClientId) {
 /// `c` is the client with the ID `id`, which has a session and a current window.
 #[expect(unsafe_code)]
 unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
-    static mut EV: event = unsafe { zeroed() };
     unsafe {
         let s = (*c).session;
         let tty = &raw mut (*c).tty;
@@ -3215,13 +3220,15 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
             } else {
                 log_debug!("{}: redraw deferred (blocked)", _s((*c).name));
             }
-            if !evtimer_initialized(&raw mut EV) {
-                evtimer_set_no_args(&raw mut EV, server_client_redraw_timer);
-            }
-            if evtimer_pending(&raw mut EV, null_mut()) == 0 {
-                log_debug!("redraw timer started");
-                evtimer_add(&raw mut EV, &raw const tv);
-            }
+            REDRAW_TIMER.with_borrow_mut(|timer| {
+                if !timer.initialized() {
+                    timer.set(server_client_redraw_timer, null_mut());
+                }
+                if !timer.pending() {
+                    log_debug!("redraw timer started");
+                    timer.add(Some(&tv));
+                }
+            });
             // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
             // are cleared at the end of the loop, the client flag stays. A pane that wants only
             // its scrollbar redrawn does not redraw the whole window.
