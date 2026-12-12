@@ -247,6 +247,68 @@ mod tests {
         String::from_utf8(log_vis(msg)).unwrap()
     }
 
+    /// The tests that open the log share the global log: they run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Run `body` with the log open on the file `NAME` of this process (in the current directory),
+    /// then close the log, delete the file and give the text that was in it.
+    fn with_log(name: &CStr, body: impl FnOnce()) -> Vec<u8> {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        LOG_LEVEL.store(1, DEFAULT_ORDERING);
+        log_open(name);
+        assert!(log_is_open());
+        body();
+        log_close();
+        assert!(!log_is_open());
+        LOG_LEVEL.store(0, DEFAULT_ORDERING);
+        let path = log_file_name(name, std::process::id());
+        let text = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        text
+    }
+
+    #[test]
+    fn a_message_of_libevent_goes_to_the_log() {
+        let text = with_log(c"unit-event", || {
+            // SAFETY: libevent gives a C string (or null); so do these calls.
+            unsafe {
+                log_event_cb(2, c"a message of libevent".as_ptr().cast());
+                log_event_cb(2, c"bad \xff byte".as_ptr().cast());
+                log_event_cb(2, std::ptr::null());
+            }
+        });
+        let text = String::from_utf8_lossy(&text);
+        // A line is "SECONDS.MICROS MESSAGE [FILE:LINE]". A message that is not UTF-8 is replaced.
+        assert!(text.contains(" a message of libevent ["), "{text}");
+        assert!(text.contains(" %s-invalid-utf8 ["), "{text}");
+        assert!(text.contains(" (null) ["), "{text}");
+    }
+
+    #[test]
+    fn closing_a_log_that_cannot_flush_ends_the_log() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The log file is a link to /dev/full: a part of a line stays in the buffer, and the
+        // flush at the close fails.
+        let name = c"unit-full";
+        let path = log_file_name(name, std::process::id());
+        std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+        LOG_LEVEL.store(1, DEFAULT_ORDERING);
+        log_open(name);
+        assert!(log_is_open());
+        let mut log = LOG_FILE.lock().unwrap();
+        log.as_mut().unwrap().write_all(b"part of a line").unwrap();
+        drop(log);
+        log_close();
+        assert!(!log_is_open());
+        assert!(LOG_FILE.lock().unwrap().is_none());
+        LOG_LEVEL.store(0, DEFAULT_ORDERING);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn the_log_file_name_keeps_the_bytes_of_the_name() {
         use std::os::unix::ffi::OsStrExt;
