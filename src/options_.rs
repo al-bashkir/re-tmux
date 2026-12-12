@@ -151,7 +151,6 @@ impl ArrayKey {
 type options_array = BTreeMap<ArrayKey, Box<options_array_item>>;
 
 pub struct options_entry {
-    owner: *mut options,
     /// The name, which is the key of the entry in the map of its options. It is bytes: the name
     /// of a user option can have bytes that are not valid UTF-8.
     name: Box<[u8]>,
@@ -798,11 +797,10 @@ unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
     unsafe {
         let mut o = options_get_only(oo, name);
         if !o.is_null() {
-            options_remove(o);
+            options_remove(oo, o);
         }
 
         let mut entry = Box::new(options_entry {
-            owner: oo,
             name: name.into(),
             tableentry: null(),
             value: OptionsValue::Unset,
@@ -842,12 +840,14 @@ pub fn options_release_removed() {
     }
 }
 
+/// Take an entry out of the set that has it.
+///
+/// # Safety
+/// `oo` is a valid set, and `o` is a valid entry of it. The caller does not use `o` after the call.
 #[expect(unsafe_code)]
-unsafe fn options_remove(o: *mut options_entry) {
-    // SAFETY: the caller gives a valid entry, and its owner is valid. The entry is not used after
-    // it is taken out of the set.
+unsafe fn options_remove(oo: *mut options, o: *mut options_entry) {
+    // SAFETY: as the caller says. The entry is not used after it is taken out of the set.
     unsafe {
-        let oo = (*o).owner;
         let name = (*o).name.clone();
         // The entry goes with its box, which is its only owner. It is ended later, when no
         // reference to the set is live.
@@ -2498,7 +2498,7 @@ pub fn options_remove_or_default_parsed(
             if !(*o).tableentry.is_null() && options_is_global(oo) {
                 options_default_parsed(oo, (*o).tableentry, command);
             } else {
-                options_remove(o);
+                options_remove(oo, o);
             }
             return Ok(());
         };
@@ -2987,7 +2987,7 @@ mod tests {
 
             // The entry of a parent is found with `options_get` and not with `options_get_only`.
             options_default(parent, options_search("status").unwrap());
-            options_remove(options_get_only(oo, "status"));
+            options_remove(oo, options_get_only(oo, "status"));
             assert!(options_get_only(oo, "status").is_null());
             assert!((*oo).find_with("status", |_| ()).is_some());
 
@@ -2995,7 +2995,6 @@ mod tests {
             options_add(oo, b"@a");
             let o = options_add(oo, b"@a");
             assert_eq!(options_get_only(oo, "@a"), o);
-            assert_eq!((*o).owner, oo);
             assert_eq!(
                 names(oo),
                 ["@a", "@b", "Zed", "cursor-colour", "exit-empty"]
