@@ -1,7 +1,6 @@
 pub mod b64;
 pub mod fdforkpty;
 pub mod getopt;
-pub mod getprogname;
 pub mod imsg;
 pub mod imsg_buffer;
 pub mod reallocarray;

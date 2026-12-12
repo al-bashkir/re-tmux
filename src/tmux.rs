@@ -27,11 +27,11 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use crate::compat::fdforkpty::getptmfd;
 use crate::compat::getopt::{GetOpt, Opt};
-use crate::compat::{fdforkpty::getptmfd, getprogname::getprogname};
 use crate::libc::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, LC_CTYPE, LC_TIME, X_OK, access,
-    clock_gettime, getpwuid, getuid, nl_langinfo, setlocale, strerror_text, strrchr, timespec,
+    clock_gettime, getpwuid, getuid, nl_langinfo, setlocale, strerror_text, timespec,
 };
 use crate::options_::{options, options_create, options_default, options_set_number};
 use crate::*;
@@ -179,8 +179,7 @@ pub fn checkshell_bytes(shell: &[u8]) -> bool {
     if shell.to_bytes().first() != Some(&b'/') {
         return false;
     }
-    // SAFETY: `shell` is a C string.
-    if unsafe { areshell(&shell) } {
+    if areshell(shell.to_bytes()) {
         return false;
     }
     // SAFETY: `shell` is a C string, and `access` keeps no pointer.
@@ -200,28 +199,26 @@ pub unsafe fn checkshell_(shell: *const u8) -> bool {
     checkshell_bytes(unsafe { CStr::from_ptr(shell.cast()) }.to_bytes())
 }
 
-/// Is the name of this shell the name of the program itself?
-///
-/// # Safety
-/// `getprogname` gives a C string (it does, for the whole life of the process).
-#[expect(unsafe_code)]
-unsafe fn areshell(shell: &CStr) -> bool {
-    // SAFETY: `shell` is a C string, so `strrchr` gives null or a place inside it, and the byte
-    // after a "/" is inside it too (the NUL at most). `progname` is a C string, and a "-" in front
-    // of it is followed by at least the NUL.
-    unsafe {
-        let ptr = strrchr(shell.as_ptr().cast(), b'/' as c_int);
-        let ptr = if !ptr.is_null() {
-            ptr.wrapping_add(1)
-        } else {
-            shell.as_ptr().cast()
-        };
-        let mut progname = getprogname();
-        if *progname == b'-' {
-            progname = progname.wrapping_add(1);
-        }
-        libc::strcmp(ptr, progname) == 0
+/// The name of the program: `argv[0]` after the last "/" (`getprogname` of glibc). The macOS build
+/// has always used the fixed name "tmux".
+fn getprogname() -> Vec<u8> {
+    if cfg!(target_os = "macos") {
+        return b"tmux".to_vec();
     }
+    let argv0 = std::env::args_os().next().unwrap_or_default().into_vec();
+    argv0
+        .rsplit(|&b| b == b'/')
+        .next()
+        .unwrap_or_default()
+        .to_vec()
+}
+
+/// Is the name of this shell the name of the program itself? (A "-" in front of the name of the
+/// program, as a login shell has it, is not part of the name.)
+fn areshell(shell: &[u8]) -> bool {
+    let name = shell.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    let progname = getprogname();
+    name == progname.strip_prefix(b"-").unwrap_or(&progname)
 }
 
 /// Expand the start of a path of a list of paths (the home directory for "~/", the value of a
