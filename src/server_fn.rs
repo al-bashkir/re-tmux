@@ -43,7 +43,7 @@ fn server_fire_pane_exit(name: &str, wp: PaneId) {
 pub fn session_number_option(s: SessionId, name: &str) -> Option<i64> {
     with_state(|st| {
         st.sessions
-            .with_any(s, |s| s.options.as_ref().map(|o| o.get().number(name)))
+            .with_any(s, |s| s.options.as_deref().map(|o| o.number(name)))
     })
     .flatten()
 }
@@ -276,7 +276,7 @@ pub unsafe fn server_lock_client_id(c: ClientId) {
             st.sessions.with_any(s, |s| {
                 s.options
                     .as_ref()
-                    .map(|o| o.get().string("lock-command").to_vec())
+                    .map(|o| o.string("lock-command").to_vec())
             })
         })
         .flatten()
@@ -766,7 +766,7 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
 
     let Some((flags, status, remain_on_exit)) = with_state(|st| {
         st.panes.with_any(wp, |p| {
-            let remain = p.options.as_ref().map(|o| o.get().number("remain-on-exit"));
+            let remain = p.options.as_deref().map(|o| o.number("remain-on-exit"));
             (p.flags, p.status, remain.unwrap_or(0))
         })
     }) else {
@@ -802,9 +802,8 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
 
                 let format = with_state(|st| {
                     st.panes.with_any(wp, |p| {
-                        p.options.as_ref().map(|o| {
-                            String::from_utf8_lossy(o.get().string("remain-on-exit-format"))
-                                .into_owned()
+                        p.options.as_deref().map(|o| {
+                            String::from_utf8_lossy(o.string("remain-on-exit-format")).into_owned()
                         })
                     })
                 })

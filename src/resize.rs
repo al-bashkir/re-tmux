@@ -582,7 +582,7 @@ fn default_window_size_of_clients(
             st.sessions.with_any(s, |s| {
                 s.options
                     .as_ref()
-                    .map(|o| o.get().string("default-size").to_vec())
+                    .map(|o| o.string("default-size").to_vec())
             })
         })
         .flatten()
@@ -646,12 +646,9 @@ pub fn recalculate_size(w: WindowId, now: bool) {
                 win.flags,
                 win.new_sx,
                 win.new_sy,
-                win.options.as_ref().map(|o| {
-                    (
-                        o.get().number("window-size"),
-                        o.get().number("aggressive-resize"),
-                    )
-                }),
+                win.options
+                    .as_deref()
+                    .map(|o| (o.number("window-size"), o.number("aggressive-resize"))),
             )
         })
     }) else {

@@ -58,7 +58,7 @@ pub fn check_window_name(w: WindowId) {
             let renames = || {
                 win.options
                     .as_ref()
-                    .is_some_and(|o| o.get().number("automatic-rename") != 0)
+                    .is_some_and(|o| o.number("automatic-rename") != 0)
             };
             (changed && renames()).then_some(active)
         })

@@ -62,7 +62,7 @@ impl Spawn {
 fn session_number_option(s: SessionId, name: &str) -> i64 {
     with_state(|st| {
         st.sessions
-            .with_any(s, |s| s.options.as_ref().map(|o| o.get().number(name)))
+            .with_any(s, |s| s.options.as_deref().map(|o| o.number(name)))
     })
     .flatten()
     .unwrap_or(0)
@@ -347,8 +347,8 @@ unsafe fn spawn_window_graph(sc: *mut spawn_context, g: &mut Spawn) -> Result<Wi
             with_state(|st| {
                 st.windows.with_mut_any(w, |win| {
                     win.set_name_bytes(&name);
-                    if let Some(oo) = win.options.as_mut() {
-                        oo.get_mut().set_number("automatic-rename", 0);
+                    if let Some(oo) = win.options.as_deref_mut() {
+                        oo.set_number("automatic-rename", 0);
                     }
                 })
             });
@@ -1326,8 +1326,8 @@ pub unsafe fn spawn_editor(
     unsafe { window_pop_zoom(window_ptr(w)) };
     with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
-            if let Some(oo) = p.options.as_mut() {
-                oo.get_mut().set_number("remain-on-exit", 0);
+            if let Some(oo) = p.options.as_deref_mut() {
+                oo.set_number("remain-on-exit", 0);
             }
             // SAFETY: `es` is valid: the pane keeps it until the editor has finished.
             unsafe { (*es).pid = p.pid };

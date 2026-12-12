@@ -433,22 +433,26 @@ unsafe fn options_parent_table_entry(oo: *mut options, s: &[u8]) -> *const optio
     }
 }
 
-/// Make a set of options. The parent is the owner of the options that have the entries that the
-/// new set has not (none for a global set).
-pub fn options_create(parent: Option<OptionsOwner>) -> *mut options {
-    Box::into_raw(Box::new(options {
-        tree: BTreeMap::new(),
-        parent,
-    }))
+/// Make a set of options for the tests, as a raw pointer (see `options::new`).
+#[cfg(test)]
+fn options_create(parent: Option<OptionsOwner>) -> *mut options {
+    Box::into_raw(options::new(parent))
 }
 
 impl options {
-    /// A set of options with no parent: a global set.
-    pub fn new_root() -> Box<Self> {
+    /// A set of options. The parent is the owner of the options that have the entries that the
+    /// new set has not (none for a global set). The owner of the set drops it where C frees it:
+    /// the drop of a set can end hook monitors, so the place is behaviour.
+    pub fn new(parent: Option<OptionsOwner>) -> Box<Self> {
         Box::new(options {
             tree: BTreeMap::new(),
-            parent: None,
+            parent,
         })
+    }
+
+    /// A set of options with no parent: a global set.
+    pub fn new_root() -> Box<Self> {
+        Self::new(None)
     }
 
     /// The set of the parent, or null if there is none or its object is gone. It is looked up
@@ -484,63 +488,22 @@ fn options_entry_release(mut o: Box<options_entry>) {
     }
 }
 
-pub unsafe fn options_free(oo: *mut options) {
-    // SAFETY: the caller gives a set that `options_create` made and that nothing else uses after
-    // this call. The drop of the set frees its entries.
+/// Free a set that `options_create` made (for the tests).
+///
+/// # Safety
+/// `oo` is a set that `options_create` made and that nothing else uses after this call.
+#[cfg(test)]
+unsafe fn options_free(oo: *mut options) {
+    // SAFETY: as the caller says. The drop of the set frees its entries.
     unsafe { drop(Box::from_raw(oo)) };
 }
 
-/// The set of options that a session, a window or a pane owns. The drop frees the set with
-/// `options_free`; an owner that has to free it at a given place takes it out of its
-/// `Option<OwnedOptions>` there (the free of a set can remove hook monitors and drop references
-/// of a session, so the place is behaviour).
-///
-/// The pointer is private to this module, and the only way to make a value is `from_raw`. It is
-/// `unsafe` and says that the set is made by `options_create` and owned by nobody else. So the
-/// set is valid for the whole life of the value, and `get` and `get_mut` are sound without a
-/// check. Old code that keeps a `*mut options` from `as_ptr` follows the rules
-/// of its own `unsafe` code: it does not use that pointer while a reference from `get` or
-/// `get_mut` is alive. All zero bytes are `None` of this type (`repr(transparent)` over a
-/// `NonNull`).
-#[repr(transparent)]
-pub struct OwnedOptions {
-    ptr: NonNull<options>,
-}
-
-impl OwnedOptions {
-    /// Own a set of options that `options_create` made. Gives `None` for null.
-    ///
-    /// # Safety
-    /// `oo` is null or made by `options_create`, and nothing else frees it or owns it.
-    pub unsafe fn from_raw(oo: *mut options) -> Option<Self> {
-        NonNull::new(oo).map(|ptr| Self { ptr })
-    }
-
-    /// The set of options, for old code that reads it through a raw pointer. The pointer is valid
-    /// as long as this value (adapter for the callers that have no reference).
-    pub fn as_ptr(&self) -> *mut options {
-        self.ptr.as_ptr()
-    }
-
-    /// The set of options.
-    pub fn get(&self) -> &options {
-        // SAFETY: the set is valid and owned by this value (see the type).
-        unsafe { self.ptr.as_ref() }
-    }
-
-    /// The set of options, to change.
-    pub fn get_mut(&mut self) -> &mut options {
-        // SAFETY: the set is valid and owned by this value, and `&mut self` is the only way to a
-        // reference (see the type).
-        unsafe { self.ptr.as_mut() }
-    }
-}
-
-impl Drop for OwnedOptions {
-    fn drop(&mut self) {
-        // SAFETY: the set is valid and owned by this value, and nothing uses it after the drop.
-        unsafe { options_free(self.ptr.as_ptr()) };
-    }
+/// The pointer of the set of options that an object owns, or null if it has none (adapter for the
+/// old code that reads options through a raw pointer). It is valid as long as the set is in the
+/// field. The code that holds it uses it at once, with no other reference to the set alive.
+pub fn options_box_ptr(set: &Option<Box<options>>) -> *mut options {
+    set.as_deref()
+        .map_or(null_mut(), |oo| std::ptr::from_ref(oo).cast_mut())
 }
 
 /// The set of the parent of a set of options, or null if there is none or its object is gone.
@@ -1391,13 +1354,8 @@ pub fn options_global_s_string(name: &str) -> Vec<u8> {
 
 /// A new set of options for a session: its parent is the global session options (adapter for the
 /// commands that make a session).
-pub fn options_create_session() -> OwnedOptions {
-    let oo = options_create(Some(OptionsOwner::GlobalSession));
-    // SAFETY: `options_create` made the set, and nothing else owns it.
-    match unsafe { OwnedOptions::from_raw(oo) } {
-        Some(oo) => oo,
-        None => fatalx_!("options_create gave no options"),
-    }
+pub fn options_create_session() -> Box<options> {
+    options::new(Some(OptionsOwner::GlobalSession))
 }
 
 /// The values of an array option of the global options, in order, each up to its first NUL. It
@@ -1762,12 +1720,9 @@ impl options_entry {
             return self.to_bytes(None, 0) != options_default_to_string(oe);
         }
 
-        // SAFETY: the set is new and nothing else owns it.
-        let Some(set) = (unsafe { OwnedOptions::from_raw(options_create(None)) }) else {
-            return true;
-        };
+        let mut set = options::new_root();
         // SAFETY: the set is valid, and the table entry lives as long as the process.
-        let entry = unsafe { options_default(set.as_ptr(), oe) };
+        let entry = unsafe { options_default(&raw mut *set, oe) };
         // SAFETY: the entry is a box in the set, which lives until the end of this function.
         let defaults = unsafe { &*entry };
         if let Some(key) = key
@@ -2516,17 +2471,17 @@ mod tests {
 
     #[test]
     fn owned_options_give_the_set_and_none_is_null() {
-        assert_eq!(size_of::<Option<OwnedOptions>>(), size_of::<*mut options>());
-        // SAFETY: null is allowed.
-        assert!(unsafe { OwnedOptions::from_raw(null_mut()) }.is_none());
+        assert_eq!(size_of::<Option<Box<options>>>(), size_of::<*mut options>());
+        assert!(options_box_ptr(&None).is_null());
         // The parent is the global session set, which the server state owns.
         set_global_s_options(options::new_root());
-        // SAFETY: the set comes from `options_create` and nothing else owns it.
-        let child = unsafe {
-            OwnedOptions::from_raw(options_create(Some(OptionsOwner::GlobalSession))).unwrap()
-        };
-        assert_eq!(child.get().parent, Some(OptionsOwner::GlobalSession));
-        assert_eq!(child.get().parent_ptr(), global_s_options());
+        let child = Some(options::new(Some(OptionsOwner::GlobalSession)));
+        assert_eq!(
+            child.as_deref().unwrap().parent,
+            Some(OptionsOwner::GlobalSession)
+        );
+        assert_eq!(child.as_deref().unwrap().parent_ptr(), global_s_options());
+        assert!(!options_box_ptr(&child).is_null());
         // SAFETY: the global set is valid.
         assert!(unsafe { &mut *global_s_options() }.tree.is_empty());
         drop(child);
@@ -2538,23 +2493,20 @@ mod tests {
         // The parent is the global session set, which the server state owns.
         set_global_s_options(options::new_root());
         let parent_ptr = global_s_options();
-        // SAFETY: the set comes from `options_create` and nothing else owns it.
-        let mut child = unsafe {
-            OwnedOptions::from_raw(options_create(Some(OptionsOwner::GlobalSession))).unwrap()
-        };
-        let child_ptr = child.as_ptr();
+        let mut child = options::new(Some(OptionsOwner::GlobalSession));
+        let child_ptr = &raw mut *child;
         // SAFETY: the global set is valid, and nothing else uses it in this test.
         let parent = unsafe { &mut *parent_ptr };
-        assert!(child.get().holder("@x").is_none());
+        assert!(child.holder("@x").is_none());
         parent.set_string("@x", false, b"p");
         let at = |set: Option<&options>| set.map(|set| std::ptr::from_ref(set).cast_mut());
-        assert_eq!(at(child.get().holder("@x")), Some(parent_ptr));
+        assert_eq!(at(child.holder("@x")), Some(parent_ptr));
         assert_eq!(
-            child.get_mut().holder_mut("@x").map(|set| &raw mut *set),
+            child.holder_mut("@x").map(|set| &raw mut *set),
             Some(parent_ptr)
         );
-        child.get_mut().set_string("@x", false, b"c");
-        assert_eq!(at(child.get().holder("@x")), Some(child_ptr));
+        child.set_string("@x", false, b"c");
+        assert_eq!(at(child.holder("@x")), Some(child_ptr));
         assert_eq!(at(parent.holder("@x")), Some(parent_ptr));
         drop(child);
         free_global_options();
@@ -2620,50 +2572,40 @@ mod tests {
 
     #[test]
     fn an_option_differs_from_its_default_by_its_value() {
-        // SAFETY: the set is made here and nothing else owns it.
-        let mut set = unsafe { OwnedOptions::from_raw(options_create(None)) }.unwrap();
+        let mut set = options::new_root();
         let oe = options_search("escape-time").unwrap();
         // SAFETY: the set is valid, and the table entry lives as long as the process.
-        unsafe { options_default(set.as_ptr(), oe) };
-        let o = |set: &OwnedOptions| {
-            set.get()
-                .find("escape-time")
-                .unwrap()
-                .differs_from_default(None)
-        };
+        unsafe { options_default(&raw mut *set, oe) };
+        let o = |set: &options| set.find("escape-time").unwrap().differs_from_default(None);
 
         assert!(!o(&set));
-        set.get_mut().set_number("escape-time", 11);
+        set.set_number("escape-time", 11);
         assert!(o(&set));
-        set.get_mut().set_number("escape-time", 10);
+        set.set_number("escape-time", 10);
         assert!(!o(&set));
 
         // A user option has no default.
-        set.get_mut().set_string("@user", false, b"v");
-        assert!(set.get().find("@user").unwrap().differs_from_default(None));
+        set.set_string("@user", false, b"v");
+        assert!(set.find("@user").unwrap().differs_from_default(None));
     }
 
     #[test]
     fn an_item_of_an_array_differs_from_its_default_by_its_value_or_its_key() {
-        // SAFETY: as above.
-        let mut set = unsafe { OwnedOptions::from_raw(options_create(None)) }.unwrap();
+        let mut set = options::new_root();
         let oe = options_search("status-format").unwrap();
         // SAFETY: as above.
-        unsafe { options_default(set.as_ptr(), oe) };
-        let differs = |set: &OwnedOptions, key: Option<&str>| {
-            set.get()
-                .find("status-format")
+        unsafe { options_default(&raw mut *set, oe) };
+        let differs = |set: &options, key: Option<&str>| {
+            set.find("status-format")
                 .unwrap()
                 .differs_from_default(key.map(str::as_bytes))
         };
 
         assert!(!differs(&set, None));
         assert!(!differs(&set, Some("0")));
-        set.get_mut()
-            .set_array("status-format", Some(b"0"), b"changed", false)
+        set.set_array("status-format", Some(b"0"), b"changed", false)
             .unwrap();
-        set.get_mut()
-            .set_array("status-format", Some(b"5"), b"new", false)
+        set.set_array("status-format", Some(b"5"), b"new", false)
             .unwrap();
         assert!(differs(&set, None));
         assert!(differs(&set, Some("0")));

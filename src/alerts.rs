@@ -74,7 +74,7 @@ extern "C-unwind" fn alerts_callback(_fd: c_int, _events: c_short, _arg: *mut c_
 fn session_number_option(s: SessionId, name: &str) -> Option<i64> {
     with_state(|st| {
         st.sessions
-            .with_any(s, |s| s.options.as_ref().map(|o| o.get().number(name)))
+            .with_any(s, |s| s.options.as_deref().map(|o| o.number(name)))
     })
     .flatten()
 }
@@ -172,7 +172,7 @@ pub(crate) fn alerts_check_session(s: SessionId) {
 
 /// True if one of the alerts in `flags` is turned on by an option of the window.
 fn alerts_enabled(win: &window, flags: window_flag) -> bool {
-    let Some(oo) = win.options.as_ref().map(OwnedOptions::get) else {
+    let Some(oo) = win.options.as_deref() else {
         return false;
     };
     (flags.intersects(window_flag::BELL) && oo.number("monitor-bell") != 0)
@@ -204,7 +204,7 @@ fn alerts_reset(win: &mut window) -> i64 {
         tv_sec: win
             .options
             .as_ref()
-            .map_or(0, |o| o.get().number("monitor-silence")),
+            .map_or(0, |o| o.number("monitor-silence")),
         tv_usec: 0,
     };
 
@@ -267,7 +267,7 @@ fn alerts_check(w: WindowId, kind: &AlertKind) -> window_flag {
                 && win
                     .options
                     .as_ref()
-                    .is_some_and(|o| o.get().number(kind.monitor) != 0)
+                    .is_some_and(|o| o.number(kind.monitor) != 0)
         })
     });
     if on != Some(true) {

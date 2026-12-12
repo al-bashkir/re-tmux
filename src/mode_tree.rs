@@ -1754,9 +1754,7 @@ pub fn mode_tree_set_prompt_id(
         .and_then(|s| {
             with_state(|st| {
                 st.sessions.with_any(s, |s| {
-                    s.options
-                        .as_ref()
-                        .map(|oo| oo.get().number("status-position"))
+                    s.options.as_deref().map(|oo| oo.number("status-position"))
                 })
             })
         })

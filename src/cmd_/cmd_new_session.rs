@@ -344,8 +344,7 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         if !args.has(b'y') {
             dsy = sy;
         }
-        oo.get_mut()
-            .set_string("default-size", false, format!("{dsx}x{dsy}").as_bytes());
+        oo.set_string("default-size", false, format!("{dsx}x{dsy}").as_bytes());
     }
     let mut env = Environ::new();
     if let Some(c) = c

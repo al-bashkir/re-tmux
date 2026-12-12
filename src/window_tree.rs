@@ -524,11 +524,11 @@ fn window_tree_border_cell(pane: PaneId) -> grid_cell {
 /// A string option of a window or of a pane (here or in a parent).
 fn window_tree_string_option(owner: StyleOwner, name: &str) -> Vec<u8> {
     with_state(|st| match owner {
-        StyleOwner::Window(w) => st.windows.with_any(w, |w| {
-            w.options.as_ref().map(|o| o.get().string(name).to_vec())
-        }),
+        StyleOwner::Window(w) => st
+            .windows
+            .with_any(w, |w| w.options.as_deref().map(|o| o.string(name).to_vec())),
         StyleOwner::Pane(wp) => st.panes.with_any(wp, |wp| {
-            wp.options.as_ref().map(|o| o.get().string(name).to_vec())
+            wp.options.as_deref().map(|o| o.string(name).to_vec())
         }),
     })
     .flatten()

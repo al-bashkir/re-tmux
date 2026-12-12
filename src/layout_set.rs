@@ -482,7 +482,7 @@ fn layout_set_tiled(w: WindowId) {
         st.windows.with_any(w, |win| {
             win.options
                 .as_ref()
-                .map(|o| o.get().number("tiled-layout-max-columns"))
+                .map(|o| o.number("tiled-layout-max-columns"))
         })
     })
     .flatten()

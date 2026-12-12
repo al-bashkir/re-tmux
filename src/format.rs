@@ -2296,8 +2296,8 @@ pub fn format_cb_pane_search_string(ft: &format_tree) -> format_table_type {
 pub fn format_cb_pane_synchronized(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
         // C reads the options without a check: a pane has them while it is not destroyed.
-        wp.options.as_ref().map_or(format_table_type::None, |oo| {
-            format_flag(oo.get().number("synchronize-panes") != 0)
+        wp.options.as_deref().map_or(format_table_type::None, |oo| {
+            format_flag(oo.number("synchronize-panes") != 0)
         })
     })
     .unwrap_or_default()
@@ -2791,10 +2791,10 @@ pub fn format_cb_window_width(ft: &format_tree) -> format_table_type {
 fn format_window_manual_size(ft: &format_tree, size: fn(&window) -> u32) -> format_table_type {
     ft.with_window(|w| {
         // C reads the options without a check: a window has them while it is not destroyed.
-        let manual =
-            w.options.as_ref().map(OwnedOptions::get).map(|oo| {
-                oo.number("window-size") == window_size_option::WINDOW_SIZE_MANUAL as i64
-            });
+        let manual = w
+            .options
+            .as_deref()
+            .map(|oo| oo.number("window-size") == window_size_option::WINDOW_SIZE_MANUAL as i64);
         match manual {
             Some(true) => size(w).to_string().into(),
             Some(false) => "".into(),

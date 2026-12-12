@@ -232,7 +232,7 @@ use crate::{
     mode_tree::*,
     monitor::*,
     names::*,
-    options_::{OwnedOptions, options},
+    options_::{options, options_box_ptr},
     options_table::*,
     osdep::*,
     paste::*,
@@ -1532,7 +1532,7 @@ struct window_pane {
     window: *mut window,
     /// Taken at the free of the pane (`window_pane_free`), so the order of the free stays as it
     /// is. The parent of the set is the options of the window.
-    options: Option<OwnedOptions>,
+    options: Option<Box<options>>,
 
     /// The cell of the pane in the layout tree of its window (none while the window is zoomed,
     /// or for a pane that is not in the layout).
@@ -1662,9 +1662,7 @@ impl window_pane {
     /// code that reads options through a raw pointer). The pointer is valid as long as the
     /// options are in the field.
     fn options_ptr(&self) -> *mut options {
-        self.options
-            .as_ref()
-            .map_or(null_mut(), OwnedOptions::as_ptr)
+        options_box_ptr(&self.options)
     }
 }
 
@@ -1767,7 +1765,7 @@ struct window {
     alerts_queued: i32,
 
     /// Taken at the free of the window (`window_destroy`), so the order of the free stays as it is.
-    options: Option<OwnedOptions>,
+    options: Option<Box<options>>,
 
     /// The winlinks that show the window, in the order of the links.
     winlinks: Vec<WinlinkId>,
@@ -1790,9 +1788,7 @@ impl window {
     /// code that reads options through a raw pointer). The pointer is valid as long as the
     /// options are in the field.
     fn options_ptr(&self) -> *mut options {
-        self.options
-            .as_ref()
-            .map_or(null_mut(), OwnedOptions::as_ptr)
+        options_box_ptr(&self.options)
     }
 }
 
@@ -1975,7 +1971,7 @@ struct session {
     statuslines: u32,
 
     /// Taken at the free of the session (`session_free`), so the order of the free stays as it is.
-    options: Option<OwnedOptions>,
+    options: Option<Box<options>>,
 
     flags: i32,
 
@@ -1991,9 +1987,7 @@ impl session {
     /// code that reads options through a raw pointer). The pointer is valid as long as the
     /// options are in the field.
     fn options_ptr(&self) -> *mut options {
-        self.options
-            .as_ref()
-            .map_or(null_mut(), OwnedOptions::as_ptr)
+        options_box_ptr(&self.options)
     }
 
     /// The working directory as a C string, or null after `session_destroy` (adapter for the old

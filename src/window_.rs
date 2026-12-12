@@ -21,7 +21,7 @@ use crate::libc::{
     FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, gethostname, gettimeofday, ioctl, regcomp,
     regex_t, regexec, regfree, winsize,
 };
-use crate::options_::{OptionsOwner, options_create, options_get_number___, options_set_parent};
+use crate::options_::{OptionsOwner, options_get_number___, options_set_parent};
 #[cfg(feature = "utempter")]
 use crate::utempter::utempter_remove_record;
 use crate::*;
@@ -503,8 +503,8 @@ pub fn window_find_by_id(id: u32) -> *mut window {
 pub fn window_set_number_option_id(id: WindowId, name: &str, value: i64) {
     with_state(|st| {
         st.windows.with_mut_any(id, |win| {
-            if let Some(oo) = win.options.as_mut() {
-                oo.get_mut().set_number(name, value);
+            if let Some(oo) = win.options.as_deref_mut() {
+                oo.set_number(name, value);
             }
         })
     });
@@ -559,13 +559,12 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
     if ypixel == 0 {
         ypixel = DEFAULT_YPIXEL;
     }
-    // SAFETY: `options_create` gives a new set of options, which `OwnedOptions::from_raw` takes
-    // over (so `&*options` is valid until the window frees it); `w` is the pointer that the table
-    // gave back for the `Box` just inserted, and nothing removes the window before the end of
-    // this block (`window_destroy` is the only function that does).
+    // SAFETY: `w` is the pointer that the table gave back for the `Box` just inserted, and nothing
+    // removes the window before the end of this block (`window_destroy` is the only function that
+    // does).
     unsafe {
         let id = take_next_window_id();
-        let options = options_create(Some(OptionsOwner::GlobalWindow));
+        let options = options::new(Some(OptionsOwner::GlobalWindow));
         let zero_time = timeval {
             tv_sec: 0,
             tv_usec: 0,
@@ -608,13 +607,13 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             menu_last_py: 0,
             last_new_pane_x: 0,
             last_new_pane_y: 0,
-            sb: options_get_number___(&*options, "pane-scrollbars"),
-            sb_pos: options_get_number___(&*options, "pane-scrollbars-position"),
+            sb: options_get_number___(&options, "pane-scrollbars"),
+            sb_pos: options_get_number___(&options, "pane-scrollbars-position"),
             inside_cell: grid_cell::ZERO,
             outside_cell: grid_cell::ZERO,
             flags: window_flag::empty(),
             alerts_queued: 0,
-            options: OwnedOptions::from_raw(options),
+            options: Some(options),
             winlinks: Vec::new(),
         });
         // The table owns the window until window_destroy takes it back.
@@ -1114,7 +1113,7 @@ pub fn window_pane_set_options_parent_id(wp: PaneId, w: WindowId) {
     with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
             if let Some(oo) = p.options.as_mut() {
-                options_set_parent(oo.get_mut(), Some(OptionsOwner::Window(w)));
+                options_set_parent(oo, Some(OptionsOwner::Window(w)));
             }
         })
     });
@@ -1863,7 +1862,7 @@ pub fn window_pane_clear_flags_id(wp: PaneId, flags: window_pane_flags) {
 pub fn window_pane_string_option_id(wp: PaneId, name: &str) -> Option<Vec<u8>> {
     with_state(|st| {
         st.panes.with_any(wp, |p| {
-            p.options.as_ref().map(|o| o.get().string(name).to_vec())
+            p.options.as_deref().map(|o| o.string(name).to_vec())
         })
     })
     .flatten()
@@ -1876,7 +1875,7 @@ pub fn window_pane_set_string_option_id(wp: PaneId, name: &str, value: &[u8]) ->
         st.panes.with_mut_any(wp, |p| {
             p.options
                 .as_mut()
-                .is_some_and(|o| o.get_mut().set_string(name, false, value).is_some())
+                .is_some_and(|o| o.set_string(name, false, value).is_some())
         })
     }) == Some(true)
 }
@@ -1885,8 +1884,8 @@ pub fn window_pane_set_string_option_id(wp: PaneId, name: &str, value: &[u8]) ->
 pub fn window_pane_set_number_option_id(wp: PaneId, name: &str, value: i64) {
     with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
-            if let Some(o) = p.options.as_mut() {
-                o.get_mut().set_number(name, value);
+            if let Some(o) = p.options.as_deref_mut() {
+                o.set_number(name, value);
             }
         })
     });
@@ -2336,8 +2335,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         tv_sec: 0,
         tv_usec: 0,
     };
-    // SAFETY: `options_create` gives a new set, which the pane only owns.
-    let options = unsafe { OwnedOptions::from_raw(options_create(Some(OptionsOwner::Window(w)))) };
+    let options = Some(options::new(Some(OptionsOwner::Window(w))));
     // The list heads and `screen` point into the pane itself, so they are set after the pane has
     // its place.
     let mut wpn = Box::new(window_pane {
@@ -3441,7 +3439,7 @@ pub unsafe fn window_pane_prompt_key(
 fn pane_synchronizes(p: &window_pane) -> bool {
     p.options
         .as_ref()
-        .is_some_and(|o| options_get_number___::<i64>(o.get(), "synchronize-panes") != 0)
+        .is_some_and(|o| options_get_number___::<i64>(o, "synchronize-panes") != 0)
 }
 
 /// Is a pane seen? Always when its window is not zoomed, else only if it has a cell. False if the
@@ -3763,7 +3761,7 @@ struct WindowFacts {
 fn window_facts(w: WindowId) -> Option<WindowFacts> {
     with_state(|st| {
         st.windows.with_any(w, |win| {
-            let oo = win.options.as_ref()?.get();
+            let oo = win.options.as_deref()?;
             let status = options_get_number___::<i32>(oo, "pane-border-status");
             let status = if status == pane_status::PANE_STATUS_TOP_FLOATING as i32
                 || status == pane_status::PANE_STATUS_BOTTOM_FLOATING as i32
@@ -3866,7 +3864,7 @@ fn pane_geometry_in(id: PaneId, win: &WindowFacts) -> Option<PaneGeometry> {
         with_state(|st| {
             st.panes.with_any(id, |p| {
                 pane_lines::try_from(options_get_number___::<i32>(
-                    p.options.as_ref()?.get(),
+                    p.options.as_deref()?,
                     "pane-border-lines",
                 ))
                 .ok()
@@ -5042,7 +5040,7 @@ pub fn window_pane_scrollbar_start_timer_id(id: PaneId) {
         let delay = st.windows.with_any(w, |win| {
             win.options
                 .as_ref()
-                .map(|o| options_get_number___::<u32>(o.get(), "pane-scrollbars-timeout"))
+                .map(|o| options_get_number___::<u32>(o, "pane-scrollbars-timeout"))
         });
         let Some(Some(delay)) = delay else {
             return;
@@ -5597,9 +5595,8 @@ fn pane_lines_of(oo: &options) -> pane_lines {
 /// destroyed) has the default.
 pub fn window_get_pane_lines_id(w: WindowId) -> pane_lines {
     with_state(|st| {
-        st.windows.with_any(w, |win| {
-            win.options.as_ref().map(|o| pane_lines_of(o.get()))
-        })
+        st.windows
+            .with_any(w, |win| win.options.as_deref().map(pane_lines_of))
     })
     .flatten()
     .unwrap_or_default()
@@ -5610,7 +5607,7 @@ pub fn window_pane_get_pane_lines_id(id: PaneId) -> pane_lines {
     if pane_is_floating_id(id) {
         with_state(|st| {
             st.panes
-                .with_any(id, |p| p.options.as_ref().map(|o| pane_lines_of(o.get())))
+                .with_any(id, |p| p.options.as_deref().map(pane_lines_of))
         })
         .flatten()
         .unwrap_or_default()
@@ -5635,8 +5632,8 @@ pub fn window_get_pane_status_id(w: WindowId) -> i32 {
     let status = with_state(|st| {
         st.windows.with_any(w, |win| {
             win.options
-                .as_ref()
-                .map(|o| options_get_number___::<i32>(o.get(), "pane-border-status"))
+                .as_deref()
+                .map(|o| options_get_number___::<i32>(o, "pane-border-status"))
         })
     })
     .flatten();
@@ -5685,8 +5682,8 @@ pub fn window_pane_get_pane_status_id(id: PaneId) -> i32 {
     let status = with_state(|st| {
         st.panes.with_any(id, |p| {
             p.options
-                .as_ref()
-                .map(|o| options_get_number___::<i32>(o.get(), "pane-border-status"))
+                .as_deref()
+                .map(|o| options_get_number___::<i32>(o, "pane-border-status"))
         })
     })
     .flatten()
@@ -5761,8 +5758,7 @@ mod tests {
             std::ptr::write(&raw mut b.name, CString::default());
         }
         b.id = id;
-        // SAFETY: `options_create` gives a new set (with no parent), which the window only owns.
-        b.options = unsafe { OwnedOptions::from_raw(options_create(None)) };
+        b.options = Some(options::new_root());
         with_state(|s| s.windows.insert(WindowId(id), b, refs));
     }
 

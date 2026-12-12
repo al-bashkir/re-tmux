@@ -43,9 +43,7 @@ fn status_timer_fire(c: ClientId) {
             let Some(interval) = st
                 .sessions
                 .with_any(s, |s| {
-                    s.options
-                        .as_ref()
-                        .map(|oo| oo.get().number("status-interval"))
+                    s.options.as_deref().map(|oo| oo.number("status-interval"))
                 })
                 .flatten()
             else {
@@ -76,9 +74,7 @@ pub fn status_timer_start(c: ClientId) {
 
             client_session_id(cl).and_then(|s| {
                 st.sessions
-                    .with_any(s, |s| {
-                        s.options.as_ref().map(|oo| oo.get().number("status"))
-                    })
+                    .with_any(s, |s| s.options.as_deref().map(|oo| oo.number("status")))
                     .flatten()
             })
         })
@@ -100,7 +96,7 @@ pub fn status_timer_start_all() {
 /// Update the status cache of a session from its options. A session that has no options (after
 /// `session_free` took them) is not changed.
 pub fn status_update_cache_of(s: &mut session) {
-    let Some(oo) = s.options.as_ref().map(OwnedOptions::get) else {
+    let Some(oo) = s.options.as_deref() else {
         return;
     };
     let statuslines = oo.number("status") as u32;
@@ -185,7 +181,7 @@ fn status_prompt_line_at_in(st: &ServerState, c: &client) -> u32 {
     let line = client_session_id(c)
         .and_then(|s| {
             st.sessions.with_any(s, |s| {
-                s.options.as_ref().map(|oo| oo.get().number("message-line"))
+                s.options.as_deref().map(|oo| oo.number("message-line"))
             })
         })
         .flatten()
@@ -469,8 +465,11 @@ pub fn status_redraw(c: ClientId) -> i32 {
     let Some(oo) = session
         .and_then(|s| {
             with_state(|st| {
-                st.sessions
-                    .with_any(s, |s| s.options.as_ref().map(OwnedOptions::as_ptr))
+                st.sessions.with_any(s, |s| {
+                    s.options
+                        .as_deref()
+                        .map(|oo| std::ptr::from_ref(oo).cast_mut())
+                })
             })
         })
         .flatten()
@@ -590,7 +589,7 @@ fn status_session_number(st: &ServerState, cl: &client, name: &str) -> i64 {
     client_session_id(cl)
         .and_then(|s| {
             st.sessions
-                .with_any(s, |s| s.options.as_ref().map(|oo| oo.get().number(name)))
+                .with_any(s, |s| s.options.as_deref().map(|oo| oo.number(name)))
         })
         .flatten()
         .unwrap_or_else(|| options_global_s_number(name))
@@ -688,7 +687,11 @@ fn status_session_options(c: ClientId) -> Option<*mut options> {
         st.clients.with_any(c, |cl| {
             client_session_id(cl).and_then(|s| {
                 st.sessions
-                    .with_any(s, |s| s.options.as_ref().map(OwnedOptions::as_ptr))
+                    .with_any(s, |s| {
+                        s.options
+                            .as_deref()
+                            .map(|oo| std::ptr::from_ref(oo).cast_mut())
+                    })
                     .flatten()
             })
         })

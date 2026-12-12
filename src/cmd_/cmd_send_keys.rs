@@ -112,7 +112,7 @@ fn item_id_of(item: *mut cmdq_item) -> Option<CmdqItemId> {
 fn session_number(s: Option<SessionId>, name: &str) -> Option<i64> {
     with_state(|st| {
         st.sessions
-            .with_any(s?, |s| s.options.as_ref().map(|oo| oo.get().number(name)))
+            .with_any(s?, |s| s.options.as_deref().map(|oo| oo.number(name)))
     })
     .flatten()
 }

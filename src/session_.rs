@@ -121,7 +121,7 @@ pub fn session_create_id(
     name: Option<&str>,
     cwd: &CStr,
     env: *mut Environ,
-    options: Option<OwnedOptions>,
+    options: Option<Box<options>>,
     tio: Option<termios>,
 ) -> SessionId {
     let (id, name): (u32, Cow<'static, str>) = if let Some(name) = name {
@@ -363,7 +363,7 @@ pub fn session_update_activity_id(s: SessionId, from: Option<timeval>) {
                     tv_sec: s
                         .options
                         .as_ref()
-                        .map_or(0, |o| o.get().number("lock-after-time")),
+                        .map_or(0, |o| o.number("lock-after-time")),
                     tv_usec: 0,
                 };
 
@@ -893,9 +893,8 @@ pub fn session_renumber_windows(s: SessionId) {
 
     // Start renumbering from the base-index if it's set.
     let Some(base_index) = with_state(|st| {
-        st.sessions.with_any(s, |s| {
-            s.options.as_ref().map(|o| o.get().number("base-index"))
-        })
+        st.sessions
+            .with_any(s, |s| s.options.as_deref().map(|o| o.number("base-index")))
     })
     .flatten() else {
         return;
@@ -998,8 +997,8 @@ pub fn session_update_history(s: SessionId) {
     let Some(limit) = with_state(|st| {
         st.sessions.with_any(s, |s| {
             s.options
-                .as_ref()
-                .map(|o| o.get().number("history-limit") as u32)
+                .as_deref()
+                .map(|o| o.number("history-limit") as u32)
         })
     })
     .flatten() else {
