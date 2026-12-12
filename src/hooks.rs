@@ -203,12 +203,12 @@ fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
     // The text is copied out, so the options are not held while the commands are made.
     let Some(text) = options_read(&[searched], |sets| {
         if is_user_option_name(hd.name) {
-            HookText::User(sets[0].string(hd.name).to_vec())
+            HookText::User(sets[0].string(hd.name))
         } else {
             HookText::Lists(
                 sets[0]
-                    .find(hd.name)
-                    .map_or_else(Vec::new, options_entry::array_commands),
+                    .find_with(hd.name, options_entry::array_commands)
+                    .unwrap_or_default(),
             )
         }
     }) else {

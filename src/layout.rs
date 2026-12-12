@@ -256,9 +256,7 @@ pub fn layout_window_panes(w: WindowId) -> Vec<(PaneId, Option<LayoutCellId>)> {
 /// The value of a window option that is a size or a percentage of `total` (`main-pane-height`
 /// and the like), from 0 to `total`. Return none if the value is not valid.
 pub fn layout_option_percentage(w: WindowId, name: &str, total: u32) -> Option<u32> {
-    let value = options_read(&[OptionsOwner::Window(w)], |sets| {
-        sets[0].string(name).to_vec()
-    })?;
+    let value = options_read(&[OptionsOwner::Window(w)], |sets| sets[0].string(name))?;
     let value = CString::new(value).unwrap_or_default();
     // SAFETY: `value` is a C string that lives through the call, and `cause` is a pointer that
     // the call sets to null or to a new C string.

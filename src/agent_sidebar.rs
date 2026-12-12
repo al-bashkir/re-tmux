@@ -53,7 +53,7 @@ impl SidebarMode {
     fn of(c: &client) -> Self {
         // SAFETY: the options are those of the session of the client.
         let option = options_get_user(unsafe { client_options(c) }, "@agents-sidebar");
-        Self::parse(option)
+        Self::parse(option.as_deref())
     }
 
     /// True if the sidebar must be open, when the user wants it open (`opened`) or not, and when an
@@ -125,7 +125,7 @@ pub fn sidebar_width(c: &client) -> u32 {
     }
     // SAFETY: the options are those of the session of the client.
     let option = options_get_user(unsafe { client_options(c) }, "@agents-width");
-    width(c.tty.sx, max_width(option))
+    width(c.tty.sx, max_width(option.as_deref()))
 }
 
 /// One agent in the list.
@@ -743,7 +743,7 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         let sidebar = (*c).agent_sidebar;
         let selected = min(sidebar.selected as usize, entries.len().saturating_sub(1));
         let oo = client_options(&*c);
-        let per_entry = rows_per_entry(options_get_user(oo, "@agents-rows"));
+        let per_entry = rows_per_entry(options_get_user(oo, "@agents-rows").as_deref());
         let page = per_page(rows, per_entry);
         let first = first_visible(selected, page);
 
@@ -763,8 +763,8 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
                 per_entry,
                 cells,
                 sidebar.focused && i == selected,
-                &state_icon(entry.state, preset, own),
-                state_colour(entry.state, colour),
+                &state_icon(entry.state, preset.as_deref(), own.as_deref()),
+                state_colour(entry.state, colour.as_deref()),
                 mark.filter(|_| Some(entry.pane) == current),
                 &styles,
             ));
@@ -1101,8 +1101,9 @@ pub unsafe fn agent_sidebar_mouse(c: *mut client, type_: key_code_type, b: u32, 
                 let entries = agent_entries();
                 let rows = (*c).tty.sy.saturating_sub(status_line_size(c));
                 let selected = (*c).agent_sidebar.selected as usize;
-                let per_entry =
-                    rows_per_entry(options_get_user(client_options(&*c), "@agents-rows"));
+                let per_entry = rows_per_entry(
+                    options_get_user(client_options(&*c), "@agents-rows").as_deref(),
+                );
                 if let Some(index) = entry_at_row(row, rows, per_entry, selected, entries.len()) {
                     (*c).agent_sidebar.selected = index as u32;
                     switch_to(c, &entries[index]);

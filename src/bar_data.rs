@@ -1394,7 +1394,7 @@ fn resurrect_last_save(oo: &options) -> Option<i64> {
     let home_dir = Path::new(OsStr::from_bytes(home()));
     let dir = match options_get_user(oo, "@resurrect-dir").filter(|dir| !dir.is_empty()) {
         Some(dir) => {
-            let dir = expand_resurrect_dir(dir, home(), &hostname());
+            let dir = expand_resurrect_dir(&dir, home(), &hostname());
             PathBuf::from(OsStr::from_bytes(&dir))
         }
         None if home_dir.join(".tmux/resurrect").is_dir() => home_dir.join(".tmux/resurrect"),
@@ -1415,16 +1415,16 @@ fn is_true(value: &[u8]) -> bool {
 }
 
 pub(crate) fn text_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
-    options_get_user(oo, name).map_or_else(|| default.as_bytes().to_vec(), <[u8]>::to_vec)
+    options_get_user(oo, name).unwrap_or_else(|| default.as_bytes().to_vec())
 }
 
 pub(crate) fn flag_option(oo: &options, name: &str, default: bool) -> bool {
-    options_get_user(oo, name).map_or(default, is_true)
+    options_get_user(oo, name).map_or(default, |value| is_true(&value))
 }
 
 /// A number option; a value that is not a number (or is below 0) is 0, and no value is `default`.
 pub(crate) fn number_option<T: FromStr + Default>(oo: &options, name: &str, default: T) -> T {
-    options_get_user(oo, name).map_or(default, |value| parse_number(value).unwrap_or_default())
+    options_get_user(oo, name).map_or(default, |value| parse_number(&value).unwrap_or_default())
 }
 
 /// A label that is the word `false` is no label.
@@ -1549,7 +1549,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
                 // SAFETY: the caller gives a valid client.
                 unsafe { tool_result(b"network-vpn", TAILSCALE_COMMAND, interval, c) }
                     .map_or_else(Vec::new, |r| {
-                        tailscale_text(&r, options_get_user(oo, &opt("label")), verbose)
+                        tailscale_text(&r, options_get_user(oo, &opt("label")).as_deref(), verbose)
                     })
             } else {
                 text
@@ -1622,7 +1622,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             let interval: i64 = number_option(oo, "@continuum-save-interval", 15);
             let last: Option<i64> = if interval > 0 {
                 options_get_user(oo, "@continuum-save-last-timestamp")
-                    .and_then(parse_number)
+                    .and_then(|text| parse_number(&text))
                     .or_else(|| resurrect_last_save(oo))
             } else {
                 None

@@ -1107,9 +1107,7 @@ impl Restore<'_> {
     /// The value of `@persist-NAME-command` (None if it is not set or empty).
     fn command_option(&self, name: &[u8]) -> Option<Vec<u8>> {
         let name = std::str::from_utf8(name).ok()?;
-        options_get_user(self.oo, &format!("@persist-{name}-command"))
-            .filter(|v| !v.is_empty())
-            .map(<[u8]>::to_vec)
+        options_get_user(self.oo, &format!("@persist-{name}-command")).filter(|v| !v.is_empty())
     }
 
     /// The line that starts the program or the agent of a pane again.

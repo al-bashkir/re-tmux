@@ -1213,25 +1213,26 @@ pub fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: &options) 
         return;
     };
 
-    let o = oo
-        .find("pane-colours")
-        .filter(|o| !o.array_keys().is_empty());
-    let Some(o) = o else {
+    let has_items = oo.find_with("pane-colours", |o| {
+        if o.array_keys().is_empty() {
+            return false;
+        }
+        let palette = match &mut p.default_palette {
+            Some(palette) => {
+                palette.fill(-1);
+                palette
+            }
+            None => p.default_palette.insert(vec![-1; 256].into_boxed_slice()),
+        };
+        for (n, colour) in palette.iter_mut().enumerate() {
+            if let Some(ov) = o.array_item(n as u32) {
+                *colour = ov.number() as i32;
+            }
+        }
+        true
+    });
+    if has_items != Some(true) {
         p.default_palette.take();
-        return;
-    };
-
-    let palette = match &mut p.default_palette {
-        Some(palette) => {
-            palette.fill(-1);
-            palette
-        }
-        None => p.default_palette.insert(vec![-1; 256].into_boxed_slice()),
-    };
-    for (n, colour) in palette.iter_mut().enumerate() {
-        if let Some(ov) = o.array_item(n as u32) {
-            *colour = ov.number() as i32;
-        }
     }
 }
 

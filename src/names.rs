@@ -169,7 +169,7 @@ fn window_name_of_command(cmd: &[u8], shell: &[u8]) -> String {
 fn format_window_name(w: WindowId, active: PaneId) -> Option<Vec<u8>> {
     let (window, pane) = (window_ptr(w), pane_ptr(active));
     let fmt = options_read(&[OptionsOwner::Window(w)], |sets| {
-        sets[0].string("automatic-rename-format").to_vec()
+        sets[0].string("automatic-rename-format")
     })?;
     if window.is_null() || pane.is_null() {
         return None;

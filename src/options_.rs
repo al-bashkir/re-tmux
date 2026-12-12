@@ -454,20 +454,15 @@ fn options_map_name(name: &[u8]) -> Option<&'static str> {
 
 #[expect(unsafe_code)]
 unsafe fn options_parent_table_entry(oo: *mut options, s: &[u8]) -> *const options_table_entry {
-    // SAFETY: the caller gives a valid set. Its parent is looked up now, so it is valid. The
-    // entry that `options_get` finds in the parent is valid.
-    unsafe {
-        let parent = (*oo).parent_ptr();
-        if parent.is_null() {
-            fatalx_!("no parent options for {}", _b(s));
-        }
-
-        let o = options_get(&mut *parent, s);
-        if o.is_null() {
-            fatalx_!("{} not in parent options", _b(s));
-        }
-
-        (*o).tableentry
+    // SAFETY: the caller gives a valid set.
+    let parent = unsafe { (*oo).parent };
+    // The table entry is read inside the walk of the parent; it lives as long as the process.
+    let found = parent
+        .and_then(|parent| options_with_set(parent, |set| set.find_with(s, |o| o.tableentry)));
+    match found {
+        None => fatalx_!("no parent options for {}", _b(s)),
+        Some(None) => fatalx_!("{} not in parent options", _b(s)),
+        Some(Some(tableentry)) => tableentry,
     }
 }
 
@@ -493,12 +488,11 @@ impl options {
         Self::new(None)
     }
 
-    /// The set of the parent, or null if there is none or its object is gone. It is looked up
-    /// each time, so it is never stale.
-    fn parent_ptr(&self) -> *mut options {
+    /// The owner of the options that have the entries that this set has not, or none for a global
+    /// set. The set of the owner is not looked up: it is read in a scope of its table (see
+    /// `find_with`).
+    pub fn parent_owner(&self) -> Option<OptionsOwner> {
         self.parent
-            .and_then(options_owner_ptr)
-            .unwrap_or(null_mut())
     }
 }
 
@@ -596,90 +590,83 @@ impl options {
         self.tree.get_mut(key).map(|o| &mut **o)
     }
 
-    /// The entry of this name in these options or in the options of their parents.
-    pub fn find(&self, name: impl ByteName) -> Option<&options_entry> {
-        let name = name.byte_name();
-        let mut oo = self;
-        loop {
-            if let Some(o) = oo.find_only(name) {
-                return Some(o);
-            }
-            oo = oo.parent()?;
-        }
-    }
-
-    /// The option of a name with a key (`name[key]`), in these options only if `only` is set, else
-    /// also in the parents. It gives the entry and the key, which is None if the name has none.
-    /// None if the name is not valid or there is no option.
-    pub fn find_with_key(
+    /// Run a function on the entry of this name in these options or in the options of their
+    /// parents. A parent is read in a scope of its table, so no reference to it leaves the walk:
+    /// the function gets the entry and gives back what the caller keeps. It gets no call if no
+    /// set has the name. Inside the function, call no code that changes a set or ends an object.
+    pub fn find_with<R>(
         &self,
-        s: impl ByteName,
-        only: bool,
-    ) -> Option<(&options_entry, Option<Vec<u8>>)> {
-        let (name, key) = options_parse(s)?;
-        let o = if only {
-            self.find_only(&name)
-        } else {
-            self.find(&name)
-        }?;
-        Some((o, key))
+        name: impl ByteName,
+        f: impl FnOnce(&options_entry) -> R,
+    ) -> Option<R> {
+        match self.find_only(name.byte_name()) {
+            Some(o) => Some(f(o)),
+            None => options_with_set(self.parent?, |parent| parent.find_with(name, f)).flatten(),
+        }
     }
 
     /// The texts of the items of the string array option of this name, here or in a parent, in
     /// the order of the keys. None if there is no option of this name.
-    pub fn array_strings(&self, name: impl ByteName) -> Option<Vec<&[u8]>> {
-        self.find(name).map(options_entry::array_strings)
+    pub fn array_strings(&self, name: impl ByteName) -> Option<Vec<Vec<u8>>> {
+        self.find_with(name, |o| {
+            o.array_strings().into_iter().map(<[u8]>::to_vec).collect()
+        })
     }
 
-    /// The entry of this name, which has to be there and to be of the kind that `is` tests. It
-    /// stops the process if it is not, as C does.
-    fn expect(
+    /// Run a function on the entry of this name (see `find_with`), which has to be there and to be
+    /// of the kind that `is` tests. It stops the process if it is not, as C does.
+    fn expect_with<R>(
         &self,
         name: impl ByteName,
         is: fn(&options_entry) -> bool,
         kind: &str,
-    ) -> &options_entry {
+        f: impl FnOnce(&options_entry) -> R,
+    ) -> R {
         let name = name.byte_name();
-        let Some(o) = self.find(name) else {
-            fatalx_!("missing option {}", _b(name));
-        };
-        if !is(o) {
-            fatalx_!("option {} is not a {kind}", _b(name));
+        match self.find_with(name, |o| is(o).then(|| f(o))) {
+            None => fatalx_!("missing option {}", _b(name)),
+            Some(None) => fatalx_!("option {} is not a {kind}", _b(name)),
+            Some(Some(result)) => result,
         }
-        o
     }
 
     /// The value of a number option here or in a parent. It stops the process for a name that is
     /// not an option or not a number.
     pub fn number(&self, name: impl ByteName) -> i64 {
-        self.expect(name, options_entry::is_number, "number")
-            .value
-            .number()
+        self.expect_with(name, options_entry::is_number, "number", |o| {
+            o.value.number()
+        })
+    }
+
+    /// Run a function on the bytes of a string option here or in a parent, up to the first NUL. It
+    /// stops the process for a name that is not an option or not a string.
+    pub fn with_string<R>(&self, name: impl ByteName, f: impl FnOnce(&[u8]) -> R) -> R {
+        self.expect_with(name, options_entry::is_string, "string", |o| {
+            f(o.value.bytes().unwrap_or_default())
+        })
     }
 
     /// The bytes of a string option here or in a parent, up to the first NUL. It stops the
     /// process for a name that is not an option or not a string.
-    pub fn string(&self, name: impl ByteName) -> &[u8] {
-        match &self.expect(name, options_entry::is_string, "string").value {
-            OptionsValue::String(string) => string.to_bytes(),
-            _ => b"",
-        }
+    pub fn string(&self, name: impl ByteName) -> Vec<u8> {
+        self.with_string(name, <[u8]>::to_vec)
     }
 
     /// The C string of a string option, or null (adapter for readers that use the pointer). It
     /// stays valid until the option is set. It stops the process, as `string`.
     fn string_ptr(&self, name: &str) -> *const u8 {
-        self.expect(name, options_entry::is_string, "string")
-            .value
-            .string_ptr()
+        self.expect_with(name, options_entry::is_string, "string", |o| {
+            o.value.string_ptr()
+        })
     }
 
-    /// The command list of a command option here or in a parent, or None. The option keeps its
-    /// reference. It stops the process for a name that is not an option or not a command.
-    pub fn command(&self, name: impl ByteName) -> Option<&Rc<cmd_list>> {
-        self.expect(name, options_entry::is_command, "command")
-            .value
-            .cmdlist()
+    /// The command list of a command option here or in a parent, or None. The caller gets its own
+    /// reference of the list. It stops the process for a name that is not an option or not a
+    /// command.
+    pub fn command(&self, name: impl ByteName) -> Option<Rc<cmd_list>> {
+        self.expect_with(name, options_entry::is_command, "command", |o| {
+            o.value.cmdlist().cloned()
+        })
     }
 
     /// If an option of this name is set here, not in a parent.
@@ -689,46 +676,24 @@ impl options {
 
     /// If the option of this name, here or in a parent, is an array option.
     pub fn is_array(&self, name: impl ByteName) -> bool {
-        self.find(name).is_some_and(options_entry::is_array)
+        self.find_with(name, options_entry::is_array)
+            .unwrap_or(false)
     }
 
     /// The table entry of the option of this name, here or in a parent. None for a user option
     /// and for a name that is not an option.
     pub fn table_entry(&self, name: impl ByteName) -> Option<&'static options_table_entry> {
-        self.find(name).and_then(options_entry::table)
+        self.find_with(name, options_entry::table).flatten()
     }
 
     /// If the array option of this name, set here, has an item with this key (a key may be a
     /// number with leading zeros).
     pub fn has_array_key(&self, name: impl ByteName, key: impl AsRef<[u8]>) -> bool {
-        let found = self.find_only(name).filter(|o| o.is_array());
-        found.is_some_and(|o| {
-            options_array_correct_key(key)
-                .and_then(|key| ArrayKey::parse(&key))
-                .is_some_and(|key| o.array.contains_key(&key))
-        })
+        self.find_only(name)
+            .is_some_and(|o| o.has_array_key(key.as_ref()))
     }
 }
 
-#[expect(unsafe_code)]
-pub fn options_get(oo: &mut options, name: impl ByteName) -> *mut options_entry {
-    #[expect(clippy::shadow_same)]
-    let mut oo: *mut options = oo;
-    let name = name.byte_name();
-
-    // SAFETY: `oo` is a reference, and a parent is looked up when it is needed, so it is valid.
-    unsafe {
-        let mut o = options_get_only(oo, name);
-        while o.is_null() {
-            oo = (*oo).parent_ptr();
-            if oo.is_null() {
-                break;
-            }
-            o = options_get_only(oo, name);
-        }
-        o
-    }
-}
 #[expect(unsafe_code)]
 pub unsafe fn options_empty(
     oo: *mut options,
@@ -1216,11 +1181,9 @@ pub fn options_get_string_(oo: &options, name: &str) -> *const u8 {
 
 /// The value of the user option `name` (it starts with @) in `oo` or a parent, None if it is not
 /// set.
-pub fn options_get_user<'a>(oo: &'a options, name: &str) -> Option<&'a [u8]> {
-    match &oo.find(name)?.value {
-        OptionsValue::String(string) => Some(string.to_bytes()),
-        _ => None,
-    }
+pub fn options_get_user(oo: &options, name: &str) -> Option<Vec<u8>> {
+    oo.find_with(name, |o| o.value.bytes().map(<[u8]>::to_vec))
+        .flatten()
 }
 
 /// Read the global options of an owner (the server, session or window ones), or stop the process
@@ -1251,13 +1214,13 @@ pub fn options_global_w_number(name: &str) -> i64 {
 /// The bytes of a string option of the global options (up to the first NUL). It stops the process
 /// for a name that is not an option or not a string.
 pub fn options_global_string(name: &str) -> Vec<u8> {
-    options_read_global(OptionsOwner::Server, |oo| oo.string(name).to_vec())
+    options_read_global(OptionsOwner::Server, |oo| oo.string(name))
 }
 
 /// The bytes of a string option of the global session options (up to the first NUL). It stops the
 /// process, as `options_global_string`.
 pub fn options_global_s_string(name: &str) -> Vec<u8> {
-    options_read_global(OptionsOwner::GlobalSession, |oo| oo.string(name).to_vec())
+    options_read_global(OptionsOwner::GlobalSession, |oo| oo.string(name))
 }
 
 /// A new set of options for a session: its parent is the global session options (adapter for the
@@ -1269,27 +1232,30 @@ pub fn options_create_session() -> Box<options> {
 /// The values of an array option of the global options, in order, each up to its first NUL. It
 /// stops the process, as `options_global_string`, for a name that is not an option.
 pub fn options_global_array(name: &str) -> Vec<Vec<u8>> {
-    options_read_global(OptionsOwner::Server, |oo| {
-        let Some(o) = oo.find(name) else {
-            fatalx_!("no option {name}");
-        };
-        o.array_values()
-            .map(|value| value.bytes().unwrap_or_default().to_vec())
-            .collect()
-    })
+    let found = options_read_global(OptionsOwner::Server, |oo| {
+        oo.find_with(name, |o| {
+            o.array_values()
+                .map(|value| value.bytes().unwrap_or_default().to_vec())
+                .collect()
+        })
+    });
+    let Some(values) = found else {
+        fatalx_!("no option {name}");
+    };
+    values
 }
 
 /// panics if internally stored value is out of range of returned type
 #[track_caller]
 pub fn options_get_number___<T: TryFrom<i64>>(oo: &options, name: &str) -> T {
-    let Some(o) = oo.find(name) else {
+    let Some(found) = oo.find_with(name, |o| o.is_number().then(|| o.value.number())) else {
         panic!("missing option {name}");
     };
-    if !o.is_number() {
+    let Some(number) = found else {
         panic!("option {name} is not a number");
-    }
+    };
 
-    match T::try_from(o.value.number()) {
+    match T::try_from(number) {
         Ok(value) => value,
         Err(_) => panic!("options_get_number out of range"),
     }
@@ -1509,12 +1475,41 @@ pub fn options_owner_ptr(owner: OptionsOwner) -> Option<*mut options> {
     (!oo.is_null()).then_some(oo)
 }
 
+/// Run a function on the set of options of an owner, in a scope of the table that holds the set
+/// (the global sets have one). The function gets no call if the object of the owner is gone or has
+/// no set. It reads the set and calls no code that changes a set or ends an object.
+fn options_with_set<R>(owner: OptionsOwner, f: impl FnOnce(&options) -> R) -> Option<R> {
+    with_state(|st| match owner {
+        OptionsOwner::Server => st.global_sets.with(GlobalSet::Server, f),
+        OptionsOwner::GlobalSession => st.global_sets.with(GlobalSet::Session, f),
+        OptionsOwner::GlobalWindow => st.global_sets.with(GlobalSet::Window, f),
+        OptionsOwner::Session(s) => st
+            .sessions
+            .with_any(s, |s| s.options.as_deref().map(f))
+            .flatten(),
+        OptionsOwner::Window(w) => st
+            .windows
+            .with_any(w, |w| w.options.as_deref().map(f))
+            .flatten(),
+        OptionsOwner::Pane(wp) => st
+            .panes
+            .with_any(wp, |wp| wp.options.as_deref().map(f))
+            .flatten(),
+    })
+}
+
 /// Run a function on the sets of options of some owners, in the order of the list. The function
 /// gets no call if one of the owners is gone. No scope of the table is open while it runs, and the
 /// function changes no object of the table: it reads the sets, and calls no code that sets an
 /// option or ends an object.
 #[expect(unsafe_code)]
 pub fn options_read<R>(owners: &[OptionsOwner], f: impl FnOnce(&[&options]) -> R) -> Option<R> {
+    // One owner is the usual case: no list is made for it.
+    if let &[owner] = owners {
+        let oo = options_owner_ptr(owner)?;
+        // SAFETY: as below.
+        return Some(f(&[unsafe { &*oo }]));
+    }
     let mut sets: Vec<&options> = Vec::with_capacity(owners.len());
     for &owner in owners {
         let oo = options_owner_ptr(owner)?;
@@ -1526,22 +1521,7 @@ pub fn options_read<R>(owners: &[OptionsOwner], f: impl FnOnce(&[&options]) -> R
     Some(f(&sets))
 }
 
-impl options {
-    /// The set that has the entry which `options_get` finds for a name: this set, or the first of its
-    /// parents that has the name.
-    pub fn holder(&self, name: impl ByteName) -> Option<&options> {
-        let name = name.byte_name();
-        let mut oo = self;
-        loop {
-            if oo.find_only(name).is_some() {
-                return Some(oo);
-            }
-            oo = oo.parent()?;
-        }
-    }
-}
-
-/// The owner of the set that has the entry which `options_get` finds for a name: this owner, or
+/// The owner of the set that has the entry which `find_with` finds for a name: this owner, or
 /// the first of its parents that has it. None if no set has it, or the owner is gone. The set can
 /// then be changed with `options_write`.
 pub fn options_holder(mut owner: OptionsOwner, name: impl ByteName) -> Option<OptionsOwner> {
@@ -1581,17 +1561,6 @@ pub fn options_changed(name: impl ByteName) {
     unsafe { options_push_changes(name) }
 }
 
-impl options {
-    /// The options that this set uses for the entries that it has not (see `options_create`).
-    #[expect(unsafe_code)]
-    pub fn parent(&self) -> Option<&options> {
-        // SAFETY: the parent is looked up now, so it is the set of an object that is in its table
-        // (or a global set), which is valid as long as the code that holds this set (it ends no
-        // object, see `options_read`).
-        unsafe { self.parent_ptr().as_ref() }
-    }
-}
-
 impl options_entry {
     /// How often a hook has fired and when it fired last: the numbers of its subscription if it
     /// has one, else those of the option.
@@ -1610,6 +1579,12 @@ impl options_entry {
     /// option.
     pub fn monitor_text(&self) -> Option<Vec<u8>> {
         hooks_monitor_to_bytes(self)
+    }
+
+    /// If this is an array option that has an item with this key (a key may be a number with
+    /// leading zeros).
+    pub fn has_array_key(&self, key: &[u8]) -> bool {
+        self.is_array() && self.has_array_item(key)
     }
 
     /// If the item of an array option has this key.
@@ -1814,34 +1789,66 @@ pub fn options_string_to_style(
     name: &str,
     ft: Option<&format_tree>,
 ) -> Option<style> {
-    let o = oo.find(name).filter(|o| o.is_string())?;
-    if o.cached.get() {
-        return Some(o.style.get());
+    /// What the walk of the options finds for a style option.
+    enum Found {
+        /// The style, which is kept by the entry (or none if the text is no style).
+        Style(Option<style>),
+        /// The text of a value with a format, which is expanded and parsed after the walk.
+        Format { text: Vec<u8>, is_colour: bool },
     }
-    let s = until_nul(o.value.bytes().unwrap_or_default());
-    let is_colour = o
-        .table()
-        .is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_COLOUR != 0);
-    log_debug!("{}: {} is '{}'", "options_string_to_style", name, _b(s));
 
-    let mut sy = style::ZERO;
-    style_set(&mut sy, &GRID_DEFAULT_CELL);
-    let has_format = s.windows(2).any(|pair| pair == b"#{");
-    o.cached.set(!has_format);
-
-    let parse = |sy: &mut style, text: &[u8]| {
+    let parse = |sy: &mut style, text: &[u8], is_colour: bool| {
         if is_colour {
             style_parse_colour(sy, &GRID_DEFAULT_CELL, text)
         } else {
             style_parse(sy, &GRID_DEFAULT_CELL, text)
         }
     };
-    let parsed = match ft {
-        Some(ft) if has_format => parse(&mut sy, until_nul(&format_expand_tree(ft, s, false))),
-        _ => parse(&mut sy, s),
-    };
-    o.style.set(sy);
-    parsed.ok().map(|()| sy)
+    let found = oo
+        .find_with(name, |o| {
+            if !o.is_string() {
+                return None;
+            }
+            if o.cached.get() {
+                return Some(Found::Style(Some(o.style.get())));
+            }
+            let s = until_nul(o.value.bytes().unwrap_or_default());
+            let is_colour = o
+                .table()
+                .is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_COLOUR != 0);
+            log_debug!("{}: {} is '{}'", "options_string_to_style", name, _b(s));
+
+            if s.windows(2).any(|pair| pair == b"#{") {
+                return Some(Found::Format {
+                    text: s.to_vec(),
+                    is_colour,
+                });
+            }
+            let mut sy = style::ZERO;
+            style_set(&mut sy, &GRID_DEFAULT_CELL);
+            o.cached.set(true);
+            let parsed = parse(&mut sy, s, is_colour);
+            o.style.set(sy);
+            Some(Found::Style(parsed.ok().map(|()| sy)))
+        })
+        .flatten()?;
+
+    // A value with a format is parsed on each call, and the entry does not keep it.
+    match found {
+        Found::Style(sy) => sy,
+        Found::Format { text, is_colour } => {
+            let mut sy = style::ZERO;
+            style_set(&mut sy, &GRID_DEFAULT_CELL);
+            let parsed = match ft {
+                Some(ft) => {
+                    let expanded = format_expand_tree(ft, &text, false);
+                    parse(&mut sy, until_nul(&expanded), is_colour)
+                }
+                None => parse(&mut sy, &text, is_colour),
+            };
+            parsed.ok().map(|()| sy)
+        }
+    }
 }
 
 /// An error text of `prefix` and `value`, with the bytes of the value as they are (`value` has
@@ -2002,10 +2009,10 @@ pub fn options_from_string_bytes(
         (_, _, None) => empty(),
 
         (options_table_type::OPTIONS_TABLE_STRING, oe, Some(value)) => {
-            let old = oo.string(name).to_vec();
+            let old = oo.string(name);
             oo.set_string(name, append, value);
 
-            let new = oo.string(name).to_vec();
+            let new = oo.string(name);
             if let Err(err) = options_from_string_check(oe, &new) {
                 oo.set_string(name, false, &old);
                 return Err(cause(err));
@@ -2366,7 +2373,11 @@ mod tests {
             child.as_deref().unwrap().parent,
             Some(OptionsOwner::GlobalSession)
         );
-        assert_eq!(child.as_deref().unwrap().parent_ptr(), global_s_options());
+        let parent = child.as_deref().unwrap().parent.unwrap();
+        assert_eq!(
+            options_with_set(parent, |set| std::ptr::from_ref(set).cast_mut()),
+            Some(global_s_options())
+        );
         assert!(!options_box_ptr(&child).is_null());
         // SAFETY: the global set is valid.
         assert!(unsafe { &mut *global_s_options() }.tree.is_empty());
@@ -2376,21 +2387,17 @@ mod tests {
 
     #[test]
     fn the_holder_of_a_name_is_the_first_set_that_has_it() {
-        // The parent is the global session set, which the server state owns.
+        // The parent is the global session set, and its child is the global window set: the server
+        // state owns both.
         set_global_s_options(options::new_root());
-        let parent_ptr = global_s_options();
-        let mut child = options::new(Some(OptionsOwner::GlobalSession));
-        let child_ptr = &raw mut *child;
-        // SAFETY: the global set is valid, and nothing else uses it in this test.
-        let parent = unsafe { &mut *parent_ptr };
-        assert!(child.holder("@x").is_none());
-        parent.set_string("@x", false, b"p");
-        let at = |set: Option<&options>| set.map(|set| std::ptr::from_ref(set).cast_mut());
-        assert_eq!(at(child.holder("@x")), Some(parent_ptr));
-        child.set_string("@x", false, b"c");
-        assert_eq!(at(child.holder("@x")), Some(child_ptr));
-        assert_eq!(at(parent.holder("@x")), Some(parent_ptr));
-        drop(child);
+        set_global_w_options(options::new(Some(OptionsOwner::GlobalSession)));
+        let (parent, child) = (OptionsOwner::GlobalSession, OptionsOwner::GlobalWindow);
+        assert!(options_holder(child, "@x").is_none());
+        options_write(parent, |set| set.set_string("@x", false, b"p")).unwrap();
+        assert_eq!(options_holder(child, "@x"), Some(parent));
+        options_write(child, |set| set.set_string("@x", false, b"c")).unwrap();
+        assert_eq!(options_holder(child, "@x"), Some(child));
+        assert_eq!(options_holder(parent, "@x"), Some(parent));
         free_global_options();
     }
 
@@ -2418,6 +2425,42 @@ mod tests {
         assert_eq!(REMOVED.with(|removed| removed.borrow().len()), 0);
         assert_eq!(options_holder(owner, "@z"), None);
         free_global_options();
+    }
+
+    #[test]
+    fn a_plain_style_is_kept_by_the_entry_and_a_format_style_is_not() {
+        let mut set = options::new_root();
+        set.set_string("@plain", false, b"fg=red,bold");
+        set.set_string("@format", false, b"#{?#{==:a,a},fg=red,fg=blue},bold");
+        set.set_string("@bad", false, b"nonsense");
+        let cached = |name: &str| set.find_only(name).unwrap().cached.get();
+        let ft = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
+
+        assert!(!cached("@plain"));
+        let plain = options_string_to_style(&set, "@plain", Some(ft.tree())).unwrap();
+        assert!(cached("@plain"));
+        assert_eq!(plain.gc.fg, 1);
+        // The next call gives the style that the entry keeps.
+        let again = options_string_to_style(&set, "@plain", None).unwrap();
+        assert!(again.gc.fg == plain.gc.fg && again.gc.attr == plain.gc.attr);
+
+        // A format is expanded on each call, and the entry keeps nothing.
+        let format = options_string_to_style(&set, "@format", Some(ft.tree())).unwrap();
+        assert!(!cached("@format"));
+        assert!(format.gc.fg == plain.gc.fg && format.gc.attr == plain.gc.attr);
+        let format = options_string_to_style(&set, "@format", Some(ft.tree())).unwrap();
+        assert!(!cached("@format"));
+        assert_eq!(format.gc.fg, plain.gc.fg);
+        // With no tree the text is parsed as it is, and a format is no style.
+        assert!(options_string_to_style(&set, "@format", None).is_none());
+        assert!(!cached("@format"));
+
+        // A text that is no style gives none, and the entry keeps what the parse left.
+        assert!(options_string_to_style(&set, "@bad", None).is_none());
+        assert!(cached("@bad"));
+        assert!(options_string_to_style(&set, "@bad", None).is_some());
+        // A name that is not there gives none.
+        assert!(options_string_to_style(&set, "@missing", None).is_none());
     }
 
     #[test]
@@ -2497,7 +2540,10 @@ mod tests {
         let oe = options_search("escape-time").unwrap();
         // SAFETY: the set is valid, and the table entry lives as long as the process.
         unsafe { options_default(&raw mut *set, oe) };
-        let o = |set: &options| set.find("escape-time").unwrap().differs_from_default(None);
+        let o = |set: &options| {
+            set.find_with("escape-time", |o| o.differs_from_default(None))
+                .unwrap()
+        };
 
         assert!(!o(&set));
         set.set_number("escape-time", 11);
@@ -2507,7 +2553,10 @@ mod tests {
 
         // A user option has no default.
         set.set_string("@user", false, b"v");
-        assert!(set.find("@user").unwrap().differs_from_default(None));
+        assert!(
+            set.find_with("@user", |o| o.differs_from_default(None))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2517,9 +2566,10 @@ mod tests {
         // SAFETY: as above.
         unsafe { options_default(&raw mut *set, oe) };
         let differs = |set: &options, key: Option<&str>| {
-            set.find("status-format")
-                .unwrap()
-                .differs_from_default(key.map(str::as_bytes))
+            set.find_with("status-format", |o| {
+                o.differs_from_default(key.map(str::as_bytes))
+            })
+            .unwrap()
         };
 
         assert!(!differs(&set, None));
@@ -2564,7 +2614,7 @@ mod tests {
             options_default(parent, options_search("status").unwrap());
             options_remove(options_get_only(oo, "status"));
             assert!(options_get_only(oo, "status").is_null());
-            assert!(!options_get(&mut *oo, "status").is_null());
+            assert!((*oo).find_with("status", |_| ()).is_some());
 
             // A new entry of a name takes the place of the old one.
             options_add(oo, b"@a");
@@ -3290,7 +3340,7 @@ mod tests {
             assert_eq!(names, [&b"@xz"[..], b"@x~", b"@x\x80y", b"@x\xe9y"]);
             assert_eq!(set.string(b"@x\x80y"), b"a");
             assert_eq!(set.string(b"@x\xe9y"), b"e");
-            assert!(set.find("@x\u{fffd}y").is_none());
+            assert!(set.find_with("@x\u{fffd}y", |_| ()).is_none());
             // The name that is found has its bytes.
             assert_eq!(
                 options_match_name(b"@x\x80y[3]"),

@@ -312,12 +312,8 @@ pub unsafe fn environ_put(env: *mut Environ, var: *const u8, flags: environ_flag
 /// # Safety
 /// `src` and `dst` are valid pointers to two different environments.
 unsafe fn environ_update(owner: OptionsOwner, src: *mut Environ, dst: *mut Environ) {
-    let patterns = options_read(&[owner], |sets| {
-        sets[0]
-            .array_strings("update-environment")
-            .map(|patterns| patterns.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>())
-    })
-    .flatten();
+    let patterns =
+        options_read(&[owner], |sets| sets[0].array_strings("update-environment")).flatten();
     let Some(patterns) = patterns else {
         return;
     };

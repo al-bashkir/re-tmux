@@ -341,15 +341,14 @@ enum StatusLine {
 /// The templates of the lines of `status-format`, in the options of a session: none if there is
 /// no such option, and none for a line that has no value.
 fn status_format_templates(oo: &options, lines: u32) -> Option<Vec<Option<Vec<u8>>>> {
-    let o = oo.find("status-format")?;
-    Some(
+    oo.find_with("status-format", |o| {
         (0..lines)
             .map(|i| {
                 o.array_item(i)
                     .map(|value| value.bytes().unwrap_or_default().to_vec())
             })
-            .collect(),
-    )
+            .collect()
+    })
 }
 
 /// Draw the lines of a status area to the status screen of a client: the lines that changed. The
@@ -831,7 +830,7 @@ pub fn status_message_redraw(c: ClientId) -> i32 {
     ft.add("command_prompt", 0);
 
     // SAFETY: as above. The text of the option is copied before any other code runs.
-    let msgfmt = unsafe { (*oo).string("message-format") }.to_vec();
+    let msgfmt = unsafe { (*oo).string("message-format") };
     let expanded = ft.expand_time(&msgfmt);
 
     let redraw = with_state(|st| {

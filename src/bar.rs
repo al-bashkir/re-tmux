@@ -752,12 +752,13 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
             )
             .filter(|text| !text.is_empty()),
         };
+        let narrow = options_get_user(oo, "@bar-narrow");
         let named = bar_words_named(
             word_list(
-                words,
-                options_get_user(oo, "@bar-narrow"),
+                &words,
+                narrow.as_deref(),
                 (*c).tty.sx,
-                options_get_user(oo, "@bar-narrow-width"),
+                options_get_user(oo, "@bar-narrow-width").as_deref(),
             ),
             |name| has_command(oo, name),
         );
@@ -819,24 +820,26 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
             sessions: SessionsOptions {
                 style: segment_style(&sessions_style),
                 active_style,
-                bracket: options_get_user(oo, "@bar-sessions-active-format") == Some(b"bracket"),
-                full_inactive: options_get_user(oo, "@bar-sessions-inactive-format")
+                bracket: options_get_user(oo, "@bar-sessions-active-format").as_deref()
+                    == Some(b"bracket"),
+                full_inactive: options_get_user(oo, "@bar-sessions-inactive-format").as_deref()
                     == Some(b"full"),
                 separator: options_get_user(oo, "@bar-sessions-separator")
-                    .map_or_else(|| b" ".to_vec(), <[u8]>::to_vec),
+                    .unwrap_or_else(|| b" ".to_vec()),
             },
             windows: tabs_options(c, oo, "windows", DEFAULT_WINDOWS_FORMAT),
             panes: tabs_options(c, oo, "panes", DEFAULT_PANES_FORMAT),
-            powerline: (options_get_user(oo, "@bar-powerline") == Some(b"on")).then(|| {
-                let glyph = |name: &str, default: &str| {
-                    options_get_user(oo, name)
-                        .map_or_else(|| default.as_bytes().to_vec(), <[u8]>::to_vec)
-                };
-                Separators {
-                    left: glyph("@bar-separator-left", DEFAULT_SEPARATOR_LEFT),
-                    right: glyph("@bar-separator-right", DEFAULT_SEPARATOR_RIGHT),
-                }
-            }),
+            powerline: (options_get_user(oo, "@bar-powerline").as_deref() == Some(b"on")).then(
+                || {
+                    let glyph = |name: &str, default: &str| {
+                        options_get_user(oo, name).unwrap_or_else(|| default.as_bytes().to_vec())
+                    };
+                    Separators {
+                        left: glyph("@bar-separator-left", DEFAULT_SEPARATOR_LEFT),
+                        right: glyph("@bar-separator-right", DEFAULT_SEPARATOR_RIGHT),
+                    }
+                },
+            ),
         })
     }
 }

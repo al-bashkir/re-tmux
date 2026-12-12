@@ -1862,9 +1862,8 @@ pub fn window_pane_clear_flags_id(wp: PaneId, flags: window_pane_flags) {
 /// are gone. It stops the process for a name that is not a string option, as C does.
 pub fn window_pane_string_option_id(wp: PaneId, name: &str) -> Option<Vec<u8>> {
     with_state(|st| {
-        st.panes.with_any(wp, |p| {
-            p.options.as_deref().map(|o| o.string(name).to_vec())
-        })
+        st.panes
+            .with_any(wp, |p| p.options.as_deref().map(|o| o.string(name)))
     })
     .flatten()
 }

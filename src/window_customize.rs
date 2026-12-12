@@ -1287,48 +1287,59 @@ fn window_customize_option_info(
     name: &[u8],
     array_key: Option<&[u8]>,
 ) -> Option<OptionInfo> {
+    // The set that has the entry of the option: a set shows its value below only if it has one of
+    // its own and the option is not that value.
+    let holder = options_holder(owner, name);
     options_read(&[owner], |sets| {
         let oo = sets[0];
-        let o = oo.find(name)?;
-        let oe = o.table();
-        let array = oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0);
-
+        let parent_of = |owner: OptionsOwner| options_read(&[owner], |sets| sets[0].parent_owner());
         // The sets that the option takes its value from: the one of the window for a pane, and the
-        // global one for the others. A set shows its value only if it has one of its own and the
-        // option is not that value.
-        let (wo, go) = if array {
-            (None, None)
-        } else {
-            match scope {
-                window_customize_scope::WINDOW_CUSTOMIZE_PANE => {
-                    let wo = oo.parent();
-                    (wo, wo.and_then(options::parent))
+        // global one for the others.
+        let owners = |array: bool| {
+            if array {
+                (None, None)
+            } else {
+                match scope {
+                    window_customize_scope::WINDOW_CUSTOMIZE_PANE => {
+                        let wo = oo.parent_owner();
+                        (wo, wo.and_then(|wo| parent_of(wo).flatten()))
+                    }
+                    window_customize_scope::WINDOW_CUSTOMIZE_WINDOW
+                    | window_customize_scope::WINDOW_CUSTOMIZE_SESSION => (None, oo.parent_owner()),
+                    _ => (None, None),
                 }
-                window_customize_scope::WINDOW_CUSTOMIZE_WINDOW
-                | window_customize_scope::WINDOW_CUSTOMIZE_SESSION => (None, oo.parent()),
-                _ => (None, None),
             }
         };
-        let other = |set: Option<&options>| {
-            set.and_then(|set| set.find_only(name))
-                .filter(|parent| !std::ptr::eq(*parent, o))
-                .map(|parent| parent.to_bytes(None, 0))
+        let other = |set: Option<OptionsOwner>| {
+            let set = set.filter(|&set| holder != Some(set))?;
+            options_read(&[set], |sets| {
+                sets[0]
+                    .find_only(name)
+                    .map(|parent| parent.to_bytes(None, 0))
+            })
+            .flatten()
         };
 
-        Some(OptionInfo {
-            oe,
-            is_hook: oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0),
-            is_monitor: o.has_monitor(),
-            monitor: o.monitor_text(),
-            fired: o.fired(),
-            value: o.to_bytes(array_key, 0),
-            number: if oe.is_some_and(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_COLOUR) {
-                oo.number(name)
-            } else {
-                0
-            },
-            window_value: other(wo),
-            global_value: other(go),
+        oo.find_with(name, |o| {
+            let oe = o.table();
+            let array = oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0);
+            let (wo, go) = owners(array);
+            OptionInfo {
+                oe,
+                is_hook: oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0),
+                is_monitor: o.has_monitor(),
+                monitor: o.monitor_text(),
+                fired: o.fired(),
+                value: o.to_bytes(array_key, 0),
+                number: if oe.is_some_and(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_COLOUR)
+                {
+                    oo.number(name)
+                } else {
+                    0
+                },
+                window_value: other(wo),
+                global_value: other(go),
+            }
         })
     })?
 }
@@ -1698,7 +1709,7 @@ fn window_customize_option_editable(item: &CustomizeItem, fs: &cmd_find_state) -
 
     let name = until_nul(&item.name);
     let Some(oe) = options_read(&[owner], |sets| {
-        sets[0].find(name).map(options_entry::table)
+        sets[0].find_with(name, options_entry::table)
     })
     .flatten() else {
         return false;
@@ -1717,7 +1728,7 @@ fn window_customize_set_option_value(item: &CustomizeItem, value: &[u8]) -> Resu
     let owner = item.owner.ok_or(())?;
     let name = until_nul(&item.name);
     let oe = options_read(&[owner], |sets| {
-        sets[0].find(name).map(options_entry::table)
+        sets[0].find_with(name, options_entry::table)
     })
     .flatten()
     .ok_or(())?;
@@ -1832,9 +1843,7 @@ fn window_customize_start_edit(host: Host, data: ItemData, client: Option<Client
                 .owner
                 .and_then(|owner| {
                     options_read(&[owner], |sets| {
-                        sets[0]
-                            .find(name)
-                            .map(|o| o.to_bytes(item.array_key.as_deref(), 0))
+                        sets[0].find_with(name, |o| o.to_bytes(item.array_key.as_deref(), 0))
                     })
                 })
                 .flatten()
@@ -2119,7 +2128,7 @@ fn window_customize_set_option(
     };
     let name = &item.name;
     let Some(oe) = options_read(&[owner], |sets| {
-        sets[0].find(name).map(options_entry::table)
+        sets[0].find_with(name, options_entry::table)
     })
     .flatten() else {
         return;
@@ -2202,9 +2211,7 @@ fn window_customize_set_option(
             window_customize_join(&[b"(", name, &scope_text])
         };
         let Some(value) = options_read(&[owner], |sets| {
-            sets[0]
-                .find(name)
-                .map(|o| o.to_bytes(item.array_key.as_deref(), 0))
+            sets[0].find_with(name, |o| o.to_bytes(item.array_key.as_deref(), 0))
         })
         .flatten() else {
             return;
@@ -2239,12 +2246,14 @@ fn window_customize_set_option(
 /// The key of a new item of an array option: the first number that no item has (in the set that
 /// has the option).
 fn window_customize_new_array_key(set: &options, name: &[u8]) -> Vec<u8> {
-    let holder = set.holder(name);
-    (0..i32::MAX)
-        .find(|idx| !holder.is_some_and(|set| set.has_array_key(name, idx.to_string().as_bytes())))
-        .unwrap_or(i32::MAX)
-        .to_string()
-        .into_bytes()
+    // No set has the option: the first key is 0.
+    set.find_with(name, |o| {
+        (0..i32::MAX).find(|idx| !o.has_array_key(idx.to_string().as_bytes()))
+    })
+    .unwrap_or(Some(0))
+    .unwrap_or(i32::MAX)
+    .to_string()
+    .into_bytes()
 }
 
 /// The message for an error of an option: the text of the cause, with a capital letter.
@@ -2314,7 +2323,7 @@ impl PromptHandler for SetOptionPrompt {
         }
         let name = &item.name;
         let Some(oe) = options_read(&[owner], |sets| {
-            sets[0].find(name).map(options_entry::table)
+            sets[0].find_with(name, options_entry::table)
         })
         .flatten() else {
             return prompt_result::PROMPT_CLOSE;
@@ -2370,7 +2379,7 @@ impl PromptHandler for SetArrayKeyPrompt {
                     if holder.has_array_key(name, new_key) {
                         return None;
                     }
-                    let value = holder.find(name)?.to_bytes(Some(array_key), 0);
+                    let value = holder.find_only(name)?.to_bytes(Some(array_key), 0);
                     Some(
                         holder
                             .set_array(name, Some(new_key), until_nul(&value), false)
@@ -2670,7 +2679,10 @@ fn window_customize_unset_option(host: Host, data: ItemData, loc: &Located) {
     let (item, Some(owner)) = (&loc.item, loc.item.owner) else {
         return;
     };
-    if options_read(&[owner], |sets| sets[0].find(&item.name).is_some()) != Some(true) {
+    if options_read(&[owner], |sets| {
+        sets[0].find_with(&item.name, |_| ()).is_some()
+    }) != Some(true)
+    {
         return;
     }
     if item.array_key.is_some() && host.current() == Some(data) {

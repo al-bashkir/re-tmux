@@ -413,7 +413,7 @@ fn option_name(name: &[u8], suffix: &str) -> Option<String> {
 /// Has the word a command? (A word that is not UTF-8 has none.)
 pub fn has_command(oo: &options, name: &[u8]) -> bool {
     option_name(name, "command")
-        .is_some_and(|opt| command_value(options_get_user(oo, &opt)).is_some())
+        .is_some_and(|opt| command_value(options_get_user(oo, &opt).as_deref()).is_some())
 }
 
 // ---- The runs ----
@@ -670,12 +670,13 @@ pub unsafe fn plugin_markup(name: &[u8], c: *mut client, ft: *mut format_tree) -
     unsafe {
         let oo = client_options(&*c);
         let opt = |suffix: &str| option_name(name, suffix).unwrap_or_default();
-        let Some(command) = command_value(options_get_user(oo, &opt("command"))) else {
+        let command = options_get_user(oo, &opt("command"));
+        let Some(command) = command_value(command.as_deref()) else {
             return Vec::new();
         };
         let command = expand_bytes(ft, command);
         let interval: u64 = number_option(oo, &opt("interval"), DEFAULT_INTERVAL);
-        let format_on = options_get_user(oo, &opt("format")) == Some(b"on");
+        let format_on = options_get_user(oo, &opt("format")).as_deref() == Some(b"on");
         let now = Instant::now();
         let (id, due) = TABLE.with_borrow_mut(|table| {
             let entry = table.use_entry(name, &command, Mode::Lines, now);

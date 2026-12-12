@@ -182,7 +182,7 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
         let command = cmd_set_option_argument(args, 0);
         options_write(owner, |set| {
             let command = if args.has(b'a') && set.is_set(&name) {
-                [set.string(&name), command].concat()
+                [set.string(&name).as_slice(), command].concat()
             } else {
                 command.to_vec()
             };

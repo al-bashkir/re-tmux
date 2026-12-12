@@ -763,7 +763,7 @@ pub fn server_client_exec(c: ClientId, cmd: &[u8]) {
     let mut shell = session
         .and_then(|s| {
             options_read(&[OptionsOwner::Session(s)], |sets| {
-                sets.first().map(|oo| oo.string("default-shell").to_vec())
+                sets.first().map(|oo| oo.string("default-shell"))
             })
             .flatten()
         })
@@ -3568,7 +3568,6 @@ fn server_client_default_command(item: CmdqItemId) -> cmd_retval {
     let Some(cmdlist) = options_read(&[OptionsOwner::Server], |sets| {
         sets.first()
             .and_then(|oo| oo.command("default-client-command"))
-            .cloned()
     })
     .flatten() else {
         return cmd_retval::CMD_RETURN_NORMAL;

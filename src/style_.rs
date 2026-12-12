@@ -521,10 +521,10 @@ pub fn style_copy(dst: &mut style, src: &style) {
 /// style of the user only changes what it sets.
 pub fn style_set_scrollbar_style_from_option(sb: &mut style, oo: &options) {
     style_set(sb, &GRID_DEFAULT_CELL);
-    let Some(o) = oo.find("pane-scrollbars-style") else {
+    let Some(table) = oo.find_with("pane-scrollbars-style", options_entry::table) else {
         fatalx("missing pane-scrollbars-style");
     };
-    let Some(oe) = o.table() else {
+    let Some(oe) = table else {
         fatalx("missing pane-scrollbars-style");
     };
     let style = FormatTree::single(
@@ -541,7 +541,7 @@ pub fn style_set_scrollbar_style_from_option(sb: &mut style, oo: &options) {
 
     let expanded = FormatTree::single(
         None,
-        oo.string("pane-scrollbars-style"),
+        &oo.string("pane-scrollbars-style"),
         None,
         None,
         None,

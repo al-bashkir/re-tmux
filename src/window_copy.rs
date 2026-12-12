@@ -279,7 +279,7 @@ impl window_copy_cmd_state<'_> {
     fn word_separators(&self) -> Vec<u8> {
         let read = |owner| {
             options_read(&[owner], |sets| {
-                sets.first().map(|oo| oo.string("word-separators").to_vec())
+                sets.first().map(|oo| oo.string("word-separators"))
             })
             .flatten()
         };
@@ -6237,7 +6237,7 @@ fn window_copy_line_numbers_active(id: ModeId) -> bool {
 /// Does copy mode style the line with the cursor?
 fn window_copy_cursor_line_active(id: ModeId) -> bool {
     window_copy_window_options(id, |oo| {
-        oo.string("copy-mode-current-line-style") != b"default"
+        oo.with_string("copy-mode-current-line-style", |style| style != b"default")
     })
     .unwrap_or(false)
 }

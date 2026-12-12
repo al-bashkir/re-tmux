@@ -782,7 +782,7 @@ struct PanesPaint<'a> {
 fn window_panes_format(window: WindowId) -> Vec<u8> {
     options_read(&[OptionsOwner::Window(window)], |oo| {
         oo.first()
-            .map_or_else(Vec::new, |oo| oo.string("display-panes-format").to_vec())
+            .map_or_else(Vec::new, |oo| oo.string("display-panes-format"))
     })
     .unwrap_or_default()
 }

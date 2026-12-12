@@ -273,11 +273,8 @@ pub unsafe fn server_lock_client_id(c: ClientId) {
     // The command is copied out: the tty and proc calls below run outside the table scopes.
     let Some(mut cmd) = s.and_then(|s| {
         with_state(|st| {
-            st.sessions.with_any(s, |s| {
-                s.options
-                    .as_ref()
-                    .map(|o| o.string("lock-command").to_vec())
-            })
+            st.sessions
+                .with_any(s, |s| s.options.as_ref().map(|o| o.string("lock-command")))
         })
         .flatten()
     }) else {
@@ -803,7 +800,7 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
                 let format = with_state(|st| {
                     st.panes.with_any(wp, |p| {
                         p.options.as_deref().map(|o| {
-                            String::from_utf8_lossy(o.string("remain-on-exit-format")).into_owned()
+                            String::from_utf8_lossy(&o.string("remain-on-exit-format")).into_owned()
                         })
                     })
                 })

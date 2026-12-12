@@ -262,7 +262,7 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         } else {
             spec.session.and_then(|s| {
                 options_read(&[OptionsOwner::Session(s)], |sets| {
-                    sets[0].string("default-shell").to_vec()
+                    sets[0].string("default-shell")
                 })
             })
         };

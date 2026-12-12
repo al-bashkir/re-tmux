@@ -95,7 +95,7 @@ pub fn vcs_options(oo: &options, word: &str) -> VcsOptions {
         show_remote: flag_option(oo, &opt("show-remote-status"), false),
         show_repo_name: flag_option(oo, &opt("show-repo-name"), false),
         truncate: options_get_user(oo, &opt("truncate-length"))
-            .and_then(parse_number::<usize>)
+            .and_then(|text| parse_number::<usize>(&text))
             .filter(|&n| n > 0),
     }
 }

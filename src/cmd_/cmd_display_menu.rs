@@ -782,7 +782,7 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         let mut argv = Vec::new();
         let session_option = |name: &str| {
             options_read(&[OptionsOwner::Session(sid)], |oo| {
-                oo.first().map(|oo| oo.string(name).to_vec())
+                oo.first().map(|oo| oo.string(name))
             })
             .flatten()
         };

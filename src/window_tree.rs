@@ -526,10 +526,10 @@ fn window_tree_string_option(owner: StyleOwner, name: &str) -> Vec<u8> {
     with_state(|st| match owner {
         StyleOwner::Window(w) => st
             .windows
-            .with_any(w, |w| w.options.as_deref().map(|o| o.string(name).to_vec())),
-        StyleOwner::Pane(wp) => st.panes.with_any(wp, |wp| {
-            wp.options.as_deref().map(|o| o.string(name).to_vec())
-        }),
+            .with_any(w, |w| w.options.as_deref().map(|o| o.string(name))),
+        StyleOwner::Pane(wp) => st
+            .panes
+            .with_any(wp, |wp| wp.options.as_deref().map(|o| o.string(name))),
     })
     .flatten()
     .unwrap_or_default()

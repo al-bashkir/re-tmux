@@ -293,7 +293,7 @@ impl OptionsSource {
         let oo = self.options()?;
         // SAFETY: the options are those of an object that is in its table, or the global options,
         // and nothing changes them during the read.
-        Some(unsafe { oo.as_ref() }.string(name).to_vec())
+        Some(unsafe { oo.as_ref() }.string(name))
     }
 
     /// Set `gc` to the default cell with the style option `name` of these options on it
@@ -319,12 +319,11 @@ fn option_text(o: &options_entry, key: Option<&[u8]>, numeric: i32) -> Vec<u8> {
 /// The text of the option that a key names, from the first of the options that has it. The
 /// options of an object that is gone are not looked at.
 pub(crate) fn find_option_text(sources: &[Option<OptionsSource>], key: &[u8]) -> Option<Vec<u8>> {
+    // The key is split once, for all the sources.
+    let (name, array_key) = options_parse(key)?;
     sources.iter().flatten().find_map(|source| {
         source
-            .read(|oo| {
-                let (o, array_key) = oo.find_with_key(key, false)?;
-                Some(option_text(o, array_key.as_deref(), 1))
-            })
+            .read(|oo| oo.find_with(&name, |o| option_text(o, array_key.as_deref(), 1)))
             .flatten()
     })
 }

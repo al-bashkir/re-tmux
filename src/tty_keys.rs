@@ -901,13 +901,13 @@ pub unsafe fn tty_keys_build(tty: &mut tty) {
 
     // The texts are copied out of the options, then added.
     let user_keys = options_read(&[OptionsOwner::Server], |sets| {
-        let Some(o) = sets[0].find("user-keys") else {
-            return Vec::new();
-        };
-        (0..=KEYC_NUSER as u32)
-            .filter_map(|i| Some((i, o.array_item(i)?.bytes()?.to_vec())))
-            .collect()
+        sets[0].find_with("user-keys", |o| {
+            (0..=KEYC_NUSER as u32)
+                .filter_map(|i| Some((i, o.array_item(i)?.bytes()?.to_vec())))
+                .collect::<Vec<_>>()
+        })
     })
+    .flatten()
     .unwrap_or_default();
     for (i, s) in user_keys {
         tty_keys_add(&mut tty.key_tree, &s, KEYC_USER + i as u64);

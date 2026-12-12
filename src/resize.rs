@@ -579,11 +579,8 @@ fn default_window_size_of_clients(
         clients_calculate_size(type_, false, c, Some(s), w, default_window_size_skip_client);
     if !found {
         let value = with_state(|st| {
-            st.sessions.with_any(s, |s| {
-                s.options
-                    .as_ref()
-                    .map(|o| o.string("default-size").to_vec())
-            })
+            st.sessions
+                .with_any(s, |s| s.options.as_ref().map(|o| o.string("default-size")))
         })
         .flatten()
         .unwrap_or_default();

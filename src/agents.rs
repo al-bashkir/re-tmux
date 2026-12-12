@@ -267,7 +267,7 @@ const CHECK_MS: u64 = 1000;
 /// The value of the global user option `name`, if it is set.
 fn global_user_option(name: &str) -> Option<Vec<u8>> {
     options_read(&[OptionsOwner::GlobalSession], |sets| {
-        options_get_user(sets[0], name).map(<[u8]>::to_vec)
+        options_get_user(sets[0], name)
     })
     .flatten()
 }
@@ -1008,7 +1008,8 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
             {
                 continue;
             }
-            let channels = notify_channels(options_get_user(client_options(&*c), "@agents-notify"));
+            let channels =
+                notify_channels(options_get_user(client_options(&*c), "@agents-notify").as_deref());
             if channels.terminal {
                 notify_terminal(c, &text);
             }
