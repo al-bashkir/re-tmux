@@ -20,10 +20,6 @@ use std::rc::Rc;
 use crate::server_state::{ClientId, SessionId};
 use crate::*;
 
-/// The client that waits for the configuration files (the old code in `server_client.rs` reads
-/// the pointer).
-pub static mut CFG_CLIENT: *mut client = null_mut();
-
 pub static CFG_FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// The causes of the errors of the configuration (the text for the user), until they are shown.
@@ -32,6 +28,27 @@ static CFG_CAUSES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 thread_local! {
     /// The item that holds the queue of the first client until the configuration is loaded.
     static CFG_ITEM: Cell<Option<CmdqItemId>> = const { Cell::new(None) };
+
+    /// The client that waits for the configuration files, until it is lost.
+    static CFG_CLIENT: Cell<Option<ClientId>> = const { Cell::new(None) };
+}
+
+/// The working directory of the client that waits for the configuration files, if there is such a
+/// client and it has a directory.
+pub fn cfg_client_cwd() -> Option<Vec<u8>> {
+    let id = CFG_CLIENT.get()?;
+    with_state(|st| {
+        st.clients
+            .with_any(id, |c| c.cwd.as_ref().map(|cwd| cwd.to_vec()))
+    })
+    .flatten()
+}
+
+/// A client is lost: it is not the client that waits for the configuration any more.
+pub fn cfg_client_lost(id: ClientId) {
+    if CFG_CLIENT.get() == Some(id) {
+        CFG_CLIENT.set(None);
+    }
 }
 
 pub static CFG_QUIET: AtomicBool = AtomicBool::new(true);
@@ -77,9 +94,7 @@ pub fn start_cfg() {
     // front - we need to get in before MSG_COMMAND.
 
     let c = all_client_ids().next();
-    // SAFETY: the server runs on one thread, and `server_client.rs` reads the pointer only on
-    // that thread. The pointer is the one of the entry of a live client.
-    unsafe { CFG_CLIENT = c.map_or(null_mut(), client_ptr_any) };
+    CFG_CLIENT.set(c);
     if let Some(c) = c {
         let item = cmdq_new_callback("cfg_client_done", |_| {
             if !CFG_FINISHED.load(atomic::Ordering::Acquire) {

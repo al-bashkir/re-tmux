@@ -543,12 +543,7 @@ pub fn server_client_lost_id(id: ClientId) {
     if c.is_null() {
         return;
     }
-    // SAFETY: the server runs on one thread, and only it reads or writes `CFG_CLIENT`.
-    unsafe {
-        if CFG_CLIENT == c {
-            CFG_CLIENT = null_mut();
-        }
-    }
+    cfg_client_lost(id);
     client_update(id, |c| c.flags |= client_flag::DEAD);
 
     server_client_clear_overlay(id);
@@ -3915,10 +3910,9 @@ pub unsafe fn server_client_get_cwd(c: *const client, s: *const session) -> CStr
     // SAFETY: the caller gives valid pointers or null.
     let cwd: Vec<u8> = unsafe {
         if !CFG_FINISHED.load(atomic::Ordering::Acquire)
-            && !CFG_CLIENT.is_null()
-            && let Some(cwd) = &(*CFG_CLIENT).cwd
+            && let Some(cwd) = cfg_client_cwd()
         {
-            cwd.to_vec()
+            cwd
         } else if !c.is_null()
             && (*c).session.is_null()
             && let Some(cwd) = &(*c).cwd
