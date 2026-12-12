@@ -97,8 +97,8 @@ const REDRAW_SPAN_OPERATION: [i32; REDRAW_SPAN_TYPES] = [
 ];
 
 // UTF-8 isolate characters.
-const REDRAW_START_ISOLATE: *const u8 = c"\xe2\x81\xa6".as_ptr().cast();
-const REDRAW_END_ISOLATE: *const u8 = c"\xe2\x81\xa9".as_ptr().cast();
+const REDRAW_START_ISOLATE: &CStr = c"\xe2\x81\xa6";
+const REDRAW_END_ISOLATE: &CStr = c"\xe2\x81\xa9";
 
 /// Data for a border span.
 #[derive(Clone, Copy)]
@@ -285,8 +285,6 @@ struct redraw_build_ctx {
 /// Context for redrawing.
 struct redraw_draw_ctx<'a> {
     cid: ClientId,
-    /// The tty of the client.
-    tty: *mut tty,
     scene: &'a redraw_scene,
 
     active: Option<PaneId>,
@@ -310,18 +308,23 @@ struct redraw_draw_ctx<'a> {
     overlay: Option<(&'static overlay_ops, PopupId)>,
 }
 
-/// The calls to the tty. The tty belongs to the client that is drawn, and the client stays while the
-/// scene is drawn, so each call has the same safe use of it.
+/// The calls to the tty. The tty belongs to the client that is drawn, and each call runs on it in a
+/// short scope of the table of clients. The client stays in the table while the scene is drawn.
+/// The tty code that runs in a scope looks up no client (the overlay check reads the popup only).
 impl redraw_draw_ctx<'_> {
+    /// Run `f` on the tty of the client that is drawn.
+    fn with_tty<R>(&self, f: impl FnOnce(&mut tty) -> R) -> Option<R> {
+        with_state(|st| st.clients.with_mut_any(self.cid, |c| f(&mut c.tty)))
+    }
+
     /// The parts of a range of the line that the overlay leaves visible (the overlay changes the
     /// ranges when it is asked again, so they are copied).
     fn overlay_ranges(&self, x: u32, y: u32, n: u32) -> Vec<visible_range> {
-        // SAFETY: the tty is valid (see above), and the overlay gives ranges that live until the
-        // next call, which is after the copy.
-        unsafe {
-            let n = tty_check_overlay_range(&mut *self.tty, x, y, n);
-            (*self.tty).ranges()[..n].to_vec()
-        }
+        self.with_tty(|tty| {
+            let n = tty_check_overlay_range(tty, x, y, n);
+            tty.ranges()[..n].to_vec()
+        })
+        .unwrap_or_default()
     }
 
     /// Draw a line of a screen on the tty (`tty_draw_line`).
@@ -332,49 +335,46 @@ impl redraw_draw_ctx<'_> {
         (x, y): (u32, u32),
         style_ctx: *const tty_style_ctx,
     ) {
-        // SAFETY: the tty is valid (see above), and the caller gives a screen that is valid for
-        // the call and a null or valid style context.
-        unsafe { tty_draw_line(&mut *self.tty, &*s, px, py, n, x, y, ptr_to_ref(style_ctx)) };
+        // SAFETY: the caller gives a screen that is valid for the call and a null or valid style
+        // context.
+        let (s, style_ctx) = unsafe { (&*s, ptr_to_ref(style_ctx)) };
+        self.with_tty(|tty| tty_draw_line(tty, s, px, py, n, x, y, style_ctx));
     }
 
     /// Move the cursor (`tty_cursor`).
     fn cursor(&self, x: u32, y: u32) {
-        // SAFETY: the tty is valid (see above).
-        unsafe { tty_cursor(self.tty, x, y) };
+        self.with_tty(|tty| tty_cursor_(tty, x, y));
     }
 
     /// Write a cell (`tty_cell`).
     fn cell(&self, gc: &grid_cell) {
-        // SAFETY: the tty is valid (see above), and `gc` is a cell.
-        unsafe { tty_cell(&mut *self.tty, gc, None) };
+        self.with_tty(|tty| tty_cell(tty, gc, None));
     }
 
     /// Draw a line of a screen on the part of the tty that the overlay leaves visible
     /// (`tty_draw_line_visible`).
     fn draw_line_visible(&self, s: *mut screen, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
-        // SAFETY: the tty is valid (see above), and `s` is a screen that is valid for the call.
-        unsafe { tty_draw_line_visible(&mut *self.tty, &*s, px, py, n, x, y, None) };
+        // SAFETY: the caller gives a screen that is valid for the call.
+        let scr = unsafe { &*s };
+        self.with_tty(|tty| tty_draw_line_visible(tty, scr, px, py, n, x, y, None));
     }
 
     /// Begin the draw: start the synchronized update and hide the cursor.
     fn start(&self) {
-        // SAFETY: the tty is valid (see above).
-        unsafe {
-            tty_sync_start(&mut *self.tty);
-            tty_update_mode(self.tty, (*self.tty).mode & !CURSOR_MODES, null_mut());
-        }
+        self.with_tty(|tty| {
+            tty_sync_start(tty);
+            tty_update_mode_(tty, tty.mode & !CURSOR_MODES, None);
+        });
     }
 
     /// End the draw (`tty_reset`).
     fn reset(&self) {
-        // SAFETY: the tty is valid (see above).
-        unsafe { tty_reset(self.tty) };
+        self.with_tty(tty_reset_);
     }
 
     /// Write a string of C (`tty_puts`).
-    fn puts(&self, s: *const u8) {
-        // SAFETY: the tty is valid (see above), and the caller gives a C string with a nul.
-        unsafe { tty_puts_(&mut *self.tty, CStr::from_ptr(s.cast()).to_bytes()) };
+    fn puts(&self, s: &CStr) {
+        self.with_tty(|tty| tty_puts_(tty, s.to_bytes()));
     }
 }
 
@@ -1743,7 +1743,6 @@ unsafe fn redraw_set_draw_context<'a>(
 
         redraw_draw_ctx {
             cid: client_id_of(c),
-            tty,
             scene,
             active: NonNull::new((*(*(*s).curw).window).active).map(|wp| pane_id_of(wp.as_ptr())),
             marked,
