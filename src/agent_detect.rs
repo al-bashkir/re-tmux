@@ -147,11 +147,20 @@ fn label(name: &[u8], extra: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// True for the programs that run another program given on their command line: JavaScript and
-/// Python runtimes and shells. `name` is normalized.
+/// Python runtimes, the package runners npx and bunx, and shells. `name` is normalized.
 fn is_runtime(name: &[u8]) -> bool {
     matches!(
         name,
-        b"node" | b"bun" | b"python" | b"sh" | b"bash" | b"dash" | b"zsh" | b"fish"
+        b"node"
+            | b"bun"
+            | b"npx"
+            | b"bunx"
+            | b"python"
+            | b"sh"
+            | b"bash"
+            | b"dash"
+            | b"zsh"
+            | b"fish"
     ) || name
         .strip_prefix(b"python")
         .is_some_and(|rest| rest.iter().all(u8::is_ascii_digit))
@@ -172,8 +181,9 @@ fn first_word(arg: &[u8]) -> Option<&[u8]> {
 }
 
 /// The program that a runtime runs, from the words of its command line: the script of node, bun
-/// and python, the command of `sh -c`. None if the first word is not a runtime, or if the program
-/// is code on the command line (`node -e`, `python -c`, `python -m`).
+/// and python, the package of npx and bunx, the command of `sh -c` and `npx -c`. None if the first
+/// word is not a runtime, or if the program is code on the command line (`node -e`, `python -c`,
+/// `python -m`).
 fn wrapped_program<'a>(argv: &[&'a [u8]]) -> Option<&'a [u8]> {
     let runtime = normalize(argv.first()?);
     if !is_runtime(&runtime) {
@@ -216,8 +226,8 @@ fn wrapped_program<'a>(argv: &[&'a [u8]]) -> Option<&'a [u8]> {
 }
 
 /// The agent name in a command line (the words are separated by NUL), if there is one: the first
-/// word, the program that it runs if it is a runtime, or the second word (for "npx claude"). The
-/// words of `extra` (the option @agents-names) are agent names too.
+/// word, or the program that it runs if it is a runtime. An argument of another program is not an
+/// agent (`ssh hermes`). The words of `extra` (the option @agents-names) are agent names too.
 pub fn agent_name(cmdline: &[u8], extra: &[u8]) -> Option<Vec<u8>> {
     let words: Vec<&[u8]> = cmdline
         .split(|&b| b == 0)
@@ -225,7 +235,6 @@ pub fn agent_name(cmdline: &[u8], extra: &[u8]) -> Option<Vec<u8>> {
         .collect();
     label(&normalize(words.first()?), extra)
         .or_else(|| wrapped_program(&words).and_then(|word| label(&normalize(word), extra)))
-        .or_else(|| label(&normalize(words.get(1)?), extra))
 }
 
 /// The entries of `ignore` (@agents-ignore, `,` between the entries): the agent name of each
@@ -582,6 +591,23 @@ mod tests {
     #[test]
     fn a_shell_that_runs_a_command_shows_the_command() {
         assert_eq!(name(b"sh\0-c\0claude\0"), some("claude"));
+    }
+
+    #[test]
+    fn an_argument_of_another_program_is_not_an_agent() {
+        assert_eq!(name(b"ssh\0hermes\0"), None);
+        assert_eq!(name(b"/usr/bin/ping\0pi\0"), None);
+        assert_eq!(name(b"man\0claude\0"), None);
+    }
+
+    #[test]
+    fn package_runners_show_the_program_they_run() {
+        assert_eq!(name(b"npx\0claude\0"), some("claude"));
+        assert_eq!(
+            name(b"npx\0-y\0@anthropic-ai/claude-code\0"),
+            some("claude-code")
+        );
+        assert_eq!(name(b"bunx\0codex\0"), some("codex"));
     }
 
     #[test]
