@@ -1071,11 +1071,11 @@ unsafe fn input_restore_state(ictx: &mut input_ctx) {
 
         memcpy__(&raw mut ictx.cell, &raw const ictx.old_cell);
         if ictx.old_mode.intersects(mode_flag::MODE_ORIGIN) {
-            screen_write_mode_set(sctx, mode_flag::MODE_ORIGIN);
+            (*sctx).mode_set(mode_flag::MODE_ORIGIN);
         } else {
-            screen_write_mode_clear(sctx, mode_flag::MODE_ORIGIN);
+            (*sctx).mode_clear(mode_flag::MODE_ORIGIN);
         }
-        screen_write_cursormove(sctx, ictx.old_cx as i32, ictx.old_cy as i32, 0);
+        (*sctx).cursormove(ictx.old_cx as i32, ictx.old_cy as i32, 0);
     }
 }
 
@@ -1177,7 +1177,7 @@ pub unsafe fn input_reset(ictx: &mut input_ctx, clear: i32) {
                 screen_write_start(&raw mut (*wp).base)
             });
             let sctx = ictx.sctx();
-            screen_write_reset(sctx);
+            (*sctx).reset();
             screen_write_stop(sctx);
         }
 
@@ -1663,7 +1663,7 @@ unsafe fn input_c0_dispatch(ictx: &mut input_ctx) -> i32 {
                     alerts_queue_id(window_id_of((*wp).window), window_flag::BELL);
                 }
             }
-            BS => screen_write_backspace(sctx),
+            BS => (*sctx).backspace(),
             HT => {
                 // Don't tab beyond the end of the line.
                 if (*s).cx < screen_size_x(s) - 1 {
@@ -1705,10 +1705,10 @@ unsafe fn input_c0_dispatch(ictx: &mut input_ctx) -> i32 {
             LF | VT | FF => {
                 screen_write_linefeed(sctx, false, ictx.cell.cell.bg as u32);
                 if (*s).mode.intersects(mode_flag::MODE_CRLF) {
-                    screen_write_carriagereturn(sctx);
+                    (*sctx).carriagereturn();
                 }
             }
-            CR => screen_write_carriagereturn(sctx),
+            CR => (*sctx).carriagereturn(),
             SO => ictx.cell.set = 1,
             SI => ictx.cell.set = 0,
             _ => log_debug!("{}: unknown '{}'", func, ictx.ch),
@@ -1748,14 +1748,14 @@ unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_esc_type::INPUT_ESC_RIS) => {
                 colour_palette_clear(NonNull::new(ictx.palette).map(|e| &mut *e.as_ptr()));
                 input_reset_cell(ictx);
-                screen_write_reset(sctx);
+                (*sctx).reset();
                 screen_write_fullredraw(sctx);
             }
             Ok(input_esc_type::INPUT_ESC_IND) => {
                 screen_write_linefeed(sctx, false, ictx.cell.cell.bg as u32);
             }
             Ok(input_esc_type::INPUT_ESC_NEL) => {
-                screen_write_carriagereturn(sctx);
+                (*sctx).carriagereturn();
                 screen_write_linefeed(sctx, false, ictx.cell.cell.bg as u32);
             }
             Ok(input_esc_type::INPUT_ESC_HTS) => {
@@ -1767,10 +1767,10 @@ unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
                 screen_write_reverseindex(sctx, ictx.cell.cell.bg as u32);
             }
             Ok(input_esc_type::INPUT_ESC_DECKPAM) => {
-                screen_write_mode_set(sctx, mode_flag::MODE_KKEYPAD);
+                (*sctx).mode_set(mode_flag::MODE_KKEYPAD);
             }
             Ok(input_esc_type::INPUT_ESC_DECKPNM) => {
-                screen_write_mode_clear(sctx, mode_flag::MODE_KKEYPAD);
+                (*sctx).mode_clear(mode_flag::MODE_KKEYPAD);
             }
             Ok(input_esc_type::INPUT_ESC_DECSC) => input_save_state(ictx),
             Ok(input_esc_type::INPUT_ESC_DECRC) => input_restore_state(ictx),
@@ -1847,26 +1847,26 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_CUB) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_cursorleft(sctx, n as u32);
+                    (*sctx).cursorleft(n as u32);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_CUD) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_cursordown(sctx, n as u32);
+                    (*sctx).cursordown(n as u32);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_CUF) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_cursorright(sctx, n as u32);
+                    (*sctx).cursorright(n as u32);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_CUP) => {
                 let n = input_get(ictx, 0, 1, 1);
                 let m = input_get(ictx, 1, 1, 1);
                 if n != -1 && m != -1 {
-                    screen_write_cursormove(sctx, m - 1, n - 1, 1);
+                    (*sctx).cursormove(m - 1, n - 1, 1);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_MODSET) => {
@@ -1878,11 +1878,11 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                     // request, unless "extended-keys" is set to "off".
                     let ek = options_get_number_(global_options(), "extended-keys");
                     if ek != 0 {
-                        screen_write_mode_clear(sctx, EXTENDED_KEY_MODES);
+                        (*sctx).mode_clear(EXTENDED_KEY_MODES);
                         if m == 2 {
-                            screen_write_mode_set(sctx, mode_flag::MODE_KEYS_EXTENDED_2);
+                            (*sctx).mode_set(mode_flag::MODE_KEYS_EXTENDED_2);
                         } else if m == 1 || ek == 2 {
-                            screen_write_mode_set(sctx, mode_flag::MODE_KEYS_EXTENDED);
+                            (*sctx).mode_set(mode_flag::MODE_KEYS_EXTENDED);
                         }
                     }
                 }
@@ -1892,12 +1892,11 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                 if n == 4 {
                     // Clear the extended key reporting mode as per the client
                     // request, unless "extended-keys always" forces into mode 1.
-                    screen_write_mode_clear(
-                        sctx,
+                    (*sctx).mode_clear(
                         mode_flag::MODE_KEYS_EXTENDED | mode_flag::MODE_KEYS_EXTENDED_2,
                     );
                     if options_get_number_(global_options(), "extended-keys") == 2 {
-                        screen_write_mode_set(sctx, mode_flag::MODE_KEYS_EXTENDED);
+                        (*sctx).mode_set(mode_flag::MODE_KEYS_EXTENDED);
                     }
                 }
             }
@@ -1905,21 +1904,21 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_CUU) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_cursorup(sctx, n as u32);
+                    (*sctx).cursorup(n as u32);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_CNL) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_carriagereturn(sctx);
-                    screen_write_cursordown(sctx, n as u32);
+                    (*sctx).carriagereturn();
+                    (*sctx).cursordown(n as u32);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_CPL) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_carriagereturn(sctx);
-                    screen_write_cursorup(sctx, n as u32);
+                    (*sctx).carriagereturn();
+                    (*sctx).cursorup(n as u32);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_DA) => match input_get(ictx, 0, 0, 0) {
@@ -1957,7 +1956,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                 let n = input_get(ictx, 0, 1, 1);
                 let m = input_get(ictx, 1, 1, screen_size_y(s) as i32);
                 if n != -1 && m != -1 {
-                    screen_write_scrollregion(sctx, (n - 1) as u32, (m - 1) as u32);
+                    (*sctx).scrollregion((n - 1) as u32, (m - 1) as u32);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_DL) => {
@@ -2071,7 +2070,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_HPA) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_cursormove(sctx, n - 1, -1, 1);
+                    (*sctx).cursormove(n - 1, -1, 1);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_ICH) => {
@@ -2149,7 +2148,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_VPA) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_cursormove(sctx, -1, n - 1, 1);
+                    (*sctx).cursormove(-1, n - 1, 1);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_DECSCUSR) => {
@@ -2158,7 +2157,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                     screen_set_cursor_style(n as u32, &mut (*s).cstyle, &mut (*s).mode);
                     if n == 0 {
                         // Go back to default blinking state.
-                        screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR_BLINKING_SET);
+                        (*sctx).mode_clear(mode_flag::MODE_CURSOR_BLINKING_SET);
                     }
                 }
             }
@@ -2184,8 +2183,8 @@ unsafe fn input_csi_dispatch_rm(ictx: &mut input_ctx) {
         for i in 0..ictx.param_list_len {
             match input_get(ictx, i, 0, -1) {
                 -1 => (),
-                4 => screen_write_mode_clear(sctx, mode_flag::MODE_INSERT), // IRM
-                34 => screen_write_mode_set(sctx, mode_flag::MODE_CURSOR_VERY_VISIBLE),
+                4 => (*sctx).mode_clear(mode_flag::MODE_INSERT), // IRM
+                34 => (*sctx).mode_set(mode_flag::MODE_CURSOR_VERY_VISIBLE),
                 _ => log_debug!("input_csi_dispatch_rm: unknown '{}'", ictx.ch as u8 as char),
             }
         }
@@ -2203,38 +2202,38 @@ unsafe fn input_csi_dispatch_rm_private(ictx: &mut input_ctx) {
             match input_get(ictx, i, 0, -1) {
                 -1 => (),
 
-                1 => screen_write_mode_clear(sctx, mode_flag::MODE_KCURSOR), // DECCKM
+                1 => (*sctx).mode_clear(mode_flag::MODE_KCURSOR), // DECCKM
                 3 => {
                     // DECCOLM
-                    screen_write_cursormove(sctx, 0, 0, 1);
+                    (*sctx).cursormove(0, 0, 1);
                     screen_write_clearscreen(sctx, (*gc).bg as u32);
                 }
                 6 => {
                     // DECOM
-                    screen_write_mode_clear(sctx, mode_flag::MODE_ORIGIN);
-                    screen_write_cursormove(sctx, 0, 0, 1);
+                    (*sctx).mode_clear(mode_flag::MODE_ORIGIN);
+                    (*sctx).cursormove(0, 0, 1);
                 }
-                7 => screen_write_mode_clear(sctx, mode_flag::MODE_WRAP), // DECAWM
+                7 => (*sctx).mode_clear(mode_flag::MODE_WRAP), // DECAWM
                 12 => {
-                    screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR_BLINKING);
-                    screen_write_mode_set(sctx, mode_flag::MODE_CURSOR_BLINKING_SET);
+                    (*sctx).mode_clear(mode_flag::MODE_CURSOR_BLINKING);
+                    (*sctx).mode_set(mode_flag::MODE_CURSOR_BLINKING_SET);
                 }
-                25 => screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR), // TCEM
-                1000..=1003 => screen_write_mode_clear(sctx, ALL_MOUSE_MODES),
-                1004 => screen_write_mode_clear(sctx, mode_flag::MODE_FOCUSON),
-                1005 => screen_write_mode_clear(sctx, mode_flag::MODE_MOUSE_UTF8),
-                1006 => screen_write_mode_clear(sctx, mode_flag::MODE_MOUSE_SGR),
+                25 => (*sctx).mode_clear(mode_flag::MODE_CURSOR), // TCEM
+                1000..=1003 => (*sctx).mode_clear(ALL_MOUSE_MODES),
+                1004 => (*sctx).mode_clear(mode_flag::MODE_FOCUSON),
+                1005 => (*sctx).mode_clear(mode_flag::MODE_MOUSE_UTF8),
+                1006 => (*sctx).mode_clear(mode_flag::MODE_MOUSE_SGR),
                 47 | 1047 => screen_write_alternateoff(sctx, gc, 0),
                 1049 => screen_write_alternateoff(sctx, gc, 1),
-                2004 => screen_write_mode_clear(sctx, mode_flag::MODE_BRACKETPASTE),
+                2004 => (*sctx).mode_clear(mode_flag::MODE_BRACKETPASTE),
                 2031 => {
-                    screen_write_mode_clear(sctx, mode_flag::MODE_THEME_UPDATES);
+                    (*sctx).mode_clear(mode_flag::MODE_THEME_UPDATES);
                     if !ictx.wp.is_null() {
                         (*ictx.wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
                     }
                 }
                 // Synchronized output.
-                2026 => screen_write_end_sync(sctx),
+                2026 => (*sctx).end_sync(),
                 _ => log_debug!(
                     "{}: unknown '{}'",
                     "input_csi_dispatch_rm_private",
@@ -2254,8 +2253,8 @@ unsafe fn input_csi_dispatch_sm(ictx: &mut input_ctx) {
         for i in 0..ictx.param_list_len {
             match input_get(ictx, i, 0, -1) {
                 -1 => (),
-                4 => screen_write_mode_set(sctx, mode_flag::MODE_INSERT), // IRM
-                34 => screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR_VERY_VISIBLE),
+                4 => (*sctx).mode_set(mode_flag::MODE_INSERT), // IRM
+                34 => (*sctx).mode_clear(mode_flag::MODE_CURSOR_VERY_VISIBLE),
                 _ => log_debug!(
                     "{}: unknown '{}'",
                     "input_csi_dispatch_sm",
@@ -2276,43 +2275,43 @@ unsafe fn input_csi_dispatch_sm_private(ictx: &mut input_ctx) {
         for i in 0..ictx.param_list_len {
             match input_get(ictx, i, 0, -1) {
                 -1 => (),
-                1 => screen_write_mode_set(sctx, mode_flag::MODE_KCURSOR), // DECCKM
+                1 => (*sctx).mode_set(mode_flag::MODE_KCURSOR), // DECCKM
                 3 => {
                     // DECCOLM
-                    screen_write_cursormove(sctx, 0, 0, 1);
+                    (*sctx).cursormove(0, 0, 1);
                     screen_write_clearscreen(sctx, ictx.cell.cell.bg as u32);
                 }
                 6 => {
                     // DECOM
-                    screen_write_mode_set(sctx, mode_flag::MODE_ORIGIN);
-                    screen_write_cursormove(sctx, 0, 0, 1);
+                    (*sctx).mode_set(mode_flag::MODE_ORIGIN);
+                    (*sctx).cursormove(0, 0, 1);
                 }
-                7 => screen_write_mode_set(sctx, mode_flag::MODE_WRAP), // DECAWM
+                7 => (*sctx).mode_set(mode_flag::MODE_WRAP), // DECAWM
                 12 => {
-                    screen_write_mode_set(sctx, mode_flag::MODE_CURSOR_BLINKING);
-                    screen_write_mode_set(sctx, mode_flag::MODE_CURSOR_BLINKING_SET);
+                    (*sctx).mode_set(mode_flag::MODE_CURSOR_BLINKING);
+                    (*sctx).mode_set(mode_flag::MODE_CURSOR_BLINKING_SET);
                 }
-                25 => screen_write_mode_set(sctx, mode_flag::MODE_CURSOR), // TCEM
+                25 => (*sctx).mode_set(mode_flag::MODE_CURSOR), // TCEM
                 1000 => {
-                    screen_write_mode_clear(sctx, ALL_MOUSE_MODES);
-                    screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_STANDARD);
+                    (*sctx).mode_clear(ALL_MOUSE_MODES);
+                    (*sctx).mode_set(mode_flag::MODE_MOUSE_STANDARD);
                 }
                 1002 => {
-                    screen_write_mode_clear(sctx, ALL_MOUSE_MODES);
-                    screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_BUTTON);
+                    (*sctx).mode_clear(ALL_MOUSE_MODES);
+                    (*sctx).mode_set(mode_flag::MODE_MOUSE_BUTTON);
                 }
                 1003 => {
-                    screen_write_mode_clear(sctx, ALL_MOUSE_MODES);
-                    screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_ALL);
+                    (*sctx).mode_clear(ALL_MOUSE_MODES);
+                    (*sctx).mode_set(mode_flag::MODE_MOUSE_ALL);
                 }
-                1004 => screen_write_mode_set(sctx, mode_flag::MODE_FOCUSON),
-                1005 => screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_UTF8),
-                1006 => screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_SGR),
+                1004 => (*sctx).mode_set(mode_flag::MODE_FOCUSON),
+                1005 => (*sctx).mode_set(mode_flag::MODE_MOUSE_UTF8),
+                1006 => (*sctx).mode_set(mode_flag::MODE_MOUSE_SGR),
                 47 | 1047 => screen_write_alternateon(sctx, gc, 0),
                 1049 => screen_write_alternateon(sctx, gc, 1),
-                2004 => screen_write_mode_set(sctx, mode_flag::MODE_BRACKETPASTE),
+                2004 => (*sctx).mode_set(mode_flag::MODE_BRACKETPASTE),
                 2031 => {
-                    screen_write_mode_set(sctx, mode_flag::MODE_THEME_UPDATES);
+                    (*sctx).mode_set(mode_flag::MODE_THEME_UPDATES);
                     if !ictx.wp.is_null() {
                         (*ictx.wp).last_theme = window_pane_get_theme(ictx.wp);
                         (*ictx.wp).flags &= !window_pane_flags::PANE_THEMECHANGED;

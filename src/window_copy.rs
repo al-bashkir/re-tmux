@@ -1377,8 +1377,7 @@ fn window_copy_mode_init(
         for i in 0..screen_size_y(&raw mut (*data).screen) {
             window_copy_write_line(wme, &raw mut ctx, i);
         }
-        screen_write_cursormove(
-            &raw mut ctx,
+        ctx.cursormove(
             window_copy_cursor_offset(
                 (*wme).id,
                 (*data).cx,
@@ -1519,7 +1518,7 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
         if (*data).backing_written != 0 {
             // On the second or later line, do a CRLF before writing
             // (so it's on a new line).
-            screen_write_carriagereturn(&raw mut backing_ctx);
+            backing_ctx.carriagereturn();
             screen_write_linefeed(&raw mut backing_ctx, false, 8);
         } else {
             (*data).backing_written = 1;
@@ -6116,7 +6115,7 @@ unsafe fn window_copy_write_one(
         let gd = &*screen_grid((*data).backing);
         let emacs = window_copy_emacs((*wme).id);
 
-        screen_write_cursormove(ctx, px as i32, py as i32, 0);
+        (*ctx).cursormove(px as i32, py as i32, 0);
         for fx in 0..nx {
             let mut gc = grid_get_cell(gd, fx, fy);
             let draw = window_copy_cell_draw(&gc, fx, nx);
@@ -6133,7 +6132,7 @@ unsafe fn window_copy_write_one(
                     let (cx, cy) = ((*(*ctx).s).cx, (*(*ctx).s).cy);
                     if cy == py && cx <= px + fx {
                         gc.flags &= !grid_flag::PADDING;
-                        screen_write_cursormove(ctx, (px + fx) as i32, py as i32, 0);
+                        (*ctx).cursormove((px + fx) as i32, py as i32, 0);
                         screen_write_putc(ctx, &raw const gc, b' ');
                     }
                 }
@@ -6367,7 +6366,7 @@ pub unsafe fn window_copy_write_line(
         if width != 0 {
             let current = py == (*data).cy;
             let line_number = mode.number(py, (*data).cy, (*data).oy, hsize);
-            screen_write_cursormove(ctx, 0, py as i32, 0);
+            (*ctx).cursormove(0, py as i32, 0);
             screen_write_nputs!(
                 ctx,
                 width as isize,
@@ -6397,7 +6396,7 @@ pub unsafe fn window_copy_write_line(
             if *value != b'\0' {
                 let expanded = format_expand(ft, value);
                 if *expanded != b'\0' {
-                    screen_write_cursormove(ctx, width as i32, 0, 0);
+                    (*ctx).cursormove(width as i32, 0, 0);
                     format_draw(
                         ctx,
                         &raw const st.position,
@@ -6412,8 +6411,7 @@ pub unsafe fn window_copy_write_line(
         }
 
         if py == (*data).cy && (*data).cx >= content_sx {
-            screen_write_cursormove(
-                ctx,
+            (*ctx).cursormove(
                 window_copy_cursor_offset((*wme).id, (*data).cx, screen_size_x(s)) as i32,
                 py as i32,
                 0,
@@ -6492,8 +6490,7 @@ unsafe fn window_copy_write_lines_and_cursor(
         for i in py..(py + ny) {
             window_copy_write_line(wme, ctx, i);
         }
-        screen_write_cursormove(
-            ctx,
+        (*ctx).cursormove(
             window_copy_cursor_offset(
                 (*wme).id,
                 (*data).cx,
@@ -7312,7 +7309,7 @@ fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
         } else {
             screen_write_start_pane(wp, null_mut())
         };
-        screen_write_cursormove(&raw mut ctx, 0, 0, 0);
+        ctx.cursormove(0, 0, 0);
         if up {
             screen_write_deleteline(&raw mut ctx, ny, 8);
         } else {
@@ -7321,8 +7318,7 @@ fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
         for line in window_copy_scrolled_lines(up, screen_size_y(s), ny, (*s).sel.is_some()) {
             window_copy_write_line(wme, &raw mut ctx, line);
         }
-        screen_write_cursormove(
-            &raw mut ctx,
+        ctx.cursormove(
             window_copy_cursor_offset((*wme).id, (*data).cx, screen_size_x(s)) as i32,
             (*data).cy as i32,
             0,

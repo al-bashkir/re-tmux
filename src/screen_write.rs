@@ -222,49 +222,6 @@ extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, arg: *mut
     unsafe { tty_update_window_offset(w.as_ptr()) };
 }
 
-/// Set cursor position.
-unsafe fn screen_write_set_cursor(ctx: *mut screen_write_ctx, mut cx: i32, mut cy: i32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let wp = (*ctx).wp;
-        let s = (*ctx).s;
-        let tv: timeval = timeval {
-            tv_usec: 10000,
-            tv_sec: 0,
-        };
-
-        if cx != -1 && cx as u32 == (*s).cx && cy != -1 && cy as u32 == (*s).cy {
-            return;
-        }
-
-        if cx != -1 {
-            if cx as u32 > screen_size_x(s) {
-                cx = screen_size_x(s) as i32 - 1;
-            } // allow last column
-            (*s).cx = cx as u32;
-        }
-        if cy != -1 {
-            if cy as u32 > screen_size_y(s) - 1 {
-                cy = screen_size_y(s) as i32 - 1;
-            }
-            (*s).cy = cy as u32;
-        }
-
-        if wp.is_null() {
-            return;
-        }
-        let w = (*wp).window;
-
-        if !(*w).offset_timer.initialized() {
-            (*w).offset_timer
-                .set(screen_write_offset_timer, id_bits(WindowId((*w).id)));
-        }
-        if !(*w).offset_timer.pending() {
-            (*w).offset_timer.add(Some(&tv));
-        }
-    }
-}
-
 /// Do a full redraw of the pane of a context: the pane pointer is null if the pane is gone.
 ///
 /// # Safety
@@ -825,7 +782,7 @@ pub fn screen_write_pane_cursormove(wp: PaneId, x: i32, y: i32) {
     };
     // SAFETY: the context is the one that `screen_write_start_pane_id` made just now.
     unsafe {
-        screen_write_cursormove(&raw mut ctx, x, y, 0);
+        ctx.cursormove(x, y, 0);
         screen_write_stop(&raw mut ctx);
     }
 }
@@ -851,6 +808,204 @@ impl screen_write_ctx<'_> {
         // SAFETY: as for `screen`, and `&mut self` means that the context makes no other
         // reference of the screen now.
         unsafe { &mut *self.s }
+    }
+}
+
+/// The cursor, the modes and the scroll region of the screen of a context. The methods are safe:
+/// the pane of a context (if it has one) is valid for the life of the context (the start
+/// functions say so), and they make no reference of the screen that lives across a call.
+impl screen_write_ctx<'_> {
+    /// Set cursor position.
+    fn set_cursor(&mut self, mut cx: i32, mut cy: i32) {
+        let tv: timeval = timeval {
+            tv_usec: 10000,
+            tv_sec: 0,
+        };
+
+        let s = self.screen_mut();
+        if cx != -1 && cx as u32 == s.cx && cy != -1 && cy as u32 == s.cy {
+            return;
+        }
+
+        let (sx, sy) = (s.grid().sx, s.grid().sy);
+        if cx != -1 {
+            if cx as u32 > sx {
+                cx = sx as i32 - 1;
+            } // allow last column
+            s.cx = cx as u32;
+        }
+        if cy != -1 {
+            if cy as u32 > sy - 1 {
+                cy = sy as i32 - 1;
+            }
+            s.cy = cy as u32;
+        }
+
+        let wp = self.wp;
+        if wp.is_null() {
+            return;
+        }
+        // SAFETY: `wp` is a valid pane, and it has a window.
+        unsafe {
+            let w = (*wp).window;
+
+            if !(*w).offset_timer.initialized() {
+                (*w).offset_timer
+                    .set(screen_write_offset_timer, id_bits(WindowId((*w).id)));
+            }
+            if !(*w).offset_timer.pending() {
+                (*w).offset_timer.add(Some(&tv));
+            }
+        }
+    }
+
+    /// Reset screen state.
+    pub fn reset(&mut self) {
+        screen_reset_tabs(self.screen_mut());
+        let sy = self.screen().grid().sy;
+        self.scrollregion(0, sy - 1);
+
+        let s = self.screen_mut();
+        s.mode = mode_flag::MODE_CURSOR | mode_flag::MODE_WRAP;
+
+        // SAFETY: the global options live as long as the process.
+        if unsafe { options_get_number_(global_options(), "extended-keys") } == 2 {
+            s.mode = (s.mode & !EXTENDED_KEY_MODES) | mode_flag::MODE_KEYS_EXTENDED;
+        }
+
+        // SAFETY: `self` is a context that a start function made.
+        unsafe { screen_write_clearscreen(self, 8) };
+        self.set_cursor(0, 0);
+    }
+
+    /// Set a mode.
+    pub fn mode_set(&mut self, mode: mode_flag) {
+        self.screen_mut().mode |= mode;
+    }
+
+    /// Clear a mode.
+    pub fn mode_clear(&mut self, mode: mode_flag) {
+        self.screen_mut().mode &= !mode;
+    }
+
+    /// Flush pending output before clearing sync mode (C b2de803871, taken early: without it the
+    /// cells that arrive in the same read as the end of the update are drawn outside of it).
+    pub fn end_sync(&mut self) {
+        let wp = self.wp;
+
+        if wp.is_null() {
+            return;
+        }
+        // SAFETY: `wp` is a valid pane, and `self` is a context that a start function made.
+        unsafe {
+            if (*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
+                screen_write_collect_flush(self, 0, "screen_write_end_sync");
+            }
+            screen_write_stop_sync(wp);
+        }
+    }
+
+    /// Cursor up by ny.
+    pub fn cursorup(&mut self, ny: u32) {
+        let s = self.screen();
+        let (cx, cy) = screen_write_cursorup_to(s.cx, s.cy, ny, s.rupper, s.grid().sx);
+
+        self.set_cursor(cx as i32, cy as i32);
+    }
+
+    /// Cursor down by ny.
+    pub fn cursordown(&mut self, ny: u32) {
+        let s = self.screen();
+        let to = screen_write_cursordown_to(s.cx, s.cy, ny, s.rlower, s.grid().sx, s.grid().sy);
+
+        if let Some((cx, cy)) = to {
+            self.set_cursor(cx as i32, cy as i32);
+        }
+    }
+
+    /// Cursor right by nx.
+    pub fn cursorright(&mut self, nx: u32) {
+        let s = self.screen();
+        let (cx, cy) = (screen_write_cursorright_to(s.cx, nx, s.grid().sx), s.cy);
+
+        if let Some(cx) = cx {
+            self.set_cursor(cx as i32, cy as i32);
+        }
+    }
+
+    /// Cursor left by nx.
+    pub fn cursorleft(&mut self, nx: u32) {
+        let s = self.screen();
+        let (cx, cy) = (screen_write_cursorleft_to(s.cx, nx), s.cy);
+
+        if let Some(cx) = cx {
+            self.set_cursor(cx as i32, cy as i32);
+        }
+    }
+
+    /// Backspace; cursor left unless at start of wrapped line when can move up.
+    pub fn backspace(&mut self) {
+        let s = self.screen_mut();
+        let mut cx = s.cx;
+        let mut cy = s.cy;
+
+        if cx == 0 {
+            if cy == 0 {
+                return;
+            }
+            let sx = s.grid().sx;
+            let gd = s.grid_mut();
+            let y = gd.hsize + cy - 1;
+            let gl = grid_get_line(gd, y);
+            if gl.flags.intersects(grid_line_flag::WRAPPED) {
+                cy -= 1;
+                cx = sx - 1;
+            }
+        } else {
+            cx -= 1;
+        }
+
+        self.set_cursor(cx as i32, cy as i32);
+    }
+
+    /// Move cursor to px,py.
+    pub fn cursormove(&mut self, px: i32, py: i32, origin: i32) {
+        let s = self.screen();
+
+        let (px, py) = screen_write_cursormove_to(
+            px,
+            py,
+            origin != 0 && s.mode.intersects(mode_flag::MODE_ORIGIN),
+            (s.rupper, s.rlower),
+            (s.grid().sx, s.grid().sy),
+        );
+
+        // log_debug("%s: from %u,%u to %u,%u", __func__, (*s).cx, (*s).cy, px, py);
+        self.set_cursor(px, py);
+    }
+
+    /// Set scroll region.
+    pub fn scrollregion(&mut self, rupper: u32, rlower: u32) {
+        let sy = self.screen().grid().sy;
+
+        let Some((rupper, rlower)) = screen_write_scrollregion_to(rupper, rlower, sy) else {
+            return;
+        }; // cannot be one line
+
+        // SAFETY: `self` is a context that a start function made.
+        unsafe { screen_write_collect_flush(self, 0, "screen_write_scrollregion") };
+
+        // Cursor moves to top-left.
+        self.set_cursor(0, 0);
+
+        let s = self.screen_mut();
+        s.rupper = rupper;
+        s.rlower = rlower;
+    }
+
+    /// Carriage return (cursor to start of line).
+    pub fn carriagereturn(&mut self) {
+        self.set_cursor(0, -1);
     }
 }
 
@@ -921,8 +1076,7 @@ impl<'a> ScreenWriter<'a> {
     /// Move the cursor to a column and a line of the screen.
     #[inline]
     pub fn cursormove(&mut self, px: i32, py: i32) {
-        // SAFETY: as for `cell`.
-        unsafe { screen_write_cursormove(&raw mut self.ctx, px, py, 0) };
+        self.ctx.cursormove(px, py, 0);
     }
 
     /// Write one byte at the cursor with a cell.
@@ -1076,26 +1230,6 @@ impl PromptCanvas for ScreenWriter<'_> {
 
     fn draw_format(&mut self, base: &grid_cell, available: u32, text: &[u8], default_colours: i32) {
         ScreenWriter::draw_format(self, base, available, text, default_colours);
-    }
-}
-
-/// Reset screen state.
-pub unsafe fn screen_write_reset(ctx: *mut screen_write_ctx) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-
-        screen_reset_tabs(&mut *s);
-        screen_write_scrollregion(ctx, 0, screen_size_y(s) - 1);
-
-        (*s).mode = mode_flag::MODE_CURSOR | mode_flag::MODE_WRAP;
-
-        if options_get_number_(global_options(), "extended-keys") == 2 {
-            (*s).mode = ((*s).mode & !EXTENDED_KEY_MODES) | mode_flag::MODE_KEYS_EXTENDED;
-        }
-
-        screen_write_clearscreen(ctx, 8);
-        screen_write_set_cursor(ctx, 0, 0);
     }
 }
 
@@ -1273,7 +1407,7 @@ pub(crate) unsafe fn screen_write_vnputs_(
                 gc.attr ^= grid_attr::GRID_ATTR_CHARSET;
             } else if ch == b'\n' {
                 screen_write_linefeed(ctx, false, 8);
-                screen_write_carriagereturn(ctx);
+                (*ctx).carriagereturn();
             } else if ch == b'\t' || (ch > 0x1f && ch < 0x7f) {
                 size += 1;
                 screen_write_putc(ctx, &gc, ch);
@@ -1422,7 +1556,7 @@ pub unsafe fn screen_write_hline(
         }
         screen_write_cell(ctx, &raw const gc);
 
-        screen_write_set_cursor(ctx, cx as i32, cy as i32);
+        (*ctx).set_cursor(cx as i32, cy as i32);
     }
 }
 
@@ -1451,13 +1585,13 @@ pub unsafe fn screen_write_vline(
         screen_write_putc(ctx, &raw const gc, if top != 0 { b'w' } else { b'x' });
 
         for i in 1..(ny - 1) {
-            screen_write_set_cursor(ctx, cx as i32, (cy + i) as i32);
+            (*ctx).set_cursor(cx as i32, (cy + i) as i32);
             screen_write_putc(ctx, &raw const gc, b'x');
         }
-        screen_write_set_cursor(ctx, cx as i32, (cy + ny - 1) as i32);
+        (*ctx).set_cursor(cx as i32, (cy + ny - 1) as i32);
         screen_write_putc(ctx, &raw const gc, if bottom != 0 { b'v' } else { b'x' });
 
-        screen_write_set_cursor(ctx, cx as i32, cy as i32);
+        (*ctx).set_cursor(cx as i32, cy as i32);
     }
 }
 
@@ -1497,7 +1631,7 @@ pub unsafe fn screen_write_box(
         screen_write_cell(ctx, &raw const gc);
 
         // Draw bottom border
-        screen_write_set_cursor(ctx, cx as i32, (cy + ny - 1) as i32);
+        (*ctx).set_cursor(cx as i32, (cy + ny - 1) as i32);
         screen_write_box_border_set(lines, cell_type::CELL_RU, &mut gc);
         screen_write_cell(ctx, &gc);
         screen_write_box_border_set(lines, cell_type::CELL_LR, &mut gc);
@@ -1511,16 +1645,16 @@ pub unsafe fn screen_write_box(
         screen_write_box_border_set(lines, cell_type::CELL_UD, &mut gc);
         for i in 1..(ny - 1) {
             // left side
-            screen_write_set_cursor(ctx, cx as i32, (cy + i) as i32);
+            (*ctx).set_cursor(cx as i32, (cy + i) as i32);
             screen_write_cell(ctx, &raw const gc);
             // right side
-            screen_write_set_cursor(ctx, (cx + nx - 1) as i32, (cy + i) as i32);
+            (*ctx).set_cursor((cx + nx - 1) as i32, (cy + i) as i32);
             screen_write_cell(ctx, &raw const gc);
         }
 
         if let Some(title) = title {
             gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
-            screen_write_cursormove(ctx, (cx + 2) as i32, cy as i32, 0);
+            (*ctx).cursormove((cx + 2) as i32, cy as i32, 0);
             // C `u_int`: for a box of less than 4 columns the width wraps to a huge one, and the
             // whole title is drawn (the screen cuts it at its edge).
             format_draw(
@@ -1533,7 +1667,7 @@ pub unsafe fn screen_write_box(
             );
         }
 
-        screen_write_set_cursor(ctx, cx as i32, cy as i32);
+        (*ctx).set_cursor(cx as i32, cy as i32);
     }
 }
 
@@ -1588,40 +1722,11 @@ pub unsafe fn screen_write_preview(ctx: *mut screen_write_ctx, src: *mut screen,
         if (*src).mode.intersects(mode_flag::MODE_CURSOR) {
             let mut gc = grid_view_get_cell(&*screen_grid(src), (*src).cx, (*src).cy);
             gc.attr |= grid_attr::GRID_ATTR_REVERSE;
-            screen_write_set_cursor(
-                ctx,
+            (*ctx).set_cursor(
                 cx as i32 + ((*src).cx - px) as i32,
                 cy as i32 + ((*src).cy - py) as i32,
             );
             screen_write_cell(ctx, &raw const gc);
-        }
-    }
-}
-
-/// Set a mode.
-pub unsafe fn screen_write_mode_set(ctx: *mut screen_write_ctx, mode: mode_flag) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-
-        (*s).mode |= mode;
-
-        if log_get_level() != 0 {
-            // log_debug("%s: %s", __func__, screen_mode_to_string(mode));
-        }
-    }
-}
-
-/// Clear a mode.
-pub unsafe fn screen_write_mode_clear(ctx: *mut screen_write_ctx, mode: mode_flag) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-
-        (*s).mode &= !mode;
-
-        if log_get_level() != 0 {
-            // log_debug("%s: %s", __func__, screen_mode_to_string(mode));
         }
     }
 }
@@ -1693,23 +1798,6 @@ pub unsafe fn screen_write_stop_sync(wp: *mut window_pane) {
     }
 }
 
-/// Flush pending output before clearing sync mode (C b2de803871, taken early: without it the
-/// cells that arrive in the same read as the end of the update are drawn outside of it).
-pub unsafe fn screen_write_end_sync(ctx: *mut screen_write_ctx) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let wp = (*ctx).wp;
-
-        if wp.is_null() {
-            return;
-        }
-        if (*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
-            screen_write_collect_flush(ctx, 0, "screen_write_end_sync");
-        }
-        screen_write_stop_sync(wp);
-    }
-}
-
 /// Where the cursor at (`cx`, `cy`) goes for cursor up by `ny` (0 is 1): not above the region
 /// that it is in (`rupper` is its first row) and, after the last column, back to it.
 fn screen_write_cursorup_to(cx: u32, cy: u32, ny: u32, rupper: u32, sx: u32) -> (u32, u32) {
@@ -1727,18 +1815,6 @@ fn screen_write_cursorup_to(cx: u32, cy: u32, ny: u32, rupper: u32, sx: u32) -> 
         }
     }
     (if cx == sx { cx - 1 } else { cx }, cy - ny)
-}
-
-/// Cursor up by ny.
-pub unsafe fn screen_write_cursorup(ctx: *mut screen_write_ctx, ny: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let (cx, cy) =
-            screen_write_cursorup_to((*s).cx, (*s).cy, ny, (*s).rupper, screen_size_x(s));
-
-        screen_write_set_cursor(ctx, cx as i32, cy as i32);
-    }
 }
 
 /// Where the cursor at (`cx`, `cy`) goes for cursor down by `ny` (0 is 1): not below the region
@@ -1774,26 +1850,6 @@ fn screen_write_cursordown_to(
     }
 }
 
-/// Cursor down by ny.
-pub unsafe fn screen_write_cursordown(ctx: *mut screen_write_ctx, ny: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s: *mut screen = (*ctx).s;
-        let to = screen_write_cursordown_to(
-            (*s).cx,
-            (*s).cy,
-            ny,
-            (*s).rlower,
-            screen_size_x(s),
-            screen_size_y(s),
-        );
-
-        if let Some((cx, cy)) = to {
-            screen_write_set_cursor(ctx, cx as i32, cy as i32);
-        }
-    }
-}
-
 /// Where the cursor in column `cx` goes for cursor right by `nx` (0 is 1): not past the last
 /// column. None: it does not move. The cursor can be after the last column (`cx` is the width).
 /// The room wraps then, as the `u_int` of C does, so `nx` is not cut and the column that the
@@ -1804,62 +1860,12 @@ fn screen_write_cursorright_to(cx: u32, nx: u32, sx: u32) -> Option<u32> {
     if nx == 0 { None } else { Some(cx + nx) }
 }
 
-/// Cursor right by nx.
-pub unsafe fn screen_write_cursorright(ctx: *mut screen_write_ctx, nx: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-
-        if let Some(cx) = screen_write_cursorright_to((*s).cx, nx, screen_size_x(s)) {
-            screen_write_set_cursor(ctx, cx as i32, (*s).cy as i32);
-        }
-    }
-}
-
 /// Where the cursor in column `cx` goes for cursor left by `nx` (0 is 1): not before column 0.
 /// None: it does not move.
 fn screen_write_cursorleft_to(cx: u32, nx: u32) -> Option<u32> {
     let nx = nx.max(1).min(cx);
 
     if nx == 0 { None } else { Some(cx - nx) }
-}
-
-/// Cursor left by nx.
-pub unsafe fn screen_write_cursorleft(ctx: *mut screen_write_ctx, nx: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-
-        if let Some(cx) = screen_write_cursorleft_to((*s).cx, nx) {
-            screen_write_set_cursor(ctx, cx as i32, (*s).cy as i32);
-        }
-    }
-}
-
-/// Backspace; cursor left unless at start of wrapped line when can move up.
-pub unsafe fn screen_write_backspace(ctx: *mut screen_write_ctx) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let mut cx = (*s).cx;
-        let mut cy = (*s).cy;
-
-        if cx == 0 {
-            if cy == 0 {
-                return;
-            }
-            let y = (*screen_grid(s)).hsize + cy - 1;
-            let gl = grid_get_line(&mut *screen_grid(s), y);
-            if gl.flags.intersects(grid_line_flag::WRAPPED) {
-                cy -= 1;
-                cx = screen_size_x(s) - 1;
-            }
-        } else {
-            cx -= 1;
-        }
-
-        screen_write_set_cursor(ctx, cx as i32, cy as i32);
-    }
 }
 
 /// VT100 alignment test.
@@ -1884,7 +1890,7 @@ pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
             }
         }
 
-        screen_write_set_cursor(ctx, 0, 0);
+        (*ctx).set_cursor(0, 0);
 
         (*s).rupper = 0;
         (*s).rlower = screen_size_y(s) - 1;
@@ -2395,25 +2401,6 @@ fn screen_write_cursormove_to(
     (px, py)
 }
 
-/// Move cursor to px,py.
-pub unsafe fn screen_write_cursormove(ctx: *mut screen_write_ctx, px: i32, py: i32, origin: i32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-
-        let (px, py) = screen_write_cursormove_to(
-            px,
-            py,
-            origin != 0 && (*s).mode.intersects(mode_flag::MODE_ORIGIN),
-            ((*s).rupper, (*s).rlower),
-            (screen_size_x(s), screen_size_y(s)),
-        );
-
-        // log_debug("%s: from %u,%u to %u,%u", __func__, (*s).cx, (*s).cy, px, py);
-        screen_write_set_cursor(ctx, px, py);
-    }
-}
-
 /// Reverse index (up with scroll).
 pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
     // SAFETY: the contract of the module.
@@ -2448,7 +2435,7 @@ pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
 
             screen_write_redraw_pane(ctx, &raw mut ttyctx);
         } else if (*s).cy > 0 {
-            screen_write_set_cursor(ctx, -1, (*s).cy as i32 - 1);
+            (*ctx).set_cursor(-1, (*s).cy as i32 - 1);
         }
     }
 }
@@ -2462,27 +2449,6 @@ fn screen_write_scrollregion_to(rupper: u32, rlower: u32, sy: u32) -> Option<(u3
         return None;
     }
     Some((rupper, rlower))
-}
-
-/// Set scroll region.
-pub unsafe fn screen_write_scrollregion(ctx: *mut screen_write_ctx, rupper: u32, rlower: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-
-        let Some((rupper, rlower)) = screen_write_scrollregion_to(rupper, rlower, screen_size_y(s))
-        else {
-            return;
-        }; // cannot be one line
-
-        screen_write_collect_flush(ctx, 0, "screen_write_scrollregion");
-
-        // Cursor moves to top-left.
-        screen_write_set_cursor(ctx, 0, 0);
-
-        (*s).rupper = rupper;
-        (*s).rlower = rlower;
-    }
 }
 
 /// Line feed.
@@ -2530,7 +2496,7 @@ pub unsafe fn screen_write_linefeed(ctx: *mut screen_write_ctx, wrapped: bool, b
             screen_write_collect_scroll(ctx, bg);
             (*ctx).scrolled += 1;
         } else if (*s).cy < screen_size_y(s) - 1 {
-            screen_write_set_cursor(ctx, -1, (*s).cy as i32 + 1);
+            (*ctx).set_cursor(-1, (*s).cy as i32 + 1);
         }
     }
 }
@@ -2614,14 +2580,6 @@ pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32
     }
 }
 
-/// Carriage return (cursor to start of line).
-pub unsafe fn screen_write_carriagereturn(ctx: *mut screen_write_ctx) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        screen_write_set_cursor(ctx, 0, -1);
-    }
-}
-
 /// Clear to end of screen from cursor.
 pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32) {
     // SAFETY: the contract of the module.
@@ -2682,7 +2640,7 @@ pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32)
         for y in (ocy + 1)..sy {
             screen_write_clear_visible(ctx, 0, y, sx, bg);
         }
-        screen_write_set_cursor(ctx, ocx as i32, ocy as i32);
+        (*ctx).set_cursor(ocx as i32, ocy as i32);
     }
 }
 
@@ -2737,7 +2695,7 @@ pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u3
             screen_write_clear_visible(ctx, 0, y, sx, bg);
         }
         screen_write_clear_visible(ctx, 0, ocy, (ocx + 1).min(sx), bg);
-        screen_write_set_cursor(ctx, ocx as i32, ocy as i32);
+        (*ctx).set_cursor(ocx as i32, ocy as i32);
     }
 }
 
@@ -2790,7 +2748,7 @@ pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
         for y in 0..sy {
             screen_write_clear_visible(ctx, 0, y, sx, bg);
         }
-        screen_write_set_cursor(ctx, ocx as i32, ocy as i32);
+        (*ctx).set_cursor(ocx as i32, ocy as i32);
     }
 }
 
@@ -2963,7 +2921,7 @@ unsafe fn screen_write_collect_flush_line(ctx: *mut screen_write_ctx, y: u32) ->
                 }
                 let w_length = w_end - w_start;
 
-                screen_write_set_cursor(ctx, w_start as i32, y as i32);
+                (*ctx).set_cursor(w_start as i32, y as i32);
                 if ci.type_ == screen_write_citem_type::Clear {
                     screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
                     ttyctx.bg = ci.bg;
@@ -3105,7 +3063,7 @@ unsafe fn screen_write_clear_visible(
 ) {
     // SAFETY: the contract of the module.
     unsafe {
-        screen_write_set_cursor(ctx, -1, y as i32);
+        (*ctx).set_cursor(-1, y as i32);
         for (px, n) in screen_write_visible_ranges(ctx, cx, y, nx) {
             screen_write_collect_insert_clear(ctx, px, n, bg);
         }
@@ -3223,7 +3181,7 @@ pub unsafe fn screen_write_collect_end(ctx: *mut screen_write_ctx) {
         if bnx != 0 {
             screen_write_insert_clears(cl, &*screen_grid(s), cy, bx, bnx);
         }
-        screen_write_set_cursor(ctx, ((*s).cx + ci.used) as i32, -1);
+        (*ctx).set_cursor(((*s).cx + ci.used) as i32, -1);
 
         let mut xx = (*s).cx;
         while xx < screen_size_x(s) {
@@ -3279,7 +3237,7 @@ pub unsafe fn screen_write_collect_add(ctx: *mut screen_write_ctx, gc: *const gr
             // log_debug!("%s: wrapped at %u,%u", __func__, (*s).cx, (*s).cy);
             (*ctx).item.wrapped = true;
             screen_write_linefeed(ctx, true, 8);
-            screen_write_set_cursor(ctx, 0, -1);
+            (*ctx).set_cursor(0, -1);
         }
 
         if (*ctx).item.used == 0 {
@@ -3345,7 +3303,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gcp: *const grid_cel
         if (*s).mode.intersects(mode_flag::MODE_WRAP) && width <= sx && (*s).cx > sx - width {
             // log_debug("%s: wrapped at %u,%u", __func__, (*s).cx, (*s).cy);
             screen_write_linefeed(ctx, true, 8);
-            screen_write_set_cursor(ctx, 0, -1);
+            (*ctx).set_cursor(0, -1);
             screen_write_collect_flush(ctx, 0, "screen_write_cell");
         }
 
@@ -3429,9 +3387,9 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gcp: *const grid_cel
         // replace it.
         let not_wrap = !((*s).mode.intersects(mode_flag::MODE_WRAP)) as i32;
         if (*s).cx <= (sx as i32 - not_wrap - width as i32) as u32 {
-            screen_write_set_cursor(ctx, ((*s).cx + width) as i32, -1);
+            (*ctx).set_cursor(((*s).cx + width) as i32, -1);
         } else {
-            screen_write_set_cursor(ctx, sx as i32 - not_wrap, -1);
+            (*ctx).set_cursor(sx as i32 - not_wrap, -1);
         }
 
         // Create space for character in insert mode.
@@ -3600,7 +3558,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: &grid_cell) -
         // cached cursor position in the tty, since we don't really know
         // whether the terminal thought the character was width 1 or width 2
         // and what it is going to do now.
-        screen_write_set_cursor(ctx, cx as i32 - n as i32, cy as i32);
+        (*ctx).set_cursor(cx as i32 - n as i32, cy as i32);
         screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
         ttyctx.cell = &raw const last;
         if force_wide {
@@ -3609,7 +3567,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: &grid_cell) -
         if screen_write_should_draw_line(ctx, cy) {
             tty_write(tty_cmd_cell, &raw mut ttyctx);
         }
-        screen_write_set_cursor(ctx, cx as i32, cy as i32);
+        (*ctx).set_cursor(cx as i32, cy as i32);
 
         true
     }
@@ -3792,9 +3750,9 @@ pub(crate) unsafe fn screen_write_sixelimage(
             }
             (*ctx).scrolled += lines;
             if lines > cy {
-                screen_write_cursormove(ctx, -1, 0, 0);
+                (*ctx).cursormove(-1, 0, 0);
             } else {
-                screen_write_cursormove(ctx, -1, cy as i32 - lines as i32, 0);
+                (*ctx).cursormove(-1, cy as i32 - lines as i32, 0);
             }
         }
         screen_write_collect_flush(ctx, 0, "screen_write_sixelimage");
@@ -3808,7 +3766,7 @@ pub(crate) unsafe fn screen_write_sixelimage(
         tty_write(crate::tty_::tty_cmd_sixelimage, &raw mut ttyctx);
 
         log_debug!("before screen_write_cursormove");
-        screen_write_cursormove(ctx, 0, (cy + y) as i32, 0);
+        (*ctx).cursormove(0, (cy + y) as i32, 0);
     }
 }
 

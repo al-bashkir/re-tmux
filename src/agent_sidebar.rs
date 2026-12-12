@@ -605,7 +605,7 @@ unsafe fn put_char(ctx: *mut screen_write_ctx, gc: &mut grid_cell, ch: char) {
 unsafe fn write_row(ctx: *mut screen_write_ctx, y: u32, row: &Row) {
     // SAFETY: the caller gives a valid context.
     unsafe {
-        screen_write_cursormove(ctx, 0, y as i32, 0);
+        (*ctx).cursormove(0, y as i32, 0);
         for run in row {
             let mut gc = GRID_DEFAULT_CELL;
             gc.fg = run.fg;
@@ -782,7 +782,7 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
             write_row(&raw mut ctx, y as u32, row);
         }
         // The border is the last column.
-        screen_write_cursormove(&raw mut ctx, w as i32 - 1, 0, 0);
+        ctx.cursormove(w as i32 - 1, 0, 0);
         let border = border_cell(c);
         screen_write_vline(&raw mut ctx, rows, 0, 0, &raw const border);
         // The scroll bar replaces the border below the title when not all agents fit.
@@ -792,7 +792,7 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
                 .into_iter()
                 .enumerate()
             {
-                screen_write_cursormove(&raw mut ctx, w as i32 - 1, y as i32 + 1, 0);
+                ctx.cursormove(w as i32 - 1, y as i32 + 1, 0);
                 put_char(&raw mut ctx, &mut gc, ch);
             }
         }

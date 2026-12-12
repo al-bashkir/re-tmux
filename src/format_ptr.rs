@@ -781,7 +781,8 @@ impl DrawCtx {
     /// Move the cursor (`screen_write_cursormove` with no origin mode).
     pub fn cursormove(&mut self, px: i32, py: i32) {
         // SAFETY: the context is started (see `new`).
-        unsafe { screen_write_cursormove(self.ctx.as_ptr(), px, py, 0) };
+        // SAFETY: the context is started (see `new`), and nothing else uses it.
+        unsafe { self.ctx.as_mut() }.cursormove(px, py, 0);
     }
 
     /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.
