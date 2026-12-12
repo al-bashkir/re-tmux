@@ -3497,6 +3497,16 @@ mod static_table_tests {
         let names = NAMES.map(|name| unsafe { CStr::from_ptr(name.as_ptr().cast()) });
         assert_eq!(names, [c"first", c"second"]);
     }
+
+    #[test]
+    fn cstr_bytes_of_null_and_a_string() {
+        // SAFETY: a null pointer and a NUL-terminated string.
+        unsafe {
+            assert_eq!(cstr_bytes(std::ptr::null()), None);
+            assert_eq!(cstr_bytes(c"ab".as_ptr().cast()), Some(&b"ab"[..]));
+            assert_eq!(cstr_bytes(c"".as_ptr().cast()), Some(&b""[..]));
+        }
+    }
 }
 
 #[cfg(test)]

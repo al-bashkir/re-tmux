@@ -16,7 +16,7 @@
 //! commands and the modes. Each `sort_get_*` function collects the objects, builds a small key
 //! for each one, and sorts the keys; only the key builders read the core structures.
 
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -379,9 +379,7 @@ impl client_snap {
                     return None;
                 }
                 Some(Self {
-                    // SAFETY: the name of a client is null or a C string that lives as long as the
-                    // client.
-                    name: unsafe { cstr_bytes(c.name) }.map(<[u8]>::to_vec),
+                    name: c.text(ClientText::Name),
                     sx: c.tty.sx,
                     sy: c.tty.sy,
                     creation: c.creation_time,
@@ -1149,16 +1147,6 @@ mod tests {
         assert!(would_swap(SORT_NAME, &a, &c));
         assert!(!would_swap(SORT_INDEX, &a, &c));
         assert!(would_swap(SORT_ACTIVITY, &a, &winlink(2, "w", 2)));
-    }
-
-    #[test]
-    fn cstr_bytes_of_null_and_a_string() {
-        // SAFETY: a null pointer and a NUL-terminated string.
-        unsafe {
-            assert_eq!(cstr_bytes(std::ptr::null()), None);
-            assert_eq!(cstr_bytes(c"ab".as_ptr().cast()), Some(&b"ab"[..]));
-            assert_eq!(cstr_bytes(c"".as_ptr().cast()), Some(&b""[..]));
-        }
     }
 
     #[test]
