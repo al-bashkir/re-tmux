@@ -2195,7 +2195,8 @@ unsafe fn tty_keys_clipboard(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
 
         // Create a buffer if requested.
         if (*tty).flags.intersects(tty_flags::TTY_OSC52QUERY) {
-            paste_add(null_mut(), out, decoded.len());
+            paste_add_bytes(b"buffer", std::slice::from_raw_parts(out, decoded.len()));
+            free_(out);
             (*tty).clipboard_timer.del();
             (*tty).flags &= !tty_flags::TTY_OSC52QUERY;
         } else {

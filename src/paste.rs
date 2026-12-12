@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -35,7 +35,7 @@ pub struct paste_buffer {
 impl paste_buffer {
     /// The start of the data for a list, with the bytes shown as `utf8_strvis` shows them, and
     /// `...` if it is cut.
-    fn sample(&self) -> String {
+    pub(crate) fn sample(&self) -> String {
         let width = 200;
 
         let data = &self.data[..self.data.len().min(width)];
@@ -177,54 +177,19 @@ impl PasteStore {
     }
 }
 
-fn buffer_ptr(pb: Option<&paste_buffer>) -> *mut paste_buffer {
-    pb.map_or(null_mut(), |pb| std::ptr::from_ref(pb).cast_mut())
-}
-
 fn paste_fire_event(name: &str, pbname: &[u8]) {
     let mut ep = event_payload_create();
     event_payload_set_string(&mut ep, "paste_buffer", pbname);
     events_fire(name, ep);
 }
 
-// The functions that take a `*mut paste_buffer` are adapters for code that holds a buffer by
-// pointer. The pointer is valid until the buffer is freed, and nothing writes through it: a buffer
-// changes through the store.
-
-/// The data of a buffer and, if `size` is not null, its size. The data has no NUL after it.
-///
-/// # Safety
-/// `pb` is a valid buffer of the store; `size` is null or valid for a write.
-pub unsafe fn paste_buffer_data(pb: *mut paste_buffer, size: *mut usize) -> *const u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        if !size.is_null() {
-            *size = (*pb).data.len();
-        }
-        (*pb).data.as_ptr()
-    }
-}
-
 pub fn paste_is_empty() -> bool {
     with_paste(PasteStore::is_empty)
 }
 
-/// Get the most recent automatic buffer; `name` gets a copy of its name (the buffer may be freed
-/// while the name is used).
-///
-/// # Safety
-/// `name` is null or valid for a write.
-pub unsafe fn paste_get_top(name: *mut Option<Vec<u8>>) -> *mut paste_buffer {
-    with_paste(|store| {
-        let pb = store.top();
-        if let Some(pb) = pb
-            && !name.is_null()
-        {
-            // SAFETY: a non-null `name` is valid for a write, as the caller says.
-            unsafe { *name = Some(pb.name.clone()) };
-        }
-        buffer_ptr(pb)
-    })
+/// A copy of the data of the newest automatic buffer.
+pub fn paste_top_data() -> Option<Vec<u8>> {
+    with_paste(|store| store.top().map(|pb| pb.data.clone()))
 }
 
 /// The name of the newest automatic buffer.
@@ -244,13 +209,11 @@ pub fn paste_data_by_name(name: &[u8]) -> Option<Vec<u8>> {
 
 /// Ask the terminal of a client to set its selection to `data`.
 pub fn paste_set_selection(c: ClientId, data: &[u8]) {
-    let cp = client_ptr_any(c);
-    if cp.is_null() {
-        return;
-    }
-    // SAFETY: `cp` is the pointer of a client entry, which lives until the client is freed, and
-    // `data` is valid for its length.
-    unsafe { tty_set_selection(&raw mut (*cp).tty, c!(""), data.as_ptr(), data.len()) };
+    // The write sends bytes to the terminal and calls no other server code.
+    with_state(|st| {
+        st.clients
+            .with_mut_any(c, |cl| tty_set_selection_(&mut cl.tty, Some(b""), data))
+    });
 }
 
 /// Delete the buffer of a name. The event comes first, so a handler still sees the buffer.
@@ -310,23 +273,6 @@ fn paste_add_limit(prefix: &[u8], data: &[u8], limit: i64) {
     });
 
     paste_fire_event("paste-buffer-changed", &name);
-}
-
-/// Add an automatic buffer and free the data (adapter for old callers). A null prefix is
-/// "buffer".
-///
-/// # Safety
-/// `prefix` is null or a valid C string; `data` is malloc memory of `size` bytes, which nothing
-/// uses after this.
-pub unsafe fn paste_add(prefix: *const u8, data: *mut u8, size: usize) {
-    // SAFETY: as the caller says.
-    unsafe {
-        if size != 0 {
-            let prefix = cstr_bytes(prefix).unwrap_or(b"buffer");
-            paste_add_bytes(prefix, std::slice::from_raw_parts(data, size));
-        }
-        free_(data);
-    }
 }
 
 /// Clean a buffer name as other names are; None if it is not valid (also a name with a NUL byte).
@@ -425,15 +371,6 @@ pub fn paste_replace_bytes(name: &[u8], data: &[u8]) {
     });
 
     paste_fire_event("paste-buffer-changed", name);
-}
-
-/// The start of the data of a buffer, for a list.
-///
-/// # Safety
-/// `pb` is a valid buffer of the store.
-pub unsafe fn paste_make_sample(pb: *mut paste_buffer) -> String {
-    // SAFETY: as the caller says.
-    unsafe { (*pb).sample() }
 }
 
 #[cfg(test)]

@@ -3650,12 +3650,10 @@ unsafe fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
             return;
         }
         if state == 1 {
-            let pb = paste_get_top(null_mut());
-            if pb.is_null() {
+            let Some(data) = paste_top_data() else {
                 return;
-            }
-            let mut len: usize = 0;
-            let buf = paste_buffer_data(pb, &raw mut len);
+            };
+            let (buf, len) = (data.as_ptr(), data.len());
             if ictx.input_end == input_end_type::INPUT_END_BEL {
                 input_reply_clipboard(ictx.owner, buf, len, b"\x07", clip);
             } else {
@@ -3735,14 +3733,16 @@ unsafe fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
                 return;
             }
             tty_set_selection(&raw mut (*ictx.c).tty, clip.as_ptr(), out, outlen as usize);
-            paste_add(null(), out, outlen as usize);
+            paste_add_bytes(b"buffer", std::slice::from_raw_parts(out, outlen as usize));
+            free_(out);
         } else {
             // Normal window.
             let mut ctx = screen_write_start_pane(wp, null_mut());
             ctx.setselection(&clip, std::slice::from_raw_parts(out, outlen as usize));
             screen_write_stop(&raw mut ctx);
             events_fire_pane("pane-set-clipboard", pane_id_of(wp));
-            paste_add(null(), out, outlen as usize);
+            paste_add_bytes(b"buffer", std::slice::from_raw_parts(out, outlen as usize));
+            free_(out);
         }
     }
 }
@@ -4082,9 +4082,7 @@ unsafe fn input_request_clipboard_reply(ir: InputRequestFields, data: *mut c_voi
             return;
         }
         if state == 3 {
-            let copy: *mut u8 = xmalloc((*cd).len).as_ptr().cast();
-            libc::memcpy(copy.cast(), (*cd).buf.cast(), (*cd).len);
-            paste_add(null(), copy, (*cd).len);
+            paste_add_bytes(b"buffer", std::slice::from_raw_parts((*cd).buf, (*cd).len));
         }
 
         if ir.idx == input_end_type::INPUT_END_BEL as i32 {

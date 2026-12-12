@@ -208,17 +208,18 @@ pub(crate) fn layout_flags(c: Option<ClientId>) -> i32 {
     layout_client_flags_id(c)
 }
 
-/// The paste buffer with an order, as a pointer: a buffer is boxed, so the pointer stays valid
-/// until the store frees the buffer.
-fn paste_buffer_of(order: u32) -> Option<NonNull<paste_buffer>> {
-    NonNull::new(paste_buffer_ptr_by_order(order))
-}
-
-/// The sample of the data of a paste buffer (`paste_make_sample`), or none if the buffer is gone.
+/// The sample of the data of a paste buffer, or none if the buffer is gone.
 pub(crate) fn paste_sample(order: u32) -> Option<String> {
-    let pb = paste_buffer_of(order)?;
-    // SAFETY: the buffer is in the store, and nothing here frees a buffer.
-    Some(unsafe { paste_make_sample(pb.as_ptr()) })
+    with_paste(|store| {
+        let mut buffer = store.walk(None);
+        while let Some(pb) = buffer {
+            if pb.order == order {
+                return Some(pb.sample());
+            }
+            buffer = store.walk(Some(pb.order));
+        }
+        None
+    })
 }
 
 /// The time that a paste buffer was made, or none if the buffer is gone.

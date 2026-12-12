@@ -255,22 +255,6 @@ pub struct format_tree {
     pub tree: BTreeMap<Vec<u8>, format_entry>,
 }
 
-/// The pointer of the buffer with an order, or null if there is none (adapter for the callbacks
-/// that read the buffer through the pointer).
-pub(crate) fn paste_buffer_ptr_by_order(order: u32) -> *mut paste_buffer {
-    with_paste(|store| {
-        let mut buffer = store.walk(None);
-        while let Some(pb) = buffer {
-            if pb.order == order {
-                // The buffer is boxed: the pointer stays valid until the store frees the buffer.
-                return std::ptr::from_ref(pb).cast_mut();
-            }
-            buffer = store.walk(Some(pb.order));
-        }
-        null_mut()
-    })
-}
-
 impl format_tree {
     /// The client of the defaults, or none if it is not in the table any more.
     fn c_live(&self) -> Option<ClientId> {
