@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -339,30 +339,24 @@ fn alerts_set_message(wl: WinlinkId, type_: &str, option: &str) {
         if shown != Some(true) {
             continue;
         }
-        let Some(c) = NonNull::new(client_ptr_any(id)) else {
-            continue;
-        };
-
         if matches!(
             visual,
             Some(Ok(visual_option::VISUAL_OFF)) | Some(Ok(visual_option::VISUAL_BOTH))
         ) {
-            // SAFETY: the table holds the client, and nothing frees it before this call ends. The
-            // tty is written by the tty code (adapter for tty_.rs).
-            unsafe { tty_putcode(&mut (*c.as_ptr()).tty, tty_code_code::TTYC_BEL) };
+            with_state(|st| {
+                st.clients
+                    .with_mut_any(id, |c| tty_putcode(&mut c.tty, tty_code_code::TTYC_BEL))
+            });
         }
         if matches!(visual, Some(Ok(visual_option::VISUAL_OFF))) {
             continue;
         }
-        let current = winlink_is_current(wl, s);
-        // SAFETY: as above. The status line is written by the status code (adapter for status.rs).
-        unsafe {
-            if current {
-                status_message_set!(c.as_ptr(), -1, 1, false, false, "{type_} in current window",);
-            } else {
-                status_message_set!(c.as_ptr(), -1, 1, false, false, "{type_} in window {}", idx);
-            }
-        }
+        let text = if winlink_is_current(wl, s) {
+            format!("{type_} in current window")
+        } else {
+            format!("{type_} in window {idx}")
+        };
+        status_message_set_id(Some(id), -1, 1, false, false, text.as_bytes());
     }
 }
 
@@ -370,13 +364,67 @@ fn alerts_set_message(wl: WinlinkId, type_: &str, option: &str) {
 mod tests {
     use super::*;
 
+    /// A window with no options, no panes and no layout cell.
+    fn bare_window(id: u32) -> Box<window> {
+        let zero_time = timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        Box::new(window {
+            id,
+            latest: null_mut(),
+            name: CString::default(),
+            name_event: Timer::new(),
+            name_time: zero_time,
+            alerts_timer: Timer::new(),
+            offset_timer: Timer::new(),
+            activity_time: zero_time,
+            creation_time: zero_time,
+            active_id: None,
+            active: null_mut(),
+            modal_id: None,
+            modal: null_mut(),
+            modal_last: None,
+            was_zoomed: None,
+            last_panes: Vec::new(),
+            z_index: Vec::new(),
+            panes: Vec::new(),
+            lastlayout: -1,
+            layout: LayoutTree::new(),
+            old_layout: None,
+            sx: 80,
+            sy: 24,
+            manual_sx: 80,
+            manual_sy: 24,
+            xpixel: 0,
+            ypixel: 0,
+            new_sx: 0,
+            new_sy: 0,
+            new_xpixel: 0,
+            new_ypixel: 0,
+            redraw_scene_generation: 0,
+            menu: None,
+            menu_last_px: 0,
+            menu_last_py: 0,
+            last_new_pane_x: 0,
+            last_new_pane_y: 0,
+            sb: 0,
+            sb_pos: 0,
+            inside_cell: grid_cell::ZERO,
+            outside_cell: grid_cell::ZERO,
+            flags: window_flag::empty(),
+            alerts_queued: 0,
+            options: None,
+            winlinks: Vec::new(),
+        })
+    }
+
     /// The state goes when the thread ends. The queue must not drop its references then: a drop
     /// would ask a table that is gone, and stop the process.
     #[test]
     fn queue_is_forgotten_when_the_state_goes() {
         std::thread::spawn(|| {
-            // SAFETY: the entry is never read.
-            with_state(|st| unsafe { st.windows.insert_raw(WindowId(7), NonNull::dangling()) });
+            with_state(|st| st.windows.insert(WindowId(7), bare_window(7), 0));
             let held = Held::new(WindowId(7), "test");
             with_state(|st| st.alerts.borrow_mut().push_back(held));
         })
