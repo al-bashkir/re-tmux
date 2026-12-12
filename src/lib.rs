@@ -1555,10 +1555,13 @@ struct window_pane {
 
     scrollbar_style: style,
 
-    argc: i32,
-    argv: *mut *mut u8,
-    shell: *mut u8,
-    cwd: *mut u8,
+    /// The command and its arguments as the pane runs them (empty: a login shell). Each word ends
+    /// at its first NUL byte, as a C string does.
+    argv: Vec<CString>,
+    /// The shell of the pane, as a path.
+    shell: Option<CString>,
+    /// The working directory that the pane started in.
+    cwd: Option<CString>,
 
     pid: pid_t,
     tty: [u8; TTY_NAME_MAX],

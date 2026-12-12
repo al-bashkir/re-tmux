@@ -18,8 +18,8 @@ use std::rc::Rc;
 use crate::compat::HOST_NAME_MAX;
 use crate::json::is_c_space;
 use crate::libc::{
-    FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, free, gethostname, gettimeofday, ioctl,
-    regcomp, regex_t, regexec, regfree, winsize,
+    FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, gethostname, gettimeofday, ioctl, regcomp,
+    regex_t, regexec, regfree, winsize,
 };
 use crate::options_::{options_create, options_get_number___, options_set_parent};
 #[cfg(feature = "utempter")]
@@ -2366,10 +2366,9 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         sb_auto_visible: false,
         sb_auto_timer: Timer::new(),
         scrollbar_style: style::ZERO,
-        argc: 0,
-        argv: null_mut(),
-        shell: null_mut(),
-        cwd: null_mut(),
+        argv: Vec::new(),
+        shell: None,
+        cwd: None,
         pid: 0,
         tty: [0; TTY_NAME_MAX],
         status: 0,
@@ -2727,8 +2726,8 @@ unsafe fn window_pane_destroy_id(id: PaneId) {
 /// the pane itself.
 ///
 /// # Safety
-/// The strings and the argument vector that the pane stores (`cwd`, `shell`, `argv`, the expanded
-/// pane border) are null or made by the allocator of the crate, and the pane owns them.
+/// The expanded pane border that the pane stores is null or made by the allocator of the crate,
+/// and the pane owns it.
 unsafe fn window_pane_free_id(id: PaneId) {
     log_debug!(
         "pane %{} freed ({} references)",
@@ -2750,23 +2749,11 @@ unsafe fn window_pane_free_id(id: PaneId) {
     drop(options);
     let owned = with_state(|s| {
         s.panes.with_mut_any(id, |wp| {
-            let owned = (wp.cwd, wp.shell, wp.argc, wp.argv);
-            wp.cwd = null_mut();
-            wp.shell = null_mut();
-            wp.argc = 0;
-            wp.argv = null_mut();
-            owned
+            (wp.cwd.take(), wp.shell.take(), std::mem::take(&mut wp.argv))
         })
     });
-    if let Some((cwd, shell, argc, argv)) = owned {
-        // SAFETY: the pane owned these (see the safety section of this function), and the fields
-        // are null now.
-        unsafe {
-            free(cwd as _);
-            free(shell as _);
-            cmd_free_argv(argc, argv);
-        }
-    }
+    // The drop frees the directory, the shell and the arguments here, as C frees them.
+    drop(owned);
     let expanded = with_state(|s| {
         s.panes.with_mut_any(id, |wp| {
             colour_palette_free(Some(&mut wp.palette));

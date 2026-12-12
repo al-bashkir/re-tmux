@@ -465,58 +465,6 @@ pub unsafe fn cmd_pack_argv(argc: c_int, argv: *mut *mut u8, buf: *mut u8, len: 
     }
 }
 
-/// Copy a C vector, with a null at the end.
-///
-/// # Safety
-///
-/// `argv` has `argc` entries, each one null or a valid C string.
-pub unsafe fn cmd_copy_argv(argc: c_int, argv: *const *mut u8) -> *mut *mut u8 {
-    if argc == 0 {
-        return null_mut();
-    }
-    let new_argv: *mut *mut u8 = xcalloc(argc as usize + 1, size_of::<*mut u8>())
-        .cast()
-        .as_ptr();
-    for i in 0..argc {
-        // SAFETY: as the caller says; `new_argv` has `argc` + 1 entries.
-        unsafe {
-            if !(*argv.add(i as usize)).is_null() {
-                *new_argv.add(i as usize) = xstrdup(*argv.add(i as usize)).as_ptr();
-            }
-        }
-    }
-    new_argv
-}
-
-/// Free a C vector from `cmd_copy_argv`.
-///
-/// # Safety
-///
-/// `argv` has `argc` strings that nothing else owns, and the caller does not use it after.
-pub unsafe fn cmd_free_argv(argc: c_int, argv: *mut *mut u8) {
-    if argc == 0 {
-        return;
-    }
-    for i in 0..argc {
-        // SAFETY: as the caller says.
-        unsafe { free(*argv.add(i as usize) as _) };
-    }
-    // SAFETY: as the caller says.
-    unsafe { free(argv as _) };
-}
-
-/// The arguments of a C vector as one line (adapter for the callers that hold `argc` and `argv`).
-///
-/// # Safety
-///
-/// `argv` has `argc` valid C strings.
-pub unsafe fn cmd_stringify_argv(argc: c_int, argv: *mut *mut u8) -> String {
-    // SAFETY: as the caller says.
-    let argv = unsafe { argv_from_raw(argc, argv) };
-    let argv: Vec<&[u8]> = argv.into_iter().map(Option::unwrap_or_default).collect();
-    String::from_utf8_lossy(&argv_stringify(&argv)).into_owned()
-}
-
 /// The text that the alias `name` stands for: an item `name=text` of the option `command-alias`.
 pub fn cmd_get_alias(name: &[u8]) -> Option<Vec<u8>> {
     let name = until_nul(name);

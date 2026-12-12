@@ -58,48 +58,24 @@ pub(crate) fn pane_default_colour(wp: PaneId, pick: fn(&grid_cell) -> i32) -> Op
     })
 }
 
-/// The command of a pane as a line (`cmd_stringify_argv`).
+/// The command of a pane as a line (`argv_stringify`).
 pub(crate) fn pane_start_command(wp: &window_pane) -> String {
     String::from_utf8_lossy(&argv_stringify(&pane_argv(wp))).into_owned()
 }
 
-/// The arguments of the command of a pane (none if it has none). An argument that is null is an
-/// empty one.
+/// The arguments of the command of a pane (none if it has none).
 pub(crate) fn pane_argv(wp: &window_pane) -> Vec<Vec<u8>> {
-    if wp.argc <= 0 || wp.argv.is_null() {
-        return Vec::new();
-    }
-    (0..wp.argc as usize)
-        .map(|i| {
-            // SAFETY: argv has argc entries that are null or strings that end with a NUL, and the
-            // pane keeps them until it is freed.
-            unsafe { cstr_bytes(*wp.argv.add(i)) }
-                .unwrap_or_default()
-                .to_vec()
-        })
-        .collect()
+    wp.argv.iter().map(|arg| arg.to_bytes().to_vec()).collect()
 }
 
 /// The working directory that a pane started in, or none if it has none.
 pub(crate) fn pane_start_path(wp: &window_pane) -> Option<Vec<u8>> {
-    if wp.cwd.is_null() {
-        return None;
-    }
-    // SAFETY: the working directory of a pane is a C string that the pane keeps until it is freed.
-    Some(unsafe { CStr::from_ptr(wp.cwd.cast()) }.to_bytes().to_vec())
+    wp.cwd.as_ref().map(|cwd| cwd.to_bytes().to_vec())
 }
 
 /// The shell of a pane, or none if it has none.
 pub(crate) fn pane_shell(wp: &window_pane) -> Option<Vec<u8>> {
-    if wp.shell.is_null() {
-        return None;
-    }
-    // SAFETY: the shell of a pane is a C string that the pane keeps until it is freed.
-    Some(
-        unsafe { CStr::from_ptr(wp.shell.cast()) }
-            .to_bytes()
-            .to_vec(),
-    )
+    wp.shell.as_ref().map(|shell| shell.to_bytes().to_vec())
 }
 
 /// The name of the process that runs in a pane, as the system gives it, or none if it is not known.

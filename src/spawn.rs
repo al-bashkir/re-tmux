@@ -13,7 +13,12 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+
+use crate::cmd_::{argv_log, argv_stringify};
 use crate::compat::{closefrom, fdforkpty::fdforkpty};
+use crate::format_ptr::pane_argv;
 use crate::libc::{
     _exit, SIG_BLOCK, SIG_SETMASK, STDERR_FILENO, STDIN_FILENO, TCSANOW, VERASE, close, execl,
     execvp, sigfillset, sigprocmask, tcgetattr, tcsetattr,
@@ -106,33 +111,20 @@ fn spawn_fire_pane_created(g: &Spawn, wp: PaneId) {
     );
     event_payload_set_pane_id(&mut ep, "pane", wp);
 
-    let fields = with_state(|st| st.panes.with_any(wp, |p| (p.argc, p.argv, p.shell, p.cwd)));
-    if let Some((argc, argv, shell, cwd)) = fields {
-        // SAFETY: the arguments, the shell and the directory of a pane are C strings that
-        // `spawn_pane` has just stored (the pane owns them until it is freed).
-        unsafe {
-            let cmd = if argc != 0 {
-                cmd_stringify_argv(argc, argv)
-            } else {
-                String::new()
-            };
-            if !cmd.is_empty() {
-                event_payload_set_string(&mut ep, "pane_command", cmd.as_bytes());
-            } else if !shell.is_null() {
-                event_payload_set_string(
-                    &mut ep,
-                    "pane_command",
-                    CStr::from_ptr(shell.cast()).to_bytes(),
-                );
-            }
+    let fields = with_state(|st| {
+        st.panes
+            .with_any(wp, |p| (pane_argv(p), p.shell.clone(), p.cwd.clone()))
+    });
+    if let Some((argv, shell, cwd)) = fields {
+        let cmd = String::from_utf8_lossy(&argv_stringify(&argv)).into_owned();
+        if !cmd.is_empty() {
+            event_payload_set_string(&mut ep, "pane_command", cmd.as_bytes());
+        } else if let Some(shell) = &shell {
+            event_payload_set_string(&mut ep, "pane_command", shell.to_bytes());
+        }
 
-            if !cwd.is_null() {
-                event_payload_set_string(
-                    &mut ep,
-                    "pane_current_path",
-                    CStr::from_ptr(cwd.cast()).to_bytes(),
-                );
-            }
+        if let Some(cwd) = &cwd {
+            event_payload_set_string(&mut ep, "pane_current_path", cwd.to_bytes());
         }
     }
 
@@ -361,9 +353,7 @@ unsafe fn spawn_window_graph(sc: *mut spawn_context, g: &mut Spawn) -> Result<Wi
                 })
             });
         } else {
-            // SAFETY: `spawn_pane` has just stored the arguments and the shell of the pane, and
-            // nothing writes them now.
-            let name = unsafe { default_window_name(w) };
+            let name = default_window_name(w);
             with_state(|st| {
                 st.windows
                     .with_mut_any(w, |win| win.set_name_bytes(name.as_bytes()))
@@ -592,16 +582,23 @@ unsafe fn spawn_set_command(sc: *const spawn_context, g: &Spawn, wp: PaneId, cwd
             argv = (*sc).argv;
         }
         if !cwd.is_null() {
-            free_((*new_wp).cwd);
-            (*new_wp).cwd = cwd;
+            (*new_wp).cwd = Some(CStr::from_ptr(cwd.cast()).to_owned());
+            free_(cwd);
         }
 
         // Replace the stored arguments if there are new ones. If not, the
         // existing ones will be used (they will only exist for respawn).
         if argc > 0 {
-            cmd_free_argv((*new_wp).argc, (*new_wp).argv);
-            (*new_wp).argc = argc;
-            (*new_wp).argv = cmd_copy_argv(argc, argv);
+            (*new_wp).argv = (0..argc as usize)
+                .map(|i| {
+                    let arg = *argv.add(i);
+                    if arg.is_null() {
+                        CString::default()
+                    } else {
+                        CStr::from_ptr(arg.cast()).to_owned()
+                    }
+                })
+                .collect();
         }
     }
 }
@@ -825,25 +822,36 @@ unsafe fn spawn_process(
             if !checkshell_(tmp) {
                 tmp = _PATH_BSHELL;
             }
-            free_((*new_wp).shell);
-            (*new_wp).shell = xstrdup(tmp).as_ptr();
+            (*new_wp).shell = Some(CStr::from_ptr(tmp.cast()).to_owned());
         }
+        // A pane that has no shell shows as "(null)", as C prints a null string.
+        let shell_text = (*new_wp)
+            .shell
+            .as_ref()
+            .map_or(&b"(null)"[..], |shell| shell.to_bytes());
         environ_set!(
             child,
             c!("SHELL"),
             environ_flags::empty(),
             "{}",
-            _s((*new_wp).shell)
+            _b(shell_text)
         );
 
         // Log the arguments we are going to use.
-        log_debug!("spawn_pane: shell={}", _s((*new_wp).shell));
-        if (*new_wp).argc != 0 {
-            let cp = cmd_stringify_argv((*new_wp).argc, (*new_wp).argv);
+        log_debug!("spawn_pane: shell={}", _b(shell_text));
+        let words: Vec<&[u8]> = (*new_wp).argv.iter().map(|arg| arg.to_bytes()).collect();
+        if !words.is_empty() {
+            let cp = String::from_utf8_lossy(&argv_stringify(&words)).into_owned();
             log_debug!("spawn_pane: cmd={}", cp);
         }
-        log_debug!("spawn_pane: cwd={}", _s((*new_wp).cwd));
-        cmd_log_argv!((*new_wp).argc, (*new_wp).argv, "spawn_pan");
+        log_debug!(
+            "spawn_pane: cwd={}",
+            _b((*new_wp)
+                .cwd
+                .as_ref()
+                .map_or(&b"(null)"[..], |cwd| cwd.to_bytes()))
+        );
+        argv_log("spawn_pan", &words);
         environ_log!(child, "spawn_pan: environment ");
 
         // Initialize the window size.
@@ -874,8 +882,10 @@ unsafe fn spawn_process(
             let path = std::env::current_dir();
             let mut actual_cwd: *const u8 = std::ptr::null();
             if path.is_ok() {
-                if std::env::set_current_dir(cstr_to_os((*new_wp).cwd)).is_ok() {
-                    actual_cwd = (*new_wp).cwd;
+                if let Some(cwd) = &(*new_wp).cwd
+                    && std::env::set_current_dir(OsStr::from_bytes(cwd.to_bytes())).is_ok()
+                {
+                    actual_cwd = cwd.as_ptr().cast();
                 } else if let Some(home) = home
                     && std::env::set_current_dir(cstr_to_os(home.as_ptr().cast())).is_ok()
                 {
@@ -975,28 +985,35 @@ unsafe fn spawn_process(
 
             // If given multiple arguments, use execvp(). Copy the arguments to
             // ensure they end in a NULL.
-            if (*new_wp).argc != 0 && (*new_wp).argc != 1 {
-                let argvp = cmd_copy_argv((*new_wp).argc, (*new_wp).argv);
-                execvp((*argvp).cast(), argvp.cast());
+            let argv = &(*new_wp).argv;
+            if argv.len() > 1 {
+                let mut argvp: Vec<*const u8> =
+                    argv.iter().map(|arg| arg.as_ptr().cast()).collect();
+                argvp.push(null());
+                execvp(argvp[0].cast(), argvp.as_ptr().cast());
                 _exit(1);
             }
 
             // If one argument, pass it to $SHELL -c. Otherwise create a login
-            // shell.
-            if (*new_wp).argc == 1 {
-                let tmp = *(*new_wp).argv;
-                let argv0 = shell_argv0((*new_wp).shell, 0);
+            // shell. (A pane with no shell passes null, and the exec fails.)
+            let shell = (*new_wp).shell.as_deref();
+            let shell_path: *const u8 = shell.map_or(null(), |shell| shell.as_ptr().cast());
+            let argv0 = CString::new(shell_argv0_bytes(
+                shell.map_or(&[][..], CStr::to_bytes),
+                argv.is_empty(),
+            ))
+            .unwrap_or_default();
+            if let [tmp] = argv.as_slice() {
                 execl(
-                    (*new_wp).shell.cast(),
-                    argv0.cast(),
+                    shell_path.cast(),
+                    argv0.as_ptr().cast(),
                     c!("-c"),
-                    tmp,
+                    tmp.as_ptr().cast::<u8>(),
                     null_mut::<u8>(),
                 );
                 _exit(1);
             }
-            let argv0 = shell_argv0((*new_wp).shell, 1);
-            execl((*new_wp).shell.cast(), argv0.cast(), null_mut::<u8>());
+            execl(shell_path.cast(), argv0.as_ptr().cast(), null_mut::<u8>());
             _exit(1);
         }
 

@@ -13,6 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use crate::cmd_::argv_stringify;
+use crate::format_ptr::pane_argv;
 use crate::options_::*;
 use crate::*;
 
@@ -129,36 +131,26 @@ pub fn check_window_name(w: WindowId) {
 
 /// The name of a window from the command of its active pane (the arguments, or the shell if
 /// there are none), or the empty name if it has no active pane.
-///
-/// # Safety
-/// The arguments and the shell of the active pane of the window are valid (a null shell is
-/// allowed), and nothing writes them while this runs. The spawn code owns them (adapter for it).
-pub unsafe fn default_window_name(w: WindowId) -> String {
+pub fn default_window_name(w: WindowId) -> String {
     let pane = with_state(|st| {
         let active = st.windows.with_any(w, |win| win.active_id).flatten()?;
-        st.panes.with_any(active, |wp| (wp.argc, wp.argv, wp.shell))
+        st.panes
+            .with_any(active, |wp| (pane_argv(wp), wp.shell.clone()))
     });
-    let Some((argc, argv, shell)) = pane else {
+    let Some((argv, shell)) = pane else {
         return String::new();
     };
 
-    // SAFETY: as the caller says.
-    unsafe {
-        let cmd = cmd_stringify_argv(argc, argv);
-        let shell = if shell.is_null() {
-            &[]
-        } else {
-            CStr::from_ptr(shell.cast()).to_bytes()
-        };
-        window_name_of_command(cmd.as_bytes(), shell)
-    }
+    let cmd = String::from_utf8_lossy(&argv_stringify(&argv)).into_owned();
+    window_name_of_command(
+        cmd.as_bytes(),
+        shell.as_ref().map_or(&[][..], |shell| shell.to_bytes()),
+    )
 }
 
-/// `default_window_name` for a window in the table (adapter for the commands that have an ID).
+/// `default_window_name` for a window in the table (the commands that have an ID call it).
 pub fn default_window_name_id(w: WindowId) -> String {
-    // SAFETY: the arguments and the shell of the active pane belong to the pane, which is in the
-    // table, and nothing writes them while this runs.
-    unsafe { default_window_name(w) }
+    default_window_name(w)
 }
 
 /// The name for a command: the name of the command, or the name of the shell if the command is

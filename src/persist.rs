@@ -355,7 +355,7 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
                         index: index as u32,
                         cwd: cstr_bytes(osdep_get_cwd((*wp).fd))
                             .filter(|dir| !dir.is_empty())
-                            .or_else(|| cstr_bytes((*wp).cwd))
+                            .or_else(|| (*wp).cwd.as_ref().map(|cwd| cwd.to_bytes()))
                             .unwrap_or_default()
                             .to_vec(),
                         program: stable.get(&id).cloned().flatten(),
