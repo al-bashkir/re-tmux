@@ -7311,9 +7311,9 @@ fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
         };
         ctx.cursormove(0, 0, 0);
         if up {
-            screen_write_deleteline(&raw mut ctx, ny, 8);
+            ctx.deleteline(ny, 8);
         } else {
-            screen_write_insertline(&raw mut ctx, ny, 8);
+            ctx.insertline(ny, 8);
         }
         for line in window_copy_scrolled_lines(up, screen_size_y(s), ny, (*s).sel.is_some()) {
             window_copy_write_line(wme, &raw mut ctx, line);

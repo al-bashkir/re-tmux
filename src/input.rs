@@ -1943,13 +1943,13 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_ECH) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_clearcharacter(sctx, n as u32, bg);
+                    (*sctx).clearcharacter(n as u32, bg);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_DCH) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_deletecharacter(sctx, n as u32, bg);
+                    (*sctx).deletecharacter(n as u32, bg);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_DECSTBM) => {
@@ -1962,7 +1962,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_DL) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_deleteline(sctx, n as u32, bg);
+                    (*sctx).deleteline(n as u32, bg);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_DSR_PRIVATE) => {
@@ -2062,9 +2062,9 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             }
             Ok(input_csi_type::INPUT_CSI_EL) => match input_get(ictx, 0, 0, 0) {
                 -1 => (),
-                0 => screen_write_clearendofline(sctx, bg),
-                1 => screen_write_clearstartofline(sctx, bg),
-                2 => screen_write_clearline(sctx, bg),
+                0 => (*sctx).clearendofline(bg),
+                1 => (*sctx).clearstartofline(bg),
+                2 => (*sctx).clearline(bg),
                 _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch as u8 as char),
             },
             Ok(input_csi_type::INPUT_CSI_HPA) => {
@@ -2076,13 +2076,13 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_ICH) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_insertcharacter(sctx, n as u32, bg);
+                    (*sctx).insertcharacter(n as u32, bg);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_IL) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_insertline(sctx, n as u32, bg);
+                    (*sctx).insertline(n as u32, bg);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_REP) => {
