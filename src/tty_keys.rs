@@ -902,7 +902,7 @@ pub unsafe fn tty_keys_build(tty: &mut tty) {
     // SAFETY: the global options and the option entry are valid; the string of an item is valid
     // while no option is set, and tty_keys_add copies what it needs.
     unsafe {
-        let o = options_get(&mut *GLOBAL_OPTIONS, "user-keys");
+        let o = options_get(&mut *global_options(), "user-keys");
         if !o.is_null() {
             for i in 0..=KEYC_NUSER as u32 {
                 let ov = options_array_get_index(o, i);
@@ -1941,7 +1941,7 @@ unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
         let mut tv: timeval = zeroed();
 
         // Get the time period.
-        let mut delay = options_get_number___(&*GLOBAL_OPTIONS, "escape-time");
+        let mut delay = options_get_number___(&*global_options(), "escape-time");
         if delay == 0 {
             delay = 1;
         }

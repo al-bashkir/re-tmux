@@ -145,9 +145,7 @@ unsafe fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> (*mut options, *mu
         )
     });
     let mut oo = match s {
-        // SAFETY: the global session options are made at the start of the server and live until
-        // it ends, and nothing writes the pointer after that.
-        None => unsafe { GLOBAL_S_OPTIONS },
+        None => global_s_options(),
         Some(s) => session_options(s),
     };
     // SAFETY: `oo` is null or the options of a live session, or the global options.

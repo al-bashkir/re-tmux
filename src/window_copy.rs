@@ -1293,7 +1293,7 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
         let base = &raw mut (*wp).base;
 
         let mut screen = screen_new(screen_size_x(base), screen_size_y(base), 0);
-        screen_set_default_cursor(&mut screen, GLOBAL_W_OPTIONS);
+        screen_set_default_cursor(&mut screen, global_w_options());
         let modekeys = modekey::try_from(options_get_number_(
             (*(*wp).window).options_ptr(),
             "mode-keys",

@@ -357,7 +357,7 @@ pub unsafe extern "C-unwind" fn client_main(
         let mut cause: *mut u8 = null_mut();
         let mut ncaps: u32 = 0;
 
-        if !SHELL_COMMAND.is_null() {
+        if !shell_command_ptr().is_null() {
             msg = msgtype::MSG_SHELL;
             flags |= client_flag::STARTSERVER;
         } else if argc == 0 {
@@ -388,7 +388,7 @@ pub unsafe extern "C-unwind" fn client_main(
         with_client(|c| c.flags = client_flags_now);
         log_debug!("flags are {:#x}", client_flags_now.bits() as c_ulonglong);
 
-        let socket_path = CStr::from_ptr(SOCKET_PATH.cast()).to_bytes();
+        let socket_path = CStr::from_ptr(socket_path_ptr().cast()).to_bytes();
 
         // #ifdef HAVE_SYSTEMD
         #[cfg(feature = "systemd")]
@@ -472,13 +472,13 @@ pub unsafe extern "C-unwind" fn client_main(
             return 1;
         }
 
-        if PTM_FD != -1 {
-            close(PTM_FD);
+        if ptm_fd() != -1 {
+            close(ptm_fd());
         }
-        options_free(GLOBAL_OPTIONS);
-        options_free(GLOBAL_S_OPTIONS);
-        options_free(GLOBAL_W_OPTIONS);
-        environ_free(GLOBAL_ENVIRON);
+        options_free(global_options());
+        options_free(global_s_options());
+        options_free(global_w_options());
+        environ_free(global_environ());
 
         if client_flags().intersects(client_flag::CONTROLCONTROL) {
             let saved = match sys::tcgetattr(std::io::stdin().as_fd()) {
@@ -899,8 +899,8 @@ unsafe fn client_dispatch_wait(msg: &ServerMessage, imsg: *mut imsg) {
                 fatalx("bad MSG_SHELL string");
             }
 
-            // SAFETY: SHELL_COMMAND is set before the client starts, and nothing changes it.
-            let shellcmd = unsafe { cstr_bytes(SHELL_COMMAND) };
+            // SAFETY: the shell command is set before the client starts, and nothing changes it.
+            let shellcmd = unsafe { cstr_bytes(shell_command_ptr()) };
             client_exec(data, shellcmd);
         }
         msgtype::MSG_DETACH | msgtype::MSG_DETACHKILL => {

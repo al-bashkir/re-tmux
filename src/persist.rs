@@ -228,9 +228,9 @@ pub(crate) fn state_dir(
 /// The directory of the state of this server, or None when there is no place for it.
 pub fn persist_dir() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_STATE_HOME");
-    // SAFETY: SOCKET_PATH is set before the server starts and never changes; find_home gives a
+    // SAFETY: the socket path is set before the server starts and never changes; find_home gives a
     // string that lives for the whole run.
-    let (socket, home) = unsafe { (cstr_bytes(SOCKET_PATH)?, find_home()) };
+    let (socket, home) = unsafe { (cstr_bytes(socket_path_ptr())?, find_home()) };
     state_dir(xdg.as_deref(), home.map(CStr::to_bytes), socket)
 }
 
@@ -298,7 +298,7 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
             .collect()
     });
     // SAFETY: the global session options live for the whole run.
-    let oo = unsafe { &*GLOBAL_S_OPTIONS };
+    let oo = unsafe { &*global_s_options() };
     let agents_on = flag_option(oo, "@persist-agents", true);
     let mut ids = Vec::new();
     let mut state = PersistState::default();
@@ -869,7 +869,7 @@ fn persist_tick() {
     let now = now_ms();
     let t = times();
     // SAFETY: the global session options live for the whole run.
-    let oo = unsafe { &*GLOBAL_S_OPTIONS };
+    let oo = unsafe { &*global_s_options() };
     if !flag_option(oo, "@persist", false) {
         SAVER.with_borrow_mut(|saver| {
             saver.on = false;
@@ -922,7 +922,7 @@ fn persist_tick() {
 /// thread never logs: the result is logged here.
 pub fn persist_exit_empty() {
     // SAFETY: the global session options live for the whole run.
-    let oo = unsafe { &*GLOBAL_S_OPTIONS };
+    let oo = unsafe { &*global_s_options() };
     if persist_stopping()
         || !HAD_SESSION.load(Ordering::Relaxed)
         || all_sessions().next().is_some()
@@ -1406,7 +1406,7 @@ pub fn persist_restore() {
         return;
     }
     // SAFETY: the global session options live for the whole run.
-    let oo = unsafe { &*GLOBAL_S_OPTIONS };
+    let oo = unsafe { &*global_s_options() };
     if !flag_option(oo, "@persist", false) {
         return;
     }

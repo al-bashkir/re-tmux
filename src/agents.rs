@@ -269,7 +269,7 @@ fn global_user_option(name: &str) -> Option<Vec<u8>> {
     // SAFETY: the global session options are set when the server starts and never freed before it
     // ends.
     let oo = unsafe {
-        let global = GLOBAL_S_OPTIONS;
+        let global = global_s_options();
         &*global
     };
     options_get_user(oo, name).map(<[u8]>::to_vec)
@@ -999,7 +999,7 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
         let text = notice_text(&name, &(*s).name, (*wl.as_ptr()).idx, pane, state);
         agents_fire_event(s, wl.as_ptr(), wp, &name, state);
         // The system channel is the server's own: the global option, once, with or without clients.
-        if notify_channels(options_get_user(&*GLOBAL_S_OPTIONS, "@agents-notify")).system {
+        if notify_channels(options_get_user(&*global_s_options(), "@agents-notify")).system {
             notify_system(&text);
         }
         // No client shows the window of the pane: the pane is not seen, or no message is made.

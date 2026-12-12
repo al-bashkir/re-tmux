@@ -94,7 +94,7 @@ pub unsafe fn client_options<'a>(c: &client) -> &'a options {
     // SAFETY: the session of a client and the global options are valid while the client is.
     unsafe {
         if c.session.is_null() {
-            let global = GLOBAL_S_OPTIONS;
+            let global = global_s_options();
             &*global
         } else {
             &*(*c.session).options_ptr()

@@ -351,7 +351,7 @@ pub fn environ_update_global_id(c: ClientId, dst: &mut Environ) {
     };
     // SAFETY: the global session options are set at the start and never freed. The environment of
     // a client in the table is valid, and `dst` is another environment.
-    unsafe { environ_update(GLOBAL_S_OPTIONS, src, dst) };
+    unsafe { environ_update(global_s_options(), src, dst) };
 }
 
 /// Make the environment of this process the variables of `env`.
@@ -399,10 +399,10 @@ pub unsafe fn environ_log_(env: *mut Environ, args: std::fmt::Arguments) {
 /// Run `f` with the global environment, or give none if it is not set up (adapter: the server
 /// holds the environment in a raw pointer). `f` calls no other server code.
 pub fn with_global_environ<R>(f: impl FnOnce(&mut Environ) -> R) -> Option<R> {
-    // SAFETY: `GLOBAL_ENVIRON` is null or the environment of the server. The server runs in one
-    // thread, and `f` calls no code that reads the environment, so no other reference to it lives
-    // during the call.
-    let env = unsafe { GLOBAL_ENVIRON.as_mut() }?;
+    // SAFETY: the global environment is null or the environment of the server. The server runs in
+    // one thread, and `f` calls no code that reads the environment, so no other reference to it
+    // lives during the call.
+    let env = unsafe { global_environ().as_mut() }?;
     Some(f(env))
 }
 
@@ -420,7 +420,7 @@ pub fn with_session_environ<R>(s: SessionId, f: impl FnOnce(&mut Environ) -> R) 
 /// The environment of a child of a session (adapter for old callers).
 ///
 /// # Safety
-/// `s` is null or a valid pointer to a session; `GLOBAL_ENVIRON` is set up.
+/// `s` is null or a valid pointer to a session; the global environment is set up.
 pub unsafe fn environ_for_session(s: *mut session, no_term: c_int) -> *mut Environ {
     // SAFETY: as the caller says.
     unsafe {
@@ -430,13 +430,19 @@ pub unsafe fn environ_for_session(s: *mut session, no_term: c_int) -> *mut Envir
             Vec::new()
         };
         // A null path prints as C prints it, as the old code did through `_s`.
-        let socket_path = cstr_bytes(SOCKET_PATH).unwrap_or(b"(null)");
+        let socket_path = cstr_bytes(socket_path_ptr()).unwrap_or(b"(null)");
         let session = if s.is_null() {
             None
         } else {
             (*s).environ.as_ref().map(|env| (env, (*s).id))
         };
-        let env = Environ::for_session(&*GLOBAL_ENVIRON, session, &term, socket_path, no_term != 0);
+        let env = Environ::for_session(
+            &*global_environ(),
+            session,
+            &term,
+            socket_path,
+            no_term != 0,
+        );
         Box::into_raw(Box::new(env))
     }
 }

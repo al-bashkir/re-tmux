@@ -1865,7 +1865,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
 
                     // Set the extended key reporting mode as per the client
                     // request, unless "extended-keys" is set to "off".
-                    let ek = options_get_number_(GLOBAL_OPTIONS, "extended-keys");
+                    let ek = options_get_number_(global_options(), "extended-keys");
                     if ek != 0 {
                         screen_write_mode_clear(sctx, EXTENDED_KEY_MODES);
                         if m == 2 {
@@ -1885,7 +1885,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                         sctx,
                         mode_flag::MODE_KEYS_EXTENDED | mode_flag::MODE_KEYS_EXTENDED_2,
                     );
-                    if options_get_number_(GLOBAL_OPTIONS, "extended-keys") == 2 {
+                    if options_get_number_(global_options(), "extended-keys") == 2 {
                         screen_write_mode_set(sctx, mode_flag::MODE_KEYS_EXTENDED);
                     }
                 }
@@ -1996,7 +1996,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                             let oo = if !ictx.wp.is_null() {
                                 (*ictx.wp).options_ptr()
                             } else {
-                                GLOBAL_W_OPTIONS
+                                global_w_options()
                             };
                             let p = options_get_number_(oo, "cursor-style");
 
@@ -2754,7 +2754,7 @@ unsafe fn input_handle_decrqss(ictx: &mut input_ctx, data: &[u8]) -> i32 {
             let oo = if !wp.is_null() {
                 (*wp).options_ptr()
             } else {
-                GLOBAL_W_OPTIONS
+                global_w_options()
             };
             let opt_ps = options_get_number_(oo, "cursor-style");
 
@@ -2799,7 +2799,7 @@ unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
         let len = data.len();
 
         let oo = if wp.is_null() {
-            GLOBAL_W_OPTIONS
+            global_w_options()
         } else {
             (*wp).options_ptr()
         };
@@ -3642,7 +3642,7 @@ unsafe fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
 #[expect(unsafe_code)]
 unsafe fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
     unsafe {
-        let state = options_get_number_(GLOBAL_OPTIONS, "get-clipboard");
+        let state = options_get_number_(global_options(), "get-clipboard");
         if state == 0 {
             return;
         }
@@ -3683,7 +3683,7 @@ unsafe fn input_osc_52_parse(
         let allow = b"cpqs01234567";
         let mut j = 0;
 
-        if options_get_number_(GLOBAL_OPTIONS, "set-clipboard") != 2 {
+        if options_get_number_(global_options(), "set-clipboard") != 2 {
             return None;
         }
 
@@ -4075,7 +4075,7 @@ unsafe fn input_request_clipboard_reply(ir: InputRequestFields, data: *mut c_voi
     unsafe {
         let cd = data as *mut input_request_clipboard_data;
 
-        let state = options_get_number_(GLOBAL_OPTIONS, "get-clipboard");
+        let state = options_get_number_(global_options(), "get-clipboard");
         if state == 0 || state == 1 {
             return;
         }
@@ -4649,18 +4649,18 @@ mod no_panic_tests {
         // entries of the options table live as long as the process.
         unsafe {
             event_init();
-            GLOBAL_OPTIONS = options_create(null_mut());
-            GLOBAL_S_OPTIONS = options_create(null_mut());
-            GLOBAL_W_OPTIONS = options_create(null_mut());
+            set_global_options(options_create(null_mut()));
+            set_global_s_options(options_create(null_mut()));
+            set_global_w_options(options_create(null_mut()));
             for oe in &OPTIONS_TABLE {
                 if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                    options_default(GLOBAL_OPTIONS, oe);
+                    options_default(global_options(), oe);
                 }
                 if oe.scope & OPTIONS_TABLE_SESSION != 0 {
-                    options_default(GLOBAL_S_OPTIONS, oe);
+                    options_default(global_s_options(), oe);
                 }
                 if oe.scope & OPTIONS_TABLE_WINDOW != 0 {
-                    options_default(GLOBAL_W_OPTIONS, oe);
+                    options_default(global_w_options(), oe);
                 }
             }
         }

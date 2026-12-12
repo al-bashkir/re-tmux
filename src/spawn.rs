@@ -900,7 +900,7 @@ unsafe fn spawn_process(
 
             // Fork the new process.
             (*new_wp).pid = fdforkpty(
-                PTM_FD,
+                ptm_fd(),
                 &raw mut (*new_wp).fd,
                 (*new_wp).tty.as_mut_ptr(),
                 null_mut(),
@@ -954,7 +954,7 @@ unsafe fn spawn_process(
             if let Some(tio) = &(*s).tio {
                 memcpy__(now.c_cc.as_mut_ptr(), tio.c_cc.as_ptr());
             }
-            let key = options_get_number_(GLOBAL_OPTIONS, "backspace") as u64;
+            let key = options_get_number_(global_options(), "backspace") as u64;
             if key >= 0x7f {
                 now.c_cc[VERASE] = b'\x7f';
             } else {
@@ -1219,7 +1219,7 @@ pub unsafe fn spawn_editor(
     }
 
     // SAFETY: the global options are valid, and "editor" is a string option.
-    let editor = unsafe { options_get_string_(GLOBAL_OPTIONS, "editor") };
+    let editor = unsafe { options_get_string_(global_options(), "editor") };
     // SAFETY: as above, the string is a C string.
     if unsafe { *editor } == b'\0' {
         return null_mut();

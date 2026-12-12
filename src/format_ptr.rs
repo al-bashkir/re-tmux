@@ -31,9 +31,9 @@ pub(crate) fn is_punct(c: u8) -> bool {
 
 /// The path of the socket of the server, or none if it is not set.
 pub(crate) fn socket_path() -> Option<Vec<u8>> {
-    // SAFETY: SOCKET_PATH is set once at start, before the server runs any format, and then it is
-    // a C string that is never freed.
-    unsafe { cstr_bytes(SOCKET_PATH) }.map(<[u8]>::to_vec)
+    // SAFETY: the socket path is set once at start, before the server runs any format, and then it
+    // is a C string that is never freed.
+    unsafe { cstr_bytes(socket_path_ptr()) }.map(<[u8]>::to_vec)
 }
 
 /// Run `f` on the screen of a pane: its base screen, or the screen of its first mode. It gives
@@ -280,13 +280,9 @@ impl OptionsSource {
     /// The options, or none if the object is not in its table.
     fn options(self) -> Option<NonNull<options>> {
         let oo = match self {
-            // SAFETY: the global options are set up when the server runs, and the statics are not
-            // changed while a format expands.
-            Self::Global => unsafe { GLOBAL_OPTIONS },
-            // SAFETY: as above.
-            Self::GlobalWindow => unsafe { GLOBAL_W_OPTIONS },
-            // SAFETY: as above.
-            Self::GlobalSession => unsafe { GLOBAL_S_OPTIONS },
+            Self::Global => global_options(),
+            Self::GlobalWindow => global_w_options(),
+            Self::GlobalSession => global_s_options(),
             Self::Pane(wp) => with_state(|st| st.panes.with_any(wp, window_pane::options_ptr))?,
             Self::Window(w) => with_state(|st| st.windows.with_any(w, window::options_ptr))?,
             Self::Session(s) => with_state(|st| st.sessions.with_any(s, session::options_ptr))?,
@@ -1219,20 +1215,20 @@ mod draw_tests {
 
     /// What `format_draw` draws on a line of `sx` cells: the first byte of each cell.
     fn drawn(text: &[u8], sx: u32, available: u32) -> Vec<u8> {
-        // `format_draw` makes screens, and a new screen reads the global server options.
-        static OPTIONS: std::sync::Once = std::sync::Once::new();
-        OPTIONS.call_once(|| {
+        // `format_draw` makes screens, and a new screen reads the global server options. The
+        // options are per thread, and each test runs in its own thread.
+        if global_options().is_null() {
             // SAFETY: nothing else sets the global options in the tests; `options_default` gets
             // entries of the table, which lives as long as the process.
             unsafe {
-                GLOBAL_OPTIONS = options_create(null_mut());
+                set_global_options(options_create(null_mut()));
                 for oe in &OPTIONS_TABLE {
                     if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                        options_default(GLOBAL_OPTIONS, oe);
+                        options_default(global_options(), oe);
                     }
                 }
             }
-        });
+        }
         // SAFETY: all zero bytes are a valid screen (as in screen_write.rs), and its grid is set
         // before it is read; the context has no pane, so nothing is written to a terminal.
         unsafe {

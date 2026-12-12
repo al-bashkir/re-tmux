@@ -1938,7 +1938,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                             // If prefix-timeout is enabled and we're in the prefix table, see if
                             // the timeout has been exceeded. Revert to the root table if so.
                             prefix_delay =
-                                options_get_number_(GLOBAL_OPTIONS, "prefix-timeout") as u64;
+                                options_get_number_(global_options(), "prefix-timeout") as u64;
                             if prefix_delay > 0
                                 && streq_((*table).name_ptr(), "prefix")
                                 && server_client_key_table_activity_diff(c) > prefix_delay
@@ -4179,7 +4179,7 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
             return;
         }
 
-        let option = options_get_number_(GLOBAL_OPTIONS, "theme");
+        let option = options_get_number_(global_options(), "theme");
         if option == 1 {
             for i in 0..COLOUR_THEME_COUNT {
                 (*c).theme_colours[i] = colour_theme_terminal_colour(i as u32);
@@ -4205,7 +4205,7 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
             let Some(name) = colour_theme_option(i as u32, theme) else {
                 continue;
             };
-            let value = options_get_string(GLOBAL_OPTIONS, name);
+            let value = options_get_string(global_options(), name);
             let expanded = format_expand(ft, value);
             let colour = colour_fromstring(&cstr_to_str(expanded));
             free_(expanded);

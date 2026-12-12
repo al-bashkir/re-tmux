@@ -565,7 +565,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
     // this block (`window_destroy` is the only function that does).
     unsafe {
         let id = take_next_window_id();
-        let options = options_create(GLOBAL_W_OPTIONS);
+        let options = options_create(global_w_options());
         let zero_time = timeval {
             tv_sec: 0,
             tv_usec: 0,
@@ -1289,7 +1289,7 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
     let lastptr = lastwp.map_or(null_mut(), pane_ptr_any);
     // SAFETY: the table gives pointers to a live window and panes (`lastptr` can be null).
     unsafe {
-        if options_get_number___::<i64>(&*GLOBAL_OPTIONS, "focus-events") != 0 {
+        if options_get_number___::<i64>(&*global_options(), "focus-events") != 0 {
             window_pane_update_focus(lastptr);
             window_pane_update_focus(wpptr);
         }

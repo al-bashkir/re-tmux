@@ -183,9 +183,9 @@ pub unsafe fn server_check_marked() -> bool {
 /// cannot connect to such a path, and it stops before the server starts).
 #[expect(unsafe_code)]
 pub fn server_create_socket(flags: client_flag) -> Result<OwnedFd, Vec<u8>> {
-    // SAFETY: SOCKET_PATH is set once by `tmux_main`, before the server starts, and it is never
+    // SAFETY: the socket path is set once by `tmux_main`, before the server starts, and it is never
     // changed or freed after that.
-    let path = unsafe { cstr_bytes(SOCKET_PATH) }.unwrap_or_default();
+    let path = unsafe { cstr_bytes(socket_path_ptr()) }.unwrap_or_default();
     let made = (|| -> Result<OwnedFd, Errno> {
         let addr = sys::UnixAddr::new(path)?;
         // C ignores the result: there is often nothing to remove.
@@ -407,7 +407,7 @@ pub unsafe fn server_start(
         c = unsafe { server_client_create(fd.into_raw_fd()) };
     } else {
         // SAFETY: the global options are valid after `options_init`.
-        unsafe { options_set_number(GLOBAL_OPTIONS, "exit-empty", 0) };
+        unsafe { options_set_number(global_options(), "exit-empty", 0) };
     }
 
     if lockfd >= 0 {
@@ -489,11 +489,11 @@ fn server_loop() -> i32 {
         #[cfg(debug_assertions)]
         graph_check();
 
-        if options_get_number_(GLOBAL_OPTIONS, "exit-empty") == 0 && !server_exit() {
+        if options_get_number_(global_options(), "exit-empty") == 0 && !server_exit() {
             return 0;
         }
 
-        if options_get_number_(GLOBAL_OPTIONS, "exit-unattached") == 0
+        if options_get_number_(global_options(), "exit-unattached") == 0
             && all_sessions().next().is_some()
         {
             return 0;
@@ -573,7 +573,7 @@ pub unsafe fn server_update_socket() {
         if n != with_state(|st| st.server.last_attached.get()) {
             with_state(|st| st.server.last_attached.set(n));
 
-            if stat(SOCKET_PATH.cast(), &raw mut sb) != 0 {
+            if stat(socket_path_ptr().cast(), &raw mut sb) != 0 {
                 return;
             }
             let mut mode = sb.st_mode & ACCESSPERMS;
@@ -590,7 +590,7 @@ pub unsafe fn server_update_socket() {
             } else {
                 mode &= !(S_IXUSR | S_IXGRP | S_IXOTH);
             }
-            chmod(SOCKET_PATH.cast(), mode);
+            chmod(socket_path_ptr().cast(), mode);
         }
     }
 }
@@ -811,7 +811,7 @@ pub unsafe fn server_add_message_bytes(text: &[u8]) {
     // SAFETY: `msg_time` is a valid timeval, and the time zone is not asked for.
     unsafe { gettimeofday(&raw mut msg_time, null_mut()) };
     // SAFETY: the caller says that the global options are valid.
-    let limit = unsafe { options_get_number_(GLOBAL_OPTIONS, "message-limit") } as u32;
+    let limit = unsafe { options_get_number_(global_options(), "message-limit") } as u32;
     MESSAGE_LOG.with_borrow_mut(|log| log.add(msg, msg_time, limit));
 }
 

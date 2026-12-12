@@ -1061,7 +1061,7 @@ pub unsafe fn screen_write_reset(ctx: *mut screen_write_ctx) {
 
         (*s).mode = mode_flag::MODE_CURSOR | mode_flag::MODE_WRAP;
 
-        if options_get_number_(GLOBAL_OPTIONS, "extended-keys") == 2 {
+        if options_get_number_(global_options(), "extended-keys") == 2 {
             (*s).mode = ((*s).mode & !EXTENDED_KEY_MODES) | mode_flag::MODE_KEYS_EXTENDED;
         }
 
@@ -3482,7 +3482,7 @@ pub unsafe fn screen_write_combine(ctx: *mut screen_write_ctx, gc: &grid_cell) -
             zero_width = true;
         } else if utf8_is_vs(ud) {
             zero_width = true;
-            if options_get_number_(GLOBAL_OPTIONS, "variation-selector-always-wide") != 0 {
+            if options_get_number_(global_options(), "variation-selector-always-wide") != 0 {
                 force_wide = true;
             }
         } else if ud.width == 0 {

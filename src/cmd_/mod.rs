@@ -523,7 +523,7 @@ pub fn cmd_get_alias(name: &[u8]) -> Option<Vec<u8>> {
 
     // SAFETY: the global options and the items of the array are live; nothing here changes them.
     unsafe {
-        let o = options_get_only(GLOBAL_OPTIONS, "command-alias");
+        let o = options_get_only(global_options(), "command-alias");
         if o.is_null() {
             return None;
         }

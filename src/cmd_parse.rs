@@ -653,22 +653,22 @@ pub fn cmd_parse_assignment(
     Ok(())
 }
 
-/// Set a variable of the global environment from `NAME=value` (adapter: `GLOBAL_ENVIRON` is a raw
-/// pointer).
+/// Set a variable of the global environment from `NAME=value` (adapter: the global environment is a
+/// raw pointer).
 fn cmd_parse_environ_put(var: &[u8], flags: environ_flags) {
-    // SAFETY: `GLOBAL_ENVIRON` is null or the environment of the server, and nothing else uses it
-    // during the call.
-    if let Some(env) = unsafe { GLOBAL_ENVIRON.as_mut() } {
+    // SAFETY: the global environment is null or the environment of the server, and nothing else
+    // uses it during the call.
+    if let Some(env) = unsafe { global_environ().as_mut() } {
         env.put(var, flags);
     }
 }
 
-/// The value of a variable of the global environment (adapter: `GLOBAL_ENVIRON` is a raw
+/// The value of a variable of the global environment (adapter: the global environment is a raw
 /// pointer). A variable that is removed has no value.
 fn yylex_environ_value(name: &[u8]) -> Option<Vec<u8>> {
-    // SAFETY: `GLOBAL_ENVIRON` is null or the environment of the server, and nothing changes it
-    // while this reads it.
-    let env = unsafe { GLOBAL_ENVIRON.as_ref() }?;
+    // SAFETY: the global environment is null or the environment of the server, and nothing changes
+    // it while this reads it.
+    let env = unsafe { global_environ().as_ref() }?;
     env.find(name)?.value().map(<[u8]>::to_vec)
 }
 

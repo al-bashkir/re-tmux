@@ -1314,9 +1314,7 @@ pub unsafe fn options_get_number_(oo: *const options, name: &str) -> i64 {
 
 /// The global options, for the readers below.
 fn options_global() -> *const options {
-    // SAFETY: GLOBAL_OPTIONS is set once at the start of the process and read in the server
-    // thread only.
-    let oo = unsafe { GLOBAL_OPTIONS };
+    let oo = global_options();
     if oo.is_null() {
         fatalx_!("the global options are not set up");
     }
@@ -1333,9 +1331,7 @@ pub fn options_global_number(name: &str) -> i64 {
 /// The value of a number option of the global session options. It stops the process, as
 /// `options_get_number_`, for a name that is not an option or not a number.
 pub fn options_global_s_number(name: &str) -> i64 {
-    // SAFETY: GLOBAL_S_OPTIONS is set once at the start of the process and read in the server
-    // thread only.
-    let oo = unsafe { GLOBAL_S_OPTIONS };
+    let oo = global_s_options();
     if oo.is_null() {
         fatalx_!("the global session options are not set up");
     }
@@ -1346,9 +1342,7 @@ pub fn options_global_s_number(name: &str) -> i64 {
 /// The value of a number option of the global window options. It stops the process, as
 /// `options_get_number_`, for a name that is not an option or not a number.
 pub fn options_global_w_number(name: &str) -> i64 {
-    // SAFETY: GLOBAL_W_OPTIONS is set once at the start of the process and read in the server
-    // thread only.
-    let oo = unsafe { GLOBAL_W_OPTIONS };
+    let oo = global_w_options();
     if oo.is_null() {
         fatalx_!("the global window options are not set up");
     }
@@ -1366,9 +1360,7 @@ pub fn options_global_string(name: &str) -> Vec<u8> {
 /// The bytes of a string option of the global session options (up to the first NUL). It stops the
 /// process, as `options_get_string_`, for a name that is not an option or not a string.
 pub fn options_global_s_string(name: &str) -> Vec<u8> {
-    // SAFETY: GLOBAL_S_OPTIONS is set once at the start of the process and read in the server
-    // thread only.
-    let oo = unsafe { GLOBAL_S_OPTIONS };
+    let oo = global_s_options();
     if oo.is_null() {
         fatalx_!("the global session options are not set up");
     }
@@ -1380,9 +1372,9 @@ pub fn options_global_s_string(name: &str) -> Vec<u8> {
 /// A new set of options for a session: its parent is the global session options (adapter for the
 /// commands that make a session).
 pub fn options_create_session() -> OwnedOptions {
-    // SAFETY: GLOBAL_S_OPTIONS is set once at the start of the process and read in the server
-    // thread only, and it stays valid as long as the process.
-    let oo = unsafe { options_create(GLOBAL_S_OPTIONS) };
+    // SAFETY: the global session options are set once at the start of the process, and they stay
+    // valid as long as the process.
+    let oo = unsafe { options_create(global_s_options()) };
     // SAFETY: `options_create` made the set, and nothing else owns it.
     match unsafe { OwnedOptions::from_raw(oo) } {
         Some(oo) => oo,
@@ -1398,7 +1390,7 @@ pub fn options_global_array(name: &str) -> Vec<Vec<u8>> {
     unsafe {
         // Stops the process when the global options are not set up.
         options_global();
-        let o = options_get(&mut *GLOBAL_OPTIONS, name);
+        let o = options_get(&mut *global_options(), name);
         if o.is_null() {
             fatalx_!("no option {name}");
         }
@@ -1591,13 +1583,9 @@ impl options {
 
 /// If these options are the global server, session or window options.
 pub fn options_is_global(oo: *const options) -> bool {
-    // SAFETY: the global options are set once at the start of the process and read in the server
-    // thread only; the pointers are only compared.
-    unsafe {
-        std::ptr::eq(oo, GLOBAL_OPTIONS)
-            || std::ptr::eq(oo, GLOBAL_S_OPTIONS)
-            || std::ptr::eq(oo, GLOBAL_W_OPTIONS)
-    }
+    std::ptr::eq(oo, global_options())
+        || std::ptr::eq(oo, global_s_options())
+        || std::ptr::eq(oo, global_w_options())
 }
 
 /// The options of a pane, or None if the pane or its options are gone.
@@ -1826,21 +1814,17 @@ fn options_scope_missing(what: &str, target: Option<&[u8]>) -> Vec<u8> {
 
 /// The options of the global server options.
 fn options_global_server() -> *mut options {
-    // SAFETY: the global options are set once at the start of the process and read in the server
-    // thread only.
-    unsafe { GLOBAL_OPTIONS }
+    global_options()
 }
 
 /// The options of the global session options.
 fn options_global_session() -> *mut options {
-    // SAFETY: as for `options_global_server`.
-    unsafe { GLOBAL_S_OPTIONS }
+    global_s_options()
 }
 
 /// The options of the global window options.
 fn options_global_window() -> *mut options {
-    // SAFETY: as for `options_global_server`.
-    unsafe { GLOBAL_W_OPTIONS }
+    global_w_options()
 }
 
 /// The options of the session of a find state, or none if it has none.
@@ -2381,9 +2365,8 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
         utf8_update_width_cache(&options_global_array("codepoint-widths"));
     }
     if name == "input-buffer-size" {
-        // SAFETY: `GLOBAL_OPTIONS` is set once at the start of the process, is not freed, and is
-        // read in the server thread only.
-        input_set_buffer_size(unsafe { options_get_number(GLOBAL_OPTIONS, name) } as usize);
+        // SAFETY: the global options are set once at the start of the process and are not freed.
+        input_set_buffer_size(unsafe { options_get_number(global_options(), name) } as usize);
     }
     if name == "history-limit" {
         for s in all_sessions() {

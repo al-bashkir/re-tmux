@@ -28,14 +28,88 @@ use crate::libc::{
 use crate::options_::{options, options_create, options_default, options_set_number};
 use crate::*;
 
-pub static mut GLOBAL_OPTIONS: *mut options = null_mut();
-pub static mut GLOBAL_S_OPTIONS: *mut options = null_mut();
-pub static mut GLOBAL_W_OPTIONS: *mut options = null_mut();
-pub static mut GLOBAL_ENVIRON: *mut Environ = null_mut();
-
 thread_local! {
+    /// The global server options (null before `tmux_main` makes them).
+    static GLOBAL_OPTIONS: Cell<*mut options> = const { Cell::new(null_mut()) };
+    /// The global session options (null before `tmux_main` makes them).
+    static GLOBAL_S_OPTIONS: Cell<*mut options> = const { Cell::new(null_mut()) };
+    /// The global window options (null before `tmux_main` makes them).
+    static GLOBAL_W_OPTIONS: Cell<*mut options> = const { Cell::new(null_mut()) };
+    /// The global environment (null before `tmux_main` makes it).
+    static GLOBAL_ENVIRON: Cell<*mut Environ> = const { Cell::new(null_mut()) };
+    /// The path of the socket (null before `tmux_main` sets it): a C string that lives until the
+    /// process ends.
+    static SOCKET_PATH: Cell<*const u8> = const { Cell::new(null()) };
+    /// The descriptor of the pseudo-terminal master (-1 before `tmux_main` opens it).
+    static PTM_FD: Cell<c_int> = const { Cell::new(-1) };
+    /// The command of the `-c` flag (null if it is not given): a C string that lives until the
+    /// process ends.
+    static SHELL_COMMAND: Cell<*mut u8> = const { Cell::new(null_mut()) };
     /// When the server started (zero in a client).
     static START_TIME: Cell<timeval> = const { Cell::new(timeval { tv_sec: 0, tv_usec: 0 }) };
+}
+
+/// The global server options (null before `tmux_main` makes them).
+pub fn global_options() -> *mut options {
+    GLOBAL_OPTIONS.get()
+}
+
+pub fn set_global_options(oo: *mut options) {
+    GLOBAL_OPTIONS.set(oo);
+}
+
+/// The global session options (null before `tmux_main` makes them).
+pub fn global_s_options() -> *mut options {
+    GLOBAL_S_OPTIONS.get()
+}
+
+pub fn set_global_s_options(oo: *mut options) {
+    GLOBAL_S_OPTIONS.set(oo);
+}
+
+/// The global window options (null before `tmux_main` makes them).
+pub fn global_w_options() -> *mut options {
+    GLOBAL_W_OPTIONS.get()
+}
+
+pub fn set_global_w_options(oo: *mut options) {
+    GLOBAL_W_OPTIONS.set(oo);
+}
+
+/// The global environment (null before `tmux_main` makes it).
+pub fn global_environ() -> *mut Environ {
+    GLOBAL_ENVIRON.get()
+}
+
+pub fn set_global_environ(env: *mut Environ) {
+    GLOBAL_ENVIRON.set(env);
+}
+
+/// The path of the socket, a C string (null before `tmux_main` sets it).
+pub fn socket_path_ptr() -> *const u8 {
+    SOCKET_PATH.get()
+}
+
+pub fn set_socket_path(path: *const u8) {
+    SOCKET_PATH.set(path);
+}
+
+/// The descriptor of the pseudo-terminal master (-1 before `tmux_main` opens it).
+pub fn ptm_fd() -> c_int {
+    PTM_FD.get()
+}
+
+pub fn set_ptm_fd(fd: c_int) {
+    PTM_FD.set(fd);
+}
+
+/// The command of the `-c` flag, a C string (null if it is not given).
+pub fn shell_command_ptr() -> *mut u8 {
+    SHELL_COMMAND.get()
+}
+
+pub fn set_shell_command(command: *mut u8) {
+    SHELL_COMMAND.set(command);
 }
 
 /// When the server started (zero in a client).
@@ -46,12 +120,6 @@ pub fn start_time() -> timeval {
 pub fn set_start_time(tv: timeval) {
     START_TIME.set(tv);
 }
-
-pub static mut SOCKET_PATH: *const u8 = null_mut();
-
-pub static mut PTM_FD: c_int = -1;
-
-pub static mut SHELL_COMMAND: *mut u8 = null_mut();
 
 pub fn usage(status: i32) -> ! {
     let text = "usage: retmux [-2CDhlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]";
@@ -143,7 +211,7 @@ fn expand_path(path: &[u8], home: Option<&[u8]>) -> Option<Vec<u8>> {
         let (name, tail) = rest.split_at(end);
         // SAFETY: GLOBAL_ENVIRON is null or the table that `tmux_main` made, which is never freed.
         // Only the main thread reads it, and nothing changes it while this function runs.
-        let env = unsafe { GLOBAL_ENVIRON.as_ref() }?;
+        let env = unsafe { global_environ().as_ref() }?;
         let value = env.find(name)?;
         // A removed variable has no value, which C prints as "(null)".
         return Some([value.value().unwrap_or(b"(null)"), tail].concat());
@@ -439,11 +507,11 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
             flags = client_flag::LOGIN;
         }
 
-        GLOBAL_ENVIRON = environ_create().as_ptr();
+        set_global_environ(environ_create().as_ptr());
 
         let mut var = environ;
         while !(*var).is_null() {
-            environ_put(GLOBAL_ENVIRON, *var, environ_flags::empty());
+            environ_put(global_environ(), *var, environ_flags::empty());
             var = var.add(1);
         }
 
@@ -453,7 +521,7 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
             && let Ok(cwd) = CString::new(cwd.into_os_string().into_encoded_bytes())
         {
             environ_set_cstr(
-                GLOBAL_ENVIRON,
+                global_environ(),
                 c!("PWD"),
                 environ_flags::empty(),
                 cwd.as_ptr().cast(),
@@ -467,7 +535,7 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
         for opt in options.by_ref() {
             match opt {
                 Opt::Flag(b'2') => tty_parse_features(b"256", b":,", &mut feat, None),
-                Opt::Arg(b'c', value) => SHELL_COMMAND = xstrdup_bytes(&value).as_ptr(),
+                Opt::Arg(b'c', value) => set_shell_command(xstrdup_bytes(&value).as_ptr()),
                 Opt::Flag(b'D') => flags |= client_flag::NOFORK,
                 Opt::Flag(b'C') => {
                     if flags.intersects(client_flag::CONTROL) {
@@ -519,15 +587,15 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
         // The words that the scan did not use up are the command.
         let command = args.get(options.optind()..).unwrap_or_default();
 
-        if !SHELL_COMMAND.is_null() && !command.is_empty() {
+        if !shell_command_ptr().is_null() && !command.is_empty() {
             usage(1);
         }
         if flags.intersects(client_flag::NOFORK) && !command.is_empty() {
             usage(1);
         }
 
-        PTM_FD = getptmfd();
-        if PTM_FD == -1 {
+        set_ptm_fd(getptmfd());
+        if ptm_fd() == -1 {
             c_eprintln!("getptmfd failed!");
             std::process::exit(1);
         }
@@ -562,30 +630,30 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
             }
         }
 
-        GLOBAL_OPTIONS = options_create(null_mut());
-        GLOBAL_S_OPTIONS = options_create(null_mut());
-        GLOBAL_W_OPTIONS = options_create(null_mut());
+        set_global_options(options_create(null_mut()));
+        set_global_s_options(options_create(null_mut()));
+        set_global_w_options(options_create(null_mut()));
 
         for oe in &OPTIONS_TABLE {
             if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                options_default(GLOBAL_OPTIONS, oe);
+                options_default(global_options(), oe);
             }
             if oe.scope & OPTIONS_TABLE_SESSION != 0 {
-                options_default(GLOBAL_S_OPTIONS, oe);
+                options_default(global_s_options(), oe);
             }
             if oe.scope & OPTIONS_TABLE_WINDOW != 0 {
-                options_default(GLOBAL_W_OPTIONS, oe);
+                options_default(global_w_options(), oe);
             }
         }
 
         // The default shell comes from SHELL or from the user's passwd entry if available.
-        _ = (*GLOBAL_S_OPTIONS).set_string("default-shell", false, getshell().to_bytes());
+        _ = (*global_s_options()).set_string("default-shell", false, getshell().to_bytes());
 
         // Override keys to vi if VISUAL or EDITOR are set. The bytes are kept, also when they are
         // not valid UTF-8.
         if let Some(s) = std::env::var_os("VISUAL").or_else(|| std::env::var_os("EDITOR")) {
             let s = s.as_encoded_bytes();
-            _ = (*GLOBAL_OPTIONS).set_string("editor", false, s);
+            _ = (*global_options()).set_string("editor", false, s);
 
             let s = s
                 .iter()
@@ -597,8 +665,8 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
             } else {
                 modekey::MODEKEY_EMACS
             };
-            options_set_number(GLOBAL_S_OPTIONS, "status-keys", keys as _);
-            options_set_number(GLOBAL_W_OPTIONS, "mode-keys", keys as _);
+            options_set_number(global_s_options(), "status-keys", keys as _);
+            options_set_number(global_w_options(), "mode-keys", keys as _);
         }
 
         // If socket is specified on the command-line with -S or -L, it is
@@ -625,7 +693,7 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
             }
             flags |= client_flag::DEFAULTSOCKET;
         }
-        SOCKET_PATH = path;
+        set_socket_path(path);
         free_(label);
 
         // The retmux commands that run here and need no server (src/persist_saves.rs).

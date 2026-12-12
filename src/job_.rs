@@ -262,7 +262,7 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         // ends. `checkshell_` reads a C string or null.
         unsafe {
             let oo = if session.is_null() {
-                GLOBAL_S_OPTIONS
+                global_s_options()
             } else {
                 (*session).options_ptr()
             };
@@ -315,7 +315,13 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
             let mut ws: winsize = std::mem::zeroed();
             ws.ws_col = spec.sx as u16;
             ws.ws_row = spec.sy as u16;
-            fdforkpty(PTM_FD, &raw mut master, null_mut(), null_mut(), &raw mut ws)
+            fdforkpty(
+                ptm_fd(),
+                &raw mut master,
+                null_mut(),
+                null_mut(),
+                &raw mut ws,
+            )
         } else if socketpair(AF_UNIX, SOCK_STREAM, PF_UNSPEC, out.as_mut_ptr()) != 0 {
             sigprocmask(SIG_SETMASK, oldset.as_ptr(), null_mut());
             return None;

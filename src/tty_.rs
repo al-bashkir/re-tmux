@@ -607,7 +607,7 @@ pub unsafe fn tty_start_tty(tty_ptr: *mut tty) {
             let _ = sys::tcflush(fd, libc::TCOFLUSH);
         }
 
-        if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
+        if options_get_number_(global_options(), "clear-on-attach") != 0 {
             tty_putcode(tty, tty_code_code::TTYC_SMCUP);
             tty_putcode(tty, tty_code_code::TTYC_CLEAR);
         } else {
@@ -779,7 +779,7 @@ pub unsafe fn tty_stop_tty(tty_ptr: *mut tty) {
         }
         tty_raw(fd, tty.term().string(tty_code_code::TTYC_SGR0));
         tty_raw(fd, tty.term().string(tty_code_code::TTYC_RMKX));
-        if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
+        if options_get_number_(global_options(), "clear-on-attach") != 0 {
             tty_raw(fd, tty.term().string(tty_code_code::TTYC_CLEAR));
         }
         if tty.cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT {
@@ -809,7 +809,7 @@ pub unsafe fn tty_stop_tty(tty_ptr: *mut tty) {
         if tty_use_margin(tty) {
             tty_raw(fd, tty.term().string(tty_code_code::TTYC_DSMG));
         }
-        if options_get_number_(GLOBAL_OPTIONS, "clear-on-attach") != 0 {
+        if options_get_number_(global_options(), "clear-on-attach") != 0 {
             tty_raw(fd, tty.term().string(tty_code_code::TTYC_RMCUP));
         } else {
             tty_raw(fd, tty.term().string(tty_code_code::TTYC_CLEAR));
@@ -872,10 +872,10 @@ pub unsafe fn tty_update_features(tty_ptr: *mut tty) {
         if tty_use_margin(tty) {
             tty_putcode(tty, tty_code_code::TTYC_ENMG);
         }
-        if options_get_number_(GLOBAL_OPTIONS, "extended-keys") != 0 {
+        if options_get_number_(global_options(), "extended-keys") != 0 {
             tty_putcode(tty, tty_code_code::TTYC_ENEKS);
         }
-        if options_get_number_(GLOBAL_OPTIONS, "focus-events") != 0 {
+        if options_get_number_(global_options(), "focus-events") != 0 {
             tty_putcode(tty, tty_code_code::TTYC_ENFCS);
         }
         tty_putcode(tty, tty_code_code::TTYC_ENESC);
@@ -1054,7 +1054,7 @@ pub fn tty_putn(tty: &mut tty, mut buf: &[u8], width: u32) {
 pub fn tty_set_italics(tty: &mut tty) {
     if tty.has(tty_code_code::TTYC_SITM) {
         // SAFETY: the global options are valid, and the string is used at once.
-        let s = unsafe { options_get_string_(GLOBAL_OPTIONS, "default-terminal") };
+        let s = unsafe { options_get_string_(global_options(), "default-terminal") };
         // SAFETY: the option gives a C string.
         let screen = unsafe { streq_(s, "screen") || libc::strncmp(s, c!("screen-"), 7) == 0 };
         if !screen {
@@ -3912,7 +3912,7 @@ pub unsafe fn tty_option_strings(option: &str) -> Vec<Vec<u8>> {
     // SAFETY: as the caller says. The option entry, its items and their strings are valid until
     // the next change of the option, and each string is copied at once.
     unsafe {
-        let o = options_get_only(GLOBAL_OPTIONS, option);
+        let o = options_get_only(global_options(), option);
         let mut a = options_array_first(o);
         while !a.is_null() {
             let ov = options_array_item_value(a);
