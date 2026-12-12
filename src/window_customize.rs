@@ -2266,17 +2266,21 @@ fn window_customize_set_option_text(
 ) -> Option<Result<(), Vec<u8>>> {
     let owner = item.owner?;
     if oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_ARRAY != 0) {
-        options_write(owner, |set| {
-            let key = item
-                .array_key
-                .clone()
-                .unwrap_or_else(|| window_customize_new_array_key(set, name));
-            match set.holder_mut(name) {
-                Some(holder) => holder
-                    .set_array(name, Some(key.as_slice()), until_nul(value), false)
-                    .map_err(CString::into_bytes),
-                None => Ok(()),
-            }
+        let key = match &item.array_key {
+            Some(key) => key.clone(),
+            None => options_read(&[owner], |sets| {
+                window_customize_new_array_key(sets[0], name)
+            })?,
+        };
+        // None if the owner is gone; Ok if no set has the option.
+        options_read(&[owner], |_| ())?;
+        let Some(holder) = options_holder(owner, name) else {
+            return Some(Ok(()));
+        };
+        options_write(holder, |holder| {
+            holder
+                .set_array(name, Some(key.as_slice()), until_nul(value), false)
+                .map_err(CString::into_bytes)
         })
     } else {
         options_write(owner, |set| {
@@ -2360,19 +2364,21 @@ impl PromptHandler for SetArrayKeyPrompt {
 
         let name = &item.name;
         let new_key = until_nul(text);
-        let moved = options_write(owner, |set| {
-            let holder = set.holder_mut(name)?;
-            if holder.has_array_key(name, new_key) {
-                return None;
-            }
-            let value = holder.find(name)?.to_bytes(Some(array_key), 0);
-            Some(
-                holder
-                    .set_array(name, Some(new_key), until_nul(&value), false)
-                    .map_err(CString::into_bytes),
-            )
-        })
-        .flatten();
+        let moved = options_holder(owner, name)
+            .and_then(|holder| {
+                options_write(holder, |holder| {
+                    if holder.has_array_key(name, new_key) {
+                        return None;
+                    }
+                    let value = holder.find(name)?.to_bytes(Some(array_key), 0);
+                    Some(
+                        holder
+                            .set_array(name, Some(new_key), until_nul(&value), false)
+                            .map_err(CString::into_bytes),
+                    )
+                })
+            })
+            .flatten();
         match moved {
             None => return prompt_result::PROMPT_CLOSE,
             Some(Err(cause)) => {
@@ -2382,9 +2388,7 @@ impl PromptHandler for SetArrayKeyPrompt {
             Some(Ok(())) => (),
         }
 
-        options_write(owner, |set| {
-            _ = options_unset_found(set, name, Some(array_key));
-        });
+        _ = options_unset_found(owner, name, Some(array_key));
         options_changed(name);
         host.refresh();
 
@@ -2672,9 +2676,7 @@ fn window_customize_unset_option(host: Host, data: ItemData, loc: &Located) {
     if item.array_key.is_some() && host.current() == Some(data) {
         mode_tree_up_id(host.mode, false);
     }
-    options_write(owner, |set| {
-        _ = options_unset_found(set, &item.name, item.array_key.as_deref());
-    });
+    _ = options_unset_found(owner, &item.name, item.array_key.as_deref());
 }
 
 fn window_customize_reset_option(loc: &Located) {
@@ -2684,7 +2686,7 @@ fn window_customize_reset_option(loc: &Located) {
     if item.array_key.is_some() {
         return;
     }
-    options_write(owner, |set| options_unset_chain(set, &item.name));
+    options_unset_chain(owner, &item.name);
 }
 
 /// What a prompt of a key binding changes.

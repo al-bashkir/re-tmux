@@ -310,7 +310,9 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             if !po.is_set(&name) {
                 continue;
             }
-            if let Err(cause) = options_remove_or_default_name(po, &name, array_key) {
+            let removed = options_remove_or_default_name(po, &name, array_key);
+            options_release_removed();
+            if let Err(cause) = removed {
                 cmdq_error_bytes_id(item, &cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
@@ -320,7 +322,9 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         if !set.is_set(&name) {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        if let Err(cause) = options_remove_or_default_name(set, &name, array_key) {
+        let removed = options_remove_or_default_name(set, &name, array_key);
+        options_release_removed();
+        if let Err(cause) = removed {
             cmdq_error_bytes_id(item, &cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
@@ -330,6 +334,7 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             return cmd_retval::CMD_RETURN_ERROR;
         };
         set.set_string(&name, append, value);
+        options_release_removed();
         if hook {
             hooks_add_event(&name);
         }

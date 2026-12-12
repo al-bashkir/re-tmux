@@ -41,7 +41,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::compat::b64::{b64_ntop, b64_pton};
-use crate::options_::{options_get_number_, options_remove_or_default_name, options_set_number};
+use crate::options_::{
+    options_get_number_, options_release_removed, options_remove_or_default_name,
+    options_set_number,
+};
 use crate::*;
 
 /// Type of request to client.
@@ -3028,6 +3031,7 @@ unsafe fn input_exit_rename(ictx: &mut input_ctx) {
         if ictx.input_len() == 0 {
             if let Some(oo) = (*w).options.as_deref_mut() {
                 _ = options_remove_or_default_name(oo, "automatic-rename", None);
+                options_release_removed();
             }
             if options_get_number_((*w).options_ptr(), "automatic-rename") == 0 {
                 window_set_name(w, c!(""), true);

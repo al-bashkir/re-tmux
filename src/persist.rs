@@ -42,7 +42,8 @@ use std::{
 };
 
 use crate::options_::{
-    options_create_session, options_get_number___, options_get_user, options_remove_or_default_name,
+    options_create_session, options_get_number___, options_get_user, options_release_removed,
+    options_remove_or_default_name,
 };
 use crate::persist_state::{
     PersistState, SETTLE_MS, SavedAgent, SavedPane, SavedSession, SavedWindow, TEXT_MS,
@@ -1249,6 +1250,7 @@ unsafe fn restore_window(r: &Restore, s: *mut session, sw: &SavedWindow) -> bool
             && let Some(oo) = (*w).options.as_deref_mut()
         {
             let _ = options_remove_or_default_name(oo, "automatic-rename", None);
+            options_release_removed();
         }
         if let Ok(root) = layout_json_parse(&sw.layout) {
             resize_window(window_id_of(w), root.sx, root.sy, -1, -1);

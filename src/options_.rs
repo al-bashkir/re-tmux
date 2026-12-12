@@ -13,6 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::rc::Rc;
@@ -539,15 +540,6 @@ pub fn options_box_ptr(set: &Option<Box<options>>) -> *mut options {
         .map_or(null_mut(), |oo| std::ptr::from_ref(oo).cast_mut())
 }
 
-/// The set of the parent of a set of options, or null if there is none or its object is gone.
-///
-/// # Safety
-/// `oo` points to a valid set.
-pub unsafe fn options_get_parent(oo: *mut options) -> *mut options {
-    // SAFETY: the caller gives a valid set.
-    unsafe { (*oo).parent_ptr() }
-}
-
 /// Set the parent of a set of options.
 pub fn options_set_parent(oo: &mut options, parent: Option<OptionsOwner>) {
     oo.parent = parent;
@@ -827,15 +819,38 @@ unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
     }
 }
 
+thread_local! {
+    /// The entries that were taken out of their sets and are not ended yet: the end of an entry
+    /// ends its hook monitor, which can reach any option, so it waits until no reference to a set
+    /// is live (see `options_release_removed`).
+    static REMOVED: RefCell<Vec<options_entry>> = const { RefCell::new(Vec::new()) };
+}
+
+/// End the entries that were taken out of their sets, in the order in which they were taken out,
+/// each with its value and its hook monitor. The code that removes an option calls it when its
+/// reference to the set has ended and before the code that tells the server about the change.
+pub fn options_release_removed() {
+    loop {
+        let entries = REMOVED.with(RefCell::take);
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            options_entry_release(Box::new(entry));
+        }
+    }
+}
+
 unsafe fn options_remove(o: *mut options_entry) {
     // SAFETY: the caller gives a valid entry, and its owner is valid. The entry is not used after
     // it is taken out of the set.
     unsafe {
         let oo = (*o).owner;
         let name = (*o).name.clone();
-        // The entry goes with its box, which is its only owner.
+        // The entry goes with its box, which is its only owner. It is ended later, when no
+        // reference to the set is live.
         if let Some(entry) = (*oo).tree.remove(&*name) {
-            options_entry_release(entry);
+            REMOVED.with(|removed| removed.borrow_mut().push(*entry));
         }
     }
 }
@@ -1597,35 +1612,36 @@ impl options {
             oo = oo.parent()?;
         }
     }
+}
 
-    /// The set that has the entry which `options_get` finds for a name (see `holder`), to change it.
-    pub fn holder_mut(&mut self, name: impl ByteName) -> Option<&mut options> {
-        let name = name.byte_name();
-        let mut oo: *mut options = self;
-        while !oo.is_null() {
-            // SAFETY: `oo` is valid: it is the reference at the start, or a parent, which is looked
-            // up when it is needed. The set that is returned is the only reference that this
-            // function gives out.
-            unsafe {
-                if (*oo).find_only(name).is_some() {
-                    return Some(&mut *oo);
-                }
-                oo = (*oo).parent_ptr();
-            }
+/// The owner of the set that has the entry which `options_get` finds for a name: this owner, or
+/// the first of its parents that has it. None if no set has it, or the owner is gone. The set can
+/// then be changed with `options_write`.
+pub fn options_holder(mut owner: OptionsOwner, name: impl ByteName) -> Option<OptionsOwner> {
+    let name = name.byte_name();
+    loop {
+        let (has, parent) = options_read(&[owner], |sets| {
+            (sets[0].find_only(name).is_some(), sets[0].parent)
+        })?;
+        if has {
+            return Some(owner);
         }
-        None
+        owner = parent?;
     }
 }
 
 /// Run a function on the set of options of an owner, to change it. The function gets no call if
 /// the owner is gone. No scope of the table is open while it runs, and the function ends no object
 /// and calls no code that does: it calls the methods of `options` that set and remove options. No
-/// reference of the set is open while it runs (the references of `options_read` end before).
+/// reference of the set is open while it runs (the references of `options_read` end before). The
+/// options that `f` removed are ended after `f`, when the reference of the set has ended.
 pub fn options_write<R>(owner: OptionsOwner, f: impl FnOnce(&mut options) -> R) -> Option<R> {
     let oo = options_owner_ptr(owner)?;
     // SAFETY: the set is owned by an object of the table (or it is a global set), so it is valid,
     // and nothing else holds a reference of it while `f` runs (see above).
-    Some(f(unsafe { &mut *oo }))
+    let result = f(unsafe { &mut *oo });
+    options_release_removed();
+    Some(result)
 }
 
 /// Tell the server that the option `name` changed: the code that depends on an option runs again
@@ -2142,6 +2158,8 @@ pub fn options_from_string_bytes(
 }
 
 pub unsafe fn options_push_changes(name: impl ByteName) {
+    // The options that were removed end first, as C ends them when it removes them.
+    options_release_removed();
     let __func__ = c!("options_push_changes");
     let bytes = name.byte_name();
     // The names of the options of the table are ASCII, so a name that is not valid UTF-8 is the
@@ -2367,39 +2385,40 @@ pub fn options_remove_or_default_name(
     }
 }
 
-/// Unset an option in the set that has its entry: these options, or the first of their parents
-/// that has it (the entry that `options_get` finds). Nothing happens if no set has it. See
-/// `options_remove_or_default_name`.
+/// Unset an option in the set that has its entry: the set of this owner, or the first of its
+/// parents that has it (the entry that `options_get` finds). Nothing happens if no set has it.
+/// See `options_remove_or_default_name`.
 pub fn options_unset_found(
-    set: &mut options,
+    owner: OptionsOwner,
     name: impl ByteName,
     key: Option<&[u8]>,
 ) -> Result<(), Vec<u8>> {
-    let o = options_get(set, name);
-    if o.is_null() {
+    let name = name.byte_name();
+    let Some(holder) = options_holder(owner, name) else {
         return Ok(());
-    }
-    // SAFETY: the entry is valid, and its owner is a set that is valid as long as `set` is (it is
-    // `set` or a parent). The entry is not used after the call.
-    unsafe {
-        let name = (*o).name.clone();
-        options_remove_or_default_name(&mut *(*o).owner, name, key)
-    }
+    };
+    options_write(holder, |set| {
+        // The entry can be found by its other name: it is unset by its own name.
+        let Some(entry_name) = set.find_only(name).map(|o| o.name().to_vec()) else {
+            return Ok(());
+        };
+        options_remove_or_default_name(set, entry_name, key)
+    })
+    .unwrap_or(Ok(()))
 }
 
-/// Unset an option in these options and in each of their parents (see
+/// Unset an option in the set of this owner and in each of its parents, one after the other (see
 /// `options_remove_or_default_name`): a global set gets the default value.
-pub fn options_unset_chain(set: &mut options, name: impl ByteName) {
+pub fn options_unset_chain(owner: OptionsOwner, name: impl ByteName) {
     let name = name.byte_name();
-    let mut oo: *mut options = set;
-    while !oo.is_null() {
-        // SAFETY: `oo` is valid: it is the reference at the start, or a parent, which is looked up
-        // when it is needed.
-        unsafe {
-            // The cause of an error does not matter here, as in C: only an array key gives one.
-            _ = options_remove_or_default_name(&mut *oo, name, None);
-            oo = options_get_parent(oo);
-        }
+    let mut next = Some(owner);
+    while let Some(owner) = next {
+        // The cause of an error does not matter here, as in C: only an array key gives one.
+        next = options_write(owner, |set| {
+            _ = options_remove_or_default_name(set, name, None);
+            set.parent
+        })
+        .flatten();
     }
 }
 
@@ -2457,14 +2476,54 @@ mod tests {
         parent.set_string("@x", false, b"p");
         let at = |set: Option<&options>| set.map(|set| std::ptr::from_ref(set).cast_mut());
         assert_eq!(at(child.holder("@x")), Some(parent_ptr));
-        assert_eq!(
-            child.holder_mut("@x").map(|set| &raw mut *set),
-            Some(parent_ptr)
-        );
         child.set_string("@x", false, b"c");
         assert_eq!(at(child.holder("@x")), Some(child_ptr));
         assert_eq!(at(parent.holder("@x")), Some(parent_ptr));
         drop(child);
+        free_global_options();
+    }
+
+    #[test]
+    fn a_removed_option_is_ended_when_the_code_that_removed_it_says_so() {
+        let mut set = options::new_root();
+        set.set_string("@x", false, b"v");
+        set.set_string("@y", false, b"v");
+        assert!(options_remove_or_default_name(&mut set, "@x", None).is_ok());
+        // The entry is out of the set, and not ended yet.
+        assert!(!set.is_set("@x"));
+        assert_eq!(REMOVED.with(|removed| removed.borrow().len()), 1);
+        options_release_removed();
+        assert_eq!(REMOVED.with(|removed| removed.borrow().len()), 0);
+        assert!(set.is_set("@y"));
+
+        // The write of an owner ends the options that it removed.
+        set_global_s_options(options::new_root());
+        let owner = OptionsOwner::GlobalSession;
+        options_write(owner, |set| set.set_string("@z", false, b"v")).unwrap();
+        options_write(owner, |set| {
+            assert!(options_remove_or_default_name(set, "@z", None).is_ok());
+        })
+        .unwrap();
+        assert_eq!(REMOVED.with(|removed| removed.borrow().len()), 0);
+        assert_eq!(options_holder(owner, "@z"), None);
+        free_global_options();
+    }
+
+    #[test]
+    fn the_holder_by_owner_is_the_first_owner_that_has_the_name() {
+        set_global_s_options(options::new_root());
+        set_global_w_options(options::new_root());
+        let session = OptionsOwner::GlobalSession;
+        assert_eq!(options_holder(session, "@x"), None);
+        options_write(session, |set| set.set_string("@x", false, b"p")).unwrap();
+        assert_eq!(options_holder(session, "@x"), Some(session));
+        assert_eq!(options_holder(OptionsOwner::GlobalWindow, "@x"), None);
+        // The unset of the chain removes the option from the set that has it.
+        options_unset_chain(session, "@x");
+        assert_eq!(options_holder(session, "@x"), None);
+        options_write(session, |set| set.set_string("@y", false, b"p")).unwrap();
+        assert!(options_unset_found(session, "@y", None).is_ok());
+        assert_eq!(options_holder(session, "@y"), None);
         free_global_options();
     }
 
