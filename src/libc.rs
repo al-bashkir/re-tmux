@@ -138,26 +138,6 @@ pub fn get_errno() -> i32 {
     unsafe { *::libc::__error() }
 }
 
-/// Set the `errno` of this thread.
-#[cfg(target_os = "linux")]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the callers move to it one by one")
-)]
-pub fn set_errno(value: i32) {
-    // SAFETY: __errno_location always gives the valid errno of this thread.
-    unsafe { *::libc::__errno_location() = value }
-}
-#[cfg(target_os = "macos")]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the callers move to it one by one")
-)]
-pub fn set_errno(value: i32) {
-    // SAFETY: __error always gives the valid errno of this thread.
-    unsafe { *::libc::__error() = value }
-}
-
 /// `printf` with a newline. Like C stdio it ignores write errors, where
 /// `println!` panics (a nested client whose pty is gone gets EIO).
 macro_rules! c_println {
@@ -820,25 +800,6 @@ mod basename_tests {
 #[cfg(test)]
 mod errno_tests {
     use super::*;
-
-    #[test]
-    fn set_and_get() {
-        set_errno(::libc::ENOENT);
-        assert_eq!(get_errno(), ::libc::ENOENT);
-        set_errno(0);
-        assert_eq!(get_errno(), 0);
-        // SAFETY: the macro reads the same errno of this thread.
-        assert_eq!(unsafe { errno!() }, 0);
-    }
-
-    #[test]
-    fn failed_call_sets_it() {
-        set_errno(0);
-        // SAFETY: the path is a valid C string.
-        let fd = unsafe { ::libc::open(c"/nonexistent/retmux".as_ptr(), ::libc::O_RDONLY) };
-        assert_eq!(fd, -1);
-        assert_eq!(get_errno(), ::libc::ENOENT);
-    }
 
     #[test]
     fn the_text_of_an_errno_is_the_one_of_strerror() {
