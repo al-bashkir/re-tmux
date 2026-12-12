@@ -21,7 +21,7 @@ use crate::libc::{
     FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, gethostname, gettimeofday, ioctl, regcomp,
     regex_t, regexec, regfree, winsize,
 };
-use crate::options_::{options_create, options_get_number___, options_set_parent};
+use crate::options_::{OptionsOwner, options_create, options_get_number___, options_set_parent};
 #[cfg(feature = "utempter")]
 use crate::utempter::utempter_remove_record;
 use crate::*;
@@ -565,7 +565,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
     // this block (`window_destroy` is the only function that does).
     unsafe {
         let id = take_next_window_id();
-        let options = options_create(global_w_options());
+        let options = options_create(Some(OptionsOwner::GlobalWindow));
         let zero_time = timeval {
             tv_sec: 0,
             tv_usec: 0,
@@ -1105,24 +1105,16 @@ pub fn window_pane_link_window_id(wp: PaneId, w: Option<WindowId>) {
     });
 }
 
-/// Make the options of a window the parent of the options of a pane (adapter for the options code,
-/// which links by pointer). Nothing happens if the pane has no options or the window is gone.
+/// Make the options of a window the parent of the options of a pane. Nothing happens if the pane
+/// has no options or the window is gone.
 pub fn window_pane_set_options_parent_id(wp: PaneId, w: WindowId) {
-    let parent = window_ptr_any(w);
-    if parent.is_null() {
+    if window_ptr_any(w).is_null() {
         return;
     }
     with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
-            let Some(oo) = p.options.as_mut() else {
-                return;
-            };
-            // SAFETY: the table gave the pointer of a live or closed window just now. The options of
-            // a window stay valid as long as the pane is in the window (the pane code sets the
-            // parent again when the pane moves), as in C.
-            unsafe {
-                let parent = (*parent).options_ptr();
-                options_set_parent(oo.get_mut(), parent);
+            if let Some(oo) = p.options.as_mut() {
+                options_set_parent(oo.get_mut(), Some(OptionsOwner::Window(w)));
             }
         })
     });
@@ -2335,7 +2327,8 @@ fn host_name() -> Option<Vec<u8>> {
 /// Make a pane in a window, with one reference (the window one: `window_pane_destroy` removes it).
 /// The table owns the pane. Gives none if the window is gone.
 pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Option<PaneId> {
-    let parent = with_state(|st| st.windows.with_any(w, window::options_ptr))?;
+    // None if the window is gone.
+    with_state(|st| st.windows.with_any(w, |_| ()))?;
     // The mirror pointer of the window (see `window_pane_link_window_id`).
     let window_ptr = window_ptr_any(w);
     let id = take_next_pane_id();
@@ -2343,9 +2336,8 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         tv_sec: 0,
         tv_usec: 0,
     };
-    // SAFETY: `parent` is the set of options of the window, which the table holds, and nothing
-    // has removed it since the lookup. The new set is owned by the pane only.
-    let options = unsafe { OwnedOptions::from_raw(options_create(parent)) };
+    // SAFETY: `options_create` gives a new set, which the pane only owns.
+    let options = unsafe { OwnedOptions::from_raw(options_create(Some(OptionsOwner::Window(w)))) };
     // The list heads and `screen` point into the pane itself, so they are set after the pane has
     // its place.
     let mut wpn = Box::new(window_pane {
@@ -5769,8 +5761,8 @@ mod tests {
             std::ptr::write(&raw mut b.name, CString::default());
         }
         b.id = id;
-        // SAFETY: a set of options with no parent.
-        b.options = unsafe { OwnedOptions::from_raw(options_create(null_mut())) };
+        // SAFETY: `options_create` gives a new set (with no parent), which the window only owns.
+        b.options = unsafe { OwnedOptions::from_raw(options_create(None)) };
         with_state(|s| s.windows.insert(WindowId(id), b, refs));
     }
 
