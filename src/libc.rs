@@ -539,6 +539,46 @@ pub fn user_name(uid: uid_t) -> Option<Vec<u8>> {
     }
 }
 
+/// The ID and the login name of the user of a name, or none if the user is not known.
+pub fn user_by_name(name: &std::ffi::CStr) -> Option<(uid_t, Vec<u8>)> {
+    // SAFETY: getpwnam takes a C string and gives null or a record that stays valid until the next
+    // call of a getpw function; the name in it is a C string, and it is copied before that.
+    unsafe {
+        let pw = ::libc::getpwnam(name.as_ptr());
+        (!pw.is_null()).then(|| {
+            (
+                (*pw).pw_uid,
+                std::ffi::CStr::from_ptr((*pw).pw_name).to_bytes().to_vec(),
+            )
+        })
+    }
+}
+
+/// The ID and the name of the group of a name, or none if the group is not known.
+pub fn group_by_name(name: &std::ffi::CStr) -> Option<(gid_t, Vec<u8>)> {
+    // SAFETY: getgrnam takes a C string and gives null or a record that stays valid until the next
+    // call of a getgr function; the name in it is a C string, and it is copied before that.
+    unsafe {
+        let gr = ::libc::getgrnam(name.as_ptr());
+        (!gr.is_null()).then(|| {
+            (
+                (*gr).gr_gid,
+                std::ffi::CStr::from_ptr((*gr).gr_name).to_bytes().to_vec(),
+            )
+        })
+    }
+}
+
+/// The name of the group of an ID, or none if the group is not known.
+pub fn group_name(gid: gid_t) -> Option<Vec<u8>> {
+    // SAFETY: getgrgid gives null or a record that stays valid until the next call of a getgr
+    // function; the name in it is a C string, and it is copied before that.
+    unsafe {
+        let gr = ::libc::getgrgid(gid);
+        (!gr.is_null()).then(|| std::ffi::CStr::from_ptr((*gr).gr_name).to_bytes().to_vec())
+    }
+}
+
 /// A `tm` with every field zero.
 pub fn tm_zeroed() -> tm {
     // SAFETY: tm is plain C data, for which all zero bytes are valid (the zone name is null).

@@ -628,7 +628,7 @@ extern "C-unwind" fn server_accept(_fd: i32, events: i16, _data: *mut c_void) {
     // live; the server has one thread.
     unsafe {
         let c = server_client_create(newfd.into_raw_fd());
-        if server_acl_join(c) == 0 {
+        if !server_acl_join(client_id_of(c)) {
             (*c).exit_message = Some(Box::from(*b"access not allowed"));
             (*c).retval = 1;
             (*c).flags |= client_flag::EXIT;

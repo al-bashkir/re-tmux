@@ -12,9 +12,10 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+// No forbid: the test `an_update_ends_a_client_with_no_entry` makes a client from zero bytes.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use crate::libc::{getgrgid, getgrnam, getpwnam, getpwuid, getuid, id_t};
+use crate::libc::id_t;
 use crate::*;
 
 bitflags::bitflags! {
@@ -60,13 +61,9 @@ fn server_acl_check_ids(uid: uid_t, gid: gid_t) -> Option<server_acl_flags> {
     server_acl_entry_find(gid, server_acl_flags::SERVER_ACL_IS_GROUP)
 }
 
-/// The entry for the user and group of the peer of a client (adapter for the client struct).
-///
-/// # Safety
-/// `c` points to a live client.
-unsafe fn server_acl_check(c: *mut client) -> Option<server_acl_flags> {
-    // SAFETY: the caller gives a live client.
-    let peer = unsafe { (*c).peer }?;
+/// The entry for the user and group of the peer of a client.
+fn server_acl_check(c: ClientId) -> Option<server_acl_flags> {
+    let peer = with_state(|st| st.clients.with_any(c, |c| c.peer)).flatten()?;
     // A peer that is gone has no user.
     let uid = proc_peer_uid(peer)?;
     let gid = proc_peer_gid(peer)?;
@@ -76,21 +73,20 @@ unsafe fn server_acl_check(c: *mut client) -> Option<server_acl_flags> {
 /// Apply the list to all the clients: a client with no entry is detached, the others are read-only
 /// or not as their entry says.
 fn server_acl_update() {
-    for c in all_clients().map(NonNull::as_ptr) {
-        // SAFETY: `all_clients` gives live clients, and the body adds and removes no client
-        // (adapter for the client struct).
-        unsafe {
-            match server_acl_check(c) {
+    for c in all_client_ids() {
+        let entry = server_acl_check(c);
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| match entry {
                 None => {
-                    (*c).exit_message = Some(Box::from(*b"access not allowed"));
-                    (*c).flags |= client_flag::EXIT;
+                    c.exit_message = Some(Box::from(*b"access not allowed"));
+                    c.flags |= client_flag::EXIT;
                 }
                 Some(entry) if entry.contains(server_acl_flags::SERVER_ACL_READONLY) => {
-                    (*c).flags |= client_flag::READONLY;
+                    c.flags |= client_flag::READONLY;
                 }
-                Some(_) => (*c).flags &= !client_flag::READONLY,
-            }
-        }
+                Some(_) => c.flags &= !client_flag::READONLY,
+            })
+        });
     }
 }
 
@@ -98,8 +94,7 @@ fn server_acl_update() {
 pub fn server_acl_init() {
     with_state(|st| st.acl.borrow_mut().clear());
 
-    // SAFETY: getuid has no arguments and cannot fail.
-    let uid = unsafe { getuid() };
+    let uid = sys::getuid();
     if uid != 0 {
         server_acl_allow(0, server_acl_flags::empty());
     }
@@ -113,38 +108,17 @@ pub fn server_acl_find(id: id_t, flags: server_acl_flags) -> bool {
 
 /// The ID and the name of the user with this name, or none.
 pub fn server_acl_user_by_name(name: &CStr) -> Option<(id_t, Vec<u8>)> {
-    // SAFETY: getpwnam takes a C string; its result is null or a valid entry that stays valid until
-    // the next call of a getpw function. The name is copied out at once.
-    unsafe {
-        let pw = getpwnam(name.as_ptr().cast());
-        (!pw.is_null()).then(|| {
-            (
-                (*pw).pw_uid,
-                CStr::from_ptr((*pw).pw_name.cast()).to_bytes().to_vec(),
-            )
-        })
-    }
+    crate::libc::user_by_name(name)
 }
 
 /// The ID and the name of the group with this name, or none.
 pub fn server_acl_group_by_name(name: &CStr) -> Option<(id_t, Vec<u8>)> {
-    // SAFETY: getgrnam takes a C string; its result is null or a valid entry that stays valid until
-    // the next call of a getgr function. The name is copied out at once.
-    unsafe {
-        let gr = getgrnam(name.as_ptr().cast());
-        (!gr.is_null()).then(|| {
-            (
-                (*gr).gr_gid,
-                CStr::from_ptr((*gr).gr_name.cast()).to_bytes().to_vec(),
-            )
-        })
-    }
+    crate::libc::group_by_name(name)
 }
 
 /// Is this user ID the one of root or of the owner of the server?
 pub fn server_acl_is_owner(id: id_t) -> bool {
-    // SAFETY: getuid has no arguments and cannot fail.
-    id == 0 || id == unsafe { getuid() }
+    id == 0 || id == sys::getuid()
 }
 
 /// Display the tree.
@@ -158,28 +132,10 @@ pub fn server_acl_display(item: CmdqItemId) {
             if id == 0 {
                 continue;
             }
-            // SAFETY: getpwuid takes an id; its result is null or a valid entry that stays valid
-            // until the next call of a getpw function. The name is copied out at once.
-            name = unsafe {
-                let pw = getpwuid(id);
-                if !pw.is_null() {
-                    CStr::from_ptr((*pw).pw_name.cast()).to_bytes().to_vec()
-                } else {
-                    b"unknown".to_vec()
-                }
-            };
+            name = crate::libc::user_name(id).unwrap_or_else(|| b"unknown".to_vec());
             type_ = 'U';
         } else {
-            // SAFETY: getgrgid takes an id; its result is null or a valid entry that stays valid
-            // until the next call of a getgr function. The name is copied out at once.
-            name = unsafe {
-                let gr = getgrgid(id);
-                if !gr.is_null() {
-                    CStr::from_ptr((*gr).gr_name.cast()).to_bytes().to_vec()
-                } else {
-                    b"unknown".to_vec()
-                }
-            };
+            name = crate::libc::group_name(id).unwrap_or_else(|| b"unknown".to_vec());
             type_ = 'G';
         }
         if flags.contains(server_acl_flags::SERVER_ACL_READONLY) {
@@ -237,19 +193,17 @@ pub fn server_acl_deny_write(id: id_t, flags: server_acl_flags) {
 
 /// Check if the client's UID or GID exists in the ACL list and if so, set as read only if needed.
 /// UID entries take precedence over GID entries. Return false if no entry exists.
-///
-/// # Safety
-/// `c` points to a live client.
-pub unsafe fn server_acl_join(c: *mut client) -> c_int {
-    // SAFETY: the caller gives a live client.
-    let Some(entry) = (unsafe { server_acl_check(c) }) else {
-        return 0;
+pub fn server_acl_join(c: ClientId) -> bool {
+    let Some(entry) = server_acl_check(c) else {
+        return false;
     };
     if entry.contains(server_acl_flags::SERVER_ACL_READONLY) {
-        // SAFETY: the caller gives a live client.
-        unsafe { (*c).flags |= client_flag::READONLY };
+        with_state(|st| {
+            st.clients
+                .with_mut_any(c, |c| c.flags |= client_flag::READONLY)
+        });
     }
-    1
+    true
 }
 
 #[cfg(test)]
