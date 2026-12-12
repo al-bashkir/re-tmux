@@ -579,6 +579,17 @@ impl options {
         found.map(|o| &**o)
     }
 
+    /// The entry of this name in these options only, to change it (see `find_only`).
+    pub fn find_only_mut(&mut self, name: impl ByteName) -> Option<&mut options_entry> {
+        let name = name.byte_name();
+        let key: &[u8] = if self.tree.contains_key(name) {
+            name
+        } else {
+            options_map_name(name)?.as_bytes()
+        };
+        self.tree.get_mut(key).map(|o| &mut **o)
+    }
+
     /// The entry of this name in these options or in the options of their parents.
     pub fn find(&self, name: impl ByteName) -> Option<&options_entry> {
         let name = name.byte_name();
@@ -855,30 +866,22 @@ unsafe fn options_remove(o: *mut options_entry) {
     }
 }
 
-/// The name of an option as bytes. The entry has to live as long as the name is used.
-pub unsafe fn options_name_bytes<'a>(o: *mut options_entry) -> &'a [u8] {
-    // SAFETY: the caller gives a valid entry that lives as long as the name is used.
-    unsafe { &(*o).name }
-}
-
-pub unsafe fn options_get_monitor_data(o: *mut options_entry) -> MonitorData {
-    // SAFETY: the caller gives a valid entry.
-    unsafe { MonitorData((*o).monitor_data) }
-}
-
-pub unsafe fn options_set_monitor_data(o: *mut options_entry, data: MonitorData) {
-    // SAFETY: the caller gives a valid entry.
-    unsafe {
-        (*o).monitor_data = data.0;
+impl options_entry {
+    /// The hook monitor that this entry holds, if it holds one.
+    pub fn monitor(&self) -> Option<HooksMonitorId> {
+        self.monitor_data
     }
-}
 
-/// Count a hook as fired now.
-pub unsafe fn options_hook_fired(o: *mut options_entry) {
-    // SAFETY: the caller gives a valid entry.
-    unsafe {
-        (*o).fire_count = (*o).fire_count.wrapping_add(1);
-        (*o).fire_time = current_time();
+    /// Give the entry a hook monitor, or none. It gives the monitor that the entry held before,
+    /// which the caller ends.
+    pub fn set_monitor(&mut self, monitor: Option<HooksMonitorId>) -> Option<HooksMonitorId> {
+        std::mem::replace(&mut self.monitor_data, monitor)
+    }
+
+    /// Count a hook as fired now.
+    pub fn hook_fired(&mut self) {
+        self.fire_count = self.fire_count.wrapping_add(1);
+        self.fire_time = current_time();
     }
 }
 
@@ -1569,6 +1572,16 @@ pub enum OptionsOwner {
     Pane(PaneId),
 }
 
+impl OptionsOwner {
+    /// If the options are the global server, session or window options.
+    pub fn is_global(self) -> bool {
+        matches!(
+            self,
+            Self::Server | Self::GlobalSession | Self::GlobalWindow
+        )
+    }
+}
+
 /// The set of options of an owner, or none if its object is gone or has no set (adapter for the
 /// code that needs a pointer). It dereferences nothing.
 pub fn options_owner_ptr(owner: OptionsOwner) -> Option<*mut options> {
@@ -1667,14 +1680,10 @@ impl options_entry {
     /// has one, else those of the option.
     pub fn fired(&self) -> (u32, time_t) {
         if self.has_monitor() {
-            let o = std::ptr::from_ref(self).cast_mut();
-            // SAFETY: the entry is valid for the call, and the functions only read it.
-            unsafe {
-                (
-                    hooks_monitor_get_fire_count(o),
-                    hooks_monitor_get_fire_time(o),
-                )
-            }
+            (
+                hooks_monitor_get_fire_count(self),
+                hooks_monitor_get_fire_time(self),
+            )
         } else {
             (self.fire_count, self.fire_time)
         }
@@ -1683,8 +1692,7 @@ impl options_entry {
     /// The text of the subscription of a hook that watches a monitor, or none for any other
     /// option.
     pub fn monitor_text(&self) -> Option<Vec<u8>> {
-        // SAFETY: the entry is valid for the call, and the function only reads it.
-        unsafe { hooks_monitor_to_bytes(std::ptr::from_ref(self).cast_mut()) }
+        hooks_monitor_to_bytes(self)
     }
 
     /// If the item of an array option has this key.
@@ -1789,31 +1797,31 @@ fn options_global_window() -> *mut options {
     global_w_options()
 }
 
-/// The options of the session of a find state, or none if it has none.
-fn options_of_state_session(fs: &cmd_find_state) -> Option<*mut options> {
-    let s = fs.s?;
-    with_state(|st| st.sessions.with_any(s, session::options_ptr))
+/// The owner of the options of the session of a find state, or none if it has none.
+fn options_of_state_session(fs: &cmd_find_state) -> Option<OptionsOwner> {
+    let owner = OptionsOwner::Session(fs.s?);
+    options_owner_ptr(owner).map(|_| owner)
 }
 
-/// The options of the window of the winlink of a find state, or none if it has none.
-fn options_of_state_window(fs: &cmd_find_state) -> Option<*mut options> {
-    let w = winlink_window(fs.wl?)?;
-    with_state(|st| st.windows.with_any(w, window::options_ptr))
+/// The owner of the options of the window of the winlink of a find state, or none if it has none.
+fn options_of_state_window(fs: &cmd_find_state) -> Option<OptionsOwner> {
+    let owner = OptionsOwner::Window(winlink_window(fs.wl?)?);
+    options_owner_ptr(owner).map(|_| owner)
 }
 
-/// The options of the pane of a find state, or none if it has none.
-fn options_of_state_pane(fs: &cmd_find_state) -> Option<*mut options> {
-    let wp = fs.wp?;
-    with_state(|st| st.panes.with_any(wp, window_pane::options_ptr))
+/// The owner of the options of the pane of a find state, or none if it has none.
+fn options_of_state_pane(fs: &cmd_find_state) -> Option<OptionsOwner> {
+    let owner = OptionsOwner::Pane(fs.wp?);
+    options_owner_ptr(owner).map(|_| owner)
 }
 
-/// The scope and the options of a window option, or the error text.
+/// The scope and the owner of the options of a window option, or the error text.
 fn options_scope_of_window(
     flags: &OptionsScopeFlags,
     fs: &cmd_find_state,
-) -> Result<(i32, *mut options), Vec<u8>> {
+) -> Result<(i32, OptionsOwner), Vec<u8>> {
     if flags.global {
-        return Ok((OPTIONS_TABLE_WINDOW, options_global_window()));
+        return Ok((OPTIONS_TABLE_WINDOW, OptionsOwner::GlobalWindow));
     }
     match options_of_state_window(fs) {
         Some(oo) => Ok((OPTIONS_TABLE_WINDOW, oo)),
@@ -1821,15 +1829,15 @@ fn options_scope_of_window(
     }
 }
 
-/// The scope and the options for an option of a name: where a command sets or shows it. A user
-/// option goes by the flags (see `options_scope_from_flags_state`). The error is the text of
-/// the cause.
+/// The scope and the owner of the options for an option of a name: where a command sets or shows
+/// it. A user option goes by the flags (see `options_scope_from_flags_state`). The error is the
+/// text of the cause.
 pub fn options_scope_from_name_state(
     flags: &OptionsScopeFlags,
     window: bool,
     name: impl ByteName,
     fs: &cmd_find_state,
-) -> Result<(i32, *mut options), Vec<u8>> {
+) -> Result<(i32, OptionsOwner), Vec<u8>> {
     let name = name.byte_name();
     if is_user_option_name(name) {
         return options_scope_from_flags_state(flags, window, fs);
@@ -1841,10 +1849,10 @@ pub fn options_scope_from_name_state(
 
     const OPTIONS_TABLE_WINDOW_AND_PANE: i32 = OPTIONS_TABLE_WINDOW | OPTIONS_TABLE_PANE;
     match oe.scope {
-        OPTIONS_TABLE_SERVER => Ok((OPTIONS_TABLE_SERVER, options_global_server())),
+        OPTIONS_TABLE_SERVER => Ok((OPTIONS_TABLE_SERVER, OptionsOwner::Server)),
         OPTIONS_TABLE_SESSION => {
             if flags.global {
-                return Ok((OPTIONS_TABLE_SESSION, options_global_session()));
+                return Ok((OPTIONS_TABLE_SESSION, OptionsOwner::GlobalSession));
             }
             match options_of_state_session(fs) {
                 Some(oo) => Ok((OPTIONS_TABLE_SESSION, oo)),
@@ -1862,15 +1870,16 @@ pub fn options_scope_from_name_state(
     }
 }
 
-/// The scope and the options for the flags of a command: -s, -p, -w (or `window`, for the
-/// commands of window options) and -g, and else the session. The error is the text of the cause.
+/// The scope and the owner of the options for the flags of a command: -s, -p, -w (or `window`,
+/// for the commands of window options) and -g, and else the session. The error is the text of
+/// the cause.
 pub fn options_scope_from_flags_state(
     flags: &OptionsScopeFlags,
     window: bool,
     fs: &cmd_find_state,
-) -> Result<(i32, *mut options), Vec<u8>> {
+) -> Result<(i32, OptionsOwner), Vec<u8>> {
     if flags.server {
-        return Ok((OPTIONS_TABLE_SERVER, options_global_server()));
+        return Ok((OPTIONS_TABLE_SERVER, OptionsOwner::Server));
     }
 
     if flags.pane {
@@ -1881,7 +1890,7 @@ pub fn options_scope_from_flags_state(
     } else if window || flags.window {
         options_scope_of_window(flags, fs)
     } else if flags.global {
-        Ok((OPTIONS_TABLE_SESSION, options_global_session()))
+        Ok((OPTIONS_TABLE_SESSION, OptionsOwner::GlobalSession))
     } else {
         match options_of_state_session(fs) {
             Some(oo) => Ok((OPTIONS_TABLE_SESSION, oo)),
@@ -3111,7 +3120,7 @@ mod tests {
             server,
         };
         let none = cmd_find_state::EMPTY;
-        let text = |r: Result<(i32, *mut options), Vec<u8>>| r.map(|(scope, _)| scope);
+        let text = |r: Result<(i32, OptionsOwner), Vec<u8>>| r.map(|(scope, _)| scope);
         let err = |text: &str| Err(text.as_bytes().to_vec());
         // No session, window or pane: "no current X", or "no such X" with a target.
         let f = flags(false, false, false, false, None);

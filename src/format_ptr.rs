@@ -527,27 +527,6 @@ pub unsafe fn format_free(ft: *mut format_tree) {
     drop(unsafe { Box::from_raw(ft) });
 }
 
-/// Write the formats of a tree to the log (adapter for the callers that hold a pointer).
-///
-/// # Safety
-/// `ft` is a valid tree, and `prefix` is a C string.
-pub unsafe fn format_log_debug(ft: *mut format_tree, prefix: *const u8) {
-    if log_get_level() == 0 {
-        return;
-    }
-    // SAFETY: as the caller says.
-    unsafe {
-        (*ft).each(|key, value| {
-            log_debug!(
-                "{}: {}={}",
-                _s(prefix),
-                String::from_utf8_lossy(key),
-                String::from_utf8_lossy(value)
-            );
-        });
-    }
-}
-
 /// Add a key-value pair (adapter for the macro `format_add!` of the callers that hold a pointer).
 ///
 /// # Safety
@@ -1001,6 +980,21 @@ impl FormatTree {
     /// Call `cb` with each key and its value (`format_each`).
     pub fn each(&self, cb: impl FnMut(&[u8], &[u8])) {
         self.tree().each(cb);
+    }
+
+    /// Write the formats of the tree to the log, each as `prefix: key=value`.
+    pub fn log_debug(&self, prefix: &str) {
+        if log_get_level() == 0 {
+            return;
+        }
+        self.each(|key, value| {
+            log_debug!(
+                "{}: {}={}",
+                prefix,
+                String::from_utf8_lossy(key),
+                String::from_utf8_lossy(value)
+            );
+        });
     }
 
     /// Add the keys of another tree (`format_merge`).

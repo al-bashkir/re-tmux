@@ -95,7 +95,7 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let flags = OptionsScopeFlags::from_args(args);
 
     if args.count() == 0 {
-        let (scope, oo) = match options_scope_from_flags_state(&flags, window, &target) {
+        let (scope, owner) = match options_scope_from_flags_state(&flags, window, &target) {
             Ok(found) => found,
             Err(cause) => {
                 if args.has(b'q') {
@@ -104,6 +104,10 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                 cmdq_error_bytes_id(item, &cause);
                 return cmd_retval::CMD_RETURN_ERROR;
             }
+        };
+        // The scope found the owner a moment ago, so its options are there.
+        let Some(oo) = options_owner_ptr(owner) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
         };
         // SAFETY: the scope gives the global options or the options of an object of the target,
         // which is live while this command runs. Printing changes no option.
@@ -133,7 +137,7 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             return cmd_retval::CMD_RETURN_ERROR;
         }
     };
-    let (_, oo) = match options_scope_from_name_state(&flags, window, &name, &target) {
+    let (_, owner) = match options_scope_from_name_state(&flags, window, &name, &target) {
         Ok(found) => found,
         Err(cause) => {
             if args.has(b'q') {
@@ -142,6 +146,9 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             cmdq_error_bytes_id(item, &cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
+    };
+    let Some(oo) = options_owner_ptr(owner) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
     };
     // SAFETY: as above.
     let set = unsafe { &*oo };
@@ -172,17 +179,12 @@ fn cmd_show_options_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
 /// Print the subscription of a hook, if it has one.
 fn cmd_show_hooks_print_monitor(args: &args, item: CmdqItemId, o: &options_entry) {
-    let o_ptr = std::ptr::from_ref(o).cast_mut();
-
-    // SAFETY: `o_ptr` is the pointer of a valid entry, which the calls only read.
-    let (value, monitor, fire_count, fire_time) = unsafe {
-        (
-            hooks_monitor_to_bytes(o_ptr),
-            hooks_monitor_get(o_ptr),
-            hooks_monitor_get_fire_count(o_ptr),
-            hooks_monitor_get_fire_time(o_ptr),
-        )
-    };
+    let (value, monitor, fire_count, fire_time) = (
+        hooks_monitor_to_bytes(o),
+        hooks_monitor_get(o),
+        hooks_monitor_get_fire_count(o),
+        hooks_monitor_get_fire_time(o),
+    );
     let (Some(value), Some((type_, id, format))) = (value, monitor) else {
         return;
     };

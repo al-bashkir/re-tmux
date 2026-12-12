@@ -12,6 +12,10 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The hooks: commands that run when an event fires, and the hooks that run when the value of a
+//! subscription changes (`set-hook -B`). The callback of a monitor set gets a pointer from the
+//! monitor code; it is the only unsafe code of the file.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::cell::{Cell, RefCell};
@@ -42,9 +46,11 @@ impl IdBits for HooksMonitorId {
 /// look the monitor up when they run. The payload of an event of the monitor holds the ID of the
 /// sink, and the sink takes the events with its ID.
 struct hooks_monitor {
-    oo: *mut options,
+    /// The owner of the options that have the hook.
+    owner: OptionsOwner,
 
-    set: *mut monitor_set,
+    /// The set of the subscription. It ends with the monitor (`hooks_monitor_free`).
+    set: Option<Box<monitor_set>>,
     sink: Option<EventsSinkId>,
     fs: cmd_find_state,
 
@@ -75,68 +81,29 @@ fn hooks_monitor_with<R>(id: HooksMonitorId, f: impl FnOnce(&hooks_monitor) -> R
     with_state(|st| st.hook_monitors.monitors.borrow().get(&id).map(f))
 }
 
-/// The data of an option entry for the hook monitor that it holds, if it holds one (adapter for
-/// `window_customize`, which tests that an entry has a monitor).
-#[derive(Clone, Copy)]
-pub struct MonitorData(pub Option<HooksMonitorId>);
-
 /// Hook command data built from an event payload.
 struct hooks_data<'a> {
     /// The name of the hook, as bytes.
     name: &'a [u8],
     fs: cmd_find_state,
     formats: FormatTree,
-    oo: *mut options,
+    /// The owner of the options that have the hook, or none to search the state for it.
+    owner: Option<OptionsOwner>,
     client: Option<ClientId>,
     expand: bool,
 }
 
-/// The options of a session, or null if the session or its options are gone.
-fn session_options(s: SessionId) -> *mut options {
-    with_state(|st| st.sessions.with_any(s, session::options_ptr)).unwrap_or(null_mut())
-}
-
-/// The options of a pane, or null if the pane or its options are gone.
-fn pane_options(wp: PaneId) -> *mut options {
-    with_state(|st| st.panes.with_any(wp, window_pane::options_ptr)).unwrap_or(null_mut())
-}
-
-/// The options of the window of a winlink, or null if the winlink, its window or the options are
-/// gone.
-fn winlink_window_options(wl: WinlinkId) -> *mut options {
-    winlink_window(wl)
-        .and_then(|w| with_state(|st| st.windows.with_any(w, window::options_ptr)))
-        .unwrap_or(null_mut())
-}
-
-/// Find a hook in an options tree: the entry, or null.
-///
-/// # Safety
-/// `oo` is null or points to the options of a session, pane or window, or the global session
-/// options.
-unsafe fn hooks_get(oo: *mut options, name: &[u8]) -> *mut options_entry {
-    if oo.is_null() {
-        return null_mut();
-    }
-    // SAFETY: the caller gives valid options. The reference lives for this call only, and nothing
-    // else uses the options while it runs.
-    options_get(unsafe { &mut *oo }, name)
-}
-
-/// The options tree of a hook and its entry (adapter for the options code, which takes
-/// pointers). The tree is the one that the data names, or else the first one that has the hook:
-/// the options of the session of the state, then those of its pane and then those of the window
-/// of its winlink. The entry is null if there is none.
-///
-/// # Safety
-/// `hd.oo` is null or points to valid options.
-unsafe fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> (*mut options, *mut options_entry) {
-    if !hd.oo.is_null() {
-        // SAFETY: the caller gives valid options.
-        return (hd.oo, unsafe { options_get_only(hd.oo, hd.name) });
+/// The owner that a hook is found for and the owner of the set that holds its entry. The first
+/// is the one that the data names, or else the first one that has the hook: the options of the
+/// session of the state, then those of its pane and then those of the window of its winlink. None
+/// if there is none.
+fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> Option<(OptionsOwner, OptionsOwner)> {
+    if let Some(owner) = hd.owner {
+        let has = options_read(&[owner], |sets| sets[0].find_only(hd.name).is_some())?;
+        return has.then_some((owner, owner));
     }
 
-    // An object of the state that is gone from its table is left out (as its pointer was null).
+    // An object of the state that is gone from its table is left out.
     let (s, wp, wl) = with_state(|st| {
         (
             fs.s.filter(|&s| st.sessions.get(s).is_some()),
@@ -144,27 +111,16 @@ unsafe fn hooks_find(hd: &hooks_data, fs: &cmd_find_state) -> (*mut options, *mu
             fs.wl.filter(|&wl| st.winlinks.find(wl).is_some()),
         )
     });
-    let mut oo = match s {
-        None => global_s_options(),
-        Some(s) => session_options(s),
-    };
-    // SAFETY: `oo` is null or the options of a live session, or the global options.
-    let mut o = unsafe { hooks_get(oo, hd.name) };
-    if o.is_null()
-        && let Some(wp) = wp
-    {
-        oo = pane_options(wp);
-        // SAFETY: `oo` is null or the options of a live pane.
-        o = unsafe { hooks_get(oo, hd.name) };
-    }
-    if o.is_null()
-        && let Some(wl) = wl
-    {
-        oo = winlink_window_options(wl);
-        // SAFETY: `oo` is null or the options of a live window.
-        o = unsafe { hooks_get(oo, hd.name) };
-    }
-    (oo, o)
+    let find = |owner| options_holder(owner, hd.name).map(|holder| (owner, holder));
+    find(s.map_or(OptionsOwner::GlobalSession, OptionsOwner::Session))
+        .or_else(|| find(OptionsOwner::Pane(wp?)))
+        .or_else(|| find(OptionsOwner::Window(winlink_window(wl?)?)))
+}
+
+/// The text of a hook: the command of a user option, or the lists of the items of an array.
+enum HookText {
+    User(Vec<u8>),
+    Lists(Vec<Option<Rc<cmd_list>>>),
 }
 
 /// Insert one hook command list (none: nothing). The items go after `item`, or at the end of the
@@ -212,10 +168,7 @@ fn hooks_parse(
 }
 
 /// Insert commands for a hook (the item is the item that the hook goes after, or none).
-///
-/// # Safety
-/// `hd.oo` is null or valid options.
-unsafe fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
+fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
     let __func__ = "hooks_insert";
     log_debug!("{}: inserting hook {}", __func__, _b(hd.name));
 
@@ -228,14 +181,15 @@ unsafe fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
         fs
     };
 
-    // SAFETY: the caller gives valid options.
-    let (oo, o) = unsafe { hooks_find(hd, &fs) };
-    if o.is_null() {
+    let Some((searched, holder)) = hooks_find(hd, &fs) else {
         log_debug!("{}: hook {} not found", __func__, _b(hd.name));
         return;
-    }
-    // SAFETY: `o` is an entry of the options that were just searched.
-    unsafe { options_hook_fired(o) };
+    };
+    options_write(holder, |set| {
+        if let Some(o) = set.find_only_mut(hd.name) {
+            o.hook_fired();
+        }
+    });
 
     let event = item.and_then(cmdq_get_event_id);
     let mut state = cmdq_state::new(
@@ -246,10 +200,22 @@ unsafe fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
     state.add_formats(&hd.formats);
     let state = Rc::new(state);
 
-    if is_user_option_name(hd.name) {
-        // SAFETY: `oo` is the options that have the entry `o`. The copy ends the borrow.
-        let value = unsafe { &*oo }.string(hd.name).to_vec();
-        match hooks_parse(hd, &fs, &value) {
+    // The text is copied out, so the options are not held while the commands are made.
+    let Some(text) = options_read(&[searched], |sets| {
+        if is_user_option_name(hd.name) {
+            HookText::User(sets[0].string(hd.name).to_vec())
+        } else {
+            HookText::Lists(
+                sets[0]
+                    .find(hd.name)
+                    .map_or_else(Vec::new, options_entry::array_commands),
+            )
+        }
+    }) else {
+        return;
+    };
+    match text {
+        HookText::User(value) => match hooks_parse(hd, &fs, &value) {
             Err(error) => {
                 log_debug!(
                     "{}: can't parse hook {}: {}",
@@ -261,26 +227,22 @@ unsafe fn hooks_insert(mut item: Option<CmdqItemId>, hd: &hooks_data) {
             Ok(cmdlist) => {
                 hooks_insert_one(item, hd, Some(&cmdlist), &state);
             }
-        }
-    } else {
-        // SAFETY: `o` is an entry of the options that were just searched. The lists are copied
-        // out, and the hook commands only go into the queue, so the options stay as they are.
-        let cmdlists = unsafe { &*o }.array_commands();
-        for cmdlist in &cmdlists {
-            item = hooks_insert_one(item, hd, cmdlist.as_ref(), &state);
+        },
+        HookText::Lists(cmdlists) => {
+            for cmdlist in &cmdlists {
+                item = hooks_insert_one(item, hd, cmdlist.as_ref(), &state);
+            }
         }
     }
 }
 
-/// Insert commands for a hook event.
-///
-/// # Safety
-/// `oo` is null or valid options.
-unsafe fn hooks_insert_event(
+/// Insert commands for a hook event. The owner is the one of the options that have the hook, or
+/// none to search the state of the payload for it.
+fn hooks_insert_event(
     item: Option<CmdqItemId>,
     name: &[u8],
     ep: &event_payload,
-    oo: *mut options,
+    owner: Option<OptionsOwner>,
     expand: bool,
 ) {
     if let Some(item) = item
@@ -294,8 +256,7 @@ unsafe fn hooks_insert_event(
     let mut ft = FormatTree::new(c, item, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
     event_payload_add_formats(ep, &mut ft, Some("hook_"));
     ft.add_bytes("hook", name);
-    // SAFETY: the tree is valid until `ft` drops it.
-    unsafe { format_log_debug(ft.as_ptr(), c!("hooks_insert_event")) };
+    ft.log_debug("hooks_insert_event");
 
     // The target of the payload holds a reference to each of its objects.
     let flags = cmd_find_flags::empty();
@@ -303,13 +264,12 @@ unsafe fn hooks_insert_event(
         name,
         fs: event_payload_get_target(ep, flags).unwrap_or_else(|| cmd_find_state::cleared(flags)),
         formats: ft,
-        oo,
+        owner,
         client: c,
         expand,
     };
 
-    // SAFETY: the caller gives the options.
-    unsafe { hooks_insert(item, &hd) };
+    hooks_insert(item, &hd);
 }
 
 /// The name of an event as bytes: the payload has the bytes of the name that was fired, and the
@@ -326,8 +286,7 @@ fn hooks_event_cb(name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     let name = hooks_event_name(name, ep);
 
     if let Some(item) = event_payload_get_cmdq_item_id(ep, "_cmdq_item") {
-        // SAFETY: the options are null.
-        unsafe { hooks_insert_event(Some(item), name, ep, null_mut(), false) };
+        hooks_insert_event(Some(item), name, ep, None, false);
         return;
     }
 
@@ -335,8 +294,7 @@ fn hooks_event_cb(name: &str, ep: &event_payload, _sink_data: *mut c_void) {
         cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_NOHOOKS)
     });
     if !nohooks {
-        // SAFETY: the options are null.
-        unsafe { hooks_insert_event(None, name, ep, null_mut(), false) };
+        hooks_insert_event(None, name, ep, None, false);
     }
 }
 
@@ -378,20 +336,18 @@ pub fn hooks_run(item: CmdqItemId, name: impl ByteName) {
     let name = name.byte_name();
     let mut formats = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
     formats.add_bytes("hook", name);
-    // SAFETY: the tree is valid until `formats` drops it.
-    unsafe { format_log_debug(formats.as_ptr(), c!("hooks_run")) };
+    formats.log_debug("hooks_run");
 
     let hd = hooks_data {
         name,
         fs: cmdq_get_target_id(item),
         formats,
-        oo: null_mut(),
+        owner: None,
         client: cmdq_get_client_id(item),
         expand: false,
     };
 
-    // SAFETY: the options are null.
-    unsafe { hooks_insert(Some(item), &hd) };
+    hooks_insert(Some(item), &hd);
 }
 
 /// Free a hook monitor. A monitor that is already freed (or never was) does nothing.
@@ -403,29 +359,23 @@ pub fn hooks_monitor_free(id: HooksMonitorId) {
     if let Some(sink) = hm.sink {
         events_remove_sink(sink);
     }
-    // SAFETY: the set was made by `hooks_monitor_add` and only the monitor owns it. The monitor
-    // left the registry, so it is destroyed once. The sink is gone, so no event reaches the
-    // monitor from here.
-    unsafe { monitor_destroy(hm.set) };
+    // The set is made by `hooks_monitor_add`, and only the monitor owns it. The monitor left the
+    // registry, so the set ends once. The sink is gone, so no event reaches the monitor from here.
+    if let Some(set) = hm.set {
+        set.end();
+    }
 }
 
-/// Remove the subscription of a hook, if it has one.
-///
-/// # Safety
-/// `oo` points to valid options.
-pub unsafe fn hooks_monitor_remove(oo: *mut options, name: impl ByteName) {
-    // SAFETY: the caller gives valid options.
-    let o = unsafe { options_get_only(oo, name) };
-    if o.is_null() {
-        return;
-    }
-
-    // SAFETY: `o` is an entry of the options.
-    unsafe {
-        if let Some(hm) = options_get_monitor_data(o).0 {
-            options_set_monitor_data(o, MonitorData(None));
-            hooks_monitor_free(hm);
-        }
+/// Remove the subscription of a hook of the options of an owner, if it has one. The monitor ends
+/// after the options are released.
+pub fn hooks_monitor_remove(owner: OptionsOwner, name: impl ByteName) {
+    let name = name.byte_name();
+    let old = options_write(owner, |set| {
+        set.find_only_mut(name).and_then(|o| o.set_monitor(None))
+    })
+    .flatten();
+    if let Some(hm) = old {
+        hooks_monitor_free(hm);
     }
 }
 
@@ -435,14 +385,13 @@ fn hooks_monitor_hook_cb(name: &str, ep: &event_payload, sink_data: *mut c_void)
     let hm: HooksMonitorId = id_from_bits(sink_data);
     let name = hooks_event_name(name, ep);
 
-    let Some((sink, oo)) = hooks_monitor_with(hm, |hm| (hm.sink, hm.oo)) else {
+    let Some((sink, owner)) = hooks_monitor_with(hm, |hm| (hm.sink, hm.owner)) else {
         return;
     };
     if let (Some(sink), Some(from)) = (sink, event_payload_get_sink(ep, "_hooks_monitor"))
         && sink == from
     {
-        // SAFETY: `oo` is the options of the monitor, which lives while its entry does.
-        unsafe { hooks_insert_event(cmdq_running_in(None), name, ep, oo, true) };
+        hooks_insert_event(cmdq_running_in(None), name, ep, Some(owner), true);
     }
 }
 
@@ -466,6 +415,7 @@ fn hooks_pane_window(wp: PaneId) -> Option<WindowId> {
 /// # Safety
 /// `change_ptr` points to a monitor change that is valid for this call, and its objects are live.
 /// `data` is the ID of the monitor that `hooks_monitor_add` made for the monitor set, in its bits.
+#[expect(unsafe_code)]
 unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change<'_>, data: *mut c_void) {
     let hm: HooksMonitorId = id_from_bits(data);
     // The monitor set is destroyed when the monitor is freed, so the monitor is there.
@@ -543,12 +493,10 @@ unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change<'_>, data: *mut c_voi
     events_fire(change.name, ep);
 }
 
-/// Add a subscription to a hook: when the value of the format changes, the hook runs.
-///
-/// # Safety
-/// `oo` points to valid options.
-pub unsafe fn hooks_monitor_add(
-    oo: *mut options,
+/// Add a subscription to a hook of the options of an owner: when the value of the format changes,
+/// the hook runs. The options hold the hook with an empty value if they had none.
+pub fn hooks_monitor_add(
+    owner: OptionsOwner,
     name: impl ByteName,
     type_: monitor_type,
     id: i32,
@@ -558,17 +506,19 @@ pub unsafe fn hooks_monitor_add(
     s: Option<SessionId>,
 ) {
     let name = name.byte_name();
-    let (Ok(cname), Ok(cformat)) = (CString::new(name), CString::new(format)) else {
+    let (Ok(_), Ok(cformat)) = (CString::new(name), CString::new(format)) else {
         return;
     };
 
-    // SAFETY: the caller gives valid options.
-    unsafe { hooks_monitor_remove(oo, name) };
-    // SAFETY: as above.
-    let mut o = unsafe { options_get_only(oo, name) };
-    if o.is_null() {
-        // SAFETY: as above.
-        o = unsafe { (*oo).set_string(name, false, b"") }.map_or(null_mut(), NonNull::as_ptr);
+    hooks_monitor_remove(owner, name);
+    let held = options_write(owner, |set| {
+        if set.find_only(name).is_none() {
+            set.set_string(name, false, b"");
+        }
+        set.find_only(name).is_some()
+    });
+    if held != Some(true) {
+        return;
     }
 
     let mut monitor_fs = cmd_find_state::default();
@@ -579,8 +529,8 @@ pub unsafe fn hooks_monitor_add(
         st.hook_monitors.monitors.borrow_mut().insert(
             hm,
             hooks_monitor {
-                oo,
-                set: null_mut(),
+                owner,
+                set: None,
                 sink: None,
                 fs: monitor_fs,
                 type_,
@@ -590,101 +540,62 @@ pub unsafe fn hooks_monitor_add(
         );
         hm
     });
-    // SAFETY: `s` is null or the pointer of a session that is in its table. The monitor is
-    // freed only by `hooks_monitor_free`, which removes the sink and destroys the set first.
-    let set = unsafe {
-        monitor_create_session(
-            s.map_or(null_mut(), session_ptr_any),
-            hooks_monitor_cb,
-            id_bits(hm),
-        )
-    };
+    // A session that is gone from its table is left out. The monitor is freed only by
+    // `hooks_monitor_free`, which removes the sink and ends the set first.
+    let set = monitor_set::new_session(
+        s.filter(|&s| !session_ptr_any(s).is_null()),
+        hooks_monitor_cb,
+        id_bits(hm),
+    );
     let sink = events_add_sink(name, hooks_monitor_hook_cb, id_bits(hm));
+    // The monitor set copies the name and the format.
+    set.add(name, type_, id, cformat.to_bytes(), flags);
     with_state(|st| {
         if let Some(entry) = st.hook_monitors.monitors.borrow_mut().get_mut(&hm) {
-            entry.set = set;
+            entry.set = Some(set);
             entry.sink = Some(sink);
         }
     });
-    // SAFETY: `o` is an entry of the options that the caller gave, and `set` was just made. The
-    // monitor set copies the name and the format.
-    unsafe {
-        options_set_monitor_data(o, MonitorData(Some(hm)));
-        monitor_add(
-            set,
-            cname.as_ptr().cast(),
-            type_,
-            id,
-            cformat.as_ptr().cast(),
-            flags,
-        );
-    }
-}
-
-/// The set of the hook monitor that an option entry holds, if it holds one.
-///
-/// # Safety
-/// `o` points to a valid options entry.
-unsafe fn hooks_monitor_set_of(o: *mut options_entry) -> Option<*mut monitor_set> {
-    // SAFETY: the caller gives a valid entry.
-    let hm = unsafe { options_get_monitor_data(o) }.0?;
-    hooks_monitor_with(hm, |hm| hm.set)
+    options_write(owner, |set| {
+        if let Some(o) = set.find_only_mut(name) {
+            o.set_monitor(Some(hm));
+        }
+    });
 }
 
 /// Get the number of times the subscription of a hook has fired.
-///
-/// # Safety
-/// `o` points to a valid options entry.
-pub unsafe fn hooks_monitor_get_fire_count(o: *mut options_entry) -> u32 {
-    // SAFETY: the caller gives a valid entry.
-    let Some(set) = (unsafe { hooks_monitor_set_of(o) }) else {
+pub fn hooks_monitor_get_fire_count(o: &options_entry) -> u32 {
+    let Some(hm) = o.monitor() else {
         return 0;
     };
-    // SAFETY: as above.
-    let Ok(name) = CString::new(unsafe { options_name_bytes(o) }) else {
-        return 0;
-    };
-    // SAFETY: the entry holds the monitor, so its set is valid.
-    unsafe { monitor_get_fire_count(set, name.as_ptr().cast()) }
+    hooks_monitor_with(hm, |hm| {
+        hm.set.as_ref().map_or(0, |set| set.fire_count(o.name()))
+    })
+    .unwrap_or(0)
 }
 
 /// Get the time the subscription of a hook last fired.
-///
-/// # Safety
-/// `o` points to a valid options entry.
-pub unsafe fn hooks_monitor_get_fire_time(o: *mut options_entry) -> time_t {
-    // SAFETY: the caller gives a valid entry.
-    let Some(set) = (unsafe { hooks_monitor_set_of(o) }) else {
+pub fn hooks_monitor_get_fire_time(o: &options_entry) -> time_t {
+    let Some(hm) = o.monitor() else {
         return 0;
     };
-    // SAFETY: as above.
-    let Ok(name) = CString::new(unsafe { options_name_bytes(o) }) else {
-        return 0;
-    };
-    // SAFETY: the entry holds the monitor, so its set is valid.
-    unsafe { monitor_get_fire_time(set, name.as_ptr().cast()) }
+    hooks_monitor_with(hm, |hm| {
+        hm.set.as_ref().map_or(0, |set| set.fire_time(o.name()))
+    })
+    .unwrap_or(0)
 }
 
 /// Get the type, id and format of the subscription of a hook, or None if it has none.
-///
-/// # Safety
-/// `o` points to a valid options entry.
-pub unsafe fn hooks_monitor_get(o: *mut options_entry) -> Option<(monitor_type, i32, CString)> {
-    // SAFETY: the caller gives a valid entry.
-    let hm = unsafe { options_get_monitor_data(o) }.0?;
+pub fn hooks_monitor_get(o: &options_entry) -> Option<(monitor_type, i32, CString)> {
+    let hm = o.monitor()?;
     hooks_monitor_with(hm, |hm| (hm.type_, hm.id, hm.format.clone()))
 }
 
 /// Convert the subscription of a hook to the bytes of the text that sets it, or None if it has
 /// none.
-///
-/// # Safety
-/// `o` points to a valid options entry.
-pub unsafe fn hooks_monitor_to_bytes(o: *mut options_entry) -> Option<Vec<u8>> {
-    // SAFETY: the caller gives a valid entry.
-    let hm = unsafe { options_get_monitor_data(o) }.0?;
-    // SAFETY: as above.
-    let name = unsafe { options_name_bytes(o) };
+pub fn hooks_monitor_to_bytes(o: &options_entry) -> Option<Vec<u8>> {
+    let hm = o.monitor()?;
+    let name = o.name();
     let (type_, id, format) = hooks_monitor_with(hm, |hm| (hm.type_, hm.id, hm.format.clone()))?;
 
     let what = match type_ {

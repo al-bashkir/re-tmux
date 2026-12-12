@@ -24,7 +24,7 @@ use crate::format_ptr::{self, OptionsSource, format_clock};
 pub use crate::format_ptr::{
     FormatTree, format_add_, format_create, format_create_defaults, format_defaults,
     format_defaults_pane, format_defaults_window, format_expand, format_expand_time, format_free,
-    format_log_debug, format_single, format_single_cstr, format_single_from_target,
+    format_single, format_single_cstr, format_single_from_target,
 };
 use crate::libc::{
     FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, host_name,

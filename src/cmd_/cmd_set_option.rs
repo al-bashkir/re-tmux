@@ -163,8 +163,8 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
     }
 
     let flags = OptionsScopeFlags::from_args(args);
-    let oo = match options_scope_from_name_state(&flags, false, &name, &target) {
-        Ok((_, oo)) => oo,
+    let owner = match options_scope_from_name_state(&flags, false, &name, &target) {
+        Ok((_, owner)) => owner,
         Err(cause) => {
             cmdq_error_bytes_id(item, &cause);
             return cmd_retval::CMD_RETURN_ERROR;
@@ -174,36 +174,31 @@ fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
     fs.copy_from(&target);
 
     if args.has(b'u') {
-        // SAFETY: the scope gives the global options or the options of an object of the target,
-        // which is live while this command runs.
-        unsafe { hooks_monitor_remove(oo, &name) };
+        hooks_monitor_remove(owner, &name);
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
     if args.count() != 0 {
-        let mut command = cmd_set_option_argument(args, 0).to_vec();
-        // SAFETY: as above. The reference ends before the next server call.
-        let set = unsafe { &mut *oo };
-        if args.has(b'a') && set.is_set(&name) {
-            command = [set.string(&name), command.as_slice()].concat();
-        }
-        set.set_string(&name, false, &command);
+        let command = cmd_set_option_argument(args, 0);
+        options_write(owner, |set| {
+            let command = if args.has(b'a') && set.is_set(&name) {
+                [set.string(&name), command].concat()
+            } else {
+                command.to_vec()
+            };
+            set.set_string(&name, false, &command);
+        });
         // SAFETY: no reference to options is live here.
         unsafe { options_push_changes(&name) };
     }
 
-    let s = if options_is_global(oo) {
-        None
-    } else {
-        target.s
-    };
+    let s = if owner.is_global() { None } else { target.s };
     let flags = if args.has(b'T') {
         MONITOR_NOTIFY_TRUE
     } else {
         0
     };
-    // SAFETY: `oo` is as above.
-    unsafe { hooks_monitor_add(oo, &name, type_, id, &format, flags, &fs, s) };
+    hooks_monitor_add(owner, &name, type_, id, &format, flags, &fs, s);
     cmd_retval::CMD_RETURN_NORMAL
 }
 
@@ -258,7 +253,7 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     // Get the scope and table for the option.
     let flags = OptionsScopeFlags::from_args(args);
-    let (scope, oo) = match options_scope_from_name_state(&flags, window, &name, &target) {
+    let (scope, owner) = match options_scope_from_name_state(&flags, window, &name, &target) {
         Ok(found) => found,
         Err(cause) => {
             if args.has(b'q') {
@@ -267,6 +262,10 @@ fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             cmdq_error_bytes_id(item, &cause);
             return cmd_retval::CMD_RETURN_ERROR;
         }
+    };
+    // The scope found the owner a moment ago, so its options are there.
+    let Some(oo) = options_owner_ptr(owner) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
     };
 
     // SAFETY: the scope gives the global options or the options of an object of the target, which

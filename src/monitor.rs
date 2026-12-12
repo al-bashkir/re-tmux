@@ -14,8 +14,8 @@
 //! The subscriptions of a client (control mode) and of a hook (`-B`). A set checks its
 //! subscriptions once a second and reports a value that changed. The sets are in a table by ID:
 //! the timer gets the ID and looks the set up when it runs. The pointer functions at the end are
-//! the adapters for the code that holds a `*mut monitor_set` (`hooks.rs`, `control.rs`); they are
-//! the only unsafe code of the file.
+//! the adapters for the code that holds a `*mut monitor_set` (`control.rs`); they are the only
+//! unsafe code of the file. The hooks own their sets as boxes and use the methods of `monitor_set`.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -657,6 +657,37 @@ fn monitor_handle(id: MonitorId) -> *mut monitor_set {
     Box::into_raw(Box::new(monitor_set { id }))
 }
 
+impl monitor_set {
+    /// Make a monitor set for a session, or for no session, and own its handle. End it with
+    /// `end`.
+    pub fn new_session(s: Option<SessionId>, cb: monitor_cb, data: *mut c_void) -> Box<Self> {
+        Box::new(Self {
+            id: monitor_create_id(None, s, cb, data),
+        })
+    }
+
+    /// End the set, with its timer and its subscriptions.
+    pub fn end(self) {
+        monitor_destroy_id(self.id);
+    }
+
+    /// Add a subscription. It replaces one of the same name. The name and the format are bytes
+    /// as they are.
+    pub fn add(&self, name: &[u8], type_: monitor_type, id: i32, format: &[u8], flags: u32) {
+        monitor_add_id(self.id, name, type_, id, format, flags);
+    }
+
+    /// The number of times a subscription has fired.
+    pub fn fire_count(&self, name: &[u8]) -> u32 {
+        monitor_get_fire_count_id(self.id, name)
+    }
+
+    /// The time a subscription last fired.
+    pub fn fire_time(&self, name: &[u8]) -> time_t {
+        monitor_get_fire_time_id(self.id, name)
+    }
+}
+
 /// The ID of a set, from its handle.
 ///
 /// # Safety
@@ -695,21 +726,6 @@ pub unsafe fn monitor_create_client(
         cb,
         data,
     ))
-}
-
-/// Create a monitor set for a session.
-///
-/// # Safety
-/// `s` is null or points to a valid session.
-#[expect(unsafe_code)]
-pub unsafe fn monitor_create_session(
-    s: *mut session,
-    cb: monitor_cb,
-    data: *mut c_void,
-) -> *mut monitor_set {
-    // SAFETY: the caller gives null or a valid session.
-    let session = (!s.is_null()).then(|| unsafe { session_id_of(s) });
-    monitor_handle(monitor_create_id(None, session, cb, data))
 }
 
 /// Destroy a monitor set.
@@ -760,26 +776,6 @@ pub unsafe fn monitor_add(
 pub unsafe fn monitor_remove(ms: *mut monitor_set, name: *const u8) {
     // SAFETY: the caller gives a valid handle and a C string.
     unsafe { monitor_remove_id(monitor_id_of(ms), monitor_c_bytes(name)) };
-}
-
-/// Get the number of times a subscription has fired.
-///
-/// # Safety
-/// `ms` is a valid handle, and `name` is a C string.
-#[expect(unsafe_code)]
-pub unsafe fn monitor_get_fire_count(ms: *mut monitor_set, name: *const u8) -> u32 {
-    // SAFETY: the caller gives a valid handle and a C string.
-    unsafe { monitor_get_fire_count_id(monitor_id_of(ms), monitor_c_bytes(name)) }
-}
-
-/// Get the time a subscription last fired.
-///
-/// # Safety
-/// `ms` is a valid handle, and `name` is a C string.
-#[expect(unsafe_code)]
-pub unsafe fn monitor_get_fire_time(ms: *mut monitor_set, name: *const u8) -> time_t {
-    // SAFETY: the caller gives a valid handle and a C string.
-    unsafe { monitor_get_fire_time_id(monitor_id_of(ms), monitor_c_bytes(name)) }
 }
 
 #[cfg(test)]
