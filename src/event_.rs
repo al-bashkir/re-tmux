@@ -10,12 +10,6 @@ use std::{
 
 use ::libc::timeval;
 
-macro_rules! evbuffer_add_printf {
-   ($buf:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::event_::evbuffer_add_vprintf($buf, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use evbuffer_add_printf;
 #[expect(clippy::disallowed_methods)]
 pub unsafe fn evbuffer_add_vprintf(buf: *mut evbuffer, args: std::fmt::Arguments) -> i32 {
     let s = args.to_string(); // TODO this is doing unecessary allocating and freeing
@@ -39,26 +33,6 @@ pub const EV_WRITE: i16 = 0x04;
 
 // /usr/include/event2/event.h
 
-// #define evtimer_set(ev, cb, arg)	event_set((ev), -1, 0, (cb), (arg))
-pub unsafe fn evtimer_set<T>(
-    ev: *mut event,
-    cb: unsafe extern "C-unwind" fn(_: c_int, _: c_short, _: NonNull<T>),
-    arg: NonNull<T>,
-) {
-    unsafe {
-        event_set(
-            ev,
-            -1,
-            0,
-            std::mem::transmute::<
-                Option<unsafe extern "C-unwind" fn(_: c_int, _: c_short, _: NonNull<T>)>,
-                Option<unsafe extern "C-unwind" fn(_: c_int, _: c_short, _: *mut c_void)>,
-            >(Some(cb)),
-            arg.as_ptr().cast(),
-        );
-    }
-}
-
 pub unsafe fn evtimer_set_no_args(
     ev: *mut event,
     cb: unsafe extern "C-unwind" fn(_: c_int, _: c_short, _: *mut c_void),
@@ -73,11 +47,6 @@ pub unsafe fn evtimer_add(ev: *mut event, tv: *const timeval) -> c_int {
 
 pub unsafe fn evtimer_initialized(ev: *mut event) -> bool {
     unsafe { event_initialized(ev) != 0 }
-}
-
-// #define evtimer_del(ev)			event_del(ev)
-pub unsafe fn evtimer_del(ev: *mut event) -> c_int {
-    unsafe { event_del(ev) }
 }
 
 // #define evtimer_pending(ev, tv)		event_pending((ev), EV_TIMEOUT, (tv))
@@ -506,27 +475,6 @@ pub fn now() -> Option<timeval> {
     (unsafe { ::libc::gettimeofday(&raw mut tv, std::ptr::null_mut()) } == 0).then_some(tv)
 }
 
-// #define signal_add(ev, tv)		event_add((ev), (tv))
-#[inline]
-pub unsafe fn signal_add(ev: *mut event, tv: *const timeval) -> i32 {
-    unsafe { event_add(ev, tv) }
-}
-
-// #define signal_set(ev, x, cb, arg)				 event_set((ev), (x), EV_SIGNAL|EV_PERSIST, (cb), (arg))
-#[inline]
-pub unsafe fn signal_set(
-    ev: *mut event,
-    x: i32,
-    cb: Option<unsafe extern "C-unwind" fn(c_int, c_short, *mut c_void)>,
-    arg: *mut c_void,
-) {
-    unsafe { event_set(ev, x, EV_SIGNAL | EV_PERSIST, cb, arg) }
-}
-
-// #define signal_del(ev)			event_del(ev)
-// #define signal_pending(ev, tv)		event_pending((ev), EV_SIGNAL, (tv))
-// #define signal_initialized(ev)		event_initialized(ev)
-
 #[expect(non_snake_case)]
 #[inline]
 pub unsafe fn EVBUFFER_LENGTH(x: *mut evbuffer) -> usize {
@@ -537,18 +485,6 @@ pub unsafe fn EVBUFFER_LENGTH(x: *mut evbuffer) -> usize {
 #[inline]
 pub unsafe fn EVBUFFER_DATA(x: *mut evbuffer) -> *mut u8 {
     unsafe { evbuffer_pullup(x, -1) }
-}
-
-/// The text of the buffer, up to its length: an evbuffer has no NUL at its
-/// end. Bytes that are not UTF-8 become U+FFFD.
-pub unsafe fn evbuffer_to_string(x: *mut evbuffer) -> String {
-    unsafe {
-        let len = EVBUFFER_LENGTH(x);
-        if len == 0 {
-            return String::new();
-        }
-        String::from_utf8_lossy(std::slice::from_raw_parts(EVBUFFER_DATA(x), len)).into_owned()
-    }
 }
 
 #[expect(non_snake_case)]
@@ -569,14 +505,6 @@ impl<T> __BindgenUnionField<T> {
     #[inline]
     pub const fn new() -> Self {
         __BindgenUnionField(::core::marker::PhantomData)
-    }
-    #[inline]
-    pub unsafe fn as_ref(&self) -> &T {
-        unsafe { ::core::mem::transmute(self) }
-    }
-    #[inline]
-    pub unsafe fn as_mut(&mut self) -> &mut T {
-        unsafe { ::core::mem::transmute(self) }
     }
 }
 impl<T> ::core::default::Default for __BindgenUnionField<T> {
@@ -779,7 +707,6 @@ unsafe extern "C" {
     pub fn evbuffer_pullup(buf: *mut evbuffer, size: isize) -> *mut u8;
     pub fn bufferevent_free(bufev: *mut bufferevent);
     pub fn bufferevent_write(bufev: *mut bufferevent, data: *const c_void, size: usize) -> c_int;
-    pub fn bufferevent_write_buffer(bufev: *mut bufferevent, buf: *mut evbuffer) -> c_int;
     pub fn bufferevent_get_input(bufev: *mut bufferevent) -> *mut evbuffer;
     pub fn bufferevent_get_output(bufev: *mut bufferevent) -> *mut evbuffer;
     pub fn bufferevent_enable(bufev: *mut bufferevent, event: i16) -> c_int;
