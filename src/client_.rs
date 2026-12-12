@@ -365,17 +365,14 @@ pub unsafe extern "C-unwind" fn client_main(
         } else {
             msg = msgtype::MSG_COMMAND;
 
-            let mut values = args_from_vector(argc, argv);
-            match cmd_parse_from_arguments(values.as_mut_ptr(), argc as u32, None) {
-                Ok(cmdlist) => {
-                    if cmd_list_any_have(cmdlist, cmd_flag::CMD_STARTSERVER) {
-                        flags |= client_flag::STARTSERVER;
-                    }
-                    cmd_list_free(cmdlist);
-                }
-                Err(error) => {
-                    free_(error);
-                }
+            let words: Vec<&[u8]> = (0..argc as usize)
+                .map(|i| cstr_bytes(*argv.add(i)).unwrap_or_default())
+                .collect();
+            let values = args_from_vector(&words);
+            if let Ok(cmdlist) = cmd_parse_arguments(&values, None)
+                && cmdlist.any_have(cmd_flag::CMD_STARTSERVER)
+            {
+                flags |= client_flag::STARTSERVER;
             }
         }
 

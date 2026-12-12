@@ -23,7 +23,7 @@ use crate::format_ptr::{self, OptionsSource, format_clock};
 // The pointer forms and the owner of a tree (adapters for the callers that hold pointers).
 pub use crate::format_ptr::{
     FormatTree, format_add_, format_create, format_create_defaults, format_defaults, format_expand,
-    format_expand_time, format_free, format_single, format_single_cstr, format_single_from_target,
+    format_expand_time, format_free, format_single, format_single_cstr,
 };
 use crate::libc::{
     FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, host_name,

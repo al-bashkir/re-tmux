@@ -279,15 +279,6 @@ pub unsafe fn cmdq_get_client(item: *mut cmdq_item) -> *mut client {
     unsafe { (*item).client.map_or(null_mut(), client_ptr_any) }
 }
 
-/// The target client of an item, or null if it has none (or its entry is gone).
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_get_target_client(item: *mut cmdq_item) -> *mut client {
-    // SAFETY: as the caller says.
-    unsafe { (*item).target_client.map_or(null_mut(), client_ptr_any) }
-}
-
 /// The target of the command of an item.
 ///
 /// # Safety

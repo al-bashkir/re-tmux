@@ -303,13 +303,8 @@ impl cmd {
     }
 
     /// Copy the command, and put the arguments of the caller in its strings.
-    ///
-    /// # Safety
-    ///
-    /// `argv` has `argc` valid C strings.
-    pub unsafe fn copy(&self, argc: c_int, argv: *mut *mut u8) -> cmd {
-        // SAFETY: as the caller says.
-        let args = unsafe { self.args.copy(argc, argv) };
+    pub fn copy(&self, argv: &[&[u8]]) -> cmd {
+        let args = self.args.copy(argv);
         cmd {
             entry: self.entry,
             args,
@@ -330,13 +325,6 @@ pub struct cmd_list {
 
 /// Next group number for new command list.
 static CMD_LIST_NEXT_GROUP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-
-macro_rules! cmd_log_argv {
-   ($argc:expr, $argv:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::cmd_::cmd_log_argv_($argc, $argv, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use cmd_log_argv;
 
 /// An argument vector that does not pack or unpack.
 #[derive(Debug, Eq, PartialEq)]
@@ -425,21 +413,6 @@ unsafe fn argv_from_raw<'a>(argc: c_int, argv: *const *mut u8) -> Vec<Option<&'a
         // SAFETY: as the caller says.
         .map(|i| unsafe { cstr_bytes(*argv.add(i)) })
         .collect()
-}
-
-/// Log an argument vector (adapter for the callers that hold `argc` and `argv`).
-///
-/// # Safety
-///
-/// `argv` has `argc` entries, each one null or a valid C string.
-pub unsafe fn cmd_log_argv_(argc: i32, argv: *mut *mut u8, args: std::fmt::Arguments) {
-    // SAFETY: as the caller says.
-    let argv = unsafe { argv_from_raw(argc, argv) };
-    let argv: Vec<&[u8]> = argv
-        .into_iter()
-        .map(|arg| arg.unwrap_or(b"(null)"))
-        .collect();
-    argv_log(&args.to_string(), &argv);
 }
 
 /// Pack a C vector in `buf` of `len` bytes (adapter for the client).
@@ -652,7 +625,7 @@ pub fn cmd_list_print(cmdlist: &cmd_list, flags: c_int) -> Vec<u8> {
 }
 
 /// Copy a list, and put the arguments of the command in the strings of its commands.
-pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8) -> cmd_list {
+pub fn cmd_list_copy(cmdlist: &cmd_list, argv: &[&[u8]]) -> cmd_list {
     let mut group: u32 = cmdlist.group;
     log_debug!("{}: {}", "cmd_list_copy", _b(&cmdlist.print(0)));
 
@@ -663,8 +636,7 @@ pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8)
                 CMD_LIST_NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             group = cmd.group;
         }
-        // SAFETY: the caller gives `argc` valid C strings in `argv`.
-        let new_cmd = unsafe { cmd.copy(argc, argv) };
+        let new_cmd = cmd.copy(argv);
         new_cmdlist.append(new_cmd);
     }
 
@@ -678,13 +650,6 @@ pub unsafe fn cmd_list_copy(cmdlist: &cmd_list, argc: c_int, argv: *mut *mut u8)
 pub unsafe fn cmd_list_all_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool {
     // SAFETY: the caller gives a live shared list.
     unsafe { (*cmdlist).all_have(flag) }
-}
-
-/// Whether some command of the list has one of the flags (adapter for the callers that hold
-/// `*mut cmd_list`).
-pub unsafe fn cmd_list_any_have(cmdlist: *mut cmd_list, flag: cmd_flag) -> bool {
-    // SAFETY: the caller gives a live shared list.
-    unsafe { (*cmdlist).any_have(flag) }
 }
 
 /// The place of a mouse event in a pane that has the offsets `xoff` and `yoff` and the size `sx`
@@ -882,23 +847,6 @@ pub fn template_replace(template: &[u8], s: Option<&[u8]>, idx: c_int) -> Vec<u8
     out
 }
 
-/// `template_replace` for a C string (adapter for the callers that hold C strings): a new C
-/// string for the caller to free.
-///
-/// # Safety
-///
-/// `template` is a valid C string.
-pub unsafe fn cmd_template_replace(template: *const u8, s: Option<&str>, idx: c_int) -> *mut u8 {
-    // SAFETY: as the caller says.
-    let template = unsafe { CStr::from_ptr(template.cast()) };
-    xstrdup_bytes(&template_replace(
-        template.to_bytes(),
-        s.map(str::as_bytes),
-        idx,
-    ))
-    .as_ptr()
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1062,36 +1010,21 @@ mod test {
     // <https://github.com/richardscollin/tmux-rs/issues/50>
     #[test]
     fn test_template_replace() {
-        // SAFETY: the template is a C string, and `out` is the buffer that the function gives:
-        // a NUL-terminated string that is freed once, at the end.
-        unsafe {
-            let out = cmd_template_replace(c"%1".as_ptr().cast(), Some("resize-pane -D 3"), 1);
+        let out = template_replace(b"%1", Some(b"resize-pane -D 3"), 1);
 
-            let m = libc::strlen(b"resize-pane -D 3\0junk".as_ptr().cast());
+        let m = until_nul(b"resize-pane -D 3\0junk").len();
 
-            // note the real test is that the return value is properly nul terminated
-            let n = libc::strlen(out);
+        // the result has no bytes after the text
+        let n = out.len();
 
-            free_(out);
-
-            assert_eq!(n, m);
-        }
+        assert_eq!(n, m);
     }
 
     /// A text of more than one byte per character comes through as it is, and a quoted one gets
     /// a backslash only before the characters of the quote set.
     #[test]
     fn template_replace_keeps_the_bytes_of_a_character() {
-        let replace = |template: &[u8], s: &str| {
-            let template = [template, b"\0"].concat();
-            // SAFETY: the template is NUL-terminated; the result is freed.
-            unsafe {
-                let out = cmd_template_replace(template.as_ptr(), Some(s), 1);
-                let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
-                free_(out);
-                bytes
-            }
-        };
+        let replace = |template: &[u8], s: &str| template_replace(template, Some(s.as_bytes()), 1);
         assert_eq!(
             replace(b"set '%%'", "a\u{e9}\u{4e16}b"),
             "set 'a\u{e9}\u{4e16}b'".as_bytes()
@@ -1111,16 +1044,7 @@ mod test {
     /// %% escapes a single quote, %%% and %1% escape the double quote set, %1 escapes nothing.
     #[test]
     fn template_replace_quotes() {
-        let replace = |template: &[u8], s: &str| {
-            let template = [template, b"\0"].concat();
-            // SAFETY: the template is NUL-terminated; the result is freed.
-            unsafe {
-                let out = cmd_template_replace(template.as_ptr(), Some(s), 1);
-                let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
-                free_(out);
-                bytes
-            }
-        };
+        let replace = |template: &[u8], s: &str| template_replace(template, Some(s.as_bytes()), 1);
         assert_eq!(
             replace(b"set '%%'", "it's \"$x\""),
             b"set 'it'\\''s \"$x\"'"

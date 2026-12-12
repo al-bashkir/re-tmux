@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::{cell::OnceCell, collections::BTreeMap, rc::Rc};
 
@@ -391,75 +391,55 @@ pub fn args_parse(parse: &args_parse, values: &[args_value]) -> Result<args, Arg
     Ok(args)
 }
 
-unsafe fn args_copy_copy_value(from: &args_value, argc: i32, argv: *mut *mut u8) -> args_value {
-    // SAFETY: the caller gives `argc` valid C strings in `argv`.
-    unsafe {
-        match from.kind() {
-            ArgsKind::None => args_value::default(),
-            ArgsKind::String(s) => {
-                let mut expanded = xstrdup(s.as_ptr().cast()).as_ptr();
-                for i in 0..argc {
-                    let s = cmd_template_replace(
-                        expanded,
-                        cstr_to_str_(*argv.add(i as usize)).as_deref(),
-                        i + 1,
-                    );
-                    free_(expanded);
-                    expanded = s;
-                }
-                let value = args_value::string(CStr::from_ptr(expanded.cast()).to_bytes());
-                free_(expanded);
-                value
+fn args_copy_copy_value(from: &args_value, argv: &[&[u8]]) -> args_value {
+    match from.kind() {
+        ArgsKind::None => args_value::default(),
+        ArgsKind::String(s) => {
+            let mut expanded = s.to_bytes().to_vec();
+            for (i, arg) in argv.iter().enumerate() {
+                // The word goes through UTF-8 as C text does: bytes that are not UTF-8 give U+FFFD.
+                let arg = String::from_utf8_lossy(until_nul(arg));
+                expanded = template_replace(&expanded, Some(arg.as_bytes()), i as c_int + 1);
             }
-            ArgsKind::Commands(cmdlist) => {
-                args_value::from_commands(Rc::new(cmd_list_copy(cmdlist, argc, argv)))
-            }
+            args_value::string(until_nul(&expanded))
+        }
+        ArgsKind::Commands(cmdlist) => {
+            args_value::from_commands(Rc::new(cmd_list_copy(cmdlist, argv)))
         }
     }
 }
 
 impl args {
     /// Copy the arguments, and put the strings of `argv` in place of %1, %2 and so on.
-    ///
-    /// # Safety
-    ///
-    /// `argv` has `argc` valid C strings.
-    pub unsafe fn copy(&self, argc: i32, argv: *mut *mut u8) -> args {
+    pub fn copy(&self, argv: &[&[u8]]) -> args {
         let __func__ = "args_copy";
-        // SAFETY: as the caller says.
-        unsafe {
-            cmd_log_argv!(argc, argv, "{__func__}");
+        argv_log(__func__, argv);
 
-            let mut new_args = args::default();
-            for (&flag, entry) in &self.entries {
-                if entry.values.is_empty() {
-                    for _ in 0..entry.count {
-                        new_args.set(flag, None, 0);
-                    }
-                    continue;
+        let mut new_args = args::default();
+        for (&flag, entry) in &self.entries {
+            if entry.values.is_empty() {
+                for _ in 0..entry.count {
+                    new_args.set(flag, None, 0);
                 }
-                for value in &entry.values {
-                    new_args.set(flag, Some(args_copy_copy_value(value, argc, argv)), 0);
-                }
+                continue;
             }
-            for value in &self.values {
-                new_args
-                    .values
-                    .push(args_copy_copy_value(value, argc, argv));
+            for value in &entry.values {
+                new_args.set(flag, Some(args_copy_copy_value(value, argv)), 0);
             }
-
-            new_args
         }
+        for value in &self.values {
+            new_args.values.push(args_copy_copy_value(value, argv));
+        }
+
+        new_args
     }
 }
 
-pub unsafe fn args_from_vector(argc: i32, argv: *const *mut u8) -> Vec<args_value> {
-    // SAFETY: the caller gives `argc` valid C strings in `argv`.
-    unsafe {
-        (0..argc as usize)
-            .map(|i| args_value::string(CStr::from_ptr((*argv.add(i)).cast()).to_bytes()))
-            .collect()
-    }
+/// The values of an argument vector: each word ends at its first NUL byte, as a C string does.
+pub fn args_from_vector(argv: &[&[u8]]) -> Vec<args_value> {
+    argv.iter()
+        .map(|arg| args_value::string(until_nul(arg)))
+        .collect()
 }
 
 /// Add text that C prints with `%s`: bytes that are not UTF-8 give the text that `_s` gives.
@@ -670,19 +650,9 @@ impl args_command_state<'_> {
             if argv.is_empty() {
                 return Ok(Rc::clone(cmdlist));
             }
-            let strings: Vec<CString> = argv
-                .iter()
-                .map(|arg| CString::new(until_nul(arg)).unwrap_or_default())
-                .collect();
-            let mut pointers: Vec<*mut u8> = strings
-                .iter()
-                .map(|string| string.as_ptr().cast_mut().cast())
-                .collect();
-            // SAFETY: `pointers` has the C strings of `strings`, which live until the end of the
-            // call, and the copy only reads them.
-            let copy =
-                unsafe { cmd_list_copy(cmdlist, pointers.len() as c_int, pointers.as_mut_ptr()) };
-            return Ok(Rc::new(copy));
+            // Each word is a C string: it ends at its first NUL byte.
+            let words: Vec<&[u8]> = argv.iter().map(|arg| until_nul(arg)).collect();
+            return Ok(Rc::new(cmd_list_copy(cmdlist, &words)));
         }
 
         let mut cmd = self.cmd.clone();
@@ -751,35 +721,6 @@ fn args_percent_of(ll: i64, minval: i64, maxval: i64, curval: i64) -> Result<i64
         return Err(c"too large");
     }
     Ok(ll)
-}
-
-/// Give the number to the caller, or the cause (a C string for the caller to free).
-unsafe fn args_result(result: Result<i64, &'static CStr>, cause: *mut *mut u8) -> i64 {
-    // SAFETY: the caller gives a valid `cause` out pointer.
-    unsafe {
-        match result {
-            Ok(ll) => {
-                *cause = null_mut();
-                ll
-            }
-            Err(errstr) => {
-                *cause = xstrdup_(errstr).as_ptr();
-                0
-            }
-        }
-    }
-}
-
-/// The text of a format for the target of the item.
-unsafe fn args_expand(item: *mut cmdq_item, text: &[u8]) -> Vec<u8> {
-    // SAFETY: the caller gives a valid queue item; `formatted` is a C string that is freed here.
-    unsafe {
-        let text = CString::new(text).unwrap_or_default();
-        let formatted = format_single_from_target(item, text.as_ptr().cast());
-        let out = CStr::from_ptr(formatted.cast()).to_bytes().to_vec();
-        free_(formatted);
-        out
-    }
 }
 
 impl args {
@@ -868,32 +809,6 @@ pub fn args_string_percentage_bytes(
     }
 }
 
-/// Convert an argument value to a number, and expand formats.
-pub unsafe fn args_strtonum_and_expand(
-    args: *mut args,
-    flag: u8,
-    minval: c_longlong,
-    maxval: c_longlong,
-    item: *mut cmdq_item,
-    cause: *mut *mut u8,
-) -> c_longlong {
-    // SAFETY: the caller gives a valid `args`, a valid item and a valid `cause` out pointer.
-    unsafe {
-        let Some(value) = (*args)
-            .flag_values(flag)
-            .last()
-            .and_then(args_value::as_bytes)
-        else {
-            return args_result(Err(c"missing"), cause);
-        };
-
-        args_result(
-            args_text_to_num(&args_expand(item, value), minval, maxval),
-            cause,
-        )
-    }
-}
-
 /// A text as a number which may be a percentage, after `expand` has expanded the text (the number
 /// before the percent sign).
 fn args_percentage_expanded(
@@ -908,5 +823,74 @@ fn args_percentage_expanded(
         [number @ .., b'%'] => args_text_to_num(&expand(number), 0, 1000)
             .and_then(|ll| args_percent_of(ll, minval, maxval, curval)),
         _ => args_text_to_num(&expand(value), minval, maxval),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The arguments of a command that has these words and no flags.
+    fn with_words(words: &[&[u8]]) -> args {
+        let mut a = args::default();
+        a.values
+            .extend(words.iter().map(|word| args_value::string(word)));
+        a
+    }
+
+    fn words_of(a: &args) -> Vec<Vec<u8>> {
+        a.values()
+            .iter()
+            .map(|value| value.as_bytes().unwrap_or_default().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn copy_puts_the_words_of_the_caller_in_place_of_the_numbers() {
+        let a = with_words(&[b"echo", b"%1", b"x%2y", b"%%", b"%3"]);
+        let copy = a.copy(&[b"one", b"t w"]);
+        assert_eq!(
+            words_of(&copy),
+            [&b"echo"[..], b"one", b"xt wy", b"one", b"%3"]
+        );
+        // With no words the arguments stay as they are.
+        assert_eq!(words_of(&a.copy(&[])), words_of(&a));
+    }
+
+    #[test]
+    fn a_word_of_the_vector_ends_at_its_first_nul_byte() {
+        let values = args_from_vector(&[b"ab\0cd", b"", b"\xff"]);
+        let words: Vec<&[u8]> = values.iter().filter_map(args_value::as_bytes).collect();
+        assert_eq!(words, [&b"ab"[..], b"", b"\xff"]);
+        let copy = with_words(&[b"%1"]).copy(&[b"x\0y"]);
+        assert_eq!(words_of(&copy), [b"x"]);
+    }
+
+    /// Generated words, with many percent signs and digits: a copy never panics.
+    #[test]
+    fn copy_does_not_panic_on_generated_bytes() {
+        const ALPHABET: &[u8] = b"%%%123 '\"\\;$\0a\xff\xe2\x82{}";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let word = |next: &mut dyn FnMut() -> usize| -> Vec<u8> {
+            let len = next() % 12;
+            (0..len)
+                .map(|_| ALPHABET[next() % ALPHABET.len()])
+                .collect()
+        };
+        for _ in 0..5_000 {
+            let template: Vec<Vec<u8>> = (0..1 + next() % 3).map(|_| word(&mut next)).collect();
+            let given: Vec<Vec<u8>> = (0..next() % 4).map(|_| word(&mut next)).collect();
+            let template: Vec<&[u8]> = template.iter().map(Vec::as_slice).collect();
+            let given: Vec<&[u8]> = given.iter().map(Vec::as_slice).collect();
+            let copy = with_words(&template).copy(&given);
+            assert_eq!(copy.count() as usize, template.len());
+            let _ = args_from_vector(&given);
+        }
     }
 }

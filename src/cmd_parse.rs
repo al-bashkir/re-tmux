@@ -459,26 +459,6 @@ pub fn cmd_parse_from_bytes(s: &[u8], pi: Option<&cmd_parse_input>) -> cmd_parse
     cmd_parse_raw_result(cmd_parse_bytes(s, pi))
 }
 
-/// Parse the arguments of a command line (adapter for the callers that hold `*mut args_value`; see
-/// `cmd_parse_arguments`).
-///
-/// # Safety
-///
-/// `values` has `count` valid values.
-pub unsafe fn cmd_parse_from_arguments(
-    values: *mut args_value,
-    count: u32,
-    pi: Option<&mut cmd_parse_input>,
-) -> cmd_parse_result {
-    let values = if count == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller gives `count` valid values.
-        unsafe { std::slice::from_raw_parts(values, count as usize) }
-    };
-    cmd_parse_raw_result(cmd_parse_arguments(values, pi.as_deref()))
-}
-
 /// Parse a command string and queue it (adapter for the callers that have text).
 pub unsafe fn cmd_parse_and_append(
     s: &str,

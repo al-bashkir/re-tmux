@@ -270,21 +270,10 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if args.has(b'N') {
-        let mut cause: *mut u8 = null_mut();
-        // SAFETY: the arguments live for this call and the call only reads them. The item
-        // pointer is the one of the item that runs, and `cause` is an out pointer.
-        unsafe {
-            np = args_strtonum_and_expand(
-                std::ptr::from_ref(args).cast_mut(),
-                b'N',
-                1,
-                i64::from(u32::MAX),
-                cmdq_item_ptr(item),
-                &raw mut cause,
-            ) as u32;
-            if !cause.is_null() {
-                cmdq_error_id!(item, "repeat count {}", _s(cause));
-                free_(cause);
+        match args.strtonum_expand(item, b'N', 1, i64::from(u32::MAX)) {
+            Ok(n) => np = n as u32,
+            Err(cause) => {
+                cmdq_error_id!(item, "repeat count {}", cause.to_string_lossy());
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }

@@ -9,11 +9,7 @@
 // software must be clearly marked as such, and if the derived work is
 // incompatible with the protocol description in the RFC file, it must be
 // called by a name other than "ssh" or "Secure Shell".
-use std::{
-    ffi::{CStr, c_void},
-    mem::MaybeUninit,
-    ptr::NonNull,
-};
+use std::{ffi::c_void, mem::MaybeUninit, ptr::NonNull};
 
 use crate::{compat::reallocarray::reallocarray, fatal, fatalx};
 
@@ -79,10 +75,6 @@ pub unsafe fn xreallocarray_old<T>(ptr: *mut T, nmemb: usize, size: usize) -> No
 
 pub unsafe fn xstrdup(str: *const u8) -> NonNull<u8> {
     NonNull::new(unsafe { crate::libc::strdup(str) }).unwrap_or_else(|| fatal("xstrdup"))
-}
-
-pub fn xstrdup_(str: &CStr) -> NonNull<u8> {
-    unsafe { xstrdup(str.as_ptr().cast()) }
 }
 
 /// Copy the bytes to new memory, with a NUL after them: for code that still frees a string with

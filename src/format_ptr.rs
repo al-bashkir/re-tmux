@@ -582,17 +582,6 @@ pub unsafe fn format_single_cstr(
     }
 }
 
-/// Expand a single string using target.
-pub unsafe fn format_single_from_target(item: *mut cmdq_item, fmt: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says: `item` is an item in the table, and `fmt` is a C string.
-    unsafe {
-        let tc = cmdq_get_target_client(item);
-        let fs = cmdq_get_target(item);
-
-        format_single_cstr(item, fmt, tc, (*fs).s_ptr(), (*fs).wl_ptr(), (*fs).wp_ptr())
-    }
-}
-
 /// Create and add defaults.
 pub unsafe fn format_create_defaults(
     item: *mut cmdq_item,
