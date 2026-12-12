@@ -292,136 +292,6 @@ pub unsafe fn screen_write_set_client(
     }
 }
 
-/// Is there a floating window pane in front of this pane that overlaps it? The answer is kept in
-/// the context: panes do not move while a context is in use.
-unsafe fn screen_write_pane_is_obscured(ctx: *mut screen_write_ctx) -> bool {
-    // SAFETY: the contract of the module. The pane has a window, and the panes of its window are
-    // in the list of the window.
-    unsafe {
-        let base = (*ctx).wp;
-        if base.is_null() {
-            return false;
-        }
-
-        if (*ctx).flags & SCREEN_WRITE_CHECKED_IF_OBSCURED != 0 {
-            return (*ctx).flags & SCREEN_WRITE_OBSCURED != 0;
-        }
-        (*ctx).flags |= SCREEN_WRITE_CHECKED_IF_OBSCURED;
-
-        let (bxoff, byoff) = ((*base).xoff as i64, (*base).yoff as i64);
-        let (bsx, bsy) = ((*base).sx as i64, (*base).sy as i64);
-
-        // A pane that is not inside the window is cut off by the window.
-        let w = (*base).window;
-        if bxoff < 0 || byoff < 0 || bxoff + bsx > (*w).sx as i64 || byoff + bsy > (*w).sy as i64 {
-            (*ctx).flags |= SCREEN_WRITE_OBSCURED;
-            return true;
-        }
-
-        let mut wp = base;
-        loop {
-            wp = window_pane_z_prev(w, wp);
-            if wp.is_null() {
-                return false;
-            }
-
-            if window_pane_floating_overlaps(wp, base) {
-                (*ctx).flags |= SCREEN_WRITE_OBSCURED;
-                return true;
-            }
-        }
-    }
-}
-
-/// Should we draw the lines `y` to `y + ny` to the TTY? Not when the pane is going to be redrawn
-/// (or its output dropped): what is drawn now would be replaced. Not while the pane is in sync
-/// mode either, but then the lines are marked dirty so that they are drawn when it stops.
-unsafe fn screen_write_should_draw_lines(
-    ctx: *mut screen_write_ctx,
-    mut y: u32,
-    mut ny: u32,
-) -> bool {
-    // SAFETY: the contract of the module. The dirty list of the pane has `sync_dirty_size` bytes
-    // and is made again here when its size is not the height of the screen.
-    unsafe {
-        let wp = (*ctx).wp;
-        let s = (*ctx).s;
-        let sy = screen_size_y(s);
-
-        if !wp.is_null()
-            && (*wp)
-                .flags
-                .intersects(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_DROP)
-        {
-            return false;
-        }
-        if (*s).mode.intersects(mode_flag::MODE_SYNC) {
-            if !wp.is_null() && y < sy && ny != 0 {
-                ny = ny.min(sy - y);
-                if (*wp).sync_dirty.is_null() || (*wp).sync_dirty_size != sy {
-                    // A dirty list for a screen of another size is no use: redraw everything.
-                    if !(*wp).sync_dirty.is_null() {
-                        y = 0;
-                        ny = sy;
-                    }
-                    free_((*wp).sync_dirty);
-                    (*wp).sync_dirty = xcalloc_::<u8>(sy as usize).as_ptr();
-                    (*wp).sync_dirty_size = sy;
-                }
-                // SAFETY: sync_dirty has sync_dirty_size == sy bytes and y + ny <= sy.
-                std::slice::from_raw_parts_mut((*wp).sync_dirty.add(y as usize), ny as usize)
-                    .fill(1);
-            }
-            return false;
-        }
-        true
-    }
-}
-
-/// The visible parts (not covered by a floating pane in front) of the `nx` cells of line `yy` of
-/// the context pane from column `cx`: (first column in the pane, width) pairs, never empty. C
-/// computes this with window positions in the callers; the sums are done here in 64 bits so a pane
-/// partly outside the window cannot overflow.
-unsafe fn screen_write_visible_ranges(
-    ctx: *mut screen_write_ctx,
-    cx: u32,
-    yy: u32,
-    nx: u32,
-) -> Vec<(u32, u32)> {
-    // SAFETY: the contract of the module. A pane has a window.
-    unsafe {
-        let wp = (*ctx).wp;
-        if wp.is_null() {
-            return vec![(cx, nx)];
-        }
-
-        // Cells left of the window, above it or below it cannot be seen.
-        let (xoff, wx, wy) = (
-            (*wp).xoff as i64,
-            (*wp).xoff as i64 + cx as i64,
-            (*wp).yoff as i64 + yy as i64,
-        );
-        let start = wx.max(0);
-        if wy >= (*(*wp).window).sy as i64 {
-            return Vec::new();
-        }
-        let (Ok(px), Ok(py), Ok(width)) = (
-            u32::try_from(start),
-            u32::try_from(wy),
-            u32::try_from(wx + nx as i64 - start),
-        ) else {
-            return Vec::new();
-        };
-
-        window_visible_ranges(wp, px, py, width, None)
-            .ranges
-            .iter()
-            .filter(|ri| ri.nx != 0)
-            .map(|ri| ((ri.px as i64 - xoff) as u32, ri.nx))
-            .collect()
-    }
-}
-
 /// Is this cell a single ASCII character?
 fn screen_write_cell_is_single(gc: &grid_cell) -> bool {
     gc.data.width == 1
@@ -431,51 +301,6 @@ fn screen_write_cell_is_single(gc: &grid_cell) -> bool {
         && !gc
             .flags
             .intersects(grid_flag::CLEARED | grid_flag::PADDING | grid_flag::TAB)
-}
-
-/// Redraw all visible cells on a line. A range of more than one cell, or a cell that is not plain
-/// ASCII (a tab, a wide character), is drawn as a line.
-unsafe fn screen_write_redraw_line(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx, yy: u32) {
-    // SAFETY: the contract of the module. `ttyctx` is a tty_ctx that `screen_write_initctx` set
-    // up for `ctx`. `ngc` and `gc` are locals: the pointers that are put in `ttyctx.cell` are used
-    // only by the tty_write that follows.
-    unsafe {
-        let s = (*ctx).s;
-        let sx = screen_size_x(s);
-        // The selected cell is written to it before it is read.
-        let mut ngc = GRID_DEFAULT_CELL;
-
-        for (cx, nx) in screen_write_visible_ranges(ctx, 0, yy, sx) {
-            if cx >= sx {
-                continue;
-            }
-            let n = nx.min(sx - cx);
-            if n == 0 {
-                continue;
-            }
-            (*ttyctx).ocx = cx;
-            (*ttyctx).ocy = yy;
-            (*ttyctx).data = tty_ctx_data::N(n);
-
-            if n != 1 {
-                tty_write(tty_cmd_redrawline, ttyctx);
-                continue;
-            }
-
-            let gc = grid_view_get_cell(&*screen_grid(s), cx, yy);
-            if !screen_write_cell_is_single(&gc) {
-                tty_write(tty_cmd_redrawline, ttyctx);
-                continue;
-            }
-            // C ignores that there may be no selection (ngc is not set then).
-            if gc.flags.intersects(grid_flag::SELECTED) && screen_select_cell(&*s, &mut ngc, &gc) {
-                (*ttyctx).cell = &raw const ngc;
-            } else {
-                (*ttyctx).cell = &raw const gc;
-            }
-            tty_write(tty_cmd_cell, ttyctx);
-        }
-    }
 }
 
 /// Redraw the lines that changed while the pane was in sync mode.
@@ -492,13 +317,13 @@ unsafe fn screen_write_flush_dirty(wp: *mut window_pane) {
         let mut lines = 0;
 
         let mut ctx = screen_write_start_pane(wp, s);
-        screen_write_initctx(&raw mut ctx, &raw mut ttyctx, 1, 1);
+        ctx.initctx(&mut ttyctx, 1, 1);
 
         // SAFETY: sync_dirty has sync_dirty_size bytes.
         let dirty = std::slice::from_raw_parts((*wp).sync_dirty, (*wp).sync_dirty_size as usize);
         for y in 0..screen_size_y(s) {
             if dirty.get(y as usize) == Some(&1) {
-                screen_write_redraw_line(&raw mut ctx, &raw mut ttyctx, y);
+                ctx.redraw_line(&mut ttyctx, y);
                 lines += 1;
             }
         }
@@ -525,107 +350,112 @@ pub unsafe fn screen_write_clear_dirty(wp: *mut window_pane) {
     }
 }
 
-/// Redraw all visible cells in a pane.
-unsafe fn screen_write_redraw_pane(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx) {
-    // SAFETY: the contract of the module, and `ttyctx` is set up for `ctx`.
-    unsafe {
-        for yy in 0..screen_size_y((*ctx).s) {
-            screen_write_redraw_line(ctx, ttyctx, yy);
+/// The tty context of a write, and the redraw of lines.
+impl screen_write_ctx<'_> {
+    /// Redraw all visible cells on a line. A range of more than one cell, or a cell that is not
+    /// plain ASCII (a tab, a wide character), is drawn as a line.
+    fn redraw_line(&self, ttyctx: &mut tty_ctx, yy: u32) {
+        let (sx, _) = self.size();
+        // The selected cell is written to it before it is read.
+        let mut ngc = GRID_DEFAULT_CELL;
+
+        for (cx, nx) in self.visible_ranges(0, yy, sx) {
+            if cx >= sx {
+                continue;
+            }
+            let n = nx.min(sx - cx);
+            if n == 0 {
+                continue;
+            }
+            ttyctx.ocx = cx;
+            ttyctx.ocy = yy;
+            ttyctx.data = tty_ctx_data::N(n);
+
+            if n != 1 {
+                self.tty_send(tty_cmd_redrawline, ttyctx);
+                continue;
+            }
+
+            let gc = grid_view_get_cell(self.screen().grid(), cx, yy);
+            if !screen_write_cell_is_single(&gc) {
+                self.tty_send(tty_cmd_redrawline, ttyctx);
+                continue;
+            }
+            // C ignores that there may be no selection (ngc is not set then). `ngc` and `gc` are
+            // locals: the pointer that is put in `ttyctx.cell` is used only by the write that
+            // follows.
+            if gc.flags.intersects(grid_flag::SELECTED)
+                && screen_select_cell(self.screen(), &mut ngc, &gc)
+            {
+                ttyctx.cell = &raw const ngc;
+            } else {
+                ttyctx.cell = &raw const gc;
+            }
+            self.tty_send(tty_cmd_cell, ttyctx);
         }
     }
-}
 
-/// Take the default colours of the palette of the target of the `tty_ctx`, where the defaults are
-/// the terminal default (8). A target with no palette keeps them.
-///
-/// # Safety
-/// `ttyctx` is valid for writes, and its palette is null or valid for reads.
-unsafe fn screen_write_palette_defaults(ttyctx: *mut tty_ctx) {
-    // SAFETY: as the caller says.
-    unsafe {
-        let palette = (*ttyctx).style_ctx.palette;
-        if !palette.is_null() {
-            if (*ttyctx).defaults.fg == 8 {
-                (*ttyctx).defaults.fg = (*palette).fg;
-            }
-            if (*ttyctx).defaults.bg == 8 {
-                (*ttyctx).defaults.bg = (*palette).bg;
-            }
+    /// Redraw all visible cells in a pane.
+    fn redraw_pane(&self, ttyctx: &mut tty_ctx) {
+        let (_, sy) = self.size();
+        for yy in 0..sy {
+            self.redraw_line(ttyctx, yy);
         }
     }
-}
 
-/// Set up context for TTY command.
-unsafe fn screen_write_initctx(
-    ctx: *mut screen_write_ctx,
-    ttyctx: *mut tty_ctx,
-    is_sync: i32,
-    check_obscured: i32,
-) {
-    // SAFETY: the contract of the module. `ttyctx` is valid for writes (the callers pass a local).
-    // The callback of the context gets `ctx` and `ttyctx`, and no reference to either is live.
-    unsafe {
-        let s = (*ctx).s;
+    /// Set up context for TTY command.
+    fn initctx(&mut self, ttyctx: &mut tty_ctx, is_sync: i32, check_obscured: i32) {
+        let s = self.screen();
+        let (sx, sy) = (s.grid().sx, s.grid().sy);
+        let (cx, cy, rupper, rlower) = (s.cx, s.cy, s.rupper, s.rlower);
+        let hyperlinks = s.hyperlinks;
 
-        memset0(ttyctx);
+        *ttyctx = screen_write_new_ttyctx();
 
-        (*ttyctx).s = s;
-        (*ttyctx).sx = screen_size_x(s);
-        (*ttyctx).sy = screen_size_y(s);
+        ttyctx.s = self.s;
+        ttyctx.sx = sx;
+        ttyctx.sy = sy;
 
-        (*ttyctx).ocx = (*s).cx;
-        (*ttyctx).ocy = (*s).cy;
-        (*ttyctx).orlower = (*s).rlower;
-        (*ttyctx).orupper = (*s).rupper;
+        ttyctx.ocx = cx;
+        ttyctx.ocy = cy;
+        ttyctx.orlower = rlower;
+        ttyctx.orupper = rupper;
 
-        if check_obscured != 0 && screen_write_pane_is_obscured(ctx) {
-            (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_PANE_OBSCURED;
+        if check_obscured != 0 && self.pane_is_obscured() {
+            ttyctx.flags |= tty_ctx_flags::TTY_CTX_PANE_OBSCURED;
         }
 
-        memcpy__(&raw mut (*ttyctx).defaults, &raw const GRID_DEFAULT_CELL);
-        (*ttyctx).style_ctx.defaults = &raw const (*ttyctx).defaults;
-        (*ttyctx).style_ctx.hyperlinks = (*(*ctx).s).hyperlinks;
+        ttyctx.defaults = GRID_DEFAULT_CELL;
+        ttyctx.style_ctx.defaults = &raw const ttyctx.defaults;
+        ttyctx.style_ctx.hyperlinks = hyperlinks;
 
-        match (*ctx).target {
+        match self.target {
             WriteTarget::Popup(id) => {
-                popup_init_ttyctx(id, ttyctx);
-                screen_write_palette_defaults(ttyctx);
+                Self::popup_init(id, ttyctx);
+                Self::palette_defaults(ttyctx);
             }
-            WriteTarget::Copy => screen_write_palette_defaults(ttyctx),
-            WriteTarget::None | WriteTarget::Pane => {
-                if !(*ctx).wp.is_null() {
-                    tty_default_colours(
-                        &raw mut (*ttyctx).defaults,
-                        (*ctx).wp,
-                        &raw mut (*ttyctx).style_ctx.dim,
-                    );
-                    (*ttyctx).style_ctx.palette = &raw mut (*(*ctx).wp).palette;
-                    (*ttyctx).target = TtyTarget::Pane(pane_id_of((*ctx).wp));
-                }
-            }
+            WriteTarget::Copy => Self::palette_defaults(ttyctx),
+            WriteTarget::None | WriteTarget::Pane => self.pane_tty_setup(ttyctx),
         }
 
-        if (*ctx).flags & SCREEN_WRITE_SYNC == 0 {
+        if self.flags & SCREEN_WRITE_SYNC == 0 {
             // For the active pane showing its base screen or for an
             // overlay (no pane), only use synchronized updates if
             // requested (commands that move the cursor); for other panes
             // or a pane in a mode, always use it, since the cursor will
             // have to move.
-            if !(*ctx).wp.is_null()
-                && ((*ctx).wp != (*(*(*ctx).wp).window).active
-                    || (*(*ctx).wp).screen != ShownScreen::Base)
-            {
-                (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_SYNC;
+            if self.pane_needs_sync() {
+                ttyctx.flags |= tty_ctx_flags::TTY_CTX_SYNC;
             } else {
-                if (*ctx).wp.is_null() {
-                    (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_OVERLAY_SYNC;
+                if !self.has_pane() {
+                    ttyctx.flags |= tty_ctx_flags::TTY_CTX_OVERLAY_SYNC;
                 }
                 if is_sync != 0 {
-                    (*ttyctx).flags |= tty_ctx_flags::TTY_CTX_SYNC;
+                    ttyctx.flags |= tty_ctx_flags::TTY_CTX_SYNC;
                 }
             }
-            tty_write(tty_cmd_syncstart, ttyctx);
-            (*ctx).flags |= SCREEN_WRITE_SYNC;
+            self.tty_send(tty_cmd_syncstart, ttyctx);
+            self.flags |= SCREEN_WRITE_SYNC;
         }
     }
 }
@@ -1019,11 +849,98 @@ impl screen_write_ctx<'_> {
         }
     }
 
-    /// Set up a `tty_ctx` for a write.
-    fn initctx(&mut self, ttyctx: &mut tty_ctx, is_sync: i32, check_obscured: i32) {
-        // SAFETY: `self` is a context that a start function made, and `ttyctx` is valid for
-        // writes.
-        unsafe { screen_write_initctx(self, ttyctx, is_sync, check_obscured) };
+    /// The colours, the palette and the target of the pane of the context go in `ttyctx` (nothing
+    /// happens if the context has no pane).
+    fn pane_tty_setup(&self, ttyctx: &mut tty_ctx) {
+        let wp = self.wp;
+        if wp.is_null() {
+            return;
+        }
+        // SAFETY: `wp` is a valid pane (the start functions say so), and `ttyctx` is a `tty_ctx`
+        // that `initctx` is setting up.
+        unsafe {
+            tty_default_colours(&raw mut ttyctx.defaults, wp, &raw mut ttyctx.style_ctx.dim);
+            ttyctx.style_ctx.palette = &raw mut (*wp).palette;
+            ttyctx.target = TtyTarget::Pane(pane_id_of(wp));
+        }
+    }
+
+    /// Must a write to the pane use synchronized updates? Yes for a pane that is not the active
+    /// pane of its window, or that shows a mode: the cursor has to move for it.
+    fn pane_needs_sync(&self) -> bool {
+        let wp = self.wp;
+        // SAFETY: `wp` is null or a valid pane, and a pane has a window (the start functions say
+        // so).
+        !wp.is_null()
+            && unsafe { wp != (*(*wp).window).active || (*wp).screen != ShownScreen::Base }
+    }
+
+    /// Take the default colours of the palette of the target of the `ttyctx`, where the defaults
+    /// are the terminal default (8). A target with no palette keeps them.
+    fn palette_defaults(ttyctx: &mut tty_ctx) {
+        let palette = ttyctx.style_ctx.palette;
+        if !palette.is_null() {
+            // SAFETY: the palette is the one of the pane or of the popup that `initctx` put in the
+            // `ttyctx`, and they live while the context writes.
+            let (fg, bg) = unsafe { ((*palette).fg, (*palette).bg) };
+            if ttyctx.defaults.fg == 8 {
+                ttyctx.defaults.fg = fg;
+            }
+            if ttyctx.defaults.bg == 8 {
+                ttyctx.defaults.bg = bg;
+            }
+        }
+    }
+
+    /// The defaults, the palette and the target of the popup `id` go in `ttyctx`.
+    fn popup_init(id: PopupId, ttyctx: &mut tty_ctx) {
+        // SAFETY: the popup is in the table while its job writes, and `ttyctx` is valid for writes.
+        unsafe { popup_init_ttyctx(id, ttyctx) };
+    }
+
+    /// Is there a floating window pane in front of this pane that overlaps it? The answer is kept
+    /// in the context: panes do not move while a context is in use.
+    fn pane_is_obscured(&mut self) -> bool {
+        let base = self.wp;
+        if base.is_null() {
+            return false;
+        }
+
+        if self.flags & SCREEN_WRITE_CHECKED_IF_OBSCURED != 0 {
+            return self.flags & SCREEN_WRITE_OBSCURED != 0;
+        }
+        self.flags |= SCREEN_WRITE_CHECKED_IF_OBSCURED;
+
+        // SAFETY: `base` is a valid pane (the start functions say so). A pane has a window, and the
+        // panes of its window are in the list of the window.
+        unsafe {
+            let (bxoff, byoff) = ((*base).xoff as i64, (*base).yoff as i64);
+            let (bsx, bsy) = ((*base).sx as i64, (*base).sy as i64);
+
+            // A pane that is not inside the window is cut off by the window.
+            let w = (*base).window;
+            if bxoff < 0
+                || byoff < 0
+                || bxoff + bsx > (*w).sx as i64
+                || byoff + bsy > (*w).sy as i64
+            {
+                self.flags |= SCREEN_WRITE_OBSCURED;
+                return true;
+            }
+
+            let mut wp = base;
+            loop {
+                wp = window_pane_z_prev(w, wp);
+                if wp.is_null() {
+                    return false;
+                }
+
+                if window_pane_floating_overlaps(wp, base) {
+                    self.flags |= SCREEN_WRITE_OBSCURED;
+                    return true;
+                }
+            }
+        }
     }
 
     /// Does the pane of the context have one of the flags `flags`? False if the context has no
@@ -1098,15 +1015,47 @@ impl screen_write_ctx<'_> {
     }
 
     /// Should the line `y` be drawn to the terminals? (See `should_draw_lines`.)
-    fn should_draw_line(&mut self, y: u32) -> bool {
+    fn should_draw_line(&self, y: u32) -> bool {
         self.should_draw_lines(y, 1)
     }
 
-    /// The visible parts of the `nx` cells of the line `y` from column `cx`: (first column in the
-    /// pane, width) pairs, never empty.
-    fn visible_ranges(&mut self, cx: u32, y: u32, nx: u32) -> Vec<(u32, u32)> {
-        // SAFETY: `self` is a context that a start function made.
-        unsafe { screen_write_visible_ranges(self, cx, y, nx) }
+    /// The visible parts (not covered by a floating pane in front) of the `nx` cells of line `yy`
+    /// of the context pane from column `cx`: (first column in the pane, width) pairs, never empty.
+    /// C computes this with window positions in the callers; the sums are done here in 64 bits so
+    /// a pane partly outside the window cannot overflow.
+    fn visible_ranges(&self, cx: u32, yy: u32, nx: u32) -> Vec<(u32, u32)> {
+        let wp = self.wp;
+        if wp.is_null() {
+            return vec![(cx, nx)];
+        }
+
+        // SAFETY: `wp` is a valid pane (the start functions say so), and a pane has a window.
+        unsafe {
+            // Cells left of the window, above it or below it cannot be seen.
+            let (xoff, wx, wy) = (
+                (*wp).xoff as i64,
+                (*wp).xoff as i64 + cx as i64,
+                (*wp).yoff as i64 + yy as i64,
+            );
+            let start = wx.max(0);
+            if wy >= (*(*wp).window).sy as i64 {
+                return Vec::new();
+            }
+            let (Ok(px), Ok(py), Ok(width)) = (
+                u32::try_from(start),
+                u32::try_from(wy),
+                u32::try_from(wx + nx as i64 - start),
+            ) else {
+                return Vec::new();
+            };
+
+            window_visible_ranges(wp, px, py, width, None)
+                .ranges
+                .iter()
+                .filter(|ri| ri.nx != 0)
+                .map(|ri| ((ri.px as i64 - xoff) as u32, ri.nx))
+                .collect()
+        }
     }
 
     /// Does the option `scroll-on-clear` of the pane say that a clear goes to the history? False
@@ -1123,22 +1072,42 @@ impl screen_write_ctx<'_> {
         unsafe { ttyctx.target.redraw() };
     }
 
-    /// Should the lines `y` to `y + ny` be drawn to the terminals?
-    fn should_draw_lines(&mut self, y: u32, ny: u32) -> bool {
-        // SAFETY: `self` is a context that a start function made.
-        unsafe { screen_write_should_draw_lines(self, y, ny) }
-    }
+    /// Should we draw the lines `y` to `y + ny` to the TTY? Not when the pane is going to be
+    /// redrawn (or its output dropped): what is drawn now would be replaced. Not while the pane
+    /// is in sync mode either, but then the lines are marked dirty so that they are drawn when it
+    /// stops.
+    fn should_draw_lines(&self, mut y: u32, mut ny: u32) -> bool {
+        let wp = self.wp;
+        let (_, sy) = self.size();
 
-    /// Redraw the visible cells of the line `y` of the pane.
-    fn redraw_line(&mut self, ttyctx: &mut tty_ctx, y: u32) {
-        // SAFETY: `self` is a context that a start function made, and `ttyctx` was set up for it.
-        unsafe { screen_write_redraw_line(self, ttyctx, y) };
-    }
-
-    /// Redraw the visible cells of the pane.
-    fn redraw_pane(&mut self, ttyctx: &mut tty_ctx) {
-        // SAFETY: as for `redraw_line`.
-        unsafe { screen_write_redraw_pane(self, ttyctx) };
+        if self.pane_has_flags(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_DROP) {
+            return false;
+        }
+        if self.screen().mode.intersects(mode_flag::MODE_SYNC) {
+            if !wp.is_null() && y < sy && ny != 0 {
+                ny = ny.min(sy - y);
+                // SAFETY: `wp` is a valid pane (the start functions say so). The dirty list of the
+                // pane has `sync_dirty_size` bytes and is made again here when its size is not the
+                // height of the screen.
+                unsafe {
+                    if (*wp).sync_dirty.is_null() || (*wp).sync_dirty_size != sy {
+                        // A dirty list for a screen of another size is no use: redraw everything.
+                        if !(*wp).sync_dirty.is_null() {
+                            y = 0;
+                            ny = sy;
+                        }
+                        free_((*wp).sync_dirty);
+                        (*wp).sync_dirty = xcalloc_::<u8>(sy as usize).as_ptr();
+                        (*wp).sync_dirty_size = sy;
+                    }
+                    // SAFETY: sync_dirty has sync_dirty_size == sy bytes and y + ny <= sy.
+                    std::slice::from_raw_parts_mut((*wp).sync_dirty.add(y as usize), ny as usize)
+                        .fill(1);
+                }
+            }
+            return false;
+        }
+        true
     }
 
     /// Write a command to the terminals.
@@ -1150,7 +1119,7 @@ impl screen_write_ctx<'_> {
 
     /// The end of a write that changed the line `y`: write the command to the terminals, or
     /// redraw the line if the pane is obscured. Nothing is written if the line is not drawn.
-    fn write_line(&mut self, cmd: unsafe fn(&mut client, &tty_ctx), ttyctx: &mut tty_ctx, y: u32) {
+    fn write_line(&self, cmd: unsafe fn(&mut client, &tty_ctx), ttyctx: &mut tty_ctx, y: u32) {
         if !self.should_draw_lines(y, 1) {
             return;
         }
@@ -1169,7 +1138,7 @@ impl screen_write_ctx<'_> {
     /// terminals, or redraw the pane if it is obscured. Nothing is written if the lines are not
     /// drawn.
     fn write_lines(
-        &mut self,
+        &self,
         cmd: unsafe fn(&mut client, &tty_ctx),
         ttyctx: &mut tty_ctx,
         y: u32,
@@ -2403,11 +2372,11 @@ pub unsafe fn screen_write_fast_copy(
                 break;
             }
             (*s).cx = cx;
-            screen_write_initctx(ctx, &raw mut ttyctx, 0, 0);
+            (*ctx).initctx(&mut ttyctx, 0, 0);
             // The cells are copied to the cx column on, and only the visible ones are written. C
             // takes the ranges from the source column and stops the line at the first cell that
             // is not visible, which leaves the rest of the line out of the screen.
-            let visible = screen_write_visible_ranges(ctx, cx, (*s).cy, nx);
+            let visible = (*ctx).visible_ranges(cx, (*s).cy, nx);
             for xx in px..(px + nx) {
                 if xx >= grid_get_line(&mut *gd, yy).cellsize as u32
                     && (*s).cx >= grid_get_line(&mut *screen_grid(s), (*s).cy).cellsize as u32
