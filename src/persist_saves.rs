@@ -3,6 +3,8 @@
 //! `state.json`. They run in the client, after the socket path is known, and never start a
 //! server.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;

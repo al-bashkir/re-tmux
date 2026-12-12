@@ -5,6 +5,8 @@
 //! need `jq` anyway); a changed file keeps its old content in `FILE.retmux-backup` and is written
 //! in place, so a symlink or a hard link stays one.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::{CStr, OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
