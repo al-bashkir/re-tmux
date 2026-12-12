@@ -2078,8 +2078,10 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
             if (*c).flags.intersects(client_flag::READONLY) {
                 break 'out;
             }
-            if !(*event).buf.is_null() && !wp.is_null() {
-                window_pane_paste(wp, key, (*event).buf, (*event).len);
+            if let Some(buf) = &(*event).buf
+                && !wp.is_null()
+            {
+                window_pane_paste(wp, key, buf.as_ptr().cast_mut(), buf.len());
             }
             key = KEYC_NONE;
         } // 'out:
@@ -2089,8 +2091,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
         if !ec.is_null() {
             server_client_unref(ec);
         }
-        free_((*event).buf);
-        free_(event);
+        drop(Box::from_raw(event));
         cmd_retval::CMD_RETURN_NORMAL
     }
 }
@@ -2132,7 +2133,7 @@ unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bo
         };
 
         // A shallow copy, as in C: it is never freed, the event keeps its buffer and client.
-        let mut new_event: key_event = std::ptr::read(event);
+        let mut new_event: key_event = event.clone();
         if KEYC_IS_MOUSE(event.key) {
             let m = &mut new_event.m;
             m.statusat = status_at_line(c_ptr);
@@ -2969,11 +2970,10 @@ extern "C-unwind" fn server_client_click_timer(_fd: i32, _events: i16, arg: *mut
                 client: null_mut(),
                 key: keyc::KEYC_DOUBLECLICK as u64,
                 m: (*c).click_event,
-                buf: null_mut(),
-                len: 0,
+                buf: None,
             })) as *mut key_event;
             if server_client_handle_key(c, event) == 0 {
-                free_(event);
+                drop(Box::from_raw(event));
             }
         }
         (*c).flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);

@@ -2399,7 +2399,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         palette: colour_palette_init(),
         last_theme: client_theme::THEME_UNKNOWN,
         border_status_line: style_line_entry {
-            expanded: null_mut(),
+            expanded: None,
             ranges: None,
         },
         pipe_fd: -1,
@@ -2758,14 +2758,11 @@ unsafe fn window_pane_free_id(id: PaneId) {
         s.panes.with_mut_any(id, |wp| {
             colour_palette_free(Some(&mut wp.palette));
             style_ranges_free(&mut wp.border_status_line.ranges);
-            std::mem::replace(&mut wp.border_status_line.expanded, null_mut())
+            wp.border_status_line.expanded.take()
         })
     });
-    if let Some(expanded) = expanded {
-        // SAFETY: the pane owned the string (see the safety section of this function), and the
-        // field is null now.
-        unsafe { free_(expanded) };
-    }
+    // The drop frees the string here, as C frees it.
+    drop(expanded);
     // The drop frees the pane. The two screens, the palette and the options are empty after the
     // frees above, so their fields drop nothing more.
     drop(with_state(|s| s.panes.remove(id)));

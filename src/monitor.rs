@@ -21,7 +21,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::ffi::CString;
 
 use crate::*;
 
@@ -218,24 +217,18 @@ fn monitor_report(
         _b(value)
     );
 
-    // Text of C: it has no NUL, so the conversions cannot fail.
-    let name = CString::new(until_nul(name)).unwrap_or_default();
-    let value = CString::new(until_nul(value)).unwrap_or_default();
-    let last = last.map(|last| CString::new(until_nul(last)).unwrap_or_default());
     let mut change = monitor_change {
-        name: name.as_ptr().cast(),
-        value: value.as_ptr().cast(),
-        last: last
-            .as_ref()
-            .map_or(std::ptr::null(), |last| last.as_ptr().cast()),
+        name: until_nul(name),
+        value: until_nul(value),
+        last: last.map(until_nul),
         c: client.map_or(std::ptr::null_mut(), client_ptr_any),
         s: s.map_or(std::ptr::null_mut(), session_ptr_any),
         wl: wl.map_or(std::ptr::null_mut(), winlink_ptr),
         wp: wp.map_or(std::ptr::null_mut(), pane_ptr_any),
     };
     // SAFETY: `cb` and `data` are the callback and the data that the caller of the creation gave
-    // together. The strings of the change are C strings that live until the end of the call, and
-    // the pointers are null or of objects that are in their tables. No borrow of the sets is open.
+    // together. The pointers of the change are null or of objects that are in their tables. No
+    // borrow of the sets is open.
     unsafe { cb(&raw mut change, data) };
 }
 

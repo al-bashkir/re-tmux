@@ -53,7 +53,9 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let Some(wp) = target.wp else {
         return cmd_retval::CMD_RETURN_ERROR;
     };
-    let m = event.map_or_else(mouse_event::default, |event| event.m);
+    let m = event
+        .as_ref()
+        .map_or_else(mouse_event::default, |event| event.m);
 
     if args.has(b'q') {
         window_pane_reset_mode_all_id(wp);

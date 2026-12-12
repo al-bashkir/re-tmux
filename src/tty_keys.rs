@@ -2034,13 +2034,8 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                 }
                 Step::Key { key, size, m } => {
                     // Keep the bytes the key came from, so a paste can be written as received.
-                    let mut copy: *mut u8 = null_mut();
-                    if key != KEYC_UNKNOWN {
-                        let bytes = input.get(..size).unwrap_or_default();
-                        copy = xmalloc(bytes.len()).as_ptr().cast();
-                        // SAFETY: `copy` has room for the bytes.
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), copy, bytes.len());
-                    }
+                    let copy: Option<std::rc::Rc<[u8]>> = (key != KEYC_UNKNOWN)
+                        .then(|| std::rc::Rc::from(input.get(..size).unwrap_or_default()));
                     break (key, size, m, copy);
                 }
             }
@@ -2072,11 +2067,9 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                 key,
                 m,
                 buf: copy,
-                len: size,
             })) as *mut key_event;
             if server_client_handle_key(c, event) == 0 {
-                free_(copy);
-                free_(event);
+                drop(Box::from_raw(event));
             }
         }
 

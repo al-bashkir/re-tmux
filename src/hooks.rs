@@ -446,19 +446,6 @@ fn hooks_monitor_hook_cb(name: &str, ep: &event_payload, sink_data: *mut c_void)
     }
 }
 
-/// The text of a C string that may be null.
-///
-/// # Safety
-/// `s` is null or points to a C string that stays valid and unchanged for `'a`.
-unsafe fn hooks_bytes<'a>(s: *const u8) -> &'a [u8] {
-    if s.is_null() {
-        b""
-    } else {
-        // SAFETY: the caller gives a C string.
-        unsafe { CStr::from_ptr(s.cast()) }.to_bytes()
-    }
-}
-
 /// The session, the window and the index of a winlink, or none if the winlink is gone.
 fn hooks_winlink_parts(wl: WinlinkId) -> Option<(Option<SessionId>, Option<WindowId>, i32)> {
     with_state(|st| {
@@ -479,7 +466,7 @@ fn hooks_pane_window(wp: PaneId) -> Option<WindowId> {
 /// # Safety
 /// `change_ptr` points to a monitor change that is valid for this call, and its objects are live.
 /// `data` is the ID of the monitor that `hooks_monitor_add` made for the monitor set, in its bits.
-unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change, data: *mut c_void) {
+unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change<'_>, data: *mut c_void) {
     let hm: HooksMonitorId = id_from_bits(data);
     // The monitor set is destroyed when the monitor is freed, so the monitor is there.
     let Some((sink, monitor_fs)) = hooks_monitor_with(hm, |hm| (hm.sink, hm.fs)) else {
@@ -524,11 +511,8 @@ unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change, data: *mut c_void) {
     }
     event_payload_set_target(&mut ep, &fs);
 
-    // SAFETY: the monitor gives C strings or null.
-    unsafe {
-        event_payload_set_string(&mut ep, "value", hooks_bytes(change.value));
-        event_payload_set_string(&mut ep, "last", hooks_bytes(change.last));
-    }
+    event_payload_set_string(&mut ep, "value", change.value);
+    event_payload_set_string(&mut ep, "last", change.last.unwrap_or_default());
 
     if let Some(c) = c {
         event_payload_set_client_id(&mut ep, "client", c);
@@ -556,9 +540,7 @@ unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change, data: *mut c_void) {
         }
     }
 
-    // SAFETY: the name of a change is a C string.
-    let name = unsafe { hooks_bytes(change.name) };
-    events_fire(name, ep);
+    events_fire(change.name, ep);
 }
 
 /// Add a subscription to a hook: when the value of the format changes, the hook runs.

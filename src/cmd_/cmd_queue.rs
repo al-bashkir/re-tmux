@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::rc::Rc;
@@ -359,7 +359,7 @@ pub fn cmdq_set_current_id(item: CmdqItemId, current: cmd_find_state) {
 
 /// The key event of the state of an item.
 pub fn cmdq_get_event_id(item: CmdqItemId) -> Option<key_event> {
-    with_item(item, |item| item.state.event.get())
+    with_item(item, |item| item.state.event.borrow().clone())
 }
 
 /// The flags of the state of an item.
@@ -379,8 +379,8 @@ pub struct cmdq_state {
     /// The formats are freed with the state.
     formats: Option<FormatTree>,
 
-    /// A copy of the key event: it does not own the client reference or the bytes of it (as C).
-    pub event: Cell<key_event>,
+    /// A copy of the key event: it does not own the client reference, and it shares the bytes.
+    pub event: RefCell<key_event>,
     pub current: Cell<cmd_find_state>,
 }
 
@@ -392,12 +392,11 @@ impl cmdq_state {
         event: Option<&key_event>,
         flags: cmdq_state_flags,
     ) -> Self {
-        let event = event.copied().unwrap_or(key_event {
+        let event = event.cloned().unwrap_or(key_event {
             client: null_mut(),
             key: KEYC_NONE,
             m: mouse_event::default(),
-            buf: null_mut(),
-            len: 0,
+            buf: None,
         });
         let current = match current {
             Some(current) if current.is_valid() => {
@@ -413,7 +412,7 @@ impl cmdq_state {
         Self {
             flags,
             formats: None,
-            event: Cell::new(event),
+            event: RefCell::new(event),
             current: Cell::new(current),
         }
     }
@@ -424,7 +423,7 @@ impl cmdq_state {
         let own = self.current.get();
         Self::new(
             Some(current.unwrap_or(&own)),
-            Some(&self.event.get()),
+            Some(&self.event.borrow()),
             self.flags,
         )
     }
@@ -779,7 +778,7 @@ fn cmdq_find_flag(
 /// Add a command to the message log, with the name of its client (and the user of the client if
 /// it is not the user of the server) and the key that made it.
 fn cmdq_add_message(item: CmdqItemId, cmd: &cmd) {
-    let Some((client, key)) = with_item(item, |item| (item.client, item.state.event.get().key))
+    let Some((client, key)) = with_item(item, |item| (item.client, item.state.event.borrow().key))
     else {
         return;
     };
@@ -1491,12 +1490,12 @@ mod tests {
     fn state_copy_and_references() {
         let flags = cmdq_state_flags::CMDQ_STATE_NOHOOKS;
         let state = cmdq_state::new(None, None, flags);
-        assert_eq!(state.event.get().key, KEYC_NONE);
+        assert_eq!(state.event.borrow().key, KEYC_NONE);
         assert!(state.current.get().is_empty());
 
         let copy = state.copy(None);
         assert!(copy.flags == flags);
-        assert_eq!(copy.event.get().key, KEYC_NONE);
+        assert_eq!(copy.event.borrow().key, KEYC_NONE);
 
         // The items of a group share the state: a write of one is seen by the other.
         let shared = Rc::new(state);

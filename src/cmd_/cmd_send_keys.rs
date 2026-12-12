@@ -139,8 +139,7 @@ pub fn cmd_send_keys_inject_key(
             client: null_mut(),
             key: key | KEYC_SENT,
             m: mouse_event::default(),
-            buf: null_mut(),
-            len: 0,
+            buf: None,
         }));
         let mut new_after = after.map_or(null_mut(), cmdq_item_ptr);
         // SAFETY: `tc` is the pointer of a client that the table gave just now. `event` is a new
@@ -155,7 +154,6 @@ pub fn cmd_send_keys_inject_key(
             {
                 return item_id_of(new_after);
             }
-            free_((*event).buf);
             drop(Box::from_raw(event));
         }
         return Some(item);

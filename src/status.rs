@@ -266,7 +266,7 @@ pub unsafe fn status_free(c: *mut client) {
 
         for i in 0..(*sl).entries.len() {
             style_ranges_free(&mut (*sl).entries[i].ranges);
-            free_((*sl).entries[i].expanded);
+            (*sl).entries[i].expanded = None;
         }
 
         (*sl).timer.del();
@@ -308,17 +308,12 @@ fn status_base_cell(oo: &options, ft: &mut FormatTree) -> grid_cell {
 impl style_line_entry {
     /// The text that the line was last drawn from, or none if it was not drawn yet.
     fn expanded_text(&self) -> Option<&[u8]> {
-        // SAFETY: `expanded` is null, or a C string that `set_expanded` made and nothing frees
-        // until the entry sets it again or `status_free` frees it.
-        unsafe { cstr_bytes(self.expanded) }
+        self.expanded.as_deref().map(CStr::to_bytes)
     }
 
-    /// Keep the text that the line is drawn from.
+    /// Keep the text that the line is drawn from (up to its first NUL, as a C string).
     pub(crate) fn set_expanded(&mut self, text: &[u8]) {
-        // SAFETY: the old text is null or a C string that this function made, and nothing reads it
-        // after this.
-        unsafe { free_(self.expanded) };
-        self.expanded = xstrdup_bytes(text).as_ptr();
+        self.expanded = Some(CString::new(until_nul(text)).unwrap_or_default());
     }
 }
 

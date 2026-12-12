@@ -957,7 +957,7 @@ extern "C-unwind" fn control_write_callback(_bufev: *mut bufferevent, data: *mut
 }
 
 /// Write a subscription change.
-unsafe fn control_sub_change(change: *mut monitor_change, _data: *mut c_void) {
+unsafe fn control_sub_change(change: *mut monitor_change<'_>, _data: *mut c_void) {
     unsafe {
         let c = (*change).c;
         let s = (*change).s;
@@ -975,11 +975,11 @@ unsafe fn control_sub_change(change: *mut monitor_change, _data: *mut c_void) {
         };
         // The name and the value are written as they are, also when they are not valid UTF-8.
         let mut text = b"%subscription-changed ".to_vec();
-        text.extend_from_slice(cstr_bytes((*change).name).unwrap_or(b"(null)"));
+        text.extend_from_slice((*change).name);
         text.push(b' ');
         text.extend_from_slice(place.as_bytes());
         text.extend_from_slice(b" : ");
-        text.extend_from_slice(cstr_bytes((*change).value).unwrap_or(b"(null)"));
+        text.extend_from_slice((*change).value);
         control_notify_write_bytes(c, &text);
     }
 }

@@ -1068,7 +1068,8 @@ type style_ranges = Option<Box<[style_range]>>;
 /// Ranges connected with a status line.
 #[repr(C)]
 struct style_line_entry {
-    expanded: *mut u8,
+    /// The text that the line was last drawn from. All zero bytes is none (it is a `Box`).
+    expanded: Option<CString>,
     ranges: style_ranges,
 }
 
@@ -2080,9 +2081,8 @@ struct mouse_event {
     sgr_b: u32,
 }
 
-/// Key event. A copy does not own the client reference or the bytes (as in C).
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// Key event. A copy does not own the client reference, and it shares the bytes.
+#[derive(Clone)]
 struct key_event {
     /// The client that handles the key, if it is not the client of the command queue item that
     /// runs the key (send-keys -K): holds a reference.
@@ -2091,9 +2091,8 @@ struct key_event {
     key: key_code,
     m: mouse_event,
 
-    /// The bytes the key was parsed from (malloc'd), or null.
-    buf: *mut u8,
-    len: usize,
+    /// The bytes the key was parsed from, or none.
+    buf: Option<std::rc::Rc<[u8]>>,
 }
 
 bitflags::bitflags! {
@@ -3042,18 +3041,18 @@ enum monitor_type {
 const MONITOR_NOTIFY_INITIAL: u32 = 0x1;
 /// Report only a value that is true.
 const MONITOR_NOTIFY_TRUE: u32 = 0x2;
-#[repr(C)]
-struct monitor_change {
-    name: *const u8,
-    value: *const u8,
-    last: *const u8,
+/// A change that a monitor reports: the strings end at their first NUL, as C strings do.
+struct monitor_change<'a> {
+    name: &'a [u8],
+    value: &'a [u8],
+    last: Option<&'a [u8]>,
 
     c: *mut client,
     s: *mut session,
     wl: *mut winlink,
     wp: *mut window_pane,
 }
-type monitor_cb = unsafe fn(*mut monitor_change, *mut c_void);
+type monitor_cb = unsafe fn(*mut monitor_change<'_>, *mut c_void);
 
 const KEY_BINDING_REPEAT: i32 = 0x1;
 

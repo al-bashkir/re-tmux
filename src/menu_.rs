@@ -710,8 +710,7 @@ pub fn menu_key(c: ClientId, id: MenuId, event: &key_event) -> bool {
                 client: null_mut(),
                 key,
                 m,
-                buf: null_mut(),
-                len: 0,
+                buf: None,
             });
             let state = Rc::new(cmdq_state::new(
                 Some(&fs),
