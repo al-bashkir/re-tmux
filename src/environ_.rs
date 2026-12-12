@@ -306,27 +306,23 @@ pub unsafe fn environ_put(env: *mut Environ, var: *const u8, flags: environ_flag
 
 /// Update the variables of a session from those of a client: for each pattern of the
 /// update-environment option, the variables of the client whose names match are copied and, if
-/// none matches, the variable of the name is marked as removed (adapter for old callers).
+/// none matches, the variable of the name is marked as removed (adapter for old callers). The
+/// patterns are those of the options of the owner; nothing happens if the owner is gone.
 ///
 /// # Safety
-/// `oo` is a valid pointer to options; `src` and `dst` are valid pointers to two different
-/// environments.
-pub unsafe fn environ_update(oo: *mut options, src: *mut Environ, dst: *mut Environ) {
+/// `src` and `dst` are valid pointers to two different environments.
+unsafe fn environ_update(owner: OptionsOwner, src: *mut Environ, dst: *mut Environ) {
+    let patterns = options_read(&[owner], |sets| {
+        sets[0]
+            .array_strings("update-environment")
+            .map(|patterns| patterns.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>())
+    })
+    .flatten();
+    let Some(patterns) = patterns else {
+        return;
+    };
     // SAFETY: as the caller says; the patterns are copied out before `dst` changes.
-    unsafe {
-        let o = options_get(&mut *oo, "update-environment");
-        if o.is_null() {
-            return;
-        }
-        let mut patterns = Vec::new();
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let ov = options_array_item_value(a);
-            patterns.push(cstr_bytes((*ov).string_ptr()).unwrap_or_default().to_vec());
-            a = options_array_next(a);
-        }
-        (*dst).update(&patterns, &*src);
-    }
+    unsafe { (*dst).update(&patterns, &*src) };
 }
 
 /// Update the environment of a session from the environment of a client, with the patterns of
@@ -334,11 +330,11 @@ pub unsafe fn environ_update(oo: *mut options, src: *mut Environ, dst: *mut Envi
 /// or a session that is gone changes nothing.
 pub fn environ_update_session_id(c: ClientId, s: SessionId) {
     let src = with_state(|st| st.clients.with_any(c, |c| c.environ));
-    let dst = with_state(|st| st.sessions.with_any(s, |s| (s.options_ptr(), s.environ)));
-    if let (Some(src), Some((oo, dst))) = (src, dst) {
-        // SAFETY: the options and the environment are the ones of a session in the table, and
-        // the environment is the one of a client in the table: two different environments.
-        unsafe { environ_update(oo, src, dst) };
+    let dst = with_state(|st| st.sessions.with_any(s, |s| s.environ));
+    if let (Some(src), Some(dst)) = (src, dst) {
+        // SAFETY: the environment is the one of a session in the table, and the other is the one
+        // of a client in the table: two different environments.
+        unsafe { environ_update(OptionsOwner::Session(s), src, dst) };
     }
 }
 
@@ -349,9 +345,8 @@ pub fn environ_update_global_id(c: ClientId, dst: &mut Environ) {
     let Some(src) = with_state(|st| st.clients.with_any(c, |c| c.environ)) else {
         return;
     };
-    // SAFETY: the global session options are set at the start and never freed. The environment of
-    // a client in the table is valid, and `dst` is another environment.
-    unsafe { environ_update(global_s_options(), src, dst) };
+    // SAFETY: the environment of a client in the table is valid, and `dst` is another environment.
+    unsafe { environ_update(OptionsOwner::GlobalSession, src, dst) };
 }
 
 /// Make the environment of this process the variables of `env`.

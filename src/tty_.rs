@@ -3903,25 +3903,17 @@ pub unsafe fn tty_clipboard_query(tty: *mut tty) {
     unsafe { tty_clipboard_query_(&mut *tty) }
 }
 
-/// The strings of the array of a global option (adapter for the options, which are not rewritten).
-///
-/// # Safety
-/// The global options are valid.
-#[expect(unsafe_code)]
-pub unsafe fn tty_option_strings(option: &str) -> Vec<Vec<u8>> {
-    let mut strings = Vec::new();
-    // SAFETY: as the caller says. The option entry, its items and their strings are valid until
-    // the next change of the option, and each string is copied at once.
-    unsafe {
-        let o = options_get_only(global_options(), option);
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let ov = options_array_item_value(a);
-            strings.push(cstr_bytes((*ov).string_ptr()).unwrap_or_default().to_vec());
-            a = options_array_next(a);
-        }
-    }
-    strings
+/// The strings of the array of a server option, each up to its first NUL.
+pub fn tty_option_strings(option: &str) -> Vec<Vec<u8>> {
+    options_read(&[OptionsOwner::Server], |sets| {
+        sets[0]
+            .find_only(option)
+            .map_or_else(Vec::new, options_entry::array_strings)
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// The client that a terminal is made for (adapter for `tty_term_create`: the client, its
@@ -3938,8 +3930,7 @@ impl TermClient for TermHost {
     }
 
     fn option_strings(&self, option: &str) -> Vec<Vec<u8>> {
-        // SAFETY: the global options are valid.
-        unsafe { tty_option_strings(option) }
+        tty_option_strings(option)
     }
 
     fn parse_features(&mut self, features: &[u8], sep: &[u8]) {

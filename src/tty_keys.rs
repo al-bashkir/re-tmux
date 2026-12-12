@@ -899,23 +899,18 @@ pub unsafe fn tty_keys_build(tty: &mut tty) {
         }
     }
 
-    // SAFETY: the global options and the option entry are valid; the string of an item is valid
-    // while no option is set, and tty_keys_add copies what it needs.
-    unsafe {
-        let o = options_get(&mut *global_options(), "user-keys");
-        if !o.is_null() {
-            for i in 0..=KEYC_NUSER as u32 {
-                let ov = options_array_get_index(o, i);
-                if ov.is_null() {
-                    continue;
-                }
-                let s = (*ov).string_ptr();
-                if !s.is_null() {
-                    let s = std::slice::from_raw_parts(s, strlen(s));
-                    tty_keys_add(&mut tty.key_tree, s, KEYC_USER + i as u64);
-                }
-            }
-        }
+    // The texts are copied out of the options, then added.
+    let user_keys = options_read(&[OptionsOwner::Server], |sets| {
+        let Some(o) = sets[0].find("user-keys") else {
+            return Vec::new();
+        };
+        (0..=KEYC_NUSER as u32)
+            .filter_map(|i| Some((i, o.array_item(i)?.bytes()?.to_vec())))
+            .collect()
+    })
+    .unwrap_or_default();
+    for (i, s) in user_keys {
+        tty_keys_add(&mut tty.key_tree, &s, KEYC_USER + i as u64);
     }
 }
 

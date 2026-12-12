@@ -349,29 +349,16 @@ enum StatusLine {
 
 /// The templates of the lines of `status-format`, in the options of a session: none if there is
 /// no such option, and none for a line that has no value.
-///
-/// # Safety
-/// `oo` points to the options of a live session.
-unsafe fn status_format_templates(oo: *mut options, lines: u32) -> Option<Vec<Option<Vec<u8>>>> {
-    // SAFETY: as the caller says. The values are copied before any other code runs.
-    unsafe {
-        let o = options_get(&mut *oo, "status-format");
-        if o.is_null() {
-            return None;
-        }
-        Some(
-            (0..lines)
-                .map(|i| {
-                    let ov = options_array_get_index(o, i);
-                    (!ov.is_null()).then(|| {
-                        CStr::from_ptr((*ov).string_ptr().cast())
-                            .to_bytes()
-                            .to_vec()
-                    })
-                })
-                .collect(),
-        )
-    }
+fn status_format_templates(oo: &options, lines: u32) -> Option<Vec<Option<Vec<u8>>>> {
+    let o = oo.find("status-format")?;
+    Some(
+        (0..lines)
+            .map(|i| {
+                o.array_item(i)
+                    .map(|value| value.bytes().unwrap_or_default().to_vec())
+            })
+            .collect(),
+    )
 }
 
 /// Draw the lines of a status area to the status screen of a client: the lines that changed. The
@@ -492,7 +479,7 @@ pub fn status_redraw(c: ClientId) -> i32 {
 
     // Expand the status lines.
     // SAFETY: as above.
-    let templates = unsafe { status_format_templates(oo, lines) };
+    let templates = status_format_templates(unsafe { &*oo }, lines);
     let cp = client_ptr_any(c);
     let rows = templates.map(|mut templates| {
         (0..lines)

@@ -469,29 +469,19 @@ pub unsafe fn cmd_pack_argv(argc: c_int, argv: *mut *mut u8, buf: *mut u8, len: 
 pub fn cmd_get_alias(name: &[u8]) -> Option<Vec<u8>> {
     let name = until_nul(name);
 
-    // SAFETY: the global options and the items of the array are live; nothing here changes them.
-    unsafe {
-        let o = options_get_only(global_options(), "command-alias");
-        if o.is_null() {
-            return None;
-        }
-
-        let mut a = options_array_first(o);
-        while !a.is_null() {
-            let ov = options_array_item_value(a);
-
-            if let Some(item) = cstr_bytes((*ov).string_ptr())
-                && let Some(n) = item.iter().position(|&b| b == b'=')
-                && let (key, [_, value @ ..]) = item.split_at(n)
-                && key == name
-            {
-                return Some(value.to_vec());
-            }
-
-            a = options_array_next(a);
-        }
-        None
-    }
+    options_read(&[OptionsOwner::Server], |sets| {
+        sets[0]
+            .array_strings("command-alias")?
+            .into_iter()
+            .find_map(|item| {
+                let n = item.iter().position(|&b| b == b'=')?;
+                let (key, [_, value @ ..]) = item.split_at(n) else {
+                    return None;
+                };
+                (key == name).then(|| value.to_vec())
+            })
+    })
+    .flatten()
 }
 
 /// The command that a name stands for (its name, a prefix of it that no other command has, or its

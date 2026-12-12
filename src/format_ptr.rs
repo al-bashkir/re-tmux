@@ -248,6 +248,23 @@ pub(crate) enum OptionsSource {
 }
 
 impl OptionsSource {
+    /// The owner of the options.
+    fn owner(self) -> OptionsOwner {
+        match self {
+            Self::Global => OptionsOwner::Server,
+            Self::GlobalWindow => OptionsOwner::GlobalWindow,
+            Self::GlobalSession => OptionsOwner::GlobalSession,
+            Self::Pane(wp) => OptionsOwner::Pane(wp),
+            Self::Window(w) => OptionsOwner::Window(w),
+            Self::Session(s) => OptionsOwner::Session(s),
+        }
+    }
+
+    /// Run `f` on the options, which it reads. It gives none if the object is not in its table.
+    fn read<R>(self, f: impl FnOnce(&options) -> R) -> Option<R> {
+        options_read(&[self.owner()], |sets| f(sets[0]))
+    }
+
     /// The options, or none if the object is not in its table.
     fn options(self) -> Option<NonNull<options>> {
         let oo = match self {
@@ -294,87 +311,54 @@ impl OptionsSource {
 }
 
 /// The text of an option as a format shows it: the key is the key of an array item or none. The
-/// bytes are those of the text, which is not changed to UTF-8.
-///
-/// # Safety
-/// `o` points to a valid option.
-unsafe fn option_text(o: *mut options_entry, key: Option<&[u8]>, numeric: i32) -> Vec<u8> {
-    // SAFETY: as the caller says. The text is a new C string that is freed after the copy.
-    unsafe {
-        let text = options_to_string(o, key, numeric);
-        let bytes = CStr::from_ptr(text.cast()).to_bytes().to_vec();
-        free_(text);
-        bytes
-    }
+/// bytes are those of the text up to its first NUL, which is not changed to UTF-8.
+fn option_text(o: &options_entry, key: Option<&[u8]>, numeric: i32) -> Vec<u8> {
+    until_nul(&o.to_bytes(key, numeric)).to_vec()
 }
 
-/// The text of the option that a key names, from the first of the options that has it
-/// (`options_parse_get`). The options of an object that is gone are not looked at.
+/// The text of the option that a key names, from the first of the options that has it. The
+/// options of an object that is gone are not looked at.
 pub(crate) fn find_option_text(sources: &[Option<OptionsSource>], key: &[u8]) -> Option<Vec<u8>> {
-    for oo in sources
-        .iter()
-        .flatten()
-        .filter_map(|source| source.options())
-    {
-        let mut array_key = None;
-        // SAFETY: the options are those of an object that is in its table, or the global options,
-        // and nothing changes them until the text is copied.
-        let o = unsafe { options_parse_get(oo.as_ptr(), key, &mut array_key, 0) };
-        if !o.is_null() {
-            // SAFETY: the entry is valid.
-            return Some(unsafe { option_text(o, array_key.as_deref(), 1) });
-        }
-    }
-    None
+    sources.iter().flatten().find_map(|source| {
+        source
+            .read(|oo| {
+                let (o, array_key) = oo.find_with_key(key, false)?;
+                Some(option_text(o, array_key.as_deref(), 1))
+            })
+            .flatten()
+    })
 }
 
 /// The user options of a window as pairs of name and text, in order. A window that is gone has
 /// none.
 pub(crate) fn window_user_options(w: WindowId) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let Some(oo) = OptionsSource::Window(w).options() else {
-        return Vec::new();
-    };
-    let mut pairs = Vec::new();
-    // SAFETY: the options belong to a window that is in the table, and nothing changes them while
-    // the loop runs.
-    unsafe {
-        let mut o = options_first(oo.as_ptr());
-        while !o.is_null() {
-            let oname = options_name_bytes(o);
-            if is_user_option_name(oname) {
-                pairs.push((oname.to_vec(), option_text(o, None, 1)));
-            }
-            o = options_next(o);
-        }
-    }
-    pairs
+    OptionsSource::Window(w)
+        .read(|oo| {
+            oo.entries()
+                .filter(|o| is_user_option_name(o.name()))
+                .map(|o| (o.name().to_vec(), option_text(o, None, 1)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The items of a loop over options: an item for each option that is not an array or has no item,
 /// and one for each item of an array option. The texts are copied, so the options can change while
 /// the loop expands. None if the object of the options is gone.
 pub(crate) fn loop_option_items(source: OptionsSource) -> Option<Vec<LoopOption>> {
-    let oo = source.options()?;
-    // SAFETY: the options belong to an object that is in its table, or they are global, and
-    // nothing changes them while the items are copied. The entries and the items are valid until
-    // the options change.
-    Some(unsafe {
+    source.read(|oo| {
         let mut items = Vec::new();
-        let mut o = options_first(oo.as_ptr());
-        while !o.is_null() {
-            let name = until_nul(options_name_bytes(o)).to_vec();
-            let oe = options_table_entry(o);
-            let is_hook = !oe.is_null() && (*oe).flags & OPTIONS_TABLE_IS_HOOK != 0;
-            let is_user = oe.is_null();
-            let is_array = options_is_array(o);
-            let last_option = options_next(o).is_null();
+        let mut entries = oo.entries().peekable();
+        while let Some(o) = entries.next() {
+            let name = until_nul(o.name()).to_vec();
+            let oe = o.table();
+            let is_hook = oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0);
+            let is_user = oe.is_none();
+            let is_array = o.is_array();
+            let last_option = entries.peek().is_none();
 
-            let mut count = 0;
-            let mut a = options_array_first(o);
-            while !a.is_null() {
-                count += 1;
-                a = options_array_next(a);
-            }
+            let keys = o.array_keys();
+            let count = keys.len() as u32;
 
             if !is_array || count == 0 {
                 items.push(LoopOption {
@@ -390,10 +374,8 @@ pub(crate) fn loop_option_items(source: OptionsSource) -> Option<Vec<LoopOption>
                     last_item: last_option,
                 });
             } else {
-                let mut a = options_array_first(o);
-                while !a.is_null() {
-                    let key = options_array_item_key(a);
-                    let next = options_array_next(a);
+                for (i, key) in keys.iter().enumerate() {
+                    let last = i + 1 == keys.len();
                     items.push(LoopOption {
                         name: name.clone(),
                         key: Some(key.to_vec()),
@@ -401,15 +383,13 @@ pub(crate) fn loop_option_items(source: OptionsSource) -> Option<Vec<LoopOption>
                         is_hook,
                         is_user,
                         is_array: true,
-                        first: a == options_array_first(o),
-                        last: next.is_null(),
+                        first: i == 0,
+                        last,
                         count,
-                        last_item: next.is_null() && last_option,
+                        last_item: last && last_option,
                     });
-                    a = next;
                 }
             }
-            o = options_next(o);
         }
         items
     })

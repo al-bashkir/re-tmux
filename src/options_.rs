@@ -206,6 +206,15 @@ impl OptionsValue {
         }
     }
 
+    /// The text of a string option or of an item of a string array, up to its first NUL, or None
+    /// for a value that is no string.
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::String(string) => Some(string.to_bytes()),
+            _ => None,
+        }
+    }
+
     /// The number of a number, key, colour, flag or choice option, or of an item of a colour
     /// array. It is 0 for a value that is not a number.
     pub(crate) fn number(&self) -> i64 {
@@ -284,6 +293,30 @@ impl options_entry {
         self.array
             .values()
             .map(|item| item.value.cmdlist().cloned())
+            .collect()
+    }
+
+    /// The value of the item of an array option that has this number as its key, or None if the
+    /// option is no array or has no such item.
+    pub(crate) fn array_item(&self, idx: u32) -> Option<&OptionsValue> {
+        if !self.is_array() {
+            return None;
+        }
+        self.array
+            .get(&ArrayKey::Number(idx))
+            .map(|item| &item.value)
+    }
+
+    /// The values of the items of an array option, in the order of the keys.
+    pub(crate) fn array_values(&self) -> impl Iterator<Item = &OptionsValue> {
+        self.array.values().map(|item| &item.value)
+    }
+
+    /// The texts of the items of a string array option, in the order of the keys, each up to its
+    /// first NUL (an item that is no string has an empty text).
+    pub fn array_strings(&self) -> Vec<&[u8]> {
+        self.array_values()
+            .map(|value| value.bytes().unwrap_or_default())
             .collect()
     }
 
@@ -520,31 +553,6 @@ pub fn options_set_parent(oo: &mut options, parent: Option<OptionsOwner>) {
     oo.parent = parent;
 }
 
-/// The first entry, in the order of the names, or null.
-pub unsafe fn options_first(oo: *mut options) -> *mut options_entry {
-    // SAFETY: the caller gives a valid set.
-    unsafe {
-        match (*oo).tree.values_mut().next() {
-            Some(o) => &raw mut **o,
-            None => null_mut(),
-        }
-    }
-}
-
-/// The entry after this one, in the order of the names, or null. The entry has to be in its
-/// options.
-pub unsafe fn options_next(o: *mut options_entry) -> *mut options_entry {
-    // SAFETY: the caller gives a valid entry that is in its set, so its owner is valid.
-    unsafe {
-        let name: &[u8] = &(*o).name;
-        let range = (Bound::Excluded(name), Bound::Unbounded);
-        match (*(*o).owner).tree.range_mut::<[u8], _>(range).next() {
-            Some((_, o)) => &raw mut **o,
-            None => null_mut(),
-        }
-    }
-}
-
 /// The entry of this name in these options only, or of the name that the table of other names has
 /// for it, or null. The name is bytes (a `&str` or a `String` is bytes too).
 pub unsafe fn options_get_only(oo: *mut options, name: impl ByteName) -> *mut options_entry {
@@ -589,6 +597,29 @@ impl options {
             }
             oo = oo.parent()?;
         }
+    }
+
+    /// The option of a name with a key (`name[key]`), in these options only if `only` is set, else
+    /// also in the parents. It gives the entry and the key, which is None if the name has none.
+    /// None if the name is not valid or there is no option.
+    pub fn find_with_key(
+        &self,
+        s: impl ByteName,
+        only: bool,
+    ) -> Option<(&options_entry, Option<Vec<u8>>)> {
+        let (name, key) = options_parse(s)?;
+        let o = if only {
+            self.find_only(&name)
+        } else {
+            self.find(&name)
+        }?;
+        Some((o, key))
+    }
+
+    /// The texts of the items of the string array option of this name, here or in a parent, in
+    /// the order of the keys. None if there is no option of this name.
+    pub fn array_strings(&self, name: impl ByteName) -> Option<Vec<&[u8]>> {
+        self.find(name).map(options_entry::array_strings)
     }
 
     /// The entry of this name, which has to be there and to be of the kind that `is` tests. It
@@ -1111,11 +1142,6 @@ pub unsafe fn options_array_next(a: *mut options_array_item) -> *mut options_arr
     }
 }
 
-pub unsafe fn options_array_item_key<'a>(a: *mut options_array_item) -> &'a [u8] {
-    // SAFETY: the caller gives a valid item that lives as long as the key is used.
-    unsafe { &(*a).key }
-}
-
 pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut OptionsValue {
     // SAFETY: the caller gives a valid item.
     unsafe { &raw mut (*a).value }
@@ -1124,20 +1150,6 @@ pub unsafe fn options_array_item_value(a: *mut options_array_item) -> *mut Optio
 pub unsafe fn options_is_array(o: *mut options_entry) -> bool {
     // SAFETY: the caller gives a valid entry.
     unsafe { OPTIONS_IS_ARRAY(o) }
-}
-
-/// The text of an option as a new C string (adapter for old callers; see
-/// `options_entry::to_bytes`).
-///
-/// # Safety
-/// `o` points to a valid entry.
-pub unsafe fn options_to_string(
-    o: *mut options_entry,
-    key: Option<&[u8]>,
-    numeric: i32,
-) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe { xstrdup_bytes(&(*o).to_bytes(key, numeric)).as_ptr() }
 }
 
 /// Split an option name into the name and the key of an array item: `name[key]`. The key is in
@@ -1164,46 +1176,6 @@ pub fn options_parse(name: impl ByteName) -> Option<(Vec<u8>, Option<Vec<u8>>)> 
 
     let key = options_array_correct_key(&name[cp + 1..end])?;
     Some((name[..cp].to_vec(), Some(key)))
-}
-
-/// Get the option of a name with a key, in these options only if `only` is set, else also in the
-/// parents. Give the entry and the key, which is None if the name has none. None if the name is
-/// not valid or there is no option.
-pub fn options_find_with_key(
-    oo: &mut options,
-    s: impl ByteName,
-    only: bool,
-) -> Option<(NonNull<options_entry>, Option<Vec<u8>>)> {
-    let (name, key) = options_parse(s)?;
-    let o = if only {
-        let raw: *mut options = oo;
-        // SAFETY: `raw` comes from a reference, so it is valid.
-        unsafe { options_get_only(raw, &name) }
-    } else {
-        options_get(oo, &name)
-    };
-    NonNull::new(o).map(|o| (o, key))
-}
-
-/// Get the option of a name with a key (adapter for the formats and the modes; see
-/// `options_find_with_key`). The key is None if the name has none, or if there is no option.
-///
-/// # Safety
-/// `oo` points to valid options.
-pub unsafe fn options_parse_get(
-    oo: *mut options,
-    s: impl ByteName,
-    array_key: &mut Option<Vec<u8>>,
-    only: i32,
-) -> *mut options_entry {
-    // SAFETY: the caller gives valid options.
-    let found = options_find_with_key(unsafe { &mut *oo }, s, only != 0);
-    let (o, key) = match found {
-        Some((o, key)) => (o.as_ptr(), key),
-        None => (null_mut(), None),
-    };
-    *array_key = key;
-    o
 }
 
 /// Why a name is not the name of an option.
@@ -2395,22 +2367,6 @@ pub fn options_remove_or_default_name(
     }
 }
 
-/// Unset an option (adapter for the modes; see `options_remove_or_default_name`).
-///
-/// # Safety
-/// `o` points to a valid entry that nothing uses after the call.
-pub unsafe fn options_remove_or_default(
-    o: *mut options_entry,
-    key: Option<&[u8]>,
-) -> Result<(), CString> {
-    // SAFETY: the caller gives a valid entry, and its owner has it.
-    unsafe {
-        let name = (*o).name.clone();
-        options_remove_or_default_name(&mut *(*o).owner, name, key)
-            .map_err(|text| CString::new(text).unwrap_or_default())
-    }
-}
-
 /// Unset an option in the set that has its entry: these options, or the first of their parents
 /// that has it (the entry that `options_get` finds). Nothing happens if no set has it. See
 /// `options_remove_or_default_name`.
@@ -2556,18 +2512,13 @@ mod tests {
         );
     }
 
-    /// The names of the entries in a walk of `options_first` and `options_next`.
+    /// The names of the entries in a walk of the set.
     fn names(oo: *mut options) -> Vec<String> {
-        let mut names = Vec::new();
         // SAFETY: oo is a set made by the test, and the walk changes nothing.
-        unsafe {
-            let mut o = options_first(oo);
-            while !o.is_null() {
-                names.push(String::from_utf8_lossy(options_name_bytes(o)).into_owned());
-                o = options_next(o);
-            }
-        }
-        names
+        let set = unsafe { &*oo };
+        set.entries()
+            .map(|o| String::from_utf8_lossy(o.name()).into_owned())
+            .collect()
     }
 
     #[test]
@@ -3371,14 +3322,6 @@ mod tests {
             assert_eq!(set.string(b"@x\x80y"), b"a");
             assert_eq!(set.string(b"@x\xe9y"), b"e");
             assert!(set.find("@x\u{fffd}y").is_none());
-            // The walk with the pointers goes in the same order.
-            let mut o = options_first(oo);
-            let mut walk = Vec::new();
-            while !o.is_null() {
-                walk.push((*o).name());
-                o = options_next(o);
-            }
-            assert_eq!(walk, names);
             // The name that is found has its bytes.
             assert_eq!(
                 options_match_name(b"@x\x80y[3]"),
