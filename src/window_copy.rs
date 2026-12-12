@@ -1519,7 +1519,7 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
             // On the second or later line, do a CRLF before writing
             // (so it's on a new line).
             backing_ctx.carriagereturn();
-            screen_write_linefeed(&raw mut backing_ctx, false, 8);
+            backing_ctx.linefeed(false, 8);
         } else {
             (*data).backing_written = 1;
         }

@@ -806,8 +806,8 @@ impl DrawCtx {
 
     /// Clear the screen with the background colour `bg` (`screen_write_clearscreen`).
     pub fn clearscreen(&mut self, bg: u32) {
-        // SAFETY: the context is started (see `new`).
-        unsafe { screen_write_clearscreen(self.ctx.as_ptr(), bg) };
+        // SAFETY: the context is started (see `new`), and nothing else uses it during the call.
+        unsafe { self.ctx.as_mut() }.clearscreen(bg);
     }
 
     /// Draw a box of `nx` by `ny` cells at the cursor, with `gc` for its cells (`None` for the

@@ -1703,7 +1703,7 @@ unsafe fn input_c0_dispatch(ictx: &mut input_ctx) -> i32 {
             }
 
             LF | VT | FF => {
-                screen_write_linefeed(sctx, false, ictx.cell.cell.bg as u32);
+                (*sctx).linefeed(false, ictx.cell.cell.bg as u32);
                 if (*s).mode.intersects(mode_flag::MODE_CRLF) {
                     (*sctx).carriagereturn();
                 }
@@ -1749,14 +1749,14 @@ unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
                 colour_palette_clear(NonNull::new(ictx.palette).map(|e| &mut *e.as_ptr()));
                 input_reset_cell(ictx);
                 (*sctx).reset();
-                screen_write_fullredraw(sctx);
+                (*sctx).fullredraw();
             }
             Ok(input_esc_type::INPUT_ESC_IND) => {
-                screen_write_linefeed(sctx, false, ictx.cell.cell.bg as u32);
+                (*sctx).linefeed(false, ictx.cell.cell.bg as u32);
             }
             Ok(input_esc_type::INPUT_ESC_NEL) => {
                 (*sctx).carriagereturn();
-                screen_write_linefeed(sctx, false, ictx.cell.cell.bg as u32);
+                (*sctx).linefeed(false, ictx.cell.cell.bg as u32);
             }
             Ok(input_esc_type::INPUT_ESC_HTS) => {
                 if (*s).cx < screen_size_x(s) {
@@ -1764,7 +1764,7 @@ unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
                 }
             }
             Ok(input_esc_type::INPUT_ESC_RI) => {
-                screen_write_reverseindex(sctx, ictx.cell.cell.bg as u32);
+                (*sctx).reverseindex(ictx.cell.cell.bg as u32);
             }
             Ok(input_esc_type::INPUT_ESC_DECKPAM) => {
                 (*sctx).mode_set(mode_flag::MODE_KKEYPAD);
@@ -1774,7 +1774,7 @@ unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
             }
             Ok(input_esc_type::INPUT_ESC_DECSC) => input_save_state(ictx),
             Ok(input_esc_type::INPUT_ESC_DECRC) => input_restore_state(ictx),
-            Ok(input_esc_type::INPUT_ESC_DECALN) => screen_write_alignmenttest(sctx),
+            Ok(input_esc_type::INPUT_ESC_DECALN) => (*sctx).alignmenttest(),
             Ok(input_esc_type::INPUT_ESC_SCSG0_ON) => ictx.cell.g0set = 1,
             Ok(input_esc_type::INPUT_ESC_SCSG0_OFF) => ictx.cell.g0set = 0,
             Ok(input_esc_type::INPUT_ESC_SCSG1_ON) => ictx.cell.g1set = 1,
@@ -2047,14 +2047,14 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_ED) => {
                 match input_get(ictx, 0, 0, 0) {
                     -1 => (),
-                    0 => screen_write_clearendofscreen(sctx, bg),
-                    1 => screen_write_clearstartofscreen(sctx, bg),
-                    2 => screen_write_clearscreen(sctx, bg),
+                    0 => (*sctx).clearendofscreen(bg),
+                    1 => (*sctx).clearstartofscreen(bg),
+                    2 => (*sctx).clearscreen(bg),
                     3 => {
                         if input_get(ictx, 1, 0, 0) == 0 {
                             // Linux console extension to clear history
                             // (for example before locking the screen).
-                            screen_write_clearhistory(sctx);
+                            (*sctx).clearhistory();
                         }
                     }
                     _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch as u8 as char),
@@ -2122,13 +2122,13 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_csi_type::INPUT_CSI_SU) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_scrollup(sctx, n as u32, bg);
+                    (*sctx).scrollup(n as u32, bg);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_SD) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
-                    screen_write_scrolldown(sctx, n as u32, bg);
+                    (*sctx).scrolldown(n as u32, bg);
                 }
             }
             Ok(input_csi_type::INPUT_CSI_TBC) => match input_get(ictx, 0, 0, 0) {
@@ -2206,7 +2206,7 @@ unsafe fn input_csi_dispatch_rm_private(ictx: &mut input_ctx) {
                 3 => {
                     // DECCOLM
                     (*sctx).cursormove(0, 0, 1);
-                    screen_write_clearscreen(sctx, (*gc).bg as u32);
+                    (*sctx).clearscreen((*gc).bg as u32);
                 }
                 6 => {
                     // DECOM
@@ -2279,7 +2279,7 @@ unsafe fn input_csi_dispatch_sm_private(ictx: &mut input_ctx) {
                 3 => {
                     // DECCOLM
                     (*sctx).cursormove(0, 0, 1);
-                    screen_write_clearscreen(sctx, ictx.cell.cell.bg as u32);
+                    (*sctx).clearscreen(ictx.cell.cell.bg as u32);
                 }
                 6 => {
                     // DECOM
@@ -3201,7 +3201,7 @@ unsafe fn input_osc_4(ictx: &mut input_ctx, p: &[u8]) {
             log_debug!("bad OSC 4: {}", _b(p));
         }
         if redraw {
-            screen_write_fullredraw(ictx.sctx());
+            (*ictx.sctx()).fullredraw();
         }
     }
 }
@@ -3377,7 +3377,7 @@ unsafe fn input_osc_10(ictx: &mut input_ctx, p: &[u8]) {
             if !wp.is_null() {
                 (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
             }
-            screen_write_fullredraw(ictx.sctx());
+            (*ictx.sctx()).fullredraw();
         }
     }
 }
@@ -3397,7 +3397,7 @@ unsafe fn input_osc_110(ictx: &mut input_ctx, p: &[u8]) {
             if !wp.is_null() {
                 (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
             }
-            screen_write_fullredraw(ictx.sctx());
+            (*ictx.sctx()).fullredraw();
         }
     }
 }
@@ -3427,7 +3427,7 @@ unsafe fn input_osc_11(ictx: &mut input_ctx, p: &[u8]) {
                 (*wp).flags |=
                     window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
             }
-            screen_write_fullredraw(ictx.sctx());
+            (*ictx.sctx()).fullredraw();
         }
     }
 }
@@ -3447,7 +3447,7 @@ unsafe fn input_osc_111(ictx: &mut input_ctx, p: &[u8]) {
                 (*wp).flags |=
                     window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
             }
-            screen_write_fullredraw(ictx.sctx());
+            (*ictx.sctx()).fullredraw();
         }
     }
 }
@@ -3763,7 +3763,7 @@ unsafe fn input_osc_104(ictx: &mut input_ctx, p: &[u8]) {
 
         if p.is_empty() {
             colour_palette_clear(NonNull::new(ictx.palette).map(|e| &mut *e.as_ptr()));
-            screen_write_fullredraw(ictx.sctx());
+            (*ictx.sctx()).fullredraw();
             return;
         }
 
@@ -3790,7 +3790,7 @@ unsafe fn input_osc_104(ictx: &mut input_ctx, p: &[u8]) {
             log_debug!("bad OSC 104: {}", _b(p));
         }
         if redraw {
-            screen_write_fullredraw(ictx.sctx());
+            (*ictx.sctx()).fullredraw();
         }
     }
 }

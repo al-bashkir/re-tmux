@@ -894,8 +894,7 @@ impl screen_write_ctx<'_> {
             s.mode = (s.mode & !EXTENDED_KEY_MODES) | mode_flag::MODE_KEYS_EXTENDED;
         }
 
-        // SAFETY: `self` is a context that a start function made.
-        unsafe { screen_write_clearscreen(self, 8) };
+        self.clearscreen(8);
         self.set_cursor(0, 0);
     }
 
@@ -1064,6 +1063,32 @@ impl screen_write_ctx<'_> {
     fn collect_clear(&mut self, y: u32, n: u32) {
         // SAFETY: `self` is a context that a start function made.
         unsafe { screen_write_collect_clear(self, y, n) };
+    }
+
+    /// Scroll the collected lines of the region up.
+    fn collect_scroll(&mut self, bg: u32) {
+        // SAFETY: `self` is a context that a start function made.
+        unsafe { screen_write_collect_scroll(self, bg) };
+    }
+
+    /// Clear the visible cells of `nx` cells of line `y` from column `cx`.
+    fn clear_visible(&mut self, cx: u32, y: u32, nx: u32, bg: u32) {
+        // SAFETY: `self` is a context that a start function made.
+        unsafe { screen_write_clear_visible(self, cx, y, nx, bg) };
+    }
+
+    /// Does the option `scroll-on-clear` of the pane say that a clear goes to the history? False
+    /// if the context has no pane.
+    fn scroll_on_clear(&self) -> bool {
+        // SAFETY: `wp` is null or a valid pane (the start functions say so).
+        !self.wp.is_null()
+            && unsafe { options_get_number_((*self.wp).options_ptr(), "scroll-on-clear") } != 0
+    }
+
+    /// Redraw the terminals that the write context `ttyctx` is for, in full.
+    fn tty_redraw(&self, ttyctx: &tty_ctx) {
+        // SAFETY: `ttyctx` was set up for this context, so its target is valid.
+        unsafe { ttyctx.target.redraw() };
     }
 
     /// Put an item in the collected line of the cursor.
@@ -1513,6 +1538,335 @@ impl screen_write_ctx<'_> {
     }
 }
 
+/// Scrolling and the clears of the screen.
+impl screen_write_ctx<'_> {
+    /// VT100 alignment test.
+    pub fn alignmenttest(&mut self) {
+        let mut ttyctx = screen_write_new_ttyctx();
+        let mut gc = GRID_DEFAULT_CELL;
+        utf8_set(&mut gc.data, b'E');
+
+        #[cfg(feature = "sixel")]
+        if crate::image_::image_free_all(&mut self.screen_mut().images) {
+            self.pane_redraw();
+        }
+
+        let (sx, sy) = self.size();
+        let gd = self.screen_mut().grid_mut();
+        for yy in 0..sy {
+            for xx in 0..sx {
+                grid_view_set_cell(gd, xx, yy, &gc);
+            }
+        }
+
+        self.set_cursor(0, 0);
+
+        let s = self.screen_mut();
+        s.rupper = 0;
+        s.rlower = sy - 1;
+
+        self.collect_clear(0, sy - 1);
+
+        self.initctx(&mut ttyctx, 1, 1);
+
+        self.write_lines(tty_cmd_alignmenttest, &mut ttyctx, 0, sy);
+    }
+
+    /// Reverse index (up with scroll).
+    pub fn reverseindex(&mut self, bg: u32) {
+        let mut ttyctx = screen_write_new_ttyctx();
+        let s = self.screen();
+        let (cy, rupper, rlower) = (s.cy, s.rupper, s.rlower);
+
+        if cy == rupper {
+            #[cfg(feature = "sixel")]
+            if crate::image_::image_free_all(&mut self.screen_mut().images) {
+                self.pane_redraw();
+            }
+
+            grid_view_scroll_region_down(self.screen_mut().grid_mut(), rupper, rlower, bg);
+            self.collect_flush(0, "screen_write_reverseindex");
+
+            self.initctx(&mut ttyctx, 1, 1);
+            ttyctx.bg = bg;
+
+            self.write_lines(
+                tty_cmd_reverseindex,
+                &mut ttyctx,
+                rupper,
+                rlower + 1 - rupper,
+            );
+        } else if cy > 0 {
+            self.set_cursor(-1, cy as i32 - 1);
+        }
+    }
+
+    /// Line feed.
+    pub fn linefeed(&mut self, wrapped: bool, bg: u32) {
+        let s = self.screen_mut();
+        let (cx, cy, rupper, rlower) = (s.cx, s.cy, s.rupper, s.rlower);
+
+        let gd = s.grid_mut();
+        let y = gd.hsize + cy;
+        let gl = grid_get_line(gd, y);
+        if wrapped {
+            gl.flags |= grid_line_flag::WRAPPED;
+        }
+
+        log_debug!(
+            "screen_write_linefeed: at {},{} (region {}-{})",
+            cx,
+            cy,
+            rupper,
+            rlower
+        );
+
+        if bg != self.bg {
+            self.collect_flush(1, "screen_write_linefeed");
+            self.bg = bg;
+        }
+
+        let (_, sy) = self.size();
+        if cy == rlower {
+            #[cfg(feature = "sixel")]
+            {
+                let images = &mut self.screen_mut().images;
+                let redraw = if rlower == sy - 1 {
+                    crate::image_::image_scroll_up(images, 1)
+                } else {
+                    crate::image_::image_check_line(images, rupper, rlower - rupper)
+                };
+                if redraw {
+                    self.pane_redraw();
+                }
+            }
+            grid_view_scroll_region_up(self.screen_mut().grid_mut(), rupper, rlower, bg);
+            self.collect_scroll(bg);
+            self.scrolled += 1;
+        } else if cy < sy - 1 {
+            self.set_cursor(-1, cy as i32 + 1);
+        }
+    }
+
+    /// Scroll up.
+    pub fn scrollup(&mut self, mut lines: u32, bg: u32) {
+        let s = self.screen();
+        let (rupper, rlower) = (s.rupper, s.rlower);
+
+        if lines == 0 {
+            lines = 1;
+        } else if lines > rlower - rupper + 1 {
+            lines = rlower - rupper + 1;
+        }
+
+        if bg != self.bg {
+            self.collect_flush(1, "screen_write_scrollup");
+            self.bg = bg;
+        }
+
+        #[cfg(feature = "sixel")]
+        if crate::image_::image_scroll_up(&mut self.screen_mut().images, lines) {
+            self.pane_redraw();
+        }
+
+        for _ in 0..lines {
+            grid_view_scroll_region_up(self.screen_mut().grid_mut(), rupper, rlower, bg);
+            self.collect_scroll(bg);
+        }
+        self.scrolled += lines;
+    }
+
+    /// Scroll down.
+    pub fn scrolldown(&mut self, mut lines: u32, bg: u32) {
+        let mut ttyctx = screen_write_new_ttyctx();
+
+        self.initctx(&mut ttyctx, 1, 1);
+        ttyctx.bg = bg;
+
+        let s = self.screen();
+        let (rupper, rlower) = (s.rupper, s.rlower);
+        if lines == 0 {
+            lines = 1;
+        } else if lines > rlower - rupper + 1 {
+            lines = rlower - rupper + 1;
+        }
+
+        #[cfg(feature = "sixel")]
+        if crate::image_::image_free_all(&mut self.screen_mut().images) {
+            self.pane_redraw();
+        }
+
+        for _ in 0..lines {
+            grid_view_scroll_region_down(self.screen_mut().grid_mut(), rupper, rlower, bg);
+        }
+
+        self.collect_flush(0, "screen_write_scrolldown");
+        ttyctx.data = tty_ctx_data::N(lines);
+
+        self.write_lines(tty_cmd_scrolldown, &mut ttyctx, rupper, rlower + 1 - rupper);
+    }
+
+    /// Clear to end of screen from cursor.
+    pub fn clearendofscreen(&mut self, bg: u32) {
+        let mut ttyctx = screen_write_new_ttyctx();
+        let (sx, sy) = self.size();
+        let (cx, cy) = self.cursor();
+
+        #[cfg(feature = "sixel")]
+        if crate::image_::image_check_line(&mut self.screen_mut().images, cy, sy - cy) {
+            self.pane_redraw();
+        }
+
+        self.initctx(&mut ttyctx, 1, 1);
+        ttyctx.bg = bg;
+
+        // Scroll into history if it is enabled and clearing entire screen.
+        if cx == 0
+            && cy == 0
+            && (self.screen().grid().flags & GRID_HISTORY != 0)
+            && self.scroll_on_clear()
+        {
+            grid_view_clear_history(self.screen_mut().grid_mut(), bg);
+        } else {
+            let gd = self.screen_mut().grid_mut();
+            if cx < sx {
+                grid_view_clear(gd, cx, cy, sx - cx, 1, bg);
+            }
+            grid_view_clear(gd, 0, cy + 1, sx, sy - (cy + 1), bg);
+        }
+
+        self.collect_clear(cy + 1, sy - (cy + 1));
+        self.collect_flush(0, "screen_write_clearendofscreen");
+
+        if !self.should_draw_lines(cy, sy - cy) {
+            return;
+        }
+        if !ttyctx
+            .flags
+            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
+        {
+            self.tty_send(tty_cmd_clearendofscreen, &mut ttyctx);
+            return;
+        }
+
+        // Can't just clear screen, must avoid floating windows. First the line with the cursor,
+        // then below it to the bottom.
+        if cx < sx {
+            self.clear_visible(cx, cy, sx - cx, bg);
+        }
+        for y in (cy + 1)..sy {
+            self.clear_visible(0, y, sx, bg);
+        }
+        self.set_cursor(cx as i32, cy as i32);
+    }
+
+    /// Clear to start of screen.
+    pub fn clearstartofscreen(&mut self, bg: u32) {
+        let mut ttyctx = screen_write_new_ttyctx();
+        let (sx, _) = self.size();
+        let (cx, cy) = self.cursor();
+
+        #[cfg(feature = "sixel")]
+        if crate::image_::image_check_line(&mut self.screen_mut().images, 0, cy + 1) {
+            self.pane_redraw();
+        }
+
+        self.initctx(&mut ttyctx, 1, 1);
+        ttyctx.bg = bg;
+
+        let gd = self.screen_mut().grid_mut();
+        if cy > 0 {
+            grid_view_clear(gd, 0, 0, sx, cy, bg);
+        }
+        if cx > sx - 1 {
+            grid_view_clear(gd, 0, cy, sx, 1, bg);
+        } else {
+            grid_view_clear(gd, 0, cy, cx + 1, 1, bg);
+        }
+
+        self.collect_clear(0, cy);
+        self.collect_flush(0, "screen_write_clearstartofscreen");
+
+        if !self.should_draw_lines(0, cy + 1) {
+            return;
+        }
+        if !ttyctx
+            .flags
+            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
+        {
+            self.tty_send(tty_cmd_clearstartofscreen, &mut ttyctx);
+            return;
+        }
+
+        // Can't just clear screen, must avoid floating windows. First the top to above the
+        // cursor, then the line with the cursor. C loops on the cursor line, which the loop
+        // moves, and takes the width of the last line from the moved cursor.
+        for y in 0..cy {
+            self.clear_visible(0, y, sx, bg);
+        }
+        self.clear_visible(0, cy, (cx + 1).min(sx), bg);
+        self.set_cursor(cx as i32, cy as i32);
+    }
+
+    /// Clear entire screen.
+    pub fn clearscreen(&mut self, bg: u32) {
+        let mut ttyctx = screen_write_new_ttyctx();
+        let (sx, sy) = self.size();
+
+        #[cfg(feature = "sixel")]
+        if crate::image_::image_free_all(&mut self.screen_mut().images) {
+            self.pane_redraw();
+        }
+
+        self.initctx(&mut ttyctx, 1, 1);
+        ttyctx.bg = bg;
+
+        // Scroll into history if it is enabled.
+        if (self.screen().grid().flags & GRID_HISTORY != 0) && self.scroll_on_clear() {
+            grid_view_clear_history(self.screen_mut().grid_mut(), bg);
+        } else {
+            grid_view_clear(self.screen_mut().grid_mut(), 0, 0, sx, sy, bg);
+        }
+
+        self.collect_clear(0, sy);
+
+        // The whole screen is cleared (C c5a7309966, taken early: 565db46a19 had the lines from
+        // the cursor only).
+        if !self.should_draw_lines(0, sy) {
+            return;
+        }
+        if !ttyctx
+            .flags
+            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
+        {
+            self.tty_send(tty_cmd_clearscreen, &mut ttyctx);
+            return;
+        }
+
+        // Can't just clear screen, must avoid floating windows. Clear every line.
+        let (cx, cy) = self.cursor();
+        for y in 0..sy {
+            self.clear_visible(0, y, sx, bg);
+        }
+        self.set_cursor(cx as i32, cy as i32);
+    }
+
+    /// Clear entire history.
+    pub fn clearhistory(&mut self) {
+        grid_clear_history(self.screen_mut().grid_mut());
+    }
+
+    /// Force a full redraw.
+    pub fn fullredraw(&mut self) {
+        let mut ttyctx = screen_write_new_ttyctx();
+
+        self.collect_flush(0, "screen_write_fullredraw");
+
+        self.initctx(&mut ttyctx, 1, 0);
+        self.tty_redraw(&ttyctx);
+    }
+}
+
 /// A writer for a screen that is not the screen of a pane: the context has no pane and no
 /// callback, and the writer holds the screen for its whole life (the borrow). The writer stops
 /// the context when it is dropped.
@@ -1572,8 +1926,7 @@ impl<'a> ScreenWriter<'a> {
     /// Clear the whole screen with a background colour.
     #[inline]
     pub fn clearscreen(&mut self, bg: u32) {
-        // SAFETY: as for `cell`.
-        unsafe { screen_write_clearscreen(&raw mut self.ctx, bg) };
+        self.ctx.clearscreen(bg);
     }
 
     /// Move the cursor to a column and a line of the screen.
@@ -1908,7 +2261,7 @@ pub(crate) unsafe fn screen_write_vnputs_(
             if ch == b'\x01' {
                 gc.attr ^= grid_attr::GRID_ATTR_CHARSET;
             } else if ch == b'\n' {
-                screen_write_linefeed(ctx, false, 8);
+                (*ctx).linefeed(false, 8);
                 (*ctx).carriagereturn();
             } else if ch == b'\t' || (ch > 0x1f && ch < 0x7f) {
                 size += 1;
@@ -2370,52 +2723,6 @@ fn screen_write_cursorleft_to(cx: u32, nx: u32) -> Option<u32> {
     if nx == 0 { None } else { Some(cx - nx) }
 }
 
-/// VT100 alignment test.
-pub unsafe fn screen_write_alignmenttest(ctx: *mut screen_write_ctx) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let mut ttyctx = screen_write_new_ttyctx();
-        let mut gc = GRID_DEFAULT_CELL;
-        utf8_set(&mut gc.data, b'E');
-
-        #[cfg(feature = "sixel")]
-        {
-            if crate::image_::image_free_all(&mut (*s).images) && !(*ctx).wp.is_null() {
-                (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
-            }
-        }
-
-        for yy in 0..screen_size_y(s) {
-            for xx in 0..screen_size_x(s) {
-                grid_view_set_cell(&mut *screen_grid(s), xx, yy, &gc);
-            }
-        }
-
-        (*ctx).set_cursor(0, 0);
-
-        (*s).rupper = 0;
-        (*s).rlower = screen_size_y(s) - 1;
-
-        screen_write_collect_clear(ctx, 0, screen_size_y(s) - 1);
-
-        screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
-
-        if !screen_write_should_draw_lines(ctx, 0, screen_size_y(s)) {
-            return;
-        }
-        if !ttyctx
-            .flags
-            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
-        {
-            tty_write(tty_cmd_alignmenttest, &raw mut ttyctx);
-            return;
-        }
-
-        screen_write_redraw_pane(ctx, &raw mut ttyctx);
-    }
-}
-
 /// The column and row (-1 for no change) for a cursor move to `px`, `py` in a screen of `sx` by
 /// `sy`. With `origin` (origin mode on) the row is in the scroll region (`rupper` to `rlower`).
 /// Both are cut to the screen.
@@ -2443,45 +2750,6 @@ fn screen_write_cursormove_to(
     (px, py)
 }
 
-/// Reverse index (up with scroll).
-pub unsafe fn screen_write_reverseindex(ctx: *mut screen_write_ctx, bg: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let mut ttyctx = screen_write_new_ttyctx();
-
-        if (*s).cy == (*s).rupper {
-            #[cfg(feature = "sixel")]
-            {
-                if crate::image_::image_free_all(&mut (*s).images) && !(*ctx).wp.is_null() {
-                    (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
-                }
-            }
-
-            grid_view_scroll_region_down(&mut *screen_grid(s), (*s).rupper, (*s).rlower, bg);
-            screen_write_collect_flush(ctx, 0, "screen_write_reverseindex");
-
-            screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
-            ttyctx.bg = bg;
-
-            if !screen_write_should_draw_lines(ctx, (*s).rupper, (*s).rlower + 1 - (*s).rupper) {
-                return;
-            }
-            if !ttyctx
-                .flags
-                .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
-            {
-                tty_write(tty_cmd_reverseindex, &raw mut ttyctx);
-                return;
-            }
-
-            screen_write_redraw_pane(ctx, &raw mut ttyctx);
-        } else if (*s).cy > 0 {
-            (*ctx).set_cursor(-1, (*s).cy as i32 - 1);
-        }
-    }
-}
-
 /// The scroll region (first and last row) for the rows `rupper` and `rlower` in a screen of `sy`
 /// rows: both are cut to the screen. None: the region would be one line (or less).
 fn screen_write_scrollregion_to(rupper: u32, rlower: u32, sy: u32) -> Option<(u32, u32)> {
@@ -2491,328 +2759,6 @@ fn screen_write_scrollregion_to(rupper: u32, rlower: u32, sy: u32) -> Option<(u3
         return None;
     }
     Some((rupper, rlower))
-}
-
-/// Line feed.
-pub unsafe fn screen_write_linefeed(ctx: *mut screen_write_ctx, wrapped: bool, bg: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let gd = screen_grid(s);
-
-        let rupper = (*s).rupper;
-        let rlower = (*s).rlower;
-
-        let y = (*gd).hsize + (*s).cy;
-        let gl = grid_get_line(&mut *gd, y);
-        if wrapped {
-            gl.flags |= grid_line_flag::WRAPPED;
-        }
-
-        log_debug!(
-            "screen_write_linefeed: at {},{} (region {}-{})",
-            (*s).cx,
-            (*s).cy,
-            rupper,
-            rlower
-        );
-
-        if bg != (*ctx).bg {
-            screen_write_collect_flush(ctx, 1, "screen_write_linefeed");
-            (*ctx).bg = bg;
-        }
-
-        if (*s).cy == (*s).rlower {
-            #[cfg(feature = "sixel")]
-            {
-                let redraw = if rlower == screen_size_y(s) - 1 {
-                    crate::image_::image_scroll_up(&mut (*s).images, 1)
-                } else {
-                    crate::image_::image_check_line(&mut (*s).images, rupper, rlower - rupper)
-                };
-                if redraw && !(*ctx).wp.is_null() {
-                    (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
-                }
-            }
-            grid_view_scroll_region_up(&mut *gd, (*s).rupper, (*s).rlower, bg);
-            screen_write_collect_scroll(ctx, bg);
-            (*ctx).scrolled += 1;
-        } else if (*s).cy < screen_size_y(s) - 1 {
-            (*ctx).set_cursor(-1, (*s).cy as i32 + 1);
-        }
-    }
-}
-
-/// Scroll up.
-pub unsafe fn screen_write_scrollup(ctx: *mut screen_write_ctx, mut lines: u32, bg: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let gd = screen_grid(s);
-
-        if lines == 0 {
-            lines = 1;
-        } else if lines > (*s).rlower - (*s).rupper + 1 {
-            lines = (*s).rlower - (*s).rupper + 1;
-        }
-
-        if bg != (*ctx).bg {
-            screen_write_collect_flush(ctx, 1, "screen_write_scrollup");
-            (*ctx).bg = bg;
-        }
-
-        #[cfg(feature = "sixel")]
-        {
-            if crate::image_::image_scroll_up(&mut (*s).images, lines) && !(*ctx).wp.is_null() {
-                (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
-            }
-        }
-
-        for _ in 0..lines {
-            grid_view_scroll_region_up(&mut *gd, (*s).rupper, (*s).rlower, bg);
-            screen_write_collect_scroll(ctx, bg);
-        }
-        (*ctx).scrolled += lines;
-    }
-}
-
-/// Scroll down.
-pub unsafe fn screen_write_scrolldown(ctx: *mut screen_write_ctx, mut lines: u32, bg: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let gd = screen_grid(s);
-        let mut ttyctx = screen_write_new_ttyctx();
-
-        screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
-        ttyctx.bg = bg;
-
-        if lines == 0 {
-            lines = 1;
-        } else if lines > (*s).rlower - (*s).rupper + 1 {
-            lines = (*s).rlower - (*s).rupper + 1;
-        }
-
-        #[cfg(feature = "sixel")]
-        {
-            if crate::image_::image_free_all(&mut (*s).images) && !(*ctx).wp.is_null() {
-                (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
-            }
-        }
-
-        for _ in 0..lines {
-            grid_view_scroll_region_down(&mut *gd, (*s).rupper, (*s).rlower, bg);
-        }
-
-        screen_write_collect_flush(ctx, 0, "screen_write_scrolldown");
-        ttyctx.data = tty_ctx_data::N(lines);
-
-        if !screen_write_should_draw_lines(ctx, (*s).rupper, (*s).rlower + 1 - (*s).rupper) {
-            return;
-        }
-        if !ttyctx
-            .flags
-            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
-        {
-            tty_write(tty_cmd_scrolldown, &raw mut ttyctx);
-            return;
-        }
-
-        screen_write_redraw_pane(ctx, &raw mut ttyctx);
-    }
-}
-
-/// Clear to end of screen from cursor.
-pub unsafe fn screen_write_clearendofscreen(ctx: *mut screen_write_ctx, bg: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let gd = screen_grid(s);
-        let mut ttyctx = screen_write_new_ttyctx();
-        let sx = screen_size_x(s);
-        let sy = screen_size_y(s);
-
-        #[cfg(feature = "sixel")]
-        {
-            if crate::image_::image_check_line(&mut (*s).images, (*s).cy, sy - (*s).cy)
-                && !(*ctx).wp.is_null()
-            {
-                (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
-            }
-        }
-
-        screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
-        ttyctx.bg = bg;
-
-        // Scroll into history if it is enabled and clearing entire screen.
-        if (*s).cx == 0
-            && (*s).cy == 0
-            && ((*gd).flags & GRID_HISTORY != 0)
-            && !(*ctx).wp.is_null()
-            && options_get_number_((*(*ctx).wp).options_ptr(), "scroll-on-clear") != 0
-        {
-            grid_view_clear_history(&mut *gd, bg);
-        } else {
-            if (*s).cx < sx {
-                grid_view_clear(&mut *gd, (*s).cx, (*s).cy, sx - (*s).cx, 1, bg);
-            }
-            grid_view_clear(&mut *gd, 0, (*s).cy + 1, sx, sy - ((*s).cy + 1), bg);
-        }
-
-        screen_write_collect_clear(ctx, (*s).cy + 1, sy - ((*s).cy + 1));
-        screen_write_collect_flush(ctx, 0, "screen_write_clearendofscreen");
-
-        if !screen_write_should_draw_lines(ctx, (*s).cy, sy - (*s).cy) {
-            return;
-        }
-        if !ttyctx
-            .flags
-            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
-        {
-            tty_write(tty_cmd_clearendofscreen, &raw mut ttyctx);
-            return;
-        }
-
-        // Can't just clear screen, must avoid floating windows. First the line with the cursor,
-        // then below it to the bottom.
-        let (ocx, ocy) = ((*s).cx, (*s).cy);
-        if ocx < sx {
-            screen_write_clear_visible(ctx, ocx, ocy, sx - ocx, bg);
-        }
-        for y in (ocy + 1)..sy {
-            screen_write_clear_visible(ctx, 0, y, sx, bg);
-        }
-        (*ctx).set_cursor(ocx as i32, ocy as i32);
-    }
-}
-
-/// Clear to start of screen.
-pub unsafe fn screen_write_clearstartofscreen(ctx: *mut screen_write_ctx, bg: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let mut ttyctx = screen_write_new_ttyctx();
-        let sx = screen_size_x(s);
-
-        #[cfg(feature = "sixel")]
-        {
-            if crate::image_::image_check_line(&mut (*s).images, 0, (*s).cy + 1)
-                && !(*ctx).wp.is_null()
-            {
-                (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
-            }
-        }
-
-        screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
-        ttyctx.bg = bg;
-
-        if (*s).cy > 0 {
-            grid_view_clear(&mut *screen_grid(s), 0, 0, sx, (*s).cy, bg);
-        }
-        if (*s).cx > sx - 1 {
-            grid_view_clear(&mut *screen_grid(s), 0, (*s).cy, sx, 1, bg);
-        } else {
-            grid_view_clear(&mut *screen_grid(s), 0, (*s).cy, (*s).cx + 1, 1, bg);
-        }
-
-        screen_write_collect_clear(ctx, 0, (*s).cy);
-        screen_write_collect_flush(ctx, 0, "screen_write_clearstartofscreen");
-
-        if !screen_write_should_draw_lines(ctx, 0, (*s).cy + 1) {
-            return;
-        }
-        if !ttyctx
-            .flags
-            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
-        {
-            tty_write(tty_cmd_clearstartofscreen, &raw mut ttyctx);
-            return;
-        }
-
-        // Can't just clear screen, must avoid floating windows. First the top to above the
-        // cursor, then the line with the cursor. C loops on the cursor line, which the loop
-        // moves, and takes the width of the last line from the moved cursor.
-        let (ocx, ocy) = ((*s).cx, (*s).cy);
-        for y in 0..ocy {
-            screen_write_clear_visible(ctx, 0, y, sx, bg);
-        }
-        screen_write_clear_visible(ctx, 0, ocy, (ocx + 1).min(sx), bg);
-        (*ctx).set_cursor(ocx as i32, ocy as i32);
-    }
-}
-
-/// Clear entire screen.
-pub unsafe fn screen_write_clearscreen(ctx: *mut screen_write_ctx, bg: u32) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let s = (*ctx).s;
-        let mut ttyctx = screen_write_new_ttyctx();
-        let sx = screen_size_x(s);
-        let sy = screen_size_y(s);
-
-        #[cfg(feature = "sixel")]
-        {
-            if crate::image_::image_free_all(&mut (*s).images) && !(*ctx).wp.is_null() {
-                (*(*ctx).wp).flags |= window_pane_flags::PANE_REDRAW;
-            }
-        }
-
-        screen_write_initctx(ctx, &raw mut ttyctx, 1, 1);
-        ttyctx.bg = bg;
-
-        // Scroll into history if it is enabled.
-        if ((*screen_grid(s)).flags & GRID_HISTORY != 0)
-            && !(*ctx).wp.is_null()
-            && options_get_number_((*(*ctx).wp).options_ptr(), "scroll-on-clear") != 0
-        {
-            grid_view_clear_history(&mut *screen_grid(s), bg);
-        } else {
-            grid_view_clear(&mut *screen_grid(s), 0, 0, sx, sy, bg);
-        }
-
-        screen_write_collect_clear(ctx, 0, sy);
-
-        // The whole screen is cleared (C c5a7309966, taken early: 565db46a19 had the lines from
-        // the cursor only).
-        if !screen_write_should_draw_lines(ctx, 0, sy) {
-            return;
-        }
-        if !ttyctx
-            .flags
-            .intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED)
-        {
-            tty_write(tty_cmd_clearscreen, &raw mut ttyctx);
-            return;
-        }
-
-        // Can't just clear screen, must avoid floating windows. Clear every line.
-        let (ocx, ocy) = ((*s).cx, (*s).cy);
-        for y in 0..sy {
-            screen_write_clear_visible(ctx, 0, y, sx, bg);
-        }
-        (*ctx).set_cursor(ocx as i32, ocy as i32);
-    }
-}
-
-/// Clear entire history.
-pub unsafe fn screen_write_clearhistory(ctx: *mut screen_write_ctx) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        grid_clear_history(&mut *screen_grid((*ctx).s));
-    }
-}
-
-/// Force a full redraw.
-pub unsafe fn screen_write_fullredraw(ctx: *mut screen_write_ctx) {
-    // SAFETY: the contract of the module.
-    unsafe {
-        let mut ttyctx = screen_write_new_ttyctx();
-
-        screen_write_collect_flush(ctx, 0, "screen_write_fullredraw");
-
-        screen_write_initctx(ctx, &raw mut ttyctx, 1, 0);
-        ttyctx.target.redraw();
-    }
 }
 
 /// Clear collected lines.
@@ -3278,7 +3224,7 @@ pub unsafe fn screen_write_collect_add(ctx: *mut screen_write_ctx, gc: *const gr
         if (*s).cx > last {
             // log_debug!("%s: wrapped at %u,%u", __func__, (*s).cx, (*s).cy);
             (*ctx).item.wrapped = true;
-            screen_write_linefeed(ctx, true, 8);
+            (*ctx).linefeed(true, 8);
             (*ctx).set_cursor(0, -1);
         }
 
@@ -3344,7 +3290,7 @@ pub unsafe fn screen_write_cell(ctx: *mut screen_write_ctx, gcp: *const grid_cel
         // Check this will fit on the current line and wrap if not.
         if (*s).mode.intersects(mode_flag::MODE_WRAP) && width <= sx && (*s).cx > sx - width {
             // log_debug("%s: wrapped at %u,%u", __func__, (*s).cx, (*s).cy);
-            screen_write_linefeed(ctx, true, 8);
+            (*ctx).linefeed(true, 8);
             (*ctx).set_cursor(0, -1);
             screen_write_collect_flush(ctx, 0, "screen_write_cell");
         }

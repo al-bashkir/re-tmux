@@ -730,7 +730,7 @@ fn server_draw_exit_format(wp: PaneId, format: &str, sx: u32, sy: u32) {
         let ctx = &raw mut started;
         (*ctx).scrollregion(0, sy - 1);
         (*ctx).cursormove(0, sy as i32 - 1, 0);
-        screen_write_linefeed(ctx, true, 8);
+        (*ctx).linefeed(true, 8);
 
         let expanded = format_single(null_mut(), format, null_mut(), null_mut(), null_mut(), wp);
         format_draw(
