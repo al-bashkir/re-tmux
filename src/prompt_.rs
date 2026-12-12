@@ -215,19 +215,8 @@ pub trait PromptCanvas {
     fn draw_format(&mut self, base: &grid_cell, available: u32, text: &[u8], default_colours: i32);
 }
 
-/// Where and how to draw a prompt (for the adapters of the callers that hold a context pointer).
-pub struct prompt_draw_data {
-    pub ctx: *mut screen_write_ctx,
-    pub cursor_x: *mut u32,
-
-    pub area_x: u32,
-    pub area_width: u32,
-    pub prompt_line: u32,
-}
-
 #[derive(Clone)]
 pub struct prompt {
-    id: PromptId,
     string: CString,
     buffer: Vec<utf8_data>,
     state: cmd_find_state,
@@ -1242,7 +1231,6 @@ pub fn prompt_create(pd: &prompt_create_data) -> PromptId {
         None => state = cmd_find_state::cleared(cmd_find_flags::empty()),
     }
     let mut pr = Box::new(prompt {
-        id,
         string: cstring(&pd.prompt),
         buffer: Vec::new(),
         state,
@@ -1701,13 +1689,6 @@ pub fn prompt_draw_to(
     }
 }
 
-impl prompt {
-    /// The ID of the prompt (adapter for the code that has the pointer of a prompt).
-    pub fn id(&self) -> PromptId {
-        self.id
-    }
-}
-
 /// The width of a string in cells.
 fn text_width(s: &[u8]) -> u32 {
     let items = buffer_from(s);
@@ -1939,7 +1920,6 @@ mod tests {
         let buffer = buffer_from(text.as_bytes());
         let gc = grid_cell::ZERO;
         prompt {
-            id: take_next_prompt_id(),
             string: CString::default(),
             index: buffer.len(),
             buffer,
@@ -1970,9 +1950,14 @@ mod tests {
     }
 
     /// Put a prompt in the table, as `prompt_create` does.
-    fn add(pr: prompt) -> PromptId {
-        let id = pr.id;
+    fn add_as(id: PromptId, pr: prompt) {
         with_state(|st| st.prompts.insert(id, Box::new(pr), 0));
+    }
+
+    /// Put a prompt in the table with a new ID.
+    fn add(pr: prompt) -> PromptId {
+        let id = take_next_prompt_id();
+        add_as(id, pr);
         id
     }
 
@@ -2861,12 +2846,12 @@ mod tests {
         ] {
             // The history is global to the thread: no line is added for an empty text.
             let mut pr = make("", flags, modekey::MODEKEY_EMACS);
-            let id = pr.id;
+            let id = take_next_prompt_id();
             handled(&mut pr, move || {
                 prompt_free(id);
                 prompt_result::PROMPT_CONTINUE
             });
-            add(pr);
+            add_as(id, pr);
             let mut redraw = false;
             prompt_key(id, None, key, &mut redraw);
             assert!(!prompt_is_open(id), "{:x} {key:x}", flags.bits());

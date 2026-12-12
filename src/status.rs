@@ -15,7 +15,6 @@
 
 use std::rc::Rc;
 
-use crate::client_fields;
 use crate::format_ptr::{DrawCtx, ScreenDraw};
 use crate::options_::*;
 use crate::*;
@@ -200,8 +199,10 @@ fn status_prompt_line_at_in(st: &ServerState, c: &client) -> u32 {
 
 /// Get the range at a position of the status lines of a client.
 pub fn status_get_range(c: ClientId, x: u32, y: u32) -> Option<style_range> {
-    client_fields::with_client(c, |c| {
-        style_ranges_get_range(&c.status.entries.get(y as usize)?.ranges, x)
+    with_state(|st| {
+        st.clients.with_any(c, |c| {
+            style_ranges_get_range(&c.status.entries.get(y as usize)?.ranges, x)
+        })
     })
     .flatten()
 }
@@ -704,7 +705,7 @@ fn status_session_options(c: ClientId) -> Option<*mut options> {
 /// and available width within the status line. A client with no session has no style: the area is
 /// the whole line.
 fn status_message_area(c: ClientId) -> (u32, u32) {
-    let sx = client_fields::with_client(c, |cl| cl.tty.sx).unwrap_or(0);
+    let sx = with_state(|st| st.clients.with_any(c, |cl| cl.tty.sx)).unwrap_or(0);
 
     // Get the width and the align of message-style.
     let style = status_session_options(c).and_then(|oo| {
@@ -1093,7 +1094,7 @@ pub unsafe fn prompt_client(c: *mut client) -> Option<ClientId> {
 
 /// Work out the tty cursor position for the prompt: the column and the line.
 pub fn status_prompt_cursor(c: ClientId) -> (u32, u32) {
-    let cx = client_fields::with_client(c, |cl| cl.status.prompt_cx).unwrap_or(0);
+    let cx = with_state(|st| st.clients.with_any(c, |cl| cl.status.prompt_cx)).unwrap_or(0);
     (cx, status_prompt_screen_line(c))
 }
 

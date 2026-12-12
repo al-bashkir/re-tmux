@@ -1825,22 +1825,18 @@ unsafe fn redraw_draw(c: *mut client, wp: Option<PaneId>, mut flags: i32) {
 /// part of the window that the client shows.
 fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
     let scene = dctx.scene;
-    let wp = pane_ptr_any(id);
-    if wp.is_null() {
+    let Some((prompt, psx, psy, pxoff, pyoff, mut cursor)) = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            (p.prompt_id, p.sx, p.sy, p.xoff, p.yoff, p.prompt_cx)
+        })
+    }) else {
         return;
-    }
-    // SAFETY: the pointer is of a pane that is in the table.
-    let (has_prompt, psx, psy, pxoff, pyoff) = unsafe {
-        (
-            !(*wp).prompt.is_null(),
-            (*wp).sx,
-            (*wp).sy,
-            (*wp).xoff,
-            (*wp).yoff,
-        )
     };
 
-    if !has_prompt || psx == 0 || psy == 0 {
+    let Some(prompt) = prompt else {
+        return;
+    };
+    if psx == 0 || psy == 0 {
         return;
     }
     let (ox, oy) = (scene.ox as i64, scene.oy as i64);
@@ -1876,21 +1872,10 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
     }
 
     let mut screen = screen_new(psx, 1, 0);
-    // SAFETY: `wp` is valid (see above). The context and the data of the prompt point to live
-    // variables, and the screen is stopped before it is used.
-    unsafe {
-        let mut ctx: screen_write_ctx = zeroed();
-        screen_write_start(&raw mut ctx, &raw mut screen);
-        let mut pdd = prompt_draw_data {
-            ctx: &raw mut ctx,
-            cursor_x: &raw mut (*wp).prompt_cx,
-            area_x: 0,
-            area_width: psx,
-            prompt_line: 0,
-        };
-        prompt_draw((*wp).prompt, &mut pdd);
-        screen_write_stop(&raw mut ctx);
-    }
+    // The writer is stopped before the screen is drawn. The prompt code expands formats, so the
+    // pane is not held while it draws; the column of the cursor is stored after.
+    ScreenWriter::start(&mut screen).prompt(prompt, &mut cursor, 0, psx, 0);
+    with_state(|st| st.panes.with_mut_any(id, |p| p.prompt_cx = cursor));
 
     // The first cell of the screen to draw, the line, the width, then where on the tty.
     dctx.draw_line(
