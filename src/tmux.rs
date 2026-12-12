@@ -33,16 +33,10 @@ use crate::libc::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, LC_CTYPE, LC_TIME, X_OK, access,
     clock_gettime, getpwuid, getuid, nl_langinfo, setlocale, strerror_text, timespec,
 };
-use crate::options_::{options, options_create, options_default, options_set_number};
+use crate::options_::{options, options_default, options_set_number};
 use crate::*;
 
 thread_local! {
-    /// The global server options (null before `tmux_main` makes them).
-    static GLOBAL_OPTIONS: Cell<*mut options> = const { Cell::new(null_mut()) };
-    /// The global session options (null before `tmux_main` makes them).
-    static GLOBAL_S_OPTIONS: Cell<*mut options> = const { Cell::new(null_mut()) };
-    /// The global window options (null before `tmux_main` makes them).
-    static GLOBAL_W_OPTIONS: Cell<*mut options> = const { Cell::new(null_mut()) };
     /// The global environment (null before `tmux_main` makes it).
     static GLOBAL_ENVIRON: Cell<*mut Environ> = const { Cell::new(null_mut()) };
     /// The path of the socket (null before `tmux_main` sets it): a C string that lives until the
@@ -57,31 +51,49 @@ thread_local! {
     static START_TIME: Cell<timeval> = const { Cell::new(timeval { tv_sec: 0, tv_usec: 0 }) };
 }
 
-/// The global server options (null before `tmux_main` makes them).
-pub fn global_options() -> *mut options {
-    GLOBAL_OPTIONS.get()
+/// The global set of options of a kind (null before `tmux_main` makes it). The server state owns
+/// the set (adapter for the old code that reads options through a raw pointer).
+fn global_set_ptr(kind: GlobalSet) -> *mut options {
+    with_state(|st| st.global_sets.find(kind)).map_or(null_mut(), NonNull::as_ptr)
 }
 
-pub fn set_global_options(oo: *mut options) {
-    GLOBAL_OPTIONS.set(oo);
+/// The global server options (null before `tmux_main` makes them).
+pub fn global_options() -> *mut options {
+    global_set_ptr(GlobalSet::Server)
+}
+
+/// Make the server state own the global server options.
+pub fn set_global_options(oo: Box<options>) {
+    with_state(|st| st.global_sets.insert(GlobalSet::Server, oo, 0));
 }
 
 /// The global session options (null before `tmux_main` makes them).
 pub fn global_s_options() -> *mut options {
-    GLOBAL_S_OPTIONS.get()
+    global_set_ptr(GlobalSet::Session)
 }
 
-pub fn set_global_s_options(oo: *mut options) {
-    GLOBAL_S_OPTIONS.set(oo);
+/// Make the server state own the global session options.
+pub fn set_global_s_options(oo: Box<options>) {
+    with_state(|st| st.global_sets.insert(GlobalSet::Session, oo, 0));
 }
 
 /// The global window options (null before `tmux_main` makes them).
 pub fn global_w_options() -> *mut options {
-    GLOBAL_W_OPTIONS.get()
+    global_set_ptr(GlobalSet::Window)
 }
 
-pub fn set_global_w_options(oo: *mut options) {
-    GLOBAL_W_OPTIONS.set(oo);
+/// Make the server state own the global window options.
+pub fn set_global_w_options(oo: Box<options>) {
+    with_state(|st| st.global_sets.insert(GlobalSet::Window, oo, 0));
+}
+
+/// Free the global sets of options (`client_main` does it after the options are not needed any
+/// more): each set goes where this function drops it, and its entries go in the order of their
+/// names.
+pub fn free_global_options() {
+    for kind in [GlobalSet::Server, GlobalSet::Session, GlobalSet::Window] {
+        drop(with_state(|st| st.global_sets.remove(kind)));
+    }
 }
 
 /// The global environment (null before `tmux_main` makes it).
@@ -668,9 +680,9 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
             }
         }
 
-        set_global_options(options_create(null_mut()));
-        set_global_s_options(options_create(null_mut()));
-        set_global_w_options(options_create(null_mut()));
+        set_global_options(options::new_root());
+        set_global_s_options(options::new_root());
+        set_global_w_options(options::new_root());
 
         for oe in &OPTIONS_TABLE {
             if oe.scope & OPTIONS_TABLE_SERVER != 0 {

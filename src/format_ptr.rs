@@ -1161,7 +1161,7 @@ mod skip_tests {
 #[cfg(test)]
 mod draw_tests {
     use super::*;
-    use crate::options_::{options_create, options_default};
+    use crate::options_::options_default;
 
     /// What `format_draw` draws on a line of `sx` cells: the first byte of each cell.
     fn drawn(text: &[u8], sx: u32, available: u32) -> Vec<u8> {
@@ -1171,7 +1171,7 @@ mod draw_tests {
             // SAFETY: nothing else sets the global options in the tests; `options_default` gets
             // entries of the table, which lives as long as the process.
             unsafe {
-                set_global_options(options_create(null_mut()));
+                set_global_options(options::new_root());
                 for oe in &OPTIONS_TABLE {
                     if oe.scope & OPTIONS_TABLE_SERVER != 0 {
                         options_default(global_options(), oe);

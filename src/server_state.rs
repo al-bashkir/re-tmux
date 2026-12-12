@@ -27,12 +27,23 @@ use crate::paste::PasteStore;
 use crate::server_acl::{server_acl_flags, server_acl_key};
 use crate::{
     client, client_flag, cmd_find_state, cmdq_item, cmdq_list, input_request, key_table, menu_data,
-    mode_tree_data, popup_data, prompt, session, session_group, tmuxpeer, tmuxproc, window,
-    window_mode_entry, window_pane, winlink,
+    mode_tree_data, options, popup_data, prompt, session, session_group, tmuxpeer, tmuxproc,
+    window, window_mode_entry, window_pane, winlink,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u32);
+
+/// The key of a global set of options in `ServerState::global_sets`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GlobalSet {
+    /// The global server options.
+    Server,
+    /// The global session options.
+    Session,
+    /// The global window options (the parent of the options of a window).
+    Window,
+}
 
 /// Internal ID of a client, from a counter: the order of the IDs is the order the clients arrived.
 /// It is 64-bit: it does not wrap in practice, so the order holds for the life of the server.
@@ -799,6 +810,9 @@ pub struct ServerState {
     pub windows: Table<WindowId, window>,
     pub panes: Table<PaneId, window_pane>,
     pub sessions: Table<SessionId, session>,
+    /// The global sets of options: `tmux_main` makes them and `client_main` frees them (the table
+    /// owns them in between; the sets of sessions and windows name them as their parent).
+    pub global_sets: Table<GlobalSet, options>,
     /// Clients in arrival order.
     pub clients: Table<ClientId, client>,
     /// The key tables. The entry holds the references: one for the name index while the table is
@@ -929,6 +943,7 @@ impl ServerState {
             windows: Table::new(),
             panes: Table::new(),
             sessions: Table::new(),
+            global_sets: Table::new(),
             clients: Table::new(),
             key_tables: Table::new(),
             key_table_names: RefCell::new(BTreeMap::new()),

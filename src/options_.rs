@@ -443,21 +443,44 @@ pub unsafe fn options_create(parent: *mut options) -> *mut options {
     }))
 }
 
+impl options {
+    /// A set of options with no parent: a global set.
+    pub fn new_root() -> Box<Self> {
+        Box::new(options {
+            tree: BTreeMap::new(),
+            parent: null_mut(),
+        })
+    }
+}
+
+impl Drop for options {
+    /// The entries go in the order of their names, each with its value and its hook monitor, as C
+    /// frees a set.
+    fn drop(&mut self) {
+        while let Some((_, o)) = self.tree.pop_first() {
+            options_entry_release(o);
+        }
+    }
+}
+
+/// End an entry that left its set: its items or its value go first, then its hook monitor.
+fn options_entry_release(mut o: Box<options_entry>) {
+    if o.is_array() {
+        // The items go in the order of their keys, as one by one.
+        drop(std::mem::take(&mut o.array));
+    } else {
+        // The value goes here, as C frees it here.
+        drop(std::mem::take(&mut o.value));
+    }
+    if let Some(hm) = o.monitor_data {
+        hooks_monitor_free(hm);
+    }
+}
+
 pub unsafe fn options_free(oo: *mut options) {
     // SAFETY: the caller gives a set that `options_create` made and that nothing else uses after
-    // this call. `options_first` and `options_remove` get its own valid entries.
-    unsafe {
-        // The entries go in the order of their names.
-        loop {
-            let o = options_first(oo);
-            if o.is_null() {
-                break;
-            }
-            options_remove(o);
-        }
-        // SAFETY: the set was made by `options_create` with `Box::new`.
-        drop(Box::from_raw(oo));
-    }
+    // this call. The drop of the set frees its entries.
+    unsafe { drop(Box::from_raw(oo)) };
 }
 
 /// The set of options that a session, a window or a pane owns. The drop frees the set with
@@ -807,22 +830,14 @@ unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
 
 unsafe fn options_remove(o: *mut options_entry) {
     // SAFETY: the caller gives a valid entry, and its owner is valid. The entry is not used after
-    // its box is dropped at the end.
+    // it is taken out of the set.
     unsafe {
         let oo = (*o).owner;
-
-        if options_is_array(o) {
-            options_array_clear(o);
-        } else {
-            // The value goes here, as C frees it here.
-            drop(std::mem::take(&mut (*o).value));
-        }
-        if let Some(hm) = (*o).monitor_data {
-            hooks_monitor_free(hm);
-        }
-        // The entry goes with its box, which is its only owner.
         let name = (*o).name.clone();
-        drop((*oo).tree.remove(&*name));
+        // The entry goes with its box, which is its only owner.
+        if let Some(entry) = (*oo).tree.remove(&*name) {
+            options_entry_release(entry);
+        }
     }
 }
 

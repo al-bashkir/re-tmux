@@ -4496,7 +4496,7 @@ mod no_panic_tests {
     use std::process::Command;
 
     use super::*;
-    use crate::options_::{options_create, options_default};
+    use crate::options_::options_default;
 
     /// The variable that makes a run the child. Its value is the number of byte streams.
     const STREAMS: &str = "RETMUX_INPUT_NO_PANIC_STREAMS";
@@ -4652,9 +4652,9 @@ mod no_panic_tests {
         // entries of the options table live as long as the process.
         unsafe {
             event_init();
-            set_global_options(options_create(null_mut()));
-            set_global_s_options(options_create(null_mut()));
-            set_global_w_options(options_create(null_mut()));
+            set_global_options(options::new_root());
+            set_global_s_options(options::new_root());
+            set_global_w_options(options::new_root());
             for oe in &OPTIONS_TABLE {
                 if oe.scope & OPTIONS_TABLE_SERVER != 0 {
                     options_default(global_options(), oe);

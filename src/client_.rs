@@ -36,7 +36,6 @@ use crate::libc::{
     O_CREAT, O_WRONLY, ONLCR, OPOST, SIGCHLD, SIGCONT, SIGHUP, SIGTERM, SIGTSTP, SIGWINCH,
     STDERR_FILENO, STDIN_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG, close, strlen,
 };
-use crate::options_::options_free;
 use crate::server_state::PeerId;
 use crate::sys::{self, Errno, SignalAction, UnixAddr, sigaction};
 use crate::*;
@@ -475,9 +474,7 @@ pub unsafe extern "C-unwind" fn client_main(
         if ptm_fd() != -1 {
             close(ptm_fd());
         }
-        options_free(global_options());
-        options_free(global_s_options());
-        options_free(global_w_options());
+        free_global_options();
         environ_free(global_environ());
 
         if client_flags().intersects(client_flag::CONTROLCONTROL) {
