@@ -1232,8 +1232,23 @@ const SCREEN_WRITE_SYNC: i32 = 0x1;
 const SCREEN_WRITE_OBSCURED: i32 = 0x2;
 const SCREEN_WRITE_CHECKED_IF_OBSCURED: i32 = 0x4;
 
+/// What a screen write context writes to besides its screen: it sets up the `tty_ctx` of each
+/// write. All zero bytes are `None`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WriteTarget {
+    /// No terminal: the context writes to the screen only (the context has no pane).
+    #[default]
+    None = 0,
+    /// The terminals that show the pane of the context.
+    Pane,
+    /// The terminals that show a popup (the screen is the screen of the popup).
+    Popup(PopupId),
+    /// The backing screen of a view mode: the writes do not reach a terminal.
+    Copy,
+}
+
 // Screen write context.
-type screen_write_init_ctx_cb = Option<unsafe fn(*mut screen_write_ctx, *mut tty_ctx)>;
 #[repr(C)]
 struct screen_write_ctx {
     wp: *mut window_pane,
@@ -1241,9 +1256,7 @@ struct screen_write_ctx {
 
     flags: i32,
 
-    init_ctx_cb: screen_write_init_ctx_cb,
-
-    arg: *mut c_void,
+    target: WriteTarget,
 
     /// The item that the cells written next are collected in (all zero when it is empty).
     item: screen_write_citem,

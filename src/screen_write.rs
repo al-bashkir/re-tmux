@@ -602,6 +602,26 @@ unsafe fn screen_write_redraw_pane(ctx: *mut screen_write_ctx, ttyctx: *mut tty_
     }
 }
 
+/// Take the default colours of the palette of the target of the `tty_ctx`, where the defaults are
+/// the terminal default (8). A target with no palette keeps them.
+///
+/// # Safety
+/// `ttyctx` is valid for writes, and its palette is null or valid for reads.
+unsafe fn screen_write_palette_defaults(ttyctx: *mut tty_ctx) {
+    // SAFETY: as the caller says.
+    unsafe {
+        let palette = (*ttyctx).style_ctx.palette;
+        if !palette.is_null() {
+            if (*ttyctx).defaults.fg == 8 {
+                (*ttyctx).defaults.fg = (*palette).fg;
+            }
+            if (*ttyctx).defaults.bg == 8 {
+                (*ttyctx).defaults.bg = (*palette).bg;
+            }
+        }
+    }
+}
+
 /// Set up context for TTY command.
 unsafe fn screen_write_initctx(
     ctx: *mut screen_write_ctx,
@@ -633,26 +653,22 @@ unsafe fn screen_write_initctx(
         (*ttyctx).style_ctx.defaults = &raw const (*ttyctx).defaults;
         (*ttyctx).style_ctx.hyperlinks = (*(*ctx).s).hyperlinks;
 
-        if let Some(init_ctx_cb) = (*ctx).init_ctx_cb {
-            init_ctx_cb(ctx, ttyctx);
-            let palette = (*ttyctx).style_ctx.palette;
-            if !palette.is_null() {
-                if (*ttyctx).defaults.fg == 8 {
-                    (*ttyctx).defaults.fg = (*palette).fg;
-                }
-                if (*ttyctx).defaults.bg == 8 {
-                    (*ttyctx).defaults.bg = (*palette).bg;
-                }
+        match (*ctx).target {
+            WriteTarget::Popup(id) => {
+                popup_init_ttyctx(id, ttyctx);
+                screen_write_palette_defaults(ttyctx);
             }
-        } else {
-            if !(*ctx).wp.is_null() {
-                tty_default_colours(
-                    &raw mut (*ttyctx).defaults,
-                    (*ctx).wp,
-                    &raw mut (*ttyctx).style_ctx.dim,
-                );
-                (*ttyctx).style_ctx.palette = &raw mut (*(*ctx).wp).palette;
-                (*ttyctx).target = TtyTarget::Pane(pane_id_of((*ctx).wp));
+            WriteTarget::Copy => screen_write_palette_defaults(ttyctx),
+            WriteTarget::None | WriteTarget::Pane => {
+                if !(*ctx).wp.is_null() {
+                    tty_default_colours(
+                        &raw mut (*ttyctx).defaults,
+                        (*ctx).wp,
+                        &raw mut (*ttyctx).style_ctx.dim,
+                    );
+                    (*ttyctx).style_ctx.palette = &raw mut (*(*ctx).wp).palette;
+                    (*ttyctx).target = TtyTarget::Pane(pane_id_of((*ctx).wp));
+                }
             }
         }
 
@@ -721,6 +737,7 @@ pub unsafe fn screen_write_start_pane(
         }
         screen_write_init(ctx, s);
         (*ctx).wp = wp;
+        (*ctx).target = WriteTarget::Pane;
 
         if log_get_level() != 0 {
             // log_debug("%s: size %ux%u, pane %%%u (at %u,%u)", __func__, screen_size_x((*ctx).s), screen_size_y((*ctx).s), (*wp).id, (*wp).xoff, (*wp).yoff);
@@ -728,20 +745,17 @@ pub unsafe fn screen_write_start_pane(
     }
 }
 
-/// Initialize writing with a callback.
-pub unsafe fn screen_write_start_callback(
+/// Initialize writing with a target that has no pane.
+pub unsafe fn screen_write_start_target(
     ctx: *mut screen_write_ctx,
     s: *mut screen,
-    cb: screen_write_init_ctx_cb,
-    arg: *mut c_void,
+    target: WriteTarget,
 ) {
-    // SAFETY: `ctx` is valid for writes and `s` is a screen with a grid. `arg` is only kept for
-    // the callback.
+    // SAFETY: `ctx` is valid for writes and `s` is a screen with a grid.
     unsafe {
         screen_write_init(ctx, s);
 
-        (*ctx).init_ctx_cb = cb;
-        (*ctx).arg = arg;
+        (*ctx).target = target;
 
         if log_get_level() != 0 {
             // log_debug("%s: size %ux%u, with callback", __func__, screen_size_x((*ctx).s), screen_size_y((*ctx).s));

@@ -163,12 +163,13 @@ pub fn popup_set_client(id: PopupId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
     1
 }
 
-/// The callback that sets up the `tty_ctx` of a popup. The `arg` of the context carries the ID of
-/// the popup (`id_bits`).
-pub unsafe fn popup_init_ctx_cb(ctx: *mut screen_write_ctx, ttyctx: *mut tty_ctx) {
+/// Set up the `tty_ctx` of a write to the popup `id` (the target of the context).
+///
+/// # Safety
+/// `ttyctx` is valid for writes.
+pub unsafe fn popup_init_ttyctx(id: PopupId, ttyctx: *mut tty_ctx) {
     // SAFETY: as `popup_redraw`: the job of the popup writes, so the popup is in the table.
     unsafe {
-        let id: PopupId = id_from_bits((*ctx).arg);
         let pd = popup_ptr(id);
         if pd.is_null() {
             return;
@@ -636,14 +637,13 @@ impl JobHandler for PopupJobHandler {
         popup_set_overlay_clip(c, false);
         // SAFETY: `s` is the screen of the popup in the table, which stays where it is until the
         // popup is freed. The parse reaches the tty through the callbacks of the popup and the
-        // screen of the popup, and no scope of the table is open here. The callback finds the
-        // popup by the ID in `arg`. The data is valid for its length.
+        // screen of the popup, and no scope of the table is open here. The context finds the
+        // popup by its ID.
         unsafe {
             input_parse_screen(
                 InputOwner::Popup(self.popup),
                 s,
-                Some(popup_init_ctx_cb),
-                id_bits(self.popup),
+                WriteTarget::Popup(self.popup),
                 &data,
             );
         }

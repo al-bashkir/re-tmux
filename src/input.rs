@@ -1400,17 +1400,16 @@ fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
     }
 }
 
-/// Parse given input for the screen `s` of an owner (a popup or a view mode). `cb` and `arg` start
-/// the screen write context.
+/// Parse given input for the screen `s` of an owner (a popup or a view mode). `target` starts the
+/// screen write context.
 ///
 /// # Safety
-/// `s` is valid for the parse, and `cb` can use `arg` for it.
+/// `s` is valid for the parse.
 #[expect(unsafe_code)]
 pub unsafe fn input_parse_screen(
     owner: InputOwner,
     s: *mut screen,
-    cb: screen_write_init_ctx_cb,
-    arg: *mut c_void,
+    target: WriteTarget,
     buf: &[u8],
 ) {
     if buf.is_empty() {
@@ -1419,10 +1418,9 @@ pub unsafe fn input_parse_screen(
     let Some(mut ictx) = input_take(owner) else {
         return;
     };
-    // SAFETY: the caller gives the screen and the callback, and the context is started for the
-    // parse.
+    // SAFETY: the caller gives the screen, and the context is started for the parse.
     unsafe {
-        screen_write_start_callback(&raw mut ictx.ctx, s, cb, arg);
+        screen_write_start_target(&raw mut ictx.ctx, s, target);
         input_parse(&mut ictx, buf);
         screen_write_stop(&raw mut ictx.ctx);
     }
@@ -4696,7 +4694,7 @@ mod no_panic_tests {
                 let mut rest = &data[..];
                 while !rest.is_empty() {
                     let (piece, after) = rest.split_at((1 + rng.below(64)).min(rest.len()));
-                    screen_write_start_callback(&raw mut ictx.ctx, &raw mut s, None, null_mut());
+                    screen_write_start_target(&raw mut ictx.ctx, &raw mut s, WriteTarget::None);
                     input_parse(&mut ictx, piece);
                     screen_write_stop(&raw mut ictx.ctx);
                     rest = after;

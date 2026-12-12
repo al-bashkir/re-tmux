@@ -1461,8 +1461,6 @@ macro_rules! window_copy_add {
 }
 pub(crate) use window_copy_add;
 
-pub unsafe fn window_copy_init_ctx_cb(_ctx: *mut screen_write_ctx, _ttyctx: *mut tty_ctx) {}
-
 /// The text that a line of the view mode of a pane adds: bytes for the input parser, or text to
 /// write as it is.
 enum WindowCopyAdd<'a> {
@@ -1534,8 +1532,7 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
                 input_parse_screen(
                     InputOwner::Copy((*wme).id),
                     backing,
-                    Some(window_copy_init_ctx_cb),
-                    data.cast(),
+                    WriteTarget::Copy,
                     &text,
                 );
             }
