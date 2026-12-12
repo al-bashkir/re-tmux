@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::cell::{Cell, RefCell};
@@ -235,6 +236,7 @@ impl OptionsValue {
 
 impl options_entry {
     /// The entry of the options table that this option has, None for a user option.
+    #[expect(unsafe_code)]
     pub fn table(&self) -> Option<&'static options_table_entry> {
         // SAFETY: `tableentry` is null or points to an entry of the options table, which lives
         // as long as the process (see `options_empty`).
@@ -414,6 +416,7 @@ impl options_entry {
 
 #[expect(non_snake_case)]
 #[inline]
+#[expect(unsafe_code)]
 unsafe fn OPTIONS_IS_STRING(o: *const options_entry) -> bool {
     // SAFETY: the caller gives a valid entry.
     unsafe { (*o).is_string() }
@@ -421,6 +424,7 @@ unsafe fn OPTIONS_IS_STRING(o: *const options_entry) -> bool {
 
 #[expect(non_snake_case)]
 #[inline]
+#[expect(unsafe_code)]
 unsafe fn OPTIONS_IS_COMMAND(o: *const options_entry) -> bool {
     // SAFETY: the caller gives a valid entry.
     unsafe { (*o).is_command() }
@@ -428,6 +432,7 @@ unsafe fn OPTIONS_IS_COMMAND(o: *const options_entry) -> bool {
 
 #[expect(non_snake_case)]
 #[inline]
+#[expect(unsafe_code)]
 unsafe fn OPTIONS_IS_ARRAY(o: *const options_entry) -> bool {
     // SAFETY: the caller gives a valid entry.
     unsafe { (*o).is_array() }
@@ -447,6 +452,7 @@ fn options_map_name(name: &[u8]) -> Option<&'static str> {
     None
 }
 
+#[expect(unsafe_code)]
 unsafe fn options_parent_table_entry(oo: *mut options, s: &[u8]) -> *const options_table_entry {
     // SAFETY: the caller gives a valid set. Its parent is looked up now, so it is valid. The
     // entry that `options_get` finds in the parent is valid.
@@ -525,6 +531,7 @@ fn options_entry_release(mut o: Box<options_entry>) {
 /// # Safety
 /// `oo` is a set that `options_create` made and that nothing else uses after this call.
 #[cfg(test)]
+#[expect(unsafe_code)]
 unsafe fn options_free(oo: *mut options) {
     // SAFETY: as the caller says. The drop of the set frees its entries.
     unsafe { drop(Box::from_raw(oo)) };
@@ -545,6 +552,7 @@ pub fn options_set_parent(oo: &mut options, parent: Option<OptionsOwner>) {
 
 /// The entry of this name in these options only, or of the name that the table of other names has
 /// for it, or null. The name is bytes (a `&str` or a `String` is bytes too).
+#[expect(unsafe_code)]
 pub unsafe fn options_get_only(oo: *mut options, name: impl ByteName) -> *mut options_entry {
     let name = name.byte_name();
     // SAFETY: the caller gives a valid set.
@@ -702,6 +710,7 @@ impl options {
     }
 }
 
+#[expect(unsafe_code)]
 pub fn options_get(oo: &mut options, name: impl ByteName) -> *mut options_entry {
     #[expect(clippy::shadow_same)]
     let mut oo: *mut options = oo;
@@ -720,6 +729,7 @@ pub fn options_get(oo: &mut options, name: impl ByteName) -> *mut options_entry 
         o
     }
 }
+#[expect(unsafe_code)]
 pub unsafe fn options_empty(
     oo: *mut options,
     oe: *const options_table_entry,
@@ -733,6 +743,7 @@ pub unsafe fn options_empty(
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn options_default(
     oo: *mut options,
     oe: *const options_table_entry,
@@ -800,6 +811,7 @@ pub fn options_default_to_string(oe: &options_table_entry) -> Vec<u8> {
     }
 }
 
+#[expect(unsafe_code)]
 unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
     // SAFETY: the caller gives a valid set. The new entry is in a box that the set owns, so its
     // pointer stays valid until `options_remove`.
@@ -850,6 +862,7 @@ pub fn options_release_removed() {
     }
 }
 
+#[expect(unsafe_code)]
 unsafe fn options_remove(o: *mut options_entry) {
     // SAFETY: the caller gives a valid entry, and its owner is valid. The entry is not used after
     // it is taken out of the set.
@@ -884,6 +897,7 @@ impl options_entry {
 }
 
 /// Find an item by its key.
+#[expect(unsafe_code)]
 unsafe fn options_array_find(o: *mut options_entry, key: &ArrayKey) -> *mut options_array_item {
     // SAFETY: the caller gives a valid entry.
     unsafe {
@@ -896,6 +910,7 @@ unsafe fn options_array_find(o: *mut options_entry, key: &ArrayKey) -> *mut opti
 
 /// Find an item by its key, which has to be a key as it is stored (see
 /// `options_array_correct_key`).
+#[expect(unsafe_code)]
 unsafe fn options_array_item(o: *mut options_entry, key: &[u8]) -> *mut options_array_item {
     // SAFETY: the caller gives a valid entry.
     unsafe {
@@ -907,6 +922,7 @@ unsafe fn options_array_item(o: *mut options_entry, key: &[u8]) -> *mut options_
 }
 
 /// Make an item with this key, which has to be a key as it is stored and has to be free.
+#[expect(unsafe_code)]
 unsafe fn options_array_new(o: *mut options_entry, key: &[u8]) -> *mut options_array_item {
     // SAFETY: the caller gives a valid entry. The new item is in a box that the entry owns, so its
     // pointer stays valid until `options_array_free`.
@@ -923,6 +939,7 @@ unsafe fn options_array_new(o: *mut options_entry, key: &[u8]) -> *mut options_a
     }
 }
 
+#[expect(unsafe_code)]
 unsafe fn options_array_free(o: *mut options_entry, a: *mut options_array_item) {
     // SAFETY: the caller gives a valid entry and a valid item of it. The item is not used after its
     // box is dropped at the end.
@@ -936,6 +953,7 @@ unsafe fn options_array_free(o: *mut options_entry, a: *mut options_array_item) 
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn options_array_clear(o: *mut options_entry) {
     // SAFETY: the caller gives a valid entry. The items are not used after their boxes are dropped.
     unsafe {
@@ -955,6 +973,7 @@ pub unsafe fn options_array_clear(o: *mut options_entry) {
 ///
 /// # Safety
 /// `o` points to a valid entry.
+#[expect(unsafe_code)]
 pub unsafe fn options_array_set_bytes(
     o: *mut options_entry,
     key: impl AsRef<[u8]>,
@@ -1040,6 +1059,7 @@ pub unsafe fn options_array_set_bytes(
 ///
 /// # Safety
 /// `o` points to a valid entry.
+#[expect(unsafe_code)]
 pub unsafe fn options_array_set(
     o: *mut options_entry,
     key: impl AsRef<[u8]>,
@@ -1051,6 +1071,7 @@ pub unsafe fn options_array_set(
 }
 
 /// The first number that is not the key of an item, or `u32::MAX` if there is none.
+#[expect(unsafe_code)]
 unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
     // SAFETY: the caller gives a valid entry.
     unsafe {
@@ -1072,6 +1093,7 @@ unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
 ///
 /// # Safety
 /// `o` points to a valid entry that has a table entry.
+#[expect(unsafe_code)]
 pub unsafe fn options_array_assign_bytes(o: *mut options_entry, s: &[u8]) -> Result<(), CString> {
     // SAFETY: the caller gives a valid entry that has a table entry (see `# Safety`).
     unsafe {
@@ -1104,11 +1126,13 @@ pub unsafe fn options_array_assign_bytes(o: *mut options_entry, s: &[u8]) -> Res
 ///
 /// # Safety
 /// `o` points to a valid entry that has a table entry.
+#[expect(unsafe_code)]
 pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(), CString> {
     // SAFETY: as the caller says.
     unsafe { options_array_assign_bytes(o, s.as_bytes()) }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn options_is_array(o: *mut options_entry) -> bool {
     // SAFETY: the caller gives a valid entry.
     unsafe { OPTIONS_IS_ARRAY(o) }
@@ -1273,6 +1297,7 @@ pub fn options_get_number___<T: TryFrom<i64>>(oo: &options, name: &str) -> T {
 
 /// The entry of this name in these options only. If there is none, make it with the default of the
 /// entry of the parent (it stops the process if the parent has none). Null if it cannot be made.
+#[expect(unsafe_code)]
 unsafe fn options_entry_to_set(oo: *mut options, name: &[u8]) -> *mut options_entry {
     // SAFETY: the caller gives a valid set. The entries that the callees give are valid, and the
     // parent is valid (see `options_create`).
@@ -1290,6 +1315,7 @@ impl options {
     /// is a user option, which is made if it is not here. With `append`, the new text goes after the
     /// old text and the separator of the option. Give the entry, or None if it cannot be made.
     /// It stops the process or panics, as C does, for a name that is not a string option.
+    #[expect(unsafe_code)]
     pub fn set_string(
         &mut self,
         name: impl ByteName,
@@ -1340,6 +1366,7 @@ impl options {
 
     /// Set a number option. Give the entry, or None if it cannot be made. It panics, as C stops,
     /// for a user option and for a name that is not a number option.
+    #[expect(unsafe_code)]
     pub fn set_number(
         &mut self,
         name: impl ByteName,
@@ -1369,6 +1396,7 @@ impl options {
     /// Set a command option. The old command list is dropped first. Give the entry, or None if it
     /// cannot be made. It panics, as C stops, for a user option and for a name that is not a
     /// command option.
+    #[expect(unsafe_code)]
     pub fn set_command(
         &mut self,
         name: impl ByteName,
@@ -1400,6 +1428,7 @@ impl options {
     /// (it clears the array first unless `append`). The array is made here, with the table entry
     /// that the parents give, if it is not set yet. Give the text of the cause if the value or the
     /// key is not right.
+    #[expect(unsafe_code)]
     pub fn set_array(
         &mut self,
         name: impl ByteName,
@@ -1484,6 +1513,7 @@ pub fn options_owner_ptr(owner: OptionsOwner) -> Option<*mut options> {
 /// gets no call if one of the owners is gone. No scope of the table is open while it runs, and the
 /// function changes no object of the table: it reads the sets, and calls no code that sets an
 /// option or ends an object.
+#[expect(unsafe_code)]
 pub fn options_read<R>(owners: &[OptionsOwner], f: impl FnOnce(&[&options]) -> R) -> Option<R> {
     let mut sets: Vec<&options> = Vec::with_capacity(owners.len());
     for &owner in owners {
@@ -1532,6 +1562,7 @@ pub fn options_holder(mut owner: OptionsOwner, name: impl ByteName) -> Option<Op
 /// and calls no code that does: it calls the methods of `options` that set and remove options. No
 /// reference of the set is open while it runs (the references of `options_read` end before). The
 /// options that `f` removed are ended after `f`, when the reference of the set has ended.
+#[expect(unsafe_code)]
 pub fn options_write<R>(owner: OptionsOwner, f: impl FnOnce(&mut options) -> R) -> Option<R> {
     let oo = options_owner_ptr(owner)?;
     // SAFETY: the set is owned by an object of the table (or it is a global set), so it is valid,
@@ -1543,6 +1574,7 @@ pub fn options_write<R>(owner: OptionsOwner, f: impl FnOnce(&mut options) -> R) 
 
 /// Tell the server that the option `name` changed: the code that depends on an option runs again
 /// (see `options_push_changes`).
+#[expect(unsafe_code)]
 pub fn options_changed(name: impl ByteName) {
     // SAFETY: the function takes no pointer. It reads the tables and the global options, which
     // exist from the start of the server.
@@ -1551,6 +1583,7 @@ pub fn options_changed(name: impl ByteName) {
 
 impl options {
     /// The options that this set uses for the entries that it has not (see `options_create`).
+    #[expect(unsafe_code)]
     pub fn parent(&self) -> Option<&options> {
         // SAFETY: the parent is looked up now, so it is the set of an object that is in its table
         // (or a global set), which is valid as long as the code that holds this set (it ends no
@@ -1589,6 +1622,7 @@ impl options_entry {
     /// If the option, or the item of an array option with this key, differs from its default.
     /// An option that has no table entry, and a hook with a subscription, always differs. A key
     /// that only one of them has is a difference.
+    #[expect(unsafe_code)]
     pub fn differs_from_default(&self, key: Option<&[u8]>) -> bool {
         let Some(oe) = self.table() else {
             return true;
@@ -2029,6 +2063,7 @@ pub fn options_from_string_bytes(
     }
 }
 
+#[expect(unsafe_code)]
 pub unsafe fn options_push_changes(name: impl ByteName) {
     // The options that were removed end first, as C ends them when it removes them.
     options_release_removed();
@@ -2232,6 +2267,7 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
 /// Unset an option of these options only (nothing if it is not here). With a key, remove that
 /// item of an array option. Else the global options get the default value, and other options lose
 /// the entry. The cause is the text of the error of the array.
+#[expect(unsafe_code)]
 pub fn options_remove_or_default_name(
     set: &mut options,
     name: impl ByteName,
@@ -2297,6 +2333,7 @@ pub fn options_unset_chain(owner: OptionsOwner, name: impl ByteName) {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code)]
 mod tests {
     use super::*;
 
