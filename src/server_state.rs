@@ -1411,6 +1411,19 @@ pub fn client_ptr_any(id: ClientId) -> *mut client {
     with_state(|st| st.clients.get(id)).map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }
 
+/// Run `f` on a client in the table, live or closed. It gives none if the client is gone (C reads
+/// a client that is closed but not freed). The scope of the table lasts for `f` only: `f` calls no
+/// server code.
+pub fn with_client<R>(c: ClientId, f: impl FnOnce(&client) -> R) -> Option<R> {
+    with_state(|st| st.clients.with_any(c, f))
+}
+
+/// The window that a client shows: the current window of its session.
+pub fn client_window(c: ClientId) -> Option<WindowId> {
+    let session = with_client(c, client_session_id)??;
+    crate::winlink_window(crate::session_curw(session)?)
+}
+
 /// The mirror of a session pointer: its ID plus 1, or none for null.
 ///
 /// # Safety

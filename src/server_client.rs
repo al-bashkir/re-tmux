@@ -94,7 +94,7 @@ impl MouseDragRelease {
 
 /// Set an overlay on client.
 pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: PopupId) {
-    if client_fields::with_client(c, |cl| cl.overlay.is_some()).unwrap_or(false) {
+    if with_client(c, |cl| cl.overlay.is_some()).unwrap_or(false) {
         server_client_clear_overlay(c);
     }
 
@@ -105,7 +105,7 @@ pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: Pop
         })
     });
 
-    if let Some(w) = client_fields::client_window(c) {
+    if let Some(w) = client_window(c) {
         window_update_focus_id(w);
     }
     server_redraw_client_id(c);
@@ -113,7 +113,7 @@ pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: Pop
 
 /// Clear overlay mode on client.
 pub fn server_client_clear_overlay(c: ClientId) {
-    let Some((ops, id)) = client_fields::with_client(c, |cl| cl.overlay).flatten() else {
+    let Some((ops, id)) = with_client(c, |cl| cl.overlay).flatten() else {
         return;
     };
 
@@ -126,7 +126,7 @@ pub fn server_client_clear_overlay(c: ClientId) {
             cl.tty.flags &= !(tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
         })
     });
-    if let Some(w) = client_fields::client_window(c) {
+    if let Some(w) = client_window(c) {
         window_update_focus_id(w);
     }
     server_redraw_client_id(c);
@@ -568,13 +568,13 @@ pub fn server_client_lost_id(id: ClientId) {
         cmdq_next(c);
     }
 
-    let flags_of = || client_fields::with_client(id, |c| c.flags).unwrap_or(client_flag::empty());
+    let flags_of = || with_client(id, |c| c.flags).unwrap_or(client_flag::empty());
     if flags_of().intersects(client_flag::ATTACHED) {
         // SAFETY: as above.
         unsafe { server_client_attached_lost(c) };
         events_fire_client("client-detached", id);
     }
-    let named = client_fields::with_client(id, |c| !c.name.is_null()) == Some(true);
+    let named = with_client(id, |c| !c.name.is_null()) == Some(true);
     if named && flags_of().intersects(client_flag::CONTROL | client_flag::TERMINAL) {
         events_fire_client("client-closed", id);
     }
@@ -757,7 +757,7 @@ pub unsafe fn server_client_detach(c: *mut client, msgtype: msgtype) {
 
 /// Execute command to replace a client.
 pub fn server_client_exec(c: ClientId, cmd: &[u8]) {
-    let session = client_fields::with_client(c, client_session_id).flatten();
+    let session = with_client(c, client_session_id).flatten();
     let cmd = until_nul(cmd);
     if cmd.is_empty() {
         return;
@@ -1596,8 +1596,7 @@ fn server_client_is_bracket_paste(c: ClientId, key: key_code) -> bool {
         return false;
     }
 
-    client_fields::with_client(c, |c| c.flags.intersects(client_flag::BRACKETPASTING))
-        .unwrap_or(false)
+    with_client(c, |c| c.flags.intersects(client_flag::BRACKETPASTING)).unwrap_or(false)
 }
 
 /// Is the gap between two events (the activity time and the one before it) shorter than `t`
@@ -1615,7 +1614,7 @@ fn server_client_is_fast(activity: timeval, last: timeval, t: i32) -> bool {
 /// Is this fast enough to probably be a paste?
 #[expect(unsafe_code)]
 fn server_client_is_assume_paste(c: ClientId) -> bool {
-    let Some((flags, session, activity, last, term)) = client_fields::with_client(c, |c| {
+    let Some((flags, session, activity, last, term)) = with_client(c, |c| {
         (
             c.flags,
             client_session_id(c),
@@ -1675,7 +1674,7 @@ fn server_client_repeat_time(c: ClientId, bd: &key_binding) -> u32 {
     if bd.flags & KEY_BINDING_REPEAT == 0 {
         return 0;
     }
-    let Some((session, repeating, last_key)) = client_fields::with_client(c, |c| {
+    let Some((session, repeating, last_key)) = with_client(c, |c| {
         (
             client_session_id(c),
             c.flags.intersects(client_flag::REPEAT),
@@ -1709,7 +1708,7 @@ fn server_client_repeat_time(c: ClientId, bd: &key_binding) -> u32 {
 
 /// Has the latest client changed?
 fn server_client_update_latest(c: ClientId) {
-    let Some(w) = client_fields::client_window(c) else {
+    let Some(w) = client_window(c) else {
         return;
     };
 
@@ -2255,9 +2254,7 @@ unsafe fn server_client_handle_key0(
     let ev = unsafe { &mut *event };
 
     // Check the client is good to accept input.
-    let Some((Some(s), flags)) =
-        client_fields::with_client(id, |c| (client_session_id(c), c.flags))
-    else {
+    let Some((Some(s), flags)) = with_client(id, |c| (client_session_id(c), c.flags)) else {
         return 0;
     };
     if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
@@ -2282,7 +2279,7 @@ unsafe fn server_client_handle_key0(
     // The queue might be blocked so they need to be processed immediately
     // rather than queued.
     if !flags.intersects(client_flag::READONLY) {
-        let message = client_fields::with_client(id, |c| {
+        let message = with_client(id, |c| {
             c.message_string.is_some().then_some(c.message_ignore_keys)
         });
         if let Some(Some(ignore)) = message {
@@ -2291,7 +2288,7 @@ unsafe fn server_client_handle_key0(
             }
             status_message_clear_id(id);
         }
-        if let Some((ops, popup)) = client_fields::with_client(id, |c| c.overlay).flatten() {
+        if let Some((ops, popup)) = with_client(id, |c| c.overlay).flatten() {
             let close = (ops.key)(id, popup, ev);
             if close {
                 server_client_clear_overlay(id);
@@ -2305,7 +2302,7 @@ unsafe fn server_client_handle_key0(
         if unsafe { server_client_handle_capture_key(c, s, ev) } {
             return 0;
         }
-        if client_fields::with_client(id, |c| !c.prompt.is_null()).unwrap_or(false) {
+        if with_client(id, |c| !c.prompt.is_null()).unwrap_or(false) {
             match status_prompt_key_id(id, ev.key, Some(ev.m)) {
                 prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
                     return 0;
@@ -2403,7 +2400,7 @@ pub fn server_client_loop() {
         }
         // SAFETY: the pointer is the one of the client in the table.
         unsafe { server_client_check_exit(ptr, 0) };
-        if client_fields::client_window(c).is_some() {
+        if client_window(c).is_some() {
             server_client_check_modes(c);
             server_client_check_redraw(c);
             // SAFETY: as above; the client has a session with a current window.
@@ -3099,7 +3096,7 @@ pub unsafe extern "C-unwind" fn server_client_redraw_timer(_fd: i32, _events: i1
 // updated and it is done when the status line is redrawn.
 #[expect(unsafe_code)]
 fn server_client_check_modes(c: ClientId) {
-    let Some(flags) = client_fields::with_client(c, |c| c.flags) else {
+    let Some(flags) = with_client(c, |c| c.flags) else {
         return;
     };
     if flags.intersects(client_flag::CONTROL | client_flag::SUSPENDED) {
@@ -3108,7 +3105,7 @@ fn server_client_check_modes(c: ClientId) {
     if !flags.intersects(client_flag::REDRAWSTATUS) {
         return;
     }
-    let Some(w) = client_fields::client_window(c) else {
+    let Some(w) = client_window(c) else {
         return;
     };
     for wp in window_pane_ids_of(w, PaneList::Panes) {
@@ -3122,12 +3119,10 @@ fn server_client_check_modes(c: ClientId) {
 
 /// Check if any panes need to be redrawn.
 fn server_client_any_pane_redraw(c: ClientId) -> bool {
-    if client_fields::with_client(c, |c| c.flags.intersects(client_flag::REDRAWWINDOW))
-        == Some(true)
-    {
+    if with_client(c, |c| c.flags.intersects(client_flag::REDRAWWINDOW)) == Some(true) {
         return true;
     }
-    let Some(w) = client_fields::client_window(c) else {
+    let Some(w) = client_window(c) else {
         return false;
     };
     !window_pane_ids_with_flags(
@@ -3141,7 +3136,7 @@ fn server_client_any_pane_redraw(c: ClientId) -> bool {
 #[expect(unsafe_code)]
 fn server_client_check_redraw(id: ClientId) {
     let c = client_ptr_any(id);
-    if c.is_null() || client_fields::client_window(id).is_none() {
+    if c.is_null() || client_window(id).is_none() {
         return;
     }
     // SAFETY: the client is in the table with a session and a current window (just checked), and
@@ -3377,7 +3372,7 @@ unsafe fn server_client_set_progress_bar(c: *mut client) {
 /// error. A client that is gone gets nothing (C would use the freed client).
 #[expect(unsafe_code)]
 pub fn server_client_dispatch(id: ClientId, msg: Option<&mut Imsg>) {
-    let Some(flags) = client_fields::with_client(id, |c| c.flags) else {
+    let Some(flags) = with_client(id, |c| c.flags) else {
         return;
     };
     if flags.intersects(client_flag::DEAD) {
@@ -3462,7 +3457,7 @@ fn server_client_dispatch_message(id: ClientId, msg: &mut Imsg) {
 /// Queue a message with no fd for the peer of a client: 0, or -1 when it is not queued. A client
 /// that is gone or has no peer gets nothing.
 fn client_send(c: ClientId, type_: msgtype, data: &[u8]) -> i32 {
-    let Some(peer) = client_fields::with_client(c, |c| c.peer).flatten() else {
+    let Some(peer) = with_client(c, |c| c.peer).flatten() else {
         return -1;
     };
     proc_send_id(peer, type_, None, data).map_or(-1, |()| 0)
@@ -3470,7 +3465,7 @@ fn client_send(c: ClientId, type_: msgtype, data: &[u8]) -> i32 {
 
 /// Make the peer of a client bad. A client that is gone or has no peer has nothing to kill.
 fn client_kill(c: ClientId) {
-    if let Some(peer) = client_fields::with_client(c, |c| c.peer).flatten() {
+    if let Some(peer) = with_client(c, |c| c.peer).flatten() {
         proc_kill_peer_id(peer);
     }
 }
@@ -3478,8 +3473,7 @@ fn client_kill(c: ClientId) {
 /// The client has a new size: a control client has none, so it is left as it is.
 #[expect(unsafe_code)]
 fn server_client_dispatch_resize(id: ClientId) {
-    if client_fields::with_client(id, |c| c.flags.intersects(client_flag::CONTROL)).unwrap_or(true)
-    {
+    if with_client(id, |c| c.flags.intersects(client_flag::CONTROL)).unwrap_or(true) {
         return;
     }
 
@@ -3494,11 +3488,11 @@ fn server_client_dispatch_resize(id: ClientId) {
         old
     };
     recalculate_sizes();
-    if let Some((ops, popup)) = client_fields::with_client(id, |c| c.overlay).flatten() {
+    if let Some((ops, popup)) = with_client(id, |c| c.overlay).flatten() {
         (ops.resize)(popup);
     }
     server_redraw_client_id(id);
-    if client_fields::with_client(id, |c| !c.session.is_null()).unwrap_or(false) {
+    if with_client(id, |c| !c.session.is_null()).unwrap_or(false) {
         // SAFETY: as above.
         unsafe { server_client_fire_resized(c, old_sx, old_sy) };
     }
@@ -3518,7 +3512,7 @@ fn server_client_dispatch_exiting(id: ClientId) {
 /// The client is back from a suspend: its terminal starts again.
 #[expect(unsafe_code)]
 fn server_client_dispatch_wakeup(id: ClientId) {
-    let Some((suspended, has_fd, session)) = client_fields::with_client(id, |c| {
+    let Some((suspended, has_fd, session)) = with_client(id, |c| {
         (
             c.flags.intersects(client_flag::SUSPENDED),
             c.fd.is_some(),
@@ -3555,7 +3549,7 @@ fn server_client_dispatch_wakeup(id: ClientId) {
     server_redraw_client_id(id);
     recalculate_sizes();
 
-    let activity = client_fields::with_client(id, |c| c.activity_time);
+    let activity = with_client(id, |c| c.activity_time);
     session_update_activity_id(session, activity);
 }
 
@@ -3579,8 +3573,7 @@ fn server_client_default_command(item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
 
-    let read_only = client_fields::with_client(c, |c| c.flags.intersects(client_flag::READONLY))
-        .unwrap_or(false);
+    let read_only = with_client(c, |c| c.flags.intersects(client_flag::READONLY)).unwrap_or(false);
     let new_item = if read_only && !cmdlist.all_have(cmd_flag::CMD_READONLY) {
         cmdq_new_callback("server_client_read_only", server_client_read_only)
     } else {
@@ -3596,7 +3589,7 @@ fn server_client_command_done(item: CmdqItemId) -> cmd_retval {
     let Some(id) = cmdq_get_client_id(item) else {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
-    let Some(flags) = client_fields::with_client(id, |c| c.flags) else {
+    let Some(flags) = with_client(id, |c| c.flags) else {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
 
@@ -3620,7 +3613,7 @@ fn server_client_command_done(item: CmdqItemId) -> cmd_retval {
 
 /// Handle command message. Returns 0, or -1 if the message is not valid.
 fn server_client_dispatch_command(id: ClientId, msg: &Imsg) -> i32 {
-    if client_fields::with_client(id, |c| c.flags.intersects(client_flag::EXIT)).unwrap_or(true) {
+    if with_client(id, |c| c.flags.intersects(client_flag::EXIT)).unwrap_or(true) {
         return 0;
     }
 
@@ -3645,8 +3638,7 @@ fn server_client_dispatch_command(id: ClientId, msg: &Imsg) -> i32 {
             let values: Vec<args_value> = argv.iter().map(|arg| args_value::string(arg)).collect();
             let cmdlist = cmd_parse_arguments(&values, None)?;
             let read_only =
-                client_fields::with_client(id, |c| c.flags.intersects(client_flag::READONLY))
-                    .unwrap_or(false);
+                with_client(id, |c| c.flags.intersects(client_flag::READONLY)).unwrap_or(false);
             Ok(if read_only && !cmdlist.all_have(cmd_flag::CMD_READONLY) {
                 cmdq_new_callback("server_client_read_only", server_client_read_only)
             } else {
@@ -3741,7 +3733,7 @@ fn identify_parse(type_: u32, data: &[u8]) -> Option<Identify<'_>> {
 /// Handle identify message. Returns 0, or -1 if the message is not valid.
 #[expect(unsafe_code)]
 fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
-    match client_fields::with_client(id, |c| c.flags.intersects(client_flag::IDENTIFIED)) {
+    match with_client(id, |c| c.flags.intersects(client_flag::IDENTIFIED)) {
         Some(false) => {}
         _ => return -1,
     }
@@ -3865,7 +3857,7 @@ fn server_client_identify_done(id: ClientId) {
             drop((*c).out_fd.take());
         }
     }
-    let flags = client_fields::with_client(id, |c| c.flags).unwrap_or_else(client_flag::empty);
+    let flags = with_client(id, |c| c.flags).unwrap_or_else(client_flag::empty);
     if flags.intersects(client_flag::CONTROL | client_flag::TERMINAL) {
         events_fire_client("client-created", id);
     }
@@ -3888,7 +3880,7 @@ fn server_client_identify_done(id: ClientId) {
     // If this is the first client, load configuration files. Any later
     // clients are allowed to continue with their command even if the
     // config has not been loaded - they might have been run from inside it
-    if !client_fields::with_client(id, |c| c.flags.intersects(client_flag::EXIT)).unwrap_or(true)
+    if !with_client(id, |c| c.flags.intersects(client_flag::EXIT)).unwrap_or(true)
         && !CFG_FINISHED.load(atomic::Ordering::Acquire)
         && with_state(|s| s.clients.next_live(None)).map(|(first, _)| first) == Some(id)
     {

@@ -15,7 +15,6 @@
 
 use std::rc::Rc;
 
-use crate::client_fields::pane_foreground_name;
 use crate::*;
 
 const WINDOW_TREE_DEFAULT_COMMAND: &str = "switch-client -Zt '%%'";
@@ -979,6 +978,13 @@ fn window_tree_draw(mode: ModeId, item: ItemData, ctx: &mut TreeCtx<'_>, sx: u32
             }
         }
     }
+}
+
+/// The name of the foreground process of the terminal of a pane, as the system gives it (the
+/// command line up to its first NUL byte): none if the pane is gone or the system has no name.
+fn pane_foreground_name(wp: PaneId) -> Option<Vec<u8>> {
+    let (fd, tty) = with_state(|st| st.panes.with_any(wp, |wp| (wp.fd, wp.tty)))?;
+    crate::format_ptr::process_name_of(fd, tty)
 }
 
 fn window_tree_search(mode: ModeId, item: ItemData, ss: &[u8], icase: bool) -> bool {

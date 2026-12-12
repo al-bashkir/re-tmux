@@ -44,7 +44,6 @@
 use std::cmp::{max, min};
 use std::ops::RangeInclusive;
 
-use crate::client_fields::with_client;
 use crate::format_ptr::OptionsSource;
 use crate::options_::*;
 use crate::*;

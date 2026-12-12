@@ -7,7 +7,6 @@
 
 use std::ptr::NonNull;
 
-use crate::client_fields;
 use crate::libc::{getuid, ispunct};
 use crate::options_::*;
 use crate::*;
@@ -451,13 +450,47 @@ pub(crate) fn loop_option_items(source: OptionsSource) -> Option<Vec<LoopOption>
 
 /// The variables of the environment of a client, or none if the client has none or is gone.
 pub(crate) fn client_environ_items(c: ClientId) -> Option<Vec<LoopEnviron>> {
-    client_fields::with_client_environ(c, format_loop_environ_items)
+    with_client(c, |c| c.environ_ref().map(format_loop_environ_items)).flatten()
+}
+
+/// The flags of a client as the text of `client_flags`: none if the client is gone.
+pub(crate) fn client_flags_text(c: ClientId) -> Option<Vec<u8>> {
+    let c = client_ptr_any(c);
+    if c.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer is the one of a client in the table. The function reads the flags of
+    // the client and gives a static text, which is copied before the next call.
+    Some(unsafe { cstr_bytes(server_client_get_flags(c)) }?.to_vec())
+}
+
+/// The name of the key table that a client uses when it has no prefix: none if the client is gone.
+pub(crate) fn client_default_key_table(c: ClientId) -> Option<Vec<u8>> {
+    let c = client_ptr_any(c);
+    if c.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer is the one of a client in the table. The function reads the options of
+    // the session of the client and gives a C string that lives until the options change, and it
+    // is copied at once.
+    Some(unsafe { cstr_bytes(server_client_get_key_table(c)) }?.to_vec())
+}
+
+/// A time as the formats show it (see `format_pretty_time`), as bytes.
+pub(crate) fn pretty_time_bytes(t: time_t) -> Vec<u8> {
+    let p = format_pretty_time(t, 0);
+    // SAFETY: the function gives a string that it allocated, and that is freed here.
+    unsafe {
+        let text = CStr::from_ptr(p.cast()).to_bytes().to_vec();
+        free_(p);
+        text
+    }
 }
 
 /// The `I` modifiers: look up a capability or a feature of the terminal of a client, or a variable
 /// of the environment of the client.
 pub(crate) fn client_term_info(c: ClientId, flags: format_modifiers, name: &[u8]) -> Vec<u8> {
-    let info = client_fields::with_client(c, |c| (c.tty.term, c.flags));
+    let info = with_client(c, |c| (c.tty.term, c.flags));
     let Some((term, _)) = info.filter(|(term, client_flags)| {
         !term.is_null() && !client_flags.intersects(CLIENT_UNATTACHEDFLAGS)
     }) else {
@@ -475,10 +508,12 @@ pub(crate) fn client_term_info(c: ClientId, flags: format_modifiers, name: &[u8]
         value = format_bool_text(unsafe { tty_feature_present(term, &name_text) });
     }
     if flags.intersects(format_modifiers::FORMAT_CLIENT_ENVIRON) {
-        value = client_fields::with_client_environ(c, |env| {
-            env.find(name)
-                .and_then(EnvironEntry::value)
-                .map(<[u8]>::to_vec)
+        value = with_client(c, |c| {
+            c.environ_ref().and_then(|env| {
+                env.find(name)
+                    .and_then(EnvironEntry::value)
+                    .map(<[u8]>::to_vec)
+            })
         })
         .flatten()
         .unwrap_or_default();

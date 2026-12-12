@@ -15,7 +15,7 @@
 
 use std::rc::Rc;
 
-use crate::client_fields::pretty_time_bytes;
+use crate::format_ptr::pretty_time_bytes;
 use crate::options_::*;
 use crate::*;
 

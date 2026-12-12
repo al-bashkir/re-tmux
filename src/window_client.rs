@@ -15,11 +15,42 @@
 
 use std::rc::Rc;
 
-use crate::client_fields::{
-    ClientText, client_attached, client_status_lines, client_term_invalid_ms, client_text,
-    client_window, window_last_pane_first_id,
-};
 use crate::*;
+
+/// Is the client attached to a session and able to show a mode? It is false if the client is
+/// gone.
+fn client_attached(c: ClientId) -> bool {
+    with_client(c, client::is_attached).unwrap_or(false)
+}
+
+/// The text of a field of a client: none if the client is gone, and some of none if the field is
+/// null (the client has not sent it yet).
+fn client_text(c: ClientId, which: ClientText) -> Option<Option<Vec<u8>>> {
+    with_client(c, |c| c.text(which))
+}
+
+/// Does the terminal of a client lack the `Ms` capability in a valid form? It is false if the
+/// client is gone or has no terminal description.
+fn client_term_invalid_ms(c: ClientId) -> bool {
+    with_client(c, client::has_invalid_ms).unwrap_or(false)
+}
+
+/// The number of lines of the status line of a client (0 for off) and the line of the terminal
+/// where it is (-1 for off): none if the client is gone or has no session.
+fn client_status_lines(c: ClientId) -> Option<(u32, i32)> {
+    // The functions read the table of sessions only, so the scope of the clients can last for both.
+    with_state(|st| {
+        st.clients.with_any(c, |c| {
+            (!c.session.is_null()).then(|| (status_line_size_in(st, c), status_at_line_in(st, c)))
+        })
+    })
+    .flatten()
+}
+
+/// The pane that was the active one before the active pane of a window: none if there is none.
+fn window_last_pane_first_id(w: WindowId) -> Option<PaneId> {
+    pane_list_first(w, PaneList::LastPanes).map(|item| item.id)
+}
 
 static WINDOW_CLIENT_DEFAULT_COMMAND: &str = "detach-client -t '%%'";
 static WINDOW_CLIENT_DEFAULT_FORMAT: &str =

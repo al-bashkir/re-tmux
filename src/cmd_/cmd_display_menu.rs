@@ -721,7 +721,7 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let mut w: u32 = 0;
     let mut launch = None;
 
-    let Some((tty_sx, tty_sy, control, overlay)) = client_fields::with_client(tc, |c| {
+    let Some((tty_sx, tty_sy, control, overlay)) = with_client(tc, |c| {
         (
             c.tty.sx,
             c.tty.sy,

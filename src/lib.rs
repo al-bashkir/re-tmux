@@ -65,7 +65,6 @@ cfg_pub_mods! {
     mod bitstr;
     mod cfg_;
     mod client_;
-    mod client_fields;
     mod cmd_;
     mod cmd_parse;
     mod colour;
@@ -2916,7 +2915,84 @@ struct client {
     agent_sidebar: AgentSidebar,
 }
 
+/// A field of a client that holds a C string (see `client::text`).
+#[derive(Clone, Copy)]
+enum ClientText {
+    Name,
+    User,
+    TermName,
+    TermType,
+    TtyName,
+    /// The name of the key table of the client.
+    KeyTable,
+}
+
 impl client {
+    /// The text of a field: none if the field is null (the client has not sent it yet). The bytes
+    /// are those of the C string, up to its NUL.
+    fn text(&self, which: ClientText) -> Option<Vec<u8>> {
+        let p: *const u8 = match which {
+            ClientText::Name => self.name,
+            ClientText::User => return self.user.as_deref().map(<[u8]>::to_vec),
+            ClientText::TermName => return self.term_name.as_deref().map(<[u8]>::to_vec),
+            ClientText::TermType => self.term_type,
+            ClientText::TtyName => return self.ttyname.as_deref().map(<[u8]>::to_vec),
+            ClientText::KeyTable if self.keytable.is_null() => std::ptr::null(),
+            // SAFETY: the client holds a reference to its key table, so the table is valid while
+            // the client is, and its name is a C string that is not written.
+            ClientText::KeyTable => unsafe { (*self.keytable).name_ptr() },
+        };
+        // SAFETY: the strings of a client are C strings that `server_client.rs` makes with the
+        // client and frees with it. The caller has the client, so it is not freed, and nothing
+        // writes a string while this runs.
+        unsafe { cstr_bytes(p) }.map(<[u8]>::to_vec)
+    }
+
+    /// The number of colours of the terminal: none if it is not started or has no terminal
+    /// description.
+    fn tty_colours(&self) -> Option<u32> {
+        let term = self.tty.term;
+        if !self.tty.flags.intersects(tty_flags::TTY_STARTED) || term.is_null() {
+            return None;
+        }
+        // SAFETY: a terminal that is started has its terminal description, which `tty_term_free`
+        // frees when the terminal stops, and the caller has the client.
+        unsafe {
+            Some(if (*term).flags.intersects(term_flags::TERM_RGBCOLOURS) {
+                16777216
+            } else if (*term).flags.intersects(term_flags::TERM_256COLOURS) {
+                256
+            } else {
+                match tty_term_number(term, tty_code_code::TTYC_COLORS) as u32 {
+                    0..8 => 2,
+                    8..16 => 8,
+                    _ => 16,
+                }
+            })
+        }
+    }
+
+    /// Does the terminal lack the `Ms` capability in a valid form (`TERM_INVALIDMS`)? It is false
+    /// if the client has no terminal description.
+    fn has_invalid_ms(&self) -> bool {
+        let term = self.tty.term;
+        // SAFETY: the terminal description of a client is valid while the client is (`tty_term_free`
+        // frees it when the terminal stops, and nothing runs while the caller has the client).
+        !term.is_null() && unsafe { (*term).flags.intersects(term_flags::TERM_INVALIDMS) }
+    }
+
+    /// Is the client attached to a session and able to show a mode (`choose-client` lists these)?
+    fn is_attached(&self) -> bool {
+        !self.session.is_null() && !self.flags.intersects(CLIENT_UNATTACHEDFLAGS)
+    }
+
+    /// The environment of the client, or none if it has none.
+    fn environ_ref(&self) -> Option<&Environ> {
+        // SAFETY: the environment of a client is made with the client and freed with it, so it is
+        // valid as long as the client is. Nothing changes it while the caller has the client.
+        unsafe { self.environ.as_ref() }
+    }
+
     /// The number of the input descriptor, or -1 if there is none (for the readers that take a
     /// number, as in C). The client still owns the descriptor.
     fn fd_raw(&self) -> c_int {

@@ -213,7 +213,7 @@ fn popup_reapply_styles(id: PopupId) {
     }) else {
         return;
     };
-    let Some(s) = client_fields::with_client(c, client_session_id).flatten() else {
+    let Some(s) = with_client(c, client_session_id).flatten() else {
         return;
     };
     let wl = session_curw(s);
@@ -385,7 +385,7 @@ fn popup_resize_cb(id: PopupId) {
     let Some(c) = popup_with(id, |pd| pd.c.id()) else {
         return;
     };
-    let Some((tsx, tsy)) = client_fields::with_client(c, |cl| (cl.tty.sx, cl.tty.sy)) else {
+    let Some((tsx, tsy)) = with_client(c, |cl| (cl.tty.sx, cl.tty.sy)) else {
         return;
     };
     let job = popup_with_mut(id, |pd| {
@@ -596,7 +596,7 @@ fn popup_key_step(pd: &mut popup_data, tsx: u32, tsy: u32, event: &key_event) ->
 
 /// Handle a key or a mouse event for the popup; it gives true when the popup is to be closed.
 fn popup_key_cb(c: ClientId, id: PopupId, event: &key_event) -> bool {
-    let Some((tsx, tsy)) = client_fields::with_client(c, |cl| (cl.tty.sx, cl.tty.sy)) else {
+    let Some((tsx, tsy)) = with_client(c, |cl| (cl.tty.sx, cl.tty.sy)) else {
         return false;
     };
     let Some(step) = popup_with_mut(id, |pd| popup_key_step(pd, tsx, tsy, event)) else {
@@ -675,7 +675,7 @@ impl JobHandler for PopupJobHandler {
 
 /// The ID of the popup that the client shows, if the overlay of the client is a popup.
 fn popup_id_of(c: ClientId) -> Option<PopupId> {
-    client_fields::with_client(c, |cl| {
+    with_client(c, |cl| {
         cl.overlay
             .filter(|(ops, _)| std::ptr::eq(*ops, &POPUP_OVERLAY))
             .map(|(_, id)| id)
@@ -787,7 +787,7 @@ pub fn popup_display(
 ) -> bool {
     let w = match sid {
         Some(sid) => session_curw(sid),
-        None => client_fields::with_client(cid, client_session_id)
+        None => with_client(cid, client_session_id)
             .flatten()
             .and_then(session_curw),
     }
@@ -818,7 +818,7 @@ pub fn popup_display(
         (sx - 2, sy - 2)
     };
 
-    match client_fields::with_client(cid, |cl| (cl.tty.sx, cl.tty.sy)) {
+    match with_client(cid, |cl| (cl.tty.sx, cl.tty.sy)) {
         Some((tsx, tsy)) if tsx >= sx && tsy >= sy => (),
         _ => return false,
     }

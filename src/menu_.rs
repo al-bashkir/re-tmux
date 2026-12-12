@@ -114,9 +114,7 @@ pub fn menu_add_item(
     if expanded.is_empty() {
         return;
     }
-    let mut max_width = client_fields::with_client(c, |c| c.tty.sx)
-        .unwrap_or(0)
-        .wrapping_sub(4);
+    let mut max_width = with_client(c, |c| c.tty.sx).unwrap_or(0).wrapping_sub(4);
 
     let mut key: Option<Vec<u8>> = None;
     let slen = expanded.len();
@@ -785,7 +783,7 @@ pub fn menu_open(
     fs: Option<&cmd_find_state>,
     cb: Option<MenuChoiceCb>,
 ) {
-    let Some(w) = fs.map_or_else(|| client_fields::client_window(c), |fs| fs.w) else {
+    let Some(w) = fs.map_or_else(|| client_window(c), |fs| fs.w) else {
         return;
     };
     let Some((wsx, wsy)) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy))) else {

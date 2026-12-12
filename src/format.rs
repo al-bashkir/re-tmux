@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::rc::Rc;
 
-use crate::client_fields::{self, ClientText};
 use crate::format_ptr::{self, OptionsSource, format_clock};
 // The pointer forms and the owner of a tree (adapters for the callers that hold pointers).
 pub use crate::format_ptr::{
@@ -685,7 +684,7 @@ impl format_tree {
 
     /// Run `f` on the client of the tree (see `with_pane`).
     fn with_client<R>(&self, f: impl FnOnce(&client) -> R) -> Option<R> {
-        client_fields::with_client(self.c?, f)
+        with_client(self.c?, f)
     }
 
     /// Run `f` on the terminal of the client of the tree, if the terminal is started.
@@ -701,7 +700,7 @@ impl format_tree {
 
     /// The text of a field of the client of the tree, with the rule of `client_text`.
     fn client_text(&self, which: ClientText) -> Option<Option<Vec<u8>>> {
-        client_fields::client_text(self.c?, which)
+        client_text(self.c?, which)
     }
 
     /// Run `f` on the session of the tree (see `with_pane`).
@@ -758,9 +757,21 @@ impl FormatList {
     }
 }
 
+/// The text of a field of a client: none if the client is gone, and some of none if the field is
+/// null (the client has not sent it yet).
+fn client_text(c: ClientId, which: ClientText) -> Option<Option<Vec<u8>>> {
+    with_client(c, |c| c.text(which))
+}
+
+/// The user ID of the peer of a client: none if the client is gone or has no peer (a client that
+/// is not identified).
+fn client_peer_uid(c: ClientId) -> Option<uid_t> {
+    proc_peer_uid(with_client(c, |c| c.peer).flatten()?)
+}
+
 /// The name of a client for a list: "(null)" if it has none, as `%s` of C prints.
 fn format_client_list_name(c: ClientId) -> String {
-    let name = client_fields::client_text(c, ClientText::Name)
+    let name = client_text(c, ClientText::Name)
         .flatten()
         .unwrap_or_else(|| b"(null)".to_vec());
     format!("{}", _b(&name))
@@ -776,7 +787,7 @@ fn format_winlink_is_current(wl: WinlinkId) -> bool {
 
 /// True if the session of a client has the window as its current window.
 fn format_client_shows_window(c: ClientId, w: WindowId) -> bool {
-    let Some(Some(s)) = client_fields::with_client(c, client_session_id) else {
+    let Some(Some(s)) = with_client(c, client_session_id) else {
         return false;
     };
     session_curw(s).and_then(winlink_window) == Some(w)
@@ -887,7 +898,7 @@ pub fn format_cb_session_attached_list(ft: &format_tree) -> format_table_type {
 
     let mut list = FormatList::default();
     for c in all_client_ids() {
-        if client_fields::with_client(c, client_session_id) == Some(Some(s)) {
+        if with_client(c, client_session_id) == Some(Some(s)) {
             list.push(format_client_list_name(c));
         }
     }
@@ -1270,7 +1281,7 @@ pub fn format_cb_session_group_attached_list(ft: &format_tree) -> format_table_t
 
     let mut list = FormatList::default();
     for c in all_client_ids() {
-        let Some(Some(client_session)) = client_fields::with_client(c, client_session_id) else {
+        let Some(Some(client_session)) = with_client(c, client_session_id) else {
             continue;
         };
         for s in session_group_session_ids(&group) {
@@ -1513,7 +1524,8 @@ pub fn format_cb_client_cell_width(ft: &format_tree) -> format_table_type {
 
 /// Callback for `client_colours`.
 pub fn format_cb_client_colours(ft: &format_tree) -> format_table_type {
-    ft.c.and_then(client_fields::client_tty_colours)
+    ft.with_client(client::tty_colours)
+        .flatten()
         .map_or_default(|colours| format!("{colours}").into())
 }
 
@@ -1528,7 +1540,7 @@ pub fn format_cb_client_discarded(ft: &format_tree) -> format_table_type {
 }
 
 pub fn format_cb_client_flags(ft: &format_tree) -> format_table_type {
-    ft.c.and_then(client_fields::client_flags_text)
+    ft.c.and_then(format_ptr::client_flags_text)
         .map_or_default(|flags| format!("{}", _b(&flags)).into())
 }
 
@@ -1575,8 +1587,8 @@ pub fn format_cb_client_prefix(ft: &format_tree) -> format_table_type {
     };
     // A client with no key table gives no value (C reads the null pointer).
     let (Some(Some(table)), Some(default)) = (
-        client_fields::client_text(c, ClientText::KeyTable),
-        client_fields::client_default_key_table(c),
+        client_text(c, ClientText::KeyTable),
+        format_ptr::client_default_key_table(c),
     ) else {
         return format_table_type::None;
     };
@@ -1631,7 +1643,7 @@ pub fn format_cb_client_tty(ft: &format_tree) -> format_table_type {
 }
 
 pub fn format_cb_client_uid(ft: &format_tree) -> format_table_type {
-    match ft.c.and_then(client_fields::client_peer_uid) {
+    match ft.c.and_then(client_peer_uid) {
         Some(uid) if uid != -1_i32 as uid_t => format!("{}", uid as c_long).into(),
         _ => format_table_type::None,
     }
@@ -1641,10 +1653,10 @@ pub fn format_cb_client_user(ft: &format_tree) -> format_table_type {
     let Some(c) = ft.c else {
         return format_table_type::None;
     };
-    if let Some(Some(user)) = client_fields::client_text(c, ClientText::User) {
+    if let Some(Some(user)) = client_text(c, ClientText::User) {
         return format!("{}", _b(&user)).into();
     }
-    let Some(uid) = client_fields::client_peer_uid(c) else {
+    let Some(uid) = client_peer_uid(c) else {
         return format_table_type::None;
     };
     if uid == -1_i32 as uid_t {
@@ -1654,7 +1666,10 @@ pub fn format_cb_client_user(ft: &format_tree) -> format_table_type {
         return format_table_type::None;
     };
     // The client keeps the name, so the next format does not look it up again.
-    client_fields::client_set_user(c, &name);
+    with_state(|st| {
+        st.clients
+            .with_mut_any(c, |c| c.user = Some(until_nul(&name).into()));
+    });
     format!("{}", _b(&name)).into()
 }
 
@@ -4604,7 +4619,7 @@ fn format_loop_clients(es: &mut format_expand_state, fmt: &[u8], sc: &sort_crite
     for (i, c) in clients.into_iter().enumerate() {
         if format_logging(ft) {
             // The name is a C string, or null if the client has not sent it yet.
-            let name = client_fields::client_text(c, ClientText::Name).flatten();
+            let name = client_text(c, ClientText::Name).flatten();
             format_log!(
                 es,
                 "format_loop_clients",
@@ -5473,7 +5488,7 @@ fn format_defaults_log(
     wp: Option<PaneId>,
 ) {
     let name = c
-        .and_then(|c| client_fields::client_text(c, ClientText::Name))
+        .and_then(|c| client_text(c, ClientText::Name))
         .flatten()
         .map(|name| format!("{}", _b(&name)));
     match name {
