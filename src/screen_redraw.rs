@@ -39,6 +39,14 @@
 //! Once generated, a scene is redrawn by looping over some or all of the spans (in `redraw_draw`),
 //! working out the style and content, and writing to the client terminal. Until it is invalidated,
 //! the scene may be redrawn multiple times without being rebuilt.
+//!
+//! The draw is by client ID. The unsafe code that is left is in items that carry
+//! `#[expect(unsafe_code)]` and the reason: the draw of a line of a screen (the tty code runs in a
+//! scope of the table of clients, and the screen is in another table, so the draw holds a screen
+//! pointer), the calls that take a pane or a client pointer (the colours of a pane, the dirty list,
+//! the sidebar and the sixel images), and the adapters for the callers in other files that hold
+//! a pointer.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::cmp::{max, min};
@@ -326,6 +334,10 @@ impl redraw_draw_ctx<'_> {
     }
 
     /// Draw a line of a screen on the tty (`tty_draw_line`).
+    #[expect(
+        unsafe_code,
+        reason = "the screen of a pane or a menu is in another table than the tty, so it is a pointer"
+    )]
     fn draw_line(
         &self,
         s: *mut screen,
@@ -351,6 +363,10 @@ impl redraw_draw_ctx<'_> {
 
     /// Draw a line of a screen on the part of the tty that the overlay leaves visible
     /// (`tty_draw_line_visible`).
+    #[expect(
+        unsafe_code,
+        reason = "the screen of a pane or the status line is in another table than the tty, so it is a pointer"
+    )]
     fn draw_line_visible(
         &self,
         s: *const screen,
@@ -1254,6 +1270,7 @@ pub fn redraw_invalidate_scene_id(w: WindowId) {
 }
 
 /// Mark a window's cached redraw scenes as out of date.
+#[expect(unsafe_code, reason = "the callers hold a window pointer")]
 pub unsafe fn redraw_invalidate_scene(w: *mut window) {
     // SAFETY: the caller gives a valid window.
     unsafe {
@@ -1296,6 +1313,10 @@ fn redraw_get_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
 }
 
 /// Draw a pane span.
+#[expect(
+    unsafe_code,
+    reason = "the screen of the pane is drawn through a pointer, and the colours of a pane take the pane as a pointer"
+)]
 fn redraw_draw_pane_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
     let redraw_span_data::Pane { wp, px, py } = span.data else {
         return;
@@ -1449,6 +1470,10 @@ fn redraw_draw_border_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, x: u3
 }
 
 /// Draw a pane status span.
+#[expect(
+    unsafe_code,
+    reason = "the status screen of the pane is drawn through a pointer"
+)]
 fn redraw_draw_status_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, mut n: u32) {
     let redraw_span_data::Status { wp, offset, .. } = span.data else {
         return;
@@ -1471,6 +1496,10 @@ fn redraw_draw_status_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y
 }
 
 /// Draw a scrollbar span.
+#[expect(
+    unsafe_code,
+    reason = "the colours of a pane take the pane as a pointer"
+)]
 fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
     let redraw_span_data::Scrollbar {
         wp: id,
@@ -1917,6 +1946,10 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
 }
 
 /// End the synchronized update of a pane and clear what is dirty in it.
+#[expect(
+    unsafe_code,
+    reason = "the clear of the dirty list of a pane takes the pane as a pointer"
+)]
 fn redraw_pane_clean(id: PaneId) {
     // The stop does nothing for a pane that is not in sync mode.
     screen_write_stop_sync_id(id);
@@ -1929,6 +1962,10 @@ fn redraw_pane_clean(id: PaneId) {
 }
 
 /// Draw a scene to client.
+#[expect(
+    unsafe_code,
+    reason = "the sidebar draw and the sixel images take the client as a pointer"
+)]
 fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &redraw_scene) {
     let Some(mut dctx) = redraw_set_draw_context(cid, scene) else {
         return;
@@ -2174,6 +2211,7 @@ fn redraw_window_has_menu(cid: ClientId) -> Option<bool> {
 ///
 /// # Safety
 /// `c` points to a live client with a session and a window.
+#[expect(unsafe_code, reason = "the callers hold a client pointer")]
 pub unsafe fn redraw_screen(c: *mut client) {
     // SAFETY: the caller gives a valid client.
     redraw_screen_id(unsafe { client_id_of(c) });
@@ -2185,6 +2223,7 @@ pub unsafe fn redraw_screen(c: *mut client) {
 /// # Safety
 /// `base_wp` is null, or points to a live or closed pane, and `w` is the window of the pane (null
 /// if it has none). The caller has the window already: the write of each line of output asks.
+#[expect(unsafe_code, reason = "the callers hold a pane pointer")]
 pub unsafe fn window_visible_ranges(
     base_wp: *mut window_pane,
     w: *mut window,
@@ -2220,6 +2259,7 @@ pub unsafe fn window_visible_ranges(
 ///
 /// # Safety
 /// `w` points to a live or closed window.
+#[expect(unsafe_code, reason = "the callers hold a window pointer")]
 pub unsafe fn window_set_fill_cells(w: *mut window) {
     // SAFETY: the caller gives a valid window.
     window_set_fill_cells_id(unsafe { window_id_of(w) });
@@ -2237,6 +2277,7 @@ pub fn redraw_pane_id(id: ClientId, wp: PaneId) {
 ///
 /// # Safety
 /// `c` points to a live client with a session and a window, and `wp` to a live or closed pane.
+#[expect(unsafe_code, reason = "the callers hold a client and a pane pointer")]
 pub unsafe fn redraw_pane(c: *mut client, wp: *mut window_pane) {
     // SAFETY: the caller gives a valid client and a valid pane.
     unsafe { redraw_pane_id(client_id_of(c), pane_id_of(wp)) };
@@ -2251,6 +2292,7 @@ pub fn redraw_pane_scrollbar_id(id: ClientId, wp: PaneId) {
 ///
 /// # Safety
 /// `c` points to a live client with a session and a window, and `wp` to a live or closed pane.
+#[expect(unsafe_code, reason = "the callers hold a client and a pane pointer")]
 pub unsafe fn redraw_pane_scrollbar(c: *mut client, wp: *mut window_pane) {
     // SAFETY: the caller gives a valid client and a valid pane.
     unsafe { redraw_pane_scrollbar_id(client_id_of(c), pane_id_of(wp)) };

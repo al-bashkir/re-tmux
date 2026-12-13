@@ -12,6 +12,13 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+//! The copy mode and the view mode. The data of a mode is in the table of the modes and is used by
+//! the mode ID, in scopes of the table. The unsafe code that is left is in items that carry
+//! `#[expect(unsafe_code)]` and the reason: the grid beside the data, the write contexts and the
+//! parse into the backing screen (they take screen pointers), the read of the source pane through
+//! the pointer of the entry (`swp_ptr`), the input parser of the view mode (it has no palette), and
+//! the adapter for a caller that has a pane pointer.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::rc::Rc;
@@ -91,6 +98,10 @@ pub fn window_copy_input_put(id: ModeId, ictx: Box<input_ctx>) -> Option<Box<inp
 /// on. The grid is in the base screen of a pane (or in a screen that the data owns), not in the
 /// data, so the two references do not overlap; no scope of another table is open, and nothing
 /// can change the grid while `f` runs, because `f` calls no code that does.
+#[expect(
+    unsafe_code,
+    reason = "the grid and the data are two references into the same entry, which one borrow cannot give"
+)]
 fn window_copy_with<R>(
     id: ModeId,
     f: impl FnOnce(&mut window_copy_mode_data, &grid) -> R,
@@ -142,6 +153,10 @@ enum ModeCtx {
 /// mode has no data (or, for `PaneScreen`, no pane). The caller stops the context before it
 /// returns, and starts no other context for the screen while this one is live (but for the parse
 /// of `window_copy_parse_backing`, which the backing screen takes while it is written).
+#[expect(
+    unsafe_code,
+    reason = "a write context starts from screen and pane pointers"
+)]
 fn window_copy_start_ctx(id: ModeId, to: ModeCtx) -> Option<screen_write_ctx<'static>> {
     let (pane, screen) = with_state(|st| {
         st.modes.with_mut_any(id, |wme| {
@@ -186,7 +201,7 @@ fn window_copy_start_ctx(id: ModeId, to: ModeCtx) -> Option<screen_write_ctx<'st
 /// that frees a pane.
 #[expect(
     unsafe_code,
-    reason = "the entry keeps the source pane as a mirror pointer, and the base screen is read through it"
+    reason = "the entry gives the source pane as a pointer (swp_ptr), and the base screen is read through it"
 )]
 fn window_copy_with_source<R>(id: ModeId, f: impl FnOnce(&screen, bool) -> R) -> Option<R> {
     let wme = window_copy_entry(id)?.as_ptr();
@@ -1484,6 +1499,10 @@ fn window_copy_mode_init(
 }
 
 /// Start view mode.
+#[expect(
+    unsafe_code,
+    reason = "input_init takes the palette as a pointer, and the view mode has none"
+)]
 fn window_copy_view_mode_init(
     id: ModeId,
     _item: Option<CmdqItemId>,
@@ -1553,6 +1572,10 @@ enum WindowCopyAdd<'a> {
 ///
 /// # Safety
 /// `wp` is a valid pane.
+#[expect(
+    unsafe_code,
+    reason = "server_client.rs calls this with the pane pointer that it holds"
+)]
 pub unsafe fn window_copy_vadd(wp: *mut window_pane, parse: i32, args: std::fmt::Arguments) {
     // SAFETY: as the caller says.
     window_copy_add_args(unsafe { pane_id_of(wp) }, parse != 0, args);
@@ -1634,6 +1657,10 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
 /// Parse text into the backing screen of the copy mode or view mode `id`, as the parser of the mode
 /// reads it (nothing is parsed for a mode that has no parser). The parser takes the screen as a
 /// pointer: the context of the caller writes to the same screen.
+#[expect(
+    unsafe_code,
+    reason = "input_parse_screen takes the screen as a pointer, and the write context holds it too"
+)]
 fn window_copy_parse_backing(id: ModeId, text: &[u8]) {
     let Some(screen) = window_copy_mode_get_screen(id) else {
         return;
@@ -7779,6 +7806,7 @@ mod tests {
     }
 
     /// The data of a mode with the screen of a grid (the cursor is at the top left).
+    #[expect(unsafe_code, reason = "the test makes a screen of zero bytes")]
     fn copy_data(gd: &grid) -> window_copy_mode_data {
         // SAFETY: all zero bytes are a valid screen (as in screen_.rs), and its grid is set before
         // it is read. (`screen_new` reads the global options, which a test has not.)

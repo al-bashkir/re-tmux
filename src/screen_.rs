@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::options_::*;
@@ -44,6 +45,10 @@ const TITLES_MAX: usize = 10;
 ///
 /// # Safety
 /// `s` points to a screen that is valid.
+#[expect(
+    unsafe_code,
+    reason = "callers hold a raw screen pointer, and the grid is read as a pointer, not as a reference"
+)]
 pub unsafe fn screen_grid(s: *const screen) -> *mut grid {
     // SAFETY: an `Option<Box<grid>>` is a pointer that is null for `None`. The value is read as a
     // pointer, so no reference to the grid is made (a write through the result is not a write
@@ -971,6 +976,10 @@ pub fn screen_mode_to_string(mode: mode_flag) -> String {
 }
 
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "the tests make zeroed screens and read the C strings of a screen"
+)]
 mod tests {
     use super::*;
 

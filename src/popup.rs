@@ -11,6 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+//! The popup. A popup is in the table of popups and is used by its ID. The unsafe code that is left
+//! is in two items that carry `#[expect(unsafe_code)]` and the reason: the parse of the output of
+//! the job and the input parser, which take pointers of the screen and of the palette of the popup.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::rc::Rc;
@@ -617,6 +622,10 @@ struct PopupJobHandler {
 }
 
 impl JobHandler for PopupJobHandler {
+    #[expect(
+        unsafe_code,
+        reason = "input_parse_screen takes the screen of the popup as a pointer"
+    )]
     fn update(&self, job: JobId) {
         let data = job_take_output_id(job);
         if data.is_empty() {
@@ -756,6 +765,10 @@ pub struct PopupLaunch {
 /// Show a popup on a client that runs a program in it. It gives false, and shows nothing, if the
 /// popup does not fit on the client or the program does not start. `item` waits for the popup to
 /// close, and `cb` runs with the status of the program when it does.
+#[expect(
+    unsafe_code,
+    reason = "input_init takes the palette of the popup as a pointer"
+)]
 pub fn popup_display(
     flags: popup_flag,
     mut lines: box_lines,

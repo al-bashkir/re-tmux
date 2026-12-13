@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 //! The editor of a mode: a safe form of `spawn_editor` for a mode that edits some text and gets
@@ -45,6 +46,10 @@ pub struct ModeEditor {
 /// `arg` is the pointer of an `Rc<EditShared>` that `ModeEditor::start` made with `Rc::into_raw`
 /// and has not given back. `buf` is null or a malloc buffer of `len` bytes, which this function
 /// frees.
+#[expect(
+    unsafe_code,
+    reason = "spawn_editor calls this function with a malloc buffer and the raw pointer of the Rc"
+)]
 unsafe fn mode_editor_done(buf: *mut u8, len: usize, arg: *mut c_void) {
     // SAFETY: as the caller says. The count that `start` gave to the editor comes back here.
     let shared = unsafe { Rc::from_raw(arg.cast::<EditShared>()) };
@@ -70,6 +75,10 @@ impl ModeEditor {
     /// Open an editor on a text in a pane of the client's session. `done` runs when the editor has
     /// ended. It is none if the editor cannot start (no client, a modal window, no editor option, a
     /// file that cannot be made).
+    #[expect(
+        unsafe_code,
+        reason = "spawn_editor takes a client pointer and a function with the raw pointer of the Rc"
+    )]
     pub fn start(
         client: Option<ClientId>,
         text: &[u8],
@@ -96,6 +105,10 @@ impl ModeEditor {
 
     /// The edit is not wanted any more: the editor goes on in its pane, but the closure does not
     /// run. This does nothing if the editor has ended.
+    #[expect(
+        unsafe_code,
+        reason = "the state of the editor is a raw pointer, and the count of the Rc is given back"
+    )]
     pub fn cancel(self) {
         let Some(state) = self.shared.state.take() else {
             return;
@@ -109,6 +122,10 @@ impl ModeEditor {
     }
 
     /// While the editor is open, say so in the middle of the screen of the mode of a pane.
+    #[expect(
+        unsafe_code,
+        reason = "the draw takes a pane pointer and the raw state of the editor"
+    )]
     pub fn draw_waiting(&self, pane: PaneId) {
         let wp = pane_ptr_any(pane);
         if wp.is_null() {

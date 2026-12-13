@@ -11,6 +11,13 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+//! The status line, the message and the prompt. They are used by the client ID, and the options
+//! are read by the session ID. The unsafe code that is left is in items that carry
+//! `#[expect(unsafe_code)]` and the reason: the adapters for the callers that hold a client or
+//! session pointer, the two calls of the bar code (it takes a client pointer), and the add of a line
+//! to the log of messages (an unsafe function that other files call too).
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::rc::Rc;
@@ -112,6 +119,7 @@ pub fn status_update_cache_of(s: &mut session) {
 ///
 /// # Safety
 /// `s` points to a valid session, and no reference to it is live.
+#[expect(unsafe_code, reason = "the callers hold a session pointer")]
 pub unsafe fn status_update_cache(s: *mut session) {
     // SAFETY: the caller gives a valid session.
     status_update_cache_of(unsafe { &mut *s });
@@ -141,6 +149,7 @@ pub fn status_at_line_in(st: &ServerState, c: &client) -> i32 {
 /// # Safety
 /// `c` points to a live client with a session, and no reference to it is live that a read through
 /// this pointer breaks.
+#[expect(unsafe_code, reason = "the callers hold a client pointer")]
 pub unsafe fn status_at_line(c: *mut client) -> i32 {
     // SAFETY: the caller gives a valid client. Only the table of sessions is read.
     with_state(|st| status_at_line_in(st, unsafe { &*c }))
@@ -165,6 +174,7 @@ pub fn status_line_size_in(st: &ServerState, c: &client) -> u32 {
 /// # Safety
 /// `c` points to a live client, and no reference to it is live that a read through this pointer
 /// breaks.
+#[expect(unsafe_code, reason = "the callers hold a client pointer")]
 pub unsafe fn status_line_size(c: *mut client) -> u32 {
     // SAFETY: the caller gives a valid client. Only the table of sessions is read.
     with_state(|st| status_line_size_in(st, unsafe { &*c }))
@@ -240,6 +250,7 @@ fn status_pop_screen(c: ClientId) {
 }
 
 /// Initialize status line.
+#[expect(unsafe_code, reason = "the caller holds a client pointer")]
 pub unsafe fn status_init(c: *mut client) {
     // SAFETY: the caller gives a live client, and no reference to it is live.
     let cl = unsafe { &mut *c };
@@ -247,6 +258,7 @@ pub unsafe fn status_init(c: *mut client) {
 }
 
 /// Free status line.
+#[expect(unsafe_code, reason = "the caller holds a client pointer")]
 pub unsafe fn status_free(c: *mut client) {
     // SAFETY: the caller gives a live client that nothing uses after this call.
     let sl = unsafe { &mut (*c).status };
@@ -404,6 +416,10 @@ fn status_draw_screen(
 }
 
 /// Draw status line for client.
+#[expect(
+    unsafe_code,
+    reason = "the bar code takes the client as a pointer to read its input and its base cell"
+)]
 pub fn status_redraw(c: ClientId) -> i32 {
     log_debug!("status_redraw enter");
 
@@ -503,6 +519,7 @@ pub fn status_redraw(c: ClientId) -> i32 {
 ///
 /// # Safety
 /// `c` is null or points to a live or closed client.
+#[expect(unsafe_code, reason = "the callers hold a client pointer")]
 pub unsafe fn status_message_set_bytes(
     c: *mut client,
     delay: i32,
@@ -530,6 +547,10 @@ fn status_session_number(st: &ServerState, cl: &client, name: &str) -> i64 {
 
 /// Set a status line message. The bytes that are not valid UTF-8 stay as they are. A message with
 /// no client goes to the log of messages.
+#[expect(
+    unsafe_code,
+    reason = "server_add_message_bytes is an unsafe function that other files call too"
+)]
 pub fn status_message_set_id(
     c: Option<ClientId>,
     mut delay: i32,
@@ -1000,6 +1021,7 @@ pub fn status_prompt_redraw(c: ClientId) -> i32 {
 ///
 /// # Safety
 /// `c` is null or points to a live or closed client.
+#[expect(unsafe_code, reason = "the hosts of a prompt hold a client pointer")]
 pub unsafe fn prompt_client(c: *mut client) -> Option<ClientId> {
     // SAFETY: the caller gives a valid client if it is not null.
     (!c.is_null()).then(|| unsafe { client_id_of(c) })
