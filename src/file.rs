@@ -28,23 +28,25 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::os::fd::{AsFd, OwnedFd};
 
 use crate::compat::imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE};
 use crate::libc::{
     BUFSIZ, E2BIG, EBADF, EINVAL, EIO, ENOMEM, O_APPEND, O_CREAT, O_NONBLOCK, O_RDONLY, O_WRONLY,
-    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, close, dup, fclose, ferror, fopen, fread, fwrite,
-    get_errno, open,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, fclose, ferror, fopen, fread, fwrite, get_errno,
 };
 use crate::server_state::with_state;
-use crate::server_state::{ClientId, Held, client_id_of, client_ptr_any, id_arg, take_id_arg};
+use crate::server_state::{
+    ClientId, Held, IdBits, client_id_of, client_ptr_any, id_arg, id_bits, id_from_bits,
+    take_id_arg,
+};
+use crate::sys;
 use crate::*;
 
 pub static FILE_NEXT_STREAM: atomic::AtomicI32 = atomic::AtomicI32::new(3);
 
 /// What a handler gets for a read or the end of a file.
 pub struct FileCall<'a> {
-    /// The client of the file (none for a file of no client, or of an attached client).
-    pub client: Option<ClientId>,
     pub path: &'a [u8],
     /// An errno, or 0.
     pub error: i32,
@@ -66,61 +68,13 @@ pub enum FileEvent<'a> {
 /// it for each block. It is dropped with the file, so it owns its data.
 pub type FileHandler = Box<dyn FnMut(FileEvent<'_>)>;
 
-/// The C form of a file callback: the client, the path, the error, 1 at the end or 0 for a read
-/// (-1 in the client process), the buffer and the data pointer.
-pub type client_file_cb =
-    Option<unsafe fn(*mut client, *mut u8, i32, i32, *mut evbuffer, *mut c_void)>;
-
-/// A handler that calls a C callback with its data pointer (adapter for the callers that have a
-/// function and a data pointer). `None` if there is no callback.
-///
-/// # Safety
-/// `cb` is valid to call with `data` for as long as the file lives.
-pub unsafe fn file_handler_raw(cb: client_file_cb, data: *mut c_void) -> Option<FileHandler> {
-    let cb = cb?;
-    Some(Box::new(move |event| {
-        let (call, closed) = match event {
-            FileEvent::Read(call) => (call, 0),
-            FileEvent::Done(call) => (call, 1),
-            FileEvent::Check => {
-                // SAFETY: the caller of file_handler_raw promised that `cb` takes `data`. The
-                // callback of the client process takes no other argument.
-                unsafe { cb(null_mut(), null_mut(), 0, -1, null_mut(), data) };
-                return;
-            }
-        };
-        let c = call.client.map_or(null_mut(), client_ptr_any);
-        let path = CString::new(call.path).unwrap_or_default();
-        // SAFETY: the caller of file_handler_raw promised that `cb` takes `data`. The client is
-        // null or a client entry that lives until it is freed, the path is NUL-terminated and
-        // lives for the call, and the buffer is valid.
-        unsafe {
-            cb(
-                c,
-                path.as_ptr().cast_mut().cast(),
-                call.error,
-                closed,
-                call.buffer.as_ptr(),
-                data,
-            );
-        }
-    }))
-}
-
-/// A file of a client, of the server, or of the client process.
+/// A file of a client or of the server. The server sends the messages of a file to the peer that
+/// its client has now (none once the client is lost).
 pub struct client_file {
     handler: Option<FileHandler>,
     buffer: EvBuffer,
     path: Vec<u8>,
-    /// The peer for the messages of a file of the client process. A file of the server side sends
-    /// to the peer that its client has now (none once the client is lost).
-    peer: Option<PeerId>,
-    /// The map that holds this file, for a file of the client process.
-    tree: *mut client_files,
     stream: i32,
-    /// The write or read of the client process, with its descriptor.
-    event: *mut bufferevent,
-    fd: i32,
     error: i32,
     closed: bool,
     /// The client of the file: the file holds a reference to it until the file is freed. This
@@ -245,11 +199,7 @@ fn file_new(c: Option<ClientId>, stream: i32, handler: Option<FileHandler>) -> c
         handler,
         buffer: EvBuffer::new(),
         path: Vec::new(),
-        peer: None,
-        tree: null_mut(),
         stream,
-        event: null_mut(),
-        fd: -1,
         error: 0,
         closed: false,
         client: c.map(|c| Held::new(c, "file_create_with_client")),
@@ -302,7 +252,6 @@ fn file_done(id: FileId) {
         && (closed || client.is_none_or(|c| !client_flags_of(c).intersects(client_flag::DEAD)))
     {
         handler(FileEvent::Done(FileCall {
-            client,
             path: &path,
             error,
             buffer: &mut buffer,
@@ -338,17 +287,15 @@ pub fn file_fire_read(id: FileId) {
         Some((
             handler,
             std::mem::replace(&mut cf.buffer, spare),
-            cf.client.as_ref().map(Held::id),
             cf.path.clone(),
             cf.error,
         ))
     })
     .flatten();
-    let Some((mut handler, mut buffer, client, path, error)) = taken else {
+    let Some((mut handler, mut buffer, path, error)) = taken else {
         return;
     };
     handler(FileEvent::Read(FileCall {
-        client,
         path: &path,
         error,
         buffer: &mut buffer,
@@ -832,508 +779,485 @@ pub fn file_read_done(c: ClientId, msg: &[u8]) -> i32 {
     0
 }
 
-// The client process side. These functions keep the pointers and the C shapes.
+// The client process side. A file of the client process is in `PROCESS_FILES`, by its stream
+// number. The server asks for it with a message, and the callbacks of its buffered event get the
+// stream number, so a file that is gone is not touched.
 
-/// The file with this stream in a map of the client process, or null.
-///
-/// # Safety
-/// `files` points to a map that is valid and that nothing else uses now.
-unsafe fn file_find(files: *mut client_files, stream: i32) -> *mut client_file {
-    // SAFETY: the caller gives a valid map. The pointer stays valid while the file is in the map.
-    unsafe {
-        (*files)
-            .get_mut(&stream)
-            .map_or(null_mut(), |cf| &raw mut **cf)
-    }
-}
-
-/// Make a file of the client process in `files`.
-///
-/// # Safety
-/// `files` points to a map that is valid and that nothing else uses now, and that lives as long
-/// as the file. `peer` is the peer of the client process.
-unsafe fn file_create_with_peer(
-    peer: Option<PeerId>,
-    files: *mut client_files,
-    stream: c_int,
+/// A file that the client process reads or writes for the server.
+struct ProcessFile {
+    /// What to run when a write moved on (`FileEvent::Check`). It is out of the file while it runs,
+    /// so it can look at the files of the client process.
     handler: Option<FileHandler>,
-) -> *mut client_file {
-    // SAFETY: the caller gives a valid map.
-    unsafe {
-        let mut cf = file_new(None, stream, handler);
-        cf.peer = peer;
-        cf.tree = files;
-        (*files).insert(stream, Box::new(cf));
-        file_find(files, stream)
+    /// The peer of the client process: the server.
+    peer: Option<PeerId>,
+    stream: i32,
+    /// The buffered event of the descriptor. It comes first, so it is dropped before the descriptor
+    /// is closed.
+    event: Option<BufferEvent>,
+    /// The descriptor of the file. The event does not own it.
+    fd: Option<OwnedFd>,
+    error: i32,
+    closed: bool,
+}
+
+/// The stream number of a file of the client process, as the argument of the callbacks of its
+/// buffered event. The number is never negative.
+#[derive(Clone, Copy)]
+struct StreamId(i32);
+
+impl IdBits for StreamId {
+    fn to_bits(self) -> u64 {
+        u64::from(self.0 as u32)
+    }
+
+    fn from_bits(bits: u64) -> Self {
+        Self(bits as u32 as i32)
     }
 }
 
-/// Free a file of the client process: it leaves its map.
-///
-/// # Safety
-/// `cf` points to a file of the map that it holds. The caller does not use `cf` after this.
-unsafe fn file_free(cf: *mut client_file) {
-    // SAFETY: the caller gives a valid file, and its map is valid while the file is in it.
-    unsafe {
-        let tree = (*cf).tree;
-        let stream = (*cf).stream;
-        if !tree.is_null() {
-            drop((*tree).remove(&stream));
-        }
-    }
+thread_local! {
+    /// The files of the client process.
+    static PROCESS_FILES: RefCell<BTreeMap<i32, ProcessFile>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Run `f` on the file of the client process with this stream, if it is there. `f` calls no other
+/// code that uses the files, and drops nothing that runs code.
+fn with_process_file<R>(stream: i32, f: impl FnOnce(&mut ProcessFile) -> R) -> Option<R> {
+    PROCESS_FILES.with_borrow_mut(|files| files.get_mut(&stream).map(f))
+}
+
+/// Free a file of the client process: it leaves the map, and its event and descriptor go.
+fn file_free(stream: i32) {
+    let old = PROCESS_FILES.with_borrow_mut(|files| files.remove(&stream));
+    drop(old);
 }
 
 /// Tell the handler of a file of the client process that a write moved on. The handler is out of
 /// the file while it runs, so it can look at the files of the client process.
-///
-/// # Safety
-/// `cf` points to a file of the client process that is valid. The handler does not free it.
-unsafe fn file_check(cf: *mut client_file) {
-    // SAFETY: the caller gives a valid file that the handler does not free.
-    unsafe {
-        if let Some(mut handler) = (*cf).handler.take() {
-            handler(FileEvent::Check);
-            (*cf).handler = Some(handler);
-        }
-    }
+fn file_check(stream: i32) {
+    let Some(Some(mut handler)) = with_process_file(stream, |cf| cf.handler.take()) else {
+        return;
+    };
+    handler(FileEvent::Check);
+    let mut back = Some(handler);
+    with_process_file(stream, |cf| cf.handler = back.take());
+    drop(back);
 }
 
-/// Is a write of the client process waiting for its bufferevent to send the bytes? (1 or 0)
-///
-/// # Safety
-/// `files` points to a map of the client process that is valid. The bufferevents of its files
-/// are valid or null.
-pub unsafe fn file_write_left(files: *mut client_files) -> c_int {
-    let mut left;
-    let mut waiting: i32 = 0;
-
-    // SAFETY: the caller gives a valid map, and a file clears `event` when it frees the
-    // bufferevent.
-    unsafe {
-        for cf in (*files).values() {
-            if cf.event.is_null() {
+/// Is a write of the client process waiting for its bufferevent to send the bytes?
+pub fn file_write_left() -> bool {
+    PROCESS_FILES.with_borrow(|files| {
+        let mut waiting = false;
+        for cf in files.values() {
+            let Some(event) = &cf.event else {
                 continue;
-            }
-            left = EVBUFFER_LENGTH(EVBUFFER_OUTPUT(cf.event));
+            };
+            let left = event.output().len();
             if left != 0 {
-                waiting += 1;
+                waiting = true;
                 log_debug!("file {} {} bytes left", cf.stream, left);
             }
         }
-    }
-
-    (waiting != 0) as i32
+        waiting
+    })
 }
 
 /// Finish writing a client file: close it, tell the server how it went and free it.
-///
-/// # Safety
-/// `cf` points to a file of the client process that is valid. The caller does not use it after
-/// this.
-unsafe fn file_write_finished(cf: *mut client_file) {
-    // SAFETY: the caller gives a valid file. Its `event` and `fd` are valid or cleared, and its
-    // peer is the peer of the client process.
-    unsafe {
-        if !(*cf).event.is_null() {
-            bufferevent_free((*cf).event);
-            (*cf).event = null_mut();
+fn file_write_finished(stream: i32) {
+    let Some((peer, error)) = with_process_file(stream, |cf| {
+        cf.event = None;
+        if let Some(fd) = cf.fd.take()
+            && let Err(e) = sys::close_checked(fd)
+            && cf.error == 0
+        {
+            cf.error = e.0;
         }
-        if (*cf).fd != -1 {
-            if close((*cf).fd) != 0 && (*cf).error == 0 {
-                (*cf).error = errno!();
-            }
-            (*cf).fd = -1;
-        }
+        (cf.peer, cf.error)
+    }) else {
+        return;
+    };
 
-        let msg = msg_bytes(&[(*cf).stream, (*cf).error], b"");
-        debug_assert_eq!(msg.len(), size_of::<msg_write_done>());
-        peer_send((*cf).peer, msgtype::MSG_WRITE_DONE, &msg);
+    let msg = msg_bytes(&[stream, error], b"");
+    debug_assert_eq!(msg.len(), size_of::<msg_write_done>());
+    peer_send(peer, msgtype::MSG_WRITE_DONE, &msg);
 
-        file_check(cf);
-        file_free(cf);
-    }
+    file_check(stream);
+    file_free(stream);
 }
 
 /// The bufferevent of a write file of the client process has an error.
-///
-/// # Safety
-/// libevent calls this with the `arg` that `file_write_open` gave: a file of the client process
-/// that is valid, with a valid bufferevent.
-pub unsafe extern "C-unwind" fn file_write_error_callback(
+extern "C-unwind" fn file_write_error_callback(
     _bev: *mut bufferevent,
     what: i16,
     arg: *mut c_void,
 ) {
-    // SAFETY: the caller gives a valid file with a valid bufferevent and descriptor.
-    unsafe {
-        let cf = arg as *mut client_file;
+    let stream = id_from_bits::<StreamId>(arg).0;
 
-        let mut error = if what & EVBUFFER_ERROR != 0 {
-            errno!()
-        } else {
-            EIO
-        };
-        if error == 0 {
-            error = EIO;
+    let mut error = if what & EVBUFFER_ERROR != 0 {
+        get_errno()
+    } else {
+        EIO
+    };
+    if error == 0 {
+        error = EIO;
+    }
+
+    log_debug!("write error file {}", stream);
+    let Some(closed) = with_process_file(stream, |cf| {
+        cf.error = error;
+        cf.event = None;
+        if let Some(fd) = cf.fd.take() {
+            sys::close(fd);
         }
+        cf.closed
+    }) else {
+        return;
+    };
 
-        log_debug!("write error file {}", (*cf).stream);
-        (*cf).error = error;
-
-        bufferevent_free((*cf).event);
-        (*cf).event = null_mut();
-
-        close((*cf).fd);
-        (*cf).fd = -1;
-
-        if (*cf).closed {
-            file_write_finished(cf);
-        } else {
-            file_check(cf);
-        }
+    if closed {
+        file_write_finished(stream);
+    } else {
+        file_check(stream);
     }
 }
 
 /// The bufferevent of a write file of the client process wrote its bytes.
-///
-/// # Safety
-/// libevent calls this with the `arg` that `file_write_open` gave: a file of the client process
-/// that is valid, with a valid bufferevent.
-pub unsafe extern "C-unwind" fn file_write_callback(_bev: *mut bufferevent, arg: *mut c_void) {
-    // SAFETY: the caller gives a valid file with a valid bufferevent.
-    unsafe {
-        let cf = arg as *mut client_file;
+extern "C-unwind" fn file_write_callback(_bev: *mut bufferevent, arg: *mut c_void) {
+    let stream = id_from_bits::<StreamId>(arg).0;
 
-        log_debug!("write check file {}", (*cf).stream);
+    log_debug!("write check file {}", stream);
 
-        if (*cf).closed && EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cf).event)) == 0 {
-            file_write_finished(cf);
-        } else {
-            file_check(cf);
-        }
+    let Some(finished) = with_process_file(stream, |cf| {
+        cf.closed
+            && cf
+                .event
+                .as_ref()
+                .is_none_or(|event| event.output().is_empty())
+    }) else {
+        return;
+    };
+    if finished {
+        file_write_finished(stream);
+    } else {
+        file_check(stream);
     }
 }
 
-/// Open a file for writing for the server (a message `MSG_WRITE_OPEN`), and tell the server.
-///
-/// # Safety
-/// `files` points to the map of the client process and `imsg` to a message that is valid for the
-/// call. `cb` is valid to call with `cbdata` for as long as the file lives. `peer` is the peer of
-/// the client process.
-pub unsafe fn file_write_open(
-    files: *mut client_files,
+/// The standard descriptor of `wanted` that has the number `fd`, if there is one.
+fn std_fd(fd: i32, wanted: &[sys::StdFd]) -> Option<sys::StdFd> {
+    wanted.iter().copied().find(|std| match std {
+        sys::StdFd::In => fd == STDIN_FILENO,
+        sys::StdFd::Out => fd == STDOUT_FILENO,
+        sys::StdFd::Err => fd == STDERR_FILENO,
+    })
+}
+
+/// Make the descriptor of a file of the client process: open `path` (`fd` is -1), or copy the
+/// standard descriptor that the server named, which only one of `wanted` may be (`allow_streams`
+/// says if the client process shares them). The copied descriptor is closed in the process if
+/// `close_received` is set. The error is an errno.
+fn file_open_fd(
+    path: &[u8],
+    fd: i32,
+    allow_streams: bool,
+    close_received: bool,
+    wanted: &[sys::StdFd],
+    flags: c_int,
+) -> Result<OwnedFd, i32> {
+    if fd == -1 {
+        let path = CString::new(path).map_err(|_| EINVAL)?;
+        sys::open(&path, flags, 0o644).map_err(|e| e.0)
+    } else if allow_streams {
+        let Some(std) = std_fd(fd, wanted) else {
+            return Err(EBADF);
+        };
+        let copy = sys::dup_std(std).map_err(|e| e.0);
+        if close_received {
+            // The descriptor can be used only once.
+            sys::close_std(std);
+        }
+        copy
+    } else {
+        Err(EBADF)
+    }
+}
+
+/// Open a file for writing for the server (a message `MSG_WRITE_OPEN`: `data` is its data), and
+/// tell the server. `peer` is the peer of the client process.
+pub fn file_write_open(
     peer: Option<PeerId>,
-    imsg: *mut imsg,
-    allow_streams: i32,
-    close_received: i32,
-    cb: client_file_cb,
-    cbdata: *mut c_void,
+    data: &[u8],
+    allow_streams: bool,
+    close_received: bool,
+    handler: Option<FileHandler>,
 ) {
-    // SAFETY: the caller gives the valid pointers. The data of the message is the structure and
-    // a NUL-terminated path (the message is as long as the header says).
-    unsafe {
-        let msg = (*imsg).data as *mut msg_write_open;
-        let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-        let path: *const u8;
-        let flags = O_NONBLOCK | O_WRONLY | O_CREAT;
-        let mut error: i32 = 0;
-        'reply: {
-            if msglen < size_of::<msg_write_open>() {
-                fatalx("bad MSG_WRITE_OPEN size");
-            }
-            if msglen == size_of::<msg_write_open>() {
-                path = c!("-");
-            } else {
-                path = msg.add(1).cast();
-            }
-            log_debug!("open write file {} {}", (*msg).stream, _s(path));
+    let flags = O_NONBLOCK | O_WRONLY | O_CREAT;
+    if data.len() < size_of::<msg_write_open>() {
+        fatalx("bad MSG_WRITE_OPEN size");
+    }
+    let (Some(stream), Some(fd), Some(msg_flags)) =
+        (msg_field(data, 0), msg_field(data, 1), msg_field(data, 2))
+    else {
+        fatalx("bad MSG_WRITE_OPEN size");
+    };
+    let path = if data.len() == size_of::<msg_write_open>() {
+        b"-"
+    } else {
+        until_nul(data.get(size_of::<msg_write_open>()..).unwrap_or_default())
+    };
+    log_debug!("open write file {} {}", stream, _b(path));
 
-            if !file_find(files, (*msg).stream).is_null() {
-                error = EBADF;
-                break 'reply;
-            }
-            let cf =
-                file_create_with_peer(peer, files, (*msg).stream, file_handler_raw(cb, cbdata));
-            if (*cf).closed {
-                error = EBADF;
-                break 'reply;
-            }
-
-            (*cf).fd = -1;
-            if (*msg).fd == -1 {
-                (*cf).fd = open(path, (*msg).flags | flags, 0o644);
-            } else if allow_streams != 0 {
-                if (*msg).fd != STDOUT_FILENO && (*msg).fd != STDERR_FILENO {
-                    errno!() = EBADF;
-                } else {
-                    (*cf).fd = dup((*msg).fd);
-                    if close_received != 0 {
-                        close((*msg).fd);
-                    } /* can only be used once */
-                }
-            } else {
-                errno!() = EBADF;
-            }
-            if (*cf).fd == -1 {
-                error = errno!();
-                break 'reply;
-            }
-
-            (*cf).event = bufferevent_new(
-                (*cf).fd,
-                None,
-                Some(file_write_callback),
-                Some(file_write_error_callback),
-                cf.cast(),
-            );
-            if (*cf).event.is_null() {
-                fatalx("out of memory");
-            }
-            bufferevent_enable((*cf).event, EV_WRITE);
-            break 'reply;
+    let error = 'reply: {
+        if PROCESS_FILES.with_borrow(|files| files.contains_key(&stream)) {
+            break 'reply EBADF;
         }
-        // reply:
-        let reply = msg_bytes(&[(*msg).stream, error], b"");
-        debug_assert_eq!(reply.len(), size_of::<msg_write_ready>());
-        peer_send(peer, msgtype::MSG_WRITE_READY, &reply);
+        PROCESS_FILES.with_borrow_mut(|files| {
+            files.insert(
+                stream,
+                ProcessFile {
+                    handler,
+                    peer,
+                    stream,
+                    event: None,
+                    fd: None,
+                    error: 0,
+                    closed: false,
+                },
+            )
+        });
+
+        let fd = match file_open_fd(
+            path,
+            fd,
+            allow_streams,
+            close_received,
+            &[sys::StdFd::Out, sys::StdFd::Err],
+            msg_flags | flags,
+        ) {
+            Ok(fd) => fd,
+            Err(error) => break 'reply error,
+        };
+        let event = BufferEvent::new(
+            fd.as_fd(),
+            None,
+            Some(file_write_callback),
+            Some(file_write_error_callback),
+            id_bits(StreamId(stream)),
+        );
+        event.enable(EV_WRITE);
+        with_process_file(stream, |cf| {
+            cf.event = Some(event);
+            cf.fd = Some(fd);
+        });
+        0
+    };
+    // reply:
+    let reply = msg_bytes(&[stream, error], b"");
+    debug_assert_eq!(reply.len(), size_of::<msg_write_ready>());
+    peer_send(peer, msgtype::MSG_WRITE_READY, &reply);
+}
+
+/// The stream number that a message names, if a file of the client process has it: else a fatal
+/// error.
+fn file_known_stream(data: &[u8]) -> i32 {
+    let stream = msg_field(data, 0).unwrap_or_default();
+    if !PROCESS_FILES.with_borrow(|files| files.contains_key(&stream)) {
+        fatalx("unknown stream number");
+    }
+    stream
+}
+
+/// Write the bytes of a message `MSG_WRITE` (`data` is its data) to a file of the client process.
+pub fn file_write_data(data: &[u8]) {
+    if data.len() < size_of::<msg_write_data>() {
+        fatalx("bad MSG_WRITE size");
+    }
+    let size = data.len() - size_of::<msg_write_data>();
+    let stream = file_known_stream(data);
+    log_debug!("write {} to file {}", size, stream);
+
+    with_process_file(stream, |cf| {
+        if let Some(event) = &cf.event {
+            event.write(data.get(size_of::<msg_write_data>()..).unwrap_or_default());
+        }
+    });
+}
+
+/// Close a file of the client process for a message `MSG_WRITE_CLOSE` (`data` is its data).
+pub fn file_write_close(data: &[u8]) {
+    if data.len() != size_of::<msg_write_close>() {
+        fatalx("bad MSG_WRITE_CLOSE size");
+    }
+    let stream = file_known_stream(data);
+    log_debug!("close file {}", stream);
+
+    let finished = with_process_file(stream, |cf| {
+        cf.closed = true;
+        cf.event
+            .as_ref()
+            .is_none_or(|event| event.output().is_empty())
+    });
+    if finished == Some(true) {
+        file_write_finished(stream);
     }
 }
 
-/// Write the bytes of a message `MSG_WRITE` to a file of the client process.
-///
-/// # Safety
-/// `files` points to the map of the client process and `imsg` to a message that is valid for the
-/// call.
-pub unsafe fn file_write_data(files: *mut client_files, imsg: *mut imsg) {
-    // SAFETY: the caller gives the valid pointers, and the files of the map are valid.
-    unsafe {
-        let msg = (*imsg).data as *mut msg_write_data;
-        let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
+/// A read file of the client process has an error or reached the end (`what` is the events of the
+/// bufferevent): tell the server and free the file.
+fn file_read_finished(stream: i32, what: i16) {
+    log_debug!("read error file {}", stream);
 
-        if msglen < size_of::<msg_write_data>() {
-            fatalx("bad MSG_WRITE size");
-        }
-        let size = msglen - size_of::<msg_write_data>();
-        let cf = file_find(files, (*msg).stream);
-        if cf.is_null() {
-            fatalx("unknown stream number");
-        }
-        log_debug!("write {} to file {}", size, (*cf).stream);
+    let error = if what & EVBUFFER_ERROR != 0 { EIO } else { 0 };
+    let Some(peer) = with_process_file(stream, |cf| cf.peer) else {
+        return;
+    };
+    let msg = msg_bytes(&[stream, error], b"");
+    debug_assert_eq!(msg.len(), size_of::<msg_read_done>());
+    peer_send(peer, msgtype::MSG_READ_DONE, &msg);
 
-        if !(*cf).event.is_null() {
-            bufferevent_write((*cf).event, msg.add(1).cast(), size);
-        }
+    // The event is dropped first, then the descriptor is closed.
+    let fd = with_process_file(stream, |cf| {
+        cf.event = None;
+        cf.fd.take()
+    })
+    .flatten();
+    if let Some(fd) = fd {
+        sys::close(fd);
     }
-}
-
-/// Close a file of the client process for a message `MSG_WRITE_CLOSE`.
-///
-/// # Safety
-/// `files` points to the map of the client process and `imsg` to a message that is valid for the
-/// call.
-pub unsafe fn file_write_close(files: *mut client_files, imsg: *mut imsg) {
-    // SAFETY: the caller gives the valid pointers, and the files of the map are valid.
-    unsafe {
-        let msg = (*imsg).data as *mut msg_write_close;
-        let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-
-        if msglen != size_of::<msg_write_close>() {
-            fatalx("bad MSG_WRITE_CLOSE size");
-        }
-        let cf = file_find(files, (*msg).stream);
-        if cf.is_null() {
-            fatalx("unknown stream number");
-        }
-        log_debug!("close file {}", (*cf).stream);
-        (*cf).closed = true;
-
-        if (*cf).event.is_null() || EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*cf).event)) == 0 {
-            file_write_finished(cf);
-        }
-    }
+    file_free(stream);
 }
 
 /// The bufferevent of a read file of the client process has an error or reached the end.
-///
-/// # Safety
-/// libevent calls this with the `arg` that `file_read_open` gave: a file of the client process
-/// that is valid, with a valid bufferevent and descriptor. The caller does not use the file after
-/// this.
-pub unsafe extern "C-unwind" fn file_read_error_callback(
-    _bev: *mut bufferevent,
-    what: i16,
-    arg: *mut c_void,
-) {
-    // SAFETY: the caller gives a valid file with a valid bufferevent and descriptor.
-    unsafe {
-        let cf = arg as *mut client_file;
+extern "C-unwind" fn file_read_error_callback(_bev: *mut bufferevent, what: i16, arg: *mut c_void) {
+    file_read_finished(id_from_bits::<StreamId>(arg).0, what);
+}
 
-        log_debug!("read error file {}", (*cf).stream);
+/// Copy the next block of the input of a read file into `msg`, as the bytes of a message
+/// `MSG_READ`. It gives the peer and the length of the block, or `None` if the input is empty.
+fn file_read_block(cf: &ProcessFile, msg: &mut Vec<u8>) -> Option<(Option<PeerId>, usize)> {
+    let input = cf.event.as_ref()?.input();
+    let mut bsize = input.len();
 
-        let error = if what & EVBUFFER_ERROR != 0 { EIO } else { 0 };
-        peer_send(
-            (*cf).peer,
-            msgtype::MSG_READ_DONE,
-            &msg_bytes(&[(*cf).stream, error], b""),
-        );
-
-        bufferevent_free((*cf).event);
-        close((*cf).fd);
-        file_free(cf);
+    if bsize == 0 {
+        return None;
     }
+    if bsize > MAX_IMSGSIZE - IMSG_HEADER_SIZE - size_of::<msg_read_data>() {
+        bsize = MAX_IMSGSIZE - IMSG_HEADER_SIZE - size_of::<msg_read_data>();
+    }
+    log_debug!("read {} from file {}", bsize, cf.stream);
+
+    let msglen = size_of::<msg_read_data>() + bsize;
+    msg.clear();
+    msg.reserve(msglen);
+    msg.extend_from_slice(&cf.stream.to_ne_bytes());
+    msg.extend_from_slice(input.data().get(..bsize).unwrap_or_default());
+    Some((cf.peer, bsize))
 }
 
 /// The bufferevent of a read file of the client process has bytes: send them to the server.
-///
-/// # Safety
-/// libevent calls this with the `arg` that `file_read_open` gave: a file of the client process
-/// that is valid, with a valid bufferevent.
-pub unsafe extern "C-unwind" fn file_read_callback(_bev: *mut bufferevent, arg: *mut c_void) {
-    let cf = arg as *mut client_file;
-    // SAFETY: the caller gives a valid file with a valid bufferevent. The bytes that
-    // `EVBUFFER_DATA` gives are `EVBUFFER_LENGTH` long, and the stream field of the file is
-    // an `i32` (the `msg_read_data` structure has only that).
-    unsafe {
-        let mut msg: Vec<u8> = Vec::with_capacity(size_of::<msg_read_data>());
+extern "C-unwind" fn file_read_callback(_bev: *mut bufferevent, arg: *mut c_void) {
+    let stream = id_from_bits::<StreamId>(arg).0;
+    let mut msg: Vec<u8> = Vec::with_capacity(size_of::<msg_read_data>());
 
-        loop {
-            let bdata = EVBUFFER_DATA(EVBUFFER_INPUT((*cf).event));
-            let mut bsize = EVBUFFER_LENGTH(EVBUFFER_INPUT((*cf).event));
+    // The bytes are copied out, so that no borrow of the files is open while the message is queued.
+    while let Some((peer, bsize)) =
+        with_process_file(stream, |cf| file_read_block(cf, &mut msg)).flatten()
+    {
+        peer_send(peer, msgtype::MSG_READ, &msg);
 
-            if bsize == 0 {
-                break;
+        with_process_file(stream, |cf| {
+            if let Some(event) = &cf.event {
+                event.input().drain(bsize);
             }
-            if bsize > MAX_IMSGSIZE - IMSG_HEADER_SIZE - size_of::<msg_read_data>() {
-                bsize = MAX_IMSGSIZE - IMSG_HEADER_SIZE - size_of::<msg_read_data>();
-            }
-            log_debug!("read {} from file {}", bsize, (*cf).stream);
-
-            let msglen = size_of::<msg_read_data>() + bsize;
-            msg.clear();
-            msg.reserve(msglen);
-            msg.extend_from_slice(std::slice::from_raw_parts(
-                &raw const (*cf).stream as *const u8,
-                size_of::<msg_read_data>(),
-            ));
-            msg.extend_from_slice(std::slice::from_raw_parts(bdata, bsize));
-            peer_send((*cf).peer, msgtype::MSG_READ, &msg);
-
-            evbuffer_drain(EVBUFFER_INPUT((*cf).event), bsize);
-        }
+        });
     }
 }
 
-/// Open a file for reading for the server (a message `MSG_READ_OPEN`), and tell the server if
-/// it fails.
-///
-/// # Safety
-/// `files` points to the map of the client process and `imsg` to a message that is valid for the
-/// call. `cb` is valid to call with `cbdata` for as long as the file lives. `peer` is the peer of
-/// the client process.
-pub unsafe fn file_read_open(
-    files: *mut client_files,
+/// Open a file for reading for the server (a message `MSG_READ_OPEN`: `data` is its data), and
+/// tell the server if it fails. `peer` is the peer of the client process.
+pub fn file_read_open(
     peer: Option<PeerId>,
-    imsg: *mut imsg,
-    allow_streams: c_int,
-    close_received: c_int,
-    cb: client_file_cb,
-    cbdata: *mut c_void,
+    data: &[u8],
+    allow_streams: bool,
+    close_received: bool,
+    handler: Option<FileHandler>,
 ) {
-    // SAFETY: the caller gives the valid pointers. The data of the message is the structure and
-    // a NUL-terminated path (the message is as long as the header says).
-    unsafe {
-        let msg = (*imsg).data as *mut msg_read_open;
-        let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-        let path: *const u8;
-        let cf: *mut client_file;
-        let flags = O_NONBLOCK | O_RDONLY;
-        let error;
-
-        'reply: {
-            if msglen < size_of::<msg_read_done>() {
-                fatalx("bad MSG_READ_OPEN size");
-            }
-            if msglen == size_of::<msg_read_done>() {
-                path = c!("-");
-            } else {
-                path = msg.add(1).cast();
-            }
-            log_debug!("open read file {} {}", (*msg).stream, _s(path));
-
-            if !file_find(files, (*msg).stream).is_null() {
-                error = EBADF;
-                break 'reply;
-            }
-            cf = file_create_with_peer(peer, files, (*msg).stream, file_handler_raw(cb, cbdata));
-            if (*cf).closed {
-                error = EBADF;
-                break 'reply;
-            }
-
-            (*cf).fd = -1;
-            if (*msg).fd == -1 {
-                (*cf).fd = open(path, flags, 0);
-            } else if allow_streams != 0 {
-                if (*msg).fd != STDIN_FILENO {
-                    errno!() = EBADF;
-                } else {
-                    (*cf).fd = dup((*msg).fd);
-                    if close_received != 0 {
-                        close((*msg).fd);
-                    }
-                }
-            } else {
-                errno!() = EBADF;
-            }
-            if (*cf).fd == -1 {
-                error = errno!();
-                break 'reply;
-            }
-
-            (*cf).event = bufferevent_new(
-                (*cf).fd,
-                Some(file_read_callback),
-                None,
-                Some(file_read_error_callback),
-                cf.cast(),
-            );
-            if (*cf).event.is_null() {
-                fatalx("out of memory");
-            }
-            bufferevent_enable((*cf).event, EV_READ);
-            return;
-        }
-        // reply:
-        peer_send(
-            peer,
-            msgtype::MSG_READ_DONE,
-            &msg_bytes(&[(*msg).stream, error], b""),
-        );
+    let flags = O_NONBLOCK | O_RDONLY;
+    if data.len() < size_of::<msg_read_open>() {
+        fatalx("bad MSG_READ_OPEN size");
     }
+    let (Some(stream), Some(fd)) = (msg_field(data, 0), msg_field(data, 1)) else {
+        fatalx("bad MSG_READ_OPEN size");
+    };
+    let path = if data.len() == size_of::<msg_read_open>() {
+        b"-"
+    } else {
+        until_nul(data.get(size_of::<msg_read_open>()..).unwrap_or_default())
+    };
+    log_debug!("open read file {} {}", stream, _b(path));
+
+    let error = 'reply: {
+        if PROCESS_FILES.with_borrow(|files| files.contains_key(&stream)) {
+            break 'reply EBADF;
+        }
+        PROCESS_FILES.with_borrow_mut(|files| {
+            files.insert(
+                stream,
+                ProcessFile {
+                    handler,
+                    peer,
+                    stream,
+                    event: None,
+                    fd: None,
+                    error: 0,
+                    closed: false,
+                },
+            )
+        });
+
+        let fd = match file_open_fd(
+            path,
+            fd,
+            allow_streams,
+            close_received,
+            &[sys::StdFd::In],
+            flags,
+        ) {
+            Ok(fd) => fd,
+            Err(error) => break 'reply error,
+        };
+        let event = BufferEvent::new(
+            fd.as_fd(),
+            Some(file_read_callback),
+            None,
+            Some(file_read_error_callback),
+            id_bits(StreamId(stream)),
+        );
+        event.enable(EV_READ);
+        with_process_file(stream, |cf| {
+            cf.event = Some(event);
+            cf.fd = Some(fd);
+        });
+        return;
+    };
+    // reply:
+    peer_send(
+        peer,
+        msgtype::MSG_READ_DONE,
+        &msg_bytes(&[stream, error], b""),
+    );
 }
 
-/// Stop a read of the client process for a message `MSG_READ_CANCEL`.
-///
-/// # Safety
-/// `files` points to the map of the client process and `imsg` to a message that is valid for the
-/// call.
-pub unsafe fn file_read_cancel(files: *mut client_files, imsg: *mut imsg) {
-    // SAFETY: the caller gives the valid pointers, and the files of the map are valid.
-    unsafe {
-        let msg = (*imsg).data as *mut msg_read_cancel;
-        let msglen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-
-        if msglen != size_of::<msg_read_cancel>() {
-            fatalx("bad MSG_READ_CANCEL size");
-        }
-        let cf = file_find(files, (*msg).stream);
-        if cf.is_null() {
-            fatalx("unknown stream number");
-        }
-        log_debug!("cancel file {}", (*cf).stream);
-
-        file_read_error_callback(null_mut(), 0, cf.cast());
+/// Stop a read of the client process for a message `MSG_READ_CANCEL` (`data` is its data).
+pub fn file_read_cancel(data: &[u8]) {
+    if data.len() != size_of::<msg_read_cancel>() {
+        fatalx("bad MSG_READ_CANCEL size");
     }
+    let stream = file_known_stream(data);
+    log_debug!("cancel file {}", stream);
+
+    file_read_finished(stream, 0);
 }
 
 #[cfg(test)]

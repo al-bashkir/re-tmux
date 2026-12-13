@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use core::ffi::{c_int, c_void};
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
@@ -51,16 +50,6 @@ pub struct Imsg {
     pub hdr: ImsgHdr,
     pub fd: Option<OwnedFd>,
     pub data: Vec<u8>,
-}
-
-/// A message as the dispatchers that are not rewritten get it (adapter for `Imsg`: see
-/// `imsg_view` in proc.rs). `data` is null when there is none.
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct imsg {
-    pub hdr: ImsgHdr,
-    pub fd: c_int,
-    pub data: *mut c_void,
 }
 
 /// A channel of messages on a socket (C: `imsgbuf`): the bytes that were read and wait to be

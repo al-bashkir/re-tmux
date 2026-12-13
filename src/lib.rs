@@ -198,7 +198,7 @@ use crate::{
     },
     cmd_parse::*,
     colour::*,
-    compat::{imsg::imsg, *},
+    compat::*,
     control::{control_write, *},
     control_notify::*,
     control_state::*,

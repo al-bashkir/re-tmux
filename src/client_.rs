@@ -29,7 +29,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use crate::compat::{
     WAIT_ANY, closefrom,
-    imsg::{IMSG_HEADER_SIZE, Imsg, MAX_IMSGSIZE, imsg},
+    imsg::{IMSG_HEADER_SIZE, Imsg, MAX_IMSGSIZE},
 };
 use crate::libc::{
     CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENOENT, HUPCL, ICRNL, IXANY, LOCK_EX, LOCK_NB,
@@ -101,8 +101,6 @@ impl ClientProcess {
 
 thread_local! {
     static CLIENT: RefCell<ClientProcess> = const { RefCell::new(ClientProcess::new()) };
-    /// The files that the commands of the client read and write (see `file.rs`).
-    static CLIENT_FILES: RefCell<client_files> = const { RefCell::new(client_files::new()) };
 }
 
 /// Run `f` on the state of the client process. `f` calls nothing else of the client, of `proc` or
@@ -142,12 +140,6 @@ fn client_proc_exit() {
 
 fn client_flags() -> client_flag {
     with_client(|c| c.flags)
-}
-
-/// The files of the client process for the functions of `file.rs`, which take the map by pointer.
-/// The map is not borrowed here: those functions are the only code that touches it.
-fn client_files_ptr() -> *mut client_files {
-    CLIENT_FILES.with(RefCell::as_ptr)
 }
 
 /// What `client_get_lock` found.
@@ -321,11 +313,8 @@ pub fn client_exit_message() -> Vec<u8> {
 }
 
 /// End the client when no file of a command is left to write.
-#[expect(unsafe_code)]
 fn client_exit() {
-    // SAFETY: the map is the one of the client process, and nothing else uses it while the
-    // function runs.
-    if unsafe { file_write_left(client_files_ptr()) } == 0 {
+    if !file_write_left() {
         client_proc_exit();
     }
 }
@@ -729,17 +718,13 @@ fn client_signal(sig: i32) {
     }
 }
 
-fn client_file_check_cb(
-    _c: *mut client,
-    _path: *mut u8,
-    _error: i32,
-    _closed: i32,
-    _buffer: *mut evbuffer,
-    _data: *mut c_void,
-) {
-    if with_client(|c| c.exit_flag) {
-        client_exit();
-    }
+/// The handler of the files of the client process: it runs when a write moved on.
+fn client_file_check_handler() -> Option<FileHandler> {
+    Some(Box::new(|_event| {
+        if with_client(|c| c.exit_flag) {
+            client_exit();
+        }
+    }))
 }
 
 /// A message of the server, copied out of the message of the peer.
@@ -775,7 +760,6 @@ fn client_lost() {
 }
 
 /// The dispatcher of the peer of the server: `msg` is none when the peer is lost or has an error.
-#[expect(unsafe_code)]
 pub(crate) fn client_dispatch(msg: Option<&mut Imsg>) {
     let Some(msg) = msg else {
         client_lost();
@@ -783,14 +767,13 @@ pub(crate) fn client_dispatch(msg: Option<&mut Imsg>) {
     };
 
     let copy = ServerMessage::from_imsg(msg);
-    // The view takes the fd of the message, also when the client shows a session, as before.
-    let mut view = imsg_view(msg);
+    // The fd of the message stays open, also when the client shows a session: nobody takes it, as
+    // in tmux 3.8.
+    std::mem::forget(msg.fd.take());
     if with_client(|c| c.attached) {
         client_dispatch_attached(&copy);
     } else {
-        // SAFETY: `view` is the view of `msg`, which lives for the call, and its data is not
-        // changed meanwhile.
-        unsafe { client_dispatch_wait(&copy, &raw mut view) };
+        client_dispatch_wait(&copy);
     }
 }
 
@@ -832,13 +815,9 @@ fn client_dispatch_exit_message(data: &[u8]) {
     }
 }
 
-/// The messages of the server that the client handles before it shows a session. `imsg` is the
-/// message of the peer that `msg` was copied from: the functions of the files read it.
-///
-/// # Safety
-/// `imsg` is a message of the peer that lives for the call.
+/// The messages of the server that the client handles before it shows a session.
 #[expect(unsafe_code)]
-unsafe fn client_dispatch_wait(msg: &ServerMessage, imsg: *mut imsg) {
+fn client_dispatch_wait(msg: &ServerMessage) {
     // static mut PLEDGE_APPLIED: i32 = 0;
 
     /*
@@ -897,37 +876,23 @@ unsafe fn client_dispatch_wait(msg: &ServerMessage, imsg: *mut imsg) {
             let _ = client_send(msgtype::MSG_EXITING, &[]);
         }
         msgtype::MSG_EXITED => client_proc_exit(),
-        // SAFETY: the map is the one of the client process, and `imsg` is the message of the
-        // caller. The same holds for the file calls below.
-        msgtype::MSG_READ_OPEN => unsafe {
-            file_read_open(
-                client_files_ptr(),
-                with_client(|c| c.peer),
-                imsg,
-                1,
-                !client_flags().intersects(client_flag::CONTROL) as i32,
-                Some(client_file_check_cb),
-                null_mut(),
-            );
-        },
-        // SAFETY: as for MSG_READ_OPEN.
-        msgtype::MSG_READ_CANCEL => unsafe { file_read_cancel(client_files_ptr(), imsg) },
-        // SAFETY: as for MSG_READ_OPEN.
-        msgtype::MSG_WRITE_OPEN => unsafe {
-            file_write_open(
-                client_files_ptr(),
-                with_client(|c| c.peer),
-                imsg,
-                1,
-                !client_flags().intersects(client_flag::CONTROL) as i32,
-                Some(client_file_check_cb),
-                null_mut(),
-            );
-        },
-        // SAFETY: as for MSG_READ_OPEN.
-        msgtype::MSG_WRITE => unsafe { file_write_data(client_files_ptr(), imsg) },
-        // SAFETY: as for MSG_READ_OPEN.
-        msgtype::MSG_WRITE_CLOSE => unsafe { file_write_close(client_files_ptr(), imsg) },
+        msgtype::MSG_READ_OPEN => file_read_open(
+            with_client(|c| c.peer),
+            data,
+            true,
+            !client_flags().intersects(client_flag::CONTROL),
+            client_file_check_handler(),
+        ),
+        msgtype::MSG_READ_CANCEL => file_read_cancel(data),
+        msgtype::MSG_WRITE_OPEN => file_write_open(
+            with_client(|c| c.peer),
+            data,
+            true,
+            !client_flags().intersects(client_flag::CONTROL),
+            client_file_check_handler(),
+        ),
+        msgtype::MSG_WRITE => file_write_data(data),
+        msgtype::MSG_WRITE_CLOSE => file_write_close(data),
         msgtype::MSG_OLDSTDERR | msgtype::MSG_OLDSTDIN | msgtype::MSG_OLDSTDOUT => {
             c_eprintln!("server version is too old for client");
             client_proc_exit();
@@ -1029,7 +994,6 @@ fn client_dispatch_attached(msg: &ServerMessage) {
 }
 
 #[cfg(test)]
-#[expect(unsafe_code)]
 mod tests {
     use super::*;
 
@@ -1137,11 +1101,7 @@ mod tests {
 
     #[test]
     fn ready_makes_the_client_attached_and_an_unknown_type_does_nothing() {
-        let wait = |msg: &ServerMessage| {
-            // SAFETY: only the messages that read no file message are used, so the pointer is not
-            // read.
-            unsafe { client_dispatch_wait(msg, null_mut()) }
-        };
+        let wait = client_dispatch_wait;
         wait(&ServerMessage {
             type_: 399,
             peerid: 8,

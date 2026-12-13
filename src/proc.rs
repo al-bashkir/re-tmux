@@ -25,7 +25,7 @@ use crate::libc::{
 use crate::sys::{self, Errno, SignalAction, sigaction};
 use crate::*;
 use std::cell::{Cell, RefCell};
-use std::os::fd::{AsFd, AsRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
 /// A process of retmux: the client, or the server. `proc_start` makes it and never frees it, so the
 /// functions that take it get a `&'static` reference.
@@ -175,22 +175,6 @@ pub extern "C-unwind" fn proc_event_cb(_fd: i32, events: i16, arg: *mut c_void) 
     }
 
     proc_update_event(id);
-}
-
-/// The view of a message that the dispatchers get (adapter for dispatchers that take `*mut imsg`).
-/// The view points to the data of `msg`, so it is valid while `msg` lives and is not changed. The
-/// fd of `msg` goes into the view as a number and stays open until the dispatcher takes it with
-/// `imsg_get_fd`; one that nobody takes stays open, as in tmux 3.8.
-pub(crate) fn imsg_view(msg: &mut Imsg) -> imsg {
-    imsg {
-        hdr: msg.hdr,
-        fd: msg.fd.take().map_or(-1, IntoRawFd::into_raw_fd),
-        data: if msg.data.is_empty() {
-            null_mut()
-        } else {
-            msg.data.as_mut_ptr().cast()
-        },
-    }
 }
 
 /// The libevent callback of the signal events of a process: `arg` has the index of the process, and

@@ -347,6 +347,53 @@ pub(crate) fn close(fd: OwnedFd) {
     unsafe { libc::close(raw) };
 }
 
+/// Close a descriptor and give the error of `close`, if any. The owner of `fd` is gone, as for
+/// `close`.
+pub(crate) fn close_checked(fd: OwnedFd) -> Result<(), Errno> {
+    let raw = fd.into_raw_fd();
+    // SAFETY: `raw` is not owned by anything now, so this is the only close of it.
+    if unsafe { libc::close(raw) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// One of the three standard descriptors of the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StdFd {
+    In,
+    Out,
+    Err,
+}
+
+impl StdFd {
+    fn number(self) -> libc::c_int {
+        match self {
+            StdFd::In => libc::STDIN_FILENO,
+            StdFd::Out => libc::STDOUT_FILENO,
+            StdFd::Err => libc::STDERR_FILENO,
+        }
+    }
+}
+
+/// Make a copy of a standard descriptor (`dup`). The copy is not close-on-exec.
+pub(crate) fn dup_std(fd: StdFd) -> Result<OwnedFd, Errno> {
+    // SAFETY: dup takes an int and no pointer.
+    let copy = unsafe { libc::dup(fd.number()) };
+    if copy == -1 {
+        return Err(Errno::last());
+    }
+    // SAFETY: dup made the descriptor, and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
+/// Close a standard descriptor of the process (`close`). An error is not reported. The process
+/// has no owner for these descriptors, so nothing closes them a second time.
+pub(crate) fn close_std(fd: StdFd) {
+    // SAFETY: close takes an int and no pointer.
+    unsafe { libc::close(fd.number()) };
+}
+
 /// The user id of the process (`getuid`).
 pub(crate) fn getuid() -> libc::uid_t {
     // SAFETY: getuid takes no argument and cannot fail.
