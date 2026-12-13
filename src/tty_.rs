@@ -2025,25 +2025,33 @@ impl TtyTarget {
         }
     }
 
+    /// The pane of the target (null if the target has none, or the pane is gone). A write looks it
+    /// up once and gives it to `set_client` for each client.
+    fn pane_ptr(self) -> *mut window_pane {
+        match self {
+            TtyTarget::Pane(id) => pane_ptr_any(id),
+            #[cfg(feature = "sixel")]
+            TtyTarget::PaneImage(id) => pane_ptr_any(id),
+            _ => null_mut(),
+        }
+    }
+
     /// Fit the context to the client: 1 if the client shows the object (the context is set for
-    /// it), 0 if it does not, -1 to stop the walk over the clients.
+    /// it), 0 if it does not, -1 to stop the walk over the clients. `wp` is `self.pane_ptr()`.
     #[expect(unsafe_code)]
-    fn set_client(self, ctx: &mut tty_ctx, c: &mut client) -> i32 {
-        // SAFETY: the client has a session (`tty_client_ready` checked it), and the pane pointers
-        // come from the table: an object that is gone gives null, which the callee checks, and
-        // the others are not freed while the command runs.
+    fn set_client(self, wp: *mut window_pane, ctx: &mut tty_ctx, c: &mut client) -> i32 {
+        // SAFETY: the client has a session (`tty_client_ready` checked it), and `wp` comes from the
+        // table: a pane that is gone gives null, which is checked here, and the others are not
+        // freed while the command runs.
         unsafe {
             match self {
                 TtyTarget::None => 0,
-                TtyTarget::Pane(id) => match pane_ptr_any(id) {
-                    wp if wp.is_null() => 0,
-                    wp => screen_write_set_client(wp, ctx, c),
-                },
+                TtyTarget::Pane(_) if wp.is_null() => 0,
+                TtyTarget::Pane(_) => screen_write_set_client(wp, ctx, c),
                 #[cfg(feature = "sixel")]
-                TtyTarget::PaneImage(id) => match pane_ptr_any(id) {
-                    wp if wp.is_null() => 0,
-                    wp => tty_image_set_client(wp, ctx, c),
-                },
+                TtyTarget::PaneImage(_) if wp.is_null() => 0,
+                #[cfg(feature = "sixel")]
+                TtyTarget::PaneImage(_) => tty_image_set_client(wp, ctx, c),
                 TtyTarget::Popup(id) => popup_set_client(id, ctx, c),
             }
         }
@@ -2059,6 +2067,9 @@ pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
     if matches!(target, TtyTarget::None) {
         return;
     }
+    // The pane is the same for each client: one lookup for the walk, made for the first client that
+    // is ready (a write with no such client has no lookup).
+    let mut pane = None;
 
     // One borrow for the whole walk, not one per step: this runs for each drawn cell. Drawing
     // adds, closes and removes no client, as the plain TAILQ_FOREACH of C assumes.
@@ -2069,7 +2080,8 @@ pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
         if !tty_client_ready(ctx, c) {
             return ControlFlow::Continue(());
         }
-        let state = target.set_client(ctx, c);
+        let wp = *pane.get_or_insert_with(|| target.pane_ptr());
+        let state = target.set_client(wp, ctx, c);
         if state == -1 {
             return ControlFlow::Break(());
         }
@@ -2083,7 +2095,8 @@ pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
 /// Only write to the incoming tty instead of every client.
 #[cfg(feature = "sixel")]
 pub fn tty_write_one(cmdfn: tty_cmd_fn, c: &mut client, ctx: &mut tty_ctx, src: &tty_src<'_>) {
-    let state = ctx.target.set_client(ctx, c);
+    let wp = ctx.target.pane_ptr();
+    let state = ctx.target.set_client(wp, ctx, c);
     if state == 1 {
         cmdfn(c, ctx, src);
     }
@@ -3632,7 +3645,7 @@ pub fn tty_default_colours_for(wp: PaneId, active: bool) -> Option<(i32, i32, u3
 
 /// The cached colours and dim percentage of the pane style: those of the active style if the pane
 /// is active and the style sets them.
-fn tty_cached_colours(p: &window_pane, active: bool) -> (i32, i32, u32) {
+pub fn tty_cached_colours(p: &window_pane, active: bool) -> (i32, i32, u32) {
     let fg = if active && p.cached_active_gc.fg != 8 {
         p.cached_active_gc.fg
     } else {

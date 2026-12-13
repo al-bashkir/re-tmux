@@ -265,7 +265,17 @@ pub unsafe fn screen_write_set_client(
             return 0;
         }
 
-        if (*(*c.session_ptr()).curw_ptr()).window_ptr() != (*wp).window_ptr() {
+        // The window of the current winlink of the client against the window of the pane, by ID:
+        // one scope (the session and its winlink) for each client and no lookup for the pane.
+        let shown = c.session.and_then(|s| {
+            with_state(|st| {
+                let wl = st.sessions.with_any(s, |s| s.curw_id).flatten()?;
+                st.winlinks
+                    .with(wl, |x| x.window_ref.as_ref().map(Held::id))
+                    .flatten()
+            })
+        });
+        if shown.is_none() || shown != (*wp).window_id {
             return 0;
         }
         if (*wp).layout_cell.is_none() {
@@ -954,9 +964,14 @@ impl screen_write_ctx<'_> {
         // SAFETY: `wp` is a valid pane (the start functions say so), and `ttyctx` is a `tty_ctx`
         // that `initctx` is setting up (it has the default cell: only the colours change).
         unsafe {
-            if let Some((fg, bg, dim)) =
+            // This runs for each line of output, and the style of a pane is nearly always cached, so
+            // that case reads the pane and has no lookup.
+            let colours = if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
                 tty_default_colours_for(PaneId((*wp).id), self.pane_is_active())
-            {
+            } else {
+                Some(tty_cached_colours(&*wp, self.pane_is_active()))
+            };
+            if let Some((fg, bg, dim)) = colours {
                 ttyctx.defaults.fg = fg;
                 ttyctx.defaults.bg = bg;
                 ttyctx.style_ctx.dim = dim;
