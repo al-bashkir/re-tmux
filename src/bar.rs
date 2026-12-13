@@ -770,7 +770,7 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
         {
             let ft = format_create(
                 c,
-                null_mut(),
+                None,
                 FORMAT_NONE,
                 format_flags::FORMAT_STATUS | format_flags::FORMAT_NOJOBS,
             );

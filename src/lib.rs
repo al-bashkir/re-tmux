@@ -1563,7 +1563,7 @@ struct window_pane {
     status: i32,
     dead_time: timeval,
     /// new-pane -W: the command queue item that waits for the pane to exit.
-    wait_item: *mut cmdq_item,
+    wait_item: Option<CmdqItemId>,
     /// The editor that runs in this pane (see `spawn_editor`).
     editor: *mut spawn_editor_state,
 
@@ -3181,7 +3181,8 @@ const SPAWN_ZOOM: spawn_flags = spawn_flags::SPAWN_ZOOM;
 /// Spawn common context.
 #[repr(C)]
 struct spawn_context {
-    item: *mut cmdq_item,
+    /// The ID of the command queue item, plus one (so that the zeroed value is none).
+    item: Option<std::num::NonZeroU64>,
 
     s: *mut session,
     wl: *mut winlink,
@@ -3203,6 +3204,16 @@ struct spawn_context {
 }
 
 impl spawn_context {
+    /// Set the command queue item that makes the window or pane.
+    fn set_item(&mut self, item: CmdqItemId) {
+        self.item = std::num::NonZeroU64::new(item.0.wrapping_add(1));
+    }
+
+    /// The command queue item that makes the window or pane, if there is one.
+    fn item(&self) -> Option<CmdqItemId> {
+        self.item.map(|id| CmdqItemId(id.get().wrapping_sub(1)))
+    }
+
     /// Set the layout cell of the new pane.
     fn set_cell(&mut self, lc: LayoutCellId) {
         self.lc = std::num::NonZeroU64::new(lc.0.wrapping_add(1));

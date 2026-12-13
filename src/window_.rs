@@ -719,8 +719,7 @@ pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
 
         // If a command queue item is blocked on this pane, wait for the exit status of the child
         // before destroying it.
-        if !(*wp).wait_item.is_null()
-            && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
+        if (*wp).wait_item.is_some() && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY)
         {
             return false;
         }
@@ -1879,7 +1878,8 @@ pub fn window_pane_set_number_option_id(wp: PaneId, name: &str, value: i64) {
 /// Make a command queue item wait until the command of a pane exits (nothing if the pane is
 /// gone); `window_pane_wait_finish_id` continues it.
 pub fn window_pane_set_wait_item_id(wp: PaneId, item: CmdqItemId) {
-    let item = cmdq_item_ptr(item);
+    // An item that is gone is no item.
+    let item = cmdq_item_exists(item).then_some(item);
     with_state(|st| st.panes.with_mut_any(wp, |p| p.wait_item = item));
 }
 
@@ -2348,7 +2348,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         tty: [0; TTY_NAME_MAX],
         status: 0,
         dead_time: zero_time,
-        wait_item: null_mut(),
+        wait_item: None,
         editor: null_mut(),
         output_generation: 0,
         agent_checked: 0,
@@ -2422,18 +2422,11 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
 
 /// Continue the command queue item that waits for the pane to exit (new-pane -W), with the exit
 /// status of the pane as the status of the client.
-///
-/// # Safety
-/// The wait item of the pane (the command queue item that new-pane -W stored) is null or a valid
-/// item that is not continued yet.
-pub unsafe fn window_pane_wait_finish_id(id: PaneId) {
+pub fn window_pane_wait_finish_id(id: PaneId) {
     // The item and the status are read in one scope. The command queue runs after it.
     let waiting = with_state(|st| {
         st.panes.with_mut_any(id, |wp| {
-            let item = std::mem::replace(&mut wp.wait_item, null_mut());
-            if item.is_null() {
-                return None;
-            }
+            let item = wp.wait_item.take()?;
 
             let mut retval = 128 + libc::SIGHUP;
             if wp.flags.intersects(window_pane_flags::PANE_STATUSREADY) {
@@ -2451,14 +2444,16 @@ pub unsafe fn window_pane_wait_finish_id(id: PaneId) {
         return;
     };
 
-    // SAFETY: the item is valid (see the safety section of this function), and the scope is over.
-    unsafe {
-        let c = cmdq_get_client(item);
-        if !c.is_null() && (*c).session.is_null() {
-            (*c).retval = retval;
-        }
-        cmdq_continue(item);
+    if let Some(c) = cmdq_get_client_id(item) {
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                if c.session.is_null() {
+                    c.retval = retval;
+                }
+            })
+        });
     }
+    cmdq_continue_id(item);
 }
 
 // Free the modes without window_pane_reset_mode, which may try to destroy the pane again.
@@ -2517,19 +2512,16 @@ fn window_mode_entry_remove(mode: ModeId) {
 /// a screen (`window_mode_with_screen`).
 ///
 /// # Safety
-/// `wme` is an entry of the table. `item`, `fs` and `args` are null or valid for the `init` function
-/// of the mode.
+/// `wme` is an entry of the table. `fs` and `args` are null or valid for the `init` function of the
+/// mode.
 unsafe fn window_mode_init(
     wme: NonNull<window_mode_entry>,
-    item: *mut cmdq_item,
+    item: Option<CmdqItemId>,
     fs: *mut cmd_find_state,
     args: *mut args,
 ) -> bool {
     // SAFETY: the caller gives a valid entry, and its mode is a mode static.
     let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
-    let item = (!item.is_null())
-        // SAFETY: the caller gives a valid item if it is not null.
-        .then(|| unsafe { cmdq_item_id_of(item) });
     // SAFETY: the caller gives a valid state and valid arguments if they are not null.
     let (fs, args) = unsafe { (fs.as_ref().copied(), args.as_ref()) };
     (mode.ops.init)(id, item, fs, args).is_some()
@@ -2899,13 +2891,13 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
 /// `window_pane_set_mode_id`).
 ///
 /// # Safety
-/// `wp` is a live pane. `mode` is a mode static. `swp`, `item`, `fs` and `args` are null or valid
-/// for the `init` function of the mode.
+/// `wp` is a live pane. `mode` is a mode static. `swp`, `fs` and `args` are null or valid for the
+/// `init` function of the mode.
 pub unsafe fn window_pane_set_mode(
     wp: *mut window_pane,
     swp: *mut window_pane,
     mode: *const window_mode,
-    item: *mut cmdq_item,
+    item: Option<CmdqItemId>,
     fs: *mut cmd_find_state,
     args: *mut args,
 ) -> i32 {
@@ -2915,7 +2907,7 @@ pub unsafe fn window_pane_set_mode(
             pane_id_of(wp),
             (!swp.is_null()).then(|| pane_id_of(swp)),
             &*mode,
-            (!item.is_null()).then(|| cmdq_item_id_of(item)),
+            item,
             fs.as_ref(),
             args.as_ref(),
         )
@@ -2941,7 +2933,8 @@ pub fn window_pane_set_mode_id(
     }
     let swp = swp.map_or(null_mut(), pane_ptr_any);
     let name = mode.name;
-    let item = item.map_or(null_mut(), cmdq_item_ptr);
+    // An item that is gone is no item.
+    let item = item.filter(|&item| cmdq_item_exists(item));
     let mut fs = fs.copied();
     let fs = fs.as_mut().map_or(null_mut(), std::ptr::from_mut);
     let args_ptr = args.map_or(null_mut(), |a| std::ptr::from_ref(a).cast_mut());

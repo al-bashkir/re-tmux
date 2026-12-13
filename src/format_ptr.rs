@@ -482,21 +482,15 @@ pub(crate) fn cycle_start_timer(c: ClientId) {
 /// Make a tree (adapter for the callers that hold pointers).
 ///
 /// # Safety
-/// `c` is null or points to a live or closed client, and `item` is null or points to an item in
-/// the table.
+/// `c` is null or points to a live or closed client.
 pub unsafe fn format_create(
     c: *mut client,
-    item: *mut cmdq_item,
+    item: Option<CmdqItemId>,
     tag: i32,
     flags: format_flags,
 ) -> *mut format_tree {
     // SAFETY: as the caller says.
-    let (c, item) = unsafe {
-        (
-            (!c.is_null()).then(|| client_id_of(c)),
-            (!item.is_null()).then(|| cmdq_item_id_of(item)),
-        )
-    };
+    let c = unsafe { (!c.is_null()).then(|| client_id_of(c)) };
     format_create_ids(c, item, tag, flags)
 }
 
@@ -548,7 +542,7 @@ pub unsafe fn format_expand(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
 
 /// Expand a single string.
 pub unsafe fn format_single(
-    item: *mut cmdq_item,
+    item: Option<CmdqItemId>,
     fmt: &str,
     c: *mut client,
     s: *mut session,
@@ -565,7 +559,7 @@ pub unsafe fn format_single(
 
 /// Expand a single C string. The bytes that are not valid UTF-8 stay as they are.
 pub unsafe fn format_single_cstr(
-    item: *mut cmdq_item,
+    item: Option<CmdqItemId>,
     fmt: *const u8,
     c: *mut client,
     s: *mut session,
@@ -584,7 +578,7 @@ pub unsafe fn format_single_cstr(
 
 /// Create and add defaults.
 pub unsafe fn format_create_defaults(
-    item: *mut cmdq_item,
+    item: Option<CmdqItemId>,
     c: *mut client,
     s: *mut session,
     wl: *mut winlink,
@@ -592,16 +586,13 @@ pub unsafe fn format_create_defaults(
 ) -> *mut format_tree {
     // SAFETY: as the caller says: the pointers are null or those of live objects.
     unsafe {
-        let ft = if !item.is_null() {
-            format_create(
-                cmdq_get_client(item),
-                item,
-                FORMAT_NONE,
-                format_flags::empty(),
-            )
-        } else {
-            format_create(null_mut(), item, FORMAT_NONE, format_flags::empty())
-        };
+        let ft = format_create_ids(
+            item.and_then(cmdq_get_client_id)
+                .filter(|&c| !client_ptr_any(c).is_null()),
+            item,
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
         format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
         ft
     }
@@ -832,7 +823,7 @@ impl FormatTree {
         flags: format_flags,
     ) -> Self {
         // An item that is gone is no item.
-        let item = item.filter(|&item| !cmdq_item_ptr(item).is_null());
+        let item = item.filter(|&item| cmdq_item_exists(item));
         let ft = format_create_ids(client, item, tag, flags);
         Self {
             // SAFETY: `format_create_ids` gives a new tree.
@@ -850,7 +841,7 @@ impl FormatTree {
     /// A tree for the client and the target of an item, with the defaults of the target
     /// (`format_create_from_target`).
     pub fn from_target(item: CmdqItemId) -> Self {
-        if cmdq_item_ptr(item).is_null() {
+        if !cmdq_item_exists(item) {
             // The item is gone: there is no target.
             return Self::new(None, None, FORMAT_NONE, format_flags::empty());
         }
@@ -1015,7 +1006,7 @@ mod client_not_identified_tests {
             // The tree holds the client by its ID: the client is in the table.
             let id = client_id_of(&raw const *c);
             with_state(|st| st.clients.insert_raw(id, NonNull::from(&mut *c)));
-            let ft = format_create(null_mut(), null_mut(), 0, format_flags::empty());
+            let ft = format_create(null_mut(), None, 0, format_flags::empty());
             (*ft).c = Some(id);
             assert!(matches!(
                 format_cb_client_name(&*ft),

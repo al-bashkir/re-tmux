@@ -186,13 +186,7 @@ fn cmd_resize_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
 /// The mouse event of the key event of an item (a copy), or none if the item is gone.
 pub fn cmd_resize_pane_item_mouse(item: CmdqItemId) -> Option<mouse_event> {
-    let item = cmdq_item_ptr(item);
-    if item.is_null() {
-        return None;
-    }
-    // SAFETY: the table gave the pointer of an item just now. The key event is a field of its
-    // state, and the mouse event is a plain value that is copied out.
-    Some(unsafe { (*cmdq_get_event(item)).m })
+    cmdq_get_event_id(item).map(|event| event.m)
 }
 
 /// Set what a mouse drag of a client does on each move, or clear it (`Off`).

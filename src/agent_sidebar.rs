@@ -636,7 +636,7 @@ pub(crate) unsafe fn style_cell(c: *mut client, oo: &options, name: &CStr) -> gr
     // SAFETY: the caller gives a valid client; the format tree is made and freed here, and the
     // style options only read the options.
     unsafe {
-        let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
+        let ft = format_create_defaults(None, c, null_mut(), null_mut(), null_mut());
         let mut gc: grid_cell = zeroed();
         style_apply(&mut gc, oo, &name.to_string_lossy(), Some(&*ft));
         format_free(ft);

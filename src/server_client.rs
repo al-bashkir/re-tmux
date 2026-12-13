@@ -1766,11 +1766,11 @@ fn server_client_handle_dead_key(wp: Option<PaneId>, key: key_code) -> bool {
 #[expect(unsafe_code)]
 unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event) -> cmd_retval {
     unsafe {
-        let item = cmdq_item_ptr(item_id);
+        let item = cmdq_item_exists(item_id).then_some(item_id);
         // The client of a key from send-keys -K is not the client of the queue.
         let ec = (*event).client;
         let c = if ec.is_null() {
-            cmdq_get_client(item)
+            cmdq_get_client_id(item_id).map_or(null_mut(), client_ptr_any)
         } else {
             ec
         };
@@ -2003,7 +2003,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                                 // (used above), and `event` is valid.
                                 key_bindings_dispatch(
                                     &*bd,
-                                    (!item.is_null()).then(|| cmdq_item_id_of(item)),
+                                    item,
                                     Some(client_id_of(c)),
                                     event.as_ref(),
                                     Some(&fs),
@@ -2343,32 +2343,24 @@ pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) ->
     unsafe { server_client_handle_key0(client_id_of(c), event, None, None) }
 }
 
-/// Handle a key event: run it after a queue item (send-keys -K) and give back the last new item
-/// (adapter for the callers that hold pointers).
+/// Handle a key event: run it after a queue item (send-keys -K). It gives the result of the
+/// handler and the last new item (adapter for the callers that hold a client pointer).
 ///
 /// # Safety
-/// `c` is a client in the table, `event` is a valid key event that the queued callback frees,
-/// `after` is an item in the queue, and `next` is null or valid for a write.
+/// `c` is a client in the table, `event` is a valid key event that the queued callback frees, and
+/// `after` is an item in the queue.
 #[expect(unsafe_code)]
 pub unsafe fn server_client_handle_key_after(
     c: *mut client,
     event: *mut key_event,
-    after: *mut cmdq_item,
-    next: *mut *mut cmdq_item,
-) -> i32 {
+    after: CmdqItemId,
+) -> (i32, Option<CmdqItemId>) {
     // SAFETY: as the caller says.
     unsafe {
         let mut last = None;
-        let result = server_client_handle_key0(
-            client_id_of(c),
-            event,
-            (!after.is_null()).then(|| cmdq_item_id_of(after)),
-            (!next.is_null() && !after.is_null()).then_some(&mut last),
-        );
-        if !next.is_null() && !after.is_null() {
-            *next = last.map_or(null_mut(), cmdq_item_ptr);
-        }
-        result
+        let result =
+            server_client_handle_key0(client_id_of(c), event, Some(after), Some(&mut last));
+        (result, last)
     }
 }
 
@@ -3315,7 +3307,7 @@ pub unsafe fn server_client_set_title(c: *mut client) {
 
         let template = options_get_string_((*s).options_ref(), "set-titles-string");
 
-        let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::empty());
+        let ft = format_create(c, None, FORMAT_NONE, format_flags::empty());
         format_defaults(ft, c, None, None, None);
 
         let title = format_expand_time(ft, template);
@@ -4137,7 +4129,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                     wp,
                     null_mut(),
                     &raw const WINDOW_VIEW_MODE,
-                    null_mut(),
+                    None,
                     null_mut(),
                     null_mut(),
                 );
@@ -4186,7 +4178,7 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
             return;
         }
 
-        let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+        let ft = format_create(c, None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
         format_defaults(ft, c, None, None, None);
 
         // Without a theme report from the terminal, use the theme of its background colour.

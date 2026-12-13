@@ -161,10 +161,21 @@ impl fmt::Display for LogItem {
     }
 }
 
-/// The pointer of an item (adapter for old code that has `*mut cmdq_item`). It dereferences
-/// nothing. It is null if the item is gone.
-pub fn cmdq_item_ptr(id: CmdqItemId) -> *mut cmdq_item {
+/// The pointer of an item (adapter for the callbacks that take `*mut cmdq_item`). It is null if the
+/// item is gone.
+fn cmdq_item_ptr(id: CmdqItemId) -> *mut cmdq_item {
     with_state(|st| st.cmdq_items.find(id)).map_or(null_mut(), NonNull::as_ptr)
+}
+
+/// True if the item is in the table (it is not removed yet).
+pub fn cmdq_item_exists(id: CmdqItemId) -> bool {
+    with_item(id, |_| ()).is_some()
+}
+
+/// The address of an item, for a line of the log only: null if the item is gone. The caller cannot
+/// read through it.
+pub fn cmdq_item_log_addr(id: CmdqItemId) -> *const () {
+    cmdq_item_ptr(id).cast_const().cast()
 }
 
 /// The ID of an item (adapter for old code that has `*mut cmdq_item`).
@@ -277,26 +288,6 @@ unsafe fn client_key(c: *const client) -> Option<ClientId> {
 pub unsafe fn cmdq_get_client(item: *mut cmdq_item) -> *mut client {
     // SAFETY: as the caller says.
     unsafe { (*item).client.map_or(null_mut(), client_ptr_any) }
-}
-
-/// The target of the command of an item.
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_get_target(item: *mut cmdq_item) -> *mut cmd_find_state {
-    // SAFETY: as the caller says.
-    unsafe { &raw mut (*item).target }
-}
-
-/// The key event of the state of an item. The items of a group share the state, so a write is
-/// seen by all of them, as in C.
-///
-/// # Safety
-/// `item` is an item in the table.
-pub unsafe fn cmdq_get_event(item: *mut cmdq_item) -> *mut key_event {
-    // SAFETY: as the caller says.
-    let state: &cmdq_state = unsafe { &(*item).state };
-    state.event.as_ptr()
 }
 
 // The readers by ID. They give copies, so the caller holds no borrow of the item. An item that is
@@ -628,15 +619,6 @@ pub fn cmdq_insert_hook_id(
     }
 
     events_fire(&name, ep);
-}
-
-/// Let a waiting item go on (adapter for the callers that hold an item pointer).
-///
-/// # Safety
-/// `item` is an item that is in a queue.
-pub unsafe fn cmdq_continue(item: *mut cmdq_item) {
-    // SAFETY: as the caller says.
-    cmdq_continue_id(unsafe { cmdq_item_id_of(item) });
 }
 
 /// Let a waiting item go on: the queue takes it from the front at its next run. An item that is

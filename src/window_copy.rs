@@ -6326,7 +6326,7 @@ pub unsafe fn window_copy_write_line(
         let width = mode.width(hsize, screen_size_y((*data).backing));
         let content_sx = window_copy_content_sx(width, sx);
 
-        let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
+        let ft = format_create_defaults(None, null_mut(), null_mut(), null_mut(), wp);
         let st = CopyStyles::new(oo, ft, width != 0);
 
         if width != 0 {

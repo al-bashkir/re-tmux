@@ -1053,8 +1053,7 @@ impl cmd_find_state {
     ) -> i32 {
         let __func__ = "cmd_find_target";
 
-        let item_ptr = cmdq_item_ptr(item);
-        if item_ptr.is_null() {
+        if !cmdq_item_exists(item) {
             *self = Self::cleared(flags);
             return if flags.intersects(cmd_find_flags::CMD_FIND_CANFAIL) {
                 0
@@ -1094,7 +1093,7 @@ impl cmd_find_state {
                     __func__,
                     String::from_utf8_lossy(target.unwrap_or(b"none")),
                     s,
-                    item_ptr,
+                    cmdq_item_log_addr(item),
                     cmd_find_flags_names(flags),
                 );
             }
@@ -1150,7 +1149,9 @@ impl cmd_find_state {
 
             // Mouse target is a plain = or {mouse}.
             if target == b"=" || target == b"{mouse}" {
-                let m = &raw mut (*cmdq_get_event(item_ptr)).m;
+                let mut event_m =
+                    cmdq_get_event_id(item).map_or_else(mouse_event::default, |e| e.m);
+                let m = &raw mut event_m;
                 match type_ {
                     cmd_find_type::CMD_FIND_PANE => {
                         let mut s = self.s_ptr();

@@ -102,12 +102,6 @@ fn pane_key(
     }
 }
 
-/// The ID of an item that the queue code gave as a pointer, or none for null.
-fn item_id_of(item: *mut cmdq_item) -> Option<CmdqItemId> {
-    // SAFETY: the queue code gives null or the pointer of an item that is in a queue.
-    NonNull::new(item).map(|item| unsafe { cmdq_item_id_of(item.as_ptr()) })
-}
-
 /// The number option `name` of a session.
 fn session_number(s: Option<SessionId>, name: &str) -> Option<i64> {
     with_state(|st| {
@@ -141,18 +135,22 @@ pub fn cmd_send_keys_inject_key(
             m: mouse_event::default(),
             buf: None,
         }));
-        let mut new_after = after.map_or(null_mut(), cmdq_item_ptr);
         // SAFETY: `tc` is the pointer of a client that the table gave just now. `event` is a new
         // event that the client code keeps if it queues it (the callback of the queue frees it) and
-        // leaves to us if it does not (a result of 0). `new_after` is null or the pointer of an item.
+        // leaves to us if it does not (a result of 0). `after` is an item that is in a queue.
         unsafe {
-            if after.is_none() {
-                if server_client_handle_key(tc, event) != 0 {
-                    return Some(item);
+            match after {
+                None => {
+                    if server_client_handle_key(tc, event) != 0 {
+                        return Some(item);
+                    }
                 }
-            } else if server_client_handle_key_after(tc, event, new_after, &raw mut new_after) != 0
-            {
-                return item_id_of(new_after);
+                Some(after) => {
+                    let (result, last) = server_client_handle_key_after(tc, event, after);
+                    if result != 0 {
+                        return last;
+                    }
+                }
             }
             drop(Box::from_raw(event));
         }

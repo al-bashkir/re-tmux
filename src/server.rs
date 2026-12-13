@@ -747,8 +747,7 @@ fn server_child_exited(pid: pid_t, status: i32) {
                     .with_mut_any(id, |wp| wp.flags |= window_pane_flags::PANE_EXITED)
             });
 
-            // SAFETY: the wait item of a pane is null or valid and not continued yet.
-            unsafe { window_pane_wait_finish_id(id) };
+            window_pane_wait_finish_id(id);
             let wp = pane_ptr_any(id);
             if !wp.is_null() {
                 // SAFETY: the table gave the pointer of a live or closed pane just now.

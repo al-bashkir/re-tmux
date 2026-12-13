@@ -3749,7 +3749,7 @@ unsafe fn tty_style_changed(wp: *mut window_pane) {
 
         let ft = format_create(
             null_mut(),
-            null_mut(),
+            None,
             (FORMAT_PANE | (*wp).id) as i32,
             format_flags::FORMAT_NOJOBS,
         );

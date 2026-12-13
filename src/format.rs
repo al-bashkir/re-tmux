@@ -5450,7 +5450,7 @@ pub(crate) fn format_expand_tree(ft: &format_tree, fmt: &[u8], time: bool) -> Ve
 /// Expand a template with the defaults of the target of an item (`format_single_from_target`).
 /// The template ends at its first NUL byte.
 pub fn format_single_from_target_bytes(item: CmdqItemId, template: &[u8]) -> Vec<u8> {
-    if cmdq_item_ptr(item).is_null() {
+    if !cmdq_item_exists(item) {
         // The item is gone: there is no target.
         return Vec::new();
     }

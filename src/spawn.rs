@@ -192,7 +192,7 @@ pub fn spawn_window_spec(spec: &mut WindowSpec) -> Result<WinlinkId, String> {
         .map(|arg| arg.as_ptr().cast_mut().cast())
         .collect();
     let mut sc = spawn_context {
-        item: cmdq_item_ptr(spec.item),
+        item: None,
         s: session_ptr_any(spec.s),
         wl: spec.wl.map_or(null_mut(), winlink_ptr),
         tc: spec.tc.map_or(null_mut(), client_ptr_any),
@@ -210,6 +210,10 @@ pub fn spawn_window_spec(spec: &mut WindowSpec) -> Result<WinlinkId, String> {
         cwd: spec.cwd.map_or(null(), |cwd| cwd.as_ptr().cast()),
         flags: spec.flags,
     };
+    // An item that is gone is no item.
+    if cmdq_item_exists(spec.item) {
+        sc.set_item(spec.item);
+    }
     if sc.s.is_null() {
         // The session is gone: C would use the pointer that it freed.
         return Err(String::new());
@@ -434,7 +438,7 @@ pub fn spawn_pane_spec(spec: &mut PaneSpec) -> Result<PaneId, String> {
         .map(|arg| arg.as_ptr().cast_mut().cast())
         .collect();
     let mut sc = spawn_context {
-        item: cmdq_item_ptr(spec.item),
+        item: None,
         s: session_ptr_any(spec.s),
         wl: winlink_ptr(spec.wl),
         tc: null_mut(),
@@ -455,6 +459,10 @@ pub fn spawn_pane_spec(spec: &mut PaneSpec) -> Result<PaneId, String> {
     if let Some(cell) = spec.cell {
         sc.set_cell(cell);
     }
+    // An item that is gone is no item.
+    if cmdq_item_exists(spec.item) {
+        sc.set_item(spec.item);
+    }
     if sc.s.is_null() || sc.wl.is_null() {
         // The session or the winlink is gone: C would use the pointer that it freed.
         return Err(String::new());
@@ -473,19 +481,19 @@ pub fn spawn_pane_spec(spec: &mut PaneSpec) -> Result<PaneId, String> {
 /// directory of the client (adapter for the format and the client code, which take pointers).
 ///
 /// # Safety
-/// `sc` points to a valid context; `item` is null or a valid item; `c` and `ts` are what
-/// `server_client_get_cwd` takes (null or valid clients and sessions).
+/// `sc` points to a valid context; `c` and `ts` are what `server_client_get_cwd` takes (null or
+/// valid clients and sessions).
 unsafe fn spawn_cwd(
     sc: *const spawn_context,
     flags: spawn_flags,
-    item: *mut cmdq_item,
+    item: Option<CmdqItemId>,
     c: *mut client,
     ts: *mut session,
 ) -> Option<CString> {
     // SAFETY: as the caller says.
     unsafe {
         if !(*sc).cwd.is_null() {
-            let cwd = if item.is_null() {
+            let cwd = if item.is_none() {
                 CStr::from_ptr((*sc).cwd.cast()).to_owned()
             } else {
                 let expanded = format_single_cstr(item, (*sc).cwd, c, ts, null_mut(), null_mut());
@@ -609,16 +617,15 @@ unsafe fn spawn_set_command(sc: *const spawn_context, g: &Spawn, wp: PaneId, cwd
 unsafe fn spawn_pane_graph(sc: *mut spawn_context, g: &Spawn) -> Result<PaneId, String> {
     let s = g.s;
     // SAFETY: as the caller says.
-    let item = unsafe { (*sc).item };
+    let (item, tc) = unsafe { ((*sc).item(), (*sc).tc) };
     // There is no command queue item when the pane is not made by a command (the editor of
     // a mode): the session of the pane and the client of the context stand in for them.
-    // SAFETY: the item is null or valid; the target of an item has a session or null.
-    let (ts, c) = unsafe {
-        if item.is_null() {
-            (session_ptr_any(s), (*sc).tc)
-        } else {
-            ((*cmdq_get_target(item)).s_ptr(), cmdq_get_client(item))
-        }
+    let (ts, c) = match item {
+        None => (session_ptr_any(s), tc),
+        Some(item) => (
+            cmdq_get_target_id(item).s_ptr(),
+            cmdq_get_client_id(item).map_or(null_mut(), client_ptr_any),
+        ),
     };
     let (Some(wl), Some(w)) = (g.wl, g.wl.and_then(winlink_window)) else {
         return Err(String::new());

@@ -132,7 +132,7 @@ pub fn cmd_parse_print_commands(pi: &cmd_parse_input, cmdlist: &cmd_list) {
     let s = cmdlist.print(0);
 
     // The item is gone if its command ended while a string of it is parsed later.
-    if cmdq_item_ptr(item).is_null() {
+    if !cmdq_item_exists(item) {
         return;
     }
     let line = pi.line.get().to_string();
