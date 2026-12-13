@@ -5359,16 +5359,12 @@ fn control_client_exists() -> bool {
 /// The default colours of a pane, from its style (only the colours of the cell are set), or None
 /// if the pane is gone.
 pub fn window_pane_default_colours_id(id: PaneId) -> Option<grid_cell> {
-    let wp = pane_ptr_any(id);
-    if wp.is_null() {
-        return None;
-    }
-    // `tty_default_colours` sets the colours and no other field.
-    let mut defaults = GRID_DEFAULT_CELL;
-    // SAFETY: the table gave the pointer of a live or closed pane, and `defaults` is a local
-    // cell. The null pointer for the dim is allowed.
-    unsafe { tty_default_colours(&raw mut defaults, wp, null_mut()) };
-    Some(defaults)
+    let (fg, bg, _) = tty_default_colours(id)?;
+    Some(grid_cell {
+        fg,
+        bg,
+        ..GRID_DEFAULT_CELL
+    })
 }
 
 /// Get the background colour of a pane: from a control client, the style of the pane or a client.

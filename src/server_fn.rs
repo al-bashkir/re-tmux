@@ -1092,20 +1092,15 @@ pub fn server_check_unattached() {
 }
 
 /// The default colour of a pane, from `pick` (the foreground or the background of its default
-/// cell). It gives none if the pane is not in the table (adapter for the formats: the tty code
-/// takes a pane pointer).
+/// cell). It gives none if the pane is not in the table. It runs outside any scope of the table, as
+/// it can change the pane (a style that has changed).
 pub fn pane_default_colour(wp: PaneId, pick: fn(&grid_cell) -> i32) -> Option<i32> {
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
-        return None;
-    }
-    let mut gc = MaybeUninit::<grid_cell>::uninit();
-    // SAFETY: the pane is in the table, and the call writes the whole cell. It runs outside any
-    // scope of the table, as it can change the pane (a style that has changed).
-    Some(unsafe {
-        tty_default_colours(gc.as_mut_ptr(), wp, null_mut());
-        pick(gc.assume_init_ref())
-    })
+    let (fg, bg, _) = tty_default_colours(wp)?;
+    Some(pick(&grid_cell {
+        fg,
+        bg,
+        ..GRID_DEFAULT_CELL
+    }))
 }
 
 /// The flags of a winlink as text (`window_printable_flags`), or none if the winlink is not in

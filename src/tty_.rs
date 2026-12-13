@@ -34,8 +34,7 @@
 //!   back pointer and the flags of the client, and the callbacks of the libevent events, which get
 //!   a pointer;
 //! - the window offset (`tty_window_offset1`, `tty_update_window_offset`,
-//!   `tty_update_client_offset`) and the style of a pane (`tty_window_default_style`,
-//!   `tty_style_changed`, `tty_default_colours`), which take window and pane pointers;
+//!   `tty_update_client_offset`), which take window and client pointers;
 //! - the adapters of the terminal table (`tty_term_*`), for the code of the options and of the
 //!   commands that keep a terminal pointer;
 //! - the tests that build a tty from zero bytes.
@@ -3549,87 +3548,107 @@ pub fn tty_try_colour(tty: &mut tty, colour: i32, type_: u8) -> i32 {
     -1
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn tty_window_default_style(gc: *mut grid_cell, wp: *mut window_pane) {
-    unsafe {
-        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        (*gc).fg = (*wp).palette.fg;
-        (*gc).bg = (*wp).palette.bg;
-    }
+/// The cell that a pane style starts from: the default cell with the colours of the palette of the
+/// pane.
+fn tty_window_default_style(palette: (i32, i32)) -> grid_cell {
+    let mut gc = GRID_DEFAULT_CELL;
+    gc.fg = palette.0;
+    gc.bg = palette.1;
+    gc
 }
 
-#[expect(unsafe_code)]
-unsafe fn tty_style_changed(wp: *mut window_pane) {
-    unsafe {
-        let oo = (*wp).options_ref();
+/// Work out the cached cells and dim percentages of the pane styles (`window-active-style` and
+/// `window-style`) of a pane again. Nothing happens if the pane is gone. The styles expand their
+/// formats outside any scope of a table, and the active cell is stored before the other one is
+/// worked out, as the C code does.
+fn tty_style_changed(wp: PaneId) {
+    // log_debug("%%%u: style changed", wp);
+    let Some(palette) = with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            p.flags &= !window_pane_flags::PANE_STYLECHANGED;
+            (p.palette.fg, p.palette.bg)
+        })
+    }) else {
+        return;
+    };
 
-        // log_debug("%%%u: style changed", (*wp).id);
-        (*wp).flags &= !window_pane_flags::PANE_STYLECHANGED;
+    let mut ft = FormatTree::new(
+        None,
+        None,
+        (FORMAT_PANE | wp.0) as i32,
+        format_flags::FORMAT_NOJOBS,
+    );
+    ft.defaults(None, None, None, Some(wp));
 
-        let mut ft = FormatTree::new(
-            None,
-            None,
-            (FORMAT_PANE | (*wp).id) as i32,
-            format_flags::FORMAT_NOJOBS,
-        );
-        ft.defaults(None, None, None, Some(pane_id_of(wp)));
+    let style = |name: &str| {
+        let mut gc = tty_window_default_style(palette);
+        let sy = options_style(OptionsOwner::Pane(wp), name, Some(ft.tree()))
+            .flatten()
+            .unwrap_or(STYLE_DEFAULT);
+        style_add_style(&mut gc, &sy);
+        (gc, sy.dim as u32)
+    };
 
-        tty_window_default_style(&raw mut (*wp).cached_active_gc, wp);
-        let sy = style_add(
-            &mut (*wp).cached_active_gc,
-            oo,
-            "window-active-style",
-            Some(ft.tree()),
-        );
-        (*wp).cached_active_dim = sy.dim as u32;
+    let (gc, dim) = style("window-active-style");
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            p.cached_active_gc = gc;
+            p.cached_active_dim = dim;
+        })
+    });
 
-        tty_window_default_style(&raw mut (*wp).cached_gc, wp);
-        let sy = style_add(&mut (*wp).cached_gc, oo, "window-style", Some(ft.tree()));
-        (*wp).cached_dim = sy.dim as u32;
-    }
+    let (gc, dim) = style("window-style");
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            p.cached_gc = gc;
+            p.cached_dim = dim;
+        })
+    });
 }
 
-/// Get the default colours of a pane. If `dim` is not null, it is set to the dim percentage of
-/// the pane style.
-#[expect(unsafe_code)]
-pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane, dim: *mut u32) {
-    unsafe { tty_default_colours_for(gc, wp, dim, (*wp).is_active()) }
+/// Get the default colours of a pane: the foreground, the background and the dim percentage of its
+/// pane style. It gives none if the pane is gone.
+pub fn tty_default_colours(wp: PaneId) -> Option<(i32, i32, u32)> {
+    let active = with_state(|st| st.panes.with_any(wp, window_pane::is_active))?;
+    tty_default_colours_for(wp, active)
 }
 
 /// Like `tty_default_colours`, for a caller that knows if the pane is the active pane of its window
-/// (the write of each line of output asks, and finds the window once).
-#[expect(unsafe_code)]
-pub unsafe fn tty_default_colours_for(
-    gc: *mut grid_cell,
-    wp: *mut window_pane,
-    dim: *mut u32,
-    active: bool,
-) {
-    unsafe {
-        if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
-            tty_style_changed(wp);
-        }
-
-        memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        if active && (*wp).cached_active_gc.fg != 8 {
-            (*gc).fg = (*wp).cached_active_gc.fg;
-        } else {
-            (*gc).fg = (*wp).cached_gc.fg;
-        }
-        if active && (*wp).cached_active_gc.bg != 8 {
-            (*gc).bg = (*wp).cached_active_gc.bg;
-        } else {
-            (*gc).bg = (*wp).cached_gc.bg;
-        }
-
-        if !dim.is_null() {
-            *dim = if active {
-                (*wp).cached_active_dim
-            } else {
-                (*wp).cached_dim
-            };
-        }
+/// (the write of each line of output asks, and finds the window once). It runs outside any scope
+/// of a table, as the style of the pane can have changed.
+pub fn tty_default_colours_for(wp: PaneId, active: bool) -> Option<(i32, i32, u32)> {
+    let unchanged = with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            (!p.flags.intersects(window_pane_flags::PANE_STYLECHANGED))
+                .then(|| tty_cached_colours(p, active))
+        })
+    })?;
+    if unchanged.is_some() {
+        return unchanged;
     }
+    tty_style_changed(wp);
+    with_state(|st| st.panes.with_any(wp, |p| tty_cached_colours(p, active)))
+}
+
+/// The cached colours and dim percentage of the pane style: those of the active style if the pane
+/// is active and the style sets them.
+fn tty_cached_colours(p: &window_pane, active: bool) -> (i32, i32, u32) {
+    let fg = if active && p.cached_active_gc.fg != 8 {
+        p.cached_active_gc.fg
+    } else {
+        p.cached_gc.fg
+    };
+    let bg = if active && p.cached_active_gc.bg != 8 {
+        p.cached_active_gc.bg
+    } else {
+        p.cached_gc.bg
+    };
+    let dim = if active {
+        p.cached_active_dim
+    } else {
+        p.cached_dim
+    };
+    (fg, bg, dim)
 }
 
 pub fn tty_default_attributes(tty: &mut tty, bg: u32, style_ctx: Option<&tty_style_ctx>) {

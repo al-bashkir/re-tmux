@@ -952,14 +952,15 @@ impl screen_write_ctx<'_> {
             return;
         }
         // SAFETY: `wp` is a valid pane (the start functions say so), and `ttyctx` is a `tty_ctx`
-        // that `initctx` is setting up.
+        // that `initctx` is setting up (it has the default cell: only the colours change).
         unsafe {
-            tty_default_colours_for(
-                &raw mut ttyctx.defaults,
-                wp,
-                &raw mut ttyctx.style_ctx.dim,
-                self.pane_is_active(),
-            );
+            if let Some((fg, bg, dim)) =
+                tty_default_colours_for(PaneId((*wp).id), self.pane_is_active())
+            {
+                ttyctx.defaults.fg = fg;
+                ttyctx.defaults.bg = bg;
+                ttyctx.style_ctx.dim = dim;
+            }
             ttyctx.style_ctx.palette = &raw mut (*wp).palette;
             ttyctx.target = TtyTarget::Pane(pane_id_of(wp));
         }

@@ -43,9 +43,8 @@
 //! The draw is by client ID. The unsafe code that is left is in items that carry
 //! `#[expect(unsafe_code)]` and the reason: the draw of a line of a screen (the tty code runs in a
 //! scope of the table of clients, and the screen is in another table, so the draw holds a screen
-//! pointer), the calls that take a pane or a client pointer (the colours of a pane, the dirty list,
-//! the sidebar and the sixel images), and the adapters for the callers in other files that hold
-//! a pointer.
+//! pointer), the calls that take a pane or a client pointer (the dirty list, the sidebar and the
+//! sixel images), and the adapters for the callers in other files that hold a pointer.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -1315,20 +1314,19 @@ fn redraw_get_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
 /// Draw a pane span.
 #[expect(
     unsafe_code,
-    reason = "the screen of the pane is drawn through a pointer, and the colours of a pane take the pane as a pointer"
+    reason = "the screen and the palette of the pane are drawn through pointers"
 )]
 fn redraw_draw_pane_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
-    let redraw_span_data::Pane { wp, px, py } = span.data else {
+    let redraw_span_data::Pane { wp: id, px, py } = span.data else {
         return;
     };
-    let wp = pane_ptr_any(wp);
+    let wp = pane_ptr_any(id);
     if wp.is_null() {
         return;
     }
     // SAFETY: the pointer is of a pane that is in the table, and its screen and palette are parts
     // of it that stay while the span is drawn.
     let (s, palette) = unsafe { (window_pane_screen_ptr(wp), &raw mut (*wp).palette) };
-    let mut defaults = grid_cell::ZERO;
 
     // The pane can be smaller than the scene says if the scene is about to be rebuilt.
     // SAFETY: the screen of a pane is valid.
@@ -1336,15 +1334,22 @@ fn redraw_draw_pane_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: 
         return;
     }
 
-    let mut style_ctx = tty_style_ctx {
+    // The colours can make the pane work out its styles, which runs outside any scope.
+    let Some((fg, bg, dim)) = tty_default_colours(id) else {
+        return;
+    };
+    let defaults = grid_cell {
+        fg,
+        bg,
+        ..GRID_DEFAULT_CELL
+    };
+    let style_ctx = tty_style_ctx {
         defaults: &raw const defaults,
         palette,
-        dim: 0,
+        dim,
         // SAFETY: the screen of a pane is valid.
         hyperlinks: unsafe { (*s).hyperlinks },
     };
-    // SAFETY: `wp` is valid (see above), and `defaults` and `style_ctx.dim` are live variables.
-    unsafe { tty_default_colours(&raw mut defaults, wp, &raw mut style_ctx.dim) };
 
     let px = px.saturating_add(x.saturating_sub(span.x));
     dctx.draw_line(s, (px, py, n), (x, y), &raw const style_ctx);
@@ -1496,10 +1501,6 @@ fn redraw_draw_status_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y
 }
 
 /// Draw a scrollbar span.
-#[expect(
-    unsafe_code,
-    reason = "the colours of a pane take the pane as a pointer"
-)]
 fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
     let redraw_span_data::Scrollbar {
         wp: id,
@@ -1572,13 +1573,14 @@ fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32
     let mut slgc = gc;
     slgc.fg = gc.bg;
     slgc.bg = gc.fg;
-    let mut pad_gc = grid_cell::ZERO;
-    let wp = pane_ptr_any(id);
-    if wp.is_null() {
+    let Some((fg, bg, _)) = tty_default_colours(id) else {
         return;
-    }
-    // SAFETY: `wp` is a pane that is in the table, and `pad_gc` is a live variable.
-    unsafe { tty_default_colours(&raw mut pad_gc, wp, null_mut()) };
+    };
+    let pad_gc = grid_cell {
+        fg,
+        bg,
+        ..GRID_DEFAULT_CELL
+    };
 
     let sb_w = u64::try_from(sb_w).unwrap_or(0);
     let sb_pad = u64::try_from(sb_pad).unwrap_or(0);

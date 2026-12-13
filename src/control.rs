@@ -1210,6 +1210,8 @@ pub fn control_set_pane_state_id(c: ClientId, wp: PaneId, state: ControlPaneStat
 
 #[cfg(test)]
 mod tests {
+    use std::mem::MaybeUninit;
+
     use super::*;
 
     // A control client that is stopped before control_start made its state (it was lost while
