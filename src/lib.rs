@@ -2438,25 +2438,22 @@ impl cmd_find_state {
         self.wl.map_or(null_mut(), winlink_ptr)
     }
 
-    /// The pointer of the window of the state, or null if it has none or the window is gone
-    /// (adapter for old code that reads a pointer).
-    fn w_ptr(&self) -> *mut window {
-        self.w.map_or(null_mut(), window_ptr_any)
+    /// The session of the state, or none if it has none or the session is gone.
+    fn live_s(&self) -> Option<SessionId> {
+        self.s
+            .filter(|&s| with_state(|st| st.sessions.get(s).is_some()))
     }
 
-    /// The pointer of the pane of the state, or null if it has none or the pane is gone (adapter
-    /// for old code that reads a pointer).
-    fn wp_ptr(&self) -> *mut window_pane {
-        self.wp.map_or(null_mut(), pane_ptr_any)
+    /// The window of the state, or none if it has none or the window is gone.
+    fn live_w(&self) -> Option<WindowId> {
+        self.w
+            .filter(|&w| with_state(|st| st.windows.get(w).is_some()))
     }
 
-    /// Set the winlink of the state (adapter for old code that has a pointer).
-    ///
-    /// # Safety
-    /// `wl` is null or points to a live winlink.
-    unsafe fn set_wl_ptr(&mut self, wl: *mut winlink) {
-        // SAFETY: the caller gives a valid winlink if it is not null.
-        self.wl = (!wl.is_null()).then(|| unsafe { winlink_id_of(wl) });
+    /// The pane of the state, or none if it has none or the pane is gone.
+    fn live_wp(&self) -> Option<PaneId> {
+        self.wp
+            .filter(|&wp| with_state(|st| st.panes.get(wp).is_some()))
     }
 }
 

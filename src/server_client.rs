@@ -424,20 +424,20 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
 }
 
 /// Add the session, window, window index and pane of the target of a client event to a payload.
-#[expect(unsafe_code)]
-unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
-    unsafe {
-        if !fs.w_ptr().is_null() {
-            event_payload_set_window_id(ep, "window", window_id_of(fs.w_ptr()));
-        }
-        if !fs.wl_ptr().is_null() {
-            event_payload_set_int(ep, "window_index", (*fs.wl_ptr()).idx);
-        } else if fs.idx != -1 {
-            event_payload_set_int(ep, "window_index", fs.idx);
-        }
-        if !fs.wp_ptr().is_null() {
-            event_payload_set_pane_id(ep, "pane", pane_id_of(fs.wp_ptr()));
-        }
+fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
+    if let Some(w) = fs.live_w() {
+        event_payload_set_window_id(ep, "window", w);
+    }
+    if let Some(idx) = fs
+        .wl
+        .and_then(|wl| with_state(|st| st.winlinks.with(wl, |wl| wl.idx)))
+    {
+        event_payload_set_int(ep, "window_index", idx);
+    } else if fs.idx != -1 {
+        event_payload_set_int(ep, "window_index", fs.idx);
+    }
+    if let Some(wp) = fs.live_wp() {
+        event_payload_set_pane_id(ep, "pane", wp);
     }
 }
 
@@ -448,12 +448,15 @@ unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) 
         let mut ep = event_payload_create();
         let mut fs = cmd_find_state::default();
 
-        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
+        fs.store(
+            cmd_find_state::from_client_id(Some(client_id_of(c)), cmd_find_flags::empty()),
+            cmd_find_flags::empty(),
+        );
         event_payload_set_target(&mut ep, &fs);
         event_payload_set_client_id(&mut ep, "client", client_id_of(c));
-        if !fs.s_ptr().is_null() {
-            event_payload_set_session_id(&mut ep, "session", session_id_of(fs.s_ptr()));
-            event_payload_set_session_id(&mut ep, "new_session", session_id_of(fs.s_ptr()));
+        if let Some(s) = fs.live_s() {
+            event_payload_set_session_id(&mut ep, "session", s);
+            event_payload_set_session_id(&mut ep, "new_session", s);
         }
         if !old.is_null() {
             event_payload_set_session_id(&mut ep, "old_session", session_id_of(old));
@@ -470,11 +473,14 @@ unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
         let mut ep = event_payload_create();
         let mut fs = cmd_find_state::default();
 
-        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
+        fs.store(
+            cmd_find_state::from_client_id(Some(client_id_of(c)), cmd_find_flags::empty()),
+            cmd_find_flags::empty(),
+        );
         event_payload_set_target(&mut ep, &fs);
         event_payload_set_client_id(&mut ep, "client", client_id_of(c));
-        if !fs.s_ptr().is_null() {
-            event_payload_set_session_id(&mut ep, "session", session_id_of(fs.s_ptr()));
+        if let Some(s) = fs.live_s() {
+            event_payload_set_session_id(&mut ep, "session", s);
         }
         server_client_add_target(&mut ep, &fs);
         event_payload_set_uint(&mut ep, "width", (*c).tty.sx);
@@ -1837,11 +1843,20 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
 
                     // Find affected pane.
                     if !KEYC_IS_MOUSE(key)
-                        || cmd_find_from_mouse(&raw mut fs, m, cmd_find_flags::empty()) != 0
+                        || fs.store(
+                            cmd_find_state::from_mouse(&*m, cmd_find_flags::empty()),
+                            cmd_find_flags::empty(),
+                        ) != 0
                     {
-                        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
+                        fs.store(
+                            cmd_find_state::from_client_id(
+                                Some(client_id_of(c)),
+                                cmd_find_flags::empty(),
+                            ),
+                            cmd_find_flags::empty(),
+                        );
                     }
-                    wp = fs.wp_ptr();
+                    wp = fs.wp.map_or(null_mut(), pane_ptr_any);
 
                     // Forward mouse keys if disabled.
                     if KEYC_IS_MOUSE(key) && (*s).options_ref().number("mouse") == 0 {

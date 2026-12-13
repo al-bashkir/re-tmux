@@ -45,20 +45,21 @@ static CMD_FIND_PANE_TABLE: [[&str; 2]; 15] = [
 ];
 
 /// The pane that a client runs in: the pane with the tty of the client, or the pane of the
-/// `TMUX_PANE` variable of the client.
-///
-/// # Safety
-/// `c` is null or points to a valid client.
-pub unsafe fn cmd_find_inside_pane(c: *mut client) -> Option<PaneId> {
+/// `TMUX_PANE` variable of the client. A client that is not in the table is in no pane.
+pub fn cmd_find_inside_pane(c: ClientId) -> Option<PaneId> {
     let __func__ = "cmd_find_inside_pane";
-    if c.is_null() {
-        return None;
-    }
 
-    // SAFETY: the client is valid.
-    let ttyname = unsafe { (*c).ttyname.as_deref() }
-        .unwrap_or_default()
-        .to_vec();
+    let (ttyname, variable) = with_state(|st| {
+        st.clients.with_any(c, |c| {
+            (
+                c.ttyname.as_deref().unwrap_or_default().to_vec(),
+                c.environ_ref()
+                    .and_then(|env| env.find(b"TMUX_PANE"))
+                    .and_then(EnvironEntry::value)
+                    .map(<[u8]>::to_vec),
+            )
+        })
+    })?;
     let mut found = all_pane_ids().find(|&wp| {
         with_state(|st| {
             st.panes
@@ -67,27 +68,14 @@ pub unsafe fn cmd_find_inside_pane(c: *mut client) -> Option<PaneId> {
     });
 
     if found.is_none() {
-        // SAFETY: the client is valid, and the value of a variable is a C string.
-        let value = unsafe {
-            let envent = environ_find((*c).environ, c!("TMUX_PANE"));
-            (!envent.is_null()).then(|| cstr_to_str((*envent).value_ptr()))
-        };
-        // SAFETY: the pointer is null or a live pane.
-        found = value
-            .map(|v| window_pane_find_by_id_str(&v))
-            .filter(|wp| !wp.is_null())
-            .map(|wp| unsafe { pane_id_of(wp) });
+        // The variable is `%` and the number of a live pane.
+        found = variable
+            .and_then(|value| String::from_utf8(value).ok())
+            .and_then(|value| window_pane_find_by_id_str(&value));
     }
     if let Some(wp) = found {
-        // SAFETY: the pane is live.
-        let wp = unsafe { &*pane_ptr_any(wp) };
-        log_debug!(
-            "{}: got pane %{} ({})",
-            __func__,
-            wp.id,
-            // SAFETY: the tty of a pane is a C string.
-            unsafe { _s(wp.tty.as_ptr()) }
-        );
+        let tty = with_state(|st| st.panes.with_any(wp, |wp| wp.tty.to_vec())).unwrap_or_default();
+        log_debug!("{}: got pane %{} ({})", __func__, wp.0, _b(until_nul(&tty)));
     }
     found
 }
@@ -681,11 +669,6 @@ fn session_find_id(name: &[u8]) -> Option<SessionId> {
     find_session_by_name(name).map(|s| unsafe { session_id_of(s.as_ptr()) })
 }
 
-pub unsafe fn cmd_find_clear_state(fs: *mut cmd_find_state, flags: cmd_find_flags) {
-    // SAFETY: the caller gives a valid state.
-    unsafe { *fs = cmd_find_state::cleared(flags) };
-}
-
 /// The session, window and index of a winlink.
 fn winlink_parts(wl: WinlinkId) -> Option<(Option<SessionId>, Option<WindowId>, i32)> {
     with_state(|st| {
@@ -876,17 +859,14 @@ impl cmd_find_state {
     }
 
     /// The state of a client: the pane that it is in (if it has no session), or the best session.
-    ///
-    /// # Safety
-    /// `c` is null or points to a valid client.
-    pub unsafe fn from_client(c: *mut client, flags: cmd_find_flags) -> Option<Self> {
+    /// No client, or a client that is gone, is the state of nothing.
+    pub fn from_client_id(c: Option<ClientId>, flags: cmd_find_flags) -> Option<Self> {
         const FUNC: &str = "cmd_find_from_client";
-        if c.is_null() {
+        let Some(c) = c else {
             return Self::from_nothing(flags);
-        }
+        };
 
-        // SAFETY: the client is valid.
-        if let Some(s) = unsafe { client_session_id(&*c) } {
+        if let Some(s) = with_state(|st| st.clients.with_any(c, client_session_id)).flatten() {
             let mut fs = Self::cleared(flags);
             let wl = session_curw(s);
             let w = wl.and_then(winlink_window);
@@ -901,8 +881,7 @@ impl cmd_find_state {
             return Some(fs);
         }
 
-        // SAFETY: the client is valid.
-        if let Some(wp) = unsafe { cmd_find_inside_pane(c) } {
+        if let Some(wp) = cmd_find_inside_pane(c) {
             let mut fs = Self::cleared(flags);
             fs.w = pane_window_id(wp);
             if fs.best_session_with_window() {
@@ -917,32 +896,16 @@ impl cmd_find_state {
         Self::from_nothing(flags)
     }
 
-    /// The state of a client by ID (no client, or a client that is gone, is the state of
-    /// nothing).
-    pub fn from_client_id(c: Option<ClientId>, flags: cmd_find_flags) -> Option<Self> {
-        let c = c.map_or(null_mut(), client_ptr_any);
-        // SAFETY: `c` is null or the pointer of a client entry. The entry lives until the client
-        // is freed, and nothing in `from_client` frees a client.
-        unsafe { Self::from_client(c, flags) }
-    }
-}
-
-/// Store the result of a `cmd_find_state::from_*` function in the state of the caller. A state
-/// that is not found is cleared with the flags (adapter for old code that has a pointer).
-unsafe fn cmd_find_store(
-    fs: *mut cmd_find_state,
-    found: Option<cmd_find_state>,
-    flags: cmd_find_flags,
-) -> i32 {
-    // SAFETY: the caller gives a valid state.
-    unsafe {
+    /// Store the result of a `from_*` function in the state. A state that is not found is cleared
+    /// with the flags. The result is 0 if the state is found, else -1.
+    pub fn store(&mut self, found: Option<Self>, flags: cmd_find_flags) -> i32 {
         match found {
             Some(found) => {
-                *fs = found;
+                *self = found;
                 0
             }
             None => {
-                cmd_find_clear_state(fs, flags);
+                *self = Self::cleared(flags);
                 -1
             }
         }
@@ -959,24 +922,6 @@ pub unsafe fn cmd_find_from_winlink_pane(
     unsafe {
         *fs = cmd_find_state::from_winlink_pane(winlink_id_of(wl), pane_id_of(wp), flags);
     }
-}
-
-pub unsafe fn cmd_find_from_mouse(
-    fs: *mut cmd_find_state,
-    m: *mut mouse_event,
-    flags: cmd_find_flags,
-) -> i32 {
-    // SAFETY: the caller gives a valid state and event.
-    unsafe { cmd_find_store(fs, cmd_find_state::from_mouse(&*m, flags), flags) }
-}
-
-pub unsafe fn cmd_find_from_client(
-    fs: *mut cmd_find_state,
-    c: *mut client,
-    flags: cmd_find_flags,
-) -> i32 {
-    // SAFETY: the caller gives a valid state and a client or null.
-    unsafe { cmd_find_store(fs, cmd_find_state::from_client(c, flags), flags) }
 }
 
 /// The names of the flags, for the log.
@@ -1406,11 +1351,7 @@ pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> Option<C
     }
 
     // The client of the item, if it still has an entry.
-    let inside = c
-        .map(client_ptr_any)
-        .filter(|c| !c.is_null())
-        // SAFETY: the pointer is the one of a client entry (not null).
-        .and_then(|c| unsafe { cmd_find_inside_pane(c) });
+    let inside = c.and_then(cmd_find_inside_pane);
     let found = if let Some(wp) = inside {
         let mut fs = cmd_find_state::cleared(cmd_find_flags::CMD_FIND_QUIET);
         fs.w = pane_window_id(wp);
@@ -1525,8 +1466,7 @@ mod tests {
     #[test]
     fn cleared_state() {
         let mut fs = cmd_find_state::default();
-        // SAFETY: `fs` is a valid state.
-        unsafe { cmd_find_clear_state(&raw mut fs, cmd_find_flags::CMD_FIND_QUIET) };
+        fs.store(None, cmd_find_flags::CMD_FIND_QUIET);
         assert!(fs.flags == cmd_find_flags::CMD_FIND_QUIET);
         assert_eq!(fs.idx, -1);
         assert!(!fs.is_valid());

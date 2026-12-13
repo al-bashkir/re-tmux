@@ -2281,15 +2281,10 @@ fn pane_is_floating_id(id: PaneId) -> bool {
     }) == Some(true)
 }
 
-pub fn window_pane_find_by_id_str(s: &str) -> *mut window_pane {
-    if !s.starts_with('%') {
-        return null_mut();
-    }
-
-    match strtonum_(&s[1..], 0, u32::MAX) {
-        Ok(id) => window_pane_find_by_id(id),
-        Err(_errstr) => null_mut(),
-    }
+/// The live pane that a text names: `%` and the number of the pane.
+pub fn window_pane_find_by_id_str(s: &str) -> Option<PaneId> {
+    let id = PaneId(strtonum_(s.strip_prefix('%')?, 0, u32::MAX).ok()?);
+    with_state(|st| st.panes.find(id)).map(|_| id)
 }
 
 pub fn window_pane_find_by_id(id: u32) -> *mut window_pane {

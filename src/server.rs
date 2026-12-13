@@ -133,13 +133,13 @@ pub fn marked_wl() -> *mut winlink {
 pub fn set_marked_wl(wl: *mut winlink) {
     let mut marked = marked_state();
     // SAFETY: the caller gives a live winlink or null.
-    unsafe { marked.set_wl_ptr(wl) };
+    marked.wl = (!wl.is_null()).then(|| unsafe { winlink_id_of(wl) });
     set_marked_state(marked);
 }
 
 /// The marked pane, or null (adapter for old code that reads a pointer).
 pub fn marked_wp() -> *mut window_pane {
-    marked_state().wp_ptr()
+    marked_state().wp.map_or(null_mut(), pane_ptr_any)
 }
 
 /// The session of the marked pane, or null (adapter for old code that reads a pointer).
