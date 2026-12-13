@@ -27,7 +27,6 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::compat::fdforkpty::getptmfd;
 use crate::compat::getopt::{GetOpt, Opt};
 use crate::libc::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, LC_CTYPE, LC_TIME, X_OK, access,
@@ -42,8 +41,6 @@ thread_local! {
     /// The path of the socket (null before `tmux_main` sets it): a C string that lives until the
     /// process ends.
     static SOCKET_PATH: Cell<*const u8> = const { Cell::new(null()) };
-    /// The descriptor of the pseudo-terminal master (-1 before `tmux_main` opens it).
-    static PTM_FD: Cell<c_int> = const { Cell::new(-1) };
     /// The command of the `-c` flag (null if it is not given): a C string that lives until the
     /// process ends.
     static SHELL_COMMAND: Cell<*mut u8> = const { Cell::new(null_mut()) };
@@ -124,15 +121,6 @@ pub fn socket_path_ptr() -> *const u8 {
 
 pub fn set_socket_path(path: *const u8) {
     SOCKET_PATH.set(path);
-}
-
-/// The descriptor of the pseudo-terminal master (-1 before `tmux_main` opens it).
-pub fn ptm_fd() -> c_int {
-    PTM_FD.get()
-}
-
-pub fn set_ptm_fd(fd: c_int) {
-    PTM_FD.set(fd);
 }
 
 /// The command of the `-c` flag, a C string (null if it is not given).
@@ -375,17 +363,6 @@ pub fn shell_argv0_bytes(shell: &[u8], is_login: bool) -> Vec<u8> {
     } else {
         name.to_vec()
     }
-}
-
-/// (adapter for the callers that hold the shell as a C string and want a malloc'ed one)
-///
-/// # Safety
-/// `shell` is a C string.
-#[expect(unsafe_code)]
-pub unsafe fn shell_argv0(shell: *const u8, is_login: c_int) -> *mut u8 {
-    // SAFETY: the caller gives a NUL-terminated string.
-    let shell = unsafe { CStr::from_ptr(shell.cast()) }.to_bytes();
-    crate::xmalloc::xstrdup_bytes(&shell_argv0_bytes(shell, is_login != 0)).as_ptr()
 }
 
 /// Make reads and writes on `fd` block (`state` is not 0) or not (`state` is 0). An error is
@@ -661,12 +638,6 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
         }
         if flags.intersects(client_flag::NOFORK) && !command.is_empty() {
             usage(1);
-        }
-
-        set_ptm_fd(getptmfd());
-        if ptm_fd() == -1 {
-            c_eprintln!("getptmfd failed!");
-            std::process::exit(1);
         }
 
         /*

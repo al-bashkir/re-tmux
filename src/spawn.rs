@@ -14,15 +14,12 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::OsStr;
+use std::os::fd::{AsFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::cmd_::{argv_log, argv_stringify};
-use crate::compat::{closefrom, fdforkpty::fdforkpty};
 use crate::format_ptr::pane_argv;
-use crate::libc::{
-    _exit, SIG_BLOCK, SIG_SETMASK, STDERR_FILENO, STDIN_FILENO, TCSANOW, VERASE, close, execl,
-    execvp, sigfillset, sigprocmask, tcgetattr, tcsetattr,
-};
+use crate::libc::{STDERR_FILENO, TCSANOW, VERASE, close};
 use crate::options_::*;
 #[cfg(feature = "utempter")]
 use crate::utempter::utempter_add_record;
@@ -769,10 +766,7 @@ unsafe fn spawn_process(
     // terminal name and the flags of the pane are written here, and by the pane code that does not
     // run here. The child process runs only code of this block until it executes.
     unsafe {
-        let mut now: libc::termios = zeroed();
         let mut ws: libc::winsize = zeroed();
-        let mut set: libc::sigset_t = zeroed();
-        let mut oldset: libc::sigset_t = zeroed();
 
         // Create an environment for this pane.
         let child = environ_for_session(s, 0);
@@ -859,8 +853,7 @@ unsafe fn spawn_process(
         ws.ws_ypixel = (ypixel * ws.ws_row as u32) as u16;
 
         // Block signals until fork has completed.
-        sigfillset(&raw mut set);
-        sigprocmask(SIG_BLOCK, &raw mut set, &raw mut oldset);
+        let oldset = sys::sigprocmask_block_all().unwrap_or_default();
 
         'complete: {
             // If the command is empty, don't fork a child process.
@@ -906,30 +899,35 @@ unsafe fn spawn_process(
             };
 
             // Fork the new process.
-            (*new_wp).pid = fdforkpty(
-                ptm_fd(),
-                &raw mut (*new_wp).fd,
-                (*new_wp).tty.as_mut_ptr(),
-                null_mut(),
-                &raw mut ws,
-            );
-            if (*new_wp).pid == -1 {
-                restore_cwd();
-                let cause = format!("fork failed: {}", strerror(errno!()));
-                (*new_wp).fd = -1;
-                if !g.flags.intersects(SPAWN_RESPAWN) {
-                    server_client_remove_pane(new_wp);
-                    layout_close_pane(wp);
-                    window_remove_pane_id(w, wp);
+            let mut proc_child = None;
+            match sys::forkpty(&ws, Some(&mut (*new_wp).tty)) {
+                Err(error) => {
+                    (*new_wp).pid = -1;
+                    restore_cwd();
+                    let cause = format!("fork failed: {error}");
+                    (*new_wp).fd = -1;
+                    if !g.flags.intersects(SPAWN_RESPAWN) {
+                        server_client_remove_pane(new_wp);
+                        layout_close_pane(wp);
+                        window_remove_pane_id(w, wp);
+                    }
+                    let _ = sys::sigprocmask_set(&oldset);
+                    environ_free(child);
+                    return Err(cause);
                 }
-                sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
-                environ_free(child);
-                return Err(cause);
+                Ok(sys::ForkPty::Parent(pid, master)) => {
+                    (*new_wp).pid = pid;
+                    (*new_wp).fd = master.into_raw_fd();
+                }
+                Ok(sys::ForkPty::Child(token)) => {
+                    (*new_wp).pid = 0;
+                    proc_child = Some(token);
+                }
             }
 
             // In the parent process, everything is done now. Change the
             // working directory back.
-            if (*new_wp).pid != 0 {
+            let Some(proc_child) = proc_child else {
                 restore_cwd();
                 #[cfg(all(feature = "systemd", feature = "cgroups"))]
                 {
@@ -946,7 +944,7 @@ unsafe fn spawn_process(
                     }
                 }
                 break 'complete;
-            }
+            };
 
             // Child process. Set PWD to the working directory.
             if !actual_cwd.is_null() {
@@ -955,11 +953,13 @@ unsafe fn spawn_process(
 
             // Update terminal escape characters from the session if available and
             // force VERASE to tmux's backspace.
-            if tcgetattr(STDIN_FILENO, &raw mut now) != 0 {
-                _exit(1);
-            }
+            let stdin = std::io::stdin();
+            let Ok(mut now) = sys::tcgetattr(stdin.as_fd()) else {
+                sys::exit_now(1);
+            };
             if let Some(tio) = &(*s).tio {
-                memcpy__(now.c_cc.as_mut_ptr(), tio.c_cc.as_ptr());
+                // Only the first of the characters is copied (the old code copies one byte).
+                now.c_cc[0] = tio.c_cc[0];
             }
             let key = options_global_number("backspace") as u64;
             if key >= 0x7f {
@@ -969,49 +969,41 @@ unsafe fn spawn_process(
             }
             // Both supported targets (Linux, macOS) have IUTF8.
             now.c_iflag |= crate::libc::IUTF8;
-            if tcsetattr(STDIN_FILENO, TCSANOW, &now) != 0 {
-                _exit(1);
+            if sys::tcsetattr(stdin.as_fd(), TCSANOW, &now).is_err() {
+                sys::exit_now(1);
             }
 
             // Clean up file descriptors and signals and update the environment.
             proc_clear_signals(server_proc(), 1);
-            closefrom(STDERR_FILENO + 1);
-            sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
+            sys::closefrom(STDERR_FILENO + 1);
+            let _ = sys::sigprocmask_set(&oldset);
             log_close();
-            environ_push(&*child);
+            environ_push(&proc_child, &*child);
 
-            // If given multiple arguments, use execvp(). Copy the arguments to
-            // ensure they end in a NULL.
+            // If given multiple arguments, use execvp().
             let argv = &(*new_wp).argv;
             if argv.len() > 1 {
-                let mut argvp: Vec<*const u8> =
-                    argv.iter().map(|arg| arg.as_ptr().cast()).collect();
-                argvp.push(null());
-                execvp(argvp[0].cast(), argvp.as_ptr().cast());
-                _exit(1);
+                let args: Vec<&CStr> = argv.iter().map(CString::as_c_str).collect();
+                sys::execvp(args[0], &args);
+                sys::exit_now(1);
             }
 
             // If one argument, pass it to $SHELL -c. Otherwise create a login
             // shell. (A pane with no shell passes null, and the exec fails.)
             let shell = (*new_wp).shell.as_deref();
-            let shell_path: *const u8 = shell.map_or(null(), |shell| shell.as_ptr().cast());
             let argv0 = CString::new(shell_argv0_bytes(
                 shell.map_or(&[][..], CStr::to_bytes),
                 argv.is_empty(),
             ))
             .unwrap_or_default();
-            if let [tmp] = argv.as_slice() {
-                execl(
-                    shell_path.cast(),
-                    argv0.as_ptr().cast(),
-                    c!("-c"),
-                    tmp.as_ptr().cast::<u8>(),
-                    null_mut::<u8>(),
-                );
-                _exit(1);
+            if let Some(shell) = shell {
+                if let [tmp] = argv.as_slice() {
+                    sys::execv(shell, &[argv0.as_c_str(), c"-c", tmp.as_c_str()]);
+                    sys::exit_now(1);
+                }
+                sys::execv(shell, &[argv0.as_c_str()]);
             }
-            execl(shell_path.cast(), argv0.as_ptr().cast(), null_mut::<u8>());
-            _exit(1);
+            sys::exit_now(1);
         }
 
         // complete:
@@ -1031,7 +1023,7 @@ unsafe fn spawn_process(
 
         (*new_wp).flags &= !window_pane_flags::PANE_EXITED;
 
-        sigprocmask(SIG_SETMASK, &raw mut oldset, null_mut());
+        let _ = sys::sigprocmask_set(&oldset);
         window_pane_set_event_id(wp);
 
         environ_free(child);

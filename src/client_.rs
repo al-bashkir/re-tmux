@@ -28,13 +28,13 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 
 use crate::compat::{
-    WAIT_ANY, closefrom,
+    WAIT_ANY,
     imsg::{IMSG_HEADER_SIZE, Imsg, MAX_IMSGSIZE},
 };
 use crate::libc::{
     CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENOENT, HUPCL, ICRNL, IXANY, LOCK_EX, LOCK_NB,
     O_CREAT, O_WRONLY, ONLCR, OPOST, SIGCHLD, SIGCONT, SIGHUP, SIGTERM, SIGTSTP, SIGWINCH,
-    STDERR_FILENO, STDIN_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG, close,
+    STDERR_FILENO, STDIN_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG,
 };
 use crate::server_state::PeerId;
 use crate::sys::{self, Errno, SignalAction, UnixAddr, sigaction};
@@ -456,9 +456,6 @@ pub unsafe extern "C-unwind" fn client_main(
             return 1;
         }
 
-        if ptm_fd() != -1 {
-            close(ptm_fd());
-        }
         free_global_options();
         environ_free(global_environ());
 
@@ -652,9 +649,7 @@ fn client_exec(shell: &[u8], shellcmd: Option<&[u8]>) {
     proc_clear_signals(client_proc(), 1);
 
     client_streams_blocking();
-    // SAFETY: closes the descriptors above the standard ones; the process owns them and the exec
-    // follows.
-    unsafe { closefrom(STDERR_FILENO + 1) };
+    sys::closefrom(STDERR_FILENO + 1);
 
     let mut args = vec![argv0.as_c_str(), c"-c"];
     args.extend(shellcmd.as_deref());

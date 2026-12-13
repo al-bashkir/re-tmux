@@ -100,29 +100,247 @@ pub(crate) fn socketpair() -> Result<(OwnedFd, OwnedFd), Errno> {
 /// The user and the group of the process at the other end of a Unix socket (`getpeereid`; on Linux
 /// `SO_PEERCRED`, the ids that the process had when it connected).
 pub(crate) fn getpeereid(sock: BorrowedFd<'_>) -> Result<(libc::uid_t, libc::gid_t), Errno> {
-    let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
-    // SAFETY: the call writes the user and the group only when it succeeds, and `uid` and `gid`
-    // are valid for a write for the call.
-    let rc = unsafe { crate::compat::getpeereid(sock.as_raw_fd(), &raw mut uid, &raw mut gid) };
-    if rc != 0 {
-        return Err(Errno::last());
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` and `len` live for the call, and `len` is the size of `cred`; the
+        // descriptor is open while it is borrowed.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &raw mut len,
+            )
+        };
+        if rc == -1 {
+            return Err(Errno::last());
+        }
+        Ok((cred.uid, cred.gid))
     }
-    Ok((uid, gid))
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+        // SAFETY: the call writes the user and the group only when it succeeds, and `uid` and
+        // `gid` are valid for a write for the call.
+        if unsafe { libc::getpeereid(sock.as_raw_fd(), &raw mut uid, &raw mut gid) } != 0 {
+            return Err(Errno::last());
+        }
+        Ok((uid, gid))
+    }
 }
 
-/// Make a child process (`fork`): the result is 0 in the child and the pid of the child in the
-/// parent. The child has copies of all the descriptors and signal handlers of the parent.
-///
-/// # Safety
-/// The process has one thread. In a process with more threads the child has only the calling
-/// thread, and a lock that another thread held (malloc, for example) stays locked in the child.
-pub(crate) unsafe fn fork() -> Result<libc::pid_t, Errno> {
-    // SAFETY: fork takes no argument; the caller promises that the process has one thread.
-    let pid = unsafe { libc::fork() };
-    if pid == -1 {
+/// The proof that the code runs in the child of a `fork`, where one thread exists (a fork copies
+/// only the calling thread): the child can change its environment, and it runs normal code until
+/// it runs a program. Only `fork`, `forkpty` and `daemon` make one.
+pub(crate) struct ChildProcess(());
+
+/// The two sides of `fork`.
+pub(crate) enum Fork {
+    /// In the parent: the pid of the child.
+    Parent(libc::pid_t),
+    /// In the child.
+    Child(ChildProcess),
+}
+
+/// Make a child process (`fork`). The child has copies of all the descriptors and signal handlers
+/// of the parent.
+pub(crate) fn fork() -> Result<Fork, Errno> {
+    // SAFETY: fork takes no argument. The child runs only code that makes no lock of the process
+    // wait (see the callers), as in C.
+    match unsafe { libc::fork() } {
+        -1 => Err(Errno::last()),
+        0 => Ok(Fork::Child(ChildProcess(()))),
+        pid => Ok(Fork::Parent(pid)),
+    }
+}
+
+/// The two sides of `forkpty`.
+pub(crate) enum ForkPty {
+    /// In the parent: the pid of the child and the master side of the pseudo-terminal.
+    Parent(libc::pid_t, OwnedFd),
+    /// In the child, which has the other side of the pseudo-terminal as its standard descriptors.
+    Child(ChildProcess),
+}
+
+/// Make a child process on a new pseudo-terminal of size `ws` (`forkpty` with no terminal
+/// settings). `name` gets the name of the terminal.
+pub(crate) fn forkpty(
+    ws: &libc::winsize,
+    name: Option<&mut [u8; crate::TTY_NAME_MAX]>,
+) -> Result<ForkPty, Errno> {
+    let mut master: libc::c_int = -1;
+    let name = name.map_or(std::ptr::null_mut(), |name| name.as_mut_ptr().cast());
+    // SAFETY: `master` is an int that lives for the call. `name` is null or has room for the name
+    // of a terminal (the type has 32 bytes, and the name is shorter). The terminal settings are
+    // not asked for (null), and the kernel only reads `ws`.
+    let result = unsafe {
+        libc::forkpty(
+            &raw mut master,
+            name,
+            std::ptr::null_mut(),
+            std::ptr::from_ref(ws).cast_mut(),
+        )
+    };
+    match result {
+        -1 => Err(Errno::last()),
+        0 => Ok(ForkPty::Child(ChildProcess(()))),
+        // SAFETY: forkpty made the master descriptor, and nothing else owns it.
+        pid => Ok(ForkPty::Parent(pid, unsafe {
+            OwnedFd::from_raw_fd(master)
+        })),
+    }
+}
+
+/// Make the process a daemon (`daemon`): it forks, the parent exits, and the child starts a new
+/// session. The result is the child. `nochdir` keeps the current directory (else it is `/`), and
+/// `noclose` keeps the standard descriptors (else they are `/dev/null`).
+pub(crate) fn daemon(nochdir: bool, noclose: bool) -> Result<ChildProcess, Errno> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: daemon takes two ints and no pointer.
+        if unsafe { libc::daemon(libc::c_int::from(nochdir), libc::c_int::from(noclose)) } == -1 {
+            return Err(Errno::last());
+        }
+        Ok(ChildProcess(()))
+    }
+    // The libc crate has no `daemon` for macOS, where it is deprecated: the same steps by hand.
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: fork takes no argument.
+        match unsafe { libc::fork() } {
+            -1 => return Err(Errno::last()),
+            0 => (),
+            // SAFETY: _exit takes an int and does not return.
+            _ => unsafe { libc::_exit(0) },
+        }
+        // SAFETY: setsid takes no argument.
+        if unsafe { libc::setsid() } == -1 {
+            return Err(Errno::last());
+        }
+        if !nochdir {
+            let _ = std::env::set_current_dir("/");
+        }
+        if !noclose && let Ok(null) = open(c"/dev/null", libc::O_RDWR, 0) {
+            for std_fd in [StdFd::In, StdFd::Out, StdFd::Err] {
+                let _ = dup2_std(std::os::fd::AsFd::as_fd(&null), std_fd);
+            }
+            // A descriptor that is 0, 1 or 2 is one of the standard ones: it stays open.
+            if null.as_raw_fd() <= libc::STDERR_FILENO {
+                std::mem::forget(null);
+            }
+        }
+        Ok(ChildProcess(()))
+    }
+}
+
+/// Close all the descriptors from `low` up (`closefrom`). It is for a child that is going to run
+/// a program: no owner of a descriptor must use it after this call.
+pub(crate) fn closefrom(low: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn closefrom(lowfd: libc::c_int);
+        }
+        // SAFETY: closefrom takes an int and no pointer. An error is not reported.
+        unsafe { closefrom(low) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: getdtablesize takes no argument.
+        let max = unsafe { libc::getdtablesize() };
+        for fd in low..max {
+            // SAFETY: close takes an int; a descriptor that is not open only gives an error,
+            // which is not reported.
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
+/// Make `dst` a copy of `src` (`dup2`).
+pub(crate) fn dup2_std(src: BorrowedFd<'_>, dst: StdFd) -> Result<(), Errno> {
+    // SAFETY: dup2 takes two ints and no pointer; the descriptor is open while it is borrowed.
+    if unsafe { libc::dup2(src.as_raw_fd(), dst.number()) } == -1 {
         return Err(Errno::last());
     }
-    Ok(pid)
+    Ok(())
+}
+
+/// Make this process the leader of a new process group (`setpgid` of 0 and 0).
+pub(crate) fn setpgid_self() -> Result<(), Errno> {
+    // SAFETY: setpgid takes two ints and no pointer.
+    if unsafe { libc::setpgid(0, 0) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// End the process at once, with no clean-up (`_exit`).
+pub(crate) fn exit_now(status: libc::c_int) -> ! {
+    // SAFETY: _exit takes an int and does not return.
+    unsafe { libc::_exit(status) }
+}
+
+/// Run a program in place of this process (`execvp`): `file` is searched in the `PATH` of the
+/// process if it has no `/`. `args` is the list of arguments, with the name of the program first.
+/// It returns only when the program could not be run, and the result is the errno.
+pub(crate) fn execvp(file: &std::ffi::CStr, args: &[&std::ffi::CStr]) -> Errno {
+    let mut argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    // SAFETY: the file is a NUL-terminated string, and argv is a list of NUL-terminated strings
+    // that ends with a null pointer; the strings live for the call.
+    unsafe { libc::execvp(file.as_ptr(), argv.as_ptr()) };
+    Errno::last()
+}
+
+/// Set the environment of a child to the variables of `vars` and nothing else: the old variables
+/// go (`clearenv` on Linux, `unsetenv` for each of them on macOS), then `setenv` sets each pair.
+/// A name or a value ends at its first NUL byte, as a C string does. A pair that `setenv` refuses
+/// (an empty name, or a name with `=`) is left out.
+pub(crate) fn set_environment(child: &ChildProcess, vars: &[(&[u8], &[u8])]) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: clearenv takes no argument. The child has one thread (`child` is the proof), so
+        // no other code reads the environment.
+        unsafe { libc::clearenv() };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let names: Vec<Vec<u8>> = std::env::vars_os()
+            .map(|(name, _)| std::os::unix::ffi::OsStrExt::as_bytes(name.as_os_str()).to_vec())
+            .collect();
+        for name in names {
+            if let Ok(name) = std::ffi::CString::new(name) {
+                // SAFETY: the name is a NUL-terminated string. The child has one thread.
+                unsafe { libc::unsetenv(name.as_ptr()) };
+            }
+        }
+    }
+    for (name, value) in vars {
+        set_variable(child, name, value);
+    }
+}
+
+/// Set one variable of the environment of a child (`setenv`, replacing an old value). A name or a
+/// value ends at its first NUL byte, as a C string does. An empty name, or a name with `=`, is not
+/// set.
+pub(crate) fn set_variable(_child: &ChildProcess, name: &[u8], value: &[u8]) {
+    let (Ok(name), Ok(value)) = (
+        std::ffi::CString::new(crate::until_nul(name)),
+        std::ffi::CString::new(crate::until_nul(value)),
+    ) else {
+        return;
+    };
+    // SAFETY: both are NUL-terminated strings that live for the call (`setenv` copies them). The
+    // child has one thread (`_child` is the proof), so no other code reads the environment. An
+    // error is not reported.
+    unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), 1) };
 }
 
 /// Wait for a child process (`waitpid`). The result is the pid and the status of a child that
@@ -507,6 +725,25 @@ pub(crate) fn tiocgwinsz(fd: BorrowedFd<'_>) -> Result<libc::winsize, Errno> {
     Ok(ws)
 }
 
+/// Set the size of the terminal of a file descriptor (`ioctl` `TIOCSWINSZ`).
+pub(crate) fn tiocswinsz(fd: BorrowedFd<'_>, ws: &libc::winsize) -> Result<(), Errno> {
+    // SAFETY: TIOCSWINSZ reads one winsize through the pointer, and ws lives for the call; the
+    // descriptor is open while it is borrowed.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, std::ptr::from_ref(ws)) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// Shut down the write side of a socket (`shutdown` with `SHUT_WR`).
+pub(crate) fn shutdown_write(sock: BorrowedFd<'_>) -> Result<(), Errno> {
+    // SAFETY: shutdown takes two ints and no pointer; the descriptor is open while it is borrowed.
+    if unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_WR) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
 /// Write bytes to a file descriptor (`write`). The result is the number of bytes written, which
 /// can be less than the length of `data`.
 pub(crate) fn write(fd: BorrowedFd<'_>, data: &[u8]) -> Result<usize, Errno> {
@@ -887,6 +1124,20 @@ mod tests {
         assert_eq!(getpeereid(a.as_fd()), Ok(ids));
         let (read, _write) = std::io::pipe().unwrap();
         assert_eq!(getpeereid(read.as_fd()), Err(Errno(libc::ENOTSOCK)));
+    }
+
+    #[test]
+    fn fork_gives_the_pid_to_the_parent_and_the_child_ends_with_its_status() {
+        let pid = match fork().unwrap() {
+            Fork::Child(_) => exit_now(7),
+            Fork::Parent(pid) => pid,
+        };
+        let mut status = 0;
+        // SAFETY: `pid` is a child of this process and `status` is an int that lives for the call.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 7);
     }
 
     #[test]

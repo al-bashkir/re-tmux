@@ -11,17 +11,16 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: the command forks and runs the shell in the child (`fork`, `execl`, `_exit`, the
-// signal mask and the descriptors of the child, and `strerror` for the error of the fork).
+// No forbid: the command expands the format of the command line with `format_expand_time`, which
+// takes the format tree as a raw pointer and gives a C string (one `unsafe` block in
+// `cmd_pipe_pane_exec`). The fork and the child go through `sys`.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
-use crate::compat::closefrom;
-use crate::libc::{
-    _exit, O_WRONLY, SIG_BLOCK, SIG_SETMASK, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, close,
-    dup2, execl, open, sigfillset, sigprocmask, sigset_t,
-};
+use crate::libc::{O_WRONLY, STDERR_FILENO, STDOUT_FILENO};
+use crate::sys::{self, Fork, SignalMask, StdFd};
 use crate::*;
 
 pub static CMD_PIPE_PANE_ENTRY: cmd_entry = cmd_entry {
@@ -51,69 +50,57 @@ fn cmd_pipe_pane_close(wp: PaneId) -> bool {
 }
 
 /// The child of pipe-pane: set up the descriptors and run the command with the shell. It never
-/// returns.
-///
-/// # Safety
-/// It runs in the child that `fork` made, with `pipe_fd` the socket pair, `oldset` the mask of
-/// signals from before the fork, and `cmd` the command.
-unsafe fn cmd_pipe_pane_child(
-    pipe_fd: [i32; 2],
+/// returns. `parent_end` and `child_end` are the two ends of the socket pair, and `oldset` is the
+/// mask of signals from before the fork. A call that fails ends the child, as in C.
+fn cmd_pipe_pane_child(
+    parent_end: OwnedFd,
+    child_end: OwnedFd,
     out: bool,
     in_: bool,
-    oldset: &sigset_t,
+    oldset: &SignalMask,
     cmd: &CStr,
 ) -> ! {
-    // SAFETY: the caller says this is the child. All the calls are on the descriptors that the
-    // child owns, and the child ends with `execl` or `_exit`.
-    unsafe {
-        proc_clear_signals(server_proc(), 1);
-        sigprocmask(SIG_SETMASK, oldset, null_mut());
-        close(pipe_fd[0]);
+    proc_clear_signals(server_proc(), 1);
+    let _ = sys::sigprocmask_set(oldset);
+    drop(parent_end);
 
-        if libc::setpgid(0, 0) == -1 {
-            _exit(1);
-        }
-
-        let null_fd = open(_PATH_DEVNULL, O_WRONLY, 0);
-        #[expect(clippy::collapsible_else_if)]
-        if out {
-            if dup2(pipe_fd[1], STDIN_FILENO) == -1 {
-                _exit(1);
-            }
-        } else {
-            if dup2(null_fd, STDIN_FILENO) == -1 {
-                _exit(1);
-            }
-        }
-        #[expect(clippy::collapsible_else_if)]
-        if in_ {
-            if dup2(pipe_fd[1], STDOUT_FILENO) == -1 {
-                _exit(1);
-            }
-            if pipe_fd[1] != STDOUT_FILENO {
-                close(pipe_fd[1]);
-            }
-        } else {
-            if dup2(null_fd, STDOUT_FILENO) == -1 {
-                _exit(1);
-            }
-        }
-        if dup2(null_fd, STDERR_FILENO) == -1 {
-            _exit(1);
-        }
-        closefrom(STDERR_FILENO + 1);
-
-        execl(
-            _PATH_BSHELL.cast(),
-            c"sh".as_ptr(),
-            c"-c".as_ptr(),
-            cmd.as_ptr(),
-            null_mut::<c_void>(),
-        );
-        _exit(1)
+    if sys::setpgid_self().is_err() {
+        sys::exit_now(1);
     }
+
+    // C does not check this call: a failed open fails the dup2 of the standard error below.
+    let Ok(null_fd) = sys::open(c"/dev/null", O_WRONLY, 0) else {
+        sys::exit_now(1);
+    };
+    let source = if out { &child_end } else { &null_fd };
+    if sys::dup2_std(source.as_fd(), StdFd::In).is_err() {
+        sys::exit_now(1);
+    }
+    if in_ {
+        if sys::dup2_std(child_end.as_fd(), StdFd::Out).is_err() {
+            sys::exit_now(1);
+        }
+    } else if sys::dup2_std(null_fd.as_fd(), StdFd::Out).is_err() {
+        sys::exit_now(1);
+    }
+    if sys::dup2_std(null_fd.as_fd(), StdFd::Err).is_err() {
+        sys::exit_now(1);
+    }
+    // The end of the child closes if it is not the standard output; all the other descriptors
+    // close in `closefrom`, and a descriptor that is a standard one stays open, as in C.
+    if in_ && child_end.as_raw_fd() != STDOUT_FILENO {
+        drop(child_end);
+    } else {
+        std::mem::forget(child_end);
+    }
+    std::mem::forget(null_fd);
+    sys::closefrom(STDERR_FILENO + 1);
+
+    sys::execv(c"/bin/sh", &[c"sh", c"-c", cmd]);
+    sys::exit_now(1)
 }
 
+#[expect(unsafe_code)]
 fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     let target = cmdq_get_target_id(item);
@@ -166,7 +153,6 @@ fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             return cmd_retval::CMD_RETURN_ERROR;
         }
     };
-    let pipe_fd = [parent_end.as_raw_fd(), child_end.as_raw_fd()];
 
     // Expand the command.
     let mut ft = FormatTree::new(
@@ -186,36 +172,24 @@ fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
     drop(ft);
 
-    // Fork the child.
-    // SAFETY: `set` and `oldset` are sets of signals that the calls write before they read them.
-    // The child runs only `cmd_pipe_pane_child`, which ends with `execl` or `_exit`.
-    let (pid, oldset) = unsafe {
-        let mut set: sigset_t = zeroed();
-        let mut oldset: sigset_t = zeroed();
-        sigfillset(&raw mut set);
-        sigprocmask(SIG_BLOCK, &raw const set, &raw mut oldset);
-        let pid = libc::fork();
-        if pid == 0 {
-            cmd_pipe_pane_child(pipe_fd, out, in_, &oldset, &cmd);
-        }
-        (pid, oldset)
+    // Fork the child. The order is fixed: block all signals, fork, then the child clears the
+    // signals of the server and restores the old mask, and the parent restores it.
+    let oldset = sys::sigprocmask_block_all().unwrap_or_default();
+    let (pid, error) = match sys::fork() {
+        Ok(Fork::Child(_)) => cmd_pipe_pane_child(parent_end, child_end, out, in_, &oldset, &cmd),
+        Ok(Fork::Parent(pid)) => (pid, None),
+        Err(error) => (-1, Some(error)),
     };
     with_state(|st| st.panes.with_mut_any(wp, |p| p.pipe_pid = pid));
-    if pid == -1 {
-        // SAFETY: the signal mask is the one from before the fork.
-        let cause = unsafe {
-            sigprocmask(SIG_SETMASK, &raw const oldset, null_mut());
-            strerror(errno!())
-        };
+    let _ = sys::sigprocmask_set(&oldset);
+    if let Some(error) = error {
         drop(parent_end);
         drop(child_end);
-        cmdq_error_id!(item, "fork error: {}", cause);
+        cmdq_error_id!(item, "fork error: {}", error);
         return cmd_retval::CMD_RETURN_ERROR;
     }
 
     // Parent process.
-    // SAFETY: the signal mask is the one from before the fork.
-    unsafe { sigprocmask(SIG_SETMASK, &raw const oldset, null_mut()) };
     drop(child_end);
 
     let _ = sys::setblocking(parent_end.as_fd(), false);

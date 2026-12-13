@@ -345,30 +345,15 @@ pub fn environ_update_global_id(c: ClientId, dst: &mut Environ) {
     unsafe { environ_update(OptionsOwner::GlobalSession, src, dst) };
 }
 
-/// Make the environment of this process the variables of `env`.
-///
-/// # Safety
-/// Call it in a child after fork: it changes the environment of the process, which another
-/// thread must not read.
-pub unsafe fn environ_push(env: &Environ) {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    // SAFETY: as the caller says; `environ` is the C array of variables, and a new empty array
-    // starts the environment of the child.
-    unsafe {
-        environ = xcalloc_::<*mut u8>(1).as_ptr();
-        for envent in env.iter() {
-            if let Some(value) = envent.value()
-                && !envent.name().is_empty()
-                && !envent.flags.intersects(ENVIRON_HIDDEN)
-            {
-                std::env::set_var(
-                    std::ffi::OsStr::from_bytes(envent.name()),
-                    std::ffi::OsStr::from_bytes(value),
-                );
-            }
-        }
-    }
+/// Make the environment of the child process the variables of `env` (the variables that are
+/// removed, hidden or have no name are left out).
+pub fn environ_push(child: &crate::sys::ChildProcess, env: &Environ) {
+    let vars: Vec<(&[u8], &[u8])> = env
+        .iter()
+        .filter(|envent| !envent.name().is_empty() && !envent.flags.intersects(ENVIRON_HIDDEN))
+        .filter_map(|envent| Some((envent.name(), envent.value()?)))
+        .collect();
+    crate::sys::set_environment(child, &vars);
 }
 
 macro_rules! environ_log {

@@ -1,14 +1,10 @@
 pub mod b64;
-pub mod fdforkpty;
 pub mod getopt;
 pub mod imsg;
 pub mod imsg_buffer;
 pub mod reallocarray;
 pub mod systemd;
 
-mod closefrom;
-mod daemon;
-mod getpeereid;
 mod setproctitle;
 // osdep_get_cwd of macOS is the last user.
 #[cfg(any(target_os = "macos", test))]
@@ -17,9 +13,6 @@ mod strtonum;
 mod unvis;
 mod vis;
 
-pub use closefrom::closefrom;
-pub use daemon::daemon;
-pub use getpeereid::getpeereid;
 pub use setproctitle::setproctitle_;
 #[cfg(target_os = "macos")]
 pub use strlcpy::strlcpy;

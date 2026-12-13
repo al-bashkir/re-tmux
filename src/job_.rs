@@ -17,24 +17,27 @@
 //! first, so a walk of the IDs in reverse is that order. A job owns its handler (`JobHandler`):
 //! the handler is dropped where C calls the free callback, in `job_free_id`.
 //!
-//! A job owns its `BufferEvent`, whose callbacks get the `JobId`. What stays FFI here is the calls
-//! that start and stop the child (`fork`, `forkpty`, `exec`, `socketpair`, `ioctl`, `kill`).
+//! A job owns its `BufferEvent`, whose callbacks get the `JobId`, and its descriptor. The child is
+//! made and run through `sys` (`fork`, `forkpty`, `exec`, the descriptors and the signals).
+//!
+//! What stays unsafe here is the environment of the session: `job_start` gets it from
+//! `environ_for_session`, which takes the pointer of a session and gives a raw `Environ`.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::{CStr, CString};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
 
-use crate::compat::{closefrom, fdforkpty::fdforkpty};
 use crate::libc::{
-    AF_UNIX, O_RDWR, PF_UNSPEC, SHUT_WR, SIG_BLOCK, SIG_SETMASK, SIGCONT, SIGTERM, SIGTTIN,
-    SIGTTOU, SOCK_STREAM, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TIOCSWINSZ, WIFSTOPPED,
-    WSTOPSIG, close, dup2, execl, execvp, fork, ioctl, kill, killpg, open, shutdown, sigfillset,
-    sigprocmask, sigset_t, socketpair, winsize,
+    O_RDWR, SIGCONT, SIGTERM, SIGTTIN, SIGTTOU, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO,
+    WIFSTOPPED, WSTOPSIG, winsize,
 };
 use crate::options_::{OptionsOwner, options_global_s_string, options_read};
 use crate::server_state::{JobId, id_bits, id_from_bits, session_ptr_any, with_state};
+use crate::sys::{self, ChildProcess, Fork, ForkPty, SignalMask};
 use crate::*;
 
 #[derive(Eq, PartialEq)]
@@ -62,9 +65,11 @@ pub struct job {
     cmd: Vec<u8>,
     pid: pid_t,
     status: i32,
-    fd: c_int,
-    /// The buffered event of the pipe or pty. The callbacks get the ID of the job.
+    /// The buffered event of the pipe or pty. The callbacks get the ID of the job. It is before
+    /// `fd`, so a drop of the job frees it before the descriptor closes.
     event: BufferEvent,
+    /// The parent end of the pipe, or the master side of the pty.
+    fd: OwnedFd,
     handler: Rc<dyn JobHandler>,
 }
 
@@ -111,110 +116,100 @@ fn job_handler(id: JobId) -> Option<Rc<dyn JobHandler>> {
 struct JobChild<'a> {
     flags: job_flag,
     cwd: Option<&'a [u8]>,
-    out: [i32; 2],
     shell: &'a CStr,
     argv0: &'a CStr,
-    /// The shell command; if it is `None`, `argv` is run (null at the end).
+    /// The shell command; if it is `None`, `argv` is run.
     cmd: Option<&'a CStr>,
-    argv: &'a [*const u8],
+    argv: &'a [&'a CStr],
 }
 
-/// The part of a job that runs in the child, between `fork` and `exec`. It never returns.
-///
-/// # Safety
-/// It runs in the new child of `fork`, so no other thread of the process exists (`set_var`), and
-/// `args.out` has the two ends of the socket pair if the job has no pty.
-unsafe fn job_child(args: &JobChild, env: &mut Environ, oldset: &sigset_t) -> ! {
-    let mut do_close = true;
+/// The part of a job that runs in the child, between `fork` and `exec`. It never returns. `pipe`
+/// has the two ends of the socket pair (the end of the parent and the end of the child) if the job
+/// has no pty. A call that fails ends the child, as in C.
+fn job_child(
+    args: &JobChild,
+    child: &ChildProcess,
+    env: &mut Environ,
+    oldset: &SignalMask,
+    pipe: Option<(OwnedFd, OwnedFd)>,
+) -> ! {
+    proc_clear_signals(server_proc(), 1);
+    let _ = sys::sigprocmask_set(oldset);
 
-    // SAFETY: as the caller says; the server process is single-threaded, and the calls take only
-    // valid file descriptors, strings and pointers of this function.
-    unsafe {
-        proc_clear_signals(server_proc(), 1);
-        sigprocmask(SIG_SETMASK, oldset, null_mut());
-
-        if let Some(cwd) = args.cwd {
-            if std::env::set_current_dir(std::ffi::OsStr::from_bytes(cwd)).is_ok() {
-                // The C format puts the text in a C string, so the bytes that are not UTF-8 print
-                // as the old code printed them.
-                env.set(
-                    b"PWD",
-                    environ_flags::empty(),
-                    String::from_utf8_lossy(cwd).as_bytes(),
-                );
-            } else if let Some(home) = find_home()
-                && std::env::set_current_dir(std::ffi::OsStr::from_bytes(home.to_bytes())).is_ok()
-            {
-                env.set(
-                    b"PWD",
-                    environ_flags::empty(),
-                    home.to_string_lossy().as_bytes(),
-                );
-            } else if std::env::set_current_dir(Path::new("/")).is_ok() {
-                env.set(b"PWD", environ_flags::empty(), b"/");
-            } else {
-                ::libc::_exit(1);
-            }
-        }
-
-        environ_push(env);
-
-        if !args.flags.intersects(job_flag::JOB_PTY) {
-            let out = args.out;
-            if dup2(out[1], STDIN_FILENO) == -1 {
-                ::libc::_exit(1);
-            }
-            do_close = do_close && out[1] != STDIN_FILENO;
-            if dup2(out[1], STDOUT_FILENO) == -1 {
-                ::libc::_exit(1);
-            }
-            do_close = do_close && out[1] != STDOUT_FILENO;
-            if args.flags.intersects(job_flag::JOB_SHOWSTDERR) {
-                if dup2(out[1], STDERR_FILENO) == -1 {
-                    ::libc::_exit(1);
-                }
-                do_close = do_close && out[1] != STDERR_FILENO;
-            } else {
-                let nullfd = open(_PATH_DEVNULL, O_RDWR, 0);
-                if nullfd == -1 {
-                    ::libc::_exit(1);
-                }
-                if dup2(nullfd, STDERR_FILENO) == -1 {
-                    ::libc::_exit(1);
-                }
-                if nullfd != STDERR_FILENO {
-                    close(nullfd);
-                }
-            }
-            if do_close {
-                close(out[1]);
-            }
-            close(out[0]);
-        }
-        closefrom(STDERR_FILENO + 1);
-
-        if let Some(cmd) = args.cmd {
-            if args.flags.intersects(job_flag::JOB_DEFAULTSHELL) {
-                std::env::set_var("SHELL", std::ffi::OsStr::from_bytes(args.shell.to_bytes()));
-            }
-            execl(
-                args.shell.as_ptr().cast(),
-                args.argv0.as_ptr().cast(),
-                c!("-c"),
-                cmd.as_ptr().cast::<u8>(),
-                null_mut::<c_void>(),
+    if let Some(cwd) = args.cwd {
+        if std::env::set_current_dir(std::ffi::OsStr::from_bytes(cwd)).is_ok() {
+            // The C format puts the text in a C string, so the bytes that are not UTF-8 print
+            // as the old code printed them.
+            env.set(
+                b"PWD",
+                environ_flags::empty(),
+                String::from_utf8_lossy(cwd).as_bytes(),
             );
-        } else if let Some(&first) = args.argv.first()
-            && !first.is_null()
+        } else if let Some(home) = find_home()
+            && std::env::set_current_dir(std::ffi::OsStr::from_bytes(home.to_bytes())).is_ok()
         {
-            execvp(first.cast(), args.argv.as_ptr().cast());
+            env.set(
+                b"PWD",
+                environ_flags::empty(),
+                home.to_string_lossy().as_bytes(),
+            );
+        } else if std::env::set_current_dir(Path::new("/")).is_ok() {
+            env.set(b"PWD", environ_flags::empty(), b"/");
+        } else {
+            sys::exit_now(1);
         }
-        ::libc::_exit(1);
     }
+
+    environ_push(child, env);
+
+    if let Some((parent_end, child_end)) = pipe {
+        // The end of the child stays open if it is one of the standard descriptors.
+        let mut do_close = true;
+        if sys::dup2_std(child_end.as_fd(), sys::StdFd::In).is_err() {
+            sys::exit_now(1);
+        }
+        do_close = do_close && child_end.as_raw_fd() != STDIN_FILENO;
+        if sys::dup2_std(child_end.as_fd(), sys::StdFd::Out).is_err() {
+            sys::exit_now(1);
+        }
+        do_close = do_close && child_end.as_raw_fd() != STDOUT_FILENO;
+        if args.flags.intersects(job_flag::JOB_SHOWSTDERR) {
+            if sys::dup2_std(child_end.as_fd(), sys::StdFd::Err).is_err() {
+                sys::exit_now(1);
+            }
+            do_close = do_close && child_end.as_raw_fd() != STDERR_FILENO;
+        } else {
+            let Ok(nullfd) = sys::open(c"/dev/null", O_RDWR, 0) else {
+                sys::exit_now(1);
+            };
+            if sys::dup2_std(nullfd.as_fd(), sys::StdFd::Err).is_err() {
+                sys::exit_now(1);
+            }
+            if nullfd.as_raw_fd() == STDERR_FILENO {
+                std::mem::forget(nullfd);
+            }
+        }
+        if !do_close {
+            std::mem::forget(child_end);
+        }
+        drop(parent_end);
+    }
+    sys::closefrom(STDERR_FILENO + 1);
+
+    if let Some(cmd) = args.cmd {
+        if args.flags.intersects(job_flag::JOB_DEFAULTSHELL) {
+            sys::set_variable(child, b"SHELL", args.shell.to_bytes());
+        }
+        sys::execv(args.shell, &[args.argv0, c"-c", cmd]);
+    } else if let Some(first) = args.argv.first() {
+        sys::execvp(first, args.argv);
+    }
+    sys::exit_now(1)
 }
 
 /// Start a job. It returns the ID of the job, or `None` if the pipe or the process could not be
 /// made: then the handler is dropped.
+#[expect(unsafe_code)]
 pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
     let __func__ = "job_run";
     let session = spec.session.map_or(null_mut(), session_ptr_any);
@@ -250,15 +245,9 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
             CString::new(until_nul(&shell)).unwrap_or_default()
         }
         // SAFETY: `_PATH_BSHELL` is a constant C string.
-        _ => unsafe { CStr::from_ptr(_PATH_BSHELL.cast()) }.to_owned(),
+        _ => CString::from(c"/bin/sh"),
     };
-    // SAFETY: `shell` is a C string. The result is a new C string that `argv0` copies and frees.
-    let argv0 = unsafe {
-        let argv0 = shell_argv0(shell.as_ptr().cast(), 0);
-        let copy = CStr::from_ptr(argv0.cast()).to_owned();
-        free_(argv0);
-        copy
-    };
+    let argv0 = CString::new(shell_argv0_bytes(shell.to_bytes(), false)).unwrap_or_default();
 
     // Everything the child needs is made before the fork.
     let cmd_c = spec.cmd.and_then(|cmd| CString::new(cmd).ok());
@@ -267,42 +256,40 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         .iter()
         .map_while(|arg| CString::new(arg.as_slice()).ok())
         .collect();
-    let mut argv_ptrs: Vec<*const u8> = argv_c.iter().map(|arg| arg.as_ptr().cast()).collect();
-    argv_ptrs.push(std::ptr::null());
+    let argv_refs: Vec<&CStr> = argv_c.iter().map(CString::as_c_str).collect();
     if spec.cmd.is_some() && cmd_c.is_none() {
         // A command with a NUL byte cannot come from a C string.
         return None;
     }
 
-    let mut set = MaybeUninit::<sigset_t>::uninit();
-    let mut oldset = MaybeUninit::<sigset_t>::uninit();
-    let mut out: [i32; 2] = [0; 2];
-    let mut master: i32 = 0;
     let pty = spec.flags.intersects(job_flag::JOB_PTY);
 
-    // SAFETY: the signal set and the pointers are valid for the calls. `fork` makes a copy of the
-    // single-threaded server.
-    let pid = unsafe {
-        sigfillset(set.as_mut_ptr());
-        sigprocmask(SIG_BLOCK, set.as_ptr(), oldset.as_mut_ptr());
-        // The mask is saved now, so `oldset` is set from here on.
+    // The order is fixed: block all signals, fork, then the child clears the signals of the server
+    // and restores the old mask, and the parent restores it.
+    let oldset = sys::sigprocmask_block_all().unwrap_or_default();
 
-        if pty {
-            let mut ws: winsize = std::mem::zeroed();
-            ws.ws_col = spec.sx as u16;
-            ws.ws_row = spec.sy as u16;
-            fdforkpty(
-                ptm_fd(),
-                &raw mut master,
-                null_mut(),
-                null_mut(),
-                &raw mut ws,
-            )
-        } else if socketpair(AF_UNIX, SOCK_STREAM, PF_UNSPEC, out.as_mut_ptr()) != 0 {
-            sigprocmask(SIG_SETMASK, oldset.as_ptr(), null_mut());
-            return None;
-        } else {
-            fork()
+    let mut pipe = None;
+    let forked = if pty {
+        let ws = winsize {
+            ws_row: spec.sy as u16,
+            ws_col: spec.sx as u16,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        sys::forkpty(&ws, None).map(|forked| match forked {
+            ForkPty::Parent(pid, master) => (Fork::Parent(pid), Some(master)),
+            ForkPty::Child(child) => (Fork::Child(child), None),
+        })
+    } else {
+        match sys::socketpair() {
+            Ok(ends) => {
+                pipe = Some(ends);
+                sys::fork().map(|forked| (forked, None))
+            }
+            Err(_) => {
+                let _ = sys::sigprocmask_set(&oldset);
+                return None;
+            }
         }
     };
 
@@ -325,35 +312,27 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         ),
     }
 
-    if pid == -1 {
-        if !pty {
-            // SAFETY: both are the open ends of the socket pair.
-            unsafe {
-                close(out[0]);
-                close(out[1]);
-            }
-        }
-        // SAFETY: `oldset` was set by the `sigprocmask` above.
-        unsafe { sigprocmask(SIG_SETMASK, oldset.as_ptr(), null_mut()) };
+    let Ok((forked, master)) = forked else {
+        drop(pipe);
+        let _ = sys::sigprocmask_set(&oldset);
         return None;
-    }
-    if pid == 0 {
-        let args = JobChild {
-            flags: spec.flags,
-            cwd: spec.cwd,
-            out,
-            shell: &shell,
-            argv0: &argv0,
-            cmd: cmd_c.as_deref(),
-            argv: &argv_ptrs,
-        };
-        // SAFETY: this is the child of the `fork`; `oldset` was set by the `sigprocmask` above,
-        // and `out` has the socket pair if the job has no pty.
-        unsafe { job_child(&args, &mut env, oldset.assume_init_ref()) }
-    }
+    };
+    let pid = match forked {
+        Fork::Child(child) => {
+            let args = JobChild {
+                flags: spec.flags,
+                cwd: spec.cwd,
+                shell: &shell,
+                argv0: &argv0,
+                cmd: cmd_c.as_deref(),
+                argv: &argv_refs,
+            };
+            job_child(&args, &child, &mut env, &oldset, pipe)
+        }
+        Fork::Parent(pid) => pid,
+    };
 
-    // SAFETY: `oldset` was set by the `sigprocmask` above.
-    unsafe { sigprocmask(SIG_SETMASK, oldset.as_ptr(), null_mut()) };
+    let _ = sys::sigprocmask_set(&oldset);
     drop(env);
 
     let cmd = match spec.cmd {
@@ -363,30 +342,29 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
             line.into_bytes()
         }
     };
-    let fd = if pty {
-        master
-    } else {
-        // SAFETY: the parent closes its copy of the end that the child has.
-        unsafe { close(out[1]) };
-        out[0]
+    let fd = match master {
+        Some(master) => master,
+        None => {
+            // The parent closes its copy of the end that the child has.
+            let (parent_end, child_end) = pipe?;
+            drop(child_end);
+            parent_end
+        }
     };
     let id = with_state(|s| {
         let id = JobId(s.next_job.get());
         s.next_job.set(id.0 + 1);
         id
     });
-    // SAFETY: `fd` is the open end of the pipe or the pty. The job owns it and keeps it open until
-    // it has dropped the event, in `job_free_id`.
-    let event = unsafe {
-        setblocking(fd, 0);
-        BufferEvent::new(
-            std::os::fd::BorrowedFd::borrow_raw(fd),
-            Some(job_read_callback),
-            Some(job_write_callback),
-            Some(job_error_callback),
-            id_bits(id),
-        )
-    };
+    // The job owns the descriptor and keeps it open until it has dropped the event.
+    let _ = sys::setblocking(fd.as_fd(), false);
+    let event = BufferEvent::new(
+        fd.as_fd(),
+        Some(job_read_callback),
+        Some(job_write_callback),
+        Some(job_error_callback),
+        id_bits(id),
+    );
     event.enable(EV_READ | EV_WRITE);
     let job = Box::new(job {
         state: job_state::JOB_RUNNING,
@@ -420,38 +398,32 @@ pub fn job_free_id(id: JobId) {
 
     drop(job.cmd);
     drop(job.handler);
-    // SAFETY: the pid is of a process that the job made, and the job owns the file descriptor. The
-    // job is out of the table, so each is used once, here.
-    unsafe {
-        if job.pid != -1 {
-            kill(job.pid, SIGTERM);
-        }
+    if job.pid != -1 {
+        let _ = sys::kill(job.pid, SIGTERM);
     }
+    // The event goes first, then the descriptor closes.
     drop(job.event);
-    // SAFETY: as above; the event that used the descriptor is dropped.
-    unsafe {
-        if job.fd != -1 {
-            close(job.fd);
-        }
-    }
+    drop(job.fd);
 }
 
 /// Set the size of the pty of a job. Nothing happens if the job has no pty.
 pub fn job_resize_id(id: JobId, sx: c_uint, sy: c_uint) {
-    let Some((fd, flags)) = with_state(|s| s.jobs.with(id, |job| (job.fd, job.flags))) else {
+    let Some(flags) = with_state(|s| s.jobs.with(id, |job| job.flags)) else {
         return;
     };
-    if fd == -1 || !flags.intersects(job_flag::JOB_PTY) {
+    if !flags.intersects(job_flag::JOB_PTY) {
         return;
     }
     log_debug!("resize job {:p}: {}x{}", job_log_addr(id), sx, sy);
-    // SAFETY: `winsize` is made of integers, so zero is valid.
-    let mut ws: winsize = unsafe { std::mem::zeroed() };
-    ws.ws_col = sx as u16;
-    ws.ws_row = sy as u16;
+    let ws = winsize {
+        ws_row: sy as u16,
+        ws_col: sx as u16,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
 
-    // SAFETY: `fd` is the pty of the job, and `ws` is a valid `winsize`.
-    if unsafe { ioctl(fd, TIOCSWINSZ, &raw const ws) } == -1 {
+    let result = with_state(|s| s.jobs.with(id, |job| sys::tiocswinsz(job.fd.as_fd(), &ws)));
+    if let Some(Err(_)) = result {
         fatal("ioctl failed");
     }
 }
@@ -465,11 +437,10 @@ extern "C-unwind" fn job_read_callback(_bufev: *mut bufferevent, data: *mut c_vo
 
 extern "C-unwind" fn job_write_callback(_bufev: *mut bufferevent, data: *mut c_void) {
     let id: JobId = id_from_bits(data);
-    let Some((len, fd, flags, pid, cmd)) = with_state(|s| {
+    let Some((len, flags, pid, cmd)) = with_state(|s| {
         s.jobs.with(id, |job| {
             (
                 job.event.output().len(),
-                job.fd,
                 job.flags,
                 job.pid,
                 job.cmd.clone(),
@@ -488,9 +459,12 @@ extern "C-unwind" fn job_write_callback(_bufev: *mut bufferevent, data: *mut c_v
     );
 
     if len == 0 && !flags.intersects(job_flag::JOB_KEEPWRITE) {
-        // SAFETY: `fd` is that of the live job.
-        unsafe { shutdown(fd, SHUT_WR) };
-        with_state(|s| s.jobs.with(id, |job| job.event.disable(EV_WRITE)));
+        with_state(|s| {
+            s.jobs.with(id, |job| {
+                let _ = sys::shutdown_write(job.fd.as_fd());
+                job.event.disable(EV_WRITE);
+            })
+        });
     }
 }
 
@@ -547,8 +521,7 @@ pub fn job_check_died(pid: pid_t, status: i32) {
         if WSTOPSIG(status) == SIGTTIN || WSTOPSIG(status) == SIGTTOU {
             return;
         }
-        // SAFETY: a signal to the process group of the child.
-        unsafe { killpg(pid, SIGCONT) };
+        let _ = sys::killpg(pid, SIGCONT);
         return;
     }
     let Some(cmd) = with_state(|s| s.jobs.with(id, |job| job.cmd.clone())) else {
@@ -583,8 +556,7 @@ pub fn job_kill_all() {
         if let Some(pid) = with_state(|s| s.jobs.with(id, |job| job.pid))
             && pid != -1
         {
-            // SAFETY: a signal to a process id that a job made.
-            unsafe { kill(pid, SIGTERM) };
+            let _ = sys::kill(pid, SIGTERM);
         }
     }
 }
@@ -606,8 +578,9 @@ pub fn job_print_summary(item: CmdqItemId, mut blank: bool) {
         .into_iter()
         .filter_map(|id| {
             with_state(|s| {
-                s.jobs
-                    .with(id, |job| (job.cmd.clone(), job.fd, job.pid, job.status))
+                s.jobs.with(id, |job| {
+                    (job.cmd.clone(), job.fd.as_raw_fd(), job.pid, job.status)
+                })
             })
         })
         .collect();
