@@ -3795,18 +3795,9 @@ fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
             }
             Identify::TtyName(text) => c.ttyname = Some(text.into()),
             Identify::Cwd(_) => c.cwd = cwd.map(Into::into),
-            Identify::Stdin => {
-                // As tmux 3.8: the earlier descriptor is not closed.
-                if let Some(old) = std::mem::replace(&mut c.fd, fd) {
-                    std::mem::forget(*old);
-                }
-            }
-            Identify::Stdout => {
-                // As tmux 3.8: the earlier descriptor is not closed.
-                if let Some(old) = std::mem::replace(&mut c.out_fd, fd) {
-                    std::mem::forget(*old);
-                }
-            }
+            // A second message closes the earlier descriptor. tmux 3.8 overwrites it and leaks it.
+            Identify::Stdin => c.fd = fd,
+            Identify::Stdout => c.out_fd = fd,
             Identify::Environ(text) => {
                 // SAFETY: the environment of a client is made with the client and freed with it.
                 unsafe { (*c.environ).put(text, environ_flags::empty()) };
@@ -4478,6 +4469,42 @@ mod tests {
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_STDOUT, b"\0"), -1);
         // None of them identified the client.
         assert!(!c.flags.intersects(client_flag::IDENTIFIED));
+    }
+
+    /// A message of `type_` that carries the descriptor `fd`.
+    fn message_with_fd(type_: msgtype, fd: std::os::fd::OwnedFd) -> Imsg {
+        let mut msg = message(type_ as u32, b"");
+        msg.fd = Some(fd);
+        msg
+    }
+
+    #[test]
+    fn a_second_stdin_or_stdout_message_closes_the_earlier_descriptor() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        // tmux 3.8 overwrites the descriptor and leaks it: this closes it, on purpose. A closed
+        // end gives the other end of the pair end-of-file; an open one gives "would block".
+        for type_ in [msgtype::MSG_IDENTIFY_STDIN, msgtype::MSG_IDENTIFY_STDOUT] {
+            let c = blank_client();
+            let (mut kept, first) = UnixStream::pair().unwrap();
+            let (mut kept2, second) = UnixStream::pair().unwrap();
+            kept.set_nonblocking(true).unwrap();
+            kept2.set_nonblocking(true).unwrap();
+            let mut byte = [0u8; 1];
+
+            let mut msg = message_with_fd(type_, first.into());
+            assert_eq!(server_client_dispatch_identify(c.key, &mut msg), 0);
+            let err = kept.read(&mut byte).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+            let mut msg = message_with_fd(type_, second.into());
+            assert_eq!(server_client_dispatch_identify(c.key, &mut msg), 0);
+            assert_eq!(kept.read(&mut byte).unwrap(), 0);
+            // The new descriptor is still open.
+            let err = kept2.read(&mut byte).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        }
     }
 
     #[test]
