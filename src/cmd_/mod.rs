@@ -549,17 +549,6 @@ pub fn cmd_list_new() -> cmd_list {
     }
 }
 
-/// Give a reference of a list back. The last one frees the list and its commands.
-///
-/// # Safety
-///
-/// `cmdlist` is a list from `Rc::into_raw` that the caller holds a reference of, and does not use
-/// after the call.
-pub unsafe fn cmd_list_free(cmdlist: *mut cmd_list) {
-    // SAFETY: the caller holds a reference.
-    drop(unsafe { Rc::from_raw(cmdlist.cast_const()) });
-}
-
 pub const CMD_LIST_PRINT_ESCAPED: c_int = 0x1;
 pub const CMD_LIST_PRINT_NO_GROUPS: c_int = 0x2;
 

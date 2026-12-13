@@ -584,31 +584,31 @@ pub fn control_write_output_id(c: ClientId, wp: PaneId) {
     }
 }
 
-pub unsafe fn control_error(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let c = cmdq_get_client(item);
-        let error = data as *mut u8;
+/// Tell the client of the item about the error of its command line (the text ends at its first
+/// NUL byte, as a C string does).
+fn control_error(item: CmdqItemId, error: &[u8]) -> cmd_retval {
+    let c = cmdq_get_client_id(item).map_or(null_mut(), client_ptr_any);
 
-        cmdq_guard(item, c!("begin"), true);
-        let mut text = b"parse error: ".to_vec();
-        text.extend_from_slice(CStr::from_ptr(error.cast()).to_bytes());
-        control_write_bytes(c, &text);
-        cmdq_guard(item, c!("error"), true);
+    cmdq_guard_id(item, c"begin", true);
+    let mut text = b"parse error: ".to_vec();
+    text.extend_from_slice(until_nul(error));
+    // SAFETY: `c` is the pointer of the client entry of the item, which lives until the client is
+    // freed, and nothing here frees it.
+    unsafe { control_write_bytes(c, &text) };
+    cmdq_guard_id(item, c"error", true);
 
-        free_(error);
-    }
     cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Refuse a command line from a read-only control client.
-pub unsafe fn control_read_only(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let c = cmdq_get_client(item);
+fn control_read_only(item: CmdqItemId) -> cmd_retval {
+    let c = cmdq_get_client_id(item).map_or(null_mut(), client_ptr_any);
 
-        cmdq_guard(item, c!("begin"), true);
-        control_write!(c, "client is read-only");
-        cmdq_guard(item, c!("error"), true);
-    }
+    cmdq_guard_id(item, c"begin", true);
+    // SAFETY: as in `control_error`.
+    unsafe { control_write!(c, "client is read-only") };
+    cmdq_guard_id(item, c"error", true);
+
     cmd_retval::CMD_RETURN_NORMAL
 }
 
@@ -646,19 +646,18 @@ unsafe fn control_run_line(c: *mut client, text: &[u8]) {
         let state = cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::CMDQ_STATE_CONTROL);
         match cmd_parse_bytes(text, None) {
             Err(err) => {
-                // The callback frees the text of the error.
-                let err = xstrdup_bytes(&err).as_ptr();
-                cmdq_append(c, cmdq_get_callback!(control_error, err).as_ptr());
+                // The callback owns the text of the error.
+                let item =
+                    cmdq_new_callback("control_error", move |item| control_error(item, &err));
+                cmdq_append_id(Some(client_id_of(c)), item);
             }
             Ok(cmdlist) => {
                 // A read-only client runs only read-only commands, as on the command line.
                 if (*c).flags.intersects(client_flag::READONLY)
                     && !cmdlist.all_have(cmd_flag::CMD_READONLY)
                 {
-                    cmdq_append(
-                        c,
-                        cmdq_get_callback!(control_read_only, null_mut()).as_ptr(),
-                    );
+                    let item = cmdq_new_callback("control_read_only", control_read_only);
+                    cmdq_append_id(Some(client_id_of(c)), item);
                 } else {
                     cmdq_append_list(c, cmdlist, state);
                 }
