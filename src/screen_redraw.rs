@@ -301,7 +301,7 @@ struct redraw_draw_ctx<'a> {
     /// The size of the tty, the status screen of the client, whether a message or a prompt is
     /// shown instead of the status line, and the overlay, when the draw began.
     tty_size: (u32, u32),
-    status_screen: *mut screen,
+    status_screen: *const screen,
     status_busy: bool,
     overlay: Option<(&'static overlay_ops, PopupId)>,
 }
@@ -351,7 +351,12 @@ impl redraw_draw_ctx<'_> {
 
     /// Draw a line of a screen on the part of the tty that the overlay leaves visible
     /// (`tty_draw_line_visible`).
-    fn draw_line_visible(&self, s: *mut screen, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
+    fn draw_line_visible(
+        &self,
+        s: *const screen,
+        (px, py, n): (u32, u32, u32),
+        (x, y): (u32, u32),
+    ) {
         // SAFETY: the caller gives a screen that is valid for the call.
         let scr = unsafe { &*s };
         self.with_tty(|tty| tty_draw_line_visible(tty, scr, px, py, n, x, y, None));
@@ -1763,7 +1768,7 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
                     c.flags.intersects(client_flag::UTF8)
                         && c.tty.term().has(tty_code_code::TTYC_BIDI),
                     (c.tty.sx, c.tty.sy),
-                    c.status.active,
+                    c.status.active_ptr(),
                     c.message_string.is_some() || !c.prompt.is_null(),
                     c.overlay,
                 )

@@ -2660,13 +2660,25 @@ struct status_line {
     timer: Timer,
 
     screen: screen,
-    active: *mut screen,
+    /// The screen that a message or a prompt is drawn on while one is shown (`status_push_screen`
+    /// makes it, and the last `status_pop_screen` frees it). With none, the own screen is the
+    /// active one.
+    pushed: Option<Box<screen>>,
     references: c_int,
 
     prompt_cx: u32,
 
     style: grid_cell,
     entries: [style_line_entry; STATUS_LINES_LIMIT],
+}
+
+impl status_line {
+    /// The pointer of the active screen: the pushed screen, or the own screen (adapter for the
+    /// code that keeps a screen pointer to read it). It is valid until the screen is popped or the
+    /// client is freed (the box of the pushed screen does not move), and it is for reads only.
+    fn active_ptr(&self) -> *const screen {
+        std::ptr::from_ref(self.pushed.as_deref().unwrap_or(&self.screen))
+    }
 }
 
 /// Prompt type.

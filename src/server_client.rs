@@ -2829,7 +2829,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         } else if !wp.is_null() && (*c).prompt.is_null() {
             s = window_pane_screen_ptr(wp);
         } else {
-            s = (*c).status.active;
+            s = (*c).status.active_ptr().cast_mut();
         }
         if !s.is_null() {
             mode = (*s).mode;
