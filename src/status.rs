@@ -416,10 +416,6 @@ fn status_draw_screen(
 }
 
 /// Draw status line for client.
-#[expect(
-    unsafe_code,
-    reason = "the bar code takes the client as a pointer to read its input and its base cell"
-)]
 pub fn status_redraw(c: ClientId) -> i32 {
     log_debug!("status_redraw enter");
 
@@ -471,18 +467,15 @@ pub fn status_redraw(c: ClientId) -> i32 {
     };
 
     // Expand the status lines.
-    let cp = client_ptr_any(c);
     let rows = templates.map(|mut templates| {
         (0..lines)
             .map(|i| {
                 // Line 0 is the own bar of retmux when @bar is set.
-                // SAFETY: `cp` is the pointer of a client that the table holds.
                 let (template, base) = if i == 0
-                    && let Some(input) = unsafe { bar_input(cp) }
+                    && let Some(input) = bar_input(c)
                 {
                     let template = bar_line(&input);
-                    // SAFETY: as above.
-                    let base = unsafe { bar_base_cell(cp) };
+                    let base = bar_base_cell(c);
                     // A line with a NUL byte is no template (the text was a C string).
                     (
                         if template.contains(&0) {

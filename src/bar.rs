@@ -3,6 +3,8 @@
 //!
 //! The line goes through `format_expand_time` (strftime first) and then `format_draw`. A text of
 //! the user in the line is escaped for both: see `escape_style` and `escape_text`.
+#![forbid(unsafe_code)]
+
 use crate::agent_sidebar::{ClientOptions, Style, cell_style, parse_style};
 use crate::*;
 
@@ -654,31 +656,16 @@ fn style_over(base: Style, over: Style) -> Style {
 
 /// The style of the option `name` (its value is expanded for the client), or `default` when the
 /// option is not set.
-unsafe fn option_style(c: *mut client, oo: ClientOptions, name: &str, default: &str) -> Style {
+fn option_style(c: ClientId, oo: ClientOptions, name: &str, default: &str) -> Style {
     if oo.user(name).is_some() {
-        // SAFETY: the caller gives a valid client.
-        cell_style(&oo.style_cell(unsafe { client_id_of(c) }, name))
+        cell_style(&oo.style_cell(c, name))
     } else {
         parse_style(default)
     }
 }
 
-/// Is the prefix of the client held? (As `format_cb_client_prefix`.)
-unsafe fn prefix_held(c: *mut client) -> bool {
-    // SAFETY: the caller gives a valid client, which has a key table.
-    unsafe {
-        (*c).keytable
-            .is_some_and(|table| !server_client_is_default_key_table(client_id_of(c), table))
-    }
-}
-
 /// The options of `@bar-<kind>-*` (`kind` is `windows` or `panes`).
-unsafe fn tabs_options(
-    c: *mut client,
-    oo: ClientOptions,
-    kind: &str,
-    default_format: &str,
-) -> TabsOptions {
+fn tabs_options(c: ClientId, oo: ClientOptions, kind: &str, default_format: &str) -> TabsOptions {
     // The format is a reference when the option is set: tmux expands it itself.
     let format = |name: &str| {
         if oo.user(&format!("@bar-{kind}-{name}")).is_some() {
@@ -689,8 +676,12 @@ unsafe fn tabs_options(
         .into_bytes()
     };
     let style = |name: &str, default: &str| {
-        // SAFETY: the caller gives a valid client.
-        segment_style(&unsafe { option_style(c, oo, &format!("@bar-{kind}-{name}"), default) })
+        segment_style(&option_style(
+            c,
+            oo,
+            &format!("@bar-{kind}-{name}"),
+            default,
+        ))
     };
     TabsOptions {
         style: style("style", DEFAULT_TAB_STYLE),
@@ -718,129 +709,130 @@ fn word_list<'a>(
 }
 
 /// The options of the bar of the client, or None when `@bar` of its session is not set or empty.
-pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
-    // SAFETY: the caller gives a valid client.
-    unsafe {
-        let oo = ClientOptions::of(&*c);
-        let id = client_id_of(c);
-        let words = oo.user("@bar").filter(|text| !text.is_empty())?;
-        let mut sessions_style = option_style(c, oo, "@bar-sessions-style", DEFAULT_SESSIONS_STYLE);
-        if prefix_held(c) {
-            let prefix = option_style(
+pub fn bar_input(c: ClientId) -> Option<BarInput> {
+    let (oo, width, keytable) =
+        with_client(c, |cl| (ClientOptions::of(cl), cl.tty.sx, cl.keytable))?;
+    let words = oo.user("@bar").filter(|text| !text.is_empty())?;
+    let mut sessions_style = option_style(c, oo, "@bar-sessions-style", DEFAULT_SESSIONS_STYLE);
+    // Is the prefix of the client held? (As `format_cb_client_prefix`.)
+    if keytable.is_some_and(|table| !server_client_is_default_key_table(c, table)) {
+        let prefix = option_style(
+            c,
+            oo,
+            "@bar-sessions-prefix-style",
+            DEFAULT_SESSIONS_PREFIX_STYLE,
+        );
+        sessions_style = style_over(sessions_style, prefix);
+    }
+    let active_style = match oo.user("@bar-sessions-active-style") {
+        Some(text) if text.eq_ignore_ascii_case(b"none") => None,
+        _ => Some(
+            segment_style(&option_style(
                 c,
                 oo,
-                "@bar-sessions-prefix-style",
-                DEFAULT_SESSIONS_PREFIX_STYLE,
-            );
-            sessions_style = style_over(sessions_style, prefix);
-        }
-        let active_style = match oo.user("@bar-sessions-active-style") {
-            Some(text) if text.eq_ignore_ascii_case(b"none") => None,
-            _ => Some(
-                segment_style(&option_style(
-                    c,
-                    oo,
-                    "@bar-sessions-active-style",
-                    DEFAULT_SESSIONS_ACTIVE_STYLE,
-                ))
-                .text,
-            )
-            .filter(|text| !text.is_empty()),
-        };
-        let narrow = oo.user("@bar-narrow");
-        let named = bar_words_named(
-            word_list(
-                &words,
-                narrow.as_deref(),
-                (*c).tty.sx,
-                oo.user("@bar-narrow-width").as_deref(),
-            ),
-            |name| has_command(oo, name),
+                "@bar-sessions-active-style",
+                DEFAULT_SESSIONS_ACTIVE_STYLE,
+            ))
+            .text,
+        )
+        .filter(|text| !text.is_empty()),
+    };
+    let narrow = oo.user("@bar-narrow");
+    let named = bar_words_named(
+        word_list(
+            &words,
+            narrow.as_deref(),
+            width,
+            oo.user("@bar-narrow-width").as_deref(),
+        ),
+        |name| has_command(oo, name),
+    );
+    // The commands are expanded with a tree of the client that runs no jobs: made only when
+    // there is a command word, or a tool word (it asks for the directory of the pane).
+    let tree = if named
+        .iter()
+        .any(|&(word, _)| word == BarWord::Plugin || word.is_tool())
+    {
+        let mut ft = FormatTree::new(
+            Some(c),
+            None,
+            FORMAT_NONE,
+            format_flags::FORMAT_STATUS | format_flags::FORMAT_NOJOBS,
         );
-        // The commands are expanded with a tree of the client that runs no jobs: made only when
-        // there is a command word, or a tool word (it asks for the directory of the pane).
-        let tree = if named
-            .iter()
-            .any(|&(word, _)| word == BarWord::Plugin || word.is_tool())
-        {
-            let mut ft = FormatTree::new(
-                Some(id),
-                None,
-                FORMAT_NONE,
-                format_flags::FORMAT_STATUS | format_flags::FORMAT_NOJOBS,
-            );
-            ft.defaults(Some(id), None, None, None);
-            Some(ft)
-        } else {
-            None
-        };
-        let blocks = named
-            .iter()
-            .filter(|(word, _)| word.is_data())
-            .map(|&(word, name)| {
-                let (style_name, default, markup) = if word == BarWord::Plugin {
-                    let style_name = format!("@bar-plugin-{}-style", String::from_utf8_lossy(name));
-                    (
-                        style_name,
-                        DEFAULT_PLUGIN_STYLE,
-                        // The tree is made for a plugin word: this word has it.
-                        tree.as_ref()
-                            .map_or_else(Vec::new, |ft| plugin_markup(name, id, ft)),
-                    )
+        ft.defaults(Some(c), None, None, None);
+        Some(ft)
+    } else {
+        None
+    };
+    let blocks = named
+        .iter()
+        .filter(|(word, _)| word.is_data())
+        .map(|&(word, name)| {
+            let (style_name, default, markup) = if word == BarWord::Plugin {
+                let style_name = format!("@bar-plugin-{}-style", String::from_utf8_lossy(name));
+                (
+                    style_name,
+                    DEFAULT_PLUGIN_STYLE,
+                    // The tree is made for a plugin word: this word has it.
+                    tree.as_ref()
+                        .map_or_else(Vec::new, |ft| plugin_markup(name, c, ft)),
+                )
+            } else {
+                let style_name = format!("@bar-{}-style", data_name(word));
+                let markup = if word.is_tool() {
+                    // The tree is made for a tool word: this word has it.
+                    tree.as_ref()
+                        .map_or_else(Vec::new, |ft| tool_markup(word, c, ft))
                 } else {
-                    let style_name = format!("@bar-{}-style", data_name(word));
-                    let markup = if word.is_tool() {
-                        // The tree is made for a tool word: this word has it.
-                        tree.as_ref()
-                            .map_or_else(Vec::new, |ft| tool_markup(word, id, ft))
-                    } else {
-                        data_markup(word, id)
-                    };
-                    (style_name, default_style(word), markup)
+                    data_markup(word, c)
                 };
-                Block {
-                    word,
-                    markup,
-                    style: segment_style(&option_style(c, oo, &style_name, default)),
-                }
-            })
-            .collect();
-        drop(tree);
-        // The commands that no bar shows any more go.
-        plugin_tidy(std::time::Instant::now());
-        let words = named.iter().map(|&(word, _)| word).collect();
-        Some(BarInput {
-            words,
-            blocks,
-            style: segment_style(&option_style(c, oo, "@bar-style", DEFAULT_BAR_STYLE)),
-            sessions: SessionsOptions {
-                style: segment_style(&sessions_style),
-                active_style,
-                bracket: oo.user("@bar-sessions-active-format").as_deref() == Some(b"bracket"),
-                full_inactive: oo.user("@bar-sessions-inactive-format").as_deref() == Some(b"full"),
-                separator: oo
-                    .user("@bar-sessions-separator")
-                    .unwrap_or_else(|| b" ".to_vec()),
-            },
-            windows: tabs_options(c, oo, "windows", DEFAULT_WINDOWS_FORMAT),
-            panes: tabs_options(c, oo, "panes", DEFAULT_PANES_FORMAT),
-            powerline: (oo.user("@bar-powerline").as_deref() == Some(b"on")).then(|| {
-                let glyph = |name: &str, default: &str| {
-                    oo.user(name).unwrap_or_else(|| default.as_bytes().to_vec())
-                };
-                Separators {
-                    left: glyph("@bar-separator-left", DEFAULT_SEPARATOR_LEFT),
-                    right: glyph("@bar-separator-right", DEFAULT_SEPARATOR_RIGHT),
-                }
-            }),
+                (style_name, default_style(word), markup)
+            };
+            Block {
+                word,
+                markup,
+                style: segment_style(&option_style(c, oo, &style_name, default)),
+            }
         })
-    }
+        .collect();
+    drop(tree);
+    // The commands that no bar shows any more go.
+    plugin_tidy(std::time::Instant::now());
+    let words = named.iter().map(|&(word, _)| word).collect();
+    Some(BarInput {
+        words,
+        blocks,
+        style: segment_style(&option_style(c, oo, "@bar-style", DEFAULT_BAR_STYLE)),
+        sessions: SessionsOptions {
+            style: segment_style(&sessions_style),
+            active_style,
+            bracket: oo.user("@bar-sessions-active-format").as_deref() == Some(b"bracket"),
+            full_inactive: oo.user("@bar-sessions-inactive-format").as_deref() == Some(b"full"),
+            separator: oo
+                .user("@bar-sessions-separator")
+                .unwrap_or_else(|| b" ".to_vec()),
+        },
+        windows: tabs_options(c, oo, "windows", DEFAULT_WINDOWS_FORMAT),
+        panes: tabs_options(c, oo, "panes", DEFAULT_PANES_FORMAT),
+        powerline: (oo.user("@bar-powerline").as_deref() == Some(b"on")).then(|| {
+            let glyph = |name: &str, default: &str| {
+                oo.user(name).unwrap_or_else(|| default.as_bytes().to_vec())
+            };
+            Separators {
+                left: glyph("@bar-separator-left", DEFAULT_SEPARATOR_LEFT),
+                right: glyph("@bar-separator-right", DEFAULT_SEPARATOR_RIGHT),
+            }
+        }),
+    })
 }
 
-/// The cell of `@bar-style`: the base of line 0 when the bar is on.
-pub unsafe fn bar_base_cell(c: *mut client) -> grid_cell {
-    // SAFETY: the caller gives a valid client.
-    let style = unsafe { option_style(c, ClientOptions::of(&*c), "@bar-style", DEFAULT_BAR_STYLE) };
+/// The cell of `@bar-style`: the base of line 0 when the bar is on. A client that is gone has the
+/// style by default.
+pub fn bar_base_cell(c: ClientId) -> grid_cell {
+    let style = with_client(c, ClientOptions::of).map_or_else(
+        || parse_style(DEFAULT_BAR_STYLE),
+        |oo| option_style(c, oo, "@bar-style", DEFAULT_BAR_STYLE),
+    );
     let mut gc = GRID_DEFAULT_CELL;
     gc.fg = style.fg;
     gc.bg = style.bg;
