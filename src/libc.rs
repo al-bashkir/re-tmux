@@ -7,7 +7,6 @@ pub type wchar_t = core::ffi::c_int;
 
 unsafe extern "C" {
     pub static mut environ: *mut *mut u8;
-    pub fn strsep(_: *mut *mut u8, _delim: *const u8) -> *mut u8;
 }
 
 pub unsafe fn free_<T>(p: *mut T) {
@@ -372,6 +371,16 @@ pub fn sscanf_user(s: &std::ffi::CStr) -> Option<u32> {
     // SAFETY: s and the format are NUL-terminated. The format has one %u conversion and
     // &mut v is valid for a write of an unsigned int.
     let n = unsafe { ::libc::sscanf(s.as_ptr(), c"User%u".as_ptr(), &raw mut v) };
+    (n == 1).then_some(v)
+}
+
+/// Read `pause-after=%u` from the start of `s` with `sscanf`: white space and a sign are allowed
+/// before the number, and text after it is ignored. None if there is no number.
+pub fn sscanf_pause_after(s: &std::ffi::CStr) -> Option<u32> {
+    let mut v = 0u32;
+    // SAFETY: s and the format are NUL-terminated. The format has one %u conversion and
+    // &mut v is valid for a write of an unsigned int.
+    let n = unsafe { ::libc::sscanf(s.as_ptr(), c"pause-after=%u".as_ptr(), &raw mut v) };
     (n == 1).then_some(v)
 }
 
@@ -773,33 +782,6 @@ impl PartialOrd for timer {
     }
 }
 
-pub unsafe fn strcmp_(left: *const u8, right: &str) -> std::cmp::Ordering {
-    unsafe {
-        for (i, r_ch) in right.bytes().enumerate() {
-            let l_ch = *left.add(i);
-
-            if l_ch == b'\0' {
-                return std::cmp::Ordering::Less;
-            }
-
-            match l_ch.cmp(&r_ch) {
-                std::cmp::Ordering::Equal => continue,
-                value => return value,
-            }
-        }
-
-        if *left.add(right.len()) == b'\0' {
-            std::cmp::Ordering::Equal
-        } else {
-            std::cmp::Ordering::Greater
-        }
-    }
-}
-
-pub unsafe fn streq_(left: *const u8, right: &str) -> bool {
-    unsafe { matches!(strcmp_(left, right), std::cmp::Ordering::Equal) }
-}
-
 pub unsafe fn strcasecmp_(left: *const u8, right: &'static str) -> std::cmp::Ordering {
     unsafe {
         for (i, r_ch) in right.bytes().enumerate() {
@@ -1027,6 +1009,18 @@ mod multibyte_tests {
         // A number over 32 bits keeps its low 32 bits, and a negative number wraps.
         assert_eq!(scan(c"-1x2"), Some([u32::MAX, 2]));
         assert_eq!(scan(c"4294967296x2"), Some([0, 2]));
+    }
+
+    #[test]
+    fn sscanf_pause_after_needs_the_name_and_a_number() {
+        let scan = |s: &std::ffi::CStr| sscanf_pause_after(s);
+        assert_eq!(scan(c"pause-after=5"), Some(5));
+        assert_eq!(scan(c"pause-after= 7x"), Some(7));
+        assert_eq!(scan(c"pause-after=-1"), Some(u32::MAX));
+        assert_eq!(scan(c"pause-after="), None);
+        assert_eq!(scan(c"pause-after=a"), None);
+        assert_eq!(scan(c"pause-after"), None);
+        assert_eq!(scan(c"Pause-after=5"), None);
     }
 }
 

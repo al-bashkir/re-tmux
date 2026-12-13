@@ -362,12 +362,79 @@ pub fn server_client_open_id(c: ClientId) -> Result<(), Vec<u8>> {
     Err(text)
 }
 
-/// Set the flags of a client from a list in a C string (adapter for the client code).
+/// The flag that a name sets on a control client, and the pause age that goes with it: `pause-after`
+/// and `pause-after=N` (N in seconds, kept in milliseconds).
+fn server_client_control_flag(next: &[u8]) -> Option<(client_flag, Option<u32>)> {
+    if next == b"pause-after" {
+        return Some((client_flag::CONTROL_PAUSEAFTER, Some(0)));
+    }
+    if let Some(age) = CString::new(next)
+        .ok()
+        .and_then(|next| crate::libc::sscanf_pause_after(&next))
+    {
+        // The product wraps as an unsigned int does in C.
+        return Some((
+            client_flag::CONTROL_PAUSEAFTER,
+            Some(age.wrapping_mul(1000)),
+        ));
+    }
+    Some(match next {
+        b"no-output" => (client_flag::CONTROL_NOOUTPUT, None),
+        b"wait-exit" => (client_flag::CONTROL_WAITEXIT, None),
+        b"new-layouts" => (client_flag::CONTROL_NEWLAYOUTS, None),
+        _ => return None,
+    })
+}
+
+/// Set the flags of a client from a list in a C string, then tell the client its flags (adapter for
+/// the client code). A name can have a `!` before it to clear the flag. A client that is gone
+/// changes nothing.
 pub fn server_client_set_flags_id(c: ClientId, flags: &CStr) {
-    let c = client_ptr_any(c);
-    if !c.is_null() {
-        // SAFETY: the table gave the pointer of a client just now, and `flags` is a C string.
-        unsafe { server_client_set_flags(c, flags.as_ptr().cast()) };
+    for next in flags.to_bytes().split(|&b| b == b',') {
+        let (not, next) = match next.strip_prefix(b"!") {
+            Some(next) => (true, next),
+            None => (false, next),
+        };
+
+        let mut reset = false;
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                let control = c
+                    .flags
+                    .intersects(client_flag::CONTROL)
+                    .then(|| server_client_control_flag(next))
+                    .flatten();
+                if let Some((_, Some(age))) = control {
+                    c.pause_age = age;
+                }
+                let mut flag = control.map_or(client_flag::empty(), |(flag, _)| flag);
+                match next {
+                    b"read-only" => flag = client_flag::READONLY,
+                    b"ignore-size" => flag = client_flag::IGNORESIZE,
+                    b"no-detach-on-destroy" => flag = client_flag::NO_DETACH_ON_DESTROY,
+                    _ => {}
+                }
+                if flag.is_empty() {
+                    return;
+                }
+
+                if not {
+                    if c.flags.intersects(client_flag::READONLY) {
+                        flag &= !client_flag::READONLY;
+                    }
+                    c.flags &= !flag;
+                } else {
+                    c.flags |= flag;
+                }
+                reset = flag == client_flag::CONTROL_NOOUTPUT;
+            })
+        });
+        if reset {
+            control_reset_offsets(c);
+        }
+    }
+    if let Some(bits) = with_client(c, |c| c.flags.bits()) {
+        client_send(c, msgtype::MSG_FLAGS, &bits.to_ne_bytes());
     }
 }
 
@@ -1044,5 +1111,42 @@ pub fn server_unzoom_window_id(w: WindowId) {
     // this call ends.
     if unsafe { window_unzoom(wp, 1) } == 0 {
         server_redraw_window_id(w);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_control_flag_is_a_name_or_pause_after_with_seconds() {
+        use client_flag as f;
+        let flag =
+            |next: &[u8]| server_client_control_flag(next).map(|(flag, age)| (flag.bits(), age));
+        assert_eq!(
+            flag(b"pause-after"),
+            Some((f::CONTROL_PAUSEAFTER.bits(), Some(0)))
+        );
+        assert_eq!(
+            flag(b"pause-after=20"),
+            Some((f::CONTROL_PAUSEAFTER.bits(), Some(20_000)))
+        );
+        // The product wraps as an unsigned int does in C.
+        assert_eq!(
+            flag(b"pause-after=4294967"),
+            Some((
+                f::CONTROL_PAUSEAFTER.bits(),
+                Some(4_294_967u32.wrapping_mul(1000))
+            ))
+        );
+        assert_eq!(flag(b"no-output"), Some((f::CONTROL_NOOUTPUT.bits(), None)));
+        assert_eq!(flag(b"wait-exit"), Some((f::CONTROL_WAITEXIT.bits(), None)));
+        assert_eq!(
+            flag(b"new-layouts"),
+            Some((f::CONTROL_NEWLAYOUTS.bits(), None))
+        );
+        assert_eq!(flag(b"pause-after="), None);
+        assert_eq!(flag(b"read-only"), None);
+        assert_eq!(flag(b""), None);
     }
 }

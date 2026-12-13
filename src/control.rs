@@ -140,21 +140,24 @@ pub unsafe fn control_window_pane(c: *mut client, pane: u32) -> Option<NonNull<w
     }
 }
 
-pub unsafe fn control_reset_offsets(c: *mut client) {
-    unsafe {
-        let cs = control_state_ptr(c);
-        if cs.is_null() {
-            return;
-        }
+/// Drop the panes and the pending lines of the control state of a client. A client that is gone, or
+/// has no control state, changes nothing.
+pub fn control_reset_offsets(c: ClientId) {
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            let Some(cs) = c.control_state.as_deref_mut() else {
+                return;
+            };
 
-        // The panes go in the order of their IDs.
-        while let Some(&id) = (*cs).panes.keys().next() {
-            (*cs).discard_pane(id);
-            (*cs).panes.remove(&id);
-        }
+            // The panes go in the order of their IDs.
+            while let Some(&id) = cs.panes.keys().next() {
+                cs.discard_pane(id);
+                cs.panes.remove(&id);
+            }
 
-        (*cs).pending.clear();
-    }
+            cs.pending.clear();
+        })
+    });
 }
 
 pub unsafe fn control_pane_offset(
@@ -1083,7 +1086,9 @@ pub unsafe fn control_stop(c: *mut client) {
         (*cs).write_event = None;
         (*cs).read_event = None;
 
-        control_reset_offsets(c);
+        // The scope of the reset changes the client, so the pointer of the state is read again.
+        control_reset_offsets(client_id_of(c));
+        let cs = control_state_ptr(c);
         (*cs).windows.clear();
         (*cs).all_blocks.clear();
 
