@@ -90,9 +90,11 @@ impl<'a, 'b> DrawCtx<'a, 'b> {
         gc.flags |= grid_flag::NOPALETTE;
         let (cx, cy) = self.cursor();
         self.cursormove(cx as i32 + 2, cy as i32);
-        // C `u_int`: for a box of less than 4 columns the width wraps to a huge one, and the whole
-        // title is drawn (the screen cuts it at its edge).
-        format_draw_to(self, &gc, nx.wrapping_sub(4), title, None, false);
+        // The title has the width of the box less 4 (a border and a space on each side), and never
+        // more than the box. C does this in `u_int`: for a box of less than 4 columns the width
+        // wraps to 4294967295, the title is drawn past the box, and a title with a fill style
+        // clears that many cells, so tmux 3.8 does not answer. Here the width stops at 0.
+        format_draw_to(self, &gc, nx.saturating_sub(4), title, None, false);
         self.cursormove(cx as i32, cy as i32);
     }
 

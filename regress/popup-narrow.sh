@@ -1,10 +1,12 @@
 #!/bin/sh
 
 # display-popup: a popup that is 3 columns wide has a border, and the server
-# does not stop. The title of a popup is drawn in the width of the popup less 4,
-# and C computes this width in unsigned arithmetic: for a popup of 3 columns it
+# does not stop. The title of a popup is drawn in the width of the popup less 4.
+# C computes this width in unsigned arithmetic: for a popup of 3 columns it
 # wraps to a very large width, so the whole title is drawn and the screen of
-# the popup cuts it at the border. A popup of 4 columns has a title of no width.
+# the popup cuts it at the border (tmux 3.8 shows "┌─a"). Here the width stops
+# at 0 (see popup-title-wide.sh), so a popup of 3 columns has no title, as a
+# popup of 4 columns has a title of no width.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -81,8 +83,8 @@ pop '┌─┐|│ │|│ │|└─┘' -y 3 -w 3 -h 4
 pop '┌─┐|│ │|│ │|│ │|└─┘' -y 4 -w 3 -h 5
 pop '╔═╗|║ ║|║ ║|╚═╝' -y 3 -w 3 -h 4 -b double
 pop '╭─╮|│ │|│ │|╰─╯' -y 3 -w 3 -h 4 -b rounded
-pop '┌─a|│ │|│ │|└─┘' -y 3 -w 3 -h 4 -T abcdefgh
-pop '╔═a|║ ║|║ ║|╚═╝' -y 3 -w 3 -h 4 -T abcdefgh -b double
+pop '┌─┐|│ │|│ │|└─┘' -y 3 -w 3 -h 4 -T abcdefgh
+pop '╔═╗|║ ║|║ ║|╚═╝' -y 3 -w 3 -h 4 -T abcdefgh -b double
 pop '┌──┐|│  │|└──┘' -y 2 -w 4 -h 3 -T abcdefgh
 pop '┌─a─┐|│   │|└───┘' -y 2 -w 5 -h 3 -T abcdefgh
 
