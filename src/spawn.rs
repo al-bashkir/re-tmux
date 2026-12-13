@@ -935,7 +935,7 @@ unsafe fn spawn_process(
                     let cause = format!("fork failed: {error}");
                     (*new_wp).fd = -1;
                     if !g.flags.intersects(SPAWN_RESPAWN) {
-                        server_client_remove_pane(new_wp);
+                        server_client_remove_pane_id(pane_id_of(new_wp));
                         layout_close_pane(wp);
                         window_remove_pane_id(w, wp);
                     }

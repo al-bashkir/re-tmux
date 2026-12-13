@@ -182,25 +182,6 @@ pub fn server_client_overlay_range(
     });
 }
 
-/// Check if this client is inside this server.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_check_nested(c: *mut client) -> bool {
-    unsafe {
-        let envent = (*c).environ.as_deref().and_then(|env| env.find(b"TMUX"));
-        if envent.is_none_or(|envent| envent.value().is_none_or(<[u8]>::is_empty)) {
-            return false;
-        }
-
-        let ttyname = (*c).ttyname.as_deref().unwrap_or_default();
-        for wp in all_panes() {
-            if until_nul(&(*wp.as_ptr()).tty) == ttyname {
-                return true;
-            }
-        }
-        false
-    }
-}
-
 /// Set client key table: the table with this name, or the default key table of the client if
 /// there is no name. The client gives up its old table, takes a reference to the new one and notes
 /// the time of the change in it.
@@ -3957,20 +3938,6 @@ pub fn server_client_get_flags(c: &client) -> Vec<u8> {
     }
     flags.pop();
     flags.into_bytes()
-}
-
-/// Remove pane from client state.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_remove_pane(wp: *mut window_pane) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).tty.mouse_last_pane == (*wp).id as i32 {
-                (*c).tty.mouse_last_pane = -1;
-                (*c).tty.mouse_drag_update = MouseDragUpdate::Off;
-                (*c).tty.mouse_scrolling_flag = 0;
-            }
-        }
-    }
 }
 
 /// Print to a client.

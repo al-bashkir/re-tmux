@@ -318,21 +318,36 @@ pub unsafe fn server_lock_client_id(c: ClientId) {
 
 /// Remove the pointer of a pane from the clients that use it (adapter for the client code).
 pub fn server_client_remove_pane_id(wp: PaneId) {
-    let wp = pane_ptr_any(wp);
-    if !wp.is_null() {
-        // SAFETY: the table gave the pointer of a live or closed pane just now. The function only
-        // reads the ID of the pane and changes fields of clients.
-        unsafe { server_client_remove_pane(wp) };
+    if with_state(|st| st.panes.with_any(wp, |_| ())).is_none() {
+        return;
+    }
+    for c in all_client_ids() {
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                if c.tty.mouse_last_pane == wp.0 as i32 {
+                    c.tty.mouse_last_pane = -1;
+                    c.tty.mouse_drag_update = MouseDragUpdate::Off;
+                    c.tty.mouse_scrolling_flag = 0;
+                }
+            })
+        });
     }
 }
 
 /// True if the client is inside this server: the environment has `$TMUX` and a pane has the
 /// terminal of the client (adapter for the client code). A client that is gone is not nested.
 pub fn server_client_check_nested_id(c: ClientId) -> bool {
-    let c = client_ptr_any(c);
-    // SAFETY: the table gave the pointer of a client just now. The function only reads the client
-    // and the panes.
-    !c.is_null() && unsafe { server_client_check_nested(c) }
+    let Some(ttyname) = with_client(c, |c| {
+        let tmux = c.environ.as_deref().and_then(|env| env.find(b"TMUX"));
+        tmux.is_some_and(|tmux| tmux.value().is_some_and(|value| !value.is_empty()))
+            .then(|| c.ttyname.clone().unwrap_or_default())
+    })
+    .flatten() else {
+        return false;
+    };
+    all_pane_ids().any(|wp| {
+        with_state(|st| st.panes.with_any(wp, |p| until_nul(&p.tty) == &*ttyname)) == Some(true)
+    })
 }
 
 /// Open the terminal of a client if it needs one (adapter for the client code). The error is the
