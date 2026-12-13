@@ -18,12 +18,6 @@ use std::rc::Rc;
 use crate::options_::*;
 use crate::*;
 
-/// True if `s` is a live session. It compares pointers and never reads `*s`: the memory can be
-/// freed already.
-pub fn session_alive(s: *mut session) -> bool {
-    session_is_live(s)
-}
-
 /// Find session by id.
 pub fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
     with_state(|st| st.sessions.find(SessionId(id)))

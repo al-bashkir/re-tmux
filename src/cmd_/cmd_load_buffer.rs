@@ -36,7 +36,7 @@ pub static CMD_LOAD_BUFFER_ENTRY: cmd_entry = cmd_entry {
 fn cmd_load_buffer_client_ready(c: ClientId) -> bool {
     with_state(|st| {
         st.clients.with_any(c, |c| {
-            !c.session.is_null() && !c.flags.intersects(client_flag::DEAD)
+            c.session.is_some() && !c.flags.intersects(client_flag::DEAD)
         })
     }) == Some(true)
 }

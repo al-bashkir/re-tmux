@@ -41,7 +41,9 @@ fn client_status_lines(c: ClientId) -> Option<(u32, i32)> {
     // The functions read the table of sessions only, so the scope of the clients can last for both.
     with_state(|st| {
         st.clients.with_any(c, |c| {
-            (!c.session.is_null()).then(|| (status_line_size_in(st, c), status_at_line_in(st, c)))
+            c.session
+                .is_some()
+                .then(|| (status_line_size_in(st, c), status_at_line_in(st, c)))
         })
     })
     .flatten()

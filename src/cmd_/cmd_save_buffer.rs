@@ -71,7 +71,7 @@ fn cmd_save_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         };
         let to_client = with_state(|st| {
             st.clients.with_any(c, |c| {
-                !c.session.is_null() || c.flags.intersects(client_flag::CONTROL)
+                c.session.is_some() || c.flags.intersects(client_flag::CONTROL)
             })
         });
         if to_client == Some(true) {

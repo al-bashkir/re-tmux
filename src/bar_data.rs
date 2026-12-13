@@ -1282,7 +1282,7 @@ unsafe fn client_window(c: *mut client) -> Option<*mut window> {
     // SAFETY: the caller gives a valid client; its session, the current link of that and the window
     // of the link are valid when they are not null.
     unsafe {
-        let s = (*c).session;
+        let s = (*c).session_ptr();
         if s.is_null() {
             return None;
         }
@@ -1574,7 +1574,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
         BarWord::AttachedClients => {
             // SAFETY: the client is valid, and so is its session when it is not null.
             let attached = unsafe {
-                let s = (*c).session;
+                let s = (*c).session_ptr();
                 (!s.is_null()).then(|| (*s).attached as usize)
             };
             attached.map_or_default(|n| {

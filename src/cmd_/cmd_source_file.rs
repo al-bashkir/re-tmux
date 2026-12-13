@@ -107,7 +107,7 @@ fn cmd_source_file_complete(data: &SourceFileRef) {
     {
         with_state(|st| {
             st.clients.with_mut_any(c, |c| {
-                if c.session.is_null() {
+                if c.session.is_none() {
                     c.retval = 1;
                 }
             })

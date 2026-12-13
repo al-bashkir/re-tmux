@@ -2456,7 +2456,7 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
     for loop_ in all_clients().map(NonNull::as_ptr) {
         // SAFETY: as above, `loop_` is a live client.
         unsafe {
-            if !(*loop_).session.is_null() {
+            if (*loop_).session.is_some() {
                 server_redraw_client(loop_);
             }
         }

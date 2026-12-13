@@ -1531,16 +1531,11 @@ pub fn format_cb_client_key_table(ft: &format_tree) -> format_table_type {
 }
 
 pub fn format_cb_client_last_session(ft: &format_tree) -> format_table_type {
-    // The session can be gone: the key has no value then. The check compares the pointer with
-    // the live sessions and reads nothing through it.
-    ft.with_client(|c| {
-        (!c.last_session.is_null() && session_alive(c.last_session))
-            .then(|| client_last_session_id(c))
-            .flatten()
-    })
-    .flatten()
-    .and_then(|s| with_state(|st| st.sessions.with(s, |s| format!("{}", s.name))))
-    .map_or_default(Into::into)
+    // The session can be gone: the key has no value then (`with` finds live sessions only).
+    ft.with_client(client_last_session_id)
+        .flatten()
+        .and_then(|s| with_state(|st| st.sessions.with(s, |s| format!("{}", s.name))))
+        .map_or_default(Into::into)
 }
 
 pub fn format_cb_client_name(ft: &format_tree) -> format_table_type {

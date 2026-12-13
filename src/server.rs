@@ -469,7 +469,7 @@ fn server_loop() -> i32 {
         }
 
         for c in all_clients() {
-            if !(*c.as_ptr()).session.is_null() {
+            if (*c.as_ptr()).session.is_some() {
                 return 0;
             }
         }
@@ -512,13 +512,8 @@ fn server_send_exit() {
             });
         }
         // C writes the session of the client that server_client_lost can have freed: here a
-        // client that is gone is not changed (the same as `client_store_session` with null).
-        with_state(|st| {
-            st.clients.with_mut_any(id, |c| {
-                c.session = null_mut();
-                c.session_id = None;
-            })
-        });
+        // client that is gone is not changed (the same as `client_store_session` with none).
+        client_store_session(id, None);
     }
 
     for id in all_session_ids() {

@@ -1757,7 +1757,7 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                                 if (*tty).bg != bg {
                                     server_client_update_theme_colours(c);
                                 }
-                                session_theme_changed_ptr((*(*tty).client).session);
+                                session_theme_changed_ptr((*(*tty).client).session_ptr());
                                 break 'complete_key;
                             }
                             Err(Stop::No) => (), // no, or not valid
@@ -1765,7 +1765,7 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                                 if (*tty).bg != bg {
                                     server_client_update_theme_colours(c);
                                 }
-                                session_theme_changed_ptr((*(*tty).client).session);
+                                session_theme_changed_ptr((*(*tty).client).session_ptr());
                                 break 'partial_key;
                             }
                         }
@@ -2008,7 +2008,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         // log_debug("%s: keys are %zu (%.*s)", (*c).name, len, (int)len, buf);
 
         // If the client has no session, there is nowhere to send input.
-        if (*c).session.is_null() {
+        if (*c).session.is_none() {
             log_debug!("{}: discard keys with no session", _s((*c).name));
             (*tty).key_timer.del();
             (*tty).flags &= !tty_flags::TTY_TIMER;
@@ -2056,12 +2056,12 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         // Check for focus events.
         if key == keyc::KEYC_FOCUS_OUT as u64 {
             (*c).flags &= !client_flag::FOCUSED;
-            window_update_focus((*(*(*c).session).curw_ptr()).window_ptr());
+            window_update_focus((*(*(*c).session_ptr()).curw_ptr()).window_ptr());
             events_fire_client("client-focus-out", client_id_of(c));
         } else if key == keyc::KEYC_FOCUS_IN as u64 {
             (*c).flags |= client_flag::FOCUSED;
             events_fire_client("client-focus-in", client_id_of(c));
-            window_update_focus((*(*(*c).session).curw_ptr()).window_ptr());
+            window_update_focus((*(*(*c).session_ptr()).curw_ptr()).window_ptr());
         }
 
         // Fire the key.

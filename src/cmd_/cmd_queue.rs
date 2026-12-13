@@ -669,7 +669,7 @@ fn cmdq_add_message(item: CmdqItemId, cmd: &cmd) {
                 // SAFETY: the name of a client is null or a C string that lives as long as the
                 // client.
                 let name = unsafe { cstr_bytes(c.name) }.unwrap_or(b"(null)");
-                (name.to_vec(), c.peer, !c.session.is_null())
+                (name.to_vec(), c.peer, c.session.is_some())
             })
         })
     });
@@ -1097,7 +1097,7 @@ pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
                 // SAFETY: the name of a client is null or a C string that lives as long as the
                 // client.
                 let name = unsafe { cstr_bytes(client.name) }.unwrap_or(b"(null)");
-                (c, client.flags, client.session.is_null(), name.to_vec())
+                (c, client.flags, client.session.is_none(), name.to_vec())
             })
         })
     });

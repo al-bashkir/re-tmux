@@ -148,7 +148,7 @@ impl PromptHandler for cmd_confirm_before_data {
             if let Some(owner) = cmdq_get_client_id(item) {
                 with_state(|st| {
                     st.clients.with_mut_any(owner, |c| {
-                        if c.session.is_null() {
+                        if c.session.is_none() {
                             c.retval = retcode;
                         }
                     })

@@ -1171,10 +1171,10 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                 focused = false;
             } else {
                 for c in all_clients().map(NonNull::as_ptr) {
-                    if !(*c).session.is_null()
-                        && (*(*c).session).attached != 0
+                    if (*c).session.is_some()
+                        && (*(*c).session_ptr()).attached != 0
                         && (*c).flags.intersects(client_flag::FOCUSED)
-                        && (*(*(*c).session).curw_ptr()).window_ptr() == (*wp).window_ptr()
+                        && (*(*(*c).session_ptr()).curw_ptr()).window_ptr() == (*wp).window_ptr()
                         && (*c).overlay.is_none()
                         && (*(*wp).window_ptr()).menu.is_none()
                     {
@@ -2429,7 +2429,7 @@ pub fn window_pane_wait_finish_id(id: PaneId) {
     if let Some(c) = cmdq_get_client_id(item) {
         with_state(|st| {
             st.clients.with_mut_any(c, |c| {
-                if c.session.is_null() {
+                if c.session.is_none() {
                     c.retval = retval;
                 }
             })
@@ -2734,7 +2734,7 @@ extern "C-unwind" fn window_pane_read_callback(_bufev: *mut bufferevent, data: *
     for c in all_client_ids() {
         let control = with_state(|s| {
             s.clients.with(c, |c| {
-                !c.session.is_null() && c.flags.intersects(client_flag::CONTROL)
+                c.session.is_some() && c.flags.intersects(client_flag::CONTROL)
             })
         });
         if control == Some(true) {

@@ -601,7 +601,7 @@ unsafe fn pane_seen(wp: *mut window_pane) -> bool {
         let w = (*wp).window_ptr();
         all_clients().any(|c| {
             let c = c.as_ptr();
-            let s = (*c).session;
+            let s = (*c).session_ptr();
             !s.is_null()
                 && !(*c)
                     .flags
@@ -999,7 +999,7 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
         }
         // No client shows the window of the pane: the pane is not seen, or no message is made.
         for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session.is_null()
+            if (*c).session.is_none()
                 || (*c)
                     .flags
                     .intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)

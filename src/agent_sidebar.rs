@@ -93,11 +93,11 @@ fn apply(sidebar: &mut AgentSidebar, mode: SidebarMode, any_agent: bool) -> bool
 pub unsafe fn client_options<'a>(c: &client) -> &'a options {
     // SAFETY: the session of a client and the global options are valid while the client is.
     unsafe {
-        if c.session.is_null() {
+        if c.session.is_none() {
             let global = global_s_options();
             &*global
         } else {
-            (*c.session).options_ref()
+            (*c.session_ptr()).options_ref()
         }
     }
 }
@@ -625,7 +625,7 @@ unsafe fn write_row(ctx: *mut screen_write_ctx, y: u32, row: &Row) {
 unsafe fn current_pane(c: *mut client) -> Option<PaneId> {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
-        let wp = (*(*(*(*c).session).curw_ptr()).window_ptr()).active_ptr();
+        let wp = (*(*(*(*c).session_ptr()).curw_ptr()).window_ptr()).active_ptr();
         (!wp.is_null()).then(|| PaneId((*wp).id))
     }
 }
@@ -684,7 +684,7 @@ unsafe fn entry_styles(c: *mut client) -> EntryStyles {
 unsafe fn border_cell(c: *mut client) -> grid_cell {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
-        let w = (*(*(*c).session).curw_ptr()).window_ptr();
+        let w = (*(*(*c).session_ptr()).curw_ptr()).window_ptr();
         style_cell(c, (*w).options_ref(), c"pane-border-style")
     }
 }
@@ -1020,7 +1020,7 @@ pub unsafe fn agent_sidebar_key(c: *mut client, key: key_code) -> bool {
         }
         let mask = KEYC_MASK_KEY | KEYC_MASK_MODIFIERS;
         let key = key & mask;
-        let options = (*(*c).session).options_ref();
+        let options = (*(*c).session_ptr()).options_ref();
         if key == options.number("prefix") as key_code & mask
             || key == options.number("prefix2") as key_code & mask
         {
@@ -1123,7 +1123,7 @@ pub fn agent_sidebar_changed() {
     // SAFETY: the clients are valid while they are found in the table.
     unsafe {
         for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null() {
+            if (*c).session.is_some() {
                 server_status_client(c);
             }
         }
@@ -1141,7 +1141,7 @@ fn agent_sidebar_apply_all() {
     unsafe {
         let mut changed = Vec::new();
         for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
+            if (*c).session.is_none() || (*c).flags.intersects(client_flag::CONTROL) {
                 continue;
             }
             if apply(&mut (*c).agent_sidebar, SidebarMode::of(&*c), any_agent) {
@@ -1196,7 +1196,7 @@ fn agent_sidebar_session_changed_cb(_name: &str, ep: &event_payload, _sink_data:
         unsafe {
             if !c.is_null()
                 && event_payload_get_session(ep, "old_session").is_none()
-                && !(*c).session.is_null()
+                && (*c).session.is_some()
                 && SidebarMode::of(&*c) == SidebarMode::Start
             {
                 (*c).agent_sidebar.opened = true;

@@ -806,7 +806,7 @@ unsafe fn spawn_process(
         // Then the PATH environment variable. The session one is replaced from
         // the client if there is one because otherwise running "tmux new
         // myprogram" wouldn't work if myprogram isn't in the session's path.
-        if !c.is_null() && (*c).session.is_null() {
+        if !c.is_null() && (*c).session.is_none() {
             // only unattached clients
             let ee = environ_find((*c).environ, c!("PATH"));
             if !ee.is_null() {

@@ -259,13 +259,13 @@ pub unsafe fn screen_write_set_client(
             .flags
             .intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES)
         {
-            if session_has(c.session, (*wp).window_ptr()) {
+            if session_has(c.session_ptr(), (*wp).window_ptr()) {
                 return 1;
             }
             return 0;
         }
 
-        if (*(*c.session).curw_ptr()).window_ptr() != (*wp).window_ptr() {
+        if (*(*c.session_ptr()).curw_ptr()).window_ptr() != (*wp).window_ptr() {
             return 0;
         }
         if (*wp).layout_cell.is_none() {

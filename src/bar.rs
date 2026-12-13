@@ -870,7 +870,7 @@ pub unsafe fn bar_redraw_clients() {
     for c in all_clients().map(NonNull::as_ptr) {
         // SAFETY: the client is live; the session of a client is valid while the client is.
         unsafe {
-            if !(*c).session.is_null()
+            if (*c).session.is_some()
                 && options_get_user(client_options(&*c), "@bar")
                     .is_some_and(|text| !text.is_empty())
             {

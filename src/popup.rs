@@ -337,7 +337,7 @@ fn popup_free_cb(_c: ClientId, id: PopupId) {
         if let Some(client) = cmdq_get_client_id(item) {
             with_state(|st| {
                 st.clients.with_mut_any(client, |cl| {
-                    if cl.session.is_null() {
+                    if cl.session.is_none() {
                         cl.retval = status;
                     }
                 })

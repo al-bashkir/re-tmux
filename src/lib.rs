@@ -2912,15 +2912,13 @@ struct client {
     prompt_id: Option<PromptId>,
     prompt: *mut prompt,
 
-    session: *mut session,
-    last_session: *mut session,
-    /// The ID of `session` plus 1, or none. Set only by `client_store_session`. All zero bytes
-    /// are none, as the client is made from zero bytes.
-    session_id: Option<std::num::NonZeroU64>,
-    /// The ID of `last_session` plus 1, or none. The session can be freed: C leaves the pointer
-    /// as it is, so this ID says which session it was. Set only by `client_save_last_session` and
-    /// `client_clear_last_session`.
-    last_session_id: Option<std::num::NonZeroU64>,
+    /// The session of the client, or none. Set only by `client_store_session`. All zero bytes are
+    /// none, as the client is made from zero bytes. Read it as a pointer with `session_ptr`.
+    session: Option<SessionId>,
+    /// The session that the client had before. The session can be freed: C leaves the pointer as
+    /// it is, so this ID says which session it was. Set only by `client_save_last_session_id` and
+    /// `client_clear_last_session_id`. All zero bytes are none.
+    last_session: Option<SessionId>,
 
     references: c_int,
 
@@ -2959,6 +2957,11 @@ enum ClientText {
 }
 
 impl client {
+    /// The session of the client as a pointer, or null if it has none (adapter for old code).
+    fn session_ptr(&self) -> *mut session {
+        self.session.map_or(null_mut(), session_ptr_any)
+    }
+
     /// The text of a field: none if the field is null (the client has not sent it yet). The bytes
     /// are those of the C string, up to its NUL.
     fn text(&self, which: ClientText) -> Option<Vec<u8>> {
@@ -3014,7 +3017,7 @@ impl client {
 
     /// Is the client attached to a session and able to show a mode (`choose-client` lists these)?
     fn is_attached(&self) -> bool {
-        !self.session.is_null() && !self.flags.intersects(CLIENT_UNATTACHEDFLAGS)
+        self.session.is_some() && !self.flags.intersects(CLIENT_UNATTACHEDFLAGS)
     }
 
     /// The environment of the client, or none if it has none.

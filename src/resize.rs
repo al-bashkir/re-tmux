@@ -128,9 +128,8 @@ fn update_window_offset(w: WindowId) {
     let wp = window_ptr(w);
     if !wp.is_null() {
         // SAFETY: `wp` is the pointer of a live window, from the table just now. The call
-        // reads the mirror pointers `session` of the clients, and `curw` of their sessions;
-        // `client_store_session` and `session_set_curw_id` write each of them together with its
-        // ID, and no scope of a table is open, so no reference to a client or a session lives.
+        // reads the sessions of the clients, and `curw` of their sessions, by ID; no scope of a
+        // table is open, so no reference to a client or a session lives.
         unsafe { tty_update_window_offset(wp) };
     }
 }

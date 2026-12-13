@@ -128,13 +128,11 @@ pub unsafe fn control_reset_pane(c: *mut client, wp: *mut window_pane) {
 
 pub unsafe fn control_window_pane(c: *mut client, pane: u32) -> Option<NonNull<window_pane>> {
     unsafe {
-        if (*c).session.is_null() {
-            return None;
-        }
+        (*c).session?;
         let wp = NonNull::new(window_pane_find_by_id(pane))?;
 
         winlink_find_by_window(
-            &raw mut (*(*c).session).windows,
+            &raw mut (*(*c).session_ptr()).windows,
             (*wp.as_ptr()).window_ptr(),
         )?;
 
@@ -511,7 +509,7 @@ pub fn control_write_output_id(c: ClientId, wp: PaneId) {
         let mut new_size = 0usize;
 
         'ignore: {
-            if winlink_find_by_window(&raw mut (*(*c).session).windows, (*wp).window_ptr())
+            if winlink_find_by_window(&raw mut (*(*c).session_ptr()).windows, (*wp).window_ptr())
                 .is_none()
             {
                 return;
