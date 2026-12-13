@@ -1156,10 +1156,10 @@ pub unsafe fn window_update_focus(w: *mut window) {
 }
 
 pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
-    // SAFETY: the caller gives a live pane `wp`, or null (the block checks for it). The mirror
-    // pointers it follows are `window` of the pane, `active` and `menu` of the window, and for each
-    // client `session` and its `curw`. Only the link setters write them (always with their IDs,
-    // and `graph_check` compares the two), so each is null or valid for a live object. As in C,
+    // SAFETY: the caller gives a live pane `wp`, or null (the block checks for it). The pointers
+    // it follows are `window_ptr()` of the pane, `active_ptr()` of the window, and for each client
+    // `session` and its `curw_ptr()`. The accessors look the ID up, so each is null or the
+    // pointer of an object in its table (`menu` is an owned field). As in C,
     // a session with an attached client has a current winlink. `event` is the buffer event of the
     // pty of the pane: a pane whose base screen has `MODE_FOCUSON` read its output from the pty.
     // `events_fire_pane` runs with no reference held.
@@ -1473,10 +1473,9 @@ pub fn window_unzoom_id(w: WindowId, notify: bool) -> i32 {
 }
 
 pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
-    // SAFETY: the caller gives a live pane `wp` in a window. `window` is the mirror pointer of that
-    // window (written with `window_id` by the link setter), and `active` is the mirror of
-    // `active_id`: each is null or valid for a live object (a pane that is gone leaves the
-    // list of its window first). The panes that `window_panes` gives are live panes of `w`, and
+    // SAFETY: the caller gives a live pane `wp` in a window. `window_ptr()` and `active_ptr()`
+    // look the IDs up: each is null or the pointer of an object in its table (a pane that is gone
+    // leaves the list of its window first). The panes that `window_panes` gives are live panes of `w`, and
     // the loops write fields of panes and of the window but not the pane lists. The events fire
     // after the writes, with no reference held.
     unsafe {
@@ -1548,8 +1547,8 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
     // SAFETY: the caller gives a live window `w`. The panes that `window_panes` gives are live
     // panes of `w`; the loop writes fields of panes and of the layout tree of `w`, and changes no
     // pane list. `tree` is a reference to the layout tree of `w` that ends with each iteration,
-    // before any call that reads the tree. `active` and `window` are mirror pointers written
-    // with their IDs, each null or valid for a live object.
+    // before any call that reads the tree. `active_ptr()` and `window_ptr()` look the IDs up,
+    // each null or the pointer of an object in its table.
     unsafe {
         let mut zoomed: *mut window_pane = null_mut();
 
@@ -1720,7 +1719,7 @@ pub unsafe fn window_push_zoom(w: *mut window, always: bool, flag: bool) -> bool
 pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
     // SAFETY: the caller gives a live window `w`. `pane_ptr_any` gives null or a pane that the
     // table holds, and `window_has_pane` checks that the pane is in `w` before `window_zoom`
-    // uses it. `active` is the mirror of `active_id`: null (checked) or a valid live pane.
+    // uses it. `active_ptr()` looks `active_id` up: null (checked) or a valid live pane.
     unsafe {
         let mut wp = (*w).was_zoomed.map_or(null_mut(), pane_ptr_any);
 
@@ -2931,7 +2930,8 @@ pub fn window_pane_set_mode_id(
     if wp.is_null() {
         return 1;
     }
-    let swp = swp.map_or(null_mut(), pane_ptr_any);
+    // A source pane that is gone is none.
+    let swp = swp.filter(|&s| !pane_ptr_any(s).is_null());
     let name = mode.name;
     // An item that is gone is no item.
     let item = item.filter(|&item| cmdq_item_exists(item));
@@ -2981,7 +2981,6 @@ pub fn window_pane_set_mode_id(
                     Box::new(window_mode_entry {
                         id: mode_id,
                         pane: id,
-                        wp,
                         swp,
                         mode,
                         mode_data: ModeData::None,
@@ -3611,9 +3610,9 @@ pub unsafe fn window_pane_key(
 }
 
 pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
-    // SAFETY: the caller gives a live pane `wp` in a window: `window` is the mirror pointer of
-    // that window, written together with `window_id`, and valid while the pane is in the window.
-    // The function reads the mirror because it runs for each cell that the visible ranges find.
+    // SAFETY: the caller gives a live pane `wp` in a window: `window_ptr()` looks the window up
+    // by `window_id`, and the window is valid while the pane is in it. The function runs for
+    // each cell that the visible ranges find.
     unsafe {
         if !(*(*wp).window_ptr()).flags.intersects(window_flag::ZOOMED) {
             return true;
@@ -6238,9 +6237,9 @@ mod tests {
         }
     }
 
-    /// The setters write the ID and the mirror pointer together.
+    /// The setters write the ID, and the accessors give the pointer of the object.
     #[test]
-    fn the_setters_of_the_links_write_the_id_and_the_mirror() {
+    fn the_setters_of_the_links_write_the_ids() {
         new_window(933, 0);
         let s = new_session();
         // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.

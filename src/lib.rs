@@ -1436,9 +1436,9 @@ struct window_mode_entry {
     id: ModeId,
     /// The pane of the mode.
     pane: PaneId,
-    /// The pointer of the pane (a mirror of `pane` for the mode code that is not rewritten).
-    wp: *mut window_pane,
-    swp: *mut window_pane,
+    /// The pane that the mode shows, when it is not the pane of the mode (`copy-mode -s`). It can
+    /// be gone while the mode lives. Read it as a pointer with `swp_ptr`.
+    swp: Option<PaneId>,
 
     mode: &'static window_mode,
     /// The data of the mode: the functions of the mode get it by the ID of the mode, in a short
@@ -1448,6 +1448,25 @@ struct window_mode_entry {
     prefix: u32,
 
     kill: bool,
+}
+
+impl window_mode_entry {
+    /// The pointer of the pane of the mode, or null if the pane is gone (adapter for the mode
+    /// code that reads it through a raw pointer).
+    fn wp_ptr(&self) -> *mut window_pane {
+        pane_ptr_any(self.pane)
+    }
+
+    /// The pointer of the pane that the mode shows (`swp`), or null if there is none or it is
+    /// gone.
+    fn swp_ptr(&self) -> *mut window_pane {
+        self.swp.map_or(null_mut(), pane_ptr_any)
+    }
+
+    /// Does the mode show another pane than its own (`copy-mode -s`)?
+    fn shows_other_pane(&self) -> bool {
+        self.swp != Some(self.pane)
+    }
 }
 
 /// The data of a mode, owned by the entry of the mode in the table `modes`.

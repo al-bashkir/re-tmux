@@ -1087,7 +1087,7 @@ extern "C-unwind" fn window_copy_scroll_timer(_fd: c_int, _events: c_short, arg:
     // SAFETY: the entry is in the table and its mode is a copy mode, so `wp` and `data` are valid
     // (the timer is deleted when the mode is freed).
     unsafe {
-        let wp: *mut window_pane = (*wme.as_ptr()).wp;
+        let wp: *mut window_pane = (*wme.as_ptr()).wp_ptr();
         let data = window_copy_data(wme.as_ptr());
         let tv = libc::timeval {
             tv_sec: 0,
@@ -1202,7 +1202,7 @@ unsafe fn window_copy_sync_backing(wme: *mut window_mode_entry) -> bool {
     // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
         let data = window_copy_data(wme);
-        let wp = (*wme).swp;
+        let wp = (*wme).swp_ptr();
         let src = &raw mut (*wp).base;
         let dst = (*data).backing;
         let sg = screen_grid(src);
@@ -1214,7 +1214,7 @@ unsafe fn window_copy_sync_backing(wme: *mut window_mode_entry) -> bool {
         // Only the live grid of the pane itself is tracked incrementally. A different source pane
         // (copy-mode -s) goes through clone_screen, which also trims trailing blank lines that
         // this path does not.
-        if (*data).viewmode != 0 || (*wme).swp != (*wme).wp {
+        if (*data).viewmode != 0 || (*wme).shows_other_pane() {
             return false;
         }
 
@@ -1278,7 +1278,7 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
     // SAFETY: the caller gives a valid entry that has no mode data yet, and its pane is valid. The
     // data is stored in the entry, where it stays at one place until the mode is freed.
     unsafe {
-        let wp = (*wme).wp;
+        let wp = (*wme).wp_ptr();
         let base = &raw mut (*wp).base;
 
         let mut screen = screen_new(screen_size_x(base), screen_size_y(base), 0);
@@ -1315,7 +1315,7 @@ fn window_copy_mode_init(
     let wme = window_copy_entry(id)?.as_ptr();
     // SAFETY: the entry is in the table, and the pane that it shows is alive.
     unsafe {
-        let wp = (*wme).swp;
+        let wp = (*wme).swp_ptr();
         let base = &raw mut (*wp).base;
         let mut cx = 0;
         let mut cy = 0;
@@ -1326,7 +1326,7 @@ fn window_copy_mode_init(
             &raw mut (*data).screen,
             &raw mut cx,
             &raw mut cy,
-            ((*wme).swp != (*wme).wp) as i32,
+            (*wme).shows_other_pane() as i32,
         );
         window_copy_sync_snapshot(data, screen_grid(base));
 
@@ -1390,7 +1390,7 @@ fn window_copy_view_mode_init(
     let wme = window_copy_entry(id)?.as_ptr();
     // SAFETY: the entry is in the table, and the pane that it shows is alive.
     unsafe {
-        let wp = (*wme).wp;
+        let wp = (*wme).wp_ptr();
         // struct window_copy_mode_data *data;
         let base: *mut screen = &raw mut (*wp).base;
         let sx = screen_size_x(base);
@@ -1487,7 +1487,7 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
         if !matches!((*wme).mode_data, ModeData::Copy(_)) {
             return;
         }
-        let wp = (*wme).wp;
+        let wp = (*wme).wp_ptr();
         let data = window_copy_data(wme);
         let backing: *mut screen = (*data).backing;
 
@@ -3650,7 +3650,7 @@ unsafe fn window_copy_do_refresh(wme: *mut window_mode_entry, follow: bool) {
     // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
     // and the screens of its data are valid. Nothing here removes the mode.
     unsafe {
-        let wp: *mut window_pane = (*wme).swp;
+        let wp: *mut window_pane = (*wme).swp_ptr();
         let data = window_copy_data(wme);
 
         if (*data).oy > screen_hsize((*data).backing) {
@@ -3666,7 +3666,7 @@ unsafe fn window_copy_do_refresh(wme: *mut window_mode_entry, follow: bool) {
                 &raw mut (*data).screen,
                 null_mut(),
                 null_mut(),
-                ((*wme).swp != (*wme).wp) as i32,
+                (*wme).shows_other_pane() as i32,
             );
         }
 
@@ -3712,7 +3712,7 @@ extern "C-unwind" fn window_copy_refresh_timer(_fd: c_int, _events: c_short, arg
     // (the timer is deleted when the mode is freed).
     unsafe {
         let wme = wme.as_ptr();
-        let wp: *mut window_pane = (*wme).wp;
+        let wp: *mut window_pane = (*wme).wp_ptr();
         let data = window_copy_data(wme);
 
         if window_pane_mode_first(wp) != wme || !(*data).refresh_active {
@@ -3740,7 +3740,7 @@ extern "C-unwind" fn window_copy_refresh_timer(_fd: c_int, _events: c_short, arg
 /// Is the mode a view of another pane (`copy-mode -s`)? The source of such a mode may disappear
 /// and its changes are not tracked on this pane, so it does not refresh.
 fn window_copy_is_other_pane(id: ModeId) -> bool {
-    with_state(|st| st.modes.with_any(id, |wme| wme.swp != wme.wp)) == Some(true)
+    with_state(|st| st.modes.with_any(id, window_mode_entry::shows_other_pane)) == Some(true)
 }
 
 fn window_copy_refresh_allowed(id: ModeId) -> bool {
@@ -4553,7 +4553,7 @@ fn window_copy_mode_command(
     // command lives for this one call, as `window_copy_cmd_state` needs.
     unsafe {
         let data = window_copy_data(wme);
-        let wp = (*wme).wp;
+        let wp = (*wme).wp_ptr();
         let mut clear = window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER;
 
         if let Some(m) = m
@@ -6312,7 +6312,7 @@ pub unsafe fn window_copy_write_line(
     // and the screens of its data are valid, and `ctx` is a valid context that writes to a screen
     // of the mode or to its pane. Nothing here removes the mode.
     unsafe {
-        let wp: *mut window_pane = (*wme).wp;
+        let wp: *mut window_pane = (*wme).wp_ptr();
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
         let oo: &options = (*(*wp).window_ptr()).options_ref();
@@ -6465,7 +6465,7 @@ pub fn window_copy_redraw_lines(id: ModeId, py: u32, ny: u32) {
     // SAFETY: the entry is in the table, so its pane, its data and the screens of its data are
     // valid. Nothing here removes the mode.
     unsafe {
-        let wp: *mut window_pane = (*wme).wp;
+        let wp: *mut window_pane = (*wme).wp_ptr();
         let data = window_copy_data(wme);
 
         if window_copy_line_number_width((*wme).id) != 0 {
@@ -7237,7 +7237,7 @@ fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
     // SAFETY: the entry is in the table, so its pane, its data and the screens of its data are
     // valid. Nothing here removes the mode.
     unsafe {
-        let wp: *mut window_pane = (*wme).wp;
+        let wp: *mut window_pane = (*wme).wp_ptr();
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
 
