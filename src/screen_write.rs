@@ -509,6 +509,7 @@ unsafe fn screen_write_init<'a>(s: *mut screen) -> screen_write_ctx<'a> {
     }
     screen_write_ctx {
         wp: null_mut(),
+        window: null_mut(),
         s,
         flags: 0,
         target: WriteTarget::None,
@@ -539,6 +540,7 @@ pub unsafe fn screen_write_start_pane<'a>(
         }
         let mut ctx = screen_write_init(s);
         ctx.wp = wp;
+        ctx.window = (*wp).window_ptr();
         ctx.target = WriteTarget::Pane;
         ctx
     }
@@ -915,9 +917,10 @@ impl screen_write_ctx<'_> {
         if wp.is_null() {
             return;
         }
-        // SAFETY: `wp` is a valid pane (the start functions say so), and it has a window.
+        // SAFETY: `wp` is a valid pane (the start functions say so), and it has a window: `window`
+        // is the window of the pane, which the start function looked up.
         unsafe {
-            let w = (*wp).window_ptr();
+            let w = self.window;
 
             if !(*w).offset_timer.initialized() {
                 (*w).offset_timer
@@ -951,22 +954,32 @@ impl screen_write_ctx<'_> {
         // SAFETY: `wp` is a valid pane (the start functions say so), and `ttyctx` is a `tty_ctx`
         // that `initctx` is setting up.
         unsafe {
-            tty_default_colours(&raw mut ttyctx.defaults, wp, &raw mut ttyctx.style_ctx.dim);
+            tty_default_colours_for(
+                &raw mut ttyctx.defaults,
+                wp,
+                &raw mut ttyctx.style_ctx.dim,
+                self.pane_is_active(),
+            );
             ttyctx.style_ctx.palette = &raw mut (*wp).palette;
             ttyctx.target = TtyTarget::Pane(pane_id_of(wp));
         }
+    }
+
+    /// Is the pane of the context the active pane of its window? The window is the one that the
+    /// start function looked up. A context with no pane has no active pane.
+    fn pane_is_active(&self) -> bool {
+        let wp = self.wp;
+        // SAFETY: `wp` is null or a valid pane, and `window` is its window (the start functions say
+        // so).
+        !wp.is_null() && unsafe { (*self.window).active_id == Some(PaneId((*wp).id)) }
     }
 
     /// Must a write to the pane use synchronized updates? Yes for a pane that is not the active
     /// pane of its window, or that shows a mode: the cursor has to move for it.
     fn pane_needs_sync(&self) -> bool {
         let wp = self.wp;
-        // SAFETY: `wp` is null or a valid pane, and a pane has a window (the start functions say
-        // so).
-        !wp.is_null()
-            && unsafe {
-                wp != (*(*wp).window_ptr()).active_ptr() || (*wp).screen != ShownScreen::Base
-            }
+        // SAFETY: `wp` is null or a valid pane (the start functions say so).
+        !wp.is_null() && (!self.pane_is_active() || unsafe { (*wp).screen != ShownScreen::Base })
     }
 
     /// Take the default colours of the palette of the target of the `ttyctx`, where the defaults
@@ -1012,7 +1025,7 @@ impl screen_write_ctx<'_> {
             let (bsx, bsy) = ((*base).sx as i64, (*base).sy as i64);
 
             // A pane that is not inside the window is cut off by the window.
-            let w = (*base).window_ptr();
+            let w = self.window;
             if bxoff < 0
                 || byoff < 0
                 || bxoff + bsx > (*w).sx as i64
@@ -1130,7 +1143,7 @@ impl screen_write_ctx<'_> {
                 (*wp).yoff as i64 + yy as i64,
             );
             let start = wx.max(0);
-            if wy >= (*(*wp).window_ptr()).sy as i64 {
+            if wy >= (*self.window).sy as i64 {
                 return Vec::new();
             }
             let (Ok(px), Ok(py), Ok(width)) = (
@@ -1141,7 +1154,7 @@ impl screen_write_ctx<'_> {
                 return Vec::new();
             };
 
-            window_visible_ranges(wp, px, py, width, None)
+            window_visible_ranges(wp, self.window, px, py, width, None)
                 .ranges
                 .iter()
                 .filter(|ri| ri.nx != 0)

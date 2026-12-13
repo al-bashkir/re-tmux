@@ -2149,9 +2149,11 @@ pub unsafe fn redraw_screen(c: *mut client) {
 /// has the pointer of the pane). A null pane has no pane in front of it.
 ///
 /// # Safety
-/// `base_wp` is null, or points to a live or closed pane.
+/// `base_wp` is null, or points to a live or closed pane, and `w` is the window of the pane (null
+/// if it has none). The caller has the window already: the write of each line of output asks.
 pub unsafe fn window_visible_ranges(
     base_wp: *mut window_pane,
+    w: *mut window,
     px: u32,
     py: u32,
     width: u32,
@@ -2166,7 +2168,7 @@ pub unsafe fn window_visible_ranges(
     // is the top pane of its window has no pane in front of it.
     // SAFETY: the caller gives a valid pane, and its window is valid.
     let (id, size, is_top) = unsafe {
-        let (id, w) = (pane_id_of(base_wp), (*base_wp).window_ptr());
+        let id = pane_id_of(base_wp);
         if w.is_null() {
             (id, (0, 0), false)
         } else {

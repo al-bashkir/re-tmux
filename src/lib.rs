@@ -1251,6 +1251,10 @@ enum WriteTarget {
 /// caller gives it, and the caller keeps the screen valid and unused by others for that time.
 struct screen_write_ctx<'a> {
     wp: *mut window_pane,
+    /// The window of `wp`, looked up once when the context starts (null if the context has no
+    /// pane). The writes run for each line of output, and a pane does not change its window while
+    /// a context writes.
+    window: *mut window,
     s: *mut screen,
 
     flags: i32,
@@ -1660,6 +1664,14 @@ impl window_pane {
     /// that reads it through a raw pointer). It dereferences nothing.
     fn window_ptr(&self) -> *mut window {
         self.window_id.map_or(null_mut(), window_ptr_any)
+    }
+
+    /// Is the pane the active pane of its window? It looks the window up once.
+    fn is_active(&self) -> bool {
+        let w = self.window_ptr();
+        // SAFETY: `window_ptr` gives null or the pointer of a window in its table, and nothing frees
+        // a window while this function reads one field.
+        !w.is_null() && unsafe { (*w).active_id == Some(PaneId(self.id)) }
     }
 
     /// The text of the last search as a C string, or null if the pane has none (adapter for the

@@ -3593,13 +3593,24 @@ unsafe fn tty_style_changed(wp: *mut window_pane) {
 /// the pane style.
 #[expect(unsafe_code)]
 pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane, dim: *mut u32) {
+    unsafe { tty_default_colours_for(gc, wp, dim, (*wp).is_active()) }
+}
+
+/// Like `tty_default_colours`, for a caller that knows if the pane is the active pane of its window
+/// (the write of each line of output asks, and finds the window once).
+#[expect(unsafe_code)]
+pub unsafe fn tty_default_colours_for(
+    gc: *mut grid_cell,
+    wp: *mut window_pane,
+    dim: *mut u32,
+    active: bool,
+) {
     unsafe {
         if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
             tty_style_changed(wp);
         }
 
         memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        let active = wp == (*(*wp).window_ptr()).active_ptr();
         if active && (*wp).cached_active_gc.fg != 8 {
             (*gc).fg = (*wp).cached_active_gc.fg;
         } else {
