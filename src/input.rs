@@ -209,6 +209,14 @@ impl input_ctx {
     }
 }
 
+/// The value of a number option of the pane of the parser (it inherits from its window and
+/// session), or of the global window options for a parser with no pane.
+fn input_pane_number(ictx: &input_ctx, name: &str) -> i64 {
+    ictx.pane()
+        .and_then(|id| options_read(&[OptionsOwner::Pane(id)], |sets| sets[0].number(name)))
+        .unwrap_or_else(|| options_global_w_number(name))
+}
+
 // Command table entry.
 #[repr(C)]
 struct input_table_entry {
@@ -1994,14 +2002,7 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
                     {
                         set(mode_flag::MODE_CURSOR_BLINKING)
                     } else {
-                        let p = ictx
-                            .pane()
-                            .and_then(|id| {
-                                options_read(&[OptionsOwner::Pane(id)], |sets| {
-                                    sets[0].number("cursor-style")
-                                })
-                            })
-                            .unwrap_or_else(|| options_global_w_number("cursor-style"));
+                        let p = input_pane_number(ictx, "cursor-style");
 
                         // Blink for 1, 3 and 5, steady for 0, 2, 4 and 6.
                         if p == 1 || p == 3 || p == 5 { 1 } else { 2 }
@@ -2669,150 +2670,129 @@ fn input_enter_dcs(ictx: &mut input_ctx) {
 }
 
 /// Handle DECRQSS query.
-#[expect(unsafe_code)]
-unsafe fn input_handle_decrqss(
-    ictx: &mut input_ctx,
-    sctx: &screen_write_ctx<'_>,
-    data: &[u8],
-) -> i32 {
-    unsafe {
-        let wp = ictx.wp;
-        let s = sctx.s;
+fn input_handle_decrqss(ictx: &mut input_ctx, sctx: &screen_write_ctx<'_>, data: &[u8]) -> i32 {
+    let s = sctx.screen();
 
-        if data.len() < 3 || data[1] != b' ' || data[2] != b'q' {
-            // Unrecognized DECRQSS: send DCS 0 $ r Pt ST.
-            input_reply!(ictx, "\x1bP0$r\x1b\\");
-            return 0;
-        }
-
-        // Cursor style query: DCS $ q SP q
-        // Reply: DCS 1 $ r SP q <Ps> SP q ST
-        let ps = if matches!(
-            (*s).cstyle,
-            screen_cursor_style::SCREEN_CURSOR_BLOCK
-                | screen_cursor_style::SCREEN_CURSOR_UNDERLINE
-                | screen_cursor_style::SCREEN_CURSOR_BAR
-        ) {
-            let blinking = (*s).mode.intersects(mode_flag::MODE_CURSOR_BLINKING);
-            match (*s).cstyle {
-                screen_cursor_style::SCREEN_CURSOR_BLOCK => {
-                    if blinking {
-                        1
-                    } else {
-                        2
-                    }
-                }
-                screen_cursor_style::SCREEN_CURSOR_UNDERLINE => {
-                    if blinking {
-                        3
-                    } else {
-                        4
-                    }
-                }
-                _ => {
-                    if blinking {
-                        5
-                    } else {
-                        6
-                    }
-                }
-            }
-        } else {
-            // No explicit runtime style: fall back to the configured cursor-style option (integer
-            // Ps 0..6). Pane options inherit.
-            let opt_ps = if !wp.is_null() {
-                (*wp).options_ref().number("cursor-style")
-            } else {
-                options_global_w_number("cursor-style")
-            };
-
-            // Sanity clamp: valid Ps are 0..6 per DECSCUSR.
-            if !(0..=6).contains(&opt_ps) {
-                0
-            } else {
-                opt_ps
-            }
-        };
-
-        log_debug!(
-            "input_handle_decrqss: DECRQSS cursor -> Ps={} (cstyle={} mode={:#x})",
-            ps,
-            (*s).cstyle as i32,
-            (*s).mode.bits()
-        );
-
-        input_reply!(ictx, "\x1bP1$r q{} q\x1b\\", ps);
-        0
+    if data.len() < 3 || data[1] != b' ' || data[2] != b'q' {
+        // Unrecognized DECRQSS: send DCS 0 $ r Pt ST.
+        input_reply!(ictx, "\x1bP0$r\x1b\\");
+        return 0;
     }
+
+    // Cursor style query: DCS $ q SP q
+    // Reply: DCS 1 $ r SP q <Ps> SP q ST
+    let ps = if matches!(
+        s.cstyle,
+        screen_cursor_style::SCREEN_CURSOR_BLOCK
+            | screen_cursor_style::SCREEN_CURSOR_UNDERLINE
+            | screen_cursor_style::SCREEN_CURSOR_BAR
+    ) {
+        let blinking = s.mode.intersects(mode_flag::MODE_CURSOR_BLINKING);
+        match s.cstyle {
+            screen_cursor_style::SCREEN_CURSOR_BLOCK => {
+                if blinking {
+                    1
+                } else {
+                    2
+                }
+            }
+            screen_cursor_style::SCREEN_CURSOR_UNDERLINE => {
+                if blinking {
+                    3
+                } else {
+                    4
+                }
+            }
+            _ => {
+                if blinking {
+                    5
+                } else {
+                    6
+                }
+            }
+        }
+    } else {
+        // No explicit runtime style: fall back to the configured cursor-style option (integer
+        // Ps 0..6). Pane options inherit.
+        let opt_ps = input_pane_number(ictx, "cursor-style");
+
+        // Sanity clamp: valid Ps are 0..6 per DECSCUSR.
+        if !(0..=6).contains(&opt_ps) {
+            0
+        } else {
+            opt_ps
+        }
+    };
+
+    log_debug!(
+        "input_handle_decrqss: DECRQSS cursor -> Ps={} (cstyle={} mode={:#x})",
+        ps,
+        s.cstyle as i32,
+        s.mode.bits()
+    );
+
+    input_reply!(ictx, "\x1bP1$r q{} q\x1b\\", ps);
+    0
 }
 
 /// DCS terminator (ST) received. The handler reads the string that was collected as bytes, so the
 /// string leaves the parser for the call.
-#[expect(unsafe_code)]
-unsafe fn input_dcs_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
+fn input_dcs_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let buf = std::mem::take(&mut ictx.input_buf);
-    // SAFETY: the pane, the palette and the client of the parser are valid (the caller's contract).
-    let rc = unsafe { input_dcs_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
+    let rc = input_dcs_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s));
     ictx.input_buf = buf;
     rc
 }
 
 /// DCS terminator (ST) received, with the string that was collected.
-#[expect(unsafe_code)]
-unsafe fn input_dcs_bytes(
-    ictx: &mut input_ctx,
-    sctx: &mut screen_write_ctx<'_>,
-    data: &[u8],
-) -> i32 {
-    unsafe {
-        let func = "input_dcs_dispatch";
+fn input_dcs_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: &[u8]) -> i32 {
+    let func = "input_dcs_dispatch";
 
-        let wp = ictx.wp;
-        let len = data.len();
+    let len = data.len();
 
-        if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
-            log_debug!("{}: {} bytes (discard)", func, len);
-            return 0;
-        }
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        log_debug!("{}: {} bytes (discard)", func, len);
+        return 0;
+    }
 
-        // DCS sequences with intermediate byte '$' (includes DECRQSS). DCS '$' is currently only
-        // used by DECRQSS: DCS $ q Pt ST.
-        if ictx.interm_len == 1 && ictx.interm_buf[0] == b'$' && data.first() == Some(&b'q') {
-            return input_handle_decrqss(ictx, sctx, data);
-        }
+    // DCS sequences with intermediate byte '$' (includes DECRQSS). DCS '$' is currently only
+    // used by DECRQSS: DCS $ q Pt ST.
+    if ictx.interm_len == 1 && ictx.interm_buf[0] == b'$' && data.first() == Some(&b'q') {
+        return input_handle_decrqss(ictx, sctx, data);
+    }
 
-        #[cfg(feature = "sixel")]
+    #[cfg(feature = "sixel")]
+    {
+        use crate::image_sixel::sixel_parse;
+
+        if let Some(pane) = ictx.pane()
+            && data.first() == Some(&b'q')
+            && ictx.interm_len == 0
         {
-            use crate::image_sixel::sixel_parse;
-
-            if !wp.is_null() && data.first() == Some(&b'q') && ictx.interm_len == 0 {
-                let w = (*wp).window;
-                if input_split(&mut *ictx).is_err() {
-                    return 0;
-                }
-                let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
-                if let Some(si) = sixel_parse(data, p2, (*w).xpixel, (*w).ypixel) {
-                    sctx.sixelimage(si, ictx.cell.cell.bg as _);
-                }
+            let pixels = pane_window_id(pane).and_then(window_size_id);
+            if input_split(&mut *ictx).is_err() {
+                return 0;
+            }
+            let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
+            if let Some((_, _, xpixel, ypixel)) = pixels
+                && let Some(si) = sixel_parse(data, p2, xpixel, ypixel)
+            {
+                sctx.sixelimage(si, ictx.cell.cell.bg as _);
             }
         }
-
-        let allow_passthrough = if wp.is_null() {
-            options_global_w_number("allow-passthrough")
-        } else {
-            (*wp).options_ref().number("allow-passthrough")
-        };
-        if allow_passthrough == 0 {
-            return 0;
-        }
-        log_debug!("{}: \"{}\"", func, _b(data));
-
-        if let Some(rest) = data.strip_prefix(b"tmux;") {
-            sctx.rawstring(rest, allow_passthrough == 2);
-        }
-
-        0
     }
+
+    let allow_passthrough = input_pane_number(ictx, "allow-passthrough");
+    if allow_passthrough == 0 {
+        return 0;
+    }
+    log_debug!("{}: \"{}\"", func, _b(data));
+
+    if let Some(rest) = data.strip_prefix(b"tmux;") {
+        sctx.rawstring(rest, allow_passthrough == 2);
+    }
+
+    0
 }
 
 /// OSC string started.
@@ -2922,32 +2902,27 @@ fn input_enter_apc(ictx: &mut input_ctx) {
 }
 
 /// APC terminator (ST) received.
-#[expect(unsafe_code)]
-unsafe fn input_exit_apc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+fn input_exit_apc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
         return;
     }
     let buf = std::mem::take(&mut ictx.input_buf);
-    // SAFETY: the pane, the palette and the client of the parser are valid (the caller's contract).
-    unsafe { input_apc_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
+    input_apc_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s));
     ictx.input_buf = buf;
 }
 
 /// APC terminator (ST) received, with the string that was collected: it is the title.
-#[expect(unsafe_code)]
-unsafe fn input_apc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
-    unsafe {
-        let wp = ictx.wp;
+fn input_apc_bytes(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
+    log_debug!("input_exit_apc: \"{}\"", _b(title));
 
-        log_debug!("input_exit_apc: \"{}\"", _b(title));
-
-        if !wp.is_null()
-            && (*wp).options_ref().number("allow-set-title") != 0
-            && screen_set_title(&mut *sctx.s, title, true)
-        {
-            input_fire_pane_title_changed(pane_id_of(wp), title);
-            server_redraw_window_borders((*wp).window);
-            server_status_window((*wp).window);
+    if let Some(pane) = ictx.pane()
+        && input_pane_number(ictx, "allow-set-title") != 0
+        && screen_set_title(sctx.screen_mut(), title, true)
+    {
+        input_fire_pane_title_changed(pane, title);
+        if let Some(w) = pane_window_id(pane) {
+            server_redraw_window_borders_id(w);
+            server_status_window_id(w);
         }
     }
 }
