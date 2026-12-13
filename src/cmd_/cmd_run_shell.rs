@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG, strtod};
+use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG, strtod_prefix};
 use crate::*;
 
 pub static CMD_RUN_SHELL_ENTRY: cmd_entry = cmd_entry {
@@ -153,13 +153,9 @@ fn cmd_run_shell_print(data: &RunShell, msg: &[u8]) {
 
 /// The delay of -d as `strtod` reads it, or `None` if there is more text after the number.
 fn cmd_run_shell_delay(text: &[u8]) -> Option<f64> {
-    let text = CString::new(until_nul(text)).unwrap_or_default();
-    let mut end: *mut u8 = null_mut();
-    // SAFETY: `text` is a C string that lives for the call, and `strtod` sets `end` to a place in
-    // it (the NUL at its end at the latest).
-    let d = unsafe { strtod(text.as_ptr().cast(), &raw mut end) };
-    // SAFETY: as above, `end` points into `text`.
-    (unsafe { *end } == 0).then_some(d)
+    let text = until_nul(text);
+    let (d, taken) = strtod_prefix(text);
+    (taken == text.len()).then_some(d)
 }
 
 fn cmd_run_shell_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {

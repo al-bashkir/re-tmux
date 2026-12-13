@@ -65,10 +65,6 @@ pub unsafe fn strrchr(cs: *const u8, c: c_int) -> *mut u8 {
     unsafe { ::libc::strrchr(cs.cast(), c).cast() }
 }
 
-pub unsafe fn strtol(s: *const u8, endp: *mut *mut u8, base: i32) -> i64 {
-    unsafe { ::libc::strtol(s.cast(), endp.cast(), base) }
-}
-
 #[cfg(all(test, feature = "sixel"))]
 pub unsafe fn strtoul(s: *const u8, endp: *mut *mut u8, base: i32) -> u64 {
     unsafe { ::libc::strtoul(s.cast(), endp.cast(), base) }
@@ -86,10 +82,6 @@ pub(crate) fn strtoul_decimal(src: &[u8]) -> (u64, usize) {
     // SAFETY: strtoul sets end inside c.
     let end = unsafe { end.cast_const().offset_from(c.as_ptr()) };
     (value, end as usize)
-}
-
-pub unsafe fn strtod(s: *const u8, endp: *mut *mut u8) -> f64 {
-    unsafe { ::libc::strtod(s.cast(), endp.cast()) }
 }
 
 pub fn time(t: *mut time_t) -> time_t {
@@ -448,6 +440,34 @@ pub unsafe fn glob(
     unsafe { ::libc::glob(pattern.cast(), flags, errfunc, pglob) }
 }
 
+/// The paths that match a glob pattern, in the order that `glob` gives them. The pattern ends at
+/// its first NUL byte (C reads a string). The error is the result of `glob`.
+pub fn glob_paths(pattern: &[u8]) -> Result<Vec<Vec<u8>>, c_int> {
+    let pattern = std::ffi::CString::new(crate::until_nul(pattern)).unwrap_or_default();
+    let mut g = std::mem::MaybeUninit::<glob_t>::uninit();
+
+    // SAFETY: `pattern` is a NUL-terminated string that lives for the call. `glob` fills `g` when
+    // it gives 0, and `globfree` is called on it in every case (as the C code does): the paths
+    // are NUL-terminated strings that are valid until then, and `gl_pathc` of them are in
+    // `gl_pathv`.
+    unsafe {
+        let result = glob(pattern.as_ptr().cast(), 0, None, g.as_mut_ptr());
+        if result != 0 {
+            globfree(g.as_mut_ptr());
+            return Err(result);
+        }
+        let paths = (0..(*g.as_ptr()).gl_pathc)
+            .map(|j| {
+                std::ffi::CStr::from_ptr((*(*g.as_ptr()).gl_pathv.add(j)).cast())
+                    .to_bytes()
+                    .to_vec()
+            })
+            .collect();
+        globfree(g.as_mut_ptr());
+        Ok(paths)
+    }
+}
+
 pub unsafe fn regexec(
     preg: *const regex_t,
     input: *const u8,
@@ -653,6 +673,19 @@ pub fn strtod_prefix(text: &[u8]) -> (f64, usize) {
     // SAFETY: the text ends with a NUL byte, and `end` is valid for a write.
     let value = unsafe { ::libc::strtod(c_text.as_ptr().cast(), &raw mut end) };
     // SAFETY: strtod sets `end` to a position in the text, or to its start.
+    let taken = unsafe { end.cast_const().offset_from(c_text.as_ptr().cast()) };
+    (value, usize::try_from(taken).unwrap_or_default())
+}
+
+/// `strtol` on the bytes of a text (a C string ends at its first NUL byte): the value and the
+/// number of bytes that the number takes. The number is 0 when the text starts with no number.
+pub fn strtol_prefix(text: &[u8], base: c_int) -> (i64, usize) {
+    let mut c_text = crate::until_nul(text).to_vec();
+    c_text.push(0);
+    let mut end: *mut ::libc::c_char = std::ptr::null_mut();
+    // SAFETY: the text ends with a NUL byte, and `end` is valid for a write.
+    let value = unsafe { ::libc::strtol(c_text.as_ptr().cast(), &raw mut end, base) };
+    // SAFETY: strtol sets `end` to a position in the text, or to its start.
     let taken = unsafe { end.cast_const().offset_from(c_text.as_ptr().cast()) };
     (value, usize::try_from(taken).unwrap_or_default())
 }
@@ -1002,6 +1035,18 @@ mod text_wrapper_tests {
         }
         // The path ends at its first NUL byte.
         assert_eq!(dirname_bytes(b"a/b\0c/d"), b"a");
+    }
+
+    #[test]
+    fn strtol_takes_the_longest_number() {
+        assert_eq!(strtol_prefix(b"41", 16), (0x41, 2));
+        assert_eq!(strtol_prefix(b"0x41", 16), (0x41, 4));
+        assert_eq!(strtol_prefix(b" +4f", 16), (0x4f, 4));
+        assert_eq!(strtol_prefix(b"-1", 16), (-1, 2));
+        assert_eq!(strtol_prefix(b"41zz", 16), (0x41, 2));
+        assert_eq!(strtol_prefix(b"zz", 16), (0, 0));
+        assert_eq!(strtol_prefix(b"", 16), (0, 0));
+        assert_eq!(strtol_prefix(b"7\x00 8", 10), (7, 1));
     }
 
     #[test]

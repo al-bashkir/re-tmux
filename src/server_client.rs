@@ -565,10 +565,7 @@ pub fn server_client_lost_id(id: ClientId) {
 
     // The entry is closed, not freed: the client holds a reference to itself until the unref at
     // the end, so `c` is valid for all the calls below, and no scope is open.
-    // SAFETY: as above.
-    unsafe {
-        cmd_wait_for_client_lost(c);
-    }
+    cmd_wait_for_client_lost(id);
     cmdq_next_in(Some(id));
 
     let flags_of = || with_client(id, |c| c.flags).unwrap_or(client_flag::empty());

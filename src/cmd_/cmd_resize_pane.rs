@@ -472,8 +472,7 @@ mod tests {
 
     #[test]
     fn the_window_position_of_the_mouse_is_after_the_sidebar_and_the_status_line() {
-        // SAFETY: an all-zero mouse event is valid.
-        let mut m: mouse_event = unsafe { zeroed() };
+        let mut m = mouse_event::default();
         (m.ox, m.oy, m.statusat, m.statuslines) = (2, 3, 0, 1);
         assert_eq!(cmd_resize_pane_mouse_position(&m, 10, 5), (12, 7));
         m.sidebar = 26;

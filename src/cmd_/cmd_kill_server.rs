@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use crate::libc::{SIGTERM, kill, pid_t};
+use crate::libc::{SIGTERM, pid_t};
 use crate::*;
 
 pub static CMD_KILL_SERVER_ENTRY: cmd_entry = cmd_entry {
@@ -42,8 +42,8 @@ pub static CMD_START_SERVER_ENTRY: cmd_entry = cmd_entry {
 
 fn cmd_kill_server_exec(self_: &cmd, _: CmdqItemId) -> cmd_retval {
     if std::ptr::eq(self_.entry, &CMD_KILL_SERVER_ENTRY) {
-        // SAFETY: `kill` reads no memory of ours; the signal goes to this process.
-        unsafe { kill(std::process::id() as pid_t, SIGTERM) };
+        // The signal goes to this process, and C ignores the result.
+        let _ = sys::kill(std::process::id() as pid_t, SIGTERM);
     }
 
     cmd_retval::CMD_RETURN_NORMAL

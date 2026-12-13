@@ -126,17 +126,9 @@ fn cmd_wait_for_remove_empty(channels: &mut wait_channels, name: &[u8]) {
 
 /// The name of the client of an item: empty if it has no client or the client has no name.
 fn cmd_wait_for_item_client_name(item: CmdqItemId) -> Vec<u8> {
-    let Some(c) = cmdq_get_client_id(item) else {
-        return Vec::new();
-    };
-    with_state(|st| {
-        st.clients.with_any(c, |c| {
-            // SAFETY: the name is null or a C string that lives as long as the client.
-            unsafe { cstr_bytes(c.name) }.map(<[u8]>::to_vec)
-        })
-    })
-    .flatten()
-    .unwrap_or_default()
+    cmdq_get_client_id(item)
+        .and_then(client_name_opt)
+        .unwrap_or_default()
 }
 
 fn cmd_wait_for_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
@@ -448,18 +440,8 @@ fn cmd_wait_for_unlock(item: CmdqItemId, name: &[u8]) -> cmd_retval {
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-/// Release the waiters and lockers that belong to a client that is gone (adapter for the caller
-/// that has a pointer).
-///
-/// # Safety
-/// `c` points to a live or closed client.
-pub unsafe fn cmd_wait_for_client_lost(c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    cmd_wait_for_client_lost_id(unsafe { client_id_of(c) });
-}
-
 /// Release the waiters and lockers that belong to a client that is gone.
-fn cmd_wait_for_client_lost_id(c: ClientId) {
+pub fn cmd_wait_for_client_lost(c: ClientId) {
     for key in cmd_wait_for_event_items() {
         let waiter = WAIT_EVENT_ITEMS
             .with_borrow(|items| items.iter().find(|wei| wei.id == key).map(|wei| wei.item));

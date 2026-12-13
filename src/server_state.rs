@@ -1483,9 +1483,8 @@ pub fn client_last_session_id(c: &client) -> Option<SessionId> {
     c.last_session_id.map(|n| SessionId((n.get() - 1) as u32))
 }
 
-/// The name of a client as bytes: "(null)" for a client with no name or that is not in the table,
-/// as `%s` of C prints a null pointer (adapter for the code that reads the name through the ID).
-pub fn client_name_bytes(c: ClientId) -> Vec<u8> {
+/// The name of a client as bytes, or none for a client with no name or that is not in the table.
+pub fn client_name_opt(c: ClientId) -> Option<Vec<u8>> {
     with_state(|st| {
         st.clients.with_any(c, |c| {
             if c.name.is_null() {
@@ -1503,7 +1502,12 @@ pub fn client_name_bytes(c: ClientId) -> Vec<u8> {
         })
     })
     .flatten()
-    .unwrap_or_else(|| b"(null)".to_vec())
+}
+
+/// The name of a client as bytes: "(null)" for a client with no name or that is not in the table,
+/// as `%s` of C prints a null pointer (adapter for the code that reads the name through the ID).
+pub fn client_name_bytes(c: ClientId) -> Vec<u8> {
+    client_name_opt(c).unwrap_or_else(|| b"(null)".to_vec())
 }
 
 /// The flags and the session of a client, or none if the client is not in the table.

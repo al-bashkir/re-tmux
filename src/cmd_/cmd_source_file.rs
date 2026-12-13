@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::libc::{EINVAL, ENOENT, ENOMEM, GLOB_NOMATCH, GLOB_NOSPACE, glob, glob_t, globfree};
+use crate::libc::{EINVAL, ENOENT, ENOMEM, GLOB_NOMATCH, GLOB_NOSPACE, glob_paths};
 use crate::server_state::{ClientId, Held};
 use crate::*;
 
@@ -184,35 +184,6 @@ fn cmd_source_file_quote_for_glob(path: &[u8]) -> Vec<u8> {
     quoted
 }
 
-/// The paths that match a glob pattern, in the order that `glob` gives them. The error is the
-/// result of `glob`.
-fn cmd_source_file_glob(pattern: &[u8]) -> Result<Vec<Vec<u8>>, c_int> {
-    // The bytes after a NUL are not a part of the pattern (C reads a string).
-    let pattern = CString::new(until_nul(pattern)).unwrap_or_default();
-    let mut g = MaybeUninit::<glob_t>::uninit();
-
-    // SAFETY: `pattern` is a NUL-terminated string that lives for the call. `glob` fills `g` when
-    // it gives 0, and `globfree` is called on it in every case (as the C code does): the paths
-    // are NUL-terminated strings that are valid until then, and `gl_pathc` of them are in
-    // `gl_pathv`.
-    unsafe {
-        let result = glob(pattern.as_ptr().cast(), 0, None, g.as_mut_ptr());
-        if result != 0 {
-            globfree(g.as_mut_ptr());
-            return Err(result);
-        }
-        let paths = (0..(*g.as_ptr()).gl_pathc)
-            .map(|j| {
-                CStr::from_ptr((*(*g.as_ptr()).gl_pathv.add(j)).cast())
-                    .to_bytes()
-                    .to_vec()
-            })
-            .collect();
-        globfree(g.as_mut_ptr());
-        Ok(paths)
-    }
-}
-
 fn cmd_source_file_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let __func__ = "cmd_source_file_exec";
 
@@ -291,7 +262,7 @@ fn cmd_source_file_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         };
         log_debug!("{}: {}", __func__, _b(&pattern));
 
-        match cmd_source_file_glob(&pattern) {
+        match glob_paths(&pattern) {
             Err(result) => {
                 if result != GLOB_NOMATCH
                     || !flags.intersects(cmd_parse_input_flags::CMD_PARSE_QUIET)

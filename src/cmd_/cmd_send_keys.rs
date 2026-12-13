@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use crate::libc::strtol;
+use crate::libc::strtol_prefix;
 use crate::*;
 
 pub static CMD_SEND_KEYS_ENTRY: cmd_entry = cmd_entry {
@@ -200,11 +200,8 @@ pub fn cmd_send_keys_inject_string(
     let s = args.string(i).unwrap_or_default();
 
     if args.has(b'H') {
-        let mut endptr: *mut u8 = null_mut();
-        // SAFETY: `s` is a C string, and `endptr` is a pointer that `strtol` sets into it.
-        let n = unsafe { strtol(s.as_ptr().cast(), &raw mut endptr, 16) };
-        // SAFETY: `endptr` points into the string `s`, up to its NUL.
-        if s.is_empty() || !(0..=0xff).contains(&n) || unsafe { *endptr } != b'\0' {
+        let (n, taken) = strtol_prefix(s.to_bytes(), 16);
+        if s.is_empty() || !(0..=0xff).contains(&n) || taken != s.to_bytes().len() {
             return Some(item);
         }
         return cmd_send_keys_inject_key(item, after, args, KEYC_LITERAL | n as u64);
