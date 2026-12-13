@@ -72,8 +72,9 @@ impl screen {
         self.path.as_deref().map(|p| p.to_bytes())
     }
 
-    /// The title as a C string (adapter for code that reads a C string). It is valid until the
-    /// title changes or the screen is freed; it is "" for a screen that is not initialised.
+    /// The title as a C string. It is valid until the title changes or the screen is freed; it is
+    /// "" for a screen that is not initialised. Only a test reads it: the code reads `title`.
+    #[cfg(test)]
     pub fn title_ptr(&self) -> *const u8 {
         self.title
             .as_deref()

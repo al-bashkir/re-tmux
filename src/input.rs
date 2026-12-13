@@ -1885,13 +1885,7 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
                 }
             }
         }
-        Ok(input_csi_type::INPUT_CSI_WINOPS) => {
-            // SAFETY: the pane of the parser is null or valid (the contract of the parser).
-            #[expect(unsafe_code)]
-            unsafe {
-                input_csi_dispatch_winops(ictx, sctx);
-            };
-        }
+        Ok(input_csi_type::INPUT_CSI_WINOPS) => input_csi_dispatch_winops(ictx, sctx),
         Ok(input_csi_type::INPUT_CSI_CUU) => {
             let n = input_get(ictx, 0, 1, 1);
             if n != -1 {
@@ -2115,23 +2109,11 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
         }
         Ok(input_csi_type::INPUT_CSI_RCP) => input_restore_state(ictx, sctx),
         Ok(input_csi_type::INPUT_CSI_RM) => input_csi_dispatch_rm(ictx, sctx),
-        Ok(input_csi_type::INPUT_CSI_RM_PRIVATE) => {
-            // SAFETY: the pane of the parser is null or valid (the contract of the parser).
-            #[expect(unsafe_code)]
-            unsafe {
-                input_csi_dispatch_rm_private(ictx, sctx);
-            };
-        }
+        Ok(input_csi_type::INPUT_CSI_RM_PRIVATE) => input_csi_dispatch_rm_private(ictx, sctx),
         Ok(input_csi_type::INPUT_CSI_SCP) => input_save_state(ictx, sctx),
         Ok(input_csi_type::INPUT_CSI_SGR) => input_csi_dispatch_sgr(ictx),
         Ok(input_csi_type::INPUT_CSI_SM) => input_csi_dispatch_sm(ictx, sctx),
-        Ok(input_csi_type::INPUT_CSI_SM_PRIVATE) => {
-            // SAFETY: the pane of the parser is null or valid (the contract of the parser).
-            #[expect(unsafe_code)]
-            unsafe {
-                input_csi_dispatch_sm_private(ictx, sctx);
-            };
-        }
+        Ok(input_csi_type::INPUT_CSI_SM_PRIVATE) => input_csi_dispatch_sm_private(ictx, sctx),
         Ok(input_csi_type::INPUT_CSI_SM_GRAPHICS) => input_csi_dispatch_sm_graphics(ictx),
         Ok(input_csi_type::INPUT_CSI_SU) => {
             let n = input_get(ictx, 0, 1, 1);
@@ -2202,53 +2184,48 @@ fn input_csi_dispatch_rm(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>) {
 }
 
 /// Handle CSI private RM.
-#[expect(unsafe_code)]
-unsafe fn input_csi_dispatch_rm_private(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
-    unsafe {
-        let gc = &raw mut ictx.cell.cell;
+fn input_csi_dispatch_rm_private(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    for i in 0..ictx.param_list_len {
+        match input_get(ictx, i, 0, -1) {
+            -1 => (),
 
-        for i in 0..ictx.param_list_len {
-            match input_get(ictx, i, 0, -1) {
-                -1 => (),
-
-                1 => sctx.mode_clear(mode_flag::MODE_KCURSOR), // DECCKM
-                3 => {
-                    // DECCOLM
-                    sctx.cursormove(0, 0, 1);
-                    sctx.clearscreen((*gc).bg as u32);
-                }
-                6 => {
-                    // DECOM
-                    sctx.mode_clear(mode_flag::MODE_ORIGIN);
-                    sctx.cursormove(0, 0, 1);
-                }
-                7 => sctx.mode_clear(mode_flag::MODE_WRAP), // DECAWM
-                12 => {
-                    sctx.mode_clear(mode_flag::MODE_CURSOR_BLINKING);
-                    sctx.mode_set(mode_flag::MODE_CURSOR_BLINKING_SET);
-                }
-                25 => sctx.mode_clear(mode_flag::MODE_CURSOR), // TCEM
-                1000..=1003 => sctx.mode_clear(ALL_MOUSE_MODES),
-                1004 => sctx.mode_clear(mode_flag::MODE_FOCUSON),
-                1005 => sctx.mode_clear(mode_flag::MODE_MOUSE_UTF8),
-                1006 => sctx.mode_clear(mode_flag::MODE_MOUSE_SGR),
-                47 | 1047 => sctx.alternateoff(gc.as_mut(), false),
-                1049 => sctx.alternateoff(gc.as_mut(), true),
-                2004 => sctx.mode_clear(mode_flag::MODE_BRACKETPASTE),
-                2031 => {
-                    sctx.mode_clear(mode_flag::MODE_THEME_UPDATES);
-                    if !ictx.wp.is_null() {
-                        (*ictx.wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
-                    }
-                }
-                // Synchronized output.
-                2026 => sctx.end_sync(),
-                _ => log_debug!(
-                    "{}: unknown '{}'",
-                    "input_csi_dispatch_rm_private",
-                    ictx.ch as u8 as char
-                ),
+            1 => sctx.mode_clear(mode_flag::MODE_KCURSOR), // DECCKM
+            3 => {
+                // DECCOLM
+                sctx.cursormove(0, 0, 1);
+                sctx.clearscreen(ictx.cell.cell.bg as u32);
             }
+            6 => {
+                // DECOM
+                sctx.mode_clear(mode_flag::MODE_ORIGIN);
+                sctx.cursormove(0, 0, 1);
+            }
+            7 => sctx.mode_clear(mode_flag::MODE_WRAP), // DECAWM
+            12 => {
+                sctx.mode_clear(mode_flag::MODE_CURSOR_BLINKING);
+                sctx.mode_set(mode_flag::MODE_CURSOR_BLINKING_SET);
+            }
+            25 => sctx.mode_clear(mode_flag::MODE_CURSOR), // TCEM
+            1000..=1003 => sctx.mode_clear(ALL_MOUSE_MODES),
+            1004 => sctx.mode_clear(mode_flag::MODE_FOCUSON),
+            1005 => sctx.mode_clear(mode_flag::MODE_MOUSE_UTF8),
+            1006 => sctx.mode_clear(mode_flag::MODE_MOUSE_SGR),
+            47 | 1047 => sctx.alternateoff(Some(&mut ictx.cell.cell), false),
+            1049 => sctx.alternateoff(Some(&mut ictx.cell.cell), true),
+            2004 => sctx.mode_clear(mode_flag::MODE_BRACKETPASTE),
+            2031 => {
+                sctx.mode_clear(mode_flag::MODE_THEME_UPDATES);
+                if let Some(pane) = ictx.pane() {
+                    window_pane_clear_flags_id(pane, window_pane_flags::PANE_THEMECHANGED);
+                }
+            }
+            // Synchronized output.
+            2026 => sctx.end_sync(),
+            _ => log_debug!(
+                "{}: unknown '{}'",
+                "input_csi_dispatch_rm_private",
+                ictx.ch as u8 as char
+            ),
         }
     }
 }
@@ -2270,64 +2247,68 @@ fn input_csi_dispatch_sm(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>) {
 }
 
 /// Handle CSI private SM.
-#[expect(unsafe_code)]
-unsafe fn input_csi_dispatch_sm_private(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
-    unsafe {
-        let gc = &raw mut ictx.cell.cell;
-
-        for i in 0..ictx.param_list_len {
-            match input_get(ictx, i, 0, -1) {
-                -1 => (),
-                1 => sctx.mode_set(mode_flag::MODE_KCURSOR), // DECCKM
-                3 => {
-                    // DECCOLM
-                    sctx.cursormove(0, 0, 1);
-                    sctx.clearscreen(ictx.cell.cell.bg as u32);
-                }
-                6 => {
-                    // DECOM
-                    sctx.mode_set(mode_flag::MODE_ORIGIN);
-                    sctx.cursormove(0, 0, 1);
-                }
-                7 => sctx.mode_set(mode_flag::MODE_WRAP), // DECAWM
-                12 => {
-                    sctx.mode_set(mode_flag::MODE_CURSOR_BLINKING);
-                    sctx.mode_set(mode_flag::MODE_CURSOR_BLINKING_SET);
-                }
-                25 => sctx.mode_set(mode_flag::MODE_CURSOR), // TCEM
-                1000 => {
-                    sctx.mode_clear(ALL_MOUSE_MODES);
-                    sctx.mode_set(mode_flag::MODE_MOUSE_STANDARD);
-                }
-                1002 => {
-                    sctx.mode_clear(ALL_MOUSE_MODES);
-                    sctx.mode_set(mode_flag::MODE_MOUSE_BUTTON);
-                }
-                1003 => {
-                    sctx.mode_clear(ALL_MOUSE_MODES);
-                    sctx.mode_set(mode_flag::MODE_MOUSE_ALL);
-                }
-                1004 => sctx.mode_set(mode_flag::MODE_FOCUSON),
-                1005 => sctx.mode_set(mode_flag::MODE_MOUSE_UTF8),
-                1006 => sctx.mode_set(mode_flag::MODE_MOUSE_SGR),
-                47 | 1047 => sctx.alternateon(&*gc, false),
-                1049 => sctx.alternateon(&*gc, true),
-                2004 => sctx.mode_set(mode_flag::MODE_BRACKETPASTE),
-                2031 => {
-                    sctx.mode_set(mode_flag::MODE_THEME_UPDATES);
-                    if !ictx.wp.is_null() {
-                        (*ictx.wp).last_theme = window_pane_get_theme(ictx.wp);
-                        (*ictx.wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
-                    }
-                }
-                // Synchronized output.
-                2026 => screen_write_start_sync(ictx.wp),
-                _ => log_debug!(
-                    "{}: unknown '{}'",
-                    "input_csi_dispatch_sm_private",
-                    ictx.ch as u8 as char
-                ),
+fn input_csi_dispatch_sm_private(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    for i in 0..ictx.param_list_len {
+        match input_get(ictx, i, 0, -1) {
+            -1 => (),
+            1 => sctx.mode_set(mode_flag::MODE_KCURSOR), // DECCKM
+            3 => {
+                // DECCOLM
+                sctx.cursormove(0, 0, 1);
+                sctx.clearscreen(ictx.cell.cell.bg as u32);
             }
+            6 => {
+                // DECOM
+                sctx.mode_set(mode_flag::MODE_ORIGIN);
+                sctx.cursormove(0, 0, 1);
+            }
+            7 => sctx.mode_set(mode_flag::MODE_WRAP), // DECAWM
+            12 => {
+                sctx.mode_set(mode_flag::MODE_CURSOR_BLINKING);
+                sctx.mode_set(mode_flag::MODE_CURSOR_BLINKING_SET);
+            }
+            25 => sctx.mode_set(mode_flag::MODE_CURSOR), // TCEM
+            1000 => {
+                sctx.mode_clear(ALL_MOUSE_MODES);
+                sctx.mode_set(mode_flag::MODE_MOUSE_STANDARD);
+            }
+            1002 => {
+                sctx.mode_clear(ALL_MOUSE_MODES);
+                sctx.mode_set(mode_flag::MODE_MOUSE_BUTTON);
+            }
+            1003 => {
+                sctx.mode_clear(ALL_MOUSE_MODES);
+                sctx.mode_set(mode_flag::MODE_MOUSE_ALL);
+            }
+            1004 => sctx.mode_set(mode_flag::MODE_FOCUSON),
+            1005 => sctx.mode_set(mode_flag::MODE_MOUSE_UTF8),
+            1006 => sctx.mode_set(mode_flag::MODE_MOUSE_SGR),
+            47 | 1047 => sctx.alternateon(&ictx.cell.cell, false),
+            1049 => sctx.alternateon(&ictx.cell.cell, true),
+            2004 => sctx.mode_set(mode_flag::MODE_BRACKETPASTE),
+            2031 => {
+                sctx.mode_set(mode_flag::MODE_THEME_UPDATES);
+                if let Some(pane) = ictx.pane() {
+                    let theme = window_pane_get_theme_id(pane);
+                    with_state(|st| {
+                        st.panes.with_mut_any(pane, |wp| {
+                            wp.last_theme = theme;
+                            wp.flags &= !window_pane_flags::PANE_THEMECHANGED;
+                        })
+                    });
+                }
+            }
+            // Synchronized output.
+            2026 => {
+                if let Some(pane) = ictx.pane() {
+                    screen_write_start_sync_id(pane);
+                }
+            }
+            _ => log_debug!(
+                "{}: unknown '{}'",
+                "input_csi_dispatch_sm_private",
+                ictx.ch as u8 as char
+            ),
         }
     }
 }
@@ -2356,95 +2337,91 @@ fn input_csi_dispatch_sm_graphics(ictx: &mut input_ctx) {
 }
 
 /// Handle CSI window operations.
-#[expect(unsafe_code)]
-unsafe fn input_csi_dispatch_winops(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
-    unsafe {
-        let s = sctx.s;
-        let wp = ictx.wp;
-        let mut w: *mut window = null_mut();
-        let x: u32 = screen_size_x(s);
-        let y: u32 = screen_size_y(s);
+fn input_csi_dispatch_winops(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    let (x, y) = {
+        let gd = sctx.screen().grid();
+        (gd.sx, gd.sy)
+    };
+    // The window of the pane, and the size of a cell in pixels (none for a parser with no pane).
+    let w = ictx.pane().and_then(pane_window_id);
+    let pixels = w.and_then(window_size_id);
 
-        if !wp.is_null() {
-            w = (*wp).window;
-        }
-
-        let mut n: i32;
-        let mut m: i32 = 0;
-        while {
-            n = input_get(ictx, m as u32, 0, -1);
-            n != -1
-        } {
-            match n {
-                1 | 2 | 5 | 6 | 7 | 11 | 13 | 20 | 21 | 24 => (),
-                3 | 4 | 8 => {
-                    m += 1;
-                    if input_get(ictx, m as u32, 0, -1) == -1 {
-                        return;
-                    }
-                    // FALLTHROUGH
-                    m += 1;
-                    if input_get(ictx, m as u32, 0, -1) == -1 {
-                        return;
-                    }
+    let mut n: i32;
+    let mut m: i32 = 0;
+    while {
+        n = input_get(ictx, m as u32, 0, -1);
+        n != -1
+    } {
+        match n {
+            1 | 2 | 5 | 6 | 7 | 11 | 13 | 20 | 21 | 24 => (),
+            3 | 4 | 8 => {
+                m += 1;
+                if input_get(ictx, m as u32, 0, -1) == -1 {
+                    return;
                 }
-                9 | 10 => {
-                    m += 1;
-                    if input_get(ictx, m as u32, 0, -1) == -1 {
-                        return;
-                    }
+                // FALLTHROUGH
+                m += 1;
+                if input_get(ictx, m as u32, 0, -1) == -1 {
+                    return;
                 }
-                14 => {
-                    if !w.is_null() {
-                        input_reply!(ictx, "\x1b[4;{};{}t", y * (*w).ypixel, x * (*w).xpixel);
-                    }
+            }
+            9 | 10 => {
+                m += 1;
+                if input_get(ictx, m as u32, 0, -1) == -1 {
+                    return;
                 }
-                15 => {
-                    if !w.is_null() {
-                        input_reply!(ictx, "\x1b[5;{};{}t", y * (*w).ypixel, x * (*w).xpixel,);
-                    }
+            }
+            14 => {
+                if let Some((_, _, xpixel, ypixel)) = pixels {
+                    input_reply!(ictx, "\x1b[4;{};{}t", y * ypixel, x * xpixel);
                 }
-                16 => {
-                    if !w.is_null() {
-                        input_reply!(ictx, "\x1b[6;{};{}t", (*w).ypixel, (*w).xpixel);
-                    }
+            }
+            15 => {
+                if let Some((_, _, xpixel, ypixel)) = pixels {
+                    input_reply!(ictx, "\x1b[5;{};{}t", y * ypixel, x * xpixel,);
                 }
-                18 => input_reply!(ictx, "\x1b[8;{};{}t", y, x),
-                19 => input_reply!(ictx, "\x1b[9;{};{}t", y, x),
-                22 => {
-                    m += 1;
-                    match input_get(ictx, m as u32, 0, -1) {
-                        -1 => return,
-                        0 | 2 => screen_push_title(&mut *s),
-                        _ => (),
-                    }
+            }
+            16 => {
+                if let Some((_, _, xpixel, ypixel)) = pixels {
+                    input_reply!(ictx, "\x1b[6;{};{}t", ypixel, xpixel);
                 }
-                23 => {
-                    m += 1;
-                    match input_get(ictx, m as u32, 0, -1) {
-                        -1 => return,
-                        0 | 2 => {
-                            screen_pop_title(&mut *s);
-                            if !wp.is_null() {
-                                input_fire_pane_title_changed(
-                                    pane_id_of(wp),
-                                    CStr::from_ptr((*s).title_ptr().cast()).to_bytes(),
-                                );
-                                server_redraw_window_borders(w);
-                                server_status_window(w);
+            }
+            18 => input_reply!(ictx, "\x1b[8;{};{}t", y, x),
+            19 => input_reply!(ictx, "\x1b[9;{};{}t", y, x),
+            22 => {
+                m += 1;
+                match input_get(ictx, m as u32, 0, -1) {
+                    -1 => return,
+                    0 | 2 => screen_push_title(sctx.screen_mut()),
+                    _ => (),
+                }
+            }
+            23 => {
+                m += 1;
+                match input_get(ictx, m as u32, 0, -1) {
+                    -1 => return,
+                    0 | 2 => {
+                        screen_pop_title(sctx.screen_mut());
+                        if let Some(pane) = ictx.pane() {
+                            // A copy: a hook of the event can set the title of the screen.
+                            let title = sctx.screen().title().to_vec();
+                            input_fire_pane_title_changed(pane, &title);
+                            if let Some(w) = w {
+                                server_redraw_window_borders_id(w);
+                                server_status_window_id(w);
                             }
                         }
-                        _ => (),
                     }
+                    _ => (),
                 }
-                _ => log_debug!(
-                    "{}: unknown '{}'",
-                    "input_csi_dispatch_winops",
-                    ictx.ch as u8 as char
-                ),
             }
-            m += 1;
+            _ => log_debug!(
+                "{}: unknown '{}'",
+                "input_csi_dispatch_winops",
+                ictx.ch as u8 as char
+            ),
         }
+        m += 1;
     }
 }
 

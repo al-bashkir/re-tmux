@@ -2607,34 +2607,24 @@ extern "C-unwind" fn screen_write_sync_callback(_fd: i32, _events: i16, arg: *mu
     }
 }
 
-/// Start sync mode.
-#[expect(
-    unsafe_code,
-    reason = "callers pass a pane pointer that can be null, and the timer of the pane is a field of it"
-)]
-pub unsafe fn screen_write_start_sync(wp: *mut window_pane) {
-    // SAFETY: `wp` is null or a valid pane. The timer is the field of the pane, and it is removed
-    // when the pane is freed.
-    unsafe {
-        let tv = timeval {
-            tv_sec: 1,
-            tv_usec: 0,
-        };
+/// Start sync mode of a pane. A pane that is gone does nothing.
+pub fn screen_write_start_sync_id(id: PaneId) {
+    let tv = timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
 
-        if wp.is_null() {
-            return;
-        }
+    with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            wp.base.mode |= mode_flag::MODE_SYNC;
+            if !wp.sync_timer.initialized() {
+                wp.sync_timer.set(screen_write_sync_callback, id_bits(id));
+            }
+            wp.sync_timer.add(Some(&tv));
 
-        (*wp).base.mode |= mode_flag::MODE_SYNC;
-        if !(*wp).sync_timer.initialized() {
-            (*wp)
-                .sync_timer
-                .set(screen_write_sync_callback, id_bits(PaneId((*wp).id)));
-        }
-        (*wp).sync_timer.add(Some(&tv));
-
-        log_debug!("screen_write_start_sync: %{} started sync mode", (*wp).id);
-    }
+            log_debug!("screen_write_start_sync: %{} started sync mode", wp.id);
+        })
+    });
 }
 
 /// Stop sync mode.
