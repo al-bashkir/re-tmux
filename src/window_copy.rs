@@ -15,9 +15,8 @@
 //! The copy mode and the view mode. The data of a mode is in the table of the modes and is used by
 //! the mode ID, in scopes of the table. The unsafe code that is left is in items that carry
 //! `#[expect(unsafe_code)]` and the reason: the grid beside the data, the write contexts and the
-//! parse into the backing screen (they take screen pointers), the read of the source pane through
-//! the pointer of the entry (`swp_ptr`), the input parser of the view mode (it has no palette), and
-//! the adapter for a caller that has a pane pointer.
+//! parse into the backing screen (they take screen pointers), the input parser of the view mode (it
+//! has no palette), and the adapter for a caller that has a pane pointer.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -198,18 +197,15 @@ fn window_copy_start_ctx(id: ModeId, to: ModeCtx) -> Option<screen_write_ctx<'st
 /// Run `f` on the base screen of the source pane of the copy mode or view mode `id`, and on whether
 /// the source is the pane of the mode itself. It gives none if the mode is gone. `f` writes no pane
 /// (it reads the lines of the pane, and changes the data of the mode), and it runs no server code
-/// that frees a pane.
-#[expect(
-    unsafe_code,
-    reason = "the entry gives the source pane as a pointer (swp_ptr), and the base screen is read through it"
-)]
+/// that frees a pane. It runs in a scope of the table of the panes, and then in a scope of the table
+/// of the modes (the data of the mode): the two tables are not the same.
 fn window_copy_with_source<R>(id: ModeId, f: impl FnOnce(&screen, bool) -> R) -> Option<R> {
-    let wme = window_copy_entry(id)?.as_ptr();
-    // SAFETY: the entry is in the table, and the source pane that it shows is alive (the pointer
-    // is of a pane in the table, which the mode keeps until it is freed). The pane is not written
-    // while `f` runs.
-    let (base, own_pane) = unsafe { (&(*(*wme).swp_ptr()).base, !(*wme).shows_other_pane()) };
-    Some(f(base, own_pane))
+    let (swp, own_pane) = with_state(|st| {
+        st.modes
+            .with_any(id, |wme| (wme.swp, !wme.shows_other_pane()))
+    })?;
+    let swp = swp?;
+    with_state(|st| st.panes.with_any(swp, |p| f(&p.base, own_pane)))
 }
 
 /// The pane of the mode.
