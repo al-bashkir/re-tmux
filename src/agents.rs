@@ -598,7 +598,7 @@ unsafe fn pane_seen(wp: *mut window_pane) -> bool {
     // SAFETY: the caller gives a valid pane; the session and the winlink of a client are valid
     // while the client is in the table.
     unsafe {
-        let w = (*wp).window;
+        let w = (*wp).window_ptr();
         all_clients().any(|c| {
             let c = c.as_ptr();
             let s = (*c).session;
@@ -980,7 +980,7 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
         };
 
         // The first session by name that has the window of the pane.
-        let w = (*wp).window;
+        let w = (*wp).window_ptr();
         let Some((s, wl)) = all_sessions().find_map(|s| {
             winlink_find_by_window(&raw mut (*s.as_ptr()).windows, w).map(|wl| (s.as_ptr(), wl))
         }) else {

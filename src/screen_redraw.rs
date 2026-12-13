@@ -2166,7 +2166,7 @@ pub unsafe fn window_visible_ranges(
     // is the top pane of its window has no pane in front of it.
     // SAFETY: the caller gives a valid pane, and its window is valid.
     let (id, size, is_top) = unsafe {
-        let (id, w) = (pane_id_of(base_wp), (*base_wp).window);
+        let (id, w) = (pane_id_of(base_wp), (*base_wp).window_ptr());
         if w.is_null() {
             (id, (0, 0), false)
         } else {

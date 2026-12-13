@@ -1283,8 +1283,9 @@ pub unsafe fn window_copy_common_init(wme: *mut window_mode_entry) -> *mut windo
 
         let mut screen = screen_new(screen_size_x(base), screen_size_y(base), 0);
         screen_set_default_cursor(&mut screen, OptionsOwner::GlobalWindow);
-        let modekeys = modekey::try_from((*(*wp).window).options_ref().number("mode-keys") as i32)
-            .expect("invalid modekey");
+        let modekeys =
+            modekey::try_from((*(*wp).window_ptr()).options_ref().number("mode-keys") as i32)
+                .expect("invalid modekey");
 
         let mut data = Box::new(window_copy_mode_data::new(screen, modekeys));
         if !(*wp).searchstr_ptr().is_null() {
@@ -4596,7 +4597,8 @@ fn window_copy_mode_command(
         }
 
         if !command.to_bytes().starts_with(b"search-") && (*data).searchmark.is_some() {
-            let keys = modekey::try_from((*(*wp).window).options_ref().number("mode-keys") as i32);
+            let keys =
+                modekey::try_from((*(*wp).window_ptr()).options_ref().number("mode-keys") as i32);
             if clear == window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY
                 && keys == Ok(modekey::MODEKEY_VI)
             {
@@ -6313,7 +6315,7 @@ pub unsafe fn window_copy_write_line(
         let wp: *mut window_pane = (*wme).wp;
         let data = window_copy_data(wme);
         let s: *mut screen = &raw mut (*data).screen;
-        let oo: &options = (*(*wp).window).options_ref();
+        let oo: &options = (*(*wp).window_ptr()).options_ref();
         let sx = screen_size_x(s);
         let hsize = screen_hsize((*data).backing);
 

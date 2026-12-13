@@ -1872,7 +1872,7 @@ pub fn tty_check_overlay_range(tty: &mut tty, px: u32, py: u32, nx: u32) -> usiz
 #[expect(unsafe_code)]
 unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: &mut tty_ctx, c: &mut client) -> i32 {
     unsafe {
-        if (*(*c.session).curw_ptr()).window_ptr() != (*wp).window {
+        if (*(*c.session).curw_ptr()).window_ptr() != (*wp).window_ptr() {
             return 0;
         }
         if (*wp).layout_cell.is_none() {
@@ -3599,7 +3599,7 @@ pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane, dim:
         }
 
         memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        let active = wp == (*(*wp).window).active_ptr();
+        let active = wp == (*(*wp).window_ptr()).active_ptr();
         if active && (*wp).cached_active_gc.fg != 8 {
             (*gc).fg = (*wp).cached_active_gc.fg;
         } else {

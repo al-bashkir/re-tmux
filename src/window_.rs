@@ -1085,15 +1085,9 @@ unsafe fn pane_id_opt(wp: *mut window_pane) -> Option<PaneId> {
     (!wp.is_null()).then(|| unsafe { pane_id_of(wp) })
 }
 
-/// Set the window of a pane, as an ID and a mirror pointer (the only writer of both).
+/// Set the window of a pane (the only writer).
 pub fn window_pane_link_window_id(wp: PaneId, w: Option<WindowId>) {
-    let ptr = w.map_or(null_mut(), window_ptr_any);
-    with_state(|st| {
-        st.panes.with_mut_any(wp, |p| {
-            p.window_id = w;
-            p.window = ptr;
-        })
-    });
+    with_state(|st| st.panes.with_mut_any(wp, |p| p.window_id = w));
 }
 
 /// Make the options of a window the parent of the options of a pane. Nothing happens if the pane
@@ -1173,16 +1167,16 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
         let mut focused = false;
 
         if !wp.is_null() && !(*wp).flags.intersects(window_pane_flags::PANE_EXITED) {
-            if wp != (*(*wp).window).active_ptr() {
+            if wp != (*(*wp).window_ptr()).active_ptr() {
                 focused = false;
             } else {
                 for c in all_clients().map(NonNull::as_ptr) {
                     if !(*c).session.is_null()
                         && (*(*c).session).attached != 0
                         && (*c).flags.intersects(client_flag::FOCUSED)
-                        && (*(*(*c).session).curw_ptr()).window_ptr() == (*wp).window
+                        && (*(*(*c).session).curw_ptr()).window_ptr() == (*wp).window_ptr()
                         && (*c).overlay.is_none()
-                        && (*(*wp).window).menu.is_none()
+                        && (*(*wp).window_ptr()).menu.is_none()
                     {
                         focused = true;
                         break;
@@ -1486,7 +1480,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
     // the loops write fields of panes and of the window but not the pane lists. The events fire
     // after the writes, with no reference held.
     unsafe {
-        let w = (*wp).window;
+        let w = (*wp).window_ptr();
 
         if (*w).flags.intersects(window_flag::ZOOMED) {
             return -1;
@@ -2098,10 +2092,10 @@ fn pane_list_index(w: WindowId, list: PaneList, wp: PaneId) -> (u32, bool) {
 unsafe fn pane_cell_flags(wp: *mut window_pane, id: Option<LayoutCellId>) -> Option<i32> {
     // SAFETY: the caller gives a valid pane with a window that is null or valid.
     unsafe {
-        if (*wp).window.is_null() {
+        if (*wp).window_ptr().is_null() {
             return None;
         }
-        (*(*wp).window).layout.get(id?).map(|lc| lc.flags)
+        (*(*wp).window_ptr()).layout.get(id?).map(|lc| lc.flags)
     }
 }
 
@@ -2306,8 +2300,6 @@ fn host_name() -> Option<Vec<u8>> {
 pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Option<PaneId> {
     // None if the window is gone.
     with_state(|st| st.windows.with_any(w, |_| ()))?;
-    // The mirror pointer of the window (see `window_pane_link_window_id`).
-    let window_ptr = window_ptr_any(w);
     let id = take_next_pane_id();
     let zero_time = timeval {
         tv_sec: 0,
@@ -2320,7 +2312,6 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         id,
         active_point: 0,
         window_id: Some(w),
-        window: window_ptr,
         options,
         layout_cell: None,
         saved_layout_cell: None,
@@ -2381,7 +2372,6 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         searchstr: None,
         searchregex: 0,
         prompt_id: None,
-        prompt: null_mut(),
         prompt_cx: 0,
         border_gc_set: 0,
         border_gc: grid_cell::ZERO,
@@ -3251,16 +3241,9 @@ fn window_pane_set_flags(wp: PaneId, flags: window_pane_flags) {
     with_state(|st| st.panes.with_mut_any(wp, |p| p.flags |= flags));
 }
 
-/// Set the prompt of a pane: the ID and the mirror pointer that other files read (the only writer
-/// of both). A pane that is gone is not changed.
+/// Set the prompt of a pane (the only writer). A pane that is gone is not changed.
 fn window_pane_store_prompt(wp: PaneId, id: Option<PromptId>) {
-    let mirror = id.map_or(null_mut(), prompt_ptr);
-    with_state(|st| {
-        st.panes.with_mut_any(wp, |p| {
-            p.prompt_id = id;
-            p.prompt = mirror;
-        })
-    });
+    with_state(|st| st.panes.with_mut_any(wp, |p| p.prompt_id = id));
 }
 
 /// The prompt of a pane, if it has one.
@@ -3632,7 +3615,7 @@ pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
     // that window, written together with `window_id`, and valid while the pane is in the window.
     // The function reads the mirror because it runs for each cell that the visible ranges find.
     unsafe {
-        if !(*(*wp).window).flags.intersects(window_flag::ZOOMED) {
+        if !(*(*wp).window_ptr()).flags.intersects(window_flag::ZOOMED) {
             return true;
         }
         (*wp).layout_cell.is_some()
@@ -6854,7 +6837,7 @@ mod tests {
     }
 
     #[test]
-    fn the_setters_of_the_pane_links_write_the_id_and_the_mirror() {
+    fn the_setters_of_the_pane_links_write_the_ids() {
         let (w, p) = window_with_panes(916, 2);
         let (wid, pid) = (WindowId(916), PaneId(1));
         // SAFETY: the window and the panes are in the tables.
@@ -6863,7 +6846,7 @@ mod tests {
             window_link_active_id(wid, Some(PaneId(0)));
             window_link_modal_id(wid, Some(pid));
             assert_eq!((*p[0]).window_id, Some(wid));
-            assert_eq!((*p[0]).window, w);
+            assert_eq!((*p[0]).window_ptr(), w);
             assert_eq!(((*w).active_id, (*w).active_ptr()), (Some(PaneId(0)), p[0]));
             assert_eq!(((*w).modal_id, (*w).modal_ptr()), (Some(pid), p[1]));
             #[cfg(debug_assertions)]
@@ -6874,17 +6857,12 @@ mod tests {
             window_pane_link_window_id(PaneId(0), None);
             assert_eq!(((*w).active_id, (*w).active_ptr()), (None, null_mut()));
             assert_eq!(((*w).modal_id, (*w).modal_ptr()), (None, null_mut()));
-            assert_eq!(((*p[0]).window_id, (*p[0]).window), (None, null_mut()));
+            assert_eq!(
+                ((*p[0]).window_id, (*p[0]).window_ptr()),
+                (None, null_mut())
+            );
             #[cfg(debug_assertions)]
             graph_check();
-
-            // A mirror that is not the pointer of its ID is found.
-            #[cfg(debug_assertions)]
-            {
-                let p1 = p[1];
-                (*p1).window = w;
-                assert!(std::panic::catch_unwind(graph_check).is_err());
-            }
         }
     }
 

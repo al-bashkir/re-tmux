@@ -823,7 +823,7 @@ pub fn server_client_exec(c: ClientId, cmd: &[u8]) {
 #[expect(unsafe_code)]
 unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64) -> bool {
     unsafe {
-        let w = (*wp).window;
+        let w = (*wp).window_ptr();
 
         if !window_pane_scrollbar_overlay(wp) {
             return false;
@@ -889,7 +889,7 @@ unsafe fn server_client_check_mouse_in_pane(
 ) -> key_code_mouse_location {
     use crate::key_code_mouse_location::*;
     unsafe {
-        let w = (*wp).window;
+        let w = (*wp).window_ptr();
         let sb_pos = (*w).sb_pos;
         let pane_status = window_pane_get_pane_status(wp);
 
@@ -1348,7 +1348,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 if !lwp.is_null() {
                     loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER;
                     (*m).wp = (*lwp).id as i32;
-                    (*m).w = (*(*lwp).window).id as i32;
+                    (*m).w = (*(*lwp).window_ptr()).id as i32;
                 }
             } else {
                 if (*m).statusat == 0 && y >= (*m).statuslines {
@@ -1403,7 +1403,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         wp = lwp;
                         loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE;
                         (*m).wp = (*wp).id as i32;
-                        (*m).w = (*(*wp).window).id as i32;
+                        (*m).w = (*(*wp).window_ptr()).id as i32;
                     } else {
                         server_client_update_scrollbar_hover(c, type_, -1, -1);
                         (*c).tty.mouse_drag_update = MouseDragUpdate::Off;
@@ -1465,7 +1465,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         log_debug!("mouse on pane %%{} scrollbar", (*wp).id);
                     }
                     (*m).wp = (*wp).id as i32;
-                    (*m).w = (*(*wp).window).id as i32;
+                    (*m).w = (*(*wp).window_ptr()).id as i32;
                 }
             }
         } else {
@@ -2213,7 +2213,7 @@ unsafe fn server_client_handle_capture_key(
             return true;
         }
         if !capture.is_null()
-            && capture == (*(*capture).window).modal_ptr()
+            && capture == (*(*capture).window_ptr()).modal_ptr()
             && (*capture)
                 .flags
                 .intersects(window_pane_flags::PANE_CLOSEONCANCEL)

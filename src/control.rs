@@ -133,7 +133,10 @@ pub unsafe fn control_window_pane(c: *mut client, pane: u32) -> Option<NonNull<w
         }
         let wp = NonNull::new(window_pane_find_by_id(pane))?;
 
-        winlink_find_by_window(&raw mut (*(*c).session).windows, (*wp.as_ptr()).window)?;
+        winlink_find_by_window(
+            &raw mut (*(*c).session).windows,
+            (*wp.as_ptr()).window_ptr(),
+        )?;
 
         Some(wp)
     }
@@ -508,7 +511,9 @@ pub fn control_write_output_id(c: ClientId, wp: PaneId) {
         let mut new_size = 0usize;
 
         'ignore: {
-            if winlink_find_by_window(&raw mut (*(*c).session).windows, (*wp).window).is_none() {
+            if winlink_find_by_window(&raw mut (*(*c).session).windows, (*wp).window_ptr())
+                .is_none()
+            {
                 return;
             }
 
@@ -962,7 +967,7 @@ unsafe fn control_sub_change(change: *mut monitor_change<'_>, _data: *mut c_void
         let wp = (*change).wp;
 
         let place = if !wp.is_null() {
-            let w = (*wp).window;
+            let w = (*wp).window_ptr();
             format!("${} @{} {} %{}", (*s).id, (*w).id, (*wl).idx, (*wp).id)
         } else if !wl.is_null() {
             let w = (*wl).window_ptr();

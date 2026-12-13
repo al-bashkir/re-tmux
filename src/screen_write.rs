@@ -259,13 +259,13 @@ pub unsafe fn screen_write_set_client(
             .flags
             .intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES)
         {
-            if session_has(c.session, (*wp).window) {
+            if session_has(c.session, (*wp).window_ptr()) {
                 return 1;
             }
             return 0;
         }
 
-        if (*(*c.session).curw_ptr()).window_ptr() != (*wp).window {
+        if (*(*c.session).curw_ptr()).window_ptr() != (*wp).window_ptr() {
             return 0;
         }
         if (*wp).layout_cell.is_none() {
@@ -917,7 +917,7 @@ impl screen_write_ctx<'_> {
         }
         // SAFETY: `wp` is a valid pane (the start functions say so), and it has a window.
         unsafe {
-            let w = (*wp).window;
+            let w = (*wp).window_ptr();
 
             if !(*w).offset_timer.initialized() {
                 (*w).offset_timer
@@ -964,7 +964,9 @@ impl screen_write_ctx<'_> {
         // SAFETY: `wp` is null or a valid pane, and a pane has a window (the start functions say
         // so).
         !wp.is_null()
-            && unsafe { wp != (*(*wp).window).active_ptr() || (*wp).screen != ShownScreen::Base }
+            && unsafe {
+                wp != (*(*wp).window_ptr()).active_ptr() || (*wp).screen != ShownScreen::Base
+            }
     }
 
     /// Take the default colours of the palette of the target of the `ttyctx`, where the defaults
@@ -1010,7 +1012,7 @@ impl screen_write_ctx<'_> {
             let (bsx, bsy) = ((*base).sx as i64, (*base).sy as i64);
 
             // A pane that is not inside the window is cut off by the window.
-            let w = (*base).window;
+            let w = (*base).window_ptr();
             if bxoff < 0
                 || byoff < 0
                 || bxoff + bsx > (*w).sx as i64
@@ -1081,12 +1083,12 @@ impl screen_write_ctx<'_> {
             let pending = !(*wp).resize_queue.is_empty();
             window_pane_clear_resizes_id(PaneId((*wp).id), false);
             (*wp).resize_timer.del();
-            layout_fix_panes(window_id_of((*wp).window), None);
+            layout_fix_panes(window_id_of((*wp).window_ptr()), None);
             if pending || !(*wp).resize_queue.is_empty() {
                 window_pane_send_resize(wp, (*wp).sx, (*wp).sy);
                 window_pane_clear_resizes_id(PaneId((*wp).id), false);
             }
-            server_redraw_window_borders((*wp).window);
+            server_redraw_window_borders((*wp).window_ptr());
         }
     }
 
@@ -1099,8 +1101,8 @@ impl screen_write_ctx<'_> {
         }
         // SAFETY: `wp` is a valid pane (the start functions say so).
         unsafe {
-            layout_fix_panes(window_id_of((*wp).window), None);
-            server_redraw_window_borders((*wp).window);
+            layout_fix_panes(window_id_of((*wp).window_ptr()), None);
+            server_redraw_window_borders((*wp).window_ptr());
         }
     }
 
@@ -1128,7 +1130,7 @@ impl screen_write_ctx<'_> {
                 (*wp).yoff as i64 + yy as i64,
             );
             let start = wx.max(0);
-            if wy >= (*(*wp).window).sy as i64 {
+            if wy >= (*(*wp).window_ptr()).sy as i64 {
                 return Vec::new();
             }
             let (Ok(px), Ok(py), Ok(width)) = (

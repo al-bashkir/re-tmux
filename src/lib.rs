@@ -1519,10 +1519,9 @@ struct window_pane {
     id: u32,
     active_point: u32,
 
-    /// The window of the pane (the ID is the truth) and a mirror pointer of it. Write both with
-    /// `window_pane_link_window_id`.
+    /// The window of the pane. Write it with `window_pane_link_window_id`. Read it as a pointer
+    /// with `window_ptr`.
     window_id: Option<WindowId>,
-    window: *mut window,
     /// Taken at the free of the pane (`window_pane_free`), so the order of the free stays as it
     /// is. The parent of the set is the options of the window.
     options: Option<Box<options>>,
@@ -1624,10 +1623,8 @@ struct window_pane {
     searchstr: Option<CString>,
     searchregex: i32,
 
-    /// The open prompt of the pane, or none: the ID (the truth) and a mirror pointer that the
-    /// readers in other files compare with null. Write both with `window_pane_store_prompt`.
+    /// The open prompt of the pane, or none. Write it with `window_pane_store_prompt`.
     prompt_id: Option<PromptId>,
-    prompt: *mut prompt,
     prompt_cx: u32,
 
     border_gc_set: i32,
@@ -1640,6 +1637,12 @@ struct window_pane {
 }
 
 impl window_pane {
+    /// The pointer of the window of the pane, or null if it has none (adapter for the old code
+    /// that reads it through a raw pointer). It dereferences nothing.
+    fn window_ptr(&self) -> *mut window {
+        self.window_id.map_or(null_mut(), window_ptr_any)
+    }
+
     /// The text of the last search as a C string, or null if the pane has none (adapter for the
     /// old code that reads it through a raw pointer). The pointer is valid until the next
     /// `set_searchstr`.

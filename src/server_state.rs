@@ -1659,29 +1659,21 @@ pub fn graph_check() {
     }
     for wp in all_panes().map(NonNull::as_ptr) {
         // SAFETY: `all_panes` gives live panes only.
-        let (id, window, window_id) = unsafe { ((*wp).id, (*wp).window, (*wp).window_id) };
+        let (id, window_id) = unsafe { ((*wp).id, (*wp).window_id) };
         // SAFETY: as above.
         let cells = unsafe { [(*wp).layout_cell, (*wp).saved_layout_cell] };
-        match window_id {
-            None => assert!(window.is_null(), "pane %{id}: window has no ID"),
-            Some(wid) => {
-                // The window can be freed already, while the pane lives on.
-                let found = window_ptr_any(wid);
-                assert!(
-                    found.is_null() || std::ptr::eq(found, window),
-                    "pane %{id}: window is not window @{}",
-                    wid.0
-                );
-                if !found.is_null() {
-                    for cell in cells.into_iter().flatten() {
-                        // SAFETY: the window is in the table, so it is not freed.
-                        let in_layout = unsafe { (*found).layout.get(cell).is_some() };
-                        assert!(
-                            in_layout,
-                            "pane %{id}: cell {} is not in the layout of window @{}",
-                            cell.0, wid.0
-                        );
-                    }
+        if let Some(wid) = window_id {
+            // The window can be freed already, while the pane lives on.
+            let found = window_ptr_any(wid);
+            if !found.is_null() {
+                for cell in cells.into_iter().flatten() {
+                    // SAFETY: the window is in the table, so it is not freed.
+                    let in_layout = unsafe { (*found).layout.get(cell).is_some() };
+                    assert!(
+                        in_layout,
+                        "pane %{id}: cell {} is not in the layout of window @{}",
+                        cell.0, wid.0
+                    );
                 }
             }
         }
