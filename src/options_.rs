@@ -2360,8 +2360,7 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
             | "pane-scrollbars-position"
             | "pane-scrollbars-style"
     ) {
-        // SAFETY: the callee walks the windows of the table, which are live.
-        unsafe { redraw_invalidate_all_scenes() };
+        redraw_invalidate_all_scenes();
     }
 
     if name == "monitor-silence" {

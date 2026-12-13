@@ -402,35 +402,36 @@ fn redraw_flags_to_string(flags: i32) -> String {
     s
 }
 
-/// Get window offset and expand size to cover any part outside the window.
-unsafe fn redraw_get_window_offset(c: &client) -> (u32, u32, u32, u32) {
-    // SAFETY: the caller gives a client with a valid session, window and tty.
-    unsafe {
-        // The offset and size that tty_window_offset gives.
-        let tty = &c.tty;
-        let (ox, oy, sx, sy) = (tty.oox, tty.ooy, tty.osx, tty.osy);
+/// Get window offset and expand size to cover any part outside the window. None if the client is
+/// gone.
+fn redraw_get_window_offset(cid: ClientId) -> Option<(u32, u32, u32, u32)> {
+    with_state(|st| {
+        st.clients.with_any(cid, |c| {
+            // The offset and size that tty_window_offset gives.
+            let tty = &c.tty;
+            let (ox, oy, sx, sy) = (tty.oox, tty.ooy, tty.osx, tty.osy);
 
-        // SAFETY: status_line_size only reads the client.
-        let lines = status_line_size(std::ptr::from_ref(c).cast_mut());
-        let tty_sx = tty.sx - sidebar_width(c);
-        let tty_sy = tty.sy.saturating_sub(lines);
-        (ox, oy, max(sx, tty_sx), max(sy, tty_sy))
-    }
+            let lines = status_line_size_in(st, c);
+            let tty_sx = tty.sx - sidebar_width(c);
+            let tty_sy = tty.sy.saturating_sub(lines);
+            (ox, oy, max(sx, tty_sx), max(sy, tty_sy))
+        })
+    })
+}
+
+/// The window that a client shows, or none if it has no session or window.
+fn redraw_client_window(cid: ClientId) -> Option<WindowId> {
+    with_client(cid, client_session_id)
+        .flatten()
+        .and_then(session_curw)
+        .and_then(winlink_window)
 }
 
 /// Initialize the context for building scene, and copy the facts of the panes of the window that
 /// the client shows, the bottom pane first. None if the client has no window.
-///
-/// # Safety
-/// `client` points to a valid client.
-unsafe fn redraw_set_context(client: *mut client) -> Option<(redraw_build_ctx, Vec<PaneFacts>)> {
-    // SAFETY: the caller gives a valid client.
-    let c = unsafe { &*client };
-    let w = client_session_id(c)
-        .and_then(session_curw)
-        .and_then(winlink_window)?;
-    // SAFETY: `c` is a valid client, and `redraw_get_window_offset` only reads it.
-    let (ox, oy, sx, sy) = unsafe { redraw_get_window_offset(c) };
+fn redraw_set_context(cid: ClientId) -> Option<(redraw_build_ctx, Vec<PaneFacts>)> {
+    let w = redraw_client_window(cid)?;
+    let (ox, oy, sx, sy) = redraw_get_window_offset(cid)?;
     let (w_sx, w_sy, sb_pos, menu) = with_state(|st| {
         st.windows
             .with_any(w, |win| (win.sx, win.sy, win.sb_pos, win.menu))
@@ -1151,74 +1152,91 @@ fn redraw_build_cells(bctx: &mut redraw_build_ctx, panes: &[PaneFacts]) -> bool 
 }
 
 /// Build and return a redraw scene for a client.
-unsafe fn redraw_make_scene(c: *mut client) -> Option<Box<redraw_scene>> {
-    // SAFETY: the caller gives a valid client with a session and a window.
-    unsafe {
-        if (*c).flags.intersects(client_flag::SUSPENDED) {
-            return None;
-        }
-        let w = (*(*(*c).session).curw_ptr()).window_ptr();
-        let (mut bctx, panes) = redraw_set_context(c)?;
+fn redraw_make_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
+    if with_client(cid, |c| c.flags.intersects(client_flag::SUSPENDED))? {
+        return None;
+    }
+    let (mut bctx, panes) = redraw_set_context(cid)?;
+    let w = bctx.w;
+    let generation = redraw_scene_generation(w)?;
 
+    if log_get_level() != 0 {
         log_debug!(
             "{}: building @{} scene ({}x{} {},{}; generation {})",
-            _s((*c).name),
-            (*w).id,
+            String::from_utf8_lossy(&client_name_bytes(cid)),
+            w.0,
             bctx.sx,
             bctx.sy,
             bctx.ox,
             bctx.oy,
-            (*w).redraw_scene_generation,
+            generation,
         );
+    }
 
-        if !redraw_build_cells(&mut bctx, &panes) {
-            return None;
-        }
+    if !redraw_build_cells(&mut bctx, &panes) {
+        return None;
+    }
 
-        let mut lines = Vec::with_capacity(bctx.sy as usize);
-        for y in 0..bctx.sy {
-            let mut line = redraw_line::default();
+    let lines = redraw_scene_lines(&mut bctx);
 
-            let mut x = 0;
+    if log_get_level() != 0 {
+        log_debug!(
+            "{}: finished building @{} scene",
+            String::from_utf8_lossy(&client_name_bytes(cid)),
+            w.0
+        );
+    }
+    Some(Box::new(redraw_scene {
+        w: bctx.w,
+        lines,
+        generation,
+        sx: bctx.sx,
+        sy: bctx.sy,
+        ox: bctx.ox,
+        oy: bctx.oy,
+    }))
+}
+
+/// The lines of a scene: the cells of a line that have the same data are one span.
+fn redraw_scene_lines(bctx: &mut redraw_build_ctx) -> Vec<redraw_line> {
+    let mut lines = Vec::with_capacity(bctx.sy as usize);
+    for y in 0..bctx.sy {
+        let mut line = redraw_line::default();
+
+        let mut x = 0;
+        while x < bctx.sx {
+            let x0 = x;
+            let Some(first) = bctx.get_cell(x0, y).copied() else {
+                break;
+            };
+            let mut last = first;
+            x += 1;
+
             while x < bctx.sx {
-                let x0 = x;
-                let Some(first) = bctx.get_cell(x0, y).copied() else {
+                let Some(bc) = bctx.get_cell(x, y).copied() else {
                     break;
                 };
-                let mut last = first;
-                x += 1;
-
-                while x < bctx.sx {
-                    let Some(bc) = bctx.get_cell(x, y).copied() else {
-                        break;
-                    };
-                    if !redraw_compare_data(&last, &bc) {
-                        break;
-                    }
-                    last = bc;
-                    x += 1;
+                if !redraw_compare_data(&last, &bc) {
+                    break;
                 }
-
-                line.spans[first.redraw_span_type()].push(redraw_span {
-                    x: x0,
-                    width: x - x0,
-                    data: first,
-                });
+                last = bc;
+                x += 1;
             }
-            lines.push(line);
-        }
 
-        log_debug!("{}: finished building @{} scene", _s((*c).name), (*w).id);
-        Some(Box::new(redraw_scene {
-            w: bctx.w,
-            lines,
-            generation: (*w).redraw_scene_generation,
-            sx: bctx.sx,
-            sy: bctx.sy,
-            ox: bctx.ox,
-            oy: bctx.oy,
-        }))
+            line.spans[first.redraw_span_type()].push(redraw_span {
+                x: x0,
+                width: x - x0,
+                data: first,
+            });
+        }
+        lines.push(line);
     }
+    lines
+}
+
+/// The generation of the scenes of a window, or none if the window is gone.
+fn redraw_scene_generation(w: WindowId) -> Option<u64> {
+    with_state(|st| st.windows.with_any(w, |win| win.redraw_scene_generation))
 }
 
 /// Mark the cached redraw scenes of a window as out of date (nothing happens if it is gone).
@@ -1239,40 +1257,37 @@ pub unsafe fn redraw_invalidate_scene(w: *mut window) {
 }
 
 /// Mark all cached redraw scenes as out of date.
-pub unsafe fn redraw_invalidate_all_scenes() {
-    // SAFETY: the pointers of the windows are those of the windows in the table.
-    unsafe {
-        for w in all_windows().map(NonNull::as_ptr) {
-            redraw_invalidate_scene(w);
-        }
+pub fn redraw_invalidate_all_scenes() {
+    for w in all_window_ids().collect::<Vec<_>>() {
+        redraw_invalidate_scene_id(w);
     }
 }
 
 /// Take the cached redraw scene out of the client, rebuilding it if needed. The caller puts it
 /// back when it has finished with it, so nothing in the client is borrowed while the scene is
 /// drawn.
-unsafe fn redraw_get_scene(c: *mut client) -> Option<Box<redraw_scene>> {
-    // SAFETY: the caller gives a valid client with a session and a window (see above).
-    unsafe {
-        let scene = (*c).redraw_scene.take();
-        let w = (*(*(*c).session).curw_ptr()).window_ptr();
-        let (ox, oy, sx, sy) = redraw_get_window_offset(&*c);
+fn redraw_get_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
+    let scene = with_state(|st| st.clients.with_mut_any(cid, |c| c.redraw_scene.take())).flatten();
+    let w = redraw_client_window(cid)?;
+    let (ox, oy, sx, sy) = redraw_get_window_offset(cid)?;
 
-        let reason = match &scene {
-            None => Some("missing"),
-            Some(scene) => scene.invalid_reason(
-                window_id_of(w),
-                (*w).redraw_scene_generation,
-                (ox, oy, sx, sy),
-            ),
-        };
-        let Some(reason) = reason else {
-            return scene;
-        };
-        log_debug!("{}: @{} scene invalid: {}", _s((*c).name), (*w).id, reason);
-        drop(scene);
-        redraw_make_scene(c)
+    let reason = match &scene {
+        None => Some("missing"),
+        Some(scene) => scene.invalid_reason(w, redraw_scene_generation(w)?, (ox, oy, sx, sy)),
+    };
+    let Some(reason) = reason else {
+        return scene;
+    };
+    if log_get_level() != 0 {
+        log_debug!(
+            "{}: @{} scene invalid: {}",
+            String::from_utf8_lossy(&client_name_bytes(cid)),
+            w.0,
+            reason
+        );
     }
+    drop(scene);
+    redraw_make_scene(cid)
 }
 
 /// Draw a pane span.
@@ -1461,17 +1476,19 @@ fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32
     else {
         return;
     };
-    let wp = pane_ptr_any(id);
-    if wp.is_null() {
-        return;
-    }
-    // SAFETY: the pointer is of a pane that is in the table, and its screen is a part of it that
-    // stays while the span is drawn.
-    let s = unsafe { window_pane_screen_ptr(wp) };
-    let Some((gc, sb_w, sb_pad)) = with_state(|st| {
+    let no_mode = window_pane_mode_id(id) == WINDOW_PANE_NO_MODE;
+    let Some((gc, sb_w, sb_pad, screen_height)) = with_state(|st| {
         st.panes.with_any(id, |p| {
             let style = &p.scrollbar_style;
-            (style.gc, style.width, style.pad)
+            // The screen is read in the scope of the pane (the screen of a mode is in the modes).
+            let height = no_mode
+                .then(|| {
+                    window_pane_with_shown_screen(p, |s| {
+                        u64::from(s.size_y()) + u64::from(s.hsize())
+                    })
+                })
+                .flatten();
+            (style.gc, style.width, style.pad, height)
         })
     }) else {
         return;
@@ -1479,9 +1496,8 @@ fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32
     let mut slider_h: u32;
     let mut slider_y: u32;
 
-    if window_pane_mode_id(id) == WINDOW_PANE_NO_MODE {
-        // SAFETY: the screen of a pane is valid.
-        let total_height = unsafe { u64::from((*s).size_y()) + u64::from((*s).hsize()) };
+    if no_mode {
+        let total_height = screen_height.unwrap_or(0);
         if total_height == 0 {
             return;
         }
@@ -1492,8 +1508,7 @@ fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32
         if window_pane_mode_first_id(id).is_none() {
             return;
         }
-        // SAFETY: `wp` is a pane that is in the table.
-        let Some((cm_y, cm_size)) = (unsafe { window_copy_get_current_offset(wp) }) else {
+        let Some((cm_y, cm_size)) = window_copy_current_offset(id) else {
             return;
         };
         let total_height = u64::from(cm_size) + u64::from(sb_h);
@@ -1524,6 +1539,10 @@ fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32
     slgc.fg = gc.bg;
     slgc.bg = gc.fg;
     let mut pad_gc = grid_cell::ZERO;
+    let wp = pane_ptr_any(id);
+    if wp.is_null() {
+        return;
+    }
     // SAFETY: `wp` is a pane that is in the table, and `pad_gc` is a live variable.
     unsafe { tty_default_colours(&raw mut pad_gc, wp, null_mut()) };
 
@@ -1564,12 +1583,15 @@ fn redraw_draw_menu_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: 
 
 /// Draw a span.
 fn redraw_draw_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, y: u32) {
-    if let redraw_span_data::Status { wp, .. } = span.data {
-        let wp = pane_ptr_any(wp);
-        // SAFETY: the pointer is of a pane that is in the table.
-        if wp.is_null() || !unsafe { (*wp).flags }.intersects(window_pane_flags::PANE_NEWSTATUS) {
-            return;
-        }
+    if let redraw_span_data::Status { wp, .. } = span.data
+        && !with_state(|st| {
+            st.panes.with_any(wp, |p| {
+                p.flags.intersects(window_pane_flags::PANE_NEWSTATUS)
+            })
+        })
+        .unwrap_or(false)
+    {
+        return;
     }
 
     // The scene is in columns of the window area; on the tty they start after the sidebar.
@@ -1719,61 +1741,67 @@ fn redraw_pane_status_width(scene: &redraw_scene, wp: PaneId) -> (u32, &[redraw_
     }
 }
 
-/// Set up draw context. The values of the client that the draw needs are copied here, once.
-///
-/// # Safety
-/// `c` points to a valid client with a session and a window.
-unsafe fn redraw_set_draw_context<'a>(
-    c: *mut client,
-    scene: &'a redraw_scene,
-) -> redraw_draw_ctx<'a> {
-    // SAFETY: the caller gives a valid client, whose session and window are valid.
-    unsafe {
-        let s = (*c).session;
-        let tty = &raw mut (*c).tty;
+/// Set up draw context. The values of the client that the draw needs are copied here, once. None
+/// if the client is gone, or has no session or window.
+fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw_draw_ctx<'_>> {
+    let s = with_client(cid, client_session_id).flatten()?;
+    let curw = session_curw(s)?;
+    let w = winlink_window(curw)?;
 
-        let marked = if server_is_marked(s, (*s).curw_ptr(), marked_wp()) {
-            Some(pane_id_of(marked_wp()))
-        } else {
-            None
-        };
+    // The marked pane is the pane of the client if the mark is valid and in the window it shows.
+    let mark = marked_state();
+    let marked = (mark.s == Some(s) && mark.wl == Some(curw) && mark.is_valid())
+        .then_some(mark.wp)
+        .flatten();
 
-        redraw_draw_ctx {
-            cid: client_id_of(c),
-            scene,
-            active: NonNull::new((*(*(*s).curw_ptr()).window_ptr()).active_ptr())
-                .map(|wp| pane_id_of(wp.as_ptr())),
-            marked,
-            status_lines: status_line_size(c),
-            sidebar: sidebar_width(&*c),
-            pane_lines: pane_lines::PANE_LINES_SINGLE,
-            default_gc: grid_cell::ZERO,
-            default_set: false,
-            isolates: (*c).flags.intersects(client_flag::UTF8)
-                && tty_term_has((*tty).term, tty_code_code::TTYC_BIDI),
-            status_top: (*s).options_ref().number("status-position") == 0,
-            tty_size: ((*tty).sx, (*tty).sy),
-            status_screen: (*c).status.active,
-            status_busy: (*c).message_string.is_some() || !(*c).prompt.is_null(),
-            overlay: (*c).overlay,
-        }
-    }
+    let (status_lines, sidebar, isolates, tty_size, status_screen, status_busy, overlay) =
+        with_state(|st| {
+            st.clients.with_any(cid, |c| {
+                (
+                    status_line_size_in(st, c),
+                    sidebar_width(c),
+                    c.flags.intersects(client_flag::UTF8)
+                        && c.tty.term().has(tty_code_code::TTYC_BIDI),
+                    (c.tty.sx, c.tty.sy),
+                    c.status.active,
+                    c.message_string.is_some() || !c.prompt.is_null(),
+                    c.overlay,
+                )
+            })
+        })?;
+
+    Some(redraw_draw_ctx {
+        cid,
+        scene,
+        active: window_active_id(w),
+        marked,
+        status_lines,
+        sidebar,
+        pane_lines: pane_lines::PANE_LINES_SINGLE,
+        default_gc: grid_cell::ZERO,
+        default_set: false,
+        isolates,
+        status_top: OptionsSource::Session(s).number("status-position") == Some(0),
+        tty_size,
+        status_screen,
+        status_busy,
+        overlay,
+    })
 }
 
 /// Draw scene to client.
-///
-/// # Safety
-/// `c` points to a valid client with a session and a window.
-unsafe fn redraw_draw(c: *mut client, wp: Option<PaneId>, mut flags: i32) {
-    // SAFETY: the caller gives a valid client, whose session and window are valid.
-    let (cid, w, suspended, message, prompt) = unsafe {
+fn redraw_draw(cid: ClientId, wp: Option<PaneId>, mut flags: i32) {
+    let Some(w) = redraw_client_window(cid) else {
+        return;
+    };
+    let Some((suspended, message, prompt)) = with_client(cid, |c| {
         (
-            client_id_of(c),
-            window_id_of((*(*(*c).session).curw_ptr()).window_ptr()),
-            (*c).flags.intersects(client_flag::SUSPENDED),
-            (*c).message_string.is_some(),
-            !(*c).prompt.is_null(),
+            c.flags.intersects(client_flag::SUSPENDED),
+            c.message_string.is_some(),
+            !c.prompt.is_null(),
         )
+    }) else {
+        return;
     };
 
     if suspended {
@@ -1797,23 +1825,23 @@ unsafe fn redraw_draw(c: *mut client, wp: Option<PaneId>, mut flags: i32) {
     }
 
     if log_get_level() != 0 {
-        // SAFETY: as the caller says.
-        let name = unsafe { _s((*c).name) };
         log_debug!(
             "{}: starting @{} redraw ({})",
-            name,
+            String::from_utf8_lossy(&client_name_bytes(cid)),
             w.0,
             redraw_flags_to_string(flags)
         );
     }
 
-    // SAFETY: as the caller says.
-    let Some(scene) = (unsafe { redraw_get_scene(c) }) else {
+    let Some(scene) = redraw_get_scene(cid) else {
         return;
     };
-    redraw_draw_scene(c, wp, flags, &scene);
-    // SAFETY: as the caller says. The scene is put back after the draw.
-    unsafe { (*c).redraw_scene = Some(scene) };
+    redraw_draw_scene(cid, wp, flags, &scene);
+    // The scene is put back after the draw.
+    with_state(|st| {
+        st.clients
+            .with_mut_any(cid, |c| c.redraw_scene = Some(scene))
+    });
 }
 
 /// Draw the prompt of a pane over its content: on the last row of the pane, or the first one when
@@ -1885,24 +1913,21 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
 
 /// End the synchronized update of a pane and clear what is dirty in it.
 fn redraw_pane_clean(id: PaneId) {
+    // The stop does nothing for a pane that is not in sync mode.
+    screen_write_stop_sync_id(id);
     let wp = pane_ptr_any(id);
     if wp.is_null() {
         return;
     }
     // SAFETY: the pointer is of a pane that is in the table.
-    unsafe {
-        if (*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
-            screen_write_stop_sync(wp);
-        }
-        screen_write_clear_dirty(wp);
-    }
+    unsafe { screen_write_clear_dirty(wp) };
 }
 
 /// Draw a scene to client.
-fn redraw_draw_scene(c: *mut client, wp: Option<PaneId>, mut flags: i32, scene: &redraw_scene) {
-    // SAFETY: the caller (`redraw_draw`) has a valid client with a session and a window.
-    let mut dctx = unsafe { redraw_set_draw_context(c, scene) };
-    let cid = dctx.cid;
+fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &redraw_scene) {
+    let Some(mut dctx) = redraw_set_draw_context(cid, scene) else {
+        return;
+    };
     let w = scene.w;
     let menu = with_state(|st| st.windows.with_any(w, |win| win.menu)).flatten();
 
@@ -1994,8 +2019,11 @@ fn redraw_draw_scene(c: *mut client, wp: Option<PaneId>, mut flags: i32, scene: 
     let (tty_sx, tty_sy) = dctx.tty_size;
     if flags & REDRAW_SIDEBAR != 0 {
         let rows = tty_sy.saturating_sub(dctx.status_lines);
-        // SAFETY: the caller of `redraw_draw` gives a valid client.
-        unsafe { agent_sidebar_draw(c, redraw_client_line(&dctx, 0), rows) };
+        let c = client_ptr_any(cid);
+        if !c.is_null() {
+            // SAFETY: the pointer is of a client that is in the table.
+            unsafe { agent_sidebar_draw(c, redraw_client_line(&dctx, 0), rows) };
+        }
     }
 
     if flags & REDRAW_STATUS != 0 {
@@ -2024,9 +2052,9 @@ fn redraw_draw_scene(c: *mut client, wp: Option<PaneId>, mut flags: i32, scene: 
     #[cfg(feature = "sixel")]
     if flags & REDRAW_PANE != 0 {
         let draw_images = |id: PaneId| {
-            let pane = pane_ptr_any(id);
-            if !pane.is_null() && window_pane_is_visible_id(id) {
-                // SAFETY: the client is valid (see above) and the pane is in the table.
+            let (c, pane) = (client_ptr_any(cid), pane_ptr_any(id));
+            if !c.is_null() && !pane.is_null() && window_pane_is_visible_id(id) {
+                // SAFETY: the client and the pane are in the tables.
                 unsafe { tty_draw_images(c, pane) };
             }
         };
@@ -2040,9 +2068,11 @@ fn redraw_draw_scene(c: *mut client, wp: Option<PaneId>, mut flags: i32, scene: 
     }
 
     if log_get_level() != 0 {
-        // SAFETY: the caller of `redraw_draw` gives a valid client.
-        let name = unsafe { _s((*c).name) };
-        log_debug!("{}: finished @{} redraw", name, w.0);
+        log_debug!(
+            "{}: finished @{} redraw",
+            String::from_utf8_lossy(&client_name_bytes(cid)),
+            w.0
+        );
     }
 }
 
@@ -2088,18 +2118,13 @@ pub fn redraw_get_status_border_cell_type(
 
 /// Draw the screen of a client (nothing happens if the client is gone).
 pub fn redraw_screen_id(id: ClientId) {
-    let c = client_ptr_any(id);
-    if c.is_null() {
-        return;
-    }
     // The values of the client that decide what to draw, copied once.
-    // SAFETY: the pointer is of a client that is in the table, with a session and a window.
-    let (client_flags, sidebar, menu) = unsafe {
-        (
-            (*c).flags,
-            sidebar_width(&*c) != 0,
-            (*(*(*(*c).session).curw_ptr()).window_ptr()).menu.is_some(),
-        )
+    let Some((client_flags, sidebar)) = with_client(id, |c| (c.flags, sidebar_width(c) != 0))
+    else {
+        return;
+    };
+    let Some(menu) = redraw_window_has_menu(id) else {
+        return;
     };
     let mut flags = 0;
 
@@ -2109,8 +2134,7 @@ pub fn redraw_screen_id(id: ClientId) {
         } else {
             REDRAW_ALL & !REDRAW_OVERLAY
         };
-        // SAFETY: as above.
-        unsafe { redraw_draw(c, None, overlay) };
+        redraw_draw(id, None, overlay);
         return;
     }
 
@@ -2131,9 +2155,14 @@ pub fn redraw_screen_id(id: ClientId) {
         flags |= REDRAW_MENU;
     }
     if flags != 0 {
-        // SAFETY: as above.
-        unsafe { redraw_draw(c, None, flags) };
+        redraw_draw(id, None, flags);
     }
+}
+
+/// Does the window that a client shows have a menu? None if the client is gone or has no window.
+fn redraw_window_has_menu(cid: ClientId) -> Option<bool> {
+    let w = redraw_client_window(cid)?;
+    with_state(|st| st.windows.with_any(w, |win| win.menu.is_some()))
 }
 
 /// Draw screen (adapter for the callers that have the pointer of the client).
@@ -2193,16 +2222,9 @@ pub unsafe fn window_set_fill_cells(w: *mut window) {
 
 /// Draw a single pane of a client (nothing happens if the client is gone).
 pub fn redraw_pane_id(id: ClientId, wp: PaneId) {
-    let c = client_ptr_any(id);
-    if c.is_null() {
-        return;
-    }
-    // SAFETY: the pointer is of a client that is in the table, with a session and a window.
-    unsafe {
-        redraw_draw(c, Some(wp), REDRAW_PANE | REDRAW_PANE_SCROLLBAR);
-        if (*(*(*(*c).session).curw_ptr()).window_ptr()).menu.is_some() {
-            redraw_draw(c, None, REDRAW_MENU);
-        }
+    redraw_draw(id, Some(wp), REDRAW_PANE | REDRAW_PANE_SCROLLBAR);
+    if redraw_window_has_menu(id) == Some(true) {
+        redraw_draw(id, None, REDRAW_MENU);
     }
 }
 
@@ -2217,12 +2239,7 @@ pub unsafe fn redraw_pane(c: *mut client, wp: *mut window_pane) {
 
 /// Draw the scrollbar of a pane of a client (nothing happens if the client is gone).
 pub fn redraw_pane_scrollbar_id(id: ClientId, wp: PaneId) {
-    let c = client_ptr_any(id);
-    if c.is_null() {
-        return;
-    }
-    // SAFETY: the pointer is of a client that is in the table, with a session and a window.
-    unsafe { redraw_draw(c, Some(wp), REDRAW_PANE_SCROLLBAR) };
+    redraw_draw(id, Some(wp), REDRAW_PANE_SCROLLBAR);
 }
 
 /// Draw a pane's scrollbar (adapter for the callers that have the pointers).

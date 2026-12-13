@@ -142,32 +142,12 @@ pub fn marked_wp() -> *mut window_pane {
     marked_state().wp.map_or(null_mut(), pane_ptr_any)
 }
 
-/// The session of the marked pane, or null (adapter for old code that reads a pointer).
-pub fn marked_s() -> *mut session {
-    marked_state().s_ptr()
-}
-
 #[expect(unsafe_code)]
 pub unsafe fn server_clear_marked() {
     set_marked_state(cmd_find_state {
         idx: -1,
         ..cmd_find_state::default()
     });
-}
-
-#[expect(unsafe_code)]
-pub unsafe fn server_is_marked(s: *mut session, wl: *mut winlink, wp: *mut window_pane) -> bool {
-    if s.is_null() || wl.is_null() || wp.is_null() {
-        return false;
-    }
-
-    if marked_s() != s || marked_wl() != wl {
-        return false;
-    }
-    if marked_wp() != wp {
-        return false;
-    }
-    server_check_marked()
 }
 
 pub fn server_check_marked() -> bool {

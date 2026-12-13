@@ -2042,15 +2042,6 @@ pub fn window_copy_current_offset(wp: PaneId) -> Option<(u32, u32)> {
     })
 }
 
-/// `window_copy_current_offset` of a pane pointer (adapter for the callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a valid pane.
-pub unsafe fn window_copy_get_current_offset(wp: *mut window_pane) -> Option<(u32, u32)> {
-    // SAFETY: the caller gives a valid pane.
-    window_copy_current_offset(unsafe { pane_id_of(wp) })
-}
-
 /// The first mode of the pane of a tree, which is the mode that the callbacks of copy mode read (a
 /// callback runs when the key is read, so the mode can be another one than when it was added: then
 /// the key has no value).
