@@ -4120,7 +4120,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                     if (*c).flags.intersects(client_flag::CONTROL) {
                         control_write!(c, "{}", _b(&sanitized));
                     } else {
-                        file_print!(c, "{}\n", _b(&sanitized));
+                        file_vprint_id(client_id_of(c), format_args!("{}\n", _b(&sanitized)));
                     }
                 } else {
                     // SAFETY: msg is NUL-terminated (checked above) and the bytes are written as they are.
@@ -4129,7 +4129,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                         control_write_bytes(c, &line);
                     } else {
                         line.push(b'\n');
-                        file_print_buffer(c, line.as_mut_ptr().cast(), line.len());
+                        file_print_bytes(client_id_of(c), &line);
                     }
                 }
                 break 'out;

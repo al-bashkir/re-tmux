@@ -481,6 +481,27 @@ pub fn event_once_id<K: crate::server_state::IdBits>(cb: IdCallback, id: K) -> c
     }
 }
 
+/// Run `f` once, at the next loop pass (`event_once` with no timeout). `f` holds what it needs, as
+/// an ID: it looks the object up and does nothing if it is gone. If the loop never runs it, `f` is
+/// not dropped, as the argument of C is not freed.
+pub fn event_once_fn(f: Box<dyn FnOnce()>) -> c_int {
+    extern "C-unwind" fn run(_fd: c_int, _events: c_short, arg: *mut c_void) {
+        // SAFETY: `arg` comes from `Box::into_raw` in `event_once_fn`, and libevent calls this
+        // once for it.
+        let f = unsafe { Box::from_raw(arg.cast::<Box<dyn FnOnce()>>()) };
+        f();
+    }
+
+    let arg = Box::into_raw(Box::new(f)).cast::<c_void>();
+    // SAFETY: libevent calls `run` with the signature it has, and gives it `arg` as it is.
+    let rc = unsafe { event_once(-1, EV_TIMEOUT, Some(run), arg, std::ptr::null()) };
+    if rc != 0 {
+        // SAFETY: libevent did not take `arg`, so `run` never gets it.
+        drop(unsafe { Box::from_raw(arg.cast::<Box<dyn FnOnce()>>()) });
+    }
+    rc
+}
+
 /// The time of day (`gettimeofday`), or `None` if the system call fails.
 pub fn now() -> Option<timeval> {
     let mut tv = timeval {

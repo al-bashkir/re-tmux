@@ -22,9 +22,9 @@
 //! gives a closure and keeps no pointer. The libevent callbacks of the server side get a
 //! `FileId` and look the file up when they run, so a file that is gone is not touched.
 //!
-//! What stays unsafe here is libevent (`evbuffer`, `bufferevent`, `event_once`), the messages of
-//! the client process (`imsg`) and `stdio` for the files that the server reads and writes itself.
-#![deny(clippy::undocumented_unsafe_blocks)]
+//! The files of the client process are in a map of this file, by stream number. A file owns its
+//! `BufferEvent` and its descriptor, and the callbacks of the event get the stream number.
+#![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -33,13 +33,10 @@ use std::os::fd::{AsFd, OwnedFd};
 use crate::compat::imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE};
 use crate::libc::{
     BUFSIZ, E2BIG, EBADF, EINVAL, EIO, ENOMEM, O_APPEND, O_CREAT, O_NONBLOCK, O_RDONLY, O_WRONLY,
-    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, fclose, ferror, fopen, fread, fwrite, get_errno,
+    STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, StdioFile, get_errno,
 };
 use crate::server_state::with_state;
-use crate::server_state::{
-    ClientId, Held, IdBits, client_id_of, client_ptr_any, id_arg, id_bits, id_from_bits,
-    take_id_arg,
-};
+use crate::server_state::{ClientId, Held, IdBits, id_bits, id_from_bits};
 use crate::sys;
 use crate::*;
 
@@ -148,15 +145,6 @@ fn msg_bytes(fields: &[i32], tail: &[u8]) -> Vec<u8> {
     msg
 }
 
-/// The client as the owner of files (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `c` is null or points to a live or closed client.
-unsafe fn client_owner(c: *mut client) -> Option<ClientId> {
-    // SAFETY: the caller gives a valid client if it is not null.
-    (!c.is_null()).then(|| unsafe { client_id_of(c) })
-}
-
 /// The working directory of the commands of client `c` (of no client: of the server).
 pub fn file_cwd_id(c: Option<ClientId>) -> Vec<u8> {
     client_cwd_id(c, None)
@@ -165,11 +153,7 @@ pub fn file_cwd_id(c: Option<ClientId>) -> Vec<u8> {
 /// The working directory of the commands of client `c` for session `s`
 /// (`server_client_get_cwd`).
 pub fn client_cwd_id(c: Option<ClientId>, s: Option<SessionId>) -> Vec<u8> {
-    let c = c.map_or(null_mut(), client_ptr_any);
-    let s = s.map_or(null_mut(), session_ptr_any);
-    // SAFETY: `c` and `s` are null or the entries of a client and a session that live until they
-    // are freed.
-    unsafe { server_client_get_cwd(c, s) }.into_bytes()
+    server_client_get_cwd_id(c, s).into_bytes()
 }
 
 /// The path of `file` for a command of client `c`. Paths are bytes, so a name that is not valid
@@ -262,21 +246,14 @@ fn file_done(id: FileId) {
     drop(with_files(id.client, |files| files.remove(&id.stream)));
 }
 
-/// Run `cb` once at the next pass of the loop, with the file (the callback looks it up).
-fn file_once(cb: unsafe extern "C-unwind" fn(i32, i16, *mut c_void), id: FileId) {
-    // SAFETY: libevent calls `cb` once with the boxed ID, and `cb` takes it back.
-    unsafe { event_once(-1, EV_TIMEOUT, Some(cb), id_arg(id), null()) };
-}
-
-unsafe extern "C-unwind" fn file_fire_done_cb(_fd: i32, _events: i16, arg: *mut c_void) {
-    // SAFETY: `arg` comes from `id_arg` in `file_fire_done`, and libevent calls this once for it.
-    let id: FileId = unsafe { take_id_arg(arg) };
-    file_done(id);
+/// Run `f` once at the next pass of the loop. It holds the ID of a file and looks the file up.
+fn file_once(f: impl FnOnce() + 'static) {
+    event_once_fn(Box::new(f));
 }
 
 /// Run the handler of a file at the end, at the next pass of the loop.
 pub fn file_fire_done(id: FileId) {
-    file_once(file_fire_done_cb, id);
+    file_once(move || file_done(id));
 }
 
 /// Run the handler of a file for the data that came in.
@@ -319,13 +296,6 @@ pub fn file_can_print_id(c: ClientId) -> bool {
     !client_flags_of(c).intersects(client_flag::ATTACHED | client_flag::DEAD | client_flag::CONTROL)
 }
 
-macro_rules! file_print {
-   ($client:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::file::file_vprint($client, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use file_print;
-
 /// Add bytes to a stream of a client and send them. The first time the server asks the client
 /// to open the stream (descriptor `fd` of the client process).
 fn file_write_stream(c: ClientId, stream: i32, fd: c_int, add: impl Fn(&mut EvBuffer)) {
@@ -361,17 +331,6 @@ pub fn file_vprint_id(c: ClientId, args: std::fmt::Arguments) {
     });
 }
 
-/// Write text to the standard output of a client (adapter for the old callers).
-///
-/// # Safety
-/// `c` is null or points to a live or closed client.
-pub unsafe fn file_vprint(c: *mut client, args: std::fmt::Arguments) {
-    // SAFETY: the caller gives a valid client if it is not null.
-    if let Some(c) = unsafe { client_owner(c) } {
-        file_vprint_id(c, args);
-    }
-}
-
 /// Write bytes to the standard output of a client, as they are.
 pub fn file_print_bytes(c: ClientId, data: &[u8]) {
     file_write_stream(c, 1, STDOUT_FILENO, |buffer| {
@@ -386,31 +345,6 @@ pub fn file_error_bytes(c: ClientId, data: &[u8]) {
     });
 }
 
-/// The bytes at `data` (adapter for the old callers that have a pointer and a size).
-///
-/// # Safety
-/// `data` is valid for `size` bytes, or `size` is 0.
-unsafe fn raw_bytes<'a>(data: *mut c_void, size: usize) -> &'a [u8] {
-    if size == 0 {
-        return &[];
-    }
-    // SAFETY: the caller gives `size` valid bytes.
-    unsafe { std::slice::from_raw_parts(data.cast(), size) }
-}
-
-/// Write bytes to the standard output of a client (adapter for the old callers).
-///
-/// # Safety
-/// `c` is null or points to a live or closed client, and `data` is valid for `size` bytes.
-pub unsafe fn file_print_buffer(c: *mut client, data: *mut c_void, size: usize) {
-    // SAFETY: the caller gives a valid client if it is not null, and `size` valid bytes.
-    unsafe {
-        if let Some(c) = client_owner(c) {
-            file_print_bytes(c, raw_bytes(data, size));
-        }
-    }
-}
-
 /// Write `data` to the file `path` as the server does for a client that has no terminal to
 /// send to: `fopen`, `fwrite` and `fclose` (an error of the last one is not seen). The error is
 /// an errno, or 0.
@@ -419,18 +353,12 @@ fn write_file_direct(path: &[u8], append: bool, data: &[u8]) -> i32 {
         return EINVAL;
     };
     let mode = if append { c"ab" } else { c"wb" };
-    // SAFETY: both strings are NUL-terminated and live for the call. `f` is a file that this
-    // function closes, and `data` is valid for its length.
-    unsafe {
-        let f = fopen(path.as_ptr().cast(), mode.as_ptr().cast());
-        if f.is_null() {
-            return get_errno();
-        }
-        if fwrite(data.as_ptr().cast(), 1, data.len(), f) != data.len() {
-            fclose(f);
-            return EIO;
-        }
-        fclose(f);
+    let mut f = match StdioFile::open(&path, mode) {
+        Ok(f) => f,
+        Err(error) => return error,
+    };
+    if f.write(data) != data.len() {
+        return EIO;
     }
     0
 }
@@ -442,27 +370,21 @@ fn read_file_direct(path: &[u8], buffer: &mut EvBuffer) -> i32 {
         return EINVAL;
     };
     let mut chunk = [0u8; BUFSIZ as usize];
-    // SAFETY: the path is NUL-terminated and lives for the call. `f` is a file that this
-    // function closes, and `chunk` is valid for BUFSIZ bytes.
-    unsafe {
-        let f = fopen(path.as_ptr().cast(), c"rb".as_ptr().cast());
-        if f.is_null() {
+    let mut f = match StdioFile::open(&path, c"rb") {
+        Ok(f) => f,
+        Err(error) => return error,
+    };
+    loop {
+        let size = f.read(&mut chunk);
+        if f.error() {
             return get_errno();
         }
-        let error = loop {
-            let size = fread(chunk.as_mut_ptr().cast(), 1, BUFSIZ as usize, f);
-            if ferror(f) != 0 {
-                break get_errno();
-            }
-            if !buffer.add(chunk.get(..size).unwrap_or_default()) {
-                break ENOMEM;
-            }
-            if size != BUFSIZ as usize {
-                break 0;
-            }
-        };
-        fclose(f);
-        error
+        if !buffer.add(chunk.get(..size).unwrap_or_default()) {
+            return ENOMEM;
+        }
+        if size != BUFSIZ as usize {
+            return 0;
+        }
     }
 }
 
@@ -600,9 +522,8 @@ pub fn file_cancel_id(id: FileId) {
     }
 }
 
-unsafe extern "C-unwind" fn file_push_cb(_fd: i32, _events: i16, arg: *mut c_void) {
-    // SAFETY: `arg` comes from `id_arg` in `file_push`, and libevent calls this once for it.
-    let id: FileId = unsafe { take_id_arg(arg) };
+/// Try `file_push` again, for a file whose client is not lost.
+fn file_push_again(id: FileId) {
     let Some(Some(client)) = with_file(id, |cf| cf.client.as_ref().map(Held::id)) else {
         return;
     };
@@ -643,7 +564,7 @@ pub fn file_push(id: FileId) {
         log_debug!("file {} sent {}, left {}", id.stream, sent, left);
     }
     if left != 0 {
-        file_once(file_push_cb, id);
+        file_once(move || file_push_again(id));
     } else if id.stream > 2 {
         file_send(
             client,
@@ -1289,18 +1210,15 @@ mod tests {
         // A field that is not all there is none.
         assert_eq!(msg_field(&msg[..11], 2), None);
         // The bytes are the ones of the C structure.
-        let open = crate::tmux_protocol::msg_write_open {
-            stream: 3,
-            fd: -1,
-            flags: 0x201,
-        };
-        // SAFETY: the structure is repr(C) with three i32 fields and no padding.
-        let open = unsafe {
-            std::slice::from_raw_parts(
-                (&raw const open).cast::<u8>(),
-                size_of::<crate::tmux_protocol::msg_write_open>(),
-            )
-        };
-        assert_eq!(open, &msg[..12]);
+        use crate::tmux_protocol::msg_write_open;
+        let mut open = [0u8; size_of::<msg_write_open>()];
+        for (offset, value) in [
+            (std::mem::offset_of!(msg_write_open, stream), 3i32),
+            (std::mem::offset_of!(msg_write_open, fd), -1),
+            (std::mem::offset_of!(msg_write_open, flags), 0x201),
+        ] {
+            open[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        assert_eq!(&open[..], &msg[..12]);
     }
 }

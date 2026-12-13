@@ -23,8 +23,45 @@ pub unsafe fn open(path: *const u8, oflag: i32, mode: libc::mode_t) -> i32 {
     unsafe { ::libc::open(path.cast(), oflag, mode as u32) }
 }
 
-pub unsafe fn fopen(filename: *const u8, mode: *const u8) -> *mut FILE {
-    unsafe { ::libc::fopen(filename.cast(), mode.cast()) }
+/// A C stdio stream (`FILE`). The drop closes it (`fclose`; an error of it is not seen).
+pub struct StdioFile(std::ptr::NonNull<FILE>);
+
+impl StdioFile {
+    /// Open a file (`fopen`). The error is the errno.
+    pub fn open(path: &std::ffi::CStr, mode: &std::ffi::CStr) -> Result<StdioFile, i32> {
+        // SAFETY: both strings are NUL-terminated and live for the call.
+        let f = unsafe { ::libc::fopen(path.as_ptr(), mode.as_ptr()) };
+        std::ptr::NonNull::new(f)
+            .map(StdioFile)
+            .ok_or_else(get_errno)
+    }
+
+    /// Write bytes (`fwrite`). The result is the number of bytes that were written, less than
+    /// `data.len()` if the write failed.
+    pub fn write(&mut self, data: &[u8]) -> usize {
+        // SAFETY: the stream is open, and `data` is valid for its length.
+        unsafe { ::libc::fwrite(data.as_ptr().cast(), 1, data.len(), self.0.as_ptr()) }
+    }
+
+    /// Read bytes (`fread`). The result is the number of bytes that were read, less than
+    /// `buf.len()` at the end of the file or at an error (see `error`).
+    pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        // SAFETY: the stream is open, and `buf` is valid for its length.
+        unsafe { ::libc::fread(buf.as_mut_ptr().cast(), 1, buf.len(), self.0.as_ptr()) }
+    }
+
+    /// Did a read or a write of the stream fail (`ferror`)?
+    pub fn error(&self) -> bool {
+        // SAFETY: the stream is open.
+        unsafe { ::libc::ferror(self.0.as_ptr()) != 0 }
+    }
+}
+
+impl Drop for StdioFile {
+    fn drop(&mut self) {
+        // SAFETY: the stream is open, and nothing uses it after this.
+        unsafe { ::libc::fclose(self.0.as_ptr()) };
+    }
 }
 
 pub unsafe fn fnmatch(pattern: *const u8, name: *const u8, flags: c_int) -> c_int {
