@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 #[repr(C)]
@@ -184,43 +186,13 @@ pub fn tty_acs_cmp(test: u8, entry: &tty_acs_entry) -> std::cmp::Ordering {
     test.cmp(&entry.key)
 }
 
-/// Should this terminal use ACS instead of UTF-8 line drawing?
-pub unsafe fn tty_acs_needed(tty: *const tty) -> bool {
-    unsafe {
-        if tty.is_null() {
-            return false;
-        }
-
-        if tty_term_has((*tty).term, tty_code_code::TTYC_U8)
-            && tty_term_number((*tty).term, tty_code_code::TTYC_U8) == 0
-        {
-            return true;
-        }
-
-        if (*(*tty).client).flags.intersects(client_flag::UTF8) {
-            return false;
-        }
-        true
-    }
-}
-
-/// Retrieve ACS to output as UTF-8.
-pub unsafe fn tty_acs_get(tty: *mut tty, ch: u8) -> *const u8 {
-    unsafe {
-        // Use the ACS set instead of UTF-8 if needed.
-        if tty_acs_needed(tty) {
-            if (*(*tty).term).acs[ch as usize][0] == b'\0' {
-                return null();
-            }
-            return &raw const (*(*tty).term).acs[ch as usize][0];
-        }
-
-        let Ok(entry) = TTY_ACS_TABLE.binary_search_by(|e| tty_acs_cmp(ch, e).reverse()) else {
-            return null_mut();
-        };
-
-        TTY_ACS_TABLE[entry].string.as_ptr().cast()
-    }
+/// The UTF-8 string of the table (up to its first NUL) for the ACS character `ch`, or none. A
+/// terminal that needs ACS uses its own table instead (`tty::acs_get`).
+pub fn tty_acs_get(ch: u8) -> Option<&'static [u8; 4]> {
+    let entry = TTY_ACS_TABLE
+        .binary_search_by(|e| tty_acs_cmp(ch, e).reverse())
+        .ok()?;
+    Some(TTY_ACS_TABLE[entry].string)
 }
 
 /// Reverse UTF-8 into ACS: the key of the character, or -1. `s` is the bytes of the cell, which
@@ -248,6 +220,20 @@ mod tests {
         let mut data = [0u8; UTF8_SIZE];
         data[..bytes.len()].copy_from_slice(bytes);
         tty_acs_reverse_get(&data, slen)
+    }
+
+    #[test]
+    fn every_entry_of_the_table_is_found_by_its_key() {
+        for e in &TTY_ACS_TABLE {
+            assert_eq!(tty_acs_get(e.key), Some(e.string), "{}", e.key as char);
+        }
+    }
+
+    #[test]
+    fn a_character_with_no_entry_gives_none() {
+        for ch in [0, b'A', b'Z', b'*', b'/', 0x7f, 0xff] {
+            assert!(tty_acs_get(ch).is_none(), "{ch}");
+        }
     }
 
     #[test]

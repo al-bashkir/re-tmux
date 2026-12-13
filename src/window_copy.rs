@@ -6889,14 +6889,8 @@ pub fn window_copy_append_selection(id: ModeId) {
 /// The text of a charset cell: the string that the terminal draws for the character (none if the
 /// character has none or its string is too long).
 fn window_copy_acs_text(ch: u8) -> Option<&'static [u8]> {
-    // SAFETY: with no tty `tty_acs_get` reads nothing of a terminal: it looks the character up in
-    // the static table, and the result is a NUL-terminated string of the table (or null).
-    let s = unsafe { tty_acs_get(null_mut(), ch) };
-    if s.is_null() {
-        return None;
-    }
-    // SAFETY: `s` is not null, so it is a NUL-terminated string of the static table.
-    let s = unsafe { CStr::from_ptr(s.cast()) }.to_bytes();
+    // With no tty the character is looked up in the static table only.
+    let s = until_nul(tty_acs_get(ch)?);
     (s.len() <= UTF8_SIZE).then_some(s)
 }
 

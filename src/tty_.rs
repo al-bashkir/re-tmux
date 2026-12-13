@@ -310,27 +310,19 @@ impl tty {
         unsafe { _s((&raw const (*self.client).name).read()) }
     }
 
-    /// Should this terminal use ACS in place of UTF-8 line drawing (as `tty_acs_needed`)?
+    /// Should this terminal use ACS in place of UTF-8 line drawing?
     pub fn acs_needed(&self) -> bool {
         (self.has(tty_code_code::TTYC_U8) && self.number(tty_code_code::TTYC_U8) == 0)
             || !self.client_utf8()
     }
 
     /// The bytes to output in place of the ACS character `ch` (up to the first NUL), or None.
-    #[expect(unsafe_code)]
-    pub fn acs_get(&mut self, ch: u8) -> Option<[u8; 4]> {
+    pub fn acs_get(&self, ch: u8) -> Option<[u8; 4]> {
         if self.acs_needed() {
             let acs = self.term().acs[ch as usize];
             return (acs[0] != 0).then_some([acs[0], acs[1], 0, 0]);
         }
-        // `tty_acs_get` reads the terminal and the client of an open tty.
-        self.term();
-        // SAFETY: the tty is open, so the terminal and the client are there. The result is null or
-        // an entry of the static table, which is 4 bytes.
-        unsafe {
-            let p = tty_acs_get(self, ch);
-            (!p.is_null()).then(|| p.cast::<[u8; 4]>().read())
-        }
+        tty_acs_get(ch).copied()
     }
 }
 
@@ -635,7 +627,7 @@ pub unsafe fn tty_start_tty(tty_ptr: *mut tty) {
         }
         tty_putcode(tty, tty_code_code::TTYC_SMKX);
 
-        if tty_acs_needed(tty) {
+        if tty.acs_needed() {
             // log_debug("%s: using capabilities for ACS", (*c).name);
             tty_putcode(tty, tty_code_code::TTYC_ENACS);
         } else {
@@ -774,7 +766,7 @@ pub unsafe fn tty_stop_tty(tty_ptr: *mut tty) {
             fd,
             &(&*tty.term).string_ii(tty_code_code::TTYC_CSR, 0, ws.ws_row as i32 - 1),
         );
-        if tty_acs_needed(tty) {
+        if tty.acs_needed() {
             tty_raw(fd, tty.term().string(tty_code_code::TTYC_RMACS));
         }
         tty_raw(fd, tty.term().string(tty_code_code::TTYC_SGR0));
