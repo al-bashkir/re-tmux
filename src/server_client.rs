@@ -597,8 +597,8 @@ pub fn server_client_lost_id(id: ClientId) {
     // SAFETY: as above.
     unsafe {
         status_free(c);
-        input_cancel_requests(c);
     }
+    input_cancel_requests(id);
 
     let keytable = client_update(id, |c| {
         drop(c.title.take());

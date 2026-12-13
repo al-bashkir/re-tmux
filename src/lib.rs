@@ -3370,14 +3370,6 @@ const fn concat_array<const N: usize, const M: usize, const O: usize, T: Copy>(
     out
 }
 
-pub(crate) fn i32_to_ordering(value: i32) -> std::cmp::Ordering {
-    match value {
-        ..0 => std::cmp::Ordering::Less,
-        0 => std::cmp::Ordering::Equal,
-        1.. => std::cmp::Ordering::Greater,
-    }
-}
-
 pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const u8) -> Cow<'a, str> {
     unsafe { cstr_to_str_(ptr).unwrap() }
 }

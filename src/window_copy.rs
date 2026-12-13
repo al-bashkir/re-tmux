@@ -77,18 +77,6 @@ fn window_copy_entry(id: ModeId) -> Option<NonNull<window_mode_entry>> {
     with_state(|st| st.modes.get(id))
 }
 
-/// The input parser of the view mode `id`, if the mode is a view mode that has one (adapter for the
-/// timer of the parser, which carries the ID). The parser stays where it is while the mode holds
-/// it.
-pub fn window_copy_input_ptr(id: ModeId) -> Option<*mut input_ctx> {
-    let wme = window_copy_entry(id)?;
-    // SAFETY: the entry is in the table, so it is valid; nothing else uses it here.
-    match unsafe { &mut (*wme.as_ptr()).mode_data } {
-        ModeData::Copy(data) => data.ictx.as_deref_mut().map(|ictx| ictx as *mut input_ctx),
-        _ => None,
-    }
-}
-
 /// Take the input parser out of the view mode `id` for a parse (see `input_take`). None if the
 /// mode is not a view mode that has a parser.
 pub fn window_copy_input_take(id: ModeId) -> Option<Box<input_ctx>> {
@@ -1413,12 +1401,7 @@ fn window_copy_view_mode_init(
 
         (*data).backing = Box::leak(Box::new(zeroed())) as *mut screen;
         screen_init((*data).backing, sx, screen_size_y(base), u32::MAX);
-        (*data).ictx = Some(input_init(
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            InputOwner::Copy(id),
-        ));
+        (*data).ictx = Some(input_init(null_mut(), InputOwner::Copy(id)));
         (*data).mx = (*data).cx;
         (*data).my = screen_hsize((*data).backing) + (*data).cy - (*data).oy;
         (*data).showmark = 0;

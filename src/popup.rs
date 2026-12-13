@@ -889,17 +889,9 @@ pub fn popup_display(
         return false;
     };
     pd.job = Some(job);
-    // SAFETY: the client is in the table (the popup holds a reference to it), and the palette is in
-    // the box of the popup, which stays where it is until `popup_free_data` frees the context
-    // first.
-    pd.ictx = Some(unsafe {
-        input_init(
-            null_mut(),
-            &raw mut pd.palette,
-            client_ptr_any(cid),
-            InputOwner::Popup(id),
-        )
-    });
+    // SAFETY: the palette is in the box of the popup, which stays where it is until
+    // `popup_free_data` frees the context first.
+    pd.ictx = Some(unsafe { input_init(&raw mut pd.palette, InputOwner::Popup(id)) });
 
     with_state(|st| st.popups.insert(id, pd, 0));
     server_client_set_overlay(cid, &POPUP_OVERLAY, id);

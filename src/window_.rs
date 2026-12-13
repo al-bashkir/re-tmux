@@ -936,21 +936,6 @@ pub fn window_set_name_id(id: WindowId, new_name: &[u8], untrusted: bool) {
     }
 }
 
-/// Rename a window (adapter for the old callers, which have a pointer and a C string).
-///
-/// # Safety
-/// `w` is a valid window and `new_name` a NUL terminated string.
-pub unsafe fn window_set_name(w: *mut window, new_name: *const u8, untrusted: bool) {
-    // SAFETY: the caller gives a valid window and a C string.
-    unsafe {
-        window_set_name_id(
-            WindowId((*w).id),
-            CStr::from_ptr(new_name.cast()).to_bytes(),
-            untrusted,
-        );
-    }
-}
-
 /// Set the size of a window, and the size of its cells in pixels (-1: keep it; 0: the default).
 /// A menu of the window is resized and the clients redraw the window; the redraw scenes of the
 /// window are out of date after it.
@@ -2838,12 +2823,7 @@ pub fn window_pane_set_event_id(id: PaneId) {
             fatalx("out of memory");
         }
         (*wp).event = event;
-        (*wp).ictx = Some(input_init(
-            wp,
-            &raw mut (*wp).palette,
-            null_mut(),
-            InputOwner::Pane(id),
-        ));
+        (*wp).ictx = Some(input_init(&raw mut (*wp).palette, InputOwner::Pane(id)));
 
         bufferevent_enable(event, EV_READ | EV_WRITE);
     }
@@ -4854,6 +4834,32 @@ pub unsafe fn window_pane_get_new_data(
 
         *size = EVBUFFER_LENGTH(EVBUFFER_INPUT((*wp).event)) - used;
         EVBUFFER_DATA(EVBUFFER_INPUT((*wp).event)).add(used) as _
+    }
+}
+
+/// Give `f` the new data of a live pane (what the offset of the pane has not used), and then mark
+/// it as used. The time of the last output is set if there is data. A pane that is gone, or that
+/// has no event, has no data. `f` does not change the input of the event of the pane: the replies
+/// of a parser go to the output.
+pub fn window_pane_with_new_data(id: PaneId, f: impl FnOnce(&[u8])) {
+    let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
+        return;
+    };
+    // SAFETY: the table gave the pointer of a live pane, and nothing frees it here. The data is in
+    // the input of the event of the pane, which `f` does not change.
+    unsafe {
+        let mut new_size: usize = 0;
+        let new_data = window_pane_get_new_data(wp, &raw mut (*wp).offset, &raw mut new_size);
+        if new_size != 0 {
+            (*wp).last_output_time = libc::time(null_mut());
+        }
+        let data: &[u8] = if new_size == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(new_data.cast::<u8>(), new_size)
+        };
+        f(data);
+        window_pane_update_used_data(wp, &raw mut (*wp).offset, new_size);
     }
 }
 

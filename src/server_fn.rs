@@ -381,6 +381,18 @@ pub fn tty_update_client_offset_id(c: ClientId) {
     }
 }
 
+/// Run `f` on the terminal of a client. A client that is gone gives none. `f` writes to the terminal
+/// only: it frees no client and runs no code that does.
+pub fn with_client_tty<R>(c: ClientId, f: impl FnOnce(&mut tty) -> R) -> Option<R> {
+    let c = client_ptr_any(c);
+    if c.is_null() {
+        return None;
+    }
+    // SAFETY: the table gave the pointer of a client just now, so its terminal is valid. Nothing
+    // else holds a reference of the terminal while `f` runs (see above).
+    Some(f(unsafe { &mut (*c).tty }))
+}
+
 /// Ask the terminal of a client for its clipboard (adapter for the commands that have a client ID).
 pub fn tty_clipboard_query_id(c: ClientId) {
     let c = client_ptr_any(c);

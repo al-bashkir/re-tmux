@@ -553,6 +553,32 @@ pub unsafe fn screen_write_start_pane<'a>(
     }
 }
 
+/// Initialize writing with the base screen of a pane, for the parser of the pane. A pane in a mode
+/// has a context with no pane (it writes to the screen only: the tty is not to update). A pane that
+/// is gone gives none.
+///
+/// The pane stays in the table while the context lives: the callers (the parser of the pane, and
+/// the reset of it) free no pane while they write, and they stop the context before they return.
+#[expect(
+    unsafe_code,
+    reason = "a context is made from the pointers of the pane and of its screen: it keeps them for the writes"
+)]
+pub fn screen_write_start_input_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
+    let wp = pane_ptr_any(id);
+    if wp.is_null() {
+        return None;
+    }
+    // SAFETY: the table gave the pointer of a live or closed pane, and its base screen has a grid.
+    // The pane stays where it is (see above).
+    unsafe {
+        Some(if window_pane_mode_first_id(id).is_none() {
+            screen_write_start_pane(wp, &raw mut (*wp).base)
+        } else {
+            screen_write_start(&raw mut (*wp).base)
+        })
+    }
+}
+
 /// Initialize writing with a target that has no pane.
 ///
 /// # Safety
@@ -2631,6 +2657,16 @@ pub fn screen_write_start_sync_id(id: PaneId) {
             log_debug!("screen_write_start_sync: %{} started sync mode", wp.id);
         })
     });
+}
+
+/// Stop sync mode of a pane. A pane that is gone does nothing.
+#[expect(
+    unsafe_code,
+    reason = "the pointer of the pane in the table goes to the function that takes a pane pointer"
+)]
+pub fn screen_write_stop_sync_id(id: PaneId) {
+    // SAFETY: the table gave the pointer of a live or closed pane, or null.
+    unsafe { screen_write_stop_sync(pane_ptr_any(id)) };
 }
 
 /// Stop sync mode.

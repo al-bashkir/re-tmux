@@ -408,9 +408,16 @@ pub unsafe fn setblocking(fd: c_int, state: c_int) {
 /// The time in milliseconds, from the monotonic clock (the real-time clock if that one fails).
 ///
 /// # Safety
-/// None: the function has no requirement (it is `unsafe` for the callers that already are).
+/// None: the function has no requirement (it is `unsafe` for the callers that already are). New
+/// code calls `monotonic_ms`.
 #[expect(unsafe_code)]
 pub unsafe fn get_timer() -> u64 {
+    monotonic_ms()
+}
+
+/// The time in milliseconds, from the monotonic clock (the real-time clock if that one fails).
+#[expect(unsafe_code)]
+pub fn monotonic_ms() -> u64 {
     // SAFETY: `ts` is valid for a write, and `clock_gettime` keeps no pointer.
     unsafe {
         let mut ts: timespec = zeroed();

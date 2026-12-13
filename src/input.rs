@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::compat::b64::{b64_ntop, b64_pton};
 use crate::options_::{
     OptionsOwner, options_global_number, options_global_w_number, options_read,
-    options_release_removed, options_remove_or_default_name,
+    options_remove_or_default_name, options_write,
 };
 use crate::*;
 
@@ -131,9 +131,7 @@ pub enum InputOwner {
 /// Input parser context.
 #[repr(C)]
 pub struct input_ctx {
-    wp: *mut window_pane,
     palette: *mut colour_palette,
-    c: *mut client,
 
     cell: input_cell,
 
@@ -374,10 +372,10 @@ static INPUT_CSI_TABLE: [input_table_entry; 43] = [
 
 /// The handler of a transition: it gets the parser and the writer of the parse that runs. A
 /// non-zero result keeps the state.
-type InputHandler = unsafe fn(&mut input_ctx, &mut screen_write_ctx<'_>) -> i32;
+type InputHandler = fn(&mut input_ctx, &mut screen_write_ctx<'_>) -> i32;
 
 /// The exit function of a state: it gets the parser and the writer of the parse that runs.
-type InputExit = unsafe fn(&mut input_ctx, &mut screen_write_ctx<'_>);
+type InputExit = fn(&mut input_ctx, &mut screen_write_ctx<'_>);
 
 /// Input transition.
 #[repr(C)]
@@ -572,7 +570,7 @@ pub static INPUT_STATE_APC_STRING: input_state = input_state::new(
 pub static INPUT_STATE_RENAME_STRING: input_state = input_state::new(
     c"rename_string",
     Some(input_enter_rename),
-    Some(input_exit_rename),
+    Some(|ictx, _| input_exit_rename(ictx)),
     Some(&INPUT_STATE_RENAME_STRING_TABLE),
 );
 
@@ -951,18 +949,11 @@ static INPUT_STATE_CONSUME_ST_TABLE: [input_transition; 7] = concat_array(
     ],
 );
 
-#[expect(unsafe_code)]
 fn input_table_compare(ictx: &input_ctx, entry: &input_table_entry) -> std::cmp::Ordering {
-    ictx.ch.cmp(&entry.ch).then_with(|| {
-        // SAFETY: the buffer of the intermediates has a NUL after its bytes (the collector keeps
-        // one), and the entry is a C string.
-        i32_to_ordering(unsafe {
-            libc::strcmp(
-                (&raw const ictx.interm_buf).cast(),
-                entry.interm.as_ptr().cast(),
-            )
-        })
-    })
+    // The buffer of the intermediates has a NUL after its bytes (the collector keeps one).
+    ictx.ch
+        .cmp(&entry.ch)
+        .then_with(|| until_nul(&ictx.interm_buf).cmp(entry.interm.0.to_bytes()))
 }
 
 /// Stop UTF-8 and enter an invalid character.
@@ -979,57 +970,40 @@ fn input_stop_utf8(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
 /// Timer
 ///
 /// if this expires then have been waiting for a terminator for too long, so reset to ground.
-#[expect(unsafe_code)]
-fn input_ground_timer_callback(ictx: Option<*mut input_ctx>) {
+fn input_ground_timer_callback(owner: InputOwner) {
     // The owner is gone if the parser is: the timer goes with the parser, so this is only a check.
-    let Some(ptr) = ictx else {
-        return;
-    };
-    // SAFETY: the owner holds the parser and keeps it where it is. The loop calls a timer with no
-    // scope of a table open.
-    unsafe {
-        let ictx = &mut *ptr;
+    input_with_owner(owner, |ictx| {
         log_debug!(
             "{}: {} expired",
             "input_ground_timer_callback",
-            _s(ictx.state.name.as_ptr())
+            _b(ictx.state.name.0.to_bytes())
         );
         input_reset(ictx, 0);
-    }
+    });
 }
 
 /// The parser of a pane, a popup or a view mode. The timer of each kind of owner has its own small
 /// callback, which gets the ID of the owner.
 extern "C-unwind" fn input_ground_timer_pane(_fd: c_int, _events: c_short, arg: *mut c_void) {
-    input_ground_timer_callback(input_of_pane(id_from_bits(arg)));
+    input_ground_timer_callback(InputOwner::Pane(id_from_bits(arg)));
 }
 
 extern "C-unwind" fn input_ground_timer_popup(_fd: c_int, _events: c_short, arg: *mut c_void) {
-    input_ground_timer_callback(input_of_popup(id_from_bits(arg)));
+    input_ground_timer_callback(InputOwner::Popup(id_from_bits(arg)));
 }
 
 extern "C-unwind" fn input_ground_timer_copy(_fd: c_int, _events: c_short, arg: *mut c_void) {
-    input_ground_timer_callback(window_copy_input_ptr(id_from_bits(arg)));
+    input_ground_timer_callback(InputOwner::Copy(id_from_bits(arg)));
 }
 
-/// The parser of a pane, if the pane has one (the pane holds it at the same address).
-fn input_of_pane(id: PaneId) -> Option<*mut input_ctx> {
-    with_state(|st| {
-        st.panes.with_mut_any(id, |p| {
-            p.ictx.as_deref_mut().map(|ictx| ictx as *mut input_ctx)
-        })
-    })
-    .flatten()
-}
-
-/// The parser of a popup, if it has one (the popup holds it at the same address).
-fn input_of_popup(id: PopupId) -> Option<*mut input_ctx> {
-    with_state(|st| {
-        st.popups.with_mut(id, |pd| {
-            pd.ictx.as_deref_mut().map(|ictx| ictx as *mut input_ctx)
-        })
-    })
-    .flatten()
+/// Run a function on the parser of an owner, if the owner has one. The parser is out of the owner
+/// while the function runs (see `input_take`), so the function reaches no parser of this owner by
+/// another way.
+fn input_with_owner(owner: InputOwner, f: impl FnOnce(&mut input_ctx)) {
+    if let Some(mut ictx) = input_take(owner) {
+        f(&mut ictx);
+        input_put(owner, ictx);
+    }
 }
 
 /// Start the timer.
@@ -1078,20 +1052,17 @@ fn input_restore_state(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
 
 /// Initialise input parser. The owner (a pane, a popup or a copy mode) holds the box, and drops
 /// it to destroy the parser; its address stays the same while the owner holds it.
+///
+/// # Safety
+/// `palette` is null, or the palette of the owner: it stays valid until the owner drops the parser
+/// (the parser reads and writes it while it parses).
 #[expect(unsafe_code)]
-pub unsafe fn input_init(
-    wp: *mut window_pane,
-    palette: *mut colour_palette,
-    c: *mut client,
-    owner: InputOwner,
-) -> Box<input_ctx> {
+pub unsafe fn input_init(palette: *mut colour_palette, owner: InputOwner) -> Box<input_ctx> {
     unsafe {
         // The fields that C types make (the cells and the UTF-8 data) are plain data, for which
         // all zero bytes are the state of C `xcalloc`.
         let mut ictx = Box::new(input_ctx {
-            wp,
             palette,
-            c,
             cell: zeroed(),
             old_cell: zeroed(),
             old_cx: 0,
@@ -1143,7 +1114,6 @@ pub unsafe fn input_init(
 /// Destroy input parser: its requests, its timers and its buffers go, and a sync mode of its pane
 /// stops.
 impl Drop for input_ctx {
-    #[expect(unsafe_code)]
     fn drop(&mut self) {
         // The requests of the parser go: out of the table and out of the list of their client.
         for id in std::mem::take(&mut self.requests) {
@@ -1151,46 +1121,34 @@ impl Drop for input_ctx {
         }
         // The timers delete their events when they are dropped with the parser.
 
-        // SAFETY: `wp` is null or the pane of the parser, which is alive: the owner drops the
-        // parser before it frees the pane.
-        unsafe { screen_write_stop_sync(self.wp) };
+        // A pane that is gone has no sync mode to stop.
+        if let Some(pane) = self.pane() {
+            screen_write_stop_sync_id(pane);
+        }
     }
 }
 
 // Reset input state and clear screen.
 
-#[expect(unsafe_code)]
-unsafe fn input_reset(ictx: &mut input_ctx, clear: i32) {
-    unsafe {
-        let wp = ictx.wp;
+fn input_reset(ictx: &mut input_ctx, clear: i32) {
+    input_reset_cell(ictx);
 
-        input_reset_cell(ictx);
-
-        if clear != 0 && !wp.is_null() {
-            let mut sctx = if window_pane_mode_first(wp).is_null() {
-                screen_write_start_pane(wp, &raw mut (*wp).base)
-            } else {
-                screen_write_start(&raw mut (*wp).base)
-            };
-            sctx.reset();
-            sctx.stop();
-        }
-
-        input_clear(ictx);
-
-        ictx.state = &INPUT_STATE_GROUND;
-        ictx.flags = input_flags::empty();
+    if clear != 0
+        && let Some(mut sctx) = ictx.pane().and_then(screen_write_start_input_id)
+    {
+        sctx.reset();
+        sctx.stop();
     }
+
+    input_clear(ictx);
+
+    ictx.state = &INPUT_STATE_GROUND;
+    ictx.flags = input_flags::empty();
 }
 
 /// Reset the parser of a pane (no parser, nothing to reset).
-#[expect(unsafe_code)]
 pub fn input_reset_pane(id: PaneId, clear: i32) {
-    if let Some(ictx) = input_of_pane(id) {
-        // SAFETY: the pane owns the parser and keeps it at the same address while the pane is in
-        // the table. Nothing frees the pane or its parser during the reset.
-        unsafe { input_reset(&mut *ictx, clear) };
-    }
+    input_with_owner(InputOwner::Pane(id), |ictx| input_reset(ictx, clear));
 }
 
 /// Return pending data: the input since the parser was last in the ground state.
@@ -1200,24 +1158,21 @@ pub fn input_pending(ictx: &input_ctx) -> &[u8] {
 
 /// Leave the state of the parser and enter the state of the transition (a transition without a
 /// state keeps the state, and enters it again).
-#[expect(unsafe_code)]
-unsafe fn input_set_state(
+fn input_set_state(
     ictx: &mut input_ctx,
     sctx: &mut screen_write_ctx<'_>,
     itr: &'static input_transition,
 ) {
-    unsafe {
-        if let Some(exit) = ictx.state.exit {
-            exit(ictx, sctx);
-        }
+    if let Some(exit) = ictx.state.exit {
+        exit(ictx, sctx);
+    }
 
-        if let Some(state) = itr.state {
-            ictx.state = state;
-        }
+    if let Some(state) = itr.state {
+        ictx.state = state;
+    }
 
-        if let Some(enter) = ictx.state.enter {
-            enter(ictx);
-        }
+    if let Some(enter) = ictx.state.enter {
+        enter(ictx);
     }
 }
 
@@ -1275,11 +1230,7 @@ fn input_put(owner: InputOwner, ictx: Box<input_ctx>) {
 
 /// Parse data. The writer of the parse is made for the buffer by the caller, and the caller stops it
 /// after the parse.
-///
-/// # Safety
-/// The handlers read the pane, the palette and the client of the parser by pointer: they are valid.
-#[expect(unsafe_code)]
-unsafe fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]) {
+fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]) {
     // The state of the last search, and the transition that it found.
     let mut state: Option<&'static input_state> = None;
     let mut found: Option<&'static input_transition> = None;
@@ -1319,18 +1270,15 @@ unsafe fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf
 
         // Execute the handler, if any. Don't switch state if it
         // returns non-zero.
-        // SAFETY: the pane, the palette and the client of the parser are valid (the contract of the
-        // function).
         if let Some(handler) = itr.handler
-            && unsafe { handler(ictx, sctx) } != 0
+            && handler(ictx, sctx) != 0
         {
             continue;
         }
 
         // And switch state, if necessary.
         if itr.state.is_some() {
-            // SAFETY: as above.
-            unsafe { input_set_state(ictx, sctx, itr) };
+            input_set_state(ictx, sctx, itr);
         }
 
         // If not in ground state, save input.
@@ -1341,28 +1289,8 @@ unsafe fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf
 }
 
 /// Parse input from pane.
-#[expect(unsafe_code)]
 pub fn input_parse_pane(id: PaneId) {
-    let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
-        return;
-    };
-    // SAFETY: the table gave the pointer of a live pane, and nothing frees it here. The data is in
-    // the input of the event of the pane, which the parse does not change (its replies go to the
-    // output).
-    unsafe {
-        let mut new_size: usize = 0;
-        let new_data = window_pane_get_new_data(wp, &raw mut (*wp).offset, &raw mut new_size);
-        if new_size != 0 {
-            (*wp).last_output_time = libc::time(null_mut());
-        }
-        let data: &[u8] = if new_size == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(new_data.cast::<u8>(), new_size)
-        };
-        input_parse_buffer(id, data);
-        window_pane_update_used_data(wp, &raw mut (*wp).offset, new_size);
-    }
+    window_pane_with_new_data(id, |data| input_parse_buffer(id, data));
 }
 
 /// Parse given input.
@@ -1379,38 +1307,49 @@ pub fn input_parse_buffer(id: PaneId, buf: &[u8]) {
 }
 
 /// Parse the input of a pane with its parser (taken out of the pane).
-#[expect(unsafe_code)]
 fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
-    // SAFETY: the pane of the parser is live: the parser is taken out of a live pane, and nothing
-    // frees the pane in the parse (see `input_take`).
-    unsafe {
-        let wp = ictx.wp;
+    // The pane of the parser is live: the parser is taken out of a live pane, and nothing frees the
+    // pane in the parse (see `input_take`).
+    let Some(id) = ictx.pane() else {
+        return;
+    };
 
-        (*wp).output_generation = (*wp).output_generation.wrapping_add(1);
-        window_update_activity(window_id_of((*wp).window));
-        if !(*wp).flags.intersects(window_pane_flags::PANE_ACTIVITY) {
-            (*wp).flags |= window_pane_flags::PANE_ACTIVITY;
-            events_fire_pane("pane-activity", pane_id_of(wp));
-        }
-        (*wp).flags |= window_pane_flags::PANE_CHANGED;
-
-        // Flag new input while in a mode.
-        if !window_pane_mode_first(wp).is_null() {
-            (*wp).flags |= window_pane_flags::PANE_UNSEENCHANGES;
-        }
-
-        // NULL wp if there is a mode set as don't want to update the tty.
-        let mut sctx = if window_pane_mode_first(wp).is_null() {
-            screen_write_start_pane(wp, &raw mut (*wp).base)
-        } else {
-            screen_write_start(&raw mut (*wp).base)
-        };
-
-        // log_debug!("{}: %%{} {}, {} bytes: %.*s", "input_parse_buffer", (*wp).id, ictx.state).name, len, (int)len, buf);
-
-        input_parse(ictx, &mut sctx, buf);
-        sctx.stop();
+    with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            wp.output_generation = wp.output_generation.wrapping_add(1);
+        })
+    });
+    if let Some(w) = pane_window_id(id) {
+        window_update_activity(w);
     }
+    let first_activity = with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            let first = !wp.flags.intersects(window_pane_flags::PANE_ACTIVITY);
+            wp.flags |= window_pane_flags::PANE_ACTIVITY;
+            first
+        })
+    });
+    if first_activity == Some(true) {
+        events_fire_pane("pane-activity", id);
+    }
+    // Flag new input while in a mode.
+    let in_mode = window_pane_mode_first_id(id).is_some();
+    with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            wp.flags |= window_pane_flags::PANE_CHANGED;
+            if in_mode {
+                wp.flags |= window_pane_flags::PANE_UNSEENCHANGES;
+            }
+        })
+    });
+
+    // The writer has no pane if there is a mode set, as the tty is not to update.
+    let Some(mut sctx) = screen_write_start_input_id(id) else {
+        return;
+    };
+
+    input_parse(ictx, &mut sctx, buf);
+    sctx.stop();
 }
 
 /// Parse given input for the screen `s` of an owner (a popup or a view mode). `target` starts the
@@ -2915,48 +2854,47 @@ fn input_enter_rename(ictx: &mut input_ctx) {
 }
 
 /// Rename terminator (ST) received.
-#[expect(unsafe_code)]
-unsafe fn input_exit_rename(ictx: &mut input_ctx, _sctx: &mut screen_write_ctx<'_>) {
-    unsafe {
-        let wp = ictx.wp;
-
-        if wp.is_null() {
-            return;
-        }
-        if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
-            return;
-        }
-        if (*ictx.wp).options_ref().number("allow-rename") == 0 {
-            return;
-        }
-        log_debug!(
-            "{}: \"{}\"",
-            "input_exit_rename",
-            _s(ictx.input_buf.as_ptr())
-        );
-
-        if !utf8_isvalid(CStr::from_ptr(ictx.input_buf.as_ptr().cast()).to_bytes()) {
-            return;
-        }
-        let w = (*wp).window;
-
-        if ictx.input_len() == 0 {
-            if let Some(oo) = (*w).options.as_deref_mut() {
-                _ = options_remove_or_default_name(oo, "automatic-rename", None);
-                options_release_removed();
-            }
-            if (*w).options_ref().number("automatic-rename") == 0 {
-                window_set_name(w, c!(""), true);
-            }
-        } else {
-            if let Some(oo) = (*w).options.as_deref_mut() {
-                oo.set_number("automatic-rename", 0);
-            }
-            window_set_name(w, ictx.input_buf.as_ptr(), true);
-        }
-        server_redraw_window_borders(w);
-        server_status_window(w);
+fn input_exit_rename(ictx: &input_ctx) {
+    let Some(pane) = ictx.pane() else {
+        return;
+    };
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        return;
     }
+    let allowed = options_read(&[OptionsOwner::Pane(pane)], |sets| {
+        sets[0].number("allow-rename")
+    });
+    if allowed.unwrap_or(0) == 0 {
+        return;
+    }
+    let name = until_nul(&ictx.input_buf);
+    log_debug!("{}: \"{}\"", "input_exit_rename", _b(name));
+
+    if !utf8_isvalid(name) {
+        return;
+    }
+    let Some(w) = pane_window_id(pane) else {
+        return;
+    };
+
+    if ictx.input_len() == 0 {
+        options_write(OptionsOwner::Window(w), |oo| {
+            _ = options_remove_or_default_name(oo, "automatic-rename", None);
+        });
+        let automatic = options_read(&[OptionsOwner::Window(w)], |sets| {
+            sets[0].number("automatic-rename")
+        });
+        if automatic.unwrap_or(0) == 0 {
+            window_set_name_id(w, b"", true);
+        }
+    } else {
+        options_write(OptionsOwner::Window(w), |oo| {
+            oo.set_number("automatic-rename", 0);
+        });
+        window_set_name_id(w, name, true);
+    }
+    server_redraw_window_borders_id(w);
+    server_status_window_id(w);
 }
 
 /// Open UTF-8 character.
@@ -3630,17 +3568,16 @@ fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
     }
 }
 
-/// Send the clipboard to the terminal of the client of the parser. False if the parser has no
-/// client.
+/// Send the clipboard to the terminal of the client of the parser (the client of a popup). False
+/// if the parser has no client.
 fn input_client_selection(ictx: &input_ctx, clip: &[u8], data: &[u8]) -> bool {
-    if ictx.c.is_null() {
+    let InputOwner::Popup(id) = ictx.owner else {
         return false;
-    }
-    // SAFETY: the client of the parser is null or valid (the contract of the parser). The tty is
-    // not read by another reference while the function runs.
-    #[expect(unsafe_code)]
-    tty_set_selection_(unsafe { &mut (*ictx.c).tty }, Some(clip), data);
-    true
+    };
+    let Some(client) = with_state(|st| st.popups.with(id, |pd| pd.c.id())) else {
+        return false;
+    };
+    with_client_tty(client, |tty| tty_set_selection_(tty, Some(clip), data)).is_some()
 }
 
 /// Handle the OSC 104 sequence for unsetting (multiple) palette entries.
@@ -3727,36 +3664,31 @@ pub fn input_set_buffer_size(buffer_size: usize) {
 }
 
 /// The request timer of a pane fired: remove the requests that are too old.
-#[expect(unsafe_code)]
 extern "C-unwind" fn input_request_timer_pane(_fd: c_int, _events: c_short, arg: *mut c_void) {
-    if let Some(ictx) = input_of_pane(id_from_bits(arg)) {
-        // SAFETY: the pane holds the parser and keeps it where it is. The loop calls a timer with
-        // no scope of a table open.
-        unsafe { input_request_timer_callback(&mut *ictx) };
-    }
+    input_with_owner(
+        InputOwner::Pane(id_from_bits(arg)),
+        input_request_timer_callback,
+    );
 }
 
 /// Request timer. Remove any requests that are too old.
-#[expect(unsafe_code)]
-unsafe fn input_request_timer_callback(ictx: &mut input_ctx) {
-    unsafe {
-        let t = get_timer();
+fn input_request_timer_callback(ictx: &mut input_ctx) {
+    let t = monotonic_ms();
 
-        for id in ictx.requests.clone() {
-            let Some(ir) = input_request_fields(id) else {
-                continue;
-            };
-            if ir.t >= t.saturating_sub(INPUT_REQUEST_TIMEOUT) {
-                continue;
-            }
-            if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
-                input_send_queued_reply(ictx, id);
-            }
-            input_free_request_in(ictx, id);
+    for id in ictx.requests.clone() {
+        let Some(ir) = input_request_fields(id) else {
+            continue;
+        };
+        if ir.t >= t.saturating_sub(INPUT_REQUEST_TIMEOUT) {
+            continue;
         }
-        if !ictx.requests.is_empty() {
-            input_start_request_timer(ictx);
+        if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
+            input_send_queued_reply(ictx, id);
         }
+        input_free_request_in(ictx, id);
+    }
+    if !ictx.requests.is_empty() {
+        input_start_request_timer(ictx);
     }
 }
 
@@ -3790,15 +3722,6 @@ fn input_send_queued_reply(ictx: &input_ctx, id: RequestId) {
     }
 }
 
-/// The parser of an owner, if the owner has one (the owner holds it at the same address).
-fn input_of_owner(owner: InputOwner) -> Option<*mut input_ctx> {
-    match owner {
-        InputOwner::Pane(id) => input_of_pane(id),
-        InputOwner::Popup(id) => input_of_popup(id),
-        InputOwner::Copy(id) => window_copy_input_ptr(id),
-    }
-}
-
 /// Start the request timer.
 fn input_start_request_timer(ictx: &input_ctx) {
     let tv = timeval {
@@ -3811,29 +3734,25 @@ fn input_start_request_timer(ictx: &input_ctx) {
 }
 
 /// Create a request.
-#[expect(unsafe_code)]
 fn input_make_request(ictx: &mut input_ctx, type_: input_request_type) -> RequestId {
-    {
-        let id = take_next_request_id();
-        let ir = Box::new(input_request {
-            c: None,
-            owner: ictx.owner,
-            type_,
-            idx: 0,
-            // SAFETY: `get_timer` reads the clock.
-            t: unsafe { get_timer() },
-            end: input_end_type::INPUT_END_ST,
-            data: None,
-        });
-        with_state(|st| st.requests.insert(id, ir, 0));
+    let id = take_next_request_id();
+    let ir = Box::new(input_request {
+        c: None,
+        owner: ictx.owner,
+        type_,
+        idx: 0,
+        t: monotonic_ms(),
+        end: input_end_type::INPUT_END_ST,
+        data: None,
+    });
+    with_state(|st| st.requests.insert(id, ir, 0));
 
-        ictx.requests.push(id);
-        if ictx.requests.len() == 1 {
-            input_start_request_timer(ictx);
-        }
-
-        id
+    ictx.requests.push(id);
+    if ictx.requests.len() == 1 {
+        input_start_request_timer(ictx);
     }
+
+    id
 }
 
 /// Take a request out of the table and out of the list of its client (not out of the list of its
@@ -3844,14 +3763,12 @@ fn input_remove_request(id: RequestId) -> Option<Box<input_request>> {
 
 /// The requests that wait for a reply of a client, the oldest first (the IDs only grow, so their
 /// order is the order in which the requests were made).
-#[expect(unsafe_code)]
 fn input_client_requests(cid: ClientId) -> Vec<RequestId> {
     let mut list = Vec::new();
     with_state(|st| {
         let mut after = None;
-        while let Some((id, p)) = st.requests.next_live(after) {
-            // SAFETY: a request is valid while it is in the table, and nothing writes it here.
-            if unsafe { p.as_ref() }.c == Some(cid) {
+        while let Some((id, _)) = st.requests.next_live(after) {
+            if st.requests.with(id, |ir| ir.c == Some(cid)) == Some(true) {
                 list.push(id);
             }
             after = Some(id);
@@ -3865,17 +3782,43 @@ pub fn input_client_has_requests(cid: ClientId) -> bool {
     !input_client_requests(cid).is_empty()
 }
 
-/// Free a request.
-#[expect(unsafe_code)]
+/// Free a request. The caller has no reference to the parser (the callers that have one use
+/// `input_free_request_in`).
 fn input_free_request(id: RequestId) {
     let Some(ir) = input_remove_request(id) else {
         return;
     };
-    if let Some(ictx) = input_of_owner(ir.owner) {
-        // SAFETY: the owner holds the parser and keeps it where it is. The caller has no reference
-        // to the parser (the callers that have one use `input_free_request_in`).
-        unsafe { (*ictx).requests.retain(|r| *r != id) };
+    input_with_owner(ir.owner, |ictx| ictx.requests.retain(|r| *r != id));
+}
+
+/// The client that a request of a pane in the window `w` goes to: of the clients that are attached,
+/// show the window and have a started terminal, the one with the latest activity (the first of
+/// equals).
+fn input_request_client(w: Option<WindowId>) -> Option<ClientId> {
+    let mut best: Option<(ClientId, (i64, i64))> = None;
+    for cid in all_client_ids() {
+        let Some((session, started, activity)) = with_client(cid, |c| {
+            (
+                (!c.flags.intersects(CLIENT_UNATTACHEDFLAGS))
+                    .then(|| client_session_id(c))
+                    .flatten(),
+                c.tty.flags.intersects(tty_flags::TTY_STARTED),
+                (c.activity_time.tv_sec, c.activity_time.tv_usec),
+            )
+        }) else {
+            continue;
+        };
+        let Some(session) = session else {
+            continue;
+        };
+        if !w.is_some_and(|w| session_has_window(session, w)) || !started {
+            continue;
+        }
+        if best.is_none_or(|(_, best_activity)| activity > best_activity) {
+            best = Some((cid, activity));
+        }
     }
+    best.map(|(cid, _)| cid)
 }
 
 /// Free a request of the parser that the caller holds.
@@ -3890,45 +3833,12 @@ fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) 
     let Some(pane) = ictx.pane() else {
         return -1;
     };
-    let w = pane_window_id(pane);
-
-    // SAFETY: the clients of the list are valid while no server code runs. The loop calls none, and
-    // the pointer of the client that is chosen is used after the loop with no such call in
-    // between.
-    #[expect(unsafe_code)]
-    let c: *mut client = unsafe {
-        let mut c: *mut client = null_mut();
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-                continue;
-            }
-            if (*loop_).session.is_null()
-                || !w.is_some_and(|w| session_has_window(session_id_of((*loop_).session), w))
-            {
-                continue;
-            }
-            if !(*loop_).tty.flags.intersects(tty_flags::TTY_STARTED) {
-                continue;
-            }
-            if c.is_null()
-                || timer::new(&raw const (*loop_).activity_time)
-                    > timer::new(&raw const (*c).activity_time)
-            {
-                c = loop_;
-            }
-        }
-        c
-    };
-    if c.is_null() {
+    let Some(client_id) = input_request_client(pane_window_id(pane)) else {
         return -1;
-    }
+    };
 
     let id = input_make_request(ictx, type_);
     let end = ictx.input_end;
-    // SAFETY: `c` is a client of the list, and `input_make_request` runs no server code that frees
-    // it.
-    #[expect(unsafe_code)]
-    let client_id = unsafe { client_id_of(c) };
     with_state(|st| {
         st.requests.with_mut(id, |ir| {
             ir.c = Some(client_id);
@@ -3937,10 +3847,7 @@ fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) 
         })
     });
 
-    // SAFETY: as above: the client is valid, and nothing else holds a reference of its tty.
-    #[expect(unsafe_code)]
-    let tty = unsafe { &mut (*c).tty };
-    match type_ {
+    with_client_tty(client_id, |tty| match type_ {
         input_request_type::INPUT_REQUEST_PALETTE => {
             let s = format!("\x1b]4;{idx};?\x1b\\");
             tty_puts_(tty, s.as_bytes());
@@ -3949,7 +3856,7 @@ fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) 
             tty_putcode_ss(tty, tty_code_code::TTYC_MS, b"", b"?");
         }
         input_request_type::INPUT_REQUEST_QUEUE => (),
-    }
+    });
 
     0
 }
@@ -4015,43 +3922,38 @@ pub fn input_request_reply(c: ClientId, reply: InputReply<'_>) {
     let Some((found, found_fields)) = found else {
         return;
     };
-    // The parser that holds a request is alive: it frees its requests when it goes.
-    let Some(ptr) = input_of_owner(found_fields.owner) else {
-        return;
-    };
-    // SAFETY: the owner holds the parser and keeps it where it is. The caller runs no code of a
-    // parser, and a table is not open.
-    #[expect(unsafe_code)]
-    let ictx = unsafe { &mut *ptr };
-
-    // Send the queued replies before it, then its own reply and the queued
-    // replies that follow it.
-    let mut complete = false;
-    for id in ictx.requests.clone() {
-        let Some(ir) = input_request_fields(id) else {
-            continue;
-        };
-        if complete && ir.type_ != input_request_type::INPUT_REQUEST_QUEUE {
-            break;
-        }
-        if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
-            input_send_queued_reply(ictx, id);
-        } else if id == found {
-            match reply {
-                InputReply::Palette { idx, c } => input_request_palette_reply(ictx, ir, idx, c),
-                InputReply::Clipboard { buf, clip } => input_request_clipboard_reply(ir, buf, clip),
+    // The parser that holds a request is alive: it frees its requests when it goes. The caller runs
+    // no code of a parser, and a table is not open.
+    input_with_owner(found_fields.owner, |ictx| {
+        // Send the queued replies before it, then its own reply and the queued
+        // replies that follow it.
+        let mut complete = false;
+        for id in ictx.requests.clone() {
+            let Some(ir) = input_request_fields(id) else {
+                continue;
+            };
+            if complete && ir.type_ != input_request_type::INPUT_REQUEST_QUEUE {
+                break;
             }
-            complete = true;
+            if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
+                input_send_queued_reply(ictx, id);
+            } else if id == found {
+                match reply {
+                    InputReply::Palette { idx, c } => input_request_palette_reply(ictx, ir, idx, c),
+                    InputReply::Clipboard { buf, clip } => {
+                        input_request_clipboard_reply(ir, buf, clip);
+                    }
+                }
+                complete = true;
+            }
+            input_free_request_in(ictx, id);
         }
-        input_free_request_in(ictx, id);
-    }
+    });
 }
 
 /// Cancel pending requests for client.
-#[expect(unsafe_code)]
-pub unsafe fn input_cancel_requests(c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    for id in input_client_requests(unsafe { client_id_of(c) }) {
+pub fn input_cancel_requests(c: ClientId) {
+    for id in input_client_requests(c) {
         input_free_request(id);
     }
 }
@@ -4177,14 +4079,7 @@ mod tests {
     #[expect(unsafe_code)]
     fn parser() -> Box<input_ctx> {
         // SAFETY: all the pointers are null: nothing reads a pane, a client or a palette.
-        unsafe {
-            input_init(
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                InputOwner::Copy(ModeId(0)),
-            )
-        }
+        unsafe { input_init(null_mut(), InputOwner::Copy(ModeId(0))) }
     }
 
     #[derive(Debug, PartialEq)]
@@ -4576,13 +4471,11 @@ mod no_panic_tests {
                 let mut s: screen = zeroed();
                 screen_init(&raw mut s, sx, sy, limit);
                 let mut ictx = input_init(
-                    null_mut(),
                     if with_palette {
                         &raw mut palette
                     } else {
                         null_mut()
                     },
-                    null_mut(),
                     InputOwner::Copy(ModeId(0)),
                 );
                 let mut rest = &data[..];
