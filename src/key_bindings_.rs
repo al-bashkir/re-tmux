@@ -340,7 +340,7 @@ pub fn key_binding_info(table: KeyTableId, key: key_code) -> Option<KeyBindingIn
         note,
         table,
         repeat: flags & KEY_BINDING_REPEAT != 0,
-        command: cmd_list_print(&cmdlist, CMD_LIST_PRINT_ESCAPED | CMD_LIST_PRINT_NO_GROUPS),
+        command: cmdlist.print(CMD_LIST_PRINT_ESCAPED | CMD_LIST_PRINT_NO_GROUPS),
     })
 }
 
@@ -452,11 +452,11 @@ fn key_table_rows_of(table: KeyTableId, only: Option<key_code>) -> Vec<KeyRow> {
     .unwrap_or_default();
     rows.into_iter()
         .map(|(key, note, flags, cmdlist, default)| {
-            let command = cmd_list_print(&cmdlist, 0);
+            let command = cmdlist.print(0);
             let (changed, default_command) = match default {
                 None => (true, None),
                 Some((dflags, dnote, dcmdlist)) => {
-                    let default_command = cmd_list_print(&dcmdlist, 0);
+                    let default_command = dcmdlist.print(0);
                     let changed = flags != dflags || note != dnote || command != default_command;
                     (changed, Some(default_command))
                 }

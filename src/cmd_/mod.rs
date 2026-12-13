@@ -573,11 +573,6 @@ impl cmd_list {
     }
 }
 
-/// The text of the list (adapter for the callers that hold a reference).
-pub fn cmd_list_print(cmdlist: &cmd_list, flags: c_int) -> Vec<u8> {
-    cmdlist.print(flags)
-}
-
 /// Copy a list, and put the arguments of the command in the strings of its commands.
 pub fn cmd_list_copy(cmdlist: &cmd_list, argv: &[&[u8]]) -> cmd_list {
     let mut group: u32 = cmdlist.group;
@@ -687,33 +682,28 @@ pub fn mouse_pane_in(wl: WinlinkId, m: &mouse_event) -> Option<Option<PaneId>> {
     Some(wp)
 }
 
-/// `mouse_pane` for pointers (adapter for the callers that hold the session, the winlink and the
-/// pane): the session is in `sp` and the winlink in `wlp` (when they are not null); the session
-/// also when the pane is not found.
-///
-/// # Safety
-///
-/// `m` is a valid mouse event, and `sp` and `wlp` are valid for a write or null.
-pub unsafe fn cmd_mouse_pane(
-    m: *mut mouse_event,
-    sp: *mut *mut session,
-    wlp: *mut *mut winlink,
-) -> Option<NonNull<window_pane>> {
-    // SAFETY: as the caller says.
-    let (s, wl) = mouse_window(unsafe { &*m })?;
-    if !sp.is_null() {
-        // SAFETY: as the caller says.
-        unsafe { *sp = session_ptr(s) };
-    }
-    let wl = wl?;
-    // SAFETY: as the caller says.
-    let wp = mouse_pane_in(wl, unsafe { &*m })?;
+/// What a mouse event is on (`mouse_pane`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MousePane {
+    /// The session of the event, also when the pane is not found.
+    pub session: SessionId,
+    /// The winlink of the event: only if the pane lookup went to its end.
+    pub winlink: Option<WinlinkId>,
+    /// The pane of the event, or the active pane of its window.
+    pub pane: Option<PaneId>,
+}
 
-    if !wlp.is_null() {
-        // SAFETY: as the caller says.
-        unsafe { *wlp = winlink_ptr(wl) };
-    }
-    wp.and_then(|wp| NonNull::new(pane_ptr(wp)))
+/// The session, the winlink and the pane of a mouse event. There is no result if the event has no
+/// session (see `mouse_window`). If the session has no winlink for the event, or the pane is not
+/// valid (see `mouse_pane_in`), the result has the session only.
+pub fn mouse_pane(m: &mouse_event) -> Option<MousePane> {
+    let (session, wl) = mouse_window(m)?;
+    let found = wl.and_then(|wl| Some((wl, mouse_pane_in(wl, m)?)));
+    Some(MousePane {
+        session,
+        winlink: found.map(|(wl, _)| wl),
+        pane: found.and_then(|(_, wp)| wp),
+    })
 }
 
 /// Replace the first %% or any %idx in template by s. %% is intended for use in single quotes, so

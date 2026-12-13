@@ -313,20 +313,23 @@ fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if args.has(b'M') {
-        let mut s: *mut session = null_mut();
-        // SAFETY: `m` is the local copy of the mouse event, and `s` is an out pointer.
-        let mouse_wp = unsafe { cmd_mouse_pane(&raw mut m, &raw mut s, null_mut()) };
-        let Some(mouse_wp) = mouse_wp else {
+        let Some(MousePane {
+            session,
+            pane: Some(mouse_wp),
+            ..
+        }) = mouse_pane(&m)
+        else {
             cmdq_error_id!(item, "no mouse target");
             return cmd_retval::CMD_RETURN_ERROR;
         };
+        let (s, mouse_wp) = (session_ptr(session), pane_ptr(mouse_wp));
         let key = m.key;
         // SAFETY: the pointers are the ones that the tables give just now, and the pane code uses
         // them for this call only (the session is the one of the mouse; the winlink is the one of
         // the target, as in tmux).
         unsafe {
             window_pane_key(
-                mouse_wp.as_ptr(),
+                mouse_wp,
                 client_ptr(tc),
                 s,
                 target.wl_ptr(),

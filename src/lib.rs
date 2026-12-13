@@ -2450,15 +2450,6 @@ impl cmd_find_state {
         self.wp.map_or(null_mut(), pane_ptr_any)
     }
 
-    /// Set the session of the state (adapter for old code that has a pointer).
-    ///
-    /// # Safety
-    /// `s` is null or points to a live or closed session.
-    unsafe fn set_s_ptr(&mut self, s: *mut session) {
-        // SAFETY: the caller gives a valid session if it is not null.
-        self.s = (!s.is_null()).then(|| unsafe { session_id_of(s) });
-    }
-
     /// Set the winlink of the state (adapter for old code that has a pointer).
     ///
     /// # Safety
@@ -2466,15 +2457,6 @@ impl cmd_find_state {
     unsafe fn set_wl_ptr(&mut self, wl: *mut winlink) {
         // SAFETY: the caller gives a valid winlink if it is not null.
         self.wl = (!wl.is_null()).then(|| unsafe { winlink_id_of(wl) });
-    }
-
-    /// Set the pane of the state (adapter for old code that has a pointer).
-    ///
-    /// # Safety
-    /// `wp` is null or points to a live or closed pane.
-    unsafe fn set_wp_ptr(&mut self, wp: *mut window_pane) {
-        // SAFETY: the caller gives a valid pane if it is not null.
-        self.wp = (!wp.is_null()).then(|| unsafe { pane_id_of(wp) });
     }
 }
 

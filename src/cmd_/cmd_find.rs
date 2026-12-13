@@ -859,30 +859,17 @@ impl cmd_find_state {
     }
 
     /// The state of the pane that a mouse event is on, or none.
-    ///
-    /// # Safety
-    /// `m` points to a valid mouse event.
-    pub unsafe fn from_mouse(m: *mut mouse_event, flags: cmd_find_flags) -> Option<Self> {
-        // SAFETY: the caller gives a valid event.
-        if !unsafe { (*m).valid } {
+    pub fn from_mouse(m: &mouse_event, flags: cmd_find_flags) -> Option<Self> {
+        if !m.valid {
             return None;
         }
 
-        let mut s = null_mut();
-        let mut wl = null_mut();
-        // SAFETY: the event is valid. The out-parameters are null or live objects.
-        let wp: *mut window_pane =
-            unsafe { transmute_ptr(cmd_mouse_pane(m, &raw mut s, &raw mut wl)) };
-        if wp.is_null() {
-            return None;
-        }
+        let found = mouse_pane(m)?;
+        let wp = found.pane?;
         let mut fs = Self::cleared(flags);
-        // SAFETY: the pointers are null or live objects of the mouse event.
-        unsafe {
-            fs.set_s_ptr(s);
-            fs.set_wl_ptr(wl);
-            fs.set_wp_ptr(wp);
-        }
+        fs.s = Some(found.session);
+        fs.wl = found.winlink;
+        fs.wp = Some(wp);
         fs.w = fs.wl.and_then(winlink_window);
         fs.log("cmd_find_from_mouse");
         Some(fs)
@@ -980,7 +967,7 @@ pub unsafe fn cmd_find_from_mouse(
     flags: cmd_find_flags,
 ) -> i32 {
     // SAFETY: the caller gives a valid state and event.
-    unsafe { cmd_find_store(fs, cmd_find_state::from_mouse(m, flags), flags) }
+    unsafe { cmd_find_store(fs, cmd_find_state::from_mouse(&*m, flags), flags) }
 }
 
 pub unsafe fn cmd_find_from_client(
@@ -1149,26 +1136,26 @@ impl cmd_find_state {
 
             // Mouse target is a plain = or {mouse}.
             if target == b"=" || target == b"{mouse}" {
-                let mut event_m =
-                    cmdq_get_event_id(item).map_or_else(mouse_event::default, |e| e.m);
-                let m = &raw mut event_m;
+                let m = cmdq_get_event_id(item).map_or_else(mouse_event::default, |e| e.m);
                 match type_ {
                     cmd_find_type::CMD_FIND_PANE => {
-                        let mut s = self.s_ptr();
-                        let mut wl = self.wl_ptr();
-                        let wp = transmute_ptr(cmd_mouse_pane(m, &raw mut s, &raw mut wl));
-                        self.set_s_ptr(s);
-                        self.set_wl_ptr(wl);
-                        self.set_wp_ptr(wp);
-                        if !wp.is_null() {
+                        // The session is set also when the pane is not found, the winlink only
+                        // when the lookup went to its end.
+                        let found = mouse_pane(&m);
+                        if let Some(found) = found {
+                            self.s = Some(found.session);
+                            self.wl = found.winlink.or(self.wl);
+                        }
+                        self.wp = found.and_then(|found| found.pane);
+                        if self.wp.is_some() {
                             self.w = self.wl.and_then(winlink_window);
                         } else {
                             // FALLTHROUGH; copied from below
-                            self.take_mouse_window(&*m);
+                            self.take_mouse_window(&m);
                         }
                     }
                     cmd_find_type::CMD_FIND_WINDOW | cmd_find_type::CMD_FIND_SESSION => {
-                        self.take_mouse_window(&*m);
+                        self.take_mouse_window(&m);
                     }
                 }
                 if self.wp.is_none() {

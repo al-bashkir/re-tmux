@@ -340,7 +340,7 @@ impl options_entry {
     fn value_to_bytes(&self, ov: &OptionsValue, numeric: i32) -> Vec<u8> {
         if self.is_command() {
             return match ov {
-                OptionsValue::Command(cmdlist) => cmd_list_print(cmdlist, 0),
+                OptionsValue::Command(cmdlist) => cmdlist.print(0),
                 _ => Vec::new(),
             };
         }

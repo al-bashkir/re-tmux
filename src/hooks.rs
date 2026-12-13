@@ -135,7 +135,7 @@ fn hooks_insert_one(
         return item;
     };
     if log_get_level() != 0 {
-        let s = cmd_list_print(cmdlist, 0);
+        let s = cmdlist.print(0);
         log_debug!(
             "{}: hook {} is: {}",
             "hooks_insert_one",
