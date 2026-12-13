@@ -750,7 +750,7 @@ pub fn popup_modify(
         if !cp.is_null() {
             // SAFETY: the pointer is of a client that the table holds, and `tty_resize` changes
             // the terminal of that client only.
-            unsafe { tty_resize(&raw mut (*cp).tty) };
+            unsafe { tty_resize(&mut (*cp).tty) };
         }
     }
 

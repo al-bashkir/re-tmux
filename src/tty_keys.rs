@@ -853,12 +853,8 @@ fn tty_keys_add1(mut tkp: &mut Option<Box<tty_key>>, mut s: &[u8], key: key_code
     }
 }
 
-/// Initialise a key tree from the table.
-///
-/// # Safety
-/// `tty.term` is the valid terminal of the tty, and the global options are valid.
-#[expect(unsafe_code)]
-pub unsafe fn tty_keys_build(tty: &mut tty) {
+/// Initialise a key tree from the table. The tty has a terminal.
+pub fn tty_keys_build(tty: &mut tty) {
     // Free the old tree.
     tty.key_tree = None;
 
@@ -888,14 +884,16 @@ pub unsafe fn tty_keys_build(tty: &mut tty) {
         }
     }
 
-    // SAFETY: the caller promises that the terminal is valid; the string lives as long as the
-    // terminal does and is only read here.
-    unsafe {
-        for tdkc in &TTY_DEFAULT_CODE_KEYS {
-            let s = tty_term_string(tty.term, tdkc.code);
-            if !s.is_empty() {
-                tty_keys_add(&mut tty.key_tree, s, tdkc.key);
-            }
+    // The strings are copied out of the terminal, so that the tree can be changed while they are
+    // added (the tree and the terminal are two parts of the tty). This runs when the tty opens
+    // and when a key option changes.
+    let code_keys: Vec<(Vec<u8>, key_code)> = TTY_DEFAULT_CODE_KEYS
+        .iter()
+        .map(|tdkc| (tty.term().string(tdkc.code).to_vec(), tdkc.key))
+        .collect();
+    for (s, key) in code_keys {
+        if !s.is_empty() {
+            tty_keys_add(&mut tty.key_tree, &s, key);
         }
     }
 

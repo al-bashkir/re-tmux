@@ -621,7 +621,7 @@ pub fn server_client_lost_id(id: ClientId) {
     }
     if flags_of().intersects(client_flag::TERMINAL) {
         // SAFETY: as above; the terminal is a field of the client.
-        unsafe { tty_free(&raw mut (*c).tty) };
+        unsafe { tty_free(&mut (*c).tty) };
     }
     let term_type = client_update(id, |c| {
         drop(c.ttyname.take());
@@ -767,7 +767,7 @@ pub unsafe fn server_client_suspend(c: *mut client) {
             return;
         }
 
-        tty_stop_tty(&raw mut (*c).tty);
+        tty_stop_tty(&mut (*c).tty);
         (*c).flags |= client_flag::SUSPENDED;
         client_peer_send(&*c, msgtype::MSG_SUSPEND, &[]);
     }
@@ -3514,8 +3514,8 @@ fn server_client_dispatch_resize(id: ClientId) {
     let (old_sx, old_sy) = unsafe {
         server_client_update_latest(id);
         let old = ((*c).tty.sx, (*c).tty.sy);
-        tty_resize(&raw mut (*c).tty);
-        tty_repeat_requests(&raw mut (*c).tty, false);
+        tty_resize(&mut (*c).tty);
+        tty_repeat_requests(&mut (*c).tty, false);
         old
     };
     recalculate_sizes();
@@ -3536,7 +3536,7 @@ fn server_client_dispatch_exiting(id: ClientId) {
     recalculate_sizes();
     let c = client_ptr_any(id);
     // SAFETY: `c` is the pointer of a client in the table, and no scope is open.
-    unsafe { tty_close(&raw mut (*c).tty) };
+    unsafe { tty_close(&mut (*c).tty) };
     client_send(id, msgtype::MSG_EXITED, &[]);
 }
 
@@ -3576,7 +3576,7 @@ fn server_client_dispatch_wakeup(id: ClientId) {
 
     let c = client_ptr_any(id);
     // SAFETY: `c` is the pointer of a client in the table, and no scope is open.
-    unsafe { tty_start_tty(&raw mut (*c).tty) };
+    unsafe { tty_start_tty(&mut (*c).tty) };
     server_redraw_client_id(id);
     recalculate_sizes();
 
@@ -3635,7 +3635,7 @@ fn server_client_command_done(item: CmdqItemId) -> cmd_retval {
             if flags.intersects(client_flag::CONTROL) {
                 control_ready(c);
             }
-            tty_send_requests(&raw mut (*c).tty);
+            tty_send_requests(&mut (*c).tty);
         }
     }
     cmd_retval::CMD_RETURN_NORMAL
@@ -3881,7 +3881,7 @@ fn server_client_identify_done(id: ClientId) {
             if tty_init(&raw mut (*c).tty, c) != 0 {
                 drop((*c).fd.take());
             } else {
-                tty_resize(&raw mut (*c).tty);
+                tty_resize(&mut (*c).tty);
                 (*c).flags |= client_flag::TERMINAL;
             }
             drop((*c).out_fd.take());
@@ -4272,7 +4272,7 @@ unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
 
         // Request foreground and background colour again. Don't forward 2031 to panes until a
         // response is received.
-        tty_repeat_requests(&raw mut (*c).tty, true);
+        tty_repeat_requests(&mut (*c).tty, true);
     }
 }
 

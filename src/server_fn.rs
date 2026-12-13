@@ -289,7 +289,7 @@ pub unsafe fn server_lock_client_id(c: ClientId) {
     // SAFETY: `c` is the pointer of the entry that the lookup above found, and nothing removes a
     // client in these calls. The tty and the peer are valid as the caller says.
     unsafe {
-        tty_stop_tty(&raw mut (*c).tty);
+        tty_stop_tty(&mut (*c).tty);
         if let Some(fd) = client_fd(c) {
             tty_raw(
                 fd,
