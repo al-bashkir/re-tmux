@@ -2284,7 +2284,7 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
             unsafe {
                 server_client_update_theme_colours(loop_);
                 if (*loop_).tty.flags.intersects(tty_flags::TTY_OPENED) {
-                    tty_invalidate(&raw mut (*loop_).tty);
+                    tty_invalidate(&mut (*loop_).tty);
                 }
                 server_redraw_client(loop_);
             }

@@ -364,11 +364,7 @@ pub fn server_client_set_flags_id(c: ClientId, flags: &CStr) {
 
 /// Set the size of the terminal of a client (adapter for the commands that have a client ID).
 pub fn tty_set_size_id(c: ClientId, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
-    let c = client_ptr_any(c);
-    if !c.is_null() {
-        // SAFETY: the table gave the pointer of a client just now, so its terminal is valid.
-        unsafe { tty_set_size(&raw mut (*c).tty, sx, sy, xpixel, ypixel) };
-    }
+    with_client_tty(c, |tty| tty_set_size(tty, sx, sy, xpixel, ypixel));
 }
 
 /// Update the offsets of a client for its window (adapter for the commands that have a client ID).
@@ -395,11 +391,7 @@ pub fn with_client_tty<R>(c: ClientId, f: impl FnOnce(&mut tty) -> R) -> Option<
 
 /// Ask the terminal of a client for its clipboard (adapter for the commands that have a client ID).
 pub fn tty_clipboard_query_id(c: ClientId) {
-    let c = client_ptr_any(c);
-    if !c.is_null() {
-        // SAFETY: the table gave the pointer of a client just now, so its terminal is valid.
-        unsafe { tty_clipboard_query(&raw mut (*c).tty) };
-    }
+    with_client_tty(c, tty_clipboard_query);
 }
 
 /// Read a reply with the foreground or background colour of a terminal (adapter for the commands

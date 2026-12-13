@@ -1209,8 +1209,6 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         let fwp: *mut window_pane;
 
         // u_int sx, sy, px, py;
-        let mut sx: u32 = 0;
-        let mut sy: u32 = 0;
         let mut px: u32 = 0;
         let mut py: u32 = 0;
         // Are px and py the position of the event in the window? (C reads them unset after a
@@ -1376,13 +1374,8 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 }
                 px = x.saturating_sub((*m).sidebar);
 
-                tty_window_offset(
-                    &raw mut (*c).tty,
-                    &raw mut (*m).ox,
-                    &raw mut (*m).oy,
-                    &raw mut sx,
-                    &raw mut sy,
-                );
+                let (_, ox, oy, sx, sy) = tty_window_offset(&(*c).tty);
+                ((*m).ox, (*m).oy) = (ox, oy);
                 log_debug!(
                     "mouse window @{} at {},{} ({}x{})",
                     (*(*(*s).curw).window).id,
@@ -2755,7 +2748,6 @@ unsafe fn server_client_prompt_cursor(
 ) -> bool {
     unsafe {
         let tty = &raw mut (*c).tty;
-        let (mut ox, mut oy, mut sx, mut sy) = (0, 0, 0, 0);
 
         if !window_pane_has_prompt(wp) {
             return false;
@@ -2763,7 +2755,7 @@ unsafe fn server_client_prompt_cursor(
         *mode &= !mode_flag::MODE_CURSOR;
 
         // The positions are signed: a floating pane can be partly outside the window.
-        tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
+        let (_, ox, oy, sx, sy) = tty_window_offset(&*tty);
         let (ox, oy, sx, sy) = (ox as i64, oy as i64, sx as i64, sy as i64);
         let py = if status_at_line(c) == 0 {
             (*wp).yoff as i64
@@ -2812,10 +2804,6 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
 
         let mut cx = 0;
         let mut cy = 0;
-        let mut ox = 0;
-        let mut oy = 0;
-        let mut sx = 0;
-        let mut sy = 0;
 
         if (*c)
             .flags
@@ -2851,8 +2839,8 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         }
 
         // Reset region and margin.
-        tty_region_off(tty);
-        tty_margin_off(tty);
+        tty_region_off(&mut *tty);
+        tty_margin_off(&mut *tty);
 
         // Move cursor to pane cursor and offset.
         if !(*c).prompt.is_null() {
@@ -2860,7 +2848,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
             (cx, cy) = status_prompt_cursor(client_id_of(c));
         } else if !wp.is_null() && (*c).overlay.is_none() {
             if (*w).menu.is_some() {
-                tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
+                let (_, ox, oy, sx, sy) = tty_window_offset(&*tty);
                 if cx < ox || cx >= ox.wrapping_add(sx) || cy < oy || cy >= oy.wrapping_add(sy) {
                     mode &= !mode_flag::MODE_CURSOR;
                 } else {
@@ -2878,7 +2866,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                 cursor = 0;
                 pane_mode = (*s).mode;
 
-                tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
+                let (_, ox, oy, sx, sy) = tty_window_offset(&*tty);
                 // The pane offsets are signed (a floating pane can be partly outside the window).
                 let wcx = (*wp).xoff as i64 + (*s).cx as i64;
                 let wcy = (*wp).yoff as i64 + (*s).cy as i64;
@@ -2925,7 +2913,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         }
         if !pane_mode.intersects(mode_flag::MODE_SYNC) {
             // log_debug!("%s: cursor to %u,%u", __func__, cx, cy);
-            tty_cursor(tty, cx, cy);
+            tty_cursor(&mut *tty, cx, cy);
         } else {
             mode &= !CURSOR_MODES;
             mode |= (*tty).mode & CURSOR_MODES;
@@ -2964,11 +2952,11 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         }
 
         // Set the terminal mode and reset attributes.
-        tty_update_mode(tty, mode, s);
-        tty_reset(tty);
+        tty_update_mode(&mut *tty, mode, s.as_ref());
+        tty_reset(&mut *tty);
 
         // All writing must be done, send a sync end (if it was started).
-        tty_sync_end(tty);
+        tty_sync_end(&mut *tty);
         (*tty).flags |= flags;
     }
 }
@@ -3336,7 +3324,7 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
         // Put the tty back how it was.
         (*tty).flags =
             ((*tty).flags & !tty_flags::TTY_NOCURSOR) | (tflags & tty_flags::TTY_NOCURSOR);
-        tty_update_mode(tty, mode, null_mut());
+        tty_update_mode(&mut *tty, mode, None);
         (*tty).flags = ((*tty).flags
             & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR))
             | tflags;
@@ -3367,7 +3355,7 @@ pub unsafe fn server_client_set_title(c: *mut client) {
         let text = until_nul(&title);
         if (*c).title.as_deref() != Some(text) {
             (*c).title = Some(text.into());
-            tty_set_title_(&mut (*c).tty, text);
+            tty_set_title(&mut (*c).tty, text);
         }
     }
 }
@@ -3386,7 +3374,7 @@ pub unsafe fn server_client_set_path(c: *mut client) {
         let text = cstr_bytes(path).unwrap_or_default();
         if (*c).path.as_deref() != Some(text) {
             (*c).path = Some(text.into());
-            tty_set_path(&raw mut (*c).tty, path);
+            tty_set_path(&mut (*c).tty, text);
         }
     }
 }
@@ -3407,7 +3395,7 @@ unsafe fn server_client_set_progress_bar(c: *mut client) {
             return;
         }
         (*c).progress_bar = pane_pb;
-        tty_set_progress_bar(&raw mut (*c).tty, &raw const (*c).progress_bar);
+        tty_set_progress_bar(&mut (*c).tty, (*c).progress_bar);
     }
 }
 
@@ -4277,7 +4265,7 @@ unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
         if (*c).theme != old {
             server_client_update_theme_colours(c);
             if (*c).tty.flags.intersects(tty_flags::TTY_OPENED) {
-                tty_invalidate(&raw mut (*c).tty);
+                tty_invalidate(&mut (*c).tty);
             }
             server_redraw_client(c);
         }

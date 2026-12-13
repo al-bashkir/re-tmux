@@ -286,14 +286,9 @@ pub unsafe fn screen_write_set_client(
             return -1;
         }
 
-        if tty_window_offset(
-            &raw mut c.tty,
-            &raw mut ttyctx.wox,
-            &raw mut ttyctx.woy,
-            &raw mut ttyctx.wsx,
-            &raw mut ttyctx.wsy,
-        ) != 0
-        {
+        let (bigger, wox, woy, wsx, wsy) = tty_window_offset(&c.tty);
+        (ttyctx.wox, ttyctx.woy, ttyctx.wsx, ttyctx.wsy) = (wox, woy, wsx, wsy);
+        if bigger != 0 {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         } else {
             ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;

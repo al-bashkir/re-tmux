@@ -1601,7 +1601,8 @@ unsafe fn tty_keys_winsz(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
         match tty_keys_winsz_parse(buf)? {
             WinszReply::Chars { size, sx, sy } => {
                 // Window size in characters.
-                tty_set_size(tty, sx, sy, (*tty).xpixel, (*tty).ypixel);
+                let (xpixel, ypixel) = ((*tty).xpixel, (*tty).ypixel);
+                tty_set_size(&mut *tty, sx, sy, xpixel, ypixel);
                 Ok(size)
             }
             WinszReply::Pixels {
@@ -1620,8 +1621,9 @@ unsafe fn tty_keys_winsz(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
                 } else {
                     0
                 };
-                tty_set_size(tty, (*tty).sx, (*tty).sy, char_x, char_y);
-                tty_invalidate(tty);
+                let (sx, sy) = ((*tty).sx, (*tty).sy);
+                tty_set_size(&mut *tty, sx, sy, char_x, char_y);
+                tty_invalidate(&mut *tty);
 
                 (*tty).flags &= !tty_flags::TTY_WINSIZEQUERY;
                 Ok(size)

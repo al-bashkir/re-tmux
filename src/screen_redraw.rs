@@ -341,7 +341,7 @@ impl redraw_draw_ctx<'_> {
 
     /// Move the cursor (`tty_cursor`).
     fn cursor(&self, x: u32, y: u32) {
-        self.with_tty(|tty| tty_cursor_(tty, x, y));
+        self.with_tty(|tty| tty_cursor(tty, x, y));
     }
 
     /// Write a cell (`tty_cell`).
@@ -361,13 +361,13 @@ impl redraw_draw_ctx<'_> {
     fn start(&self) {
         self.with_tty(|tty| {
             tty_sync_start(tty);
-            tty_update_mode_(tty, tty.mode & !CURSOR_MODES, None);
+            tty_update_mode(tty, tty.mode & !CURSOR_MODES, None);
         });
     }
 
     /// End the draw (`tty_reset`).
     fn reset(&self) {
-        self.with_tty(tty_reset_);
+        self.with_tty(tty_reset);
     }
 
     /// Write a string of C (`tty_puts`).

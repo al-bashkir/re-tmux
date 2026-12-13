@@ -173,18 +173,12 @@ pub unsafe fn tty_resize(tty_ptr: *mut tty) {
         }
         // log_debug("%s: %s now %ux%u (%ux%u)", __func__, (*c).name, sx, sy, xpixel, ypixel);
         tty_set_size(tty, sx, sy, xpixel, ypixel);
-        tty_invalidate_(tty);
+        tty_invalidate(tty);
     }
 }
 
-/// Set the size of the terminal in cells and in pixels per cell (adapter for the resize code).
-///
-/// # Safety
-/// `tty` points to a tty.
-#[expect(unsafe_code)]
-pub unsafe fn tty_set_size(tty_ptr: *mut tty, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
-    // SAFETY: as the caller says.
-    let tty = unsafe { &mut *tty_ptr };
+/// Set the size of the terminal in cells and in pixels per cell.
+pub fn tty_set_size(tty: &mut tty, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
     tty.sx = sx;
     tty.sy = sy;
     tty.xpixel = xpixel;
@@ -392,7 +386,7 @@ pub extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, data: *mut c
 
     if tty.discarded < TTY_BLOCK_STOP(tty.sx, tty.sy) as usize {
         tty.flags &= !tty_flags::TTY_BLOCK;
-        tty_invalidate_(tty);
+        tty_invalidate(tty);
         return;
     }
     tty.discarded = 0;
@@ -650,7 +644,7 @@ pub unsafe fn tty_start_tty(tty_ptr: *mut tty) {
         tty_start_start_timer(tty);
 
         tty.flags |= tty_flags::TTY_STARTED;
-        tty_invalidate_(tty);
+        tty_invalidate(tty);
 
         if tty.ccolour != -1 {
             tty_force_cursor_colour(tty, -1);
@@ -875,7 +869,7 @@ pub unsafe fn tty_update_features(tty_ptr: *mut tty) {
         // example, this happens when DA responses are received.
         server_redraw_client(c);
 
-        tty_invalidate_(tty);
+        tty_invalidate(tty);
     }
 }
 
@@ -1054,7 +1048,7 @@ pub fn tty_set_italics(tty: &mut tty) {
 }
 
 /// Set the title of the terminal to the bytes `title`.
-pub fn tty_set_title_(tty: &mut tty, title: &[u8]) {
+pub fn tty_set_title(tty: &mut tty, title: &[u8]) {
     if !tty.has(tty_code_code::TTYC_TSL) || !tty.has(tty_code_code::TTYC_FSL) {
         return;
     }
@@ -1065,24 +1059,14 @@ pub fn tty_set_title_(tty: &mut tty, title: &[u8]) {
 }
 
 /// Set the progress bar of the terminal.
-pub fn tty_set_progress_bar_(tty: &mut tty, pb: progress_bar) {
+pub fn tty_set_progress_bar(tty: &mut tty, pb: progress_bar) {
     if tty.has(tty_code_code::TTYC_SPB) {
         tty_putcode_ii(tty, tty_code_code::TTYC_SPB, pb.state as i32, pb.progress);
     }
 }
 
-/// Set the progress bar of the terminal (adapter for the code of the client).
-///
-/// # Safety
-/// `tty` points to a tty, and `pb` to a progress bar.
-#[expect(unsafe_code)]
-pub unsafe fn tty_set_progress_bar(tty: *mut tty, pb: *const progress_bar) {
-    // SAFETY: as the caller says.
-    unsafe { tty_set_progress_bar_(&mut *tty, *pb) }
-}
-
 /// Set the path of the terminal to the bytes `path`.
-pub fn tty_set_path_(tty: &mut tty, path: &[u8]) {
+pub fn tty_set_path(tty: &mut tty, path: &[u8]) {
     if !tty.has(tty_code_code::TTYC_SWD) || !tty.has(tty_code_code::TTYC_FSL) {
         return;
     }
@@ -1090,17 +1074,6 @@ pub fn tty_set_path_(tty: &mut tty, path: &[u8]) {
     tty_putcode(tty, tty_code_code::TTYC_SWD);
     tty_puts_(tty, path);
     tty_putcode(tty, tty_code_code::TTYC_FSL);
-}
-
-/// Set the path of the terminal (adapter for the code of the client, which holds the tty and the
-/// path as pointers).
-///
-/// # Safety
-/// `tty` points to a tty, and `path` is a C string.
-#[expect(unsafe_code)]
-pub unsafe fn tty_set_path(tty: *mut tty, path: *const u8) {
-    // SAFETY: as the caller says.
-    unsafe { tty_set_path_(&mut *tty, CStr::from_ptr(path.cast()).to_bytes()) }
 }
 
 pub fn tty_force_cursor_colour(tty: &mut tty, mut c: i32) {
@@ -1227,18 +1200,8 @@ pub fn tty_update_cursor(tty: &mut tty, mode: mode_flag, s: Option<&screen>) -> 
     cmode
 }
 
-/// Set the mode of the terminal (cursor, mouse) for the screen `s`, as `tty_update_mode_` does
-/// (adapter for the code of the client, which holds the tty and the screen by pointer).
-///
-/// # Safety
-/// `tty` points to a tty, and `s` to a screen or is null.
-#[expect(unsafe_code)]
-pub unsafe fn tty_update_mode(tty: *mut tty, mode: mode_flag, s: *mut screen) {
-    // SAFETY: as the caller says.
-    unsafe { tty_update_mode_(&mut *tty, mode, s.as_ref()) }
-}
-
-pub fn tty_update_mode_(tty: &mut tty, mut mode: mode_flag, s: Option<&screen>) {
+/// Set the mode of the terminal (cursor, mouse) for the screen `s`.
+pub fn tty_update_mode(tty: &mut tty, mut mode: mode_flag, s: Option<&screen>) {
     if tty.flags.intersects(tty_flags::TTY_NOCURSOR) {
         mode &= !mode_flag::MODE_CURSOR;
     }
@@ -1308,24 +1271,10 @@ pub fn tty_repeat_space(tty: &mut tty, mut n: u32) {
     }
 }
 
-/// What offset should this window be drawn at?
-#[expect(unsafe_code)]
-pub unsafe fn tty_window_offset(
-    tty_ptr: *mut tty,
-    ox: *mut u32,
-    oy: *mut u32,
-    sx: *mut u32,
-    sy: *mut u32,
-) -> i32 {
-    unsafe {
-        let tty = &*tty_ptr;
-        *ox = tty.oox;
-        *oy = tty.ooy;
-        *sx = tty.osx;
-        *sy = tty.osy;
-
-        tty.oflag
-    }
+/// What offset should this window be drawn at? The flag (the window is bigger than the client),
+/// the offset and the size of the area that the client shows.
+pub fn tty_window_offset(tty: &tty) -> (i32, u32, u32, u32, u32) {
+    (tty.oflag, tty.oox, tty.ooy, tty.osx, tty.osy)
 }
 
 /// What offset should this window be drawn at?
@@ -1596,21 +1545,21 @@ pub fn tty_clear_line(tty: &mut tty, defaults: &grid_cell, py: u32, px: u32, nx:
     if !tty.client_overlay_clip() && !tty_fake_bce(tty, defaults, bg) {
         // Off the end of the line, use EL if available.
         if px + nx >= tty.sx && tty.has(tty_code_code::TTYC_EL) {
-            tty_cursor_(tty, px, py);
+            tty_cursor(tty, px, py);
             tty_putcode(tty, tty_code_code::TTYC_EL);
             return;
         }
 
         // At the start of the line. Use EL1.
         if px == 0 && tty.has(tty_code_code::TTYC_EL1) {
-            tty_cursor_(tty, px + nx - 1, py);
+            tty_cursor(tty, px + nx - 1, py);
             tty_putcode(tty, tty_code_code::TTYC_EL1);
             return;
         }
 
         // Section of line. Use ECH if possible.
         if tty.has(tty_code_code::TTYC_ECH) {
-            tty_cursor_(tty, px, py);
+            tty_cursor(tty, px, py);
             tty_putcode_i(tty, tty_code_code::TTYC_ECH, nx as i32);
             return;
         }
@@ -1622,7 +1571,7 @@ pub fn tty_clear_line(tty: &mut tty, defaults: &grid_cell, py: u32, px: u32, nx:
     for i in 0..n {
         let rr = tty.ranges()[i];
         if rr.nx != 0 {
-            tty_cursor_(tty, rr.px, py);
+            tty_cursor(tty, rr.px, py);
             tty_repeat_space(tty, rr.nx);
         }
     }
@@ -1747,7 +1696,7 @@ pub fn tty_clear_area(tty: &mut tty, ctx: &tty_ctx, py: u32, ny: u32, px: u32, n
     if !tty.client_overlay_clip() && !tty_fake_bce(tty, defaults, bg) {
         // Use ED if clearing off the bottom of the terminal.
         if px == 0 && px + nx >= tty.sx && py + ny >= tty.sy && tty.has(tty_code_code::TTYC_ED) {
-            tty_cursor_(tty, 0, py);
+            tty_cursor(tty, 0, py);
             tty_putcode(tty, tty_code_code::TTYC_ED);
             return;
         }
@@ -1778,7 +1727,7 @@ pub fn tty_clear_area(tty: &mut tty, ctx: &tty_ctx, py: u32, ny: u32, px: u32, n
             && tty.has(tty_code_code::TTYC_INDN)
         {
             tty_region(tty, py, py + ny - 1);
-            tty_margin_off_(tty);
+            tty_margin_off(tty);
             tty_putcode_i(tty, tty_code_code::TTYC_INDN, ny as i32);
             return;
         }
@@ -1932,14 +1881,9 @@ unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: &mut tty_ctx, c: &m
         }
 
         // Set the properties relevant to the current client.
-        if tty_window_offset(
-            &raw mut c.tty,
-            &raw mut ttyctx.wox,
-            &raw mut ttyctx.woy,
-            &raw mut ttyctx.wsx,
-            &raw mut ttyctx.wsy,
-        ) != 0
-        {
+        let (bigger, wox, woy, wsx, wsy) = tty_window_offset(&c.tty);
+        (ttyctx.wox, ttyctx.woy, ttyctx.wsx, ttyctx.wsy) = (wox, woy, wsx, wsy);
+        if bigger != 0 {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
         } else {
             ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
@@ -2009,7 +1953,7 @@ pub fn tty_sync_start(tty: &mut tty) {
     }
 }
 
-pub fn tty_sync_end_(tty: &mut tty) {
+pub fn tty_sync_end(tty: &mut tty) {
     if tty.flags.intersects(tty_flags::TTY_BLOCK) {
         return;
     }
@@ -2022,17 +1966,6 @@ pub fn tty_sync_end_(tty: &mut tty) {
         // log_debug("%s sync end", (*tty.client).name);
         tty_putcode_i(tty, tty_code_code::TTYC_SYNC, 2);
     }
-}
-
-/// End the synchronised update (adapter for the code of the client, which holds the tty by
-/// pointer).
-///
-/// # Safety
-/// `tty` points to a tty.
-#[expect(unsafe_code)]
-pub unsafe fn tty_sync_end(tty: *mut tty) {
-    // SAFETY: as the caller says.
-    unsafe { tty_sync_end_(&mut *tty) }
 }
 
 pub fn tty_client_ready(ctx: &tty_ctx, c: &client) -> bool {
@@ -2238,7 +2171,7 @@ pub fn tty_cmd_insertline(c: &mut client, ctx: &tty_ctx) {
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
     tty_region_pane(tty, ctx, ctx.orupper, ctx.orlower);
-    tty_margin_off_(tty);
+    tty_margin_off(tty);
     tty_cursor_pane(tty, ctx, ctx.ocx, ctx.ocy);
 
     tty_emulate_repeat(
@@ -2270,7 +2203,7 @@ pub fn tty_cmd_deleteline(c: &mut client, ctx: &tty_ctx) {
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
     tty_region_pane(tty, ctx, ctx.orupper, ctx.orlower);
-    tty_margin_off_(tty);
+    tty_margin_off(tty);
     tty_cursor_pane(tty, ctx, ctx.ocx, ctx.ocy);
 
     tty_emulate_repeat(
@@ -2338,18 +2271,18 @@ pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx) {
 
     if ctx.data.n() == 1 || !tty.has(tty_code_code::TTYC_INDN) {
         if !tty_use_margin(tty) {
-            tty_cursor_(tty, 0, tty.rlower);
+            tty_cursor(tty, 0, tty.rlower);
         } else {
-            tty_cursor_(tty, tty.rright, tty.rlower);
+            tty_cursor(tty, tty.rright, tty.rlower);
         }
         for _ in 0..ctx.data.n() {
             tty_putc(tty, b'\n');
         }
     } else {
         if tty.cy == u32::MAX {
-            tty_cursor_(tty, 0, 0);
+            tty_cursor(tty, 0, 0);
         } else {
-            tty_cursor_(tty, 0, tty.cy);
+            tty_cursor(tty, 0, tty.cy);
         }
         tty_putcode_i(tty, tty_code_code::TTYC_INDN, ctx.data.n() as i32);
     }
@@ -2391,7 +2324,7 @@ pub fn tty_cmd_clearendofscreen(c: &mut client, ctx: &tty_ctx) {
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
     tty_region_pane(tty, ctx, 0, ctx.sy - 1);
-    tty_margin_off_(tty);
+    tty_margin_off(tty);
 
     let mut px = 0;
     let mut nx = ctx.sx;
@@ -2412,7 +2345,7 @@ pub fn tty_cmd_clearstartofscreen(c: &mut client, ctx: &tty_ctx) {
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
     tty_region_pane(tty, ctx, 0, ctx.sy - 1);
-    tty_margin_off_(tty);
+    tty_margin_off(tty);
 
     let mut px = 0;
     let mut nx = ctx.sx;
@@ -2433,7 +2366,7 @@ pub fn tty_cmd_clearscreen(c: &mut client, ctx: &tty_ctx) {
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
     tty_region_pane(tty, ctx, 0, ctx.sy - 1);
-    tty_margin_off_(tty);
+    tty_margin_off(tty);
 
     let px = 0;
     let nx = ctx.sx;
@@ -2454,7 +2387,7 @@ pub fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx) {
     tty_attributes(tty, &GRID_DEFAULT_CELL, Some(&ctx.style_ctx));
 
     tty_region_pane(tty, ctx, 0, ctx.sy - 1);
-    tty_margin_off_(tty);
+    tty_margin_off(tty);
 
     for j in 0..ctx.sy {
         tty_cursor_pane(tty, ctx, 0, j);
@@ -2507,16 +2440,16 @@ pub fn tty_cmd_cell(c: &mut client, ctx: &tty_ctx) {
         tty_region_pane(tty, ctx, ctx.orupper, ctx.orlower);
     }
 
-    tty_margin_off_(tty);
+    tty_margin_off(tty);
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
-        tty_invalidate_(tty);
+        tty_invalidate(tty);
     }
     tty_cursor_pane_unless_wrap(tty, ctx, ctx.ocx, ctx.ocy);
 
     tty_cell(tty, gcp, Some(&ctx.style_ctx));
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_CELL_INVALIDATE) {
-        tty_invalidate_(tty);
+        tty_invalidate(tty);
     }
 }
 
@@ -2552,7 +2485,7 @@ pub unsafe fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx) {
             return;
         }
 
-        tty_margin_off_(tty);
+        tty_margin_off(tty);
         tty_cursor_pane_unless_wrap(tty, ctx, ctx.ocx, ctx.ocy);
         tty_attributes(tty, ctx.cell(), Some(&ctx.style_ctx));
 
@@ -2666,7 +2599,7 @@ pub unsafe fn tty_cmd_rawstring(c: &mut client, ctx: &tty_ctx) {
                 std::slice::from_raw_parts(data, size)
             },
         );
-        tty_invalidate_(tty);
+        tty_invalidate(tty);
     }
 }
 
@@ -2728,13 +2661,13 @@ pub fn tty_cmd_sixelimage(c: &mut client, ctx: &tty_ctx) {
             data.len(),
             String::from_utf8_lossy(&data)
         );
-        tty_region_off_(tty);
-        tty_margin_off_(tty);
-        tty_cursor_(tty, x, y);
+        tty_region_off(tty);
+        tty_margin_off(tty);
+        tty_cursor(tty, x, y);
 
         tty.flags |= tty_flags::TTY_NOBLOCK;
         tty_add(tty, &data);
-        tty_invalidate_(tty);
+        tty_invalidate(tty);
     }
 }
 
@@ -2795,7 +2728,7 @@ pub fn tty_cell(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_style_ctx>
     );
 }
 
-pub fn tty_reset_(tty: &mut tty) {
+pub fn tty_reset(tty: &mut tty) {
     if !grid_cells_equal(&tty.cell, &GRID_DEFAULT_CELL) {
         if tty.cell.link != 0 {
             tty_putcode_ss(tty, tty_code_code::TTYC_HLS, b"", b"");
@@ -2809,18 +2742,7 @@ pub fn tty_reset_(tty: &mut tty) {
     tty.last_cell = GRID_DEFAULT_CELL;
 }
 
-/// Reset the attributes of the terminal (adapter for the code of the client, which holds the tty
-/// by pointer).
-///
-/// # Safety
-/// `tty` points to a tty.
-#[expect(unsafe_code)]
-pub unsafe fn tty_reset(tty: *mut tty) {
-    // SAFETY: as the caller says.
-    unsafe { tty_reset_(&mut *tty) }
-}
-
-pub fn tty_invalidate_(tty: &mut tty) {
+pub fn tty_invalidate(tty: &mut tty) {
     tty.cell = GRID_DEFAULT_CELL;
     tty.last_cell = GRID_DEFAULT_CELL;
 
@@ -2838,40 +2760,19 @@ pub fn tty_invalidate_(tty: &mut tty) {
         tty_putcode(tty, tty_code_code::TTYC_SGR0);
 
         tty.mode = mode_flag::all();
-        tty_update_mode_(tty, mode_flag::MODE_CURSOR, None);
+        tty_update_mode(tty, mode_flag::MODE_CURSOR, None);
 
-        tty_cursor_(tty, 0, 0);
-        tty_region_off_(tty);
-        tty_margin_off_(tty);
+        tty_cursor(tty, 0, 0);
+        tty_region_off(tty);
+        tty_margin_off(tty);
     } else {
         tty.mode = mode_flag::MODE_CURSOR;
     }
 }
 
-/// Forget what the terminal shows (adapter for the code of the client, which holds the tty by
-/// pointer).
-///
-/// # Safety
-/// `tty` points to a tty.
-#[expect(unsafe_code)]
-pub unsafe fn tty_invalidate(tty: *mut tty) {
-    // SAFETY: as the caller says.
-    unsafe { tty_invalidate_(&mut *tty) }
-}
-
 /// Turn off margin.
-pub fn tty_region_off_(tty: &mut tty) {
+pub fn tty_region_off(tty: &mut tty) {
     tty_region(tty, 0, tty.sy - 1);
-}
-
-/// Turn off the region (adapter for the code of the client, which holds the tty by pointer).
-///
-/// # Safety
-/// `tty` points to a tty.
-#[expect(unsafe_code)]
-pub unsafe fn tty_region_off(tty: *mut tty) {
-    // SAFETY: as the caller says.
-    unsafe { tty_region_off_(&mut *tty) }
 }
 
 /// Set region inside pane.
@@ -2901,9 +2802,9 @@ pub fn tty_region(tty: &mut tty, rupper: u32, rlower: u32) {
     // explicit move to 0 first.
     if tty.cx >= tty.sx {
         if tty.cy == u32::MAX {
-            tty_cursor_(tty, 0, 0);
+            tty_cursor(tty, 0, 0);
         } else {
-            tty_cursor_(tty, 0, tty.cy);
+            tty_cursor(tty, 0, tty.cy);
         }
     }
 
@@ -2918,18 +2819,8 @@ pub fn tty_region(tty: &mut tty, rupper: u32, rlower: u32) {
 }
 
 /// Turn off margin.
-pub fn tty_margin_off_(tty: &mut tty) {
+pub fn tty_margin_off(tty: &mut tty) {
     tty_margin(tty, 0, tty.sx - 1);
-}
-
-/// Turn off the margin (adapter for the code of the client, which holds the tty by pointer).
-///
-/// # Safety
-/// `tty` points to a tty.
-#[expect(unsafe_code)]
-pub unsafe fn tty_margin_off(tty: *mut tty) {
-    // SAFETY: as the caller says.
-    unsafe { tty_margin_off_(&mut *tty) }
 }
 
 /// Set margin inside pane.
@@ -3000,22 +2891,12 @@ pub fn tty_cursor_pane_unless_wrap(tty: &mut tty, ctx: &tty_ctx, cx: u32, cy: u3
 // Move cursor inside pane.
 
 pub fn tty_cursor_pane(tty: &mut tty, ctx: &tty_ctx, cx: u32, cy: u32) {
-    tty_cursor_(tty, ctx.xoff + cx - ctx.wox, ctx.yoff + cy - ctx.woy);
+    tty_cursor(tty, ctx.xoff + cx - ctx.wox, ctx.yoff + cy - ctx.woy);
 }
 
 // Move cursor to absolute position.
 
-/// Move the cursor (adapter for the code of the client, which holds the tty by pointer).
-///
-/// # Safety
-/// `tty` points to a tty.
-#[expect(unsafe_code)]
-pub unsafe fn tty_cursor(tty: *mut tty, cx: u32, cy: u32) {
-    // SAFETY: as the caller says.
-    unsafe { tty_cursor_(&mut *tty, cx, cy) }
-}
-
-pub fn tty_cursor_(tty: &mut tty, mut cx: u32, cy: u32) {
+pub fn tty_cursor(tty: &mut tty, mut cx: u32, cy: u32) {
     if tty.flags.intersects(tty_flags::TTY_BLOCK) {
         return;
     }
@@ -3288,7 +3169,7 @@ pub fn tty_attributes(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_styl
     // If any bits are being cleared or the underline colour is now default,
     // reset everything.
     if tty.cell.attr.intersects(!gc2.attr) || tty.cell.us != gc2.us && gc2.us == 0 {
-        tty_reset_(tty);
+        tty_reset(tty);
     }
 
     // Set the colours. This may call tty_reset() (so it comes next) and
@@ -3363,7 +3244,7 @@ pub fn tty_colours(tty: &mut tty, gc: &grid_cell) {
     // colour.
     if COLOUR_DEFAULT(gc.fg) || COLOUR_DEFAULT(gc.bg) {
         if tty.flag(tty_code_code::TTYC_AX) == 0 {
-            tty_reset_(tty);
+            tty_reset(tty);
         } else {
             if COLOUR_DEFAULT(gc.fg) && !COLOUR_DEFAULT(tty.cell.fg) {
                 tty_puts_(tty, b"\x1b[39m");
@@ -3561,7 +3442,7 @@ pub fn tty_colours_fg(tty: &mut tty, gc: &grid_cell) {
         // If the current colour is an aixterm bright colour and the new is not,
         // reset because some terminals do not clear bright correctly.
         if tty.cell.fg >= 90 && tty.cell.fg <= 97 && (gc.fg < 90 || gc.fg > 97) {
-            tty_reset_(tty);
+            tty_reset(tty);
         }
 
         // Is this a 24-bit or 256-colour colour?
@@ -3833,7 +3714,7 @@ pub extern "C-unwind" fn tty_clipboard_query_callback(_fd: i32, _events: i16, da
 }
 
 /// Ask the terminal for its clipboard.
-pub fn tty_clipboard_query_(tty: &mut tty) {
+pub fn tty_clipboard_query(tty: &mut tty) {
     let tv = libc::timeval {
         tv_sec: TTY_QUERY_TIMEOUT as i64,
         tv_usec: 0,
@@ -3846,17 +3727,6 @@ pub fn tty_clipboard_query_(tty: &mut tty) {
         tty.flags |= tty_flags::TTY_OSC52QUERY;
         tty.clipboard_timer.add(Some(&tv));
     }
-}
-
-/// Ask the terminal for its clipboard (adapter for the code of the client, which holds the tty by
-/// pointer).
-///
-/// # Safety
-/// `tty` points to a tty.
-#[expect(unsafe_code)]
-pub unsafe fn tty_clipboard_query(tty: *mut tty) {
-    // SAFETY: as the caller says.
-    unsafe { tty_clipboard_query_(&mut *tty) }
 }
 
 /// The strings of the array of a server option, each up to its first NUL.

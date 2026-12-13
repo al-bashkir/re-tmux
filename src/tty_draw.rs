@@ -45,21 +45,21 @@ fn tty_draw_line_clear(
     if !tty.client_overlay_clip() && !wrapped && nx >= 10 && !tty_fake_bce(tty, defaults, bg) {
         // Off the end of the line, use EL if available.
         if px.saturating_add(nx) >= tty.sx && tty.has(tty_code_code::TTYC_EL) {
-            tty_cursor_(tty, px, py);
+            tty_cursor(tty, px, py);
             tty_putcode(tty, tty_code_code::TTYC_EL);
             return;
         }
 
         // At the start of the line. Use EL1.
         if px == 0 && tty.has(tty_code_code::TTYC_EL1) {
-            tty_cursor_(tty, px + nx - 1, py);
+            tty_cursor(tty, px + nx - 1, py);
             tty_putcode(tty, tty_code_code::TTYC_EL1);
             return;
         }
 
         // Section of line. Use ECH if possible.
         if tty.has(tty_code_code::TTYC_ECH) {
-            tty_cursor_(tty, px, py);
+            tty_cursor(tty, px, py);
             tty_putcode_i(tty, tty_code_code::TTYC_ECH, nx as i32);
             return;
         }
@@ -69,7 +69,7 @@ fn tty_draw_line_clear(
     // here; the Rust callers pass a visible range already (tty_draw_line_visible), and
     // clipping twice moves the edge of a cut wide character.
     if px != 0 || !wrapped {
-        tty_cursor_(tty, px, py);
+        tty_cursor(tty, px, py);
     }
     match nx {
         1 => tty_putc(tty, b' '),
@@ -188,9 +188,9 @@ pub fn tty_draw_line(
     // Turn off cursor while redrawing and reset region and margins.
     let flags = tty.flags & tty_flags::TTY_NOCURSOR;
     tty.flags |= tty_flags::TTY_NOCURSOR;
-    tty_update_mode_(tty, tty.mode, Some(s));
-    tty_region_off_(tty);
-    tty_margin_off_(tty);
+    tty_update_mode(tty, tty.mode, Some(s));
+    tty_region_off(tty);
+    tty_margin_off(tty);
 
     // Start with the default cell as the last cell.
     last.bg = defaults.bg;
@@ -340,7 +340,7 @@ pub fn tty_draw_line(
                 } else if next_state != tty_draw_line_state::Same && len != 0 {
                     tty_attributes(tty, &last, Some(style_ctx));
                     if atx + i - width != 0 || !wrapped {
-                        tty_cursor_(tty, atx + i - width, aty);
+                        tty_cursor(tty, atx + i - width, aty);
                     }
                     if !last.attr.intersects(grid_attr::GRID_ATTR_CHARSET) {
                         tty_putn(tty, &buf[..len], width);
@@ -381,7 +381,7 @@ pub fn tty_draw_line(
     }
 
     tty.flags = (tty.flags & !tty_flags::TTY_NOCURSOR) | flags;
-    tty_update_mode_(tty, tty.mode, Some(s));
+    tty_update_mode(tty, tty.mode, Some(s));
 }
 
 #[cfg(test)]
