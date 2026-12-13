@@ -19,12 +19,8 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::rc::Rc;
 
+pub use crate::format_ptr::FormatTree;
 use crate::format_ptr::{self, OptionsSource, format_clock};
-// The pointer forms and the owner of a tree (adapters for the callers that hold pointers).
-pub use crate::format_ptr::{
-    FormatTree, format_add_, format_create, format_create_defaults, format_defaults, format_expand,
-    format_free,
-};
 use crate::libc::{
     FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, host_name,
     local_time, strftime_bytes, strtod_prefix, tm, user_name,
@@ -3249,13 +3245,13 @@ fn format_create_add_item(ft: &mut format_tree, item: CmdqItemId) {
 }
 
 /// Make a tree that holds a reference of a client, for the item of a command (`format_create`).
-/// It gives the pointer of a box: `format_free` takes it back.
+/// The drop of the tree gives the reference back.
 pub fn format_create_ids(
     client: Option<ClientId>,
     item: Option<CmdqItemId>,
     tag: i32,
     flags: format_flags,
-) -> *mut format_tree {
+) -> Box<format_tree> {
     let mut ft = Box::new(format_tree {
         type_: format_type::FORMAT_TYPE_UNKNOWN,
         c: None,
@@ -3276,7 +3272,7 @@ pub fn format_create_ids(
         format_create_add_item(&mut ft, item);
     }
 
-    Box::into_raw(ft)
+    ft
 }
 
 impl format_tree {
@@ -3340,6 +3336,13 @@ fn format_entry_value(ft: &format_tree, key: &[u8], value: format_table_type) ->
         }
         None => value.into_bytes(),
     }
+}
+
+/// Add a key with a value that a format string makes (`format_add`; see the macro `format_add!`).
+/// The key ends at its first NUL byte.
+pub fn format_add_(ft: &mut format_tree, key: &str, args: std::fmt::Arguments) {
+    let value = args.to_string().into_bytes();
+    ft.set_entry(key.as_bytes(), format_entry::from_vec(value));
 }
 
 macro_rules! format_add {

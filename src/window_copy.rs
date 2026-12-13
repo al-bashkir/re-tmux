@@ -2040,8 +2040,8 @@ fn window_copy_mode_formats(id: ModeId, tree: &mut format_tree) {
         return;
     };
     let wme = wme.as_ptr();
-    let ft: *mut format_tree = &raw mut *tree;
-    // SAFETY: the entry is in the table, and the tree is valid while it is borrowed.
+    let ft = &mut *tree;
+    // SAFETY: the entry is in the table.
     unsafe {
         let data = window_copy_data(wme);
         let hsize = screen_hsize((*data).backing);
@@ -5908,10 +5908,7 @@ struct CopyStyles {
 impl CopyStyles {
     /// Read the styles of the options of `oo`, with the formats of `ft`; the styles of the line
     /// numbers only if `numbers`.
-    ///
-    /// # Safety
-    /// `ft` is valid.
-    unsafe fn new(oo: &options, ft: *mut format_tree, numbers: bool) -> Self {
+    fn new(oo: &options, ft: &format_tree, numbers: bool) -> Self {
         let mut st = Self {
             position: GRID_DEFAULT_CELL,
             matched: GRID_DEFAULT_CELL,
@@ -5921,8 +5918,7 @@ impl CopyStyles {
             number: GRID_DEFAULT_CELL,
             current_number: GRID_DEFAULT_CELL,
         };
-        // SAFETY: as the caller says.
-        let ft = unsafe { Some(&*ft) };
+        let ft = Some(ft);
         style_apply(&mut st.position, oo, "copy-mode-position-style", ft);
         style_apply(&mut st.matched, oo, "copy-mode-match-style", ft);
         style_apply(&mut st.current, oo, "copy-mode-current-match-style", ft);
@@ -6326,8 +6322,8 @@ pub unsafe fn window_copy_write_line(
         let width = mode.width(hsize, screen_size_y((*data).backing));
         let content_sx = window_copy_content_sx(width, sx);
 
-        let ft = format_create_defaults(None, null_mut(), null_mut(), null_mut(), wp);
-        let st = CopyStyles::new(oo, ft, width != 0);
+        let ft = FormatTree::defaulted(None, None, None, None, Some(pane_id_of(wp)));
+        let st = CopyStyles::new(oo, ft.tree(), width != 0);
 
         if width != 0 {
             let current = py == (*data).cy;
@@ -6360,19 +6356,13 @@ pub unsafe fn window_copy_write_line(
         if py == 0 && (*s).rupper < (*s).rlower && !(*data).hide_position {
             let value = options_get_string_(oo, "copy-mode-position-format");
             if *value != b'\0' {
-                let expanded = format_expand(ft, value);
-                if *expanded != b'\0' {
+                // The text is a C string: it ends at its first NUL byte.
+                let expanded = ft.expand(CStr::from_ptr(value.cast()).to_bytes());
+                let expanded = until_nul(&expanded);
+                if !expanded.is_empty() {
                     (*ctx).cursormove(width as i32, 0, 0);
-                    format_draw(
-                        &mut *ctx,
-                        &st.position,
-                        content_sx,
-                        CStr::from_ptr(expanded.cast()).to_bytes(),
-                        None,
-                        false,
-                    );
+                    format_draw(&mut *ctx, &st.position, content_sx, expanded, None, false);
                 }
-                free_(expanded);
             }
         }
 
@@ -6384,8 +6374,6 @@ pub unsafe fn window_copy_write_line(
             );
             (*ctx).putc(&GRID_DEFAULT_CELL, b'$');
         }
-
-        format_free(ft);
     }
 }
 

@@ -419,21 +419,13 @@ pub fn has_command(oo: &options, name: &[u8]) -> bool {
 
 // ---- The runs ----
 
-/// Expand `text` as a format with the tree `ft` (no strftime).
-///
-/// # Safety
-/// `ft` is a valid format tree.
-pub(crate) unsafe fn expand_bytes(ft: *mut format_tree, text: &[u8]) -> Vec<u8> {
-    let Ok(text) = CString::new(text) else {
+/// Expand `text` as a format with the tree `ft` (no strftime). A text with a NUL byte gives no
+/// text. The expanded text ends at its first NUL byte, as a C string does.
+pub(crate) fn expand_bytes(ft: &FormatTree, text: &[u8]) -> Vec<u8> {
+    if text.contains(&0) {
         return Vec::new();
-    };
-    // SAFETY: the caller gives a valid tree; the call gives a string that is freed here.
-    unsafe {
-        let out = format_expand(ft, text.as_ptr().cast());
-        let bytes = CStr::from_ptr(out.cast()).to_bytes().to_vec();
-        free_(out);
-        bytes
     }
+    until_nul(&ft.expand(text)).to_vec()
 }
 
 /// The handler of the job of an entry: the output and the end of the job go to the entry `id`,
@@ -642,9 +634,9 @@ pub unsafe fn tool_result(
 /// marks the entry as used.
 ///
 /// # Safety
-/// `c` is a valid client with a session; `ft` is a valid format tree of it, with no jobs.
-pub unsafe fn plugin_markup(name: &[u8], c: *mut client, ft: *mut format_tree) -> Vec<u8> {
-    // SAFETY: the caller gives a valid client and tree.
+/// `c` is a valid client with a session; `ft` is a format tree of it, with no jobs.
+pub unsafe fn plugin_markup(name: &[u8], c: *mut client, ft: &FormatTree) -> Vec<u8> {
+    // SAFETY: the caller gives a valid client.
     unsafe {
         let oo = client_options(&*c);
         let opt = |suffix: &str| option_name(name, suffix).unwrap_or_default();

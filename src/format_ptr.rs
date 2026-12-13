@@ -479,104 +479,11 @@ pub(crate) fn cycle_start_timer(c: ClientId) {
     });
 }
 
-/// Make a tree (adapter for the callers that hold pointers).
-///
-/// # Safety
-/// `c` is null or points to a live or closed client.
-pub unsafe fn format_create(
-    c: *mut client,
-    item: Option<CmdqItemId>,
-    tag: i32,
-    flags: format_flags,
-) -> *mut format_tree {
-    // SAFETY: as the caller says.
-    let c = unsafe { (!c.is_null()).then(|| client_id_of(c)) };
-    format_create_ids(c, item, tag, flags)
-}
-
-/// Free a tree (adapter for the callers that hold pointers): the drop gives the reference of the
-/// client back.
-///
-/// # Safety
-/// `ft` is a tree that `format_create` gave, and the caller does not use it after the call. The
-/// call is not in a scope of a table.
-pub unsafe fn format_free(ft: *mut format_tree) {
-    // SAFETY: as the caller says.
-    drop(unsafe { Box::from_raw(ft) });
-}
-
-/// Add a key-value pair (adapter for the macro `format_add!` of the callers that hold a pointer).
-///
-/// # Safety
-/// `ft` is a valid tree.
-pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Arguments) {
-    let value = args.to_string().into_bytes();
-    // SAFETY: as the caller says.
-    unsafe { (*ft).set_entry(key.as_bytes(), format_entry::from_vec(value)) };
-}
-
-/// Expand keys in a template (adapter for the callers that hold C strings).
-///
-/// # Safety
-/// `ft` is a valid tree, and `fmt` is a C string.
-pub unsafe fn format_expand(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let text = format_expand_tree(&*ft, cstr_bytes(fmt).unwrap_or_default(), false);
-        xstrdup_bytes(&text).as_ptr()
-    }
-}
-
-/// Create and add defaults.
-pub unsafe fn format_create_defaults(
-    item: Option<CmdqItemId>,
-    c: *mut client,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-) -> *mut format_tree {
-    // SAFETY: as the caller says: the pointers are null or those of live objects.
-    unsafe {
-        let ft = format_create_ids(
-            item.and_then(cmdq_get_client_id)
-                .filter(|&c| !client_ptr_any(c).is_null()),
-            item,
-            FORMAT_NONE,
-            format_flags::empty(),
-        );
-        format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
-        ft
-    }
-}
-
-/// Set defaults for any of arguments that are not NULL (adapter for the callers that hold
-/// pointers).
-///
-/// # Safety
-/// `ft` is a valid tree. `c`, `s`, `wl` and `wp` are null or point to live or closed objects.
-pub unsafe fn format_defaults(
-    ft: *mut format_tree,
-    c: *mut client,
-    s: Option<NonNull<session>>,
-    wl: Option<NonNull<winlink>>,
-    wp: Option<NonNull<window_pane>>,
-) {
-    // SAFETY: as the caller says.
-    unsafe {
-        (*ft).defaults(
-            (!c.is_null()).then(|| client_id_of(c)),
-            s.map(|s| session_id_of(s.as_ptr())),
-            wl.map(|wl| winlink_id_of(wl.as_ptr())),
-            wp.map(|wp| pane_id_of(wp.as_ptr())),
-        );
-    }
-}
-
-/// A format tree with an owner: it is freed when the owner drops it (`format_free`). The tree
-/// holds the IDs of the objects that it was made for. The owner holds the pointer of the tree, so
-/// that old code can read it (`as_ptr`).
+/// A format tree with an owner: it is freed when the owner drops it, and the drop gives the
+/// reference of the client back (so the drop is not in a scope of a table). The tree holds the IDs
+/// of the objects that it was made for.
 pub struct FormatTree {
-    ft: NonNull<format_tree>,
+    ft: Box<format_tree>,
 }
 
 impl FormatTree {
@@ -590,18 +497,14 @@ impl FormatTree {
     ) -> Self {
         // An item that is gone is no item.
         let item = item.filter(|&item| cmdq_item_exists(item));
-        let ft = format_create_ids(client, item, tag, flags);
         Self {
-            // SAFETY: `format_create_ids` gives a new tree.
-            ft: unsafe { NonNull::new_unchecked(ft) },
+            ft: format_create_ids(client, item, tag, flags),
         }
     }
 
     /// The tree, to change.
     pub(crate) fn tree_mut(&mut self) -> &mut format_tree {
-        // SAFETY: the owner holds the only pointer of the tree, and `&mut self` means that no
-        // other reference of the tree is live.
-        unsafe { self.ft.as_mut() }
+        &mut self.ft
     }
 
     /// A tree for the client and the target of an item, with the defaults of the target
@@ -646,16 +549,14 @@ impl FormatTree {
         winlink: Option<WinlinkId>,
         pane: Option<PaneId>,
     ) -> Self {
-        let tree = format_create_ids(
-            item.and_then(cmdq_get_client_id)
-                .filter(|&c| !client_ptr_any(c).is_null()),
-            item,
-            FORMAT_NONE,
-            format_flags::empty(),
-        );
         let mut ft = Self {
-            // SAFETY: `format_create_ids` gives a new tree.
-            ft: unsafe { NonNull::new_unchecked(tree) },
+            ft: format_create_ids(
+                item.and_then(cmdq_get_client_id)
+                    .filter(|&c| !client_ptr_any(c).is_null()),
+                item,
+                FORMAT_NONE,
+                format_flags::empty(),
+            ),
         };
         ft.defaults(client, session, winlink, pane);
         ft
@@ -735,8 +636,7 @@ impl FormatTree {
 
     /// The tree, to read.
     pub fn tree(&self) -> &format_tree {
-        // SAFETY: the owner holds the only pointer of the tree, and it is valid until the drop.
-        unsafe { self.ft.as_ref() }
+        &self.ft
     }
 
     /// Add the defaults of a client, a session, a winlink and a pane, for those that are given
@@ -770,13 +670,6 @@ impl FormatTree {
     }
 }
 
-impl Drop for FormatTree {
-    fn drop(&mut self) {
-        // SAFETY: the owner holds the only pointer that frees the tree.
-        unsafe { format_free(self.ft.as_ptr()) }
-    }
-}
-
 #[cfg(test)]
 mod client_not_identified_tests {
     use super::*;
@@ -791,34 +684,29 @@ mod client_not_identified_tests {
             // The tree holds the client by its ID: the client is in the table.
             let id = client_id_of(&raw const *c);
             with_state(|st| st.clients.insert_raw(id, NonNull::from(&mut *c)));
-            let ft = format_create(null_mut(), None, 0, format_flags::empty());
-            (*ft).c = Some(id);
+            let mut owner = FormatTree::new(None, None, 0, format_flags::empty());
+            owner.tree_mut().c = Some(id);
+            let ft = owner.tree();
+            assert!(matches!(format_cb_client_name(ft), format_table_type::None));
             assert!(matches!(
-                format_cb_client_name(&*ft),
+                format_cb_client_termname(ft),
                 format_table_type::None
             ));
-            assert!(matches!(
-                format_cb_client_termname(&*ft),
-                format_table_type::None
-            ));
-            assert!(matches!(
-                format_cb_client_tty(&*ft),
-                format_table_type::None
-            ));
+            assert!(matches!(format_cb_client_tty(ft), format_table_type::None));
 
             c.name = c!("main").cast();
             c.term_name = Some(Box::from(*b"xterm"));
             c.ttyname = Some(Box::from(*b"/dev/pts/9"));
             assert!(
-                matches!(format_cb_client_name(&*ft), format_table_type::String(s) if s == "main")
+                matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main")
             );
             assert!(
-                matches!(format_cb_client_termname(&*ft), format_table_type::String(s) if s == "xterm")
+                matches!(format_cb_client_termname(ft), format_table_type::String(s) if s == "xterm")
             );
             assert!(
-                matches!(format_cb_client_tty(&*ft), format_table_type::String(s) if s == "/dev/pts/9")
+                matches!(format_cb_client_tty(ft), format_table_type::String(s) if s == "/dev/pts/9")
             );
-            format_free(ft);
+            drop(owner);
             with_state(|st| st.clients.remove_raw(id));
         }
     }

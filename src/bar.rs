@@ -768,16 +768,17 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
             .iter()
             .any(|&(word, _)| word == BarWord::Plugin || word.is_tool())
         {
-            let ft = format_create(
-                c,
+            let id = client_id_of(c);
+            let mut ft = FormatTree::new(
+                Some(id),
                 None,
                 FORMAT_NONE,
                 format_flags::FORMAT_STATUS | format_flags::FORMAT_NOJOBS,
             );
-            format_defaults(ft, c, None, None, None);
-            ft
+            ft.defaults(Some(id), None, None, None);
+            Some(ft)
         } else {
-            null_mut()
+            None
         };
         let blocks = named
             .iter()
@@ -788,12 +789,16 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
                     (
                         style_name,
                         DEFAULT_PLUGIN_STYLE,
-                        plugin_markup(name, c, tree),
+                        // The tree is made for a plugin word: this word has it.
+                        tree.as_ref()
+                            .map_or_else(Vec::new, |ft| plugin_markup(name, c, ft)),
                     )
                 } else {
                     let style_name = format!("@bar-{}-style", data_name(word));
                     let markup = if word.is_tool() {
-                        tool_markup(word, c, tree)
+                        // The tree is made for a tool word: this word has it.
+                        tree.as_ref()
+                            .map_or_else(Vec::new, |ft| tool_markup(word, c, ft))
                     } else {
                         data_markup(word, c)
                     };
@@ -807,9 +812,7 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
                 }
             })
             .collect();
-        if !tree.is_null() {
-            format_free(tree);
-        }
+        drop(tree);
         // The commands that no bar shows any more go.
         plugin_tidy(std::time::Instant::now());
         let words = named.iter().map(|&(word, _)| word).collect();

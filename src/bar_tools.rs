@@ -1246,8 +1246,8 @@ pub fn tailscale_text(r: &ToolResult, label: Option<&[u8]>, verbose: bool) -> Ve
 /// nothing to show (then the bar draws nothing for it).
 ///
 /// # Safety
-/// `c` is a valid client with a session; `ft` is a valid format tree of it, with no jobs.
-pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -> Vec<u8> {
+/// `c` is a valid client with a session; `ft` is a format tree of it, with no jobs.
+pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: &FormatTree) -> Vec<u8> {
     // SAFETY: the caller gives a valid client.
     let oo = unsafe { client_options(&*c) };
     let name = data_name(word);
@@ -1257,8 +1257,7 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
         _ => DEFAULT_INTERVAL,
     };
     let interval: u64 = number_option(oo, &opt("interval"), default_interval);
-    // SAFETY: the caller gives a valid tree.
-    let dir = unsafe { expand_bytes(ft, b"#{pane_current_path}") };
+    let dir = expand_bytes(ft, b"#{pane_current_path}");
     // These words run in the directory of the session (see `start_run`), not in that of the pane.
     let needs_dir = !matches!(
         word,

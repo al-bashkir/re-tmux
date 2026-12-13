@@ -633,15 +633,12 @@ unsafe fn current_pane(c: *mut client) -> Option<PaneId> {
 /// The cell that has the colours of the style option `name` of `oo`; the style is expanded for
 /// the client.
 pub(crate) unsafe fn style_cell(c: *mut client, oo: &options, name: &CStr) -> grid_cell {
-    // SAFETY: the caller gives a valid client; the format tree is made and freed here, and the
-    // style options only read the options.
-    unsafe {
-        let ft = format_create_defaults(None, c, null_mut(), null_mut(), null_mut());
-        let mut gc: grid_cell = zeroed();
-        style_apply(&mut gc, oo, &name.to_string_lossy(), Some(&*ft));
-        format_free(ft);
-        gc
-    }
+    // SAFETY: the caller gives a valid client (or null).
+    let client = unsafe { (!c.is_null()).then(|| client_id_of(c)) };
+    let ft = FormatTree::defaulted(None, client, None, None, None);
+    let mut gc: grid_cell = grid_cell::ZERO;
+    style_apply(&mut gc, oo, &name.to_string_lossy(), Some(ft.tree()));
+    gc
 }
 
 /// The mark of the current agent: the style `@agents-current-style` if it is set, else
