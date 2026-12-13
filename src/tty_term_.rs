@@ -681,11 +681,11 @@ pub fn tty_term_create(
 
     // These are always required.
     if !term.has(tty_code_code::TTYC_CLEAR) {
-        tty_term_drop(term);
+        tty_term_log_drop(&term);
         return Err(NO_CLEAR.to_vec());
     }
     if !term.has(tty_code_code::TTYC_CUP) {
-        tty_term_drop(term);
+        tty_term_log_drop(&term);
         return Err(NO_CUP.to_vec());
     }
 
@@ -729,7 +729,12 @@ pub fn tty_term_create(
 }
 
 /// Drop a terminal that is out of the table.
-pub fn tty_term_drop(term: Box<tty_term>) {
+pub fn tty_term_drop(term: Removed<tty_term>) {
+    tty_term_log_drop(&term.borrow());
+}
+
+/// The log line of the drop of a terminal.
+fn tty_term_log_drop(term: &tty_term) {
     log_debug!("removing term {}", _b(&term.name));
 }
 

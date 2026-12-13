@@ -684,7 +684,11 @@ unsafe fn window_destroy(w: *mut window) {
         drop((*w).options.take());
 
         let removed = with_state(|s| s.windows.remove(WindowId((*w).id)));
-        debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, w)));
+        debug_assert!(
+            removed
+                .as_deref()
+                .is_some_and(|b| std::ptr::eq(b.as_ptr(), w))
+        );
         // The drop frees the window (its options are taken out above, so it frees nothing else).
         drop(removed);
     }

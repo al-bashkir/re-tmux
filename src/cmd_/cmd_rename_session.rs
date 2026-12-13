@@ -52,7 +52,7 @@ fn cmd_rename_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if newname == oldname {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
-    if find_session_by_name(&newname).is_some() {
+    if find_session_id_by_name(&newname).is_some() {
         cmdq_error_id!(item, "duplicate session: {}", newname);
         return cmd_retval::CMD_RETURN_ERROR;
     }

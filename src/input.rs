@@ -3765,7 +3765,7 @@ fn input_make_request(ictx: &mut input_ctx, type_: input_request_type) -> Reques
 
 /// Take a request out of the table and out of the list of its client (not out of the list of its
 /// parser).
-fn input_remove_request(id: RequestId) -> Option<Box<input_request>> {
+fn input_remove_request(id: RequestId) -> Option<Removed<input_request>> {
     with_state(|st| st.requests.remove(id))
 }
 
@@ -3796,7 +3796,8 @@ fn input_free_request(id: RequestId) {
     let Some(ir) = input_remove_request(id) else {
         return;
     };
-    input_with_owner(ir.owner, |ictx| ictx.requests.retain(|r| *r != id));
+    let owner = ir.borrow().owner;
+    input_with_owner(owner, |ictx| ictx.requests.retain(|r| *r != id));
 }
 
 /// The client that a request of a pane in the window `w` goes to: of the clients that are attached,

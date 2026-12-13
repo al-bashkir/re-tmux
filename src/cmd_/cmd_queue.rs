@@ -560,8 +560,8 @@ pub fn cmdq_remove_id(id: CmdqItemId) {
     };
 
     // The scopes are over: the drop of a client reference can free a client at the loop.
-    drop(item.client_ref.take());
-    drop(item.cmdlist.take());
+    drop(item.get_mut().client_ref.take());
+    drop(item.get_mut().cmdlist.take());
     // The item drops its reference of the state here.
 }
 
@@ -1215,6 +1215,37 @@ mod tests {
         assert!(cmdq_item_exists(b));
         cmdq_append_id(None, b);
         cmdq_remove_id(b);
+    }
+
+    /// A second `with_mut` on the slab while one runs would give two references to an item.
+    #[test]
+    #[should_panic(expected = "with_mut: table already borrowed")]
+    fn nested_with_mut_on_the_slab_panics() {
+        let a = callback(1);
+        with_state(|st| {
+            st.cmdq_items
+                .with_mut(a, |_| st.cmdq_items.with_mut(a, |_| ()))
+        });
+    }
+
+    /// The slots of the slab are borrowed while a scope runs, so a new item inside it panics.
+    #[test]
+    #[should_panic(expected = "already borrowed")]
+    fn new_item_inside_a_scope_of_the_slab_panics() {
+        let a = callback(1);
+        with_state(|st| {
+            st.cmdq_items.with(a, |_| {
+                callback(2);
+            })
+        });
+    }
+
+    /// The remove of an item inside a scope would free an item that the scope holds.
+    #[test]
+    #[should_panic(expected = "remove: a with or with_mut is active")]
+    fn remove_inside_a_scope_of_the_slab_panics() {
+        let a = callback(1);
+        with_state(|st| st.cmdq_items.with(a, |_| cmdq_remove_id(a)));
     }
 
     /// A callback owns what it uses: it runs once and drops it after the call, and an item that

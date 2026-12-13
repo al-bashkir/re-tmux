@@ -412,8 +412,9 @@ pub fn proc_remove_peer(id: PeerId) {
     log_debug!("remove peer {:p}", ptr);
 
     if let Some(mut peer) = removed {
-        peer.event = None;
-        peer.ibuf.clear();
+        let p = peer.get_mut();
+        p.event = None;
+        p.ibuf.clear();
 
         // The peer owns its socket: dropping the peer closes it (C: close, then free).
         drop(peer);

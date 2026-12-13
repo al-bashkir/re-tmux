@@ -291,7 +291,7 @@ pub fn server_client_is_default_key_table(c: ClientId, table: KeyTableId) -> boo
 /// connected. The table owns the box from `server_client_create` until `server_client_free`, and
 /// the box does not move, so old code can keep the pointer.
 #[expect(unsafe_code)]
-fn client_new(id: u64) -> Box<client> {
+pub(crate) fn client_new(id: u64) -> Box<client> {
     // SAFETY: all zero bytes are a valid client: the fields that need more are written below, and
     // the fields that have a drop glue (the timers, the lists and the options of boxes) are
     // empty at zero, so the drop of the box is sound.
@@ -691,7 +691,7 @@ pub unsafe fn server_client_unref(c: *mut client) {
 
         (*c).references -= 1;
         if (*c).references == 0 {
-            let arg = id_arg(ClientId((*c).id));
+            let arg = id_bits(ClientId((*c).id));
             event_once(-1, EV_TIMEOUT, Some(server_client_free), arg, null_mut());
         }
     }
@@ -719,14 +719,13 @@ impl Counted for ClientId {
     }
 }
 
-/// Free a dead client that has no references (`arg` is an [`id_arg`] of its ID). A client with a
+/// Free a dead client that has no references (`arg` is the [`id_bits`] of its ID). A client with a
 /// reference again is freed when that reference goes. When the references go 0, 1, 0, the free is
 /// scheduled twice: the second call finds no client and does nothing. C frees the queue on each
 /// call, so it frees it twice, or stops on a queue that is not empty yet.
 #[expect(unsafe_code)]
 pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: *mut c_void) {
-    // SAFETY: `arg` comes from id_arg in server_client_unref, and libevent calls this once for it.
-    let id: ClientId = unsafe { take_id_arg(arg) };
+    let id: ClientId = id_from_bits(arg);
     let Some(c) = with_state(|s| s.clients.get(id)) else {
         return;
     };
@@ -748,7 +747,11 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
             drop((*c).name.take());
             drop((*c).user.take());
             let removed = with_state(|s| s.clients.remove(id));
-            debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, c)));
+            debug_assert!(
+                removed
+                    .as_deref()
+                    .is_some_and(|b| std::ptr::eq(b.as_ptr(), c))
+            );
             // The box is the owner: this is the free of the client.
             drop(removed);
         }
@@ -4244,25 +4247,29 @@ mod tests {
     /// load the configuration.
     struct Blank {
         key: ClientId,
-        c: Box<client>,
+        /// The client in the table, which keeps its box until the drop of this value.
+        c: NonNull<client>,
     }
 
     impl std::ops::Deref for Blank {
         type Target = client;
         fn deref(&self) -> &client {
-            &self.c
+            // SAFETY: the client is in the table until the drop of this value, and the test is
+            // the only code that changes it while it holds this reference.
+            unsafe { self.c.as_ref() }
         }
     }
 
     impl std::ops::DerefMut for Blank {
         fn deref_mut(&mut self) -> &mut client {
-            &mut self.c
+            // SAFETY: as in `deref`.
+            unsafe { self.c.as_mut() }
         }
     }
 
     impl Drop for Blank {
         fn drop(&mut self) {
-            with_state(|st| st.clients.remove_raw(self.key));
+            drop(with_state(|st| st.clients.remove(self.key)));
         }
     }
 
@@ -4273,8 +4280,7 @@ mod tests {
         let key = ClientId(NEXT.fetch_add(1, atomic::Ordering::Relaxed));
         c.id = key.0;
         c.flags = client_flag::EXIT;
-        // SAFETY: the pointer is of a live box, and the entry goes before the box is dropped.
-        with_state(|st| unsafe { st.clients.insert_raw(key, NonNull::from(&mut *c)) });
+        let c = with_state(|st| st.clients.insert(key, c, 0));
         Blank { key, c }
     }
 
@@ -4685,9 +4691,9 @@ mod tests {
         ));
         assert!(matches!(format_cb_client_tty(ft), format_table_type::None));
 
-        blank.c.name = Some(Box::from(*b"main"));
-        blank.c.term_name = Some(Box::from(*b"xterm"));
-        blank.c.ttyname = Some(Box::from(*b"/dev/pts/9"));
+        blank.name = Some(Box::from(*b"main"));
+        blank.term_name = Some(Box::from(*b"xterm"));
+        blank.ttyname = Some(Box::from(*b"/dev/pts/9"));
         assert!(matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main"));
         assert!(
             matches!(format_cb_client_termname(ft), format_table_type::String(s) if s == "xterm")

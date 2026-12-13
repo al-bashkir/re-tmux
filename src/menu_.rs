@@ -359,7 +359,7 @@ fn menu_free_data(id: MenuId) {
     }
 
     if let Some(mut md) = with_state(|st| st.menus.remove(id)) {
-        screen_free(&mut md.s);
+        screen_free(&mut md.get_mut().s);
     }
 }
 

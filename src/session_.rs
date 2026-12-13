@@ -107,7 +107,7 @@ pub fn session_create_id(
                 format!("{id}").into()
             };
 
-            if find_session_by_name(&name).is_none() {
+            if find_session_id_by_name(&name).is_none() {
                 break (id, name);
             }
         }

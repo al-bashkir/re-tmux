@@ -352,13 +352,13 @@ fn popup_free_cb(_c: ClientId, id: PopupId) {
 /// Free a popup that is not (or no longer) the overlay of a client.
 fn popup_free(id: PopupId) {
     if let Some(pd) = with_state(|st| st.popups.remove(id)) {
-        popup_free_data(pd);
+        popup_free_data(std::cell::RefCell::into_inner(*pd));
     }
 }
 
 /// Free the data of a popup that is out of the table: the reference to the client goes first, then
 /// the job and the input context, then the screen and the palette.
-fn popup_free_data(pd: Box<popup_data>) {
+fn popup_free_data(pd: popup_data) {
     let popup_data {
         c,
         job,
@@ -366,7 +366,7 @@ fn popup_free_data(pd: Box<popup_data>) {
         mut s,
         mut palette,
         ..
-    } = *pd;
+    } = pd;
     c.release("popup_free");
 
     if let Some(job) = job {
@@ -884,15 +884,20 @@ pub fn popup_display(
         sy: jy as i32,
     };
     let Some(job) = job_start(&spec, Rc::new(PopupJobHandler { popup: id })) else {
-        popup_free_data(pd);
+        popup_free_data(*pd);
         return false;
     };
     pd.job = Some(job);
-    // SAFETY: the palette is in the box of the popup, which stays where it is until
-    // `popup_free_data` frees the context first.
-    pd.ictx = Some(unsafe { input_init(&raw mut pd.palette, InputOwner::Popup(id)) });
-
+    // The popup moves into the box of the table here: the pointer to the palette is made after
+    // that, and the box stays where it is until `popup_free_data` frees the context first.
     with_state(|st| st.popups.insert(id, pd, 0));
+    let palette = with_state(|st| st.popups.with_mut(id, |pd| &raw mut pd.palette));
+    if let Some(palette) = palette {
+        // SAFETY: the palette is in the box of the popup, which stays where it is until
+        // `popup_free_data` frees the context first.
+        let ictx = unsafe { input_init(palette, InputOwner::Popup(id)) };
+        with_state(|st| st.popups.with_mut(id, |pd| pd.ictx = Some(ictx)));
+    }
     server_client_set_overlay(cid, &POPUP_OVERLAY, id);
     true
 }

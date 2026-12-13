@@ -1230,26 +1230,30 @@ mod tests {
     /// The ID of the client that `client_with_block` puts in the table.
     const TEST_CLIENT: u64 = 7;
 
-    /// Stop a client and take it out of the table (nothing happens to the table if it is not in).
+    /// Stop a client and take it out of the table, which drops it (nothing happens to the table
+    /// if it is not in). The reference is not used after this for a client of `table_client`.
     fn stop_client(c: &mut client) {
         // SAFETY: the client has no events, and its state is dropped here.
         unsafe { control_stop(c) };
-        with_state(|st| st.clients.remove_raw(ClientId(TEST_CLIENT)));
+        drop(with_state(|st| st.clients.remove(ClientId(TEST_CLIENT))));
+    }
+
+    /// A blank client in the table of this thread, so that the code that looks a client up by ID
+    /// finds it. `stop_client` takes it out and drops it.
+    fn table_client() -> &'static mut client {
+        // SAFETY: an all-zero client is a valid blank client with no events.
+        let mut c: Box<client> = unsafe { Box::new(zeroed()) };
+        c.id = TEST_CLIENT;
+        let p = with_state(|st| st.clients.insert(ClientId(TEST_CLIENT), c, 0));
+        // SAFETY: the client is in the table until `stop_client` drops it, and the test does not
+        // use the reference after that.
+        unsafe { &mut *p.as_ptr() }
     }
 
     /// Give a client a control state with no events and a pane (ID 5) with one block of 10 bytes
     /// that was queued at the time `t`. A guard block is open, so a notification is deferred and
     /// no event is needed to write it.
     fn client_with_block(c: &mut client, t: u64) {
-        // The client is in the table of this thread, so that the code that looks a client up by
-        // ID finds it. `stop_client` takes it out.
-        c.id = TEST_CLIENT;
-        // SAFETY: the client is not dereferenced through the table before its fields are set,
-        // and `stop_client` ends the entry before the client goes out of scope.
-        with_state(|st| unsafe {
-            st.clients
-                .insert_raw(ClientId(TEST_CLIENT), NonNull::from(&mut *c));
-        });
         let mut state = ControlState::new();
         state.guard_depth = 1;
         let mut cp = ControlPane::new(5, window_pane_offset { used: 0 });
@@ -1343,58 +1347,58 @@ mod tests {
         unsafe {
             let now = get_timer();
             // No blocks, or a block that is not older than now, is no age.
-            let mut c: client = zeroed();
+            let c = table_client();
             c.flags = client_flag::CONTROL;
-            client_with_block(&mut c, now + 100_000);
-            assert_eq!(check_age(&mut c, wp), 0);
-            assert!(!pane_blocks_empty(&mut c));
-            forget_first_pane_block(&mut c);
-            assert_eq!(check_age(&mut c, wp), 0);
-            stop_client(&mut c);
+            client_with_block(c, now + 100_000);
+            assert_eq!(check_age(c, wp), 0);
+            assert!(!pane_blocks_empty(c));
+            forget_first_pane_block(c);
+            assert_eq!(check_age(c, wp), 0);
+            stop_client(c);
 
             // With pause-after: a block that is younger than the pause age stays.
-            let mut c: client = zeroed();
+            let c = table_client();
             c.flags = client_flag::CONTROL | client_flag::CONTROL_PAUSEAFTER;
             c.pause_age = 100_000;
-            client_with_block(&mut c, now - 1);
-            assert_eq!(check_age(&mut c, wp), 0);
-            assert_eq!(pane_flags(&mut c), 0);
-            assert!(!pane_blocks_empty(&mut c));
-            assert!(first_deferred(&mut c).is_none());
+            client_with_block(c, now - 1);
+            assert_eq!(check_age(c, wp), 0);
+            assert_eq!(pane_flags(c), 0);
+            assert!(!pane_blocks_empty(c));
+            assert!(first_deferred(c).is_none());
             // The pause age is passed (the block is at least 1 ms old): the pane is paused, its
             // blocks go, and the client is told.
             c.pause_age = 1;
-            assert_eq!(check_age(&mut c, wp), 1);
-            assert_eq!(pane_flags(&mut c), CONTROL_PANE_PAUSED);
-            assert!(pane_blocks_empty(&mut c));
-            assert!(all_blocks_empty(&mut c));
-            assert_eq!(first_deferred(&mut c).as_deref(), Some(&b"%pause %5"[..]));
+            assert_eq!(check_age(c, wp), 1);
+            assert_eq!(pane_flags(c), CONTROL_PANE_PAUSED);
+            assert!(pane_blocks_empty(c));
+            assert!(all_blocks_empty(c));
+            assert_eq!(first_deferred(c).as_deref(), Some(&b"%pause %5"[..]));
             assert!(!c.flags.intersects(client_flag::EXIT));
-            stop_client(&mut c);
+            stop_client(c);
 
             // Without pause-after: a block under the maximum age stays.
-            let mut c: client = zeroed();
+            let c = table_client();
             c.flags = client_flag::CONTROL;
-            client_with_block(&mut c, now - 1);
-            assert_eq!(check_age(&mut c, wp), 0);
+            client_with_block(c, now - 1);
+            assert_eq!(check_age(c, wp), 0);
             assert!(!c.flags.intersects(client_flag::EXIT));
-            stop_client(&mut c);
+            stop_client(c);
 
             // A block over the maximum age ends the client with a message and drops its blocks.
             // The clock counts from the start of the host: a host that is up for less than the
             // maximum age has no such block.
             if now > CONTROL_MAXIMUM_AGE + 10 {
-                let mut c: client = zeroed();
+                let c = table_client();
                 c.flags = client_flag::CONTROL;
-                client_with_block(&mut c, now - CONTROL_MAXIMUM_AGE - 10);
-                assert_eq!(check_age(&mut c, wp), 1);
+                client_with_block(c, now - CONTROL_MAXIMUM_AGE - 10);
+                assert_eq!(check_age(c, wp), 1);
                 assert!(c.flags.intersects(client_flag::EXIT));
                 assert_eq!(c.exit_message.as_deref(), Some(&b"too far behind"[..]));
-                assert_eq!(pane_flags(&mut c), 0);
-                assert!(pane_blocks_empty(&mut c));
-                assert!(all_blocks_empty(&mut c));
-                assert!(first_deferred(&mut c).is_none());
-                stop_client(&mut c);
+                assert_eq!(pane_flags(c), 0);
+                assert!(pane_blocks_empty(c));
+                assert!(all_blocks_empty(c));
+                assert!(first_deferred(c).is_none());
+                stop_client(c);
             }
         }
     }

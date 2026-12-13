@@ -376,8 +376,7 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         event,
         handler,
     });
-    let job_addr: *const job = &*job;
-    with_state(|s| s.jobs.insert(id, job, 0));
+    let job_addr: *const job = with_state(|s| s.jobs.insert(id, job, 0)).as_ptr();
 
     with_state(|s| {
         s.jobs.with(id, |job| {
@@ -393,7 +392,7 @@ pub fn job_free_id(id: JobId) {
     let Some(boxed) = with_state(|s| s.jobs.remove(id)) else {
         return;
     };
-    let job = *boxed;
+    let job = std::cell::RefCell::into_inner(*boxed);
     log_debug!("free job {:p}: {}", &raw const job, _b(&job.cmd));
 
     drop(job.cmd);
