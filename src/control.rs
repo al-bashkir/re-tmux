@@ -965,7 +965,7 @@ unsafe fn control_sub_change(change: *mut monitor_change<'_>, _data: *mut c_void
             let w = (*wp).window;
             format!("${} @{} {} %{}", (*s).id, (*w).id, (*wl).idx, (*wp).id)
         } else if !wl.is_null() {
-            let w = (*wl).window;
+            let w = (*wl).window_ptr();
             format!("${} @{} {} -", (*s).id, (*w).id, (*wl).idx)
         } else {
             format!("${} - - -", (*s).id)

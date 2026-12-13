@@ -39,11 +39,22 @@ impl winlink {
             id,
             idx,
             session_id: None,
-            session: null_mut(),
-            window: null_mut(),
+            window_id: None,
             window_ref: None,
             flags: winlink_flags::empty(),
         }
+    }
+
+    /// The pointer of the session of the winlink, or null if it has none (adapter for the old
+    /// code that reads it through a raw pointer). It dereferences nothing.
+    pub fn session_ptr(&self) -> *mut session {
+        self.session_id.map_or(null_mut(), session_ptr_any)
+    }
+
+    /// The pointer of the window that the winlink shows, or null if it has none (adapter for the
+    /// old code that reads it through a raw pointer). It dereferences nothing.
+    pub fn window_ptr(&self) -> *mut window {
+        self.window_id.map_or(null_mut(), window_ptr_any)
     }
 }
 
@@ -123,7 +134,8 @@ pub unsafe fn winlink_find_by_window(
     w: *mut window,
 ) -> Option<NonNull<winlink>> {
     // SAFETY: the caller gives a valid index. The reference lives for this call only.
-    index_find(unsafe { &*wwl }, |wl| wl.window == w).and_then(|id| NonNull::new(winlink_ptr(id)))
+    index_find(unsafe { &*wwl }, |wl| wl.window_ptr() == w)
+        .and_then(|id| NonNull::new(winlink_ptr(id)))
 }
 
 /// The winlink at a window index, or null (adapter for the old callers that have the index as a
@@ -156,11 +168,10 @@ pub fn winlink_set_window_id(wl: WinlinkId, w: WindowId) {
         old.release("winlink_set_window");
     }
     with_state(|st| st.windows.with_mut_any(w, |win| win.winlinks.push(wl)));
-    let window = window_ptr_any(w);
     let held = Held::with_drop_from(w, "winlink_set_window", "winlink_remove");
     with_state(|st| {
         st.winlinks.with_mut(wl, |x| {
-            x.window = window;
+            x.window_id = Some(w);
             x.window_ref = Some(held);
         })
     });
@@ -290,15 +301,9 @@ pub fn session_winlink_add(s: SessionId, idx: i32) -> Option<WinlinkId> {
     Some(wl)
 }
 
-/// Set the session of a winlink and the mirror pointer of it (the only writer of both).
+/// Set the session of a winlink.
 pub fn winlink_set_session_id(wl: WinlinkId, s: SessionId) {
-    let session = session_ptr_any(s);
-    with_state(|st| {
-        st.winlinks.with_mut(wl, |x| {
-            x.session_id = Some(s);
-            x.session = session;
-        })
-    });
+    with_state(|st| st.winlinks.with_mut(wl, |x| x.session_id = Some(s)));
 }
 
 /// The first winlink of a session in index order.
@@ -413,18 +418,17 @@ pub fn winlink_swap_windows_id(a: WinlinkId, b: WinlinkId) {
     window_unlink_winlink(wa, a);
     window_unlink_winlink(wb, b);
 
-    // The references change places in two steps; the mirror pointers of the windows go with them.
-    let (pa, pb) = (window_ptr_any(wa), window_ptr_any(wb));
+    // The references change places in two steps; the window IDs of the winlinks go with them.
     let held_a = with_state(|st| {
         st.winlinks.with_mut(a, |x| {
-            x.window = pb;
+            x.window_id = Some(wb);
             x.window_ref.take()
         })
     })
     .flatten();
     let held_b = with_state(|st| {
         st.winlinks.with_mut(b, |x| {
-            x.window = pa;
+            x.window_id = Some(wa);
             std::mem::replace(&mut x.window_ref, held_a)
         })
     })
@@ -1190,7 +1194,7 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                     if !(*c).session.is_null()
                         && (*(*c).session).attached != 0
                         && (*c).flags.intersects(client_flag::FOCUSED)
-                        && (*(*(*c).session).curw).window == (*wp).window
+                        && (*(*(*c).session).curw).window_ptr() == (*wp).window
                         && (*c).overlay.is_none()
                         && (*(*wp).window).menu.is_none()
                     {
@@ -2203,7 +2207,7 @@ pub unsafe fn window_destroy_panes(w: *mut window) {
 pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> String {
     // SAFETY: the caller gives a valid winlink with a session and a window.
     unsafe {
-        let s = (*wl).session;
+        let s = (*wl).session_ptr();
 
         let mut flags = String::with_capacity(12);
         if (*wl).flags.intersects(winlink_flags::WINLINK_ACTIVITY) {
@@ -2227,10 +2231,10 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> String {
         if server_check_marked() && wl == marked_wl() {
             flags.push('M');
         }
-        if !(*(*wl).window).modal.is_null() {
+        if !(*(*wl).window_ptr()).modal.is_null() {
             flags.push('O');
         }
-        if (*(*wl).window).flags.intersects(window_flag::ZOOMED) {
+        if (*(*wl).window_ptr()).flags.intersects(window_flag::ZOOMED) {
             flags.push('Z');
         }
         flags
@@ -6084,7 +6088,7 @@ mod tests {
             let wl = link(s, 0, 925);
             let id = (*wl).id;
             assert_eq!(window_references(WindowId(925)), 1);
-            assert!(!(*wl).window.is_null());
+            assert!(!(*wl).window_ptr().is_null());
             let w = window_find_by_id(925);
             assert_eq!((*w).winlinks, [id]);
 
@@ -6116,7 +6120,7 @@ mod tests {
             winlink_set_window_id((*wl).id, WindowId(926));
             assert_eq!(window_references(WindowId(927)), 6);
             assert_eq!(window_references(WindowId(926)), 1);
-            assert_eq!((*(*wl).window).id, 926);
+            assert_eq!((*(*wl).window_ptr()).id, 926);
             let w927 = window_find_by_id(927);
             assert_eq!((*w927).winlinks, [(*wl2).id]);
             session_winlink_remove(SessionId((*s).id), (*wl2).id);
@@ -6137,7 +6141,7 @@ mod tests {
             let (a1, b1, a2) = (link(s, 0, 930), link(s, 1, 931), link(s, 2, 930));
             assert_eq!((*wa).winlinks, [(*a1).id, (*a2).id]);
             winlink_swap_windows_id((*a1).id, (*b1).id);
-            assert_eq!(((*a1).window, (*b1).window), (wb, wa));
+            assert_eq!(((*a1).window_ptr(), (*b1).window_ptr()), (wb, wa));
             assert_eq!((*wa).winlinks, [(*a2).id, (*b1).id]);
             assert_eq!((*wb).winlinks, [(*a1).id]);
             assert_eq!(window_references(WindowId(930)), 2);
@@ -6274,9 +6278,12 @@ mod tests {
         // SAFETY: `s` is a session from `new_session`, and the winlinks are made here.
         unsafe {
             let wl = index_add(&mut (*s).windows, 0).map_or(null_mut(), winlink_ptr);
-            assert!((*wl).session.is_null() && (*wl).session_id.is_none());
+            assert!((*wl).session_ptr().is_null() && (*wl).session_id.is_none());
             winlink_set_session_id((*wl).id, SessionId((*s).id));
-            assert_eq!(((*wl).session, (*wl).session_id), (s, Some(SessionId(0))));
+            assert_eq!(
+                ((*wl).session_ptr(), (*wl).session_id),
+                (s, Some(SessionId(0)))
+            );
             assert!((*s).curw.is_null() && (*s).curw_id.is_none());
             session_set_curw(s, wl);
             assert_eq!(((*s).curw, (*s).curw_id), (wl, Some((*wl).id)));

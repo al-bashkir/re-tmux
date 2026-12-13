@@ -151,7 +151,7 @@ fn agent_entries() -> Vec<Entry> {
     unsafe {
         for s in all_sessions().map(NonNull::as_ptr) {
             for wl in session_winlinks(s).map(NonNull::as_ptr) {
-                let w = (*wl).window;
+                let w = (*wl).window_ptr();
                 for wp in window_panes(w).map(NonNull::as_ptr) {
                     let Some((name, state, place)) = agent_get(PaneId((*wp).id)) else {
                         continue;
@@ -625,7 +625,7 @@ unsafe fn write_row(ctx: *mut screen_write_ctx, y: u32, row: &Row) {
 unsafe fn current_pane(c: *mut client) -> Option<PaneId> {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
-        let wp = (*(*(*(*c).session).curw).window).active;
+        let wp = (*(*(*(*c).session).curw).window_ptr()).active;
         (!wp.is_null()).then(|| PaneId((*wp).id))
     }
 }
@@ -684,7 +684,7 @@ unsafe fn entry_styles(c: *mut client) -> EntryStyles {
 unsafe fn border_cell(c: *mut client) -> grid_cell {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
-        let w = (*(*(*c).session).curw).window;
+        let w = (*(*(*c).session).curw).window_ptr();
         style_cell(c, (*w).options_ref(), c"pane-border-style")
     }
 }

@@ -2056,12 +2056,12 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         // Check for focus events.
         if key == keyc::KEYC_FOCUS_OUT as u64 {
             (*c).flags &= !client_flag::FOCUSED;
-            window_update_focus((*(*(*c).session).curw).window);
+            window_update_focus((*(*(*c).session).curw).window_ptr());
             events_fire_client("client-focus-out", client_id_of(c));
         } else if key == keyc::KEYC_FOCUS_IN as u64 {
             (*c).flags |= client_flag::FOCUSED;
             events_fire_client("client-focus-in", client_id_of(c));
-            window_update_focus((*(*(*c).session).curw).window);
+            window_update_focus((*(*(*c).session).curw).window_ptr());
         }
 
         // Fire the key.

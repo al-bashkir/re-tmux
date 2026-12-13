@@ -1157,7 +1157,7 @@ unsafe fn redraw_make_scene(c: *mut client) -> Option<Box<redraw_scene>> {
         if (*c).flags.intersects(client_flag::SUSPENDED) {
             return None;
         }
-        let w = (*(*(*c).session).curw).window;
+        let w = (*(*(*c).session).curw).window_ptr();
         let (mut bctx, panes) = redraw_set_context(c)?;
 
         log_debug!(
@@ -1255,7 +1255,7 @@ unsafe fn redraw_get_scene(c: *mut client) -> Option<Box<redraw_scene>> {
     // SAFETY: the caller gives a valid client with a session and a window (see above).
     unsafe {
         let scene = (*c).redraw_scene.take();
-        let w = (*(*(*c).session).curw).window;
+        let w = (*(*(*c).session).curw).window_ptr();
         let (ox, oy, sx, sy) = redraw_get_window_offset(&*c);
 
         let reason = match &scene {
@@ -1741,7 +1741,8 @@ unsafe fn redraw_set_draw_context<'a>(
         redraw_draw_ctx {
             cid: client_id_of(c),
             scene,
-            active: NonNull::new((*(*(*s).curw).window).active).map(|wp| pane_id_of(wp.as_ptr())),
+            active: NonNull::new((*(*(*s).curw).window_ptr()).active)
+                .map(|wp| pane_id_of(wp.as_ptr())),
             marked,
             status_lines: status_line_size(c),
             sidebar: sidebar_width(&*c),
@@ -1768,7 +1769,7 @@ unsafe fn redraw_draw(c: *mut client, wp: Option<PaneId>, mut flags: i32) {
     let (cid, w, suspended, message, prompt) = unsafe {
         (
             client_id_of(c),
-            window_id_of((*(*(*c).session).curw).window),
+            window_id_of((*(*(*c).session).curw).window_ptr()),
             (*c).flags.intersects(client_flag::SUSPENDED),
             (*c).message_string.is_some(),
             !(*c).prompt.is_null(),
@@ -2097,7 +2098,7 @@ pub fn redraw_screen_id(id: ClientId) {
         (
             (*c).flags,
             sidebar_width(&*c) != 0,
-            (*(*(*(*c).session).curw).window).menu.is_some(),
+            (*(*(*(*c).session).curw).window_ptr()).menu.is_some(),
         )
     };
     let mut flags = 0;
@@ -2197,7 +2198,7 @@ pub fn redraw_pane_id(id: ClientId, wp: PaneId) {
     // SAFETY: the pointer is of a client that is in the table, with a session and a window.
     unsafe {
         redraw_draw(c, Some(wp), REDRAW_PANE | REDRAW_PANE_SCROLLBAR);
-        if (*(*(*(*c).session).curw).window).menu.is_some() {
+        if (*(*(*(*c).session).curw).window_ptr()).menu.is_some() {
             redraw_draw(c, None, REDRAW_MENU);
         }
     }

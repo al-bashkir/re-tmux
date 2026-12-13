@@ -1289,7 +1289,7 @@ pub unsafe fn tty_window_offset1(
     unsafe {
         let tty = &*tty_ptr;
         let c = tty.client;
-        let w = (*(*(*c).session).curw).window;
+        let w = (*(*(*c).session).curw).window_ptr();
         let wp = (*w).active;
         let cx: u32;
         let cy: u32;
@@ -1364,7 +1364,7 @@ pub unsafe fn tty_update_window_offset(w: *mut window) {
         for c in all_clients().map(NonNull::as_ptr) {
             if !(*c).session.is_null()
                 && !(*(*c).session).curw.is_null()
-                && (*(*(*c).session).curw).window == w
+                && (*(*(*c).session).curw).window_ptr() == w
             {
                 tty_update_client_offset(c);
             }
@@ -1872,7 +1872,7 @@ pub fn tty_check_overlay_range(tty: &mut tty, px: u32, py: u32, nx: u32) -> usiz
 #[expect(unsafe_code)]
 unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: &mut tty_ctx, c: &mut client) -> i32 {
     unsafe {
-        if (*(*c.session).curw).window != (*wp).window {
+        if (*(*c.session).curw).window_ptr() != (*wp).window {
             return 0;
         }
         if (*wp).layout_cell.is_none() {

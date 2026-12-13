@@ -1811,13 +1811,14 @@ struct winlink {
     /// The ID in the table of winlinks (never repeats). The index of the session has it.
     id: WinlinkId,
     idx: i32,
-    /// The session of the winlink, or none until `winlink_set_session_id` runs (the truth, and
-    /// `session` is its mirror for the old readers: only `winlink_set_session_id` writes them).
+    /// The session of the winlink, or none until `winlink_set_session_id` runs. Read it as a
+    /// pointer with `session_ptr`.
     session_id: Option<SessionId>,
-    session: *mut session,
-    /// The pointer of the window that `window_ref` holds, or null while there is none (a mirror
-    /// for the old readers: only `winlink_set_window_id` and `winlink_swap_windows_id` write it).
-    window: *mut window,
+    /// The window that `window_ref` holds, and it stays when the reference goes (as the pointer
+    /// of C does) until the winlink is freed: the code that sees a winlink while its window is
+    /// destroyed reads the same window. Only `winlink_set_window_id` and
+    /// `winlink_swap_windows_id` write it. Read it as a pointer with `window_ptr`.
+    window_id: Option<WindowId>,
     /// The reference to the window. `session_winlink_remove` takes it out before the winlink leaves the
     /// index of its session, as C removes the reference there: the last reference destroys the
     /// window.

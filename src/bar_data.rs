@@ -1290,7 +1290,7 @@ unsafe fn client_window(c: *mut client) -> Option<*mut window> {
         if wl.is_null() {
             return None;
         }
-        Some((*wl).window).filter(|w| !w.is_null())
+        Some((*wl).window_ptr()).filter(|w| !w.is_null())
     }
 }
 

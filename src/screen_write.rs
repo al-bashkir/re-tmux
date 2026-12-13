@@ -265,7 +265,7 @@ pub unsafe fn screen_write_set_client(
             return 0;
         }
 
-        if (*(*c.session).curw).window != (*wp).window {
+        if (*(*c.session).curw).window_ptr() != (*wp).window {
             return 0;
         }
         if (*wp).layout_cell.is_none() {

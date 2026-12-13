@@ -1620,37 +1620,18 @@ pub fn graph_check() {
     }
     for wl in live_cursor(|s| &s.winlinks).map(NonNull::as_ptr) {
         // SAFETY: `live_cursor` gives winlinks that are in the table.
-        let (id, session, session_id, window, window_ref) = unsafe {
+        let (id, window_id, window_ref) = unsafe {
             (
                 (*wl).id,
-                (*wl).session,
-                (*wl).session_id,
-                (*wl).window,
+                (*wl).window_id,
                 (*wl).window_ref.as_ref().map(Held::id),
             )
         };
-        match session_id {
-            None => assert!(session.is_null(), "winlink {}: session has no ID", id.0),
-            Some(sid) => assert!(
-                std::ptr::eq(session_ptr_any(sid), session),
-                "winlink {}: session is not session ${}",
-                id.0,
-                sid.0
-            ),
-        }
-        match window_ref {
-            None => assert!(
-                window.is_null(),
-                "winlink {}: window has no reference",
-                id.0
-            ),
-            Some(wid) => assert!(
-                std::ptr::eq(window_ptr_any(wid), window),
-                "winlink {}: window is not window @{}",
-                id.0,
-                wid.0
-            ),
-        }
+        assert!(
+            window_id == window_ref,
+            "winlink {}: window is not the window of its reference",
+            id.0
+        );
     }
     for w in all_windows().map(NonNull::as_ptr) {
         // SAFETY: `all_windows` gives live windows only. The lists are only read.

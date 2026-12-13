@@ -332,7 +332,7 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
                 windows: Vec::new(),
             };
             for wl in session_winlinks(s).map(NonNull::as_ptr) {
-                let w = (*wl).window;
+                let w = (*wl).window_ptr();
                 let mut window = SavedWindow {
                     index: (*wl).idx as u32,
                     name: (*w).name.to_bytes().to_vec(),
@@ -1239,7 +1239,7 @@ unsafe fn restore_window(r: &Restore, s: *mut session, sw: &SavedWindow) -> bool
             free_(cause);
             return false;
         }
-        let w = (*wl).window;
+        let w = (*wl).window_ptr();
         // A name given to the window turned automatic-rename off for it: only a window that the
         // user named stays so.
         if name.is_some()

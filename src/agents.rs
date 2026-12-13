@@ -607,7 +607,7 @@ unsafe fn pane_seen(wp: *mut window_pane) -> bool {
                     .flags
                     .intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)
                 && !(*s).curw.is_null()
-                && std::ptr::eq((*(*s).curw).window, w)
+                && std::ptr::eq((*(*s).curw).window_ptr(), w)
         })
     }
 }
@@ -740,7 +740,7 @@ unsafe fn agents_fire_event(
         cmd_find_from_winlink_pane(&raw mut fs, wl, wp, cmd_find_flags::empty());
         event_payload_set_target(&mut ep, &fs);
         event_payload_set_session_id(&mut ep, "session", session_id_of(s));
-        event_payload_set_window_id(&mut ep, "window", window_id_of((*wl).window));
+        event_payload_set_window_id(&mut ep, "window", window_id_of((*wl).window_ptr()));
         event_payload_set_int(&mut ep, "window_index", (*wl).idx);
         event_payload_set_pane_id(&mut ep, "pane", pane_id_of(wp));
         event_payload_set_string(&mut ep, "agent_name", name);
