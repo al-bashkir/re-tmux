@@ -11,11 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: the command expands the format of the command line with `format_expand_time`, which
-// takes the format tree as a raw pointer and gives a C string (one `unsafe` block in
-// `cmd_pipe_pane_exec`). The fork and the child go through `sys`.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
@@ -100,7 +96,6 @@ fn cmd_pipe_pane_child(
     sys::exit_now(1)
 }
 
-#[expect(unsafe_code)]
 fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     let target = cmdq_get_target_id(item);
@@ -162,14 +157,8 @@ fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         format_flags::empty(),
     );
     ft.defaults(tc, Some(s), Some(wl), Some(wp));
-    // SAFETY: the tree is valid until `ft` is dropped, and `command` is a C string. The text that
-    // it gives is a C string that is freed here, after it is copied.
-    let cmd = unsafe {
-        let expanded = format_expand_time(ft.as_ptr(), command.as_ptr().cast());
-        let cmd = CStr::from_ptr(expanded.cast()).to_owned();
-        free_(expanded);
-        cmd
-    };
+    // The command is a C string: it ends at its first NUL byte.
+    let cmd = CString::new(until_nul(&ft.expand_time(command.to_bytes()))).unwrap_or_default();
     drop(ft);
 
     // Fork the child. The order is fixed: block all signals, fork, then the child clears the

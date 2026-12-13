@@ -540,42 +540,6 @@ pub unsafe fn format_expand(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
     }
 }
 
-/// Expand a single string.
-pub unsafe fn format_single(
-    item: Option<CmdqItemId>,
-    fmt: &str,
-    c: *mut client,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-) -> *mut u8 {
-    // SAFETY: as the caller of the function says: the pointers are null or those of live objects.
-    unsafe {
-        let fmt = CString::new(fmt).unwrap(); // TODO shim to not have to rewrite
-        // format_expand now, remove later
-        format_single_cstr(item, fmt.as_ptr().cast(), c, s, wl, wp)
-    }
-}
-
-/// Expand a single C string. The bytes that are not valid UTF-8 stay as they are.
-pub unsafe fn format_single_cstr(
-    item: Option<CmdqItemId>,
-    fmt: *const u8,
-    c: *mut client,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-) -> *mut u8 {
-    // SAFETY: as the caller says: the pointers are null or those of live objects, and `fmt` is a
-    // C string. The tree is made and freed here.
-    unsafe {
-        let ft = format_create_defaults(item, c, s, wl, wp);
-        let expanded: *mut u8 = format_expand(ft, fmt);
-        format_free(ft);
-        expanded
-    }
-}
-
 /// Create and add defaults.
 pub unsafe fn format_create_defaults(
     item: Option<CmdqItemId>,
@@ -685,6 +649,31 @@ impl FormatTree {
         ft
     }
 
+    /// A tree for the client of an item and the item, with the defaults of a client, a session,
+    /// a winlink and a pane (`format_create_defaults`). The client of the item is the client of
+    /// the tree only if it is in the table, and an item that is gone stays as it is.
+    pub fn defaulted(
+        item: Option<CmdqItemId>,
+        client: Option<ClientId>,
+        session: Option<SessionId>,
+        winlink: Option<WinlinkId>,
+        pane: Option<PaneId>,
+    ) -> Self {
+        let tree = format_create_ids(
+            item.and_then(cmdq_get_client_id)
+                .filter(|&c| !client_ptr_any(c).is_null()),
+            item,
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        let mut ft = Self {
+            // SAFETY: `format_create_ids` gives a new tree.
+            ft: unsafe { NonNull::new_unchecked(tree) },
+        };
+        ft.defaults(client, session, winlink, pane);
+        ft
+    }
+
     /// Expand a template with the defaults of a client, a session, a winlink and a pane
     /// (`format_single_cstr`). The template ends at its first NUL byte.
     pub fn single(
@@ -703,12 +692,6 @@ impl FormatTree {
         );
         ft.defaults(client, session, winlink, pane);
         ft.expand(template)
-    }
-
-    /// The tree for old code that reads the pointer (adapter for the callers of the format
-    /// functions). The owner keeps the tree: the caller does not free it.
-    pub fn as_ptr(&self) -> *mut format_tree {
-        self.ft.as_ptr()
     }
 
     /// Add a key with a value (`format_add`).

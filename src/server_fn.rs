@@ -709,16 +709,15 @@ fn server_close_pane_files(wp: PaneId) {
 
 /// Draw the text of the format at the bottom line of the pane, below the output (adapter for the
 /// screen write and format code, which take the pointer of the pane).
-fn server_draw_exit_format(wp: PaneId, format: &str, sx: u32, sy: u32) {
-    let wp = pane_ptr(wp);
+fn server_draw_exit_format(id: PaneId, format: &str, sx: u32, sy: u32) {
+    let wp = pane_ptr(id);
     if wp.is_null() {
         return;
     }
     let gc = GRID_DEFAULT_CELL;
 
     // SAFETY: the table gave the pointer of a live pane just now. Nothing in this block removes a
-    // pane: the screen write code only draws, and the format code reads. `expanded` is the string
-    // that `format_single` allocates, and it is freed once.
+    // pane: the screen write code only draws, and the format code reads.
     unsafe {
         let mut started = screen_write_start_pane(wp, &raw mut (*wp).base);
         let ctx = &raw mut started;
@@ -726,16 +725,10 @@ fn server_draw_exit_format(wp: PaneId, format: &str, sx: u32, sy: u32) {
         (*ctx).cursormove(0, sy as i32 - 1, 0);
         (*ctx).linefeed(true, 8);
 
-        let expanded = format_single(None, format, null_mut(), null_mut(), null_mut(), wp);
-        format_draw(
-            &mut *ctx,
-            &gc,
-            sx,
-            cstr_to_str(expanded).as_bytes(),
-            None,
-            false,
-        );
-        free_(expanded);
+        // The text ends at its first NUL byte, and a byte that is not UTF-8 is drawn as U+FFFD.
+        let expanded = FormatTree::single(None, format.as_bytes(), None, None, None, Some(id));
+        let expanded = String::from_utf8_lossy(until_nul(&expanded));
+        format_draw(&mut *ctx, &gc, sx, expanded.as_bytes(), None, false);
 
         screen_write_stop(ctx);
     }

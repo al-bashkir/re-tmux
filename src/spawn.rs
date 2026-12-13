@@ -491,7 +491,7 @@ pub fn spawn_pane_spec(spec: &mut PaneSpec) -> Result<PaneId, String> {
 
 /// The working directory of a new pane (none if the pane keeps the directory that it has). The
 /// directory of the command is expanded as a format, and a relative one is joined to the
-/// directory of the client (adapter for the format and the client code, which take pointers).
+/// directory of the client (adapter for the client code, which takes pointers).
 ///
 /// # Safety
 /// `sc` points to a valid context; `c` and `ts` are what `server_client_get_cwd` takes (null or
@@ -510,10 +510,16 @@ unsafe fn spawn_cwd(
             let cwd = if item.is_none() {
                 CStr::from_ptr((*sc).cwd.cast()).to_owned()
             } else {
-                let expanded = format_single_cstr(item, (*sc).cwd, c, ts, null_mut(), null_mut());
-                let cwd = CStr::from_ptr(expanded.cast()).to_owned();
-                free_(expanded);
-                cwd
+                let expanded = FormatTree::defaulted(
+                    item,
+                    (!c.is_null()).then(|| client_id_of(c)),
+                    (!ts.is_null()).then(|| session_id_of(ts)),
+                    None,
+                    None,
+                )
+                .expand(CStr::from_ptr((*sc).cwd.cast()).to_bytes());
+                // The directory is a C string: it ends at its first NUL byte.
+                CString::new(until_nul(&expanded)).unwrap_or_default()
             };
             if cwd.to_bytes().first() == Some(&b'/') {
                 return Some(cwd);
