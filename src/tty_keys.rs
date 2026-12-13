@@ -2179,28 +2179,21 @@ unsafe fn tty_keys_clipboard(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
         let Some((clip, decoded)) = reply.data else {
             return Ok(reply.size);
         };
-        let out = xstrdup_bytes(&decoded).as_ptr();
 
         // Set reply if any.
-        let mut cd = input_request_clipboard_data {
-            buf: out,
-            len: decoded.len(),
-            clip,
-        };
         input_request_reply(
-            (*tty).client,
-            input_request_type::INPUT_REQUEST_CLIPBOARD,
-            (&raw mut cd).cast(),
+            client_id_of((*tty).client),
+            InputReply::Clipboard {
+                buf: &decoded,
+                clip,
+            },
         );
 
         // Create a buffer if requested.
         if (*tty).flags.intersects(tty_flags::TTY_OSC52QUERY) {
-            paste_add_bytes(b"buffer", std::slice::from_raw_parts(out, decoded.len()));
-            free_(out);
+            paste_add_bytes(b"buffer", &decoded);
             (*tty).clipboard_timer.del();
             (*tty).flags &= !tty_flags::TTY_OSC52QUERY;
-        } else {
-            free_(out);
         }
 
         Ok(reply.size)
@@ -2465,12 +2458,7 @@ unsafe fn tty_keys_palette(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
                 if c == -1 {
                     return Ok(size);
                 }
-                let mut pd = input_request_palette_data { idx, c };
-                input_request_reply(
-                    (*tty).client,
-                    input_request_type::INPUT_REQUEST_PALETTE,
-                    (&raw mut pd).cast(),
-                );
+                input_request_reply(client_id_of((*tty).client), InputReply::Palette { idx, c });
 
                 Ok(size)
             }

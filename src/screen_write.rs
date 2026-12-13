@@ -627,10 +627,16 @@ fn screen_write_start_pane_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
 /// Set the external clipboard of the terminals that show a pane with `buf` (nothing happens if the
 /// pane is gone). The context is the one of the pane, so the write goes to its terminals.
 pub fn screen_write_pane_setselection(wp: PaneId, buf: &[u8]) {
+    screen_write_pane_setselection_clip(wp, b"", buf);
+}
+
+/// Set the external clipboard of the terminals that show a pane with `buf`, for the clipboards in
+/// `clip` (the letters of the OSC 52 sequence). Nothing happens if the pane is gone.
+pub fn screen_write_pane_setselection_clip(wp: PaneId, clip: &[u8], buf: &[u8]) {
     let Some(mut ctx) = screen_write_start_pane_id(wp) else {
         return;
     };
-    ctx.setselection(b"", buf);
+    ctx.setselection(clip, buf);
     ctx.stop();
 }
 

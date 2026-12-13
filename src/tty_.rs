@@ -27,7 +27,7 @@
 //! - the life of the tty and its events (`tty_init` to `tty_free`, the callbacks of the libevent
 //!   events), the window offset, and the client features;
 //! - the adapters that keep a raw tty pointer for the code of the client, the keys, the options and
-//!   the input (`tty_reset`, `tty_cursor`, `tty_set_title`, `tty_set_selection` and the like), and
+//!   the input (`tty_reset`, `tty_cursor`, `tty_set_title` and the like), and
 //!   the adapters for the terminal table (`tty_term_*`);
 //! - the tests that build a tty from zero bytes.
 #![deny(unsafe_code)]
@@ -2667,25 +2667,6 @@ pub fn tty_set_selection_(tty: &mut tty, flags: Option<&[u8]>, data: &[u8]) {
             flags,
             until_nul(encoded.as_ref()),
         );
-    }
-}
-
-/// Send clipboard data to the terminal (adapter for the code that holds the tty and the data as
-/// pointers).
-///
-/// # Safety
-/// `tty` points to a tty, `flags` is null or a C string, and `buf` is null or has `len` bytes.
-#[expect(unsafe_code)]
-pub unsafe fn tty_set_selection(tty: *mut tty, flags: *const u8, buf: *const u8, len: usize) {
-    // SAFETY: as the caller says.
-    unsafe {
-        let flags = (!flags.is_null()).then(|| CStr::from_ptr(flags.cast()).to_bytes());
-        let data = if buf.is_null() {
-            &[]
-        } else {
-            std::slice::from_raw_parts(buf, len)
-        };
-        tty_set_selection_(&mut *tty, flags, data);
     }
 }
 

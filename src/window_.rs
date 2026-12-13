@@ -5354,19 +5354,28 @@ fn control_client_exists() -> bool {
     })
 }
 
+/// The default colours of a pane, from its style (only the colours of the cell are set), or None
+/// if the pane is gone.
+pub fn window_pane_default_colours_id(id: PaneId) -> Option<grid_cell> {
+    let wp = pane_ptr_any(id);
+    if wp.is_null() {
+        return None;
+    }
+    // `tty_default_colours` sets the colours and no other field.
+    let mut defaults = GRID_DEFAULT_CELL;
+    // SAFETY: the table gave the pointer of a live or closed pane, and `defaults` is a local
+    // cell. The null pointer for the dim is allowed.
+    unsafe { tty_default_colours(&raw mut defaults, wp, null_mut()) };
+    Some(defaults)
+}
+
 /// Get the background colour of a pane: from a control client, the style of the pane or a client.
 pub fn window_pane_get_bg_id(id: PaneId) -> i32 {
     let mut c = window_pane_get_bg_control_client_id(id);
     if c == -1 {
-        let wp = pane_ptr_any(id);
-        if wp.is_null() {
+        let Some(defaults) = window_pane_default_colours_id(id) else {
             return -1;
-        }
-        // `tty_default_colours` sets the colours and no other field.
-        let mut defaults = GRID_DEFAULT_CELL;
-        // SAFETY: the table gave the pointer of a live or closed pane, and `defaults` is a local
-        // cell. The null pointer for the dim is allowed.
-        unsafe { tty_default_colours(&raw mut defaults, wp, null_mut()) };
+        };
         if COLOUR_DEFAULT(defaults.bg) {
             c = window_get_bg_client_id(id);
         } else {
@@ -5374,15 +5383,6 @@ pub fn window_pane_get_bg_id(id: PaneId) -> i32 {
         }
     }
     c
-}
-
-/// Get the background colour of a pane (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_get_bg(wp: *mut window_pane) -> i32 {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_get_bg_id(unsafe { pane_id_of(wp) })
 }
 
 /// Get a client with a background for the pane.
@@ -5418,31 +5418,12 @@ pub fn window_pane_get_fg_id(id: PaneId) -> i32 {
         .unwrap_or(-1)
 }
 
-/// Get a client with a foreground for the pane (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_get_fg(wp: *mut window_pane) -> i32 {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_get_fg_id(unsafe { pane_id_of(wp) })
-}
-
 /// If any control mode client exists that has provided a fg color, return it. Otherwise, return -1.
 pub fn window_pane_get_fg_control_client_id(id: PaneId) -> i32 {
     match with_state(|st| st.panes.with_any(id, |p| p.control_fg)) {
         Some(fg) if fg != -1 && control_client_exists() => fg,
         _ => -1,
     }
-}
-
-/// If any control mode client exists that has provided a fg color, return it (adapter for the old
-/// callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_get_fg_control_client(wp: *mut window_pane) -> i32 {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_get_fg_control_client_id(unsafe { pane_id_of(wp) })
 }
 
 /// Get the theme of a pane: from its background colour or else from the clients that show it.
@@ -5472,19 +5453,6 @@ pub fn window_pane_get_theme_id(id: PaneId) -> client_theme {
         // a theme themselves.
         colour_totheme(window_pane_get_bg_id(id))
     }
-}
-
-/// Get the theme of a pane (adapter for the old callers that have a pointer). A null pane has
-/// an unknown theme.
-///
-/// # Safety
-/// `wp` is null, or a live or closed pane.
-pub unsafe fn window_pane_get_theme(wp: *mut window_pane) -> client_theme {
-    if wp.is_null() {
-        return client_theme::THEME_UNKNOWN;
-    }
-    // SAFETY: the caller gives a valid pane, and `wp` is not null here.
-    window_pane_get_theme_id(unsafe { pane_id_of(wp) })
 }
 
 /// Tell the pane about a change of theme, if it has asked for them.

@@ -56,19 +56,6 @@ pub enum input_request_type {
     INPUT_REQUEST_QUEUE,
 }
 
-/// Palette request reply data.
-pub struct input_request_palette_data {
-    pub idx: i32,
-    pub c: i32,
-}
-
-/// Clipboard request reply data.
-pub struct input_request_clipboard_data {
-    pub buf: *mut u8,
-    pub len: usize,
-    pub clip: u8,
-}
-
 /// Request sent by a pane. It is in the table of requests (see `ServerState.requests`), in the list
 /// of its parser and, if a client is asked, in the list of that client.
 pub struct input_request {
@@ -215,6 +202,15 @@ fn input_pane_number(ictx: &input_ctx, name: &str) -> i64 {
     ictx.pane()
         .and_then(|id| options_read(&[OptionsOwner::Pane(id)], |sets| sets[0].number(name)))
         .unwrap_or_else(|| options_global_w_number(name))
+}
+
+/// Run a function on the palette of the owner of the parser (none for a view mode, which has no
+/// palette). The function calls no code that reads the palette by another way.
+#[expect(unsafe_code)]
+fn input_with_palette<R>(ictx: &input_ctx, f: impl FnOnce(Option<&mut colour_palette>) -> R) -> R {
+    // SAFETY: the palette of the parser is null or valid (the contract of the parser), and no other
+    // reference of it is open while `f` runs.
+    f(unsafe { ptr_to_mut_ref(ictx.palette) })
 }
 
 // Command table entry.
@@ -1743,10 +1739,7 @@ fn input_esc_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
 
     match input_esc_type::try_from((INPUT_ESC_TABLE[entry]).type_) {
         Ok(input_esc_type::INPUT_ESC_RIS) => {
-            // SAFETY: the palette of the parser is null or valid (the contract of the parser), and
-            // no other reference of it is open here.
-            #[expect(unsafe_code)]
-            colour_palette_clear(unsafe { ptr_to_mut_ref(ictx.palette) });
+            input_with_palette(ictx, colour_palette_clear);
             input_reset_cell(ictx);
             sctx.reset();
             sctx.fullredraw();
@@ -1960,12 +1953,7 @@ fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> 
         }
         Ok(input_csi_type::INPUT_CSI_DSR_PRIVATE) => {
             if input_get(ictx, 0, 0, 0) == 996 {
-                // SAFETY: the pane, the palette and the client of the parser are null or valid
-                // (the contract of the parser).
-                #[expect(unsafe_code)]
-                unsafe {
-                    input_report_current_theme(ictx);
-                };
+                input_report_current_theme(ictx);
             }
         }
         Ok(input_csi_type::INPUT_CSI_QUERY) => {
@@ -2290,13 +2278,7 @@ fn input_csi_dispatch_sm_private(ictx: &input_ctx, sctx: &mut screen_write_ctx<'
             2031 => {
                 sctx.mode_set(mode_flag::MODE_THEME_UPDATES);
                 if let Some(pane) = ictx.pane() {
-                    let theme = window_pane_get_theme_id(pane);
-                    with_state(|st| {
-                        st.panes.with_mut_any(pane, |wp| {
-                            wp.last_theme = theme;
-                            wp.flags &= !window_pane_flags::PANE_THEMECHANGED;
-                        })
-                    });
+                    input_update_last_theme(pane);
                 }
             }
             // Synchronized output.
@@ -2812,83 +2794,88 @@ pub(crate) fn input_fire_pane_title_changed(wp: PaneId, title: &[u8]) {
 }
 
 /// OSC terminator (ST) received.
-#[expect(unsafe_code)]
-unsafe fn input_exit_osc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+fn input_exit_osc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
         return;
     }
     // The handlers read the string that was collected as bytes, so the string leaves the parser
     // for the call.
     let buf = std::mem::take(&mut ictx.input_buf);
-    // SAFETY: the pane, the palette and the client of the parser are valid (the caller's contract).
-    unsafe { input_osc_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
+    input_osc_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s));
     ictx.input_buf = buf;
 }
 
 /// OSC terminator (ST) received, with the string that was collected: the number of the sequence,
 /// then (after a semicolon, or nothing) the argument.
-#[expect(unsafe_code)]
-unsafe fn input_osc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: &[u8]) {
-    unsafe {
-        let wp = ictx.wp;
+fn input_osc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: &[u8]) {
+    if !data.first().is_some_and(u8::is_ascii_digit) {
+        return;
+    }
 
-        if !data.first().is_some_and(u8::is_ascii_digit) {
-            return;
+    log_debug!(
+        "{}: \"{}\" (end {})",
+        "input_exit_osc",
+        _b(data),
+        if ictx.input_end == input_end_type::INPUT_END_ST {
+            "ST"
+        } else {
+            "BEL"
         }
+    );
 
-        log_debug!(
-            "{}: \"{}\" (end {})",
-            "input_exit_osc",
-            _b(data),
-            if ictx.input_end == input_end_type::INPUT_END_ST {
-                "ST"
-            } else {
-                "BEL"
-            }
-        );
+    let digits = data.iter().take_while(|b| b.is_ascii_digit()).count();
+    let option = data[..digits].iter().fold(0u32, |option, b| {
+        option.saturating_mul(10).saturating_add((b - b'0') as u32)
+    });
+    let p = match data.get(digits) {
+        Some(b';') => &data[digits + 1..],
+        None => &[][..],
+        Some(_) => return,
+    };
 
-        let digits = data.iter().take_while(|b| b.is_ascii_digit()).count();
-        let option = data[..digits].iter().fold(0u32, |option, b| {
-            option.saturating_mul(10).saturating_add((b - b'0') as u32)
-        });
-        let p = match data.get(digits) {
-            Some(b';') => &data[digits + 1..],
-            None => &[][..],
-            Some(_) => return,
-        };
-
-        match option {
-            0 | 2 => {
-                if !wp.is_null()
-                    && (*wp).options_ref().number("allow-set-title") != 0
-                    && screen_set_title(&mut *sctx.s, p, true)
-                {
-                    input_fire_pane_title_changed(pane_id_of(wp), p);
-                    server_redraw_window_borders((*wp).window);
-                    server_status_window((*wp).window);
-                }
+    match option {
+        0 | 2 => input_set_title(ictx, sctx, p),
+        4 => input_osc_4(ictx, sctx, p),
+        7 => {
+            if let Some(pane) = ictx.pane()
+                && screen_set_path(sctx.screen_mut(), p, true)
+            {
+                input_redraw_pane_window(pane);
             }
-            4 => input_osc_4(ictx, sctx, p),
-            7 => {
-                if !wp.is_null() && screen_set_path(&mut *sctx.s, p, true) {
-                    server_redraw_window_borders((*wp).window);
-                    server_status_window((*wp).window);
-                }
-            }
-            8 => input_osc_8(ictx, sctx, p),
-            9 => input_osc_9(ictx, sctx, p),
-            10 => input_osc_10(ictx, sctx, p),
-            11 => input_osc_11(ictx, sctx, p),
-            12 => input_osc_12(ictx, sctx, p),
-            52 => input_osc_52(ictx, p),
-            104 => input_osc_104(ictx, sctx, p),
-            110 => input_osc_110(ictx, sctx, p),
-            111 => input_osc_111(ictx, sctx, p),
-            112 => input_osc_112(sctx, p),
-            133 => input_osc_133(ictx, sctx, p),
-            7501 => input_osc_7501(ictx, p),
-            _ => log_debug!("{}: unknown '{}'", "input_exit_osc", option),
         }
+        8 => input_osc_8(ictx, sctx, p),
+        9 => input_osc_9(ictx, sctx, p),
+        10 => input_osc_10(ictx, sctx, p),
+        11 => input_osc_11(ictx, sctx, p),
+        12 => input_osc_12(ictx, sctx, p),
+        52 => input_osc_52(ictx, p),
+        104 => input_osc_104(ictx, sctx, p),
+        110 => input_osc_110(ictx, sctx, p),
+        111 => input_osc_111(ictx, sctx, p),
+        112 => input_osc_112(sctx, p),
+        133 => input_osc_133(ictx, sctx, p),
+        7501 => input_osc_7501(ictx, p),
+        _ => log_debug!("{}: unknown '{}'", "input_exit_osc", option),
+    }
+}
+
+/// Redraw the borders and the status lines of the window of a pane.
+fn input_redraw_pane_window(pane: PaneId) {
+    if let Some(w) = pane_window_id(pane) {
+        server_redraw_window_borders_id(w);
+        server_status_window_id(w);
+    }
+}
+
+/// Set the title of the screen, if the pane of the parser allows it (OSC 0, OSC 2 and APC): fire
+/// the event and redraw the borders and the status lines if the title changed.
+fn input_set_title(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
+    if let Some(pane) = ictx.pane()
+        && input_pane_number(ictx, "allow-set-title") != 0
+        && screen_set_title(sctx.screen_mut(), title, true)
+    {
+        input_fire_pane_title_changed(pane, title);
+        input_redraw_pane_window(pane);
     }
 }
 
@@ -2915,16 +2902,7 @@ fn input_exit_apc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
 fn input_apc_bytes(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
     log_debug!("input_exit_apc: \"{}\"", _b(title));
 
-    if let Some(pane) = ictx.pane()
-        && input_pane_number(ictx, "allow-set-title") != 0
-        && screen_set_title(sctx.screen_mut(), title, true)
-    {
-        input_fire_pane_title_changed(pane, title);
-        if let Some(w) = pane_window_id(pane) {
-            server_redraw_window_borders_id(w);
-            server_status_window_id(w);
-        }
-    }
+    input_set_title(ictx, sctx, title);
 }
 
 /// Rename string started.
@@ -3015,8 +2993,7 @@ fn input_top_bit_set(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i
 }
 
 /// Reply to a colour request.
-#[expect(unsafe_code)]
-unsafe fn input_osc_colour_reply(
+fn input_osc_colour_reply(
     ictx: &mut input_ctx,
     add: bool,
     n: u32,
@@ -3024,110 +3001,107 @@ unsafe fn input_osc_colour_reply(
     mut c: i32,
     end_type: input_end_type,
 ) {
-    unsafe {
-        if c != -1 {
-            c = colour_force_rgb(c);
-        }
-        if c == -1 {
-            return;
-        }
-        let (r, g, b) = colour_split_rgb(c);
+    if c != -1 {
+        c = colour_force_rgb(c);
+    }
+    if c == -1 {
+        return;
+    }
+    let (r, g, b) = colour_split_rgb(c);
 
-        let end = if end_type == input_end_type::INPUT_END_BEL {
-            c!("\x07")
-        } else {
-            c!("\x1b\\")
-        };
+    let end: &[u8] = if end_type == input_end_type::INPUT_END_BEL {
+        b"\x07"
+    } else {
+        b"\x1b\\"
+    };
 
-        if n == 4 {
-            input_reply_(
-                ictx,
-                add,
-                format_args!(
-                    "\x1b]{};{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                    n,
-                    idx,
-                    r,
-                    r,
-                    g,
-                    g,
-                    b,
-                    b,
-                    _s(end),
-                ),
-            );
-        } else {
-            input_reply_(
-                ictx,
-                add,
-                format_args!(
-                    "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                    n,
-                    r,
-                    r,
-                    g,
-                    g,
-                    b,
-                    b,
-                    _s(end),
-                ),
-            );
-        }
+    if n == 4 {
+        input_reply_(
+            ictx,
+            add,
+            format_args!(
+                "\x1b]{};{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
+                n,
+                idx,
+                r,
+                r,
+                g,
+                g,
+                b,
+                b,
+                _b(end),
+            ),
+        );
+    } else {
+        input_reply_(
+            ictx,
+            add,
+            format_args!(
+                "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
+                n,
+                r,
+                r,
+                g,
+                g,
+                b,
+                b,
+                _b(end),
+            ),
+        );
     }
 }
 
 /// Handle the OSC 4 sequence for setting (multiple) palette entries.
-#[expect(unsafe_code)]
-unsafe fn input_osc_4(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        let mut c;
-        let mut bad = false;
-        let mut redraw = false;
+fn input_osc_4(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let mut c;
+    let mut bad = false;
+    let mut redraw = false;
 
-        let mut rest = Some(p);
-        while let Some(s) = rest.filter(|s| !s.is_empty()) {
-            let (idx, used) = input_strtol(s);
+    let mut rest = Some(p);
+    while let Some(s) = rest.filter(|s| !s.is_empty()) {
+        let (idx, used) = input_strtol(s);
 
-            let after = &s[used..];
-            if after.first() != Some(&b';') {
-                bad = true;
-                break;
-            }
-            if !(0..256).contains(&idx) {
-                bad = true;
-                break;
-            }
+        let after = &s[used..];
+        if after.first() != Some(&b';') {
+            bad = true;
+            break;
+        }
+        if !(0..256).contains(&idx) {
+            bad = true;
+            break;
+        }
 
-            // The colour is up to the next semicolon, and the next entry follows it.
-            let after = &after[1..];
-            let (token, next) = match after.iter().position(|&b| b == b';') {
-                Some(i) => (&after[..i], Some(&after[i + 1..])),
-                None => (after, None),
-            };
-            rest = next;
-            if token == b"?" {
-                c = colour_palette_get(ptr_to_ref(ictx.palette), idx as i32 | COLOUR_FLAG_256);
-                if c != -1 {
-                    input_osc_colour_reply(ictx, true, 4, idx as i32, c, ictx.input_end);
-                    continue;
-                }
-                input_add_request(ictx, input_request_type::INPUT_REQUEST_PALETTE, idx as i32);
+        // The colour is up to the next semicolon, and the next entry follows it.
+        let after = &after[1..];
+        let (token, next) = match after.iter().position(|&b| b == b';') {
+            Some(i) => (&after[..i], Some(&after[i + 1..])),
+            None => (after, None),
+        };
+        rest = next;
+        if token == b"?" {
+            c = input_with_palette(ictx, |palette| {
+                colour_palette_get(palette.as_deref(), idx as i32 | COLOUR_FLAG_256)
+            });
+            if c != -1 {
+                input_osc_colour_reply(ictx, true, 4, idx as i32, c, ictx.input_end);
                 continue;
             }
-            c = colour_parse_x11(token);
-            if c == -1 {
-                continue;
-            }
-            if colour_palette_set(ptr_to_mut_ref(ictx.palette), idx as i32, c) != 0 {
-                redraw = true;
-            }
+            input_add_request(ictx, input_request_type::INPUT_REQUEST_PALETTE, idx as i32);
+            continue;
         }
-        if bad {
-            log_debug!("bad OSC 4: {}", _b(p));
+        c = colour_parse_x11(token);
+        if c == -1 {
+            continue;
         }
-        if redraw {
-            sctx.fullredraw();
+        if input_with_palette(ictx, |palette| colour_palette_set(palette, idx as i32, c)) != 0 {
+            redraw = true;
         }
+    }
+    if bad {
+        log_debug!("bad OSC 4: {}", _b(p));
+    }
+    if redraw {
+        sctx.fullredraw();
     }
 }
 
@@ -3167,65 +3141,58 @@ fn input_strtol(s: &[u8]) -> (i64, usize) {
 }
 
 /// Handle the OSC 8 sequence for embedding hyperlinks.
-#[expect(unsafe_code)]
-unsafe fn input_osc_8(ictx: &mut input_ctx, sctx: &screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        let hl: Option<HyperlinksId> = (*sctx.s).hyperlinks;
-        let gc = &raw mut ictx.cell.cell;
+fn input_osc_8(ictx: &mut input_ctx, sctx: &screen_write_ctx<'_>, p: &[u8]) {
+    let hl: Option<HyperlinksId> = sctx.screen().hyperlinks;
+    let gc = &mut ictx.cell.cell;
 
-        let mut id: Option<&[u8]> = None;
+    let mut id: Option<&[u8]> = None;
 
-        'bad: {
-            let mut start = p;
-            let mut uri = None;
-            while let Some(end) = start.iter().position(|&b| b == b':' || b == b';') {
-                if end >= 4 && start.starts_with(b"id=") {
-                    if id.is_some() {
-                        break 'bad;
-                    }
-                    id = Some(&start[3..end]);
+    'bad: {
+        let mut start = p;
+        let mut uri = None;
+        while let Some(end) = start.iter().position(|&b| b == b':' || b == b';') {
+            if end >= 4 && start.starts_with(b"id=") {
+                if id.is_some() {
+                    break 'bad;
                 }
+                id = Some(&start[3..end]);
+            }
 
-                // The first ; is the end of parameters and start of the URI.
-                if start[end] == b';' {
-                    uri = Some(&start[end + 1..]);
-                    break;
-                }
-                start = &start[end + 1..];
+            // The first ; is the end of parameters and start of the URI.
+            if start[end] == b';' {
+                uri = Some(&start[end + 1..]);
+                break;
             }
-            let Some(uri) = uri else {
-                break 'bad;
-            };
-            if uri.is_empty() {
-                (*gc).link = 0;
-                return;
-            }
-            (*gc).link = hl.map_or(0, |hl| hyperlinks_put(hl, uri, id));
-            match id {
-                None => log_debug!("hyperlink (anonymous) {} = {}", _b(uri), (*gc).link),
-                Some(id) => log_debug!("hyperlink (id={}) {} = {}", _b(id), _b(uri), (*gc).link),
-            }
+            start = &start[end + 1..];
+        }
+        let Some(uri) = uri else {
+            break 'bad;
+        };
+        if uri.is_empty() {
+            gc.link = 0;
             return;
         }
-        // bad:
-        log_debug!("bad OSC 8 {}", _b(p));
+        gc.link = hl.map_or(0, |hl| hyperlinks_put(hl, uri, id));
+        match id {
+            None => log_debug!("hyperlink (anonymous) {} = {}", _b(uri), gc.link),
+            Some(id) => log_debug!("hyperlink (id={}) {} = {}", _b(id), _b(uri), gc.link),
+        }
+        return;
     }
+    // bad:
+    log_debug!("bad OSC 8 {}", _b(p));
 }
 
 /// Set the progress bar of the screen and redraw the borders and the status line.
-#[expect(unsafe_code)]
-unsafe fn input_set_progress_bar(
-    ictx: &mut input_ctx,
+fn input_set_progress_bar(
+    ictx: &input_ctx,
     sctx: &mut screen_write_ctx<'_>,
     state: progress_bar_state,
     p: i32,
 ) {
-    unsafe {
-        screen_set_progress_bar(&mut *sctx.s, state, p);
-        if !ictx.wp.is_null() {
-            server_redraw_window_borders((*ictx.wp).window);
-            server_status_window((*ictx.wp).window);
-        }
+    screen_set_progress_bar(sctx.screen_mut(), state, p);
+    if let Some(pane) = ictx.pane() {
+        input_redraw_pane_window(pane);
     }
 }
 
@@ -3264,207 +3231,200 @@ fn input_osc_9_parse(p: &[u8]) -> Option<(progress_bar_state, i32)> {
 }
 
 /// Handle the OSC 9;4 sequence for progress bars.
-#[expect(unsafe_code)]
-unsafe fn input_osc_9(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, arg: &[u8]) {
+fn input_osc_9(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, arg: &[u8]) {
     match input_osc_9_parse(arg) {
-        Some((state, progress)) => unsafe { input_set_progress_bar(ictx, sctx, state, progress) },
+        Some((state, progress)) => input_set_progress_bar(ictx, sctx, state, progress),
         None => log_debug!("bad OSC 9;4 {}", String::from_utf8_lossy(arg)),
     }
 }
 
 /// Handle the OSC 10 sequence for setting and querying foreground colour.
-#[expect(unsafe_code)]
-unsafe fn input_osc_10(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        let wp = ictx.wp;
-        let mut defaults: grid_cell = zeroed();
-        let mut c;
+fn input_osc_10(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let mut c;
 
-        if p == b"?" {
-            if wp.is_null() {
-                return;
-            }
-            c = window_pane_get_fg_control_client(wp);
-            if c == -1 {
-                tty_default_colours(&raw mut defaults, wp, null_mut());
-                if COLOUR_DEFAULT(defaults.fg) {
-                    c = window_pane_get_fg(wp);
-                } else {
-                    c = defaults.fg;
-                }
-            }
-            input_osc_colour_reply(ictx, true, 10, 0, c, ictx.input_end);
+    if p == b"?" {
+        let Some(pane) = ictx.pane() else {
             return;
-        }
-
-        c = colour_parse_x11(p);
+        };
+        c = window_pane_get_fg_control_client_id(pane);
         if c == -1 {
-            log_debug!("bad OSC 10: {}", _b(p));
-            return;
-        }
-        if !ictx.palette.is_null() {
-            (*ictx.palette).fg = c;
-            if !wp.is_null() {
-                (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
+            // A pane that is gone gives no colour, and the reply is not sent.
+            let defaults = window_pane_default_colours_id(pane).map_or(-1, |gc| gc.fg);
+            if COLOUR_DEFAULT(defaults) {
+                c = window_pane_get_fg_id(pane);
+            } else {
+                c = defaults;
             }
-            sctx.fullredraw();
         }
+        input_osc_colour_reply(ictx, true, 10, 0, c, ictx.input_end);
+        return;
     }
+
+    c = colour_parse_x11(p);
+    if c == -1 {
+        log_debug!("bad OSC 10: {}", _b(p));
+        return;
+    }
+    input_set_palette_colour(ictx, sctx, |palette| palette.fg = c, false);
+}
+
+/// Set a colour of the palette of the parser with `set`, if the parser has a palette. The pane
+/// then has a new style (and a new theme if `theme` is true), and the screen is drawn again.
+fn input_set_palette_colour(
+    ictx: &input_ctx,
+    sctx: &mut screen_write_ctx<'_>,
+    set: impl FnOnce(&mut colour_palette),
+    theme: bool,
+) {
+    if input_with_palette(ictx, |palette| palette.map(set)).is_none() {
+        return;
+    }
+    if let Some(pane) = ictx.pane() {
+        let mut flags = window_pane_flags::PANE_STYLECHANGED;
+        if theme {
+            flags |= window_pane_flags::PANE_THEMECHANGED;
+        }
+        window_pane_set_flags_id(pane, flags);
+    }
+    sctx.fullredraw();
 }
 
 /// Handle the OSC 110 sequence for resetting foreground colour.
-#[expect(unsafe_code)]
-unsafe fn input_osc_110(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        let wp = ictx.wp;
-
-        if !p.is_empty() {
-            return;
-        }
-
-        if !ictx.palette.is_null() {
-            (*ictx.palette).fg = 8;
-            if !wp.is_null() {
-                (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
-            }
-            sctx.fullredraw();
-        }
+fn input_osc_110(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if !p.is_empty() {
+        return;
     }
+
+    input_set_palette_colour(ictx, sctx, |palette| palette.fg = 8, false);
 }
 
 /// Handle the OSC 11 sequence for setting and querying background colour.
-#[expect(unsafe_code)]
-unsafe fn input_osc_11(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        let wp = ictx.wp;
-
-        if p == b"?" {
-            if wp.is_null() {
-                return;
-            }
-            input_osc_colour_reply(ictx, true, 11, 0, window_pane_get_bg(wp), ictx.input_end);
+fn input_osc_11(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if p == b"?" {
+        let Some(pane) = ictx.pane() else {
             return;
-        }
-
-        let c = colour_parse_x11(p);
-        if c == -1 {
-            log_debug!("bad OSC 11: {}", _b(p));
-            return;
-        }
-        if !ictx.palette.is_null() {
-            (*ictx.palette).bg = c;
-            if !wp.is_null() {
-                (*wp).flags |=
-                    window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
-            }
-            sctx.fullredraw();
-        }
+        };
+        input_osc_colour_reply(
+            ictx,
+            true,
+            11,
+            0,
+            window_pane_get_bg_id(pane),
+            ictx.input_end,
+        );
+        return;
     }
+
+    let c = colour_parse_x11(p);
+    if c == -1 {
+        log_debug!("bad OSC 11: {}", _b(p));
+        return;
+    }
+    input_set_palette_colour(ictx, sctx, |palette| palette.bg = c, true);
 }
 
 /// Handle the OSC 111 sequence for resetting background colour.
-#[expect(unsafe_code)]
-unsafe fn input_osc_111(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        let wp = ictx.wp;
-
-        if !p.is_empty() {
-            return;
-        }
-        if !ictx.palette.is_null() {
-            (*ictx.palette).bg = 8;
-            if !wp.is_null() {
-                (*wp).flags |=
-                    window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
-            }
-            sctx.fullredraw();
-        }
+fn input_osc_111(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if !p.is_empty() {
+        return;
     }
+    input_set_palette_colour(ictx, sctx, |palette| palette.bg = 8, true);
 }
 
 /// Handle the OSC 12 sequence for setting and querying cursor colour.
-#[expect(unsafe_code)]
-unsafe fn input_osc_12(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        let wp = ictx.wp;
-        let mut c;
+fn input_osc_12(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let mut c;
 
-        if p == b"?" {
-            if !wp.is_null() {
-                c = (*sctx.s).ccolour;
-                if c == -1 {
-                    c = (*sctx.s).default_ccolour;
-                }
-                input_osc_colour_reply(ictx, true, 12, 0, c, ictx.input_end);
+    if p == b"?" {
+        if ictx.pane().is_some() {
+            c = sctx.screen().ccolour;
+            if c == -1 {
+                c = sctx.screen().default_ccolour;
             }
-            return;
+            input_osc_colour_reply(ictx, true, 12, 0, c, ictx.input_end);
         }
-
-        c = colour_parse_x11(p);
-        if c == -1 {
-            log_debug!("bad OSC 12: {}", _b(p));
-            return;
-        }
-        screen_set_cursor_colour(&mut *sctx.s, c);
+        return;
     }
+
+    c = colour_parse_x11(p);
+    if c == -1 {
+        log_debug!("bad OSC 12: {}", _b(p));
+        return;
+    }
+    screen_set_cursor_colour(sctx.screen_mut(), c);
 }
 
 /// Handle the OSC 112 sequence for resetting cursor colour.
-#[expect(unsafe_code)]
-unsafe fn input_osc_112(sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        if p.is_empty() {
-            // no arguments allowed
-            screen_set_cursor_colour(&mut *sctx.s, -1);
-        }
+fn input_osc_112(sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if p.is_empty() {
+        // no arguments allowed
+        screen_set_cursor_colour(sctx.screen_mut(), -1);
     }
 }
 
 /// Fire an OSC 133 command event, with the status, the times and the duration of the command.
-#[expect(unsafe_code)]
-unsafe fn input_fire_command_event(wp: *mut window_pane, name: &str) {
-    unsafe {
-        let tstart = (*wp).cmd_start_time;
-        let tend = (*wp).cmd_end_time;
-        let mut ep = event_payload_create();
-        let mut fs = cmd_find_state::default();
+fn input_fire_command_event(pane: PaneId, name: &str) {
+    let Some((tstart, tend, status, running)) = with_state(|st| {
+        st.panes.with_any(pane, |wp| {
+            (
+                wp.cmd_start_time,
+                wp.cmd_end_time,
+                wp.cmd_status,
+                wp.flags.intersects(window_pane_flags::PANE_CMDRUNNING),
+            )
+        })
+    }) else {
+        return;
+    };
+    let mut ep = event_payload_create();
+    let flags = cmd_find_flags::empty();
+    let fs =
+        cmd_find_state::from_pane(pane, flags).unwrap_or_else(|| cmd_find_state::cleared(flags));
 
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &fs);
-        if !fs.s_ptr().is_null() {
-            event_payload_set_session_id(&mut ep, "session", session_id_of(fs.s_ptr()));
-        }
-        if !fs.wl_ptr().is_null() {
-            event_payload_set_int(&mut ep, "window_index", (*fs.wl_ptr()).idx);
-        }
-        event_payload_set_window_id(&mut ep, "window", window_id_of((*wp).window));
-        event_payload_set_pane_id(&mut ep, "pane", pane_id_of(wp));
-
-        if (*wp).cmd_status != -1 {
-            event_payload_set_int(&mut ep, "command_status", (*wp).cmd_status);
-        }
-        if tstart != 0 {
-            event_payload_set_time(&mut ep, "command_start_time", tstart);
-        }
-        if tend != 0 {
-            event_payload_set_time(&mut ep, "command_end_time", tend);
-        }
-
-        if tstart != 0 {
-            let mut end = if (*wp).flags.intersects(window_pane_flags::PANE_CMDRUNNING) {
-                libc::time(null_mut())
-            } else {
-                tend
-            };
-            if end < tstart {
-                end = tstart;
-            }
-            // C converts the time_t to an unsigned int, which wraps.
-            event_payload_set_uint(&mut ep, "command_duration", (end - tstart) as u32);
-        }
-
-        events_fire(name, ep);
+    event_payload_set_target(&mut ep, &fs);
+    // An object of the state that is not in its table is left out (as its pointer was null).
+    let (s, wl) = with_state(|st| {
+        (
+            fs.s.filter(|&s| st.sessions.get(s).is_some()),
+            fs.wl.filter(|&wl| st.winlinks.find(wl).is_some()),
+        )
+    });
+    if let Some(s) = s {
+        event_payload_set_session_id(&mut ep, "session", s);
     }
+    if let Some(idx) = wl.and_then(winlink_idx) {
+        event_payload_set_int(&mut ep, "window_index", idx);
+    }
+    events_set_window_of_pane(&mut ep, "window", pane);
+    event_payload_set_pane_id(&mut ep, "pane", pane);
+
+    if status != -1 {
+        event_payload_set_int(&mut ep, "command_status", status);
+    }
+    if tstart != 0 {
+        event_payload_set_time(&mut ep, "command_start_time", tstart);
+    }
+    if tend != 0 {
+        event_payload_set_time(&mut ep, "command_end_time", tend);
+    }
+
+    if tstart != 0 {
+        let mut end = if running { input_time() } else { tend };
+        if end < tstart {
+            end = tstart;
+        }
+        // C converts the time_t to an unsigned int, which wraps.
+        event_payload_set_uint(&mut ep, "command_duration", (end - tstart) as u32);
+    }
+
+    events_fire(name, ep);
+}
+
+/// The time in seconds since the epoch (the clock that `time` reads).
+fn input_time() -> time_t {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as time_t)
 }
 
 /// Parse the OSC 133 D exit status.
@@ -3484,264 +3444,253 @@ fn input_osc_133_exit_status(s: &[u8]) -> i32 {
 }
 
 /// Handle the OSC 133 sequence.
-#[expect(unsafe_code)]
-unsafe fn input_osc_133(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        let wp = ictx.wp;
-        let s = sctx.s;
-        let gd = screen_grid(s);
-        let line = (*s).cy + (*gd).hsize;
-        let mut gl = null_mut();
-
-        if line < (*gd).hsize + (*gd).sy {
-            gl = grid_get_line(&mut *gd, line);
+fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let pane = ictx.pane();
+    // The line of the cursor (none if the cursor is below the grid), with the column of the cursor.
+    // The reference lasts for `f` only: the pane events run after it, and the line is taken
+    // again when it is needed after one.
+    let on_line = |sctx: &mut screen_write_ctx<'_>, f: &mut dyn FnMut(&mut grid_line, u16)| {
+        let s = sctx.screen_mut();
+        let cx = s.cx as u16;
+        let line = s.cy + s.grid().hsize;
+        let gd = s.grid_mut();
+        if line < gd.hsize + gd.sy {
+            f(grid_get_line(gd, line), cx);
         }
+    };
 
-        match p.first().copied().unwrap_or(0) {
-            b'A' | b'N' => {
-                if !gl.is_null() {
-                    (*gl).osc133_data = osc133_data::default();
-                    (*gl).osc133_data.prompt_col = (*s).cx as u16;
-                    (*gl).flags |= grid_line_flag::START_PROMPT;
-                }
-                if !wp.is_null() {
-                    (*wp).last_prompt_time = libc::time(null_mut());
-                    events_fire_pane("pane-shell-prompt", pane_id_of(wp));
-                }
+    match p.first().copied().unwrap_or(0) {
+        b'A' | b'N' => {
+            on_line(sctx, &mut |gl, cx| {
+                gl.osc133_data = osc133_data::default();
+                gl.osc133_data.prompt_col = cx;
+                gl.flags |= grid_line_flag::START_PROMPT;
+            });
+            if let Some(pane) = pane {
+                let now = input_time();
+                with_state(|st| st.panes.with_mut_any(pane, |wp| wp.last_prompt_time = now));
+                events_fire_pane("pane-shell-prompt", pane);
             }
-            b'P' => {
-                if !gl.is_null() {
-                    match p.windows(4).position(|w| w == b";k=s") {
-                        Some(i) if matches!(p.get(i + 4), None | Some(b';')) => {
-                            (*gl).flags |= grid_line_flag::SECOND_PROMPT;
-                        }
-                        _ => (*gl).flags |= grid_line_flag::START_PROMPT,
-                    }
-                    (*gl).osc133_data.prompt_col = (*s).cx as u16;
-                }
-            }
-            b'B' | b'I' => {
-                if !gl.is_null() {
-                    (*gl).flags |= grid_line_flag::START_COMMAND;
-                    (*gl).osc133_data.cmd_col = (*s).cx as u16;
-                }
-            }
-            b'C' => {
-                if !gl.is_null() {
-                    (*gl).flags |= grid_line_flag::START_OUTPUT;
-                    (*gl).osc133_data.out_start_col = (*s).cx as u16;
-                }
-                if !wp.is_null() {
-                    (*wp).cmd_start_time = libc::time(null_mut());
-                    (*wp).cmd_end_time = 0;
-                    (*wp).flags |= window_pane_flags::PANE_CMDRUNNING;
-                    (*wp).cmd_status = -1;
-                    input_fire_command_event(wp, "pane-command-started");
-                }
-            }
-            b'D' => {
-                let status = input_osc_133_exit_status(p);
-                if !wp.is_null() {
-                    (*wp).cmd_end_time = libc::time(null_mut());
-                    (*wp).flags &= !window_pane_flags::PANE_CMDRUNNING;
-                    (*wp).cmd_status = status;
-                    input_fire_command_event(wp, "pane-command-finished");
-                }
-                if !gl.is_null() {
-                    (*gl).flags |= grid_line_flag::END_OUTPUT;
-                    (*gl).osc133_data.out_end_col = (*s).cx as u16;
-                    (*gl).osc133_data.exit_status = status as u8;
-                }
-            }
-            _ => (),
         }
+        b'P' => on_line(sctx, &mut |gl, cx| {
+            match p.windows(4).position(|w| w == b";k=s") {
+                Some(i) if matches!(p.get(i + 4), None | Some(b';')) => {
+                    gl.flags |= grid_line_flag::SECOND_PROMPT;
+                }
+                _ => gl.flags |= grid_line_flag::START_PROMPT,
+            }
+            gl.osc133_data.prompt_col = cx;
+        }),
+        b'B' | b'I' => on_line(sctx, &mut |gl, cx| {
+            gl.flags |= grid_line_flag::START_COMMAND;
+            gl.osc133_data.cmd_col = cx;
+        }),
+        b'C' => {
+            on_line(sctx, &mut |gl, cx| {
+                gl.flags |= grid_line_flag::START_OUTPUT;
+                gl.osc133_data.out_start_col = cx;
+            });
+            if let Some(pane) = pane {
+                let now = input_time();
+                with_state(|st| {
+                    st.panes.with_mut_any(pane, |wp| {
+                        wp.cmd_start_time = now;
+                        wp.cmd_end_time = 0;
+                        wp.flags |= window_pane_flags::PANE_CMDRUNNING;
+                        wp.cmd_status = -1;
+                    })
+                });
+                input_fire_command_event(pane, "pane-command-started");
+            }
+        }
+        b'D' => {
+            let status = input_osc_133_exit_status(p);
+            if let Some(pane) = pane {
+                let now = input_time();
+                with_state(|st| {
+                    st.panes.with_mut_any(pane, |wp| {
+                        wp.cmd_end_time = now;
+                        wp.flags &= !window_pane_flags::PANE_CMDRUNNING;
+                        wp.cmd_status = status;
+                    })
+                });
+                input_fire_command_event(pane, "pane-command-finished");
+            }
+            on_line(sctx, &mut |gl, cx| {
+                gl.flags |= grid_line_flag::END_OUTPUT;
+                gl.osc133_data.out_end_col = cx;
+                gl.osc133_data.exit_status = status as u8;
+            });
+        }
+        _ => (),
     }
 }
 
 /// Handle the OSC 7501 sequence (Program Status, retmux only): "?" asks if the terminal knows the
 /// protocol, and the reply is the same query with the terminator of the query (all five states
 /// and all three kinds). Else the program reports its state to the agents of the pane.
-#[expect(unsafe_code)]
-unsafe fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
-    // SAFETY: the pane is null or valid.
-    unsafe {
-        if payload == b"?" {
-            let end = if ictx.input_end == input_end_type::INPUT_END_BEL {
-                c!("\x07")
-            } else {
-                c!("\x1b\\")
-            };
-            input_reply_(ictx, true, format_args!("\x1b]7501;?{}", _s(end)));
-        } else if !ictx.wp.is_null() {
-            agents_program_status(ictx.wp, payload);
-        }
+fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
+    if payload == b"?" {
+        let end: &[u8] = if ictx.input_end == input_end_type::INPUT_END_BEL {
+            b"\x07"
+        } else {
+            b"\x1b\\"
+        };
+        input_reply_(ictx, true, format_args!("\x1b]7501;?{}", _b(end)));
+    } else if let Some(pane) = ictx.pane() {
+        let wp = pane_ptr_any(pane);
+        // SAFETY: the table gave the pointer of a live or closed pane. The status function takes
+        // the pane as a pointer: it is not changed to the ID of a pane in this file.
+        #[expect(unsafe_code)]
+        unsafe {
+            agents_program_status(wp, payload);
+        };
     }
 }
 
 /// Handle OSC 52 reply.
-#[expect(unsafe_code)]
-unsafe fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
-    unsafe {
-        let state = options_global_number("get-clipboard");
-        if state == 0 {
-            return;
-        }
-        if state == 1 {
-            let Some(data) = paste_top_data() else {
-                return;
-            };
-            let (buf, len) = (data.as_ptr(), data.len());
-            if ictx.input_end == input_end_type::INPUT_END_BEL {
-                input_reply_clipboard(ictx.owner, buf, len, b"\x07", clip);
-            } else {
-                input_reply_clipboard(ictx.owner, buf, len, b"\x1b\\", clip);
-            }
-            return;
-        }
-        input_add_request(
-            ictx,
-            input_request_type::INPUT_REQUEST_CLIPBOARD,
-            ictx.input_end as i32,
-        );
+fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
+    let state = options_global_number("get-clipboard");
+    if state == 0 {
+        return;
     }
+    if state == 1 {
+        let Some(buf) = paste_top_data() else {
+            return;
+        };
+        if ictx.input_end == input_end_type::INPUT_END_BEL {
+            input_reply_clipboard(ictx.owner, &buf, b"\x07", clip);
+        } else {
+            input_reply_clipboard(ictx.owner, &buf, b"\x1b\\", clip);
+        }
+        return;
+    }
+    input_add_request(
+        ictx,
+        input_request_type::INPUT_REQUEST_CLIPBOARD,
+        ictx.input_end as i32,
+    );
 }
 
 /// Parse and decode OSC 52 clipboard data. Returns None on failure or if handled as a query. On
-/// success, returns the decoded data and its length (the caller owns the allocation) and fills
-/// clip.
-#[expect(unsafe_code)]
-unsafe fn input_osc_52_parse(
-    ictx: &mut input_ctx,
-    p: &[u8],
-    clip: &mut [u8; 13],
-) -> Option<(*mut u8, i32)> {
+/// success, returns the decoded data and fills clip.
+fn input_osc_52_parse(ictx: &mut input_ctx, p: &[u8], clip: &mut [u8; 13]) -> Option<Vec<u8>> {
     let __func__ = "input_osc_52_parse";
 
-    unsafe {
-        let allow = b"cpqs01234567";
-        let mut j = 0;
+    let allow = b"cpqs01234567";
+    let mut j = 0;
 
-        if options_global_number("set-clipboard") != 2 {
-            return None;
-        }
-
-        // The clipboards are before the first semicolon, and the data is after it.
-        let semi = p.iter().position(|&b| b == b';')?;
-        let end = &p[semi + 1..];
-        if end.is_empty() {
-            return None;
-        }
-        log_debug!("{}: {}", __func__, _b(end));
-
-        for &b in &p[..=semi] {
-            if allow.contains(&b) && !clip[..j].contains(&b) {
-                clip[j] = b;
-                j += 1;
-            }
-        }
-        // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, clip);
-
-        if end == b"?" {
-            input_osc_52_reply(ictx, clip[0]);
-            return None;
-        }
-
-        let decoded = b64_pton(end)?;
-        let outlen = decoded.len() as i32;
-        Some((xstrdup_bytes(&decoded).as_ptr(), outlen))
+    if options_global_number("set-clipboard") != 2 {
+        return None;
     }
+
+    // The clipboards are before the first semicolon, and the data is after it.
+    let semi = p.iter().position(|&b| b == b';')?;
+    let end = &p[semi + 1..];
+    if end.is_empty() {
+        return None;
+    }
+    log_debug!("{}: {}", __func__, _b(end));
+
+    for &b in &p[..=semi] {
+        if allow.contains(&b) && !clip[..j].contains(&b) {
+            clip[j] = b;
+            j += 1;
+        }
+    }
+    // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, clip);
+
+    if end == b"?" {
+        input_osc_52_reply(ictx, clip[0]);
+        return None;
+    }
+
+    b64_pton(end)
 }
 
 /// Handle the OSC 52 sequence for setting the clipboard.
-#[expect(unsafe_code)]
-unsafe fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
-    unsafe {
-        let wp = ictx.wp;
-        let mut clip: [u8; 13] = [0; 13];
+fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
+    let mut clip: [u8; 13] = [0; 13];
 
-        let Some((out, outlen)) = input_osc_52_parse(ictx, p, &mut clip) else {
+    let Some(out) = input_osc_52_parse(ictx, p, &mut clip) else {
+        return;
+    };
+
+    if let Some(pane) = ictx.pane() {
+        // Normal window.
+        screen_write_pane_setselection_clip(pane, &clip, &out);
+        events_fire_pane("pane-set-clipboard", pane);
+        paste_add_bytes(b"buffer", &out);
+    } else {
+        // Popup window.
+        if !input_client_selection(ictx, until_nul(&clip), &out) {
             return;
-        };
-
-        if wp.is_null() {
-            // Popup window.
-            if ictx.c.is_null() {
-                free_(out);
-                return;
-            }
-            tty_set_selection(&raw mut (*ictx.c).tty, clip.as_ptr(), out, outlen as usize);
-            paste_add_bytes(b"buffer", std::slice::from_raw_parts(out, outlen as usize));
-            free_(out);
-        } else {
-            // Normal window.
-            let mut ctx = screen_write_start_pane(wp, null_mut());
-            ctx.setselection(&clip, std::slice::from_raw_parts(out, outlen as usize));
-            screen_write_stop(&raw mut ctx);
-            events_fire_pane("pane-set-clipboard", pane_id_of(wp));
-            paste_add_bytes(b"buffer", std::slice::from_raw_parts(out, outlen as usize));
-            free_(out);
         }
+        paste_add_bytes(b"buffer", &out);
     }
+}
+
+/// Send the clipboard to the terminal of the client of the parser. False if the parser has no
+/// client.
+fn input_client_selection(ictx: &input_ctx, clip: &[u8], data: &[u8]) -> bool {
+    if ictx.c.is_null() {
+        return false;
+    }
+    // SAFETY: the client of the parser is null or valid (the contract of the parser). The tty is
+    // not read by another reference while the function runs.
+    #[expect(unsafe_code)]
+    tty_set_selection_(unsafe { &mut (*ictx.c).tty }, Some(clip), data);
+    true
 }
 
 /// Handle the OSC 104 sequence for unsetting (multiple) palette entries.
-#[expect(unsafe_code)]
-unsafe fn input_osc_104(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
-    unsafe {
-        let mut bad = false;
-        let mut redraw = false;
+fn input_osc_104(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let mut bad = false;
+    let mut redraw = false;
 
-        if p.is_empty() {
-            colour_palette_clear(NonNull::new(ictx.palette).map(|e| &mut *e.as_ptr()));
-            sctx.fullredraw();
-            return;
-        }
+    if p.is_empty() {
+        input_with_palette(ictx, colour_palette_clear);
+        sctx.fullredraw();
+        return;
+    }
 
-        let mut s = p;
-        while !s.is_empty() {
-            let (idx, used) = input_strtol(s);
-            s = &s[used..];
-            if !s.is_empty() && s[0] != b';' {
-                bad = true;
-                break;
-            }
-            if !(0..256).contains(&idx) {
-                bad = true;
-                break;
-            }
-            if colour_palette_set(ptr_to_mut_ref(ictx.palette), idx as i32, -1) != 0 {
-                redraw = true;
-            }
-            if let Some(rest) = s.strip_prefix(b";") {
-                s = rest;
-            }
+    let mut s = p;
+    while !s.is_empty() {
+        let (idx, used) = input_strtol(s);
+        s = &s[used..];
+        if !s.is_empty() && s[0] != b';' {
+            bad = true;
+            break;
         }
-        if bad {
-            log_debug!("bad OSC 104: {}", _b(p));
+        if !(0..256).contains(&idx) {
+            bad = true;
+            break;
         }
-        if redraw {
-            sctx.fullredraw();
+        if input_with_palette(ictx, |palette| colour_palette_set(palette, idx as i32, -1)) != 0 {
+            redraw = true;
         }
+        if let Some(rest) = s.strip_prefix(b";") {
+            s = rest;
+        }
+    }
+    if bad {
+        log_debug!("bad OSC 104: {}", _b(p));
+    }
+    if redraw {
+        sctx.fullredraw();
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn input_reply_clipboard(
-    owner: InputOwner,
-    buf: *const u8,
-    len: usize,
-    end: &[u8],
-    clip: u8,
-) {
+/// Reply to a clipboard query: the clipboard `buf` as OSC 52 data, with the end that the query had.
+pub fn input_reply_clipboard(owner: InputOwner, buf: &[u8], end: &[u8], clip: u8) {
     let mut reply = b"\x1b]52;".to_vec();
 
     let mut encoded = Vec::new();
-    if !buf.is_null() && len != 0 {
-        if len >= (i32::MAX as usize * 3 / 4) - 1 {
+    if !buf.is_empty() {
+        if buf.len() >= (i32::MAX as usize * 3 / 4) - 1 {
             return;
         }
-        // SAFETY: the caller gives len bytes at buf.
-        encoded = b64_ntop(unsafe { std::slice::from_raw_parts(buf, len) });
+        encoded = b64_ntop(buf);
     }
 
     if clip != 0 {
@@ -3937,22 +3886,25 @@ fn input_free_request_in(ictx: &mut input_ctx, id: RequestId) {
 }
 
 /// Add a request.
-#[expect(unsafe_code)]
-unsafe fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) -> i32 {
-    unsafe {
-        let wp = ictx.wp;
+fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) -> i32 {
+    let Some(pane) = ictx.pane() else {
+        return -1;
+    };
+    let w = pane_window_id(pane);
+
+    // SAFETY: the clients of the list are valid while no server code runs. The loop calls none, and
+    // the pointer of the client that is chosen is used after the loop with no such call in
+    // between.
+    #[expect(unsafe_code)]
+    let c: *mut client = unsafe {
         let mut c: *mut client = null_mut();
-
-        if wp.is_null() {
-            return -1;
-        }
-        let w = (*wp).window;
-
         for loop_ in all_clients().map(NonNull::as_ptr) {
             if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
                 continue;
             }
-            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
+            if (*loop_).session.is_null()
+                || !w.is_some_and(|w| session_has_window(session_id_of((*loop_).session), w))
+            {
                 continue;
             }
             if !(*loop_).tty.flags.intersects(tty_flags::TTY_STARTED) {
@@ -3965,131 +3917,133 @@ unsafe fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx
                 c = loop_;
             }
         }
-        if c.is_null() {
-            return -1;
-        }
-
-        let id = input_make_request(ictx, type_);
-        let end = ictx.input_end;
-        with_state(|st| {
-            st.requests.with_mut(id, |ir| {
-                ir.c = Some(client_id_of(c));
-                ir.idx = idx;
-                ir.end = end;
-            })
-        });
-
-        match type_ {
-            input_request_type::INPUT_REQUEST_PALETTE => {
-                let s = format!("\x1b]4;{idx};?\x1b\\");
-                tty_puts_(&mut (*c).tty, s.as_bytes());
-            }
-            input_request_type::INPUT_REQUEST_CLIPBOARD => {
-                tty_putcode_ss(&mut (*c).tty, tty_code_code::TTYC_MS, b"", b"?");
-            }
-            input_request_type::INPUT_REQUEST_QUEUE => (),
-        }
-
-        0
+        c
+    };
+    if c.is_null() {
+        return -1;
     }
+
+    let id = input_make_request(ictx, type_);
+    let end = ictx.input_end;
+    // SAFETY: `c` is a client of the list, and `input_make_request` runs no server code that frees
+    // it.
+    #[expect(unsafe_code)]
+    let client_id = unsafe { client_id_of(c) };
+    with_state(|st| {
+        st.requests.with_mut(id, |ir| {
+            ir.c = Some(client_id);
+            ir.idx = idx;
+            ir.end = end;
+        })
+    });
+
+    // SAFETY: as above: the client is valid, and nothing else holds a reference of its tty.
+    #[expect(unsafe_code)]
+    let tty = unsafe { &mut (*c).tty };
+    match type_ {
+        input_request_type::INPUT_REQUEST_PALETTE => {
+            let s = format!("\x1b]4;{idx};?\x1b\\");
+            tty_puts_(tty, s.as_bytes());
+        }
+        input_request_type::INPUT_REQUEST_CLIPBOARD => {
+            tty_putcode_ss(tty, tty_code_code::TTYC_MS, b"", b"?");
+        }
+        input_request_type::INPUT_REQUEST_QUEUE => (),
+    }
+
+    0
 }
 
 /// Handle a palette reply.
-#[expect(unsafe_code)]
-unsafe fn input_request_palette_reply(
-    ictx: &mut input_ctx,
-    ir: InputRequestFields,
-    data: *mut c_void,
-) {
-    unsafe {
-        let pd = data as *mut input_request_palette_data;
-
-        input_osc_colour_reply(ictx, false, 4, (*pd).idx, (*pd).c, ir.end);
-    }
+fn input_request_palette_reply(ictx: &mut input_ctx, ir: InputRequestFields, idx: i32, c: i32) {
+    input_osc_colour_reply(ictx, false, 4, idx, c, ir.end);
 }
 
 /// Handle a clipboard reply.
-#[expect(unsafe_code)]
-unsafe fn input_request_clipboard_reply(ir: InputRequestFields, data: *mut c_void) {
-    unsafe {
-        let cd = data as *mut input_request_clipboard_data;
+fn input_request_clipboard_reply(ir: InputRequestFields, buf: &[u8], clip: u8) {
+    let state = options_global_number("get-clipboard");
+    if state == 0 || state == 1 {
+        return;
+    }
+    if state == 3 {
+        paste_add_bytes(b"buffer", buf);
+    }
 
-        let state = options_global_number("get-clipboard");
-        if state == 0 || state == 1 {
-            return;
-        }
-        if state == 3 {
-            paste_add_bytes(b"buffer", std::slice::from_raw_parts((*cd).buf, (*cd).len));
-        }
-
-        if ir.idx == input_end_type::INPUT_END_BEL as i32 {
-            input_reply_clipboard(ir.owner, (*cd).buf, (*cd).len, b"\x07", (*cd).clip);
-        } else {
-            input_reply_clipboard(ir.owner, (*cd).buf, (*cd).len, b"\x1b\\", (*cd).clip);
-        }
+    if ir.idx == input_end_type::INPUT_END_BEL as i32 {
+        input_reply_clipboard(ir.owner, buf, b"\x07", clip);
+    } else {
+        input_reply_clipboard(ir.owner, buf, b"\x1b\\", clip);
     }
 }
 
-/// Handle a reply to a request.
-#[expect(unsafe_code)]
-pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, data: *mut c_void) {
-    unsafe {
-        let pd = data as *mut input_request_palette_data;
-        let mut found: Option<(RequestId, InputRequestFields)> = None;
+/// The reply of a client to a request that a pane made.
+pub enum InputReply<'a> {
+    /// The colour `c` of the palette entry `idx`.
+    Palette { idx: i32, c: i32 },
+    /// The clipboard `buf`, for the clipboard letter `clip`.
+    Clipboard { buf: &'a [u8], clip: u8 },
+}
 
-        // Requests of the client before the one that is answered are dropped.
-        for id in input_client_requests(client_id_of(c)) {
-            let Some(ir) = input_request_fields(id) else {
-                continue;
-            };
-            if ir.type_ != type_ {
+/// Handle a reply to a request.
+pub fn input_request_reply(c: ClientId, reply: InputReply<'_>) {
+    let type_ = match reply {
+        InputReply::Palette { .. } => input_request_type::INPUT_REQUEST_PALETTE,
+        InputReply::Clipboard { .. } => input_request_type::INPUT_REQUEST_CLIPBOARD,
+    };
+    let mut found: Option<(RequestId, InputRequestFields)> = None;
+
+    // Requests of the client before the one that is answered are dropped.
+    for id in input_client_requests(c) {
+        let Some(ir) = input_request_fields(id) else {
+            continue;
+        };
+        if ir.type_ != type_ {
+            input_free_request(id);
+            continue;
+        }
+        if let InputReply::Palette { idx, .. } = reply {
+            if idx != ir.idx {
                 input_free_request(id);
                 continue;
             }
-            if type_ == input_request_type::INPUT_REQUEST_PALETTE {
-                if (*pd).idx != ir.idx {
-                    input_free_request(id);
-                    continue;
-                }
-                found = Some((id, ir));
-                break;
-            }
-            if type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
-                found = Some((id, ir));
-                break;
-            }
+            found = Some((id, ir));
+            break;
         }
-        let Some((found, found_fields)) = found else {
-            return;
-        };
-        // The parser that holds a request is alive: it frees its requests when it goes.
-        let Some(ptr) = input_of_owner(found_fields.owner) else {
-            return;
-        };
-        let ictx = &mut *ptr;
+        found = Some((id, ir));
+        break;
+    }
+    let Some((found, found_fields)) = found else {
+        return;
+    };
+    // The parser that holds a request is alive: it frees its requests when it goes.
+    let Some(ptr) = input_of_owner(found_fields.owner) else {
+        return;
+    };
+    // SAFETY: the owner holds the parser and keeps it where it is. The caller runs no code of a
+    // parser, and a table is not open.
+    #[expect(unsafe_code)]
+    let ictx = unsafe { &mut *ptr };
 
-        // Send the queued replies before it, then its own reply and the queued
-        // replies that follow it.
-        let mut complete = false;
-        for id in ictx.requests.clone() {
-            let Some(ir) = input_request_fields(id) else {
-                continue;
-            };
-            if complete && ir.type_ != input_request_type::INPUT_REQUEST_QUEUE {
-                break;
-            }
-            if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
-                input_send_queued_reply(ictx, id);
-            } else if id == found {
-                if ir.type_ == input_request_type::INPUT_REQUEST_PALETTE {
-                    input_request_palette_reply(ictx, ir, data);
-                } else if ir.type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
-                    input_request_clipboard_reply(ir, data);
-                }
-                complete = true;
-            }
-            input_free_request_in(ictx, id);
+    // Send the queued replies before it, then its own reply and the queued
+    // replies that follow it.
+    let mut complete = false;
+    for id in ictx.requests.clone() {
+        let Some(ir) = input_request_fields(id) else {
+            continue;
+        };
+        if complete && ir.type_ != input_request_type::INPUT_REQUEST_QUEUE {
+            break;
         }
+        if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
+            input_send_queued_reply(ictx, id);
+        } else if id == found {
+            match reply {
+                InputReply::Palette { idx, c } => input_request_palette_reply(ictx, ir, idx, c),
+                InputReply::Clipboard { buf, clip } => input_request_clipboard_reply(ir, buf, clip),
+            }
+            complete = true;
+        }
+        input_free_request_in(ictx, id);
     }
 }
 
@@ -4103,31 +4057,36 @@ pub unsafe fn input_cancel_requests(c: *mut client) {
 }
 
 /// Reply to CSI ? 996 n with the current theme of the pane, if there is one.
-#[expect(unsafe_code)]
-unsafe fn input_report_current_theme(ictx: &mut input_ctx) {
-    unsafe {
-        let wp = ictx.wp;
-
-        if wp.is_null() {
-            return;
+fn input_report_current_theme(ictx: &mut input_ctx) {
+    let Some(pane) = ictx.pane() else {
+        return;
+    };
+    match input_update_last_theme(pane) {
+        client_theme::THEME_DARK => {
+            log_debug!("input_report_current_theme: %{} dark theme", pane.0);
+            input_reply_(ictx, false, format_args!("\x1b[?997;1n"));
         }
-        (*wp).last_theme = window_pane_get_theme(wp);
-        (*wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
-
-        match (*wp).last_theme {
-            client_theme::THEME_DARK => {
-                log_debug!("input_report_current_theme: %{} dark theme", (*wp).id);
-                input_reply_(ictx, false, format_args!("\x1b[?997;1n"));
-            }
-            client_theme::THEME_LIGHT => {
-                log_debug!("input_report_current_theme: %{} light theme", (*wp).id);
-                input_reply_(ictx, false, format_args!("\x1b[?997;2n"));
-            }
-            client_theme::THEME_UNKNOWN => {
-                log_debug!("input_report_current_theme: %{} unknown theme", (*wp).id);
-            }
+        client_theme::THEME_LIGHT => {
+            log_debug!("input_report_current_theme: %{} light theme", pane.0);
+            input_reply_(ictx, false, format_args!("\x1b[?997;2n"));
+        }
+        client_theme::THEME_UNKNOWN => {
+            log_debug!("input_report_current_theme: %{} unknown theme", pane.0);
         }
     }
+}
+
+/// Set the last theme of a pane to its current theme, and clear the flag of a change of theme.
+/// Gives the theme.
+fn input_update_last_theme(pane: PaneId) -> client_theme {
+    let theme = window_pane_get_theme_id(pane);
+    with_state(|st| {
+        st.panes.with_mut_any(pane, |wp| {
+            wp.last_theme = theme;
+            wp.flags &= !window_pane_flags::PANE_THEMECHANGED;
+        })
+    });
+    theme
 }
 
 #[cfg(test)]

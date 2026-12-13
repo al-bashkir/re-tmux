@@ -974,15 +974,6 @@ pub unsafe fn cmd_find_from_winlink_pane(
     }
 }
 
-pub unsafe fn cmd_find_from_pane(
-    fs: *mut cmd_find_state,
-    wp: *mut window_pane,
-    flags: cmd_find_flags,
-) -> i32 {
-    // SAFETY: the caller gives a valid state and pane.
-    unsafe { cmd_find_store(fs, cmd_find_state::from_pane(pane_id_of(wp), flags), flags) }
-}
-
 pub unsafe fn cmd_find_from_mouse(
     fs: *mut cmd_find_state,
     m: *mut mouse_event,
