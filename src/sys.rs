@@ -70,6 +70,87 @@ pub(crate) fn tcgetpgrp(fd: BorrowedFd<'_>) -> Result<libc::pid_t, Errno> {
     Ok(pgrp)
 }
 
+/// As `tcgetpgrp`, for the number of a descriptor that can be closed or not a terminal: the call
+/// only reads state, so a descriptor that is not open gives `EBADF`.
+pub(crate) fn tcgetpgrp_raw(fd: libc::c_int) -> Result<libc::pid_t, Errno> {
+    // SAFETY: tcgetpgrp takes no pointer and changes nothing; a descriptor that is not open is an
+    // error.
+    let pgrp = unsafe { libc::tcgetpgrp(fd) };
+    if pgrp == -1 {
+        return Err(Errno::last());
+    }
+    Ok(pgrp)
+}
+
+/// The size in bytes of the data that `sysctl` gives for `mib` (a call with no buffer).
+#[cfg(target_os = "macos")]
+pub(crate) fn sysctl_size(mib: &mut [libc::c_int]) -> Result<usize, Errno> {
+    let mut size = 0;
+    // SAFETY: `mib` has the number of integers that is given; with a null buffer the call only
+    // sets `size`.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(Errno::last());
+    }
+    Ok(size)
+}
+
+/// Read the data that `sysctl` gives for `mib` into `buf`. It gives the number of bytes written.
+#[cfg(target_os = "macos")]
+pub(crate) fn sysctl_read(mib: &mut [libc::c_int], buf: &mut [u8]) -> Result<usize, Errno> {
+    let mut size = buf.len();
+    // SAFETY: `mib` has the number of integers that is given; `buf` has `size` bytes, and the call
+    // writes at most that many and sets `size` to the number it wrote.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(Errno::last());
+    }
+    Ok(size)
+}
+
+/// The processes of a kind (`proc_listpids`): it fills `pids` and gives the number of bytes that it
+/// wrote (0 or less for an error).
+#[cfg(target_os = "macos")]
+pub(crate) fn proc_listpids(kind: u32, info: u32, pids: &mut [libc::pid_t]) -> libc::c_int {
+    // SAFETY: `pids` has the number of bytes that is given; the call writes at most that many.
+    unsafe {
+        libc::proc_listpids(
+            kind,
+            info,
+            pids.as_mut_ptr().cast(),
+            size_of_val(pids) as libc::c_int,
+        )
+    }
+}
+
+/// Make a FIFO (`mkfifo`), for a test.
+#[cfg(test)]
+pub(crate) fn mkfifo(path: &std::ffi::CStr, mode: libc::mode_t) -> Result<(), Errno> {
+    // SAFETY: the path is a C string that lives for the call.
+    if unsafe { libc::mkfifo(path.as_ptr(), mode) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
 /// The session of the terminal of a file descriptor (`ioctl` `TIOCGSID`).
 #[cfg(target_os = "linux")]
 pub(crate) fn tiocgsid(fd: BorrowedFd<'_>) -> Result<libc::pid_t, Errno> {
@@ -1054,8 +1135,23 @@ mod tests {
     fn a_pipe_has_no_foreground_process_group() {
         let (read, _write) = std::io::pipe().unwrap();
         assert_eq!(tcgetpgrp(read.as_fd()), Err(Errno(libc::ENOTTY)));
+        assert_eq!(tcgetpgrp_raw(read.as_raw_fd()), Err(Errno(libc::ENOTTY)));
         #[cfg(target_os = "linux")]
         assert_eq!(tiocgsid(read.as_fd()), Err(Errno(libc::ENOTTY)));
+    }
+
+    #[test]
+    fn a_descriptor_that_is_not_open_has_no_foreground_process_group() {
+        assert_eq!(tcgetpgrp_raw(-1), Err(Errno(libc::EBADF)));
+    }
+
+    #[test]
+    fn a_fifo_is_made_once() {
+        let dir = std::env::temp_dir().join(format!("retmux-sys-fifo-{}", std::process::id()));
+        let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        mkfifo(&path, 0o600).unwrap();
+        assert_eq!(mkfifo(&path, 0o600), Err(Errno(libc::EEXIST)));
+        std::fs::remove_file(&dir).unwrap();
     }
 
     #[test]

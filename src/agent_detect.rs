@@ -2,6 +2,8 @@
 //
 // Which agent runs in a pane: the names of the known agents, the unwrap of runtimes and shells,
 // and the walk of the foreground job of the pane.
+#![forbid(unsafe_code)]
+
 #[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
@@ -420,38 +422,12 @@ fn procargs2_argv(buf: &[u8]) -> Option<Vec<u8>> {
 #[cfg(target_os = "macos")]
 fn procargs(pid: libc::pid_t) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut size = 0;
-    // SAFETY: mib has the 3 integers that the call reads; with a null buffer the call only gives
-    // the size.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || size == 0 || size > PROCARGS_MAX {
+    let size = crate::sys::sysctl_size(&mut mib).ok()?;
+    if size == 0 || size > PROCARGS_MAX {
         return None;
     }
     let mut buf = vec![0u8; size];
-    // SAFETY: buf has `size` bytes, and the call writes at most that many and sets `size` to the
-    // number it wrote.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
+    let size = crate::sys::sysctl_read(&mut mib, &mut buf).ok()?;
     buf.truncate(size);
     procargs2_argv(&buf)
 }
@@ -461,8 +437,8 @@ pub fn foreground_pgrp(fd: i32) -> Option<i32> {
     if fd == -1 {
         return None;
     }
-    // SAFETY: tcgetpgrp only reads the state of the descriptor, and a bad descriptor is an error.
-    let pgrp = unsafe { libc::tcgetpgrp(fd) };
+    // A bad descriptor is an error.
+    let pgrp = crate::sys::tcgetpgrp_raw(fd).ok()?;
     (pgrp > 0).then_some(pgrp)
 }
 
@@ -501,15 +477,7 @@ pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
 pub fn foreground_agent(fd: i32, _shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
     let pgrp = foreground_pgrp(fd)?;
     let mut pids = [0 as libc::pid_t; JOB_MAX];
-    // SAFETY: pids has the number of bytes that is given; the call writes at most that many.
-    let bytes = unsafe {
-        libc::proc_listpids(
-            PROC_PGRP_ONLY,
-            pgrp as u32,
-            pids.as_mut_ptr().cast(),
-            size_of_val(&pids) as i32,
-        )
-    };
+    let bytes = crate::sys::proc_listpids(PROC_PGRP_ONLY, pgrp as u32, &mut pids);
     // The call gives the number of bytes it wrote.
     let n = (bytes.max(0) as usize / size_of::<libc::pid_t>()).min(JOB_MAX);
     std::iter::once(pgrp)

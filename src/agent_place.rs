@@ -3,6 +3,8 @@
 // Where an agent works: the git branch of its working directory, or else the short path of the
 // directory. The agents tick reads it once a second and stores it (src/agents.rs); the sidebar
 // only shows the stored value.
+#![forbid(unsafe_code)]
+
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
@@ -251,8 +253,7 @@ mod tests {
         let t = Temp::new("fifo");
         fs::create_dir_all(t.0.join(".git")).unwrap();
         let fifo = std::ffi::CString::new(t.0.join(".git/HEAD").as_os_str().as_bytes());
-        // SAFETY: the path is a valid C string.
-        assert_eq!(unsafe { libc::mkfifo(fifo.unwrap().as_ptr(), 0o600) }, 0);
+        crate::sys::mkfifo(&fifo.unwrap(), 0o600).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let dir = t.0.clone();
         std::thread::spawn(move || tx.send(git_branch(&dir)));
