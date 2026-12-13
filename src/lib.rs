@@ -2023,9 +2023,9 @@ impl session {
             .unwrap_or_else(|| fatalx("the session has no options"))
     }
 
-    /// The working directory as a C string, or null after `session_destroy` (adapter for the old
-    /// code that reads it through a raw pointer). The pointer is valid until the next
-    /// `session_set_cwd` or `session_destroy` of this session.
+    /// The working directory as a C string, or null after `session_destroy`. Only the tests of the
+    /// session read it like this.
+    #[cfg(test)]
     fn cwd_ptr(&self) -> *const u8 {
         self.cwd.as_ref().map_or(null(), |c| c.as_ptr().cast())
     }

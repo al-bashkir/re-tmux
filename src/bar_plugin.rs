@@ -558,7 +558,7 @@ unsafe fn start_run(id: u64, command: &[u8], mode: Mode, c: *mut client, now: In
     let job = (!command.contains(&0))
         .then(|| {
             // SAFETY: the caller gives a valid client.
-            let cwd = unsafe { server_client_get_cwd(c, null()) };
+            let cwd = server_client_get_cwd_id(Some(unsafe { client_id_of(c) }), None);
             let spec = JobSpec {
                 cmd: Some(command),
                 argv: &[],

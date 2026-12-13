@@ -443,22 +443,47 @@ pub fn server_client_replace_key_table_id(c: ClientId, table: KeyTableId) {
     with_state(|st| st.clients.with_mut_any(c, |c| c.keytable = Some(table)));
 }
 
-/// Detach a client (adapter for the client code).
+/// Detach a client: it has a session and is not one that never detaches. The client then exits with
+/// the name of its session. A client that is gone does nothing.
 pub fn server_client_detach_id(c: ClientId, msgtype: msgtype) {
-    let c = client_ptr_any(c);
-    if !c.is_null() {
-        // SAFETY: the table gave the pointer of a client just now.
-        unsafe { server_client_detach(c, msgtype) };
+    let Some((Some(s), flags)) = with_client(c, |c| (c.session, c.flags)) else {
+        return;
+    };
+    if flags.intersects(CLIENT_NODETACHFLAGS) {
+        return;
     }
+    // The session is read before the scope of the client table starts.
+    let Some(name) = with_state(|st| {
+        st.sessions
+            .with_any(s, |s| Box::<[u8]>::from(until_nul(s.name.as_bytes())))
+    }) else {
+        return;
+    };
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            c.flags |= client_flag::EXIT;
+            c.exit_type = exit_type::CLIENT_EXIT_DETACH;
+            c.exit_msgtype = msgtype;
+            c.exit_session = Some(name);
+        })
+    });
 }
 
-/// Suspend a client (adapter for the client code).
+/// Suspend a client: it has a session and is not one that is not attached. A client that is gone
+/// does nothing.
 pub fn server_client_suspend_id(c: ClientId) {
-    let c = client_ptr_any(c);
-    if !c.is_null() {
-        // SAFETY: the table gave the pointer of a client just now.
-        unsafe { server_client_suspend(c) };
+    let Some((Some(_), flags)) = with_client(c, |c| (c.session, c.flags)) else {
+        return;
+    };
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+        return;
     }
+    with_client_tty(c, tty_stop_tty);
+    with_state(|st| {
+        st.clients
+            .with_mut_any(c, |c| c.flags |= client_flag::SUSPENDED)
+    });
+    client_send(c, msgtype::MSG_SUSPEND, &[]);
 }
 
 /// Tell a client to run a shell command in its place (adapter for the client code).
@@ -468,39 +493,50 @@ pub fn server_client_exec_id(c: ClientId, cmd: &CStr) {
 
 /// Tell a client that it is ready, if it is not a control client (adapter for the client code).
 pub fn server_client_send_ready_id(c: ClientId) {
-    let c = client_ptr_any(c);
-    if c.is_null() {
-        return;
-    }
-    // SAFETY: the table gave the pointer of a client just now. The peer of a client that is not
-    // lost is valid.
-    unsafe {
-        if !(*c).flags.intersects(client_flag::CONTROL) {
-            client_peer_send(&*c, msgtype::MSG_READY, &[]);
-        }
+    if with_client(c, |c| !c.flags.intersects(client_flag::CONTROL)) == Some(true) {
+        client_send(c, msgtype::MSG_READY, &[]);
     }
 }
 
 /// True if the process at the other end of a client belongs to another user than the server
 /// (adapter for the client code). A client that is gone is not another user.
 pub fn server_client_is_other_user_id(c: ClientId) -> bool {
-    let c = client_ptr_any(c);
-    if c.is_null() {
-        return false;
-    }
-    // SAFETY: the table gave the pointer of a client just now. The peer of a client that is not
-    // lost is valid. `getuid` has no precondition.
-    unsafe { client_peer_uid_or_unknown(&*c) != libc::getuid() }
+    with_client(c, |c| client_peer_uid_or_unknown(c) != crate::sys::getuid()) == Some(true)
 }
 
 /// The working directory for a new session or a new window of a client: the directory of the
-/// client, or of its session (`server_client_get_cwd`, adapter for the client code).
+/// client, or of its session. The result is a copy. C gives a null pointer when the client that
+/// loads the configuration has no working directory (and its callers stop on it): a client that is
+/// identified always has one, so here a client with none passes the choice on to the next place.
 pub fn server_client_get_cwd_id(c: Option<ClientId>, s: Option<SessionId>) -> CString {
-    let c = c.map_or(null_mut(), client_ptr_any);
-    let s = s.map_or(null_mut(), session_ptr_any);
-    // SAFETY: the pointers are null or the ones of a client and a session that are in their
-    // tables.
-    unsafe { server_client_get_cwd(c, s) }
+    let session_cwd = |s: SessionId| {
+        with_state(|st| {
+            st.sessions
+                .with_any(s, |s| s.cwd.as_ref().map(|cwd| cwd.to_bytes().to_vec()))
+        })
+        .flatten()
+    };
+    let client = c.and_then(|c| with_client(c, |c| (c.session, c.cwd.clone())));
+    let cwd: Vec<u8> = if !CFG_FINISHED.load(atomic::Ordering::Acquire)
+        && let Some(cwd) = cfg_client_cwd()
+    {
+        cwd
+    } else if let Some((None, Some(cwd))) = &client {
+        cwd.to_vec()
+    } else if let Some(cwd) = s.and_then(session_cwd) {
+        cwd
+    } else if let Some(cwd) = client
+        .and_then(|(session, _)| session)
+        .and_then(session_cwd)
+    {
+        cwd
+    } else if let Some(home) = find_home() {
+        home.to_bytes().to_vec()
+    } else {
+        b"/".to_vec()
+    };
+    // The bytes come from C strings and have no NUL.
+    CString::new(cwd).unwrap_or_default()
 }
 
 /// Kill a pane. The last pane of a window kills the window.

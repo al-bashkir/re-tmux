@@ -774,40 +774,6 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
     }
 }
 
-/// Suspend a client.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_suspend(c: *mut client) {
-    unsafe {
-        let s: *mut session = (*c).session_ptr();
-
-        if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-            return;
-        }
-
-        tty_stop_tty(&mut (*c).tty);
-        (*c).flags |= client_flag::SUSPENDED;
-        client_peer_send(&*c, msgtype::MSG_SUSPEND, &[]);
-    }
-}
-
-/// Detach a client.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_detach(c: *mut client, msgtype: msgtype) {
-    unsafe {
-        let s = (*c).session_ptr();
-
-        if s.is_null() || (*c).flags.intersects(CLIENT_NODETACHFLAGS) {
-            return;
-        }
-
-        (*c).flags |= client_flag::EXIT;
-
-        (*c).exit_type = exit_type::CLIENT_EXIT_DETACH;
-        (*c).exit_msgtype = msgtype;
-        (*c).exit_session = Some(until_nul((*s).name.as_bytes()).into());
-    }
-}
-
 /// Execute command to replace a client.
 pub fn server_client_exec(c: ClientId, cmd: &[u8]) {
     let session = with_client(c, client_session_id).flatten();
@@ -3521,7 +3487,7 @@ fn server_client_dispatch_message(id: ClientId, msg: &mut Imsg) {
 
 /// Queue a message with no fd for the peer of a client: 0, or -1 when it is not queued. A client
 /// that is gone or has no peer gets nothing.
-fn client_send(c: ClientId, type_: msgtype, data: &[u8]) -> i32 {
+pub(crate) fn client_send(c: ClientId, type_: msgtype, data: &[u8]) -> i32 {
     let Some(peer) = with_client(c, |c| c.peer).flatten() else {
         return -1;
     };
@@ -3954,47 +3920,6 @@ fn server_client_dispatch_shell(id: ClientId) -> i32 {
 
     client_kill(id);
     0
-}
-
-/// Get client working directory.
-///
-/// The result is a copy. C gives a null pointer when the client that loads the configuration has no
-/// working directory (and its callers stop on it): a client that is identified always has one, so
-/// here a client with none passes the choice on to the next place.
-///
-/// # Safety
-/// `c` and `s` are null or point to a valid client and session.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_get_cwd(c: *const client, s: *const session) -> CString {
-    // SAFETY: the caller gives valid pointers or null.
-    let cwd: Vec<u8> = unsafe {
-        if !CFG_FINISHED.load(atomic::Ordering::Acquire)
-            && let Some(cwd) = cfg_client_cwd()
-        {
-            cwd
-        } else if !c.is_null()
-            && (*c).session.is_none()
-            && let Some(cwd) = &(*c).cwd
-        {
-            cwd.to_vec()
-        } else if !s.is_null() && !(*s).cwd_ptr().is_null() {
-            CStr::from_ptr((*s).cwd_ptr().cast()).to_bytes().to_vec()
-        } else if !c.is_null()
-            && let session = (*c).session_ptr()
-            && !session.is_null()
-            && !(*session).cwd_ptr().is_null()
-        {
-            CStr::from_ptr((*session).cwd_ptr().cast())
-                .to_bytes()
-                .to_vec()
-        } else if let Some(home) = find_home() {
-            home.to_bytes().to_vec()
-        } else {
-            b"/".to_vec()
-        }
-    };
-    // The bytes come from C strings and have no NUL.
-    CString::new(cwd).unwrap_or_default()
 }
 
 /// Get control client flags.
@@ -4608,9 +4533,8 @@ mod tests {
     }
 
     /// The directory that a command of `c` runs in (no session is given).
-    fn get_cwd(c: &client) -> Vec<u8> {
-        // SAFETY: `c` is a valid client, and no session is given.
-        unsafe { server_client_get_cwd(c, null()) }.into_bytes()
+    fn get_cwd(c: &Blank) -> Vec<u8> {
+        server_client_get_cwd_id(Some(c.key), None).into_bytes()
     }
 
     #[test]

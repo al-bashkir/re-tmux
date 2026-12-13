@@ -519,7 +519,11 @@ unsafe fn spawn_cwd(
             if cwd.to_bytes().first() == Some(&b'/') {
                 return Some(cwd);
             }
-            let mut joined = server_client_get_cwd(c, ts).into_bytes();
+            let mut joined = server_client_get_cwd_id(
+                (!c.is_null()).then(|| client_id_of(c)),
+                (!ts.is_null()).then(|| session_id_of(ts)),
+            )
+            .into_bytes();
             if !cwd.to_bytes().is_empty() {
                 joined.push(b'/');
             }
@@ -527,7 +531,10 @@ unsafe fn spawn_cwd(
             // The pieces are C strings: they have no NUL, so the conversion cannot fail.
             Some(CString::new(joined).unwrap_or_default())
         } else if !flags.intersects(SPAWN_RESPAWN) {
-            Some(server_client_get_cwd(c, ts))
+            Some(server_client_get_cwd_id(
+                (!c.is_null()).then(|| client_id_of(c)),
+                (!ts.is_null()).then(|| session_id_of(ts)),
+            ))
         } else {
             None
         }
