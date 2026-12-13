@@ -1694,14 +1694,13 @@ pub fn graph_check() {
     }
     for s in all_sessions().map(NonNull::as_ptr) {
         // SAFETY: `all_sessions` gives live sessions only.
-        let (id, curw, curw_id) = unsafe { ((*s).id, (*s).curw, (*s).curw_id) };
-        match curw_id {
-            None => assert!(curw.is_null(), "session ${id}: curw has no ID"),
-            Some(wid) => assert!(
-                std::ptr::eq(winlink_ptr(wid), curw),
+        let (id, curw_id) = unsafe { ((*s).id, (*s).curw_id) };
+        if let Some(wid) = curw_id {
+            assert!(
+                !winlink_ptr(wid).is_null(),
                 "session ${id}: curw is not winlink {}",
                 wid.0
-            ),
+            );
         }
     }
 }

@@ -87,31 +87,9 @@ pub fn session_curw(s: SessionId) -> Option<WinlinkId> {
     with_state(|st| st.sessions.with_any(s, |s| s.curw_id)).flatten()
 }
 
-/// Set the current winlink of a session and the mirror pointer of it (the only writer of both).
+/// Set the current winlink of a session.
 pub fn session_set_curw_id(s: SessionId, wl: Option<WinlinkId>) {
-    let curw = wl.map_or(null_mut(), winlink_ptr);
-    with_state(|st| {
-        st.sessions.with_mut_any(s, |s| {
-            s.curw_id = wl;
-            s.curw = curw;
-        })
-    });
-}
-
-/// Set the current winlink of a session and the mirror pointer of it (adapter for the old callers
-/// that have pointers).
-///
-/// # Safety
-/// `s` points to a live or closed session, and `wl` is null or points to a live winlink.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tests of the objects set them up with it")
-)]
-pub unsafe fn session_set_curw(s: *mut session, wl: *mut winlink) {
-    // SAFETY: the caller gives a valid session, and a valid winlink if `wl` is not null.
-    session_set_curw_id(SessionId(unsafe { (*s).id }), unsafe {
-        (!wl.is_null()).then(|| (*wl).id)
-    });
+    with_state(|st| st.sessions.with_mut_any(s, |s| s.curw_id = wl));
 }
 
 /// Create a new session. The table owns it until `session_free` takes it back. `env` is the
@@ -120,7 +98,7 @@ pub fn session_create_id(
     prefix: Option<&str>,
     name: Option<&str>,
     cwd: &CStr,
-    env: *mut Environ,
+    env: Environ,
     options: Option<Box<options>>,
     tio: Option<termios>,
 ) -> SessionId {
@@ -155,7 +133,6 @@ pub fn session_create_id(
         last_activity_time: zero_time,
         lock_timer: Timer::new(),
         curw_id: None,
-        curw: null_mut(),
         lastw: Vec::new(),
         windows: RbIndex::new(),
         statusat: 0,
@@ -164,7 +141,7 @@ pub fn session_create_id(
         flags: 0,
         attached: 0,
         tio: tio.map(Box::new),
-        environ: env,
+        environ: Some(env),
     });
     // SAFETY: `s` is a valid session that this function owns.
     unsafe { status_update_cache(s.as_mut()) };
@@ -240,13 +217,12 @@ pub extern "C-unwind" fn session_free(_fd: i32, _events: i16, arg: *mut c_void) 
     if references == 0 {
         let taken = with_state(|st| {
             st.sessions
-                .with_mut_any(id, |s| (s.environ, s.options.take()))
+                .with_mut_any(id, |s| (s.environ.take(), s.options.take()))
         });
         if let Some((env, options)) = taken {
-            // SAFETY: the session owned the environment, and nothing else has it now: the field
-            // keeps the pointer, but the session goes in the next step.
-            unsafe { environ_free(env) };
-            // The drop frees the options here, as `options_free` did.
+            // The drops free the environment and then the options here, as `environ_free` and
+            // `options_free` did.
+            drop(env);
             drop(options);
         }
         // The drop frees the name and the session.

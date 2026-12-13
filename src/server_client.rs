@@ -442,7 +442,7 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
             let mut found: *mut client = null_mut();
             for loop_ in all_clients().map(NonNull::as_ptr) {
                 let s = (*loop_).session;
-                if loop_ == c || s.is_null() || (*(*s).curw).window_ptr() != w {
+                if loop_ == c || s.is_null() || (*(*s).curw_ptr()).window_ptr() != w {
                     continue;
                 }
                 if found.is_null()
@@ -541,17 +541,17 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
         client_store_session(c, s);
         (*c).flags |= client_flag::FOCUSED;
 
-        if !old.is_null() && !(*old).curw.is_null() {
-            window_update_focus((*(*old).curw).window_ptr());
+        if !old.is_null() && !(*old).curw_ptr().is_null() {
+            window_update_focus((*(*old).curw_ptr()).window_ptr());
         }
         if !s.is_null() {
-            (*(*(*s).curw).window_ptr()).latest = c.cast();
+            (*(*(*s).curw_ptr()).window_ptr()).latest = c.cast();
             recalculate_sizes();
-            window_update_focus((*(*s).curw).window_ptr());
+            window_update_focus((*(*s).curw_ptr()).window_ptr());
             session_update_activity(s, null_mut());
             session_theme_changed(session_id_of(s));
             libc::gettimeofday(&raw mut (*s).last_attached_time, null_mut());
-            (*(*s).curw).flags &= !WINLINK_ALERTFLAGS;
+            (*(*s).curw_ptr()).flags &= !WINLINK_ALERTFLAGS;
             alerts_check_session(session_id_of(s));
             tty_update_client_offset(c);
             status_timer_start(client_id_of(c));
@@ -865,7 +865,7 @@ unsafe fn server_client_update_scrollbar_hover(
             return;
         }
 
-        let w = (*(*(*c).session).curw).window_ptr();
+        let w = (*(*(*c).session).curw_ptr()).window_ptr();
         for wp in window_panes(w).map(NonNull::as_ptr) {
             if !window_pane_is_visible(wp) {
                 continue;
@@ -1201,7 +1201,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
     unsafe {
         let m = &raw mut (*event).m;
         let s = (*c).session;
-        let w = (*(*s).curw).window_ptr();
+        let w = (*(*s).curw_ptr()).window_ptr();
         let fs: *mut session;
 
         let fwl: *mut winlink;
@@ -1378,7 +1378,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 ((*m).ox, (*m).oy) = (ox, oy);
                 log_debug!(
                     "mouse window @{} at {},{} ({}x{})",
-                    (*(*(*s).curw).window_ptr()).id,
+                    (*(*(*s).curw_ptr()).window_ptr()).id,
                     (*m).ox,
                     (*m).oy,
                     sx,
@@ -1438,11 +1438,11 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     wp = lwp;
                 } else {
                     // Try inside the pane.
-                    wp = window_get_active_at((*(*s).curw).window_ptr(), px, py);
+                    wp = window_get_active_at((*(*s).curw_ptr()).window_ptr(), px, py);
                 }
                 if wp.is_null() {
                     loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_EMPTY;
-                    (*m).w = (*(*(*s).curw).window_ptr()).id as i32;
+                    (*m).w = (*(*(*s).curw_ptr()).window_ptr()).id as i32;
                     log_debug!("mouse {},{} on empty area", x, y);
                 } else {
                     if !modal_drag {
@@ -1832,7 +1832,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                     if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
                         break 'out;
                     }
-                    wl = (*s).curw;
+                    wl = (*s).curw_ptr();
 
                     // Update the activity timer.
                     (*c).last_activity_time = (*c).activity_time;
@@ -2167,7 +2167,7 @@ unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bo
     // functions get are made from the references, and the window is found again after the key.
     unsafe {
         let c_ptr = &raw mut *c;
-        let w = (*(*c.session).curw).window_ptr();
+        let w = (*(*c.session).curw_ptr()).window_ptr();
         let Some(menu) = (*w).menu else {
             return false;
         };
@@ -2205,7 +2205,7 @@ unsafe fn server_client_handle_capture_key(
     // SAFETY: the pointers are the ones of the objects in the tables, and no scope is open.
     unsafe {
         let s = session_ptr(s);
-        let capture = (*(*(*s).curw).window_ptr()).active;
+        let capture = (*(*(*s).curw_ptr()).window_ptr()).active;
         if server_client_handle_dead_key(
             (!capture.is_null()).then(|| pane_id_of(capture)),
             event.key,
@@ -2230,7 +2230,7 @@ unsafe fn server_client_handle_capture_key(
             && !KEYC_IS_MOUSE(event.key)
             && !(*capture).flags.intersects(window_pane_flags::PANE_EXITED)
         {
-            window_pane_key(capture, c, s, (*s).curw, event.key, &raw mut event.m);
+            window_pane_key(capture, c, s, (*s).curw_ptr(), event.key, &raw mut event.m);
             return true;
         }
 
@@ -2252,7 +2252,7 @@ unsafe fn server_client_handle_pane_prompt_key(
     // SAFETY: the pointers are the ones of the objects in the tables, and no scope is open.
     unsafe {
         let s = session_ptr(s);
-        let w = (*(*s).curw).window_ptr();
+        let w = (*(*s).curw_ptr()).window_ptr();
         let mut wp = (*w).active;
         if wp.is_null() || !window_pane_has_prompt(wp) {
             wp = window_panes(w)
@@ -2793,7 +2793,7 @@ unsafe fn server_client_prompt_cursor(
 pub unsafe fn server_client_reset_state(c: *mut client) {
     unsafe {
         let tty = &raw mut (*c).tty;
-        let w = (*(*(*c).session).curw).window_ptr();
+        let w = (*(*(*c).session).curw_ptr()).window_ptr();
         let wp = (*w).active;
         let mut s = null_mut();
         let oo = (*(*c).session).options_ref();
@@ -3184,7 +3184,7 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
     unsafe {
         let s = (*c).session;
         let tty = &raw mut (*c).tty;
-        let w = (*(*s).curw).window_ptr();
+        let w = (*(*s).curw_ptr()).window_ptr();
 
         let mode = (*tty).mode;
         let tv = libc::timeval {
@@ -3366,10 +3366,10 @@ pub unsafe fn server_client_set_path(c: *mut client) {
     unsafe {
         let s = (*c).session;
 
-        if (*s).curw.is_null() || (*(*(*s).curw).window_ptr()).active.is_null() {
+        if (*s).curw_ptr().is_null() || (*(*(*s).curw_ptr()).window_ptr()).active.is_null() {
             return;
         }
-        let path = (*(*(*(*s).curw).window_ptr()).active).base.path_ptr();
+        let path = (*(*(*(*s).curw_ptr()).window_ptr()).active).base.path_ptr();
         let path = if path.is_null() { c!("") } else { path };
         let text = cstr_bytes(path).unwrap_or_default();
         if (*c).path.as_deref() != Some(text) {
@@ -3385,10 +3385,12 @@ unsafe fn server_client_set_progress_bar(c: *mut client) {
     unsafe {
         let s = (*c).session;
 
-        if (*s).curw.is_null() || (*(*(*s).curw).window_ptr()).active.is_null() {
+        if (*s).curw_ptr().is_null() || (*(*(*s).curw_ptr()).window_ptr()).active.is_null() {
             return;
         }
-        let pane_pb = (*(*(*(*s).curw).window_ptr()).active).base.progress_bar;
+        let pane_pb = (*(*(*(*s).curw_ptr()).window_ptr()).active)
+            .base
+            .progress_bar;
         if pane_pb.state == (*c).progress_bar.state
             && pane_pb.progress == (*c).progress_bar.progress
         {
@@ -4152,7 +4154,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                 break 'out;
             }
 
-            let wp = (*(*(*(*c).session).curw).window_ptr()).active;
+            let wp = (*(*(*(*c).session).curw_ptr()).window_ptr()).active;
             if window_pane_mode_first_of(wp, &raw const WINDOW_VIEW_MODE).is_null() {
                 window_pane_set_mode(
                     wp,

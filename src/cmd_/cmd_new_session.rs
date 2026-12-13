@@ -356,7 +356,6 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         env.put(av.as_string().to_bytes(), environ_flags::empty());
     }
     // The session owns the environment from now on.
-    let env = Box::into_raw(Box::new(env));
     let s = session_create_id(
         prefix.as_deref(),
         sname.as_deref(),

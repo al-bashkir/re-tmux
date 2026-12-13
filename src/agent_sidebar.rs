@@ -625,7 +625,7 @@ unsafe fn write_row(ctx: *mut screen_write_ctx, y: u32, row: &Row) {
 unsafe fn current_pane(c: *mut client) -> Option<PaneId> {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
-        let wp = (*(*(*(*c).session).curw).window_ptr()).active;
+        let wp = (*(*(*(*c).session).curw_ptr()).window_ptr()).active;
         (!wp.is_null()).then(|| PaneId((*wp).id))
     }
 }
@@ -684,7 +684,7 @@ unsafe fn entry_styles(c: *mut client) -> EntryStyles {
 unsafe fn border_cell(c: *mut client) -> grid_cell {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
-        let w = (*(*(*c).session).curw).window_ptr();
+        let w = (*(*(*c).session).curw_ptr()).window_ptr();
         style_cell(c, (*w).options_ref(), c"pane-border-style")
     }
 }

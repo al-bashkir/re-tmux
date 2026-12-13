@@ -606,8 +606,8 @@ unsafe fn pane_seen(wp: *mut window_pane) -> bool {
                 && !(*c)
                     .flags
                     .intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)
-                && !(*s).curw.is_null()
-                && std::ptr::eq((*(*s).curw).window_ptr(), w)
+                && !(*s).curw_ptr().is_null()
+                && std::ptr::eq((*(*s).curw_ptr()).window_ptr(), w)
         })
     }
 }

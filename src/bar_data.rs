@@ -1286,7 +1286,7 @@ unsafe fn client_window(c: *mut client) -> Option<*mut window> {
         if s.is_null() {
             return None;
         }
-        let wl = (*s).curw;
+        let wl = (*s).curw_ptr();
         if wl.is_null() {
             return None;
         }

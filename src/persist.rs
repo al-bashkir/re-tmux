@@ -323,10 +323,10 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
                 .and_then(|&wl| with_state(|st| st.winlinks.with_any(wl, |wl| wl.idx as u32)));
             let mut session = SavedSession {
                 name: (*s).name.as_bytes().to_vec(),
-                active: if (*s).curw.is_null() {
+                active: if (*s).curw_ptr().is_null() {
                     0
                 } else {
-                    (*(*s).curw).idx as u32
+                    (*(*s).curw_ptr()).idx as u32
                 },
                 last,
                 windows: Vec::new(),
@@ -1330,12 +1330,11 @@ unsafe fn restore_session(r: &Restore, ss: &SavedSession) -> Option<SessionId> {
             .and_then(|w| w.panes.first())
             .map_or_else(|| r.home.clone(), |p| r.start_dir(&p.cwd).0);
         let cwd = c_string(&first_dir, c"/");
-        let env = environ_create().as_ptr();
         let sid = session_create_id(
             None,
             Some(name),
             &cwd,
-            env,
+            Environ::new(),
             Some(options_create_session()),
             None,
         );

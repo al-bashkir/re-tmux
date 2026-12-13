@@ -304,34 +304,36 @@ pub unsafe fn environ_put(env: *mut Environ, var: *const u8, flags: environ_flag
     unsafe { (*env).put(CStr::from_ptr(var.cast()).to_bytes(), flags) };
 }
 
+/// The patterns of the option `update-environment` of an owner, or none if the owner is gone.
+fn environ_update_patterns(owner: OptionsOwner) -> Option<Vec<Vec<u8>>> {
+    options_read(&[owner], |sets| sets[0].array_strings("update-environment")).flatten()
+}
+
 /// Update the variables of a session from those of a client: for each pattern of the
 /// update-environment option, the variables of the client whose names match are copied and, if
-/// none matches, the variable of the name is marked as removed (adapter for old callers). The
-/// patterns are those of the options of the owner; nothing happens if the owner is gone.
+/// none matches, the variable of the name is marked as removed (adapter for old callers).
 ///
 /// # Safety
 /// `src` and `dst` are valid pointers to two different environments.
-unsafe fn environ_update(owner: OptionsOwner, src: *mut Environ, dst: *mut Environ) {
-    let patterns =
-        options_read(&[owner], |sets| sets[0].array_strings("update-environment")).flatten();
-    let Some(patterns) = patterns else {
-        return;
-    };
+unsafe fn environ_update(patterns: &[Vec<u8>], src: *mut Environ, dst: *mut Environ) {
     // SAFETY: as the caller says; the patterns are copied out before `dst` changes.
-    unsafe { (*dst).update(&patterns, &*src) };
+    unsafe { (*dst).update(patterns, &*src) };
 }
 
 /// Update the environment of a session from the environment of a client, with the patterns of
 /// `update-environment` of the session (adapter for the commands that attach a client). A client
 /// or a session that is gone changes nothing.
 pub fn environ_update_session_id(c: ClientId, s: SessionId) {
-    let src = with_state(|st| st.clients.with_any(c, |c| c.environ));
-    let dst = with_state(|st| st.sessions.with_any(s, |s| s.environ));
-    if let (Some(src), Some(dst)) = (src, dst) {
-        // SAFETY: the environment is the one of a session in the table, and the other is the one
-        // of a client in the table: two different environments.
-        unsafe { environ_update(OptionsOwner::Session(s), src, dst) };
-    }
+    let Some(src) = with_state(|st| st.clients.with_any(c, |c| c.environ)) else {
+        return;
+    };
+    // The options are read before the scope of the session table starts: they are in that table.
+    let Some(patterns) = environ_update_patterns(OptionsOwner::Session(s)) else {
+        return;
+    };
+    // SAFETY: the environment of a client in the table is valid, and it is not the environment of
+    // the session.
+    with_session_environ(s, |dst| unsafe { environ_update(&patterns, src, dst) });
 }
 
 /// Update an environment from the environment of a client, with the patterns of
@@ -341,8 +343,11 @@ pub fn environ_update_global_id(c: ClientId, dst: &mut Environ) {
     let Some(src) = with_state(|st| st.clients.with_any(c, |c| c.environ)) else {
         return;
     };
+    let Some(patterns) = environ_update_patterns(OptionsOwner::GlobalSession) else {
+        return;
+    };
     // SAFETY: the environment of a client in the table is valid, and `dst` is another environment.
-    unsafe { environ_update(OptionsOwner::GlobalSession, src, dst) };
+    unsafe { environ_update(&patterns, src, dst) };
 }
 
 /// Make the environment of the child process the variables of `env` (the variables that are
@@ -385,12 +390,7 @@ pub fn with_global_environ<R>(f: impl FnOnce(&mut Environ) -> R) -> Option<R> {
 /// Run `f` with the environment of a session, or give none if the session is gone. `f` calls no
 /// other server code.
 pub fn with_session_environ<R>(s: SessionId, f: impl FnOnce(&mut Environ) -> R) -> Option<R> {
-    let env = with_state(|st| st.sessions.with_any(s, |s| s.environ))?;
-    // SAFETY: the environment of a session lives until the session is freed, and the session is in
-    // the table. The server runs in one thread, and `f` calls no code that reads the environment,
-    // so no other reference to it lives during the call.
-    let env = unsafe { env.as_mut() }?;
-    Some(f(env))
+    with_state(|st| st.sessions.with_mut_any(s, |s| s.environ.as_mut().map(f))).flatten()
 }
 
 /// The environment of a child of a session (adapter for old callers).

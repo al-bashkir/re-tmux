@@ -1960,10 +1960,9 @@ struct session {
 
     lock_timer: Timer,
 
-    /// The current winlink (the truth, and `curw` is its mirror for the old readers: only
-    /// `session_set_curw` writes them).
+    /// The current winlink. Only `session_set_curw_id` writes it. Read it as a pointer with
+    /// `curw_ptr`.
     curw_id: Option<WinlinkId>,
-    curw: *mut winlink,
     lastw: winlink_stack,
     windows: winlinks,
 
@@ -1979,10 +1978,18 @@ struct session {
 
     tio: Option<Box<termios>>,
 
-    environ: *mut Environ,
+    /// The environment of the session. Taken at the free of the session (`session_free`), so the
+    /// order of the free stays as it is.
+    environ: Option<Environ>,
 }
 
 impl session {
+    /// The pointer of the current winlink, or null if there is none (adapter for the old code that
+    /// reads it through a raw pointer). It dereferences nothing.
+    fn curw_ptr(&self) -> *mut winlink {
+        self.curw_id.map_or(null_mut(), winlink_ptr)
+    }
+
     /// The options of the session. A session has them from its creation until `session_free`, so
     /// this stops the process if they are gone.
     fn options_ref(&self) -> &options {

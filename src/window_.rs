@@ -1194,7 +1194,7 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                     if !(*c).session.is_null()
                         && (*(*c).session).attached != 0
                         && (*c).flags.intersects(client_flag::FOCUSED)
-                        && (*(*(*c).session).curw).window_ptr() == (*wp).window
+                        && (*(*(*c).session).curw_ptr()).window_ptr() == (*wp).window
                         && (*c).overlay.is_none()
                         && (*(*wp).window).menu.is_none()
                     {
@@ -2222,7 +2222,7 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> String {
         if (*wl).flags.intersects(winlink_flags::WINLINK_SILENCE) {
             flags.push('~');
         }
-        if wl == (*s).curw {
+        if wl == (*s).curw_ptr() {
             flags.push('*');
         }
         if wl == session_lastw_first(s) {
@@ -5878,7 +5878,6 @@ mod tests {
             last_activity_time: zero,
             lock_timer: Timer::new(),
             curw_id: None,
-            curw: null_mut(),
             lastw: Vec::new(),
             windows: RbIndex::new(),
             statusat: 0,
@@ -5887,7 +5886,7 @@ mod tests {
             flags: 0,
             attached: 0,
             tio: None,
-            environ: null_mut(),
+            environ: None,
         }))
         .as_ptr()
     }
@@ -6284,11 +6283,11 @@ mod tests {
                 ((*wl).session_ptr(), (*wl).session_id),
                 (s, Some(SessionId(0)))
             );
-            assert!((*s).curw.is_null() && (*s).curw_id.is_none());
-            session_set_curw(s, wl);
-            assert_eq!(((*s).curw, (*s).curw_id), (wl, Some((*wl).id)));
-            session_set_curw(s, null_mut());
-            assert!((*s).curw.is_null() && (*s).curw_id.is_none());
+            assert!((*s).curw_ptr().is_null() && (*s).curw_id.is_none());
+            session_set_curw_id(SessionId((*s).id), Some((*wl).id));
+            assert_eq!(((*s).curw_ptr(), (*s).curw_id), (wl, Some((*wl).id)));
+            session_set_curw_id(SessionId((*s).id), None);
+            assert!((*s).curw_ptr().is_null() && (*s).curw_id.is_none());
         }
     }
 
