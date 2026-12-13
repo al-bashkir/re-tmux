@@ -15,20 +15,29 @@
 //! drawing of cells and lines, the colours and attributes, the cursor, region and margins, and the
 //! life of the tty (open, start, stop, close, the events of the descriptor).
 //!
-//! The output functions take `&mut tty` and bytes and are safe. What is still unsafe is marked
-//! with `expect(unsafe_code)`:
-//! - the reads of the client through the back pointer of the tty (the tty is a part of the client,
-//!   so one field is read through a raw pointer, and no reference to the whole client is made),
-//!   and the terminal of the tty, which the table of terminals owns;
-//! - the context of a command (`tty_ctx`): its screen and cell are raw pointers, and the data of
-//!   the cell commands, the raw string and the selection are raw bytes;
-//! - the walk over the clients (`tty_write`, `tty_write_one`), the targets of a command, and the
-//!   code of the panes and popups that gets raw pointers;
-//! - the life of the tty and its events (`tty_init` to `tty_free`, the callbacks of the libevent
-//!   events), the window offset, and the client features;
-//! - the adapters that keep a raw tty pointer for the code of the client, the keys, the options and
-//!   the input (`tty_reset`, `tty_cursor`, `tty_set_title` and the like), and
-//!   the adapters for the terminal table (`tty_term_*`);
+//! The functions of the output, the commands (`tty_cmd_*`, which read a `tty_ctx` and a `tty_src`),
+//! and the life of the tty after it is open (`tty_start_tty`, `tty_stop_tty`, `tty_resize`,
+//! `tty_send_requests`, `tty_repeat_requests`, `tty_close`, `tty_free`) take `&mut tty` and are
+//! safe. What is still unsafe is marked with `expect(unsafe_code)`, and this is the whole list:
+//! - the back pointer of the tty to its client, and the pointer to its terminal. The tty is a field
+//!   of the client, and it reads client fields (the descriptor, the name, the overlay, the theme,
+//!   the discard count) through the back pointer, one field at a time, so that no reference to the
+//!   whole client is made. These pointers stay and are not replaced by identifiers: a read by
+//!   identifier under a live `&mut tty` makes a second reference to the same client, and it costs
+//!   a lookup in the table for each read, on the path that draws every cell. The terminal is
+//!   owned by the table of terminals; `tty.term()` gives a reference to it;
+//! - the walk over the clients of a write (`tty_write`): the table gives each client as a pointer,
+//!   and the command gets the only reference to it. The targets of a command (`TtyTarget`) and the
+//!   image commands (`tty_draw_images`, `tty_image_set_client`) take pane pointers from the table;
+//! - the start of the life of the tty (`tty_init`, `tty_open`, `tty_update_features`, and
+//!   `tty_term_for_tty`), which take the client and the tty as pointers because they set up the
+//!   back pointer and the flags of the client, and the callbacks of the libevent events, which get
+//!   a pointer;
+//! - the window offset (`tty_window_offset1`, `tty_update_window_offset`,
+//!   `tty_update_client_offset`) and the style of a pane (`tty_window_default_style`,
+//!   `tty_style_changed`, `tty_default_colours`), which take window and pane pointers;
+//! - the adapters of the terminal table (`tty_term_*`), for the code of the options and of the
+//!   commands that keep a terminal pointer;
 //! - the tests that build a tty from zero bytes.
 #![deny(unsafe_code)]
 
@@ -1430,7 +1439,7 @@ pub fn tty_fake_bce(tty: &tty, gc: &grid_cell, bg: u32) -> bool {
 ///
 /// Used when CSR not supported, or window is a pane that doesn't
 /// take up the full width of the terminal.
-pub fn tty_redraw_region(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_redraw_region(c: &mut client, ctx: &tty_ctx, s: &screen) {
     // If region is large, schedule a redraw.
     // In most cases this is likely to be followed by some more scrolling.
     if tty_large_region(&c.tty, ctx) || ctx.flags.intersects(tty_ctx_flags::TTY_CTX_PANE_OBSCURED) {
@@ -1449,7 +1458,7 @@ pub fn tty_redraw_region(c: &mut client, ctx: &tty_ctx) {
         ctx.orlower
     );
     for i in ctx.orupper..=ctx.orlower {
-        tty_draw_pane(&mut c.tty, ctx, i);
+        tty_draw_pane(&mut c.tty, ctx, s, i);
     }
 }
 
@@ -1768,8 +1777,7 @@ pub fn tty_clear_pane_area(
     }
 }
 
-pub fn tty_draw_pane(tty: &mut tty, ctx: &tty_ctx, py: u32) {
-    let s = ctx.screen();
+pub fn tty_draw_pane(tty: &mut tty, ctx: &tty_ctx, s: &screen, py: u32) {
     let nx = ctx.sx;
     let mut i: u32 = 0;
     let mut x: u32 = 0;
@@ -1924,7 +1932,13 @@ pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane) {
             ttyctx.data = tty_ctx_data::Image(id);
             ttyctx.target = TtyTarget::PaneImage(pane_id_of(wp));
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
-            tty_write_one(tty_cmd_sixelimage, c, &raw mut ttyctx);
+            let src = tty_src {
+                s: None,
+                cell: None,
+                bytes: &[],
+                clip: None,
+            };
+            tty_write_one(tty_cmd_sixelimage, &mut *c, &mut ttyctx, &src);
         }
     }
 }
@@ -2037,56 +2051,46 @@ impl TtyTarget {
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn tty_write(cmdfn: unsafe fn(&mut client, &tty_ctx), ctx: *mut tty_ctx) {
-    unsafe {
-        let target = (*ctx).target;
-        if matches!(target, TtyTarget::None) {
-            return;
-        }
-
-        // One borrow for the whole walk, not one per step: this runs for each drawn cell. Drawing
-        // adds, closes and removes no client, as the plain TAILQ_FOREACH of C assumes.
-        for_each_client(|c| {
-            let c = c.as_ptr();
-            // The walk gives a client of the table, which nothing frees during it, and `ctx` is
-            // valid for writes (the caller says so). The reference of the first block ends before
-            // the command gets its own.
-            let state = {
-                if !tty_client_ready(&*ctx, &*c) {
-                    return ControlFlow::Continue(());
-                }
-                target.set_client(&mut *ctx, &mut *c)
-            };
-            if state == -1 {
-                return ControlFlow::Break(());
-            }
-            if state != 0 {
-                cmdfn(&mut *c, &*ctx);
-            }
-            ControlFlow::Continue(())
-        });
+#[expect(
+    unsafe_code,
+    reason = "the walk gives each client as a pointer: a reference to it is the only one while its command runs"
+)]
+pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
+    let target = ctx.target;
+    if matches!(target, TtyTarget::None) {
+        return;
     }
+
+    // One borrow for the whole walk, not one per step: this runs for each drawn cell. Drawing
+    // adds, closes and removes no client, as the plain TAILQ_FOREACH of C assumes.
+    for_each_client(|c| {
+        // SAFETY: the walk gives a client of the table, which nothing frees during it. The
+        // reference is the only one to the client while the command runs.
+        let c = unsafe { &mut *c.as_ptr() };
+        if !tty_client_ready(ctx, c) {
+            return ControlFlow::Continue(());
+        }
+        let state = target.set_client(ctx, c);
+        if state == -1 {
+            return ControlFlow::Break(());
+        }
+        if state != 0 {
+            cmdfn(c, ctx, src);
+        }
+        ControlFlow::Continue(())
+    });
 }
 
 /// Only write to the incoming tty instead of every client.
 #[cfg(feature = "sixel")]
-#[expect(unsafe_code)]
-pub unsafe fn tty_write_one(
-    cmdfn: unsafe fn(&mut client, &tty_ctx),
-    c: *mut client,
-    ctx: *mut tty_ctx,
-) {
-    unsafe {
-        // The reference to the client ends before the command runs.
-        let state = (*ctx).target.set_client(&mut *ctx, &mut *c);
-        if state == 1 {
-            cmdfn(&mut *c, &*ctx);
-        }
+pub fn tty_write_one(cmdfn: tty_cmd_fn, c: &mut client, ctx: &mut tty_ctx, src: &tty_src<'_>) {
+    let state = ctx.target.set_client(ctx, c);
+    if state == 1 {
+        cmdfn(c, ctx, src);
     }
 }
 
-pub fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
@@ -2095,7 +2099,7 @@ pub fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx) {
         || (!tty.has(tty_code_code::TTYC_ICH) && !tty.has(tty_code_code::TTYC_ICH1))
         || c.overlay_clip
     {
-        tty_draw_pane(tty, ctx, ctx.ocy);
+        tty_draw_pane(tty, ctx, src.screen(), ctx.ocy);
         return;
     }
 
@@ -2111,7 +2115,7 @@ pub fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx) {
     );
 }
 
-pub fn tty_cmd_deletecharacter(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_deletecharacter(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
@@ -2120,7 +2124,7 @@ pub fn tty_cmd_deletecharacter(c: &mut client, ctx: &tty_ctx) {
         || (!tty.has(tty_code_code::TTYC_DCH) && !tty.has(tty_code_code::TTYC_DCH1))
         || c.overlay_clip
     {
-        tty_draw_pane(tty, ctx, ctx.ocy);
+        tty_draw_pane(tty, ctx, src.screen(), ctx.ocy);
         return;
     }
 
@@ -2136,14 +2140,14 @@ pub fn tty_cmd_deletecharacter(c: &mut client, ctx: &tty_ctx) {
     );
 }
 
-pub fn tty_cmd_clearcharacter(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_clearcharacter(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     let tty = &mut c.tty;
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
     tty_clear_pane_line(tty, ctx, ctx.ocy, ctx.ocx, ctx.data.n(), ctx.bg);
 }
 
-pub fn tty_cmd_insertline(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_insertline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
@@ -2155,7 +2159,7 @@ pub fn tty_cmd_insertline(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(c, ctx);
+        tty_redraw_region(c, ctx, src.screen());
         return;
     }
 
@@ -2175,7 +2179,7 @@ pub fn tty_cmd_insertline(c: &mut client, ctx: &tty_ctx) {
     tty.cy = u32::MAX;
 }
 
-pub fn tty_cmd_deleteline(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_deleteline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
@@ -2187,7 +2191,7 @@ pub fn tty_cmd_deleteline(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(c, ctx);
+        tty_redraw_region(c, ctx, src.screen());
         return;
     }
 
@@ -2207,7 +2211,7 @@ pub fn tty_cmd_deleteline(c: &mut client, ctx: &tty_ctx) {
     tty.cy = u32::MAX;
 }
 
-pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
     if ctx.ocy != ctx.orupper {
@@ -2223,7 +2227,7 @@ pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(c, ctx);
+        tty_redraw_region(c, ctx, src.screen());
         return;
     }
 
@@ -2240,7 +2244,7 @@ pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
-pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
@@ -2251,7 +2255,7 @@ pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(c, ctx);
+        tty_redraw_region(c, ctx, src.screen());
         return;
     }
 
@@ -2279,7 +2283,7 @@ pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
-pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
@@ -2291,7 +2295,7 @@ pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx) {
         || ctx.sy == 1
         || c.overlay_clip
     {
-        tty_redraw_region(c, ctx);
+        tty_redraw_region(c, ctx, src.screen());
         return;
     }
 
@@ -2310,7 +2314,7 @@ pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
-pub fn tty_cmd_clearendofscreen(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_clearendofscreen(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     let tty = &mut c.tty;
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
@@ -2331,7 +2335,7 @@ pub fn tty_cmd_clearendofscreen(c: &mut client, ctx: &tty_ctx) {
     tty_clear_pane_line(tty, ctx, py, px, nx, ctx.bg);
 }
 
-pub fn tty_cmd_clearstartofscreen(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_clearstartofscreen(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     let tty = &mut c.tty;
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
@@ -2352,7 +2356,7 @@ pub fn tty_cmd_clearstartofscreen(c: &mut client, ctx: &tty_ctx) {
     tty_clear_pane_line(tty, ctx, py, px, nx, ctx.bg);
 }
 
-pub fn tty_cmd_clearscreen(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_clearscreen(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     let tty = &mut c.tty;
     tty_default_attributes(tty, ctx.bg, Some(&ctx.style_ctx));
 
@@ -2367,7 +2371,7 @@ pub fn tty_cmd_clearscreen(c: &mut client, ctx: &tty_ctx) {
     tty_clear_pane_area(tty, ctx, py, ny, px, nx, ctx.bg);
 }
 
-pub fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) || c.overlay_clip {
@@ -2388,10 +2392,10 @@ pub fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
-pub fn tty_cmd_cell(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_cell(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
-    let gcp = ctx.cell();
-    let s = ctx.screen();
+    let gcp = src.cell();
+    let s = src.screen();
     let mut vis: u32 = 0;
 
     // u_int sums as in C: they wrap for a cell outside the view, which returns below.
@@ -2444,69 +2448,58 @@ pub fn tty_cmd_cell(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx) {
-    unsafe {
-        let tty = &mut c.tty;
-        let tty_ctx_data::Data { data: cp, size } = ctx.data else {
-            return;
-        };
-        // The cells of one line: the size is the number of cells.
-        let n = size as u32;
+pub fn tty_cmd_cells(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
+    let tty = &mut c.tty;
+    // The cells of one line: the length is the number of cells.
+    let cells = src.bytes;
+    let n = cells.len() as u32;
 
-        if !tty_is_visible(tty, ctx, ctx.ocx, ctx.ocy, n, 1) {
-            return;
-        }
+    if !tty_is_visible(tty, ctx, ctx.ocx, ctx.ocy, n, 1) {
+        return;
+    }
 
-        if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
-            && (ctx.rxoff + ctx.ocx < ctx.wox || ctx.rxoff + ctx.ocx + n > ctx.wox + ctx.wsx)
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
+        && (ctx.rxoff + ctx.ocx < ctx.wox || ctx.rxoff + ctx.ocx + n > ctx.wox + ctx.wsx)
+    {
+        if !ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WRAPPED)
+            || !tty_full_width(tty, ctx)
+            || (tty.term().flags.intersects(term_flags::TERM_NOAM))
+            || ctx.xoff + ctx.ocx != 0
+            || ctx.yoff + ctx.ocy != tty.cy + 1
+            || tty.cx < tty.sx
+            || tty.cy == tty.rlower
         {
-            if !ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WRAPPED)
-                || !tty_full_width(tty, ctx)
-                || (tty.term().flags.intersects(term_flags::TERM_NOAM))
-                || ctx.xoff + ctx.ocx != 0
-                || ctx.yoff + ctx.ocy != tty.cy + 1
-                || tty.cx < tty.sx
-                || tty.cy == tty.rlower
-            {
-                tty_draw_pane(tty, ctx, ctx.ocy);
-            } else {
-                ctx.target.redraw_for(c);
-            }
-            return;
+            tty_draw_pane(tty, ctx, src.screen(), ctx.ocy);
+        } else {
+            ctx.target.redraw_for(c);
         }
+        return;
+    }
 
-        tty_margin_off(tty);
-        tty_cursor_pane_unless_wrap(tty, ctx, ctx.ocx, ctx.ocy);
-        tty_attributes(tty, ctx.cell(), Some(&ctx.style_ctx));
+    tty_margin_off(tty);
+    tty_cursor_pane_unless_wrap(tty, ctx, ctx.ocx, ctx.ocy);
+    tty_attributes(tty, src.cell(), Some(&ctx.style_ctx));
 
-        // Get tty position from pane position for overlay check.
-        let px = ctx.xoff + ctx.ocx - ctx.wox;
-        let py = ctx.yoff + ctx.ocy - ctx.woy;
+    // Get tty position from pane position for overlay check.
+    let px = ctx.xoff + ctx.ocx - ctx.wox;
+    let py = ctx.yoff + ctx.ocy - ctx.woy;
 
-        let ranges = tty_check_overlay_range(tty, px, py, n);
-        for i in 0..ranges {
-            let rr = tty.ranges()[i];
-            if rr.nx != 0 {
-                // Convert back to pane position for printing.
-                let cx = rr.px - ctx.xoff + ctx.wox;
-                tty_cursor_pane_unless_wrap(tty, ctx, cx, ctx.ocy);
-                tty_putn(
-                    tty,
-                    std::slice::from_raw_parts(
-                        cp.add(rr.px as usize - px as usize).cast(),
-                        rr.nx as usize,
-                    ),
-                    rr.nx,
-                );
-            }
+    let ranges = tty_check_overlay_range(tty, px, py, n);
+    for i in 0..ranges {
+        let rr = tty.ranges()[i];
+        if rr.nx != 0 {
+            // Convert back to pane position for printing.
+            let cx = rr.px - ctx.xoff + ctx.wox;
+            tty_cursor_pane_unless_wrap(tty, ctx, cx, ctx.ocy);
+            let from = rr.px as usize - px as usize;
+            tty_putn(tty, &cells[from..from + rr.nx as usize], rr.nx);
         }
     }
 }
 
 /// Redraw a line of `ctx.data.n()` cells of the pane from `ocx,ocy` as a line, the cells that are
 /// on the client and not under an overlay.
-pub fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
     let tty = &mut c.tty;
     let (mut i, mut x, mut rx, mut ry) = (0, 0, 0, 0);
 
@@ -2523,7 +2516,7 @@ pub fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx) {
     ) {
         tty_draw_line_visible(
             tty,
-            ctx.screen(),
+            src.screen(),
             ctx.ocx + i,
             ctx.ocy,
             rx,
@@ -2534,21 +2527,8 @@ pub fn tty_cmd_redrawline(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn tty_cmd_setselection(c: &mut client, ctx: &tty_ctx) {
-    if let tty_ctx_data::Sel { clip, data, size } = ctx.data {
-        // SAFETY: the context of a selection command gives a C string for the clipboards (or
-        // null) and `size` bytes of data (or null), which live while the command runs.
-        unsafe {
-            let clip = (!clip.is_null()).then(|| CStr::from_ptr(clip.cast()).to_bytes());
-            let data = if data.is_null() {
-                &[]
-            } else {
-                std::slice::from_raw_parts(data, size)
-            };
-            tty_set_selection_(&mut c.tty, clip, data);
-        }
-    }
+pub fn tty_cmd_setselection(c: &mut client, _ctx: &tty_ctx, src: &tty_src<'_>) {
+    tty_set_selection_(&mut c.tty, src.clip, src.bytes);
 }
 
 /// Send the clipboard `data` to the terminal for the clipboards `flags` (none: nothing is sent,
@@ -2574,28 +2554,15 @@ pub fn tty_set_selection_(tty: &mut tty, flags: Option<&[u8]>, data: &[u8]) {
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn tty_cmd_rawstring(c: &mut client, ctx: &tty_ctx) {
-    unsafe {
-        let tty = &mut c.tty;
-        let tty_ctx_data::Data { data, size } = ctx.data else {
-            return;
-        };
-        tty.flags |= tty_flags::TTY_NOBLOCK;
-        tty_add(
-            tty,
-            if size == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(data, size)
-            },
-        );
-        tty_invalidate(tty);
-    }
+pub fn tty_cmd_rawstring(c: &mut client, _ctx: &tty_ctx, src: &tty_src<'_>) {
+    let tty = &mut c.tty;
+    tty.flags |= tty_flags::TTY_NOBLOCK;
+    tty_add(tty, src.bytes);
+    tty_invalidate(tty);
 }
 
 #[cfg(feature = "sixel")]
-pub fn tty_cmd_sixelimage(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_sixelimage(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     use crate::image_sixel::{sixel_print, sixel_scale, sixel_size_in_cells};
     use crate::server_state::with_images;
 
@@ -2662,7 +2629,7 @@ pub fn tty_cmd_sixelimage(c: &mut client, ctx: &tty_ctx) {
     }
 }
 
-pub fn tty_cmd_syncstart(c: &mut client, ctx: &tty_ctx) {
+pub fn tty_cmd_syncstart(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     let tty = &mut c.tty;
     let flags = ctx.flags;
 
@@ -3676,20 +3643,28 @@ impl tty_style_ctx {
     }
 }
 
-impl tty_ctx {
+/// A command of the tty: it writes what the context and the source say to one client.
+pub type tty_cmd_fn = fn(&mut client, &tty_ctx, &tty_src<'_>);
+
+impl<'a> tty_src<'a> {
+    /// A source of a write with a screen only (the commands that move cells, lines and cursors).
+    pub fn of_screen(s: &'a screen) -> Self {
+        Self {
+            s: Some(s),
+            cell: None,
+            bytes: &[],
+            clip: None,
+        }
+    }
+
     /// The screen of the command.
-    #[expect(unsafe_code)]
-    pub fn screen(&self) -> &screen {
-        // SAFETY: the code that makes the context sets the screen, and the screen lives while the
-        // command runs (the context is made for one write).
-        unsafe { self.s.as_ref() }.expect("the context has no screen")
+    pub fn screen(&self) -> &'a screen {
+        self.s.expect("the source has no screen")
     }
 
     /// The cell of a cell command.
-    #[expect(unsafe_code)]
-    pub fn cell(&self) -> &grid_cell {
-        // SAFETY: a cell command is given a cell that lives while the command runs.
-        unsafe { self.cell.as_ref() }.expect("the context has no cell")
+    pub fn cell(&self) -> &'a grid_cell {
+        self.cell.expect("the source has no cell")
     }
 }
 

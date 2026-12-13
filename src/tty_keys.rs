@@ -11,6 +11,15 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The keys, the mouse and the replies that come from the terminal of a client: the key tree built
+//! from the terminal, and the parsers of the input.
+//!
+//! The tree (`tty_keys_build`, `tty_keys_free`, `tty_keys_add`) and the parsers of the bytes of
+//! a key are safe. What is still unsafe is marked with `expect(unsafe_code)`: the functions that
+//! get the `*mut tty` of the input (`tty_keys_next` and the parsers it calls). They go on from the
+//! tty to its client, and call the code of the server (the key table, the session, the window and
+//! the mouse) with raw client pointers, and a reference to the tty would alias the client that
+//! those calls reach. The calls of C library parsers (`strtoul`, `sscanf`) are in the tests.
 #![deny(unsafe_code)]
 
 use crate::compat::b64::b64_pton;

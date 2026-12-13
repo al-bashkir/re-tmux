@@ -2283,18 +2283,13 @@ bitflags::bitflags! {
 #[derive(Copy, Clone)]
 #[repr(u32)]
 enum tty_ctx_data {
-    #[expect(dead_code, reason = "only made by zeroing the tty_ctx")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only made by zeroing the tty_ctx")
+    )]
     None,
     /// A count: characters, lines, columns.
     N(u32),
-    /// Cells or raw bytes.
-    Data { data: *const u8, size: usize },
-    /// A selection: clipboard flags, data.
-    Sel {
-        clip: *const u8,
-        data: *const u8,
-        size: usize,
-    },
     #[cfg(feature = "sixel")]
     Image(ImageId),
 }
@@ -2309,13 +2304,25 @@ impl tty_ctx_data {
     }
 }
 
+/// What a command of a `tty_ctx` reads that is not a number or a flag: the screen, a cell, and
+/// bytes (the cells of a line, a raw string, the data of a selection). The code that writes to the
+/// terminals (`tty_send`) makes it from what it borrows, so the commands only read it for the
+/// time of the write.
+struct tty_src<'a> {
+    /// The screen of the write. An image drawn alone (`tty_draw_images`) has none.
+    s: Option<&'a screen>,
+    /// The cell of a cell command, or of the attributes of a line of cells.
+    cell: Option<&'a grid_cell>,
+    /// The cells (as bytes) of a line, a raw string, or the data of a selection.
+    bytes: &'a [u8],
+    /// The clipboards of a selection (the flags, up to their NUL).
+    clip: Option<&'a [u8]>,
+}
+
 #[repr(C)]
 struct tty_ctx {
-    s: *mut screen,
-
     target: TtyTarget,
 
-    cell: *const grid_cell,
     flags: tty_ctx_flags,
 
     data: tty_ctx_data,

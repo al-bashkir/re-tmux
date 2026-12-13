@@ -407,17 +407,14 @@ impl screen_write_ctx<'_> {
                 self.tty_send(tty_cmd_redrawline, ttyctx);
                 continue;
             }
-            // C ignores that there may be no selection (ngc is not set then). `ngc` and `gc` are
-            // locals: the pointer that is put in `ttyctx.cell` is used only by the write that
-            // follows.
+            // C ignores that there may be no selection (ngc is not set then).
             if gc.flags.intersects(grid_flag::SELECTED)
                 && screen_select_cell(self.screen(), &mut ngc, &gc)
             {
-                ttyctx.cell = &raw const ngc;
+                self.tty_send_cell(tty_cmd_cell, ttyctx, &ngc);
             } else {
-                ttyctx.cell = &raw const gc;
+                self.tty_send_cell(tty_cmd_cell, ttyctx, &gc);
             }
-            self.tty_send(tty_cmd_cell, ttyctx);
         }
     }
 
@@ -438,7 +435,6 @@ impl screen_write_ctx<'_> {
 
         *ttyctx = screen_write_new_ttyctx();
 
-        ttyctx.s = self.s;
         ttyctx.sx = sx;
         ttyctx.sy = sy;
 
@@ -1203,16 +1199,41 @@ impl screen_write_ctx<'_> {
         true
     }
 
-    /// Write a command to the terminals.
-    fn tty_send(&self, cmd: unsafe fn(&mut client, &tty_ctx), ttyctx: &mut tty_ctx) {
-        // SAFETY: `ttyctx` was set up for this context, so its pointers (the screen, the cell and
-        // the data) are valid until the call returns.
-        unsafe { tty_write(cmd, ttyctx) };
+    /// Write a command to the terminals. The source of the command is the screen of the context.
+    fn tty_send(&self, cmd: tty_cmd_fn, ttyctx: &mut tty_ctx) {
+        tty_write(cmd, ttyctx, &tty_src::of_screen(self.screen()));
+    }
+
+    /// Write a command to the terminals, with the cell `gc` (a cell command).
+    fn tty_send_cell(&self, cmd: tty_cmd_fn, ttyctx: &mut tty_ctx, gc: &grid_cell) {
+        let src = tty_src {
+            cell: Some(gc),
+            ..tty_src::of_screen(self.screen())
+        };
+        tty_write(cmd, ttyctx, &src);
+    }
+
+    /// Write a command to the terminals, with bytes (and the clipboards of a selection).
+    fn tty_send_bytes(
+        &self,
+        cmd: tty_cmd_fn,
+        ttyctx: &mut tty_ctx,
+        gc: Option<&grid_cell>,
+        bytes: &[u8],
+        clip: Option<&[u8]>,
+    ) {
+        let src = tty_src {
+            cell: gc,
+            bytes,
+            clip,
+            ..tty_src::of_screen(self.screen())
+        };
+        tty_write(cmd, ttyctx, &src);
     }
 
     /// The end of a write that changed the line `y`: write the command to the terminals, or
     /// redraw the line if the pane is obscured. Nothing is written if the line is not drawn.
-    fn write_line(&self, cmd: unsafe fn(&mut client, &tty_ctx), ttyctx: &mut tty_ctx, y: u32) {
+    fn write_line(&self, cmd: tty_cmd_fn, ttyctx: &mut tty_ctx, y: u32) {
         if !self.should_draw_lines(y, 1) {
             return;
         }
@@ -1230,13 +1251,7 @@ impl screen_write_ctx<'_> {
     /// The end of a write that changed the lines `y` to `y + ny`: write the command to the
     /// terminals, or redraw the pane if it is obscured. Nothing is written if the lines are not
     /// drawn.
-    fn write_lines(
-        &self,
-        cmd: unsafe fn(&mut client, &tty_ctx),
-        ttyctx: &mut tty_ctx,
-        y: u32,
-        ny: u32,
-    ) {
+    fn write_lines(&self, cmd: tty_cmd_fn, ttyctx: &mut tty_ctx, y: u32, ny: u32) {
         if !self.should_draw_lines(y, ny) {
             return;
         }
@@ -2486,10 +2501,9 @@ pub unsafe fn screen_write_fast_copy(
                     .iter()
                     .any(|&(c, n)| (*s).cx >= c && (*s).cx - c < n)
                 {
-                    ttyctx.cell = &gc;
                     ttyctx.flags &=
                         tty_ctx_flags::TTY_CTX_OVERLAY_SYNC | tty_ctx_flags::TTY_CTX_SYNC;
-                    tty_write(tty_cmd_cell, &raw mut ttyctx);
+                    (*ctx).tty_send_cell(tty_cmd_cell, &mut ttyctx, &gc);
                 }
                 ttyctx.ocx += 1;
                 (*s).cx += 1;
@@ -2899,12 +2913,13 @@ impl screen_write_ctx<'_> {
         let mut last = u32::MAX;
         let mut items = 0;
 
-        // The items are taken out of the line while they are written, so no reference to the
-        // list is live across the writes. The data of the line stays where it is (the Vec is not
-        // changed), so the pointer into it stays valid.
+        // The items and the data are taken out of the line while they are written, so no
+        // reference to the line is live across the writes. They are put back when the writes end.
         // C finds the ranges also for a line with nothing to write, but without an allocation.
         let (mut collected, data) = match self.lines_mut().get_mut(y as usize) {
-            Some(cl) if !cl.items.is_empty() => (std::mem::take(&mut cl.items), cl.data.as_ptr()),
+            Some(cl) if !cl.items.is_empty() => {
+                (std::mem::take(&mut cl.items), std::mem::take(&mut cl.data))
+            }
             _ => return 0,
         };
         let mut ttyctx = screen_write_new_ttyctx();
@@ -2938,15 +2953,13 @@ impl screen_write_ctx<'_> {
                     self.tty_send(tty_cmd_clearcharacter, &mut ttyctx);
                 } else {
                     self.initctx(&mut ttyctx, 0, 0);
-                    ttyctx.cell = &ci.gc;
                     if ci.wrapped && w_start == c_start {
                         ttyctx.flags |= tty_ctx_flags::TTY_CTX_WRAPPED;
                     }
-                    ttyctx.data = tty_ctx_data::Data {
-                        data: data.wrapping_add(w_start as usize),
-                        size: w_length as usize,
-                    };
-                    self.tty_send(tty_cmd_cells, &mut ttyctx);
+                    let cells = data
+                        .get(w_start as usize..w_end as usize)
+                        .unwrap_or_default();
+                    self.tty_send_bytes(tty_cmd_cells, &mut ttyctx, Some(&ci.gc), cells, None);
                 }
                 items += 1;
             }
@@ -2960,6 +2973,7 @@ impl screen_write_ctx<'_> {
         collected.clear();
         if let Some(cl) = self.lines_mut().get_mut(y as usize) {
             cl.items = collected;
+            cl.data = data;
         }
         items
     }
@@ -3412,19 +3426,17 @@ impl screen_write_ctx<'_> {
         // If the cell is fully visible, it can be written entirely.
         let vis: u32 = ranges.iter().map(|&(_, n)| n).sum();
         if vis >= width {
-            ttyctx.cell = &raw const tmp_gc;
-            self.tty_send(tty_cmd_cell, &mut ttyctx);
+            self.tty_send_cell(tty_cmd_cell, &mut ttyctx, &tmp_gc);
             return;
         }
 
         // Otherwise this is a wide character or tab partly obscured. Write spaces in the visible
         // regions.
         utf8_set(&mut tmp_gc.data, b' ');
-        ttyctx.cell = &raw const tmp_gc;
         for (cx, nx) in ranges {
             for n in 0..nx {
                 ttyctx.ocx = cx + n;
-                self.tty_send(tty_cmd_cell, &mut ttyctx);
+                self.tty_send_cell(tty_cmd_cell, &mut ttyctx, &tmp_gc);
             }
         }
     }
@@ -3546,12 +3558,11 @@ impl screen_write_ctx<'_> {
         // and what it is going to do now.
         self.set_cursor(cx as i32 - n as i32, cy as i32);
         self.initctx(&mut ttyctx, 0, 0);
-        ttyctx.cell = &raw const last;
         if force_wide {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_CELL_INVALIDATE;
         }
         if self.should_draw_line(cy) {
-            self.tty_send(tty_cmd_cell, &mut ttyctx);
+            self.tty_send_cell(tty_cmd_cell, &mut ttyctx, &last);
         }
         self.set_cursor(cx as i32, cy as i32);
 
@@ -3634,13 +3645,13 @@ impl screen_write_ctx<'_> {
         }
 
         self.initctx(&mut ttyctx, 0, 0);
-        ttyctx.data = tty_ctx_data::Sel {
-            clip: flags.as_ptr(),
-            data: data.as_ptr(),
-            size: data.len(),
-        };
-
-        self.tty_send(tty_cmd_setselection, &mut ttyctx);
+        self.tty_send_bytes(
+            tty_cmd_setselection,
+            &mut ttyctx,
+            None,
+            data,
+            Some(until_nul(&flags)),
+        );
     }
 
     /// Write unmodified string.
@@ -3651,12 +3662,8 @@ impl screen_write_ctx<'_> {
         if allow_invisible_panes {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
         }
-        ttyctx.data = tty_ctx_data::Data {
-            data: data.as_ptr(),
-            size: data.len(),
-        };
 
-        self.tty_send(tty_cmd_rawstring, &mut ttyctx);
+        self.tty_send_bytes(tty_cmd_rawstring, &mut ttyctx, None, data, None);
     }
 
     /// Write a SIXEL image.
@@ -3783,14 +3790,7 @@ mod tests {
         assert_eq!(ttyctx.data.n(), 0);
         assert!(matches!(ttyctx.target, TtyTarget::None));
         assert_eq!(tty_ctx_data::N(7).n(), 7);
-        assert_eq!(
-            tty_ctx_data::Data {
-                data: std::ptr::null(),
-                size: 3
-            }
-            .n(),
-            0
-        );
+        assert_eq!(tty_ctx_data::None.n(), 0);
     }
 
     /// A one line screen (no options needed) with `text` in its cells.
