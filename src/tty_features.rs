@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 #[repr(C)]
@@ -259,18 +261,6 @@ static TTY_FEATURES: [&tty_feature; 23] = [
     &TTY_FEATURE_UTF8,
 ];
 
-/// Parse features for a client.
-pub unsafe fn tty_parse_client_features(c: *mut client, s: &[u8], sep: &[u8]) {
-    // SAFETY: the caller gives a valid client that nothing else uses now.
-    let client = unsafe { &mut *c };
-    tty_parse_features(
-        s,
-        sep,
-        &mut client.term_features,
-        Some(&mut client.term_nofeatures),
-    );
-}
-
 /// Parse a features list, in which the bytes of `sep` split the names (and, as with `strsep`, an
 /// empty name is not a feature): a name ending in `@` is removed from `enabled` and added to
 /// `disabled` (when there is one); a feature in `disabled` is not added. An unknown name ends the
@@ -325,77 +315,85 @@ pub fn tty_get_features(feat: i32) -> String {
 /// Does the terminal have the feature `name`: either the feature flag is set, or all the
 /// capabilities of the feature are there. An unknown name is not present (C compares with the
 /// last feature in that case, because it tests `tf == NULL` after a loop that sets `tf` each time).
-pub unsafe fn tty_feature_present(term: *mut tty_term, name: &str) -> bool {
-    unsafe {
-        if name == "utf8" {
-            return (*(*(*term).tty).client).flags.intersects(client_flag::UTF8);
-        }
-
-        let Some((i, tf)) = TTY_FEATURES
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, tf)| tf.name == name)
-        else {
-            return false;
-        };
-
-        if (*term).applied_features & (1 << i) != 0 {
-            return true;
-        }
-
-        // We don't just have the feature flag set. Check if the capabilities supported by the
-        // client are actually set instead.
-        if tf.capabilities.is_empty() || name == "ignorefkeys" {
-            return false;
-        }
-        if !tf.flags.is_empty() && !(*term).flags.contains(tf.flags) {
-            return false;
-        }
-        tf.capabilities.iter().all(|capability| {
-            let capability = capability.split('=').next().unwrap_or_default();
-            tty_term_has_name(term, capability)
-        })
-    }
-}
-
-/// Apply the features of the client `c` to its terminal. True if the terminal gets a new feature.
-///
-/// # Safety
-/// `c` is a client.
-pub unsafe fn tty_apply_features(c: *mut client, term: &mut tty_term) -> bool {
-    unsafe {
-        let feat = (*c).term_features & !(*c).term_nofeatures;
-        if feat == 0 {
-            return false;
-        }
-        log_debug!("applying terminal features: {}", tty_get_features(feat));
-
-        for (i, tf) in TTY_FEATURES.iter().copied().enumerate() {
-            if (term.applied_features & (1 << i) != 0) || (!feat & (1 << i)) != 0 {
-                continue;
-            }
-
-            log_debug!("applying terminal feature: {}", tf.name);
-            for capability in tf.capabilities {
-                log_debug!("adding capability: {}", capability);
-                tty_term_apply(term, capability.as_bytes(), true, tf.flags);
-            }
-            term.flags |= tf.flags & !term_flags::TERM_NOREPLACE;
-            if std::ptr::eq(tf, &TTY_FEATURE_UTF8) {
-                (*c).flags |= client_flag::UTF8;
-            }
-        }
-        if (term.applied_features | feat) == term.applied_features {
-            return false;
-        }
-        term.applied_features |= feat;
+/// `utf8` is whether the client of the terminal shows UTF-8: the feature "utf8" is that flag.
+pub fn tty_feature_present(term: &tty_term, name: &str, utf8: bool) -> bool {
+    if name == "utf8" {
+        return utf8;
     }
 
-    true
+    let Some((i, tf)) = TTY_FEATURES
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|(_, tf)| tf.name == name)
+    else {
+        return false;
+    };
+
+    if term.applied_features & (1 << i) != 0 {
+        return true;
+    }
+
+    // We don't just have the feature flag set. Check if the capabilities supported by the
+    // client are actually set instead.
+    if tf.capabilities.is_empty() || name == "ignorefkeys" {
+        return false;
+    }
+    if !tf.flags.is_empty() && !term.flags.contains(tf.flags) {
+        return false;
+    }
+    tf.capabilities.iter().all(|capability| {
+        let capability = capability.split('=').next().unwrap_or_default();
+        term.has_name(capability)
+    })
 }
 
-pub unsafe fn tty_default_features(c: *mut client, name: *const u8, version: u32) {
+/// What `tty_apply_features` did to the terminal.
+pub struct AppliedFeatures {
+    /// The terminal got a new feature.
+    pub new: bool,
+    /// The feature "utf8" was applied: the client shows UTF-8 from now on.
+    pub utf8: bool,
+}
+
+/// Apply the features `feat` (the features of a client that are not disabled) to its terminal.
+/// The caller sets the UTF-8 flag of the client when `utf8` is true.
+pub fn tty_apply_features(feat: i32, term: &mut tty_term) -> AppliedFeatures {
+    let mut applied = AppliedFeatures {
+        new: false,
+        utf8: false,
+    };
+    if feat == 0 {
+        return applied;
+    }
+    log_debug!("applying terminal features: {}", tty_get_features(feat));
+
+    for (i, tf) in TTY_FEATURES.iter().copied().enumerate() {
+        if (term.applied_features & (1 << i) != 0) || (!feat & (1 << i)) != 0 {
+            continue;
+        }
+
+        log_debug!("applying terminal feature: {}", tf.name);
+        for capability in tf.capabilities {
+            log_debug!("adding capability: {}", capability);
+            tty_term_apply(term, capability.as_bytes(), true, tf.flags);
+        }
+        term.flags |= tf.flags & !term_flags::TERM_NOREPLACE;
+        if std::ptr::eq(tf, &TTY_FEATURE_UTF8) {
+            applied.utf8 = true;
+        }
+    }
+    if (term.applied_features | feat) == term.applied_features {
+        return applied;
+    }
+    term.applied_features |= feat;
+    applied.new = true;
+    applied
+}
+
+/// Add the features of the terminal `name` to the features of a client (`enabled` and `disabled`
+/// are its `term_features` and `term_nofeatures`).
+pub fn tty_default_features(enabled: &mut i32, disabled: &mut i32, name: &CStr, version: u32) {
     struct entry {
         name: &'static CStr,
         version: u32,
@@ -424,16 +422,14 @@ pub unsafe fn tty_default_features(c: *mut client, name: *const u8, version: u32
         entry { name: c"XTerm", features: concat!(TTY_FEATURES_BASE_MODERN_XTERM!(), ",ccolour,cstyle,extkeys,focus"), version: 0, },
     ];
 
-    unsafe {
-        for e in TABLE {
-            if libc::strcmp(e.name.as_ptr().cast(), name) != 0 {
-                continue;
-            }
-            if version != 0 && version < e.version {
-                continue;
-            }
-            tty_parse_client_features(c, e.features.as_bytes(), b",");
+    for e in TABLE {
+        if e.name != name {
+            continue;
         }
+        if version != 0 && version < e.version {
+            continue;
+        }
+        tty_parse_features(e.features.as_bytes(), b",", enabled, Some(&mut *disabled));
     }
 }
 
@@ -443,26 +439,24 @@ mod tests {
 
     fn default_features(name: &str) -> String {
         let name = std::ffi::CString::new(name).unwrap();
-        // SAFETY: a zeroed client has no features; name is a NUL-terminated string.
-        unsafe {
-            let mut c: client = zeroed();
-            tty_default_features(&raw mut c, name.as_ptr().cast(), 0);
-            tty_get_features(c.term_features)
-        }
+        // The features of a client that has none.
+        let (mut enabled, mut disabled) = (0, 0);
+        tty_default_features(&mut enabled, &mut disabled, &name, 0);
+        tty_get_features(enabled)
     }
 
     fn parse(sep: &CStr, lists: &[&str]) -> (String, String) {
-        // SAFETY: a zeroed client has no features.
-        unsafe {
-            let mut c: client = zeroed();
-            for list in lists {
-                tty_parse_client_features(&raw mut c, list.as_bytes(), sep.to_bytes());
-            }
-            (
-                tty_get_features(c.term_features),
-                tty_get_features(c.term_nofeatures),
-            )
+        // The features of a client that has none.
+        let (mut enabled, mut disabled) = (0, 0);
+        for list in lists {
+            tty_parse_features(
+                list.as_bytes(),
+                sep.to_bytes(),
+                &mut enabled,
+                Some(&mut disabled),
+            );
         }
+        (tty_get_features(enabled), tty_get_features(disabled))
     }
 
     #[test]

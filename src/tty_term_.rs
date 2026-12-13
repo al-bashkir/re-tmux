@@ -46,7 +46,6 @@ impl tty_term {
         Self {
             id: TermId(0),
             name: Vec::new(),
-            tty: null_mut(),
             applied_features: 0,
             acs: [[0; 2]; c_uchar::MAX as usize + 1],
             codes: vec![TtyCode::None; TTY_TERM_CODES.len()],

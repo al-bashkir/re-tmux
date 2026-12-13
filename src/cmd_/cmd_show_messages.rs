@@ -48,11 +48,15 @@ fn cmd_show_messages_terminal_lines(args: &args, item: CmdqItemId) -> Vec<String
             if args.has(b't') && !tc.is_null() && term != (*tc).tty.term {
                 continue;
             }
+            // The client of the terminal is the one whose tty has it.
+            let owner = all_clients()
+                .map(NonNull::as_ptr)
+                .find(|&c| (*c).tty.term == term);
             lines.push(format!(
                 "Terminal {}: {} for {}, flags=0x{:x}:",
                 n,
                 _b(&(*term).name),
-                _s((*(*(*term).tty).client).name),
+                _s(owner.map_or(null(), |c| (*c).name)),
                 (*term).flags,
             ));
             n += 1;

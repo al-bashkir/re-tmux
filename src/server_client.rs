@@ -277,9 +277,11 @@ pub fn client_term_has_cap(c: ClientId, name: &str) -> bool {
 /// pointer).
 #[expect(unsafe_code)]
 pub fn client_term_has_feature(c: ClientId, name: &str) -> bool {
-    let term = with_client(c, |c| c.tty.term).unwrap_or(null_mut());
+    let (term, flags) =
+        with_client(c, |c| (c.tty.term, c.flags)).unwrap_or((null_mut(), client_flag::empty()));
     // SAFETY: the terminal of a client that has one lives as long as the client.
-    !term.is_null() && unsafe { tty_feature_present(term, name) }
+    !term.is_null()
+        && tty_feature_present(unsafe { &*term }, name, flags.intersects(client_flag::UTF8))
 }
 
 /// Is this table the default key table?

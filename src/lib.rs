@@ -2111,7 +2111,6 @@ struct tty_term {
     /// Set by `insert_term`, when the table takes the terminal.
     id: TermId,
     name: Vec<u8>,
-    tty: *mut tty,
     applied_features: i32,
 
     acs: [[u8; 2]; c_uchar::MAX as usize + 1],

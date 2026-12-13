@@ -2216,7 +2216,12 @@ unsafe fn tty_keys_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> 
 
         // Add terminal features.
         for feature in tty_keys_da_features(&params) {
-            tty_parse_client_features(c, feature, b",");
+            tty_parse_features(
+                feature,
+                b",",
+                &mut (*c).term_features,
+                Some(&mut (*c).term_nofeatures),
+            );
         }
 
         tty_update_features(tty);
@@ -2241,7 +2246,12 @@ unsafe fn tty_keys_sync(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
         let (size, status) = tty_keys_sync_parse(buf)?;
 
         if matches!(status, 1..=3) {
-            tty_parse_client_features(c, b"sync", b",");
+            tty_parse_features(
+                b"sync",
+                b",",
+                &mut (*c).term_features,
+                Some(&mut (*c).term_nofeatures),
+            );
             tty_update_features(tty);
         }
         log_debug!(
@@ -2273,7 +2283,7 @@ unsafe fn tty_keys_device_attributes2(tty: *mut tty, buf: &[u8]) -> Reply<usize>
         // identification codes here, notably 64 will catch VT520, even though
         // we can't use level 5 from DA because of VTE.
         if let Some(name) = tty_keys_da2_terminal(&params) {
-            tty_default_features(c, name.as_ptr().cast(), 0);
+            tty_default_features(&mut (*c).term_features, &mut (*c).term_nofeatures, name, 0);
         }
 
         tty_update_features(tty);
@@ -2299,7 +2309,7 @@ unsafe fn tty_keys_extended_device_attributes(tty: *mut tty, buf: &[u8]) -> Repl
 
         // Add terminal features.
         if let Some(name) = tty_keys_xda_terminal(text) {
-            tty_default_features(c, name.as_ptr().cast(), 0);
+            tty_default_features(&mut (*c).term_features, &mut (*c).term_nofeatures, name, 0);
         }
 
         free_((*c).term_type);

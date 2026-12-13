@@ -485,7 +485,6 @@ pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c
 #[expect(unsafe_code)]
 pub unsafe fn tty_open(tty_ptr: *mut tty, cause: *mut *mut u8) -> i32 {
     unsafe {
-        // The terminal keeps this pointer to the tty, so it comes from the one that the caller gave.
         let term = tty_term_for_tty(tty_ptr, cause);
         let tty = &mut *tty_ptr;
         let c = tty.client;
@@ -857,7 +856,7 @@ pub unsafe fn tty_update_features(tty_ptr: *mut tty) {
         let tty = &mut *tty_ptr;
         let c = tty.client;
 
-        if tty_apply_features(c, &mut *tty.term) {
+        if tty_apply_client_features(c, &mut *tty.term) {
             tty_term_apply_overrides(&mut *tty.term, &tty_option_strings("terminal-overrides"));
         }
 
@@ -3891,8 +3890,15 @@ impl TermClient for TermHost {
     }
 
     fn parse_features(&mut self, features: &[u8], sep: &[u8]) {
-        // SAFETY: the client of a tty that opens is valid.
-        unsafe { tty_parse_client_features(self.0, features, sep) }
+        // SAFETY: the client of a tty that opens is valid, and nothing else uses its features now.
+        unsafe {
+            tty_parse_features(
+                features,
+                sep,
+                &mut (*self.0).term_features,
+                Some(&mut (*self.0).term_nofeatures),
+            );
+        }
     }
 
     fn colorterm(&self) -> Option<Vec<u8>> {
@@ -3908,7 +3914,25 @@ impl TermClient for TermHost {
 
     fn apply_features(&mut self, term: &mut tty_term) -> bool {
         // SAFETY: the client of a tty that opens is valid.
-        unsafe { tty_apply_features(self.0, term) }
+        unsafe { tty_apply_client_features(self.0, term) }
+    }
+}
+
+/// Apply the features of the client `c` to its terminal. True if the terminal gets a new feature.
+/// The client shows UTF-8 after the feature "utf8" (adapter for the client, which the tty holds
+/// by pointer).
+///
+/// # Safety
+/// `c` points to a client.
+#[expect(unsafe_code)]
+unsafe fn tty_apply_client_features(c: *mut client, term: &mut tty_term) -> bool {
+    // SAFETY: as the caller says. Each field is read and written by itself.
+    unsafe {
+        let applied = tty_apply_features((*c).term_features & !(*c).term_nofeatures, term);
+        if applied.utf8 {
+            (*c).flags |= client_flag::UTF8;
+        }
+        applied.new
     }
 }
 
@@ -3930,10 +3954,7 @@ pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> *mut tty_t
             .collect();
         let name = (*c).term_name.as_deref().unwrap_or_default();
         match tty_term_create(&mut TermHost(c), name, &caps) {
-            Ok(mut term) => {
-                term.tty = tty;
-                insert_term(term).as_ptr()
-            }
+            Ok(term) => insert_term(term).as_ptr(),
             Err(text) => {
                 *cause = xstrdup_bytes(&text).as_ptr();
                 null_mut()
