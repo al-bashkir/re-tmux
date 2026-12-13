@@ -548,7 +548,7 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             (*(*(*s).curw_ptr()).window_ptr()).latest = Some(client_id_of(c));
             recalculate_sizes();
             window_update_focus((*(*s).curw_ptr()).window_ptr());
-            session_update_activity(s, null_mut());
+            session_update_activity_id(session_id_of(s), None);
             session_theme_changed(session_id_of(s));
             libc::gettimeofday(&raw mut (*s).last_attached_time, null_mut());
             (*(*s).curw_ptr()).flags &= !WINLINK_ALERTFLAGS;
@@ -1839,7 +1839,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                     if libc::gettimeofday(&raw mut (*c).activity_time, null_mut()) != 0 {
                         fatal("gettimeofday failed");
                     }
-                    session_update_activity(s, &raw mut (*c).activity_time);
+                    session_update_activity_id(session_id_of(s), Some((*c).activity_time));
 
                     // Check for mouse keys.
                     (*m).valid = false;

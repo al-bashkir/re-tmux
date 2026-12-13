@@ -166,24 +166,27 @@ pub fn session_references(id: SessionId) -> u32 {
 
 /// Add a reference to a session by ID. `from` is the name of the caller for the log.
 pub fn session_add_ref_id(id: SessionId, from: impl std::fmt::Display) {
-    let Some((refs, s)) = with_state(|st| Some((st.sessions.add_ref(id)?, st.sessions.get(id)?)))
-    else {
+    let Some((refs, name)) = with_state(|st| {
+        Some((
+            st.sessions.add_ref(id)?,
+            st.sessions.with_any(id, |s| s.name.clone())?,
+        ))
+    }) else {
         return;
     };
-    // SAFETY: the entry exists, so the session is valid (live or closed).
-    let name = unsafe { &(*s.as_ptr()).name };
     log_debug!("{}: {} {}, now {}", "session_add_ref", name, from, refs);
 }
 
 /// Remove a reference from a session by ID. At 0 the free is scheduled for the next loop pass.
 pub fn session_remove_ref_id(id: SessionId, from: impl std::fmt::Display) {
-    let Some((refs, s)) =
-        with_state(|st| Some((st.sessions.remove_ref(id)?, st.sessions.get(id)?)))
-    else {
+    let Some((refs, name)) = with_state(|st| {
+        Some((
+            st.sessions.remove_ref(id)?,
+            st.sessions.with_any(id, |s| s.name.clone())?,
+        ))
+    }) else {
         return;
     };
-    // SAFETY: the entry exists, so the session is valid (live or closed).
-    let name = unsafe { &(*s.as_ptr()).name };
     log_debug!("{}: {} {}, now {}", "session_remove_ref", name, from, refs);
 
     if refs == 0 {
@@ -290,25 +293,21 @@ pub fn session_destroy_id(s: SessionId, notify: bool, from: impl std::fmt::Displ
 /// A session that is gone is not locked.
 extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, arg: *mut c_void) {
     let id: SessionId = id_from_bits(arg);
-    let Some(s) = with_state(|st| st.sessions.find(id)) else {
+    let Some((attached, name, activity_sec)) = with_state(|st| {
+        st.sessions
+            .with(id, |s| (s.attached, s.name.clone(), s.activity_time.tv_sec))
+    }) else {
         return;
     };
-    let s = s.as_ptr();
-    // SAFETY: the entry is live, so the session is valid.
-    unsafe {
-        if (*s).attached == 0 {
-            return;
-        }
-
-        log_debug!(
-            "session {} locked, activity time {}",
-            (*s).name,
-            (*s).activity_time.tv_sec,
-        );
-
-        server_lock_session_id(id);
-        recalculate_sizes();
+    if attached == 0 {
+        return;
     }
+
+    log_debug!("session {} locked, activity time {}", name, activity_sec);
+
+    // SAFETY: `server_lock_session_id` has no pointer argument.
+    unsafe { server_lock_session_id(id) };
+    recalculate_sizes();
 }
 
 /// Update activity time: to `from`, or to the time now.
@@ -349,18 +348,6 @@ pub fn session_update_activity_id(s: SessionId, from: Option<timeval>) {
             }
         })
     });
-}
-
-/// Update activity time (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `s` points to a live or closed session. `from` is null or points to a `timeval`.
-pub unsafe fn session_update_activity(s: *mut session, from: *mut timeval) {
-    // SAFETY: the caller gives a valid session, and a valid time if `from` is not null.
-    session_update_activity_id(
-        SessionId(unsafe { (*s).id }),
-        (!from.is_null()).then(|| unsafe { *from }),
-    );
 }
 
 /// The session after `s` in the sort order (or before it, if `forward` is false), or none if the
@@ -560,13 +547,6 @@ pub fn session_last_id(s: SessionId) -> WindowMove {
     }
 
     session_set_current_id(s, Some(wl))
-}
-
-/// Update the focus of the panes of a window (adapter for the pane code, which has pointers).
-fn window_update_focus_id(w: WindowId) {
-    let w = window_ptr_any(w);
-    // SAFETY: `w` is null (the function does nothing) or the pointer of a window in its table.
-    unsafe { window_update_focus(w) };
 }
 
 /// Set current winlink to wl.
