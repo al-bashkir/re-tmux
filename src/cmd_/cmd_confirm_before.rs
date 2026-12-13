@@ -68,18 +68,16 @@ fn cmd_confirm_before_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     let prompt = match args.flag_values(b'p').last().and_then(args_value::as_bytes) {
         Some(prompt) => [prompt, b" "].concat(),
-        None => {
-            // tmux 3.8 reads a null pointer here when the command is empty (confirm-before ''),
-            // and the server stops: this does too, on purpose.
-            let first = cmdlist.cmds.first().expect(
-                "confirm-before with an empty command (tmux 3.8 reads a null pointer here)",
-            );
-            format!(
+        // An empty command (confirm-before '') has no first command: tmux 3.8 reads a null
+        // pointer there and the server stops. Later tmux gives the prompt without a name.
+        None => match cmdlist.cmds.first() {
+            Some(first) => format!(
                 "Confirm '{}'? ({}/n) ",
                 first.entry.name, confirm_key as char
             )
-            .into_bytes()
-        }
+            .into_bytes(),
+            None => format!("Confirm? ({}/n) ", confirm_key as char).into_bytes(),
+        },
     };
 
     let handler = Rc::new(cmd_confirm_before_data {
