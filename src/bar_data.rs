@@ -947,7 +947,7 @@ fn read_batteries() -> Vec<Battery> {
 #[cfg(target_os = "macos")]
 unsafe fn read_batteries(c: *mut client) -> Vec<Battery> {
     // SAFETY: the caller gives a valid client.
-    match unsafe { tool_result(b"battery", PMSET_COMMAND, 5, c) } {
+    match tool_result(b"battery", PMSET_COMMAND, 5, unsafe { client_id_of(c) }) {
         Some(r) if r.exit == Some(0) => pmset_batteries(&r.output),
         _ => Vec::new(),
     }
@@ -1572,7 +1572,8 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
                 // No VPN interface: Tailscale with an exit node counts as a VPN.
                 let interval = number_option(oo, &opt("interval"), 5);
                 // SAFETY: the caller gives a valid client.
-                unsafe { tool_result(b"network-vpn", TAILSCALE_COMMAND, interval, c) }
+                let id = unsafe { client_id_of(c) };
+                tool_result(b"network-vpn", TAILSCALE_COMMAND, interval, id)
                     .map_or_else(Vec::new, |r| {
                         tailscale_text(&r, oo.user(&opt("label")).as_deref(), verbose)
                     })

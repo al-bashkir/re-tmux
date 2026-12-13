@@ -722,6 +722,7 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
     // SAFETY: the caller gives a valid client.
     unsafe {
         let oo = ClientOptions::of(&*c);
+        let id = client_id_of(c);
         let words = oo.user("@bar").filter(|text| !text.is_empty())?;
         let mut sessions_style = option_style(c, oo, "@bar-sessions-style", DEFAULT_SESSIONS_STYLE);
         if prefix_held(c) {
@@ -762,7 +763,6 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
             .iter()
             .any(|&(word, _)| word == BarWord::Plugin || word.is_tool())
         {
-            let id = client_id_of(c);
             let mut ft = FormatTree::new(
                 Some(id),
                 None,
@@ -785,7 +785,7 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
                         DEFAULT_PLUGIN_STYLE,
                         // The tree is made for a plugin word: this word has it.
                         tree.as_ref()
-                            .map_or_else(Vec::new, |ft| plugin_markup(name, c, ft)),
+                            .map_or_else(Vec::new, |ft| plugin_markup(name, id, ft)),
                     )
                 } else {
                     let style_name = format!("@bar-{}-style", data_name(word));
@@ -851,22 +851,20 @@ pub unsafe fn bar_base_cell(c: *mut client) -> grid_cell {
 /// Redraw the status line of each client whose session has a bar: for the events that change
 /// what the bar shows.
 fn bar_event_cb(_name: &str, _ep: &event_payload, _sink_data: *mut c_void) {
-    // SAFETY: the clients are live.
-    unsafe { bar_redraw_clients() }
+    bar_redraw_clients();
 }
 
 /// Redraw the status line of each client whose session has a bar.
-pub unsafe fn bar_redraw_clients() {
-    for c in all_clients().map(NonNull::as_ptr) {
-        // SAFETY: the client is live; the session of a client is valid while the client is.
-        unsafe {
-            if (*c).session.is_some()
-                && ClientOptions::of(&*c)
-                    .user("@bar")
-                    .is_some_and(|text| !text.is_empty())
-            {
-                server_status_client(c);
-            }
+pub fn bar_redraw_clients() {
+    for c in all_client_ids() {
+        // The options are read after the scope of the client has ended.
+        let options = with_client(c, |cl| cl.session.is_some().then(|| ClientOptions::of(cl)));
+        if options
+            .flatten()
+            .and_then(|oo| oo.user("@bar"))
+            .is_some_and(|text| !text.is_empty())
+        {
+            server_status_client_id(c);
         }
     }
 }

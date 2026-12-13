@@ -1279,10 +1279,9 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: &FormatTree) -> Vec
     if needs_dir && dir.is_empty() {
         return Vec::new();
     }
-    let run = |command: &[u8]| {
-        // SAFETY: the caller gives a valid client.
-        unsafe { tool_result(name.as_bytes(), command, interval, c) }
-    };
+    // SAFETY: the caller gives a valid client.
+    let id = unsafe { client_id_of(c) };
+    let run = |command: &[u8]| tool_result(name.as_bytes(), command, interval, id);
     let text = match word {
         BarWord::Git => {
             let o = vcs_options(oo, name);

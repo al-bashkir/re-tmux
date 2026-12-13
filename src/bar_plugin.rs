@@ -16,6 +16,8 @@
 //! An entry that no bar showed for 60 seconds is removed and its process is stopped
 //! (`RETMUX_TEST_BAR_TIDY` is that age in seconds, for a regress script). The tidy runs when a bar
 //! is built and from the hourly tidy of the server.
+#![forbid(unsafe_code)]
+
 use crate::agent_sidebar::ClientOptions;
 use crate::bar_data::{number_option, padded};
 use crate::libc::{WEXITSTATUS, WIFEXITED};
@@ -481,8 +483,7 @@ fn plugin_update(id: u64, job: JobId) {
         job_drain_id(job, drain);
     }
     if redraw {
-        // SAFETY: the callbacks of a job run on the one thread of the server.
-        unsafe { bar_redraw_clients() };
+        bar_redraw_clients();
     }
 }
 
@@ -504,8 +505,7 @@ fn plugin_complete(id: u64, job: JobId) {
         }
     });
     if changed {
-        // SAFETY: the callbacks of a job run on the one thread of the server.
-        unsafe { bar_redraw_clients() };
+        bar_redraw_clients();
     }
 }
 
@@ -543,21 +543,16 @@ fn tool_complete(id: u64, job: JobId) {
         changed
     });
     if changed {
-        // SAFETY: the callbacks of a job run on the one thread of the server.
-        unsafe { bar_redraw_clients() };
+        bar_redraw_clients();
     }
 }
 
-/// Start a run of the entry.
-///
-/// # Safety
-/// `c` is a valid client.
-unsafe fn start_run(id: u64, command: &[u8], mode: Mode, c: *mut client, now: Instant) {
+/// Start a run of the entry, in the directory of the client.
+fn start_run(id: u64, command: &[u8], mode: Mode, c: ClientId, now: Instant) {
     // A command with a NUL byte does not start (it cannot be a C string).
     let job = (!command.contains(&0))
         .then(|| {
-            // SAFETY: the caller gives a valid client.
-            let cwd = server_client_get_cwd_id(Some(unsafe { client_id_of(c) }), None);
+            let cwd = server_client_get_cwd_id(Some(c), None);
             let spec = JobSpec {
                 cmd: Some(command),
                 argv: &[],
@@ -602,15 +597,7 @@ unsafe fn start_run(id: u64, command: &[u8], mode: Mode, c: *mut client, now: In
 /// A run that goes on for `TOOL_TIMEOUT` shows as a failed one (`exit` None, no output). It is
 /// not stopped, and no new run starts while it goes on, so one tool at most runs for an entry:
 /// `job_free_id` signals only the shell, so a stop and a new run would leave a tool at each timeout.
-///
-/// # Safety
-/// `c` is a valid client.
-pub unsafe fn tool_result(
-    word: &[u8],
-    command: &[u8],
-    interval: u64,
-    c: *mut client,
-) -> Option<ToolResult> {
+pub fn tool_result(word: &[u8], command: &[u8], interval: u64, c: ClientId) -> Option<ToolResult> {
     let now = Instant::now();
     let (id, due) = TABLE.with_borrow_mut(|table| {
         let entry = table.use_entry(word, command, Mode::Tool, now);
@@ -621,8 +608,7 @@ pub unsafe fn tool_result(
         )
     });
     if due {
-        // SAFETY: the caller gives a valid client.
-        unsafe { start_run(id, command, Mode::Tool, c, now) };
+        start_run(id, command, Mode::Tool, c, now);
     }
     TABLE.with_borrow_mut(|table| table.tool_shown(id, now))
 }
@@ -630,42 +616,38 @@ pub unsafe fn tool_result(
 /// The text of the block of a command word for the client: padded and escaped, or empty when the
 /// command has no text (then the bar draws nothing for it). It expands the command with the
 /// tree `ft` (no jobs, as a format), finds or makes the entry, starts a run if one is due and
-/// marks the entry as used.
-///
-/// # Safety
-/// `c` is a valid client with a session; `ft` is a format tree of it, with no jobs.
-pub unsafe fn plugin_markup(name: &[u8], c: *mut client, ft: &FormatTree) -> Vec<u8> {
-    // SAFETY: the caller gives a valid client.
-    unsafe {
-        let oo = ClientOptions::of(&*c);
-        let opt = |suffix: &str| option_name(name, suffix).unwrap_or_default();
-        let command = oo.user(&opt("command"));
-        let Some(command) = command_value(command.as_deref()) else {
-            return Vec::new();
-        };
-        let command = expand_bytes(ft, command);
-        let interval: u64 = number_option(oo, &opt("interval"), DEFAULT_INTERVAL);
-        let format_on = oo.user(&opt("format")).as_deref() == Some(b"on");
-        let now = Instant::now();
-        let (id, due) = TABLE.with_borrow_mut(|table| {
-            let entry = table.use_entry(name, &command, Mode::Lines, now);
-            let running = entry.job.is_some();
-            (
-                entry.id,
-                should_start(entry.last_start, running, interval, now),
-            )
-        });
-        if due {
-            start_run(id, &command, Mode::Lines, c, now);
-        }
-        let Some(text) = TABLE.with_borrow_mut(|table| table.shown(id)) else {
-            return Vec::new();
-        };
-        if format_on {
-            padded(&format_markup(&expand_bytes(ft, &text)))
-        } else {
-            padded(&escape_text(&text))
-        }
+/// marks the entry as used. `ft` is a format tree of the client, with no jobs.
+pub fn plugin_markup(name: &[u8], c: ClientId, ft: &FormatTree) -> Vec<u8> {
+    let Some(oo) = with_client(c, ClientOptions::of) else {
+        return Vec::new();
+    };
+    let opt = |suffix: &str| option_name(name, suffix).unwrap_or_default();
+    let command = oo.user(&opt("command"));
+    let Some(command) = command_value(command.as_deref()) else {
+        return Vec::new();
+    };
+    let command = expand_bytes(ft, command);
+    let interval: u64 = number_option(oo, &opt("interval"), DEFAULT_INTERVAL);
+    let format_on = oo.user(&opt("format")).as_deref() == Some(b"on");
+    let now = Instant::now();
+    let (id, due) = TABLE.with_borrow_mut(|table| {
+        let entry = table.use_entry(name, &command, Mode::Lines, now);
+        let running = entry.job.is_some();
+        (
+            entry.id,
+            should_start(entry.last_start, running, interval, now),
+        )
+    });
+    if due {
+        start_run(id, &command, Mode::Lines, c, now);
+    }
+    let Some(text) = TABLE.with_borrow_mut(|table| table.shown(id)) else {
+        return Vec::new();
+    };
+    if format_on {
+        padded(&format_markup(&expand_bytes(ft, &text)))
+    } else {
+        padded(&escape_text(&text))
     }
 }
 
