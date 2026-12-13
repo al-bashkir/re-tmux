@@ -141,57 +141,30 @@ enum ModeCtx {
     /// The screen that the pane shows while the mode is the first one. The context has no pane: a
     /// write goes to the screen only.
     Screen,
-    /// The same screen with the pane of the mode: a write goes to the terminals that show the
-    /// pane.
-    PaneScreen,
     /// The backing screen (the lines of the mode): a write goes to the screen only.
     Backing,
 }
 
 /// Start a write context for a screen of the copy mode or view mode `id`. It gives none if the
-/// mode has no data (or, for `PaneScreen`, no pane). The caller stops the context before it
-/// returns, and starts no other context for the screen while this one is live (but for the parse
-/// of `window_copy_parse_backing`, which the backing screen takes while it is written).
-#[expect(
-    unsafe_code,
-    reason = "a write context starts from screen and pane pointers"
-)]
+/// mode has no data. The caller stops the context before it returns, and starts no other context
+/// for the screen while this one is live (but for the parse of `window_copy_parse_backing`, which
+/// the backing screen takes while it is written).
+#[expect(unsafe_code, reason = "a write context starts from a screen pointer")]
 fn window_copy_start_ctx(id: ModeId, to: ModeCtx) -> Option<screen_write_ctx<'static>> {
-    let (pane, screen) = with_state(|st| {
-        st.modes.with_mut_any(id, |wme| {
-            let pane = wme.pane;
-            match &mut wme.mode_data {
-                ModeData::Copy(data) => Some((
-                    pane,
-                    match to {
-                        ModeCtx::Backing => NonNull::from(&mut *data.backing),
-                        _ => NonNull::from(&mut data.screen),
-                    },
-                )),
-                _ => None,
-            }
+    let screen = with_state(|st| {
+        st.modes.with_mut_any(id, |wme| match &mut wme.mode_data {
+            ModeData::Copy(data) => Some(match to {
+                ModeCtx::Backing => NonNull::from(&mut *data.backing),
+                ModeCtx::Screen => NonNull::from(&mut data.screen),
+            }),
+            _ => None,
         })
     })
     .flatten()?;
-    let wp = if to == ModeCtx::PaneScreen {
-        let wp = pane_ptr_any(pane);
-        if wp.is_null() {
-            return None;
-        }
-        wp
-    } else {
-        null_mut()
-    };
     // SAFETY: the screens of the data are in boxes that stay at their place until the mode is
-    // freed, and each has a grid (the mode makes them with `screen_new`). The pane is in the table.
-    // The callers write and stop at once, and the mode is not freed meanwhile.
-    unsafe {
-        Some(if wp.is_null() {
-            screen_write_start(screen.as_ptr())
-        } else {
-            screen_write_start_pane(wp, screen.as_ptr())
-        })
-    }
+    // freed, and each has a grid (the mode makes them with `screen_new`). The callers write and
+    // stop at once, and the mode is not freed meanwhile.
+    Some(unsafe { screen_write_start(screen.as_ptr()) })
 }
 
 /// Run `f` on the base screen of the source pane of the copy mode or view mode `id`, and on whether
@@ -1634,7 +1607,8 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
         return;
     };
 
-    let Some(mut ctx) = window_copy_start_ctx(id, ModeCtx::PaneScreen) else {
+    // The pane shows the screen of this mode, because it is the first mode of the pane.
+    let Some(mut ctx) = screen_write_start_pane_id(pane) else {
         return;
     };
 
