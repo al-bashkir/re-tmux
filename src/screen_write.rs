@@ -3818,29 +3818,25 @@ mod tests {
     }
 
     /// A one line screen (no options needed) with `text` in its cells.
-    unsafe fn line_screen(sx: u32, text: &[u8]) -> screen {
-        // SAFETY: all zero bytes are a valid screen (the module relies on it), and the grid is set
-        // before it is read.
-        unsafe {
-            let mut s: screen = zeroed();
-            s.grid = Some(grid_create(sx, 1, 0));
-            for (x, ch) in text.iter().enumerate() {
-                let mut gc: grid_cell = GRID_DEFAULT_CELL;
-                utf8_set(&mut gc.data, *ch);
-                grid_set_cell(&mut *screen_grid(&raw const s), x as u32, 0, &gc);
-            }
-            s
+    fn line_screen(sx: u32, text: &[u8]) -> screen {
+        let mut s = screen {
+            grid: Some(grid_create(sx, 1, 0)),
+            ..Default::default()
+        };
+        for (x, ch) in text.iter().enumerate() {
+            let mut gc: grid_cell = GRID_DEFAULT_CELL;
+            utf8_set(&mut gc.data, *ch);
+            grid_set_cell(s.grid_mut(), x as u32, 0, &gc);
         }
+        s
     }
 
-    /// The first byte of each of the `n` cells of the line of `s`.
-    unsafe fn line_text(s: &screen, n: u32) -> Vec<u8> {
-        // SAFETY: `s` has a grid with a line of `n` cells (the caller's contract).
-        unsafe {
-            (0..n)
-                .map(|x| grid_get_cell(&*screen_grid(s), x, 0).data.data[0])
-                .collect()
-        }
+    /// The first byte of each of the `n` cells of the line of `s`. `s` has a grid with a line of
+    /// `n` cells (the caller's contract).
+    fn line_text(s: &screen, n: u32) -> Vec<u8> {
+        (0..n)
+            .map(|x| grid_get_cell(s.grid(), x, 0).data.data[0])
+            .collect()
     }
 
     /// Copy `nx` cells of a line with `src` to a line with `dst`: what the target holds.
@@ -3880,21 +3876,17 @@ mod tests {
 
     #[test]
     fn a_writer_writes_cells_and_copies_from_a_screen() {
-        // SAFETY: `line_screen` gives screens with a grid of one line, and `line_text` reads
-        // cells of it.
-        unsafe {
-            let mut s = line_screen(8, b"");
-            let mut src = line_screen(8, b"xyz");
-            {
-                let mut w = ScreenWriter::start(&mut s);
-                w.cell(&byte_cell(b'a'));
-                w.cell(&byte_cell(b'b'));
-                assert_eq!(w.screen().cx, 2);
-                w.fast_copy(&mut src, 0, 0, 3, 1);
-                assert_eq!(w.screen().cx, 2);
-            }
-            assert_eq!(line_text(&s, 6), b"abxyz ");
+        let mut s = line_screen(8, b"");
+        let mut src = line_screen(8, b"xyz");
+        {
+            let mut w = ScreenWriter::start(&mut s);
+            w.cell(&byte_cell(b'a'));
+            w.cell(&byte_cell(b'b'));
+            assert_eq!(w.screen().cx, 2);
+            w.fast_copy(&mut src, 0, 0, 3, 1);
+            assert_eq!(w.screen().cx, 2);
         }
+        assert_eq!(line_text(&s, 6), b"abxyz ");
     }
 
     #[test]
@@ -4181,19 +4173,15 @@ mod tests {
                 }
             }
         }
-        // SAFETY: all zero bytes are a valid screen (as in `line_screen`), and its grid is set
-        // before it is read; the context has no pane, so nothing is written to a terminal. `s`
-        // outlives the context.
+        let mut s = line_screen(sx, b"");
+        // SAFETY: the context has no pane, so nothing is written to a terminal. `s` outlives the
+        // context.
         unsafe {
-            let mut s: screen = zeroed();
-            s.grid = Some(grid_create(sx, 1, 0));
             let mut ctx = screen_write_start(&raw mut s);
             format_draw(&mut ctx, &GRID_DEFAULT_CELL, available, text, None, false);
             ctx.stop();
-            (0..sx)
-                .map(|x| grid_get_cell(&*screen_grid(&raw const s), x, 0).data.data[0])
-                .collect()
         }
+        line_text(&s, sx)
     }
 
     #[test]

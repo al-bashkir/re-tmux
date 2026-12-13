@@ -7802,12 +7802,12 @@ mod tests {
     }
 
     /// The data of a mode with the screen of a grid (the cursor is at the top left).
-    #[expect(unsafe_code, reason = "the test makes a screen of zero bytes")]
     fn copy_data(gd: &grid) -> window_copy_mode_data {
-        // SAFETY: all zero bytes are a valid screen (as in screen_.rs), and its grid is set before
-        // it is read. (`screen_new` reads the global options, which a test has not.)
-        let mut s: screen = unsafe { zeroed() };
-        s.grid = Some(grid_create(gd.sx, gd.sy, 0));
+        // (`screen_new` reads the global options, which a test has not.)
+        let s = screen {
+            grid: Some(grid_create(gd.sx, gd.sy, 0)),
+            ..Default::default()
+        };
         window_copy_mode_data::new(s, modekey::MODEKEY_VI)
     }
 

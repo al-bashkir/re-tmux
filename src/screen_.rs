@@ -978,7 +978,7 @@ pub fn screen_mode_to_string(mode: mode_flag) -> String {
 #[cfg(test)]
 #[expect(
     unsafe_code,
-    reason = "the tests make zeroed screens and read the C strings of a screen"
+    reason = "a test makes a zeroed screen, and the tests read the C strings of a screen and a global option set"
 )]
 mod tests {
     use super::*;
@@ -1042,8 +1042,7 @@ mod tests {
     // parts, a second free, and the drop after them each release a part once.
     #[test]
     fn a_screen_is_freed_once() {
-        // SAFETY: all zero bytes are a screen (see `screen`).
-        let mut zero: screen = unsafe { std::mem::zeroed() };
+        let mut zero = screen::default();
         screen_free(&mut zero);
         screen_free(&mut zero);
 
@@ -1099,8 +1098,7 @@ mod tests {
         clipx: u32,
         modekeys: modekey,
     ) -> screen {
-        // SAFETY: all zero bytes are a screen (see `screen`).
-        let mut s: screen = unsafe { std::mem::zeroed() };
+        let mut s = screen::default();
         screen_set_selection(
             &mut s,
             sx,
@@ -1123,8 +1121,7 @@ mod tests {
         use modekey::{MODEKEY_EMACS as EMACS, MODEKEY_VI as VI};
 
         // No selection.
-        // SAFETY: all zero bytes are a screen (see `screen`).
-        let none: screen = unsafe { std::mem::zeroed() };
+        let none = screen::default();
         assert_eq!(selected_columns(&none, 1), "..........");
 
         // Downward, from (2,1) to (3,3).
@@ -1215,8 +1212,8 @@ mod tests {
     // old one stays), and a program cannot start a command with #(.
     #[test]
     fn a_title_and_a_path_are_cleaned_when_they_are_set() {
-        // SAFETY: all zero bytes are a screen (see `screen`); a zeroed screen has no title or path.
-        let mut s: screen = unsafe { std::mem::zeroed() };
+        // A new screen has no title or path.
+        let mut s = screen::default();
         assert_eq!(s.title(), b"");
         assert_eq!(s.path(), None);
         assert!(s.path_ptr().is_null());
@@ -1244,8 +1241,7 @@ mod tests {
     // nothing.
     #[test]
     fn the_title_stack_keeps_ten_and_pops_the_newest_first() {
-        // SAFETY: all zero bytes are a screen (see `screen`).
-        let mut s: screen = unsafe { std::mem::zeroed() };
+        let mut s = screen::default();
         screen_pop_title(&mut s);
         assert_eq!(s.title(), b"");
 
