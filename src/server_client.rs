@@ -4164,22 +4164,24 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                 );
             }
             if parse != 0 {
+                // The bytes go to the input parser as they are: a byte that is not valid UTF-8
+                // shows as U+FFFD, as in tmux 3.8.
+                let pane = pane_id_of(wp);
                 loop {
                     let line =
                         evbuffer_readln(evb, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
-                    if !line.is_null() {
-                        window_copy_add!(wp, 1, "{}", _s(line));
-                        free_(line);
-                    }
                     if line.is_null() {
                         break;
                     }
+                    window_copy_add_bytes(pane, CStr::from_ptr(line.cast()).to_bytes());
+                    free_(line);
                 }
 
                 size = EVBUFFER_LENGTH(evb);
                 if size != 0 {
-                    let line = EVBUFFER_DATA(evb);
-                    window_copy_add!(wp, 1, "{:.1$}", _s(line), size);
+                    // SAFETY: the evbuffer owns size bytes at its data.
+                    let rest = std::slice::from_raw_parts(EVBUFFER_DATA(evb).cast::<u8>(), size);
+                    window_copy_add_bytes(pane, until_nul(rest));
                 }
             } else {
                 window_copy_add!(wp, 0, "{}", _s(msg));
