@@ -792,7 +792,7 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
                     let markup = if word.is_tool() {
                         // The tree is made for a tool word: this word has it.
                         tree.as_ref()
-                            .map_or_else(Vec::new, |ft| tool_markup(word, c, ft))
+                            .map_or_else(Vec::new, |ft| tool_markup(word, id, ft))
                     } else {
                         data_markup(word, c)
                     };

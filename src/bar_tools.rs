@@ -3,6 +3,8 @@
 //! pure function builds the shell command (every value is quoted) and a pure function turns the
 //! result of the run (the exit code and the whole output) into the text of the block. The server
 //! never waits for a tool, and never reads a directory of a pane: the tool does, in a job.
+#![forbid(unsafe_code)]
+
 use crate::agent_sidebar::ClientOptions;
 use crate::bar_data::{
     Battery, data_name, flag_option, labelled, number_option, padded, parse_battery, parse_number,
@@ -1243,13 +1245,12 @@ pub fn tailscale_text(r: &ToolResult, label: Option<&[u8]>, verbose: bool) -> Ve
 // ---- The line builder ----
 
 /// The block text of a tool word for the client: padded and escaped, or empty when the word has
-/// nothing to show (then the bar draws nothing for it).
-///
-/// # Safety
-/// `c` is a valid client with a session; `ft` is a format tree of it, with no jobs.
-pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: &FormatTree) -> Vec<u8> {
-    // SAFETY: the caller gives a valid client.
-    let oo = unsafe { ClientOptions::of(&*c) };
+/// nothing to show (then the bar draws nothing for it). `ft` is a format tree of the client, with
+/// no jobs.
+pub fn tool_markup(word: BarWord, c: ClientId, ft: &FormatTree) -> Vec<u8> {
+    let Some(oo) = with_client(c, ClientOptions::of) else {
+        return Vec::new();
+    };
     let name = data_name(word);
     let opt = |suffix: &str| format!("@bar-{name}-{suffix}");
     let default_interval = match word {
@@ -1279,9 +1280,7 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: &FormatTree) -> Vec
     if needs_dir && dir.is_empty() {
         return Vec::new();
     }
-    // SAFETY: the caller gives a valid client.
-    let id = unsafe { client_id_of(c) };
-    let run = |command: &[u8]| tool_result(name.as_bytes(), command, interval, id);
+    let run = |command: &[u8]| tool_result(name.as_bytes(), command, interval, c);
     let text = match word {
         BarWord::Git => {
             let o = vcs_options(oo, name);
