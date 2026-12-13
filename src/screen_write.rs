@@ -1153,7 +1153,16 @@ impl screen_write_ctx<'_> {
                 return Vec::new();
             };
 
-            window_visible_ranges(wp, self.window, px, py, width, None)
+            // This runs for each line of output of a pane, so the common case has no lookup: a pane
+            // that is the top pane of its window has no pane in front of it.
+            let id = PaneId((*wp).id);
+            let w = self.window;
+            let ranges = if (*w).z_index.first().is_some_and(|item| item.id == id) {
+                window_visible_start(((*w).sx, (*w).sy), px, py, width, None)
+            } else {
+                window_visible_ranges_id(id, px, py, width, None)
+            };
+            ranges
                 .ranges
                 .iter()
                 .filter(|ri| ri.nx != 0)
