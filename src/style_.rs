@@ -455,24 +455,6 @@ pub fn style_link(sy: &style) -> Option<Rc<Link>> {
     style_hyperlink_get(sy.link)
 }
 
-/// Add the style option `name` of the options to a cell: the colours that the style sets and its
-/// attributes. The formats of the style expand with `ft`, or with an empty tree if there is none.
-/// It gives the style (the default style if the option is not a style).
-pub fn style_add(gc: &mut grid_cell, oo: &options, name: &str, ft: Option<&format_tree>) -> style {
-    let ft0;
-    let ft = match ft {
-        Some(ft) => ft,
-        None => {
-            ft0 = FormatTree::new(None, None, 0, format_flags::FORMAT_NOJOBS);
-            ft0.tree()
-        }
-    };
-
-    let sy = options_string_to_style(oo, name, Some(ft)).unwrap_or(STYLE_DEFAULT);
-    style_add_style(gc, &sy);
-    sy
-}
-
 /// Add a style to a cell: the colours that the style sets and its attributes.
 pub fn style_add_style(gc: &mut grid_cell, sy: &style) {
     if sy.gc.fg != 8 {
@@ -485,13 +467,6 @@ pub fn style_add_style(gc: &mut grid_cell, sy: &style) {
         gc.us = sy.gc.us;
     }
     gc.attr |= sy.gc.attr;
-}
-
-/// Set a cell to the default cell and add the style option `name` of the options to it (see
-/// `style_add`).
-pub fn style_apply(gc: &mut grid_cell, oo: &options, name: &str, ft: Option<&format_tree>) {
-    *gc = GRID_DEFAULT_CELL;
-    style_add(gc, oo, name, ft);
 }
 
 /// Parse a single colour into a style.

@@ -16,10 +16,9 @@
 //! An entry that no bar showed for 60 seconds is removed and its process is stopped
 //! (`RETMUX_TEST_BAR_TIDY` is that age in seconds, for a regress script). The tidy runs when a bar
 //! is built and from the hourly tidy of the server.
-use crate::agent_sidebar::client_options;
+use crate::agent_sidebar::ClientOptions;
 use crate::bar_data::{number_option, padded};
 use crate::libc::{WEXITSTATUS, WIFEXITED};
-use crate::options_::options_get_user;
 use crate::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -412,9 +411,9 @@ fn option_name(name: &[u8], suffix: &str) -> Option<String> {
 }
 
 /// Has the word a command? (A word that is not UTF-8 has none.)
-pub fn has_command(oo: &options, name: &[u8]) -> bool {
+pub fn has_command(oo: ClientOptions, name: &[u8]) -> bool {
     option_name(name, "command")
-        .is_some_and(|opt| command_value(options_get_user(oo, &opt).as_deref()).is_some())
+        .is_some_and(|opt| command_value(oo.user(&opt).as_deref()).is_some())
 }
 
 // ---- The runs ----
@@ -638,15 +637,15 @@ pub unsafe fn tool_result(
 pub unsafe fn plugin_markup(name: &[u8], c: *mut client, ft: &FormatTree) -> Vec<u8> {
     // SAFETY: the caller gives a valid client.
     unsafe {
-        let oo = client_options(&*c);
+        let oo = ClientOptions::of(&*c);
         let opt = |suffix: &str| option_name(name, suffix).unwrap_or_default();
-        let command = options_get_user(oo, &opt("command"));
+        let command = oo.user(&opt("command"));
         let Some(command) = command_value(command.as_deref()) else {
             return Vec::new();
         };
         let command = expand_bytes(ft, command);
         let interval: u64 = number_option(oo, &opt("interval"), DEFAULT_INTERVAL);
-        let format_on = options_get_user(oo, &opt("format")).as_deref() == Some(b"on");
+        let format_on = oo.user(&opt("format")).as_deref() == Some(b"on");
         let now = Instant::now();
         let (id, due) = TABLE.with_borrow_mut(|table| {
             let entry = table.use_entry(name, &command, Mode::Lines, now);

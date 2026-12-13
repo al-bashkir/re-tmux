@@ -1003,7 +1003,7 @@ unsafe fn agents_notify(id: PaneId, state: AgentState) {
                 continue;
             }
             let channels =
-                notify_channels(options_get_user(client_options(&*c), "@agents-notify").as_deref());
+                notify_channels(ClientOptions::of(&*c).user("@agents-notify").as_deref());
             if channels.terminal {
                 notify_terminal(c, &text);
             }

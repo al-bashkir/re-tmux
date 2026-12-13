@@ -3,8 +3,7 @@
 //!
 //! The line goes through `format_expand_time` (strftime first) and then `format_draw`. A text of
 //! the user in the line is escaped for both: see `escape_style` and `escape_text`.
-use crate::agent_sidebar::{Style, cell_style, parse_style, style_cell};
-use crate::options_::options_get_user;
+use crate::agent_sidebar::{ClientOptions, Style, cell_style, parse_style};
 use crate::*;
 
 /// The style of the bar when `@bar-style` is not set.
@@ -655,13 +654,10 @@ fn style_over(base: Style, over: Style) -> Style {
 
 /// The style of the option `name` (its value is expanded for the client), or `default` when the
 /// option is not set.
-unsafe fn option_style(c: *mut client, oo: &options, name: &CStr, default: &str) -> Style {
-    let set = name
-        .to_str()
-        .is_ok_and(|name| options_get_user(oo, name).is_some());
-    if set {
+unsafe fn option_style(c: *mut client, oo: ClientOptions, name: &str, default: &str) -> Style {
+    if oo.user(name).is_some() {
         // SAFETY: the caller gives a valid client.
-        cell_style(&unsafe { style_cell(c, oo, name) })
+        cell_style(&oo.style_cell(unsafe { client_id_of(c) }, name))
     } else {
         parse_style(default)
     }
@@ -679,13 +675,13 @@ unsafe fn prefix_held(c: *mut client) -> bool {
 /// The options of `@bar-<kind>-*` (`kind` is `windows` or `panes`).
 unsafe fn tabs_options(
     c: *mut client,
-    oo: &options,
+    oo: ClientOptions,
     kind: &str,
     default_format: &str,
 ) -> TabsOptions {
     // The format is a reference when the option is set: tmux expands it itself.
     let format = |name: &str| {
-        if options_get_user(oo, &format!("@bar-{kind}-{name}")).is_some() {
+        if oo.user(&format!("@bar-{kind}-{name}")).is_some() {
             format!("#{{T:@bar-{kind}-{name}}}")
         } else {
             default_format.to_string()
@@ -693,9 +689,8 @@ unsafe fn tabs_options(
         .into_bytes()
     };
     let style = |name: &str, default: &str| {
-        let option = CString::new(format!("@bar-{kind}-{name}")).unwrap();
         // SAFETY: the caller gives a valid client.
-        segment_style(&unsafe { option_style(c, oo, &option, default) })
+        segment_style(&unsafe { option_style(c, oo, &format!("@bar-{kind}-{name}"), default) })
     };
     TabsOptions {
         style: style("style", DEFAULT_TAB_STYLE),
@@ -726,39 +721,38 @@ fn word_list<'a>(
 pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
     // SAFETY: the caller gives a valid client.
     unsafe {
-        let oo = client_options(&*c);
-        let words = options_get_user(oo, "@bar").filter(|text| !text.is_empty())?;
-        let mut sessions_style =
-            option_style(c, oo, c"@bar-sessions-style", DEFAULT_SESSIONS_STYLE);
+        let oo = ClientOptions::of(&*c);
+        let words = oo.user("@bar").filter(|text| !text.is_empty())?;
+        let mut sessions_style = option_style(c, oo, "@bar-sessions-style", DEFAULT_SESSIONS_STYLE);
         if prefix_held(c) {
             let prefix = option_style(
                 c,
                 oo,
-                c"@bar-sessions-prefix-style",
+                "@bar-sessions-prefix-style",
                 DEFAULT_SESSIONS_PREFIX_STYLE,
             );
             sessions_style = style_over(sessions_style, prefix);
         }
-        let active_style = match options_get_user(oo, "@bar-sessions-active-style") {
+        let active_style = match oo.user("@bar-sessions-active-style") {
             Some(text) if text.eq_ignore_ascii_case(b"none") => None,
             _ => Some(
                 segment_style(&option_style(
                     c,
                     oo,
-                    c"@bar-sessions-active-style",
+                    "@bar-sessions-active-style",
                     DEFAULT_SESSIONS_ACTIVE_STYLE,
                 ))
                 .text,
             )
             .filter(|text| !text.is_empty()),
         };
-        let narrow = options_get_user(oo, "@bar-narrow");
+        let narrow = oo.user("@bar-narrow");
         let named = bar_words_named(
             word_list(
                 &words,
                 narrow.as_deref(),
                 (*c).tty.sx,
-                options_get_user(oo, "@bar-narrow-width").as_deref(),
+                oo.user("@bar-narrow-width").as_deref(),
             ),
             |name| has_command(oo, name),
         );
@@ -804,7 +798,6 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
                     };
                     (style_name, default_style(word), markup)
                 };
-                let style_name = CString::new(style_name).unwrap();
                 Block {
                     word,
                     markup,
@@ -819,30 +812,27 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
         Some(BarInput {
             words,
             blocks,
-            style: segment_style(&option_style(c, oo, c"@bar-style", DEFAULT_BAR_STYLE)),
+            style: segment_style(&option_style(c, oo, "@bar-style", DEFAULT_BAR_STYLE)),
             sessions: SessionsOptions {
                 style: segment_style(&sessions_style),
                 active_style,
-                bracket: options_get_user(oo, "@bar-sessions-active-format").as_deref()
-                    == Some(b"bracket"),
-                full_inactive: options_get_user(oo, "@bar-sessions-inactive-format").as_deref()
-                    == Some(b"full"),
-                separator: options_get_user(oo, "@bar-sessions-separator")
+                bracket: oo.user("@bar-sessions-active-format").as_deref() == Some(b"bracket"),
+                full_inactive: oo.user("@bar-sessions-inactive-format").as_deref() == Some(b"full"),
+                separator: oo
+                    .user("@bar-sessions-separator")
                     .unwrap_or_else(|| b" ".to_vec()),
             },
             windows: tabs_options(c, oo, "windows", DEFAULT_WINDOWS_FORMAT),
             panes: tabs_options(c, oo, "panes", DEFAULT_PANES_FORMAT),
-            powerline: (options_get_user(oo, "@bar-powerline").as_deref() == Some(b"on")).then(
-                || {
-                    let glyph = |name: &str, default: &str| {
-                        options_get_user(oo, name).unwrap_or_else(|| default.as_bytes().to_vec())
-                    };
-                    Separators {
-                        left: glyph("@bar-separator-left", DEFAULT_SEPARATOR_LEFT),
-                        right: glyph("@bar-separator-right", DEFAULT_SEPARATOR_RIGHT),
-                    }
-                },
-            ),
+            powerline: (oo.user("@bar-powerline").as_deref() == Some(b"on")).then(|| {
+                let glyph = |name: &str, default: &str| {
+                    oo.user(name).unwrap_or_else(|| default.as_bytes().to_vec())
+                };
+                Separators {
+                    left: glyph("@bar-separator-left", DEFAULT_SEPARATOR_LEFT),
+                    right: glyph("@bar-separator-right", DEFAULT_SEPARATOR_RIGHT),
+                }
+            }),
         })
     }
 }
@@ -850,7 +840,7 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
 /// The cell of `@bar-style`: the base of line 0 when the bar is on.
 pub unsafe fn bar_base_cell(c: *mut client) -> grid_cell {
     // SAFETY: the caller gives a valid client.
-    let style = unsafe { option_style(c, client_options(&*c), c"@bar-style", DEFAULT_BAR_STYLE) };
+    let style = unsafe { option_style(c, ClientOptions::of(&*c), "@bar-style", DEFAULT_BAR_STYLE) };
     let mut gc = GRID_DEFAULT_CELL;
     gc.fg = style.fg;
     gc.bg = style.bg;
@@ -871,7 +861,8 @@ pub unsafe fn bar_redraw_clients() {
         // SAFETY: the client is live; the session of a client is valid while the client is.
         unsafe {
             if (*c).session.is_some()
-                && options_get_user(client_options(&*c), "@bar")
+                && ClientOptions::of(&*c)
+                    .user("@bar")
                     .is_some_and(|text| !text.is_empty())
             {
                 server_status_client(c);

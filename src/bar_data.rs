@@ -11,7 +11,7 @@
 //!
 //! `RETMUX_TEST_SYSROOT` is a prefix for the /proc and /sys paths, so a regress script can give
 //! fixed values. It is not for the values of one client, nor for the memory of tmux.
-use crate::agent_sidebar::client_options;
+use crate::agent_sidebar::ClientOptions;
 use crate::bar_plugin::tool_result;
 #[cfg(target_os = "macos")]
 use crate::bar_tools::{PMSET_COMMAND, pmset_batteries};
@@ -1387,12 +1387,12 @@ fn ssh_session_text(fd: i32, show_port: bool, only_when_connected: bool) -> Vec<
 
 /// The time of the last save of tmux-resurrect: the date of its file `last`, in the directory
 /// `@resurrect-dir`, else `~/.tmux/resurrect` if that exists, else under `$XDG_DATA_HOME`.
-fn resurrect_last_save(oo: &options) -> Option<i64> {
+fn resurrect_last_save(oo: ClientOptions) -> Option<i64> {
     if home().is_empty() {
         return None;
     }
     let home_dir = Path::new(OsStr::from_bytes(home()));
-    let dir = match options_get_user(oo, "@resurrect-dir").filter(|dir| !dir.is_empty()) {
+    let dir = match oo.user("@resurrect-dir").filter(|dir| !dir.is_empty()) {
         Some(dir) => {
             let dir = expand_resurrect_dir(&dir, home(), &hostname());
             PathBuf::from(OsStr::from_bytes(&dir))
@@ -1414,21 +1414,46 @@ fn is_true(value: &[u8]) -> bool {
     matches!(value, b"true" | b"on" | b"yes" | b"1")
 }
 
-pub(crate) fn text_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
-    options_get_user(oo, name).unwrap_or_else(|| default.as_bytes().to_vec())
+/// The options that the option readers below read: the options of a client, or a set that the
+/// caller holds (the persist code reads the global session options as a reference).
+pub(crate) trait UserOptions: Copy {
+    /// The value of the user option `name` (it starts with @), or none if it is not set.
+    fn user_value(self, name: &str) -> Option<Vec<u8>>;
 }
 
-pub(crate) fn flag_option(oo: &options, name: &str, default: bool) -> bool {
-    options_get_user(oo, name).map_or(default, |value| is_true(&value))
+impl UserOptions for ClientOptions {
+    fn user_value(self, name: &str) -> Option<Vec<u8>> {
+        self.user(name)
+    }
+}
+
+impl UserOptions for &options {
+    fn user_value(self, name: &str) -> Option<Vec<u8>> {
+        options_get_user(self, name)
+    }
+}
+
+pub(crate) fn text_option(oo: impl UserOptions, name: &str, default: &str) -> Vec<u8> {
+    oo.user_value(name)
+        .unwrap_or_else(|| default.as_bytes().to_vec())
+}
+
+pub(crate) fn flag_option(oo: impl UserOptions, name: &str, default: bool) -> bool {
+    oo.user_value(name).map_or(default, |value| is_true(&value))
 }
 
 /// A number option; a value that is not a number (or is below 0) is 0, and no value is `default`.
-pub(crate) fn number_option<T: FromStr + Default>(oo: &options, name: &str, default: T) -> T {
-    options_get_user(oo, name).map_or(default, |value| parse_number(&value).unwrap_or_default())
+pub(crate) fn number_option<T: FromStr + Default>(
+    oo: impl UserOptions,
+    name: &str,
+    default: T,
+) -> T {
+    oo.user_value(name)
+        .map_or(default, |value| parse_number(&value).unwrap_or_default())
 }
 
 /// A label that is the word `false` is no label.
-fn label_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
+fn label_option(oo: ClientOptions, name: &str, default: &str) -> Vec<u8> {
     let label = text_option(oo, name, default);
     if label == b"false" { Vec::new() } else { label }
 }
@@ -1449,7 +1474,7 @@ pub(crate) fn padded(text: &[u8]) -> Vec<u8> {
 /// `c` is a valid client.
 pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
     // SAFETY: the caller gives a valid client.
-    let oo = unsafe { client_options(&*c) };
+    let oo = unsafe { ClientOptions::of(&*c) };
     let now = Instant::now();
     let opt = |name: &str| format!("@bar-{}-{name}", data_name(word));
     let text = match word {
@@ -1549,7 +1574,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
                 // SAFETY: the caller gives a valid client.
                 unsafe { tool_result(b"network-vpn", TAILSCALE_COMMAND, interval, c) }
                     .map_or_else(Vec::new, |r| {
-                        tailscale_text(&r, options_get_user(oo, &opt("label")).as_deref(), verbose)
+                        tailscale_text(&r, oo.user(&opt("label")).as_deref(), verbose)
                     })
             } else {
                 text
@@ -1621,7 +1646,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             // The numbers are those of tmux-continuum; a value that is not a number is 0 (off).
             let interval: i64 = number_option(oo, "@continuum-save-interval", 15);
             let last: Option<i64> = if interval > 0 {
-                options_get_user(oo, "@continuum-save-last-timestamp")
+                oo.user("@continuum-save-last-timestamp")
                     .and_then(|text| parse_number(&text))
                     .or_else(|| resurrect_last_save(oo))
             } else {

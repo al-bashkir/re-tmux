@@ -5,7 +5,7 @@
 // the status line takes rows: the window area starts after them.
 use std::{cmp::min, collections::BTreeSet};
 
-use crate::options_::options_get_user;
+use crate::options_::{OptionsOwner, options_get_user, options_read};
 use crate::*;
 
 /// The columns of the sidebar, the border included, when `@agents-width` is not a number above 0.
@@ -51,8 +51,7 @@ impl SidebarMode {
 
     /// The mode of a client: the option of its session, else the global one.
     fn of(c: &client) -> Self {
-        // SAFETY: the options are those of the session of the client.
-        let option = options_get_user(unsafe { client_options(c) }, "@agents-sidebar");
+        let option = ClientOptions::of(c).user("@agents-sidebar");
         Self::parse(option.as_deref())
     }
 
@@ -89,16 +88,33 @@ fn apply(sidebar: &mut AgentSidebar, mode: SidebarMode, any_agent: bool) -> bool
     true
 }
 
-/// The options of the session of a client, or the global session options if it has no session.
-pub unsafe fn client_options<'a>(c: &client) -> &'a options {
-    // SAFETY: the session of a client and the global options are valid while the client is.
-    unsafe {
-        if c.session.is_none() {
-            let global = global_s_options();
-            &*global
-        } else {
-            (*c.session_ptr()).options_ref()
-        }
+/// The owner of the options that a client reads: its session, or the global session options if it
+/// has no session.
+fn client_owner(session: Option<SessionId>) -> OptionsOwner {
+    session.map_or(OptionsOwner::GlobalSession, OptionsOwner::Session)
+}
+
+/// The options of the session of a client, or the global session options if it has no session. It
+/// is a handle on the owner of the options: each read looks the owner up, so a session that is gone
+/// gives no value, and the handle never outlives what it reads.
+#[derive(Clone, Copy)]
+pub struct ClientOptions(OptionsOwner);
+
+impl ClientOptions {
+    /// The options of a client.
+    pub fn of(c: &client) -> Self {
+        Self(client_owner(c.session))
+    }
+
+    /// The value of the user option `name` (it starts with @), or none if it is not set.
+    pub fn user(self, name: &str) -> Option<Vec<u8>> {
+        options_read(&[self.0], |sets| options_get_user(sets[0], name)).flatten()
+    }
+
+    /// The cell that has the colours of the style option `name`; the style is expanded for the
+    /// client.
+    pub fn style_cell(self, client: ClientId, name: &str) -> grid_cell {
+        style_cell(self.0, client, name)
     }
 }
 
@@ -123,8 +139,7 @@ pub fn sidebar_width(c: &client) -> u32 {
     if !c.agent_sidebar.shown || c.flags.intersects(client_flag::CONTROL) {
         return 0;
     }
-    // SAFETY: the options are those of the session of the client.
-    let option = options_get_user(unsafe { client_options(c) }, "@agents-width");
+    let option = ClientOptions::of(c).user("@agents-width");
     width(c.tty.sx, max_width(option.as_deref()))
 }
 
@@ -630,15 +645,11 @@ unsafe fn current_pane(c: *mut client) -> Option<PaneId> {
     }
 }
 
-/// The cell that has the colours of the style option `name` of `oo`; the style is expanded for
-/// the client.
-pub(crate) unsafe fn style_cell(c: *mut client, oo: &options, name: &CStr) -> grid_cell {
-    // SAFETY: the caller gives a valid client (or null).
-    let client = unsafe { (!c.is_null()).then(|| client_id_of(c)) };
-    let ft = FormatTree::defaulted(None, client, None, None, None);
-    let mut gc: grid_cell = grid_cell::ZERO;
-    style_apply(&mut gc, oo, &name.to_string_lossy(), Some(ft.tree()));
-    gc
+/// The cell that has the colours of the style option `name` of the options of `owner`, expanded for
+/// the client. The default cell if the owner is gone.
+pub(crate) fn style_cell(owner: OptionsOwner, client: ClientId, name: &str) -> grid_cell {
+    let mut ft = FormatTree::defaulted(None, Some(client), None, None, None);
+    options_style_cell(owner, name.as_bytes(), &mut ft)
 }
 
 /// The mark of the current agent: the style `@agents-current-style` if it is set, else
@@ -646,13 +657,13 @@ pub(crate) unsafe fn style_cell(c: *mut client, oo: &options, name: &CStr) -> gr
 unsafe fn current_mark(c: *mut client) -> Mark {
     // SAFETY: the caller gives a valid client.
     unsafe {
-        let oo = client_options(&*c);
-        let name = if options_get_user(oo, "@agents-current-style").is_some() {
-            c"@agents-current-style"
+        let oo = ClientOptions::of(&*c);
+        let name = if oo.user("@agents-current-style").is_some() {
+            "@agents-current-style"
         } else {
-            c"message-style"
+            "message-style"
         };
-        cell_style(&style_cell(c, oo, name))
+        cell_style(&oo.style_cell(client_id_of(c), name))
     }
 }
 
@@ -661,21 +672,19 @@ unsafe fn current_mark(c: *mut client) -> Mark {
 unsafe fn entry_styles(c: *mut client) -> EntryStyles {
     // SAFETY: the caller gives a valid client.
     unsafe {
-        let oo = client_options(&*c);
-        let get = |name: &CStr, default| {
-            let set = name
-                .to_str()
-                .is_ok_and(|name| options_get_user(oo, name).is_some());
-            if set {
-                cell_style(&style_cell(c, oo, name))
+        let oo = ClientOptions::of(&*c);
+        let id = client_id_of(c);
+        let get = |name: &str, default| {
+            if oo.user(name).is_some() {
+                cell_style(&oo.style_cell(id, name))
             } else {
                 parse_style(default)
             }
         };
         EntryStyles {
-            session: get(c"@agents-session-style", DEFAULT_SESSION_STYLE),
-            window: get(c"@agents-window-style", DEFAULT_WINDOW_STYLE),
-            branch: get(c"@agents-branch-style", DEFAULT_BRANCH_STYLE),
+            session: get("@agents-session-style", DEFAULT_SESSION_STYLE),
+            window: get("@agents-window-style", DEFAULT_WINDOW_STYLE),
+            branch: get("@agents-branch-style", DEFAULT_BRANCH_STYLE),
         }
     }
 }
@@ -685,7 +694,11 @@ unsafe fn border_cell(c: *mut client) -> grid_cell {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
         let w = (*(*(*c).session_ptr()).curw_ptr()).window_ptr();
-        style_cell(c, (*w).options_ref(), c"pane-border-style")
+        style_cell(
+            OptionsOwner::Window(WindowId((*w).id)),
+            client_id_of(c),
+            "pane-border-style",
+        )
     }
 }
 
@@ -739,12 +752,12 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         let entries = agent_entries();
         let sidebar = (*c).agent_sidebar;
         let selected = min(sidebar.selected as usize, entries.len().saturating_sub(1));
-        let oo = client_options(&*c);
-        let per_entry = rows_per_entry(options_get_user(oo, "@agents-rows").as_deref());
+        let oo = ClientOptions::of(&*c);
+        let per_entry = rows_per_entry(oo.user("@agents-rows").as_deref());
         let page = per_page(rows, per_entry);
         let first = first_visible(selected, page);
 
-        let preset = options_get_user(oo, "@agents-icons");
+        let preset = oo.user("@agents-icons");
         let current = current_pane(c);
         let mark = current
             .filter(|pane| entries.iter().any(|entry| entry.pane == *pane))
@@ -753,8 +766,8 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
         let mut lines = vec![title_row(cells)];
         for (i, entry) in entries.iter().enumerate().skip(first).take(page) {
             let name = entry.state.as_str();
-            let colour = options_get_user(oo, &format!("@agents-colour-{name}"));
-            let own = options_get_user(oo, &format!("@agents-icon-{name}"));
+            let colour = oo.user(&format!("@agents-colour-{name}"));
+            let own = oo.user(&format!("@agents-icon-{name}"));
             lines.extend(entry_rows(
                 entry,
                 per_entry,
@@ -1095,9 +1108,8 @@ pub unsafe fn agent_sidebar_mouse(c: *mut client, type_: key_code_type, b: u32, 
                 let entries = agent_entries();
                 let rows = (*c).tty.sy.saturating_sub(status_line_size(c));
                 let selected = (*c).agent_sidebar.selected as usize;
-                let per_entry = rows_per_entry(
-                    options_get_user(client_options(&*c), "@agents-rows").as_deref(),
-                );
+                let per_entry =
+                    rows_per_entry(ClientOptions::of(&*c).user("@agents-rows").as_deref());
                 if let Some(index) = entry_at_row(row, rows, per_entry, selected, entries.len()) {
                     (*c).agent_sidebar.selected = index as u32;
                     switch_to(c, &entries[index]);
@@ -1220,6 +1232,15 @@ pub fn agent_sidebar_init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_reads_its_session_or_the_global_session_options() {
+        assert_eq!(client_owner(None), OptionsOwner::GlobalSession);
+        assert_eq!(
+            client_owner(Some(SessionId(7))),
+            OptionsOwner::Session(SessionId(7))
+        );
+    }
 
     const YELLOW: i32 = COLOUR_THEME_YELLOW | COLOUR_FLAG_THEME;
     const RED: i32 = COLOUR_THEME_RED | COLOUR_FLAG_THEME;

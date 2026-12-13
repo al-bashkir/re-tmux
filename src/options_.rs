@@ -1928,7 +1928,9 @@ pub fn options_scope_from_flags_state(
 /// The style that a string option makes, or none if there is no such option, it is no string, or
 /// its value is no style. A value with no format is parsed once and then kept by the entry, even
 /// when it is no style (the next call gives the style that the failed parse left). A value with a
-/// format is parsed on each call, after it is expanded with `ft` if there is one.
+/// format is parsed on each call, after it is expanded with `ft` if there is one. The tests of the
+/// style options call it; the server reads a style through `options_style`.
+#[cfg(test)]
 pub fn options_string_to_style(
     oo: &options,
     name: &str,
