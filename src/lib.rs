@@ -2296,8 +2296,8 @@ enum tty_ctx_data {
 
 impl tty_ctx_data {
     /// The count, 0 if there is none.
-    fn n(&self) -> u32 {
-        match *self {
+    fn n(self) -> u32 {
+        match self {
             tty_ctx_data::N(n) => n,
             _ => 0,
         }
