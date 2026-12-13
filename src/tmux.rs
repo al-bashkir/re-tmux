@@ -149,12 +149,23 @@ pub fn set_start_time(tv: timeval) {
     START_TIME.set(tv);
 }
 
+/// Write the usage text, with the short name of `argv[0]` as the name of the program, to the
+/// standard error (to the standard output with status 0) and exit.
 pub fn usage(status: i32) -> ! {
-    let text = "usage: retmux [-2CDhlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]";
+    let text = [
+        b"usage: ".as_slice(),
+        &getprogname_argv0(),
+        b" [-2CDhlNuVv] [-c shell-command] [-f file] [-L socket-name]\n",
+        b"            [-S socket-path] [-T features] [command [flags]]\n",
+    ]
+    .concat();
+    // A write error is not reported, as in C (fprintf, then exit).
     if status != 0 {
-        c_eprintln!("{text}");
+        _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
     } else {
-        c_println!("{text}");
+        let mut stdout = std::io::stdout();
+        _ = std::io::Write::write_all(&mut stdout, &text);
+        _ = std::io::Write::flush(&mut stdout);
     }
     std::process::exit(status)
 }
@@ -225,6 +236,11 @@ fn getprogname() -> Vec<u8> {
     if cfg!(target_os = "macos") {
         return b"tmux".to_vec();
     }
+    getprogname_argv0()
+}
+
+/// `argv[0]` after the last "/", on every system.
+fn getprogname_argv0() -> Vec<u8> {
     let argv0 = std::env::args_os().next().unwrap_or_default().into_vec();
     argv0
         .rsplit(|&b| b == b'/')
@@ -630,7 +646,7 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
                 Opt::Flag(b'u') => flags |= client_flag::UTF8,
                 Opt::Flag(b'v') => log_add_level(),
                 Opt::Unknown(_) | Opt::Missing(_) => {
-                    if let Some(text) = opt.error_text() {
+                    if let Some(text) = opt.error_text(&getprogname_argv0()) {
                         _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
                     }
                     usage(1)

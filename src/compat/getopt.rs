@@ -46,14 +46,15 @@ pub enum Opt {
 }
 
 impl Opt {
-    /// The text that BSD getopt writes for an error, with its end of line (`None` for an option).
-    pub fn error_text(&self) -> Option<Vec<u8>> {
+    /// The text that BSD getopt writes for an error, with the name of the program in front of it
+    /// and its end of line (`None` for an option).
+    pub fn error_text(&self, progname: &[u8]) -> Option<Vec<u8>> {
         let (text, letter): (&[u8], u8) = match *self {
-            Opt::Unknown(c) => (b"retmux: unknown option -- ", c),
-            Opt::Missing(c) => (b"retmux: option requires an argument -- ", c),
+            Opt::Unknown(c) => (b": unknown option -- ", c),
+            Opt::Missing(c) => (b": option requires an argument -- ", c),
             Opt::Flag(_) | Opt::Arg(..) => return None,
         };
-        Some([text, &[letter, b'\n']].concat())
+        Some([progname, text, &[letter, b'\n']].concat())
     }
 }
 
@@ -307,18 +308,23 @@ mod tests {
     #[test]
     fn the_text_of_an_error_has_the_byte_as_it_is() {
         assert_eq!(
-            Opt::Unknown(b'Z').error_text().unwrap(),
+            Opt::Unknown(b'Z').error_text(b"retmux").unwrap(),
             b"retmux: unknown option -- Z\n"
         );
         assert_eq!(
-            Opt::Unknown(0xe9).error_text().unwrap(),
+            Opt::Unknown(0xe9).error_text(b"retmux").unwrap(),
             b"retmux: unknown option -- \xe9\n"
         );
         assert_eq!(
-            Opt::Missing(b'L').error_text().unwrap(),
+            Opt::Missing(b'L').error_text(b"retmux").unwrap(),
             b"retmux: option requires an argument -- L\n"
         );
-        assert_eq!(Opt::Flag(b'l').error_text(), None);
-        assert_eq!(Opt::Arg(b'L', b"x".to_vec()).error_text(), None);
+        // The name of the program is the name that is given.
+        assert_eq!(
+            Opt::Unknown(b'Z').error_text(b"x").unwrap(),
+            b"x: unknown option -- Z\n"
+        );
+        assert_eq!(Opt::Flag(b'l').error_text(b"retmux"), None);
+        assert_eq!(Opt::Arg(b'L', b"x".to_vec()).error_text(b"retmux"), None);
     }
 }
