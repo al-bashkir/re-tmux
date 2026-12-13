@@ -11,6 +11,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+// No forbid: the mode code of the pane takes raw pointers (`window_pane_mode_first`,
+// `window_pane_mode_has_command`, `window_pane_mode_key_table`, `window_pane_mode_command`, and the
+// write of the prefix of a mode entry), `window_pane_key_id` and `window_pane_key` take the raw
+// session, winlink and client, `server_client_handle_key` and `server_client_handle_key_after` take
+// a raw client and key event, and `key_bindings_ref_table`, `key_bindings_unref_table` and
+// `key_bindings_dispatch` take a raw key table.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::libc::strtol_prefix;

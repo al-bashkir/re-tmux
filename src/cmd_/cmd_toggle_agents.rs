@@ -1,4 +1,5 @@
 // retmux only, tmux 3.8 has no such command.
+// No forbid: `agent_sidebar_toggle` takes a raw client pointer.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::*;

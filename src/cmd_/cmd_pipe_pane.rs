@@ -11,6 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+// No forbid: the command makes a pipe with `socketpair` (and reads its error with `strerror`),
+// forks and runs the shell in the child (`fork`, `execl`, `_exit`, the signal mask and the
+// descriptors of the child), and it owns the raw buffer event of the pipe (`bufferevent_new`,
+// `bufferevent_enable`, `bufferevent_free`, and in the callbacks `EVBUFFER_INPUT`,
+// `bufferevent_write` and `evbuffer_drain`).
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::compat::closefrom;

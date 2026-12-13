@@ -12,8 +12,10 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-// Not `forbid`: this file is the parent of every command file, and a `forbid` here would reach
-// the files that keep adapters with `unsafe`.
+// No forbid: this file is the parent of every command file, and a `forbid` here would reach the
+// files that still have `unsafe`: cmd_display_message, cmd_find, cmd_lock_server, cmd_next_agent,
+// cmd_pipe_pane, cmd_queue, cmd_send_keys, cmd_set_agent_state, cmd_show_messages and
+// cmd_toggle_agents. The tests of this file make a mouse event from zero bytes (`zeroed`).
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::rc::Rc;

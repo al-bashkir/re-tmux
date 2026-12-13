@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+// No forbid: the message for a control client goes in a raw buffer (`evbuffer_new`,
+// `evbuffer_add`, `evbuffer_free`) to `server_client_print`.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::*;

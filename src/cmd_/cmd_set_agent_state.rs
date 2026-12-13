@@ -1,4 +1,5 @@
 // retmux only, tmux 3.8 has no such command.
+// No forbid: `agents_report` and `agents_report_session` take a raw pane pointer.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::*;

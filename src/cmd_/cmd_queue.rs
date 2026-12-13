@@ -11,6 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+// No forbid: the raw C name of a client (`c.name`, read with `_s` and `cstr_bytes`), the raw
+// command of an item (`item.cmd()`), `server_add_message!` and `server_add_message_bytes` (unsafe
+// functions), `getuid` and `getpwuid` (the user of the log line), `control_write_guard` and
+// `control_write_bytes` (the control client), and `evbuffer_new`, `evbuffer_add`, `evbuffer_free`
+// and `server_client_print` (a message to a client takes a raw buffer).
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::cell::{Cell, RefCell};

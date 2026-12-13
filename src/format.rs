@@ -816,7 +816,7 @@ fn format_base_mode_flag(ft: &format_tree, flag: mode_flag) -> format_table_type
         .unwrap_or_default()
 }
 
-/// The pane that a mouse event is in, if it is live (as `cmd_mouse_pane` finds it).
+/// The pane that a mouse event is in, if it is live (as `mouse_pane` finds it).
 fn format_mouse_pane(m: &mouse_event) -> Option<PaneId> {
     let (_, wl) = mouse_window(m)?;
     let wp = mouse_pane_in(wl?, m)??;

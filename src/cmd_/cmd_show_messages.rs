@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+// No forbid: `-T` walks the raw list of terminals (`all_terms_newest_first`) and reads the tty, the
+// client and the terminal of the target client through their pointers.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::*;

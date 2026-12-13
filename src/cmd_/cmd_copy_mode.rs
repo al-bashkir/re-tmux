@@ -63,7 +63,7 @@ fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     if args.has(b'M') {
-        // The event must point to a live pane (as `cmd_mouse_pane`).
+        // The event must point to a live pane (as `mouse_pane`).
         let mouse_pane = mouse_window(&m).and_then(|(s, wl)| {
             let wp = mouse_pane_in(wl?, &m)??;
             with_state(|st| st.panes.find(wp)).map(|_| s)

@@ -12,6 +12,11 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+// No forbid: `session_find_id` makes the ID of a session from the pointer that
+// `find_session_by_name` gives (`session_id_of`), `cmd_find_from_winlink_pane` and
+// `cmd_find_from_pane` take raw winlink and pane pointers for their callers (`session_id_of`,
+// `winlink_id_of`, `pane_id_of`), `cmd_find_client_matches` reads the raw C name of a client, and
+// the test `zeroed_state_is_empty` makes a state from zero bytes.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::*;
@@ -1004,9 +1009,7 @@ impl cmd_find_state {
             };
         }
 
-        // SAFETY: the item is in the table (checked above), so its pointer and the pointers that
-        // it gives are valid.
-        unsafe {
+        {
             let mut window_only = false;
             let mut pane_only = false;
 

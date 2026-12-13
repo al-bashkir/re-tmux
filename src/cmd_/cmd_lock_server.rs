@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+// No forbid: `server_lock`, `server_lock_session_id` and `server_lock_client_id` are unsafe
+// functions: they stop the raw tty of a client and write to its peer.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::*;

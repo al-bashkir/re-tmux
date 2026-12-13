@@ -167,12 +167,10 @@ pub unsafe fn server_is_marked(s: *mut session, wl: *mut winlink, wp: *mut windo
     if marked_wp() != wp {
         return false;
     }
-    // SAFETY: the server is single-threaded.
-    unsafe { server_check_marked() }
+    server_check_marked()
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn server_check_marked() -> bool {
+pub fn server_check_marked() -> bool {
     marked_state().is_valid()
 }
 
