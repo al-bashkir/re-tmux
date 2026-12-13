@@ -1560,7 +1560,7 @@ struct window_pane {
     /// new-pane -W: the command queue item that waits for the pane to exit.
     wait_item: Option<CmdqItemId>,
     /// The editor that runs in this pane (see `spawn_editor`).
-    editor: *mut spawn_editor_state,
+    editor: Option<Box<spawn_editor_state>>,
 
     output_generation: u64,
     /// Time in ms of the last agent name check of the pane (src/agents.rs), 0 for never.

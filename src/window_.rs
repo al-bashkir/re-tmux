@@ -730,7 +730,7 @@ pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
             return false;
         }
         // The same for an editor, which needs the status to know if it has finished.
-        if !(*wp).editor.is_null() && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
+        if (*wp).editor.is_some() && !(*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY) {
             return false;
         }
     }
@@ -2332,7 +2332,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         status: 0,
         dead_time: zero_time,
         wait_item: None,
-        editor: null_mut(),
+        editor: None,
         output_generation: 0,
         agent_checked: 0,
         last_output_time: 0,
@@ -2584,8 +2584,8 @@ unsafe fn window_mode_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32) 
 /// (see `window_pane_free_id`). A pane that is destroyed or gone is left as it is.
 ///
 /// # Safety
-/// The pointers that the pane stores for other code are null or valid: the wait item, the editor,
-/// the mode entries and the input context. Only the code that makes them changes them.
+/// The pointers that the pane stores for other code are null or valid: the wait item, the mode
+/// entries and the input context. Only the code that makes them changes them.
 unsafe fn window_pane_destroy_id(id: PaneId) {
     let wp = pane_ptr_any(id);
     if wp.is_null() {
@@ -2605,7 +2605,7 @@ unsafe fn window_pane_destroy_id(id: PaneId) {
     // of this function). No scope is active across a call below.
     unsafe {
         window_pane_wait_finish_id(id);
-        spawn_editor_finish(wp);
+        spawn_editor_finish(id);
 
         with_state(|s| s.panes.close(id));
         with_state(|s| {

@@ -694,7 +694,6 @@ fn pane_pid(id: PaneId) -> Option<pid_t> {
     with_state(|st| st.panes.with_any(id, |wp| wp.pid))
 }
 
-#[expect(unsafe_code)]
 fn server_child_exited(pid: pid_t, status: i32) {
     for w in all_window_ids() {
         for id in window_pane_ids_of(w, PaneList::Panes) {
@@ -715,11 +714,7 @@ fn server_child_exited(pid: pid_t, status: i32) {
             });
 
             window_pane_wait_finish_id(id);
-            let wp = pane_ptr_any(id);
-            if !wp.is_null() {
-                // SAFETY: the table gave the pointer of a live or closed pane just now.
-                unsafe { spawn_editor_finish(wp) };
-            }
+            spawn_editor_finish(id);
 
             if window_pane_destroy_ready_id(id) {
                 server_destroy_pane_id(id, true);

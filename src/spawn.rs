@@ -16,9 +16,9 @@
 // are `unsafe fn` (`Spawn::read`, `spawn_window`, `spawn_pane`, `spawn_window_graph`,
 // `spawn_pane_graph`, `spawn_set_command`, `spawn_log`, `spawn_cwd`, `spawn_reset_pane`,
 // `spawn_process`), and the two `_spec` functions build the context and call them. The editor
-// state (`spawn_editor_state`) is a raw pointer in the pane and in the editor mode (`spawn_editor`,
-// `spawn_editor_finish`, `spawn_cancel_editor`, `spawn_get_editor_pid`, `spawn_editor_free`,
-// `spawn_editor_draw_waiting`). Each of these items has its own `expect`.
+// is in the pane that it runs in (`spawn_editor_state`, used by the pane ID). `spawn_editor` makes
+// a context, and `spawn_editor_draw_waiting` writes a screen through a pointer. Each of these items
+// has its own `expect`.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -1058,65 +1058,57 @@ unsafe fn spawn_process(
     Ok(())
 }
 
-/// Called with the new text when the editor of `spawn_editor` has finished, or with a null buffer
-/// if it failed. The callback owns the buffer (it is made by malloc).
-pub type spawn_finish_edit_cb = Option<unsafe fn(*mut u8, usize, *mut c_void)>;
+/// What an editor does when it has ended: it gets the new text, or none if the editor failed or
+/// the file is empty.
+pub type EditDone = Box<dyn FnOnce(Option<Vec<u8>>)>;
 
-/// An editor that runs in a pane. It is kept in the pane (`window_pane.editor`) until the pane has
-/// exited.
+/// An editor that runs in a pane. The pane keeps it (`window_pane.editor`) until the pane has
+/// exited. The file of the editor goes with the state.
 pub struct spawn_editor_state {
     path: String,
     pid: pid_t,
-    cb: spawn_finish_edit_cb,
-    arg: *mut c_void,
+    /// What to do with the new text (none after the edit is cancelled).
+    done: Option<EditDone>,
 }
 
-/// Remove the file of the editor and free the state.
-///
-/// # Safety
-/// `es` was made by `spawn_editor` (a `Box`), and nothing uses it after this call.
-#[expect(unsafe_code)]
-unsafe fn spawn_editor_free(es: *mut spawn_editor_state) {
-    // SAFETY: as the caller says.
-    let es = unsafe { Box::from_raw(es) };
-    _ = std::fs::remove_file(&es.path);
-}
-
-/// The edit is not wanted any more: the editor goes on, but the callback is not called.
-///
-/// # Safety
-/// `es` is null or points to a state that `spawn_editor` made.
-#[expect(unsafe_code)]
-pub unsafe fn spawn_cancel_editor(es: *mut spawn_editor_state) {
-    // SAFETY: as the caller says.
-    if let Some(es) = unsafe { es.as_mut() } {
-        es.cb = None;
-        es.arg = null_mut();
+impl Drop for spawn_editor_state {
+    fn drop(&mut self) {
+        _ = std::fs::remove_file(&self.path);
     }
 }
 
-/// The process of the editor, or -1 if there is none.
-///
-/// # Safety
-/// `es` is null or points to a state that `spawn_editor` made.
-#[expect(unsafe_code)]
-pub unsafe fn spawn_get_editor_pid(es: *mut spawn_editor_state) -> pid_t {
-    // SAFETY: as the caller says.
-    unsafe { es.as_ref() }.map_or(-1, |es| es.pid)
+/// The edit that runs in the pane `editor` is not wanted any more: the editor goes on, but the
+/// closure is not called. Nothing happens if the pane has no editor.
+pub fn spawn_cancel_editor(editor: PaneId) {
+    // The closure is dropped outside the scope: its drop is code of the caller.
+    let done = with_state(|st| {
+        st.panes
+            .with_mut_any(editor, |p| p.editor.as_mut().and_then(|es| es.done.take()))
+    })
+    .flatten();
+    drop(done);
 }
 
-/// While an editor is open, say so in the middle of the screen of the mode of the pane (adapter
-/// for the screen code).
-///
-/// # Safety
-/// `wp` is a valid pane and `es` is null or points to a state that `spawn_editor` made.
-#[expect(unsafe_code)]
-pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_editor_state) {
-    if es.is_null() {
+/// While an editor is open, say so in the middle of the screen of the mode of the pane `pane`. The
+/// editor runs in the pane `editor`. Nothing is drawn if the pane has no editor (it has ended).
+#[expect(
+    unsafe_code,
+    reason = "the screen of the pane is written through a pointer: the write context takes one"
+)]
+pub fn spawn_editor_draw_waiting(pane: PaneId, editor: PaneId) {
+    let Some(pid) = with_state(|st| {
+        st.panes
+            .with_any(editor, |p| p.editor.as_ref().map(|es| es.pid))
+    })
+    .flatten() else {
+        return;
+    };
+    let wp = pane_ptr_any(pane);
+    if wp.is_null() {
         return;
     }
-    // SAFETY: as the caller says. The screen is written by the screen code, which does not run
-    // here.
+    // SAFETY: `wp` is the pointer of a pane that the table holds, and so is its screen. The context
+    // starts and stops in this block, and nothing else writes the screen here.
     unsafe {
         let s = window_pane_screen_ptr(wp);
         let sx = (*s).size_x();
@@ -1125,7 +1117,6 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
             return;
         }
 
-        let pid = spawn_get_editor_pid(es);
         let text = if pid == -1 {
             "WAITING FOR EDITOR".to_string()
         } else {
@@ -1142,8 +1133,7 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
         let y = (sy - box_h) / 2;
         let text_x = x + (box_w - textlen) / 2;
 
-        let mut gc: grid_cell = zeroed();
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
+        let gc = GRID_DEFAULT_CELL;
         let mut ctx = screen_write_start(s);
         ctx.cursormove(x as i32, y as i32, 0);
         ctx.draw_box(box_w, box_h, box_lines::BOX_LINES_DEFAULT, Some(&gc));
@@ -1151,35 +1141,28 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
         ctx.clearcharacter(box_w - 2, gc.bg as u32);
         ctx.cursormove(text_x as i32, y as i32 + 1, 0);
         screen_write_nputs!(ctx, (box_w - 2) as isize, &gc, "{}", text);
-        screen_write_stop(&raw mut ctx);
+        ctx.stop();
     }
 }
 
-/// The pane of an editor has exited: read the file and call the callback.
-///
-/// # Safety
-/// `wp` is a valid pane. Its editor is null or a state that `spawn_editor` made, and the callback
-/// of the state is valid for its argument.
-#[expect(unsafe_code)]
-pub unsafe fn spawn_editor_finish(wp: *mut window_pane) {
-    // SAFETY: as the caller says. The editor field is written by `spawn_editor`.
-    let es = unsafe {
-        let es = (*wp).editor;
-        if es.is_null() {
-            return;
-        }
-        (*wp).editor = null_mut();
-        es
+/// The pane of an editor has exited: read the file and call the closure. Nothing happens if the
+/// pane has no editor.
+pub fn spawn_editor_finish(wp: PaneId) {
+    let Some((mut es, ready, pane_status)) = with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            let es = p.editor.take()?;
+            Some((
+                es,
+                p.flags.intersects(window_pane_flags::PANE_STATUSREADY),
+                p.status,
+            ))
+        })
+    })
+    .flatten() else {
+        return;
     };
 
     let mut status = 128 + libc::SIGHUP;
-    // SAFETY: as the caller says.
-    let (ready, pane_status) = unsafe {
-        (
-            (*wp).flags.intersects(window_pane_flags::PANE_STATUSREADY),
-            (*wp).status,
-        )
-    };
     if ready {
         if libc::WIFEXITED(pane_status) {
             status = libc::WEXITSTATUS(pane_status);
@@ -1188,74 +1171,38 @@ pub unsafe fn spawn_editor_finish(wp: *mut window_pane) {
         }
     }
 
-    // SAFETY: `es` is a state that `spawn_editor` made, and this call is its last user.
-    let (cb, arg, path) = unsafe { ((*es).cb, (*es).arg, (*es).path.clone()) };
-    let Some(cb) = cb else {
-        // SAFETY: as above.
-        unsafe { spawn_editor_free(es) };
+    // The state (and with it the file) goes after the closure has run.
+    let Some(done) = es.done.take() else {
         return;
     };
     if status != 0 {
-        // SAFETY: as the caller says; a null buffer says that the edit failed.
-        unsafe { cb(null_mut(), 0, arg) };
-        // SAFETY: as above.
-        unsafe { spawn_editor_free(es) };
+        done(None);
         return;
     }
 
-    let mut buf: *mut u8 = null_mut();
-    let mut len = 0;
-    if let Ok(data) = std::fs::read(&path)
-        && !data.is_empty()
-    {
-        // SAFETY: the buffer is new, and `data` has `data.len()` bytes for it.
-        unsafe {
-            buf = xmalloc(data.len()).as_ptr().cast();
-            std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
-        }
-        len = data.len();
-    }
-
-    // SAFETY: as the caller says; the callback owns the buffer.
-    unsafe { cb(buf, len, arg) };
-    // SAFETY: as above.
-    unsafe { spawn_editor_free(es) };
+    // A file that cannot be read, or is empty, is a failed edit.
+    done(std::fs::read(&es.path).ok().filter(|data| !data.is_empty()));
 }
 
 /// Run the editor on a copy of `buf` in a floating pane of the current window of the session of
-/// `c`. When it has exited, `cb` gets the new text. Return null if the editor could not be
-/// started.
-///
-/// # Safety
-/// `c` is null or a valid client, and `cb` is valid for `arg`.
-#[expect(unsafe_code)]
-pub unsafe fn spawn_editor(
-    c: *mut client,
-    buf: &[u8],
-    cb: spawn_finish_edit_cb,
-    arg: *mut c_void,
-) -> *mut spawn_editor_state {
-    // SAFETY: as the caller says.
-    let Some(client) = NonNull::new(c).map(|c| unsafe { client_id_of(c.as_ptr()) }) else {
-        return null_mut();
-    };
-    let Some(s) = with_state(|st| st.clients.with(client, client_session_id)).flatten() else {
-        return null_mut();
-    };
-    let Some(wl) = session_curw(s) else {
-        return null_mut();
-    };
-    let Some(w) = winlink_window(wl) else {
-        return null_mut();
-    };
+/// the client `client`. When it has exited, `done` gets the new text. Return the pane of the
+/// editor, or none if the editor could not be started (`done` is dropped then).
+#[expect(
+    unsafe_code,
+    reason = "the spawn context holds the session, the winlink, the pane and the client as pointers, and the process starts through it"
+)]
+pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<PaneId> {
+    let s = with_state(|st| st.clients.with(client, client_session_id)).flatten()?;
+    let wl = session_curw(s)?;
+    let w = winlink_window(wl)?;
 
     if with_state(|st| st.windows.with_any(w, |win| win.modal_id.is_some())) == Some(true) {
-        return null_mut();
+        return None;
     }
 
     let editor = options_global_string("editor");
     if editor.is_empty() {
-        return null_mut();
+        return None;
     }
 
     // The file is made by mkstemp, so that it is private to the user and nobody else can have
@@ -1264,7 +1211,7 @@ pub unsafe fn spawn_editor(
     // SAFETY: `path` is a writable C string that ends in the six `X` that mkstemp wants.
     let fd = unsafe { libc::mkstemp(path.as_mut_ptr().cast()) };
     if fd == -1 {
-        return null_mut();
+        return None;
     }
     let path = String::from_utf8_lossy(&path[..path.len() - 1]).into_owned();
     // SAFETY: fd is a file that mkstemp has just opened and nothing else owns.
@@ -1272,16 +1219,16 @@ pub unsafe fn spawn_editor(
     if std::io::Write::write_all(&mut f, buf).is_err() {
         drop(f);
         _ = std::fs::remove_file(&path);
-        return null_mut();
+        return None;
     }
     drop(f);
 
-    let es = Box::into_raw(Box::new(spawn_editor_state {
+    // The state removes the file when it is dropped.
+    let mut es = Box::new(spawn_editor_state {
         path,
         pid: -1,
-        cb,
-        arg,
-    }));
+        done: Some(done),
+    });
 
     let (wsx, wsy, active) = with_state(|st| {
         st.windows
@@ -1303,15 +1250,12 @@ pub unsafe fn spawn_editor(
     let Some(lc) = layout_floating_pane(w, None, lg) else {
         // SAFETY: as above.
         unsafe { window_pop_zoom(window_ptr(w)) };
-        // SAFETY: `es` is the state that was made above, and nothing else has it.
-        unsafe { spawn_editor_free(es) };
-        return null_mut();
+        return None;
     };
 
     // The command is the editor and the file, the same text as for the popup editor. The
     // file name has only letters and digits.
-    // SAFETY: `es` is the state that was made above.
-    let cmd = unsafe { format!("{} {}", String::from_utf8_lossy(&editor), (*es).path) };
+    let cmd = format!("{} {}", String::from_utf8_lossy(&editor), es.path);
     // A C string ends at its first NUL.
     let cmd = CString::new(until_nul(cmd.as_bytes())).unwrap_or_default();
     let mut cmd_ptr: *mut u8 = cmd.as_ptr().cast_mut().cast();
@@ -1320,7 +1264,7 @@ pub unsafe fn spawn_editor(
     let mut sc: spawn_context = unsafe { zeroed() };
     sc.s = session_ptr_any(s);
     sc.wl = winlink_ptr(wl);
-    sc.tc = c;
+    sc.tc = client_ptr_any(client);
     sc.wp0 = active.map_or(null_mut(), pane_ptr_any);
     sc.set_cell(lc);
     sc.argc = 1;
@@ -1345,9 +1289,7 @@ pub unsafe fn spawn_editor(
         unsafe { free_(cause) };
         // SAFETY: as above.
         unsafe { window_pop_zoom(window_ptr(w)) };
-        // SAFETY: as above.
-        unsafe { spawn_editor_free(es) };
-        return null_mut();
+        return None;
     };
     // SAFETY: as above.
     unsafe { window_pop_zoom(window_ptr(w)) };
@@ -1356,10 +1298,9 @@ pub unsafe fn spawn_editor(
             if let Some(oo) = p.options.as_deref_mut() {
                 oo.set_number("remain-on-exit", 0);
             }
-            // SAFETY: `es` is valid: the pane keeps it until the editor has finished.
-            unsafe { (*es).pid = p.pid };
-            p.editor = es;
+            es.pid = p.pid;
+            p.editor = Some(es);
         })
     });
-    es
+    Some(wp)
 }
