@@ -983,7 +983,7 @@ unsafe fn tty_keys_next1(tty: *mut tty, buf: &[u8], expired: bool) -> Reply<(key
             return Err(Stop::No);
         };
 
-        // log_debug!("{}: next key is {} (%.*s) (expired=%d)", _s((*c).name), len, len as i32, buf, expired);
+        // log_debug!("{}: next key is {} (%.*s) (expired=%d)", _b(client_name_of(&(*c).name)), len, len as i32, buf, expired);
 
         // Is this a known key?
         let (matched, tk) = tty_keys_find(&mut (*tty).key_tree, buf);
@@ -992,7 +992,11 @@ unsafe fn tty_keys_next1(tty: *mut tty, buf: &[u8], expired: bool) -> Reply<(key
         {
             let mut tk1 = Some(&*tk);
             while let Some(k) = tk1 {
-                log_debug!("{}: keys in list: %#{}", _s((*c).name), k.key);
+                log_debug!(
+                    "{}: keys in list: %#{}",
+                    _b(client_name_of(&(*c).name)),
+                    k.key
+                );
                 tk1 = k.next.as_deref();
             }
             if tk.next.is_some() && !expired {
@@ -1638,7 +1642,7 @@ unsafe fn tty_keys_winsz(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
             WinszReply::Unknown(text) => {
                 log_debug!(
                     "{}: unrecognized window size sequence: {}",
-                    _s((*(*tty).client).name),
+                    _b(client_name_of(&(*(*tty).client).name)),
                     _b(&text)
                 );
                 Err(Stop::No)
@@ -1892,11 +1896,19 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                     let bspace: libc::cc_t = (*tty).tio.c_cc[libc::VERASE];
                     if bspace != libc::_POSIX_VDISABLE {
                         if key == bspace as u64 {
-                            log_debug!("{}: key {:#x} is BSpace", _s((*c).name), key);
+                            log_debug!(
+                                "{}: key {:#x} is BSpace",
+                                _b(client_name_of(&(*c).name)),
+                                key
+                            );
                             key = keyc::KEYC_BSPACE as u64;
                         }
                         if key == (bspace as u64 | KEYC_META) {
-                            log_debug!("{}: key {:#x} is M-BSpace", _s((*c).name), key);
+                            log_debug!(
+                                "{}: key {:#x} is M-BSpace",
+                                _b(client_name_of(&(*c).name)),
+                                key
+                            );
                             key = keyc::KEYC_BSPACE as u64 | KEYC_META;
                         }
                     }
@@ -1952,7 +1964,10 @@ unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
         // Some terminals send the end of a paste in parts: wait longer for the rest.
         if (*tty).flags.intersects(tty_flags::TTY_BRACKETPASTE) && tty_keys_partial_paste_end(input)
         {
-            log_debug!("{}: increasing delay (partial paste end)", _s((*c).name));
+            log_debug!(
+                "{}: increasing delay (partial paste end)",
+                _b(client_name_of(&(*c).name))
+            );
             delay = delay.max(500);
         }
         // Some terminals are slow to answer a query, so wait longer while one is
@@ -1966,7 +1981,10 @@ unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
             || !(*tty).flags.contains(TTY_ALL_REQUEST_FLAGS)
             || input_client_has_requests(client_id_of(c))
         {
-            log_debug!("{}: increasing delay (active query)", _s((*c).name));
+            log_debug!(
+                "{}: increasing delay (active query)",
+                _b(client_name_of(&(*c).name))
+            );
             delay = delay.max(500);
         }
         tv.tv_sec = delay / 1000;
@@ -2009,7 +2027,10 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
 
         // If the client has no session, there is nowhere to send input.
         if (*c).session.is_none() {
-            log_debug!("{}: discard keys with no session", _s((*c).name));
+            log_debug!(
+                "{}: discard keys with no session",
+                _b(client_name_of(&(*c).name))
+            );
             (*tty).key_timer.del();
             (*tty).flags &= !tty_flags::TTY_TIMER;
             evbuffer_drain(in_, len);
@@ -2115,7 +2136,7 @@ unsafe fn tty_keys_extended_key(tty: *mut tty, buf: &[u8]) -> Reply<(usize, key_
         if log_get_level() != 0 {
             log_debug!(
                 "{}: extended key {} is {:#x} ({})",
-                _s((*(*tty).client).name),
+                _b(client_name_of(&(*(*tty).client).name)),
                 _b(buf.get(..size).unwrap_or_default()),
                 nkey,
                 _b(&key_string_lookup_key(nkey, 1))
@@ -2146,7 +2167,7 @@ unsafe fn tty_keys_mouse(tty: *mut tty, buf: &[u8], m: &mut mouse_event) -> Repl
         let seq = tty_keys_mouse_parse(buf)?;
         log_debug!(
             "{}: {}: {}",
-            _s((*(*tty).client).name),
+            _b(client_name_of(&(*(*tty).client).name)),
             if seq.sgr {
                 "mouse input (SGR)"
             } else {
@@ -2265,7 +2286,7 @@ unsafe fn tty_keys_sync(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
         }
         log_debug!(
             "{}: received DECRPM {}",
-            _s((*c).name),
+            _b(client_name_of(&(*c).name)),
             _b(buf.get(..size).unwrap_or_default())
         );
         (*tty).flags |= tty_flags::TTY_HAVESYNC;
@@ -2321,8 +2342,9 @@ unsafe fn tty_keys_extended_device_attributes(tty: *mut tty, buf: &[u8]) -> Repl
             tty_default_features(&mut (*c).term_features, &mut (*c).term_nofeatures, name, 0);
         }
 
-        free_((*c).term_type);
-        (*c).term_type = xstrdup_bytes(text).as_ptr();
+        // The string is a C string: it ends at the first NUL.
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        (*c).term_type = Some(Box::from(&text[..end]));
 
         tty_update_features(tty);
         (*tty).flags |= tty_flags::TTY_HAVEXDA;

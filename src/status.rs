@@ -42,7 +42,7 @@ fn status_timer_fire(c: ClientId) {
                 return;
             };
 
-            if cl.message_string.is_none() && cl.prompt.is_null() {
+            if cl.message_string.is_none() && cl.prompt_id.is_none() {
                 cl.flags |= client_flag::REDRAWSTATUS;
             }
 
@@ -617,7 +617,7 @@ pub fn status_message_clear_id(c: ClientId) {
 
             cl.message_string = None;
 
-            if cl.prompt.is_null() {
+            if cl.prompt_id.is_none() {
                 cl.tty.flags &= !(tty_flags::TTY_NOCURSOR | tty_flags::TTY_FREEZE);
             }
             cl.flags |= CLIENT_ALLREDRAWFLAGS; // was frozen and may have changed
@@ -792,16 +792,10 @@ pub fn status_message_redraw(c: ClientId) -> i32 {
     i32::from(redraw.unwrap_or(false))
 }
 
-/// Set the prompt of a client: the ID and the mirror pointer that other files read (the only
-/// writer of both). A client that is gone is not changed.
+/// Set the prompt of a client (the only writer of `prompt_id`). A client that is gone is not
+/// changed.
 fn status_store_prompt(c: ClientId, id: Option<PromptId>) {
-    let mirror = id.map_or(null_mut(), prompt_ptr);
-    with_state(|st| {
-        st.clients.with_mut_any(c, |c| {
-            c.prompt_id = id;
-            c.prompt = mirror;
-        })
-    });
+    with_state(|st| st.clients.with_mut_any(c, |c| c.prompt_id = id));
 }
 
 /// The prompt of a client, if it has one.

@@ -1798,7 +1798,7 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
                         && c.tty.term().has(tty_code_code::TTYC_BIDI),
                     (c.tty.sx, c.tty.sy),
                     c.status.active_ptr(),
-                    c.message_string.is_some() || !c.prompt.is_null(),
+                    c.message_string.is_some() || c.prompt_id.is_some(),
                     c.overlay,
                 )
             })
@@ -1832,7 +1832,7 @@ fn redraw_draw(cid: ClientId, wp: Option<PaneId>, mut flags: i32) {
         (
             c.flags.intersects(client_flag::SUSPENDED),
             c.message_string.is_some(),
-            !c.prompt.is_null(),
+            c.prompt_id.is_some(),
         )
     }) else {
         return;

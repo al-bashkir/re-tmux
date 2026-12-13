@@ -1465,20 +1465,8 @@ pub fn client_last_session_id(c: &client) -> Option<SessionId> {
 /// The name of a client as bytes, or none for a client with no name or that is not in the table.
 pub fn client_name_opt(c: ClientId) -> Option<Vec<u8>> {
     with_state(|st| {
-        st.clients.with_any(c, |c| {
-            if c.name.is_null() {
-                None
-            } else {
-                // SAFETY: the name of a client is a C string that server_client.rs makes when it
-                // makes the client and frees when it frees the client. The entry is in the table,
-                // so the client is not freed, and nothing writes the name while this runs.
-                Some(
-                    unsafe { std::ffi::CStr::from_ptr(c.name.cast()) }
-                        .to_bytes()
-                        .to_vec(),
-                )
-            }
-        })
+        st.clients
+            .with_any(c, |c| c.name.as_deref().map(<[u8]>::to_vec))
     })
     .flatten()
 }

@@ -300,12 +300,12 @@ impl tty {
 
     /// The name of the client, for the log.
     #[expect(unsafe_code)]
-    pub fn client_name(&self) -> DisplayCStrPtr {
+    pub fn client_name(&self) -> DisplayBytes<'_> {
         if self.client.is_null() {
-            return DisplayCStrPtr(null());
+            return _b(b"(null)");
         }
-        // SAFETY: as `client_overlay_clip`; the name is a C string or null.
-        unsafe { _s((&raw const (*self.client).name).read()) }
+        // SAFETY: as `client_overlay_clip`.
+        unsafe { _b(client_name_of(&(*self.client).name)) }
     }
 
     /// The descriptor of the client, or none if it has none (or the tty has no client). The client
@@ -357,7 +357,7 @@ pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_
     // SAFETY: `c` is a client that is not freed (see `tty_event_client`).
     let lost = unsafe {
         let tty = &mut (*c).tty;
-        let name = (*c).name;
+        let name = _b(client_name_of(&(*c).name));
         let Some(in_) = tty.in_.as_ref().map(EvBuffer::as_ptr) else {
             return;
         };
@@ -366,16 +366,16 @@ pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_
         let nread = evbuffer_read(in_, (*c).fd_raw(), -1);
         if nread == 0 || nread == -1 {
             if nread == 0 {
-                log_debug!("{}: read closed", _s(name));
+                log_debug!("{}: read closed", name);
             } else {
-                log_debug!("{}: read error: {}", _s(name), strerror(errno!()));
+                log_debug!("{}: read error: {}", name, strerror(errno!()));
             }
             if let Some(event_in) = &tty.event_in {
                 event_in.del();
             }
             true
         } else {
-            log_debug!("{}: read {} bytes (already {})", _s(name), nread, size);
+            log_debug!("{}: read {} bytes (already {})", name, nread, size);
             false
         }
     };
@@ -473,7 +473,7 @@ pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c
             return;
         }
         // this log is too noisy
-        // log_debug!("{}: wrote {} bytes (of {})", _s((*c).name), nwrite, size);
+        // log_debug!("{}: wrote {} bytes (of {})", _b(client_name_of(&(*c).name)), nwrite, size);
 
         if (*c).redraw > 0 {
             if nwrite as usize >= (*c).redraw {
@@ -483,7 +483,7 @@ pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c
             }
             log_debug!(
                 "{}: waiting for redraw, {} bytes left",
-                _s((*c).name),
+                _b(client_name_of(&(*c).name)),
                 (*c).redraw
             );
         } else if tty_block_maybe(tty) != 0 {
@@ -1399,7 +1399,7 @@ pub unsafe fn tty_update_client_offset(c: *mut client) {
         log_debug!(
             "{}: {} offset has changed ({},{} {}x{} -> {},{} {}x{})",
             "tty_update_client_offset",
-            _s((*c).name),
+            _b(client_name_of(&(*c).name)),
             (*c).tty.oox,
             (*c).tty.ooy,
             (*c).tty.osx,
@@ -3727,8 +3727,8 @@ struct TermHost(*mut client);
 #[expect(unsafe_code)]
 impl TermClient for TermHost {
     fn name(&self) -> Vec<u8> {
-        // SAFETY: the client of a tty that opens is valid, and its name is a C string.
-        unsafe { cstr_bytes((*self.0).name) }
+        // SAFETY: the client of a tty that opens is valid.
+        unsafe { (*self.0).name.as_deref() }
             .unwrap_or_default()
             .to_vec()
     }
@@ -3750,14 +3750,11 @@ impl TermClient for TermHost {
     }
 
     fn colorterm(&self) -> Option<Vec<u8>> {
-        // SAFETY: the client of a tty that opens is valid, and so is its environment.
-        unsafe {
-            let envent = environ_find((*self.0).environ, c!("COLORTERM"));
-            if envent.is_null() {
-                return None;
-            }
-            (*envent).value().map(<[u8]>::to_vec)
-        }
+        // SAFETY: the client of a tty that opens is valid.
+        unsafe { (*self.0).environ.as_deref() }?
+            .find(b"COLORTERM")?
+            .value()
+            .map(<[u8]>::to_vec)
     }
 
     fn apply_features(&mut self, term: &mut tty_term) -> bool {

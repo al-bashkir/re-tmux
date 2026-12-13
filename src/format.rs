@@ -3779,7 +3779,7 @@ fn client_term_info(c: ClientId, flags: format_modifiers, name: &[u8]) -> Vec<u8
 extern "C-unwind" fn format_cycle_callback(_fd: i32, _events: i16, arg: *mut c_void) {
     with_state(|st| {
         st.clients.with_mut_any(id_from_bits(arg), |c| {
-            if c.message_string.is_none() && c.prompt.is_null() {
+            if c.message_string.is_none() && c.prompt_id.is_none() {
                 c.flags |= client_flag::REDRAWSTATUS;
             }
         })

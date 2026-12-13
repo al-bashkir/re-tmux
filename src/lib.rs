@@ -2819,7 +2819,10 @@ bitflags::bitflags! {
 
 #[repr(C)]
 struct client {
-    name: *const u8,
+    /// The name of the client (its terminal, or `client-PID`), or none until the identify
+    /// messages end (the bytes before the NUL of a C string, none is the null pointer of C). All
+    /// zero bytes are none. Read it with `client_name_of`.
+    name: Option<Box<[u8]>>,
     /// The peer of the client in the peers table: none before the client has one and after it is
     /// lost. All zero bytes are none.
     peer: Option<PeerId>,
@@ -2847,7 +2850,8 @@ struct client {
     activity_time: timeval,
     last_activity_time: timeval,
 
-    environ: *mut Environ,
+    /// The environment that the client sent. The client owns it. All zero bytes are none.
+    environ: Option<Box<Environ>>,
 
     title: Option<Box<[u8]>>,
     path: Option<Box<[u8]>>,
@@ -2857,7 +2861,9 @@ struct client {
     term_name: Option<Box<[u8]>>,
     term_features: c_int,
     term_nofeatures: c_int,
-    term_type: *mut u8,
+    /// The XTVERSION reply of the terminal (the bytes before the NUL of a C string), or none. All
+    /// zero bytes are none.
+    term_type: Option<Box<[u8]>>,
     /// The capabilities that the terminal sent, in the order they came (each is the bytes before
     /// the NUL of the C string). None for no capability: all zero bytes are none.
     term_caps: Option<Box<[Box<[u8]>]>>,
@@ -2909,10 +2915,8 @@ struct client {
     /// in the bits.
     message_timer: Timer,
 
-    /// The open prompt of the status line, or none: the ID (the truth) and a mirror pointer that
-    /// the readers in other files compare with null. Write both with `status_store_prompt`.
+    /// The open prompt of the status line, or none. Write it with `status_store_prompt`.
     prompt_id: Option<PromptId>,
-    prompt: *mut prompt,
 
     /// The session of the client, or none. Set only by `client_store_session`. All zero bytes are
     /// none, as the client is made from zero bytes. Read it as a pointer with `session_ptr`.
@@ -2958,6 +2962,13 @@ enum ClientText {
     KeyTable,
 }
 
+/// The name of a client (`client::name`), or "(null)" for a client with none, as `%s` of C prints a
+/// null pointer. It takes the field, not the client: the callers of the tty code hold a reference
+/// to another field of the client while they log.
+fn client_name_of(name: &Option<Box<[u8]>>) -> &[u8] {
+    name.as_deref().unwrap_or(b"(null)")
+}
+
 impl client {
     /// The session of the client as a pointer, or null if it has none (adapter for old code).
     fn session_ptr(&self) -> *mut session {
@@ -2967,20 +2978,16 @@ impl client {
     /// The text of a field: none if the field is null (the client has not sent it yet). The bytes
     /// are those of the C string, up to its NUL.
     fn text(&self, which: ClientText) -> Option<Vec<u8>> {
-        let p: *const u8 = match which {
-            ClientText::Name => self.name,
-            ClientText::User => return self.user.as_deref().map(<[u8]>::to_vec),
-            ClientText::TermName => return self.term_name.as_deref().map(<[u8]>::to_vec),
-            ClientText::TermType => self.term_type,
-            ClientText::TtyName => return self.ttyname.as_deref().map(<[u8]>::to_vec),
+        match which {
+            ClientText::Name => self.name.as_deref().map(<[u8]>::to_vec),
+            ClientText::User => self.user.as_deref().map(<[u8]>::to_vec),
+            ClientText::TermName => self.term_name.as_deref().map(<[u8]>::to_vec),
+            ClientText::TermType => self.term_type.as_deref().map(<[u8]>::to_vec),
+            ClientText::TtyName => self.ttyname.as_deref().map(<[u8]>::to_vec),
             // The client holds a reference to its key table, so the table is there while the client
             // is, also when it left the index.
-            ClientText::KeyTable => return self.keytable.and_then(key_table_name_any),
-        };
-        // SAFETY: the strings of a client are C strings that `server_client.rs` makes with the
-        // client and frees with it. The caller has the client, so it is not freed, and nothing
-        // writes a string while this runs.
-        unsafe { cstr_bytes(p) }.map(<[u8]>::to_vec)
+            ClientText::KeyTable => self.keytable.and_then(key_table_name_any),
+        }
     }
 
     /// The number of colours of the terminal: none if it is not started or has no terminal
@@ -3023,9 +3030,7 @@ impl client {
 
     /// The environment of the client, or none if it has none.
     fn environ_ref(&self) -> Option<&Environ> {
-        // SAFETY: the environment of a client is made with the client and freed with it, so it is
-        // valid as long as the client is. Nothing changes it while the caller has the client.
-        unsafe { self.environ.as_ref() }
+        self.environ.as_deref()
     }
 
     /// The number of the input descriptor, or -1 if there is none (for the readers that take a

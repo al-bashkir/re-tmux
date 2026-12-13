@@ -56,7 +56,7 @@ fn cmd_show_messages_terminal_lines(args: &args, item: CmdqItemId) -> Vec<String
                 "Terminal {}: {} for {}, flags=0x{:x}:",
                 n,
                 _b(&(*term).name),
-                _s(owner.map_or(null(), |c| (*c).name)),
+                _b(owner.map_or(b"(null)", |c| client_name_of(&(*c).name))),
                 (*term).flags,
             ));
             n += 1;

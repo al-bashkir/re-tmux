@@ -935,15 +935,11 @@ unsafe fn client_env<'a>(c: *mut client, name: &CStr) -> &'a [u8] {
     // SAFETY: the client and its environment are valid; an entry and its value stay valid while
     // the client does not change them.
     unsafe {
-        let env = (*c).environ;
-        if env.is_null() {
-            return b"";
-        }
-        let envent = environ_find(env, name.as_ptr().cast());
-        if envent.is_null() {
-            return b"";
-        }
-        (*envent).value().unwrap_or_default()
+        (*c).environ
+            .as_deref()
+            .and_then(|env| env.find(name.to_bytes()))
+            .and_then(EnvironEntry::value)
+            .unwrap_or_default()
     }
 }
 
@@ -956,7 +952,7 @@ unsafe fn notify_terminal(c: *mut client, text: &[u8]) {
             term_program: client_env(c, c"TERM_PROGRAM"),
             lc_terminal: client_env(c, c"LC_TERMINAL"),
             kitty: !client_env(c, c"KITTY_WINDOW_ID").is_empty(),
-            term_type: cstr_bytes((*c).term_type).unwrap_or_default(),
+            term_type: (*c).term_type.as_deref().unwrap_or_default(),
             term: (*c).term_name.as_deref().unwrap_or_default(),
         };
         if let Some(osc) = terminal_osc(&info)

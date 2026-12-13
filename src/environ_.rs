@@ -309,45 +309,41 @@ fn environ_update_patterns(owner: OptionsOwner) -> Option<Vec<Vec<u8>>> {
     options_read(&[owner], |sets| sets[0].array_strings("update-environment")).flatten()
 }
 
-/// Update the variables of a session from those of a client: for each pattern of the
-/// update-environment option, the variables of the client whose names match are copied and, if
-/// none matches, the variable of the name is marked as removed (adapter for old callers).
-///
-/// # Safety
-/// `src` and `dst` are valid pointers to two different environments.
-unsafe fn environ_update(patterns: &[Vec<u8>], src: *mut Environ, dst: *mut Environ) {
-    // SAFETY: as the caller says; the patterns are copied out before `dst` changes.
-    unsafe { (*dst).update(patterns, &*src) };
-}
-
 /// Update the environment of a session from the environment of a client, with the patterns of
 /// `update-environment` of the session (adapter for the commands that attach a client). A client
 /// or a session that is gone changes nothing.
 pub fn environ_update_session_id(c: ClientId, s: SessionId) {
-    let Some(src) = with_state(|st| st.clients.with_any(c, |c| c.environ)) else {
-        return;
-    };
     // The options are read before the scope of the session table starts: they are in that table.
     let Some(patterns) = environ_update_patterns(OptionsOwner::Session(s)) else {
         return;
     };
-    // SAFETY: the environment of a client in the table is valid, and it is not the environment of
-    // the session.
-    with_session_environ(s, |dst| unsafe { environ_update(&patterns, src, dst) });
+    // The client table and the session table are two tables, and the two environments are two
+    // objects.
+    with_session_environ(s, |dst| {
+        with_state(|st| {
+            st.clients.with_any(c, |c| {
+                if let Some(src) = c.environ_ref() {
+                    dst.update(&patterns, src);
+                }
+            })
+        })
+    });
 }
 
 /// Update an environment from the environment of a client, with the patterns of
 /// `update-environment` of the global session options (adapter for the commands that make a
 /// session). A client that is gone changes nothing.
 pub fn environ_update_global_id(c: ClientId, dst: &mut Environ) {
-    let Some(src) = with_state(|st| st.clients.with_any(c, |c| c.environ)) else {
-        return;
-    };
     let Some(patterns) = environ_update_patterns(OptionsOwner::GlobalSession) else {
         return;
     };
-    // SAFETY: the environment of a client in the table is valid, and `dst` is another environment.
-    unsafe { environ_update(&patterns, src, dst) };
+    with_state(|st| {
+        st.clients.with_any(c, |c| {
+            if let Some(src) = c.environ_ref() {
+                dst.update(&patterns, src);
+            }
+        })
+    });
 }
 
 /// Make the environment of the child process the variables of `env` (the variables that are

@@ -256,7 +256,7 @@ fn control_check_reply_buffer(c: ClientId, added: usize) -> bool {
         log_debug!(
             "{}: {}: {} bytes of replies buffered",
             __func__,
-            _s((*c).name),
+            _b(client_name_of(&(*c).name)),
             size
         );
         if !(*c).flags.intersects(client_flag::EXIT) {
@@ -293,7 +293,7 @@ fn control_write_line(c: ClientId, line: Vec<u8>) {
             log_debug!(
                 "{}: {}: writing line: {}",
                 "control_write_line",
-                _s((*c).name),
+                _b(client_name_of(&(*c).name)),
                 _b(&line)
             );
 
@@ -307,7 +307,7 @@ fn control_write_line(c: ClientId, line: Vec<u8>) {
         log_debug!(
             "{}: {}: storing line: {}",
             "control_write_line",
-            _s((*c).name),
+            _b(client_name_of(&(*c).name)),
             _b(&line)
         );
         (*cs).push_block(ControlBlock {
@@ -454,7 +454,7 @@ pub fn control_notify_write_bytes_id(c: ClientId, text: &[u8]) {
         log_debug!(
             "{}: {}: deferring notification: {}",
             "control_notify_write",
-            _s((*cl).name),
+            _b(client_name_of(&(*cl).name)),
             _b(&line)
         );
         (*cs).deferred.push_back(line);
@@ -473,7 +473,7 @@ pub unsafe fn control_check_age(c: *mut client, wp: *mut window_pane, cp: *mut C
             .flags
             .intersects(client_flag::CONTROL_PAUSEAFTER)
             .then(|| u64::from((*c).pause_age));
-        let name = cstr_bytes((*c).name).unwrap_or(b"(null)");
+        let name = client_name_of(&(*c).name);
 
         match (*cs).check_age((*cp).pane, get_timer(), pause_age, name) {
             None => return 0,
@@ -548,7 +548,7 @@ pub fn control_write_output_id(c: ClientId, wp: PaneId) {
             log_debug!(
                 "{}: {}: new output block of {} for %%{}",
                 __func__,
-                _s((*c).name),
+                _b(client_name_of(&(*c).name)),
                 new_size,
                 (*wp).id,
             );
@@ -557,7 +557,7 @@ pub fn control_write_output_id(c: ClientId, wp: PaneId) {
                 log_debug!(
                     "{}: {}: %%{} now pending",
                     __func__,
-                    _s((*c).name),
+                    _b(client_name_of(&(*c).name)),
                     (*wp).id
                 );
                 (*cs).pending.push_back((*cp).pane);
@@ -570,7 +570,7 @@ pub fn control_write_output_id(c: ClientId, wp: PaneId) {
         log_debug!(
             "{}: {}: ignoring pane %%{}",
             __func__,
-            _s((*c).name),
+            _b(client_name_of(&(*c).name)),
             (*wp).id
         );
         window_pane_update_used_data(wp, &raw mut (*cp).offset, usize::MAX);
@@ -689,7 +689,12 @@ extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, data: *mut 
             };
             input.drain(used);
 
-            log_debug!("{}: {}: {}", __func__, _s((*c).name), _b(&text));
+            log_debug!(
+                "{}: {}: {}",
+                __func__,
+                _b(client_name_of(&(*c).name)),
+                _b(&text)
+            );
             if text.is_empty() {
                 (*c).flags |= client_flag::EXIT;
                 break;
@@ -761,7 +766,7 @@ fn control_flush_all_blocks(c: ClientId) {
     let c = c.as_ptr();
     // SAFETY: `control_client` gave a client of the table that has a control state.
     unsafe {
-        let name = cstr_bytes((*c).name).unwrap_or(b"(null)");
+        let name = client_name_of(&(*c).name);
         (*control_state_ptr(c)).flush_lines(name);
     }
 }
@@ -810,7 +815,11 @@ fn control_write_data(c: ClientId, mut message: Vec<u8>) {
     unsafe {
         let cs = control_state_ptr(c);
 
-        log_debug!("control_write_data: {}: {}", _s((*c).name), _b(&message));
+        log_debug!(
+            "control_write_data: {}: {}",
+            _b(client_name_of(&(*c).name)),
+            _b(&message)
+        );
 
         message.push(b'\n');
         (*cs).write_event().write(&message);
@@ -858,7 +867,7 @@ fn control_write_pending(id: ClientId, pane: u32, limit: usize) -> bool {
             log_debug!(
                 "{}: {}: output block {} (age {}) for %%{} (used {}/{})",
                 "control_write_pending",
-                _s((*c).name),
+                _b(client_name_of(&(*c).name)),
                 block.size,
                 age,
                 (*cp).pane,
@@ -924,7 +933,7 @@ extern "C-unwind" fn control_write_callback(_bufev: *mut bufferevent, data: *mut
             log_debug!(
                 "{}: {}: {} bytes available, {} panes",
                 "control_write_callback",
-                _s((*c).name),
+                _b(client_name_of(&(*c).name)),
                 space,
                 pending_count,
             );

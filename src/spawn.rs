@@ -808,14 +808,13 @@ unsafe fn spawn_process(
         // myprogram" wouldn't work if myprogram isn't in the session's path.
         if !c.is_null() && (*c).session.is_none() {
             // only unattached clients
-            let ee = environ_find((*c).environ, c!("PATH"));
-            if !ee.is_null() {
+            if let Some(ee) = (*c).environ.as_deref().and_then(|env| env.find(b"PATH")) {
                 environ_set!(
                     child,
                     c!("PATH"),
                     environ_flags::empty(),
                     "{}",
-                    _s((*ee).value_ptr())
+                    _s(ee.value_ptr())
                 );
             }
         }

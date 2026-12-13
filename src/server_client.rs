@@ -186,8 +186,8 @@ pub fn server_client_overlay_range(
 #[expect(unsafe_code)]
 pub unsafe fn server_client_check_nested(c: *mut client) -> bool {
     unsafe {
-        let envent = environ_find((*c).environ, c!("TMUX"));
-        if envent.is_null() || *(*envent).value_ptr() == b'\0' {
+        let envent = (*c).environ.as_deref().and_then(|env| env.find(b"TMUX"));
+        if envent.is_none_or(|envent| envent.value().is_none_or(<[u8]>::is_empty)) {
             return false;
         }
 
@@ -324,7 +324,7 @@ fn client_new(id: u64) -> Box<client> {
     }
     c.activity_time = c.creation_time;
 
-    c.environ = environ_create().as_ptr();
+    c.environ = Some(Box::default());
 
     // SAFETY: the field is valid for writes, and the zero bytes of the map are not dropped.
     unsafe { std::ptr::write(&raw mut c.files, client_files::new()) };
@@ -629,7 +629,7 @@ pub fn server_client_lost_id(id: ClientId) {
         unsafe { server_client_attached_lost(c) };
         events_fire_client("client-detached", id);
     }
-    let named = with_client(id, |c| !c.name.is_null()) == Some(true);
+    let named = with_client(id, |c| c.name.is_some()) == Some(true);
     if named && flags_of().intersects(client_flag::CONTROL | client_flag::TERMINAL) {
         events_fire_client("client-closed", id);
     }
@@ -642,15 +642,12 @@ pub fn server_client_lost_id(id: ClientId) {
         // SAFETY: as above; the terminal is a field of the client.
         unsafe { tty_free(&mut (*c).tty) };
     }
-    let term_type = client_update(id, |c| {
+    client_update(id, |c| {
         drop(c.ttyname.take());
         drop(c.term_name.take());
         drop(c.term_caps.take());
-        std::mem::replace(&mut c.term_type, null_mut())
-    })
-    .unwrap_or(null_mut());
-    // SAFETY: the type string was made by xstrdup and nothing else holds it.
-    unsafe { free_(term_type) };
+        drop(c.term_type.take());
+    });
 
     // SAFETY: as above.
     unsafe {
@@ -681,8 +678,7 @@ pub fn server_client_lost_id(id: ClientId) {
     client_update(id, |c| c.message_timer.del());
 
     format_lost_client(id);
-    // SAFETY: the environment of a client is owned by it, and nothing uses it after this.
-    unsafe { environ_free(client_update(id, |c| c.environ).unwrap_or(null_mut())) };
+    client_update(id, |c| drop(c.environ.take()));
 
     if let Some(peer) = client_update(id, |c| c.peer).flatten() {
         proc_remove_peer(peer);
@@ -768,7 +764,7 @@ pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: 
             drop(std::mem::take(&mut (*c).cycle_timer));
             drop(std::mem::take(&mut (*c).message_timer));
             cmdq_free(id);
-            free_((*c).name.cast_mut());
+            drop((*c).name.take());
             drop((*c).user.take());
             let removed = with_state(|s| s.clients.remove(id));
             debug_assert!(removed.as_deref().is_some_and(|b| std::ptr::eq(b, c)));
@@ -1245,7 +1241,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
 
         log_debug!(
             "{} mouse 0x{:02x} at {},{} (last {},{}) ({})",
-            _s((*c).name),
+            _b(client_name_of(&(*c).name)),
             (*m).b,
             (*m).x,
             (*m).y,
@@ -1258,7 +1254,11 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         if (*c).tty.mouse_last_pane != -1 {
             lwp = window_pane_find_by_id((*c).tty.mouse_last_pane as u32);
             if !lwp.is_null() {
-                log_debug!("{} mouse last pane %%{}", _s((*c).name), (*lwp).id);
+                log_debug!(
+                    "{} mouse last pane %%{}",
+                    _b(client_name_of(&(*c).name)),
+                    (*lwp).id
+                );
             }
         }
 
@@ -2360,7 +2360,7 @@ unsafe fn server_client_handle_key0(
         if unsafe { server_client_handle_capture_key(c, s, ev) } {
             return 0;
         }
-        if with_client(id, |c| !c.prompt.is_null()).unwrap_or(false) {
+        if with_client(id, |c| c.prompt_id.is_some()).unwrap_or(false) {
             match status_prompt_key_id(id, ev.key, Some(ev.m)) {
                 prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
                     return 0;
@@ -2846,7 +2846,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                 (cx, cy) = cursor;
             }
             s = menu_screen(menu);
-        } else if !wp.is_null() && (*c).prompt.is_null() {
+        } else if !wp.is_null() && (*c).prompt_id.is_none() {
             s = window_pane_screen_ptr(wp);
         } else {
             s = (*c).status.active_ptr().cast_mut();
@@ -2863,7 +2863,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         tty_margin_off(&mut *tty);
 
         // Move cursor to pane cursor and offset.
-        if !(*c).prompt.is_null() {
+        if (*c).prompt_id.is_some() {
             prompt = true;
             (cx, cy) = status_prompt_cursor(client_id_of(c));
         } else if !wp.is_null() && (*c).overlay.is_none() {
@@ -3064,13 +3064,13 @@ extern "C-unwind" fn server_client_exit_timer(_fd: i32, _events: i16, arg: *mut 
         if (*c).flags.intersects(client_flag::EXITED) {
             log_debug!(
                 "server_client_exit_timer: {} took too long to exit",
-                _s((*c).name)
+                _b(client_name_of(&(*c).name))
             );
             server_client_lost(c);
         } else if (*c).flags.intersects(client_flag::EXIT) {
             log_debug!(
                 "server_client_exit_timer: {} took too long to flush",
-                _s((*c).name)
+                _b(client_name_of(&(*c).name))
             );
             server_client_check_exit(c, 1);
         }
@@ -3221,7 +3221,7 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
         if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
             log_debug!(
                 "{}: redraw{}{}{}{}{}",
-                _s((*c).name),
+                _b(client_name_of(&(*c).name)),
                 if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
                     " window"
                 } else {
@@ -3266,9 +3266,16 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
         let n = (*tty).out_len();
         if n != 0 || (*tty).flags.intersects(tty_flags::TTY_BLOCK) {
             if n != 0 {
-                log_debug!("{}: redraw deferred ({} left)", _s((*c).name), n);
+                log_debug!(
+                    "{}: redraw deferred ({} left)",
+                    _b(client_name_of(&(*c).name)),
+                    n
+                );
             } else {
-                log_debug!("{}: redraw deferred (blocked)", _s((*c).name));
+                log_debug!(
+                    "{}: redraw deferred (blocked)",
+                    _b(client_name_of(&(*c).name))
+                );
             }
             REDRAW_TIMER.with_borrow_mut(|timer| {
                 if !timer.initialized() {
@@ -3298,7 +3305,7 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
         }
 
         // Unfreeze the tty and turn off the cursor.
-        log_debug!("{}: redraw needed", _s((*c).name));
+        log_debug!("{}: redraw needed", _b(client_name_of(&(*c).name)));
         let tflags =
             (*tty).flags & (tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
         (*tty).flags = ((*tty).flags & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE))
@@ -3354,7 +3361,11 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
         (*c).flags &=
             !(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS | client_flag::STATUSFORCE);
         (*c).redraw = (*tty).out_len();
-        log_debug!("{}: redraw added {} bytes", _s((*c).name), (*c).redraw);
+        log_debug!(
+            "{}: redraw added {} bytes",
+            _b(client_name_of(&(*c).name)),
+            (*c).redraw
+        );
     }
 }
 
@@ -3785,7 +3796,6 @@ fn identify_parse(type_: u32, data: &[u8]) -> Option<Identify<'_>> {
 }
 
 /// Handle identify message. Returns 0, or -1 if the message is not valid.
-#[expect(unsafe_code)]
 fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
     match with_client(id, |c| c.flags.intersects(client_flag::IDENTIFIED)) {
         Some(false) => {}
@@ -3823,8 +3833,9 @@ fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
             Identify::Stdin => c.fd = fd,
             Identify::Stdout => c.out_fd = fd,
             Identify::Environ(text) => {
-                // SAFETY: the environment of a client is made with the client and freed with it.
-                unsafe { (*c.environ).put(text, environ_flags::empty()) };
+                if let Some(env) = &mut c.environ {
+                    env.put(text, environ_flags::empty());
+                }
             }
             Identify::ClientPid(pid) => {
                 c.pid = pid;
@@ -3875,11 +3886,11 @@ fn server_client_identify_done(id: ClientId) {
             // Other code compares the name of the terminal, so it is never null (C 3.8 allows
             // null).
             let ttyname = c.ttyname.get_or_insert_default();
-            c.name = if ttyname.is_empty() {
-                format_nul!("client-{}", c.pid)
+            c.name = Some(if ttyname.is_empty() {
+                format!("client-{}", c.pid).into_bytes().into_boxed_slice()
             } else {
-                xstrdup_bytes(ttyname).as_ptr()
-            };
+                ttyname.clone()
+            });
         })
     });
     if name_set.is_none() {
@@ -3915,8 +3926,7 @@ fn server_client_identify_done(id: ClientId) {
                 .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
                 && current_time() - c.paste_time > CLIENT_PASTE_TIME_LIMIT
             {
-                // SAFETY: the name is a C string that the client has from the lines above.
-                log_debug!("{}: paste time limit exceeded", unsafe { _s(c.name) });
+                log_debug!("{}: paste time limit exceeded", _b(client_name_of(&c.name)));
                 c.flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
             }
         })
@@ -4535,34 +4545,28 @@ mod tests {
 
     #[test]
     fn identify_done_sets_a_term_name_once() {
-        // SAFETY: the name strings are set by the dispatch and are NUL-terminated.
-        unsafe {
-            // No TERM message, then an empty one: both are "unknown".
-            let c = blank_client();
-            assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-            assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
-            // The name of the client comes from the process ID with no terminal name.
-            assert_eq!(cstr_to_str(c.name), "client-0");
-            free_identified(&c);
+        // No TERM message, then an empty one: both are "unknown".
+        let c = blank_client();
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+        assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
+        // The name of the client comes from the process ID with no terminal name.
+        assert_eq!(c.name.as_deref(), Some(&b"client-0"[..]));
 
-            let c = blank_client();
-            assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
-            assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"), 0);
-            assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-            assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
-            assert_eq!(cstr_to_str(c.name), "/dev/x");
-            free_identified(&c);
+        let c = blank_client();
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"), 0);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+        assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
+        assert_eq!(c.name.as_deref(), Some(&b"/dev/x"[..]));
 
-            let c = blank_client();
-            assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
-            assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-            assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
-            // A message after the end of the identification is out of order.
-            assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
-            assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
-            assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
-            free_identified(&c);
-        }
+        let c = blank_client();
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+        assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
+        // A message after the end of the identification is out of order.
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
+        assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
     }
 
     /// The directory, terminal name and tty name that the identify messages stored in `c`.
@@ -4617,8 +4621,6 @@ mod tests {
         assert_eq!(get_cwd(&c), home);
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_CWD, b"/tmp\0"), 0);
         assert_eq!(get_cwd(&c), b"/tmp");
-        // SAFETY: the strings are null or were allocated by the dispatch.
-        unsafe { free_identified(&c) };
     }
 
     #[test]
@@ -4635,8 +4637,6 @@ mod tests {
             0
         );
         assert_eq!(cwd_of(&c), Some(want));
-        // SAFETY: the strings are null or were allocated by the dispatch.
-        unsafe { free_identified(&c) };
     }
 
     #[test]
@@ -4654,8 +4654,6 @@ mod tests {
         assert_eq!(ttyname_of(&c), Some(b"/dev/a".to_vec()));
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_CWD, b"/\0x\0"), 0);
         assert_eq!(cwd_of(&c), Some(b"/".to_vec()));
-        // SAFETY: the strings are null or were allocated by the dispatch.
-        unsafe { free_identified(&c) };
     }
 
     #[test]
@@ -4664,8 +4662,6 @@ mod tests {
         assert_eq!(ttyname_of(&c), None);
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
         assert_eq!(ttyname_of(&c), Some(Vec::new()));
-        // SAFETY: the strings are null or were allocated by the dispatch.
-        unsafe { free_identified(&c) };
     }
 
     #[test]
@@ -4879,7 +4875,7 @@ mod tests {
         ));
         assert!(matches!(format_cb_client_tty(ft), format_table_type::None));
 
-        blank.c.name = c!("main").cast();
+        blank.c.name = Some(Box::from(*b"main"));
         blank.c.term_name = Some(Box::from(*b"xterm"));
         blank.c.ttyname = Some(Box::from(*b"/dev/pts/9"));
         assert!(matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main"));
@@ -4890,11 +4886,5 @@ mod tests {
             matches!(format_cb_client_tty(ft), format_table_type::String(s) if s == "/dev/pts/9")
         );
         drop(owner);
-    }
-
-    /// Free the strings that the identify messages stored in `c`.
-    unsafe fn free_identified(c: &client) {
-        // SAFETY: the name is null or was allocated by server_client_dispatch_identify.
-        unsafe { free_(c.name.cast_mut()) };
     }
 }

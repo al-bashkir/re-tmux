@@ -184,12 +184,9 @@ impl fmt::Display for QueueName {
         let Some(id) = self.0 else {
             return f.write_str("<global>");
         };
-        let name = with_state(|st| st.clients.with_any(id, |c| c.name)).unwrap_or(null());
-        if name.is_null() {
-            write!(f, "<{:p}>", client_ptr_any(id))
-        } else {
-            // SAFETY: the name of a client is a C string until the client is freed.
-            write!(f, "<{}>", unsafe { _s(name) })
+        match client_name_opt(id) {
+            None => write!(f, "<{:p}>", client_ptr_any(id)),
+            Some(name) => write!(f, "<{}>", _b(&name)),
         }
     }
 }
@@ -668,7 +665,7 @@ fn cmdq_add_message(item: CmdqItemId, cmd: &cmd) {
             st.clients.with_any(c, |c| {
                 // SAFETY: the name of a client is null or a C string that lives as long as the
                 // client.
-                let name = unsafe { cstr_bytes(c.name) }.unwrap_or(b"(null)");
+                let name = client_name_of(&c.name);
                 (name.to_vec(), c.peer, c.session.is_some())
             })
         })
@@ -1096,7 +1093,7 @@ pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
             st.clients.with_any(c, |client| {
                 // SAFETY: the name of a client is null or a C string that lives as long as the
                 // client.
-                let name = unsafe { cstr_bytes(client.name) }.unwrap_or(b"(null)");
+                let name = client_name_of(&client.name);
                 (c, client.flags, client.session.is_none(), name.to_vec())
             })
         })

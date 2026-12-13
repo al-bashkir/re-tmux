@@ -1396,7 +1396,7 @@ fn cmd_find_client_matches(c: &client, target: &[u8]) -> bool {
         return false;
     }
     // SAFETY: the name of a client is a C string.
-    if unsafe { cstr_bytes(c.name) } == Some(target) {
+    if c.name.as_deref() == Some(target) {
         return true;
     }
 

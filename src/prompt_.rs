@@ -1287,12 +1287,6 @@ pub fn prompt_is_open(id: PromptId) -> bool {
     with_state(|st| st.prompts.find(id)).is_some()
 }
 
-/// The pointer of an open prompt, or null (adapter for the code that works on the pointer, and for
-/// the mirror pointer of a host). It dereferences nothing.
-pub fn prompt_ptr(id: PromptId) -> *mut prompt {
-    with_state(|st| st.prompts.find(id)).map_or(null_mut(), NonNull::as_ptr)
-}
-
 /// Fire the input callback. Returns true if the prompt is finished or false if still open.
 fn prompt_fire_callback(
     id: PromptId,
