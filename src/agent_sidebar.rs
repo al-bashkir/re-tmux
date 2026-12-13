@@ -1014,7 +1014,9 @@ pub unsafe fn agent_sidebar_key(c: *mut client, key: key_code) -> bool {
         if !(*c).agent_sidebar.focused
             || sidebar_width(&*c) == 0
             || KEYC_IS_MOUSE(key)
-            || !server_client_is_default_key_table(c, (*c).keytable)
+            || (*c)
+                .keytable
+                .is_none_or(|table| !server_client_is_default_key_table(client_id_of(c), table))
         {
             return false;
         }

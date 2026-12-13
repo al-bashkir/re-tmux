@@ -151,7 +151,7 @@ fn cmd_switch_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     server_client_set_session_id(tc, Some(s));
     if !cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {
-        server_client_reset_key_table_id(tc);
+        server_client_set_key_table(tc, None);
     }
 
     cmd_retval::CMD_RETURN_NORMAL

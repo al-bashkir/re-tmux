@@ -149,7 +149,7 @@ pub fn cmd_attach_session(
 
         server_client_set_session_id(c, Some(s));
         if !cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {
-            server_client_reset_key_table_id(c);
+            server_client_set_key_table(c, None);
         }
     } else {
         if let Err(cause) = server_client_open_id(c) {
@@ -165,7 +165,7 @@ pub fn cmd_attach_session(
         }
 
         server_client_set_session_id(c, Some(s));
-        server_client_reset_key_table_id(c);
+        server_client_set_key_table(c, None);
 
         server_client_send_ready_id(c);
         events_fire_client("client-attached", c);

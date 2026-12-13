@@ -48,6 +48,15 @@ pub fn session_number_option(s: SessionId, name: &str) -> Option<i64> {
     .flatten()
 }
 
+/// A string option of a session, or none if the session or its options are gone.
+pub fn session_string_option(s: SessionId, name: &str) -> Option<Vec<u8>> {
+    with_state(|st| {
+        st.sessions
+            .with_any(s, |s| s.options.as_deref().map(|o| o.string(name)))
+    })
+    .flatten()
+}
+
 /// Unzoom a window and note that it was zoomed, so that `server_pop_zoom` can zoom it again
 /// (adapter for the zoom code of window_.rs, which takes the pointer of a window).
 fn server_push_zoom(w: WindowId, flag: bool) {
@@ -421,30 +430,17 @@ pub fn tty_keys_colours_id(c: ClientId, text: &[u8], fg: &mut i32, bg: &mut i32)
     }
 }
 
-/// Give a client the key table that its session sets, or the root table (adapter for the client
-/// code).
-pub fn server_client_reset_key_table_id(c: ClientId) {
-    let c = client_ptr_any(c);
-    if !c.is_null() {
-        // SAFETY: the table gave the pointer of a client just now.
-        unsafe { server_client_set_key_table(c, null()) };
-    }
-}
-
 /// Make a table the key table of a client: the client takes a reference to the new table and gives
-/// up the one of the old table (adapter for the client code).
+/// up the one of the old table.
 pub fn server_client_replace_key_table_id(c: ClientId, table: KeyTableId) {
-    let (c, table) = (client_ptr_any(c), key_table_ptr(table));
-    if c.is_null() || table.is_null() {
+    if with_client(c, |_| ()).is_none() || key_table_name_any(table).is_none() {
         return;
     }
-    // SAFETY: the pointers are the ones of a client and a table that are in their tables. The
-    // client holds a reference of its table, which it gives up after it took the new one.
-    unsafe {
-        key_bindings_ref_table(table);
-        key_bindings_unref_table((*c).keytable);
-        (*c).keytable = table;
+    key_tables_ref(table);
+    if let Some(old) = with_client(c, |c| c.keytable).flatten() {
+        key_tables_unref(old);
     }
+    with_state(|st| st.clients.with_mut_any(c, |c| c.keytable = Some(table)));
 }
 
 /// Detach a client (adapter for the client code).

@@ -2327,9 +2327,8 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
     }
 
     if name == "key-table" {
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            // SAFETY: as above, `loop_` is a live client.
-            unsafe { server_client_set_key_table(loop_, null_mut()) };
+        for loop_ in all_client_ids() {
+            server_client_set_key_table(loop_, None);
         }
     }
 

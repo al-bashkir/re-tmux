@@ -2895,7 +2895,9 @@ struct client {
     exit_session: Option<Box<[u8]>>,
     exit_message: Option<Box<[u8]>>,
 
-    keytable: *mut key_table,
+    /// The key table of the client, or none until the client is made. The client holds a reference
+    /// to the table. All zero bytes are none.
+    keytable: Option<KeyTableId>,
     last_key: key_code,
     paste_time: time_t,
 
@@ -2971,10 +2973,9 @@ impl client {
             ClientText::TermName => return self.term_name.as_deref().map(<[u8]>::to_vec),
             ClientText::TermType => self.term_type,
             ClientText::TtyName => return self.ttyname.as_deref().map(<[u8]>::to_vec),
-            ClientText::KeyTable if self.keytable.is_null() => std::ptr::null(),
-            // SAFETY: the client holds a reference to its key table, so the table is valid while
-            // the client is, and its name is a C string that is not written.
-            ClientText::KeyTable => unsafe { (*self.keytable).name_ptr() },
+            // The client holds a reference to its key table, so the table is there while the client
+            // is, also when it left the index.
+            ClientText::KeyTable => return self.keytable.and_then(key_table_name_any),
         };
         // SAFETY: the strings of a client are C strings that `server_client.rs` makes with the
         // client and frees with it. The caller has the client, so it is not freed, and nothing
@@ -3095,13 +3096,6 @@ struct key_table {
     activity_time: timeval,
     key_bindings: key_bindings,
     default_key_bindings: key_bindings,
-}
-
-impl key_table {
-    /// The name as a C string (adapter for old code), valid as long as the table.
-    fn name_ptr(&self) -> *const u8 {
-        self.name.as_ptr().cast()
-    }
 }
 
 // Option data.

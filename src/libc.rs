@@ -744,20 +744,6 @@ pub fn dirname_bytes(path: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-/// result must be initialized after this function
-#[inline]
-pub unsafe fn timersub(a: *const timeval, b: *const timeval, result: *mut timeval) {
-    // implemented as a macro by most libc's
-    unsafe {
-        (*result).tv_sec = (*a).tv_sec - (*b).tv_sec;
-        (*result).tv_usec = (*a).tv_usec - (*b).tv_usec;
-        if (*result).tv_usec < 0 {
-            (*result).tv_sec -= 1;
-            (*result).tv_usec += 1000000;
-        }
-    }
-}
-
 pub struct timer(*const libc::timeval);
 impl timer {
     pub unsafe fn new(ptr: *const libc::timeval) -> Self {
@@ -785,10 +771,6 @@ impl PartialOrd for timer {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
-}
-
-pub unsafe fn strcmp(cs: *const u8, ct: *const u8) -> i32 {
-    unsafe { ::libc::strcmp(cs.cast(), ct.cast()) }
 }
 
 pub unsafe fn strcmp_(left: *const u8, right: &str) -> std::cmp::Ordering {

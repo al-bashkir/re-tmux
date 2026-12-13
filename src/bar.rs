@@ -671,8 +671,8 @@ unsafe fn option_style(c: *mut client, oo: &options, name: &CStr, default: &str)
 unsafe fn prefix_held(c: *mut client) -> bool {
     // SAFETY: the caller gives a valid client, which has a key table.
     unsafe {
-        let name = server_client_get_key_table(c);
-        libc::strcmp((*(*c).keytable).name_ptr(), name) != 0
+        (*c).keytable
+            .is_some_and(|table| !server_client_is_default_key_table(client_id_of(c), table))
     }
 }
 

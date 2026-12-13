@@ -201,65 +201,59 @@ pub unsafe fn server_client_check_nested(c: *mut client) -> bool {
     }
 }
 
-/// Set client key table.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_set_key_table(c: *mut client, mut name: *const u8) {
-    unsafe {
-        if name.is_null() {
-            name = server_client_get_key_table(c);
-        }
+/// Set client key table: the table with this name, or the default key table of the client if
+/// there is no name. The client gives up its old table, takes a reference to the new one and notes
+/// the time of the change in it.
+pub fn server_client_set_key_table(c: ClientId, name: Option<&[u8]>) {
+    let name = name.map_or_else(|| server_client_get_key_table(c), <[u8]>::to_vec);
 
-        key_bindings_unref_table((*c).keytable);
-        (*c).keytable = key_bindings_get_table(name, true);
-        key_bindings_ref_table((*c).keytable);
-        if libc::gettimeofday(&raw mut (*(*c).keytable).activity_time, null_mut()) != 0 {
+    if let Some(old) = with_client(c, |c| c.keytable).flatten() {
+        key_tables_unref(old);
+    }
+    let table = key_tables_get(&name, true);
+    client_update(c, |c| c.keytable = table);
+    if let Some(table) = table {
+        key_tables_ref(table);
+        let Some(now) = crate::event_::now() else {
             fatal("gettimeofday failed");
-        }
+        };
+        key_table_touch(table, now);
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn server_client_key_table_activity_diff(c: *mut client) -> u64 {
-    unsafe {
-        let mut diff: libc::timeval = zeroed();
-        timersub(
-            &raw const (*c).activity_time,
-            &raw const (*(*c).keytable).activity_time,
-            &raw mut diff,
-        );
-        (diff.tv_sec as u64 * 1000u64) + (diff.tv_usec as u64 / 1000u64)
+/// The time in milliseconds from the last activity of the key table of a client (the activity
+/// time of the table is the time of its last set) to the last activity of the client.
+pub fn server_client_key_table_activity_diff(c: ClientId) -> u64 {
+    let Some((activity, table)) = with_client(c, |c| (c.activity_time, c.keytable)) else {
+        return 0;
+    };
+    let Some(table_time) = table.and_then(key_table_activity_time) else {
+        return 0;
+    };
+    let mut sec = activity.tv_sec - table_time.tv_sec;
+    let mut usec = activity.tv_usec - table_time.tv_usec;
+    if usec < 0 {
+        sec -= 1;
+        usec += 1000000;
     }
+    (sec as u64 * 1000u64) + (usec as u64 / 1000u64)
 }
 
-/// Get default key table.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_get_key_table(c: *mut client) -> *const u8 {
-    unsafe {
-        let s = (*c).session_ptr();
-        if s.is_null() {
-            return c!("root");
-        }
-
-        let name = options_get_string_((*s).options_ref(), "key-table");
-        if *name == b'\0' {
-            return c!("root");
-        }
-        name
-    }
+/// Get default key table: the option `key-table` of the session of the client, or `root` if there
+/// is no session or the option is empty.
+pub fn server_client_get_key_table(c: ClientId) -> Vec<u8> {
+    with_client(c, client_session_id)
+        .flatten()
+        .and_then(|s| session_string_option(s, "key-table"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| b"root".to_vec())
 }
 
 /// The name of the key table that a client uses when it has no prefix: none if the client is gone
 /// (adapter for the formats, which have the ID of the client).
-#[expect(unsafe_code)]
 pub fn client_default_key_table(c: ClientId) -> Option<Vec<u8>> {
-    let c = client_ptr_any(c);
-    if c.is_null() {
-        return None;
-    }
-    // SAFETY: the pointer is the one of a client in the table. The function reads the options of
-    // the session of the client and gives a C string that lives until the options change, and it
-    // is copied at once.
-    Some(unsafe { cstr_bytes(server_client_get_key_table(c)) }?.to_vec())
+    with_client(c, |_| ())?;
+    Some(server_client_get_key_table(c))
 }
 
 /// Does the terminal of a client have the capability `name` (`tty_term_has_name`)? False if the
@@ -284,10 +278,32 @@ pub fn client_term_has_feature(c: ClientId, name: &str) -> bool {
         && tty_feature_present(unsafe { &*term }, name, flags.intersects(client_flag::UTF8))
 }
 
+/// The key table of a client: a client has one from the moment it is made.
+fn client_key_table(c: ClientId) -> KeyTableId {
+    with_client(c, |c| c.keytable)
+        .flatten()
+        .expect("a client has a key table")
+}
+
+/// The name of a key table for the log: looked up when the line is written.
+struct TableName(KeyTableId);
+
+impl std::fmt::Display for TableName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match key_table_name_any(self.0) {
+            Some(name) => write!(f, "{}", _b(&name)),
+            None => Ok(()),
+        }
+    }
+}
+
+fn table_name(table: KeyTableId) -> TableName {
+    TableName(table)
+}
+
 /// Is this table the default key table?
-#[expect(unsafe_code)]
-pub unsafe fn server_client_is_default_key_table(c: *mut client, table: *mut key_table) -> bool {
-    unsafe { libc::strcmp((*table).name_ptr(), server_client_get_key_table(c)) == 0 }
+pub fn server_client_is_default_key_table(c: ClientId, table: KeyTableId) -> bool {
+    key_table_is(table, &server_client_get_key_table(c))
 }
 
 /// Make a client that is not in the table yet: the plain fields of a client that has just
@@ -360,8 +376,10 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
 
         status_init(c);
 
-        (*c).keytable = key_bindings_get_table(c!("root"), true);
-        key_bindings_ref_table((*c).keytable);
+        (*c).keytable = key_tables_get(b"root", true);
+        if let Some(table) = (*c).keytable {
+            key_tables_ref(table);
+        }
 
         (*c).repeat_timer
             .set(server_client_repeat_timer, id_bits(ClientId(id)));
@@ -653,10 +671,12 @@ pub fn server_client_lost_id(id: ClientId) {
         c.cycle_timer.del();
         c.keytable
     })
-    .unwrap_or(null_mut());
+    .flatten();
 
-    // SAFETY: the client holds a reference to its key table until this unref.
-    unsafe { key_bindings_unref_table(keytable) };
+    // The client holds a reference to its key table until this unref.
+    if let Some(keytable) = keytable {
+        key_tables_unref(keytable);
+    }
 
     client_update(id, |c| c.message_timer.del());
 
@@ -1807,14 +1827,15 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
         } else {
             ec
         };
+        let cid = client_id_of(c);
         let mut key = (*event).key;
         let m = &raw mut (*event).m;
         let s = (*c).session_ptr();
 
         let mut tv: libc::timeval = zeroed();
         let mut bd: *mut key_binding;
-        let mut table: *mut key_table;
-        let mut first: *mut key_table;
+        let mut table: KeyTableId;
+        let mut first: KeyTableId;
         let mut fs = cmd_find_state::default();
         let wl: *mut winlink;
         let wp: *mut window_pane;
@@ -1930,14 +1951,16 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
 
                     // Work out the current key table. If the pane is in a mode, use
                     // the mode table instead of the default key table.
-                    table = if server_client_is_default_key_table(c, (*c).keytable)
+                    table = if server_client_is_default_key_table(cid, client_key_table(cid))
                         && !wp.is_null()
                         && let Some(wme) = NonNull::new(window_pane_mode_first(wp))
                         && let Some(name) = window_pane_mode_key_table(wme)
+                        && let Some(mode_table) =
+                            key_tables_get(CStr::from_ptr(name.cast()).to_bytes(), true)
                     {
-                        key_bindings_get_table(name, true)
+                        mode_table
                     } else {
-                        (*c).keytable
+                        client_key_table(cid)
                     };
                     first = table;
 
@@ -1949,9 +1972,9 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                         key0 = key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
                         if (key0 == (prefix & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS))
                             || key0 == (prefix2 & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS)))
-                            && !streq_((*table).name_ptr(), "prefix")
+                            && !key_table_is(table, b"prefix")
                         {
-                            server_client_set_key_table(c, c!("prefix"));
+                            server_client_set_key_table(cid, Some(b"prefix"));
                             server_status_client(c);
                             break 'out;
                         }
@@ -1960,26 +1983,22 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                         'try_again: loop {
                             // Log key table.
                             if wp.is_null() {
-                                log_debug!("key table {} (no pane)", _s((*table).name_ptr()));
+                                log_debug!("key table {} (no pane)", table_name(table));
                             } else {
-                                log_debug!(
-                                    "key table {} (pane %%{})",
-                                    _s((*table).name_ptr()),
-                                    (*wp).id
-                                );
+                                log_debug!("key table {} (pane %%{})", table_name(table), (*wp).id);
                             }
                             if (*c).flags.intersects(client_flag::REPEAT) {
                                 log_debug!("currently repeating");
                             }
 
-                            bd = key_bindings_get(key_table_id_of(table), key0);
+                            bd = key_bindings_get(table, key0);
 
                             // If prefix-timeout is enabled and we're in the prefix table, see if
                             // the timeout has been exceeded. Revert to the root table if so.
                             prefix_delay = options_global_number("prefix-timeout") as u64;
                             if prefix_delay > 0
-                                && streq_((*table).name_ptr(), "prefix")
-                                && server_client_key_table_activity_diff(c) > prefix_delay
+                                && key_table_is(table, b"prefix")
+                                && server_client_key_table_activity_diff(cid) > prefix_delay
                             {
                                 if !bd.is_null()
                                     && (*c).flags.intersects(client_flag::REPEAT)
@@ -1988,9 +2007,9 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                                     log_debug!("prefix timeout ignored, repeat is active");
                                 } else {
                                     log_debug!("prefix timeout exceeded");
-                                    server_client_set_key_table(c, null_mut());
-                                    table = (*c).keytable;
-                                    first = (*c).keytable;
+                                    server_client_set_key_table(cid, None);
+                                    table = client_key_table(cid);
+                                    first = table;
                                     server_status_client(c);
                                     continue 'table_changed;
                                 }
@@ -2007,20 +2026,20 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                                 {
                                     log_debug!(
                                         "found in key table {} (not repeating)",
-                                        _s((*table).name_ptr())
+                                        table_name(table)
                                     );
-                                    server_client_set_key_table(c, null_mut());
-                                    table = (*c).keytable;
-                                    first = (*c).keytable;
+                                    server_client_set_key_table(cid, None);
+                                    table = client_key_table(cid);
+                                    first = table;
                                     (*c).flags &= !client_flag::REPEAT;
                                     server_status_client(c);
                                     continue 'table_changed;
                                 }
-                                log_debug!("found in key table {}", _s((*table).name_ptr()));
+                                log_debug!("found in key table {}", table_name(table));
 
                                 // Take a reference to this table to make sure the key binding
                                 // doesn't disappear.
-                                key_bindings_ref_table(table);
+                                key_tables_ref(table);
 
                                 // If this is a repeating key, start the timer. Otherwise reset
                                 // the client back to the root table.
@@ -2035,7 +2054,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                                     (*c).repeat_timer.add(Some(&tv));
                                 } else {
                                     (*c).flags &= !client_flag::REPEAT;
-                                    server_client_set_key_table(c, null_mut());
+                                    server_client_set_key_table(cid, None);
                                 }
                                 server_status_client(c);
 
@@ -2050,7 +2069,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                                     event.as_ref(),
                                     Some(&fs),
                                 );
-                                key_bindings_unref_table(table);
+                                key_tables_unref(table);
                                 break 'out;
                             }
 
@@ -2074,13 +2093,13 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
 
                             // No match in this table. If not in the root table or if repeating
                             // switch the client back to the root table and try again.
-                            log_debug!("not found in key table {}", _s((*table).name_ptr()));
-                            if !server_client_is_default_key_table(c, table)
+                            log_debug!("not found in key table {}", table_name(table));
+                            if !server_client_is_default_key_table(cid, table)
                                 || (*c).flags.intersects(client_flag::REPEAT)
                             {
                                 log_debug!("trying in root table");
-                                server_client_set_key_table(c, null_mut());
-                                table = (*c).keytable;
+                                server_client_set_key_table(cid, None);
+                                table = client_key_table(cid);
                                 if (*c).flags.intersects(client_flag::REPEAT) {
                                     first = table;
                                 }
@@ -2092,7 +2111,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
                             // No match in the root table either. If this wasn't the first table
                             // tried, don't pass the key to the pane.
                             if first != table && !flags.intersects(client_flag::REPEAT) {
-                                server_client_set_key_table(c, null_mut());
+                                server_client_set_key_table(cid, None);
                                 server_status_client(c);
                                 break 'out;
                             }
@@ -2978,7 +2997,7 @@ extern "C-unwind" fn server_client_repeat_timer(_fd: i32, _events: i16, arg: *mu
         }
 
         if (*c).flags.intersects(client_flag::REPEAT) {
-            server_client_set_key_table(c, null_mut());
+            server_client_set_key_table(client_id_of(c), None);
             (*c).flags &= !client_flag::REPEAT;
             server_status_client(c);
         }

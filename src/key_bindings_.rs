@@ -194,17 +194,6 @@ pub fn key_table_ptr(id: KeyTableId) -> *mut key_table {
     with_state(|st| st.key_tables.get(id)).map_or(null_mut(), NonNull::as_ptr)
 }
 
-/// The table with this name (adapter for old code with a C string), or null. A new table has one
-/// reference, which the name index holds.
-///
-/// # Safety
-/// `name` points to a NUL-terminated string.
-pub unsafe fn key_bindings_get_table(name: *const u8, create: bool) -> *mut key_table {
-    // SAFETY: the caller gives a NUL-terminated string.
-    let name = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
-    key_tables_get(name, create).map_or(null_mut(), key_table_ptr)
-}
-
 /// The first table in the order of the names. The order is the byte order of the names, as
 /// `strcmp`.
 pub fn key_tables_first() -> Option<KeyTableId> {
@@ -242,6 +231,32 @@ pub unsafe fn key_bindings_ref_table(table: *mut key_table) {
     with_state(|st| st.key_tables.add_ref(id));
 }
 
+/// Take a reference to a table.
+pub fn key_tables_ref(id: KeyTableId) {
+    with_state(|st| st.key_tables.add_ref(id));
+}
+
+/// The name of a table that is live or closed: a client keeps its table after the table left the
+/// index, until the client leaves it.
+pub fn key_table_name_any(id: KeyTableId) -> Option<Vec<u8>> {
+    with_state(|st| st.key_tables.with_any(id, |t| t.name.as_bytes().to_vec()))
+}
+
+/// Is the name of this table (live or closed) `name`?
+pub fn key_table_is(id: KeyTableId, name: &[u8]) -> bool {
+    with_state(|st| st.key_tables.with_any(id, |t| t.name.as_bytes() == name)) == Some(true)
+}
+
+/// Set the time of the last activity of a table to now.
+pub fn key_table_touch(id: KeyTableId, now: timeval) {
+    with_state(|st| st.key_tables.with_mut_any(id, |t| t.activity_time = now));
+}
+
+/// The time of the last activity of a table (live or closed).
+pub fn key_table_activity_time(id: KeyTableId) -> Option<timeval> {
+    with_state(|st| st.key_tables.with_any(id, |t| t.activity_time))
+}
+
 /// Take the table out of the name index: no search finds it, and a table with the same name can be
 /// made. The table stays while a reference to it is held. The caller gives up the reference of the
 /// index with `key_tables_unref`.
@@ -260,7 +275,7 @@ fn key_tables_unindex(id: KeyTableId) {
 /// Remove one reference of a table. The last one frees the table and its bindings (in key order,
 /// the bindings and then the defaults). If this is the last reference, no pointer to the table or
 /// to its bindings is used again.
-fn key_tables_unref(id: KeyTableId) {
+pub fn key_tables_unref(id: KeyTableId) {
     if with_state(|st| st.key_tables.remove_ref(id)) != Some(0) {
         return;
     }
@@ -633,13 +648,9 @@ pub fn key_bindings_unbind_table(name: &[u8]) {
         return;
     };
     key_tables_unindex(table);
-    let ptr = key_table_ptr(table);
-    for c in all_clients().map(NonNull::as_ptr) {
-        // SAFETY: `all_clients` gives live clients, and the body adds and removes no client.
-        unsafe {
-            if (*c).keytable == ptr {
-                server_client_set_key_table(c, null_mut());
-            }
+    for c in all_client_ids() {
+        if with_client(c, |c| c.keytable) == Some(Some(table)) {
+            server_client_set_key_table(c, None);
         }
     }
     // The reference is the one of the index.
@@ -1179,9 +1190,7 @@ mod tests {
         let ptr = key_table_ptr(id);
         // SAFETY: the table is live.
         assert_eq!(unsafe { key_table_id_of(ptr) }, id);
-        // SAFETY: the table is live, and its name is a C string.
-        let name = unsafe { CStr::from_ptr((*ptr).name_ptr().cast()) };
-        assert_eq!(name.to_bytes(), b"x");
+        assert_eq!(key_table_name_any(id).as_deref(), Some(&b"x"[..]));
     }
 
     #[test]
