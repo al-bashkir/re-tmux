@@ -145,9 +145,6 @@ pub enum InputOwner {
 #[repr(C)]
 pub struct input_ctx {
     wp: *mut window_pane,
-    /// The write context of the parse that runs (none until the first parse starts it). A parse
-    /// starts it again at its start, so it never outlives the screen of the parse.
-    ctx: Option<screen_write_ctx<'static>>,
     palette: *mut colour_palette,
     c: *mut client,
 
@@ -201,17 +198,6 @@ impl input_ctx {
     /// The number of bytes in the collected string.
     fn input_len(&self) -> usize {
         self.input_buf.len().saturating_sub(1)
-    }
-
-    /// The write context of the parse that runs (adapter for the screen write functions). It is
-    /// null if no parse has started one. The pointer stays valid until the next start of a context.
-    fn sctx(&mut self) -> *mut screen_write_ctx<'static> {
-        self.ctx.as_mut().map_or(null_mut(), std::ptr::from_mut)
-    }
-
-    /// The screen of the write context of the parse (null if no parse has started one).
-    fn sscreen(&self) -> *mut screen {
-        self.ctx.as_ref().map_or(null_mut(), |ctx| ctx.s)
     }
 }
 
@@ -374,6 +360,13 @@ static INPUT_CSI_TABLE: [input_table_entry; 43] = [
     input_table_entry::new_csi('u', c"", input_csi_type::INPUT_CSI_RCP),
 ];
 
+/// The handler of a transition: it gets the parser and the writer of the parse that runs. A
+/// non-zero result keeps the state.
+type InputHandler = unsafe fn(&mut input_ctx, &mut screen_write_ctx<'_>) -> i32;
+
+/// The exit function of a state: it gets the parser and the writer of the parse that runs.
+type InputExit = unsafe fn(&mut input_ctx, &mut screen_write_ctx<'_>);
+
 /// Input transition.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -381,7 +374,7 @@ pub struct input_transition {
     first: i32,
     last: i32,
 
-    handler: Option<unsafe fn(&mut input_ctx) -> i32>,
+    handler: Option<InputHandler>,
     handler_is_input_print: bool,
     state: Option<&'static input_state>,
 }
@@ -389,7 +382,7 @@ impl input_transition {
     const fn new(
         first: i32,
         last: i32,
-        handler: Option<unsafe fn(&mut input_ctx) -> i32>,
+        handler: Option<InputHandler>,
         state: Option<&'static input_state>,
     ) -> Self {
         Self {
@@ -416,16 +409,16 @@ impl input_transition {
 #[repr(C)]
 pub struct input_state {
     name: SyncCharPtr,
-    enter: Option<unsafe fn(&mut input_ctx)>,
-    exit: Option<unsafe fn(&mut input_ctx)>,
+    enter: Option<fn(&mut input_ctx)>,
+    exit: Option<InputExit>,
     transitions: Option<&'static [input_transition]>,
 }
 
 impl input_state {
     const fn new(
         name: &'static CStr,
-        enter: Option<unsafe fn(&mut input_ctx)>,
-        exit: Option<unsafe fn(&mut input_ctx)>,
+        enter: Option<fn(&mut input_ctx)>,
+        exit: Option<InputExit>,
         transitions: Option<&'static [input_transition]>,
     ) -> Self {
         Self {
@@ -600,7 +593,7 @@ static INPUT_STATE_ESC_ENTER_TABLE: [input_transition; 22] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_ESC_INTERMEDIATE),
         ),
         input_transition::new(
@@ -662,7 +655,7 @@ static INPUT_STATE_ESC_INTERMEDIATE_TABLE: [input_transition; 9] = concat_array(
         input_transition::new(0x00, 0x17, Some(input_c0_dispatch), None),
         input_transition::new(0x19, 0x19, Some(input_c0_dispatch), None),
         input_transition::new(0x1c, 0x1f, Some(input_c0_dispatch), None),
-        input_transition::new(0x20, 0x2f, Some(input_intermediate), None),
+        input_transition::new(0x20, 0x2f, Some(|ictx, _| input_intermediate(ictx)), None),
         input_transition::new(
             0x30,
             0x7e,
@@ -682,31 +675,31 @@ static INPUT_STATE_CSI_ENTER_TABLE: [input_transition; 13] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_CSI_INTERMEDIATE),
         ),
         input_transition::new(
             0x30,
             0x39,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_CSI_PARAMETER),
         ),
         input_transition::new(
             0x3a,
             0x3a,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_CSI_PARAMETER),
         ),
         input_transition::new(
             0x3b,
             0x3b,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_CSI_PARAMETER),
         ),
         input_transition::new(
             0x3c,
             0x3f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_CSI_PARAMETER),
         ),
         input_transition::new(
@@ -728,12 +721,12 @@ static INPUT_STATE_CSI_PARAMETER_TABLE: [input_transition; 13] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_CSI_INTERMEDIATE),
         ),
-        input_transition::new(0x30, 0x39, Some(input_parameter), None),
-        input_transition::new(0x3a, 0x3a, Some(input_parameter), None),
-        input_transition::new(0x3b, 0x3b, Some(input_parameter), None),
+        input_transition::new(0x30, 0x39, Some(|ictx, _| input_parameter(ictx)), None),
+        input_transition::new(0x3a, 0x3a, Some(|ictx, _| input_parameter(ictx)), None),
+        input_transition::new(0x3b, 0x3b, Some(|ictx, _| input_parameter(ictx)), None),
         input_transition::new(0x3c, 0x3f, None, Some(&INPUT_STATE_CSI_IGNORE)),
         input_transition::new(
             0x40,
@@ -751,7 +744,7 @@ static INPUT_STATE_CSI_INTERMEDIATE_TABLE: [input_transition; 10] = concat_array
         input_transition::new(0x00, 0x17, Some(input_c0_dispatch), None),
         input_transition::new(0x19, 0x19, Some(input_c0_dispatch), None),
         input_transition::new(0x1c, 0x1f, Some(input_c0_dispatch), None),
-        input_transition::new(0x20, 0x2f, Some(input_intermediate), None),
+        input_transition::new(0x20, 0x2f, Some(|ictx, _| input_intermediate(ictx)), None),
         input_transition::new(0x30, 0x3f, None, Some(&INPUT_STATE_CSI_IGNORE)),
         input_transition::new(
             0x40,
@@ -784,32 +777,32 @@ static INPUT_STATE_DCS_ENTER_TABLE: [input_transition; 13] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_DCS_INTERMEDIATE),
         ),
         input_transition::new(
             0x30,
             0x39,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_DCS_PARAMETER),
         ),
         input_transition::new(0x3a, 0x3a, None, Some(&INPUT_STATE_DCS_IGNORE)),
         input_transition::new(
             0x3b,
             0x3b,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_DCS_PARAMETER),
         ),
         input_transition::new(
             0x3c,
             0x3f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_DCS_PARAMETER),
         ),
         input_transition::new(
             0x40,
             0x7e,
-            Some(input_input),
+            Some(|ictx, _| input_input(ictx)),
             Some(&INPUT_STATE_DCS_HANDLER),
         ),
         input_transition::new(0x7f, 0xff, None, None),
@@ -825,17 +818,17 @@ static INPUT_STATE_DCS_PARAMETER_TABLE: [input_transition; 13] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_DCS_INTERMEDIATE),
         ),
-        input_transition::new(0x30, 0x39, Some(input_parameter), None),
+        input_transition::new(0x30, 0x39, Some(|ictx, _| input_parameter(ictx)), None),
         input_transition::new(0x3a, 0x3a, None, Some(&INPUT_STATE_DCS_IGNORE)),
-        input_transition::new(0x3b, 0x3b, Some(input_parameter), None),
+        input_transition::new(0x3b, 0x3b, Some(|ictx, _| input_parameter(ictx)), None),
         input_transition::new(0x3c, 0x3f, None, Some(&INPUT_STATE_DCS_IGNORE)),
         input_transition::new(
             0x40,
             0x7e,
-            Some(input_input),
+            Some(|ictx, _| input_input(ictx)),
             Some(&INPUT_STATE_DCS_HANDLER),
         ),
         input_transition::new(0x7f, 0xff, None, None),
@@ -848,12 +841,12 @@ static INPUT_STATE_DCS_INTERMEDIATE_TABLE: [input_transition; 10] = concat_array
         input_transition::new(0x00, 0x17, None, None),
         input_transition::new(0x19, 0x19, None, None),
         input_transition::new(0x1c, 0x1f, None, None),
-        input_transition::new(0x20, 0x2f, Some(input_intermediate), None),
+        input_transition::new(0x20, 0x2f, Some(|ictx, _| input_intermediate(ictx)), None),
         input_transition::new(0x30, 0x3f, None, Some(&INPUT_STATE_DCS_IGNORE)),
         input_transition::new(
             0x40,
             0x7e,
-            Some(input_input),
+            Some(|ictx, _| input_input(ictx)),
             Some(&INPUT_STATE_DCS_HANDLER),
         ),
         input_transition::new(0x7f, 0xff, None, None),
@@ -862,9 +855,9 @@ static INPUT_STATE_DCS_INTERMEDIATE_TABLE: [input_transition; 10] = concat_array
 
 static INPUT_STATE_DCS_HANDLER_TABLE: [input_transition; 3] = [
     // No INPUT_STATE_ANYWHERE
-    input_transition::new(0x00, 0x1a, Some(input_input), None),
+    input_transition::new(0x00, 0x1a, Some(|ictx, _| input_input(ictx)), None),
     input_transition::new(0x1b, 0x1b, None, Some(&INPUT_STATE_DCS_ESCAPE)),
-    input_transition::new(0x1c, 0xff, Some(input_input), None),
+    input_transition::new(0x1c, 0xff, Some(|ictx, _| input_input(ictx)), None),
 ];
 
 static INPUT_STATE_DCS_ESCAPE_TABLE: [input_transition; 3] = [
@@ -872,7 +865,7 @@ static INPUT_STATE_DCS_ESCAPE_TABLE: [input_transition; 3] = [
     input_transition::new(
         0x00,
         0x5b,
-        Some(input_input),
+        Some(|ictx, _| input_input(ictx)),
         Some(&INPUT_STATE_DCS_HANDLER),
     ),
     input_transition::new(
@@ -884,7 +877,7 @@ static INPUT_STATE_DCS_ESCAPE_TABLE: [input_transition; 3] = [
     input_transition::new(
         0x5d,
         0xff,
-        Some(input_input),
+        Some(|ictx, _| input_input(ictx)),
         Some(&INPUT_STATE_DCS_HANDLER),
     ),
 ];
@@ -903,11 +896,16 @@ static INPUT_STATE_OSC_STRING_TABLE: [input_transition; 9] = concat_array(
     INPUT_STATE_ANYWHERE!(),
     [
         input_transition::new(0x00, 0x06, None, None),
-        input_transition::new(0x07, 0x07, Some(input_end_bel), Some(&INPUT_STATE_GROUND)),
+        input_transition::new(
+            0x07,
+            0x07,
+            Some(|ictx, _| input_end_bel(ictx)),
+            Some(&INPUT_STATE_GROUND),
+        ),
         input_transition::new(0x08, 0x17, None, None),
         input_transition::new(0x19, 0x19, None, None),
         input_transition::new(0x1c, 0x1f, None, None),
-        input_transition::new(0x20, 0xff, Some(input_input), None),
+        input_transition::new(0x20, 0xff, Some(|ictx, _| input_input(ictx)), None),
     ],
 );
 
@@ -917,7 +915,7 @@ static INPUT_STATE_APC_STRING_TABLE: [input_transition; 7] = concat_array(
         input_transition::new(0x00, 0x17, None, None),
         input_transition::new(0x19, 0x19, None, None),
         input_transition::new(0x1c, 0x1f, None, None),
-        input_transition::new(0x20, 0xff, Some(input_input), None),
+        input_transition::new(0x20, 0xff, Some(|ictx, _| input_input(ictx)), None),
     ],
 );
 
@@ -927,7 +925,7 @@ static INPUT_STATE_RENAME_STRING_TABLE: [input_transition; 7] = concat_array(
         input_transition::new(0x00, 0x17, None, None),
         input_transition::new(0x19, 0x19, None, None),
         input_transition::new(0x1c, 0x1f, None, None),
-        input_transition::new(0x20, 0xff, Some(input_input), None),
+        input_transition::new(0x20, 0xff, Some(|ictx, _| input_input(ictx)), None),
     ],
 );
 
@@ -956,19 +954,14 @@ fn input_table_compare(ictx: &input_ctx, entry: &input_table_entry) -> std::cmp:
 }
 
 /// Stop UTF-8 and enter an invalid character.
-#[expect(unsafe_code)]
-unsafe fn input_stop_utf8(ictx: &mut input_ctx) {
+fn input_stop_utf8(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     static REPLACEMENT_CHARACTER: utf8_data = utf8_data::new(*b"\xef\xbf\xbd", 3, 3, 1);
 
-    unsafe {
-        let sctx = ictx.sctx();
-
-        if ictx.utf8started != 0 {
-            utf8_copy(&mut ictx.cell.cell.data, &REPLACEMENT_CHARACTER);
-            (*sctx).collect_add(&ictx.cell.cell);
-        }
-        ictx.utf8started = 0;
+    if ictx.utf8started != 0 {
+        utf8_copy(&mut ictx.cell.cell.data, &REPLACEMENT_CHARACTER);
+        sctx.collect_add(&ictx.cell.cell);
     }
+    ictx.utf8started = 0;
 }
 
 /// Timer
@@ -1051,33 +1044,24 @@ fn input_reset_cell(ictx: &mut input_ctx) {
 }
 
 /// Save screen state.
-#[expect(unsafe_code)]
-unsafe fn input_save_state(ictx: &mut input_ctx) {
-    unsafe {
-        let sctx: *mut screen_write_ctx = ictx.sctx();
-        let s: *mut screen = (*sctx).s;
+fn input_save_state(ictx: &mut input_ctx, sctx: &screen_write_ctx<'_>) {
+    let s = sctx.screen();
 
-        memcpy__(&raw mut ictx.old_cell, &raw const ictx.cell);
-        ictx.old_cx = (*s).cx;
-        ictx.old_cy = (*s).cy;
-        ictx.old_mode = (*s).mode;
-    }
+    ictx.old_cell = ictx.cell;
+    ictx.old_cx = s.cx;
+    ictx.old_cy = s.cy;
+    ictx.old_mode = s.mode;
 }
 
 /// Restore screen state.
-#[expect(unsafe_code)]
-unsafe fn input_restore_state(ictx: &mut input_ctx) {
-    unsafe {
-        let sctx: *mut screen_write_ctx = ictx.sctx();
-
-        memcpy__(&raw mut ictx.cell, &raw const ictx.old_cell);
-        if ictx.old_mode.intersects(mode_flag::MODE_ORIGIN) {
-            (*sctx).mode_set(mode_flag::MODE_ORIGIN);
-        } else {
-            (*sctx).mode_clear(mode_flag::MODE_ORIGIN);
-        }
-        (*sctx).cursormove(ictx.old_cx as i32, ictx.old_cy as i32, 0);
+fn input_restore_state(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    ictx.cell = ictx.old_cell;
+    if ictx.old_mode.intersects(mode_flag::MODE_ORIGIN) {
+        sctx.mode_set(mode_flag::MODE_ORIGIN);
+    } else {
+        sctx.mode_clear(mode_flag::MODE_ORIGIN);
     }
+    sctx.cursormove(ictx.old_cx as i32, ictx.old_cy as i32, 0);
 }
 
 /// Initialise input parser. The owner (a pane, a popup or a copy mode) holds the box, and drops
@@ -1094,7 +1078,6 @@ pub unsafe fn input_init(
         // all zero bytes are the state of C `xcalloc`.
         let mut ictx = Box::new(input_ctx {
             wp,
-            ctx: None,
             palette,
             c,
             cell: zeroed(),
@@ -1165,21 +1148,20 @@ impl Drop for input_ctx {
 // Reset input state and clear screen.
 
 #[expect(unsafe_code)]
-pub unsafe fn input_reset(ictx: &mut input_ctx, clear: i32) {
+unsafe fn input_reset(ictx: &mut input_ctx, clear: i32) {
     unsafe {
         let wp = ictx.wp;
 
         input_reset_cell(ictx);
 
         if clear != 0 && !wp.is_null() {
-            ictx.ctx = Some(if window_pane_mode_first(wp).is_null() {
+            let mut sctx = if window_pane_mode_first(wp).is_null() {
                 screen_write_start_pane(wp, &raw mut (*wp).base)
             } else {
                 screen_write_start(&raw mut (*wp).base)
-            });
-            let sctx = ictx.sctx();
-            (*sctx).reset();
-            screen_write_stop(sctx);
+            };
+            sctx.reset();
+            sctx.stop();
         }
 
         input_clear(ictx);
@@ -1207,10 +1189,14 @@ pub fn input_pending(ictx: &input_ctx) -> &[u8] {
 /// Leave the state of the parser and enter the state of the transition (a transition without a
 /// state keeps the state, and enters it again).
 #[expect(unsafe_code)]
-pub unsafe fn input_set_state(ictx: &mut input_ctx, itr: &'static input_transition) {
+unsafe fn input_set_state(
+    ictx: &mut input_ctx,
+    sctx: &mut screen_write_ctx<'_>,
+    itr: &'static input_transition,
+) {
     unsafe {
         if let Some(exit) = ictx.state.exit {
-            exit(ictx);
+            exit(ictx, sctx);
         }
 
         if let Some(state) = itr.state {
@@ -1275,12 +1261,13 @@ fn input_put(owner: InputOwner, ictx: Box<input_ctx>) {
     }
 }
 
-/// Parse data.
+/// Parse data. The writer of the parse is made for the buffer by the caller, and the caller stops it
+/// after the parse.
 ///
 /// # Safety
-/// The screen write context of the parser is started.
+/// The handlers read the pane, the palette and the client of the parser by pointer: they are valid.
 #[expect(unsafe_code)]
-unsafe fn input_parse(ictx: &mut input_ctx, buf: &[u8]) {
+unsafe fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]) {
     // The state of the last search, and the transition that it found.
     let mut state: Option<&'static input_state> = None;
     let mut found: Option<&'static input_transition> = None;
@@ -1315,15 +1302,15 @@ unsafe fn input_parse(ictx: &mut input_ctx, buf: &[u8]) {
         // sequences that don't make a terminal change, but they should
         // be the minority.
         if !itr.handler_is_input_print {
-            // SAFETY: the caller started the context.
-            unsafe { (*ictx.sctx()).collect_end() };
+            sctx.collect_end();
         }
 
         // Execute the handler, if any. Don't switch state if it
         // returns non-zero.
-        // SAFETY: the caller started the context, which the handlers use.
+        // SAFETY: the pane, the palette and the client of the parser are valid (the contract of the
+        // function).
         if let Some(handler) = itr.handler
-            && unsafe { handler(ictx) } != 0
+            && unsafe { handler(ictx, sctx) } != 0
         {
             continue;
         }
@@ -1331,7 +1318,7 @@ unsafe fn input_parse(ictx: &mut input_ctx, buf: &[u8]) {
         // And switch state, if necessary.
         if itr.state.is_some() {
             // SAFETY: as above.
-            unsafe { input_set_state(ictx, itr) };
+            unsafe { input_set_state(ictx, sctx, itr) };
         }
 
         // If not in ground state, save input.
@@ -1401,16 +1388,16 @@ fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
         }
 
         // NULL wp if there is a mode set as don't want to update the tty.
-        ictx.ctx = Some(if window_pane_mode_first(wp).is_null() {
+        let mut sctx = if window_pane_mode_first(wp).is_null() {
             screen_write_start_pane(wp, &raw mut (*wp).base)
         } else {
             screen_write_start(&raw mut (*wp).base)
-        });
+        };
 
         // log_debug!("{}: %%{} {}, {} bytes: %.*s", "input_parse_buffer", (*wp).id, ictx.state).name, len, (int)len, buf);
 
-        input_parse(ictx, buf);
-        screen_write_stop(ictx.sctx());
+        input_parse(ictx, &mut sctx, buf);
+        sctx.stop();
     }
 }
 
@@ -1434,9 +1421,9 @@ pub unsafe fn input_parse_screen(
     };
     // SAFETY: the caller gives the screen, and the context is started for the parse.
     unsafe {
-        ictx.ctx = Some(screen_write_start_target(s, target));
-        input_parse(&mut ictx, buf);
-        screen_write_stop(ictx.sctx());
+        let mut sctx = screen_write_start_target(s, target);
+        input_parse(&mut ictx, &mut sctx, buf);
+        sctx.stop();
     }
     input_put(owner, ictx);
 }
@@ -1553,32 +1540,27 @@ fn input_ground(ictx: &mut input_ctx) {
 }
 
 /// Output this character to the screen.
-#[expect(unsafe_code)]
-unsafe fn input_print(ictx: &mut input_ctx) -> i32 {
-    unsafe {
-        let sctx = ictx.sctx();
+fn input_print(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
+    input_stop_utf8(ictx, sctx); // can't be valid UTF-8
 
-        input_stop_utf8(ictx); // can't be valid UTF-8
-
-        let set = if ictx.cell.set == 0 {
-            ictx.cell.g0set
-        } else {
-            ictx.cell.g1set
-        };
-        if set == 1 {
-            ictx.cell.cell.attr |= grid_attr::GRID_ATTR_CHARSET;
-        } else {
-            ictx.cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
-        }
-
-        utf8_set(&mut ictx.cell.cell.data, ictx.ch as u8);
-        (*sctx).collect_add(&ictx.cell.cell);
-
-        utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
-        ictx.flags |= input_flags::INPUT_LAST;
-
+    let set = if ictx.cell.set == 0 {
+        ictx.cell.g0set
+    } else {
+        ictx.cell.g1set
+    };
+    if set == 1 {
+        ictx.cell.cell.attr |= grid_attr::GRID_ATTR_CHARSET;
+    } else {
         ictx.cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
     }
+
+    utf8_set(&mut ictx.cell.cell.data, ictx.ch as u8);
+    sctx.collect_add(&ictx.cell.cell);
+
+    utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
+    ictx.flags |= input_flags::INPUT_LAST;
+
+    ictx.cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
 
     0
 }
@@ -1632,14 +1614,13 @@ fn input_input(ictx: &mut input_ctx) -> i32 {
 
 /// Execute C0 control sequence.
 #[expect(unsafe_code)]
-unsafe fn input_c0_dispatch(ictx: &mut input_ctx) -> i32 {
+unsafe fn input_c0_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let func = "input_c0_dispatch";
     unsafe {
-        let sctx = ictx.sctx();
         let wp = ictx.wp;
-        let s = (*sctx).s;
+        let s = sctx.s;
 
-        input_stop_utf8(ictx); // can't be valid UTF-8
+        input_stop_utf8(ictx, sctx); // can't be valid UTF-8
 
         log_debug!("{}: '{}'", "input_c0_dispatch", ictx.ch as u8 as char);
 
@@ -1722,11 +1703,10 @@ unsafe fn input_c0_dispatch(ictx: &mut input_ctx) -> i32 {
 
 /// Execute escape sequence.
 #[expect(unsafe_code)]
-unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
+unsafe fn input_esc_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let __func__ = "input_esc_dispatch";
     unsafe {
-        let sctx = ictx.sctx();
-        let s = (*sctx).s;
+        let s = sctx.s;
 
         if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
             return 0;
@@ -1773,8 +1753,8 @@ unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
             Ok(input_esc_type::INPUT_ESC_DECKPNM) => {
                 (*sctx).mode_clear(mode_flag::MODE_KKEYPAD);
             }
-            Ok(input_esc_type::INPUT_ESC_DECSC) => input_save_state(ictx),
-            Ok(input_esc_type::INPUT_ESC_DECRC) => input_restore_state(ictx),
+            Ok(input_esc_type::INPUT_ESC_DECSC) => input_save_state(ictx, sctx),
+            Ok(input_esc_type::INPUT_ESC_DECRC) => input_restore_state(ictx, sctx),
             Ok(input_esc_type::INPUT_ESC_DECALN) => (*sctx).alignmenttest(),
             Ok(input_esc_type::INPUT_ESC_SCSG0_ON) => ictx.cell.g0set = 1,
             Ok(input_esc_type::INPUT_ESC_SCSG0_OFF) => ictx.cell.g0set = 0,
@@ -1792,11 +1772,10 @@ unsafe fn input_esc_dispatch(ictx: &mut input_ctx) -> i32 {
 
 /// Execute control sequence.
 #[expect(unsafe_code)]
-unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
+unsafe fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let __func__ = "input_csi_dispatch";
     unsafe {
-        let sctx = ictx.sctx();
-        let s = (*sctx).s;
+        let s = sctx.s;
         // int i, n, m, ek;
         let mut cx: u32;
         let bg: u32 = ictx.cell.cell.bg as u32;
@@ -1901,7 +1880,7 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                     }
                 }
             }
-            Ok(input_csi_type::INPUT_CSI_WINOPS) => input_csi_dispatch_winops(ictx),
+            Ok(input_csi_type::INPUT_CSI_WINOPS) => input_csi_dispatch_winops(ictx, sctx),
             Ok(input_csi_type::INPUT_CSI_CUU) => {
                 let n = input_get(ictx, 0, 1, 1);
                 if n != -1 {
@@ -2111,13 +2090,13 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
                     }
                 }
             }
-            Ok(input_csi_type::INPUT_CSI_RCP) => input_restore_state(ictx),
-            Ok(input_csi_type::INPUT_CSI_RM) => input_csi_dispatch_rm(ictx),
-            Ok(input_csi_type::INPUT_CSI_RM_PRIVATE) => input_csi_dispatch_rm_private(ictx),
-            Ok(input_csi_type::INPUT_CSI_SCP) => input_save_state(ictx),
+            Ok(input_csi_type::INPUT_CSI_RCP) => input_restore_state(ictx, sctx),
+            Ok(input_csi_type::INPUT_CSI_RM) => input_csi_dispatch_rm(ictx, sctx),
+            Ok(input_csi_type::INPUT_CSI_RM_PRIVATE) => input_csi_dispatch_rm_private(ictx, sctx),
+            Ok(input_csi_type::INPUT_CSI_SCP) => input_save_state(ictx, sctx),
             Ok(input_csi_type::INPUT_CSI_SGR) => input_csi_dispatch_sgr(ictx),
-            Ok(input_csi_type::INPUT_CSI_SM) => input_csi_dispatch_sm(ictx),
-            Ok(input_csi_type::INPUT_CSI_SM_PRIVATE) => input_csi_dispatch_sm_private(ictx),
+            Ok(input_csi_type::INPUT_CSI_SM) => input_csi_dispatch_sm(ictx, sctx),
+            Ok(input_csi_type::INPUT_CSI_SM_PRIVATE) => input_csi_dispatch_sm_private(ictx, sctx),
             Ok(input_csi_type::INPUT_CSI_SM_GRAPHICS) => input_csi_dispatch_sm_graphics(ictx),
             Ok(input_csi_type::INPUT_CSI_SU) => {
                 let n = input_get(ictx, 0, 1, 1);
@@ -2175,27 +2154,21 @@ unsafe fn input_csi_dispatch(ictx: &mut input_ctx) -> i32 {
 }
 
 /// Handle CSI RM.
-#[expect(unsafe_code)]
-unsafe fn input_csi_dispatch_rm(ictx: &mut input_ctx) {
-    unsafe {
-        let sctx = ictx.sctx();
-
-        for i in 0..ictx.param_list_len {
-            match input_get(ictx, i, 0, -1) {
-                -1 => (),
-                4 => (*sctx).mode_clear(mode_flag::MODE_INSERT), // IRM
-                34 => (*sctx).mode_set(mode_flag::MODE_CURSOR_VERY_VISIBLE),
-                _ => log_debug!("input_csi_dispatch_rm: unknown '{}'", ictx.ch as u8 as char),
-            }
+fn input_csi_dispatch_rm(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    for i in 0..ictx.param_list_len {
+        match input_get(ictx, i, 0, -1) {
+            -1 => (),
+            4 => sctx.mode_clear(mode_flag::MODE_INSERT), // IRM
+            34 => sctx.mode_set(mode_flag::MODE_CURSOR_VERY_VISIBLE),
+            _ => log_debug!("input_csi_dispatch_rm: unknown '{}'", ictx.ch as u8 as char),
         }
     }
 }
 
 /// Handle CSI private RM.
 #[expect(unsafe_code)]
-unsafe fn input_csi_dispatch_rm_private(ictx: &mut input_ctx) {
+unsafe fn input_csi_dispatch_rm_private(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     unsafe {
-        let sctx = ictx.sctx();
         let gc = &raw mut ictx.cell.cell;
 
         for i in 0..ictx.param_list_len {
@@ -2245,31 +2218,25 @@ unsafe fn input_csi_dispatch_rm_private(ictx: &mut input_ctx) {
 }
 
 /// Handle CSI SM.
-#[expect(unsafe_code)]
-unsafe fn input_csi_dispatch_sm(ictx: &mut input_ctx) {
-    unsafe {
-        let sctx = ictx.sctx();
-
-        for i in 0..ictx.param_list_len {
-            match input_get(ictx, i, 0, -1) {
-                -1 => (),
-                4 => (*sctx).mode_set(mode_flag::MODE_INSERT), // IRM
-                34 => (*sctx).mode_clear(mode_flag::MODE_CURSOR_VERY_VISIBLE),
-                _ => log_debug!(
-                    "{}: unknown '{}'",
-                    "input_csi_dispatch_sm",
-                    ictx.ch as u8 as char
-                ),
-            }
+fn input_csi_dispatch_sm(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    for i in 0..ictx.param_list_len {
+        match input_get(ictx, i, 0, -1) {
+            -1 => (),
+            4 => sctx.mode_set(mode_flag::MODE_INSERT), // IRM
+            34 => sctx.mode_clear(mode_flag::MODE_CURSOR_VERY_VISIBLE),
+            _ => log_debug!(
+                "{}: unknown '{}'",
+                "input_csi_dispatch_sm",
+                ictx.ch as u8 as char
+            ),
         }
     }
 }
 
 /// Handle CSI private SM.
 #[expect(unsafe_code)]
-unsafe fn input_csi_dispatch_sm_private(ictx: &mut input_ctx) {
+unsafe fn input_csi_dispatch_sm_private(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     unsafe {
-        let sctx = ictx.sctx();
         let gc = &raw mut ictx.cell.cell;
 
         for i in 0..ictx.param_list_len {
@@ -2354,9 +2321,9 @@ fn input_csi_dispatch_sm_graphics(ictx: &mut input_ctx) {
 
 /// Handle CSI window operations.
 #[expect(unsafe_code)]
-unsafe fn input_csi_dispatch_winops(ictx: &mut input_ctx) {
+unsafe fn input_csi_dispatch_winops(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     unsafe {
-        let s = ictx.sscreen();
+        let s = sctx.s;
         let wp = ictx.wp;
         let mut w: *mut window = null_mut();
         let x: u32 = screen_size_x(s);
@@ -2715,10 +2682,14 @@ fn input_enter_dcs(ictx: &mut input_ctx) {
 
 /// Handle DECRQSS query.
 #[expect(unsafe_code)]
-unsafe fn input_handle_decrqss(ictx: &mut input_ctx, data: &[u8]) -> i32 {
+unsafe fn input_handle_decrqss(
+    ictx: &mut input_ctx,
+    sctx: &screen_write_ctx<'_>,
+    data: &[u8],
+) -> i32 {
     unsafe {
         let wp = ictx.wp;
-        let s = ictx.sscreen();
+        let s = sctx.s;
 
         if data.len() < 3 || data[1] != b' ' || data[2] != b'q' {
             // Unrecognized DECRQSS: send DCS 0 $ r Pt ST.
@@ -2790,17 +2761,21 @@ unsafe fn input_handle_decrqss(ictx: &mut input_ctx, data: &[u8]) -> i32 {
 /// DCS terminator (ST) received. The handler reads the string that was collected as bytes, so the
 /// string leaves the parser for the call.
 #[expect(unsafe_code)]
-unsafe fn input_dcs_dispatch(ictx: &mut input_ctx) -> i32 {
+unsafe fn input_dcs_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let buf = std::mem::take(&mut ictx.input_buf);
-    // SAFETY: the caller gives a parser with a started screen write context.
-    let rc = unsafe { input_dcs_bytes(ictx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
+    // SAFETY: the pane, the palette and the client of the parser are valid (the caller's contract).
+    let rc = unsafe { input_dcs_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
     ictx.input_buf = buf;
     rc
 }
 
 /// DCS terminator (ST) received, with the string that was collected.
 #[expect(unsafe_code)]
-unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
+unsafe fn input_dcs_bytes(
+    ictx: &mut input_ctx,
+    sctx: &mut screen_write_ctx<'_>,
+    data: &[u8],
+) -> i32 {
     unsafe {
         let func = "input_dcs_dispatch";
 
@@ -2815,7 +2790,7 @@ unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
         // DCS sequences with intermediate byte '$' (includes DECRQSS). DCS '$' is currently only
         // used by DECRQSS: DCS $ q Pt ST.
         if ictx.interm_len == 1 && ictx.interm_buf[0] == b'$' && data.first() == Some(&b'q') {
-            return input_handle_decrqss(ictx, data);
+            return input_handle_decrqss(ictx, sctx, data);
         }
 
         #[cfg(feature = "sixel")]
@@ -2829,7 +2804,7 @@ unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
                 }
                 let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
                 if let Some(si) = sixel_parse(data, p2, (*w).xpixel, (*w).ypixel) {
-                    (*ictx.sctx()).sixelimage(si, ictx.cell.cell.bg as _);
+                    sctx.sixelimage(si, ictx.cell.cell.bg as _);
                 }
             }
         }
@@ -2845,7 +2820,7 @@ unsafe fn input_dcs_bytes(ictx: &mut input_ctx, data: &[u8]) -> i32 {
         log_debug!("{}: \"{}\"", func, _b(data));
 
         if let Some(rest) = data.strip_prefix(b"tmux;") {
-            (*ictx.sctx()).rawstring(rest, allow_passthrough == 2);
+            sctx.rawstring(rest, allow_passthrough == 2);
         }
 
         0
@@ -2870,22 +2845,22 @@ pub(crate) fn input_fire_pane_title_changed(wp: PaneId, title: &[u8]) {
 
 /// OSC terminator (ST) received.
 #[expect(unsafe_code)]
-unsafe fn input_exit_osc(ictx: &mut input_ctx) {
+unsafe fn input_exit_osc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
         return;
     }
     // The handlers read the string that was collected as bytes, so the string leaves the parser
     // for the call.
     let buf = std::mem::take(&mut ictx.input_buf);
-    // SAFETY: the caller gives a parser with a started screen write context.
-    unsafe { input_osc_bytes(ictx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
+    // SAFETY: the pane, the palette and the client of the parser are valid (the caller's contract).
+    unsafe { input_osc_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
     ictx.input_buf = buf;
 }
 
 /// OSC terminator (ST) received, with the string that was collected: the number of the sequence,
 /// then (after a semicolon, or nothing) the argument.
 #[expect(unsafe_code)]
-unsafe fn input_osc_bytes(ictx: &mut input_ctx, data: &[u8]) {
+unsafe fn input_osc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: &[u8]) {
     unsafe {
         let wp = ictx.wp;
 
@@ -2918,31 +2893,31 @@ unsafe fn input_osc_bytes(ictx: &mut input_ctx, data: &[u8]) {
             0 | 2 => {
                 if !wp.is_null()
                     && (*wp).options_ref().number("allow-set-title") != 0
-                    && screen_set_title(&mut *ictx.sscreen(), p, true)
+                    && screen_set_title(&mut *sctx.s, p, true)
                 {
                     input_fire_pane_title_changed(pane_id_of(wp), p);
                     server_redraw_window_borders((*wp).window);
                     server_status_window((*wp).window);
                 }
             }
-            4 => input_osc_4(ictx, p),
+            4 => input_osc_4(ictx, sctx, p),
             7 => {
-                if !wp.is_null() && screen_set_path(&mut *ictx.sscreen(), p, true) {
+                if !wp.is_null() && screen_set_path(&mut *sctx.s, p, true) {
                     server_redraw_window_borders((*wp).window);
                     server_status_window((*wp).window);
                 }
             }
-            8 => input_osc_8(ictx, p),
-            9 => input_osc_9(ictx, p),
-            10 => input_osc_10(ictx, p),
-            11 => input_osc_11(ictx, p),
-            12 => input_osc_12(ictx, p),
+            8 => input_osc_8(ictx, sctx, p),
+            9 => input_osc_9(ictx, sctx, p),
+            10 => input_osc_10(ictx, sctx, p),
+            11 => input_osc_11(ictx, sctx, p),
+            12 => input_osc_12(ictx, sctx, p),
             52 => input_osc_52(ictx, p),
-            104 => input_osc_104(ictx, p),
-            110 => input_osc_110(ictx, p),
-            111 => input_osc_111(ictx, p),
-            112 => input_osc_112(ictx, p),
-            133 => input_osc_133(ictx, p),
+            104 => input_osc_104(ictx, sctx, p),
+            110 => input_osc_110(ictx, sctx, p),
+            111 => input_osc_111(ictx, sctx, p),
+            112 => input_osc_112(sctx, p),
+            133 => input_osc_133(ictx, sctx, p),
             7501 => input_osc_7501(ictx, p),
             _ => log_debug!("{}: unknown '{}'", "input_exit_osc", option),
         }
@@ -2960,19 +2935,19 @@ fn input_enter_apc(ictx: &mut input_ctx) {
 
 /// APC terminator (ST) received.
 #[expect(unsafe_code)]
-unsafe fn input_exit_apc(ictx: &mut input_ctx) {
+unsafe fn input_exit_apc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
         return;
     }
     let buf = std::mem::take(&mut ictx.input_buf);
-    // SAFETY: the caller gives a parser with a started screen write context.
-    unsafe { input_apc_bytes(ictx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
+    // SAFETY: the pane, the palette and the client of the parser are valid (the caller's contract).
+    unsafe { input_apc_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s)) };
     ictx.input_buf = buf;
 }
 
 /// APC terminator (ST) received, with the string that was collected: it is the title.
 #[expect(unsafe_code)]
-unsafe fn input_apc_bytes(ictx: &mut input_ctx, title: &[u8]) {
+unsafe fn input_apc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
     unsafe {
         let wp = ictx.wp;
 
@@ -2980,7 +2955,7 @@ unsafe fn input_apc_bytes(ictx: &mut input_ctx, title: &[u8]) {
 
         if !wp.is_null()
             && (*wp).options_ref().number("allow-set-title") != 0
-            && screen_set_title(&mut *ictx.sscreen(), title, true)
+            && screen_set_title(&mut *sctx.s, title, true)
         {
             input_fire_pane_title_changed(pane_id_of(wp), title);
             server_redraw_window_borders((*wp).window);
@@ -3000,7 +2975,7 @@ fn input_enter_rename(ictx: &mut input_ctx) {
 
 /// Rename terminator (ST) received.
 #[expect(unsafe_code)]
-unsafe fn input_exit_rename(ictx: &mut input_ctx) {
+unsafe fn input_exit_rename(ictx: &mut input_ctx, _sctx: &mut screen_write_ctx<'_>) {
     unsafe {
         let wp = ictx.wp;
 
@@ -3044,42 +3019,36 @@ unsafe fn input_exit_rename(ictx: &mut input_ctx) {
 }
 
 /// Open UTF-8 character.
-#[expect(unsafe_code)]
-unsafe fn input_top_bit_set(ictx: &mut input_ctx) -> i32 {
-    unsafe {
-        let sctx = ictx.sctx();
-        let ud = &raw mut ictx.utf8data;
+fn input_top_bit_set(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
+    ictx.flags &= !input_flags::INPUT_LAST;
 
-        ictx.flags &= !input_flags::INPUT_LAST;
+    if ictx.utf8started == 0 {
+        ictx.utf8started = 1;
+        if utf8_open(&mut ictx.utf8data, ictx.ch as u8) != utf8_state::UTF8_MORE {
+            input_stop_utf8(ictx, sctx);
+        }
+        return 0;
+    }
 
-        if ictx.utf8started == 0 {
-            ictx.utf8started = 1;
-            if utf8_open(&mut *ud, ictx.ch as u8) != utf8_state::UTF8_MORE {
-                input_stop_utf8(ictx);
-            }
+    match utf8_append(&mut ictx.utf8data, ictx.ch as u8) {
+        utf8_state::UTF8_MORE => return 0,
+        utf8_state::UTF8_ERROR => {
+            input_stop_utf8(ictx, sctx);
             return 0;
         }
-
-        match utf8_append(&mut *ud, ictx.ch as u8) {
-            utf8_state::UTF8_MORE => return 0,
-            utf8_state::UTF8_ERROR => {
-                input_stop_utf8(ictx);
-                return 0;
-            }
-            utf8_state::UTF8_DONE => (),
-        }
-        ictx.utf8started = 0;
-
-        // log_debug!("input_top_bit_set {} '%*s' (width {})", (*ud).size, (int)(*ud).size, (*ud).data, (*ud).width);
-
-        utf8_copy(&mut ictx.cell.cell.data, &*ud);
-        (*sctx).collect_add(&ictx.cell.cell);
-
-        utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
-        ictx.flags |= input_flags::INPUT_LAST;
-
-        0
+        utf8_state::UTF8_DONE => (),
     }
+    ictx.utf8started = 0;
+
+    // log_debug!("input_top_bit_set {} '%*s' (width {})", (*ud).size, (int)(*ud).size, (*ud).data, (*ud).width);
+
+    utf8_copy(&mut ictx.cell.cell.data, &ictx.utf8data);
+    sctx.collect_add(&ictx.cell.cell);
+
+    utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
+    ictx.flags |= input_flags::INPUT_LAST;
+
+    0
 }
 
 /// Reply to a colour request.
@@ -3146,7 +3115,7 @@ unsafe fn input_osc_colour_reply(
 
 /// Handle the OSC 4 sequence for setting (multiple) palette entries.
 #[expect(unsafe_code)]
-unsafe fn input_osc_4(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_4(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
         let mut c;
         let mut bad = false;
@@ -3194,7 +3163,7 @@ unsafe fn input_osc_4(ictx: &mut input_ctx, p: &[u8]) {
             log_debug!("bad OSC 4: {}", _b(p));
         }
         if redraw {
-            (*ictx.sctx()).fullredraw();
+            sctx.fullredraw();
         }
     }
 }
@@ -3236,9 +3205,9 @@ fn input_strtol(s: &[u8]) -> (i64, usize) {
 
 /// Handle the OSC 8 sequence for embedding hyperlinks.
 #[expect(unsafe_code)]
-unsafe fn input_osc_8(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_8(ictx: &mut input_ctx, sctx: &screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
-        let hl: Option<HyperlinksId> = (*ictx.sscreen()).hyperlinks;
+        let hl: Option<HyperlinksId> = (*sctx.s).hyperlinks;
         let gc = &raw mut ictx.cell.cell;
 
         let mut id: Option<&[u8]> = None;
@@ -3282,9 +3251,14 @@ unsafe fn input_osc_8(ictx: &mut input_ctx, p: &[u8]) {
 
 /// Set the progress bar of the screen and redraw the borders and the status line.
 #[expect(unsafe_code)]
-unsafe fn input_set_progress_bar(ictx: &mut input_ctx, state: progress_bar_state, p: i32) {
+unsafe fn input_set_progress_bar(
+    ictx: &mut input_ctx,
+    sctx: &mut screen_write_ctx<'_>,
+    state: progress_bar_state,
+    p: i32,
+) {
     unsafe {
-        screen_set_progress_bar(&mut *ictx.sscreen(), state, p);
+        screen_set_progress_bar(&mut *sctx.s, state, p);
         if !ictx.wp.is_null() {
             server_redraw_window_borders((*ictx.wp).window);
             server_status_window((*ictx.wp).window);
@@ -3328,16 +3302,16 @@ fn input_osc_9_parse(p: &[u8]) -> Option<(progress_bar_state, i32)> {
 
 /// Handle the OSC 9;4 sequence for progress bars.
 #[expect(unsafe_code)]
-unsafe fn input_osc_9(ictx: &mut input_ctx, arg: &[u8]) {
+unsafe fn input_osc_9(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, arg: &[u8]) {
     match input_osc_9_parse(arg) {
-        Some((state, progress)) => unsafe { input_set_progress_bar(ictx, state, progress) },
+        Some((state, progress)) => unsafe { input_set_progress_bar(ictx, sctx, state, progress) },
         None => log_debug!("bad OSC 9;4 {}", String::from_utf8_lossy(arg)),
     }
 }
 
 /// Handle the OSC 10 sequence for setting and querying foreground colour.
 #[expect(unsafe_code)]
-unsafe fn input_osc_10(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_10(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
         let mut defaults: grid_cell = zeroed();
@@ -3370,14 +3344,14 @@ unsafe fn input_osc_10(ictx: &mut input_ctx, p: &[u8]) {
             if !wp.is_null() {
                 (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
             }
-            (*ictx.sctx()).fullredraw();
+            sctx.fullredraw();
         }
     }
 }
 
 /// Handle the OSC 110 sequence for resetting foreground colour.
 #[expect(unsafe_code)]
-unsafe fn input_osc_110(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_110(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
 
@@ -3390,14 +3364,14 @@ unsafe fn input_osc_110(ictx: &mut input_ctx, p: &[u8]) {
             if !wp.is_null() {
                 (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
             }
-            (*ictx.sctx()).fullredraw();
+            sctx.fullredraw();
         }
     }
 }
 
 /// Handle the OSC 11 sequence for setting and querying background colour.
 #[expect(unsafe_code)]
-unsafe fn input_osc_11(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_11(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
 
@@ -3420,14 +3394,14 @@ unsafe fn input_osc_11(ictx: &mut input_ctx, p: &[u8]) {
                 (*wp).flags |=
                     window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
             }
-            (*ictx.sctx()).fullredraw();
+            sctx.fullredraw();
         }
     }
 }
 
 /// Handle the OSC 111 sequence for resetting background colour.
 #[expect(unsafe_code)]
-unsafe fn input_osc_111(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_111(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
 
@@ -3440,23 +3414,23 @@ unsafe fn input_osc_111(ictx: &mut input_ctx, p: &[u8]) {
                 (*wp).flags |=
                     window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
             }
-            (*ictx.sctx()).fullredraw();
+            sctx.fullredraw();
         }
     }
 }
 
 /// Handle the OSC 12 sequence for setting and querying cursor colour.
 #[expect(unsafe_code)]
-unsafe fn input_osc_12(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_12(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
         let mut c;
 
         if p == b"?" {
             if !wp.is_null() {
-                c = (*ictx.sscreen()).ccolour;
+                c = (*sctx.s).ccolour;
                 if c == -1 {
-                    c = (*ictx.sscreen()).default_ccolour;
+                    c = (*sctx.s).default_ccolour;
                 }
                 input_osc_colour_reply(ictx, true, 12, 0, c, ictx.input_end);
             }
@@ -3468,17 +3442,17 @@ unsafe fn input_osc_12(ictx: &mut input_ctx, p: &[u8]) {
             log_debug!("bad OSC 12: {}", _b(p));
             return;
         }
-        screen_set_cursor_colour(&mut *ictx.sscreen(), c);
+        screen_set_cursor_colour(&mut *sctx.s, c);
     }
 }
 
 /// Handle the OSC 112 sequence for resetting cursor colour.
 #[expect(unsafe_code)]
-unsafe fn input_osc_112(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_112(sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
         if p.is_empty() {
             // no arguments allowed
-            screen_set_cursor_colour(&mut *ictx.sscreen(), -1);
+            screen_set_cursor_colour(&mut *sctx.s, -1);
         }
     }
 }
@@ -3548,10 +3522,10 @@ fn input_osc_133_exit_status(s: &[u8]) -> i32 {
 
 /// Handle the OSC 133 sequence.
 #[expect(unsafe_code)]
-unsafe fn input_osc_133(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_133(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
         let wp = ictx.wp;
-        let s = ictx.sscreen();
+        let s = sctx.s;
         let gd = screen_grid(s);
         let line = (*s).cy + (*gd).hsize;
         let mut gl = null_mut();
@@ -3749,14 +3723,14 @@ unsafe fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
 
 /// Handle the OSC 104 sequence for unsetting (multiple) palette entries.
 #[expect(unsafe_code)]
-unsafe fn input_osc_104(ictx: &mut input_ctx, p: &[u8]) {
+unsafe fn input_osc_104(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     unsafe {
         let mut bad = false;
         let mut redraw = false;
 
         if p.is_empty() {
             colour_palette_clear(NonNull::new(ictx.palette).map(|e| &mut *e.as_ptr()));
-            (*ictx.sctx()).fullredraw();
+            sctx.fullredraw();
             return;
         }
 
@@ -3783,7 +3757,7 @@ unsafe fn input_osc_104(ictx: &mut input_ctx, p: &[u8]) {
             log_debug!("bad OSC 104: {}", _b(p));
         }
         if redraw {
-            (*ictx.sctx()).fullredraw();
+            sctx.fullredraw();
         }
     }
 }
@@ -4696,9 +4670,9 @@ mod no_panic_tests {
                 let mut rest = &data[..];
                 while !rest.is_empty() {
                     let (piece, after) = rest.split_at((1 + rng.below(64)).min(rest.len()));
-                    ictx.ctx = Some(screen_write_start_target(&raw mut s, WriteTarget::None));
-                    input_parse(&mut ictx, piece);
-                    screen_write_stop(ictx.sctx());
+                    let mut sctx = screen_write_start_target(&raw mut s, WriteTarget::None);
+                    input_parse(&mut ictx, &mut sctx, piece);
+                    sctx.stop();
                     rest = after;
                 }
                 drop(ictx);
