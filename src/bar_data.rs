@@ -12,11 +12,9 @@
 //! `RETMUX_TEST_SYSROOT` is a prefix for the /proc and /sys paths, so a regress script can give
 //! fixed values. It is not for the values of one client, nor for the memory of tmux.
 //!
-//! The only unsafe code of the file is the calls of the system that have no safe form: the time
-//! zone, the list of interfaces, the user database, the name of the host and the size of a page,
-//! and the calls of macOS. Each one is in a function that is marked with `expect(unsafe_code)`.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+//! The calls of the system (the time zone, the list of interfaces, the user database, the name of
+//! the host, the size of a page and the calls of macOS) are in `libc.rs` and `sys.rs`.
+#![forbid(unsafe_code)]
 
 use crate::agent_sidebar::ClientOptions;
 use crate::bar_plugin::tool_result;
@@ -843,17 +841,11 @@ pub struct ContinuumOptions {
 }
 
 /// A time as `%F %T` in the local time zone (the form of `date '+%F %T'`).
-#[expect(unsafe_code, reason = "localtime_r has no safe form")]
 pub fn local_time_text(secs: i64) -> Vec<u8> {
     // shortcut: a 32-bit time_t wraps the dates after 2038; use a wider type if one is needed.
-    let secs = secs as libc::time_t;
-    // SAFETY: tm holds integers (and a pointer to a name that all zero bytes leave null), so all
-    // zero bytes are a valid value.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers are valid for the call, which writes only to `tm`.
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+    let Some(tm) = crate::libc::local_time(secs as libc::time_t) else {
         return Vec::new();
-    }
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         i64::from(tm.tm_year) + 1900,
@@ -966,27 +958,8 @@ fn read_cpu_times() -> Option<CpuTimes> {
 }
 
 #[cfg(target_os = "macos")]
-#[expect(unsafe_code, reason = "host_statistics has no safe form")]
 fn read_cpu_times() -> Option<CpuTimes> {
-    let mut info = libc::host_cpu_load_info {
-        cpu_ticks: [0; libc::CPU_STATE_MAX as usize],
-    };
-    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
-    // SAFETY: `info` is a host_cpu_load_info and `count` is its size in integers, as the call needs;
-    // the call writes at most `count` integers into it.
-    #[expect(deprecated)]
-    let rc = unsafe {
-        libc::host_statistics(
-            libc::mach_host_self(),
-            libc::HOST_CPU_LOAD_INFO,
-            (&raw mut info).cast(),
-            &mut count,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let ticks = info.cpu_ticks.map(u64::from);
+    let ticks = crate::sys::host_cpu_ticks()?.map(u64::from);
     Some(CpuTimes {
         total: ticks.iter().sum(),
         idle: ticks[libc::CPU_STATE_IDLE as usize],
@@ -1006,12 +979,8 @@ fn read_load() -> Option<[f64; 3]> {
 }
 
 #[cfg(target_os = "macos")]
-#[expect(unsafe_code, reason = "getloadavg has no safe form")]
 fn read_load() -> Option<[f64; 3]> {
-    let mut load = [0.0; 3];
-    // SAFETY: `load` has the 3 doubles that the call may write.
-    let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
-    (n == 3).then_some(load)
+    crate::sys::getloadavg()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1022,49 +991,16 @@ fn read_memory() -> Option<(u64, u64)> {
 /// The same pair as /proc/meminfo gives, in kB: the memory of the system, and what is not used
 /// (the active, wired, compressed and speculative pages are used).
 #[cfg(target_os = "macos")]
-#[expect(
-    unsafe_code,
-    reason = "sysctlbyname and host_statistics64 have no safe form"
-)]
 fn read_memory() -> Option<(u64, u64)> {
-    let mut total: u64 = 0;
-    let mut len = size_of::<u64>();
-    // SAFETY: `total` has the `len` bytes that the call may write; the name is a C string.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&raw mut total).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    // SAFETY: vm_statistics64 holds integers only, so all zero bytes are a valid value.
-    let mut info: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
-    let mut count = libc::HOST_VM_INFO64_COUNT;
-    // SAFETY: `info` is a vm_statistics64 and `count` is its size in integers, as the call needs;
-    // the call writes at most `count` integers into it.
-    #[expect(deprecated)]
-    let rc = unsafe {
-        libc::host_statistics64(
-            libc::mach_host_self(),
-            libc::HOST_VM_INFO64,
-            (&raw mut info).cast(),
-            &mut count,
-        )
-    };
-    let page = page_size();
-    if rc != 0 || page <= 0 {
-        return None;
-    }
-    let pages = u64::from(info.active_count)
-        + u64::from(info.wire_count)
-        + u64::from(info.compressor_page_count)
-        + u64::from(info.speculative_count);
-    let used = pages.saturating_mul(page as u64);
+    let total = crate::sys::hw_memsize()?;
+    let info = crate::sys::host_vm_pages();
+    let page = crate::sys::page_size().filter(|&page| page > 0)?;
+    let info = info?;
+    let pages = u64::from(info.active)
+        + u64::from(info.wired)
+        + u64::from(info.compressor)
+        + u64::from(info.speculative);
+    let used = pages.saturating_mul(page);
     Some((total / 1024, total.saturating_sub(used) / 1024))
 }
 
@@ -1075,38 +1011,13 @@ fn read_uptime() -> Option<u64> {
 
 /// The seconds since the boot time of the system.
 #[cfg(target_os = "macos")]
-#[expect(unsafe_code, reason = "sysctlbyname has no safe form")]
 fn read_uptime() -> Option<u64> {
-    let mut boot = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let mut len = size_of::<libc::timeval>();
-    // SAFETY: `boot` has the `len` bytes that the call may write; the name is a C string.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.boottime".as_ptr(),
-            (&raw mut boot).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
+    let boot = crate::sys::boot_time_secs()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    now.checked_sub(u64::try_from(boot.tv_sec).ok()?)
-}
-
-/// The size of a memory page in bytes (`sysconf`), or -1 if the system does not say.
-#[expect(unsafe_code, reason = "sysconf has no safe form")]
-fn page_size() -> libc::c_long {
-    // SAFETY: sysconf has no pointer argument.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) }
+    now.checked_sub(u64::try_from(boot).ok()?)
 }
 
 /// The machine of `uname` (it does not change while the server runs).
@@ -1158,8 +1069,7 @@ fn read_temp() -> Option<(i64, bool)> {
 /// `/proc/<pid>/task/<tid>/children`, not by a scan of /proc, and /proc is the real one.
 #[cfg(not(target_os = "macos"))]
 fn read_tmux_ram() -> Option<u64> {
-    let page = page_size();
-    let page_kb = u64::try_from(page).ok()? / 1024;
+    let page_kb = crate::sys::page_size()? / 1024;
     let mut seen = HashSet::new();
     let mut todo = vec![std::process::id()];
     let mut total = 0u64;
@@ -1246,39 +1156,8 @@ fn read_bandwidth(
 }
 
 /// The IPv4 address of each interface that has one.
-#[expect(unsafe_code, reason = "getifaddrs and its list have no safe form")]
 fn read_addresses() -> Vec<(Vec<u8>, Ipv4Addr)> {
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `list` is the place where the call puts the head of its list; it is freed below.
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut node = list;
-    while !node.is_null() {
-        // SAFETY: `node` is an entry of the list of getifaddrs, which lives until freeifaddrs.
-        let entry = unsafe { &*node };
-        node = entry.ifa_next;
-        if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
-            continue;
-        }
-        // SAFETY: `ifa_addr` is not null, so it points to a sockaddr.
-        if i32::from(unsafe { (*entry.ifa_addr).sa_family }) != libc::AF_INET {
-            continue;
-        }
-        // SAFETY: the family is AF_INET, so the address is a sockaddr_in; the name is a C string.
-        let (sin, name) = unsafe {
-            (
-                &*entry.ifa_addr.cast::<libc::sockaddr_in>(),
-                CStr::from_ptr(entry.ifa_name),
-            )
-        };
-        let address = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-        out.push((name.to_bytes().to_vec(), address));
-    }
-    // SAFETY: `list` came from a good getifaddrs and nothing points into it any more.
-    unsafe { libc::freeifaddrs(list) };
-    out
+    crate::sys::ipv4_addresses()
 }
 
 // ---- Values of one client ----
@@ -1304,34 +1183,12 @@ fn now_secs() -> i64 {
 /// The name of the user of the server (it does not change while the server runs).
 fn local_user() -> &'static [u8] {
     static USER: OnceLock<Vec<u8>> = OnceLock::new();
-    USER.get_or_init(|| user_name(crate::sys::getuid()))
-}
-
-/// The name of a user in the user database, or empty if there is none.
-#[expect(unsafe_code, reason = "getpwuid has no safe form")]
-fn user_name(uid: libc::uid_t) -> Vec<u8> {
-    // SAFETY: getpwuid gives NULL or a valid entry.
-    let entry = unsafe { libc::getpwuid(uid) };
-    if entry.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the entry is valid, so its name is a C string.
-    unsafe { CStr::from_ptr((*entry).pw_name) }
-        .to_bytes()
-        .to_vec()
+    USER.get_or_init(|| crate::libc::user_name(crate::sys::getuid()).unwrap_or_default())
 }
 
 /// The name of this machine, as the command `hostname` shows it.
-#[expect(unsafe_code, reason = "gethostname has no safe form")]
 fn hostname() -> Vec<u8> {
-    let mut name = [0u8; 256];
-    // SAFETY: `name` has the number of bytes that is given; the call writes at most that many.
-    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
-        return Vec::new();
-    }
-    // A name that was cut has no NUL at the end.
-    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    name[..end].to_vec()
+    crate::libc::host_name().unwrap_or_default()
 }
 
 /// The `User` for `host` in `~/.ssh/config`, else in `/etc/ssh/ssh_config`.

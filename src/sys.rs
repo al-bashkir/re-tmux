@@ -151,6 +151,151 @@ pub(crate) fn mkfifo(path: &std::ffi::CStr, mode: libc::mode_t) -> Result<(), Er
     Ok(())
 }
 
+/// The size of a memory page in bytes (`sysconf`), or none if the system does not say.
+pub(crate) fn page_size() -> Option<u64> {
+    // SAFETY: sysconf has no pointer argument.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(size).ok()
+}
+
+/// The load average of 1, 5 and 15 minutes (`getloadavg`), or none if the system does not say.
+#[cfg(target_os = "macos")]
+pub(crate) fn getloadavg() -> Option<[f64; 3]> {
+    let mut load = [0.0; 3];
+    // SAFETY: `load` has the 3 doubles that the call may write.
+    let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    (n == 3).then_some(load)
+}
+
+/// The IPv4 address of each interface that has one (`getifaddrs`), with the name of the interface.
+pub(crate) fn ipv4_addresses() -> Vec<(Vec<u8>, std::net::Ipv4Addr)> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is the place where the call puts the head of its list; it is freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut node = list;
+    while !node.is_null() {
+        // SAFETY: `node` is an entry of the list of getifaddrs, which lives until freeifaddrs.
+        let entry = unsafe { &*node };
+        node = entry.ifa_next;
+        if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_addr` is not null, so it points to a sockaddr.
+        if i32::from(unsafe { (*entry.ifa_addr).sa_family }) != libc::AF_INET {
+            continue;
+        }
+        // SAFETY: the family is AF_INET, so the address is a sockaddr_in; the name is a C string.
+        let (sin, name) = unsafe {
+            (
+                &*entry.ifa_addr.cast::<libc::sockaddr_in>(),
+                std::ffi::CStr::from_ptr(entry.ifa_name),
+            )
+        };
+        let address = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+        out.push((name.to_bytes().to_vec(), address));
+    }
+    // SAFETY: `list` came from a good getifaddrs and nothing points into it any more.
+    unsafe { libc::freeifaddrs(list) };
+    out
+}
+
+/// The CPU ticks of the host by state (`host_statistics`).
+#[cfg(target_os = "macos")]
+pub(crate) fn host_cpu_ticks() -> Option<[u32; libc::CPU_STATE_MAX as usize]> {
+    let mut info = libc::host_cpu_load_info {
+        cpu_ticks: [0; libc::CPU_STATE_MAX as usize],
+    };
+    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `info` is a host_cpu_load_info and `count` is its size in integers, as the call needs;
+    // the call writes at most `count` integers into it.
+    #[expect(deprecated)]
+    let rc = unsafe {
+        libc::host_statistics(
+            libc::mach_host_self(),
+            libc::HOST_CPU_LOAD_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    (rc == 0).then_some(info.cpu_ticks)
+}
+
+/// The counts of the memory pages of the host that are in use.
+#[cfg(target_os = "macos")]
+pub(crate) struct VmPages {
+    pub(crate) active: u32,
+    pub(crate) wired: u32,
+    pub(crate) compressor: u32,
+    pub(crate) speculative: u32,
+}
+
+/// The counts of the pages of the host (`host_statistics64`).
+#[cfg(target_os = "macos")]
+pub(crate) fn host_vm_pages() -> Option<VmPages> {
+    // SAFETY: vm_statistics64 holds integers only, so all zero bytes are a valid value.
+    let mut info: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `info` is a vm_statistics64 and `count` is its size in integers, as the call needs;
+    // the call writes at most `count` integers into it.
+    #[expect(deprecated)]
+    let rc = unsafe {
+        libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    (rc == 0).then_some(VmPages {
+        active: info.active_count,
+        wired: info.wire_count,
+        compressor: info.compressor_page_count,
+        speculative: info.speculative_count,
+    })
+}
+
+/// The memory of the host in bytes (`sysctlbyname` `hw.memsize`).
+#[cfg(target_os = "macos")]
+pub(crate) fn hw_memsize() -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut len = size_of::<u64>();
+    // SAFETY: `total` has the `len` bytes that the call may write; the name is a C string.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut total).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(total)
+}
+
+/// The boot time of the system in seconds since 1970 (`sysctlbyname` `kern.boottime`).
+#[cfg(target_os = "macos")]
+pub(crate) fn boot_time_secs() -> Option<i64> {
+    let mut boot = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = size_of::<libc::timeval>();
+    // SAFETY: `boot` has the `len` bytes that the call may write; the name is a C string.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            (&raw mut boot).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(i64::from(boot.tv_sec))
+}
+
 /// The session of the terminal of a file descriptor (`ioctl` `TIOCGSID`).
 #[cfg(target_os = "linux")]
 pub(crate) fn tiocgsid(fd: BorrowedFd<'_>) -> Result<libc::pid_t, Errno> {
@@ -1152,6 +1297,17 @@ mod tests {
         mkfifo(&path, 0o600).unwrap();
         assert_eq!(mkfifo(&path, 0o600), Err(Errno(libc::EEXIST)));
         std::fs::remove_file(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_page_size_is_a_power_of_two() {
+        let page = page_size().unwrap();
+        assert!(page >= 512 && page.is_power_of_two());
+    }
+
+    #[test]
+    fn every_address_of_an_interface_has_a_name() {
+        assert!(ipv4_addresses().iter().all(|(name, _)| !name.is_empty()));
     }
 
     #[test]
