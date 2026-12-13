@@ -1001,8 +1001,7 @@ impl screen_write_ctx<'_> {
 
     /// The defaults, the palette and the target of the popup `id` go in `ttyctx`.
     fn popup_init(id: PopupId, ttyctx: &mut tty_ctx) {
-        // SAFETY: the popup is in the table while its job writes, and `ttyctx` is valid for writes.
-        unsafe { popup_init_ttyctx(id, ttyctx) };
+        popup_init_ttyctx(id, ttyctx);
     }
 
     /// Is there a floating window pane in front of this pane that overlaps it? The answer is kept

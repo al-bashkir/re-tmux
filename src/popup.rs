@@ -99,13 +99,6 @@ fn popup_with_mut<R>(id: PopupId, f: impl FnOnce(&mut popup_data) -> R) -> Optio
     with_state(|st| st.popups.with_mut(id, f))
 }
 
-/// The pointer of a popup, null if there is none (adapter for the callbacks of the tty and of the
-/// job, which hold a pointer or draw through one). The entry is boxed, so the pointer is valid
-/// until `popup_free` removes it.
-fn popup_ptr(id: PopupId) -> *mut popup_data {
-    with_state(|st| st.popups.find(id)).map_or(null_mut(), NonNull::as_ptr)
-}
-
 /// Redraw the overlay of the client of a popup. A popup that is gone is not redrawn. No client is
 /// in a scope of the table when this runs: a command of the tty, which has its client, calls
 /// `popup_redraw_in`.
@@ -163,24 +156,20 @@ pub fn popup_set_client(id: PopupId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
     1
 }
 
-/// Set up the `tty_ctx` of a write to the popup `id` (the target of the context).
-///
-/// # Safety
-/// `ttyctx` is valid for writes.
-pub unsafe fn popup_init_ttyctx(id: PopupId, ttyctx: *mut tty_ctx) {
-    // SAFETY: as `popup_redraw`: the job of the popup writes, so the popup is in the table.
-    unsafe {
-        let pd = popup_ptr(id);
-        if pd.is_null() {
-            return;
-        }
+/// Set up the `tty_ctx` of a write to the popup `id` (the target of the context). A popup that is
+/// gone changes nothing.
+pub fn popup_init_ttyctx(id: PopupId, ttyctx: &mut tty_ctx) {
+    // The palette stays in the box of the popup while the job of the popup writes.
+    let Some((defaults, palette)) = popup_with(id, |pd| (pd.defaults, &raw const pd.palette))
+    else {
+        return;
+    };
 
-        memcpy__(&raw mut (*ttyctx).defaults, &raw const (*pd).defaults);
-        (*ttyctx).flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
-        (*ttyctx).style_ctx.defaults = &raw const (*ttyctx).defaults;
-        (*ttyctx).style_ctx.palette = &raw const (*pd).palette;
-        (*ttyctx).target = TtyTarget::Popup(id);
-    }
+    ttyctx.defaults = defaults;
+    ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+    ttyctx.style_ctx.defaults = &raw const ttyctx.defaults;
+    ttyctx.style_ctx.palette = palette;
+    ttyctx.target = TtyTarget::Popup(id);
 }
 
 /// The screen of a popup and the place of its cursor on the terminal.
@@ -294,8 +283,8 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
     };
 
     let palette = popup_with(id, |pd| &raw const pd.palette);
-    let cp = client_ptr_any(c);
-    let Some(palette) = palette.filter(|_| !cp.is_null()) else {
+    let client_in_table = with_client(c, |_| ()).is_some();
+    let Some(palette) = palette.filter(|_| client_in_table) else {
         screen_free(&mut s);
         return;
     };
@@ -308,15 +297,17 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
 
     // The popup draws its own cells: nothing hides them.
     popup_set_overlay_clip(c, false);
-    // SAFETY: `cp` is the client in the table (the popup holds a reference to it), and `palette` is
-    // in the box of the popup. Nothing here frees either: the draw of the lines reaches no other
-    // server code than the overlay check of the popup, which finds the popup by its ID, and no
-    // scope of a table is open.
-    unsafe {
-        for i in 0..sy {
-            tty_draw_line_visible(&mut (*cp).tty, &s, 0, i, sx, px, py + i, Some(&style_ctx));
-        }
-    }
+    // The tty is drawn in a scope of the table of clients, as the draw of the scene does: the tty
+    // code reaches no other server code than the overlay check of the popup, which finds the popup
+    // by its ID (the table of popups, not of clients). The palette is in the box of the popup,
+    // which stays while it draws.
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            for i in 0..sy {
+                tty_draw_line_visible(&mut cl.tty, &s, 0, i, sx, px, py + i, Some(&style_ctx));
+            }
+        })
+    });
     popup_set_overlay_clip(c, true);
     screen_free(&mut s);
 }
@@ -746,12 +737,8 @@ pub fn popup_modify(
         job_resize_id(job, sx, sy);
     }
     if lines != box_lines::BOX_LINES_DEFAULT {
-        let cp = client_ptr_any(c);
-        if !cp.is_null() {
-            // SAFETY: the pointer is of a client that the table holds, and `tty_resize` changes
-            // the terminal of that client only.
-            unsafe { tty_resize(&mut (*cp).tty) };
-        }
+        // `tty_resize` changes the terminal of that client only.
+        with_state(|st| st.clients.with_mut_any(c, |cl| tty_resize(&mut cl.tty)));
     }
 
     server_redraw_client_id(c);
