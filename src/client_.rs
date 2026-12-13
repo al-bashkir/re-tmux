@@ -34,7 +34,7 @@ use crate::compat::{
 use crate::libc::{
     CREAD, CS8, EAGAIN, ECHILD, ECONNREFUSED, EINTR, ENOENT, HUPCL, ICRNL, IXANY, LOCK_EX, LOCK_NB,
     O_CREAT, O_WRONLY, ONLCR, OPOST, SIGCHLD, SIGCONT, SIGHUP, SIGTERM, SIGTSTP, SIGWINCH,
-    STDERR_FILENO, STDIN_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG, close, strlen,
+    STDERR_FILENO, STDIN_FILENO, TCSAFLUSH, TCSANOW, VMIN, VTIME, WNOHANG, close,
 };
 use crate::server_state::PeerId;
 use crate::sys::{self, Errno, SignalAction, UnixAddr, sigaction};
@@ -347,7 +347,6 @@ pub unsafe extern "C-unwind" fn client_main(
     // SAFETY: as the caller says. The function works with the C globals of the startup, the
     // raw argument vector, and the lists of the terminal code, which are not safe types.
     unsafe {
-        let data: *mut msg_command;
         let fd;
         let msg: msgtype;
         // The mode of the terminal before a -CC client made it raw.
@@ -511,31 +510,28 @@ pub unsafe extern "C-unwind" fn client_main(
         }
 
         if msg == msgtype::MSG_COMMAND {
-            let mut size = 0;
-            for i in 0..argc {
-                size += strlen(*argv.add(i as _)) + 1;
-            }
+            // The message is the number of arguments, then each argument as a C string.
+            let words: Vec<&[u8]> = (0..argc.max(0) as usize)
+                .map(|i| cstr_bytes(*argv.add(i)).unwrap_or_default())
+                .collect();
+            let size: usize = words.iter().map(|word| word.len() + 1).sum();
             if size > MAX_IMSGSIZE - size_of::<msg_command>() {
                 c_eprintln!("command too long");
                 return 1;
             }
-            data = xmalloc(size_of::<msg_command>() + size).cast().as_ptr();
-
-            (*data).argc = argc;
-            // TODO this cast seems fishy
-            if cmd_pack_argv(argc, argv, data.add(1).cast(), size) != 0 {
+            let mut data = argc.to_ne_bytes().to_vec();
+            data.resize(size_of::<msg_command>() + size, 0);
+            if let Some(packed) = data.get_mut(size_of::<msg_command>()..)
+                && argv_pack(&words, packed).is_err()
+            {
                 c_eprintln!("command too long");
-                free_(data);
                 return 1;
             }
-            size += size_of::<msg_command>();
 
-            if client_send(msg, std::slice::from_raw_parts(data.cast(), size)).is_err() {
+            if client_send(msg, &data).is_err() {
                 c_eprintln!("failed to send command");
-                free_(data);
                 return 1;
             }
-            free_(data);
         } else if msg == msgtype::MSG_SHELL {
             let _ = client_send(msg, &[]);
         }

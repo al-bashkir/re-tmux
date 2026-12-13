@@ -403,41 +403,6 @@ pub fn argv_stringify<A: AsRef<[u8]>>(argv: &[A]) -> Vec<u8> {
     buf
 }
 
-/// The strings of a C vector: none for a null one.
-///
-/// # Safety
-///
-/// `argv` has `argc` entries, each one null or a valid C string that lives as long as `'a`.
-unsafe fn argv_from_raw<'a>(argc: c_int, argv: *const *mut u8) -> Vec<Option<&'a [u8]>> {
-    (0..argc.max(0) as usize)
-        // SAFETY: as the caller says.
-        .map(|i| unsafe { cstr_bytes(*argv.add(i)) })
-        .collect()
-}
-
-/// Pack a C vector in `buf` of `len` bytes (adapter for the client).
-///
-/// # Safety
-///
-/// `argv` has `argc` valid C strings, and `buf` has `len` bytes that can be written.
-pub unsafe fn cmd_pack_argv(argc: c_int, argv: *mut *mut u8, buf: *mut u8, len: usize) -> c_int {
-    if argc == 0 {
-        return 0;
-    }
-    // SAFETY: as the caller says.
-    let (argv, buf) = unsafe {
-        (
-            argv_from_raw(argc, argv),
-            std::slice::from_raw_parts_mut(buf, len),
-        )
-    };
-    let argv: Vec<&[u8]> = argv.into_iter().map(Option::unwrap_or_default).collect();
-    match argv_pack(&argv, buf) {
-        Ok(()) => 0,
-        Err(ArgvError) => -1,
-    }
-}
-
 /// The text that the alias `name` stands for: an item `name=text` of the option `command-alias`.
 pub fn cmd_get_alias(name: &[u8]) -> Option<Vec<u8>> {
     let name = until_nul(name);
@@ -874,6 +839,46 @@ mod test {
         assert_eq!(unpack(&b"a\0".repeat(1001), 1001), Err(ArgvError));
         // The last byte is made a NUL, so the last string ends there.
         assert_eq!(unpack(b"abc", 1), Ok(vec![b"ab".to_vec()]));
+    }
+
+    /// The data of `MSG_COMMAND` is outside data: any bytes and any count give an error or exactly
+    /// `argc` strings, and what `argv_pack` writes comes back.
+    #[test]
+    fn argv_unpack_never_panics() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..2000 {
+            let len = next() % 40;
+            let mut buf: Vec<u8> = (0..len)
+                .map(|_| {
+                    if next() % 4 == 0 {
+                        0
+                    } else {
+                        b'a' + (next() % 26) as u8
+                    }
+                })
+                .collect();
+            let argc = (next() % 1100) as c_int - 50;
+            if let Ok(argv) = argv_unpack(&mut buf, argc) {
+                assert_eq!(argv.len(), argc.max(0) as usize);
+            }
+
+            let words: Vec<Vec<u8>> = (0..next() % 5)
+                .map(|_| {
+                    (0..next() % 6)
+                        .map(|_| b'a' + (next() % 26) as u8)
+                        .collect()
+                })
+                .collect();
+            let mut packed = vec![0; words.iter().map(|word| word.len() + 1).sum()];
+            assert_eq!(argv_pack(&words, &mut packed), Ok(()));
+            assert_eq!(argv_unpack(&mut packed, words.len() as c_int), Ok(words));
+        }
     }
 
     #[test]
