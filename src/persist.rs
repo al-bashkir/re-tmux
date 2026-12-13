@@ -345,7 +345,7 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
                 };
                 for (index, wp) in window_panes(w).map(NonNull::as_ptr).enumerate() {
                     let id = PaneId((*wp).id);
-                    if wp == (*w).active {
+                    if wp == (*w).active_ptr() {
                         window.active_pane = index as u32;
                     }
                     window.panes.push(SavedPane {
@@ -1198,8 +1198,8 @@ unsafe fn restore_panes(r: &Restore, w: *mut window, sw: &SavedWindow, made: &[M
                 type_line(m.wp, &line);
             }
         }
-        if sw.zoomed && !(*w).active.is_null() {
-            window_zoom((*w).active);
+        if sw.zoomed && !(*w).active_ptr().is_null() {
+            window_zoom((*w).active_ptr());
         }
     }
 }

@@ -278,8 +278,8 @@ struct WindowInfo {
     id: WindowId,
     manual_sx: u32,
     manual_sy: u32,
-    /// The pointer of the latest client (only compared, never read).
-    latest: *mut std::ffi::c_void,
+    /// The latest client.
+    latest: Option<ClientId>,
 }
 
 /// Work out the size of a window or of a new window from the sizes of the clients. The result
@@ -356,7 +356,7 @@ pub fn clients_calculate_size(
             if type_ == window_size_option::WINDOW_SIZE_LATEST
                 && n > 1
                 && let Some(win) = &win
-                && client_ptr_any(loop_).cast::<std::ffi::c_void>() != win.latest
+                && Some(loop_) != win.latest
             {
                 log_debug!("{}: {} is not latest", __func__, ClientName(loop_));
                 continue;

@@ -1741,7 +1741,7 @@ unsafe fn redraw_set_draw_context<'a>(
         redraw_draw_ctx {
             cid: client_id_of(c),
             scene,
-            active: NonNull::new((*(*(*s).curw_ptr()).window_ptr()).active)
+            active: NonNull::new((*(*(*s).curw_ptr()).window_ptr()).active_ptr())
                 .map(|wp| pane_id_of(wp.as_ptr())),
             marked,
             status_lines: status_line_size(c),

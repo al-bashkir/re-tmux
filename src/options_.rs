@@ -2295,11 +2295,11 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
         for w in all_windows().map(NonNull::as_ptr) {
             // SAFETY: as above, `w` is a live window, and its active pane is null or live.
             unsafe {
-                if (*w).active.is_null() {
+                if (*w).active_ptr().is_null() {
                     continue;
                 }
                 if (*w).options_ref().number(name) != 0 {
-                    (*(*w).active).flags |= window_pane_flags::PANE_CHANGED;
+                    (*(*w).active_ptr()).flags |= window_pane_flags::PANE_CHANGED;
                 }
             }
         }

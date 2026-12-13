@@ -1290,7 +1290,7 @@ pub unsafe fn tty_window_offset1(
         let tty = &*tty_ptr;
         let c = tty.client;
         let w = (*(*(*c).session).curw_ptr()).window_ptr();
-        let wp = (*w).active;
+        let wp = (*w).active_ptr();
         let cx: u32;
         let cy: u32;
 
@@ -3599,19 +3599,20 @@ pub unsafe fn tty_default_colours(gc: *mut grid_cell, wp: *mut window_pane, dim:
         }
 
         memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-        if wp == (*(*wp).window).active && (*wp).cached_active_gc.fg != 8 {
+        let active = wp == (*(*wp).window).active_ptr();
+        if active && (*wp).cached_active_gc.fg != 8 {
             (*gc).fg = (*wp).cached_active_gc.fg;
         } else {
             (*gc).fg = (*wp).cached_gc.fg;
         }
-        if wp == (*(*wp).window).active && (*wp).cached_active_gc.bg != 8 {
+        if active && (*wp).cached_active_gc.bg != 8 {
             (*gc).bg = (*wp).cached_active_gc.bg;
         } else {
             (*gc).bg = (*wp).cached_gc.bg;
         }
 
         if !dim.is_null() {
-            *dim = if wp == (*(*wp).window).active {
+            *dim = if active {
                 (*wp).cached_active_dim
             } else {
                 (*wp).cached_dim

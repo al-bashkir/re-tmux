@@ -1637,20 +1637,14 @@ pub fn graph_check() {
         // SAFETY: `all_windows` gives live windows only. The lists are only read.
         let (id, lists) = unsafe { ((*w).id, [&(*w).panes, &(*w).z_index, &(*w).last_panes]) };
         // SAFETY: as above.
-        let links = unsafe {
-            [
-                ("active", (*w).active_id, (*w).active),
-                ("modal", (*w).modal_id, (*w).modal),
-            ]
-        };
-        for (name, pane_id, ptr) in links {
-            match pane_id {
-                None => assert!(ptr.is_null(), "window @{id}: {name} pane has no ID"),
-                Some(pid) => assert!(
-                    std::ptr::eq(pane_ptr_any(pid), ptr),
+        let links = unsafe { [("active", (*w).active_id), ("modal", (*w).modal_id)] };
+        for (name, pane_id) in links {
+            if let Some(pid) = pane_id {
+                assert!(
+                    !pane_ptr_any(pid).is_null(),
                     "window @{id}: {name} pane is not pane %{}",
                     pid.0
-                ),
+                );
             }
         }
         for item in lists.into_iter().flatten() {

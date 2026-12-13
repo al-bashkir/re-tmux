@@ -964,7 +964,7 @@ impl screen_write_ctx<'_> {
         // SAFETY: `wp` is null or a valid pane, and a pane has a window (the start functions say
         // so).
         !wp.is_null()
-            && unsafe { wp != (*(*wp).window).active || (*wp).screen != ShownScreen::Base }
+            && unsafe { wp != (*(*wp).window).active_ptr() || (*wp).screen != ShownScreen::Base }
     }
 
     /// Take the default colours of the palette of the target of the `ttyctx`, where the defaults

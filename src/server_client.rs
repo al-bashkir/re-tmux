@@ -435,7 +435,7 @@ pub unsafe fn server_client_attached_lost(c: *mut client) {
         // By this point the session in the client has been cleared so walk all
         // windows to find any with this client as the latest.
         for w in all_windows().map(NonNull::as_ptr) {
-            if (*w).latest.cast() != c {
+            if (*w).latest != Some(client_id_of(c)) {
                 continue;
             }
 
@@ -545,7 +545,7 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             window_update_focus((*(*old).curw_ptr()).window_ptr());
         }
         if !s.is_null() {
-            (*(*(*s).curw_ptr()).window_ptr()).latest = c.cast();
+            (*(*(*s).curw_ptr()).window_ptr()).latest = Some(client_id_of(c));
             recalculate_sizes();
             window_update_focus((*(*s).curw_ptr()).window_ptr());
             session_update_activity(s, null_mut());
@@ -1391,8 +1391,8 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                 px += (*m).ox;
                 py += (*m).oy;
                 let mut modal_drag = false;
-                if !(*w).modal.is_null() && !window_pane_contains((*w).modal, px, py) {
-                    if lwp == (*w).modal
+                if !(*w).modal_ptr().is_null() && !window_pane_contains((*w).modal_ptr(), px, py) {
+                    if lwp == (*w).modal_ptr()
                         && (*c).tty.mouse_drag_flag != 0
                         && matches!(
                             type_,
@@ -1412,7 +1412,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                         (*c).tty.mouse_scrolling_flag = 0;
                         (*c).tty.mouse_slider_mpos = -1;
                         (*c).tty.mouse_last_pane = -1;
-                        if (*(*w).modal)
+                        if (*(*w).modal_ptr())
                             .flags
                             .intersects(window_pane_flags::PANE_CLOSEONCLICK)
                             && matches!(
@@ -1422,7 +1422,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                                     | key_code_type::KEYC_TYPE_TRIPLECLICK
                             )
                         {
-                            server_kill_pane((*w).modal);
+                            server_kill_pane((*w).modal_ptr());
                         }
                         return KEYC_UNKNOWN;
                     }
@@ -1538,7 +1538,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
         {
             key = KEYC_MOUSEMOVE_PANE;
             if !wp.is_null()
-                && wp != (*w).active
+                && wp != (*w).active_ptr()
                 && (*s).options_ref().number("focus-follows-mouse") != 0
             {
                 window_redraw_active_switch(w, wp);
@@ -1741,11 +1741,11 @@ fn server_client_update_latest(c: ClientId) {
         return;
     };
 
-    let ptr = client_ptr_any(c).cast::<c_void>();
+    let latest = (!client_ptr_any(c).is_null()).then_some(c);
     let changed = with_state(|st| {
         st.windows.with_mut_any(w, |w| {
-            let changed = w.latest != ptr;
-            w.latest = ptr;
+            let changed = w.latest != latest;
+            w.latest = latest;
             changed
         })
     });
@@ -2205,7 +2205,7 @@ unsafe fn server_client_handle_capture_key(
     // SAFETY: the pointers are the ones of the objects in the tables, and no scope is open.
     unsafe {
         let s = session_ptr(s);
-        let capture = (*(*(*s).curw_ptr()).window_ptr()).active;
+        let capture = (*(*(*s).curw_ptr()).window_ptr()).active_ptr();
         if server_client_handle_dead_key(
             (!capture.is_null()).then(|| pane_id_of(capture)),
             event.key,
@@ -2213,7 +2213,7 @@ unsafe fn server_client_handle_capture_key(
             return true;
         }
         if !capture.is_null()
-            && capture == (*(*capture).window).modal
+            && capture == (*(*capture).window).modal_ptr()
             && (*capture)
                 .flags
                 .intersects(window_pane_flags::PANE_CLOSEONCANCEL)
@@ -2253,7 +2253,7 @@ unsafe fn server_client_handle_pane_prompt_key(
     unsafe {
         let s = session_ptr(s);
         let w = (*(*s).curw_ptr()).window_ptr();
-        let mut wp = (*w).active;
+        let mut wp = (*w).active_ptr();
         if wp.is_null() || !window_pane_has_prompt(wp) {
             wp = window_panes(w)
                 .map(NonNull::as_ptr)
@@ -2794,7 +2794,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
     unsafe {
         let tty = &raw mut (*c).tty;
         let w = (*(*(*c).session).curw_ptr()).window_ptr();
-        let wp = (*w).active;
+        let wp = (*w).active_ptr();
         let mut s = null_mut();
         let oo = (*(*c).session).options_ref();
         let mut mode = mode_flag::empty();
@@ -3366,10 +3366,12 @@ pub unsafe fn server_client_set_path(c: *mut client) {
     unsafe {
         let s = (*c).session;
 
-        if (*s).curw_ptr().is_null() || (*(*(*s).curw_ptr()).window_ptr()).active.is_null() {
+        if (*s).curw_ptr().is_null() || (*(*(*s).curw_ptr()).window_ptr()).active_ptr().is_null() {
             return;
         }
-        let path = (*(*(*(*s).curw_ptr()).window_ptr()).active).base.path_ptr();
+        let path = (*(*(*(*s).curw_ptr()).window_ptr()).active_ptr())
+            .base
+            .path_ptr();
         let path = if path.is_null() { c!("") } else { path };
         let text = cstr_bytes(path).unwrap_or_default();
         if (*c).path.as_deref() != Some(text) {
@@ -3385,10 +3387,10 @@ unsafe fn server_client_set_progress_bar(c: *mut client) {
     unsafe {
         let s = (*c).session;
 
-        if (*s).curw_ptr().is_null() || (*(*(*s).curw_ptr()).window_ptr()).active.is_null() {
+        if (*s).curw_ptr().is_null() || (*(*(*s).curw_ptr()).window_ptr()).active_ptr().is_null() {
             return;
         }
-        let pane_pb = (*(*(*(*s).curw_ptr()).window_ptr()).active)
+        let pane_pb = (*(*(*(*s).curw_ptr()).window_ptr()).active_ptr())
             .base
             .progress_bar;
         if pane_pb.state == (*c).progress_bar.state
@@ -4154,7 +4156,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                 break 'out;
             }
 
-            let wp = (*(*(*(*c).session).curw_ptr()).window_ptr()).active;
+            let wp = (*(*(*(*c).session).curw_ptr()).window_ptr()).active_ptr();
             if window_pane_mode_first_of(wp, &raw const WINDOW_VIEW_MODE).is_null() {
                 window_pane_set_mode(
                     wp,

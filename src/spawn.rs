@@ -314,12 +314,8 @@ unsafe fn spawn_window_graph(sc: *mut spawn_context, g: &mut Spawn) -> Result<Wi
         // SAFETY: as the caller says.
         let tc = unsafe { (*sc).tc };
         // SAFETY: the client of a context is null or valid.
-        let size = default_window_size(
-            NonNull::new(tc).map(|tc| unsafe { client_id_of(tc.as_ptr()) }),
-            s,
-            None,
-            None,
-        );
+        let tc = NonNull::new(tc).map(|tc| unsafe { client_id_of(tc.as_ptr()) });
+        let size = default_window_size(tc, s, None, None);
         // SAFETY: a new window has no precondition: the pointer is its own.
         let w = unsafe { window_create(size.sx, size.sy, size.xpixel, size.ypixel) };
         if w.is_null() {
@@ -331,7 +327,7 @@ unsafe fn spawn_window_graph(sc: *mut spawn_context, g: &mut Spawn) -> Result<Wi
         if session_curw(s).is_none() {
             session_set_curw_id(s, Some(wl));
         }
-        with_state(|st| st.windows.with_mut_any(w, |win| win.latest = tc.cast()));
+        with_state(|st| st.windows.with_mut_any(w, |win| win.latest = tc));
         winlink_set_window_id(wl, w);
         window = Some(w);
     }

@@ -1301,7 +1301,7 @@ unsafe fn client_window(c: *mut client) -> Option<*mut window> {
 unsafe fn active_fd(w: *mut window) -> Option<i32> {
     // SAFETY: the caller gives a valid window; its active pane is valid when it is not null.
     unsafe {
-        Some((*w).active)
+        Some((*w).active_ptr())
             .filter(|wp| !wp.is_null())
             .map(|wp| (*wp).fd)
     }

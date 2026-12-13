@@ -541,8 +541,8 @@ pub fn window_store_name_id(id: WindowId, name: &[u8]) {
 /// Set the client that used a window last (the size of the window follows it with the option
 /// `window-size latest`). A client that is gone from its table is kept as none.
 pub fn window_set_latest_id(id: WindowId, c: ClientId) {
-    let c = client_ptr_any(c);
-    with_state(|st| st.windows.with_mut_any(id, |win| win.latest = c.cast()));
+    let latest = (!client_ptr_any(c).is_null()).then_some(c);
+    with_state(|st| st.windows.with_mut_any(id, |win| win.latest = latest));
 }
 
 /// Set the activity time of a window to now, and queue the activity alert.
@@ -577,7 +577,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
         };
         let wn = Box::new(window {
             id,
-            latest: null_mut(),
+            latest: None,
             name: CString::default(),
             name_event: Timer::new(),
             name_time: zero_time,
@@ -586,9 +586,7 @@ pub unsafe fn window_create(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) 
             activity_time: zero_time,
             creation_time: zero_time,
             active_id: None,
-            active: null_mut(),
             modal_id: None,
-            modal: null_mut(),
             modal_last: None,
             was_zoomed: None,
             last_panes: Vec::new(),
@@ -1124,26 +1122,14 @@ pub fn window_pane_palette_from_options_id(wp: PaneId) {
     });
 }
 
-/// Set the active pane of a window, as an ID and a mirror pointer (the only writer of both).
+/// Set the active pane of a window (the only writer).
 pub fn window_link_active_id(w: WindowId, wp: Option<PaneId>) {
-    let ptr = wp.map_or(null_mut(), pane_ptr_any);
-    with_state(|st| {
-        st.windows.with_mut_any(w, |w| {
-            w.active_id = wp;
-            w.active = ptr;
-        })
-    });
+    with_state(|st| st.windows.with_mut_any(w, |w| w.active_id = wp));
 }
 
-/// Set the modal pane of a window, as an ID and a mirror pointer (the only writer of both).
+/// Set the modal pane of a window (the only writer).
 pub fn window_link_modal_id(w: WindowId, wp: Option<PaneId>) {
-    let ptr = wp.map_or(null_mut(), pane_ptr_any);
-    with_state(|st| {
-        st.windows.with_mut_any(w, |w| {
-            w.modal_id = wp;
-            w.modal = ptr;
-        })
-    });
+    with_state(|st| st.windows.with_mut_any(w, |w| w.modal_id = wp));
 }
 
 /// Is the cell at x,y inside the pane, borders of a floating pane included? False if the pane is
@@ -1187,7 +1173,7 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
         let mut focused = false;
 
         if !wp.is_null() && !(*wp).flags.intersects(window_pane_flags::PANE_EXITED) {
-            if wp != (*(*wp).window).active {
+            if wp != (*(*wp).window).active_ptr() {
                 focused = false;
             } else {
                 for c in all_clients().map(NonNull::as_ptr) {
@@ -1510,12 +1496,12 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
             return -1;
         }
 
-        if (*w).active != wp
-            && ((*w).active.is_null()
-                || !(*(*w).active)
+        if (*w).active_ptr() != wp
+            && ((*w).active_ptr().is_null()
+                || !(*(*w).active_ptr())
                     .flags
                     .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
-                || !window_pane_is_floating((*w).active))
+                || !window_pane_is_floating((*w).active_ptr()))
         {
             window_set_active_pane(w, wp, 1);
         }
@@ -1618,7 +1604,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
         // Put a floating zoom target back into the floating part of the list.
         if !zoomed.is_null() && window_pane_is_floating(zoomed) {
             window_pane_list_remove(w, PaneList::ZIndex, zoomed);
-            if zoomed == (*w).active {
+            if zoomed == (*w).active_ptr() {
                 window_pane_list_insert(w, PaneList::ZIndex, zoomed, PaneListPos::Head);
             } else {
                 let wp = window_z_panes(w)
@@ -1753,16 +1739,16 @@ pub unsafe fn window_pop_zoom(w: *mut window) -> bool {
         if (*w).flags.intersects(window_flag::WASZOOMED) {
             (*w).flags &= !window_flag::WASZOOMED;
             (*w).was_zoomed = None;
-            if !(*w).active.is_null()
-                && (!(*(*w).active)
+            if !(*w).active_ptr().is_null()
+                && (!(*(*w).active_ptr())
                     .flags
                     .intersects(window_pane_flags::PANE_FLOATOVERZOOM)
-                    || !window_pane_is_floating((*w).active))
+                    || !window_pane_is_floating((*w).active_ptr()))
             {
-                wp = (*w).active;
+                wp = (*w).active_ptr();
             }
             if wp.is_null() || !window_has_pane(w, wp) {
-                wp = (*w).active;
+                wp = (*w).active_ptr();
             }
             if !wp.is_null() {
                 return window_zoom(wp) == 0;
@@ -2231,7 +2217,7 @@ pub unsafe fn window_printable_flags(wl: *mut winlink, escape: i32) -> String {
         if server_check_marked() && wl == marked_wl() {
             flags.push('M');
         }
-        if !(*(*wl).window_ptr()).modal.is_null() {
+        if !(*(*wl).window_ptr()).modal_ptr().is_null() {
             flags.push('O');
         }
         if (*(*wl).window_ptr()).flags.intersects(window_flag::ZOOMED) {
@@ -6878,16 +6864,16 @@ mod tests {
             window_link_modal_id(wid, Some(pid));
             assert_eq!((*p[0]).window_id, Some(wid));
             assert_eq!((*p[0]).window, w);
-            assert_eq!(((*w).active_id, (*w).active), (Some(PaneId(0)), p[0]));
-            assert_eq!(((*w).modal_id, (*w).modal), (Some(pid), p[1]));
+            assert_eq!(((*w).active_id, (*w).active_ptr()), (Some(PaneId(0)), p[0]));
+            assert_eq!(((*w).modal_id, (*w).modal_ptr()), (Some(pid), p[1]));
             #[cfg(debug_assertions)]
             graph_check();
 
             window_link_active_id(wid, None);
             window_link_modal_id(wid, None);
             window_pane_link_window_id(PaneId(0), None);
-            assert_eq!(((*w).active_id, (*w).active), (None, null_mut()));
-            assert_eq!(((*w).modal_id, (*w).modal), (None, null_mut()));
+            assert_eq!(((*w).active_id, (*w).active_ptr()), (None, null_mut()));
+            assert_eq!(((*w).modal_id, (*w).modal_ptr()), (None, null_mut()));
             assert_eq!(((*p[0]).window_id, (*p[0]).window), (None, null_mut()));
             #[cfg(debug_assertions)]
             graph_check();
@@ -6895,9 +6881,6 @@ mod tests {
             // A mirror that is not the pointer of its ID is found.
             #[cfg(debug_assertions)]
             {
-                (*w).active = p[1];
-                assert!(std::panic::catch_unwind(graph_check).is_err());
-                (*w).active = null_mut();
                 let p1 = p[1];
                 (*p1).window = w;
                 assert!(std::panic::catch_unwind(graph_check).is_err());

@@ -1684,7 +1684,9 @@ const WINDOW_ALERTFLAGS: window_flag = window_flag::BELL
 #[repr(C)]
 struct window {
     id: u32,
-    latest: *mut c_void,
+    /// The client that used the window last (the size of the window follows it with the option
+    /// `window-size latest`). It is none for a client that was gone when it was set.
+    latest: Option<ClientId>,
 
     /// The name of the window. Read it with `name_bytes`; write it with
     /// `set_name_bytes` or `window_set_name_id`.
@@ -1701,14 +1703,12 @@ struct window {
     activity_time: timeval,
     creation_time: timeval,
 
-    /// The active pane (ID, the truth), and a mirror pointer of it. Write both with
-    /// `window_link_active_id`.
+    /// The active pane. Write it with `window_link_active_id`. Read it as a pointer with
+    /// `active_ptr`.
     active_id: Option<PaneId>,
-    active: *mut window_pane,
-    /// The modal pane (a floating pane that takes the keys and the mouse), or none: the ID and a
-    /// mirror pointer. Write both with `window_link_modal_id`.
+    /// The modal pane (a floating pane that takes the keys and the mouse), or none. Write it with
+    /// `window_link_modal_id`. Read it as a pointer with `modal_ptr`.
     modal_id: Option<PaneId>,
-    modal: *mut window_pane,
     /// The pane that was active when the modal pane was made.
     modal_last: Option<PaneId>,
     /// The pane that was zoomed before `window_push_zoom`, if any.
@@ -1770,6 +1770,18 @@ struct window {
 }
 
 impl window {
+    /// The pointer of the active pane, or null if there is none (adapter for the old code that
+    /// reads it through a raw pointer). It dereferences nothing.
+    fn active_ptr(&self) -> *mut window_pane {
+        self.active_id.map_or(null_mut(), pane_ptr_any)
+    }
+
+    /// The pointer of the modal pane, or null if there is none (adapter for the old code that
+    /// reads it through a raw pointer). It dereferences nothing.
+    fn modal_ptr(&self) -> *mut window_pane {
+        self.modal_id.map_or(null_mut(), pane_ptr_any)
+    }
+
     /// The name of the window.
     fn name_bytes(&self) -> &[u8] {
         self.name.to_bytes()

@@ -372,7 +372,7 @@ mod tests {
         };
         Box::new(window {
             id,
-            latest: null_mut(),
+            latest: None,
             name: CString::default(),
             name_event: Timer::new(),
             name_time: zero_time,
@@ -381,9 +381,7 @@ mod tests {
             activity_time: zero_time,
             creation_time: zero_time,
             active_id: None,
-            active: null_mut(),
             modal_id: None,
-            modal: null_mut(),
             modal_last: None,
             was_zoomed: None,
             last_panes: Vec::new(),

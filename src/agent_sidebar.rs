@@ -625,7 +625,7 @@ unsafe fn write_row(ctx: *mut screen_write_ctx, y: u32, row: &Row) {
 unsafe fn current_pane(c: *mut client) -> Option<PaneId> {
     // SAFETY: the caller gives a valid client with a session, which has a current window.
     unsafe {
-        let wp = (*(*(*(*c).session).curw_ptr()).window_ptr()).active;
+        let wp = (*(*(*(*c).session).curw_ptr()).window_ptr()).active_ptr();
         (!wp.is_null()).then(|| PaneId((*wp).id))
     }
 }
