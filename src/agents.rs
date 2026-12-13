@@ -8,6 +8,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
+    rc::Rc,
 };
 
 use crate::options_::{OptionsOwner, options_get_user, options_read};
@@ -906,31 +907,28 @@ fn notify_system(text: &[u8]) {
     else {
         return;
     };
-    let mut ptrs: Vec<*mut u8> = words.iter().map(|w| w.as_ptr().cast_mut().cast()).collect();
-    // SAFETY: job_run copies the arguments before it returns, and `words` outlives the call. No
-    // session, environment or callback is given: the job has the global environment, and the
-    // server frees it when the notifier has exited and closed its output.
-    let job = unsafe {
-        job_run(
-            null(),
-            ptrs.len() as c_int,
-            ptrs.as_mut_ptr(),
-            null_mut(),
-            null_mut(),
-            null(),
-            None,
-            None,
-            None,
-            null_mut(),
-            job_flag::JOB_NOWAIT,
-            -1,
-            -1,
-        )
+    let argv: Vec<Vec<u8>> = words.iter().map(|w| w.to_bytes().to_vec()).collect();
+    // No session, environment or handler work is given: the job has the global environment, and
+    // the server frees it when the notifier has exited and closed its output.
+    let spec = JobSpec {
+        cmd: None,
+        argv: &argv,
+        env: None,
+        session: None,
+        cwd: None,
+        flags: job_flag::JOB_NOWAIT,
+        sx: -1,
+        sy: -1,
     };
-    if job.is_null() {
+    if job_start(&spec, Rc::new(NotifierJob)).is_none() {
         log_debug!("system notification: the notifier did not start");
     }
 }
+
+/// The job of a system notification: nobody reads its output.
+struct NotifierJob;
+
+impl JobHandler for NotifierJob {}
 
 /// The value of the variable `name` in the environment of a client, empty if it is not set.
 unsafe fn client_env<'a>(c: *mut client, name: &CStr) -> &'a [u8] {

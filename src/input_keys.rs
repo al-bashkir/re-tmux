@@ -13,9 +13,9 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The bytes that a key sends to a program. `input_key_bytes` makes them from the mode of a screen
 //! and the options, and has no side effect; the functions of a pane find its mode by ID and write
-//! the bytes with `window_pane_write_id`. `input_key` is the only unsafe code of the file: it is
-//! the adapter for the code that holds a screen and a buffer event (`job_.rs`).
-#![deny(unsafe_code)]
+//! the bytes with `window_pane_write_id`. `input_key` is for the code that holds a screen and a
+//! buffer event (`job_.rs`).
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -274,21 +274,13 @@ pub fn input_key_id(id: PaneId, key: key_code) -> i32 {
     if out.sent { 0 } else { -1 }
 }
 
-/// Translate a key code into an output key sequence and write it to a buffer event (adapter for
-/// the code that holds a screen and a buffer event). The result is 0, or -1 if the key cannot be
-/// sent.
-///
-/// # Safety
-/// `s` is a valid screen and `bev` a valid buffer event.
-#[expect(unsafe_code)]
-pub unsafe fn input_key(s: *mut screen, bev: *mut bufferevent, key: key_code) -> i32 {
-    // SAFETY: the caller gives a valid screen.
-    let mode = unsafe { (*s).mode };
-    let out = input_key_bytes(mode, key, &input_key_options());
+/// Translate a key code into an output key sequence and write it to a buffer event. The result is
+/// 0, or -1 if the key cannot be sent.
+pub fn input_key(s: &screen, bev: &BufferEvent, key: key_code) -> i32 {
+    let out = input_key_bytes(s.mode, key, &input_key_options());
     if !out.bytes.is_empty() {
         log_debug!("input_key_write input_key: {}", _b(&out.bytes));
-        // SAFETY: the caller gives a valid buffer event; the bytes are valid for their length.
-        unsafe { bufferevent_write(bev, out.bytes.as_ptr().cast(), out.bytes.len()) };
+        bev.write(&out.bytes);
     }
     if out.sent { 0 } else { -1 }
 }

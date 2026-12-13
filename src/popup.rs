@@ -591,7 +591,7 @@ fn popup_key_step(pd: &mut popup_data, tsx: u32, tsy: u32, event: &key_event) ->
                 .map_or(PopupKey::Done, |bytes| PopupKey::Mouse(job, bytes));
         }
         // The bytes of the key depend on the mode of the screen of the popup.
-        job_send_key(job, &mut pd.s, event.key);
+        job_send_key(job, &pd.s, event.key);
     }
     PopupKey::Done
 }

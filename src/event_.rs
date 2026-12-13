@@ -443,6 +443,22 @@ impl EvBufferRef<'_> {
         unsafe { evbuffer_drain(self.evb.as_ptr(), len) };
     }
 
+    /// Take the first line off the front of the buffer (`evbuffer_readline`: any run of CR and LF
+    /// ends a line). The line has no end of line and stops at its first NUL byte, as a C string
+    /// does. `None` if no line is complete.
+    pub fn readline(&mut self) -> Option<Vec<u8>> {
+        // SAFETY: the buffer is valid as long as the bufferevent is. The line is a new C string:
+        // it is copied, then freed with `free`.
+        unsafe {
+            let line = NonNull::new(evbuffer_readline(self.evb.as_ptr()))?;
+            let bytes = std::ffi::CStr::from_ptr(line.as_ptr().cast())
+                .to_bytes()
+                .to_vec();
+            ::libc::free(line.as_ptr().cast());
+            Some(bytes)
+        }
+    }
+
     /// The evbuffer (adapter for old code that takes one).
     pub fn as_ptr(&self) -> *mut evbuffer {
         self.evb.as_ptr()
