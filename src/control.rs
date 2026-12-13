@@ -643,13 +643,13 @@ extern "C-unwind" fn control_error_callback(
 unsafe fn control_run_line(c: *mut client, text: &[u8]) {
     // SAFETY: the caller gives a valid client.
     unsafe {
-        let state = cmdq_new_state(null_mut(), null_mut(), cmdq_state_flags::CMDQ_STATE_CONTROL);
+        let id = client_id_of(c);
         match cmd_parse_bytes(text, None) {
             Err(err) => {
                 // The callback owns the text of the error.
                 let item =
                     cmdq_new_callback("control_error", move |item| control_error(item, &err));
-                cmdq_append_id(Some(client_id_of(c)), item);
+                cmdq_append_id(Some(id), item);
             }
             Ok(cmdlist) => {
                 // A read-only client runs only read-only commands, as on the command line.
@@ -657,13 +657,17 @@ unsafe fn control_run_line(c: *mut client, text: &[u8]) {
                     && !cmdlist.all_have(cmd_flag::CMD_READONLY)
                 {
                     let item = cmdq_new_callback("control_read_only", control_read_only);
-                    cmdq_append_id(Some(client_id_of(c)), item);
+                    cmdq_append_id(Some(id), item);
                 } else {
-                    cmdq_append_list(c, cmdlist, state);
+                    let state = std::rc::Rc::new(cmdq_state::new(
+                        None,
+                        None,
+                        cmdq_state_flags::CMDQ_STATE_CONTROL,
+                    ));
+                    cmdq_append_list(Some(id), &cmdlist, &state);
                 }
             }
         }
-        cmdq_free_state(state);
     }
 }
 

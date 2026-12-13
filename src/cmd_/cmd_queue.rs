@@ -236,15 +236,6 @@ pub fn cmdq_free(client: ClientId) {
     with_state(|st| st.cmdq_clients.borrow_mut().remove(&client));
 }
 
-/// The client of an adapter argument: none for null.
-///
-/// # Safety
-/// `c` is null or points to a live or closed client.
-unsafe fn client_key(c: *const client) -> Option<ClientId> {
-    // SAFETY: the caller gives null or a valid client.
-    (!c.is_null()).then(|| unsafe { client_id_of(c) })
-}
-
 // The readers by ID. They give copies, so the caller holds no borrow of the item. An item that is
 // gone has no client, no target, no event and no flags (C reads the freed item).
 
@@ -381,28 +372,6 @@ impl cmdq_state {
     }
 }
 
-/// Make a state and give its first reference as a pointer (adapter for the callers that hold
-/// `*mut cmdq_state`). `current` and `event` are null or valid. The pointer is given back with
-/// `cmdq_free_state`.
-pub unsafe fn cmdq_new_state(
-    current: *const cmd_find_state,
-    event: *const key_event,
-    flags: cmdq_state_flags,
-) -> *mut cmdq_state {
-    // SAFETY: as the caller says.
-    let state = unsafe { cmdq_state::new(current.as_ref(), event.as_ref(), flags) };
-    Rc::into_raw(Rc::new(state)).cast_mut()
-}
-
-/// Give a reference of a state back. The last one frees the state and its formats.
-///
-/// # Safety
-/// `state` is a pointer that holds a reference, and the caller does not use it after the call.
-pub unsafe fn cmdq_free_state(state: *mut cmdq_state) {
-    // SAFETY: as the caller says.
-    drop(unsafe { Rc::from_raw(state.cast_const()) });
-}
-
 /// Add the name of the command of an item and the formats of its state to a format tree.
 ///
 /// An item that is gone adds nothing.
@@ -419,23 +388,11 @@ pub fn cmdq_merge_formats(item: CmdqItemId, ft: &mut format_tree) {
     });
 }
 
-/// Queue the commands of a parsed list for a client with the state `state` (adapter for the
-/// callers that hold a client pointer and a state pointer). The items hold the list, so the caller
-/// keeps no reference of its own.
-///
-/// # Safety
-/// `c` is null or a live or closed client, and `state` is null or a queue state that the caller
-/// holds a reference of.
-pub unsafe fn cmdq_append_list(c: *mut client, cmdlist: Rc<cmd_list>, state: *mut cmdq_state) {
-    // SAFETY: as the caller says. `ManuallyDrop` keeps the reference of the caller.
-    let (client, state) = unsafe {
-        (
-            client_key(c),
-            (!state.is_null())
-                .then(|| std::mem::ManuallyDrop::new(Rc::from_raw(state.cast_const()))),
-        )
-    };
-    let first = cmdq_new_commands(&cmdlist, state.as_deref());
+/// Queue the commands of a parsed list at the end of the queue of a client (`None` for the global
+/// queue). The items share `state`, and they hold the list, so the caller keeps no reference of its
+/// own.
+pub fn cmdq_append_list(client: Option<ClientId>, cmdlist: &Rc<cmd_list>, state: &Rc<cmdq_state>) {
+    let first = cmdq_new_commands(cmdlist, Some(state));
     cmdq_append_id(client, first);
 }
 
@@ -919,16 +876,6 @@ fn cmdq_fire_callback(id: CmdqItemId) -> cmd_retval {
     }
 }
 
-/// Run the items of the queue of a client (adapter for the callers that hold a client pointer).
-/// `c` is null for the global queue. It gives the number of items that ran.
-///
-/// # Safety
-/// `c` is null or a live or closed client.
-pub unsafe fn cmdq_next(c: *mut client) -> u32 {
-    // SAFETY: as the caller says.
-    cmdq_next_in(unsafe { client_key(c) })
-}
-
 /// Run the items of a queue (`None` for the global queue) from the front, until one waits or the
 /// queue is empty. The front item is read again at each step, as the commands add and remove
 /// items. It gives the number of items that ran.
@@ -1334,7 +1281,7 @@ mod tests {
     }
 
     /// A state with no event has no key and no object. A copy keeps the flags and the event, and
-    /// the item of a pointer API holds one reference that the last free gives back.
+    /// the items of a group share one state.
     #[test]
     fn state_copy_and_references() {
         let flags = cmdq_state_flags::CMDQ_STATE_NOHOOKS;
@@ -1358,15 +1305,12 @@ mod tests {
         cmdq_remove_id(two_id);
         assert_eq!(Rc::strong_count(&shared), 1);
 
-        // SAFETY: the pointer comes from the API and its reference is given back once.
-        unsafe {
-            let raw = cmdq_new_state(null(), null(), flags);
-            let item = callback(0);
-            assert!(cmdq_get_flags_id(item).is_empty());
-            let second = (*raw).copy(None);
-            assert!(second.flags == flags);
-            cmdq_free_state(raw);
-            cmdq_remove_id(item);
-        }
+        let shared = Rc::new(cmdq_state::new(None, None, flags));
+        let item = callback(0);
+        assert!(cmdq_get_flags_id(item).is_empty());
+        let second = shared.copy(None);
+        assert!(second.flags == flags);
+        drop(shared);
+        cmdq_remove_id(item);
     }
 }

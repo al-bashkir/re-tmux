@@ -471,10 +471,11 @@ fn server_loop() -> i32 {
         set_current_time(libc::time(null_mut()));
 
         loop {
-            let mut items = cmdq_next(null_mut());
-            for c in all_clients().map(NonNull::as_ptr) {
-                if (*c).flags.intersects(client_flag::IDENTIFIED) {
-                    items += cmdq_next(c);
+            let mut items = cmdq_next_in(None);
+            for c in all_client_ids() {
+                let flags = with_state(|st| st.clients.with_any(c, |c| c.flags));
+                if flags.is_some_and(|flags| flags.intersects(client_flag::IDENTIFIED)) {
+                    items += cmdq_next_in(Some(c));
                 }
             }
 

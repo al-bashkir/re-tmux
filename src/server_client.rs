@@ -562,8 +562,8 @@ pub fn server_client_lost_id(id: ClientId) {
     // SAFETY: as above.
     unsafe {
         cmd_wait_for_client_lost(c);
-        cmdq_next(c);
     }
+    cmdq_next_in(Some(id));
 
     let flags_of = || with_client(id, |c| c.flags).unwrap_or(client_flag::empty());
     if flags_of().intersects(client_flag::ATTACHED) {

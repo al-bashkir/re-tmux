@@ -919,11 +919,10 @@ unsafe fn switch_client_to(c: *mut client, entry: &Entry) {
             entry.session.0, entry.window.0, entry.pane.0
         );
         // Not mode_tree_run_command: it replaces %1 in the command, and the target has a pane ID.
-        let state = cmdq_new_state(null(), null(), cmdq_state_flags::empty());
         if let Ok(cmdlist) = cmd_parse_bytes(command.as_bytes(), None) {
-            cmdq_append_list(c, cmdlist, state);
+            let state = std::rc::Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty()));
+            cmdq_append_list((!c.is_null()).then(|| client_id_of(c)), &cmdlist, &state);
         }
-        cmdq_free_state(state);
     }
 }
 

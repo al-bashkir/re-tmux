@@ -2839,26 +2839,24 @@ pub fn mode_tree_run_command_bytes(
     if command.is_empty() {
         return;
     }
-    let c = client.map_or(null_mut(), client_ptr_any);
-    let fs = fs.map_or(null(), std::ptr::from_ref);
+    // A client that has no entry is no client.
+    let client = client.filter(|&c| !client_ptr_any(c).is_null());
 
-    // SAFETY: `c` is null or a client of the table, and `fs` is null or valid for the call.
-    unsafe {
-        let state = cmdq_new_state(fs, null(), cmdq_state_flags::empty());
-        match cmd_parse_bytes(command, None) {
-            Err(mut error) => {
-                // The text of the error is a C string: it ends at its first NUL byte.
-                error.truncate(until_nul(&error).len());
-                if !c.is_null() {
-                    if let Some(first) = error.first_mut() {
-                        *first = first.to_ascii_uppercase();
-                    }
-                    status_message_set_bytes(c, -1, 1, false, false, &error);
+    match cmd_parse_bytes(command, None) {
+        Err(mut error) => {
+            // The text of the error is a C string: it ends at its first NUL byte.
+            error.truncate(until_nul(&error).len());
+            if let Some(c) = client {
+                if let Some(first) = error.first_mut() {
+                    *first = first.to_ascii_uppercase();
                 }
+                status_message_set_id(Some(c), -1, 1, false, false, &error);
             }
-            Ok(cmdlist) => cmdq_append_list(c, cmdlist, state),
         }
-        cmdq_free_state(state);
+        Ok(cmdlist) => {
+            let state = Rc::new(cmdq_state::new(fs, None, cmdq_state_flags::empty()));
+            cmdq_append_list(client, &cmdlist, &state);
+        }
     }
 }
 
