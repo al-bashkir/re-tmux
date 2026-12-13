@@ -29,11 +29,12 @@ pub fn session_winlink_ids(s: SessionId) -> impl Iterator<Item = WinlinkId> {
     IdWalk::new(SessionWinlinks(s))
 }
 
-/// The winlinks of a session in index order (adapter for the old loops over `s.windows`). The
-/// same walk as `session_winlink_ids`.
+/// The winlinks of a session in index order, for the unit tests only (the same walk as
+/// `session_winlink_ids`).
 ///
 /// # Safety
 /// `s` points to a live or closed session.
+#[cfg(test)]
 pub unsafe fn session_winlinks(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
     // SAFETY: the caller gives a valid session. The walk asks the table for the session and the
     // winlinks, so it does not keep the pointer.

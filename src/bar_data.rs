@@ -23,7 +23,7 @@ use crate::bar_plugin::tool_result;
 #[cfg(target_os = "macos")]
 use crate::bar_tools::{PMSET_COMMAND, pmset_batteries};
 use crate::bar_tools::{TAILSCALE_COMMAND, tailscale_text};
-use crate::options_::options_get_user;
+use crate::options_::{OptionsOwner, options_get_user, options_read};
 use crate::*;
 use std::cell::RefCell;
 #[cfg(not(target_os = "macos"))]
@@ -1401,8 +1401,8 @@ fn is_true(value: &[u8]) -> bool {
     matches!(value, b"true" | b"on" | b"yes" | b"1")
 }
 
-/// The options that the option readers below read: the options of a client, or a set that the
-/// caller holds (the persist code reads the global session options as a reference).
+/// The options that the option readers below read: the options of a client, or the set of an owner
+/// (the persist code reads the global session options).
 pub(crate) trait UserOptions: Copy {
     /// The value of the user option `name` (it starts with @), or none if it is not set.
     fn user_value(self, name: &str) -> Option<Vec<u8>>;
@@ -1414,9 +1414,9 @@ impl UserOptions for ClientOptions {
     }
 }
 
-impl UserOptions for &options {
+impl UserOptions for OptionsOwner {
     fn user_value(self, name: &str) -> Option<Vec<u8>> {
-        options_get_user(self, name)
+        options_read(&[self], |sets| options_get_user(sets[0], name)).flatten()
     }
 }
 
