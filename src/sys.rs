@@ -924,12 +924,13 @@ fn first_received_fd(msg: &libc::msghdr) -> Option<OwnedFd> {
     first
 }
 
-/// The fields of `uname` that the log shows, as bytes without the NUL byte.
+/// The fields of `uname` that the log and the bar show, as bytes without the NUL byte.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Uname {
     pub(crate) sysname: Vec<u8>,
     pub(crate) release: Vec<u8>,
     pub(crate) version: Vec<u8>,
+    pub(crate) machine: Vec<u8>,
 }
 
 /// The name, the release and the version of the operating system (`uname`).
@@ -956,6 +957,7 @@ pub(crate) fn uname() -> Result<Uname, Errno> {
         sysname: text(&name.sysname),
         release: text(&name.release),
         version: text(&name.version),
+        machine: text(&name.machine),
     })
 }
 
@@ -1100,6 +1102,13 @@ mod tests {
         let release = std::fs::read("/proc/sys/kernel/osrelease").unwrap();
         assert_eq!(name.release, release.trim_ascii_end());
         assert!(!name.version.is_empty());
+    }
+
+    #[test]
+    fn uname_gives_the_machine() {
+        let machine = uname().unwrap().machine;
+        assert!(!machine.is_empty());
+        assert!(!machine.contains(&0));
     }
 
     #[test]

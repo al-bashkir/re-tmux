@@ -11,6 +11,13 @@
 //!
 //! `RETMUX_TEST_SYSROOT` is a prefix for the /proc and /sys paths, so a regress script can give
 //! fixed values. It is not for the values of one client, nor for the memory of tmux.
+//!
+//! The only unsafe code of the file is the calls of the system that have no safe form: the time
+//! zone, the list of interfaces, the user database, the name of the host and the size of a page,
+//! and the calls of macOS. Each one is in a function that is marked with `expect(unsafe_code)`.
+#![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use crate::agent_sidebar::ClientOptions;
 use crate::bar_plugin::tool_result;
 #[cfg(target_os = "macos")]
@@ -836,6 +843,7 @@ pub struct ContinuumOptions {
 }
 
 /// A time as `%F %T` in the local time zone (the form of `date '+%F %T'`).
+#[expect(unsafe_code, reason = "localtime_r has no safe form")]
 pub fn local_time_text(secs: i64) -> Vec<u8> {
     // shortcut: a 32-bit time_t wraps the dates after 2038; use a wider type if one is needed.
     let secs = secs as libc::time_t;
@@ -945,9 +953,8 @@ fn read_batteries() -> Vec<Battery> {
 
 /// The batteries of a Mac: `pmset` runs as a job (see `bar_tools.rs`); no result yet is no battery.
 #[cfg(target_os = "macos")]
-unsafe fn read_batteries(c: *mut client) -> Vec<Battery> {
-    // SAFETY: the caller gives a valid client.
-    match tool_result(b"battery", PMSET_COMMAND, 5, unsafe { client_id_of(c) }) {
+fn read_batteries(c: ClientId) -> Vec<Battery> {
+    match tool_result(b"battery", PMSET_COMMAND, 5, c) {
         Some(r) if r.exit == Some(0) => pmset_batteries(&r.output),
         _ => Vec::new(),
     }
@@ -959,6 +966,7 @@ fn read_cpu_times() -> Option<CpuTimes> {
 }
 
 #[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "host_statistics has no safe form")]
 fn read_cpu_times() -> Option<CpuTimes> {
     let mut info = libc::host_cpu_load_info {
         cpu_ticks: [0; libc::CPU_STATE_MAX as usize],
@@ -998,6 +1006,7 @@ fn read_load() -> Option<[f64; 3]> {
 }
 
 #[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "getloadavg has no safe form")]
 fn read_load() -> Option<[f64; 3]> {
     let mut load = [0.0; 3];
     // SAFETY: `load` has the 3 doubles that the call may write.
@@ -1013,6 +1022,10 @@ fn read_memory() -> Option<(u64, u64)> {
 /// The same pair as /proc/meminfo gives, in kB: the memory of the system, and what is not used
 /// (the active, wired, compressed and speculative pages are used).
 #[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "sysctlbyname and host_statistics64 have no safe form"
+)]
 fn read_memory() -> Option<(u64, u64)> {
     let mut total: u64 = 0;
     let mut len = size_of::<u64>();
@@ -1043,8 +1056,7 @@ fn read_memory() -> Option<(u64, u64)> {
             &mut count,
         )
     };
-    // SAFETY: sysconf has no pointer argument.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = page_size();
     if rc != 0 || page <= 0 {
         return None;
     }
@@ -1063,6 +1075,7 @@ fn read_uptime() -> Option<u64> {
 
 /// The seconds since the boot time of the system.
 #[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "sysctlbyname has no safe form")]
 fn read_uptime() -> Option<u64> {
     let mut boot = libc::timeval {
         tv_sec: 0,
@@ -1089,21 +1102,17 @@ fn read_uptime() -> Option<u64> {
     now.checked_sub(u64::try_from(boot.tv_sec).ok()?)
 }
 
+/// The size of a memory page in bytes (`sysconf`), or -1 if the system does not say.
+#[expect(unsafe_code, reason = "sysconf has no safe form")]
+fn page_size() -> libc::c_long {
+    // SAFETY: sysconf has no pointer argument.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) }
+}
+
 /// The machine of `uname` (it does not change while the server runs).
 fn machine() -> &'static [u8] {
     static MACHINE: OnceLock<Vec<u8>> = OnceLock::new();
-    MACHINE.get_or_init(|| {
-        // SAFETY: utsname holds arrays of characters only, so all zero bytes are a valid value.
-        let mut name: libc::utsname = unsafe { std::mem::zeroed() };
-        // SAFETY: `name` is a utsname, which the call fills.
-        if unsafe { libc::uname(&mut name) } != 0 {
-            return Vec::new();
-        }
-        // SAFETY: after a good call `machine` is a C string inside the array.
-        unsafe { CStr::from_ptr(name.machine.as_ptr()) }
-            .to_bytes()
-            .to_vec()
-    })
+    MACHINE.get_or_init(|| crate::sys::uname().map_or_default(|name| name.machine))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1149,8 +1158,7 @@ fn read_temp() -> Option<(i64, bool)> {
 /// `/proc/<pid>/task/<tid>/children`, not by a scan of /proc, and /proc is the real one.
 #[cfg(not(target_os = "macos"))]
 fn read_tmux_ram() -> Option<u64> {
-    // SAFETY: sysconf has no pointer argument.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = page_size();
     let page_kb = u64::try_from(page).ok()? / 1024;
     let mut seen = HashSet::new();
     let mut todo = vec![std::process::id()];
@@ -1238,6 +1246,7 @@ fn read_bandwidth(
 }
 
 /// The IPv4 address of each interface that has one.
+#[expect(unsafe_code, reason = "getifaddrs and its list have no safe form")]
 fn read_addresses() -> Vec<(Vec<u8>, Ipv4Addr)> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `list` is the place where the call puts the head of its list; it is freed below.
@@ -1274,37 +1283,10 @@ fn read_addresses() -> Vec<(Vec<u8>, Ipv4Addr)> {
 
 // ---- Values of one client ----
 
-/// The window that the client shows, or None for a client with no session.
-///
-/// # Safety
-/// `c` is a valid client.
-unsafe fn client_window(c: *mut client) -> Option<*mut window> {
-    // SAFETY: the caller gives a valid client; its session, the current link of that and the window
-    // of the link are valid when they are not null.
-    unsafe {
-        let s = (*c).session_ptr();
-        if s.is_null() {
-            return None;
-        }
-        let wl = (*s).curw_ptr();
-        if wl.is_null() {
-            return None;
-        }
-        Some((*wl).window_ptr()).filter(|w| !w.is_null())
-    }
-}
-
 /// The terminal of the active pane of the window, or None if it has no pane.
-///
-/// # Safety
-/// `w` is a valid window.
-unsafe fn active_fd(w: *mut window) -> Option<i32> {
-    // SAFETY: the caller gives a valid window; its active pane is valid when it is not null.
-    unsafe {
-        Some((*w).active_ptr())
-            .filter(|wp| !wp.is_null())
-            .map(|wp| (*wp).fd)
-    }
+fn active_fd(w: WindowId) -> Option<i32> {
+    let pane = window_active_id(w)?;
+    with_state(|st| st.panes.with_any(pane, |p| p.fd))
 }
 
 /// The home of the server (the one that tmux uses for `~`), empty if it has none.
@@ -1322,20 +1304,25 @@ fn now_secs() -> i64 {
 /// The name of the user of the server (it does not change while the server runs).
 fn local_user() -> &'static [u8] {
     static USER: OnceLock<Vec<u8>> = OnceLock::new();
-    USER.get_or_init(|| {
-        // SAFETY: getuid has no arguments; getpwuid gives NULL or a valid entry.
-        let entry = unsafe { libc::getpwuid(libc::getuid()) };
-        if entry.is_null() {
-            return Vec::new();
-        }
-        // SAFETY: the entry is valid, so its name is a C string.
-        unsafe { CStr::from_ptr((*entry).pw_name) }
-            .to_bytes()
-            .to_vec()
-    })
+    USER.get_or_init(|| user_name(crate::sys::getuid()))
+}
+
+/// The name of a user in the user database, or empty if there is none.
+#[expect(unsafe_code, reason = "getpwuid has no safe form")]
+fn user_name(uid: libc::uid_t) -> Vec<u8> {
+    // SAFETY: getpwuid gives NULL or a valid entry.
+    let entry = unsafe { libc::getpwuid(uid) };
+    if entry.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the entry is valid, so its name is a C string.
+    unsafe { CStr::from_ptr((*entry).pw_name) }
+        .to_bytes()
+        .to_vec()
 }
 
 /// The name of this machine, as the command `hostname` shows it.
+#[expect(unsafe_code, reason = "gethostname has no safe form")]
 fn hostname() -> Vec<u8> {
     let mut name = [0u8; 256];
     // SAFETY: `name` has the number of bytes that is given; the call writes at most that many.
@@ -1469,12 +1456,10 @@ pub(crate) fn padded(text: &[u8]) -> Vec<u8> {
 
 /// The markup of one data word for the client: its text with the padding spaces, escaped as a text
 /// of the line (the time is a strftime format on purpose); empty when there is nothing to show.
-///
-/// # Safety
-/// `c` is a valid client.
-pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
-    // SAFETY: the caller gives a valid client.
-    let oo = unsafe { ClientOptions::of(&*c) };
+pub fn data_markup(word: BarWord, c: ClientId) -> Vec<u8> {
+    let Some(oo) = with_client(c, ClientOptions::of) else {
+        return Vec::new();
+    };
     let now = Instant::now();
     let opt = |name: &str| format!("@bar-{}-{name}", data_name(word));
     let text = match word {
@@ -1483,8 +1468,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             let list = CACHES
                 .with_borrow_mut(|c| c.batteries.get(now, FRESH, |_| read_batteries()).clone());
             #[cfg(target_os = "macos")]
-            // SAFETY: the caller gives a valid client.
-            let list = unsafe { read_batteries(c) };
+            let list = read_batteries(c);
             battery_text(
                 &list,
                 &BatteryOptions {
@@ -1571,9 +1555,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             if text.is_empty() {
                 // No VPN interface: Tailscale with an exit node counts as a VPN.
                 let interval = number_option(oo, &opt("interval"), 5);
-                // SAFETY: the caller gives a valid client.
-                let id = unsafe { client_id_of(c) };
-                tool_result(b"network-vpn", TAILSCALE_COMMAND, interval, id)
+                tool_result(b"network-vpn", TAILSCALE_COMMAND, interval, c)
                     .map_or_else(Vec::new, |r| {
                         tailscale_text(&r, oo.user(&opt("label")).as_deref(), verbose)
                     })
@@ -1582,14 +1564,8 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             }
         }
         BarWord::Cwd => {
-            // SAFETY: the client is valid; so is the active pane of its window. The path is
-            // that of `pane_current_path` and is copied at once (the call gives a buffer).
-            let path = unsafe {
-                client_window(c).and_then(|w| active_fd(w)).and_then(|fd| {
-                    let cwd = osdep_get_cwd(fd);
-                    (!cwd.is_null()).then(|| CStr::from_ptr(cwd.cast()).to_bytes().to_vec())
-                })
-            };
+            // The path is that of `pane_current_path`.
+            let path = client_window(c).and_then(active_fd).and_then(process_cwd);
             cwd_text(
                 &path.unwrap_or_default(),
                 home(),
@@ -1598,11 +1574,9 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             )
         }
         BarWord::AttachedClients => {
-            // SAFETY: the client is valid, and so is its session when it is not null.
-            let attached = unsafe {
-                let s = (*c).session_ptr();
-                (!s.is_null()).then(|| (*s).attached as usize)
-            };
+            let attached = with_client(c, client_session_id)
+                .flatten()
+                .and_then(|s| with_state(|st| st.sessions.with_any(s, |s| s.attached as usize)));
             attached.map_or_default(|n| {
                 clients_text(
                     n,
@@ -1615,10 +1589,11 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             })
         }
         BarWord::SynchronizePanes => {
-            // SAFETY: the client is valid; so is its window, with its options.
-            let on = unsafe {
-                client_window(c).map(|w| (*w).options_ref().number("synchronize-panes") != 0)
-            };
+            let on = client_window(c).and_then(|w| {
+                OptionsSource::Window(w)
+                    .number("synchronize-panes")
+                    .map(|number| number != 0)
+            });
             let label = text_option(oo, &opt("label"), "Sync");
             match on {
                 None => Vec::new(),
@@ -1633,8 +1608,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             }
         }
         BarWord::SshSession => {
-            // SAFETY: the client is valid; so is its window.
-            let fd = unsafe { client_window(c).and_then(|w| active_fd(w)) };
+            let fd = client_window(c).and_then(active_fd);
             fd.map_or_default(|fd| {
                 ssh_session_text(
                     fd,

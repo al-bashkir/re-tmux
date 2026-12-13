@@ -794,7 +794,7 @@ pub unsafe fn bar_input(c: *mut client) -> Option<BarInput> {
                         tree.as_ref()
                             .map_or_else(Vec::new, |ft| tool_markup(word, id, ft))
                     } else {
-                        data_markup(word, c)
+                        data_markup(word, id)
                     };
                     (style_name, default_style(word), markup)
                 };
