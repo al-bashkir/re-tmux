@@ -515,19 +515,6 @@ pub unsafe fn format_add_(ft: *mut format_tree, key: &str, args: std::fmt::Argum
     unsafe { (*ft).set_entry(key.as_bytes(), format_entry::from_vec(value)) };
 }
 
-/// Expand the keys in a template, passing through `strftime` first (adapter for the callers that
-/// hold C strings).
-///
-/// # Safety
-/// `ft` is a valid tree, and `fmt` is a C string.
-pub unsafe fn format_expand_time(ft: *mut format_tree, fmt: *const u8) -> *mut u8 {
-    // SAFETY: as the caller says.
-    unsafe {
-        let text = format_expand_tree(&*ft, cstr_bytes(fmt).unwrap_or_default(), true);
-        xstrdup_bytes(&text).as_ptr()
-    }
-}
-
 /// Expand keys in a template (adapter for the callers that hold C strings).
 ///
 /// # Safety

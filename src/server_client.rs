@@ -3322,18 +3322,17 @@ pub unsafe fn server_client_set_title(c: *mut client) {
 
         let template = options_get_string_((*s).options_ref(), "set-titles-string");
 
-        let ft = format_create(c, None, FORMAT_NONE, format_flags::empty());
-        format_defaults(ft, c, None, None, None);
+        let id = client_id_of(c);
+        let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::empty());
+        ft.defaults(Some(id), None, None, None);
 
-        let title = format_expand_time(ft, template);
-        let text = cstr_bytes(title).unwrap_or_default();
+        // The title is a C string: it ends at its first NUL byte.
+        let title = ft.expand_time(cstr_bytes(template).unwrap_or_default());
+        let text = until_nul(&title);
         if (*c).title.as_deref() != Some(text) {
             (*c).title = Some(text.into());
-            tty_set_title(&raw mut (*c).tty, title);
+            tty_set_title_(&mut (*c).tty, text);
         }
-        free_(title);
-
-        format_free(ft);
     }
 }
 
@@ -4193,8 +4192,9 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
             return;
         }
 
-        let ft = format_create(c, None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
-        format_defaults(ft, c, None, None, None);
+        let id = client_id_of(c);
+        let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+        ft.defaults(Some(id), None, None, None);
 
         // Without a theme report from the terminal, use the theme of its background colour.
         let mut theme = (*c).theme;
@@ -4212,16 +4212,14 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
                 continue;
             };
             let value = CString::new(options_global_string(name)).unwrap_or_default();
-            let expanded = format_expand(ft, value.as_ptr().cast());
-            let colour = colour_fromstring(&cstr_to_str(expanded));
-            free_(expanded);
+            // The expanded text is a C string: it ends at its first NUL byte.
+            let expanded = ft.expand(value.to_bytes());
+            let colour = colour_fromstring(&String::from_utf8_lossy(until_nul(&expanded)));
             if colour == -1 || colour & COLOUR_FLAG_THEME != 0 {
                 continue;
             }
             (*c).theme_colours[i] = colour;
         }
-
-        format_free(ft);
     }
 }
 

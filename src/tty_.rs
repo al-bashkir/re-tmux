@@ -1073,17 +1073,6 @@ pub fn tty_set_title_(tty: &mut tty, title: &[u8]) {
     tty_putcode(tty, tty_code_code::TTYC_FSL);
 }
 
-/// Set the title of the terminal (adapter for the code of the client, which holds the tty and
-/// the title as pointers).
-///
-/// # Safety
-/// `tty` points to a tty, and `title` is a C string.
-#[expect(unsafe_code)]
-pub unsafe fn tty_set_title(tty: *mut tty, title: *const u8) {
-    // SAFETY: as the caller says.
-    unsafe { tty_set_title_(&mut *tty, CStr::from_ptr(title.cast()).to_bytes()) }
-}
-
 /// Set the progress bar of the terminal.
 pub fn tty_set_progress_bar_(tty: &mut tty, pb: progress_bar) {
     if tty.has(tty_code_code::TTYC_SPB) {
@@ -3747,28 +3736,26 @@ unsafe fn tty_style_changed(wp: *mut window_pane) {
         // log_debug("%%%u: style changed", (*wp).id);
         (*wp).flags &= !window_pane_flags::PANE_STYLECHANGED;
 
-        let ft = format_create(
-            null_mut(),
+        let mut ft = FormatTree::new(
+            None,
             None,
             (FORMAT_PANE | (*wp).id) as i32,
             format_flags::FORMAT_NOJOBS,
         );
-        format_defaults(ft, null_mut(), None, None, NonNull::new(wp));
+        ft.defaults(None, None, None, Some(pane_id_of(wp)));
 
         tty_window_default_style(&raw mut (*wp).cached_active_gc, wp);
         let sy = style_add(
             &mut (*wp).cached_active_gc,
             oo,
             "window-active-style",
-            Some(&*ft),
+            Some(ft.tree()),
         );
         (*wp).cached_active_dim = sy.dim as u32;
 
         tty_window_default_style(&raw mut (*wp).cached_gc, wp);
-        let sy = style_add(&mut (*wp).cached_gc, oo, "window-style", Some(&*ft));
+        let sy = style_add(&mut (*wp).cached_gc, oo, "window-style", Some(ft.tree()));
         (*wp).cached_dim = sy.dim as u32;
-
-        format_free(ft);
     }
 }
 
