@@ -136,7 +136,7 @@ pub fn cmd_send_keys_inject_key(
             return Some(item);
         }
         let event = Box::into_raw(Box::new(key_event {
-            client: null_mut(),
+            client: None,
             key: key | KEYC_SENT,
             m: mouse_event::default(),
             buf: None,

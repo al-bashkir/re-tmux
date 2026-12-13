@@ -2088,7 +2088,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
         // Fire the key.
         if key != KEYC_UNKNOWN {
             let event = Box::leak(Box::new(key_event {
-                client: null_mut(),
+                client: None,
                 key,
                 m,
                 buf: copy,

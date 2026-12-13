@@ -1822,10 +1822,9 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
         let item = cmdq_item_exists(item_id).then_some(item_id);
         // The client of a key from send-keys -K is not the client of the queue.
         let ec = (*event).client;
-        let c = if ec.is_null() {
-            cmdq_get_client_id(item_id).map_or(null_mut(), client_ptr_any)
-        } else {
-            ec
+        let c = match ec {
+            Some(ec) => client_ptr_any(ec),
+            None => cmdq_get_client_id(item_id).map_or(null_mut(), client_ptr_any),
         };
         let cid = client_id_of(c);
         let mut key = (*event).key;
@@ -2148,8 +2147,8 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
         if !s.is_null() && key != keyc::KEYC_FOCUS_OUT as u64 {
             server_client_update_latest(client_id_of(c));
         }
-        if !ec.is_null() {
-            server_client_unref(ec);
+        if let Some(ec) = ec {
+            server_client_unref(client_ptr_any(ec));
         }
         drop(Box::from_raw(event));
         cmd_retval::CMD_RETURN_NORMAL
@@ -2381,7 +2380,7 @@ unsafe fn server_client_handle_key0(
         unsafe { server_client_key_callback(item, event) }
     });
     if let Some(after) = after {
-        ev.client = c;
+        ev.client = Some(id);
         with_state(|st| st.clients.with_mut_any(id, |c| c.references += 1));
         let item = cmdq_insert_after_id(after, item);
         if let Some(next) = next {
@@ -3017,7 +3016,7 @@ extern "C-unwind" fn server_client_click_timer(_fd: i32, _events: i16, arg: *mut
         if (*c).flags.intersects(client_flag::TRIPLECLICK) {
             // Waiting for a third click that hasn't happened, so this must have been a double click.
             let event = Box::leak(Box::new(key_event {
-                client: null_mut(),
+                client: None,
                 key: keyc::KEYC_DOUBLECLICK as u64,
                 m: (*c).click_event,
                 buf: None,

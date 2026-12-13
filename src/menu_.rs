@@ -706,7 +706,7 @@ pub fn menu_key(c: ClientId, id: MenuId, event: &key_event) -> bool {
         }
         Some(MenuPick::Command(command, fs, key, m)) => {
             let saved_event = (key != KEYC_NONE).then_some(key_event {
-                client: null_mut(),
+                client: None,
                 key,
                 m,
                 buf: None,

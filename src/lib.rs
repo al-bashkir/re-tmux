@@ -2113,7 +2113,7 @@ struct mouse_event {
 struct key_event {
     /// The client that handles the key, if it is not the client of the command queue item that
     /// runs the key (send-keys -K): holds a reference.
-    client: *mut client,
+    client: Option<ClientId>,
 
     key: key_code,
     m: mouse_event,

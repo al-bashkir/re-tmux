@@ -323,7 +323,7 @@ impl cmdq_state {
         flags: cmdq_state_flags,
     ) -> Self {
         let event = event.cloned().unwrap_or(key_event {
-            client: null_mut(),
+            client: None,
             key: KEYC_NONE,
             m: mouse_event::default(),
             buf: None,
