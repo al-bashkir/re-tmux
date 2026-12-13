@@ -1291,7 +1291,7 @@ fn redraw_draw_pane_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: 
 
     // The pane can be smaller than the scene says if the scene is about to be rebuilt.
     // SAFETY: the screen of a pane is valid.
-    if py >= unsafe { screen_size_y(s) } {
+    if py >= unsafe { (*s).size_y() } {
         return;
     }
 
@@ -1441,7 +1441,7 @@ fn redraw_draw_status_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y
     // that stays while the span is drawn.
     let s = unsafe { &raw mut (*wp).status_screen };
     // SAFETY: the status screen of a pane is valid.
-    let sx = unsafe { screen_size_x(s) };
+    let sx = unsafe { (*s).size_x() };
 
     let px = offset.saturating_add(x.saturating_sub(span.x));
     if px < sx {
@@ -1481,7 +1481,7 @@ fn redraw_draw_scrollbar_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32
 
     if window_pane_mode_id(id) == WINDOW_PANE_NO_MODE {
         // SAFETY: the screen of a pane is valid.
-        let total_height = unsafe { u64::from(screen_size_y(s)) + u64::from(screen_hsize(s)) };
+        let total_height = unsafe { u64::from((*s).size_y()) + u64::from((*s).hsize()) };
         if total_height == 0 {
             return;
         }

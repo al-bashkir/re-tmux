@@ -86,7 +86,7 @@ fn mode_tree_cstring(bytes: &[u8]) -> CString {
 
 impl<'a> TreeCtx<'a> {
     /// Start writing to the screen of a tree. This panics if the screen has no grid: the screen of
-    /// a live tree comes from `screen_init`.
+    /// a live tree comes from `screen_new`.
     fn start(s: &'a mut screen) -> Self {
         Self {
             w: ScreenWriter::start(s),

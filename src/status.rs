@@ -247,7 +247,7 @@ pub unsafe fn status_init(c: *mut client) {
     unsafe {
         let sl = &raw mut (*c).status;
 
-        screen_init(&raw mut (*sl).screen, (*c).tty.sx, 1, 0);
+        (*sl).screen = screen_new((*c).tty.sx, 1, 0);
         (*sl).active = &raw mut (*sl).screen;
     }
 }
@@ -733,15 +733,7 @@ fn status_message_escape(s: &[u8]) -> Vec<u8> {
 
 /// Give a screen an empty content of a new size, and return the old content.
 pub(crate) fn status_screen_replace(s: &mut screen, sx: u32, sy: u32) -> screen {
-    let p = std::ptr::from_mut(s);
-    // SAFETY: `p` is valid for reads and writes, as it comes from a reference. `screen_take` moves
-    // the owners out and leaves zero bytes, and `screen_init` writes a new screen over them with no
-    // drop, so nothing is owned twice.
-    unsafe {
-        let old = screen_take(p);
-        screen_init(p, sx, sy, 0);
-        old
-    }
+    std::mem::replace(s, screen_new(sx, sy, 0))
 }
 
 /// Draw a text on the status screen of a client over the copy of its lines, at the position that

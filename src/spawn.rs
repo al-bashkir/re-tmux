@@ -869,8 +869,8 @@ unsafe fn spawn_process(
 
         // Initialize the window size.
         memset0(&raw mut ws);
-        ws.ws_col = screen_size_x(&raw mut (*new_wp).base) as u16;
-        ws.ws_row = screen_size_y(&raw mut (*new_wp).base) as u16;
+        ws.ws_col = (*new_wp).base.size_x() as u16;
+        ws.ws_row = (*new_wp).base.size_y() as u16;
         ws.ws_xpixel = (xpixel * ws.ws_col as u32) as u16;
         ws.ws_ypixel = (ypixel * ws.ws_row as u32) as u16;
 
@@ -1113,8 +1113,8 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
     // here.
     unsafe {
         let s = window_pane_screen_ptr(wp);
-        let sx = screen_size_x(s);
-        let sy = screen_size_y(s);
+        let sx = (*s).size_x();
+        let sy = (*s).size_y();
         if sx == 0 || sy == 0 {
             return;
         }

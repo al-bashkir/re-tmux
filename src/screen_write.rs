@@ -343,7 +343,7 @@ unsafe fn screen_write_flush_dirty(wp: *mut window_pane) {
 
         // SAFETY: sync_dirty has sync_dirty_size bytes.
         let dirty = std::slice::from_raw_parts((*wp).sync_dirty, (*wp).sync_dirty_size as usize);
-        for y in 0..screen_size_y(s) {
+        for y in 0..(*s).size_y() {
             if dirty.get(y as usize) == Some(&1) {
                 ctx.redraw_line(&mut ttyctx, y);
                 lines += 1;
@@ -2009,7 +2009,7 @@ impl<'a> ScreenWriter<'a> {
     )]
     pub fn start(s: &'a mut screen) -> Self {
         // The panic is the one of `screen::grid`: every screen of the callers comes from
-        // `screen_init`.
+        // `screen_new`.
         s.grid();
         // SAFETY: `s` is a screen with a grid (checked above) that the writer keeps borrowed until
         // it is dropped, so nothing else changes or frees it.
@@ -2602,11 +2602,11 @@ pub unsafe fn screen_write_preview(ctx: *mut screen_write_ctx, src: *mut screen,
             } else {
                 px -= nx / 3;
             }
-            if px + nx > screen_size_x(src) {
-                if nx > screen_size_x(src) {
+            if px + nx > (*src).size_x() {
+                if nx > (*src).size_x() {
                     px = 0;
                 } else {
-                    px = screen_size_x(src) - nx;
+                    px = (*src).size_x() - nx;
                 }
             }
             py = (*src).cy;
@@ -2615,11 +2615,11 @@ pub unsafe fn screen_write_preview(ctx: *mut screen_write_ctx, src: *mut screen,
             } else {
                 py -= ny / 3;
             }
-            if py + ny > screen_size_y(src) {
-                if ny > screen_size_y(src) {
+            if py + ny > (*src).size_y() {
+                if ny > (*src).size_y() {
                     py = 0;
                 } else {
-                    py = screen_size_y(src) - ny;
+                    py = (*src).size_y() - ny;
                 }
             }
         } else {

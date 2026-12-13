@@ -48,11 +48,6 @@ pub unsafe fn xcalloc_box<T>() -> Box<T> {
     unsafe { Box::<T>::new_zeroed().assume_init() }
 }
 
-pub unsafe fn xcalloc1<'a, T>() -> &'a mut T {
-    let mut ptr: NonNull<T> = xcalloc(1, size_of::<T>()).cast();
-    unsafe { ptr.as_mut() }
-}
-
 pub unsafe fn xreallocarray(ptr: *mut c_void, nmemb: usize, size: usize) -> NonNull<c_void> {
     unsafe { xreallocarray_old(ptr, nmemb, size) }
 }

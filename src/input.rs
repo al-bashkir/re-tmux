@@ -4471,13 +4471,11 @@ mod no_panic_tests {
             );
             let mut palette = colour_palette_init();
             let with_palette = rng.below(2) == 0;
-            // SAFETY: all zero bytes are a valid screen before `screen_init`. The parser has no
-            // pane and no client, so the parse reads only its screen, its palette (which lives
-            // until the end of the stream) and the globals above. Each piece of bytes is a started
-            // and stopped screen write.
+            // SAFETY: the parser has no pane and no client, so the parse reads only its screen, its
+            // palette (which lives until the end of the stream) and the globals above. Each piece
+            // of bytes is a started and stopped screen write.
             unsafe {
-                let mut s: screen = zeroed();
-                screen_init(&raw mut s, sx, sy, limit);
+                let mut s = screen_new(sx, sy, limit);
                 let mut ictx = input_init(
                     if with_palette {
                         &raw mut palette

@@ -62,6 +62,28 @@ impl screen {
         self.grid.as_deref_mut().expect("screen not initialised")
     }
 
+    /// The width of the grid (`screen_size_x` in C). This panics if the screen has no grid.
+    pub fn size_x(&self) -> u32 {
+        self.grid().sx
+    }
+
+    /// The height of the grid, without the history (`screen_size_y` in C). This panics if the
+    /// screen has no grid.
+    pub fn size_y(&self) -> u32 {
+        self.grid().sy
+    }
+
+    /// The number of lines of history (`screen_hsize` in C). This panics if the screen has no grid.
+    pub fn hsize(&self) -> u32 {
+        self.grid().hsize
+    }
+
+    /// The limit of the lines of history (`screen_hlimit` in C). This panics if the screen has no
+    /// grid.
+    pub fn hlimit(&self) -> u32 {
+        self.grid().hlimit
+    }
+
     /// The title, without the NUL (empty for a screen that is not initialised).
     pub fn title(&self) -> &[u8] {
         self.title.as_deref().map_or(&[], |t| t.to_bytes())
@@ -139,32 +161,45 @@ pub fn screen_new(sx: u32, sy: u32, hlimit: u32) -> screen {
     s
 }
 
-/// Create a new screen in `s` (adapter for code that holds a pointer to the place of the screen).
-/// The place may be uninitialised (`popup_draw_cb`) or hold a screen that was moved out: it is
-/// written, and its old value is not dropped.
-///
-/// # Safety
-/// `s` is valid for writes.
-pub unsafe fn screen_init(s: *mut screen, sx: u32, sy: u32, hlimit: u32) {
-    // SAFETY: as the caller says.
-    unsafe { std::ptr::write(s, screen_new(sx, sy, hlimit)) }
-}
-
-/// Move the value of a screen out, to compare it with the screen after `screen_init` (C: a
-/// struct copy). The result owns the grids and the tab stops, and `s` is a screen of zero bytes
-/// (a screen with no grid): `screen_init` writes `s` with no drop, so an owner that `s` kept would
-/// never be released. Free the result with `screen_free`.
-///
-/// # Safety
-/// `s` is a valid pointer to an initialised screen.
-pub unsafe fn screen_take(s: *mut screen) -> screen {
-    // SAFETY: as the caller says; all zero bytes are a valid screen (see `screen`). The read moves
-    // the owners out and the write puts a screen with none in their place, so nothing is owned
-    // twice. (`mem::replace` with a zero value is denied by clippy.)
-    unsafe {
-        let old = std::ptr::read(s);
-        std::ptr::write(s, zeroed());
-        old
+/// A screen with no grid, no title and nothing set: the screen that all zero bytes make. It is the
+/// place of a screen that is not initialised, or that was moved out with `std::mem::take`; make a
+/// working screen with `screen_new`. Free a screen that has parts with `screen_free`: the drop does
+/// not free the hyperlinks and the images of a screen.
+impl Default for screen {
+    fn default() -> Self {
+        screen {
+            title: None,
+            path: None,
+            titles: None,
+            grid: None,
+            cx: 0,
+            cy: 0,
+            cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+            default_cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+            ccolour: 0,
+            default_ccolour: 0,
+            rupper: 0,
+            rlower: 0,
+            mode: mode_flag::empty(),
+            default_mode: mode_flag::empty(),
+            saved_cx: 0,
+            saved_cy: 0,
+            saved_grid: None,
+            saved_cell: grid_cell::ZERO,
+            saved_flags: 0,
+            tabs: None,
+            sel: None,
+            #[cfg(feature = "sixel")]
+            images: None,
+            #[cfg(feature = "sixel")]
+            saved_images: None,
+            write_list: None,
+            hyperlinks: None,
+            progress_bar: progress_bar {
+                state: progress_bar_state::PROGRESS_BAR_HIDDEN,
+                progress: 0,
+            },
+        }
     }
 }
 
@@ -939,19 +974,19 @@ pub fn screen_mode_to_string(mode: mode_flag) -> String {
 mod tests {
     use super::*;
 
-    // After `screen_take` only the result holds the grids. A copy of the grid would cost time and
-    // the grid that `screen_init` then overwrites would never be freed.
+    // After `std::mem::take` only the result holds the grids. A copy of the grid would cost time
+    // and the grid that the new screen then overwrites would never be freed.
     #[test]
     fn a_screen_taken_out_owns_the_same_grid() {
-        // SAFETY: all zero bytes are a screen (see `screen`); the grid is set here.
-        let mut s: screen = unsafe { std::mem::zeroed() };
-        s.grid = Some(grid_create(5, 2, 0));
-        s.saved_grid = Some(grid_create(5, 2, 0));
+        let mut s = screen {
+            grid: Some(grid_create(5, 2, 0)),
+            saved_grid: Some(grid_create(5, 2, 0)),
+            ..Default::default()
+        };
         let grid: *const grid = s.grid.as_deref().unwrap();
         let saved: *const grid = s.saved_grid.as_deref().unwrap();
 
-        // SAFETY: `s` is a screen.
-        let old = unsafe { screen_take(&raw mut s) };
+        let old = std::mem::take(&mut s);
         assert!(s.grid.is_none() && s.saved_grid.is_none());
         assert!(std::ptr::eq(old.grid.as_deref().unwrap(), grid));
         assert!(std::ptr::eq(old.saved_grid.as_deref().unwrap(), saved));
@@ -980,16 +1015,16 @@ mod tests {
         free_global_options();
     }
 
-    // After `screen_take` only the copy holds the tab stops and the selection.
+    // After `std::mem::take` only the copy holds the tab stops and the selection.
     #[test]
     fn a_screen_taken_out_owns_the_tab_stops() {
-        // SAFETY: all zero bytes are a screen (see `screen`); the fields that matter are set here.
-        let mut s: screen = unsafe { std::mem::zeroed() };
-        s.tabs = Some(Box::new(BitStr::new(80)));
+        let mut s = screen {
+            tabs: Some(Box::new(BitStr::new(80))),
+            ..Default::default()
+        };
         let tabs: *const BitStr = s.tabs.as_deref().unwrap();
 
-        // SAFETY: `s` is a screen.
-        let old = unsafe { screen_take(&raw mut s) };
+        let old = std::mem::take(&mut s);
         assert!(s.tabs.is_none());
         assert!(std::ptr::eq(old.tabs.as_deref().unwrap(), tabs));
     }

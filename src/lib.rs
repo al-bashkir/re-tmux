@@ -1159,12 +1159,12 @@ struct progress_bar {
     progress: i32,
 }
 
-/// Virtual screen. Some code makes a screen from zero bytes, so all zero bytes must be a valid
-/// screen (the owned fields are `Option<Box<..>>`). A screen is not `Clone`: a copy would copy the
-/// grids (`screen_take` moves a screen out).
+/// Virtual screen. Some code makes a screen from zero bytes (`screen::default` is that value), so
+/// all zero bytes must be a valid screen (the owned fields are `Option<Box<..>>`). A screen is not `Clone`: a copy would copy the
+/// grids (`std::mem::take` moves a screen out).
 #[repr(C)]
 struct screen {
-    /// the title (none until `screen_init`; read it with `title`)
+    /// the title (none until `screen_new`; read it with `title`)
     title: Option<Box<CString>>,
     /// the path (none until a program sets it)
     path: Option<Box<CString>>,
@@ -1173,7 +1173,7 @@ struct screen {
     #[expect(clippy::box_collection)]
     titles: Option<Box<Vec<CString>>>,
 
-    /// grid data (none until `screen_init`)
+    /// grid data (none until `screen_new`)
     grid: Option<Box<grid>>,
 
     /// cursor x
@@ -1311,20 +1311,6 @@ enum pane_border_indicator {
 const WINDOW_PANE_NO_MODE: i32 = 0;
 const WINDOW_PANE_COPY_MODE: i32 = 1;
 const WINDOW_PANE_VIEW_MODE: i32 = 2;
-
-unsafe fn screen_size_x(s: *const screen) -> u32 {
-    unsafe { (*s).grid().sx }
-}
-unsafe fn screen_size_y(s: *const screen) -> u32 {
-    unsafe { (*s).grid().sy }
-}
-
-unsafe fn screen_hsize(s: *const screen) -> u32 {
-    unsafe { (*s).grid().hsize }
-}
-unsafe fn screen_hlimit(s: *const screen) -> u32 {
-    unsafe { (*s).grid().hlimit }
-}
 
 /// An item that code gives to a menu (adapter for the modes that have a static list of items with
 /// a name and a key, and no command): the menu expands it into a `MenuEntry`.
