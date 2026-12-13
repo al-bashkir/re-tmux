@@ -1,6 +1,5 @@
 // retmux only, tmux 3.8 has no such command.
-// No forbid: `agent_sidebar_toggle` takes a raw client pointer.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -29,8 +28,7 @@ fn cmd_toggle_agents_exec(_self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cmdq_error_id!(item, "no current session");
         return cmd_retval::CMD_RETURN_ERROR;
     }
-    // SAFETY: the client has a session (checked above).
-    unsafe { agent_sidebar_toggle(client_ptr_any(tc)) };
+    agent_sidebar_toggle(tc);
 
     cmd_retval::CMD_RETURN_NORMAL
 }

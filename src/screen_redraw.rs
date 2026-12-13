@@ -1955,9 +1955,9 @@ fn redraw_pane_clean(id: PaneId) {
 }
 
 /// Draw a scene to client.
-#[expect(
-    unsafe_code,
-    reason = "the sidebar draw and the sixel images take the client as a pointer"
+#[cfg_attr(
+    feature = "sixel",
+    expect(unsafe_code, reason = "the sixel images take the client as a pointer")
 )]
 fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &redraw_scene) {
     let Some(mut dctx) = redraw_set_draw_context(cid, scene) else {
@@ -2054,11 +2054,7 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
     let (tty_sx, tty_sy) = dctx.tty_size;
     if flags & REDRAW_SIDEBAR != 0 {
         let rows = tty_sy.saturating_sub(dctx.status_lines);
-        let c = client_ptr_any(cid);
-        if !c.is_null() {
-            // SAFETY: the pointer is of a client that is in the table.
-            unsafe { agent_sidebar_draw(c, redraw_client_line(&dctx, 0), rows) };
-        }
+        agent_sidebar_draw(cid, redraw_client_line(&dctx, 0), rows);
     }
 
     if flags & REDRAW_STATUS != 0 {

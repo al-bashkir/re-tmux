@@ -1,6 +1,5 @@
 // retmux only, tmux 3.8 has no such commands.
-// No forbid: `agent_sidebar_cycle` takes a raw client pointer.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -43,8 +42,7 @@ fn cmd_next_agent_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         return cmd_retval::CMD_RETURN_ERROR;
     }
     let forward = std::ptr::eq(self_.entry, &CMD_NEXT_AGENT_ENTRY);
-    // SAFETY: the client has a session (checked above), and the session has a current window.
-    let result = unsafe { agent_sidebar_cycle(client_ptr_any(tc), self_.args.has(b'a'), forward) };
+    let result = agent_sidebar_cycle(tc, self_.args.has(b'a'), forward);
     if let Err(error) = result {
         cmdq_error_id!(item, "{}", error);
         return cmd_retval::CMD_RETURN_ERROR;

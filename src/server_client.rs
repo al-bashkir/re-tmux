@@ -1337,7 +1337,7 @@ pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -
                     // No click sequence starts in the sidebar.
                     (*c).flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
                     server_client_update_scrollbar_hover(c, type_, -1, -1);
-                    agent_sidebar_mouse(c, type_, b, py);
+                    agent_sidebar_mouse(client_id_of(c), type_, b, py);
                     return KEYC_UNKNOWN;
                 }
                 px = x.saturating_sub((*m).sidebar);
@@ -1891,7 +1891,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
 
                     // A sidebar with the focus takes its keys (not in server_client_handle_key0:
                     // that runs when the key is read, before the prefix changes the key table).
-                    if agent_sidebar_key(c, key) {
+                    if agent_sidebar_key(cid, key) {
                         break 'out;
                     }
 
