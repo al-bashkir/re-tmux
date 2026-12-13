@@ -675,8 +675,7 @@ fn server_close_pane_files(wp: PaneId) {
     let fd = with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
             (p.fd != -1).then(|| {
-                let taken = (p.fd, p.event);
-                p.event = null_mut();
+                let taken = (p.fd, p.event.take());
                 p.fd = -1;
                 taken
             })
@@ -693,33 +692,19 @@ fn server_close_pane_files(wp: PaneId) {
             // handler that a child has gone.
             unsafe { libc::kill(libc::getpid(), libc::SIGCHLD) };
         }
-        // SAFETY: `event` is the buffer event of the pty of the pane. The pane code made it, and
-        // the field is null now, so nothing frees it again.
-        unsafe { bufferevent_free(event) };
+        // The event is freed first.
+        drop(event);
         // SAFETY: `fd` is the descriptor of the pty of the pane. The field is -1 now, so nothing
         // closes it again.
         unsafe { close(fd) };
     }
 
+    // The event goes first, then the descriptor (the order of the C code).
     let pipe = with_state(|st| {
-        st.panes.with_mut_any(wp, |p| {
-            (p.pipe_fd != -1).then(|| {
-                let taken = (p.pipe_fd, p.pipe_event);
-                p.pipe_event = null_mut();
-                p.pipe_fd = -1;
-                taken
-            })
-        })
-    })
-    .flatten();
-    if let Some((fd, event)) = pipe {
-        // SAFETY: `event` is the buffer event of the pipe of the pane. The pane code made it, and
-        // the field is null now, so nothing frees it again.
-        unsafe { bufferevent_free(event) };
-        // SAFETY: `fd` is the descriptor of the pipe of the pane. The field is -1 now, so
-        // nothing closes it again.
-        unsafe { close(fd) };
-    }
+        st.panes
+            .with_mut_any(wp, |p| (p.pipe_event.take(), p.pipe_fd.take()))
+    });
+    drop(pipe);
 }
 
 /// Draw the text of the format at the bottom line of the pane, below the output (adapter for the
@@ -853,15 +838,6 @@ pub fn server_destroy_pane_id(wp: PaneId, notify: bool) {
         server_pop_zoom(w);
         server_redraw_window_id(w);
     }
-}
-
-/// A pane that has exited or died (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` points to a live or closed pane.
-pub unsafe fn server_destroy_pane(wp: *mut window_pane, notify: i32) {
-    // SAFETY: the caller gives a valid pane.
-    server_destroy_pane_id(unsafe { pane_id_of(wp) }, notify != 0);
 }
 
 /// Destroy a session and the sessions of its group.

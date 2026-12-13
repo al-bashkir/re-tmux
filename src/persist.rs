@@ -1144,7 +1144,9 @@ unsafe fn type_line(wp: *mut window_pane, line: &[u8]) {
         }
         let mut bytes = line.to_vec();
         bytes.push(b'\r');
-        bufferevent_write((*wp).event, bytes.as_ptr().cast(), bytes.len());
+        if let Some(event) = (*wp).event.as_ref() {
+            event.write(&bytes);
+        }
     }
 }
 

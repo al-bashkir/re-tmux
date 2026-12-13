@@ -489,15 +489,6 @@ pub unsafe fn control_check_age(c: *mut client, wp: *mut window_pane, cp: *mut C
     1
 }
 
-/// `control_write_output_id` for a client and a pane that the caller holds as pointers.
-///
-/// # Safety
-/// `c` and `wp` point to a live or closed client and pane.
-pub unsafe fn control_write_output(c: *mut client, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid client and pane.
-    unsafe { control_write_output_id(client_id_of(c), pane_id_of(wp)) };
-}
-
 /// Queue the new output of a pane for a control client. Nothing happens if the client or the pane
 /// is gone, or the client has no control state.
 pub fn control_write_output_id(c: ClientId, wp: PaneId) {

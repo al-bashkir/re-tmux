@@ -701,11 +701,15 @@ pub fn window_pane_destroy_ready_id(id: PaneId) -> bool {
 
 pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
     let mut n = 0;
-    // SAFETY: the caller gives a live or closed pane. While `pipe_fd` is not -1 the pane has a
-    // pipe buffer event in `pipe_event` (the pipe code sets both together); `fd` is the pty
-    // of the pane, and `n` is a local int for the ioctl.
+    // SAFETY: the caller gives a live or closed pane. `fd` is the pty of the pane, and `n` is a
+    // local int for the ioctl.
     unsafe {
-        if (*wp).pipe_fd != -1 && EVBUFFER_LENGTH(EVBUFFER_OUTPUT((*wp).pipe_event)) != 0 {
+        if (*wp).pipe_fd.is_some()
+            && (*wp)
+                .pipe_event
+                .as_ref()
+                .is_some_and(|event| !event.output().is_empty())
+        {
             return false;
         }
         // Not while the pty still has output to read, piped or not.
@@ -1197,15 +1201,19 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
             }
             if !focused && (*wp).flags.intersects(window_pane_flags::PANE_FOCUSED) {
                 log_debug!("{}: %%{} focus out", "window_pane_update_focus", (*wp).id);
-                if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON) {
-                    bufferevent_write((*wp).event, c!("\x1b[O") as _, 3);
+                if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON)
+                    && let Some(event) = (*wp).event.as_ref()
+                {
+                    event.write(b"\x1b[O");
                 }
                 events_fire_pane("pane-focus-out", pane_id_of(wp));
                 (*wp).flags &= !window_pane_flags::PANE_FOCUSED;
             } else if focused && !(*wp).flags.intersects(window_pane_flags::PANE_FOCUSED) {
                 log_debug!("{}: %%{} focus in", "window_pane_update_focus", (*wp).id);
-                if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON) {
-                    bufferevent_write((*wp).event, c!("\x1b[I") as _, 3);
+                if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON)
+                    && let Some(event) = (*wp).event.as_ref()
+                {
+                    event.write(b"\x1b[I");
                 }
                 events_fire_pane("pane-focus-in", pane_id_of(wp));
                 (*wp).flags |= window_pane_flags::PANE_FOCUSED;
@@ -2353,7 +2361,7 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         cmd_end_time: 0,
         cmd_status: -1,
         fd: -1,
-        event: null_mut(),
+        event: None,
         offset: window_pane_offset { used: 0 },
         base_offset: 0,
         resize_queue: VecDeque::new(),
@@ -2372,9 +2380,9 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
             expanded: None,
             ranges: None,
         },
-        pipe_fd: -1,
+        pipe_event: None,
+        pipe_fd: None,
         pipe_pid: 0,
-        pipe_event: null_mut(),
         pipe_offset: window_pane_offset { used: 0 },
         screen: ShownScreen::Base,
         base: screen_new(sx, sy, hlimit),
@@ -2598,8 +2606,7 @@ unsafe fn window_mode_resize(wme: NonNull<window_mode_entry>, sx: u32, sy: u32) 
 ///
 /// # Safety
 /// The pointers that the pane stores for other code are null or valid: the wait item, the editor,
-/// the mode entries, the input context, the buffer events of the pty and of the pipe. Only the
-/// code that makes them changes them.
+/// the mode entries and the input context. Only the code that makes them changes them.
 unsafe fn window_pane_destroy_id(id: PaneId) {
     let wp = pane_ptr_any(id);
     if wp.is_null() {
@@ -2631,46 +2638,33 @@ unsafe fn window_pane_destroy_id(id: PaneId) {
         window_pane_free_modes(wp);
         screen_write_clear_dirty(wp);
 
-        let pty = with_state(|s| {
-            s.panes
-                .with_any(id, |p| (p.fd != -1).then_some((p.fd, p.event)))
-        })
-        .flatten();
-        if let Some((fd, event)) = pty {
+        let pty = with_state(|s| s.panes.with_any(id, |p| (p.fd != -1).then_some(p.fd))).flatten();
+        if let Some(fd) = pty {
             #[cfg(feature = "utempter")]
             {
                 utempter_remove_record(fd);
                 libc::kill(libc::getpid(), libc::SIGCHLD);
             }
-            bufferevent_free(event);
-            with_state(|s| {
+            // The event is freed first, then the descriptor closes.
+            let event = with_state(|s| {
                 s.panes.with_mut_any(id, |p| {
-                    p.event = null_mut();
                     p.fd = -1;
+                    p.event.take()
                 })
             });
+            drop(event);
             close(fd);
         }
         // The parser goes out of the table first: its drop calls server code.
         let ictx = with_state(|s| s.panes.with_mut_any(id, |p| p.ictx.take())).flatten();
         drop(ictx);
 
+        // The event goes first, then the descriptor (the order of the C code).
         let pipe = with_state(|s| {
-            s.panes.with_any(id, |p| {
-                (p.pipe_fd != -1).then_some((p.pipe_fd, p.pipe_event))
-            })
-        })
-        .flatten();
-        if let Some((fd, event)) = pipe {
-            bufferevent_free(event);
-            with_state(|s| {
-                s.panes.with_mut_any(id, |p| {
-                    p.pipe_event = null_mut();
-                    p.pipe_fd = -1;
-                })
-            });
-            close(fd);
-        }
+            s.panes
+                .with_mut_any(id, |p| (p.pipe_event.take(), p.pipe_fd.take()))
+        });
+        drop(pipe);
 
         with_state(|s| {
             s.panes.with_any(id, |p| {
@@ -2732,36 +2726,51 @@ unsafe fn window_pane_free_id(id: PaneId) {
 }
 
 extern "C-unwind" fn window_pane_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
-    // The pane is gone if its pty was closed: the destroy frees the buffer event before.
-    let Some(wp) = with_state(|s| s.panes.find(id_from_bits::<PaneId>(data))) else {
+    let id: PaneId = id_from_bits(data);
+    // The pane is gone if its pty was closed: the destroy frees the buffer event before. The
+    // bytes that the pipe has not seen go to it in the same scope (the write adds to the output of
+    // the pipe event and runs no callback).
+    let Some(size) = with_state(|s| {
+        s.panes.with_mut(id, |p| {
+            let size = p.event.as_ref()?.input().len();
+            if p.pipe_fd.is_some()
+                && let (Some(event), Some(pipe)) = (p.event.as_ref(), p.pipe_event.as_ref())
+            {
+                let input = event.input();
+                let used = p.pipe_offset.used - p.base_offset;
+                let new_data = input.data().get(used..).unwrap_or_default();
+                if !new_data.is_empty() {
+                    pipe.write(new_data);
+                    p.pipe_offset.used += new_data.len();
+                }
+            }
+            Some(size)
+        })
+    })
+    .flatten() else {
         return;
     };
-    let wp = wp.as_ptr();
-    // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The pointers
-    // that the pane stores for the pty and the pipe are valid while the pty is open.
-    unsafe {
-        let evb: *mut evbuffer = EVBUFFER_INPUT((*wp).event);
-        let wpo: *mut window_pane_offset = &raw mut (*wp).pipe_offset;
-        let size = EVBUFFER_LENGTH(evb);
-        let mut new_size: usize = 0;
 
-        if (*wp).pipe_fd != -1 {
-            let new_data = window_pane_get_new_data(wp, wpo, &raw mut new_size);
-            if new_size > 0 {
-                bufferevent_write((*wp).pipe_event, new_data, new_size);
-                window_pane_update_used_data(wp, wpo, new_size);
-            }
+    log_debug!("%%{} has {} bytes", id.0, size);
+    for c in all_client_ids() {
+        let control = with_state(|s| {
+            s.clients.with(c, |c| {
+                !c.session.is_null() && c.flags.intersects(client_flag::CONTROL)
+            })
+        });
+        if control == Some(true) {
+            control_write_output_id(c, id);
         }
-
-        log_debug!("%%{} has {} bytes", (*wp).id, size);
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null() && (*c).flags.intersects(client_flag::CONTROL) {
-                control_write_output(c, wp);
-            }
-        }
-        input_parse_pane(id_from_bits(data));
-        bufferevent_disable((*wp).event, EV_READ);
     }
+    input_parse_pane(id);
+    // The parser can destroy the pane: then there is no event to stop.
+    with_state(|s| {
+        s.panes.with(id, |p| {
+            if let Some(event) = p.event.as_ref() {
+                event.disable(EV_READ);
+            }
+        })
+    });
 }
 
 extern "C-unwind" fn window_pane_error_callback(
@@ -2770,19 +2779,18 @@ extern "C-unwind" fn window_pane_error_callback(
     data: *mut c_void,
 ) {
     let id: PaneId = id_from_bits(data);
-    let Some(wp) = with_state(|s| s.panes.find(id)) else {
+    let found = with_state(|s| {
+        s.panes.with_mut(id, |p| {
+            log_debug!("%%{} error", p.id);
+            p.flags |= window_pane_flags::PANE_EXITED;
+        })
+    });
+    if found.is_none() {
         return;
-    };
-    let wp = wp.as_ptr();
-    // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The pointers
-    // that the pane stores for the pty and the pipe are valid while the pty is open.
-    unsafe {
-        log_debug!("%%{} error", (*wp).id);
-        (*wp).flags |= window_pane_flags::PANE_EXITED;
+    }
 
-        if window_pane_destroy_ready(wp) {
-            server_destroy_pane(wp, 1);
-        }
+    if window_pane_destroy_ready_id(id) {
+        server_destroy_pane_id(id, true);
     }
 }
 
@@ -2794,26 +2802,43 @@ pub fn window_pane_set_event_id(id: PaneId) {
     let wp = wp.as_ptr();
     let fd = with_state(|s| s.panes.with_any(id, |p| p.fd)).unwrap_or(-1);
 
-    // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The buffer
-    // event is new, and the pane stores it before the input parser reads it.
-    unsafe {
-        setblocking(fd, 0);
+    // SAFETY: `fd` is the open pty of the pane, or -1 (the call refuses a negative number).
+    unsafe { setblocking(fd, 0) };
 
-        let event = bufferevent_new(
-            fd,
+    // A pane that runs no command (`SPAWN_EMPTY`) has no pty: its event has no descriptor.
+    let event = if fd == -1 {
+        BufferEvent::without_fd(
             Some(window_pane_read_callback),
             None,
             Some(window_pane_error_callback),
             id_bits(id),
-        );
-        if event.is_null() {
-            fatalx("out of memory");
-        }
-        (*wp).event = event;
-        (*wp).ictx = Some(input_init(&raw mut (*wp).palette, InputOwner::Pane(id)));
+        )
+    } else {
+        // SAFETY: `fd` is the open pty of the pane. The pane closes it after it drops the event.
+        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        BufferEvent::new(
+            borrowed,
+            Some(window_pane_read_callback),
+            None,
+            Some(window_pane_error_callback),
+            id_bits(id),
+        )
+    };
+    with_state(|s| s.panes.with_mut(id, |p| p.event = Some(event)));
+    // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The parser
+    // keeps a pointer to the palette of the pane, which lives as long as the pane does.
+    let ictx = unsafe { input_init(&raw mut (*wp).palette, InputOwner::Pane(id)) };
+    let old = with_state(|s| s.panes.with_mut(id, |p| p.ictx.replace(ictx))).flatten();
+    // The old parser (if any) drops outside the scope: its drop calls server code.
+    drop(old);
 
-        bufferevent_enable(event, EV_READ | EV_WRITE);
-    }
+    with_state(|s| {
+        s.panes.with(id, |p| {
+            if let Some(event) = p.event.as_ref() {
+                event.enable(EV_READ | EV_WRITE);
+            }
+        })
+    });
 }
 
 /// Free the queue of pending resizes of a pane, except the last one if `keep_last` is set.
@@ -3460,16 +3485,14 @@ pub fn window_pane_bracket_paste_id(id: PaneId) -> bool {
 /// Write bytes to the pty of a pane. Nothing if the pane is gone, or its pty is closed (the pane
 /// has no event then).
 pub fn window_pane_write_id(id: PaneId, buf: &[u8]) {
-    let Some(event) =
-        with_state(|st| st.panes.with_any(id, |p| p.event)).filter(|event| !event.is_null())
-    else {
-        return;
-    };
-    // SAFETY: `event` is the field `event` of the pane, and it is not null: it is the buffer event
-    // of the pty (the pty code sets it before the pane reads, and sets it to null when the pty
-    // closes, and the pane frees the buffer event at the same time), and `buf` is valid for its
-    // length.
-    unsafe { bufferevent_write(event, buf.as_ptr().cast(), buf.len()) };
+    // The write adds to the output of the event and runs no callback, so it is safe in the scope.
+    with_state(|st| {
+        st.panes.with_any(id, |p| {
+            if let Some(event) = p.event.as_ref() {
+                event.write(buf);
+            }
+        })
+    });
 }
 
 fn window_pane_copy_paste(id: PaneId, buf: &[u8]) {
@@ -4812,16 +4835,22 @@ pub unsafe fn window_pane_get_new_data(
     wpo: *mut window_pane_offset,
     size: *mut usize,
 ) -> *mut c_void {
-    // SAFETY: the caller gives a live pane `wp` with a buffer event (`event`) of its pty, an
-    // offset `wpo` (the offset of the pane or of a pipe or control reader) that is valid, and
-    // `size` that is valid to write. `used` is not less than `base_offset` and not more than the
-    // buffer length (the callers keep the offsets with `window_pane_update_used_data`), so the
-    // pointer is inside the buffer.
+    // SAFETY: the caller gives a live pane `wp`, an offset `wpo` (the offset of the pane or of a
+    // pipe or control reader) that is valid, and `size` that is valid to write. `used` is not
+    // less than `base_offset` and not more than the buffer length (the callers keep the offsets
+    // with `window_pane_update_used_data`), so the pointer is inside the buffer. A pane that has
+    // no event (its pty is closed) has no data.
     unsafe {
         let used = (*wpo).used - (*wp).base_offset;
 
-        *size = EVBUFFER_LENGTH(EVBUFFER_INPUT((*wp).event)) - used;
-        EVBUFFER_DATA(EVBUFFER_INPUT((*wp).event)).add(used) as _
+        let Some(event) = (*wp).event.as_ref() else {
+            *size = 0;
+            return null_mut();
+        };
+        let input = event.input();
+        let new_data = input.data().get(used..).unwrap_or_default();
+        *size = new_data.len();
+        new_data.as_ptr().cast_mut().cast()
     }
 }
 
@@ -4830,42 +4859,58 @@ pub unsafe fn window_pane_get_new_data(
 /// has no event, has no data. `f` does not change the input of the event of the pane: the replies
 /// of a parser go to the output.
 pub fn window_pane_with_new_data(id: PaneId, f: impl FnOnce(&[u8])) {
-    let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
+    // The pointer and the size of the data are taken in a scope and `f` runs outside it: the
+    // parser reads and writes the table.
+    let Some((new_data, new_size)) = with_state(|s| {
+        s.panes.with_mut(id, |p| {
+            let input = p.event.as_ref()?.input();
+            let new_data = input
+                .data()
+                .get(p.offset.used - p.base_offset..)
+                .unwrap_or_default();
+            if !new_data.is_empty() {
+                p.last_output_time = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as time_t);
+            }
+            Some((new_data.as_ptr(), new_data.len()))
+        })
+    })
+    .flatten() else {
         return;
     };
-    // SAFETY: the table gave the pointer of a live pane, and nothing frees it here. The data is in
-    // the input of the event of the pane, which `f` does not change.
-    unsafe {
-        let mut new_size: usize = 0;
-        let new_data = window_pane_get_new_data(wp, &raw mut (*wp).offset, &raw mut new_size);
-        if new_size != 0 {
-            (*wp).last_output_time = libc::time(null_mut());
-        }
-        let data: &[u8] = if new_size == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(new_data.cast::<u8>(), new_size)
-        };
-        f(data);
-        window_pane_update_used_data(wp, &raw mut (*wp).offset, new_size);
-    }
+    let data: &[u8] = if new_size == 0 {
+        &[]
+    } else {
+        // SAFETY: the data is in the input of the event of the pane, and it stays where it is
+        // until the input changes. `f` does not change the input: the replies of a parser go to
+        // the output.
+        unsafe { std::slice::from_raw_parts(new_data, new_size) }
+    };
+    f(data);
+    // The pane can be gone after `f`: then there is nothing to mark.
+    with_state(|s| {
+        s.panes.with_mut(id, |p| {
+            let len = p.event.as_ref().map_or(0, |event| event.input().len());
+            let used = p.offset.used - p.base_offset;
+            p.offset.used += new_size.min(len.saturating_sub(used));
+        })
+    });
 }
 
 pub unsafe fn window_pane_update_used_data(
     wp: *mut window_pane,
     wpo: *mut window_pane_offset,
-    mut size: usize,
+    size: usize,
 ) {
-    // SAFETY: the caller gives a live pane `wp` with a buffer event (`event`) of its pty, and a
-    // valid offset `wpo` (see `window_pane_get_new_data`). The size is cut to what the buffer
-    // still has after `used`.
+    // SAFETY: the caller gives a live pane `wp` and a valid offset `wpo` (see
+    // `window_pane_get_new_data`). The size is cut to what the buffer still has after `used` (a
+    // pane that has no event has no data).
     unsafe {
         let used = (*wpo).used - (*wp).base_offset;
+        let len = (*wp).event.as_ref().map_or(0, |event| event.input().len());
 
-        if size > EVBUFFER_LENGTH(EVBUFFER_INPUT((*wp).event)) - used {
-            size = EVBUFFER_LENGTH(EVBUFFER_INPUT((*wp).event)) - used;
-        }
-        (*wpo).used += size;
+        (*wpo).used += size.min(len.saturating_sub(used));
     }
 }
 
@@ -5471,14 +5516,14 @@ pub fn window_pane_send_theme_update_id(id: PaneId) {
     }
 
     let theme = window_pane_get_theme_id(id);
-    let Some((event, last)) = with_state(|st| {
+    let Some(last) = with_state(|st| {
         st.panes.with_mut_any(id, |p| {
             let last = p.last_theme;
             if theme != last {
                 p.last_theme = theme;
                 p.flags &= !window_pane_flags::PANE_THEMECHANGED;
             }
-            (p.event, last)
+            last
         })
     }) else {
         return;
@@ -5490,15 +5535,11 @@ pub fn window_pane_send_theme_update_id(id: PaneId) {
     match theme {
         client_theme::THEME_LIGHT => {
             log_debug!("window_pane_send_theme_update: %{} light theme", id.0);
-            // SAFETY: `event` is the buffer event of the pane (field `event`, which the pty code
-            // sets and clears), and the string is a C string of 9 bytes.
-            unsafe { bufferevent_write(event, c!("\x1b[?997;2n") as _, 9) };
+            window_pane_write_id(id, b"\x1b[?997;2n");
         }
         client_theme::THEME_DARK => {
             log_debug!("window_pane_send_theme_update: %{} dark theme", id.0);
-            // SAFETY: `event` is the buffer event of the pane (see the light theme), and the
-            // string is a C string of 9 bytes.
-            unsafe { bufferevent_write(event, c!("\x1b[?997;1n") as _, 9) };
+            window_pane_write_id(id, b"\x1b[?997;1n");
         }
         client_theme::THEME_UNKNOWN => {
             log_debug!("window_pane_send_theme_update: %{} unknown theme", id.0);

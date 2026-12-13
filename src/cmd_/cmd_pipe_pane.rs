@@ -11,17 +11,16 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: the command makes a pipe with `socketpair` (and reads its error with `strerror`),
-// forks and runs the shell in the child (`fork`, `execl`, `_exit`, the signal mask and the
-// descriptors of the child), and it owns the raw buffer event of the pipe (`bufferevent_new`,
-// `bufferevent_enable`, `bufferevent_free`, and in the callbacks `EVBUFFER_INPUT`,
-// `bufferevent_write` and `evbuffer_drain`).
+// No forbid: the command forks and runs the shell in the child (`fork`, `execl`, `_exit`, the
+// signal mask and the descriptors of the child, and `strerror` for the error of the fork).
 #![deny(clippy::undocumented_unsafe_blocks)]
+
+use std::os::fd::{AsFd, AsRawFd};
 
 use crate::compat::closefrom;
 use crate::libc::{
-    _exit, AF_UNIX, O_WRONLY, PF_UNSPEC, SIG_BLOCK, SIG_SETMASK, STDERR_FILENO, STDIN_FILENO,
-    STDOUT_FILENO, close, dup2, execl, open, sigfillset, sigprocmask, sigset_t, socketpair,
+    _exit, O_WRONLY, SIG_BLOCK, SIG_SETMASK, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, close,
+    dup2, execl, open, sigfillset, sigprocmask, sigset_t,
 };
 use crate::*;
 
@@ -39,41 +38,16 @@ pub static CMD_PIPE_PANE_ENTRY: cmd_entry = cmd_entry {
     exec: CmdExec::Safe(cmd_pipe_pane_exec),
 };
 
-/// The descriptor and the buffer event of the pipe of a pane, if it has a pipe.
-fn cmd_pipe_pane_pipe(wp: PaneId) -> Option<(i32, *mut bufferevent)> {
-    with_state(|st| {
-        st.panes.with_any(wp, |p| {
-            (p.pipe_fd != -1).then_some((p.pipe_fd, p.pipe_event))
-        })
-    })
-    .flatten()
-}
-
-/// Close the pipe of a pane: the pane has no pipe afterwards.
-fn cmd_pipe_pane_close(wp: PaneId, fd: i32, event: *mut bufferevent) {
-    // SAFETY: `event` is the buffer event of the pipe and `fd` its descriptor: the pane code sets
-    // both together, and this is the only place (with the error callback) that frees them. The
-    // pane forgets both in the next step, before any other code can use them.
-    unsafe {
-        bufferevent_free(event);
-        close(fd);
-    }
-    with_state(|st| {
-        st.panes.with_mut_any(wp, |p| {
-            p.pipe_fd = -1;
-            p.pipe_event = null_mut();
-        })
+/// Close the pipe of a pane, if it has one: the pane has no pipe afterwards. The event goes first
+/// and then the descriptor, as in C. The result is true if the pane had a pipe.
+fn cmd_pipe_pane_close(wp: PaneId) -> bool {
+    let taken = with_state(|st| {
+        st.panes
+            .with_mut_any(wp, |p| (p.pipe_event.take(), p.pipe_fd.take()))
     });
-}
-
-/// The pane ID that the callbacks of the pipe of a pane get in place of a pointer.
-fn cmd_pipe_pane_data(wp: PaneId) -> *mut c_void {
-    wp.0 as usize as *mut c_void
-}
-
-/// The pane of the data of a callback of the pipe.
-fn cmd_pipe_pane_from_data(data: *mut c_void) -> PaneId {
-    PaneId(data as usize as u32)
+    let had_pipe = matches!(taken, Some((_, Some(_))));
+    drop(taken);
+    had_pipe
 }
 
 /// The child of pipe-pane: set up the descriptors and run the command with the shell. It never
@@ -147,7 +121,6 @@ fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let (Some(wp), Some(s), Some(wl)) = (target.wp, target.s, target.wl) else {
         return cmd_retval::CMD_RETURN_NORMAL;
     };
-    let mut pipe_fd: [i32; 2] = [0; 2];
 
     // Do nothing if pane is dead.
     if window_pane_exited_id(wp) {
@@ -156,15 +129,10 @@ fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     // Destroy the old pipe.
-    let old_pipe = cmd_pipe_pane_pipe(wp);
-    let old_fd = old_pipe.map_or(-1, |(fd, _)| fd);
-    if let Some((fd, event)) = old_pipe {
-        cmd_pipe_pane_close(wp, fd, event);
-
-        if window_pane_destroy_ready_id(wp) {
-            server_destroy_pane_id(wp, true);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
+    let had_pipe = cmd_pipe_pane_close(wp);
+    if had_pipe && window_pane_destroy_ready_id(wp) {
+        server_destroy_pane_id(wp, true);
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
 
     // If no pipe command, that is enough.
@@ -179,7 +147,7 @@ fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     // allows a pipe to be toggled with a single key, for example:
     //
     // 	bind ^p pipep -o 'cat >>~/output'
-    if args.has(b'o') && old_fd != -1 {
+    if args.has(b'o') && had_pipe {
         return cmd_retval::CMD_RETURN_NORMAL;
     }
 
@@ -191,13 +159,14 @@ fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
 
     // Open the new pipe.
-    // SAFETY: `pipe_fd` is an array of two ints, which `socketpair` writes.
-    if unsafe { socketpair(AF_UNIX, libc::SOCK_STREAM, PF_UNSPEC, pipe_fd.as_mut_ptr()) } != 0 {
-        // SAFETY: `errno` is the error of the call before.
-        let cause = unsafe { strerror(errno!()) };
-        cmdq_error_id!(item, "socketpair error: {}", cause);
-        return cmd_retval::CMD_RETURN_ERROR;
-    }
+    let (parent_end, child_end) = match sys::socketpair() {
+        Ok(pair) => pair,
+        Err(error) => {
+            cmdq_error_id!(item, "socketpair error: {}", error);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    };
+    let pipe_fd = [parent_end.as_raw_fd(), child_end.as_raw_fd()];
 
     // Expand the command.
     let mut ft = FormatTree::new(
@@ -233,82 +202,68 @@ fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
     with_state(|st| st.panes.with_mut_any(wp, |p| p.pipe_pid = pid));
     if pid == -1 {
-        // SAFETY: the signal mask is the one from before the fork, and the descriptors are the
-        // socket pair, which nothing else has.
+        // SAFETY: the signal mask is the one from before the fork.
         let cause = unsafe {
             sigprocmask(SIG_SETMASK, &raw const oldset, null_mut());
-            let cause = strerror(errno!());
-            close(pipe_fd[0]);
-            close(pipe_fd[1]);
-            cause
+            strerror(errno!())
         };
+        drop(parent_end);
+        drop(child_end);
         cmdq_error_id!(item, "fork error: {}", cause);
         return cmd_retval::CMD_RETURN_ERROR;
     }
 
     // Parent process.
-    // SAFETY: the signal mask is the one from before the fork, `pipe_fd[1]` is the end of the child,
-    // and `pipe_fd[0]` is the end that the pane keeps. The buffer event takes the descriptor and
-    // the ID of the pane, which the callbacks look up.
-    let event = unsafe {
-        sigprocmask(SIG_SETMASK, &raw const oldset, null_mut());
-        close(pipe_fd[1]);
+    // SAFETY: the signal mask is the one from before the fork.
+    unsafe { sigprocmask(SIG_SETMASK, &raw const oldset, null_mut()) };
+    drop(child_end);
 
-        with_state(|st| {
-            st.panes.with_mut_any(wp, |p| {
-                p.pipe_fd = pipe_fd[0];
-                p.pipe_offset = p.offset;
-            })
-        });
-
-        setblocking(pipe_fd[0], 0);
-        let event = bufferevent_new(
-            pipe_fd[0],
-            Some(cmd_pipe_pane_read_callback),
-            Some(cmd_pipe_pane_write_callback),
-            Some(cmd_pipe_pane_error_callback),
-            cmd_pipe_pane_data(wp),
-        );
-        if event.is_null() {
-            fatalx("out of memory");
-        }
-        if out {
-            bufferevent_enable(event, EV_WRITE);
-        }
-        if in_ {
-            bufferevent_enable(event, EV_READ);
-        }
-        event
-    };
-    with_state(|st| st.panes.with_mut_any(wp, |p| p.pipe_event = event));
+    let _ = sys::setblocking(parent_end.as_fd(), false);
+    let event = BufferEvent::new(
+        parent_end.as_fd(),
+        Some(cmd_pipe_pane_read_callback),
+        Some(cmd_pipe_pane_write_callback),
+        Some(cmd_pipe_pane_error_callback),
+        id_bits(wp),
+    );
+    if out {
+        event.enable(EV_WRITE);
+    }
+    if in_ {
+        event.enable(EV_READ);
+    }
+    with_state(|st| {
+        st.panes.with_mut_any(wp, |p| {
+            p.pipe_fd = Some(parent_end);
+            p.pipe_offset = p.offset;
+            p.pipe_event = Some(event);
+        })
+    });
 
     cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// The pipe has bytes for the pane (pipe-pane -I): write them to the pane as input.
 extern "C-unwind" fn cmd_pipe_pane_read_callback(_bufev: *mut bufferevent, data: *mut c_void) {
-    let wp = cmd_pipe_pane_from_data(data);
-    let Some((pipe_event, event)) =
-        with_state(|st| st.panes.with_any(wp, |p| (p.pipe_event, p.event)))
-    else {
-        return;
-    };
-    if pipe_event.is_null() {
-        return;
-    }
+    let wp: PaneId = id_from_bits(data);
+    // The bytes go to the pty of the pane, if it is open: the write adds to the output of that
+    // event and runs no callback.
+    let done = with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            let mut input = p.pipe_event.as_ref()?.input();
+            let available = input.len();
+            log_debug!("%%{} pipe read {}", wp.0, available);
 
-    // SAFETY: `pipe_event` is the buffer event of the pipe, which the pane holds until it closes
-    // the pipe (the callbacks run while it is open). `event` is the buffer event of the pty, or
-    // null: the bytes are not written then.
-    unsafe {
-        let evb = EVBUFFER_INPUT(pipe_event);
-        let available = EVBUFFER_LENGTH(evb);
-        log_debug!("%%{} pipe read {}", wp.0, available);
-
-        if !event.is_null() {
-            bufferevent_write(event, EVBUFFER_DATA(evb).cast(), available);
-        }
-        evbuffer_drain(evb, available);
+            if let Some(event) = p.event.as_ref() {
+                event.write(input.data());
+            }
+            input.drain(available);
+            Some(())
+        })
+    })
+    .flatten();
+    if done.is_none() {
+        return;
     }
 
     if window_pane_destroy_ready_id(wp) {
@@ -318,7 +273,7 @@ extern "C-unwind" fn cmd_pipe_pane_read_callback(_bufev: *mut bufferevent, data:
 
 /// The bytes for the pipe are written (pipe-pane -O).
 extern "C-unwind" fn cmd_pipe_pane_write_callback(_bufev: *mut bufferevent, data: *mut c_void) {
-    let wp = cmd_pipe_pane_from_data(data);
+    let wp: PaneId = id_from_bits(data);
 
     log_debug!("%%{} pipe empty", wp.0);
 
@@ -333,13 +288,11 @@ extern "C-unwind" fn cmd_pipe_pane_error_callback(
     _what: i16,
     data: *mut c_void,
 ) {
-    let wp = cmd_pipe_pane_from_data(data);
+    let wp: PaneId = id_from_bits(data);
 
     log_debug!("%%{} pipe error", wp.0);
 
-    if let Some((fd, event)) = cmd_pipe_pane_pipe(wp) {
-        cmd_pipe_pane_close(wp, fd, event);
-    }
+    cmd_pipe_pane_close(wp);
 
     if window_pane_destroy_ready_id(wp) {
         server_destroy_pane_id(wp, true);

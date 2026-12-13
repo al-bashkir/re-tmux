@@ -328,11 +328,33 @@ impl BufferEvent {
         bits: *mut c_void,
     ) -> Self {
         use std::os::fd::AsRawFd;
+        Self::with_raw_fd(fd.as_raw_fd(), read, write, error, bits)
+    }
+
+    /// A bufferevent that has no descriptor (-1, as `bufferevent_new` allows): it keeps what is
+    /// written to it, and reads nothing.
+    pub fn without_fd(
+        read: Option<BufferEventDataCb>,
+        write: Option<BufferEventDataCb>,
+        error: Option<BufferEventErrorCb>,
+        bits: *mut c_void,
+    ) -> Self {
+        Self::with_raw_fd(-1, read, write, error, bits)
+    }
+
+    fn with_raw_fd(
+        fd: c_int,
+        read: Option<BufferEventDataCb>,
+        write: Option<BufferEventDataCb>,
+        error: Option<BufferEventErrorCb>,
+        bits: *mut c_void,
+    ) -> Self {
         // SAFETY: libevent calls the callbacks with the signature they have and does not read
-        // `bits`. A safe `extern "C-unwind" fn` is a valid `unsafe extern "C-unwind" fn`.
+        // `bits`. A safe `extern "C-unwind" fn` is a valid `unsafe extern "C-unwind" fn`. `fd` is
+        // an open descriptor of a borrow, or -1.
         let bev = unsafe {
             bufferevent_new(
-                fd.as_raw_fd(),
+                fd,
                 read.map(|cb| cb as unsafe extern "C-unwind" fn(*mut bufferevent, *mut c_void)),
                 write.map(|cb| cb as unsafe extern "C-unwind" fn(*mut bufferevent, *mut c_void)),
                 error.map(|cb| {

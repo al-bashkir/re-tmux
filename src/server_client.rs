@@ -2608,7 +2608,10 @@ fn server_client_check_pane_buffer(id: PaneId) {
 #[expect(unsafe_code)]
 unsafe fn server_client_trim_pane_buffer(wp: *mut window_pane) {
     unsafe {
-        let evb = EVBUFFER_INPUT((*wp).event);
+        // A pane that has no event has nothing to trim.
+        let Some(event) = (*wp).event.as_ref() else {
+            return;
+        };
         let mut minimum: usize;
         let mut wpo: *mut window_pane_offset;
         let mut off = 1;
@@ -2620,7 +2623,7 @@ unsafe fn server_client_trim_pane_buffer(wp: *mut window_pane) {
             // Work out the minimum used size. This is the most that can be removed
             // from the buffer.
             minimum = (*wp).offset.used;
-            if (*wp).pipe_fd != -1 && (*wp).pipe_offset.used < minimum {
+            if (*wp).pipe_fd.is_some() && (*wp).pipe_offset.used < minimum {
                 minimum = (*wp).pipe_offset.used;
             }
             for c in all_clients().map(NonNull::as_ptr) {
@@ -2664,16 +2667,16 @@ unsafe fn server_client_trim_pane_buffer(wp: *mut window_pane) {
                 "server_client_check_pane_buffer",
                 (*wp).id,
                 minimum,
-                EVBUFFER_LENGTH(evb)
+                event.input().len()
             );
-            evbuffer_drain(evb, minimum);
+            event.input().drain(minimum);
 
             // Adjust the base offset. If it would roll over, all the offsets into
             // the buffer need to be adjusted.
             if (*wp).base_offset > (usize::MAX - minimum) {
                 // log_debug("%s: %%%u base offset has wrapped", __func__, (*wp).id);
                 (*wp).offset.used -= (*wp).base_offset;
-                if (*wp).pipe_fd != -1 {
+                if (*wp).pipe_fd.is_some() {
                     (*wp).pipe_offset.used -= (*wp).base_offset;
                 }
                 for c in all_clients().map(NonNull::as_ptr) {
@@ -2697,9 +2700,9 @@ unsafe fn server_client_trim_pane_buffer(wp: *mut window_pane) {
         // accept any more data.
         // log_debug("%s: pane %%%u is %s", __func__, (*wp).id, off ? "off" : "on");
         if off != 0 {
-            bufferevent_disable((*wp).event, EV_READ);
+            event.disable(EV_READ);
         } else {
-            bufferevent_enable((*wp).event, EV_READ);
+            event.enable(EV_READ);
         }
     }
 }

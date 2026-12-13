@@ -1576,8 +1576,10 @@ struct window_pane {
     cmd_end_time: time_t,
     cmd_status: i32,
 
+    /// The pty of the pane, or -1. It closes after the event is dropped.
     fd: i32,
-    event: *mut bufferevent,
+    /// The event of the pty, set with `fd` and cleared with it: none if the pty is closed.
+    event: Option<BufferEvent>,
 
     offset: window_pane_offset,
     base_offset: usize,
@@ -1602,9 +1604,11 @@ struct window_pane {
     last_theme: client_theme,
     border_status_line: style_line_entry,
 
-    pipe_fd: i32,
+    /// The event of the pipe, and its end of the socket pair. They are set and cleared together;
+    /// the event is first so that a drop of the pane frees it before the descriptor closes.
+    pipe_event: Option<BufferEvent>,
+    pipe_fd: Option<std::os::fd::OwnedFd>,
     pipe_pid: pid_t,
-    pipe_event: *mut bufferevent,
     pipe_offset: window_pane_offset,
 
     screen: ShownScreen,

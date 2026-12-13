@@ -530,10 +530,7 @@ unsafe fn spawn_reset_pane(wp: PaneId) {
     // SAFETY: the table gave the pane just now. Its buffer, descriptor, parser and offsets are
     // written by the pane code (window_.rs, input.rs), which does not run here.
     unsafe {
-        if !(*wp).event.is_null() {
-            bufferevent_free((*wp).event);
-            (*wp).event = null_mut();
-        }
+        drop((*wp).event.take());
         if (*wp).fd != -1 {
             close((*wp).fd);
             (*wp).fd = -1;

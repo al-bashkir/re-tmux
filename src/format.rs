@@ -2242,14 +2242,14 @@ pub fn format_cb_pane_pid(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_pipe`.
 pub fn format_cb_pane_pipe(ft: &format_tree) -> format_table_type {
-    ft.with_pane(|wp| format_flag(wp.pipe_fd != -1))
+    ft.with_pane(|wp| format_flag(wp.pipe_fd.is_some()))
         .unwrap_or_default()
 }
 
 /// Callback for `pane_pipe_pid`.
 pub fn format_cb_pane_pipe_pid(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
-        if wp.pipe_fd != -1 {
+        if wp.pipe_fd.is_some() {
             format!("{}", wp.pipe_pid as i64).into()
         } else {
             format_table_type::None
