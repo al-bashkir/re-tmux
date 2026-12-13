@@ -1268,15 +1268,6 @@ pub fn redraw_invalidate_scene_id(w: WindowId) {
     });
 }
 
-/// Mark a window's cached redraw scenes as out of date.
-#[expect(unsafe_code, reason = "the callers hold a window pointer")]
-pub unsafe fn redraw_invalidate_scene(w: *mut window) {
-    // SAFETY: the caller gives a valid window.
-    unsafe {
-        (*w).redraw_scene_generation = (*w).redraw_scene_generation.wrapping_add(1);
-    }
-}
-
 /// Mark all cached redraw scenes as out of date.
 pub fn redraw_invalidate_all_scenes() {
     for w in all_window_ids().collect::<Vec<_>>() {
@@ -2217,16 +2208,6 @@ fn redraw_window_has_menu(cid: ClientId) -> Option<bool> {
 pub unsafe fn redraw_screen(c: *mut client) {
     // SAFETY: the caller gives a valid client.
     redraw_screen_id(unsafe { client_id_of(c) });
-}
-
-/// Set the window fill cells (adapter for the callers that have the pointer of the window).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-#[expect(unsafe_code, reason = "the callers hold a window pointer")]
-pub unsafe fn window_set_fill_cells(w: *mut window) {
-    // SAFETY: the caller gives a valid window.
-    window_set_fill_cells_id(unsafe { window_id_of(w) });
 }
 
 /// Draw a single pane of a client (nothing happens if the client is gone).

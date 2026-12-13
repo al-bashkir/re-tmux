@@ -369,8 +369,7 @@ unsafe fn spawn_window_graph(sc: *mut spawn_context, g: &mut Spawn) -> Result<Wi
                     .with_mut_any(w, |win| win.set_name_bytes(name.as_bytes()))
             });
         }
-        // SAFETY: the table gives the pointer of the live window just now.
-        unsafe { window_set_fill_cells(window_ptr(w)) };
+        window_set_fill_cells_id(w);
     }
 
     // Switch to the new window if required.

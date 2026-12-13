@@ -983,7 +983,6 @@ pub fn window_resize_id(id: WindowId, sx: u32, sy: u32, mut xpixel: i32, mut ypi
         })
     })
     .flatten();
-    let w = window_ptr_any(id);
     if let Some(menu) = menu {
         menu_resize(menu, id);
         server_redraw_window_id(id);
@@ -998,8 +997,7 @@ pub fn window_resize_id(id: WindowId, sx: u32, sy: u32, mut xpixel: i32, mut ypi
             }
         })
     });
-    // SAFETY: the table gave the pointer of the window, and the scope is over.
-    unsafe { redraw_invalidate_scene(w) };
+    redraw_invalidate_scene_id(id);
 }
 
 /// Tell the kernel the size of the terminal of a pty (adapter for `ioctl`).
@@ -1304,7 +1302,6 @@ pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
     if active == Some(wp) {
         return;
     }
-    let wptr = window_ptr_any(w);
     let mut cur = wp;
     loop {
         let wp = pane_ptr_any(cur);
@@ -1344,7 +1341,7 @@ pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
             if window_pane_is_floating(wp) {
                 pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, cur);
                 (*wp).flags |= window_pane_flags::PANE_REDRAW;
-                redraw_invalidate_scene(wptr);
+                redraw_invalidate_scene_id(w);
             }
         }
 
@@ -1538,7 +1535,7 @@ pub unsafe fn window_zoom(wp: *mut window_pane) -> i32 {
         events_fire_window("window-zoomed", window_id_of(w));
         events_fire_window("window-layout-changed", window_id_of(w));
 
-        redraw_invalidate_scene(w);
+        redraw_invalidate_scene_id(window_id_of(w));
         0
     }
 }
@@ -1619,7 +1616,7 @@ pub unsafe fn window_unzoom(w: *mut window, notify: i32) -> i32 {
             events_fire_window("window-layout-changed", window_id_of(w));
         }
 
-        redraw_invalidate_scene(w);
+        redraw_invalidate_scene_id(window_id_of(w));
         0
     }
 }
@@ -1761,10 +1758,6 @@ pub fn window_add_pane_id(
     flags: spawn_flags,
 ) -> Option<PaneId> {
     let func = "window_add_pane";
-    let wptr = window_ptr_any(w);
-    if wptr.is_null() {
-        return None;
-    }
     let (sx, sy) = with_state(|st| st.windows.with_any(w, |win| (win.sx, win.sy)))?;
     let (active, modal) = window_links(w)?;
     let other = other.or(active);
@@ -1802,9 +1795,7 @@ pub fn window_add_pane_id(
     };
     pane_list_insert(w, PaneList::ZIndex, pos, wp);
 
-    // SAFETY: `wptr` is the pointer that the table gave for the window `w` at the start of this
-    // function (a non-null window that the table holds); no window is removed in between.
-    unsafe { redraw_invalidate_scene(wptr) };
+    redraw_invalidate_scene_id(w);
     Some(wp)
 }
 
@@ -1986,8 +1977,7 @@ pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<P
         window_link_modal_id(w, None);
         with_state(|st| st.windows.with_mut_any(w, |w| w.modal_last = None));
     }
-    // SAFETY: the table gives a pointer to a live window.
-    unsafe { redraw_invalidate_scene(wptr) };
+    redraw_invalidate_scene_id(w);
 }
 
 /// Take a pane out of a window and destroy it.
@@ -1996,13 +1986,10 @@ pub fn window_remove_pane_id(w: WindowId, wp: PaneId) {
 
     pane_list_remove(w, PaneList::Panes, wp);
     pane_list_remove(w, PaneList::ZIndex, wp);
-    // SAFETY: the table gives a pointer to a live or closed window. The pointers that the pane
-    // stores are valid, as the pane code keeps them; `window_pane_destroy_id` is the last use of
-    // the pane.
-    unsafe {
-        redraw_invalidate_scene(window_ptr_any(w));
-        window_pane_destroy_id(wp);
-    }
+    redraw_invalidate_scene_id(w);
+    // SAFETY: the pointers that the pane stores are valid, as the pane code keeps them;
+    // `window_pane_destroy_id` is the last use of the pane.
+    unsafe { window_pane_destroy_id(wp) };
 }
 
 /// The `pane-base-index` of a window (0 if the window is gone).
@@ -2169,8 +2156,7 @@ pub fn window_destroy_panes_id(w: WindowId) {
         unsafe { window_pane_destroy_id(i.id) };
     }
     // The cached scenes point to the panes that are gone.
-    // SAFETY: the table gives a pointer to a live window.
-    unsafe { redraw_invalidate_scene(window_ptr_any(w)) };
+    redraw_invalidate_scene_id(w);
 }
 
 pub unsafe fn window_destroy_panes(w: *mut window) {

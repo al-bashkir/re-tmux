@@ -2320,9 +2320,8 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
     }
 
     if name == "fill-character" {
-        for w in all_windows() {
-            // SAFETY: as above, `w` is a live window.
-            unsafe { window_set_fill_cells(w.as_ptr()) };
+        for w in all_window_ids().collect::<Vec<_>>() {
+            window_set_fill_cells_id(w);
         }
     }
 
