@@ -6364,12 +6364,12 @@ pub unsafe fn window_copy_write_line(
                 if *expanded != b'\0' {
                     (*ctx).cursormove(width as i32, 0, 0);
                     format_draw(
-                        ctx,
-                        &raw const st.position,
+                        &mut *ctx,
+                        &st.position,
                         content_sx,
                         CStr::from_ptr(expanded.cast()).to_bytes(),
-                        null_mut(),
-                        0,
+                        None,
+                        false,
                     );
                 }
                 free_(expanded);

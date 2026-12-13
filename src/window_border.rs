@@ -13,7 +13,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::format_ptr::{OptionsSource, ScreenDraw};
+use crate::format_ptr::OptionsSource;
 use crate::status::status_screen_replace;
 use crate::*;
 
@@ -256,8 +256,8 @@ pub fn window_make_pane_status(wp: PaneId, c: ClientId, width: u32, spans: &[red
             p.status_screen.mode = mode_flag::empty();
             let mut ranges = Vec::new();
             {
-                let mut sd = ScreenDraw::start(&mut p.status_screen);
-                let out = sd.draw();
+                let mut writer = ScreenWriter::start(&mut p.status_screen);
+                let mut out = writer.draw();
                 let mut idx = 0;
                 for i in 0..width {
                     let cell_type = redraw_get_status_border_cell_type(spans, &mut idx, i);
@@ -267,7 +267,7 @@ pub fn window_make_pane_status(wp: PaneId, c: ClientId, width: u32, spans: &[red
                 gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
 
                 out.cursormove(0, 0);
-                format_draw_to(out, &gc, width, &expanded, Some(&mut ranges), false);
+                format_draw_to(&mut out, &gc, width, &expanded, Some(&mut ranges), false);
             }
             style_ranges_set(&mut p.border_status_line.ranges, ranges);
             p.border_status_line.set_expanded(&expanded);

@@ -2034,10 +2034,6 @@ impl<'a> ScreenWriter<'a> {
 
     /// Draw a format that is expanded already, `available` cells wide, at the cursor, with a cell
     /// as the base (the style ranges are not kept).
-    #[expect(
-        unsafe_code,
-        reason = "format_draw takes the context as a pointer (it is also called with the one of the input parser)"
-    )]
     pub fn draw_format(
         &mut self,
         base: &grid_cell,
@@ -2045,17 +2041,14 @@ impl<'a> ScreenWriter<'a> {
         text: &[u8],
         default_colours: i32,
     ) {
-        // SAFETY: as for `cell`. `format_draw` writes to the context only, and keeps no pointer.
-        unsafe {
-            format_draw(
-                &raw mut self.ctx,
-                base,
-                available,
-                text,
-                null_mut(),
-                default_colours,
-            );
-        }
+        format_draw(
+            &mut self.ctx,
+            base,
+            available,
+            text,
+            None,
+            default_colours != 0,
+        );
     }
 
     /// Draw a prompt in the line `prompt_line`, in the columns that begin at `area_x` and are
@@ -2107,15 +2100,13 @@ impl<'a> ScreenWriter<'a> {
 
     /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.
     #[inline]
-    #[expect(
-        unsafe_code,
-        reason = "the copy takes the source as a pointer: it may be the screen of the context"
-    )]
     pub fn fast_copy(&mut self, src: &mut screen, px: u32, py: u32, nx: u32, ny: u32) {
-        src.grid();
-        // SAFETY: as for `cell`. `src` has a grid (checked above), and it is not the screen of
-        // the writer (the writer borrows that one).
-        unsafe { screen_write_fast_copy(&raw mut self.ctx, src, px, py, nx, ny) };
+        self.ctx.fast_copy(src, px, py, nx, ny);
+    }
+
+    /// The writer as the target of a draw of a format (see `format_draw_to`).
+    pub fn draw(&mut self) -> DrawCtx<'_, 'a> {
+        DrawCtx::new(&mut self.ctx)
     }
 
     /// Copy a preview of `src`, `nx` by `ny` cells, to the cursor (the area around the cursor of
@@ -2513,6 +2504,21 @@ pub unsafe fn screen_write_fast_copy(
 
         (*s).cx = cx;
         (*s).cy = cy;
+    }
+}
+
+impl screen_write_ctx<'_> {
+    /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor, without the selection.
+    /// `src` is only read, and it is not the screen of the context (the context borrows that one).
+    #[expect(
+        unsafe_code,
+        reason = "the copy takes the source as a pointer: it may be the screen of the context"
+    )]
+    pub fn fast_copy(&mut self, src: &mut screen, px: u32, py: u32, nx: u32, ny: u32) {
+        src.grid();
+        // SAFETY: the context is valid for the whole life of `self` (the contract of the start
+        // functions), `src` has a grid (checked above), and it is not the screen of the context.
+        unsafe { screen_write_fast_copy(self, src, px, py, nx, ny) };
     }
 }
 

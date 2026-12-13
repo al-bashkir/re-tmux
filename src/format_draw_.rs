@@ -13,9 +13,121 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::format_ptr::DrawCtx;
-pub use crate::format_ptr::format_draw;
 use crate::*;
+
+/// The write context that `format_draw_to` draws to: it borrows a context that is started on the
+/// screen of a window, a menu, a prompt, a status line and so on. The context can have a pane or a
+/// callback: a write goes where it went before.
+pub struct DrawCtx<'a, 'b> {
+    ctx: &'a mut screen_write_ctx<'b>,
+}
+
+impl<'a, 'b> DrawCtx<'a, 'b> {
+    /// Draw to a context.
+    pub fn new(ctx: &'a mut screen_write_ctx<'b>) -> Self {
+        Self { ctx }
+    }
+
+    /// The column and the line of the cursor of the screen.
+    pub fn cursor(&self) -> (u32, u32) {
+        let s = self.ctx.screen();
+        (s.cx, s.cy)
+    }
+
+    /// The hyperlinks of the screen.
+    pub fn hyperlinks(&self) -> Option<HyperlinksId> {
+        self.ctx.screen().hyperlinks
+    }
+
+    /// Move the cursor (`screen_write_cursormove` with no origin mode).
+    pub fn cursormove(&mut self, px: i32, py: i32) {
+        self.ctx.cursormove(px, py, 0);
+    }
+
+    /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.
+    pub fn fast_copy(&mut self, src: &mut screen, px: u32, py: u32, nx: u32, ny: u32) {
+        self.ctx.fast_copy(src, px, py, nx, ny);
+    }
+
+    /// Write a cell at the cursor (`screen_write_cell`).
+    pub fn cell(&mut self, gc: &grid_cell) {
+        self.ctx.cell(gc);
+    }
+
+    /// Write the character `ch` with the cell `gc` (`screen_write_putc`).
+    pub fn putc(&mut self, gc: &grid_cell, ch: u8) {
+        self.ctx.putc(gc, ch);
+    }
+
+    /// Clear the screen with the background colour `bg` (`screen_write_clearscreen`).
+    pub fn clearscreen(&mut self, bg: u32) {
+        self.ctx.clearscreen(bg);
+    }
+
+    /// Draw a box of `nx` by `ny` cells at the cursor, with `gc` for its cells (`None` for the
+    /// default cell) and a title in its top line (`screen_write_box`). The cursor stays where it
+    /// was.
+    pub fn box_(
+        &mut self,
+        nx: u32,
+        ny: u32,
+        lines: box_lines,
+        gc: Option<&grid_cell>,
+        title: Option<&[u8]>,
+    ) {
+        self.ctx.draw_box(nx, ny, lines, gc);
+        if let Some(title) = title {
+            self.box_title(nx, gc, title);
+        }
+    }
+
+    /// Draw the title of a box of `nx` cells that `draw_box` drew at the cursor. It takes the
+    /// title as bytes: the bytes of a title that are not UTF-8 are data. The cursor stays where
+    /// it was.
+    fn box_title(&mut self, nx: u32, gc: Option<&grid_cell>, title: &[u8]) {
+        let mut gc = gc.copied().unwrap_or(GRID_DEFAULT_CELL);
+        gc.attr &= !grid_attr::GRID_ATTR_CHARSET;
+        gc.flags |= grid_flag::NOPALETTE;
+        let (cx, cy) = self.cursor();
+        self.cursormove(cx as i32 + 2, cy as i32);
+        // C `u_int`: for a box of less than 4 columns the width wraps to a huge one, and the whole
+        // title is drawn (the screen cuts it at its edge).
+        format_draw_to(self, &gc, nx.wrapping_sub(4), title, None, false);
+        self.cursormove(cx as i32, cy as i32);
+    }
+
+    /// Draw a horizontal line of `nx` cells at the cursor (`screen_write_hline`).
+    pub fn hline(
+        &mut self,
+        nx: u32,
+        left: i32,
+        right: i32,
+        lines: box_lines,
+        gc: Option<&grid_cell>,
+    ) {
+        self.ctx.hline(nx, left, right, lines, gc);
+    }
+}
+
+/// Draw a format to a context: the text, with its styles, in `available` columns from the cursor.
+/// The text ends at the first NUL, as a C string does. `ranges` gets the ranges of the styles.
+pub fn format_draw(
+    ctx: &mut screen_write_ctx<'_>,
+    base: &grid_cell,
+    available: u32,
+    expanded: &[u8],
+    ranges: Option<&mut Vec<style_range>>,
+    default_colours: bool,
+) {
+    format_draw_to(
+        &mut DrawCtx::new(ctx),
+        base,
+        available,
+        expanded,
+        ranges,
+        default_colours,
+    );
+}
 
 /// The screens that a format is drawn to, one for each part of it. The index of a part in the
 /// array of screens is its number.
@@ -109,8 +221,8 @@ fn format_update_ranges(
 }
 
 /// The parts of a format and the target that they are drawn to.
-struct FormatLayout<'a> {
-    out: &'a mut DrawCtx,
+struct FormatLayout<'a, 'b, 'c> {
+    out: &'a mut DrawCtx<'b, 'c>,
     /// The cursor of the target when the draw began.
     ocx: u32,
     ocy: u32,
@@ -119,7 +231,7 @@ struct FormatLayout<'a> {
     frs: &'a mut Vec<FormatRange>,
 }
 
-impl FormatLayout<'_> {
+impl FormatLayout<'_, '_, '_> {
     /// The width of a part: the column of the cursor of its screen.
     fn width_of(&self, part: Part) -> u32 {
         self.s[part as usize].cx
@@ -596,7 +708,7 @@ fn format_draw_many(w: &mut ScreenWriter, sy: &mut style, ch: u8, n: u32) {
 /// `out`. `ranges` gets the ranges of the styles, in the order of the text. The text ends at the
 /// first NUL, as a C string does.
 pub fn format_draw_to(
-    out: &mut DrawCtx,
+    out: &mut DrawCtx<'_, '_>,
     base: &grid_cell,
     available: u32,
     expanded: &[u8],

@@ -15,7 +15,7 @@
 
 use std::rc::Rc;
 
-use crate::format_ptr::{OptionsSource, ScreenDraw};
+use crate::format_ptr::OptionsSource;
 use crate::menu_::menu_style_cell;
 use crate::options_::{OptionsOwner, options_read};
 use crate::*;
@@ -261,8 +261,8 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
             s.hyperlinks = Some(hyperlinks_copy(pd_hl));
         }
         {
-            let mut draw = ScreenDraw::start(&mut s);
-            let out = draw.draw();
+            let mut writer = ScreenWriter::start(&mut s);
+            let mut out = writer.draw();
             out.clearscreen(8);
 
             if pd.border_lines == box_lines::BOX_LINES_NONE {

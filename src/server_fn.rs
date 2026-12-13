@@ -728,12 +728,12 @@ fn server_draw_exit_format(wp: PaneId, format: &str, sx: u32, sy: u32) {
 
         let expanded = format_single(None, format, null_mut(), null_mut(), null_mut(), wp);
         format_draw(
-            ctx,
+            &mut *ctx,
             &gc,
             sx,
             cstr_to_str(expanded).as_bytes(),
-            null_mut(),
-            0,
+            None,
+            false,
         );
         free_(expanded);
 

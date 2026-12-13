@@ -15,7 +15,6 @@
 
 use std::rc::Rc;
 
-use crate::format_ptr::{DrawCtx, ScreenDraw};
 use crate::options_::*;
 use crate::*;
 
@@ -307,7 +306,7 @@ impl style_line_entry {
 /// Draw one status line from the text that was expanded for it; false when it is the same as the
 /// last one and not forced.
 fn status_draw_line(
-    w: &mut DrawCtx,
+    w: &mut DrawCtx<'_, '_>,
     base: &grid_cell,
     width: u32,
     line: u32,
@@ -377,8 +376,8 @@ fn status_draw_screen(
         changed = true;
         force = true;
     }
-    let mut sd = ScreenDraw::start(&mut sl.screen);
-    let w = sd.draw();
+    let mut sd = ScreenWriter::start(&mut sl.screen);
+    let mut w = sd.draw();
 
     // Write the status lines.
     match rows {
@@ -400,7 +399,7 @@ fn status_draw_screen(
                         let Some(entry) = sl.entries.get_mut(i) else {
                             continue;
                         };
-                        if status_draw_line(w, base, width, i as u32, expanded, entry, force) {
+                        if status_draw_line(&mut w, base, width, i as u32, expanded, entry, force) {
                             changed = true;
                         }
                     }
@@ -768,11 +767,11 @@ fn status_draw_over(
     let active = unsafe { &mut *sl.active };
     let mut old = status_screen_replace(active, sx, lines);
 
-    let mut sd = ScreenDraw::start(active);
-    let w = sd.draw();
+    let mut sd = ScreenWriter::start(active);
+    let mut w = sd.draw();
     w.fast_copy(&mut sl.screen, 0, 0, sx, lines);
     w.cursormove(ax as i32, line as i32);
-    format_draw_to(w, gc, aw, text, None, false);
+    format_draw_to(&mut w, gc, aw, text, None, false);
     drop(sd);
 
     let same = grid_compare(active.grid(), old.grid());
@@ -991,8 +990,8 @@ fn status_redraw_begin(cl: &mut client, lines: u32) -> Option<(NonNull<screen>, 
     let active = unsafe { &mut *sl.active };
     let old = status_screen_replace(active, sx, lines);
 
-    let mut sd = ScreenDraw::start(active);
-    sd.draw().fast_copy(&mut sl.screen, 0, 0, sx, lines);
+    let mut sd = ScreenWriter::start(active);
+    sd.fast_copy(&mut sl.screen, 0, 0, sx, lines);
     drop(sd);
     Some((NonNull::from(active), old))
 }

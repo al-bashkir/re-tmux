@@ -15,7 +15,7 @@
 
 use std::rc::Rc;
 
-use crate::format_ptr::{DrawCtx, OptionsSource, ScreenDraw};
+use crate::format_ptr::OptionsSource;
 use crate::*;
 
 bitflags::bitflags! {
@@ -260,8 +260,8 @@ pub fn menu_update(id: MenuId) {
             let (choice, lines) = (md.choice, md.border_lines);
             let (style_gc, selected_style_gc, border_style_gc) =
                 (md.style_gc, md.selected_style_gc, md.border_style_gc);
-            let mut draw = ScreenDraw::start(&mut md.s);
-            let out = draw.draw();
+            let mut writer = ScreenWriter::start(&mut md.s);
+            let mut out = writer.draw();
             out.clearscreen(8);
 
             if lines != box_lines::BOX_LINES_NONE {
@@ -275,7 +275,7 @@ pub fn menu_update(id: MenuId) {
             }
 
             menu_draw(
-                out,
+                &mut out,
                 &menu,
                 choice,
                 lines,
@@ -290,7 +290,7 @@ pub fn menu_update(id: MenuId) {
 /// Draw a menu: its box and its items, from the cursor of the screen. The chosen item has its own
 /// cell, and a dim item is never chosen.
 fn menu_draw(
-    out: &mut DrawCtx,
+    out: &mut DrawCtx<'_, '_>,
     menu: &menu,
     choice: i32,
     lines: box_lines,
