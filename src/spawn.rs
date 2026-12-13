@@ -11,6 +11,15 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+// No forbid: the spawn context (`spawn_context`) holds raw pointers to the session, winlink, pane
+// and client, which the command code and the restore code fill, and the functions that take it
+// are `unsafe fn` (`Spawn::read`, `spawn_window`, `spawn_pane`, `spawn_window_graph`,
+// `spawn_pane_graph`, `spawn_set_command`, `spawn_log`, `spawn_cwd`, `spawn_reset_pane`,
+// `spawn_process`), and the two `_spec` functions build the context and call them. The editor
+// state (`spawn_editor_state`) is a raw pointer in the pane and in the editor mode (`spawn_editor`,
+// `spawn_editor_finish`, `spawn_cancel_editor`, `spawn_get_editor_pid`, `spawn_editor_free`,
+// `spawn_editor_draw_waiting`). Each of these items has its own `expect`.
+#![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::OsStr;
@@ -40,6 +49,7 @@ impl Spawn {
     /// # Safety
     /// `sc` points to a valid context: `s` points to a valid session, and `wl` and `wp0` are null
     /// or point to valid objects.
+    #[expect(unsafe_code)]
     unsafe fn read(sc: *const spawn_context) -> Self {
         // SAFETY: as the caller says.
         unsafe {
@@ -74,6 +84,7 @@ fn session_name(s: SessionId) -> String {
 ///
 /// # Safety
 /// `sc` points to a valid context: its name is null or a C string.
+#[expect(unsafe_code)]
 unsafe fn spawn_log(from: &str, sc: *const spawn_context, g: &Spawn) {
     // SAFETY: as the caller says.
     let name = unsafe { (*sc).name };
@@ -145,6 +156,7 @@ fn spawn_fire_pane_created(g: &Spawn, wp: PaneId) {
 /// # Safety
 /// `sc` points to a valid context (see `Spawn::read`) with an empty or valid name, and `cause`
 /// points to a place for the error text.
+#[expect(unsafe_code)]
 pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut winlink {
     // SAFETY: as the caller says.
     let mut g = unsafe { Spawn::read(sc) };
@@ -178,6 +190,7 @@ pub struct WindowSpec<'a> {
 
 /// Make a window in a session, or respawn one (`spawn_window` for the commands that have IDs and
 /// Rust values). An error is the text that the user sees.
+#[expect(unsafe_code)]
 pub fn spawn_window_spec(spec: &mut WindowSpec) -> Result<WinlinkId, String> {
     let name = spec
         .name
@@ -228,6 +241,7 @@ pub fn spawn_window_spec(spec: &mut WindowSpec) -> Result<WinlinkId, String> {
 ///
 /// # Safety
 /// `sc` points to a valid context.
+#[expect(unsafe_code)]
 unsafe fn spawn_window_graph(sc: *mut spawn_context, g: &mut Spawn) -> Result<WinlinkId, String> {
     let s = g.s;
     let mut idx = g.idx;
@@ -396,6 +410,7 @@ fn session_curw(s: SessionId) -> Option<WinlinkId> {
 /// # Safety
 /// `sc` points to a valid context (see `Spawn::read`) that has a winlink, and `cause` points to a
 /// place for the error text.
+#[expect(unsafe_code)]
 pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut window_pane {
     // SAFETY: as the caller says.
     let g = unsafe { Spawn::read(sc) };
@@ -427,6 +442,7 @@ pub struct PaneSpec<'a> {
 
 /// Make a pane in a window, or respawn one (`spawn_pane` for the commands that have IDs and Rust
 /// values). An error is the text that the user sees.
+#[expect(unsafe_code)]
 pub fn spawn_pane_spec(spec: &mut PaneSpec) -> Result<PaneId, String> {
     // The context only reads the arguments (the pane copies them).
     let mut argv: Vec<*mut u8> = spec
@@ -480,6 +496,7 @@ pub fn spawn_pane_spec(spec: &mut PaneSpec) -> Result<PaneId, String> {
 /// # Safety
 /// `sc` points to a valid context; `c` and `ts` are what `server_client_get_cwd` takes (null or
 /// valid clients and sessions).
+#[expect(unsafe_code)]
 unsafe fn spawn_cwd(
     sc: *const spawn_context,
     flags: spawn_flags,
@@ -522,6 +539,7 @@ unsafe fn spawn_cwd(
 ///
 /// # Safety
 /// `wp` is a live pane that has no process (or has one that `SPAWN_KILL` says to replace).
+#[expect(unsafe_code)]
 unsafe fn spawn_reset_pane(wp: PaneId) {
     let wp = pane_ptr_any(wp);
     // SAFETY: the table gave the pane just now. Its buffer, descriptor, parser and offsets are
@@ -557,6 +575,7 @@ unsafe fn spawn_reset_pane(wp: PaneId) {
 ///
 /// # Safety
 /// `sc` points to a valid context.
+#[expect(unsafe_code)]
 unsafe fn spawn_set_command(sc: *const spawn_context, g: &Spawn, wp: PaneId, cwd: Option<CString>) {
     let new_wp = pane_ptr_any(wp);
     let s = session_ptr_any(g.s);
@@ -608,6 +627,7 @@ unsafe fn spawn_set_command(sc: *const spawn_context, g: &Spawn, wp: PaneId, cwd
 ///
 /// # Safety
 /// `sc` points to a valid context that has a winlink.
+#[expect(unsafe_code)]
 unsafe fn spawn_pane_graph(sc: *mut spawn_context, g: &Spawn) -> Result<PaneId, String> {
     let s = g.s;
     // SAFETY: as the caller says.
@@ -751,6 +771,7 @@ unsafe fn spawn_pane_graph(sc: *mut spawn_context, g: &Spawn) -> Result<PaneId, 
 /// # Safety
 /// `sc` points to a valid context; `c` is null or a valid client; the pane `wp` is in the window
 /// `w`, and has the arguments, the shell and the directory that `spawn_set_command` stored.
+#[expect(unsafe_code)]
 unsafe fn spawn_process(
     sc: *mut spawn_context,
     g: &Spawn,
@@ -1047,6 +1068,7 @@ pub struct spawn_editor_state {
 ///
 /// # Safety
 /// `es` was made by `spawn_editor` (a `Box`), and nothing uses it after this call.
+#[expect(unsafe_code)]
 unsafe fn spawn_editor_free(es: *mut spawn_editor_state) {
     // SAFETY: as the caller says.
     let es = unsafe { Box::from_raw(es) };
@@ -1057,6 +1079,7 @@ unsafe fn spawn_editor_free(es: *mut spawn_editor_state) {
 ///
 /// # Safety
 /// `es` is null or points to a state that `spawn_editor` made.
+#[expect(unsafe_code)]
 pub unsafe fn spawn_cancel_editor(es: *mut spawn_editor_state) {
     // SAFETY: as the caller says.
     if let Some(es) = unsafe { es.as_mut() } {
@@ -1069,6 +1092,7 @@ pub unsafe fn spawn_cancel_editor(es: *mut spawn_editor_state) {
 ///
 /// # Safety
 /// `es` is null or points to a state that `spawn_editor` made.
+#[expect(unsafe_code)]
 pub unsafe fn spawn_get_editor_pid(es: *mut spawn_editor_state) -> pid_t {
     // SAFETY: as the caller says.
     unsafe { es.as_ref() }.map_or(-1, |es| es.pid)
@@ -1079,6 +1103,7 @@ pub unsafe fn spawn_get_editor_pid(es: *mut spawn_editor_state) -> pid_t {
 ///
 /// # Safety
 /// `wp` is a valid pane and `es` is null or points to a state that `spawn_editor` made.
+#[expect(unsafe_code)]
 pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_editor_state) {
     if es.is_null() {
         return;
@@ -1128,6 +1153,7 @@ pub unsafe fn spawn_editor_draw_waiting(wp: *mut window_pane, es: *mut spawn_edi
 /// # Safety
 /// `wp` is a valid pane. Its editor is null or a state that `spawn_editor` made, and the callback
 /// of the state is valid for its argument.
+#[expect(unsafe_code)]
 pub unsafe fn spawn_editor_finish(wp: *mut window_pane) {
     // SAFETY: as the caller says. The editor field is written by `spawn_editor`.
     let es = unsafe {
@@ -1195,6 +1221,7 @@ pub unsafe fn spawn_editor_finish(wp: *mut window_pane) {
 ///
 /// # Safety
 /// `c` is null or a valid client, and `cb` is valid for `arg`.
+#[expect(unsafe_code)]
 pub unsafe fn spawn_editor(
     c: *mut client,
     buf: &[u8],
