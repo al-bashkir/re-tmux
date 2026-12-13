@@ -1441,12 +1441,6 @@ struct window_mode_entry {
 }
 
 impl window_mode_entry {
-    /// The pointer of the pane of the mode, or null if the pane is gone (adapter for the mode
-    /// code that reads it through a raw pointer).
-    fn wp_ptr(&self) -> *mut window_pane {
-        pane_ptr_any(self.pane)
-    }
-
     /// The pointer of the pane that the mode shows (`swp`), or null if there is none or it is
     /// gone.
     fn swp_ptr(&self) -> *mut window_pane {
@@ -1627,8 +1621,7 @@ struct window_pane {
     /// the table `modes` of the server state.
     modes: Vec<ModeId>,
 
-    /// The text of the last search in a mode of the pane. Read it with `searchstr_ptr`, write it
-    /// with `set_searchstr`.
+    /// The text of the last search in a mode of the pane. Write it with `set_searchstr`.
     searchstr: Option<CString>,
     searchregex: i32,
 
@@ -1660,9 +1653,9 @@ impl window_pane {
         !w.is_null() && unsafe { (*w).active_id == Some(PaneId(self.id)) }
     }
 
-    /// The text of the last search as a C string, or null if the pane has none (adapter for the
-    /// old code that reads it through a raw pointer). The pointer is valid until the next
-    /// `set_searchstr`.
+    /// The text of the last search as a C string, or null if the pane has none (for the tests that
+    /// read it as C does). The pointer is valid until the next `set_searchstr`.
+    #[cfg(test)]
     fn searchstr_ptr(&self) -> *const u8 {
         self.searchstr
             .as_ref()
