@@ -397,9 +397,7 @@ fn args_copy_copy_value(from: &args_value, argv: &[&[u8]]) -> args_value {
         ArgsKind::String(s) => {
             let mut expanded = s.to_bytes().to_vec();
             for (i, arg) in argv.iter().enumerate() {
-                // The word goes through UTF-8 as C text does: bytes that are not UTF-8 give U+FFFD.
-                let arg = String::from_utf8_lossy(until_nul(arg));
-                expanded = template_replace(&expanded, Some(arg.as_bytes()), i as c_int + 1);
+                expanded = template_replace(&expanded, Some(until_nul(arg)), i as c_int + 1);
             }
             args_value::string(until_nul(&expanded))
         }
