@@ -401,9 +401,12 @@ fn cmd_capture_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         if buf.last() == Some(&b'\n') {
             buf.pop();
         }
-        // C reads the flags of the client that is not there (a hook or a command with no client
-        // has none) and the server stops: keep that.
-        let c = c.expect("capture-pane -p: no client (tmux 3.8 reads the flags of a null client)");
+        // A hook or a command of a config file has no client. tmux 3.8 reads the flags of the null
+        // client there and the server stops.
+        let Some(c) = c else {
+            cmdq_error_id!(item, "can't write to client");
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
         let control = with_state(|st| st.clients.with_any(c, |c| c.flags))
             .is_some_and(|flags| flags.intersects(client_flag::CONTROL));
         if control {

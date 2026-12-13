@@ -122,6 +122,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px
     <code>e</code> in buffer mode with an empty <code>editor</code> option starts nothing;
     panes mode and menus hold references, so a destroyed session, pane or client does not crash (tmux 3.8 crashes), and menus drop a leading or doubled separator;
     the free of a session or a client gets its ID, not a pointer: when the references go 0, 1, 0 and the free is scheduled twice, the second one finds nothing and does nothing, and a client queue is freed once (tmux 3.8 reads or frees freed memory there, or stops with "queue not empty");
+    <code>capture-pane -p</code> with no client (a hook or a command of a config file) gives the error <code>can't write to client</code> (<code>capture-pane-no-client</code>); tmux 3.8 reads the flags of the null client there and the server stops;
     <code>-O</code> in the list commands keeps the list order for equal keys (the qsort order of tmux 3.8 is not fixed);
     a tiled pane under a floating pane that clears from the start of the screen to the cursor (<code>ESC [ 1 J</code>): retmux redraws the cleared cells on the client, tmux 3.8 leaves the old cells on the terminal until the next redraw (the pane contents are the same);
     <code>style_tostring</code> writes <code>range=control|N</code> (debug log only);
