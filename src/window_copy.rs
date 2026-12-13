@@ -4682,6 +4682,7 @@ pub fn window_copy_scroll_to(id: ModeId, px: u32, py: u32, no_redraw: bool) {
 /// Does the cell at px,py of the grid match the cell at spx of the first line of the grid of the
 /// search string? A tab of the string matches a tab cell; with `cis` an ASCII letter of the grid
 /// is compared in lower case.
+#[inline(always)]
 fn window_copy_search_compare(
     gd: &grid,
     px: u32,
