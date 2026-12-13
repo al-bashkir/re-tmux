@@ -19,10 +19,8 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::rc::Rc;
 
-pub use crate::format_ptr::FormatTree;
-use crate::format_ptr::{self, OptionsSource, format_clock};
 use crate::libc::{
-    FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, host_name,
+    FNM_CASEFOLD, REG_NOSUB, Regex, ctime_bytes, dirname_bytes, fnmatch_bytes, host_name, is_punct,
     local_time, strftime_bytes, strtod_prefix, tm, user_name,
 };
 use crate::options_::*;
@@ -301,7 +299,7 @@ impl<'a> format_expand_state<'a> {
         Self {
             ft,
             loop_: 0,
-            start_time: format_clock(),
+            start_time: monotonic_ms(),
             flags,
             time: 0,
             tm: tm_zeroed(),
@@ -775,10 +773,7 @@ fn format_client_shows_window(c: ClientId, w: WindowId) -> bool {
 /// The default colour of a pane, from `pick` (the foreground or the background of its default
 /// cell), as text.
 fn format_pane_default_colour(ft: &format_tree, pick: fn(&grid_cell) -> i32) -> format_table_type {
-    match ft
-        .wp
-        .and_then(|wp| format_ptr::pane_default_colour(wp, pick))
-    {
+    match ft.wp.and_then(|wp| pane_default_colour(wp, pick)) {
         Some(colour) => colour_tostring(colour).into(),
         None => format_table_type::None,
     }
@@ -796,7 +791,7 @@ impl format_tree {
 /// Run `f` on the screen of a pane: its base screen, or the screen of its first mode. It gives
 /// none if the pane has no screen yet.
 fn format_pane_screen<R>(wp: &window_pane, f: impl FnOnce(&screen) -> R) -> Option<R> {
-    format_ptr::with_pane_screen(wp, f)
+    window_pane_with_shown_screen(wp, f)
 }
 
 /// A flag of the mode of the screen of a pane (none without a screen).
@@ -1063,7 +1058,7 @@ pub fn format_cb_window_layout(ft: &format_tree) -> format_table_type {
         return format_table_type::None;
     };
 
-    layout_dump(w, false, format_ptr::layout_flags(ft.client_id())).map_or_default(Into::into)
+    layout_dump(w, false, layout_client_flags_id(ft.client_id())).map_or_default(Into::into)
 }
 
 /// Callback for `window_visible_layout`.
@@ -1072,12 +1067,12 @@ pub fn format_cb_window_visible_layout(ft: &format_tree) -> format_table_type {
         return format_table_type::None;
     };
 
-    layout_dump(w, true, format_ptr::layout_flags(ft.client_id())).map_or_default(Into::into)
+    layout_dump(w, true, layout_client_flags_id(ft.client_id())).map_or_default(Into::into)
 }
 
 /// Callback for `pane_start_command`.
 pub fn format_cb_start_command(ft: &format_tree) -> format_table_type {
-    ft.with_pane(|wp| format_ptr::pane_start_command(wp).into())
+    ft.with_pane(|wp| pane_start_command(wp).into())
         .unwrap_or_default()
 }
 
@@ -1090,7 +1085,7 @@ fn quote_command_list<'a>(argv: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
 /// Callback for `pane_start_command_list`.
 pub fn format_cb_start_command_list(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
-        let argv = format_ptr::pane_argv(wp);
+        let argv = pane_argv(wp);
         if argv.is_empty() {
             return "".into();
         }
@@ -1101,7 +1096,7 @@ pub fn format_cb_start_command_list(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_start_path`.
 pub fn format_cb_start_path(ft: &format_tree) -> format_table_type {
-    ft.with_pane(|wp| match format_ptr::pane_start_path(wp) {
+    ft.with_pane(|wp| match pane_start_path(wp) {
         Some(cwd) => format_table_type::Bytes(cwd),
         None => "".into(),
     })
@@ -1114,15 +1109,15 @@ pub fn format_cb_current_command(ft: &format_tree) -> format_table_type {
     // scope of the table.
     let Some((fd, tty, argv, shell)) = ft
         .with_pane(|wp| {
-            let shell = format_ptr::pane_shell(wp)?;
-            Some((wp.fd, wp.tty, format_ptr::pane_start_command(wp), shell))
+            let shell = pane_shell(wp)?;
+            Some((wp.fd, wp.tty, pane_start_command(wp), shell))
         })
         .flatten()
     else {
         return format_table_type::None;
     };
 
-    let mut cmd = format_ptr::process_name(fd, tty);
+    let mut cmd = process_name(fd, tty);
     if cmd.is_empty() {
         // A name with a NUL ends there, as for a C string.
         cmd = until_nul(argv.as_bytes()).to_vec();
@@ -1139,7 +1134,7 @@ pub fn format_cb_current_path(ft: &format_tree) -> format_table_type {
         return format_table_type::None;
     };
 
-    format_ptr::process_cwd(fd).map_or_default(format_table_type::Bytes)
+    crate::osdep::process_cwd(fd).map_or_default(format_table_type::Bytes)
 }
 
 /// The size of a grid line in tmux 3.8. A line of retmux has more bytes, but the formats
@@ -1214,7 +1209,7 @@ pub fn format_cb_pane_fg(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_flags`.
 pub fn format_cb_pane_flags(ft: &format_tree) -> format_table_type {
-    match ft.wp.and_then(format_ptr::pane_printable_flags) {
+    match ft.wp.and_then(pane_printable_flags) {
         Some(flags) => flags.into(),
         None => format_table_type::None,
     }
@@ -1274,7 +1269,7 @@ pub fn format_cb_session_group_attached_list(ft: &format_tree) -> format_table_t
 
 /// Callback for `pane_in_mode`.
 pub fn format_cb_pane_in_mode(ft: &format_tree) -> format_table_type {
-    match ft.wp.and_then(format_ptr::pane_mode_count) {
+    match ft.wp.and_then(pane_mode_count) {
         Some(n) => format!("{n}").into(),
         None => format_table_type::None,
     }
@@ -1473,7 +1468,7 @@ pub fn format_cb_buffer_name(ft: &format_tree) -> format_table_type {
 }
 
 pub fn format_cb_buffer_sample(ft: &format_tree) -> format_table_type {
-    match ft.pb.and_then(format_ptr::paste_sample) {
+    match ft.pb.and_then(paste_sample) {
         Some(sample) => sample.into(),
         None => format_table_type::None,
     }
@@ -1567,7 +1562,7 @@ pub fn format_cb_client_prefix(ft: &format_tree) -> format_table_type {
     // A client with no key table gives no value (C reads the null pointer).
     let (Some(Some(table)), Some(default)) = (
         client_text(c, ClientText::KeyTable),
-        format_ptr::client_default_key_table(c),
+        client_default_key_table(c),
     ) else {
         return format_table_type::None;
     };
@@ -2186,7 +2181,7 @@ pub fn format_cb_pane_marked_set(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_mode`.
 pub fn format_cb_pane_mode(ft: &format_tree) -> format_table_type {
-    match ft.wp.and_then(format_ptr::pane_mode_name) {
+    match ft.wp.and_then(pane_mode_name) {
         Some(name) => name.into(),
         None => format_table_type::None,
     }
@@ -2384,7 +2379,7 @@ pub fn format_cb_pane_y(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_z`.
 pub fn format_cb_pane_z(ft: &format_tree) -> format_table_type {
-    match ft.wp.and_then(format_ptr::pane_zindex) {
+    match ft.wp.and_then(pane_zindex) {
         Some(idx) => format!("{idx}").into(),
         None => format_table_type::None,
     }
@@ -2466,7 +2461,7 @@ pub fn format_cb_session_group(ft: &format_tree) -> format_table_type {
 
 /// Callback for `session_group_attached`.
 pub fn format_cb_session_group_attached(ft: &format_tree) -> format_table_type {
-    match ft.s.and_then(format_ptr::session_group_counts) {
+    match ft.s.and_then(session_group_counts) {
         Some((_, attached)) => format!("{attached}").into(),
         None => format_table_type::None,
     }
@@ -2474,7 +2469,7 @@ pub fn format_cb_session_group_attached(ft: &format_tree) -> format_table_type {
 
 /// Callback for `session_group_many_attached`.
 pub fn format_cb_session_group_many_attached(ft: &format_tree) -> format_table_type {
-    match ft.s.and_then(format_ptr::session_group_counts) {
+    match ft.s.and_then(session_group_counts) {
         Some((_, attached)) => format_flag(attached > 1),
         None => format_table_type::None,
     }
@@ -2482,7 +2477,7 @@ pub fn format_cb_session_group_many_attached(ft: &format_tree) -> format_table_t
 
 /// Callback for `session_group_size`.
 pub fn format_cb_session_group_size(ft: &format_tree) -> format_table_type {
-    match ft.s.and_then(format_ptr::session_group_counts) {
+    match ft.s.and_then(session_group_counts) {
         Some((count, _)) => format!("{count}").into(),
         None => format_table_type::None,
     }
@@ -2543,7 +2538,7 @@ pub fn format_cb_session_windows(ft: &format_tree) -> format_table_type {
 
 /// Callback for `socket_path`.
 pub fn format_cb_socket_path(_ft: &format_tree) -> format_table_type {
-    format_table_type::Bytes(format_ptr::socket_path().unwrap_or_else(|| b"(null)".to_vec()))
+    format_table_type::Bytes(socket_path_bytes().unwrap_or_else(|| b"(null)".to_vec()))
 }
 
 /// Callback for version.
@@ -2622,7 +2617,7 @@ pub fn format_cb_window_cell_width(ft: &format_tree) -> format_table_type {
 
 /// Callback for `window_end_flag`.
 pub fn format_cb_window_end_flag(ft: &format_tree) -> format_table_type {
-    match ft.wl.and_then(|wl| format_ptr::winlink_is_end(wl, false)) {
+    match ft.wl.and_then(|wl| winlink_is_end(wl, false)) {
         Some(end) => format_flag(end),
         None => format_table_type::None,
     }
@@ -2630,10 +2625,7 @@ pub fn format_cb_window_end_flag(ft: &format_tree) -> format_table_type {
 
 /// Callback for `window_flags`.
 pub fn format_cb_window_flags(ft: &format_tree) -> format_table_type {
-    match ft
-        .wl
-        .and_then(|wl| format_ptr::winlink_printable_flags(wl, 1))
-    {
+    match ft.wl.and_then(|wl| winlink_printable_flags(wl, 1)) {
         Some(flags) => flags.into(),
         None => format_table_type::None,
     }
@@ -2690,7 +2682,7 @@ pub fn format_cb_window_linked_sessions(ft: &format_tree) -> format_table_type {
     let Some(w) = ft.winlink_id().and_then(winlink_window) else {
         return format_table_type::None;
     };
-    format!("{}", format_ptr::window_linked_sessions_count(w)).into()
+    format!("{}", window_linked_sessions_count(w)).into()
 }
 
 /// Callback for `window_marked_flag`.
@@ -2736,10 +2728,7 @@ pub fn format_cb_window_panes(ft: &format_tree) -> format_table_type {
 
 /// Callback for `window_raw_flags`.
 pub fn format_cb_window_raw_flags(ft: &format_tree) -> format_table_type {
-    match ft
-        .wl
-        .and_then(|wl| format_ptr::winlink_printable_flags(wl, 0))
-    {
+    match ft.wl.and_then(|wl| winlink_printable_flags(wl, 0)) {
         Some(flags) => flags.into(),
         None => format_table_type::None,
     }
@@ -2754,7 +2743,7 @@ pub fn format_cb_window_silence_flag(ft: &format_tree) -> format_table_type {
 
 /// Callback for `window_start_flag`.
 pub fn format_cb_window_start_flag(ft: &format_tree) -> format_table_type {
-    match ft.wl.and_then(|wl| format_ptr::winlink_is_end(wl, true)) {
+    match ft.wl.and_then(|wl| winlink_is_end(wl, true)) {
         Some(start) => format_flag(start),
         None => format_table_type::None,
     }
@@ -2806,7 +2795,7 @@ pub fn format_cb_wrap_flag(ft: &format_tree) -> format_table_type {
 
 /// Callback for `buffer_created`.
 pub fn format_cb_buffer_created(ft: &format_tree) -> format_table_type {
-    match ft.pb.and_then(format_ptr::paste_created) {
+    match ft.pb.and_then(paste_created) {
         Some(tv_sec) => format_table_type::Time(timeval { tv_sec, tv_usec: 0 }),
         None => format_table_type::None,
     }
@@ -2870,7 +2859,7 @@ pub fn format_cb_tree_mode_format(_ft: &format_tree) -> format_table_type {
 
 /// Callback for uid.
 pub fn format_cb_uid(_ft: &format_tree) -> format_table_type {
-    format!("{}", format_ptr::current_uid() as i64).into()
+    format!("{}", crate::sys::getuid() as i64).into()
 }
 
 /// Callback for user.
@@ -2879,7 +2868,7 @@ pub fn format_cb_user(_ft: &format_tree) -> format_table_type {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
     if CACHED.get().is_none()
-        && let Some(name) = user_name(format_ptr::current_uid())
+        && let Some(name) = user_name(crate::sys::getuid())
     {
         let _ = CACHED.set(String::from_utf8_lossy(&name).into_owned());
     }
@@ -3395,7 +3384,7 @@ fn quote_style(s: &[u8]) -> Vec<u8> {
 /// Make a prettier time, as bytes: the clock time for the last 24 hours, the day for the last
 /// 28 days (or this month), the day and month for the last 12 months, and the month and year for
 /// an older time. The text is empty if a time cannot be converted.
-fn pretty_time(t: time_t, seconds: bool) -> Vec<u8> {
+pub(crate) fn pretty_time(t: time_t, seconds: bool) -> Vec<u8> {
     let now: time_t = libc::time(null_mut()).max(t);
     let age = now - t;
 
@@ -3420,11 +3409,6 @@ fn pretty_time(t: time_t, seconds: bool) -> Vec<u8> {
     };
     // The buffer of C has 9 bytes.
     strftime_bytes(format, &tm, 9).unwrap_or_default()
-}
-
-/// Make a prettier time (adapter for the callers that hold C strings; see `pretty_time`).
-pub fn format_pretty_time(t: time_t, seconds: i32) -> *mut u8 {
-    xstrdup_bytes(&pretty_time(t, seconds != 0)).as_ptr()
 }
 
 /// The text for a time `t` seen from `now`: at most two units (days and hours, hours and minutes,
@@ -3478,7 +3462,543 @@ fn format_find_option(ft: &format_tree, key: &[u8]) -> Option<Vec<u8>> {
         ft.s.map(OptionsSource::Session),
         Some(OptionsSource::GlobalSession),
     ];
-    format_ptr::find_option_text(&sources, key)
+    find_option_text(&sources, key)
+}
+
+/// The options that a format reads: the options of an object, or the global ones.
+#[derive(Clone, Copy)]
+pub(crate) enum OptionsSource {
+    /// The server options.
+    Global,
+    GlobalWindow,
+    GlobalSession,
+    Pane(PaneId),
+    Window(WindowId),
+    Session(SessionId),
+}
+
+impl OptionsSource {
+    /// The owner of the options.
+    fn owner(self) -> OptionsOwner {
+        match self {
+            Self::Global => OptionsOwner::Server,
+            Self::GlobalWindow => OptionsOwner::GlobalWindow,
+            Self::GlobalSession => OptionsOwner::GlobalSession,
+            Self::Pane(wp) => OptionsOwner::Pane(wp),
+            Self::Window(w) => OptionsOwner::Window(w),
+            Self::Session(s) => OptionsOwner::Session(s),
+        }
+    }
+
+    /// Run `f` on the options, which it reads. It gives none if the object is not in its table.
+    fn read<R>(self, f: impl FnOnce(&options) -> R) -> Option<R> {
+        options_read(&[self.owner()], |sets| f(sets[0]))
+    }
+
+    /// The number of an option of these options (`options_get_number`), or none if the object is
+    /// not in its table.
+    pub(crate) fn number(self, name: &str) -> Option<i64> {
+        self.read(|oo| options_get_number___(oo, name))
+    }
+
+    /// The bytes of a string option of these options (`options_get_string`), or none if the
+    /// object is not in its table.
+    pub(crate) fn string(self, name: &str) -> Option<Vec<u8>> {
+        self.read(|oo| oo.string(name))
+    }
+
+    /// Set `gc` to the default cell with the style option `name` of these options on it
+    /// (`style_apply`), and give `true`. The style expands its formats with `ft`. It gives `false`
+    /// and leaves `gc` as it is if the object is not in its table.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the callers in other files hold the tree mutably"
+    )]
+    pub(crate) fn style_apply(self, gc: &mut grid_cell, name: &CStr, ft: &mut FormatTree) -> bool {
+        let name = name.to_string_lossy();
+        // The options are read first, and the style is expanded after the read.
+        let Some(sy) = options_style(self.owner(), &name, Some(ft.tree())) else {
+            return false;
+        };
+        *gc = GRID_DEFAULT_CELL;
+        style_add_style(gc, &sy.unwrap_or(STYLE_DEFAULT));
+        true
+    }
+}
+
+/// The text of an option as a format shows it: the key is the key of an array item or none. The
+/// bytes are those of the text up to its first NUL, which is not changed to UTF-8.
+fn option_text(o: &options_entry, key: Option<&[u8]>, numeric: i32) -> Vec<u8> {
+    until_nul(&o.to_bytes(key, numeric)).to_vec()
+}
+
+/// The text of the option that a key names, from the first of the options that has it. The
+/// options of an object that is gone are not looked at.
+fn find_option_text(sources: &[Option<OptionsSource>], key: &[u8]) -> Option<Vec<u8>> {
+    // The key is split once, for all the sources.
+    let (name, array_key) = options_parse(key)?;
+    sources.iter().flatten().find_map(|source| {
+        source
+            .read(|oo| oo.find_with(&name, |o| option_text(o, array_key.as_deref(), 1)))
+            .flatten()
+    })
+}
+
+/// The user options of a window as pairs of name and text, in order. A window that is gone has
+/// none.
+fn window_user_options(w: WindowId) -> Vec<(Vec<u8>, Vec<u8>)> {
+    OptionsSource::Window(w)
+        .read(|oo| {
+            oo.entries()
+                .filter(|o| is_user_option_name(o.name()))
+                .map(|o| (o.name().to_vec(), option_text(o, None, 1)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The items of a loop over options: an item for each option that is not an array or has no item,
+/// and one for each item of an array option. The texts are copied, so the options can change while
+/// the loop expands. None if the object of the options is gone.
+fn loop_option_items(source: OptionsSource) -> Option<Vec<LoopOption>> {
+    source.read(|oo| {
+        let mut items = Vec::new();
+        let mut entries = oo.entries().peekable();
+        while let Some(o) = entries.next() {
+            let name = until_nul(o.name()).to_vec();
+            let oe = o.table();
+            let is_hook = oe.is_some_and(|oe| oe.flags & OPTIONS_TABLE_IS_HOOK != 0);
+            let is_user = oe.is_none();
+            let is_array = o.is_array();
+            let last_option = entries.peek().is_none();
+
+            let keys = o.array_keys();
+            let count = keys.len() as u32;
+
+            if !is_array || count == 0 {
+                items.push(LoopOption {
+                    name,
+                    key: None,
+                    text: option_text(o, None, 0),
+                    is_hook,
+                    is_user,
+                    is_array,
+                    first: is_array,
+                    last: is_array,
+                    count,
+                    last_item: last_option,
+                });
+            } else {
+                for (i, key) in keys.iter().enumerate() {
+                    let last = i + 1 == keys.len();
+                    items.push(LoopOption {
+                        name: name.clone(),
+                        key: Some(key.to_vec()),
+                        text: option_text(o, Some(key), 0),
+                        is_hook,
+                        is_user,
+                        is_array: true,
+                        first: i == 0,
+                        last,
+                        count,
+                        last_item: last && last_option,
+                    });
+                }
+            }
+        }
+        items
+    })
+}
+
+/// The command of a pane as a line (`argv_stringify`).
+fn pane_start_command(wp: &window_pane) -> String {
+    String::from_utf8_lossy(&argv_stringify(&pane_argv(wp))).into_owned()
+}
+
+/// The arguments of the command of a pane (none if it has none).
+pub(crate) fn pane_argv(wp: &window_pane) -> Vec<Vec<u8>> {
+    wp.argv.iter().map(|arg| arg.to_bytes().to_vec()).collect()
+}
+
+/// The working directory that a pane started in, or none if it has none.
+fn pane_start_path(wp: &window_pane) -> Option<Vec<u8>> {
+    wp.cwd.as_ref().map(|cwd| cwd.to_bytes().to_vec())
+}
+
+/// The shell of a pane, or none if it has none.
+fn pane_shell(wp: &window_pane) -> Option<Vec<u8>> {
+    wp.shell.as_ref().map(|shell| shell.to_bytes().to_vec())
+}
+
+/// The name of the process that runs in a pane, or nothing if it is not known.
+fn process_name(fd: i32, tty: [u8; TTY_NAME_MAX]) -> Vec<u8> {
+    crate::osdep::process_name_of(fd, tty).unwrap_or_default()
+}
+
+/// The flags of a pane as text (`window_pane_printable_flags`), or none if the pane is not in the
+/// table.
+fn pane_printable_flags(wp: PaneId) -> Option<String> {
+    with_state(|st| st.panes.with_any(wp, |_| ())).map(|()| window_pane_printable_flags_id(wp))
+}
+
+/// The number of modes of a pane, or none if the pane is not in the table.
+fn pane_mode_count(wp: PaneId) -> Option<u32> {
+    with_state(|st| st.panes.with_any(wp, |p| p.modes.len() as u32))
+}
+
+/// The first mode of a pane (the one that shows) and its ID, or none if the pane has no mode, the
+/// mode is not live, or the pane is not in the table.
+fn pane_first_mode(wp: PaneId) -> Option<(&'static window_mode, ModeId)> {
+    let id = window_pane_mode_first_id(wp)?;
+    with_state(|st| st.modes.with(id, |entry| (entry.mode, entry.id)))
+}
+
+/// The name of the first mode of a pane, or none if the pane has no mode or is not in the table.
+fn pane_mode_name(wp: PaneId) -> Option<&'static str> {
+    pane_first_mode(wp).map(|(mode, _)| mode.name)
+}
+
+/// The place of a pane in the stack of the panes of its window, or none if the pane is not in the
+/// table or in no stack.
+fn pane_zindex(wp: PaneId) -> Option<u32> {
+    let (idx, found) = window_pane_zindex_id(wp);
+    found.then_some(idx)
+}
+
+/// Add the keys of the first mode of a pane to a tree (`window_pane_mode_formats`). Nothing
+/// happens if the pane is not in the table or has no mode. The function of the mode runs outside
+/// any scope of the tables.
+fn pane_mode_formats(wp: PaneId, ft: &mut format_tree) {
+    if let Some((mode, id)) = pane_first_mode(wp)
+        && let Some(formats) = mode.ops.formats
+    {
+        formats(id, ft);
+    }
+}
+
+/// Is the winlink the first one (`first`) or the last one of its session? None if the winlink is
+/// not in the table.
+fn winlink_is_end(wl: WinlinkId, first: bool) -> Option<bool> {
+    with_state(|st| {
+        let s = st.winlinks.with(wl, |wl| wl.session_id)?;
+        st.sessions.with_any(s?, |s| {
+            let end = if first {
+                s.windows.first()
+            } else {
+                s.windows.last()
+            };
+            end.map(|(_, id)| id) == Some(wl)
+        })
+    })
+}
+
+/// The number of sessions in the group of a session, and the number of clients that are attached
+/// to them. None if the session is in no group.
+fn session_group_counts(s: SessionId) -> Option<(u32, u32)> {
+    let group = session_group_of(s)?;
+    with_session_group(&group, |sg| (sg.count(), sg.attached_count()))
+}
+
+/// The number of sessions that have a window: for each group the first session of it counts, and
+/// each session that is in no group.
+fn window_linked_sessions_count(w: WindowId) -> u32 {
+    all_session_ids()
+        .filter(|&s| match session_group_of(s) {
+            None => true,
+            Some(group) => {
+                with_session_group(&group, |sg| sg.sessions.first() == Some(&s)) == Some(true)
+            }
+        })
+        .filter(|&s| session_winlink_for_window(s, w).is_some())
+        .count() as u32
+}
+
+/// The sample of the data of a paste buffer, or none if the buffer is gone.
+fn paste_sample(order: u32) -> Option<String> {
+    with_paste(|store| {
+        let mut buffer = store.walk(None);
+        while let Some(pb) = buffer {
+            if pb.order == order {
+                return Some(pb.sample());
+            }
+            buffer = store.walk(Some(pb.order));
+        }
+        None
+    })
+}
+
+/// The time that a paste buffer was made, or none if the buffer is gone.
+fn paste_created(order: u32) -> Option<time_t> {
+    with_paste(|store| {
+        let mut buffer = store.walk(None);
+        while let Some(pb) = buffer {
+            if pb.order == order {
+                return Some(pb.created);
+            }
+            buffer = store.walk(Some(pb.order));
+        }
+        None
+    })
+}
+
+/// The variables of the environment of a client, or none if the client has none or is gone.
+fn client_environ_items(c: ClientId) -> Option<Vec<LoopEnviron>> {
+    with_client(c, |c| c.environ_ref().map(format_loop_environ_items)).flatten()
+}
+
+/// The `I` modifiers: look up a capability or a feature of the terminal of a client, or a variable
+/// of the environment of the client.
+fn client_term_info(c: ClientId, flags: format_modifiers, name: &[u8]) -> Vec<u8> {
+    let attached = with_client(c, |c| {
+        !c.tty.term.is_null() && !c.flags.intersects(CLIENT_UNATTACHEDFLAGS)
+    });
+    if attached != Some(true) {
+        // No terminal, an attach that is not done, or no client: no value.
+        return Vec::new();
+    }
+
+    let name_text = String::from_utf8_lossy(name);
+    let mut value = Vec::new();
+    if flags.intersects(format_modifiers::FORMAT_CLIENT_TERMCAP) {
+        value = format_bool_text(client_term_has_cap(c, &name_text));
+    }
+    if flags.intersects(format_modifiers::FORMAT_CLIENT_TERMFEAT) {
+        value = format_bool_text(client_term_has_feature(c, &name_text));
+    }
+    if flags.intersects(format_modifiers::FORMAT_CLIENT_ENVIRON) {
+        value = with_client(c, |c| {
+            c.environ_ref().and_then(|env| {
+                env.find(name)
+                    .and_then(EnvironEntry::value)
+                    .map(<[u8]>::to_vec)
+            })
+        })
+        .flatten()
+        .unwrap_or_default();
+    }
+    value
+}
+
+/// Callback for the cycle timer: redraw the status line (`arg` has the ID of the client in the
+/// bits, see `id_bits`). A client that is gone is not changed.
+extern "C-unwind" fn format_cycle_callback(_fd: i32, _events: i16, arg: *mut c_void) {
+    with_state(|st| {
+        st.clients.with_mut_any(id_from_bits(arg), |c| {
+            if c.message_string.is_none() && c.prompt.is_null() {
+                c.flags |= client_flag::REDRAWSTATUS;
+            }
+        })
+    });
+}
+
+/// Arm the cycle timer of a client to redraw the status line if it is not already.
+fn cycle_start_timer(c: ClientId) {
+    let tv = libc::timeval {
+        tv_sec: (FORMAT_CYCLE_PERIOD / 1000) as libc::time_t,
+        tv_usec: ((FORMAT_CYCLE_PERIOD % 1000) * 1000) as libc::suseconds_t,
+    };
+
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            if !cl.cycle_timer.initialized() {
+                cl.cycle_timer.set(format_cycle_callback, id_bits(c));
+            }
+            if !cl.cycle_timer.pending() {
+                cl.cycle_timer.add(Some(&tv));
+            }
+        })
+    });
+}
+
+/// A format tree with an owner: it is freed when the owner drops it, and the drop gives the
+/// reference of the client back (so the drop is not in a scope of a table). The tree holds the IDs
+/// of the objects that it was made for.
+pub struct FormatTree {
+    ft: Box<format_tree>,
+}
+
+impl FormatTree {
+    /// A tree for a client and a command queue item (`format_create`). The tree holds a
+    /// reference of the client.
+    pub fn new(
+        client: Option<ClientId>,
+        item: Option<CmdqItemId>,
+        tag: i32,
+        flags: format_flags,
+    ) -> Self {
+        // An item that is gone is no item.
+        let item = item.filter(|&item| cmdq_item_exists(item));
+        Self {
+            ft: format_create_ids(client, item, tag, flags),
+        }
+    }
+
+    /// The tree, to change.
+    pub(crate) fn tree_mut(&mut self) -> &mut format_tree {
+        &mut self.ft
+    }
+
+    /// A tree for the client and the target of an item, with the defaults of the target
+    /// (`format_create_from_target`).
+    pub fn from_target(item: CmdqItemId) -> Self {
+        if !cmdq_item_exists(item) {
+            // The item is gone: there is no target.
+            return Self::new(None, None, FORMAT_NONE, format_flags::empty());
+        }
+        Self::from_state(
+            Some(item),
+            cmdq_get_target_client_id(item),
+            &cmdq_get_target_id(item),
+        )
+    }
+
+    /// A tree for the client of an item and the item, with the defaults of a target state
+    /// (`format_create_from_state`). `client` is the client of the defaults, which need not be
+    /// the client of the item.
+    pub fn from_state(
+        item: Option<CmdqItemId>,
+        client: Option<ClientId>,
+        fs: &cmd_find_state,
+    ) -> Self {
+        let mut ft = Self::new(
+            item.and_then(cmdq_get_client_id),
+            item,
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        ft.defaults(client, fs.s, fs.wl, fs.wp);
+        ft
+    }
+
+    /// A tree for the client of an item and the item, with the defaults of a client, a session,
+    /// a winlink and a pane (`format_create_defaults`). The client of the item is the client of
+    /// the tree only if it is in the table, and an item that is gone stays as it is.
+    pub fn defaulted(
+        item: Option<CmdqItemId>,
+        client: Option<ClientId>,
+        session: Option<SessionId>,
+        winlink: Option<WinlinkId>,
+        pane: Option<PaneId>,
+    ) -> Self {
+        let mut ft = Self {
+            ft: format_create_ids(
+                item.and_then(cmdq_get_client_id)
+                    .filter(|&c| !client_ptr_any(c).is_null()),
+                item,
+                FORMAT_NONE,
+                format_flags::empty(),
+            ),
+        };
+        ft.defaults(client, session, winlink, pane);
+        ft
+    }
+
+    /// Expand a template with the defaults of a client, a session, a winlink and a pane
+    /// (`format_single_cstr`). The template ends at its first NUL byte.
+    pub fn single(
+        item: Option<CmdqItemId>,
+        template: &[u8],
+        client: Option<ClientId>,
+        session: Option<SessionId>,
+        winlink: Option<WinlinkId>,
+        pane: Option<PaneId>,
+    ) -> Vec<u8> {
+        let mut ft = Self::new(
+            item.and_then(cmdq_get_client_id),
+            item,
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        ft.defaults(client, session, winlink, pane);
+        ft.expand(template)
+    }
+
+    /// Add a key with a value (`format_add`).
+    pub fn add(&mut self, key: &str, value: impl std::fmt::Display) {
+        let value = format!("{value}").into_bytes();
+        self.tree_mut()
+            .set_entry(key.as_bytes(), format_entry::from_vec(value));
+    }
+
+    /// Add a key of bytes with a value of bytes: the key can have bytes that are not UTF-8 (the
+    /// name of a user option). The key and the value end at their first NUL byte.
+    pub(crate) fn put(&mut self, key: &[u8], value: &[u8]) {
+        let value = until_nul(value).to_vec();
+        self.tree_mut()
+            .set_entry(key, format_entry::from_vec(value));
+    }
+
+    /// Add a key with a value of bytes (`format_add_cstr`): the bytes that are not UTF-8 stay as
+    /// they are. The value ends at its first NUL byte.
+    pub fn add_bytes(&mut self, key: &str, value: &[u8]) {
+        self.put(key.as_bytes(), value);
+    }
+
+    /// Add a key with a time (`format_add_tv`).
+    pub fn add_tv(&mut self, key: &str, tv: &timeval) {
+        self.tree_mut()
+            .set_entry(key.as_bytes(), format_entry::from_time(tv.tv_sec));
+    }
+
+    /// Call `cb` with each key and its value (`format_each`).
+    pub fn each(&self, cb: impl FnMut(&[u8], &[u8])) {
+        self.tree().each(cb);
+    }
+
+    /// Write the formats of the tree to the log, each as `prefix: key=value`.
+    pub fn log_debug(&self, prefix: &str) {
+        if log_get_level() == 0 {
+            return;
+        }
+        self.each(|key, value| {
+            log_debug!(
+                "{}: {}={}",
+                prefix,
+                String::from_utf8_lossy(key),
+                String::from_utf8_lossy(value)
+            );
+        });
+    }
+
+    /// Add the keys of another tree (`format_merge`).
+    pub fn merge(&mut self, from: &FormatTree) {
+        self.tree_mut().merge(from.tree());
+    }
+
+    /// The tree, to read.
+    pub fn tree(&self) -> &format_tree {
+        &self.ft
+    }
+
+    /// Add the defaults of a client, a session, a winlink and a pane, for those that are given
+    /// (`format_defaults`).
+    pub fn defaults(
+        &mut self,
+        client: Option<ClientId>,
+        session: Option<SessionId>,
+        winlink: Option<WinlinkId>,
+        pane: Option<PaneId>,
+    ) {
+        self.tree_mut().defaults(client, session, winlink, pane);
+    }
+
+    /// Add the defaults of the paste buffer of a name (`format_defaults_paste_buffer`): the tree
+    /// has no buffer if there is none of that name. The tree finds the buffer by its order, so
+    /// the tree has no buffer if the buffer is freed before the tree is.
+    pub fn defaults_paste_buffer(&mut self, name: &[u8]) {
+        self.tree_mut().pb = with_paste(|store| store.get(name).map(|pb| pb.order));
+    }
+
+    /// Expand the keys of a template. The template ends at its first NUL byte, as a C string.
+    pub fn expand(&self, template: &[u8]) -> Vec<u8> {
+        format_expand_tree(self.tree(), template, false)
+    }
+
+    /// Expand the keys of a template, and then the time formats of the result
+    /// (`format_expand_time`). The template ends at its first NUL byte, as a C string.
+    pub fn expand_time(&self, template: &[u8]) -> Vec<u8> {
+        format_expand_tree(self.tree(), template, true)
+    }
 }
 
 /// The value of an environment variable that a format reads: from the environment of the session
@@ -3940,7 +4460,7 @@ fn format_check_time(es: &format_expand_state, check: Option<&mut u32>) -> bool 
         }
     }
 
-    let t = format_clock().wrapping_sub(es.start_time);
+    let t = monotonic_ms().wrapping_sub(es.start_time);
     if t < FORMAT_TIME_LIMIT {
         return true;
     }
@@ -4027,7 +4547,7 @@ fn format_build_modifiers(
         }
 
         // Single argument with no wrapper character.
-        let punct = format_ptr::is_punct(at(cp + 1));
+        let punct = is_punct(at(cp + 1));
         if !punct || at(cp + 1) == b'-' {
             let Some(rel) = format_skip1(Some(es), &s[cp + 1..], b":;") else {
                 break;
@@ -4324,7 +4844,7 @@ fn format_add_window_neighbour(nft: &mut FormatTree, wl: WinlinkId, s: SessionId
     let Some(w) = winlink_window(wl) else {
         return;
     };
-    for (oname, oval) in format_ptr::window_user_options(w) {
+    for (oname, oval) in window_user_options(w) {
         nft.put(&[prefix.as_bytes(), b"_", &oname].concat(), &oval);
     }
 }
@@ -4487,8 +5007,7 @@ fn format_loop_options_tree(ft: &format_tree, flags: &[u8]) -> Option<OptionsSou
 /// option. `flags` chooses the options (see `format_loop_options_tree`).
 fn format_loop_options(es: &mut format_expand_state, fmt: &[u8], flags: &[u8]) -> Vec<u8> {
     let ft = es.ft;
-    let Some(items) = format_loop_options_tree(ft, flags).and_then(format_ptr::loop_option_items)
-    else {
+    let Some(items) = format_loop_options_tree(ft, flags).and_then(loop_option_items) else {
         return Vec::new();
     };
 
@@ -4556,7 +5075,7 @@ fn format_loop_environ_source(ft: &format_tree, flags: &[u8]) -> Option<Vec<Loop
             .s_live()
             .and_then(|s| with_session_environ(s, |env| format_loop_environ_items(env))),
         b"g" => with_global_environ(|env| format_loop_environ_items(env)),
-        b"c" => ft.client_id().and_then(format_ptr::client_environ_items),
+        b"c" => ft.client_id().and_then(client_environ_items),
         _ => None,
     }
 }
@@ -4812,7 +5331,7 @@ fn format_cycle(es: &format_expand_state, frames: &[u8], count: u32) -> Vec<u8> 
     if n > 1
         && let Some(c) = ft.client_id().filter(|&c| !client_ptr_any(c).is_null())
     {
-        format_ptr::cycle_start_timer(c);
+        cycle_start_timer(c);
     }
 
     frames
@@ -5036,7 +5555,7 @@ fn format_read_modifiers<'a>(
 /// The `I` modifiers: look up a capability or a feature of the terminal of the client of the tree,
 /// or a variable of the environment of the client.
 fn format_client_info(ft: &format_tree, flags: format_modifiers, name: &[u8]) -> Vec<u8> {
-    ft.c.map_or_else(Vec::new, |c| format_ptr::client_term_info(c, flags, name))
+    ft.c.map_or_else(Vec::new, |c| client_term_info(c, flags, name))
 }
 
 /// The `c` modifier: the colour that the text names, as `RRGGBB` or with `f` or `b` as the escape
@@ -5053,7 +5572,7 @@ fn format_colour_value(ft: &format_tree, flags: format_modifiers, text: &[u8]) -
             Vec::new()
         } else {
             let bg = flags.intersects(format_modifiers::FORMAT_COLOUR_ESC_BG);
-            match format_ptr::colour_escape(ft.c, c, bg) {
+            match colour_toescape(ft.c, c, bg) {
                 Some(sgr) => sgr.into_bytes(),
                 None => Vec::new(),
             }
@@ -5580,7 +6099,7 @@ impl format_tree {
         }
         self.wp = Some(wp);
 
-        format_ptr::pane_mode_formats(wp, self);
+        pane_mode_formats(wp, self);
     }
 }
 
@@ -6430,5 +6949,44 @@ mod format_tree_tests {
                 (b"d".to_vec(), b"four".to_vec())
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod skip_tests {
+    use super::*;
+
+    fn skip(s: &[u8], end: &[u8]) -> Option<usize> {
+        format_skip_bytes(s, end)
+    }
+
+    // The end is the first byte of the set that is not inside #{...} and not escaped with #.
+    #[test]
+    fn skip_to_the_end_byte() {
+        assert_eq!(skip(b"abc]def", b"]"), Some(3));
+        assert_eq!(skip(b"abc", b"]"), None);
+        assert_eq!(skip(b"", b"]"), None);
+        assert_eq!(skip(b"a]b", b""), None);
+        assert_eq!(skip(b"a:b;c", b":;"), Some(1));
+        assert_eq!(skip(b"a;b", b":;"), Some(1));
+        // A # before a byte that is not one of ,#{}: does not escape it.
+        assert_eq!(skip(b"a#]b]", b"]"), Some(2));
+        assert_eq!(skip(b"a#", b"]"), None);
+        // A # before one of ,#{}: escapes it (also a } that no #{ opened).
+        assert_eq!(skip(b"a#,b,", b","), Some(4));
+        assert_eq!(skip(b"a##,", b","), Some(3));
+        assert_eq!(skip(b"#}]", b"]"), Some(2));
+    }
+
+    #[test]
+    fn skip_does_not_stop_inside_brackets() {
+        // The text ends at the first NUL.
+        assert_eq!(format_skip_bytes(b"a\0]", b"]"), None);
+        assert_eq!(format_skip_bytes(b"a]\0", b"]\0,"), Some(1));
+        assert_eq!(skip(b"#{a,b},c", b","), Some(6));
+        assert_eq!(skip(b"x#{y]z}]", b"]"), Some(7));
+        assert_eq!(skip(b"#{a,b", b","), None);
+        // A } with no #{ before it keeps the count below zero: the end is not found.
+        assert_eq!(skip(b"}x,", b","), None);
     }
 }

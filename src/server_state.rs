@@ -1026,7 +1026,8 @@ impl ServerState {
     }
 
     /// The first session group with a name greater than `after` (the first one for `None`), with
-    /// its name.
+    /// its name. Only the tests of the group map use it.
+    #[cfg(test)]
     fn next_session_group(&self, after: Option<&str>) -> Option<(Rc<str>, NonNull<session_group>)> {
         use std::ops::Bound::{Excluded, Unbounded};
         let groups = self.session_groups.borrow();
@@ -1834,16 +1835,6 @@ pub fn session_group_name_of(s: SessionId) -> Option<Rc<str>> {
     })
 }
 
-/// All session groups in name order. A cursor like `all_sessions`.
-pub fn all_session_groups() -> impl Iterator<Item = NonNull<session_group>> {
-    let mut cur: Option<Rc<str>> = None;
-    std::iter::from_fn(move || {
-        let (name, p) = with_state(|s| s.next_session_group(cur.as_deref()))?;
-        cur = Some(name);
-        Some(p)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2253,6 +2244,16 @@ mod tests {
     // Never dereferenced: the address says which group the cursor gave.
     fn group_at(k: usize) -> NonNull<session_group> {
         NonNull::new((k * 0x100) as *mut session_group).unwrap()
+    }
+
+    /// All session groups in name order. A cursor like `all_sessions`.
+    fn all_session_groups() -> impl Iterator<Item = NonNull<session_group>> {
+        let mut cur: Option<Rc<str>> = None;
+        std::iter::from_fn(move || {
+            let (name, p) = with_state(|s| s.next_session_group(cur.as_deref()))?;
+            cur = Some(name);
+            Some(p)
+        })
     }
 
     fn group_ids() -> Vec<usize> {

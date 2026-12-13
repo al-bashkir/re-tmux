@@ -17,7 +17,6 @@
 
 use crate::compat::imsg::{Imsg, ImsgBuf, ImsgHdr};
 use crate::event_::Event;
-use crate::format_ptr::socket_path;
 use crate::libc::{
     EAGAIN, SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
     SIGUSR1, SIGUSR2, SIGWINCH, gid_t,
@@ -248,7 +247,7 @@ pub fn proc_send_id(
 pub fn proc_start(name: &CStr) -> &'static tmuxproc {
     log_open(name);
     // The path of the socket is a C string, or null before the start sets it.
-    let socket_path = socket_path();
+    let socket_path = socket_path_bytes();
     let socket_c = socket_path
         .as_deref()
         .and_then(|path| CString::new(path).ok());

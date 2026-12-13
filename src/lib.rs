@@ -77,7 +77,6 @@ cfg_pub_mods! {
     mod events_payload;
     mod file;
     mod format;
-    mod format_ptr;
     mod format_draw_;
     mod fuzzy;
     mod grid_;
@@ -2832,7 +2831,7 @@ struct client {
     click_event: mouse_event,
 
     status: status_line,
-    /// The timer that redraws the status line for an animation of a format (see `format_ptr.rs`).
+    /// The timer that redraws the status line for an animation of a format (see `cycle_start_timer` in `format.rs`).
     cycle_timer: Timer,
     theme: client_theme,
     /// The terminal colour for each theme colour, 8 (default) if none.

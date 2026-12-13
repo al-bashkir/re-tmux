@@ -15,7 +15,6 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::format_ptr::FormatTree;
 use crate::*;
 
 /// Should this client be sent events? A control client that is not leaving and has its control

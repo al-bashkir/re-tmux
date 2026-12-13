@@ -4145,4 +4145,49 @@ mod tests {
         cl.put(0, 0, b'x');
         assert!(cl.data.is_empty());
     }
+
+    /// What `format_draw` draws on a line of `sx` cells: the first byte of each cell.
+    fn drawn(text: &[u8], sx: u32, available: u32) -> Vec<u8> {
+        // `format_draw` makes screens, and a new screen reads the global server options. The
+        // options are per thread, and each test runs in its own thread.
+        if global_options().is_null() {
+            // SAFETY: nothing else sets the global options in the tests; `options_default` gets
+            // entries of the table, which lives as long as the process.
+            unsafe {
+                set_global_options(options::new_root());
+                for oe in &OPTIONS_TABLE {
+                    if oe.scope & OPTIONS_TABLE_SERVER != 0 {
+                        crate::options_::options_default(global_options(), oe);
+                    }
+                }
+            }
+        }
+        // SAFETY: all zero bytes are a valid screen (as in `line_screen`), and its grid is set
+        // before it is read; the context has no pane, so nothing is written to a terminal. `s`
+        // outlives the context.
+        unsafe {
+            let mut s: screen = zeroed();
+            s.grid = Some(grid_create(sx, 1, 0));
+            let mut ctx = screen_write_start(&raw mut s);
+            format_draw(&mut ctx, &GRID_DEFAULT_CELL, available, text, None, false);
+            ctx.stop();
+            (0..sx)
+                .map(|x| grid_get_cell(&*screen_grid(&raw const s), x, 0).data.data[0])
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_text_is_drawn_to_the_width_that_is_given() {
+        assert_eq!(drawn(b"abc", 6, 6), b"abc   ");
+        assert_eq!(drawn(b"abc", 6, 2), b"ab    ");
+        assert_eq!(drawn(b"#[fg=red]ab#[default]c", 6, 6), b"abc   ");
+        assert_eq!(drawn(b"a##b", 6, 6), b"a#b   ");
+    }
+
+    #[test]
+    fn a_text_is_drawn_to_the_first_nul() {
+        assert_eq!(drawn(b"ab\0cd", 6, 6), b"ab    ");
+        assert_eq!(drawn(b"\0ab", 6, 6), b"      ");
+    }
 }

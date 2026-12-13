@@ -985,6 +985,31 @@ pub fn server_check_unattached() {
     }
 }
 
+/// The default colour of a pane, from `pick` (the foreground or the background of its default
+/// cell). It gives none if the pane is not in the table (adapter for the formats: the tty code
+/// takes a pane pointer).
+pub fn pane_default_colour(wp: PaneId, pick: fn(&grid_cell) -> i32) -> Option<i32> {
+    let wp = pane_ptr_any(wp);
+    if wp.is_null() {
+        return None;
+    }
+    let mut gc = MaybeUninit::<grid_cell>::uninit();
+    // SAFETY: the pane is in the table, and the call writes the whole cell. It runs outside any
+    // scope of the table, as it can change the pane (a style that has changed).
+    Some(unsafe {
+        tty_default_colours(gc.as_mut_ptr(), wp, null_mut());
+        pick(gc.assume_init_ref())
+    })
+}
+
+/// The flags of a winlink as text (`window_printable_flags`), or none if the winlink is not in
+/// the table (adapter for the formats: the window code takes a winlink pointer).
+pub fn winlink_printable_flags(wl: WinlinkId, escape: i32) -> Option<String> {
+    let wl = winlink_ptr(wl);
+    // SAFETY: the pointer is the one of a winlink in the table, and nothing here frees an object.
+    (!wl.is_null()).then(|| unsafe { window_printable_flags(wl, escape) })
+}
+
 /// Unzoom a window and redraw it, if it was zoomed.
 pub fn server_unzoom_window_id(w: WindowId) {
     let wp = window_ptr(w);

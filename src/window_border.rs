@@ -13,7 +13,6 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #![forbid(unsafe_code)]
 
-use crate::format_ptr::OptionsSource;
 use crate::status::status_screen_replace;
 use crate::*;
 

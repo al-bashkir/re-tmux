@@ -44,7 +44,6 @@
 use std::cmp::{max, min};
 use std::ops::RangeInclusive;
 
-use crate::format_ptr::OptionsSource;
 use crate::*;
 
 // Type of span in the scene, the index in redraw_line.spans. The spans are drawn in this order.

@@ -14,7 +14,6 @@
 #![forbid(unsafe_code)]
 
 use crate::cmd_::argv_stringify;
-use crate::format_ptr::{FormatTree, pane_argv};
 use crate::options_::*;
 use crate::*;
 

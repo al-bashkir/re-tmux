@@ -15,7 +15,6 @@
 
 use std::rc::Rc;
 
-use crate::format_ptr::OptionsSource;
 use crate::options_::OptionsOwner;
 use crate::*;
 

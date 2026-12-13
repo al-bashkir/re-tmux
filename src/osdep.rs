@@ -51,7 +51,7 @@ pub fn pane_process_cwd(fd: std::os::fd::BorrowedFd<'_>) -> Option<Vec<u8>> {
 }
 
 /// The name of the process of a pane as a C string that the caller frees with `free_`, or null
-/// (adapter for `format_ptr.rs`; see `pane_process_name`).
+/// (adapter for `process_name_of`; see `pane_process_name`).
 ///
 /// # Safety
 ///
@@ -71,7 +71,7 @@ pub unsafe fn osdep_get_name(fd: i32, _tty: *const u8) -> *mut u8 {
 
 /// The working directory of the process of a pane as a C string, or null. The string is in a
 /// buffer of the thread that the next call replaces (adapter for `agents.rs`, `bar_data.rs`,
-/// `format_ptr.rs` and `persist.rs`; see `pane_process_cwd`).
+/// `process_cwd` and `persist.rs`; see `pane_process_cwd`).
 ///
 /// # Safety
 ///
@@ -95,6 +95,32 @@ pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
         *buf = cwd;
         buf.as_ptr()
     })
+}
+
+/// The name of the process that runs in a pane, as the system gives it, or none if it is not known
+/// (the safe form of `osdep_get_name` for the code that has a descriptor and a terminal name).
+pub fn process_name_of(fd: i32, tty: [u8; TTY_NAME_MAX]) -> Option<Vec<u8>> {
+    // SAFETY: the callers give the descriptor of a pane: it is open, or negative. The name of the
+    // terminal is a C string: it is the copy of the field of a pane. The function gives null or a
+    // string that it allocated, and that is freed here.
+    unsafe {
+        let p = osdep_get_name(fd, tty.as_ptr());
+        let name = (!p.is_null()).then(|| CStr::from_ptr(p.cast()).to_bytes().to_vec());
+        free_(p);
+        name
+    }
+}
+
+/// The working directory of the process that runs in a pane, or none (the safe form of
+/// `osdep_get_cwd` for the code that has a descriptor).
+pub fn process_cwd(fd: i32) -> Option<Vec<u8>> {
+    // SAFETY: the callers give the descriptor of a pane: it is open, or negative. The function
+    // gives null or a C string in a buffer that stays until the next call, and the string is
+    // copied here.
+    unsafe {
+        let cwd = osdep_get_cwd(fd);
+        (!cwd.is_null()).then(|| CStr::from_ptr(cwd.cast()).to_bytes().to_vec())
+    }
 }
 
 /// Make the event base. libevent reads the environment when it makes the base, so the variable

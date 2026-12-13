@@ -119,6 +119,14 @@ pub fn socket_path_ptr() -> *const u8 {
     SOCKET_PATH.get()
 }
 
+/// The path of the socket of the server, or none if it is not set.
+#[expect(unsafe_code)]
+pub fn socket_path_bytes() -> Option<Vec<u8>> {
+    // SAFETY: the socket path is set once at start, before the server runs any format, and then it
+    // is a C string that is never freed.
+    unsafe { cstr_bytes(socket_path_ptr()) }.map(<[u8]>::to_vec)
+}
+
 pub fn set_socket_path(path: *const u8) {
     SOCKET_PATH.set(path);
 }

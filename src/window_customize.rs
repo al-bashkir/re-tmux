@@ -15,7 +15,6 @@
 
 use std::rc::Rc;
 
-use crate::format_ptr::pretty_time_bytes;
 use crate::options_::*;
 use crate::*;
 
@@ -1108,7 +1107,7 @@ impl Preview {
     /// Write how often a hook has fired and when it last fired.
     fn hook_fire(self, ctx: &mut TreeCtx<'_>, (fire_count, fire_time): (u32, time_t)) -> bool {
         if fire_time != 0 {
-            let fire_time_string = pretty_time_bytes(fire_time);
+            let fire_time_string = pretty_time(fire_time, false);
             return self.text(
                 ctx,
                 false,

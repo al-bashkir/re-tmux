@@ -27,7 +27,6 @@ use std::os::fd::{AsFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::cmd_::{argv_log, argv_stringify};
-use crate::format_ptr::pane_argv;
 use crate::libc::{STDERR_FILENO, TCSANOW, VERASE, close};
 use crate::options_::*;
 #[cfg(feature = "utempter")]

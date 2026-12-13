@@ -20,7 +20,6 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use crate::format_ptr::with_pane_screen;
 use crate::options_::options_global_number;
 use crate::*;
 
@@ -233,7 +232,11 @@ fn input_key_options() -> KeyOptions {
 
 /// The mode of the screen that a pane shows. None if the pane is gone.
 fn input_key_pane_mode(id: PaneId) -> Option<mode_flag> {
-    with_state(|st| st.panes.with_any(id, |p| with_pane_screen(p, |s| s.mode))).flatten()
+    with_state(|st| {
+        st.panes
+            .with_any(id, |p| window_pane_with_shown_screen(p, |s| s.mode))
+    })
+    .flatten()
 }
 
 /// Translate a key code into an output key sequence for a pane. The result is 0, or -1 if the key

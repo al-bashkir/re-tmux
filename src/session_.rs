@@ -695,34 +695,9 @@ pub fn session_group_session_ids(name: &str) -> impl Iterator<Item = SessionId> 
     IdWalk::new(GroupSessions(name.into()))
 }
 
-/// The first session of a session group, or null (adapter for the old code that reads
-/// `sg.sessions`).
-///
-/// # Safety
-/// `sg` points to a session group.
-pub unsafe fn session_group_first(sg: *const session_group) -> *mut session {
-    // SAFETY: the caller gives a valid group.
-    unsafe { (*sg).sessions.first() }.map_or(null_mut(), |&id| session_ptr_any(id))
-}
-
 /// Find the session group that contains a session.
 pub fn session_group_of(s: SessionId) -> Option<Rc<str>> {
     session_group_name_of(s)
-}
-
-/// Find the session group containing a session (adapter for the old callers that have pointers).
-/// A null session is in no group.
-///
-/// # Safety
-/// `target` is null or points to a live or closed session.
-pub unsafe fn session_group_contains(target: *mut session) -> *mut session_group {
-    if target.is_null() {
-        return null_mut();
-    }
-
-    // SAFETY: the caller gives a valid session.
-    let id = SessionId(unsafe { (*target).id });
-    session_group_of(id).map_or(null_mut(), |name| session_group_find(&name))
 }
 
 /// Find session group by name.

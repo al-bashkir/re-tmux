@@ -15,7 +15,6 @@
 
 use std::rc::Rc;
 
-use crate::format_ptr::OptionsSource;
 use crate::menu_::menu_style_cell;
 use crate::options_::{OptionsOwner, options_read};
 use crate::*;

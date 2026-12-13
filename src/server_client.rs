@@ -248,6 +248,40 @@ pub unsafe fn server_client_get_key_table(c: *mut client) -> *const u8 {
     }
 }
 
+/// The name of the key table that a client uses when it has no prefix: none if the client is gone
+/// (adapter for the formats, which have the ID of the client).
+#[expect(unsafe_code)]
+pub fn client_default_key_table(c: ClientId) -> Option<Vec<u8>> {
+    let c = client_ptr_any(c);
+    if c.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer is the one of a client in the table. The function reads the options of
+    // the session of the client and gives a C string that lives until the options change, and it
+    // is copied at once.
+    Some(unsafe { cstr_bytes(server_client_get_key_table(c)) }?.to_vec())
+}
+
+/// Does the terminal of a client have the capability `name` (`tty_term_has_name`)? False if the
+/// client is gone or has no terminal (adapter for the formats: the client holds the terminal as a
+/// pointer).
+#[expect(unsafe_code)]
+pub fn client_term_has_cap(c: ClientId, name: &str) -> bool {
+    let term = with_client(c, |c| c.tty.term).unwrap_or(null_mut());
+    // SAFETY: the terminal of a client that has one lives as long as the client.
+    !term.is_null() && unsafe { tty_term_has_name(term, name) }
+}
+
+/// Does the terminal of a client have the feature `name` (`tty_feature_present`)? False if the
+/// client is gone or has no terminal (adapter for the formats: the client holds the terminal as a
+/// pointer).
+#[expect(unsafe_code)]
+pub fn client_term_has_feature(c: ClientId, name: &str) -> bool {
+    let term = with_client(c, |c| c.tty.term).unwrap_or(null_mut());
+    // SAFETY: the terminal of a client that has one lives as long as the client.
+    !term.is_null() && unsafe { tty_feature_present(term, name) }
+}
+
 /// Is this table the default key table?
 #[expect(unsafe_code)]
 pub unsafe fn server_client_is_default_key_table(c: *mut client, table: *mut key_table) -> bool {
@@ -4784,6 +4818,35 @@ mod tests {
         assert!(server_client_is_fast(tv(6, 5_000), tv(5, 990_000), 20));
         // A gap of seconds is never fast.
         assert!(!server_client_is_fast(tv(7, 0), tv(5, 0), 20_000));
+    }
+
+    /// The name, terminal name and tty of a client that has not sent its identify messages yet
+    /// are not set: the formats for them have no value, not the text "(null)".
+    #[test]
+    fn a_client_that_is_not_identified_has_no_name_terminal_or_tty() {
+        let mut blank = blank_client();
+        // The tree holds the client by its ID: the client is in the table.
+        let mut owner = FormatTree::new(None, None, 0, format_flags::empty());
+        owner.tree_mut().c = Some(blank.key);
+        let ft = owner.tree();
+        assert!(matches!(format_cb_client_name(ft), format_table_type::None));
+        assert!(matches!(
+            format_cb_client_termname(ft),
+            format_table_type::None
+        ));
+        assert!(matches!(format_cb_client_tty(ft), format_table_type::None));
+
+        blank.c.name = c!("main").cast();
+        blank.c.term_name = Some(Box::from(*b"xterm"));
+        blank.c.ttyname = Some(Box::from(*b"/dev/pts/9"));
+        assert!(matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main"));
+        assert!(
+            matches!(format_cb_client_termname(ft), format_table_type::String(s) if s == "xterm")
+        );
+        assert!(
+            matches!(format_cb_client_tty(ft), format_table_type::String(s) if s == "/dev/pts/9")
+        );
+        drop(owner);
     }
 
     /// Free the strings that the identify messages stored in `c`.

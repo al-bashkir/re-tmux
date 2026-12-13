@@ -577,6 +577,12 @@ pub fn host_name() -> Option<Vec<u8>> {
     Some(crate::until_nul(&host).to_vec())
 }
 
+/// Is the byte punctuation (`ispunct` of the C locale)?
+pub fn is_punct(c: u8) -> bool {
+    // SAFETY: ispunct takes any value of an unsigned char.
+    unsafe { ::libc::ispunct(i32::from(c)) != 0 }
+}
+
 /// The login name of a user, or none if the user is not known.
 pub fn user_name(uid: uid_t) -> Option<Vec<u8>> {
     // SAFETY: getpwuid gives null or a record that stays valid until the next call of a getpw

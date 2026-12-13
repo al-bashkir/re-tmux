@@ -16,7 +16,6 @@
 
 use std::rc::Rc;
 
-use crate::format_ptr::{OptionsSource, format_clock};
 use crate::options_::*;
 use crate::*;
 
@@ -5845,7 +5844,7 @@ pub fn window_copy_search(id: ModeId, direction: i32, mut regex: i32) -> bool {
 /// regular expression is not valid.
 fn window_copy_search_marks_for(id: ModeId, what: SearchFor, visible_only: bool) -> bool {
     window_copy_with(id, |data, gd| {
-        let mut now = format_clock;
+        let mut now = monotonic_ms;
         data.search_marks(gd, what, visible_only, &mut now) != MarksEnd::BadRegex
     })
     .unwrap_or(false)
