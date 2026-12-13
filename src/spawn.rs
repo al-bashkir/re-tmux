@@ -958,8 +958,7 @@ unsafe fn spawn_process(
                 sys::exit_now(1);
             };
             if let Some(tio) = &(*s).tio {
-                // Only the first of the characters is copied (the old code copies one byte).
-                now.c_cc[0] = tio.c_cc[0];
+                now.c_cc = tio.c_cc;
             }
             let key = options_global_number("backspace") as u64;
             if key >= 0x7f {
