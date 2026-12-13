@@ -33,9 +33,17 @@
 //! - Special handling for ESC inside a DCS to allow arbitrary byte sequences to
 //!   be passed to the underlying terminals.
 //!
-//! The unsafe code of the file is in the items with `expect(unsafe_code)`: the handlers that
-//! write to the screen (the screen write functions take raw pointers), the code that reads a pane
-//! and its window by pointer, and the C-shaped types of the parser.
+//! The unsafe code of the file is in the items with `expect(unsafe_code)`. The file is not
+//! `forbid(unsafe_code)` for these items only:
+//!
+//! - `input_with_palette` and `input_init`: the parser keeps the palette of its pane or popup as a
+//!   raw pointer (and `input_init` makes the C-shaped cells with zero bytes). A view mode has no
+//!   palette, and the test that parses random streams gives its parser one, so the palette is not
+//!   found by the ID of the owner.
+//! - `input_parse_screen`: the popup and the view mode give the screen to write to as a raw
+//!   pointer.
+//! - The call of `agents_program_status` (OSC 7501): the function takes the pane as a pointer.
+//! - The two test helpers that make a parser and a screen (`parser` and `parse_streams`).
 #![deny(unsafe_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
