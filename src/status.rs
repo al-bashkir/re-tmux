@@ -512,35 +512,6 @@ pub fn status_redraw(c: ClientId) -> i32 {
     i32::from(redraw.unwrap_or(false))
 }
 
-macro_rules! status_message_set {
-   ($c:expr, $delay:expr, $ignore_styles:expr, $ignore_keys:expr, $no_freeze:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::status::status_message_set_($c, $delay, $ignore_styles, $ignore_keys, $no_freeze, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use status_message_set;
-
-/// Set a status line message (adapter for the callers that have text).
-pub unsafe fn status_message_set_(
-    c: *mut client,
-    delay: i32,
-    ignore_styles: i32,
-    ignore_keys: bool,
-    no_freeze: bool,
-    args: std::fmt::Arguments,
-) {
-    // SAFETY: the caller meets the conditions of `status_message_set_bytes`.
-    unsafe {
-        status_message_set_bytes(
-            c,
-            delay,
-            ignore_styles,
-            ignore_keys,
-            no_freeze,
-            args.to_string().as_bytes(),
-        );
-    }
-}
-
 /// Set a status line message (adapter for the callers that have a client pointer). The bytes
 /// that are not valid UTF-8 stay as they are.
 ///

@@ -57,19 +57,6 @@ pub static WINDOW_VIEW_MODE: window_mode = window_mode {
     },
 };
 
-/// The data of a copy mode or a view mode, or null if the entry has none (another mode, or the
-/// data is freed). The data stays at its place in its box until the mode is freed.
-///
-/// # Safety
-/// `wme` is a valid entry of the table.
-unsafe fn window_copy_data(wme: *mut window_mode_entry) -> *mut window_copy_mode_data {
-    // SAFETY: the caller gives a valid entry.
-    match unsafe { &mut (*wme).mode_data } {
-        ModeData::Copy(data) => &raw mut **data,
-        _ => null_mut(),
-    }
-}
-
 /// The entry of a copy mode or a view mode (the functions of the mode run while it is in the
 /// table, live or closed).
 fn window_copy_entry(id: ModeId) -> Option<NonNull<window_mode_entry>> {
@@ -79,28 +66,19 @@ fn window_copy_entry(id: ModeId) -> Option<NonNull<window_mode_entry>> {
 /// Take the input parser out of the view mode `id` for a parse (see `input_take`). None if the
 /// mode is not a view mode that has a parser.
 pub fn window_copy_input_take(id: ModeId) -> Option<Box<input_ctx>> {
-    let wme = window_copy_entry(id)?;
-    // SAFETY: the entry is in the table, so it is valid; nothing else uses it here.
-    match unsafe { &mut (*wme.as_ptr()).mode_data } {
-        ModeData::Copy(data) => data.ictx.take(),
-        _ => None,
-    }
+    window_copy_with_data(id, |data| data.ictx.take()).flatten()
 }
 
 /// Give the parser back to the view mode `id` after a parse. The parser comes back if the mode
 /// cannot take it (the mode is gone, or has a parser).
 pub fn window_copy_input_put(id: ModeId, ictx: Box<input_ctx>) -> Option<Box<input_ctx>> {
-    let Some(wme) = window_copy_entry(id) else {
-        return Some(ictx);
-    };
-    // SAFETY: as in `window_copy_input_take`.
-    match unsafe { &mut (*wme.as_ptr()).mode_data } {
-        ModeData::Copy(data) if data.ictx.is_none() => {
-            data.ictx = Some(ictx);
-            None
+    let mut ictx = Some(ictx);
+    window_copy_with_data(id, |data| {
+        if data.ictx.is_none() {
+            data.ictx = ictx.take();
         }
-        _ => Some(ictx),
-    }
+    });
+    ictx
 }
 
 /// Run `f` on the data of the copy mode or view mode `id` and on the grid that it copies from (the
@@ -145,6 +123,61 @@ fn window_copy_with_data<R>(
         })
     })
     .flatten()
+}
+
+/// The screen of a mode that a write context goes to.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ModeCtx {
+    /// The screen that the pane shows while the mode is the first one. The context has no pane: a
+    /// write goes to the screen only.
+    Screen,
+    /// The same screen with the pane of the mode: a write goes to the terminals that show the
+    /// pane.
+    PaneScreen,
+    /// The backing screen (the lines of the mode): a write goes to the screen only.
+    Backing,
+}
+
+/// Start a write context for a screen of the copy mode or view mode `id`. It gives none if the
+/// mode has no data (or, for `PaneScreen`, no pane). The caller stops the context before it
+/// returns, and starts no other context for the screen while this one is live (but for the parse
+/// of `window_copy_parse_backing`, which the backing screen takes while it is written).
+fn window_copy_start_ctx(id: ModeId, to: ModeCtx) -> Option<screen_write_ctx<'static>> {
+    let (pane, screen) = with_state(|st| {
+        st.modes.with_mut_any(id, |wme| {
+            let pane = wme.pane;
+            match &mut wme.mode_data {
+                ModeData::Copy(data) => Some((
+                    pane,
+                    match to {
+                        ModeCtx::Backing => NonNull::from(&mut *data.backing),
+                        _ => NonNull::from(&mut data.screen),
+                    },
+                )),
+                _ => None,
+            }
+        })
+    })
+    .flatten()?;
+    let wp = if to == ModeCtx::PaneScreen {
+        let wp = pane_ptr_any(pane);
+        if wp.is_null() {
+            return None;
+        }
+        wp
+    } else {
+        null_mut()
+    };
+    // SAFETY: the screens of the data are in boxes that stay at their place until the mode is
+    // freed, and each has a grid (the mode makes them with `screen_new`). The pane is in the table.
+    // The callers write and stop at once, and the mode is not freed meanwhile.
+    unsafe {
+        Some(if wp.is_null() {
+            screen_write_start(screen.as_ptr())
+        } else {
+            screen_write_start_pane(wp, screen.as_ptr())
+        })
+    }
 }
 
 /// The pane of the mode.
@@ -1156,32 +1189,31 @@ impl CursorMove<'_> {
 /// The timer of the scroll while the mouse drags at the border of the pane. A mode that is gone
 /// does nothing.
 extern "C-unwind" fn window_copy_scroll_timer(_fd: c_int, _events: c_short, arg: *mut c_void) {
-    let Some(wme) = window_mode_entry_find(id_from_bits(arg)) else {
+    let id = id_from_bits(arg);
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: WINDOW_COPY_DRAG_REPEAT_TIME,
+    };
+
+    let Some((pane, cy, sy)) = window_copy_pane_id(id).and_then(|pane| {
+        window_copy_with_data(id, |data| {
+            data.dragtimer.del();
+            (pane, data.cy, data.screen.size_y())
+        })
+    }) else {
         return;
     };
-    // SAFETY: the entry is in the table and its mode is a copy mode, so `wp` and `data` are valid
-    // (the timer is deleted when the mode is freed).
-    unsafe {
-        let wp: *mut window_pane = (*wme.as_ptr()).wp_ptr();
-        let data = window_copy_data(wme.as_ptr());
-        let tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: WINDOW_COPY_DRAG_REPEAT_TIME,
-        };
 
-        (*data).dragtimer.del();
+    if window_pane_mode_first_id(pane) != Some(id) {
+        return;
+    }
 
-        if window_pane_mode_first(wp) != wme.as_ptr() {
-            return;
-        }
-
-        if (*data).cy == 0 {
-            (*data).dragtimer.add(Some(&tv));
-            window_copy_cursor_up((*wme.as_ptr()).id, 1);
-        } else if (*data).cy == (*data).screen.size_y() - 1 {
-            (*data).dragtimer.add(Some(&tv));
-            window_copy_cursor_down((*wme.as_ptr()).id, 1);
-        }
+    if cy == 0 {
+        window_copy_with_data(id, |data| data.dragtimer.add(Some(&tv)));
+        window_copy_cursor_up(id, 1);
+    } else if cy == sy - 1 {
+        window_copy_with_data(id, |data| data.dragtimer.add(Some(&tv)));
+        window_copy_cursor_down(id, 1);
     }
 }
 
@@ -1408,16 +1440,17 @@ fn window_copy_mode_init(
         (*data).my = (*data).backing.hsize() + (*data).cy - (*data).oy;
         (*data).showmark = 0;
 
-        let mut ctx = screen_write_start(&raw mut (*data).screen);
-        for i in 0..(*data).screen.size_y() {
-            window_copy_write_line(wme, &raw mut ctx, i);
+        if let Some(mut ctx) = window_copy_start_ctx(id, ModeCtx::Screen) {
+            for i in 0..(*data).screen.size_y() {
+                window_copy_write_line(id, &mut ctx, i);
+            }
+            ctx.cursormove(
+                window_copy_cursor_offset(id, (*data).cx, (*data).screen.size_x()) as i32,
+                (*data).cy as i32,
+                0,
+            );
+            ctx.stop();
         }
-        ctx.cursormove(
-            window_copy_cursor_offset((*wme).id, (*data).cx, (*data).screen.size_x()) as i32,
-            (*data).cy as i32,
-            0,
-        );
-        screen_write_stop(&raw mut ctx);
 
         (*data).recentre_state = recentre_state::RECENTRE_MIDDLE;
         (*data).recentre_line = 0;
@@ -1521,63 +1554,75 @@ pub fn window_copy_add_bytes(pane: PaneId, text: &[u8]) {
 }
 
 fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
-    let Some(wme) = window_pane_mode_first_id(pane).and_then(window_mode_entry_find) else {
+    let Some(id) =
+        window_pane_mode_first_id(pane).filter(|&id| window_mode_entry_find(id).is_some())
+    else {
         return;
     };
-    let wme: *mut window_mode_entry = wme.as_ptr();
-    // SAFETY: the entry is in the table, so its pane pointer is valid. The data is the data of a
-    // copy mode (the check is below), which stays at one place until the mode is freed.
+    // The data of a copy mode, or none.
+    let Some((old_hsize, written)) = window_copy_with_data(id, |data| {
+        let written = data.backing_written != 0;
+        data.backing_written = 1;
+        (data.backing.hsize(), written)
+    }) else {
+        return;
+    };
+    let Some(mut backing_ctx) = window_copy_start_ctx(id, ModeCtx::Backing) else {
+        return;
+    };
+
+    if written {
+        // On the second or later line, do a CRLF before writing
+        // (so it's on a new line).
+        backing_ctx.carriagereturn();
+        backing_ctx.linefeed(false, 8);
+    }
+    let old_cy = backing_ctx.screen().cy;
+    match add {
+        WindowCopyAdd::Parsed(text) => window_copy_parse_backing(id, &text),
+        WindowCopyAdd::Plain(args) => backing_ctx.vnputs(0, &GRID_DEFAULT_CELL, args),
+    }
+    backing_ctx.stop();
+
+    let Some((hsize, cy)) = window_copy_with_data(id, |data| {
+        data.oy += data.backing.hsize() - old_hsize;
+        (data.backing.hsize(), data.backing.cy)
+    }) else {
+        return;
+    };
+
+    let Some(mut ctx) = window_copy_start_ctx(id, ModeCtx::PaneScreen) else {
+        return;
+    };
+
+    // If the history has changed, draw the top line.
+    // (If there's any history at all, it has changed.)
+    if hsize != 0 {
+        window_copy_redraw_lines(id, 0, 1);
+    }
+
+    // Write the new lines.
+    window_copy_redraw_lines(id, old_cy, cy - old_cy + 1);
+
+    ctx.stop();
+}
+
+/// Parse text into the backing screen of the copy mode or view mode `id`, as the parser of the mode
+/// reads it (nothing is parsed for a mode that has no parser). The parser takes the screen as a
+/// pointer: the context of the caller writes to the same screen.
+fn window_copy_parse_backing(id: ModeId, text: &[u8]) {
+    let Some(screen) = window_copy_mode_get_screen(id) else {
+        return;
+    };
+    // SAFETY: the backing screen is in the data of the mode, which stays at its place until the
+    // mode is freed, and has a grid.
     unsafe {
-        if !matches!((*wme).mode_data, ModeData::Copy(_)) {
-            return;
-        }
-        let wp = (*wme).wp_ptr();
-        let data = window_copy_data(wme);
-        let backing: *mut screen = &raw mut *(*data).backing;
-
-        let mut gc: grid_cell = zeroed();
-
-        let old_hsize = (*data).backing.hsize();
-        let mut backing_ctx = screen_write_start(backing);
-        if (*data).backing_written != 0 {
-            // On the second or later line, do a CRLF before writing
-            // (so it's on a new line).
-            backing_ctx.carriagereturn();
-            backing_ctx.linefeed(false, 8);
-        } else {
-            (*data).backing_written = 1;
-        }
-        let old_cy = (*backing).cy;
-        match add {
-            WindowCopyAdd::Parsed(text) => {
-                input_parse_screen(
-                    InputOwner::Copy((*wme).id),
-                    backing,
-                    WriteTarget::Copy,
-                    &text,
-                );
-            }
-            WindowCopyAdd::Plain(args) => {
-                memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-                backing_ctx.vnputs(0, &gc, args);
-            }
-        }
-        screen_write_stop(&raw mut backing_ctx);
-
-        (*data).oy += (*data).backing.hsize() - old_hsize;
-
-        let mut ctx = screen_write_start_pane(wp, &raw mut (*data).screen);
-
-        // If the history has changed, draw the top line.
-        // (If there's any history at all, it has changed.)
-        if (*data).backing.hsize() != 0 {
-            window_copy_redraw_lines((*wme).id, 0, 1);
-        }
-
-        // Write the new lines.
-        window_copy_redraw_lines((*wme).id, old_cy, (*backing).cy - old_cy + 1);
-
-        screen_write_stop(&raw mut ctx);
+        input_parse_screen(
+            InputOwner::Copy(id),
+            screen.as_ptr(),
+            WriteTarget::Copy,
+            text,
+        );
     }
 }
 
@@ -2096,36 +2141,37 @@ fn window_copy_mode_formats(id: ModeId, tree: &mut format_tree) {
     }
 }
 
-pub unsafe fn window_copy_size_changed(wme: *mut window_mode_entry) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
-        let s: *mut screen = &raw mut (*data).screen;
-        let search = (*data).searchmark.is_some();
+pub fn window_copy_size_changed(id: ModeId) {
+    let Some((search, sy)) =
+        window_copy_with_data(id, |data| (data.searchmark.is_some(), data.screen.size_y()))
+    else {
+        return;
+    };
 
-        window_copy_clear_selection((*wme).id);
-        window_copy_clear_marks((*wme).id);
+    window_copy_clear_selection(id);
+    window_copy_clear_marks(id);
 
-        let mut ctx = screen_write_start(s);
-        window_copy_write_lines(wme, &raw mut ctx, 0, (*s).size_y());
-        screen_write_stop(&raw mut ctx);
-
-        if search && (*data).timeout == 0 {
-            window_copy_search_marks((*wme).id, (*data).searchregex, 0);
-        }
-        (*data).searchx = (*data).cx as i32;
-        (*data).searchy = (*data).cy as i32;
-        (*data).searcho = (*data).oy as i32;
+    if let Some(mut ctx) = window_copy_start_ctx(id, ModeCtx::Screen) {
+        window_copy_write_lines(id, &mut ctx, 0, sy);
+        ctx.stop();
     }
+
+    let Some((timeout, regex)) = window_copy_with_data(id, |data| (data.timeout, data.searchregex))
+    else {
+        return;
+    };
+    if search && timeout == 0 {
+        window_copy_search_marks(id, regex, 0);
+    }
+    window_copy_with_data(id, |data| {
+        data.searchx = data.cx as i32;
+        data.searchy = data.cy as i32;
+        data.searcho = data.oy as i32;
+    });
 }
 
 /// The pane has a new size.
 fn window_copy_mode_resize(id: ModeId, sx: u32, sy: u32) {
-    let Some(wme) = window_copy_entry(id) else {
-        return;
-    };
-    let wme = wme.as_ptr();
     // The resize of the screens runs no server code: it changes only the data.
     let resized = window_copy_with_data(id, |data| {
         let mut wx = 0;
@@ -2160,8 +2206,7 @@ fn window_copy_mode_resize(id: ModeId, sx: u32, sy: u32) {
         return;
     }
 
-    // SAFETY: the entry is in the table, and the pane that it shows is alive.
-    unsafe { window_copy_size_changed(wme) };
+    window_copy_size_changed(id);
     window_copy_redraw_screen(id);
 }
 
@@ -3657,7 +3702,7 @@ unsafe fn window_copy_do_refresh(wme: *mut window_mode_entry, follow: bool) {
         }
 
         window_copy_with_data(id, |data| window_copy_sync_snapshot(data, base.grid()));
-        window_copy_size_changed(wme);
+        window_copy_size_changed(id);
     }
 }
 
@@ -3676,36 +3721,45 @@ fn window_copy_refresh_arm(id: ModeId) {
 
 /// The timer of the refresh of the copy of the pane. A mode that is gone does nothing.
 extern "C-unwind" fn window_copy_refresh_timer(_fd: c_int, _events: c_short, arg: *mut c_void) {
-    let Some(wme) = window_mode_entry_find(id_from_bits(arg)) else {
+    let id = id_from_bits(arg);
+    let Some(wme) = window_mode_entry_find(id) else {
         return;
     };
-    // SAFETY: the entry is in the table and its mode is a copy mode, so `wp` and `data` are valid
-    // (the timer is deleted when the mode is freed).
-    unsafe {
-        let wme = wme.as_ptr();
-        let wp: *mut window_pane = (*wme).wp_ptr();
-        let data = window_copy_data(wme);
+    let Some(pane) = window_copy_pane_id(id) else {
+        return;
+    };
 
-        if window_pane_mode_first(wp) != wme || !(*data).refresh_active {
-            return;
-        }
-
-        // Skip the refresh while a selection is being made, otherwise it would move; only follow
-        // new output if the cursor is still at the bottom.
-        if (*data).refresh_due(
-            (*wp)
-                .flags
-                .intersects(window_pane_flags::PANE_UNSEENCHANGES),
-        ) {
-            window_copy_do_refresh(wme, (*data).refresh_follows());
-            window_copy_redraw_screen((*wme).id);
-            // The timer runs outside key handling, so force a repaint.
-            (*wp).flags |= window_pane_flags::PANE_REDRAW;
-            (*wp).flags &= !window_pane_flags::PANE_UNSEENCHANGES;
-        }
-
-        window_copy_refresh_arm((*wme).id);
+    if window_pane_mode_first_id(pane) != Some(id) {
+        return;
     }
+    let unseen = with_state(|st| {
+        st.panes.with_any(pane, |p| {
+            p.flags.intersects(window_pane_flags::PANE_UNSEENCHANGES)
+        })
+    })
+    .unwrap_or(false);
+
+    // Skip the refresh while a selection is being made, otherwise it would move; only follow
+    // new output if the cursor is still at the bottom.
+    let due = window_copy_with_data(id, |data| {
+        data.refresh_active
+            .then(|| data.refresh_due(unseen).then(|| data.refresh_follows()))
+    })
+    .flatten();
+    let Some(due) = due else {
+        return;
+    };
+    if let Some(follow) = due {
+        // SAFETY: the entry is in the table, so its pane, its data and the screens of its data are
+        // valid, and the function does not remove the mode.
+        unsafe { window_copy_do_refresh(wme.as_ptr(), follow) };
+        window_copy_redraw_screen(id);
+        // The timer runs outside key handling, so force a repaint.
+        window_pane_set_flags_id(pane, window_pane_flags::PANE_REDRAW);
+        window_pane_clear_flags_id(pane, window_pane_flags::PANE_UNSEENCHANGES);
+    }
+
+    window_copy_refresh_arm(id);
 }
 
 /// Is the mode a view of another pane (`copy-mode -s`)? The source of such a mode may disappear
@@ -4513,88 +4567,87 @@ fn window_copy_mode_command(
     args: &args,
     m: Option<&mouse_event>,
 ) {
-    let Some(wme) = window_mode_entry_find(id) else {
+    if window_mode_entry_find(id).is_none() {
         return;
-    };
+    }
     let Some(command) = args.string(0) else {
         return;
     };
-    let wme = wme.as_ptr();
-    // SAFETY: the entry is in the table, so its pane and its data are alive. The state of the
-    // command lives for this one call, as `window_copy_cmd_state` needs.
-    unsafe {
-        let data = window_copy_data(wme);
-        let wp = (*wme).wp_ptr();
-        let mut clear = window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER;
+    let Some(pane) = window_copy_pane_id(id) else {
+        return;
+    };
+    let mut clear = window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER;
 
-        if let Some(m) = m
-            && m.valid
-            && !MOUSE_WHEEL(m.b)
-        {
-            window_copy_move_mouse(m);
-        }
+    if let Some(m) = m
+        && m.valid
+        && !MOUSE_WHEEL(m.b)
+    {
+        window_copy_move_mouse(m);
+    }
 
-        let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
-        for window_copy_cmd_table_i in &WINDOW_COPY_CMD_TABLE {
-            if command.to_bytes() == window_copy_cmd_table_i.command.as_bytes() {
-                let cp = c.map_or(null_mut(), client_ptr_any);
-                if !cp.is_null()
-                    && (*cp).flags.intersects(client_flag::READONLY)
-                    && WINDOW_COPY_CMD_NOT_READONLY.contains(&window_copy_cmd_table_i.command)
-                {
-                    status_message_set!(cp, -1, 1, false, false, "client is read-only");
-                    return;
-                }
+    let mut action = window_copy_cmd_action::WINDOW_COPY_CMD_MOVE;
+    for window_copy_cmd_table_i in &WINDOW_COPY_CMD_TABLE {
+        if command.to_bytes() == window_copy_cmd_table_i.command.as_bytes() {
+            let readonly = c.is_some_and(|c| {
+                with_state(|st| {
+                    st.clients
+                        .with_any(c, |cl| cl.flags.intersects(client_flag::READONLY))
+                })
+                .unwrap_or(false)
+            });
+            if readonly && WINDOW_COPY_CMD_NOT_READONLY.contains(&window_copy_cmd_table_i.command) {
+                status_message_set_id(c, -1, 1, false, false, b"client is read-only");
+                return;
+            }
 
-                let Ok(wargs) = args_parse(&window_copy_cmd_table_i.args, args.values()) else {
-                    break;
-                };
-                let mut cs = window_copy_cmd_state {
-                    id,
-                    pane: (*wme).pane,
-                    prefix: (*wme).prefix,
-                    args,
-                    wargs: &wargs,
-                    m,
-                    c,
-                    s,
-                    wl,
-                };
-
-                clear = window_copy_cmd_table_i.clear;
-                action = (window_copy_cmd_table_i.f)(&mut cs);
+            let Ok(wargs) = args_parse(&window_copy_cmd_table_i.args, args.values()) else {
                 break;
-            }
-        }
+            };
+            let mut cs = window_copy_cmd_state {
+                id,
+                pane,
+                prefix: with_state(|st| st.modes.with_any(id, |wme| wme.prefix)).unwrap_or(1),
+                args,
+                wargs: &wargs,
+                m,
+                c,
+                s,
+                wl,
+            };
 
-        if !command.to_bytes().starts_with(b"search-") && (*data).searchmark.is_some() {
-            let keys =
-                modekey::try_from((*(*wp).window_ptr()).options_ref().number("mode-keys") as i32);
-            if clear == window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY
-                && keys == Ok(modekey::MODEKEY_VI)
-            {
-                clear = window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER;
-            }
-            if clear != window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER {
-                window_copy_clear_marks((*wme).id);
-                (*data).searchx = -1;
-                (*data).searchy = -1;
-            }
-            if action == window_copy_cmd_action::WINDOW_COPY_CMD_MOVE {
-                action = window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
-            }
+            clear = window_copy_cmd_table_i.clear;
+            action = (window_copy_cmd_table_i.f)(&mut cs);
+            break;
         }
-        (*wme).prefix = 1;
+    }
 
-        if action == window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL {
-            window_pane_reset_mode(wp);
-        } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW {
-            window_copy_redraw_screen((*wme).id);
-        } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_MOVE {
-            // If the cursor moves or a similar trivial change is made, only redraw the first line
-            // to update the indicator.
-            window_copy_redraw_lines((*wme).id, 0, 1);
+    if !command.to_bytes().starts_with(b"search-")
+        && window_copy_with_data(id, |data| data.searchmark.is_some()) == Some(true)
+    {
+        if clear == window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_EMACS_ONLY && window_copy_vi(id) {
+            clear = window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER;
         }
+        if clear != window_copy_cmd_clear::WINDOW_COPY_CMD_CLEAR_NEVER {
+            window_copy_clear_marks(id);
+            window_copy_with_data(id, |data| {
+                data.searchx = -1;
+                data.searchy = -1;
+            });
+        }
+        if action == window_copy_cmd_action::WINDOW_COPY_CMD_MOVE {
+            action = window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW;
+        }
+    }
+    with_state(|st| st.modes.with_mut_any(id, |wme| wme.prefix = 1));
+
+    if action == window_copy_cmd_action::WINDOW_COPY_CMD_CANCEL {
+        window_pane_reset_mode_id(pane);
+    } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_REDRAW {
+        window_copy_redraw_screen(id);
+    } else if action == window_copy_cmd_action::WINDOW_COPY_CMD_MOVE {
+        // If the cursor moves or a similar trivial change is made, only redraw the first line
+        // to update the indicator.
+        window_copy_redraw_lines(id, 0, 1);
     }
 }
 
@@ -5878,9 +5931,9 @@ struct CopyStyles {
 }
 
 impl CopyStyles {
-    /// Read the styles of the options of `oo`, with the formats of `ft`; the styles of the line
-    /// numbers only if `numbers`.
-    fn new(oo: &options, ft: &format_tree, numbers: bool) -> Self {
+    /// Read the styles of the options of the window `w`, with the formats of `ft`; the styles of
+    /// the line numbers only if `numbers`.
+    fn new(w: WindowId, ft: &mut FormatTree, numbers: bool) -> Self {
         let mut st = Self {
             position: GRID_DEFAULT_CELL,
             matched: GRID_DEFAULT_CELL,
@@ -5890,18 +5943,17 @@ impl CopyStyles {
             number: GRID_DEFAULT_CELL,
             current_number: GRID_DEFAULT_CELL,
         };
-        let ft = Some(ft);
-        style_apply(&mut st.position, oo, "copy-mode-position-style", ft);
-        style_apply(&mut st.matched, oo, "copy-mode-match-style", ft);
-        style_apply(&mut st.current, oo, "copy-mode-current-match-style", ft);
-        style_apply(&mut st.mark, oo, "copy-mode-mark-style", ft);
-        style_apply(&mut st.line, oo, "copy-mode-current-line-style", ft);
+        let oo = OptionsSource::Window(w);
+        oo.style_apply(&mut st.position, c"copy-mode-position-style", ft);
+        oo.style_apply(&mut st.matched, c"copy-mode-match-style", ft);
+        oo.style_apply(&mut st.current, c"copy-mode-current-match-style", ft);
+        oo.style_apply(&mut st.mark, c"copy-mode-mark-style", ft);
+        oo.style_apply(&mut st.line, c"copy-mode-current-line-style", ft);
         if numbers {
-            style_apply(&mut st.number, oo, "copy-mode-line-number-style", ft);
-            style_apply(
+            oo.style_apply(&mut st.number, c"copy-mode-line-number-style", ft);
+            oo.style_apply(
                 &mut st.current_number,
-                oo,
-                "copy-mode-current-line-number-style",
+                c"copy-mode-current-line-number-style",
                 ft,
             );
         }
@@ -6032,55 +6084,55 @@ fn window_copy_cell_draw(gc: &grid_cell, fx: u32, nx: u32) -> CellDraw {
 
 /// Draw the line `fy` of the backing grid, `nx` columns of it, at the column `px` of the line `py`
 /// of the context.
-unsafe fn window_copy_write_one(
-    wme: *mut window_mode_entry,
-    ctx: *mut screen_write_ctx,
+fn window_copy_write_one(
+    id: ModeId,
+    ctx: &mut screen_write_ctx<'_>,
     px: u32,
     py: u32,
     fy: u32,
     nx: u32,
     st: &CopyStyles,
 ) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid, and `ctx` is a valid context that writes to a screen
-    // of the mode or to its pane. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
-        // The grid is in the box of the backing screen: it stays at its place while the line is
-        // drawn, and `update_style` does not write it.
-        let grid_ptr: *const grid = (*data).backing.grid();
-        let gd = &*grid_ptr;
-        let emacs = window_copy_emacs((*wme).id);
+    let emacs = window_copy_emacs(id);
 
-        (*ctx).cursormove(px as i32, py as i32, 0);
-        for fx in 0..nx {
-            let mut gc = grid_get_cell(gd, fx, fy);
-            let draw = window_copy_cell_draw(&gc, fx, nx);
-            if draw == CellDraw::Blank {
-                (*ctx).putc(&GRID_DEFAULT_CELL, b' ');
-                continue;
-            }
-            (*data).update_style(gd, fx, fy, &mut gc, st, emacs);
-            match draw {
-                CellDraw::Blank => (),
-                CellDraw::Padding => {
-                    // The padding cell is drawn as a space only if the character before it did
-                    // not move the cursor past it.
-                    let (cx, cy) = ((*(*ctx).s).cx, (*(*ctx).s).cy);
-                    if cy == py && cx <= px + fx {
-                        gc.flags &= !grid_flag::PADDING;
-                        (*ctx).cursormove((px + fx) as i32, py as i32, 0);
-                        (*ctx).putc(&gc, b' ');
-                    }
+    // The cells are read in one scope of the table, and written after it: a write runs server
+    // code. The writes change the screen of the mode, which the styles of the cells do not read.
+    let Some(cells) = window_copy_with(id, |data, gd| {
+        (0..nx)
+            .map(|fx| {
+                let mut gc = grid_get_cell(gd, fx, fy);
+                let draw = window_copy_cell_draw(&gc, fx, nx);
+                if draw != CellDraw::Blank {
+                    data.update_style(gd, fx, fy, &mut gc, st, emacs);
                 }
-                CellDraw::Tab(width) => {
-                    gc.flags &= !grid_flag::TAB;
-                    for _ in 0..width {
-                        (*ctx).putc(&gc, b' ');
-                    }
+                (draw, gc)
+            })
+            .collect::<Vec<_>>()
+    }) else {
+        return;
+    };
+
+    ctx.cursormove(px as i32, py as i32, 0);
+    for (fx, (draw, mut gc)) in (0..nx).zip(cells) {
+        match draw {
+            CellDraw::Blank => ctx.putc(&GRID_DEFAULT_CELL, b' '),
+            CellDraw::Padding => {
+                // The padding cell is drawn as a space only if the character before it did
+                // not move the cursor past it.
+                let (cx, cy) = (ctx.screen().cx, ctx.screen().cy);
+                if cy == py && cx <= px + fx {
+                    gc.flags &= !grid_flag::PADDING;
+                    ctx.cursormove((px + fx) as i32, py as i32, 0);
+                    ctx.putc(&gc, b' ');
                 }
-                CellDraw::Cell => (*ctx).cell(&gc),
             }
+            CellDraw::Tab(width) => {
+                gc.flags &= !grid_flag::TAB;
+                for _ in 0..width {
+                    ctx.putc(&gc, b' ');
+                }
+            }
+            CellDraw::Cell => ctx.cell(&gc),
         }
     }
 }
@@ -6277,95 +6329,86 @@ fn window_copy_cmd_line_numbers_toggle(cs: &mut window_copy_cmd_state) -> window
     window_copy_cmd_action::WINDOW_COPY_CMD_NOTHING
 }
 
-pub unsafe fn window_copy_write_line(
-    wme: *mut window_mode_entry,
-    ctx: *mut screen_write_ctx,
-    py: u32,
-) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid, and `ctx` is a valid context that writes to a screen
-    // of the mode or to its pane. Nothing here removes the mode.
-    unsafe {
-        let wp: *mut window_pane = (*wme).wp_ptr();
-        let data = window_copy_data(wme);
-        let s: *mut screen = &raw mut (*data).screen;
-        let oo: &options = (*(*wp).window_ptr()).options_ref();
-        let sx = (*s).size_x();
-        let hsize = (*data).backing.hsize();
+/// Write the line `py` of the screen of the mode to a context.
+pub fn window_copy_write_line(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u32) {
+    let Some(pane) = window_copy_pane_id(id) else {
+        return;
+    };
+    let Some(w) = pane_window_id(pane) else {
+        return;
+    };
+    let Some((sx, hsize, backing_sy, cy, oy)) = window_copy_with_data(id, |data| {
+        (
+            data.screen.size_x(),
+            data.backing.hsize(),
+            data.backing.size_y(),
+            data.cy,
+            data.oy,
+        )
+    }) else {
+        return;
+    };
 
-        let mode = window_copy_line_number_mode((*wme).id);
-        let width = mode.width(hsize, (*data).backing.size_y());
-        let content_sx = window_copy_content_sx(width, sx);
+    let mode = window_copy_line_number_mode(id);
+    let width = mode.width(hsize, backing_sy);
+    let content_sx = window_copy_content_sx(width, sx);
 
-        let ft = FormatTree::defaulted(None, None, None, None, Some(pane_id_of(wp)));
-        let st = CopyStyles::new(oo, ft.tree(), width != 0);
+    let mut ft = FormatTree::defaulted(None, None, None, None, Some(pane));
+    let st = CopyStyles::new(w, &mut ft, width != 0);
 
-        if width != 0 {
-            let current = py == (*data).cy;
-            let line_number = mode.number(py, (*data).cy, (*data).oy, hsize);
-            (*ctx).cursormove(0, py as i32, 0);
-            screen_write_nputs!(
-                *ctx,
-                width as isize,
-                if current {
-                    &st.current_number
-                } else {
-                    &st.number
-                },
-                "{:>1$} ",
-                line_number,
-                width as usize - 1,
-            );
-        }
-
-        window_copy_write_one(
-            wme,
+    if width != 0 {
+        let current = py == cy;
+        let line_number = mode.number(py, cy, oy, hsize);
+        ctx.cursormove(0, py as i32, 0);
+        screen_write_nputs!(
             ctx,
-            width,
-            py,
-            hsize - (*data).oy + py,
-            content_sx,
-            &st,
+            width as isize,
+            if current {
+                &st.current_number
+            } else {
+                &st.number
+            },
+            "{:>1$} ",
+            line_number,
+            width as usize - 1,
         );
+    }
 
-        if py == 0 && (*s).rupper < (*s).rlower && !(*data).hide_position {
-            let value = options_get_string_(oo, "copy-mode-position-format");
-            if *value != b'\0' {
-                // The text is a C string: it ends at its first NUL byte.
-                let expanded = ft.expand(CStr::from_ptr(value.cast()).to_bytes());
-                let expanded = until_nul(&expanded);
-                if !expanded.is_empty() {
-                    (*ctx).cursormove(width as i32, 0, 0);
-                    format_draw(&mut *ctx, &st.position, content_sx, expanded, None, false);
-                }
+    window_copy_write_one(id, ctx, width, py, hsize - oy + py, content_sx, &st);
+
+    let Some((region, hide_position, cx)) = window_copy_with_data(id, |data| {
+        (
+            data.screen.rupper < data.screen.rlower,
+            data.hide_position,
+            data.cx,
+        )
+    }) else {
+        return;
+    };
+    if py == 0 && region && !hide_position {
+        let value = window_copy_window_options(id, |oo| oo.string("copy-mode-position-format"))
+            .unwrap_or_default();
+        if !value.is_empty() {
+            // The text is a C string: it ends at its first NUL byte.
+            let expanded = ft.expand(&value);
+            let expanded = until_nul(&expanded);
+            if !expanded.is_empty() {
+                ctx.cursormove(width as i32, 0, 0);
+                format_draw(ctx, &st.position, content_sx, expanded, None, false);
             }
         }
+    }
 
-        if py == (*data).cy && (*data).cx >= content_sx {
-            (*ctx).cursormove(
-                window_copy_cursor_offset((*wme).id, (*data).cx, (*s).size_x()) as i32,
-                py as i32,
-                0,
-            );
-            (*ctx).putc(&GRID_DEFAULT_CELL, b'$');
-        }
+    if py == cy && cx >= content_sx {
+        ctx.cursormove(window_copy_cursor_offset(id, cx, sx) as i32, py as i32, 0);
+        ctx.putc(&GRID_DEFAULT_CELL, b'$');
     }
 }
 
-pub unsafe fn window_copy_write_lines(
-    wme: *mut window_mode_entry,
-    ctx: *mut screen_write_ctx,
-    py: u32,
-    ny: u32,
-) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid, and `ctx` is a valid context that writes to a screen
-    // of the mode or to its pane. Nothing here removes the mode.
-    unsafe {
-        // C counts in u_int: a count that wraps the end gives no lines.
-        for yy in py..py.wrapping_add(ny) {
-            window_copy_write_line(wme, ctx, yy);
-        }
+pub fn window_copy_write_lines(id: ModeId, ctx: &mut screen_write_ctx<'_>, py: u32, ny: u32) {
+    // C counts in u_int: a count that wraps the end gives no lines.
+    for yy in py..py.wrapping_add(ny) {
+        window_copy_write_line(id, ctx, yy);
     }
 }
 
@@ -6404,59 +6447,54 @@ pub fn window_copy_redraw_selection(id: ModeId, old_y: u32) {
 
 /// Write the lines `py` to `py + ny` of the screen of the mode to a context, and put the cursor of
 /// the context where the cursor of the mode is.
-unsafe fn window_copy_write_lines_and_cursor(
-    wme: *mut window_mode_entry,
-    ctx: *mut screen_write_ctx,
+fn window_copy_write_lines_and_cursor(
+    id: ModeId,
+    ctx: &mut screen_write_ctx<'_>,
     py: u32,
     ny: u32,
 ) {
-    // SAFETY: the caller gives a valid entry of a copy mode or a view mode, so its pane, its data
-    // and the screens of its data are valid, and `ctx` is a valid context that writes to a screen
-    // of the mode or to its pane. Nothing here removes the mode.
-    unsafe {
-        let data = window_copy_data(wme);
-
-        for i in py..(py + ny) {
-            window_copy_write_line(wme, ctx, i);
-        }
-        (*ctx).cursormove(
-            window_copy_cursor_offset((*wme).id, (*data).cx, (*data).screen.size_x()) as i32,
-            (*data).cy as i32,
-            0,
-        );
+    for i in py..(py + ny) {
+        window_copy_write_line(id, ctx, i);
     }
+    let Some((cx, cy, sx)) =
+        window_copy_with_data(id, |data| (data.cx, data.cy, data.screen.size_x()))
+    else {
+        return;
+    };
+    ctx.cursormove(window_copy_cursor_offset(id, cx, sx) as i32, cy as i32, 0);
 }
 
 pub fn window_copy_redraw_lines(id: ModeId, py: u32, ny: u32) {
-    let Some(wme) = window_copy_entry(id) else {
+    let Some(pane) = window_copy_pane_id(id) else {
         return;
     };
-    let wme = wme.as_ptr();
-    // SAFETY: the entry is in the table, so its pane, its data and the screens of its data are
-    // valid. Nothing here removes the mode.
-    unsafe {
-        let wp: *mut window_pane = (*wme).wp_ptr();
-        let data = window_copy_data(wme);
 
-        if window_copy_line_number_width((*wme).id) != 0 {
-            let mut ctx = screen_write_start(&raw mut (*data).screen);
-            window_copy_write_lines_and_cursor(wme, &raw mut ctx, py, ny);
-            screen_write_stop(&raw mut ctx);
-            (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
+    if window_copy_line_number_width(id) != 0 {
+        let Some(mut ctx) = window_copy_start_ctx(id, ModeCtx::Screen) else {
             return;
-        }
-
-        // Under an overlay scrollbar the pane is redrawn by the scene, not written to the tty.
-        let mut ctx = if window_pane_scrollbar_overlay_visible(wp) {
-            screen_write_start(&raw mut (*data).screen)
-        } else {
-            screen_write_start_pane(wp, null_mut())
         };
-        window_copy_write_lines_and_cursor(wme, &raw mut ctx, py, ny);
-        screen_write_stop(&raw mut ctx);
-
-        window_pane_scrollbar_redraw(wp);
+        window_copy_write_lines_and_cursor(id, &mut ctx, py, ny);
+        ctx.stop();
+        window_pane_set_flags_id(
+            pane,
+            window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
+        );
+        return;
     }
+
+    // Under an overlay scrollbar the pane is redrawn by the scene, not written to the tty.
+    let ctx = if window_pane_scrollbar_overlay_visible_id(pane) {
+        window_copy_start_ctx(id, ModeCtx::Screen)
+    } else {
+        screen_write_start_pane_id(pane)
+    };
+    let Some(mut ctx) = ctx else {
+        return;
+    };
+    window_copy_write_lines_and_cursor(id, &mut ctx, py, ny);
+    ctx.stop();
+
+    window_pane_scrollbar_redraw_id(pane);
 }
 
 pub fn window_copy_redraw_screen(id: ModeId) {
@@ -7200,54 +7238,61 @@ pub fn window_copy_cursor_prompt(id: ModeId, direction: i32, start_output: bool)
 /// cursor, and line numbers that are not absolute, change the lines that did not move: all of them
 /// are drawn again then.
 fn window_copy_scrolled_redraw(id: ModeId, up: bool, ny: u32) {
-    let Some(wme) = window_copy_entry(id) else {
+    let Some(wp) = window_copy_pane_id(id) else {
         return;
     };
-    let wme = wme.as_ptr();
-    // SAFETY: the entry is in the table, so its pane, its data and the screens of its data are
-    // valid. Nothing here removes the mode.
-    unsafe {
-        let wp: *mut window_pane = (*wme).wp_ptr();
-        let data = window_copy_data(wme);
-        let s: *mut screen = &raw mut (*data).screen;
 
-        if window_copy_cursor_line_active((*wme).id) {
-            window_copy_redraw_screen((*wme).id);
-            return;
-        }
-        let numbers = window_copy_line_numbers_active((*wme).id);
-        if numbers
-            && window_copy_line_number_mode((*wme).id)
-                != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
-        {
-            window_copy_redraw_screen((*wme).id);
-            return;
-        }
-        let mut ctx = if numbers || window_pane_scrollbar_overlay_visible(wp) {
-            screen_write_start(&raw mut (*data).screen)
-        } else {
-            screen_write_start_pane(wp, null_mut())
-        };
-        ctx.cursormove(0, 0, 0);
-        if up {
-            ctx.deleteline(ny, 8);
-        } else {
-            ctx.insertline(ny, 8);
-        }
-        for line in window_copy_scrolled_lines(up, (*s).size_y(), ny, (*s).sel.is_some()) {
-            window_copy_write_line(wme, &raw mut ctx, line);
-        }
-        ctx.cursormove(
-            window_copy_cursor_offset((*wme).id, (*data).cx, (*s).size_x()) as i32,
-            (*data).cy as i32,
-            0,
+    if window_copy_cursor_line_active(id) {
+        window_copy_redraw_screen(id);
+        return;
+    }
+    let numbers = window_copy_line_numbers_active(id);
+    if numbers
+        && window_copy_line_number_mode(id)
+            != window_copy_line_numbers::WINDOW_COPY_LINE_NUMBERS_ABSOLUTE
+    {
+        window_copy_redraw_screen(id);
+        return;
+    }
+    // The writes of the lines change neither the size, nor the selection, nor the cursor of the
+    // mode.
+    let Some((sy, selecting, sx, cx, cy)) = window_copy_with_data(id, |data| {
+        (
+            data.screen.size_y(),
+            data.screen.sel.is_some(),
+            data.screen.size_x(),
+            data.cx,
+            data.cy,
+        )
+    }) else {
+        return;
+    };
+    let ctx = if numbers || window_pane_scrollbar_overlay_visible_id(wp) {
+        window_copy_start_ctx(id, ModeCtx::Screen)
+    } else {
+        screen_write_start_pane_id(wp)
+    };
+    let Some(mut ctx) = ctx else {
+        return;
+    };
+    ctx.cursormove(0, 0, 0);
+    if up {
+        ctx.deleteline(ny, 8);
+    } else {
+        ctx.insertline(ny, 8);
+    }
+    for line in window_copy_scrolled_lines(up, sy, ny, selecting) {
+        window_copy_write_line(id, &mut ctx, line);
+    }
+    ctx.cursormove(window_copy_cursor_offset(id, cx, sx) as i32, cy as i32, 0);
+    ctx.stop();
+    if numbers {
+        window_pane_set_flags_id(
+            wp,
+            window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
         );
-        screen_write_stop(&raw mut ctx);
-        if numbers {
-            (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
-        } else {
-            window_pane_scrollbar_redraw(wp);
-        }
+    } else {
+        window_pane_scrollbar_redraw_id(wp);
     }
 }
 

@@ -633,7 +633,7 @@ impl screen_write_ctx<'_> {
     unsafe_code,
     reason = "the pane pointer of the table goes to the start function"
 )]
-fn screen_write_start_pane_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
+pub fn screen_write_start_pane_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
     let wp = pane_ptr_any(id);
     if wp.is_null() {
         return None;

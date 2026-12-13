@@ -3100,15 +3100,6 @@ pub fn window_pane_reset_mode_id(id: PaneId) {
     }
 }
 
-/// Leave the first mode of a pane (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_reset_mode(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_reset_mode_id(unsafe { pane_id_of(wp) });
-}
-
 /// Leave all the modes of a pane, and do not kill the pane (adapter for the old callers that have
 /// a pointer).
 ///
