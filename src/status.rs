@@ -507,25 +507,6 @@ pub fn status_redraw(c: ClientId) -> i32 {
     i32::from(redraw.unwrap_or(false))
 }
 
-/// Set a status line message (adapter for the callers that have a client pointer). The bytes
-/// that are not valid UTF-8 stay as they are.
-///
-/// # Safety
-/// `c` is null or points to a live or closed client.
-#[expect(unsafe_code, reason = "the callers hold a client pointer")]
-pub unsafe fn status_message_set_bytes(
-    c: *mut client,
-    delay: i32,
-    ignore_styles: i32,
-    ignore_keys: bool,
-    no_freeze: bool,
-    text: &[u8],
-) {
-    // SAFETY: the caller gives null or a valid client.
-    let c = (!c.is_null()).then(|| unsafe { client_id_of(c) });
-    status_message_set_id(c, delay, ignore_styles, ignore_keys, no_freeze, text);
-}
-
 /// The number of an option of the session of a client, for code that has a reference to the client
 /// in a scope of the client table. A client with no session reads the global option.
 fn status_session_number(st: &ServerState, cl: &client, name: &str) -> i64 {

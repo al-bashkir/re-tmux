@@ -1,6 +1,5 @@
 // retmux only, tmux 3.8 has no such command.
-// No forbid: `agents_report` and `agents_report_session` take a raw pane pointer.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -21,10 +20,12 @@ pub static CMD_SET_AGENT_STATE_ENTRY: cmd_entry = cmd_entry {
 fn cmd_set_agent_state_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let args = &self_.args;
     // The target pane is found: the target flag does not allow a missing pane.
-    let wp = cmdq_get_target_id(item).wp.map_or(null_mut(), pane_ptr);
-    if wp.is_null() {
+    let Some(wp) = cmdq_get_target_id(item)
+        .wp
+        .filter(|&wp| !pane_ptr(wp).is_null())
+    else {
         return cmd_retval::CMD_RETURN_ERROR;
-    }
+    };
 
     let id = args.flag_values(b'i').last().and_then(args_value::as_bytes);
     if args.count() == 0 && id.is_none() {
@@ -53,12 +54,10 @@ fn cmd_set_agent_state_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     };
 
     if let Some(state) = state {
-        // SAFETY: `wp` is the pointer of the live target pane, taken just now; nothing ran since.
-        unsafe { agents_report(wp, state) };
+        agents_report(wp, state);
     }
     if let Some(id) = id
-        // SAFETY: as above; the reports do not free a pane.
-        && !unsafe { agents_report_session(wp, id) }
+        && !agents_report_session(wp, id)
     {
         cmdq_error_bytes_id(item, b"no agent in pane");
         return cmd_retval::CMD_RETURN_ERROR;

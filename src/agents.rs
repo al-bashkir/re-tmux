@@ -5,6 +5,8 @@
 // output of the pane: clocks, countdowns and redraws after a change of focus write output while
 // the agent does nothing. It comes from signs that an agent shows on purpose (the title, the
 // progress bar and the text at the bottom of the screen), read once a second, and from the bell.
+#![forbid(unsafe_code)]
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -592,24 +594,24 @@ fn apply_tick(map: &mut AgentMap, now: u64, infos: &BTreeMap<PaneId, PaneInfo>) 
     changed
 }
 
-/// True if a client that is not a control client shows the window of the pane as its current
+/// True if a client that is not a control client shows the window of pane `id` as its current
 /// window.
-unsafe fn pane_seen(wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives a valid pane; the session and the winlink of a client are valid
-    // while the client is in the table.
-    unsafe {
-        let w = (*wp).window_ptr();
-        all_clients().any(|c| {
-            let c = c.as_ptr();
-            let s = (*c).session_ptr();
-            !s.is_null()
-                && !(*c)
-                    .flags
-                    .intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)
-                && !(*s).curw_ptr().is_null()
-                && std::ptr::eq((*(*s).curw_ptr()).window_ptr(), w)
-        })
-    }
+fn pane_seen(id: PaneId) -> bool {
+    let w = pane_window_id(id);
+    all_client_ids().any(|c| {
+        let Some((flags, Some(s))) = client_flags_and_session(c) else {
+            return false;
+        };
+        !flags.intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)
+            && session_curw(s).is_some_and(|wl| {
+                with_state(|st| st.winlinks.with(wl, |x| x.window_id == w)) == Some(true)
+            })
+    })
+}
+
+/// The terminal descriptor and the process ID of a pane in the table.
+fn pane_fd_pid(id: PaneId) -> Option<(i32, i32)> {
+    with_state(|st| st.panes.with_any(id, |p| (p.fd, p.pid)))
 }
 
 /// The state of the agent in pane `id`, if the pane is an agent.
@@ -669,8 +671,7 @@ pub fn window_agent_state(w: WindowId) -> Option<AgentState> {
 /// True if the pane with this ID is seen. A pane that is gone counts as seen: nobody needs a
 /// message about it.
 fn pane_id_seen(id: PaneId) -> bool {
-    // SAFETY: find gives a live pane.
-    unsafe { with_state(|s| s.panes.find(id)).is_none_or(|wp| pane_seen(wp.as_ptr())) }
+    with_state(|s| s.panes.with(id, |_| ())).is_none_or(|()| pane_seen(id))
 }
 
 /// The state of each agent.
@@ -720,33 +721,31 @@ fn agent_event(state: AgentState) -> &'static str {
     }
 }
 
-/// Fire the user event of a notice, for the agent `name` in pane `wp`, seen as window `wl` of
-/// session `s`. The target of the event is the pane; the payload has the session, window, window
-/// index, pane, agent name and agent state, so a hook (`set-hook -g @agent-done ...`) has them as
-/// the formats `hook_session`, `hook_window`, `hook_window_index`, `hook_pane`, `hook_agent_name`
-/// and `hook_agent_state`.
-unsafe fn agents_fire_event(
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-    name: &[u8],
-    state: AgentState,
-) {
-    // SAFETY: the caller gives a valid session, winlink and pane; the payload takes its own
-    // references. The sinks only queue commands, so nothing changes the objects here.
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-        cmd_find_from_winlink_pane(&raw mut fs, wl, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &fs);
-        event_payload_set_session_id(&mut ep, "session", session_id_of(s));
-        event_payload_set_window_id(&mut ep, "window", window_id_of((*wl).window_ptr()));
-        event_payload_set_int(&mut ep, "window_index", (*wl).idx);
-        event_payload_set_pane_id(&mut ep, "pane", pane_id_of(wp));
-        event_payload_set_string(&mut ep, "agent_name", name);
-        event_payload_set_string(&mut ep, "agent_state", state.as_str().as_bytes());
-        events_fire(agent_event(state), ep);
-    }
+/// Where a notice is seen: the session, the winlink of the window of the pane in it, the window
+/// and the index of the winlink.
+struct NoticePlace {
+    s: SessionId,
+    wl: WinlinkId,
+    w: WindowId,
+    idx: i32,
+}
+
+/// Fire the user event of a notice, for the agent `name` in pane `wp`, seen as window `at.wl` of
+/// session `at.s`. The target of the event is the pane; the payload has the session, window,
+/// window index, pane, agent name and agent state, so a hook (`set-hook -g @agent-done ...`) has
+/// them as the formats `hook_session`, `hook_window`, `hook_window_index`, `hook_pane`,
+/// `hook_agent_name` and `hook_agent_state`.
+fn agents_fire_event(at: &NoticePlace, wp: PaneId, name: &[u8], state: AgentState) {
+    let mut ep = event_payload_create();
+    let fs = cmd_find_state::from_winlink_pane(at.wl, wp, cmd_find_flags::empty());
+    event_payload_set_target(&mut ep, &fs);
+    event_payload_set_session_id(&mut ep, "session", at.s);
+    event_payload_set_window_id(&mut ep, "window", at.w);
+    event_payload_set_int(&mut ep, "window_index", at.idx);
+    event_payload_set_pane_id(&mut ep, "pane", wp);
+    event_payload_set_string(&mut ep, "agent_name", name);
+    event_payload_set_string(&mut ep, "agent_state", state.as_str().as_bytes());
+    events_fire(agent_event(state), ep);
 }
 
 /// The escape sequence that shows a desktop notification on a terminal.
@@ -931,85 +930,91 @@ struct NotifierJob;
 impl JobHandler for NotifierJob {}
 
 /// The value of the variable `name` in the environment of a client, empty if it is not set.
-unsafe fn client_env<'a>(c: *mut client, name: &CStr) -> &'a [u8] {
-    // SAFETY: the client and its environment are valid; an entry and its value stay valid while
-    // the client does not change them.
-    unsafe {
-        (*c).environ
-            .as_deref()
-            .and_then(|env| env.find(name.to_bytes()))
-            .and_then(EnvironEntry::value)
-            .unwrap_or_default()
-    }
+fn client_env<'a>(c: &'a client, name: &CStr) -> &'a [u8] {
+    c.environ
+        .as_deref()
+        .and_then(|env| env.find(name.to_bytes()))
+        .and_then(EnvironEntry::value)
+        .unwrap_or_default()
 }
 
 /// Show `text` as a desktop notification on the terminal of the client, if the terminal is
 /// known.
-unsafe fn notify_terminal(c: *mut client, text: &[u8]) {
-    // SAFETY: the client is valid; the tty buffers the bytes for the event loop.
-    unsafe {
+fn notify_terminal(c: ClientId, text: &[u8]) {
+    let osc = with_client(c, |cl| {
         let info = TerminalInfo {
-            term_program: client_env(c, c"TERM_PROGRAM"),
-            lc_terminal: client_env(c, c"LC_TERMINAL"),
-            kitty: !client_env(c, c"KITTY_WINDOW_ID").is_empty(),
-            term_type: (*c).term_type.as_deref().unwrap_or_default(),
-            term: (*c).term_name.as_deref().unwrap_or_default(),
+            term_program: client_env(cl, c"TERM_PROGRAM"),
+            lc_terminal: client_env(cl, c"LC_TERMINAL"),
+            kitty: !client_env(cl, c"KITTY_WINDOW_ID").is_empty(),
+            term_type: cl.term_type.as_deref().unwrap_or_default(),
+            term: cl.term_name.as_deref().unwrap_or_default(),
         };
-        if let Some(osc) = terminal_osc(&info)
-            && (*c).tty.flags.intersects(tty_flags::TTY_STARTED)
-        {
-            tty_puts_(&mut (*c).tty, &osc_sequence(osc, text));
-        }
+        terminal_osc(&info).filter(|_| cl.tty.flags.intersects(tty_flags::TTY_STARTED))
+    })
+    .flatten();
+    if let Some(osc) = osc {
+        // The tty buffers the bytes for the event loop.
+        with_client_tty(c, |tty| tty_puts_(tty, &osc_sequence(osc, text)));
     }
 }
 
+/// The first session by name that has window `w`, and its winlink for the window.
+fn notice_place(w: WindowId) -> Option<NoticePlace> {
+    all_session_ids().find_map(|s| {
+        let wl = session_winlink_ids(s).find(|&wl| {
+            with_state(|st| st.winlinks.with(wl, |x| x.window_id == Some(w))) == Some(true)
+        })?;
+        Some(NoticePlace {
+            s,
+            wl,
+            w,
+            idx: winlink_idx(wl)?,
+        })
+    })
+}
+
 /// Tell the attached clients that the agent in pane `id` is done or blocked.
-unsafe fn agents_notify(id: PaneId, state: AgentState) {
-    // SAFETY: find gives a live pane; the sessions and the winlinks are valid while they are
-    // found in the tables.
-    unsafe {
-        let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
-            return;
-        };
-        let Some(name) = AGENTS.with_borrow(|map| map.get(&id).map(|a| a.name.clone())) else {
-            return;
-        };
+fn agents_notify(id: PaneId, state: AgentState) {
+    // The pane is live: a pane that is gone gets no message.
+    let Some(w) = with_state(|s| s.panes.with(id, |p| p.window_id)).flatten() else {
+        return;
+    };
+    let Some(name) = AGENTS.with_borrow(|map| map.get(&id).map(|a| a.name.clone())) else {
+        return;
+    };
 
-        // The first session by name that has the window of the pane.
-        let w = (*wp).window_ptr();
-        let Some((s, wl)) = all_sessions().find_map(|s| {
-            winlink_find_by_window(&raw mut (*s.as_ptr()).windows, w).map(|wl| (s.as_ptr(), wl))
-        }) else {
-            return;
-        };
-        let mut pane = 0;
-        if window_pane_index(wp, &raw mut pane) != 0 {
-            return;
-        }
+    let Some(at) = notice_place(w) else {
+        return;
+    };
+    let (pane, found) = window_pane_index_id(id);
+    if !found {
+        return;
+    }
 
-        let text = notice_text(&name, &(*s).name, (*wl.as_ptr()).idx, pane, state);
-        agents_fire_event(s, wl.as_ptr(), wp, &name, state);
-        // The system channel is the server's own: the global option, once, with or without clients.
-        if notify_channels(global_user_option("@agents-notify").as_deref()).system {
-            notify_system(&text);
+    let session = with_state(|st| st.sessions.with_any(at.s, |s| s.name.to_string()));
+    let text = notice_text(&name, &session.unwrap_or_default(), at.idx, pane, state);
+    agents_fire_event(&at, id, &name, state);
+    // The system channel is the server's own: the global option, once, with or without clients.
+    if notify_channels(global_user_option("@agents-notify").as_deref()).system {
+        notify_system(&text);
+    }
+    // No client shows the window of the pane: the pane is not seen, or no message is made.
+    for c in all_client_ids() {
+        let Some((flags, Some(_))) = client_flags_and_session(c) else {
+            continue;
+        };
+        if flags.intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL) {
+            continue;
         }
-        // No client shows the window of the pane: the pane is not seen, or no message is made.
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session.is_none()
-                || (*c)
-                    .flags
-                    .intersects(CLIENT_UNATTACHEDFLAGS | client_flag::CONTROL)
-            {
-                continue;
-            }
-            let channels =
-                notify_channels(ClientOptions::of(&*c).user("@agents-notify").as_deref());
-            if channels.terminal {
-                notify_terminal(c, &text);
-            }
-            if channels.message {
-                status_message_set_bytes(c, -1, 1, false, false, &text);
-            }
+        let Some(oo) = with_client(c, ClientOptions::of) else {
+            continue;
+        };
+        let channels = notify_channels(oo.user("@agents-notify").as_deref());
+        if channels.terminal {
+            notify_terminal(c, &text);
+        }
+        if channels.message {
+            status_message_set_id(Some(c), -1, 1, false, false, &text);
         }
     }
 }
@@ -1020,8 +1025,7 @@ fn agents_changed(notices: &[(PaneId, AgentState)]) {
     log_debug!("agents changed");
     agent_sidebar_changed();
     for &(id, state) in notices {
-        // SAFETY: no object pointer is kept; the function looks the pane up.
-        unsafe { agents_notify(id, state) };
+        agents_notify(id, state);
     }
 }
 
@@ -1041,18 +1045,19 @@ fn agents_update(change: impl FnOnce(&mut AgentMap) -> bool) {
     agents_timer_update();
 }
 
-/// A command reports the state of pane `wp`: `None` takes the state away.
-pub unsafe fn agents_report(wp: *mut window_pane, state: Option<AgentState>) {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { agents_apply_report(wp, state, Source::Command, None) };
+/// A command reports the state of pane `pane`: `None` takes the state away.
+pub fn agents_report(pane: PaneId, state: Option<AgentState>) {
+    agents_apply_report(pane, state, Source::Command, None);
 }
 
-/// A command reports the session ID `id` (valid) of the agent in pane `wp`. The state and the source
-/// of the agent do not change. A pane that is not an agent becomes one, if the foreground program
-/// of the pane is a known agent. False if it is not: nothing changed.
-pub unsafe fn agents_report_session(wp: *mut window_pane, id: &[u8]) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    let (pane, fd, pid) = unsafe { (PaneId((*wp).id), (*wp).fd, (*wp).pid) };
+/// A command reports the session ID `id` (valid) of the agent in pane `pane`. The state and the
+/// source of the agent do not change. A pane that is not an agent becomes one, if the foreground
+/// program of the pane is a known agent. False if it is not (or the pane is gone): nothing
+/// changed.
+pub fn agents_report_session(pane: PaneId, id: &[u8]) -> bool {
+    let Some((fd, pid)) = pane_fd_pid(pane) else {
+        return false;
+    };
     let known = AGENTS.with_borrow(|map| map.contains_key(&pane));
     let name = if known {
         Vec::new()
@@ -1066,35 +1071,31 @@ pub unsafe fn agents_report_session(wp: *mut window_pane, id: &[u8]) -> bool {
     true
 }
 
-/// A program in pane `wp` sent a report (OSC 7501): `payload` is what follows "7501;". A report
+/// A program in pane `pane` sent a report (OSC 7501): `payload` is what follows "7501;". A report
 /// that is not valid is ignored.
-pub unsafe fn agents_program_status(wp: *mut window_pane, payload: &[u8]) {
+pub fn agents_program_status(pane: PaneId, payload: &[u8]) {
     let Some(status) = parse_program_status(payload) else {
         return;
     };
-    // SAFETY: the caller gives a valid pane.
-    let group = foreground_pgrp(unsafe { (*wp).fd });
-    // SAFETY: the caller gives a valid pane.
-    unsafe {
-        agents_apply_report(
-            wp,
-            status.state,
-            Source::Program { group },
-            status.app.as_deref(),
-        );
-    }
+    let Some((fd, _)) = pane_fd_pid(pane) else {
+        return;
+    };
+    let group = foreground_pgrp(fd);
+    agents_apply_report(
+        pane,
+        status.state,
+        Source::Program { group },
+        status.app.as_deref(),
+    );
 }
 
-/// Report the state of pane `wp` from `source`. `app` is the name that the program gave itself. A
+/// Report the state of pane `id` from `source`. `app` is the name that the program gave itself. A
 /// pane that is not an agent yet gets `app`, or else the name of its foreground program.
-unsafe fn agents_apply_report(
-    wp: *mut window_pane,
-    state: Option<AgentState>,
-    source: Source,
-    app: Option<&[u8]>,
-) {
-    // SAFETY: the caller gives a valid pane. get_timer has no requirements.
-    let (id, fd, pid, now) = unsafe { (PaneId((*wp).id), (*wp).fd, (*wp).pid, get_timer()) };
+fn agents_apply_report(id: PaneId, state: Option<AgentState>, source: Source, app: Option<&[u8]>) {
+    let Some((fd, pid)) = pane_fd_pid(id) else {
+        return;
+    };
+    let now = monotonic_ms();
     let known = AGENTS.with_borrow(|map| map.contains_key(&id));
     let found = if known || state.is_none() {
         None
@@ -1112,8 +1113,7 @@ unsafe fn agents_apply_report(
         (None, _) if known || state.is_none() => Vec::new(),
         (None, _) => command_name(&foreground_cmdline(fd).unwrap_or_default()),
     };
-    // SAFETY: the caller gives a valid pane.
-    let seen = state.is_some() && unsafe { pane_seen(wp) };
+    let seen = state.is_some() && pane_seen(id);
     let report = StateReport {
         state,
         source,
@@ -1134,33 +1134,33 @@ enum PaneEvent {
 
 /// Handle a pane event with the pane of its payload.
 fn agents_pane_event(ep: &event_payload, event: PaneEvent) {
-    let Some(wp) = event_payload_get_pane(ep, "pane") else {
+    let Some(id) = event_payload_get_pane(ep, "pane") else {
         return;
     };
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
+    // The payload keeps a reference to the pane.
+    let Some((fd, pid)) = pane_fd_pid(id) else {
         return;
-    }
-    // SAFETY: the payload keeps a reference to the pane.
-    let (id, fd, pid) = unsafe { (PaneId((*wp).id), (*wp).fd, (*wp).pid) };
-    // SAFETY: get_timer has no requirements.
-    let now = unsafe { get_timer() };
+    };
+    let now = monotonic_ms();
 
     match event {
         PaneEvent::Output => {
-            // SAFETY: the payload keeps a reference to the pane.
-            let due = unsafe { name_check_due((*wp).agent_checked, now) };
-            if due {
-                // SAFETY: the payload keeps a reference to the pane.
-                unsafe { (*wp).agent_checked = now };
-            }
+            let due = with_state(|st| {
+                st.panes.with_mut_any(id, |p| {
+                    let due = name_check_due(p.agent_checked, now);
+                    if due {
+                        p.agent_checked = now;
+                    }
+                    due
+                })
+            })
+            .unwrap_or(false);
             let name = due.then(|| checked_name(pane_agent(fd, pid))).flatten();
             agents_update(|map| apply_output(map, id, name, now));
         }
         PaneEvent::Bell => {
             let agent = AGENTS.with_borrow(|map| map.contains_key(&id));
-            // SAFETY: the payload keeps a reference to the pane.
-            let seen = agent && unsafe { pane_seen(wp) };
+            let seen = agent && pane_seen(id);
             agents_update(|map| apply_bell(map, id, seen));
         }
     }
@@ -1174,8 +1174,10 @@ fn agents_bell_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
     agents_pane_event(ep, PaneEvent::Bell);
 }
 
-// libevent needs the event at a fixed address. The timer is global: it needs no object.
-static mut AGENTS_TIMER: event = unsafe { zeroed() };
+thread_local! {
+    /// The timer of the tick. It is global: it needs no object.
+    static AGENTS_TIMER: RefCell<Timer> = const { RefCell::new(Timer::new()) };
+}
 
 /// Run the timer while there are agents, and only then.
 fn agents_timer_update() {
@@ -1184,62 +1186,55 @@ fn agents_timer_update() {
         tv_sec: 1,
         tv_usec: 0,
     };
-    // SAFETY: the timer was set by agents_init; the server is one thread.
-    unsafe {
-        let pending = evtimer_pending(&raw const AGENTS_TIMER, null_mut()) != 0;
+    AGENTS_TIMER.with_borrow(|timer| {
+        let pending = timer.pending();
         if empty && pending {
-            event_del(&raw mut AGENTS_TIMER);
+            timer.del();
         } else if !empty && !pending {
-            evtimer_add(&raw mut AGENTS_TIMER, &raw const tv);
+            timer.add(Some(&tv));
         }
-    }
+    });
 }
 
-/// What the signs of pane `wp` are read from: the title, the progress bar and the bottom lines of
+/// What the signs of a pane are read from: the title, the progress bar and the bottom lines of
 /// the screen that the pane writes to (`base`, not the screen of a mode).
-unsafe fn pane_view(wp: *mut window_pane) -> PaneView {
-    // SAFETY: the caller gives a valid pane; its base screen and the grid of it are valid.
-    unsafe {
-        let s = &(*wp).base;
-        let progress = matches!(
-            s.progress_bar.state,
-            progress_bar_state::PROGRESS_BAR_NORMAL
-                | progress_bar_state::PROGRESS_BAR_INDETERMINATE
-        );
-        let title = s.title().to_vec();
-        let gd = s.grid();
-        let mut lines = Vec::new();
-        for y in (0..gd.sy).rev() {
-            let line = grid_view_string_cells(gd, 0, y, gd.sx);
-            // As a C string, the line ends at its first NUL.
-            let end = line.iter().position(|&b| b == 0).unwrap_or(line.len());
-            let text = line[..end].trim_ascii_end();
-            if !text.is_empty() {
-                lines.push(text.to_vec());
-            }
-            if lines.len() == DIALOG_LINES {
-                break;
-            }
+fn pane_view(p: &window_pane) -> PaneView {
+    let s = &p.base;
+    let progress = matches!(
+        s.progress_bar.state,
+        progress_bar_state::PROGRESS_BAR_NORMAL | progress_bar_state::PROGRESS_BAR_INDETERMINATE
+    );
+    let title = s.title().to_vec();
+    let gd = s.grid();
+    let mut lines = Vec::new();
+    for y in (0..gd.sy).rev() {
+        let line = grid_view_string_cells(gd, 0, y, gd.sx);
+        // As a C string, the line ends at its first NUL.
+        let end = line.iter().position(|&b| b == 0).unwrap_or(line.len());
+        let text = line[..end].trim_ascii_end();
+        if !text.is_empty() {
+            lines.push(text.to_vec());
         }
-        lines.reverse();
-        PaneView {
-            title,
-            progress,
-            lines,
+        if lines.len() == DIALOG_LINES {
+            break;
         }
+    }
+    lines.reverse();
+    PaneView {
+        title,
+        progress,
+        lines,
     }
 }
 
-/// Where pane `wp` works: its foreground process has the directory. None if the system does not
-/// say.
-unsafe fn pane_place(wp: *mut window_pane) -> Option<Place> {
-    // SAFETY: the caller gives a valid pane. osdep_get_cwd gives null or a C string in a static
-    // buffer: it is copied before the next call.
-    let dir = unsafe { cstr_bytes(osdep_get_cwd((*wp).fd)) }?;
-    (!dir.is_empty()).then(|| place_of(dir, find_home().map(CStr::to_bytes)))
+/// Where a pane with terminal `fd` works: its foreground process has the directory. None if the
+/// system does not say.
+fn pane_place(fd: i32) -> Option<Place> {
+    let dir = process_cwd(fd)?;
+    (!dir.is_empty()).then(|| place_of(&dir, find_home().map(CStr::to_bytes)))
 }
 
-unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
+extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
     // The agents and their sources, copied: the lookups below call other code.
     let ids: Vec<(PaneId, Source, bool)> = AGENTS.with_borrow(|map| {
         map.iter()
@@ -1250,45 +1245,43 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
     let (names, ignore) = search_options();
     let mut infos = BTreeMap::new();
     for (id, source, has_session) in ids {
-        // SAFETY: find gives a live pane, and the pane stays valid in this callback.
-        unsafe {
-            let Some(wp) = with_state(|s| s.panes.find(id)).map(NonNull::as_ptr) else {
-                continue;
-            };
-            if window_pane_exited_id(id) {
-                continue;
-            }
-            let guessed = source == Source::Guessed;
-            let found = if guessed {
-                foreground_agent((*wp).fd, (*wp).pid, &names, &ignore)
-            } else {
-                None
-            };
-            let signal = if guessed {
-                signal_of(&pane_view(wp))
-            } else {
-                Signal::Nothing
-            };
-            let group = if has_session || matches!(source, Source::Program { .. }) {
-                foreground_pgrp((*wp).fd)
-            } else {
-                None
-            };
-            infos.insert(
-                id,
-                PaneInfo {
-                    found,
-                    seen: pane_seen(wp),
-                    signal,
-                    group,
-                    place: pane_place(wp),
-                },
-            );
+        // The pane is live.
+        let Some((fd, pid)) = with_state(|s| s.panes.with(id, |p| (p.fd, p.pid))) else {
+            continue;
+        };
+        if window_pane_exited_id(id) {
+            continue;
         }
+        let guessed = source == Source::Guessed;
+        let found = if guessed {
+            foreground_agent(fd, pid, &names, &ignore)
+        } else {
+            None
+        };
+        let signal = if guessed {
+            with_state(|s| s.panes.with(id, |p| signal_of(&pane_view(p))))
+                .unwrap_or(Signal::Nothing)
+        } else {
+            Signal::Nothing
+        };
+        let group = if has_session || matches!(source, Source::Program { .. }) {
+            foreground_pgrp(fd)
+        } else {
+            None
+        };
+        infos.insert(
+            id,
+            PaneInfo {
+                found,
+                seen: pane_seen(id),
+                signal,
+                group,
+                place: pane_place(fd),
+            },
+        );
     }
 
-    // SAFETY: get_timer has no requirements.
-    let now = unsafe { get_timer() };
+    let now = monotonic_ms();
     agents_update(|map| apply_tick(map, now, &infos));
     // shortcut: a change of @agents-sidebar while no agent exists applies at the next client start,
     // session change, toggle or agent. options_push_changes would apply it at once, but it is
@@ -1298,8 +1291,7 @@ unsafe extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c
 
 /// Set the timer and the event sinks: once, when the server starts.
 pub fn agents_init() {
-    // SAFETY: the timer is set once, before the loop runs.
-    unsafe { evtimer_set_no_args(&raw mut AGENTS_TIMER, agents_timer_cb) };
+    AGENTS_TIMER.with_borrow_mut(|timer| timer.set(agents_timer_cb, null_mut()));
     events_add_sink("pane-activity", agents_activity_cb, null_mut());
     events_add_sink("pane-bell", agents_bell_cb, null_mut());
     agent_sidebar_init();

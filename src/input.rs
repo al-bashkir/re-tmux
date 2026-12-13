@@ -42,7 +42,6 @@
 //!   found by the ID of the owner.
 //! - `input_parse_screen`: the popup and the view mode give the screen to write to as a raw
 //!   pointer.
-//! - The call of `agents_program_status` (OSC 7501): the function takes the pane as a pointer.
 //! - The two test helpers that make a parser and a screen (`parser` and `parse_streams`).
 #![deny(unsafe_code)]
 
@@ -3484,13 +3483,7 @@ fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
         };
         input_reply_(ictx, true, format_args!("\x1b]7501;?{}", _b(end)));
     } else if let Some(pane) = ictx.pane() {
-        let wp = pane_ptr_any(pane);
-        // SAFETY: the table gave the pointer of a live or closed pane. The status function takes
-        // the pane as a pointer: it is not changed to the ID of a pane in this file.
-        #[expect(unsafe_code)]
-        unsafe {
-            agents_program_status(wp, payload);
-        };
+        agents_program_status(pane, payload);
     }
 }
 

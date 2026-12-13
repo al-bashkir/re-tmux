@@ -12,10 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-// No forbid: `cmd_find_from_winlink_pane` and `cmd_find_from_pane` take raw winlink and pane
-// pointers for their callers (`session_id_of`, `winlink_id_of`, `pane_id_of`),
-// `cmd_find_client_matches` reads the raw C name of a client, and the test
-// `zeroed_state_is_empty` makes a state from zero bytes.
+// No forbid: the test `zeroed_state_is_empty` makes a state from zero bytes.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::*;
@@ -912,18 +909,6 @@ impl cmd_find_state {
                 -1
             }
         }
-    }
-}
-
-pub unsafe fn cmd_find_from_winlink_pane(
-    fs: *mut cmd_find_state,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-    flags: cmd_find_flags,
-) {
-    // SAFETY: the caller gives a valid state, winlink and pane.
-    unsafe {
-        *fs = cmd_find_state::from_winlink_pane(winlink_id_of(wl), pane_id_of(wp), flags);
     }
 }
 

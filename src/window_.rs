@@ -2055,15 +2055,6 @@ pub fn window_pane_index_id(wp: PaneId) -> (u32, bool) {
     (pane_base_index(w) + at, found)
 }
 
-pub unsafe fn window_pane_index(wp: *mut window_pane, i: *mut u32) -> i32 {
-    // SAFETY: the caller gives a valid pane and a place for the number.
-    unsafe {
-        let (at, found) = window_pane_index_id(pane_id_of(wp));
-        *i = at;
-        if found { 0 } else { -1 }
-    }
-}
-
 /// The place of a pane in a list of a window, and whether it is in the list. If it is not, the
 /// place is the length of the list (what a count over the whole list gives).
 fn pane_list_index(w: WindowId, list: PaneList, wp: PaneId) -> (u32, bool) {
