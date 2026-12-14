@@ -3178,189 +3178,189 @@ fn server_client_any_pane_redraw(c: ClientId) -> bool {
     .is_empty()
 }
 
-/// Check for client redraws.
-#[expect(unsafe_code)]
+/// Check for client redraws. A client with no current window (or that is gone) has none.
 fn server_client_check_redraw(id: ClientId) {
-    let c = client_ptr_any(id);
-    if c.is_null() || client_window(id).is_none() {
-        return;
+    if let Some(w) = client_window(id) {
+        server_client_redraw_client(id, w);
     }
-    // SAFETY: the client is in the table with a session and a current window (just checked), and
-    // the redraw does not free a client.
-    unsafe { server_client_redraw_client(c, id) }
 }
 
-/// Check for client redraws.
-///
-/// # Safety
-/// `c` is the client with the ID `id`, which has a session and a current window.
-#[expect(unsafe_code)]
-unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
-    unsafe {
-        let s = (*c).session_ptr();
-        let tty = &raw mut (*c).tty;
-        let w = (*(*s).curw_ptr()).window_ptr();
+/// The flags of a client now: none for a client that is gone.
+fn client_flags_now(id: ClientId) -> client_flag {
+    with_client(id, |c| c.flags).unwrap_or(client_flag::empty())
+}
 
-        let mode = (*tty).mode;
-        let tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 1000,
-        };
+/// Log a line of the redraw of a client, with its name: the name is read only if the log is on.
+fn log_client_redraw(id: ClientId, what: std::fmt::Arguments) {
+    if log_get_level() != 0 {
+        log_debug!("{}: {}", _b(&client_name_bytes(id)), what);
+    }
+}
 
-        if (*c)
-            .flags
-            .intersects(client_flag::CONTROL | client_flag::SUSPENDED)
-        {
-            return;
-        }
-        if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
-            log_debug!(
-                "{}: redraw{}{}{}{}{}",
-                _b(client_name_of(&(*c).name)),
-                if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
+/// Check for client redraws: `w` is the current window of the client. The client is borrowed to
+/// read or change its own fields; the redraw of the panes and of the screen runs with no client
+/// borrowed.
+fn server_client_redraw_client(id: ClientId, w: WindowId) {
+    let Some((s, flags, mode)) = with_client(id, |c| (c.session, c.flags, c.tty.mode)) else {
+        return;
+    };
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 1000,
+    };
+
+    if flags.intersects(client_flag::CONTROL | client_flag::SUSPENDED) {
+        return;
+    }
+    if flags.intersects(CLIENT_ALLREDRAWFLAGS) {
+        log_client_redraw(
+            id,
+            format_args!(
+                "redraw{}{}{}{}{}",
+                if flags.intersects(client_flag::REDRAWWINDOW) {
                     " window"
                 } else {
                     ""
                 },
-                if (*c).flags.intersects(client_flag::REDRAWSTATUS) {
+                if flags.intersects(client_flag::REDRAWSTATUS) {
                     " status"
                 } else {
                     ""
                 },
-                if (*c).flags.intersects(client_flag::REDRAWBORDERS) {
+                if flags.intersects(client_flag::REDRAWBORDERS) {
                     " borders"
                 } else {
                     ""
                 },
-                if (*c).flags.intersects(client_flag::REDRAWOVERLAY) {
+                if flags.intersects(client_flag::REDRAWOVERLAY) {
                     " overlay"
                 } else {
                     ""
                 },
-                if (*c).flags.intersects(client_flag::REDRAWMENU) {
+                if flags.intersects(client_flag::REDRAWMENU) {
                     " menu"
                 } else {
                     ""
                 },
-            );
-        }
+            ),
+        );
+    }
 
-        // Work out if a redraw is actually needed.
-        let needed = (*c)
-            .flags
-            .intersects(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS)
-            || server_client_any_pane_redraw(id);
-        if !needed {
-            (*c).flags &= !client_flag::STATUSFORCE;
-            return;
+    // Work out if a redraw is actually needed.
+    let needed = flags.intersects(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS)
+        || server_client_any_pane_redraw(id);
+    if !needed {
+        if flags.intersects(client_flag::STATUSFORCE) {
+            client_update(id, |c| c.flags &= !client_flag::STATUSFORCE);
         }
+        return;
+    }
 
-        // If there is outstanding data, defer the redraw until it has been
-        // consumed. We can just add a timer to get out of the event loop and
-        // end up back here.
-        let n = (*tty).out_len();
-        if n != 0 || (*tty).flags.intersects(tty_flags::TTY_BLOCK) {
-            if n != 0 {
-                log_debug!(
-                    "{}: redraw deferred ({} left)",
-                    _b(client_name_of(&(*c).name)),
-                    n
-                );
-            } else {
-                log_debug!(
-                    "{}: redraw deferred (blocked)",
-                    _b(client_name_of(&(*c).name))
-                );
+    // If there is outstanding data, defer the redraw until it has been
+    // consumed. We can just add a timer to get out of the event loop and
+    // end up back here.
+    let Some((n, tty_flags_now)) = with_client(id, |c| (c.tty.out_len(), c.tty.flags)) else {
+        return;
+    };
+    if n != 0 || tty_flags_now.intersects(tty_flags::TTY_BLOCK) {
+        if n != 0 {
+            log_client_redraw(id, format_args!("redraw deferred ({n} left)"));
+        } else {
+            log_client_redraw(id, format_args!("redraw deferred (blocked)"));
+        }
+        REDRAW_TIMER.with_borrow_mut(|timer| {
+            if !timer.initialized() {
+                timer.set(server_client_redraw_timer, null_mut());
             }
-            REDRAW_TIMER.with_borrow_mut(|timer| {
-                if !timer.initialized() {
-                    timer.set(server_client_redraw_timer, null_mut());
-                }
-                if !timer.pending() {
-                    log_debug!("redraw timer started");
-                    timer.add(Some(&tv));
-                }
-            });
-            // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
-            // are cleared at the end of the loop, the client flag stays. A pane that wants only
-            // its scrollbar redrawn does not redraw the whole window.
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
-                    (*c).flags |= client_flag::REDRAWWINDOW;
-                    break;
-                }
-                if (*wp)
-                    .flags
-                    .intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
-                {
-                    (*c).flags |= client_flag::REDRAWSCROLLBARS;
-                }
+            if !timer.pending() {
+                log_debug!("redraw timer started");
+                timer.add(Some(&tv));
             }
-            return;
+        });
+        // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
+        // are cleared at the end of the loop, the client flag stays. A pane that wants only
+        // its scrollbar redrawn does not redraw the whole window.
+        let mut add = client_flag::empty();
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            let Some(pane_flags) = with_state(|st| st.panes.with(wp, |p| p.flags)) else {
+                continue;
+            };
+            if pane_flags.intersects(window_pane_flags::PANE_REDRAW) {
+                add |= client_flag::REDRAWWINDOW;
+                break;
+            }
+            if pane_flags.intersects(window_pane_flags::PANE_REDRAWSCROLLBAR) {
+                add |= client_flag::REDRAWSCROLLBARS;
+            }
         }
+        client_update(id, |c| c.flags |= add);
+        return;
+    }
 
-        // Unfreeze the tty and turn off the cursor.
-        log_debug!("{}: redraw needed", _b(client_name_of(&(*c).name)));
+    // Unfreeze the tty and turn off the cursor.
+    log_client_redraw(id, format_args!("redraw needed"));
+    let Some(tflags) = client_update(id, |c| {
         let tflags =
-            (*tty).flags & (tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
-        (*tty).flags = ((*tty).flags & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE))
+            c.tty.flags & (tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
+        c.tty.flags = (c.tty.flags & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE))
             | tty_flags::TTY_NOCURSOR;
+        tflags
+    }) else {
+        return;
+    };
 
-        // If not redrawing the entire window, check whether each pane needs to
-        // be redrawn.
-        if !(*c).flags.intersects(client_flag::REDRAWWINDOW) {
-            for wp in window_panes(w).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
-                    log_debug!(
-                        "{}: redraw pane %{}",
-                        "server_client_check_redraw",
-                        (*wp).id
-                    );
-                    redraw_pane(c, wp);
-                } else if (*wp)
-                    .flags
-                    .intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
-                    || (*c).flags.intersects(client_flag::REDRAWSCROLLBARS)
-                {
-                    log_debug!(
-                        "{}: redraw scrollbar %{}",
-                        "server_client_check_redraw",
-                        (*wp).id
-                    );
-                    redraw_pane_scrollbar(c, wp);
-                }
+    // If not redrawing the entire window, check whether each pane needs to
+    // be redrawn.
+    if !client_flags_now(id).intersects(client_flag::REDRAWWINDOW) {
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            let Some(pane_flags) = with_state(|st| st.panes.with(wp, |p| p.flags)) else {
+                continue;
+            };
+            if pane_flags.intersects(window_pane_flags::PANE_REDRAW) {
+                log_debug!("{}: redraw pane %{}", "server_client_check_redraw", wp.0);
+                redraw_pane_id(id, wp);
+            } else if pane_flags.intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
+                || client_flags_now(id).intersects(client_flag::REDRAWSCROLLBARS)
+            {
+                log_debug!(
+                    "{}: redraw scrollbar %{}",
+                    "server_client_check_redraw",
+                    wp.0
+                );
+                redraw_pane_scrollbar_id(id, wp);
             }
         }
+    }
 
-        // Set titles etc and do the redraw if there are redraw flags (and we
-        // aren't here just to redraw panes).
-        if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
-            if (*s).options_ref().number("set-titles") != 0 {
-                server_client_set_title(id);
-                server_client_set_path(id);
-            }
-            server_client_set_progress_bar(id);
-            redraw_screen(c);
+    // Set titles etc and do the redraw if there are redraw flags (and we
+    // aren't here just to redraw panes).
+    if client_flags_now(id).intersects(CLIENT_ALLREDRAWFLAGS) {
+        if s.and_then(|s| session_number_option(s, "set-titles"))
+            .is_some_and(|set_titles| set_titles != 0)
+        {
+            server_client_set_title(id);
+            server_client_set_path(id);
         }
+        server_client_set_progress_bar(id);
+        redraw_screen_id(id);
+    }
 
-        // Put the tty back how it was.
-        (*tty).flags =
-            ((*tty).flags & !tty_flags::TTY_NOCURSOR) | (tflags & tty_flags::TTY_NOCURSOR);
-        tty_update_mode(&mut *tty, mode, None);
-        (*tty).flags = ((*tty).flags
+    // Put the tty back how it was, then all the redraw flags can be cleared. Also record how many
+    // bytes were written.
+    let redraw = client_update(id, |c| {
+        c.tty.flags = (c.tty.flags & !tty_flags::TTY_NOCURSOR) | (tflags & tty_flags::TTY_NOCURSOR);
+        tty_update_mode(&mut c.tty, mode, None);
+        c.tty.flags = (c.tty.flags
             & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR))
             | tflags;
 
-        // All the redraw flags can now be cleared. Also record how many bytes
-        // were written.
-        (*c).flags &=
+        c.flags &=
             !(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS | client_flag::STATUSFORCE);
-        (*c).redraw = (*tty).out_len();
-        log_debug!(
-            "{}: redraw added {} bytes",
-            _b(client_name_of(&(*c).name)),
-            (*c).redraw
-        );
+        c.redraw = c.tty.out_len();
+        c.redraw
+    });
+    if let Some(redraw) = redraw {
+        log_client_redraw(id, format_args!("redraw added {redraw} bytes"));
     }
 }
 

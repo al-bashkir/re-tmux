@@ -2161,16 +2161,6 @@ fn redraw_window_has_menu(cid: ClientId) -> Option<bool> {
     with_state(|st| st.windows.with_any(w, |win| win.menu.is_some()))
 }
 
-/// Draw screen (adapter for the callers that have the pointer of the client).
-///
-/// # Safety
-/// `c` points to a live client with a session and a window.
-#[expect(unsafe_code, reason = "the callers hold a client pointer")]
-pub unsafe fn redraw_screen(c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    redraw_screen_id(unsafe { client_id_of(c) });
-}
-
 /// Draw a single pane of a client (nothing happens if the client is gone).
 pub fn redraw_pane_id(id: ClientId, wp: PaneId) {
     redraw_draw(id, Some(wp), REDRAW_PANE | REDRAW_PANE_SCROLLBAR);
@@ -2179,29 +2169,9 @@ pub fn redraw_pane_id(id: ClientId, wp: PaneId) {
     }
 }
 
-/// Draw a single pane (adapter for the callers that have the pointers).
-///
-/// # Safety
-/// `c` points to a live client with a session and a window, and `wp` to a live or closed pane.
-#[expect(unsafe_code, reason = "the callers hold a client and a pane pointer")]
-pub unsafe fn redraw_pane(c: *mut client, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid client and a valid pane.
-    unsafe { redraw_pane_id(client_id_of(c), pane_id_of(wp)) };
-}
-
 /// Draw the scrollbar of a pane of a client (nothing happens if the client is gone).
 pub fn redraw_pane_scrollbar_id(id: ClientId, wp: PaneId) {
     redraw_draw(id, Some(wp), REDRAW_PANE_SCROLLBAR);
-}
-
-/// Draw a pane's scrollbar (adapter for the callers that have the pointers).
-///
-/// # Safety
-/// `c` points to a live client with a session and a window, and `wp` to a live or closed pane.
-#[expect(unsafe_code, reason = "the callers hold a client and a pane pointer")]
-pub unsafe fn redraw_pane_scrollbar(c: *mut client, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid client and a valid pane.
-    unsafe { redraw_pane_scrollbar_id(client_id_of(c), pane_id_of(wp)) };
 }
 
 #[cfg(test)]
