@@ -36,13 +36,13 @@
 //! The unsafe code of the file is in the items with `expect(unsafe_code)`. The file is not
 //! `forbid(unsafe_code)` for these items only:
 //!
-//! - `input_with_palette` and `input_init`: the parser keeps the palette of its pane or popup as a
-//!   raw pointer (and `input_init` makes the C-shaped cells with zero bytes). A view mode has no
-//!   palette, and the test that parses random streams gives its parser one, so the palette is not
-//!   found by the ID of the owner.
 //! - `input_parse_screen`: the popup and the view mode give the screen to write to as a raw
 //!   pointer.
-//! - The two test helpers that make a parser and a screen (`parser` and `parse_streams`).
+//! - The test helper that parses random streams (`parse_streams`).
+//!
+//! The parser finds the palette of its pane or popup by the ID of its owner, when it needs it. A
+//! view mode has no palette, and the parser of the test that parses random streams holds a palette
+//! of its own.
 #![deny(unsafe_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -138,7 +138,9 @@ pub enum InputOwner {
 /// Input parser context.
 #[repr(C)]
 pub struct input_ctx {
-    palette: *mut colour_palette,
+    /// A palette that the parser holds itself. A parser that has none finds the palette of its
+    /// owner when it needs it (`input_with_palette`).
+    own_palette: Option<colour_palette>,
 
     cell: input_cell,
 
@@ -209,13 +211,54 @@ fn input_pane_number(ictx: &input_ctx, name: &str) -> i64 {
         .unwrap_or_else(|| options_global_w_number(name))
 }
 
-/// Run a function on the palette of the owner of the parser (none for a view mode, which has no
-/// palette). The function calls no code that reads the palette by another way.
-#[expect(unsafe_code)]
-fn input_with_palette<R>(ictx: &input_ctx, f: impl FnOnce(Option<&mut colour_palette>) -> R) -> R {
-    // SAFETY: the palette of the parser is null or valid (the contract of the parser), and no other
-    // reference of it is open while `f` runs.
-    f(unsafe { ptr_to_mut_ref(ictx.palette) })
+/// Run a function on the palette of the parser: the one that it holds, else the one of its owner
+/// (none for a view mode, which has no palette, or for an owner that is gone). The palette of the
+/// owner is out of the owner while the function runs, so the function must call no code that reads
+/// the palette by another way (it is only the code that sets and gets the colours).
+fn input_with_palette<R>(
+    ictx: &mut input_ctx,
+    f: impl FnOnce(Option<&mut colour_palette>) -> R,
+) -> R {
+    if let Some(palette) = ictx.own_palette.as_mut() {
+        return f(Some(palette));
+    }
+    let mut palette = input_palette_take(ictx.owner);
+    let result = f(palette.as_mut());
+    if let Some(palette) = palette {
+        input_palette_put(ictx.owner, palette);
+    }
+    result
+}
+
+/// Take the palette out of the pane or popup that owns a parser: an empty palette stays in its
+/// place. Nothing for a view mode, or an owner that is gone.
+fn input_palette_take(owner: InputOwner) -> Option<colour_palette> {
+    match owner {
+        InputOwner::Pane(id) => with_state(|st| {
+            st.panes.with_mut_any(id, |p| {
+                std::mem::replace(&mut p.palette, colour_palette_init())
+            })
+        }),
+        InputOwner::Popup(id) => with_state(|st| {
+            st.popups.with_mut(id, |pd| {
+                std::mem::replace(&mut pd.palette, colour_palette_init())
+            })
+        }),
+        InputOwner::Copy(_) => None,
+    }
+}
+
+/// Give the palette back to the pane or popup that owns a parser (see `input_palette_take`).
+fn input_palette_put(owner: InputOwner, palette: colour_palette) {
+    match owner {
+        InputOwner::Pane(id) => {
+            with_state(|st| st.panes.with_mut_any(id, |p| p.palette = palette));
+        }
+        InputOwner::Popup(id) => {
+            with_state(|st| st.popups.with_mut(id, |pd| pd.palette = palette));
+        }
+        InputOwner::Copy(_) => (),
+    }
 }
 
 // Command table entry.
@@ -1057,65 +1100,72 @@ fn input_restore_state(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     sctx.cursormove(ictx.old_cx as i32, ictx.old_cy as i32, 0);
 }
 
-/// Initialise input parser. The owner (a pane, a popup or a copy mode) holds the box, and drops
-/// it to destroy the parser; its address stays the same while the owner holds it.
-///
-/// # Safety
-/// `palette` is null, or the palette of the owner: it stays valid until the owner drops the parser
-/// (the parser reads and writes it while it parses).
-#[expect(unsafe_code)]
-pub unsafe fn input_init(palette: *mut colour_palette, owner: InputOwner) -> Box<input_ctx> {
-    unsafe {
-        // The fields that C types make (the cells and the UTF-8 data) are plain data, for which
-        // all zero bytes are the state of C `xcalloc`.
-        let mut ictx = Box::new(input_ctx {
-            palette,
-            cell: zeroed(),
-            old_cell: zeroed(),
-            old_cx: 0,
-            old_cy: 0,
-            old_mode: mode_flag::empty(),
-            interm_buf: [0; 4],
-            interm_len: 0,
-            param_buf: [0; 64],
-            param_len: 0,
-            input_buf: {
-                let mut buf = Vec::with_capacity(INPUT_BUF_START);
-                buf.push(0);
-                buf
-            },
-            input_space: INPUT_BUF_START,
-            input_end: input_end_type::INPUT_END_ST,
-            param_list: [const { InputParam::Missing }; INPUT_PARAMS],
-            param_list_len: 0,
-            utf8data: zeroed(),
-            utf8started: 0,
-            ch: 0,
-            last: zeroed(),
-            flags: input_flags::empty(),
-            state: &INPUT_STATE_GROUND,
-            owner,
-            ground_timer: Timer::new(),
-            requests: Vec::new(),
-            request_timer: Timer::new(),
-            since_ground: Vec::new(),
-        });
+/// A parser cell of all zero bytes, the state of C `xcalloc`: `input_reset` sets the cells to the
+/// default cell.
+const INPUT_ZERO_CELL: input_cell = input_cell {
+    cell: grid_cell::ZERO,
+    set: 0,
+    g0set: 0,
+    g1set: 0,
+};
 
-        // Only a pane asks the terminal of a client for something (a request), so only a pane has
-        // a request timer.
-        match owner {
-            InputOwner::Pane(id) => {
-                ictx.ground_timer.set(input_ground_timer_pane, id_bits(id));
-                ictx.request_timer
-                    .set(input_request_timer_pane, id_bits(id));
-            }
-            InputOwner::Popup(id) => ictx.ground_timer.set(input_ground_timer_popup, id_bits(id)),
-            InputOwner::Copy(id) => ictx.ground_timer.set(input_ground_timer_copy, id_bits(id)),
+/// Make an input parser. The owner (a pane, a popup or a copy mode) holds the box, and drops it to
+/// destroy the parser; its address stays the same while the owner holds it. The parser finds the
+/// palette of its pane or popup by the ID of the owner, when it needs it.
+pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
+    let mut ictx = Box::new(input_ctx {
+        own_palette: None,
+        cell: INPUT_ZERO_CELL,
+        old_cell: INPUT_ZERO_CELL,
+        old_cx: 0,
+        old_cy: 0,
+        old_mode: mode_flag::empty(),
+        interm_buf: [0; 4],
+        interm_len: 0,
+        param_buf: [0; 64],
+        param_len: 0,
+        input_buf: {
+            let mut buf = Vec::with_capacity(INPUT_BUF_START);
+            buf.push(0);
+            buf
+        },
+        input_space: INPUT_BUF_START,
+        input_end: input_end_type::INPUT_END_ST,
+        param_list: [const { InputParam::Missing }; INPUT_PARAMS],
+        param_list_len: 0,
+        utf8data: utf8_data::new(*b"", 0, 0, 0),
+        utf8started: 0,
+        ch: 0,
+        last: utf8_data::new(*b"", 0, 0, 0),
+        flags: input_flags::empty(),
+        state: &INPUT_STATE_GROUND,
+        owner,
+        ground_timer: Timer::new(),
+        requests: Vec::new(),
+        request_timer: Timer::new(),
+        since_ground: Vec::new(),
+    });
+
+    // Only a pane asks the terminal of a client for something (a request), so only a pane has a
+    // request timer.
+    match owner {
+        InputOwner::Pane(id) => {
+            ictx.ground_timer.set(input_ground_timer_pane, id_bits(id));
+            ictx.request_timer
+                .set(input_request_timer_pane, id_bits(id));
         }
-
-        input_reset(&mut ictx, 0);
-        ictx
+        InputOwner::Popup(id) => ictx.ground_timer.set(input_ground_timer_popup, id_bits(id)),
+        InputOwner::Copy(id) => ictx.ground_timer.set(input_ground_timer_copy, id_bits(id)),
     }
+
+    input_reset(&mut ictx, 0);
+    ictx
+}
+
+/// Make an input parser for a pane (adapter for `window_pane_set_event_id`, which still gives the
+/// palette of the pane): the palette is not used, because the parser finds it by the ID of the pane.
+pub fn input_init(_palette: *mut colour_palette, owner: InputOwner) -> Box<input_ctx> {
+    input_new(owner)
 }
 
 /// Destroy input parser: its requests, its timers and its buffers go, and a sync mode of its pane
@@ -3216,7 +3266,7 @@ fn input_osc_10(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8])
 /// Set a colour of the palette of the parser with `set`, if the parser has a palette. The pane
 /// then has a new style (and a new theme if `theme` is true), and the screen is drawn again.
 fn input_set_palette_colour(
-    ictx: &input_ctx,
+    ictx: &mut input_ctx,
     sctx: &mut screen_write_ctx<'_>,
     set: impl FnOnce(&mut colour_palette),
     theme: bool,
@@ -3235,7 +3285,7 @@ fn input_set_palette_colour(
 }
 
 /// Handle the OSC 110 sequence for resetting foreground colour.
-fn input_osc_110(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+fn input_osc_110(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     if !p.is_empty() {
         return;
     }
@@ -3269,7 +3319,7 @@ fn input_osc_11(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8])
 }
 
 /// Handle the OSC 111 sequence for resetting background colour.
-fn input_osc_111(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+fn input_osc_111(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     if !p.is_empty() {
         return;
     }
@@ -3582,7 +3632,7 @@ fn input_client_selection(ictx: &input_ctx, clip: &[u8], data: &[u8]) -> bool {
 }
 
 /// Handle the OSC 104 sequence for unsetting (multiple) palette entries.
-fn input_osc_104(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+fn input_osc_104(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
     let mut bad = false;
     let mut redraw = false;
 
@@ -4078,10 +4128,33 @@ mod tests {
 
     /// A parser with no pane, client or screen: only the parameter and string code runs on it. Its
     /// owner is a mode that is not in the table, so a timer of it would find nothing.
-    #[expect(unsafe_code)]
     fn parser() -> Box<input_ctx> {
-        // SAFETY: all the pointers are null: nothing reads a pane, a client or a palette.
-        unsafe { input_init(null_mut(), InputOwner::Copy(ModeId(0))) }
+        input_new(InputOwner::Copy(ModeId(0)))
+    }
+
+    #[test]
+    fn the_palette_of_a_parser_is_its_own_or_none() {
+        let get = |ictx: &mut input_ctx| {
+            input_with_palette(ictx, |palette| {
+                colour_palette_get(palette.as_deref(), 5 | COLOUR_FLAG_256)
+            })
+        };
+        // The parser of a view mode has no palette: no colour is set, and none is read.
+        let mut ictx = parser();
+        assert!(input_with_palette(&mut ictx, |p| p.is_none()));
+        assert_eq!(
+            input_with_palette(&mut ictx, |p| colour_palette_set(p, 5, 7)),
+            0
+        );
+        assert_eq!(get(&mut ictx), -1);
+        // A parser with a palette of its own sets and reads it.
+        ictx.own_palette = Some(colour_palette_init());
+        assert_eq!(
+            input_with_palette(&mut ictx, |p| colour_palette_set(p, 5, 7)),
+            1
+        );
+        assert_eq!(get(&mut ictx), 7);
+        assert_eq!(input_with_palette(&mut ictx, |p| p.map(|p| p.fg)), Some(8));
     }
 
     #[derive(Debug, PartialEq)]
@@ -4463,21 +4536,16 @@ mod no_panic_tests {
                 1 + rng.below(10) as u32,
                 rng.below(50) as u32,
             );
-            let mut palette = colour_palette_init();
             let with_palette = rng.below(2) == 0;
             // SAFETY: the parser has no pane and no client, so the parse reads only its screen, its
-            // palette (which lives until the end of the stream) and the globals above. Each piece
-            // of bytes is a started and stopped screen write.
+            // palette (which it holds) and the globals above. Each piece of bytes is a started and
+            // stopped screen write.
             unsafe {
                 let mut s = screen_new(sx, sy, limit);
-                let mut ictx = input_init(
-                    if with_palette {
-                        &raw mut palette
-                    } else {
-                        null_mut()
-                    },
-                    InputOwner::Copy(ModeId(0)),
-                );
+                let mut ictx = input_new(InputOwner::Copy(ModeId(0)));
+                if with_palette {
+                    ictx.own_palette = Some(colour_palette_init());
+                }
                 let mut rest = &data[..];
                 while !rest.is_empty() {
                     let (piece, after) = rest.split_at((1 + rng.below(64)).min(rest.len()));

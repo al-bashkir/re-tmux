@@ -342,17 +342,6 @@ const unsafe fn ptr_to_ref<'a, T>(value: *const T) -> Option<&'a T> {
     unsafe { if value.is_null() { None } else { Some(&*value) } }
 }
 
-#[inline]
-const unsafe fn ptr_to_mut_ref<'a, T>(value: *mut T) -> Option<&'a mut T> {
-    unsafe {
-        if value.is_null() {
-            None
-        } else {
-            Some(&mut *value)
-        }
-    }
-}
-
 /// Minimum and maximum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
 const PANE_MAXIMUM: u32 = 10_000;

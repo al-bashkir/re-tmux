@@ -761,10 +761,6 @@ pub struct PopupLaunch {
 /// Show a popup on a client that runs a program in it. It gives false, and shows nothing, if the
 /// popup does not fit on the client or the program does not start. `item` waits for the popup to
 /// close, and `cb` runs with the status of the program when it does.
-#[expect(
-    unsafe_code,
-    reason = "input_init takes the palette of the popup as a pointer"
-)]
 pub fn popup_display(
     flags: popup_flag,
     mut lines: box_lines,
@@ -850,7 +846,8 @@ pub fn popup_display(
         defaults,
         palette,
         job: None,
-        ictx: None,
+        // The parser finds the palette of the popup by its ID.
+        ictx: Some(input_new(InputOwner::Popup(id))),
         status: 128 + SIGHUP,
         cb,
         px,
@@ -884,16 +881,7 @@ pub fn popup_display(
         return false;
     };
     pd.job = Some(job);
-    // The popup moves into the box of the table here: the pointer to the palette is made after
-    // that, and the box stays where it is until `popup_free_data` frees the context first.
     with_state(|st| st.popups.insert(id, pd, 0));
-    let palette = with_state(|st| st.popups.with_mut(id, |pd| &raw mut pd.palette));
-    if let Some(palette) = palette {
-        // SAFETY: the palette is in the box of the popup, which stays where it is until
-        // `popup_free_data` frees the context first.
-        let ictx = unsafe { input_init(palette, InputOwner::Popup(id)) };
-        with_state(|st| st.popups.with_mut(id, |pd| pd.ictx = Some(ictx)));
-    }
     server_client_set_overlay(cid, &POPUP_OVERLAY, id);
     true
 }

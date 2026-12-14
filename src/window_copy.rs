@@ -15,8 +15,8 @@
 //! The copy mode and the view mode. The data of a mode is in the table of the modes and is used by
 //! the mode ID, in scopes of the table. The unsafe code that is left is in items that carry
 //! `#[expect(unsafe_code)]` and the reason: the grid beside the data, the write contexts and the
-//! parse into the backing screen (they take screen pointers), the input parser of the view mode (it
-//! has no palette), and the adapter for a caller that has a pane pointer.
+//! parse into the backing screen (they take screen pointers), and the adapter for a caller that has
+//! a pane pointer.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -1468,10 +1468,6 @@ fn window_copy_mode_init(
 }
 
 /// Start view mode.
-#[expect(
-    unsafe_code,
-    reason = "input_init takes the palette as a pointer, and the view mode has none"
-)]
 fn window_copy_view_mode_init(
     id: ModeId,
     _item: Option<CmdqItemId>,
@@ -1487,8 +1483,8 @@ fn window_copy_view_mode_init(
     if !window_copy_common_init(id) {
         return None;
     }
-    // SAFETY: the parser has no palette, so the pointer is null.
-    let ictx = unsafe { input_init(null_mut(), InputOwner::Copy(id)) };
+    // The parser has no palette: a view mode has none.
+    let ictx = input_new(InputOwner::Copy(id));
     window_copy_with_data(id, |data| {
         data.viewmode = 1;
         data.line_numbers = 0;
