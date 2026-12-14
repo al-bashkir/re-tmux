@@ -51,7 +51,7 @@ fn cmd_respawn_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     let mut spec = PaneSpec {
-        item,
+        item: Some(item),
         s,
         wl,
         wp0: Some(wp),

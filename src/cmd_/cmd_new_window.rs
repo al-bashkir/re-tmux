@@ -142,7 +142,7 @@ fn cmd_new_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     let mut spec = WindowSpec {
-        item,
+        item: Some(item),
         s,
         wl: None,
         tc,

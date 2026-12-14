@@ -12,8 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 // No forbid: the spawn context (`spawn_context`) holds raw pointers to the session, winlink, pane
-// and client, which the command code and the restore code fill, and the functions that take it
-// are `unsafe fn` (`Spawn::read`, `spawn_window`, `spawn_pane`, `spawn_window_graph`,
+// and client, which the command code fills, and the functions that take it
+// are `unsafe fn` (`Spawn::read`, `spawn_pane`, `spawn_window_graph`,
 // `spawn_pane_graph`, `spawn_set_command`, `spawn_log`, `spawn_cwd`, `spawn_reset_pane`,
 // `spawn_process`), and the two `_spec` functions build the context and call them. The editor
 // is in the pane that it runs in (`spawn_editor_state`, used by the pane ID). `spawn_editor` makes
@@ -149,31 +149,11 @@ fn spawn_fire_pane_created(g: &Spawn, wp: PaneId) {
     events_fire("pane-created", ep);
 }
 
-/// Make a window of the context, which has no item (adapter for the restore of the saved
-/// sessions, which has no command). It gives the winlink, or null with the error text in `cause`.
-///
-/// # Safety
-/// `sc` points to a valid context (see `Spawn::read`) with an empty or valid name, and `cause`
-/// points to a place for the error text.
-#[expect(unsafe_code)]
-pub unsafe fn spawn_window(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut winlink {
-    // SAFETY: as the caller says.
-    let mut g = unsafe { Spawn::read(sc) };
-    // SAFETY: as the caller says.
-    match unsafe { spawn_window_graph(sc, &mut g) } {
-        Ok(wl) => winlink_ptr(wl),
-        Err(text) => {
-            // SAFETY: as the caller says.
-            unsafe { *cause = format_nul!("{}", text) };
-            null_mut()
-        }
-    }
-}
-
 /// What a command gives to make a window, or to respawn the first pane of one (`wl` and the
 /// `SPAWN_RESPAWN` flag).
 pub struct WindowSpec<'a> {
-    pub item: CmdqItemId,
+    /// The command that makes the window, none for the restore of a saved state.
+    pub item: Option<CmdqItemId>,
     pub s: SessionId,
     /// The winlink of the window to respawn, none for a new window.
     pub wl: Option<WinlinkId>,
@@ -187,8 +167,7 @@ pub struct WindowSpec<'a> {
     pub flags: spawn_flags,
 }
 
-/// Make a window in a session, or respawn one (`spawn_window` for the commands that have IDs and
-/// Rust values). An error is the text that the user sees.
+/// Make a window in a session, or respawn one. An error is the text that the user sees.
 #[expect(unsafe_code)]
 pub fn spawn_window_spec(spec: &mut WindowSpec) -> Result<WinlinkId, String> {
     let name = spec
@@ -220,8 +199,8 @@ pub fn spawn_window_spec(spec: &mut WindowSpec) -> Result<WinlinkId, String> {
         flags: spec.flags,
     };
     // An item that is gone is no item.
-    if cmdq_item_exists(spec.item) {
-        sc.set_item(spec.item);
+    if let Some(item) = spec.item.filter(|&item| cmdq_item_exists(item)) {
+        sc.set_item(item);
     }
     if sc.s.is_null() {
         // The session is gone: C would use the pointer that it freed.
@@ -421,7 +400,8 @@ pub unsafe fn spawn_pane(sc: *mut spawn_context, cause: *mut *mut u8) -> *mut wi
 
 /// What a command gives to make a pane in a window, or to respawn one (the `SPAWN_RESPAWN` flag).
 pub struct PaneSpec<'a> {
-    pub item: CmdqItemId,
+    /// The command that makes the pane, none for the restore of a saved state.
+    pub item: Option<CmdqItemId>,
     pub s: SessionId,
     pub wl: WinlinkId,
     /// The pane to split, or to respawn.
@@ -467,8 +447,8 @@ pub fn spawn_pane_spec(spec: &mut PaneSpec) -> Result<PaneId, String> {
         sc.set_cell(cell);
     }
     // An item that is gone is no item.
-    if cmdq_item_exists(spec.item) {
-        sc.set_item(spec.item);
+    if let Some(item) = spec.item.filter(|&item| cmdq_item_exists(item)) {
+        sc.set_item(item);
     }
     if sc.s.is_null() || sc.wl.is_null() {
         // The session or the winlink is gone: C would use the pointer that it freed.

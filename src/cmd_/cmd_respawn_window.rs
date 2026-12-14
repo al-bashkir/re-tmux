@@ -55,7 +55,7 @@ fn cmd_respawn_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     }
 
     let mut spec = WindowSpec {
-        item,
+        item: Some(item),
         s,
         wl: Some(wl),
         tc,

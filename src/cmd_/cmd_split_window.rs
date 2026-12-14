@@ -252,7 +252,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         env.put(av.as_string().to_bytes(), environ_flags::empty());
     }
     let mut spec = PaneSpec {
-        item,
+        item: Some(item),
         s,
         wl,
         wp0: Some(wp),

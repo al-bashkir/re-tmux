@@ -367,7 +367,7 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
 
     // Spawn the initial window.
     let mut spec = WindowSpec {
-        item,
+        item: Some(item),
         s,
         wl: None,
         tc: if detached { None } else { c },
