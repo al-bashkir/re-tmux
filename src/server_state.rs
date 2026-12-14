@@ -484,18 +484,20 @@ impl<K: Ord + Copy, T> Table<K, T> {
             .and_then(|e| Some((e.id, object_ptr(e)?)))
     }
 
-    /// Run `f` on each live entry in key order, under one shared borrow of the table, until `f`
-    /// breaks. For a hot loop whose body adds, closes and removes nothing in this table, as C's
-    /// plain `TAILQ_FOREACH` loops: if the body does, the `RefCell` panics. Other loops use a
-    /// cursor (`all_clients` and the like).
-    pub fn for_each_live(&self, mut f: impl FnMut(NonNull<T>) -> ControlFlow<()>) {
+    /// Run `f` on each live object in key order, with a mutable reference, until `f` breaks. The
+    /// entries are borrowed for the whole walk (one shared borrow, not one for each step), and the
+    /// object that `f` has is borrowed for its call and no longer. Every build panics if `f` (or
+    /// code that it calls) reaches the same object by `with`, `with_mut` or the like ("already
+    /// borrowed"), and on `insert`, `close` and `remove` of this table. Another object of the table
+    /// can be read or changed by its ID. For a hot loop whose body adds, closes and removes
+    /// nothing in this table, as the plain `TAILQ_FOREACH` loops of C. Other loops use a cursor
+    /// (`all_clients` and the like).
+    pub fn for_each_live_mut(&self, mut f: impl FnMut(&mut T) -> ControlFlow<()>) {
         for e in self.entries.borrow().iter() {
             if e.life != Life::Live {
                 continue;
             }
-            if let Some(p) = object_ptr(e)
-                && f(p).is_break()
-            {
+            if f(&mut e.obj.borrow_mut()).is_break() {
                 break;
             }
         }
@@ -1165,10 +1167,11 @@ pub fn all_clients() -> impl Iterator<Item = NonNull<client>> {
     live_cursor(|s| &s.clients)
 }
 
-/// Run `f` on each live client in arrival order until it breaks, under one borrow of the table
-/// (see `Table::for_each_live`): only for a body that adds, closes and removes no client.
-pub fn for_each_client(f: impl FnMut(NonNull<client>) -> ControlFlow<()>) {
-    with_state(|s| s.clients.for_each_live(f));
+/// Run `f` on each live client in arrival order, with a mutable reference, until it breaks (see
+/// `Table::for_each_live_mut`): only for a body that adds, closes and removes no client and reaches
+/// the client that it has by no other way than the reference (no read by its ID).
+pub fn for_each_client_mut(f: impl FnMut(&mut client) -> ControlFlow<()>) {
+    with_state(|s| s.clients.for_each_live_mut(f));
 }
 
 /// Add a session to the table and to the name index (under its own ID and name). The pointer that
@@ -1843,31 +1846,98 @@ mod tests {
     }
 
     #[test]
-    fn for_each_live_skips_closed_and_stops_on_break() {
+    fn for_each_live_mut_skips_closed_and_stops_on_break() {
         let t = Table::<WindowId, u32>::new();
-        let ps = [1, 2, 3].map(|k| add(&t, k));
+        for k in [1, 2, 3] {
+            put(&t, WindowId(k), k);
+        }
         t.close(WindowId(2));
         let mut seen = Vec::new();
-        t.for_each_live(|p| {
-            seen.push(p);
+        t.for_each_live_mut(|v| {
+            seen.push(*v);
             ControlFlow::Continue(())
         });
-        assert_eq!(seen, [ps[0], ps[2]]);
+        assert_eq!(seen, [1, 3]);
         seen.clear();
-        t.for_each_live(|p| {
-            seen.push(p);
+        t.for_each_live_mut(|v| {
+            seen.push(*v);
             ControlFlow::Break(())
         });
-        assert_eq!(seen, [ps[0]]);
+        assert_eq!(seen, [1]);
     }
 
     #[test]
     #[should_panic(expected = "already borrowed")]
-    fn for_each_live_panics_on_remove_in_body() {
+    fn for_each_live_mut_panics_on_remove_in_body() {
         let t = Table::<WindowId, u32>::new();
         add(&t, 1);
-        t.for_each_live(|_| {
+        t.for_each_live_mut(|_| {
             t.remove(WindowId(1));
+            ControlFlow::Continue(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "already borrowed")]
+    fn for_each_live_mut_panics_on_insert_in_body() {
+        let t = Table::<WindowId, u32>::new();
+        add(&t, 1);
+        t.for_each_live_mut(|_| {
+            add(&t, 2);
+            ControlFlow::Continue(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "already borrowed")]
+    fn for_each_live_mut_panics_on_close_in_body() {
+        let t = Table::<WindowId, u32>::new();
+        add(&t, 1);
+        t.for_each_live_mut(|_| {
+            t.close(WindowId(1));
+            ControlFlow::Continue(())
+        });
+    }
+
+    #[test]
+    fn for_each_live_mut_changes_each_object_and_allows_the_others_by_id() {
+        let t = Table::<WindowId, u32>::new();
+        for k in [1, 2, 3] {
+            put(&t, WindowId(k), k * 10);
+        }
+        t.for_each_live_mut(|v| {
+            // Another object is read and changed by its ID, the walk's object is not asked.
+            let other = WindowId(if *v == 10 { 2 } else { 1 });
+            assert!(t.with(other, |_| ()).is_some());
+            assert!(t.with_mut(other, |o| *o += 1).is_some());
+            *v += 100;
+            ControlFlow::Continue(())
+        });
+        // Object 1: 10 + 100 (own) + 1 (by ID, from objects 2 and 3). Object 2: 20 + 1 (by ID,
+        // from object 1) + 100. Object 3: 30 + 100.
+        assert_eq!(t.with(WindowId(1), |v| *v), Some(10 + 100 + 2));
+        assert_eq!(t.with(WindowId(2), |v| *v), Some(20 + 1 + 100));
+        assert_eq!(t.with(WindowId(3), |v| *v), Some(30 + 100));
+    }
+
+    #[test]
+    #[should_panic(expected = "already mutably borrowed")]
+    fn for_each_live_mut_panics_on_a_read_of_the_same_object() {
+        let t = Table::<WindowId, u32>::new();
+        add(&t, 1);
+        t.for_each_live_mut(|_| {
+            t.with(WindowId(1), |_| ());
+            ControlFlow::Continue(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "already borrowed")]
+    fn for_each_live_mut_panics_on_a_change_of_the_same_object() {
+        let t = Table::<WindowId, u32>::new();
+        add(&t, 1);
+        t.for_each_live_mut(|_| {
+            t.with_mut(WindowId(1), |_| ());
             ControlFlow::Continue(())
         });
     }

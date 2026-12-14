@@ -222,23 +222,6 @@ extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, arg: *mut
     unsafe { tty_update_window_offset(w.as_ptr()) };
 }
 
-/// Do a full redraw of the pane of a context: the pane pointer is null if the pane is gone.
-///
-/// # Safety
-/// `wp` is null or points to a pane.
-#[expect(
-    unsafe_code,
-    reason = "callers pass a pane pointer (the pane of a popup job or an input parser) that can be null"
-)]
-pub unsafe fn screen_write_redraw(wp: *mut window_pane) {
-    // SAFETY: as the caller says.
-    unsafe {
-        if !wp.is_null() {
-            (*wp).flags |= window_pane_flags::PANE_REDRAW;
-        }
-    }
-}
-
 /// Update context for client. `wp` is the pane of the context (`TtyTarget::Pane`).
 ///
 /// # Safety
@@ -1196,8 +1179,7 @@ impl screen_write_ctx<'_> {
 
     /// Redraw the terminals that the write context `ttyctx` is for, in full.
     fn tty_redraw(&self, ttyctx: &tty_ctx) {
-        // SAFETY: `ttyctx` was set up for this context, so its target is valid.
-        unsafe { ttyctx.target.redraw() };
+        ttyctx.target.redraw();
     }
 
     /// Should we draw the lines `y` to `y + ny` to the TTY? Not when the pane is going to be

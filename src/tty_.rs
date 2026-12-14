@@ -26,9 +26,9 @@
 //!   identifier under a live `&mut tty` makes a second reference to the same client, and it costs
 //!   a lookup in the table for each read, on the path that draws every cell. The tty owns its
 //!   terminal (`tty.term()` gives a reference to it);
-//! - the walk over the clients of a write (`tty_write`): the table gives each client as a pointer,
-//!   and the command gets the only reference to it. The targets of a command (`TtyTarget`) and the
-//!   image commands (`tty_draw_images`, `tty_image_set_client`) take pane pointers from the table;
+//! - the targets of a command (`TtyTarget::set_client`) and the image commands
+//!   (`tty_draw_images`, `tty_image_set_client`), which take pane pointers from the table (the walk
+//!   over the clients of a write, `tty_write`, borrows each client through the table);
 //! - the start of the life of the tty (`tty_init`, `tty_open`, `tty_update_features`, and
 //!   `tty_term_for_tty`), which take the client and the tty as pointers because they set up the
 //!   back pointer and the flags of the client, and the callbacks of the libevent events, which get
@@ -1994,31 +1994,31 @@ pub fn tty_client_ready(ctx: &tty_ctx, c: &client) -> bool {
 
 impl TtyTarget {
     /// Mark the object for a full redraw (what a command does when it cannot draw only a part).
-    /// An object that is gone is not marked.
-    #[expect(unsafe_code)]
-    pub unsafe fn redraw(self) {
-        // SAFETY: as the caller says; the table gives the pointer of an object that is not freed
-        // while the command runs.
-        unsafe {
-            match self {
-                TtyTarget::None => {}
-                TtyTarget::Pane(id) => screen_write_redraw(pane_ptr_any(id)),
-                #[cfg(feature = "sixel")]
-                TtyTarget::PaneImage(_) => {}
-                TtyTarget::Popup(id) => popup_redraw(id),
+    /// An object that is gone is not marked. The pane is marked in the table of panes, and the
+    /// client of a popup is found in the table of clients: so no pane (and, for a popup, no client)
+    /// may be in a scope of its table when this runs. A command of a tty has its client borrowed,
+    /// and it calls `redraw_for`.
+    pub fn redraw(self) {
+        match self {
+            TtyTarget::None => {}
+            TtyTarget::Pane(id) => {
+                with_state(|st| {
+                    st.panes
+                        .with_mut_any(id, |wp| wp.flags |= window_pane_flags::PANE_REDRAW)
+                });
             }
+            #[cfg(feature = "sixel")]
+            TtyTarget::PaneImage(_) => {}
+            TtyTarget::Popup(id) => popup_redraw(id),
         }
     }
 
     /// Mark the object for a full redraw, for a command that draws to the client `c` (the command
     /// of a tty has its client borrowed, so the popup of `c` is marked through it).
-    #[expect(unsafe_code)]
     pub fn redraw_for(self, c: &mut client) {
         match self {
             TtyTarget::Popup(id) => popup_redraw_in(id, c),
-            // SAFETY: as the command that called this (the object is not freed while the command
-            // runs).
-            target => unsafe { target.redraw() },
+            target => target.redraw(),
         }
     }
 
@@ -2055,10 +2055,22 @@ impl TtyTarget {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "the walk gives each client as a pointer: a reference to it is the only one while its command runs"
-)]
+/// Write a command to each client that shows the object of the context.
+///
+/// The walk borrows the table of clients for the whole walk and each client for the time of its own
+/// command. So nothing that runs for a client may read or change that client by its ID, and nothing
+/// may add, close or remove a client. What runs in the walk, and what it reads:
+/// - `tty_client_ready`, `tty_window_offset`, `sidebar_width`, `status_at_line` and
+///   `status_line_size`: the client that they get, the table of sessions and the options;
+/// - `screen_write_set_client` and `tty_image_set_client`: the client that they get, the tables of
+///   sessions, winlinks and windows, and the pane;
+/// - `popup_set_client`: the table of popups, and the client that it gets (it compares the ID);
+/// - `TtyTarget::redraw_for`: the pane in the table of panes, or the client that it gets (a popup
+///   is not looked up through the table of clients);
+/// - the overlay check of `tty_check_overlay_range`: the table of popups, and the overlay that the
+///   tty reads through its own client field by field;
+/// - the commands (`tty_cmd_*`): the client that they get, the options, and the stores of
+///   hyperlinks and images.
 pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
     let target = ctx.target;
     if matches!(target, TtyTarget::None) {
@@ -2068,12 +2080,8 @@ pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
     // is ready (a write with no such client has no lookup).
     let mut pane = None;
 
-    // One borrow for the whole walk, not one per step: this runs for each drawn cell. Drawing
-    // adds, closes and removes no client, as the plain TAILQ_FOREACH of C assumes.
-    for_each_client(|c| {
-        // SAFETY: the walk gives a client of the table, which nothing frees during it. The
-        // reference is the only one to the client while the command runs.
-        let c = unsafe { &mut *c.as_ptr() };
+    // One borrow of the table for the whole walk, not one per step: this runs for each drawn cell.
+    for_each_client_mut(|c| {
         if !tty_client_ready(ctx, c) {
             return ControlFlow::Continue(());
         }
@@ -3985,5 +3993,247 @@ mod tests {
         assert_eq!(pane_margin(26, 0, 27, 0, 54), (26, 52));
         assert_eq!(pane_margin(26, 28, 26, 0, 54), (54, 79));
         assert_eq!(pane_margin(26, 0, 54, 0, 54), (26, 79));
+    }
+
+    /// A client in the table of this thread that a write reaches: it has a session ID (no session
+    /// has it) and a terminal. `drop_all` takes it out.
+    fn ready_client(id: u64) -> ClientId {
+        let mut c = crate::server_client::client_new(id);
+        c.id = id;
+        // The reference of the server: a popup that drops its reference does not free the client.
+        c.references = 1;
+        c.session = Some(SessionId(900));
+        c.tty.term = Some(Box::new(tty_term::blank()));
+        with_state(|st| st.clients.insert(ClientId(id), c, 0));
+        ClientId(id)
+    }
+
+    /// The global server options of this thread, which a new screen reads (the options are per
+    /// thread, and each test runs in its own thread).
+    #[expect(unsafe_code)]
+    fn server_options() {
+        if global_options().is_null() {
+            // SAFETY: nothing else sets the global options in this thread; `options_default` gets
+            // entries of the table, which lives as long as the process.
+            unsafe {
+                set_global_options(options::new_root());
+                for oe in &OPTIONS_TABLE {
+                    if oe.scope & OPTIONS_TABLE_SERVER != 0 {
+                        crate::options_::options_default(global_options(), oe);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A popup of the client `cid`, at 3,2 and with no border.
+    fn popup_of(cid: ClientId) -> PopupId {
+        server_options();
+        let id = take_next_popup_id();
+        let pd = Box::new(crate::popup::popup_data {
+            c: Held::new(cid, "test"),
+            item: None,
+            flags: popup_flag::empty(),
+            title: None,
+            style: None,
+            border_style: None,
+            border_cell: GRID_DEFAULT_CELL,
+            border_lines: box_lines::BOX_LINES_NONE,
+            s: screen_new(10, 5, 0),
+            defaults: GRID_DEFAULT_CELL,
+            palette: colour_palette_init(),
+            job: None,
+            ictx: None,
+            status: 0,
+            cb: None,
+            px: 3,
+            py: 2,
+            sx: 10,
+            sy: 5,
+            ppx: 3,
+            ppy: 2,
+            psx: 10,
+            psy: 5,
+            dragging: dragging_state::Off,
+            dx: 0,
+            dy: 0,
+        });
+        with_state(|st| st.popups.insert(id, pd, 0));
+        id
+    }
+
+    /// Take the popups and the clients of the test out of the tables (a popup drops its reference
+    /// to its client).
+    fn drop_all(popups: &[PopupId], clients: &[ClientId]) {
+        for &id in popups {
+            drop(with_state(|st| st.popups.remove(id)));
+        }
+        for &id in clients {
+            drop(with_state(|st| st.clients.remove(id)));
+        }
+    }
+
+    thread_local! {
+        /// The clients that `note_cmd` ran for, in order.
+        static WROTE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A command of a write that notes its client, and reads the other client by its ID: the
+    /// others are not borrowed by the walk.
+    fn note_cmd(c: &mut client, _ctx: &tty_ctx, _src: &tty_src<'_>) {
+        WROTE.with_borrow_mut(|wrote| wrote.push(c.id));
+        let other = ClientId(if c.id == 1 { 2 } else { 1 });
+        assert!(with_client(other, |_| ()).is_some());
+    }
+
+    const NO_SRC: tty_src<'static> = tty_src {
+        s: None,
+        cell: None,
+        bytes: &[],
+        clip: None,
+    };
+
+    /// A context for `target`, from zero bytes (a count of 0, no flags).
+    #[expect(unsafe_code)]
+    fn ctx_for(target: TtyTarget) -> tty_ctx {
+        // SAFETY: all zero bytes are a valid tty_ctx (`screen_write_new_ttyctx` makes it so).
+        let mut ctx: tty_ctx = unsafe { zeroed() };
+        ctx.target = target;
+        ctx
+    }
+
+    fn wrote() -> Vec<u64> {
+        WROTE.with_borrow(Clone::clone)
+    }
+
+    #[test]
+    fn a_write_to_a_popup_reaches_the_client_of_the_popup_only() {
+        let (a, b) = (ready_client(1), ready_client(2));
+        let popup = popup_of(b);
+        let mut ctx = ctx_for(TtyTarget::Popup(popup));
+        WROTE.with_borrow_mut(Vec::clear);
+        tty_write(note_cmd, &mut ctx, &NO_SRC);
+        assert_eq!(wrote(), [2]);
+        // The context is fitted to the popup (its place, no border).
+        assert_eq!((ctx.xoff, ctx.yoff), (3, 2));
+        drop_all(&[popup], &[a, b]);
+    }
+
+    #[test]
+    fn a_write_to_a_popup_that_is_gone_reaches_no_client() {
+        let (a, b) = (ready_client(1), ready_client(2));
+        let mut ctx = ctx_for(TtyTarget::Popup(PopupId(77)));
+        WROTE.with_borrow_mut(Vec::clear);
+        tty_write(note_cmd, &mut ctx, &NO_SRC);
+        assert!(wrote().is_empty());
+        drop_all(&[], &[a, b]);
+    }
+
+    #[test]
+    fn a_write_to_a_pane_that_is_gone_reaches_no_client() {
+        let (a, b) = (ready_client(1), ready_client(2));
+        let mut ctx = ctx_for(TtyTarget::Pane(PaneId(77)));
+        WROTE.with_borrow_mut(Vec::clear);
+        tty_write(note_cmd, &mut ctx, &NO_SRC);
+        assert!(wrote().is_empty());
+        drop_all(&[], &[a, b]);
+    }
+
+    #[test]
+    fn a_write_skips_a_client_that_has_no_terminal() {
+        let (a, b) = (ready_client(1), ready_client(2));
+        let popup = popup_of(b);
+        with_state(|st| st.clients.with_mut(b, |c| c.tty.term = None));
+        let mut ctx = ctx_for(TtyTarget::Popup(popup));
+        WROTE.with_borrow_mut(Vec::clear);
+        tty_write(note_cmd, &mut ctx, &NO_SRC);
+        assert!(wrote().is_empty());
+        drop_all(&[popup], &[a, b]);
+    }
+
+    #[test]
+    fn a_popup_marks_the_client_that_a_command_gives() {
+        let (a, b) = (ready_client(1), ready_client(2));
+        let popup = popup_of(b);
+        // In the walk each client is borrowed: `redraw_for` marks the one it gets, and only if it
+        // is the client of the popup.
+        for_each_client_mut(|c| {
+            TtyTarget::Popup(popup).redraw_for(c);
+            ControlFlow::Continue(())
+        });
+        let marked = |id| with_client(id, |c| c.flags.intersects(client_flag::REDRAWOVERLAY));
+        assert_eq!(marked(a), Some(false));
+        assert_eq!(marked(b), Some(true));
+        drop_all(&[popup], &[a, b]);
+    }
+
+    #[test]
+    fn a_popup_redraw_by_id_in_the_walk_panics_on_the_borrowed_client() {
+        let a = ready_client(1);
+        let popup = popup_of(a);
+        // The ID form looks the client of the popup up in the table: in the walk it is the one
+        // that the walk has borrowed, so a command must use `redraw_for`.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for_each_client_mut(|_| {
+                TtyTarget::Popup(popup).redraw();
+                ControlFlow::Continue(())
+            });
+        }));
+        assert!(r.is_err());
+        // The panic left the walk: the borrows are free again.
+        assert_eq!(
+            with_client(a, |c| c.flags.intersects(client_flag::REDRAWOVERLAY)),
+            Some(false)
+        );
+        TtyTarget::Popup(popup).redraw();
+        assert_eq!(
+            with_client(a, |c| c.flags.intersects(client_flag::REDRAWOVERLAY)),
+            Some(true)
+        );
+        drop_all(&[popup], &[a]);
+    }
+
+    /// A pane in the table of this thread, from zero bytes, with no window.
+    #[expect(unsafe_code)]
+    fn zero_pane(id: u32) -> PaneId {
+        // SAFETY: all zero bytes are a valid pane, except the queue of resizes and the pipe
+        // descriptor, which are written before anything reads or drops them.
+        let mut wp = unsafe { crate::xcalloc_box::<window_pane>() };
+        // SAFETY: the fields are valid for writes, and the zero bytes are not dropped.
+        unsafe {
+            std::ptr::write(&raw mut wp.resize_queue, std::collections::VecDeque::new());
+            std::ptr::write(&raw mut wp.pipe_fd, None);
+        }
+        wp.id = id;
+        with_state(|st| st.panes.insert(PaneId(id), wp, 0));
+        PaneId(id)
+    }
+
+    #[test]
+    fn a_pane_is_marked_by_id_and_in_the_walk() {
+        let pane = zero_pane(5);
+        let a = ready_client(1);
+        let marked = || {
+            with_state(|st| st.panes.with_any(pane, |p| p.flags))
+                .is_some_and(|f| f.intersects(window_pane_flags::PANE_REDRAW))
+        };
+        assert!(!marked());
+        // In the walk the client is borrowed and the pane is in another table.
+        for_each_client_mut(|c| {
+            TtyTarget::Pane(pane).redraw_for(c);
+            ControlFlow::Continue(())
+        });
+        assert!(marked());
+        with_state(|st| {
+            st.panes
+                .with_mut(pane, |p| p.flags &= !window_pane_flags::PANE_REDRAW)
+        });
+        assert!(!marked());
+        TtyTarget::Pane(pane).redraw();
+        assert!(marked());
+        // A pane that is gone is not marked, and there is no panic.
+        TtyTarget::Pane(PaneId(99)).redraw();
+        drop_all(&[], &[a]);
+        drop(with_state(|st| st.panes.remove(pane)));
     }
 }
