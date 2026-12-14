@@ -159,15 +159,12 @@ pub fn server_check_marked() -> bool {
 /// with a queue of 128. The result is the open socket, which does not block, or the text for the
 /// client with the error of the call that failed (`ENAMETOOLONG` is not for the user: the client
 /// cannot connect to such a path, and it stops before the server starts).
-#[expect(unsafe_code)]
 pub fn server_create_socket(flags: client_flag) -> Result<OwnedFd, Vec<u8>> {
-    // SAFETY: the socket path is set once by `tmux_main`, before the server starts, and it is never
-    // changed or freed after that.
-    let path = unsafe { cstr_bytes(socket_path_ptr()) }.unwrap_or_default();
+    let path = socket_path_bytes().unwrap_or_default();
     let made = (|| -> Result<OwnedFd, Errno> {
-        let addr = sys::UnixAddr::new(path)?;
+        let addr = sys::UnixAddr::new(&path)?;
         // C ignores the result: there is often nothing to remove.
-        if let Ok(old) = CString::new(path) {
+        if let Ok(old) = CString::new(path.as_slice()) {
             let _ = sys::unlink(&old);
         }
 
@@ -191,7 +188,7 @@ pub fn server_create_socket(flags: client_flag) -> Result<OwnedFd, Vec<u8>> {
         // The path is bytes: they are kept, also when they are not valid UTF-8.
         [
             b"error creating ".as_slice(),
-            path,
+            &path,
             format!(" ({error})").as_bytes(),
         ]
         .concat()
@@ -537,7 +534,11 @@ pub unsafe fn server_update_socket() {
         if n != with_state(|st| st.server.last_attached.get()) {
             with_state(|st| st.server.last_attached.set(n));
 
-            if stat(socket_path_ptr().cast(), &raw mut sb) != 0 {
+            // A path with a NUL byte or no path is no file: `stat` fails, as for a null path.
+            let Ok(path) = CString::new(socket_path_bytes().unwrap_or_default()) else {
+                return;
+            };
+            if stat(path.as_ptr().cast(), &raw mut sb) != 0 {
                 return;
             }
             let mut mode = sb.st_mode & ACCESSPERMS;
@@ -554,7 +555,7 @@ pub unsafe fn server_update_socket() {
             } else {
                 mode &= !(S_IXUSR | S_IXGRP | S_IXOTH);
             }
-            chmod(socket_path_ptr().cast(), mode);
+            chmod(path.as_ptr().cast(), mode);
         }
     }
 }

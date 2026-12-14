@@ -402,7 +402,7 @@ pub unsafe fn environ_for_session(s: *mut session, no_term: c_int) -> *mut Envir
             Vec::new()
         };
         // A null path prints as C prints it, as the old code did through `_s`.
-        let socket_path = cstr_bytes(socket_path_ptr()).unwrap_or(b"(null)");
+        let socket_path = socket_path_bytes().unwrap_or_else(|| b"(null)".to_vec());
         let session = if s.is_null() {
             None
         } else {
@@ -412,7 +412,7 @@ pub unsafe fn environ_for_session(s: *mut session, no_term: c_int) -> *mut Envir
             &*global_environ(),
             session,
             &term,
-            socket_path,
+            &socket_path,
             no_term != 0,
         );
         Box::into_raw(Box::new(env))

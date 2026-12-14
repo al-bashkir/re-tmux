@@ -20,7 +20,7 @@
 #![deny(unsafe_code)]
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -38,12 +38,10 @@ use crate::*;
 thread_local! {
     /// The global environment (null before `tmux_main` makes it).
     static GLOBAL_ENVIRON: Cell<*mut Environ> = const { Cell::new(null_mut()) };
-    /// The path of the socket (null before `tmux_main` sets it): a C string that lives until the
-    /// process ends.
-    static SOCKET_PATH: Cell<*const u8> = const { Cell::new(null()) };
-    /// The command of the `-c` flag (null if it is not given): a C string that lives until the
-    /// process ends.
-    static SHELL_COMMAND: Cell<*mut u8> = const { Cell::new(null_mut()) };
+    /// The path of the socket (none before `tmux_main` sets it). It has no NUL byte.
+    static SOCKET_PATH: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    /// The command of the `-c` flag (none if it is not given). It has no NUL byte.
+    static SHELL_COMMAND: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     /// When the server started (zero in a client).
     static START_TIME: Cell<timeval> = const { Cell::new(timeval { tv_sec: 0, tv_usec: 0 }) };
 }
@@ -114,30 +112,24 @@ pub fn set_global_environ(env: *mut Environ) {
     GLOBAL_ENVIRON.set(env);
 }
 
-/// The path of the socket, a C string (null before `tmux_main` sets it).
-pub fn socket_path_ptr() -> *const u8 {
-    SOCKET_PATH.get()
-}
-
 /// The path of the socket of the server, or none if it is not set.
-#[expect(unsafe_code)]
 pub fn socket_path_bytes() -> Option<Vec<u8>> {
-    // SAFETY: the socket path is set once at start, before the server runs any format, and then it
-    // is a C string that is never freed.
-    unsafe { cstr_bytes(socket_path_ptr()) }.map(<[u8]>::to_vec)
+    SOCKET_PATH.with_borrow(Clone::clone)
 }
 
-pub fn set_socket_path(path: *const u8) {
-    SOCKET_PATH.set(path);
+/// Set the path of the socket. It ends at its first NUL byte, as a C string does.
+pub fn set_socket_path(path: &[u8]) {
+    SOCKET_PATH.set(Some(until_nul(path).to_vec()));
 }
 
-/// The command of the `-c` flag, a C string (null if it is not given).
-pub fn shell_command_ptr() -> *mut u8 {
-    SHELL_COMMAND.get()
+/// The command of the `-c` flag, or none if it is not given.
+pub fn shell_command_bytes() -> Option<Vec<u8>> {
+    SHELL_COMMAND.with_borrow(Clone::clone)
 }
 
-pub fn set_shell_command(command: *mut u8) {
-    SHELL_COMMAND.set(command);
+/// Set the command of the `-c` flag. It ends at its first NUL byte, as a C string does.
+pub fn set_shell_command(command: &[u8]) {
+    SHELL_COMMAND.set(Some(until_nul(command).to_vec()));
 }
 
 /// When the server started (zero in a client).
@@ -550,8 +542,8 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
     // before any other thread: the globals that it sets have no other reader or writer yet. The
     // pointers that it passes on point to C strings that live until the process ends.
     unsafe {
-        let mut path: *const u8 = null_mut();
-        let mut label: *mut u8 = null_mut();
+        let mut path: Option<Vec<u8>> = None;
+        let mut label: Option<Vec<u8>> = None;
         let mut feat: i32 = 0;
         let mut fflag: i32 = 0;
         let mut flags: client_flag = client_flag::empty();
@@ -605,7 +597,7 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
         for opt in options.by_ref() {
             match opt {
                 Opt::Flag(b'2') => tty_parse_features(b"256", b":,", &mut feat, None),
-                Opt::Arg(b'c', value) => set_shell_command(xstrdup_bytes(&value).as_ptr()),
+                Opt::Arg(b'c', value) => set_shell_command(&value),
                 Opt::Flag(b'D') => flags |= client_flag::NOFORK,
                 Opt::Flag(b'C') => {
                     if flags.intersects(client_flag::CONTROL) {
@@ -632,16 +624,10 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
                     std::process::exit(0);
                 }
                 Opt::Flag(b'l') => flags |= client_flag::LOGIN,
-                Opt::Arg(b'L', value) => {
-                    free(label as _);
-                    label = xstrdup_bytes(&value).as_ptr();
-                }
+                Opt::Arg(b'L', value) => label = Some(until_nul(&value).to_vec()),
                 Opt::Flag(b'N') => flags |= client_flag::NOSTARTSERVER,
                 Opt::Flag(b'q') => (),
-                Opt::Arg(b'S', value) => {
-                    free(path as _);
-                    path = xstrdup_bytes(&value).as_ptr();
-                }
+                Opt::Arg(b'S', value) => path = Some(until_nul(&value).to_vec()),
                 Opt::Arg(b'T', value) => tty_parse_features(&value, b":,", &mut feat, None),
                 Opt::Flag(b'u') => flags |= client_flag::UTF8,
                 Opt::Flag(b'v') => log_add_level(),
@@ -657,7 +643,7 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
         // The words that the scan did not use up are the command.
         let command = args.get(options.optind()..).unwrap_or_default();
 
-        if !shell_command_ptr().is_null() && !command.is_empty() {
+        if shell_command_bytes().is_some() && !command.is_empty() {
             usage(1);
         }
         if flags.intersects(client_flag::NOFORK) && !command.is_empty() {
@@ -740,39 +726,38 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
         // If socket is specified on the command-line with -S or -L, it is
         // used. Otherwise, $TMUX is checked and if that fails "default" is
         // used.
-        if path.is_null()
-            && label.is_null()
+        if path.is_none()
+            && label.is_none()
             && let Some(s) = std::env::var_os("TMUX")
             && let s = s.as_encoded_bytes()
             && s.first().is_some_and(|&first| first != b',')
         {
             let end = s.iter().position(|&b| b == b',').unwrap_or(s.len());
-            path = xstrdup_bytes(&s[..end]).as_ptr();
+            path = Some(until_nul(&s[..end]).to_vec());
         }
-        if path.is_null() {
-            let wanted = (!label.is_null()).then(|| CStr::from_ptr(label.cast()).to_bytes());
-            match make_label(wanted) {
-                Ok(made) => path = xstrdup_bytes(&made).as_ptr(),
-                Err(cause) => {
-                    let line = [cause.as_slice(), b"\n"].concat();
-                    _ = std::io::Write::write_all(&mut std::io::stderr(), &line);
-                    std::process::exit(1);
-                }
+        let path = match path {
+            Some(path) => path,
+            None => {
+                let made = match make_label(label.as_deref()) {
+                    Ok(made) => made,
+                    Err(cause) => {
+                        let line = [cause.as_slice(), b"\n"].concat();
+                        _ = std::io::Write::write_all(&mut std::io::stderr(), &line);
+                        std::process::exit(1);
+                    }
+                };
+                flags |= client_flag::DEFAULTSOCKET;
+                made
             }
-            flags |= client_flag::DEFAULTSOCKET;
-        }
-        set_socket_path(path);
-        free_(label);
+        };
+        set_socket_path(&path);
 
         // The retmux commands that run here and need no server (src/persist_saves.rs).
-        // SAFETY: path is the NUL terminated socket path set above.
         let words: Vec<Vec<u8>> = command
             .iter()
             .map(|word| word.to_bytes().to_vec())
             .collect();
-        if let Some(socket) = cstr_bytes(path)
-            && let Some(status) = crate::persist_saves::client_command(&words, socket)
-        {
+        if let Some(status) = crate::persist_saves::client_command(&words, until_nul(&path)) {
             std::process::exit(status);
         }
 

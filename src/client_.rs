@@ -344,7 +344,7 @@ pub unsafe extern "C-unwind" fn client_main(
         let mut cause: *mut u8 = null_mut();
         let mut ncaps: u32 = 0;
 
-        if !shell_command_ptr().is_null() {
+        if shell_command_bytes().is_some() {
             msg = msgtype::MSG_SHELL;
             flags |= client_flag::STARTSERVER;
         } else if argc == 0 {
@@ -372,7 +372,8 @@ pub unsafe extern "C-unwind" fn client_main(
         with_client(|c| c.flags = client_flags_now);
         log_debug!("flags are {:#x}", client_flags_now.bits() as c_ulonglong);
 
-        let socket_path = CStr::from_ptr(socket_path_ptr().cast()).to_bytes();
+        let socket_path = socket_path_bytes().unwrap_or_default();
+        let socket_path = socket_path.as_slice();
 
         // #ifdef HAVE_SYSTEMD
         #[cfg(feature = "systemd")]
@@ -811,7 +812,6 @@ fn client_dispatch_exit_message(data: &[u8]) {
 }
 
 /// The messages of the server that the client handles before it shows a session.
-#[expect(unsafe_code)]
 fn client_dispatch_wait(msg: &ServerMessage) {
     // static mut PLEDGE_APPLIED: i32 = 0;
 
@@ -863,9 +863,7 @@ fn client_dispatch_wait(msg: &ServerMessage) {
                 fatalx("bad MSG_SHELL string");
             }
 
-            // SAFETY: the shell command is set before the client starts, and nothing changes it.
-            let shellcmd = unsafe { cstr_bytes(shell_command_ptr()) };
-            client_exec(data, shellcmd);
+            client_exec(data, shell_command_bytes().as_deref());
         }
         msgtype::MSG_DETACH | msgtype::MSG_DETACHKILL => {
             let _ = client_send(msgtype::MSG_EXITING, &[]);
