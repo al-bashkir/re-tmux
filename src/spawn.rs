@@ -777,17 +777,12 @@ unsafe fn spawn_process(
         let mut ws: libc::winsize = zeroed();
 
         // Create an environment for this pane.
-        let child = Box::into_raw(Box::new(environ_for_session(Some(g.s), false)));
-        if !(*sc).environ.is_null() {
-            environ_copy((*sc).environ, child);
+        let none = environ_flags::empty();
+        let mut child = environ_for_session(Some(g.s), false);
+        if let Some(env) = (*sc).environ.as_ref() {
+            env.copy_to(&mut child);
         }
-        environ_set!(
-            child,
-            c!("TMUX_PANE"),
-            environ_flags::empty(),
-            "%{}",
-            (*new_wp).id,
-        );
+        child.set(b"TMUX_PANE", none, format!("%{}", (*new_wp).id).as_bytes());
 
         // Then the PATH environment variable. The session one is replaced from
         // the client if there is one because otherwise running "tmux new
@@ -795,23 +790,12 @@ unsafe fn spawn_process(
         if !c.is_null() && (*c).session.is_none() {
             // only unattached clients
             if let Some(ee) = (*c).environ.as_deref().and_then(|env| env.find(b"PATH")) {
-                environ_set!(
-                    child,
-                    c!("PATH"),
-                    environ_flags::empty(),
-                    "{}",
-                    _s(ee.value_ptr())
-                );
+                // A removed variable prints as a null pointer does.
+                child.set(b"PATH", none, ee.value().unwrap_or(b"(null)"));
             }
         }
-        if environ_find(child, c!("PATH")).is_null() {
-            environ_set!(
-                child,
-                c!("PATH"),
-                environ_flags::empty(),
-                "{}",
-                _s(_PATH_DEFPATH)
-            );
+        if child.find(b"PATH").is_none() {
+            child.set(b"PATH", none, _PATH_DEFPATH_STR.as_bytes());
         }
 
         // Then the shell. If respawning, use the old one.
@@ -828,13 +812,7 @@ unsafe fn spawn_process(
             .shell
             .as_ref()
             .map_or(&b"(null)"[..], |shell| shell.to_bytes());
-        environ_set!(
-            child,
-            c!("SHELL"),
-            environ_flags::empty(),
-            "{}",
-            _b(shell_text)
-        );
+        child.set(b"SHELL", none, shell_text);
 
         // Log the arguments we are going to use.
         log_debug!("spawn_pane: shell={}", _b(shell_text));
@@ -851,7 +829,7 @@ unsafe fn spawn_process(
                 .map_or(&b"(null)"[..], |cwd| cwd.to_bytes()))
         );
         argv_log("spawn_pan", &words);
-        environ_log!(child, "spawn_pan: environment ");
+        child.log("spawn_pan: environment ");
 
         // Initialize the window size.
         memset0(&raw mut ws);
@@ -920,7 +898,6 @@ unsafe fn spawn_process(
                         window_remove_pane_id(w, wp);
                     }
                     let _ = sys::sigprocmask_set(&oldset);
-                    environ_free(child);
                     return Err(cause);
                 }
                 Ok(sys::ForkPty::Parent(pid, master)) => {
@@ -956,7 +933,7 @@ unsafe fn spawn_process(
 
             // Child process. Set PWD to the working directory.
             if !actual_cwd.is_null() {
-                environ_set_cstr(child, c!("PWD"), environ_flags::empty(), actual_cwd);
+                child.set(b"PWD", none, CStr::from_ptr(actual_cwd.cast()).to_bytes());
             }
 
             // Update terminal escape characters from the session if available and
@@ -985,7 +962,7 @@ unsafe fn spawn_process(
             sys::closefrom(STDERR_FILENO + 1);
             let _ = sys::sigprocmask_set(&oldset);
             log_close();
-            environ_push(&proc_child, &*child);
+            environ_push(&proc_child, &child);
 
             // If given multiple arguments, use execvp().
             let argv = &(*new_wp).argv;
@@ -1032,8 +1009,6 @@ unsafe fn spawn_process(
 
         let _ = sys::sigprocmask_set(&oldset);
         window_pane_set_event_id(wp);
-
-        environ_free(child);
     }
     Ok(())
 }
@@ -1239,7 +1214,7 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
     // A C string ends at its first NUL.
     let cmd = CString::new(until_nul(cmd.as_bytes())).unwrap_or_default();
     let mut cmd_ptr: *mut u8 = cmd.as_ptr().cast_mut().cast();
-    let env = environ_create().as_ptr();
+    let mut env = Environ::new();
     // SAFETY: a context is valid with all zero bytes (no pointers, no flags, no cell).
     let mut sc: spawn_context = unsafe { zeroed() };
     sc.s = session_ptr_any(s);
@@ -1249,7 +1224,7 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
     sc.set_cell(lc);
     sc.argc = 1;
     sc.argv = &raw mut cmd_ptr;
-    sc.environ = env;
+    sc.environ = &raw mut env;
     sc.idx = -1;
     sc.cwd = c!("/tmp/");
     sc.flags =
@@ -1258,8 +1233,7 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
     let mut cause = null_mut();
     // SAFETY: the context is valid, and `cause` is a place for the error text.
     let wp = unsafe { spawn_pane(&raw mut sc, &raw mut cause) };
-    // SAFETY: `env` is an environment that this function made.
-    unsafe { environ_free(env) };
+    drop(env);
     drop(cmd);
     let Some(wp) = NonNull::new(wp).map(|wp| {
         // SAFETY: `spawn_pane` gave a valid pane.

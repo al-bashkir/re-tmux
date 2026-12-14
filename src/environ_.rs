@@ -11,7 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 
@@ -44,18 +44,11 @@ impl EnvironEntry {
     pub fn name_c(&self) -> &CStr {
         &self.name
     }
-
-    /// The value as a C string, null for a removed variable (adapter for code that reads C
-    /// strings).
-    pub fn value_ptr(&self) -> *const u8 {
-        self.value.as_ref().map_or(null(), |v| v.as_ptr().cast())
-    }
 }
 
 /// A set of environment variables, in `strcmp` order of their names.
 ///
-/// The entries are boxed: old code holds a pointer to an entry (from `environ_find`) while it
-/// reads the entry, and a box does not move when the map changes.
+/// The entries are boxed: a box does not move when the map changes.
 #[derive(Default)]
 pub struct Environ {
     entries: BTreeMap<Vec<u8>, Box<EnvironEntry>>,
@@ -213,88 +206,6 @@ impl Environ {
     }
 }
 
-pub fn environ_create() -> NonNull<Environ> {
-    NonNull::from(Box::leak(Box::new(Environ::new())))
-}
-
-/// Free an environment made by `environ_create` (adapter for old callers). A null pointer does
-/// nothing.
-///
-/// # Safety
-/// `env` is null or from `environ_create`, and nothing uses it after this.
-pub unsafe fn environ_free(env: *mut Environ) {
-    if !env.is_null() {
-        // SAFETY: as the caller says, `env` came from `Box::leak` in `environ_create`.
-        drop(unsafe { Box::from_raw(env) });
-    }
-}
-
-/// Copy the variables of `srcenv` to `dstenv` (adapter for old callers).
-///
-/// # Safety
-/// Both are valid pointers to an `Environ` that nothing else uses during the call.
-pub unsafe fn environ_copy(srcenv: *mut Environ, dstenv: *mut Environ) {
-    // With the same environment each variable would be set to what it has: nothing changes.
-    if srcenv != dstenv {
-        // SAFETY: as the caller says, and the two are not the same.
-        unsafe { (*srcenv).copy_to(&mut *dstenv) };
-    }
-}
-
-/// The variable of a name, null if there is none (adapter for old callers). The pointer is valid
-/// until the variable is changed or deleted.
-///
-/// # Safety
-/// `env` is a valid pointer to an `Environ`; `name` is a valid C string.
-pub unsafe fn environ_find(env: *mut Environ, name: *const u8) -> *const EnvironEntry {
-    // SAFETY: as the caller says.
-    let (env, name) = unsafe { (&*env, CStr::from_ptr(name.cast()).to_bytes()) };
-    env.find(name).map_or(null(), std::ptr::from_ref)
-}
-
-macro_rules! environ_set {
-   ($env:expr, $name:expr, $flags:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::environ_::environ_set_($env, $name, $flags, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use environ_set;
-
-/// Set a variable to a formatted text (adapter for `environ_set!`).
-///
-/// # Safety
-/// As `environ_set_cstr`.
-pub unsafe fn environ_set_(
-    env: *mut Environ,
-    name: *const u8,
-    flags: environ_flags,
-    args: std::fmt::Arguments,
-) {
-    let mut s = args.to_string().into_bytes();
-    s.push(b'\0');
-    // SAFETY: as the caller says; `s` ends with a NUL.
-    unsafe { environ_set_cstr(env, name, flags, s.as_ptr()) };
-}
-
-/// Set a variable from a C string, keeping its bytes as they are (adapter for old callers).
-///
-/// # Safety
-/// `env` is a valid pointer to an `Environ`; `name` and `value` are valid C strings.
-pub unsafe fn environ_set_cstr(
-    env: *mut Environ,
-    name: *const u8,
-    flags: environ_flags,
-    value: *const u8,
-) {
-    // SAFETY: as the caller says.
-    unsafe {
-        (*env).set(
-            CStr::from_ptr(name.cast()).to_bytes(),
-            flags,
-            CStr::from_ptr(value.cast()).to_bytes(),
-        );
-    }
-}
-
 /// The patterns of the option `update-environment` of an owner, or none if the owner is gone.
 fn environ_update_patterns(owner: OptionsOwner) -> Option<Vec<Vec<u8>>> {
     options_read(&[owner], |sets| sets[0].array_strings("update-environment")).flatten()
@@ -348,22 +259,6 @@ pub fn environ_push(child: &crate::sys::ChildProcess, env: &Environ) {
     crate::sys::set_environment(child, &vars);
 }
 
-macro_rules! environ_log {
-   ($env:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::environ_::environ_log_($env, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use environ_log;
-
-/// Log the variables (adapter for `environ_log!`).
-///
-/// # Safety
-/// `env` is a valid pointer to an `Environ`.
-pub unsafe fn environ_log_(env: *mut Environ, args: std::fmt::Arguments) {
-    // SAFETY: as the caller says.
-    unsafe { (*env).log(&args.to_string()) };
-}
-
 /// Run `f` with the global environment, or give none if it is not set up. `f` calls no other
 /// server code: it stops with a panic if `f` asks for the global environment again.
 pub fn with_global_environ<R>(f: impl FnOnce(&mut Environ) -> R) -> Option<R> {
@@ -409,9 +304,7 @@ pub fn environ_for_session(s: Option<SessionId>, no_term: bool) -> Environ {
         };
         s.and_then(|id| {
             st.sessions.with_any(id, |sess| {
-                sess.environ
-                    .as_ref()
-                    .map(|env| build(Some((env, sess.id))))
+                sess.environ.as_ref().map(|env| build(Some((env, sess.id))))
             })
         })
         .flatten()
@@ -471,7 +364,6 @@ mod tests {
         assert_eq!((a.value(), a.flags.bits()), (None, ENVIRON_HIDDEN.bits()));
         let n = env.find(b"N").unwrap();
         assert_eq!((n.value(), n.flags.bits()), (None, 0));
-        assert!(n.value_ptr().is_null());
     }
 
     #[test]
