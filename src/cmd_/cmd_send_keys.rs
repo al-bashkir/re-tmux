@@ -15,8 +15,7 @@
 // `window_pane_mode_has_command`, `window_pane_mode_key_table`, `window_pane_mode_command`, and the
 // write of the prefix of a mode entry), `window_pane_key_id` and `window_pane_key` take the raw
 // session, winlink and client, `server_client_handle_key` and `server_client_handle_key_after` take
-// a raw client and key event, and `key_bindings_ref_table`, `key_bindings_unref_table` and
-// `key_bindings_dispatch` take a raw key table.
+// a raw client and key event, and `key_bindings_get` gives the raw pointer of a binding.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::libc::strtol_prefix;
@@ -180,16 +179,13 @@ pub fn cmd_send_keys_inject_key(
     if let Some(table) = key_tables_get(&table_name, true) {
         let bd = key_bindings_get(table, key & !KEYC_MASK_FLAGS);
         if !bd.is_null() {
-            let ptr = key_table_ptr(table);
-            // SAFETY: `ptr` is the pointer of a table that the index holds. The reference that
-            // this takes keeps the table (and so the binding `bd`, which only a remove of the
-            // key or of the table frees) while the binding runs, and it is given back after. The
-            // dispatch queues the commands and does not change a table.
-            unsafe {
-                key_bindings_ref_table(ptr);
-                after = key_bindings_dispatch(&*bd, after, tc, None, Some(&target));
-                key_bindings_unref_table(ptr);
-            }
+            // The reference keeps the table (and so the binding `bd`, which only a remove of the
+            // key or of the table frees) while the binding runs, and it is given back after.
+            key_tables_ref(table);
+            // SAFETY: `bd` is the pointer of a binding of the table, which the reference above
+            // keeps. The dispatch queues the commands and does not change a table.
+            after = unsafe { key_bindings_dispatch(&*bd, after, tc, None, Some(&target)) };
+            key_tables_unref(table);
         }
     }
     after

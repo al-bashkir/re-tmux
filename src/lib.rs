@@ -3073,7 +3073,6 @@ type key_bindings = std::collections::BTreeMap<key_code, Box<key_binding>>;
 struct key_table {
     /// The name, which the bindings of the table point to (`key_binding::tablename`).
     name: CString,
-    id: KeyTableId,
     activity_time: timeval,
     key_bindings: key_bindings,
     default_key_bindings: key_bindings,
