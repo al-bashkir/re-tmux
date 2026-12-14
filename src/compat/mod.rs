@@ -2,7 +2,6 @@ pub mod b64;
 pub mod getopt;
 pub mod imsg;
 pub mod imsg_buffer;
-pub mod reallocarray;
 pub mod systemd;
 
 mod setproctitle;
