@@ -269,7 +269,7 @@ pub fn colour_toescape(c: Option<ClientId>, mut colour: i32, bg: bool) -> Option
     let client = c.and_then(|c| {
         with_client(c, |c| {
             let open = c.tty.flags.intersects(tty_flags::TTY_OPENED) && c.tty.term.is_some();
-            (open.then(|| c.tty.term().flags), c.theme_colours)
+            (open.then(|| c.tty.term().flags), c.tty.theme_colours)
         })
     });
     if let Some((Some(term), _)) = client {

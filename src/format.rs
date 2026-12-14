@@ -1512,7 +1512,7 @@ pub fn format_cb_client_control_mode(ft: &format_tree) -> format_table_type {
 }
 
 pub fn format_cb_client_discarded(ft: &format_tree) -> format_table_type {
-    ft.with_client(|c| format!("{}", c.discarded).into())
+    ft.with_client(|c| format!("{}", c.tty.total_discarded).into())
         .unwrap_or_default()
 }
 
@@ -1600,7 +1600,7 @@ pub fn format_cb_client_termtype(ft: &format_tree) -> format_table_type {
 
 /// Callback for `client_theme`.
 pub fn format_cb_client_theme(ft: &format_tree) -> format_table_type {
-    ft.with_client(|c| match c.theme {
+    ft.with_client(|c| match c.tty.theme {
         client_theme::THEME_DARK => "dark".into(),
         client_theme::THEME_LIGHT => "light".into(),
         client_theme::THEME_UNKNOWN => format_table_type::None,

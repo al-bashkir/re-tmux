@@ -315,7 +315,7 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
 /// Turn the clip of the overlay of a client on or off: the popup turns it off while it draws its
 /// own cells and while it parses the output of its job. A client that is gone is not changed.
 fn popup_set_overlay_clip(c: ClientId, clip: bool) {
-    with_state(|st| st.clients.with_mut_any(c, |c| c.overlay_clip = clip));
+    with_state(|st| st.clients.with_mut_any(c, |c| c.tty.overlay_clip = clip));
 }
 
 fn popup_free_cb(_c: ClientId, id: PopupId) {
@@ -673,7 +673,8 @@ impl JobHandler for PopupJobHandler {
 /// The ID of the popup that the client shows, if the overlay of the client is a popup.
 fn popup_id_of(c: ClientId) -> Option<PopupId> {
     with_client(c, |cl| {
-        cl.overlay
+        cl.tty
+            .overlay
             .filter(|(ops, _)| std::ptr::eq(*ops, &POPUP_OVERLAY))
             .map(|(_, id)| id)
     })

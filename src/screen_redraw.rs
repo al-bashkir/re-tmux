@@ -1764,7 +1764,7 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
                 c.flags.intersects(client_flag::UTF8) && c.tty.term().has(tty_code_code::TTYC_BIDI),
                 (c.tty.sx, c.tty.sy),
                 c.message_string.is_some() || c.prompt_id.is_some(),
-                c.overlay,
+                c.tty.overlay,
             )
         })
     })?;

@@ -96,14 +96,14 @@ impl MouseDragRelease {
 
 /// Set an overlay on client.
 pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: PopupId) {
-    if with_client(c, |cl| cl.overlay.is_some()).unwrap_or(false) {
+    if with_client(c, |cl| cl.tty.overlay.is_some()).unwrap_or(false) {
         server_client_clear_overlay(c);
     }
 
     with_state(|st| {
         st.clients.with_mut_any(c, |cl| {
-            cl.overlay = Some((ops, id));
-            cl.overlay_clip = true;
+            cl.tty.overlay = Some((ops, id));
+            cl.tty.overlay_clip = true;
         })
     });
 
@@ -115,7 +115,7 @@ pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: Pop
 
 /// Clear overlay mode on client.
 pub fn server_client_clear_overlay(c: ClientId) {
-    let Some((ops, id)) = with_client(c, |cl| cl.overlay).flatten() else {
+    let Some((ops, id)) = with_client(c, |cl| cl.tty.overlay).flatten() else {
         return;
     };
 
@@ -123,8 +123,8 @@ pub fn server_client_clear_overlay(c: ClientId) {
 
     with_state(|st| {
         st.clients.with_mut_any(c, |cl| {
-            cl.overlay = None;
-            cl.overlay_clip = false;
+            cl.tty.overlay = None;
+            cl.tty.overlay_clip = false;
             cl.tty.flags &= !(tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
         })
     });
@@ -313,8 +313,8 @@ pub(crate) fn client_new(id: u64) -> Box<client> {
 
     c.tty.sx = 80;
     c.tty.sy = 24;
-    c.theme_colours = [8; COLOUR_THEME_COUNT];
-    c.theme = client_theme::THEME_UNKNOWN;
+    c.tty.theme_colours = [8; COLOUR_THEME_COUNT];
+    c.tty.theme = client_theme::THEME_UNKNOWN;
 
     c.flags |= client_flag::FOCUSED;
 
@@ -2297,7 +2297,7 @@ unsafe fn server_client_handle_key0(
             }
             status_message_clear_id(id);
         }
-        if let Some((ops, popup)) = with_client(id, |c| c.overlay).flatten() {
+        if let Some((ops, popup)) = with_client(id, |c| c.tty.overlay).flatten() {
             let close = (ops.key)(id, popup, ev);
             if close {
                 server_client_clear_overlay(id);
@@ -2789,7 +2789,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         (*tty).flags &= !tty_flags::TTY_BLOCK;
 
         // Get mode from overlay if any, else from screen.
-        if let Some((ops, id)) = (*c).overlay {
+        if let Some((ops, id)) = (*c).tty.overlay {
             if let Some((overlay_s, overlay_cx, overlay_cy)) = (ops.mode)(id) {
                 (s, cx, cy) = (overlay_s, overlay_cx, overlay_cy);
             }
@@ -2818,7 +2818,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         if (*c).prompt_id.is_some() {
             prompt = true;
             (cx, cy) = status_prompt_cursor(client_id_of(c));
-        } else if !wp.is_null() && (*c).overlay.is_none() {
+        } else if !wp.is_null() && (*c).tty.overlay.is_none() {
             if (*w).menu.is_some() {
                 let (_, ox, oy, sx, sy) = tty_window_offset(&*tty);
                 if cx < ox || cx >= ox.wrapping_add(sx) || cy < oy || cy >= oy.wrapping_add(sy) {
@@ -2880,7 +2880,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
                     mode &= !mode_flag::MODE_CURSOR;
                 }
             }
-        } else if (*c).overlay.is_none() || s.is_null() {
+        } else if (*c).tty.overlay.is_none() || s.is_null() {
             mode &= !mode_flag::MODE_CURSOR;
         }
         if !pane_mode.intersects(mode_flag::MODE_SYNC) {
@@ -2897,7 +2897,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         // For focus-follows-mouse, we need all-motion mode to receive
         // movement events.
         if oo.number("mouse") != 0 {
-            if (*c).overlay.is_none() && (*w).menu.is_none() {
+            if (*c).tty.overlay.is_none() && (*w).menu.is_none() {
                 mode &= !ALL_MOUSE_MODES;
                 for loop_ in window_panes(w).map(NonNull::as_ptr) {
                     if window_pane_with_shown_screen(&*loop_, |s| {
@@ -2919,7 +2919,7 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
         }
 
         // Clear bracketed paste mode if at the prompt.
-        if (*c).overlay.is_none() && prompt {
+        if (*c).tty.overlay.is_none() && prompt {
             mode &= !mode_flag::MODE_BRACKETPASTE;
         }
 
@@ -3506,7 +3506,7 @@ fn server_client_dispatch_resize(id: ClientId) {
         old
     };
     recalculate_sizes();
-    if let Some((ops, popup)) = with_client(id, |c| c.overlay).flatten() {
+    if let Some((ops, popup)) = with_client(id, |c| c.tty.overlay).flatten() {
         (ops.resize)(popup);
     }
     server_redraw_client_id(id);
@@ -4055,7 +4055,7 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
         let option = options_global_number("theme");
         if option == 1 {
             for i in 0..COLOUR_THEME_COUNT {
-                (*c).theme_colours[i] = colour_theme_terminal_colour(i as u32);
+                (*c).tty.theme_colours[i] = colour_theme_terminal_colour(i as u32);
             }
             return;
         }
@@ -4065,7 +4065,7 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
         ft.defaults(Some(id), None, None, None);
 
         // Without a theme report from the terminal, use the theme of its background colour.
-        let mut theme = (*c).theme;
+        let mut theme = (*c).tty.theme;
         if theme == client_theme::THEME_UNKNOWN {
             theme = colour_totheme((*c).tty.bg);
         }
@@ -4075,7 +4075,7 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
             _ => (),
         }
         for i in 0..COLOUR_THEME_COUNT {
-            (*c).theme_colours[i] = 8;
+            (*c).tty.theme_colours[i] = 8;
             let Some(name) = colour_theme_option(i as u32, theme) else {
                 continue;
             };
@@ -4086,7 +4086,7 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
             if colour == -1 || colour & COLOUR_FLAG_THEME != 0 {
                 continue;
             }
-            (*c).theme_colours[i] = colour;
+            (*c).tty.theme_colours[i] = colour;
         }
     }
 }
@@ -4095,18 +4095,18 @@ pub unsafe fn server_client_update_theme_colours(c: *mut client) {
 #[expect(unsafe_code)]
 unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
     unsafe {
-        let old = (*c).theme;
+        let old = (*c).tty.theme;
 
         if theme == client_theme::THEME_LIGHT {
-            (*c).theme = client_theme::THEME_LIGHT;
+            (*c).tty.theme = client_theme::THEME_LIGHT;
             events_fire_client("client-light-theme", client_id_of(c));
         } else {
-            (*c).theme = client_theme::THEME_DARK;
+            (*c).tty.theme = client_theme::THEME_DARK;
             events_fire_client("client-dark-theme", client_id_of(c));
         }
 
         // If the theme has changed, update the theme colours and redraw the client.
-        if (*c).theme != old {
+        if (*c).tty.theme != old {
             server_client_update_theme_colours(c);
             if (*c).tty.flags.intersects(tty_flags::TTY_OPENED) {
                 tty_invalidate(&mut (*c).tty);

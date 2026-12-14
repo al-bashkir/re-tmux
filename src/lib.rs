@@ -2187,6 +2187,26 @@ struct tty_style_ctx {
 #[repr(C)]
 struct tty {
     client: *mut client,
+    /// The name of the client, as it was when the tty was set up (the client gets its name before
+    /// that, and keeps it), or none: the tty writes it in the log. Zero bytes are none.
+    name: Option<Box<[u8]>>,
+    /// Does the client show UTF-8? The copy of the flag of the client: it is set when the tty opens
+    /// and when the features of the terminal turn it on, and nothing else sets the flag after the
+    /// client is identified.
+    utf8: bool,
+    /// The overlay that the client shows: what it does and the ID of its popup. Zero bytes are
+    /// none.
+    overlay: Option<(&'static overlay_ops, PopupId)>,
+    /// True while the overlay hides cells: the tty asks it which cells it may draw. The popup
+    /// turns it off while it draws its own cells, and while it parses the output of its job.
+    overlay_clip: bool,
+    /// The theme that the terminal of the client reported.
+    theme: client_theme,
+    /// The terminal colour for each theme colour, 8 (default) if none.
+    theme_colours: [i32; COLOUR_THEME_COUNT],
+    /// The number of bytes that the client lost because it did not keep up (`client_discarded`).
+    /// `discarded` is the count of the block that is running now.
+    total_discarded: usize,
     /// The timers carry the ID of the client in their callbacks.
     start_timer: Timer,
     clipboard_timer: Timer,
@@ -2854,7 +2874,6 @@ struct client {
     ttyname: Option<Box<[u8]>>,
     tty: tty,
 
-    discarded: usize,
     redraw: usize,
 
     /// The cached scene of the window the client draws (see `screen_redraw.rs`).
@@ -2873,9 +2892,6 @@ struct client {
     status: status_line,
     /// The timer that redraws the status line for an animation of a format (see `cycle_start_timer` in `format.rs`).
     cycle_timer: Timer,
-    theme: client_theme,
-    /// The terminal colour for each theme colour, 8 (default) if none.
-    theme_colours: [i32; COLOUR_THEME_COUNT],
 
     flags: client_flag,
 
@@ -2915,13 +2931,6 @@ struct client {
     pan_window: Option<WindowId>,
     pan_ox: c_uint,
     pan_oy: c_uint,
-
-    /// The overlay that the client shows: what it does and the ID of its popup. Zero bytes are
-    /// none.
-    overlay: Option<(&'static overlay_ops, PopupId)>,
-    /// True while the overlay hides cells: the tty asks it which cells it may draw. The popup
-    /// turns it off while it draws its own cells, and while it parses the output of its job.
-    overlay_clip: bool,
 
     files: client_files,
     source_file_depth: c_uint,

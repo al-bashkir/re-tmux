@@ -1211,7 +1211,7 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
                         && (*(*c).session_ptr()).attached != 0
                         && (*c).flags.intersects(client_flag::FOCUSED)
                         && (*(*(*c).session_ptr()).curw_ptr()).window_ptr() == (*wp).window_ptr()
-                        && (*c).overlay.is_none()
+                        && (*c).tty.overlay.is_none()
                         && (*(*wp).window_ptr()).menu.is_none()
                     {
                         focused = true;
@@ -5341,7 +5341,13 @@ pub unsafe fn window_pane_mode_command(
 fn client_colours_for(c: ClientId, w: WindowId) -> Option<(i32, i32, client_theme)> {
     let (flags, s, bg, fg, theme) = with_state(|st| {
         st.clients.with(c, |c| {
-            (c.flags, client_session_id(c), c.tty.bg, c.tty.fg, c.theme)
+            (
+                c.flags,
+                client_session_id(c),
+                c.tty.bg,
+                c.tty.fg,
+                c.tty.theme,
+            )
         })
     })?;
     if flags.intersects(CLIENT_UNATTACHEDFLAGS) {

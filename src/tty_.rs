@@ -20,12 +20,10 @@
 //! `tty_send_requests`, `tty_repeat_requests`, `tty_close`, `tty_free`) take `&mut tty` and are
 //! safe. What is still unsafe is marked with `expect(unsafe_code)`, and this is the whole list:
 //! - the back pointer of the tty to its client. The tty is a field
-//!   of the client, and it reads client fields (the descriptor, the name, the overlay, the theme,
-//!   the discard count) through the back pointer, one field at a time, so that no reference to the
-//!   whole client is made. This pointer stays and is not replaced by an identifier: a read by
-//!   identifier under a live `&mut tty` makes a second reference to the same client, and it costs
-//!   a lookup in the table for each read, on the path that draws every cell. The tty owns its
-//!   terminal (`tty.term()` gives a reference to it);
+//!   of the client, and it reads the descriptor of the client through the back pointer, one field
+//!   at a time, so that no reference to the whole client is made. The overlay, the theme, the
+//!   count of lost bytes, the name and the UTF-8 flag are the fields of the tty itself. The tty
+//!   owns its terminal (`tty.term()` gives a reference to it);
 //! - the pane target of a command (`TtyTarget::set_client`), which takes a pane pointer from the
 //!   table (the walk over the clients of a write, `tty_write`, borrows each client through the
 //!   table, and the image commands go by the IDs of the client and the pane);
@@ -116,9 +114,27 @@ pub unsafe fn tty_init(tty_ptr: *mut tty, c: *mut client) -> i32 {
             return -1;
         }
 
+        // The fields that the client had before the tty took them (the overlay, the theme and the
+        // count of lost bytes) are not a part of the set-up: they stay as they are.
+        let (overlay, overlay_clip, theme, theme_colours, total_discarded) = {
+            let tty = &*tty_ptr;
+            (
+                tty.overlay,
+                tty.overlay_clip,
+                tty.theme,
+                tty.theme_colours,
+                tty.total_discarded,
+            )
+        };
         memset0(tty_ptr);
         let tty = &mut *tty_ptr;
         tty.client = c;
+        tty.name.clone_from(&(*c).name);
+        tty.overlay = overlay;
+        tty.overlay_clip = overlay_clip;
+        tty.theme = theme;
+        tty.theme_colours = theme_colours;
+        tty.total_discarded = total_discarded;
 
         tty.cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
         tty.ccolour = -1;
@@ -230,74 +246,35 @@ impl tty {
         self.term().number(code)
     }
 
-    /// Does the client of the tty clip its drawing to the overlay? The fields of the client that
-    /// follow are read through the back pointer, one field each: the tty is a part of the client,
-    /// so no reference to the whole client is made. A tty with no client (not initialised) gives
-    /// the value of an empty client.
-    #[expect(unsafe_code)]
+    /// Does the client of the tty clip its drawing to the overlay?
     pub fn client_overlay_clip(&self) -> bool {
-        // SAFETY: the client of an initialised tty is valid (it owns the tty), and the read of one
-        // field makes no reference.
-        !self.client.is_null() && unsafe { (&raw const (*self.client).overlay_clip).read() }
+        self.overlay_clip
     }
 
     /// The overlay of the client, if it clips.
-    #[expect(unsafe_code)]
     pub fn client_overlay(&self) -> Option<(&'static overlay_ops, PopupId)> {
-        if self.client.is_null() {
-            return None;
-        }
-        // SAFETY: as `client_overlay_clip`.
-        unsafe {
-            (&raw const (*self.client).overlay)
-                .read()
-                .filter(|_| (&raw const (*self.client).overlay_clip).read())
-        }
+        self.overlay.filter(|_| self.overlay_clip)
     }
 
     /// Does the client show UTF-8?
-    #[expect(unsafe_code)]
     pub fn client_utf8(&self) -> bool {
-        // SAFETY: as `client_overlay_clip`.
-        !self.client.is_null()
-            && unsafe { (&raw const (*self.client).flags).read() }.intersects(client_flag::UTF8)
+        self.utf8
     }
 
     /// The theme of the client.
-    #[expect(unsafe_code)]
     pub fn client_theme(&self) -> client_theme {
-        if self.client.is_null() {
-            return client_theme::THEME_UNKNOWN;
-        }
-        // SAFETY: as `client_overlay_clip`.
-        unsafe { (&raw const (*self.client).theme).read() }
+        self.theme
     }
 
-    /// The colour that the client has for the theme colour `n`, or None for no client.
-    #[expect(unsafe_code)]
+    /// The colour that the client has for the theme colour `n`, or None if `n` is not a theme
+    /// colour.
     pub fn client_theme_colour(&self, n: usize) -> Option<i32> {
-        if n >= COLOUR_THEME_COUNT || self.client.is_null() {
-            return None;
-        }
-        // SAFETY: as `client_overlay_clip`; `n` is inside the array.
-        unsafe {
-            Some(
-                (&raw const (*self.client).theme_colours)
-                    .cast::<i32>()
-                    .add(n)
-                    .read(),
-            )
-        }
+        self.theme_colours.get(n).copied()
     }
 
     /// The name of the client, for the log.
-    #[expect(unsafe_code)]
     pub fn client_name(&self) -> DisplayBytes<'_> {
-        if self.client.is_null() {
-            return _b(b"(null)");
-        }
-        // SAFETY: as `client_overlay_clip`.
-        unsafe { _b(client_name_of(&(*self.client).name)) }
+        _b(client_name_of(&self.name))
     }
 
     /// The descriptor of the client, or none if it has none (or the tty has no client). The client
@@ -308,18 +285,15 @@ impl tty {
         if self.client.is_null() {
             return None;
         }
-        // SAFETY: as `client_overlay_clip`: one field is read, with no reference to the whole
-        // client.
+        // SAFETY: the client of an initialised tty is valid (it owns the tty), and the read of one
+        // field makes no reference to the whole client.
         let fd = unsafe { (&raw const (*self.client).fd).as_ref() }?;
         fd.as_deref().map(std::os::fd::AsFd::as_fd)
     }
 
     /// Count `n` bytes of the output of the client as discarded (the client cannot keep up).
-    #[expect(unsafe_code)]
     fn client_add_discarded(&mut self, n: usize) {
-        // SAFETY: as `client_overlay_clip`: one field is changed, with no reference to the whole
-        // client.
-        unsafe { (*self.client).discarded += n };
+        self.total_discarded += n;
     }
 
     /// Should this terminal use ACS in place of UTF-8 line drawing?
@@ -400,7 +374,7 @@ pub extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, data: *mut c
     // log_debug("%s: %zu discarded", (*c).name, tty.discarded);
 
     c.flags |= CLIENT_ALLREDRAWFLAGS;
-    c.discarded += tty.discarded;
+    tty.total_discarded += tty.discarded;
 
     if tty.discarded < TTY_BLOCK_STOP(tty.sx, tty.sy) as usize {
         tty.flags &= !tty_flags::TTY_BLOCK;
@@ -493,9 +467,12 @@ pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c
 #[expect(unsafe_code)]
 pub unsafe fn tty_open(tty_ptr: *mut tty, cause: *mut *mut u8) -> i32 {
     unsafe {
+        let c = (*tty_ptr).client;
+        // The flag of the client is copied when the tty opens: only the features of the terminal
+        // change it later (`tty_apply_client_features`).
+        (*tty_ptr).utf8 = (*c).flags.intersects(client_flag::UTF8);
         let term = tty_term_for_tty(tty_ptr, cause);
         let tty = &mut *tty_ptr;
-        let c = tty.client;
 
         tty.term = term;
         if tty.term.is_none() {
@@ -845,7 +822,11 @@ pub unsafe fn tty_update_features(tty_ptr: *mut tty) {
         let c = tty.client;
 
         let term = tty.term.as_deref_mut().expect("the tty has no terminal");
-        if tty_apply_client_features(c, term) {
+        let applied = tty_apply_client_features(c, term);
+        if applied.utf8 {
+            tty.utf8 = true;
+        }
+        if applied.new {
             tty_term_apply_overrides(term, &tty_option_strings("terminal-overrides"));
         }
 
@@ -2160,7 +2141,7 @@ impl TtyTarget {
 /// - `TtyTarget::redraw_for`: the pane in the table of panes, or the client that it gets (a popup
 ///   is not looked up through the table of clients);
 /// - the overlay check of `tty_check_overlay_range`: the table of popups, and the overlay that the
-///   tty reads through its own client field by field;
+///   tty holds;
 /// - the commands (`tty_cmd_*`): the client that they get, the options, and the stores of
 ///   hyperlinks and images.
 pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
@@ -2206,7 +2187,7 @@ pub fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>)
         || !tty_full_width(tty, ctx)
         || tty_fake_bce(tty, &ctx.style_ctx.defaults, ctx.bg)
         || (!tty.has(tty_code_code::TTYC_ICH) && !tty.has(tty_code_code::TTYC_ICH1))
-        || c.overlay_clip
+        || tty.overlay_clip
     {
         tty_draw_pane(tty, ctx, src.screen(), ctx.ocy);
         return;
@@ -2231,7 +2212,7 @@ pub fn tty_cmd_deletecharacter(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>)
         || !tty_full_width(tty, ctx)
         || tty_fake_bce(tty, &ctx.style_ctx.defaults, ctx.bg)
         || (!tty.has(tty_code_code::TTYC_DCH) && !tty.has(tty_code_code::TTYC_DCH1))
-        || c.overlay_clip
+        || tty.overlay_clip
     {
         tty_draw_pane(tty, ctx, src.screen(), ctx.ocy);
         return;
@@ -2266,7 +2247,7 @@ pub fn tty_cmd_insertline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || !tty.has(tty_code_code::TTYC_IL1)
         || ctx.sx == 1
         || ctx.sy == 1
-        || c.overlay_clip
+        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2298,7 +2279,7 @@ pub fn tty_cmd_deleteline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || !tty.has(tty_code_code::TTYC_DL1)
         || ctx.sx == 1
         || ctx.sy == 1
-        || c.overlay_clip
+        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2334,7 +2315,7 @@ pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || (!tty.has(tty_code_code::TTYC_RI) && !tty.has(tty_code_code::TTYC_RIN))
         || ctx.sx == 1
         || ctx.sy == 1
-        || c.overlay_clip
+        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2362,7 +2343,7 @@ pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || !tty.has(tty_code_code::TTYC_CSR)
         || ctx.sx == 1
         || ctx.sy == 1
-        || c.overlay_clip
+        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2402,7 +2383,7 @@ pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
         || (!tty.has(tty_code_code::TTYC_RI) && !tty.has(tty_code_code::TTYC_RIN))
         || ctx.sx == 1
         || ctx.sy == 1
-        || c.overlay_clip
+        || tty.overlay_clip
     {
         tty_redraw_region(c, ctx, src.screen());
         return;
@@ -2483,7 +2464,7 @@ pub fn tty_cmd_clearscreen(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
 pub fn tty_cmd_alignmenttest(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
     let tty = &mut c.tty;
 
-    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) || c.overlay_clip {
+    if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER) || tty.overlay_clip {
         ctx.target.redraw_for(c);
         return;
     }
@@ -2748,7 +2729,7 @@ pub fn tty_cmd_syncstart(c: &mut client, ctx: &tty_ctx, _src: &tty_src<'_>) {
         tty_sync_start(tty);
     } else if !flags.intersects(tty_ctx_flags::TTY_CTX_OVERLAY_SYNC) {
         // This is a pane. If there is an overlay, always start; otherwise, only if requested.
-        if flags.intersects(tty_ctx_flags::TTY_CTX_SYNC) || c.overlay.is_some() {
+        if flags.intersects(tty_ctx_flags::TTY_CTX_SYNC) || tty.overlay.is_some() {
             tty_sync_start(tty);
         }
     }
@@ -3876,26 +3857,32 @@ impl TermClient for TermHost {
     }
 
     fn apply_features(&mut self, term: &mut tty_term) -> bool {
-        // SAFETY: the client of a tty that opens is valid.
-        unsafe { tty_apply_client_features(self.0, term) }
+        // SAFETY: the client of a tty that opens is valid, and no reference to its tty lives now.
+        unsafe {
+            let applied = tty_apply_client_features(self.0, term);
+            if applied.utf8 {
+                (*self.0).tty.utf8 = true;
+            }
+            applied.new
+        }
     }
 }
 
-/// Apply the features of the client `c` to its terminal. True if the terminal gets a new feature.
-/// The client shows UTF-8 after the feature "utf8" (adapter for the client, which the tty holds
-/// by pointer).
+/// Apply the features of the client `c` to its terminal. The client shows UTF-8 after the feature
+/// "utf8": the flag of the client is set, and the caller sets the copy of it in the tty (adapter
+/// for the client, which the tty holds by pointer).
 ///
 /// # Safety
 /// `c` points to a client.
 #[expect(unsafe_code)]
-unsafe fn tty_apply_client_features(c: *mut client, term: &mut tty_term) -> bool {
+unsafe fn tty_apply_client_features(c: *mut client, term: &mut tty_term) -> AppliedFeatures {
     // SAFETY: as the caller says. Each field is read and written by itself.
     unsafe {
         let applied = tty_apply_features((*c).term_features & !(*c).term_nofeatures, term);
         if applied.utf8 {
             (*c).flags |= client_flag::UTF8;
         }
-        applied.new
+        applied
     }
 }
 
@@ -4038,6 +4025,52 @@ mod tests {
     #[test]
     fn a_bright_aixterm_colour_is_kept_for_another_bright_aixterm_colour() {
         assert!(bright_kept_by_fg_change(91, 92));
+    }
+
+    /// The set-up of the tty of a client whose descriptor is a terminal (the master side of a
+    /// pseudo terminal, which needs no process): the tty is reset, but the overlay, the theme, the
+    /// theme colours and the count of lost bytes stay, and the tty takes a copy of the name.
+    #[test]
+    #[expect(unsafe_code)]
+    fn the_set_up_of_a_tty_keeps_the_fields_that_the_client_had_before() {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/ptmx")
+        else {
+            return;
+        };
+        let mut c = crate::server_client::client_new(1);
+        c.name = Some(Box::from(&b"client-1"[..]));
+        c.fd = Some(Box::new(std::os::fd::OwnedFd::from(file)));
+        // The size of a new client, and what the set-up must not reset.
+        assert_eq!((c.tty.sx, c.tty.sy), (80, 24));
+        assert!(c.tty.theme == client_theme::THEME_UNKNOWN);
+        assert_eq!(c.tty.theme_colours, [8; COLOUR_THEME_COUNT]);
+        c.tty.overlay_clip = true;
+        c.tty.theme = client_theme::THEME_DARK;
+        c.tty.theme_colours[3] = 5;
+        c.tty.total_discarded = 7;
+        c.tty.written = 9;
+        c.tty.utf8 = true;
+
+        let cp: *mut client = &mut *c;
+        // SAFETY: `cp` is the client in the box, which is not moved, and nothing else uses it.
+        assert_eq!(unsafe { tty_init(&raw mut (*cp).tty, cp) }, 0);
+
+        assert!(c.tty.overlay_clip);
+        assert!(c.tty.overlay.is_none());
+        assert!(c.tty.theme == client_theme::THEME_DARK);
+        assert_eq!(c.tty.theme_colours[3], 5);
+        assert_eq!(c.tty.total_discarded, 7);
+        assert_eq!(c.tty.name.as_deref(), Some(&b"client-1"[..]));
+        // The rest is reset, as the C code zeroes the tty and then sets the defaults.
+        assert_eq!((c.tty.sx, c.tty.sy), (0, 0));
+        assert_eq!(c.tty.written, 0);
+        assert!(!c.tty.utf8);
+        assert_eq!((c.tty.ccolour, c.tty.fg, c.tty.bg), (-1, -1, -1));
+        assert_eq!(c.tty.mouse_last_pane, -1);
+        assert!(c.tty.cstyle == screen_cursor_style::SCREEN_CURSOR_DEFAULT);
     }
 
     #[test]

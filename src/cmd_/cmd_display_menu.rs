@@ -726,7 +726,7 @@ fn cmd_display_popup_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
             c.tty.sx,
             c.tty.sy,
             c.flags.intersects(client_flag::CONTROL),
-            c.overlay.is_some(),
+            c.tty.overlay.is_some(),
         )
     }) else {
         return cmd_retval::CMD_RETURN_ERROR;
