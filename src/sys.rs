@@ -569,6 +569,109 @@ pub(crate) fn set_variable(_child: &ChildProcess, name: &[u8], value: &[u8]) {
     unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), 1) };
 }
 
+/// True once this process has started a thread (see `spawn_thread`).
+static THREAD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Start a thread (`std::thread::Builder::spawn`). Every thread of the process starts here, so the
+/// process knows if it is single-threaded: the functions that change or read the state of the whole
+/// process, that C does without a lock (the environment, the locale, the time zone), stop with a
+/// panic once a thread was started, in place of a data race.
+pub(crate) fn spawn_thread<F, T>(
+    name: Option<&str>,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    // The flag is set before the start, so a thread that is running always shows it.
+    THREAD_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut builder = std::thread::Builder::new();
+    if let Some(name) = name {
+        builder = builder.name(name.to_owned());
+    }
+    builder.spawn(f)
+}
+
+/// Stop with a panic if this process has started a thread: `what` is the call that needs one
+/// thread.
+pub(crate) fn assert_one_thread(what: &str) {
+    assert!(
+        !THREAD_STARTED.load(std::sync::atomic::Ordering::SeqCst),
+        "{what}: the process has started a thread"
+    );
+}
+
+/// The strings of the environment of the process, as the C array `environ` holds them (`NAME=value`,
+/// or any text). It is for the start of the process, before a thread starts: it stops with a panic
+/// after that.
+pub(crate) fn environ_entries() -> Vec<Vec<u8>> {
+    assert_one_thread("environ_entries");
+    let mut out = Vec::new();
+    // SAFETY: `environ` is null or a list of C strings that ends with a null pointer. No thread was
+    // started (the check above), and no code of the process calls `setenv` or `putenv` between
+    // here and the end of the copy, so nothing changes the list or the strings while they are read.
+    unsafe {
+        let mut var = crate::libc::environ;
+        while !var.is_null() && !(*var).is_null() {
+            out.push(std::ffi::CStr::from_ptr((*var).cast()).to_bytes().to_vec());
+            var = var.add(1);
+        }
+    }
+    out
+}
+
+/// Set the locale of a category (`setlocale`) to the one that `locale` names ("" is the one of the
+/// environment). The result is true if the system has that locale. It is for the start of the
+/// process, before a thread starts: it stops with a panic after that.
+pub(crate) fn set_locale(category: libc::c_int, locale: &std::ffi::CStr) -> bool {
+    assert_one_thread("set_locale");
+    // SAFETY: `locale` is a C string that lives for the call, and `setlocale` copies it. No thread
+    // was started (the check above), so no other thread reads the locale.
+    !unsafe { libc::setlocale(category, locale.as_ptr()) }.is_null()
+}
+
+/// The name of the character set of the locale of `LC_CTYPE` (`nl_langinfo` of `CODESET`), without
+/// the NUL byte. It is for the start of the process, before a thread starts: it stops with a panic
+/// after that.
+pub(crate) fn codeset() -> Vec<u8> {
+    assert_one_thread("codeset");
+    // SAFETY: `nl_langinfo` gives a C string that stays valid until the next call of `setlocale` or
+    // `nl_langinfo`, and it is copied at once. No thread was started (the check above).
+    unsafe { c_string(libc::nl_langinfo(libc::CODESET).cast()) }
+}
+
+/// Read the time zone from the environment and the system files (`tzset`). It is for the start of
+/// the process, before a thread starts: it stops with a panic after that.
+pub(crate) fn tzset() {
+    assert_one_thread("tzset");
+    // SAFETY: `tzset` has no argument. No thread was started (the check above), so no other thread
+    // changes the environment or uses the time zone while it runs.
+    unsafe { crate::libc::tzset() }
+}
+
+/// The time in milliseconds from the monotonic clock (`clock_gettime`), or from the real-time
+/// clock if the monotonic clock fails.
+pub(crate) fn monotonic_ms() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is valid for a write, and `clock_gettime` keeps no pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) } != 0 {
+        // The result is not tested, as in C: `ts` stays zero if this call fails too.
+        // SAFETY: as above.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut ts) };
+    }
+    (ts.tv_sec as u64 * 1000) + (ts.tv_nsec as u64 / 1000000)
+}
+
+/// Can the process run the file (`access` with `X_OK`)?
+pub(crate) fn can_execute(path: &std::ffi::CStr) -> bool {
+    // SAFETY: `path` is a C string that lives for the call, and `access` keeps no pointer.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
 /// Wait for a child process (`waitpid`). The result is the pid and the status of a child that
 /// changed state, or `None` if `flags` has `WNOHANG` and no child changed state.
 pub(crate) fn waitpid(
@@ -1297,6 +1400,31 @@ mod tests {
         mkfifo(&path, 0o600).unwrap();
         assert_eq!(mkfifo(&path, 0o600), Err(Errno(libc::EEXIST)));
         std::fs::remove_file(&dir).unwrap();
+    }
+
+    // The flag only goes from false to true, so this holds in any order of the tests.
+    #[test]
+    fn a_thread_start_makes_the_one_thread_check_fail() {
+        spawn_thread(Some("sys-test"), || 7)
+            .unwrap()
+            .join()
+            .unwrap();
+        let result = std::panic::catch_unwind(|| assert_one_thread("a test"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_shell_can_be_run_and_a_data_file_cannot() {
+        assert!(can_execute(c"/bin/sh"));
+        assert!(!can_execute(c"/etc/passwd"));
+        assert!(!can_execute(c"/nonexistent/sh"));
+    }
+
+    #[test]
+    fn the_monotonic_clock_does_not_go_back() {
+        let first = monotonic_ms();
+        assert!(first > 0);
+        assert!(monotonic_ms() >= first);
     }
 
     #[test]

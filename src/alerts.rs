@@ -421,11 +421,12 @@ mod tests {
     /// would ask a table that is gone, and stop the process.
     #[test]
     fn queue_is_forgotten_when_the_state_goes() {
-        std::thread::spawn(|| {
+        crate::sys::spawn_thread(None, || {
             with_state(|st| st.windows.insert(WindowId(7), bare_window(7), 0));
             let held = Held::new(WindowId(7), "test");
             with_state(|st| st.alerts.borrow_mut().push_back(held));
         })
+        .expect("failed to spawn thread")
         .join()
         .unwrap();
     }

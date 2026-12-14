@@ -817,7 +817,8 @@ unsafe fn spawn_process(
         // Then the shell. If respawning, use the old one.
         if !g.flags.intersects(SPAWN_RESPAWN) {
             let mut tmp = options_get_string_((*s).options_ref(), "default-shell");
-            if !checkshell_(tmp) {
+            // A null string is no shell, as for a C string check.
+            if tmp.is_null() || !checkshell_bytes(CStr::from_ptr(tmp.cast()).to_bytes()) {
                 tmp = _PATH_BSHELL;
             }
             (*new_wp).shell = Some(CStr::from_ptr(tmp.cast()).to_owned());

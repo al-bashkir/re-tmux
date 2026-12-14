@@ -322,20 +322,21 @@ fn client_exit() {
 /// Run the client: connect to the server (and start it if needed), send who the client is and
 /// its command, and handle the messages until the server is done. The result is the exit status.
 ///
-/// # Safety
-/// The process has one thread, and the globals of `tmux_main` are set. `argv` has `argc` strings
-/// that end with a NUL byte, and `base` is the event base of the process.
+/// `command` is the command line of the client, without the flags that `tmux_main` took. The
+/// function is for `tmux_main`, once, after it set the globals of the start and before any thread
+/// starts: it stops with a panic if a thread was started.
 #[expect(unsafe_code)]
-pub unsafe extern "C-unwind" fn client_main(
-    base: *mut event_base,
-    argc: i32,
-    argv: *mut *mut u8,
-    mut flags: client_flag,
-    feat: i32,
-) -> i32 {
-    // SAFETY: as the caller says. The function works with the C globals of the startup, the
-    // raw argument vector, and the lists of the terminal code, which are not safe types.
+pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i32 {
+    // The function makes the event base, which changes the environment, and it forks the server:
+    // both need one thread.
+    crate::sys::assert_one_thread("client_main");
+    let argc = i32::try_from(command.len()).unwrap_or(i32::MAX);
+
+    // SAFETY: the check above says that the process has one thread, and `tmux_main` set the globals
+    // before. The function works with the C globals of the startup and the lists of the terminal
+    // code, which are not safe types.
     unsafe {
+        let base = osdep_event_init();
         let fd;
         let msg: msgtype;
         // The mode of the terminal before a -CC client made it raw.
@@ -353,9 +354,7 @@ pub unsafe extern "C-unwind" fn client_main(
         } else {
             msg = msgtype::MSG_COMMAND;
 
-            let words: Vec<&[u8]> = (0..argc as usize)
-                .map(|i| cstr_bytes(*argv.add(i)).unwrap_or_default())
-                .collect();
+            let words: Vec<&[u8]> = command.iter().map(|word| word.to_bytes()).collect();
             let values = args_from_vector(&words);
             if let Ok(cmdlist) = cmd_parse_arguments(&values, None)
                 && cmdlist.any_have(cmd_flag::CMD_STARTSERVER)
@@ -498,9 +497,7 @@ pub unsafe extern "C-unwind" fn client_main(
 
         if msg == msgtype::MSG_COMMAND {
             // The message is the number of arguments, then each argument as a C string.
-            let words: Vec<&[u8]> = (0..argc.max(0) as usize)
-                .map(|i| cstr_bytes(*argv.add(i)).unwrap_or_default())
-                .collect();
+            let words: Vec<&[u8]> = command.iter().map(|word| word.to_bytes()).collect();
             let size: usize = words.iter().map(|word| word.len() + 1).sum();
             if size > MAX_IMSGSIZE - size_of::<msg_command>() {
                 c_eprintln!("command too long");

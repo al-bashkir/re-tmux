@@ -256,7 +256,8 @@ mod tests {
         crate::sys::mkfifo(&fifo.unwrap(), 0o600).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let dir = t.0.clone();
-        std::thread::spawn(move || tx.send(git_branch(&dir)));
+        crate::sys::spawn_thread(None, move || tx.send(git_branch(&dir)))
+            .expect("failed to spawn thread");
         let got = rx.recv_timeout(std::time::Duration::from_secs(2));
         assert_eq!(got, Ok(None), "git_branch waited on the FIFO");
     }

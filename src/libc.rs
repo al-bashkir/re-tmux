@@ -107,7 +107,9 @@ pub unsafe fn memcpy__<T>(dest: *mut T, src: *const T) -> *mut T {
 ///
 /// `locale` must be null or point to a NUL-terminated string that lives for the call. No other
 /// thread may use the locale at the same time. The result is null or points to a string that is
-/// valid only until the next `setlocale` call.
+/// valid only until the next `setlocale` call. The tests of the character functions use it to set
+/// their locale.
+#[cfg(test)]
 pub unsafe fn setlocale(category: i32, locale: *const u8) -> *mut u8 {
     // SAFETY: the caller guarantees that `locale` is null or a NUL-terminated string and that no
     // other thread uses the locale.
@@ -733,6 +735,17 @@ pub fn user_home(name: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// The login shell of the user of the process, or none if the user is not known or has no shell.
+pub fn user_shell() -> Option<Vec<u8>> {
+    // SAFETY: getpwuid gives null or a record that stays valid until the next call of a getpw
+    // function; the shell in it is null or a C string, and it is copied before that.
+    unsafe {
+        let pw = ::libc::getpwuid(::libc::getuid());
+        let shell = std::ptr::NonNull::new(pw)?.as_ref().pw_shell;
+        (!shell.is_null()).then(|| std::ffi::CStr::from_ptr(shell).to_bytes().to_vec())
+    }
+}
+
 /// The ID and the login name of the user of a name, or none if the user is not known.
 pub fn user_by_name(name: &std::ffi::CStr) -> Option<(uid_t, Vec<u8>)> {
     // SAFETY: getpwnam takes a C string and gives null or a record that stays valid until the next
@@ -902,47 +915,6 @@ impl PartialOrd for timer {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
-}
-
-/// Compare a C string with a Rust string, with the case of ASCII letters ignored.
-///
-/// # Safety
-///
-/// `left` must point to a NUL-terminated string that lives for the call.
-pub unsafe fn strcasecmp_(left: *const u8, right: &'static str) -> std::cmp::Ordering {
-    // SAFETY: the caller guarantees that `left` is NUL-terminated. Every read is at an index
-    // whose earlier bytes are all not NUL (the loop returns at the first NUL), so no read goes
-    // past the NUL.
-    unsafe {
-        for (i, r_ch) in right.bytes().enumerate() {
-            let l_ch = *left.add(i);
-
-            if l_ch == b'\0' {
-                return std::cmp::Ordering::Less;
-            }
-
-            match l_ch.to_ascii_lowercase().cmp(&r_ch.to_ascii_lowercase()) {
-                std::cmp::Ordering::Equal => continue,
-                value => return value,
-            }
-        }
-
-        if *left.add(right.len()) == b'\0' {
-            std::cmp::Ordering::Equal
-        } else {
-            std::cmp::Ordering::Greater
-        }
-    }
-}
-
-/// Are a C string and a Rust string equal, with the case of ASCII letters ignored?
-///
-/// # Safety
-///
-/// `left` must point to a NUL-terminated string that lives for the call.
-pub unsafe fn strcaseeq_(left: *const u8, right: &'static str) -> bool {
-    // SAFETY: the caller guarantees that `left` is a NUL-terminated string.
-    unsafe { matches!(strcasecmp_(left, right), std::cmp::Ordering::Equal) }
 }
 
 /// The text of an errno (`strerror`).

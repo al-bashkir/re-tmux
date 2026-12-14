@@ -674,17 +674,15 @@ fn start_worker() -> Option<Worker> {
     // LOG_FILE; if the server forks a pane while this thread holds it, the child runs log_close,
     // takes the same lock, and no thread of the child can unlock it: the pane never starts. The
     // result goes to the server thread instead (drain_done), which logs it.
-    std::thread::Builder::new()
-        .name("persist".to_string())
-        .spawn(move || {
-            for job in rx {
-                if tx.send(run_job(&job)).is_err() {
-                    break;
-                }
+    crate::sys::spawn_thread(Some("persist"), move || {
+        for job in rx {
+            if tx.send(run_job(&job)).is_err() {
+                break;
             }
-        })
-        .map_err(|e| log_debug!("persist: no thread: {e}"))
-        .ok()?;
+        }
+    })
+    .map_err(|e| log_debug!("persist: no thread: {e}"))
+    .ok()?;
     Some(Worker {
         jobs,
         done,

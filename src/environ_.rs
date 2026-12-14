@@ -295,15 +295,6 @@ pub unsafe fn environ_set_cstr(
     }
 }
 
-/// Set a variable from `NAME=value` (adapter for old callers).
-///
-/// # Safety
-/// `env` is a valid pointer to an `Environ`; `var` is a valid C string.
-pub unsafe fn environ_put(env: *mut Environ, var: *const u8, flags: environ_flags) {
-    // SAFETY: as the caller says.
-    unsafe { (*env).put(CStr::from_ptr(var.cast()).to_bytes(), flags) };
-}
-
 /// The patterns of the option `update-environment` of an owner, or none if the owner is gone.
 fn environ_update_patterns(owner: OptionsOwner) -> Option<Vec<Vec<u8>>> {
     options_read(&[owner], |sets| sets[0].array_strings("update-environment")).flatten()
