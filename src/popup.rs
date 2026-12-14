@@ -164,16 +164,13 @@ pub fn popup_set_client(id: PopupId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
 /// Set up the `tty_ctx` of a write to the popup `id` (the target of the context). A popup that is
 /// gone changes nothing.
 pub fn popup_init_ttyctx(id: PopupId, ttyctx: &mut tty_ctx) {
-    // The palette stays in the box of the popup while the job of the popup writes.
-    let Some((defaults, palette)) = popup_with(id, |pd| (pd.defaults, &raw const pd.palette))
-    else {
+    let Some((defaults, palette)) = popup_with(id, |pd| (pd.defaults, pd.palette.clone())) else {
         return;
     };
 
-    ttyctx.defaults = defaults;
     ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
-    ttyctx.style_ctx.defaults = &raw const ttyctx.defaults;
-    ttyctx.style_ctx.palette = palette;
+    ttyctx.style_ctx.defaults = defaults;
+    ttyctx.style_ctx.palette = Some(palette);
     ttyctx.target = TtyTarget::Popup(id);
 }
 
@@ -287,15 +284,15 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
         return;
     };
 
-    let palette = popup_with(id, |pd| &raw const pd.palette);
+    let palette = popup_with(id, |pd| pd.palette.clone());
     let client_in_table = with_client(c, |_| ()).is_some();
     let Some(palette) = palette.filter(|_| client_in_table) else {
         screen_free(&mut s);
         return;
     };
     let style_ctx = tty_style_ctx {
-        defaults: &raw const defaults,
-        palette,
+        defaults,
+        palette: Some(palette),
         dim: 0,
         hyperlinks: s.hyperlinks,
     };
@@ -304,8 +301,7 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
     popup_set_overlay_clip(c, false);
     // The tty is drawn in a scope of the table of clients, as the draw of the scene does: the tty
     // code reaches no other server code than the overlay check of the popup, which finds the popup
-    // by its ID (the table of popups, not of clients). The palette is in the box of the popup,
-    // which stays while it draws.
+    // by its ID (the table of popups, not of clients).
     with_state(|st| {
         st.clients.with_mut_any(c, |cl| {
             for i in 0..sy {

@@ -197,15 +197,69 @@ impl screen_write_cline {
     }
 }
 
-/// A `tty_ctx` of zero bytes: no pointer, no callback, no flag and no data (a count of 0).
-#[expect(
-    unsafe_code,
-    reason = "a tty_ctx of zero bytes: it holds raw pointers and callbacks, which have no Default"
-)]
+/// A `tty_ctx` with all fields zero: no target, no flag, no data (a count of 0), no palette, no
+/// hyperlinks, and a default cell of zero bytes (colour 0, not the default colour).
 pub fn screen_write_new_ttyctx() -> tty_ctx {
-    // SAFETY: all zero bytes are a valid tty_ctx: the pointers are null, the callbacks are None,
-    // the flags are empty, and the data is a count of 0 (a unit test pins it).
-    unsafe { zeroed() }
+    tty_ctx {
+        target: TtyTarget::None,
+        flags: tty_ctx_flags::empty(),
+        data: tty_ctx_data::None,
+        ocx: 0,
+        ocy: 0,
+        orupper: 0,
+        orlower: 0,
+        xoff: 0,
+        yoff: 0,
+        rxoff: 0,
+        ryoff: 0,
+        sx: 0,
+        sy: 0,
+        bg: 0,
+        style_ctx: tty_style_ctx {
+            defaults: grid_cell::ZERO,
+            palette: None,
+            dim: 0,
+            hyperlinks: None,
+        },
+        wox: 0,
+        woy: 0,
+        wsx: 0,
+        wsy: 0,
+    }
+}
+
+impl tty_ctx {
+    /// Set all fields as `screen_write_new_ttyctx` has them, in place (a new value that is moved
+    /// into the old one costs a copy through the stack on each command).
+    #[inline]
+    fn reset(&mut self) {
+        self.target = TtyTarget::None;
+        self.flags = tty_ctx_flags::empty();
+        self.data = tty_ctx_data::None;
+        self.ocx = 0;
+        self.ocy = 0;
+        self.orupper = 0;
+        self.orlower = 0;
+        self.xoff = 0;
+        self.yoff = 0;
+        self.rxoff = 0;
+        self.ryoff = 0;
+        self.sx = 0;
+        self.sy = 0;
+        self.bg = 0;
+        self.style_ctx.defaults = grid_cell::ZERO;
+        // A new context has no palette, so the drop (a call that the compiler does not inline) is
+        // there for a reused context only.
+        if self.style_ctx.palette.is_some() {
+            self.style_ctx.palette = None;
+        }
+        self.style_ctx.dim = 0;
+        self.style_ctx.hyperlinks = None;
+        self.wox = 0;
+        self.woy = 0;
+        self.wsx = 0;
+        self.wsy = 0;
+    }
 }
 
 /// The timer that delays the update of the offset of the clients after a cursor move (`arg` has
@@ -422,7 +476,7 @@ impl screen_write_ctx<'_> {
         let (cx, cy, rupper, rlower) = (s.cx, s.cy, s.rupper, s.rlower);
         let hyperlinks = s.hyperlinks;
 
-        *ttyctx = screen_write_new_ttyctx();
+        ttyctx.reset();
 
         ttyctx.sx = sx;
         ttyctx.sy = sy;
@@ -436,8 +490,7 @@ impl screen_write_ctx<'_> {
             ttyctx.flags |= tty_ctx_flags::TTY_CTX_PANE_OBSCURED;
         }
 
-        ttyctx.defaults = GRID_DEFAULT_CELL;
-        ttyctx.style_ctx.defaults = &raw const ttyctx.defaults;
+        ttyctx.style_ctx.defaults = GRID_DEFAULT_CELL;
         ttyctx.style_ctx.hyperlinks = hyperlinks;
 
         match self.target {
@@ -940,8 +993,9 @@ impl screen_write_ctx<'_> {
         if wp.is_null() {
             return;
         }
-        // SAFETY: `wp` is a valid pane (the start functions say so), and `ttyctx` is a `tty_ctx`
-        // that `initctx` is setting up (it has the default cell: only the colours change).
+        // SAFETY: `wp` is a valid pane (the start functions say so). `ttyctx` is a `tty_ctx` that
+        // `initctx` is setting up (it has the default cell: only the colours change), and it keeps
+        // a copy of the palette of the pane.
         unsafe {
             // This runs for each line of output, and the style of a pane is nearly always cached, so
             // that case reads the pane and has no lookup.
@@ -951,11 +1005,14 @@ impl screen_write_ctx<'_> {
                 Some(tty_cached_colours(&*wp, self.pane_is_active()))
             };
             if let Some((fg, bg, dim)) = colours {
-                ttyctx.defaults.fg = fg;
-                ttyctx.defaults.bg = bg;
+                ttyctx.style_ctx.defaults.fg = fg;
+                ttyctx.style_ctx.defaults.bg = bg;
                 ttyctx.style_ctx.dim = dim;
             }
-            ttyctx.style_ctx.palette = &raw mut (*wp).palette;
+            // The context is new, so the old value is none: the drop is only for the other case.
+            if let Some(old) = ttyctx.style_ctx.palette.replace((*wp).palette.clone()) {
+                drop(old);
+            }
             ttyctx.target = TtyTarget::Pane(pane_id_of(wp));
         }
     }
@@ -980,16 +1037,13 @@ impl screen_write_ctx<'_> {
     /// Take the default colours of the palette of the target of the `ttyctx`, where the defaults
     /// are the terminal default (8). A target with no palette keeps them.
     fn palette_defaults(ttyctx: &mut tty_ctx) {
-        let palette = ttyctx.style_ctx.palette;
-        if !palette.is_null() {
-            // SAFETY: the palette is the one of the pane or of the popup that `initctx` put in the
-            // `ttyctx`, and they live while the context writes.
-            let (fg, bg) = unsafe { ((*palette).fg, (*palette).bg) };
-            if ttyctx.defaults.fg == 8 {
-                ttyctx.defaults.fg = fg;
+        let style_ctx = &mut ttyctx.style_ctx;
+        if let Some(palette) = &style_ctx.palette {
+            if style_ctx.defaults.fg == 8 {
+                style_ctx.defaults.fg = palette.fg;
             }
-            if ttyctx.defaults.bg == 8 {
-                ttyctx.defaults.bg = bg;
+            if style_ctx.defaults.bg == 8 {
+                style_ctx.defaults.bg = palette.bg;
             }
         }
     }
@@ -3808,6 +3862,32 @@ mod tests {
         assert!(matches!(ttyctx.target, TtyTarget::None));
         assert_eq!(tty_ctx_data::N(7).n(), 7);
         assert_eq!(tty_ctx_data::None.n(), 0);
+    }
+
+    #[test]
+    fn tty_ctx_reset_is_a_new_tty_ctx() {
+        let mut ttyctx = screen_write_new_ttyctx();
+        ttyctx.target = TtyTarget::Popup(PopupId(77));
+        ttyctx.flags = tty_ctx_flags::TTY_CTX_PANE_OBSCURED;
+        ttyctx.data = tty_ctx_data::N(5);
+        (ttyctx.ocx, ttyctx.xoff, ttyctx.sy, ttyctx.bg, ttyctx.wsy) = (1, 2, 3, 4, 5);
+        ttyctx.style_ctx.defaults = GRID_DEFAULT_CELL;
+        ttyctx.style_ctx.palette = Some(colour_palette_init());
+        ttyctx.style_ctx.dim = 1;
+        ttyctx.reset();
+
+        let new = screen_write_new_ttyctx();
+        assert!(matches!(ttyctx.target, TtyTarget::None));
+        assert!(ttyctx.flags.is_empty() && new.flags.is_empty());
+        assert_eq!(ttyctx.data.n(), 0);
+        assert_eq!(
+            (ttyctx.ocx, ttyctx.xoff, ttyctx.sy, ttyctx.bg, ttyctx.wsy),
+            (0, 0, 0, 0, 0)
+        );
+        assert!(ttyctx.style_ctx.palette.is_none());
+        assert_eq!(ttyctx.style_ctx.dim, 0);
+        assert_eq!(ttyctx.style_ctx.defaults.fg, new.style_ctx.defaults.fg);
+        assert_eq!(ttyctx.style_ctx.defaults.bg, new.style_ctx.defaults.bg);
     }
 
     /// A one line screen (no options needed) with `text` in its cells.

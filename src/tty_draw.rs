@@ -139,14 +139,21 @@ pub fn tty_draw_line(
     aty: u32,
     style_ctx: Option<&tty_style_ctx>,
 ) {
-    let default_style_ctx = tty_style_ctx {
-        defaults: &raw const GRID_DEFAULT_CELL,
-        palette: null(),
-        dim: 0,
-        hyperlinks: s.hyperlinks,
+    // The default context is made only when the caller gives none.
+    let default_style_ctx;
+    let style_ctx = match style_ctx {
+        Some(style_ctx) => style_ctx,
+        None => {
+            default_style_ctx = tty_style_ctx {
+                defaults: GRID_DEFAULT_CELL,
+                palette: None,
+                dim: 0,
+                hyperlinks: s.hyperlinks,
+            };
+            &default_style_ctx
+        }
     };
-    let style_ctx = style_ctx.unwrap_or(&default_style_ctx);
-    let defaults = style_ctx.defaults();
+    let defaults = &style_ctx.defaults;
 
     let gd = s.grid();
     let mut gc = GRID_DEFAULT_CELL;

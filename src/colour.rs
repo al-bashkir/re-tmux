@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use crate::options_::options;
 use crate::*;
@@ -1119,15 +1120,16 @@ pub fn colour_byname(name: &str) -> i32 {
     -1
 }
 
-// Replacement palette.
-#[repr(C)]
+/// Replacement palette. The two tables of colours are shared (a copy of the palette, as the context
+/// of a write to a terminal keeps, shares them), and a change of a table makes its own copy first
+/// (`Rc::make_mut`).
 #[derive(Clone)]
 pub(crate) struct colour_palette {
     pub(crate) fg: i32,
     pub(crate) bg: i32,
 
-    pub(crate) palette: Option<Box<[i32]>>,
-    pub(crate) default_palette: Option<Box<[i32]>>,
+    pub(crate) palette: Option<Rc<[i32]>>,
+    pub(crate) default_palette: Option<Rc<[i32]>>,
 }
 
 pub fn colour_palette_init() -> colour_palette {
@@ -1197,10 +1199,8 @@ pub fn colour_palette_set(p: Option<&mut colour_palette>, n: i32, c: i32) -> i32
         return 0;
     }
 
-    if p.palette.is_none() {
-        p.palette = Some(vec![-1; 256].into_boxed_slice());
-    }
-    (p.palette.as_mut().unwrap())[n as usize] = c;
+    let palette = p.palette.get_or_insert_with(|| Rc::from(vec![-1; 256]));
+    Rc::make_mut(palette)[n as usize] = c;
 
     1
 }
@@ -1217,13 +1217,11 @@ pub fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: &options) 
         if o.array_keys().is_empty() {
             return false;
         }
-        let palette = match &mut p.default_palette {
-            Some(palette) => {
-                palette.fill(-1);
-                palette
-            }
-            None => p.default_palette.insert(vec![-1; 256].into_boxed_slice()),
-        };
+        let palette = p
+            .default_palette
+            .get_or_insert_with(|| Rc::from(vec![-1; 256]));
+        let palette = Rc::make_mut(palette);
+        palette.fill(-1);
         for (n, colour) in palette.iter_mut().enumerate() {
             if let Some(ov) = o.array_item(n as u32) {
                 *colour = ov.number() as i32;
@@ -1471,6 +1469,28 @@ mod tests {
         assert!(p.palette.is_none());
         assert_eq!(colour_palette_set(Some(&mut p), 255, 5), 1);
         assert_eq!(colour_palette_get(Some(&p), 255 | COLOUR_FLAG_256), 5);
+    }
+
+    #[test]
+    fn palette_copy_is_not_changed_by_the_palette() {
+        let mut p = colour_palette_init();
+        assert_eq!(colour_palette_set(Some(&mut p), 7, 3), 1);
+        let copy = p.clone();
+        // A change of an entry, and a reset of an entry, make a table of their own for `p`.
+        assert_eq!(colour_palette_set(Some(&mut p), 7, 4), 1);
+        assert_eq!(colour_palette_set(Some(&mut p), 8, 9), 1);
+        assert_eq!(colour_palette_get(Some(&copy), 7 | COLOUR_FLAG_256), 3);
+        assert_eq!(colour_palette_get(Some(&copy), 8 | COLOUR_FLAG_256), -1);
+        assert_eq!(colour_palette_get(Some(&p), 7 | COLOUR_FLAG_256), 4);
+        assert_eq!(colour_palette_get(Some(&p), 8 | COLOUR_FLAG_256), 9);
+        let copy = p.clone();
+        assert_eq!(colour_palette_set(Some(&mut p), 7, -1), 1);
+        assert_eq!(colour_palette_get(Some(&copy), 7 | COLOUR_FLAG_256), 4);
+        assert_eq!(colour_palette_get(Some(&p), 7 | COLOUR_FLAG_256), -1);
+        // A clear of the palette leaves the copy.
+        colour_palette_clear(Some(&mut p));
+        assert_eq!(colour_palette_get(Some(&copy), 8 | COLOUR_FLAG_256), 9);
+        assert_eq!(colour_palette_get(Some(&p), 8 | COLOUR_FLAG_256), -1);
     }
 
     #[test]

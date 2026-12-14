@@ -2181,12 +2181,12 @@ const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVESYNC);
 
 /// Terminal style context: the default cell, the palette and the hyperlinks that apply to what is
-/// drawn. A null palette or no hyperlinks means none.
-#[derive(Copy, Clone)]
-#[repr(C)]
+/// drawn. No palette or no hyperlinks means none. The context holds a copy of the default cell and
+/// of the palette (the tables of colours of the palette are shared), as they were when it was made.
+#[derive(Clone)]
 struct tty_style_ctx {
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
+    defaults: grid_cell,
+    palette: Option<colour_palette>,
     dim: u32,
     hyperlinks: Option<HyperlinksId>,
 }
@@ -2277,8 +2277,7 @@ struct tty {
 #[derive(Copy, Clone)]
 #[repr(u32)]
 enum TtyTarget {
-    /// No object: no client gets the command. All zero bits, as in a zeroed `tty_ctx`.
-    #[expect(dead_code, reason = "only made by zeroing the tty_ctx")]
+    /// No object: no client gets the command.
     None,
     /// A pane, drawn by the screen writer.
     Pane(PaneId),
@@ -2310,15 +2309,10 @@ bitflags::bitflags! {
     }
 }
 
-/// The data a command of a `tty_ctx` works on (a union in C). `None` (all zero bits, as in a
-/// zeroed `tty_ctx`) is what C sees as a count of 0.
+/// The data a command of a `tty_ctx` works on (a union in C). `None` is what C sees as a count of 0.
 #[derive(Copy, Clone)]
 #[repr(u32)]
 enum tty_ctx_data {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only made by zeroing the tty_ctx")
-    )]
     None,
     /// A count: characters, lines, columns.
     N(u32),
@@ -2379,9 +2373,7 @@ struct tty_ctx {
     // The background colour used for clearing (erasing).
     bg: u32,
 
-    // The default colours and palette. style_ctx.defaults points at defaults (see
-    // screen_write_initctx), so a tty_ctx must not be moved after it is set up.
-    defaults: grid_cell,
+    // The default colours and palette.
     style_ctx: tty_style_ctx,
 
     // Containing region (usually window) offset and size.

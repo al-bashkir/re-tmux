@@ -1316,8 +1316,8 @@ fn redraw_draw_pane_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: 
                     return;
                 }
                 let style_ctx = tty_style_ctx {
-                    defaults: &raw const defaults,
-                    palette: &raw const wp.palette,
+                    defaults,
+                    palette: Some(wp.palette.clone()),
                     dim,
                     hyperlinks: s.hyperlinks,
                 };

@@ -1652,7 +1652,7 @@ pub fn tty_clear_pane_line(tty: &mut tty, ctx: &tty_ctx, py: u32, px: u32, nx: u
     );
 
     if tty_clamp_line(tty, ctx, px, py, nx, &mut i, &mut x, &mut rx, &mut ry) {
-        tty_clear_line(tty, &ctx.defaults, ry, x, rx, bg);
+        tty_clear_line(tty, &ctx.style_ctx.defaults, ry, x, rx, bg);
     }
 }
 
@@ -1740,7 +1740,7 @@ pub fn tty_clamp_area(
 pub fn tty_clear_area(tty: &mut tty, ctx: &tty_ctx, py: u32, ny: u32, px: u32, nx: u32, bg: u32) {
     use std::io::Write;
 
-    let defaults = &ctx.defaults;
+    let defaults = &ctx.style_ctx.defaults;
     const SIZEOF_TMP: usize = 64;
     let mut tmp: [u8; SIZEOF_TMP] = [0; SIZEOF_TMP];
 
@@ -2204,7 +2204,7 @@ pub fn tty_cmd_insertcharacter(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>)
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
         || !tty_full_width(tty, ctx)
-        || tty_fake_bce(tty, &ctx.defaults, ctx.bg)
+        || tty_fake_bce(tty, &ctx.style_ctx.defaults, ctx.bg)
         || (!tty.has(tty_code_code::TTYC_ICH) && !tty.has(tty_code_code::TTYC_ICH1))
         || c.overlay_clip
     {
@@ -2229,7 +2229,7 @@ pub fn tty_cmd_deletecharacter(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>)
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
         || !tty_full_width(tty, ctx)
-        || tty_fake_bce(tty, &ctx.defaults, ctx.bg)
+        || tty_fake_bce(tty, &ctx.style_ctx.defaults, ctx.bg)
         || (!tty.has(tty_code_code::TTYC_DCH) && !tty.has(tty_code_code::TTYC_DCH1))
         || c.overlay_clip
     {
@@ -2261,7 +2261,7 @@ pub fn tty_cmd_insertline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
         || !tty_full_width(tty, ctx)
-        || tty_fake_bce(tty, &ctx.defaults, ctx.bg)
+        || tty_fake_bce(tty, &ctx.style_ctx.defaults, ctx.bg)
         || !tty.has(tty_code_code::TTYC_CSR)
         || !tty.has(tty_code_code::TTYC_IL1)
         || ctx.sx == 1
@@ -2293,7 +2293,7 @@ pub fn tty_cmd_deleteline(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
         || !tty_full_width(tty, ctx)
-        || tty_fake_bce(tty, &ctx.defaults, ctx.bg)
+        || tty_fake_bce(tty, &ctx.style_ctx.defaults, ctx.bg)
         || !tty.has(tty_code_code::TTYC_CSR)
         || !tty.has(tty_code_code::TTYC_DL1)
         || ctx.sx == 1
@@ -2329,7 +2329,7 @@ pub fn tty_cmd_reverseindex(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
         || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
-        || tty_fake_bce(tty, &ctx.defaults, 8)
+        || tty_fake_bce(tty, &ctx.style_ctx.defaults, 8)
         || !tty.has(tty_code_code::TTYC_CSR)
         || (!tty.has(tty_code_code::TTYC_RI) && !tty.has(tty_code_code::TTYC_RIN))
         || ctx.sx == 1
@@ -2358,7 +2358,7 @@ pub fn tty_cmd_scrollup(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
         || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
-        || tty_fake_bce(tty, &ctx.defaults, 8)
+        || tty_fake_bce(tty, &ctx.style_ctx.defaults, 8)
         || !tty.has(tty_code_code::TTYC_CSR)
         || ctx.sx == 1
         || ctx.sy == 1
@@ -2397,7 +2397,7 @@ pub fn tty_cmd_scrolldown(c: &mut client, ctx: &tty_ctx, src: &tty_src<'_>) {
 
     if ctx.flags.intersects(tty_ctx_flags::TTY_CTX_WINDOW_BIGGER)
         || (!tty_full_width(tty, ctx) && !tty_use_margin(tty))
-        || tty_fake_bce(tty, &ctx.defaults, 8)
+        || tty_fake_bce(tty, &ctx.style_ctx.defaults, 8)
         || !tty.has(tty_code_code::TTYC_CSR)
         || (!tty.has(tty_code_code::TTYC_RI) && !tty.has(tty_code_code::TTYC_RIN))
         || ctx.sx == 1
@@ -3162,23 +3162,29 @@ fn tty_dim_default_colour(tty: &tty, c: i32, foreground: bool) -> i32 {
 /// and no hyperlinks.
 pub fn tty_attributes(tty: &mut tty, gc: &grid_cell, style_ctx: Option<&tty_style_ctx>) {
     // Use default style if not given.
-    let default_style_ctx = tty_style_ctx {
-        defaults: &raw const GRID_DEFAULT_CELL,
-        palette: null(),
-        dim: 0,
-        hyperlinks: None,
+    let default_style_ctx;
+    let style_ctx = match style_ctx {
+        Some(style_ctx) => style_ctx,
+        None => {
+            default_style_ctx = tty_style_ctx {
+                defaults: GRID_DEFAULT_CELL,
+                palette: None,
+                dim: 0,
+                hyperlinks: None,
+            };
+            &default_style_ctx
+        }
     };
-    let style_ctx = style_ctx.unwrap_or(&default_style_ctx);
-    let palette = style_ctx.palette();
+    let palette = style_ctx.palette.as_ref();
 
     // Copy cell and update default colours.
     let mut gc2 = *gc;
     if !gc.flags.intersects(grid_flag::NOPALETTE) {
         if gc2.fg == 8 {
-            gc2.fg = style_ctx.defaults().fg;
+            gc2.fg = style_ctx.defaults.fg;
         }
         if gc2.bg == 8 {
-            gc2.bg = style_ctx.defaults().bg;
+            gc2.bg = style_ctx.defaults.bg;
         }
         let mut changed = colour_palette_get(palette, gc2.fg);
         if changed != -1 {
@@ -3767,23 +3773,6 @@ pub fn tty_default_attributes(tty: &mut tty, bg: u32, style_ctx: Option<&tty_sty
     tty_attributes(tty, &gc, style_ctx);
 }
 
-impl tty_style_ctx {
-    /// The default cell of the pane.
-    #[expect(unsafe_code)]
-    pub fn defaults(&self) -> &grid_cell {
-        // SAFETY: the pointer of a style context is not null and points to a cell that lives for
-        // the whole drawing (the field says so).
-        unsafe { &*self.defaults }
-    }
-
-    /// The palette of the pane, if it has one.
-    #[expect(unsafe_code)]
-    pub fn palette(&self) -> Option<&colour_palette> {
-        // SAFETY: the pointer is null or points to a palette that lives for the whole drawing.
-        unsafe { ptr_to_ref(self.palette) }
-    }
-}
-
 /// A command of the tty: it writes what the context and the source say to one client.
 pub type tty_cmd_fn = fn(&mut client, &tty_ctx, &tty_src<'_>);
 
@@ -4185,11 +4174,9 @@ mod tests {
         clip: None,
     };
 
-    /// A context for `target`, from zero bytes (a count of 0, no flags).
-    #[expect(unsafe_code)]
+    /// A context for `target`, as `screen_write_new_ttyctx` makes it (a count of 0, no flags).
     fn ctx_for(target: TtyTarget) -> tty_ctx {
-        // SAFETY: all zero bytes are a valid tty_ctx (`screen_write_new_ttyctx` makes it so).
-        let mut ctx: tty_ctx = unsafe { zeroed() };
+        let mut ctx = screen_write_new_ttyctx();
         ctx.target = target;
         ctx
     }
