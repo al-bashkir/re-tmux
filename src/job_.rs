@@ -134,21 +134,11 @@ fn job_child(
 
     if let Some(cwd) = args.cwd {
         if std::env::set_current_dir(std::ffi::OsStr::from_bytes(cwd)).is_ok() {
-            // The C format puts the text in a C string, so the bytes that are not UTF-8 print
-            // as the old code printed them.
-            env.set(
-                b"PWD",
-                environ_flags::empty(),
-                String::from_utf8_lossy(cwd).as_bytes(),
-            );
+            env.set(b"PWD", environ_flags::empty(), cwd);
         } else if let Some(home) = find_home()
             && std::env::set_current_dir(std::ffi::OsStr::from_bytes(home.to_bytes())).is_ok()
         {
-            env.set(
-                b"PWD",
-                environ_flags::empty(),
-                home.to_string_lossy().as_bytes(),
-            );
+            env.set(b"PWD", environ_flags::empty(), home.to_bytes());
         } else if std::env::set_current_dir(Path::new("/")).is_ok() {
             env.set(b"PWD", environ_flags::empty(), b"/");
         } else {
