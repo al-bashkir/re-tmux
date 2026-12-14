@@ -2086,15 +2086,16 @@ unsafe fn tty_keys_next(c: *mut client) -> i32 {
 
         // Fire the key.
         if key != KEYC_UNKNOWN {
-            let event = Box::leak(Box::new(key_event {
-                client: None,
-                key,
-                m,
-                buf: copy,
-            })) as *mut key_event;
-            if server_client_handle_key(c, event) == 0 {
-                drop(Box::from_raw(event));
-            }
+            // A key that is not queued is dropped.
+            let _ = server_client_handle_key(
+                client_id_of(c),
+                Box::new(key_event {
+                    client: None,
+                    key,
+                    m,
+                    buf: copy,
+                }),
+            );
         }
 
         1

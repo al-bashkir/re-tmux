@@ -1826,12 +1826,16 @@ fn server_client_handle_dead_key(wp: Option<PaneId>, key: key_code) -> bool {
     true
 }
 
-/// The callback of the queue item of a key: it handles the key and frees the event.
+/// The callback of the queue item of a key: it handles the key. The callback of the queue owns the
+/// event (it is freed after the call, or with the item if the item is removed before).
 ///
 /// # Safety
-/// `event` is a valid key event that this function frees, and `item` is the item of the callback.
+/// `item_id` is the item of the callback.
 #[expect(unsafe_code)]
-unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event) -> cmd_retval {
+unsafe fn server_client_key_callback(item_id: CmdqItemId, owned: &mut key_event) -> cmd_retval {
+    // The raw pointer is for the body, which reads and writes the event and gives it to
+    // `server_client_check_mouse`.
+    let event: *mut key_event = owned;
     unsafe {
         let item = cmdq_item_exists(item_id).then_some(item_id);
         // The client of a key from send-keys -K is not the client of the queue.
@@ -2164,7 +2168,6 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, event: *mut key_event)
         if let Some(ec) = ec {
             server_client_unref(client_ptr_any(ec));
         }
-        drop(Box::from_raw(event));
         cmd_retval::CMD_RETURN_NORMAL
     }
 }
@@ -2310,26 +2313,24 @@ unsafe fn server_client_handle_pane_prompt_key(
 }
 
 /// Handle a key event. With `after`, the key is run after that queue item (and the new item is
-/// given back in `next`) instead of at the end of the queue of the client.
-///
-/// # Safety
-/// `event` is a valid key event that the queued callback frees.
+/// given back in `next`) instead of at the end of the queue of the client. The queued callback
+/// owns the event. A key that is not queued (the client is gone, has no session or cannot take
+/// input, or a prompt or an overlay took the key) gives the event back.
 #[expect(unsafe_code)]
-unsafe fn server_client_handle_key0(
+fn server_client_handle_key0(
     id: ClientId,
-    event: *mut key_event,
+    mut event: Box<key_event>,
     after: Option<CmdqItemId>,
     next: Option<&mut Option<CmdqItemId>>,
-) -> i32 {
-    // SAFETY: the caller gives a valid event. The reference ends before the event is queued.
-    let ev = unsafe { &mut *event };
+) -> Result<(), Box<key_event>> {
+    let ev = &mut *event;
 
     // Check the client is good to accept input.
     let Some((Some(s), flags)) = with_client(id, |c| (client_session_id(c), c.flags)) else {
-        return 0;
+        return Err(event);
     };
     if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-        return 0;
+        return Err(event);
     }
     let c = client_ptr_any(id);
 
@@ -2337,12 +2338,12 @@ unsafe fn server_client_handle_key0(
     if ev.key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
         // SAFETY: `c` is the pointer of a client in the table.
         unsafe { server_client_report_theme(c, client_theme::THEME_LIGHT) };
-        return 0;
+        return Err(event);
     }
     if ev.key == keyc::KEYC_REPORT_DARK_THEME as u64 {
         // SAFETY: as above.
         unsafe { server_client_report_theme(c, client_theme::THEME_DARK) };
-        return 0;
+        return Err(event);
     }
 
     // Key presses in overlay mode, dead panes waiting for a key, modal cancel
@@ -2355,7 +2356,7 @@ unsafe fn server_client_handle_key0(
         });
         if let Some(Some(ignore)) = message {
             if ignore != 0 {
-                return 0;
+                return Err(event);
             }
             status_message_clear_id(id);
         }
@@ -2364,19 +2365,19 @@ unsafe fn server_client_handle_key0(
             if close {
                 server_client_clear_overlay(id);
             }
-            return 0;
+            return Err(event);
         }
 
         // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
         // captures all keys get them at once, not through the queue.
         // SAFETY: `c` is the pointer of a client in the table, and `s` is its session.
         if unsafe { server_client_handle_capture_key(c, s, ev) } {
-            return 0;
+            return Err(event);
         }
         if with_client(id, |c| c.prompt_id.is_some()).unwrap_or(false) {
             match status_prompt_key_id(id, ev.key, Some(ev.m)) {
                 prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
-                    return 0;
+                    return Err(event);
                 }
                 prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => {}
             }
@@ -2384,58 +2385,47 @@ unsafe fn server_client_handle_key0(
 
         // SAFETY: as above.
         if unsafe { server_client_handle_pane_prompt_key(c, s, ev) } {
-            return 0;
+            return Err(event);
         }
     }
 
-    // Add the key to the queue so it happens after any commands queued by previous keys.
+    // Add the key to the queue so it happens after any commands queued by previous keys. The
+    // callback owns the event.
+    if after.is_some() {
+        event.client = Some(id);
+    }
     let item = cmdq_new_callback("server_client_key_callback", move |item| {
-        // SAFETY: the event is valid until this callback frees it, and the queue runs it once.
-        unsafe { server_client_key_callback(item, event) }
+        // SAFETY: `item` is the item of this callback.
+        unsafe { server_client_key_callback(item, &mut event) }
     });
     if let Some(after) = after {
-        ev.client = Some(id);
         with_state(|st| st.clients.with_mut_any(id, |c| c.references += 1));
         let item = cmdq_insert_after_id(after, item);
         if let Some(next) = next {
             *next = item;
         }
-        return 1;
+        return Ok(());
     }
     cmdq_append_id(Some(id), item);
-    1
+    Ok(())
 }
 
-/// Handle a key event: queue it at the end of the queue of the client (adapter for the callers
-/// that hold a client pointer).
-///
-/// # Safety
-/// `c` is a client in the table, and `event` is a valid key event that the queued callback frees.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) -> i32 {
-    // SAFETY: as the caller says.
-    unsafe { server_client_handle_key0(client_id_of(c), event, None, None) }
+/// Handle a key event: queue it at the end of the queue of the client. The queued callback owns
+/// the event; a key that is not queued gives the event back.
+pub fn server_client_handle_key(id: ClientId, event: Box<key_event>) -> Result<(), Box<key_event>> {
+    server_client_handle_key0(id, event, None, None)
 }
 
 /// Handle a key event: run it after a queue item (send-keys -K). It gives the result of the
-/// handler and the last new item (adapter for the callers that hold a client pointer).
-///
-/// # Safety
-/// `c` is a client in the table, `event` is a valid key event that the queued callback frees, and
-/// `after` is an item in the queue.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_handle_key_after(
-    c: *mut client,
-    event: *mut key_event,
+/// handler and the last new item. `after` is an item in a queue.
+pub fn server_client_handle_key_after(
+    id: ClientId,
+    event: Box<key_event>,
     after: CmdqItemId,
-) -> (i32, Option<CmdqItemId>) {
-    // SAFETY: as the caller says.
-    unsafe {
-        let mut last = None;
-        let result =
-            server_client_handle_key0(client_id_of(c), event, Some(after), Some(&mut last));
-        (result, last)
-    }
+) -> (Result<(), Box<key_event>>, Option<CmdqItemId>) {
+    let mut last = None;
+    let result = server_client_handle_key0(id, event, Some(after), Some(&mut last));
+    (result, last)
 }
 
 /// Client functions that need to happen every loop.
@@ -3030,15 +3020,16 @@ extern "C-unwind" fn server_client_click_timer(_fd: i32, _events: i16, arg: *mut
 
         if (*c).flags.intersects(client_flag::TRIPLECLICK) {
             // Waiting for a third click that hasn't happened, so this must have been a double click.
-            let event = Box::leak(Box::new(key_event {
-                client: None,
-                key: keyc::KEYC_DOUBLECLICK as u64,
-                m: (*c).click_event,
-                buf: None,
-            })) as *mut key_event;
-            if server_client_handle_key(c, event) == 0 {
-                drop(Box::from_raw(event));
-            }
+            // A key that is not queued is dropped.
+            let _ = server_client_handle_key(
+                client_id_of(c),
+                Box::new(key_event {
+                    client: None,
+                    key: keyc::KEYC_DOUBLECLICK as u64,
+                    m: (*c).click_event,
+                    buf: None,
+                }),
+            );
         }
         (*c).flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
     }

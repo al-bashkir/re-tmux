@@ -14,8 +14,7 @@
 // No forbid: the mode code of the pane takes raw pointers (`window_pane_mode_first`,
 // `window_pane_mode_has_command`, `window_pane_mode_key_table`, `window_pane_mode_command`, and the
 // write of the prefix of a mode entry), `window_pane_key_id` and `window_pane_key` take the raw
-// session, winlink and client, `server_client_handle_key` and `server_client_handle_key_after` take
-// a raw client and key event, and `key_bindings_get` gives the raw pointer of a binding.
+// session, winlink and client, and `key_bindings_get` gives the raw pointer of a binding.
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![expect(unsafe_code, reason = "not converted yet")]
 
@@ -131,34 +130,29 @@ pub fn cmd_send_keys_inject_key(
     let wp = target.wp?;
 
     if args.has(b'K') {
-        let tc = client_ptr(tc);
-        if tc.is_null() {
+        let Some(tc) = tc else {
             return Some(item);
-        }
-        let event = Box::into_raw(Box::new(key_event {
+        };
+        // The client code owns the event if it queues it (the callback of the queue frees it) and
+        // gives it back if it does not. `after` is an item that is in a queue.
+        let event = Box::new(key_event {
             client: None,
             key: key | KEYC_SENT,
             m: mouse_event::default(),
             buf: None,
-        }));
-        // SAFETY: `tc` is the pointer of a client that the table gave just now. `event` is a new
-        // event that the client code keeps if it queues it (the callback of the queue frees it) and
-        // leaves to us if it does not (a result of 0). `after` is an item that is in a queue.
-        unsafe {
-            match after {
-                None => {
-                    if server_client_handle_key(tc, event) != 0 {
-                        return Some(item);
-                    }
-                }
-                Some(after) => {
-                    let (result, last) = server_client_handle_key_after(tc, event, after);
-                    if result != 0 {
-                        return last;
-                    }
+        });
+        match after {
+            None => {
+                if server_client_handle_key(tc, event).is_ok() {
+                    return Some(item);
                 }
             }
-            drop(Box::from_raw(event));
+            Some(after) => {
+                let (result, last) = server_client_handle_key_after(tc, event, after);
+                if result.is_ok() {
+                    return last;
+                }
+            }
         }
         return Some(item);
     }
