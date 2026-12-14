@@ -11,8 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![forbid(unsafe_code)]
 
 use std::rc::Rc;
 
@@ -34,19 +33,6 @@ pub fn session_find_id(id: u32) -> Option<SessionId> {
 /// body of a loop runs, so the body can remove the current winlink (see `IdWalk`).
 pub fn session_winlink_ids(s: SessionId) -> impl Iterator<Item = WinlinkId> {
     IdWalk::new(SessionWinlinks(s))
-}
-
-/// The winlinks of a session in index order, for the unit tests only (the same walk as
-/// `session_winlink_ids`).
-///
-/// # Safety
-/// `s` points to a live or closed session.
-#[cfg(test)]
-pub unsafe fn session_winlinks(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
-    // SAFETY: the caller gives a valid session. The walk asks the table for the session and the
-    // winlinks, so it does not keep the pointer.
-    session_winlink_ids(SessionId(unsafe { (*s).id }))
-        .filter_map(|id| with_state(|st| st.winlinks.find(id)))
 }
 
 /// The index of the winlinks of a session (live or closed) as a list of IDs for `IdWalk`. Each
@@ -145,8 +131,7 @@ pub fn session_create_id(
         tio: tio.map(Box::new),
         environ: Some(env),
     });
-    // SAFETY: `s` is a valid session that this function owns.
-    unsafe { status_update_cache(s.as_mut()) };
+    status_update_cache_of(&mut s);
 
     log_debug!("new session {} ${}", s.name, s.id);
 
@@ -891,18 +876,11 @@ pub fn session_renumber_windows(s: SessionId) {
 
 /// The panes of the windows of a session, window by window in the order of the winlinks. The list
 /// is made at once: the callers change flags and history, and no list.
-fn session_panes(s: SessionId) -> Vec<NonNull<window_pane>> {
-    let mut panes = Vec::new();
-    for w in session_winlink_ids(s).filter_map(winlink_window) {
-        let w = window_ptr_any(w);
-        if w.is_null() {
-            continue;
-        }
-        // SAFETY: the winlink holds a reference to the window, so the window is in its table and
-        // valid. The walk only reads the list of its panes.
-        panes.extend(unsafe { window_panes(w) });
-    }
-    panes
+fn session_panes(s: SessionId) -> Vec<PaneId> {
+    session_winlink_ids(s)
+        .filter_map(winlink_window)
+        .flat_map(window_pane_ids)
+        .collect()
 }
 
 /// Update history for all panes.
@@ -918,41 +896,33 @@ pub fn session_update_history(s: SessionId) {
         return;
     };
 
-    for wp in session_panes(s).into_iter().map(NonNull::as_ptr) {
-        // SAFETY: the pane is in the list of a window of the session, so it is valid. Nothing
-        // here frees a pane or changes a list.
-        unsafe {
-            let gd = screen_grid(&raw mut (*wp).base);
+    for wp in session_panes(s) {
+        // The scope only changes the grid of the pane: the collect of the history calls no
+        // server code.
+        with_state(|st| {
+            st.panes.with_mut_any(wp, |p| {
+                let gd = p.base.grid_mut();
 
-            let osize = (*gd).hsize;
-            (*gd).hlimit = limit;
-            grid_collect_history(&mut *gd, true);
+                let osize = gd.hsize;
+                gd.hlimit = limit;
+                grid_collect_history(gd, true);
 
-            if (*gd).hsize != osize {
-                log_debug!(
-                    "session_update_history: %{} {} -> {}",
-                    (*wp).id,
-                    osize,
-                    (*gd).hsize
-                );
-            }
-        }
+                if gd.hsize != osize {
+                    log_debug!(
+                        "session_update_history: %{} {} -> {}",
+                        wp.0,
+                        osize,
+                        gd.hsize
+                    );
+                }
+            })
+        });
     }
 }
 
 /// Set the `PANE_THEMECHANGED` flag for every pane in this session.
 pub fn session_theme_changed(s: SessionId) {
-    for wp in session_panes(s).into_iter().map(NonNull::as_ptr) {
-        // SAFETY: the pane is in the list of a window of the session, so it is valid.
-        unsafe { (*wp).flags |= window_pane_flags::PANE_THEMECHANGED };
-    }
-}
-
-/// Set the `PANE_THEMECHANGED` flag for every pane in the session of a client (adapter for the old
-/// callers that have pointers). A client that has not attached yet has no session.
-pub fn session_theme_changed_ptr(s: *mut session) {
-    if !s.is_null() {
-        // SAFETY: a session pointer that a client has is live, so it is valid.
-        session_theme_changed(unsafe { session_id_of(s) });
+    for wp in session_panes(s) {
+        window_pane_set_flags_id(wp, window_pane_flags::PANE_THEMECHANGED);
     }
 }

@@ -4583,6 +4583,16 @@ pub unsafe fn window_pane_z_prev(w: *mut window, wp: *mut window_pane) -> *mut w
     window_pane_z_prev_id(w, wp).map_or(null_mut(), pane_ptr_any)
 }
 
+/// Set the `PANE_THEMECHANGED` flag for every pane in the session of a client (adapter for the old
+/// callers that have pointers: `session_theme_changed` has the logic). A client that has not
+/// attached yet has no session.
+pub fn session_theme_changed_ptr(s: *mut session) {
+    if !s.is_null() {
+        // SAFETY: a session pointer that a client has is live, so it is valid.
+        session_theme_changed(unsafe { session_id_of(s) });
+    }
+}
+
 /// The pane over a pane in the z order of its window `w`, if there is one.
 pub fn window_pane_z_prev_id(w: WindowId, wp: PaneId) -> Option<PaneId> {
     pane_list_neighbour(w, PaneList::ZIndex, wp, false).map(|i| i.id)
@@ -5740,6 +5750,17 @@ mod tests {
     use super::*;
 
     use std::cell::RefCell;
+
+    /// The winlinks of a session in index order (the same walk as `session_winlink_ids`).
+    ///
+    /// # Safety
+    /// `s` points to a live or closed session.
+    unsafe fn session_winlinks(s: *const session) -> impl Iterator<Item = NonNull<winlink>> {
+        // SAFETY: the caller gives a valid session. The walk asks the table for the session and
+        // the winlinks, so it does not keep the pointer.
+        session_winlink_ids(SessionId(unsafe { (*s).id }))
+            .filter_map(|id| with_state(|st| st.winlinks.find(id)))
+    }
 
     /// The winlinks in the stack of the last windows of a session, the top first.
     ///
