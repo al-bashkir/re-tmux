@@ -11,9 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: `server_lock`, `server_lock_session_id` and `server_lock_client_id` are unsafe
-// functions: they stop the raw tty of a client and write to its peer.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -63,17 +61,13 @@ pub static CMD_LOCK_CLIENT_ENTRY: cmd_entry = cmd_entry {
 
 fn cmd_lock_server_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if std::ptr::eq(self_.entry, &CMD_LOCK_SERVER_ENTRY) {
-        // SAFETY: the tty and the peer of each client in the table are valid (the client code
-        // owns them).
-        unsafe { server_lock() };
+        server_lock();
     } else if std::ptr::eq(self_.entry, &CMD_LOCK_SESSION_ENTRY) {
         if let Some(s) = cmdq_get_target_id(item).s {
-            // SAFETY: as above.
-            unsafe { server_lock_session_id(s) };
+            server_lock_session_id(s);
         }
     } else if let Some(tc) = cmdq_get_target_client_id(item) {
-        // SAFETY: as above.
-        unsafe { server_lock_client_id(tc) };
+        server_lock_client_id(tc);
     }
     recalculate_sizes();
 

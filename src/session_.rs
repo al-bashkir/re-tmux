@@ -300,8 +300,7 @@ extern "C-unwind" fn session_lock_timer(_fd: i32, _events: i16, arg: *mut c_void
 
     log_debug!("session {} locked, activity time {}", name, activity_sec);
 
-    // SAFETY: `server_lock_session_id` has no pointer argument.
-    unsafe { server_lock_session_id(id) };
+    server_lock_session_id(id);
     recalculate_sizes();
 }
 

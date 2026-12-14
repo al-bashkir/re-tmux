@@ -233,27 +233,19 @@ pub unsafe fn server_status_window(w: *mut window) {
 }
 
 /// Lock all the clients that have a session.
-///
-/// # Safety
-/// The tty and the peer of each client in the table are valid (the client code owns them).
-pub unsafe fn server_lock() {
+pub fn server_lock() {
     for c in all_client_ids() {
         if with_state(|st| st.clients.with(c, |c| client_session_id(c).is_some())) == Some(true) {
-            // SAFETY: as the caller says.
-            unsafe { server_lock_client_id(c) };
+            server_lock_client_id(c);
         }
     }
 }
 
 /// Lock the clients of a session.
-///
-/// # Safety
-/// The tty and the peer of each client in the table are valid (the client code owns them).
-pub unsafe fn server_lock_session_id(s: SessionId) {
+pub fn server_lock_session_id(s: SessionId) {
     for c in all_client_ids() {
         if with_state(|st| st.clients.with(c, |c| client_session_id(c) == Some(s))) == Some(true) {
-            // SAFETY: as the caller says.
-            unsafe { server_lock_client_id(c) };
+            server_lock_client_id(c);
         }
     }
 }
@@ -261,10 +253,7 @@ pub unsafe fn server_lock_session_id(s: SessionId) {
 /// Lock a client: stop its tty, clear the screen and tell the client to run the lock command. A
 /// control client, a suspended client, a client with no session and an empty or too long command
 /// are not locked.
-///
-/// # Safety
-/// The tty and the peer of each client in the table are valid (the client code owns them).
-pub unsafe fn server_lock_client_id(c: ClientId) {
+pub fn server_lock_client_id(c: ClientId) {
     let Some((flags, s)) = with_state(|st| st.clients.with(c, |c| (c.flags, client_session_id(c))))
     else {
         return;
@@ -292,21 +281,28 @@ pub unsafe fn server_lock_client_id(c: ClientId) {
     }
     cmd.push(b'\0');
 
-    let c = client_ptr_any(c);
-    // SAFETY: `c` is the pointer of the entry that the lookup above found, and nothing removes a
-    // client in these calls. The tty and the peer are valid as the caller says.
-    unsafe {
-        tty_stop_tty(&mut (*c).tty);
-        if let Some(fd) = client_fd(c)
-            && let Some(term) = (*c).tty.term.as_deref()
+    // The tty calls write to the terminal only (see `with_client_tty`).
+    with_client_tty(c, |tty| {
+        tty_stop_tty(tty);
+        if let Some(fd) = tty.client_fd()
+            && let Some(term) = tty.term.as_deref()
         {
             tty_raw(fd, term.string(tty_code_code::TTYC_SMCUP));
             tty_raw(fd, term.string(tty_code_code::TTYC_CLEAR));
             tty_raw(fd, term.string(tty_code_code::TTYC_E3));
         }
+    });
 
-        (*c).flags |= client_flag::SUSPENDED;
-        client_peer_send(&*c, msgtype::MSG_LOCK, &cmd);
+    // The message is sent outside the scope of the table. A client with no peer gets nothing.
+    let peer = with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            c.flags |= client_flag::SUSPENDED;
+            c.peer
+        })
+    })
+    .flatten();
+    if let Some(peer) = peer {
+        let _ = proc_send_id(peer, msgtype::MSG_LOCK, None, &cmd);
     }
 }
 
