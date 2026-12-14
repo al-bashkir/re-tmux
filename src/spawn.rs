@@ -777,7 +777,7 @@ unsafe fn spawn_process(
         let mut ws: libc::winsize = zeroed();
 
         // Create an environment for this pane.
-        let child = environ_for_session(s, 0);
+        let child = Box::into_raw(Box::new(environ_for_session(Some(g.s), false)));
         if !(*sc).environ.is_null() {
             environ_copy((*sc).environ, child);
         }

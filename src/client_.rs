@@ -457,7 +457,7 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
         }
 
         free_global_options();
-        environ_free(global_environ());
+        free_global_environ();
 
         if client_flags().intersects(client_flag::CONTROLCONTROL) {
             let saved = match sys::tcgetattr(std::io::stdin().as_fd()) {

@@ -834,6 +834,9 @@ pub struct ServerState {
     /// The global sets of options: `tmux_main` makes them and `client_main` frees them (the table
     /// owns them in between; the sets of sessions and windows name them as their parent).
     pub global_sets: GlobalSets,
+    /// The global environment: `tmux_main` makes it and `client_main` frees it (none before and
+    /// after). A borrow lasts for one step of code that calls no other server code.
+    pub global_environ: RefCell<Option<crate::Environ>>,
     /// Clients in arrival order.
     pub clients: Table<ClientId, client>,
     /// The key tables. The entry holds the references: one for the name index while the table is
@@ -965,6 +968,7 @@ impl ServerState {
             panes: Table::new(),
             sessions: Table::new(),
             global_sets: GlobalSets::new(),
+            global_environ: RefCell::new(None),
             clients: Table::new(),
             key_tables: Table::new(),
             key_table_names: RefCell::new(BTreeMap::new()),

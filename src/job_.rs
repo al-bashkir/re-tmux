@@ -19,11 +19,7 @@
 //!
 //! A job owns its `BufferEvent`, whose callbacks get the `JobId`, and its descriptor. The child is
 //! made and run through `sys` (`fork`, `forkpty`, `exec`, the descriptors and the signals).
-//!
-//! What stays unsafe here is the environment of the session: `job_start` gets it from
-//! `environ_for_session`, which takes the pointer of a session and gives a raw `Environ`.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -36,7 +32,7 @@ use crate::libc::{
     WIFSTOPPED, WSTOPSIG, winsize,
 };
 use crate::options_::{OptionsOwner, options_global_s_string, options_read};
-use crate::server_state::{JobId, id_bits, id_from_bits, session_ptr_any, with_state};
+use crate::server_state::{JobId, id_bits, id_from_bits, with_state};
 use crate::sys::{self, ChildProcess, Fork, ForkPty, SignalMask};
 use crate::*;
 
@@ -209,33 +205,20 @@ fn job_child(
 
 /// Start a job. It returns the ID of the job, or `None` if the pipe or the process could not be
 /// made: then the handler is dropped.
-#[expect(unsafe_code)]
 pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
     let __func__ = "job_run";
-    let session = spec.session.map_or(null_mut(), session_ptr_any);
-    // SAFETY: `session` is null or the pointer of a session of the table, and nothing here frees
-    // a session. The box comes from `Box::into_raw` in `environ_for_session`.
-    let mut env = unsafe {
-        Box::from_raw(environ_for_session(
-            session,
-            i32::from(!CFG_FINISHED.load(atomic::Ordering::Acquire)),
-        ))
-    };
+    let mut env = environ_for_session(spec.session, !CFG_FINISHED.load(atomic::Ordering::Acquire));
     if let Some(e) = spec.env {
         e.copy_to(&mut env);
     }
 
     let configured = if spec.flags.intersects(job_flag::JOB_DEFAULTSHELL) {
         // The options of the session, or the global ones if there is no session in the table.
-        let of_session = if session.is_null() {
-            None
-        } else {
-            spec.session.and_then(|s| {
-                options_read(&[OptionsOwner::Session(s)], |sets| {
-                    sets[0].string("default-shell")
-                })
+        let of_session = spec.session.and_then(|s| {
+            options_read(&[OptionsOwner::Session(s)], |sets| {
+                sets[0].string("default-shell")
             })
-        };
+        });
         Some(of_session.unwrap_or_else(|| options_global_s_string("default-shell")))
     } else {
         None
@@ -244,7 +227,6 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         Some(shell) if checkshell_bytes(&shell) => {
             CString::new(until_nul(&shell)).unwrap_or_default()
         }
-        // SAFETY: `_PATH_BSHELL` is a constant C string.
         _ => CString::from(c"/bin/sh"),
     };
     let argv0 = CString::new(shell_argv0_bytes(shell.to_bytes(), false)).unwrap_or_default();

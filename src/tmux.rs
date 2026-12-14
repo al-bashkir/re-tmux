@@ -13,8 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The start of the program: the globals of the process (options, environment, socket path, pty
 //! master, shell command), the checks of a shell, and `tmux_main`. What is still unsafe is marked
-//! with `expect(unsafe_code)`: the readers of raw pointers of old code (the global environment and
-//! the global sets of options). The calls of the system are in `sys.rs` and `libc.rs`.
+//! with `expect(unsafe_code)`: the readers of raw pointers of old code (the global sets of
+//! options). The calls of the system are in `sys.rs` and `libc.rs`.
 #![deny(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
@@ -30,8 +30,6 @@ use crate::options_::{OptionsOwner, options, options_default, options_write};
 use crate::*;
 
 thread_local! {
-    /// The global environment (null before `tmux_main` makes it).
-    static GLOBAL_ENVIRON: Cell<*mut Environ> = const { Cell::new(null_mut()) };
     /// The path of the socket (none before `tmux_main` sets it). It has no NUL byte.
     static SOCKET_PATH: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     /// The command of the `-c` flag (none if it is not given). It has no NUL byte.
@@ -95,15 +93,6 @@ pub fn free_global_options() {
     for kind in [GlobalSet::Server, GlobalSet::Session, GlobalSet::Window] {
         drop(with_state(|st| st.global_sets.table(kind).remove(kind)));
     }
-}
-
-/// The global environment (null before `tmux_main` makes it).
-pub fn global_environ() -> *mut Environ {
-    GLOBAL_ENVIRON.get()
-}
-
-pub fn set_global_environ(env: *mut Environ) {
-    GLOBAL_ENVIRON.set(env);
 }
 
 /// The path of the socket of the server, or none if it is not set.
@@ -221,7 +210,6 @@ fn areshell(shell: &[u8]) -> bool {
 /// Expand the start of a path of a list of paths (the home directory for "~/", the value of a
 /// variable of the global environment for "$NAME", which ends at the first "/"). `None` if there
 /// is no home directory or no such variable.
-#[expect(unsafe_code)]
 fn expand_path(path: &[u8], home: Option<&[u8]>) -> Option<Vec<u8>> {
     if path.starts_with(b"~/") {
         return Some([home?, &path[1..]].concat());
@@ -230,12 +218,12 @@ fn expand_path(path: &[u8], home: Option<&[u8]>) -> Option<Vec<u8>> {
     if let Some(rest) = path.strip_prefix(b"$") {
         let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
         let (name, tail) = rest.split_at(end);
-        // SAFETY: GLOBAL_ENVIRON is null or the table that `tmux_main` made, which is never freed.
-        // Only the main thread reads it, and nothing changes it while this function runs.
-        let env = unsafe { global_environ().as_ref() }?;
-        let value = env.find(name)?;
         // A removed variable has no value, which C prints as "(null)".
-        return Some([value.value().unwrap_or(b"(null)"), tail].concat());
+        let value = with_global_environ(|env| {
+            env.find(name)
+                .map(|value| value.value().unwrap_or(b"(null)").to_vec())
+        })??;
+        return Some([value.as_slice(), tail].concat());
     }
 
     Some(path.to_vec())
@@ -496,7 +484,7 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
         flags = client_flag::LOGIN;
     }
 
-    set_global_environ(environ_create().as_ptr());
+    set_global_environ(Environ::new());
 
     let entries = crate::sys::environ_entries();
     with_global_environ(|env| {

@@ -364,14 +364,22 @@ pub unsafe fn environ_log_(env: *mut Environ, args: std::fmt::Arguments) {
     unsafe { (*env).log(&args.to_string()) };
 }
 
-/// Run `f` with the global environment, or give none if it is not set up (adapter: the server
-/// holds the environment in a raw pointer). `f` calls no other server code.
+/// Run `f` with the global environment, or give none if it is not set up. `f` calls no other
+/// server code: it stops with a panic if `f` asks for the global environment again.
 pub fn with_global_environ<R>(f: impl FnOnce(&mut Environ) -> R) -> Option<R> {
-    // SAFETY: the global environment is null or the environment of the server. The server runs in
-    // one thread, and `f` calls no code that reads the environment, so no other reference to it
-    // lives during the call.
-    let env = unsafe { global_environ().as_mut() }?;
-    Some(f(env))
+    with_state(|st| st.global_environ.borrow_mut().as_mut().map(f))
+}
+
+/// Make the server state own `env` as the global environment.
+pub fn set_global_environ(env: Environ) {
+    let old = with_state(|st| st.global_environ.replace(Some(env)));
+    drop(old);
+}
+
+/// Free the global environment (`client_main` does it when the options are not needed any more).
+pub fn free_global_environ() {
+    let old = with_state(|st| st.global_environ.take());
+    drop(old);
 }
 
 /// Run `f` with the environment of a session, or give none if the session is gone. `f` calls no
@@ -380,34 +388,35 @@ pub fn with_session_environ<R>(s: SessionId, f: impl FnOnce(&mut Environ) -> R) 
     with_state(|st| st.sessions.with_mut_any(s, |s| s.environ.as_mut().map(f))).flatten()
 }
 
-/// The environment of a child of a session (adapter for old callers).
-///
-/// # Safety
-/// `s` is null or a valid pointer to a session; the global environment is set up.
-pub unsafe fn environ_for_session(s: *mut session, no_term: c_int) -> *mut Environ {
-    // SAFETY: as the caller says.
-    unsafe {
-        let term = if no_term == 0 {
-            options_global_string("default-terminal")
-        } else {
-            Vec::new()
+/// The environment of a child of a session, or of no session. A session that is gone, or that has
+/// no environment, counts as no session. The global variables are used as they are now; if the
+/// global environment is not set up, there are none.
+pub fn environ_for_session(s: Option<SessionId>, no_term: bool) -> Environ {
+    // The option is read before the scope of the state starts.
+    let term = if no_term {
+        Vec::new()
+    } else {
+        options_global_string("default-terminal")
+    };
+    // A path that is not set prints as C prints a null string.
+    let socket_path = socket_path_bytes().unwrap_or_else(|| b"(null)".to_vec());
+    with_state(|st| {
+        let global = st.global_environ.borrow();
+        let none = Environ::new();
+        let global = global.as_ref().unwrap_or(&none);
+        let build = |session: Option<(&Environ, u32)>| {
+            Environ::for_session(global, session, &term, &socket_path, no_term)
         };
-        // A null path prints as C prints it, as the old code did through `_s`.
-        let socket_path = socket_path_bytes().unwrap_or_else(|| b"(null)".to_vec());
-        let session = if s.is_null() {
-            None
-        } else {
-            (*s).environ.as_ref().map(|env| (env, (*s).id))
-        };
-        let env = Environ::for_session(
-            &*global_environ(),
-            session,
-            &term,
-            &socket_path,
-            no_term != 0,
-        );
-        Box::into_raw(Box::new(env))
-    }
+        s.and_then(|id| {
+            st.sessions.with_any(id, |sess| {
+                sess.environ
+                    .as_ref()
+                    .map(|env| build(Some((env, sess.id))))
+            })
+        })
+        .flatten()
+        .unwrap_or_else(|| build(None))
+    })
 }
 
 #[cfg(test)]
@@ -639,6 +648,35 @@ mod tests {
         let mut want = b"/tmp/\x80s".to_vec();
         want.extend_from_slice(format!(",{},-1", std::process::id()).as_bytes());
         assert_eq!(value_of(&env, b"TMUX"), Some(want));
+    }
+
+    // Each test runs in its own thread, so it has its own server state.
+    #[test]
+    fn the_global_environment_is_owned_by_the_state_until_it_is_freed() {
+        assert!(with_global_environ(|_| ()).is_none());
+        let mut env = Environ::new();
+        env.set(b"G", environ_flags::empty(), b"1");
+        set_global_environ(env);
+        with_global_environ(|env| env.set(b"H", environ_flags::empty(), b"2")).unwrap();
+
+        // A child of no session gets the global variables and the TMUX variable. A path that is
+        // not set shows as "(null)".
+        let child = environ_for_session(None, true);
+        assert_eq!(value_of(&child, b"G"), Some(b"1".to_vec()));
+        assert_eq!(value_of(&child, b"H"), Some(b"2".to_vec()));
+        let want = format!("(null),{},-1", std::process::id());
+        assert_eq!(value_of(&child, b"TMUX"), Some(want.into_bytes()));
+        // A session that is not in the table counts as no session.
+        let gone = environ_for_session(Some(SessionId(99)), true);
+        assert_eq!(value_of(&gone, b"G"), Some(b"1".to_vec()));
+        assert!(gone.find(b"TERM").is_none());
+
+        free_global_environ();
+        assert!(with_global_environ(|_| ()).is_none());
+        // Without a global environment the child has only what tmux sets.
+        let bare = environ_for_session(None, true);
+        assert!(bare.find(b"G").is_none());
+        assert!(bare.find(b"TMUX").is_some());
     }
 
     #[test]
