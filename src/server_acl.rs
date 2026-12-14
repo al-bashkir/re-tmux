@@ -12,9 +12,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: the test `an_update_ends_a_client_with_no_entry` makes a client from zero bytes.
 #![deny(clippy::undocumented_unsafe_blocks)]
-#![cfg_attr(test, expect(unsafe_code, reason = "not converted yet"))]
 
 use crate::libc::id_t;
 use crate::*;
@@ -310,8 +308,8 @@ mod tests {
     /// which has no user), with the message that C gives.
     #[test]
     fn an_update_ends_a_client_with_no_entry() {
-        // SAFETY: an all-zero client is a valid blank client with no peer and no session.
-        let c: Box<client> = unsafe { xcalloc_box() };
+        // A new client has no peer and no session.
+        let c = client::new(1);
         let id = ClientId(1);
         with_state(|st| st.clients.insert(id, c, 0));
         server_acl_update();

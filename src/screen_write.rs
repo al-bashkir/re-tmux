@@ -272,60 +272,63 @@ extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, arg: *mut
     tty_update_window_offset(w);
 }
 
-/// Update context for client. `wp` is the pane of the context (`TtyTarget::Pane`).
+/// Update context for client. `id` is the pane of the context (`TtyTarget::Pane`). The result is 1
+/// if the client shows the pane (the context is set for it), 0 if it does not (or the pane is
+/// gone), and -1 to stop the walk over the clients. The client has a session.
 ///
-/// # Safety
-/// `wp` points to a pane, `ttyctx` is valid for writes, and `c` is a client that has a session.
-#[expect(
-    unsafe_code,
-    reason = "the tty walk of clients gives a client that has a session pointer, and the pane is a pointer"
-)]
-pub unsafe fn screen_write_set_client(
-    wp: *mut window_pane,
-    ttyctx: &mut tty_ctx,
-    c: &mut client,
-) -> i32 {
-    // SAFETY: as the caller says (the target is a pane only when `screen_write_initctx` found one
-    // in the context).
-    unsafe {
+/// The pane is read in one scope of the table of panes, and the table is borrowed again to mark
+/// the pane for a redraw: no pane may be in a scope of its table when this runs.
+pub fn screen_write_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
+    // One scope of the state for the whole walk: this runs for each client of each write.
+    with_state(|st| {
+        let Some((window, has_layout, flags, xoff, yoff)) = st.panes.with_any(id, |wp| {
+            (
+                wp.window_id,
+                wp.layout_cell.is_some(),
+                wp.flags,
+                wp.xoff,
+                wp.yoff,
+            )
+        }) else {
+            return 0;
+        };
+
         if ttyctx
             .flags
             .intersects(tty_ctx_flags::TTY_CTX_INVISIBLE_PANES)
         {
-            if session_has(c.session_ptr(), (*wp).window_ptr()) {
-                return 1;
-            }
-            return 0;
+            return i32::from(
+                c.session
+                    .zip(window)
+                    .is_some_and(|(s, w)| session_has_window(s, w)),
+            );
         }
 
-        // The window of the current winlink of the client against the window of the pane, by ID:
-        // one scope (the session and its winlink) for each client and no lookup for the pane.
+        // The window of the current winlink of the client against the window of the pane, by ID.
         let shown = c.session.and_then(|s| {
-            with_state(|st| {
-                let wl = st.sessions.with_any(s, |s| s.curw_id).flatten()?;
-                st.winlinks
-                    .with(wl, |x| x.window_ref.as_ref().map(Held::id))
-                    .flatten()
-            })
+            let wl = st.sessions.with_any(s, |s| s.curw_id).flatten()?;
+            st.winlinks
+                .with(wl, |x| x.window_ref.as_ref().map(Held::id))
+                .flatten()
         });
-        if shown.is_none() || shown != (*wp).window_id {
+        if shown.is_none() || shown != window {
             return 0;
         }
-        if (*wp).layout_cell.is_none() {
+        if !has_layout {
             return 0;
         }
 
-        if (*wp)
-            .flags
-            .intersects(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_DROP)
-        {
+        if flags.intersects(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_DROP) {
             return -1;
         }
         if c.flags.intersects(client_flag::REDRAWWINDOW) {
             // Redraw is already deferred to redraw the window - redraw this
             // one also when that happens.
             // log_debug("%s: adding %%%u to deferred redraw", __func__, (*wp).id);
-            (*wp).flags |= window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
+            st.panes.with_mut_any(id, |wp| {
+                wp.flags |=
+                    window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR;
+            });
             return -1;
         }
 
@@ -339,18 +342,19 @@ pub unsafe fn screen_write_set_client(
 
         // The sidebar takes columns of the terminal as the status lines take rows. The offset is
         // signed (a floating pane can be partly outside the window): the sum wraps.
-        ttyctx.rxoff = (*wp).xoff as u32;
-        ttyctx.xoff = ((*wp).xoff as u32).wrapping_add(sidebar_width(c));
+        ttyctx.rxoff = xoff as u32;
+        ttyctx.xoff = (xoff as u32).wrapping_add(sidebar_width(c));
 
-        ttyctx.ryoff = (*wp).yoff as u32;
-        ttyctx.yoff = (*wp).yoff as u32;
+        ttyctx.ryoff = yoff as u32;
+        ttyctx.yoff = yoff as u32;
 
-        if status_at_line(c) == 0 {
-            ttyctx.yoff += status_line_size(c);
+        // The status line is at the top only when it is on: the size is read for that case only.
+        if status_at_line_in(st, c) == 0 {
+            ttyctx.yoff += status_line_size_in(st, c);
         }
 
         1
-    }
+    })
 }
 
 /// Is this cell a single ASCII character?

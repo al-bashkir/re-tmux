@@ -745,7 +745,7 @@ pub fn popup_modify(
     }
     if lines != box_lines::BOX_LINES_DEFAULT {
         // `tty_resize` changes the terminal of that client only.
-        with_state(|st| st.clients.with_mut_any(c, |cl| tty_resize(&mut cl.tty)));
+        with_state(|st| st.clients.with_mut_any(c, tty_resize));
     }
 
     server_redraw_client_id(c);

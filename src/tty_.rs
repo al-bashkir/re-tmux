@@ -15,24 +15,17 @@
 //! drawing of cells and lines, the colours and attributes, the cursor, region and margins, and the
 //! life of the tty (open, start, stop, close, the events of the descriptor).
 //!
-//! The functions of the output, the commands (`tty_cmd_*`, which read a `tty_ctx` and a `tty_src`),
-//! and the life of the tty after it is open (`tty_start_tty`, `tty_stop_tty`, `tty_resize`,
-//! `tty_send_requests`, `tty_repeat_requests`, `tty_close`, `tty_free`) take `&mut tty` and are
-//! safe. What is still unsafe is marked with `expect(unsafe_code)`, and this is the whole list:
-//! - the back pointer of the tty to its client. The tty is a field
-//!   of the client, and it reads the descriptor of the client through the back pointer, one field
-//!   at a time, so that no reference to the whole client is made. The overlay, the theme, the
-//!   count of lost bytes, the name and the UTF-8 flag are the fields of the tty itself. The tty
-//!   owns its terminal (`tty.term()` gives a reference to it);
-//! - the pane target of a command (`TtyTarget::set_client`), which takes a pane pointer from the
-//!   table (the walk over the clients of a write, `tty_write`, borrows each client through the
-//!   table, and the image commands go by the IDs of the client and the pane);
-//! - the set-up of the tty (`tty_init`), which zeroes the tty and sets the back pointer, and the
-//!   callbacks of the libevent events, which find the client by a pointer from the table. The
-//!   rest of the life of the tty before it is open (`tty_open`, `tty_update_features`,
-//!   `tty_term_for_tty`) takes `&mut client` and is safe;
-//! - the tests that build a tty from zero bytes.
-#![deny(unsafe_code)]
+//! The file has no unsafe code. The tty is a field of its client, and has no pointer to it: the
+//! overlay, the theme, the count of lost bytes, the name and the UTF-8 flag of the client are
+//! fields of the tty itself, and the tty owns its terminal (`tty.term()` gives a reference to it).
+//! The functions of the output, the commands (`tty_cmd_*`, which read a `tty_ctx` and a `tty_src`)
+//! and the functions that write codes (`tty_send_requests`, `tty_repeat_requests`) take
+//! `&mut tty`. The functions that need the descriptor of the client (`tty_init`, `tty_open`,
+//! `tty_update_features`, `tty_resize`, `tty_start_tty`, `tty_stop_tty`, `tty_close`, `tty_free`)
+//! take `&mut client`, and use its fields `fd` and `tty` at the same time. The callbacks of the
+//! libevent events get the ID of the client, and look it up in the table. The walk over the clients
+//! of a write (`tty_write`) borrows each client through the table.
+#![forbid(unsafe_code)]
 
 use std::ops::ControlFlow;
 
@@ -93,9 +86,7 @@ pub fn tty_create_log() {
 /// Set up the tty of a client for its descriptor. It fails with the tty as it was if the client has
 /// no descriptor or the descriptor is not a terminal. It fails after the reset of the tty (the size
 /// is 0 then) if the attributes of the terminal cannot be read.
-#[expect(unsafe_code)]
 pub fn tty_init(c: &mut client) -> Result<(), ()> {
-    let client_ptr: *mut client = std::ptr::from_mut(c);
     let Some(fd) = c.fd.as_deref().map(std::os::fd::AsFd::as_fd) else {
         return Err(());
     };
@@ -103,48 +94,43 @@ pub fn tty_init(c: &mut client) -> Result<(), ()> {
         return Err(());
     }
 
-    let tty = &mut c.tty;
     // The fields that the client had before the tty took them (the overlay, the theme and the
-    // count of lost bytes) are not a part of the set-up: they stay as they are.
-    let (overlay, overlay_clip, theme, theme_colours, total_discarded) = (
-        tty.overlay,
-        tty.overlay_clip,
-        tty.theme,
-        tty.theme_colours,
-        tty.total_discarded,
-    );
-    // SAFETY: all zero bytes are a valid tty. The tty drops nothing here: the client made it with
-    // no event, buffer, terminal or timer set, and it is set up once.
-    unsafe { memset0(tty) };
-    tty.client = client_ptr;
-    tty.name.clone_from(&c.name);
-    tty.overlay = overlay;
-    tty.overlay_clip = overlay_clip;
-    tty.theme = theme;
-    tty.theme_colours = theme_colours;
-    tty.total_discarded = total_discarded;
-
-    tty.cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
-    tty.ccolour = -1;
-    tty.fg = -1;
-    tty.bg = -1;
-    tty.mouse_last_pane = -1;
+    // count of lost bytes) are not a part of the set-up: they stay as they are. The tty is new
+    // here (a client is identified once), so the old value has nothing to drop.
+    let old = &c.tty;
+    c.tty = tty {
+        name: c.name.clone(),
+        overlay: old.overlay,
+        overlay_clip: old.overlay_clip,
+        theme: old.theme,
+        theme_colours: old.theme_colours,
+        total_discarded: old.total_discarded,
+        cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+        ccolour: -1,
+        fg: -1,
+        bg: -1,
+        mouse_last_pane: -1,
+        ..tty::new()
+    };
 
     match sys::tcgetattr(fd) {
-        Ok(tio) => tty.tio = tio,
+        Ok(tio) => c.tty.tio = tio,
         Err(_) => return Err(()),
     }
 
     Ok(())
 }
 
-pub fn tty_resize(tty: &mut tty) {
+/// Read the size of the terminal of a client and set it in its tty.
+pub fn tty_resize(c: &mut client) {
     let mut sx: u32;
     let mut sy: u32;
     let xpixel: u32;
     let ypixel: u32;
 
-    if let Some(ws) = tty.client_fd().and_then(|fd| sys::tiocgwinsz(fd).ok()) {
+    let tty = &mut c.tty;
+    let fd = c.fd.as_deref().map(std::os::fd::AsFd::as_fd);
+    if let Some(ws) = fd.and_then(|fd| sys::tiocgwinsz(fd).ok()) {
         sx = ws.ws_col as u32;
         if let Some(v) = (ws.ws_xpixel as u32).checked_div(sx) {
             xpixel = v;
@@ -187,16 +173,73 @@ pub fn tty_set_size(tty: &mut tty, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
     tty.ypixel = ypixel;
 }
 
-/// The client of an event of its tty: none if the client is gone. The callbacks get the ID of the
-/// client in their argument. The entry of the table lives until the client is freed, and
-/// `tty_close` deletes the events of the tty before that, so a callback that runs has a client
-/// that is not freed. No reference is made: each callback makes its own, for as short a time as it
-/// can, and none is held across a call that can lose the client.
-fn tty_event_client(data: *mut c_void) -> Option<NonNull<client>> {
-    NonNull::new(client_ptr_any(id_from_bits(data)))
-}
-
 impl tty {
+    /// A tty that is not set up and not open: every number is 0, every flag is off, and nothing is
+    /// set (no name, overlay, terminal, event, buffer or timer). The theme is unknown and has no
+    /// colours. `client::new` sets the size and the colours of a client that has just connected, and
+    /// `tty_init` the rest.
+    pub fn new() -> Self {
+        tty {
+            name: None,
+            utf8: false,
+            overlay: None,
+            overlay_clip: false,
+            theme: client_theme::THEME_UNKNOWN,
+            theme_colours: [0; COLOUR_THEME_COUNT],
+            total_discarded: 0,
+            start_timer: Timer::new(),
+            clipboard_timer: Timer::new(),
+            last_requests: 0,
+            sx: 0,
+            sy: 0,
+            xpixel: 0,
+            ypixel: 0,
+            cx: 0,
+            cy: 0,
+            cstyle: screen_cursor_style::SCREEN_CURSOR_DEFAULT,
+            ccolour: 0,
+            oflag: 0,
+            oox: 0,
+            ooy: 0,
+            osx: 0,
+            osy: 0,
+            mode: mode_flag::empty(),
+            fg: 0,
+            bg: 0,
+            rlower: 0,
+            rupper: 0,
+            rleft: 0,
+            rright: 0,
+            event_in: None,
+            in_: None,
+            event_out: None,
+            out: None,
+            timer: Timer::new(),
+            discarded: 0,
+            written: 0,
+            tio: sys::termios_zeroed(),
+            r: None,
+            cell: grid_cell::ZERO,
+            last_cell: grid_cell::ZERO,
+            flags: tty_flags::empty(),
+            term: None,
+            mouse_last_x: 0,
+            mouse_last_y: 0,
+            mouse_last_b: 0,
+            mouse_drag_flag: 0,
+            mouse_drag_status: 0,
+            mouse_drag_x: 0,
+            mouse_drag_y: 0,
+            mouse_scrolling_flag: 0,
+            mouse_slider_mpos: 0,
+            mouse_last_pane: 0,
+            mouse_drag_update: MouseDragUpdate::Off,
+            mouse_drag_release: MouseDragRelease::Off,
+            key_timer: Timer::new(),
+            key_tree: None,
+        }
+    }
+
     /// The number of bytes in the output buffer: 0 if the tty is not open.
     pub fn out_len(&self) -> usize {
         self.out.as_ref().map_or(0, EvBuffer::len)
@@ -264,20 +307,6 @@ impl tty {
         _b(client_name_of(&self.name))
     }
 
-    /// The descriptor of the client, or none if it has none (or the tty has no client). The client
-    /// owns the descriptor: the lifetime of the borrow is the one of the tty, which is a part of
-    /// the client and is closed before the client closes the descriptor.
-    #[expect(unsafe_code)]
-    pub fn client_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        if self.client.is_null() {
-            return None;
-        }
-        // SAFETY: the client of an initialised tty is valid (it owns the tty), and the read of one
-        // field makes no reference to the whole client.
-        let fd = unsafe { (&raw const (*self.client).fd).as_ref() }?;
-        fd.as_deref().map(std::os::fd::AsFd::as_fd)
-    }
-
     /// Count `n` bytes of the output of the client as discarded (the client cannot keep up).
     fn client_add_discarded(&mut self, n: usize) {
         self.total_discarded += n;
@@ -299,59 +328,69 @@ impl tty {
     }
 }
 
-#[expect(unsafe_code)]
-pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let Some(c) = tty_event_client(data) else {
-        return;
-    };
-    let c = c.as_ptr();
-    // The read, in a block of its own: the reference to the tty ends before the client is lost or
-    // the keys run (both can reach the client by other paths).
-    // SAFETY: `c` is a client that is not freed (see `tty_event_client`).
-    let lost = unsafe {
-        let tty = &mut (*c).tty;
-        let name = _b(client_name_of(&(*c).name));
-        let Some(in_) = tty.in_.as_ref().map(EvBuffer::as_ptr) else {
-            return;
-        };
-        let size = EVBUFFER_LENGTH(in_);
+/// Read what the terminal of a client sent, to the input buffer of its tty. The result is true if
+/// the terminal is closed or the read failed (the tty then stops reading), or none if the tty has
+/// no input buffer.
+fn tty_read(c: &mut client) -> Option<bool> {
+    let name = _b(client_name_of(&c.name));
+    let tty = &mut c.tty;
+    let in_ = tty.in_.as_mut()?;
+    let size = in_.len();
 
-        let nread = evbuffer_read(in_, (*c).fd_raw(), -1);
-        if nread == 0 || nread == -1 {
-            if nread == 0 {
-                log_debug!("{}: read closed", name);
-            } else {
-                log_debug!("{}: read error: {}", name, strerror(errno!()));
-            }
-            if let Some(event_in) = &tty.event_in {
-                event_in.del();
-            }
-            true
+    // A client with no descriptor reads nothing, as the descriptor -1 of C does.
+    let nread =
+        c.fd.as_deref()
+            .map_or(-1, |fd| in_.read(std::os::fd::AsFd::as_fd(fd), -1));
+    // The cause of a failed read, before another call changes it.
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if nread == 0 || nread == -1 {
+        if nread == 0 {
+            log_debug!("{}: read closed", name);
         } else {
-            log_debug!("{}: read {} bytes (already {})", name, nread, size);
-            false
+            log_debug!("{}: read error: {}", name, strerror_text(errno));
         }
-    };
-    // SAFETY: as above. The client is lost as in C: it is closed here, and the tty is not used
-    // again by this function. Each call of the key code gets the tty by a new pointer.
-    unsafe {
-        if lost {
-            server_client_lost(c);
-            return;
+        if let Some(event_in) = &tty.event_in {
+            event_in.del();
         }
-        while tty_keys_next(&raw mut (*c).tty) != 0 {}
+        Some(true)
+    } else {
+        log_debug!("{}: read {} bytes (already {})", name, nread, size);
+        Some(false)
     }
 }
 
-#[expect(unsafe_code)]
-pub extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let Some(c) = tty_event_client(data) else {
+pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_void) {
+    let id: ClientId = id_from_bits(data);
+    // The read is in a scope of its own: the scope ends before the client is lost or the keys run
+    // (both reach the client by other paths).
+    let Some(Some(lost)) = with_state(|st| st.clients.with_mut_any(id, tty_read)) else {
         return;
     };
-    // SAFETY: `c` is a client that is not freed (see `tty_event_client`). The function calls no
-    // server code (the invalidate only writes the output of the tty), so nothing reaches the
-    // client by another path while this reference lives.
-    let c = unsafe { &mut *c.as_ptr() };
+    // The client is lost as in C: it is closed here, and the tty is not used again by this
+    // function.
+    if lost {
+        server_client_lost_id(id);
+        return;
+    }
+    while tty_keys_next_id(id) != 0 {}
+}
+
+/// Run `f` on the client of an event of its tty: none if the client is gone. The callbacks get the
+/// ID of the client in their argument. The entry of the table lives until the client is freed, and
+/// `tty_close` deletes the events of the tty before that. `f` calls no server code: it only writes
+/// to the tty.
+fn with_event_client<R>(data: *mut c_void, f: impl FnOnce(&mut client) -> R) -> Option<R> {
+    let id: ClientId = id_from_bits(data);
+    with_state(|st| st.clients.with_mut_any(id, f))
+}
+
+pub extern "C-unwind" fn tty_timer_callback(_fd: i32, _events: i16, data: *mut c_void) {
+    with_event_client(data, tty_timer);
+}
+
+/// The timer of a tty that blocked runs out: the client redraws, and the tty goes on if it did
+/// not lose too much since.
+fn tty_timer(c: &mut client) {
     let tty = &mut c.tty;
     let tv = libc::timeval {
         tv_sec: 0,
@@ -406,48 +445,47 @@ pub fn tty_block_maybe(tty: &mut tty) -> i32 {
     1
 }
 
-#[expect(unsafe_code)]
 pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let Some(c) = tty_event_client(data) else {
+    with_event_client(data, tty_write_out);
+}
+
+/// Write the output buffer of the tty of a client to its terminal.
+fn tty_write_out(c: &mut client) {
+    let tty = &mut c.tty;
+    let Some(out) = tty.out.as_mut() else {
         return;
     };
-    let c = c.as_ptr();
-    // SAFETY: `c` is a client that is not freed (see `tty_event_client`). The function calls no
-    // server code, so nothing reaches the client by another path while the reference to its tty
-    // lives.
-    unsafe {
-        let tty = &mut (*c).tty;
-        let Some(out) = tty.out.as_ref().map(EvBuffer::as_ptr) else {
-            return;
-        };
 
-        let nwrite: i32 = evbuffer_write(out, (*c).fd_raw());
-        if nwrite == -1 {
-            return;
-        }
-        // this log is too noisy
-        // log_debug!("{}: wrote {} bytes (of {})", _b(client_name_of(&(*c).name)), nwrite, size);
+    // A client with no descriptor writes nothing, as the descriptor -1 of C does.
+    let Some(fd) = c.fd.as_deref() else {
+        return;
+    };
+    let nwrite: i32 = out.write(std::os::fd::AsFd::as_fd(fd));
+    if nwrite == -1 {
+        return;
+    }
+    // this log is too noisy
+    // log_debug!("{}: wrote {} bytes (of {})", _b(client_name_of(&c.name)), nwrite, size);
 
-        if (*c).redraw > 0 {
-            if nwrite as usize >= (*c).redraw {
-                (*c).redraw = 0;
-            } else {
-                (*c).redraw -= nwrite as usize;
-            }
-            log_debug!(
-                "{}: waiting for redraw, {} bytes left",
-                _b(client_name_of(&(*c).name)),
-                (*c).redraw
-            );
-        } else if tty_block_maybe(tty) != 0 {
-            return;
+    if c.redraw > 0 {
+        if nwrite as usize >= c.redraw {
+            c.redraw = 0;
+        } else {
+            c.redraw -= nwrite as usize;
         }
+        log_debug!(
+            "{}: waiting for redraw, {} bytes left",
+            _b(client_name_of(&c.name)),
+            c.redraw
+        );
+    } else if tty_block_maybe(tty) != 0 {
+        return;
+    }
 
-        if tty.out_len() != 0
-            && let Some(event_out) = &tty.event_out
-        {
-            event_out.add(None);
-        }
+    if tty.out_len() != 0
+        && let Some(event_out) = &tty.event_out
+    {
+        event_out.add(None);
     }
 }
 
@@ -461,7 +499,7 @@ pub fn tty_open(c: &mut client) -> Result<(), Vec<u8>> {
     let term = match tty_term_for_tty(c) {
         Ok(term) => term,
         Err(cause) => {
-            tty_close(&mut c.tty);
+            tty_close(c);
             return Err(cause);
         }
     };
@@ -475,7 +513,7 @@ pub fn tty_open(c: &mut client) -> Result<(), Vec<u8>> {
 
     let bits = id_bits(ClientId(c.id));
     let Some(fd) = c.fd.as_deref().map(std::os::fd::AsFd::as_fd) else {
-        tty_close(&mut c.tty);
+        tty_close(c);
         return Err(b"not a terminal".to_vec());
     };
     let tty = &mut c.tty;
@@ -496,21 +534,19 @@ pub fn tty_open(c: &mut client) -> Result<(), Vec<u8>> {
     tty.start_timer.set(tty_start_timer_callback, bits);
     tty.timer.set(tty_timer_callback, bits);
 
-    tty_start_tty(tty);
-    tty_keys_build(tty);
+    tty_start_tty(c);
+    tty_keys_build(&mut c.tty);
 
     Ok(())
 }
 
-#[expect(unsafe_code)]
 pub extern "C-unwind" fn tty_start_timer_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let Some(c) = tty_event_client(data) else {
-        return;
-    };
-    // SAFETY: `c` is a client that is not freed (see `tty_event_client`). The function calls no
-    // server code (the update of the features only writes the output of the tty and sets a flag
-    // of the client), so nothing reaches the client by another path while this reference lives.
-    let c = unsafe { &mut *c.as_ptr() };
+    with_event_client(data, tty_start_timer_fired);
+}
+
+/// The start timer of a tty runs out: the terminal did not answer the queries, so the features
+/// that it has are the ones that apply.
+fn tty_start_timer_fired(c: &mut client) {
     log_debug!("{}: start timer fired", c.tty.client_name());
     if !c
         .tty
@@ -535,8 +571,11 @@ fn tty_start_start_timer(tty: &tty) {
     tty.start_timer.add(Some(&tv));
 }
 
-pub fn tty_start_tty(tty: &mut tty) {
-    if let Some(fd) = tty.client_fd() {
+/// Start the tty of a client: the terminal is set to raw mode and gets its start codes.
+pub fn tty_start_tty(c: &mut client) {
+    let tty = &mut c.tty;
+    let fd = c.fd.as_deref().map(std::os::fd::AsFd::as_fd);
+    if let Some(fd) = fd {
         let _ = sys::setblocking(fd, false);
     }
     if let Some(event_in) = &tty.event_in {
@@ -564,7 +603,7 @@ pub fn tty_start_tty(tty: &mut tty) {
         | libc::ISIG);
     tio.c_cc[libc::VMIN] = 1;
     tio.c_cc[libc::VTIME] = 0;
-    if let Some(fd) = tty.client_fd()
+    if let Some(fd) = fd
         && sys::tcsetattr(fd, libc::TCSANOW, &tio).is_ok()
     {
         let _ = sys::tcflush(fd, libc::TCOFLUSH);
@@ -690,7 +729,10 @@ pub fn tty_repeat_requests(tty: &mut tty, force: bool) {
     tty_start_start_timer(tty);
 }
 
-pub fn tty_stop_tty(tty: &mut tty) {
+/// Stop the tty of a client: its terminal gets back its mode and its stop codes.
+pub fn tty_stop_tty(c: &mut client) {
+    let tty = &mut c.tty;
+    let fd = c.fd.as_deref().map(std::os::fd::AsFd::as_fd);
     if !tty.flags.intersects(tty_flags::TTY_STARTED) {
         return;
     }
@@ -712,7 +754,7 @@ pub fn tty_stop_tty(tty: &mut tty) {
     // Be flexible about error handling and try not kill the server just
     // because the fd is invalid. Things like ssh -t can easily leave us
     // with a dead tty.
-    let Some(fd) = tty.client_fd() else {
+    let Some(fd) = fd else {
         return;
     };
     let Ok(ws) = sys::tiocgwinsz(fd) else {
@@ -775,10 +817,12 @@ pub fn tty_stop_tty(tty: &mut tty) {
     let _ = sys::setblocking(fd, true);
 }
 
-pub fn tty_close(tty: &mut tty) {
-    tty.key_timer.del();
-    tty_stop_tty(tty);
+/// Close the tty of a client: stop it, and drop its events, buffers, terminal and keys.
+pub fn tty_close(c: &mut client) {
+    c.tty.key_timer.del();
+    tty_stop_tty(c);
 
+    let tty = &mut c.tty;
     if tty.flags.intersects(tty_flags::TTY_OPENED) {
         tty.in_ = None;
         tty.event_in = None;
@@ -794,9 +838,11 @@ pub fn tty_close(tty: &mut tty) {
     }
 }
 
-pub fn tty_free(tty: &mut tty) {
-    tty_close(tty);
+/// Close the tty of a client, and drop its timers and its ranges.
+pub fn tty_free(c: &mut client) {
+    tty_close(c);
 
+    let tty = &mut c.tty;
     // Drop the timers: each frees its event.
     tty.key_timer = Timer::new();
     tty.start_timer = Timer::new();
@@ -2087,32 +2133,16 @@ impl TtyTarget {
         }
     }
 
-    /// The pane of the target (null if the target has none, or the pane is gone). A write looks it
-    /// up once and gives it to `set_client` for each client.
-    fn pane_ptr(self) -> *mut window_pane {
-        match self {
-            TtyTarget::Pane(id) => pane_ptr_any(id),
-            // The image commands find their pane by ID (`tty_image_set_client`).
-            _ => null_mut(),
-        }
-    }
-
     /// Fit the context to the client: 1 if the client shows the object (the context is set for
-    /// it), 0 if it does not, -1 to stop the walk over the clients. `wp` is `self.pane_ptr()`.
-    #[expect(unsafe_code)]
-    fn set_client(self, wp: *mut window_pane, ctx: &mut tty_ctx, c: &mut client) -> i32 {
-        // SAFETY: the client has a session (`tty_client_ready` checked it), and `wp` comes from the
-        // table: a pane that is gone gives null, which is checked here, and the others are not
-        // freed while the command runs.
-        unsafe {
-            match self {
-                TtyTarget::None => 0,
-                TtyTarget::Pane(_) if wp.is_null() => 0,
-                TtyTarget::Pane(_) => screen_write_set_client(wp, ctx, c),
-                #[cfg(feature = "sixel")]
-                TtyTarget::PaneImage(id) => tty_image_set_client(id, ctx, c),
-                TtyTarget::Popup(id) => popup_set_client(id, ctx, c),
-            }
+    /// it), 0 if it does not (or the object is gone), -1 to stop the walk over the clients. The
+    /// client has a session (`tty_client_ready` checked it).
+    fn set_client(self, ctx: &mut tty_ctx, c: &client) -> i32 {
+        match self {
+            TtyTarget::None => 0,
+            TtyTarget::Pane(id) => screen_write_set_client(id, ctx, c),
+            #[cfg(feature = "sixel")]
+            TtyTarget::PaneImage(id) => tty_image_set_client(id, ctx, c),
+            TtyTarget::Popup(id) => popup_set_client(id, ctx, c),
         }
     }
 }
@@ -2125,7 +2155,8 @@ impl TtyTarget {
 /// - `tty_client_ready`, `tty_window_offset`, `sidebar_width`, `status_at_line` and
 ///   `status_line_size`: the client that they get, the table of sessions and the options;
 /// - `screen_write_set_client` and `tty_image_set_client`: the client that they get, the tables of
-///   sessions, winlinks and windows, and the pane;
+///   sessions, winlinks, windows and panes (so no pane may be in a scope of its table when a write
+///   runs);
 /// - `popup_set_client`: the table of popups, and the client that it gets (it compares the ID);
 /// - `TtyTarget::redraw_for`: the pane in the table of panes, or the client that it gets (a popup
 ///   is not looked up through the table of clients);
@@ -2138,17 +2169,13 @@ pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
     if matches!(target, TtyTarget::None) {
         return;
     }
-    // The pane is the same for each client: one lookup for the walk, made for the first client that
-    // is ready (a write with no such client has no lookup).
-    let mut pane = None;
 
     // One borrow of the table for the whole walk, not one per step: this runs for each drawn cell.
     for_each_client_mut(|c| {
         if !tty_client_ready(ctx, c) {
             return ControlFlow::Continue(());
         }
-        let wp = *pane.get_or_insert_with(|| target.pane_ptr());
-        let state = target.set_client(wp, ctx, c);
+        let state = target.set_client(ctx, c);
         if state == -1 {
             return ControlFlow::Break(());
         }
@@ -2162,8 +2189,7 @@ pub fn tty_write(cmdfn: tty_cmd_fn, ctx: &mut tty_ctx, src: &tty_src<'_>) {
 /// Only write to the incoming tty instead of every client.
 #[cfg(feature = "sixel")]
 pub fn tty_write_one(cmdfn: tty_cmd_fn, c: &mut client, ctx: &mut tty_ctx, src: &tty_src<'_>) {
-    let wp = ctx.target.pane_ptr();
-    let state = ctx.target.set_client(wp, ctx, c);
+    let state = ctx.target.set_client(ctx, c);
     if state == 1 {
         cmdfn(c, ctx, src);
     }
@@ -3768,15 +3794,8 @@ impl<'a> tty_src<'a> {
     }
 }
 
-#[expect(unsafe_code)]
 pub extern "C-unwind" fn tty_clipboard_query_callback(_fd: i32, _events: i16, data: *mut c_void) {
-    let Some(c) = tty_event_client(data) else {
-        return;
-    };
-    // SAFETY: `c` is a client that is not freed (see `tty_event_client`), and nothing else uses it
-    // during this write of one flag.
-    let c = unsafe { &mut *c.as_ptr() };
-    c.tty.flags &= !tty_flags::TTY_OSC52QUERY;
+    with_event_client(data, |c| c.tty.flags &= !tty_flags::TTY_OSC52QUERY);
 }
 
 /// Ask the terminal for its clipboard.
@@ -3902,21 +3921,17 @@ mod tests {
     }
 
     /// Colour of `tty_check_fg` for a 256-colour `fg` on `bg`, on a terminal with `colours` colours.
-    #[expect(unsafe_code)]
     fn check_fg(colours: i32, fg: i32, bg: i32) -> i32 {
-        // SAFETY: the zero tty is only read for its term.
-        unsafe {
-            let mut term = tty_term::blank();
-            term.codes[tty_code_code::TTYC_COLORS as usize] = TtyCode::Number(colours);
-            let mut t: tty = zeroed();
-            t.term = Some(Box::new(term));
-            let mut gc = GRID_DEFAULT_CELL;
-            gc.flags |= grid_flag::NOPALETTE;
-            gc.fg = fg | COLOUR_FLAG_256;
-            gc.bg = bg;
-            tty_check_fg(&t, None, &mut gc);
-            gc.fg
-        }
+        let mut term = tty_term::blank();
+        term.codes[tty_code_code::TTYC_COLORS as usize] = TtyCode::Number(colours);
+        let mut t = tty::new();
+        t.term = Some(Box::new(term));
+        let mut gc = GRID_DEFAULT_CELL;
+        gc.flags |= grid_flag::NOPALETTE;
+        gc.fg = fg | COLOUR_FLAG_256;
+        gc.bg = bg;
+        tty_check_fg(&t, None, &mut gc);
+        gc.fg
     }
 
     #[test]
@@ -3953,22 +3968,18 @@ mod tests {
 
     /// Is the bright attribute of the terminal cell still set after `tty_colours_fg` moves the
     /// cell from the foreground colour `old` to `new`? It is gone only if the terminal was reset.
-    #[expect(unsafe_code)]
     fn bright_kept_by_fg_change(old: i32, new: i32) -> bool {
-        // SAFETY: the terminal has no code, so no code is written, and the zero tty is only read
-        // for its term and its cell.
-        unsafe {
-            let term = tty_term::blank();
-            let mut t: tty = zeroed();
-            t.term = Some(Box::new(term));
-            memcpy__(&raw mut t.cell, &raw const GRID_DEFAULT_CELL);
-            t.cell.attr = grid_attr::GRID_ATTR_BRIGHT;
-            t.cell.fg = old;
-            let mut gc = GRID_DEFAULT_CELL;
-            gc.fg = new;
-            tty_colours_fg(&mut t, &gc);
-            t.cell.attr.intersects(grid_attr::GRID_ATTR_BRIGHT)
-        }
+        // The terminal has no code, so no code is written.
+        let term = tty_term::blank();
+        let mut t = tty::new();
+        t.term = Some(Box::new(term));
+        t.cell = GRID_DEFAULT_CELL;
+        t.cell.attr = grid_attr::GRID_ATTR_BRIGHT;
+        t.cell.fg = old;
+        let mut gc = GRID_DEFAULT_CELL;
+        gc.fg = new;
+        tty_colours_fg(&mut t, &gc);
+        t.cell.attr.intersects(grid_attr::GRID_ATTR_BRIGHT)
     }
 
     #[test]
@@ -3994,6 +4005,47 @@ mod tests {
         assert!(bright_kept_by_fg_change(91, 92));
     }
 
+    /// A new tty has the state that all zero bytes had: the numbers are 0, the flags are off, and
+    /// nothing is set.
+    #[test]
+    fn a_new_tty_is_blank() {
+        let t = tty::new();
+        assert!(t.name.is_none() && t.overlay.is_none() && t.r.is_none() && t.term.is_none());
+        assert!(t.event_in.is_none() && t.in_.is_none() && t.event_out.is_none());
+        assert!(t.out.is_none() && t.key_tree.is_none());
+        assert!(!t.utf8 && !t.overlay_clip);
+        assert!(t.theme == client_theme::THEME_UNKNOWN);
+        assert_eq!(t.theme_colours, [0; COLOUR_THEME_COUNT]);
+        assert_eq!((t.total_discarded, t.discarded, t.written), (0, 0, 0));
+        assert_eq!(
+            (t.sx, t.sy, t.xpixel, t.ypixel, t.cx, t.cy),
+            (0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!((t.oflag, t.oox, t.ooy, t.osx, t.osy), (0, 0, 0, 0, 0));
+        assert_eq!((t.rlower, t.rupper, t.rleft, t.rright), (0, 0, 0, 0));
+        assert_eq!((t.ccolour, t.fg, t.bg), (0, 0, 0));
+        assert!(t.cstyle == screen_cursor_style::SCREEN_CURSOR_DEFAULT);
+        assert!(t.mode.is_empty() && t.flags.is_empty());
+        assert_eq!(t.last_requests, 0);
+        assert_eq!((t.mouse_last_x, t.mouse_last_y, t.mouse_last_b), (0, 0, 0));
+        assert_eq!((t.mouse_drag_flag, t.mouse_drag_status), (0, 0));
+        assert_eq!((t.mouse_drag_x, t.mouse_drag_y), (0, 0));
+        assert_eq!((t.mouse_scrolling_flag, t.mouse_slider_mpos), (0, 0));
+        assert_eq!(t.mouse_last_pane, 0);
+        assert!(t.mouse_drag_update == MouseDragUpdate::Off);
+        assert!(t.mouse_drag_release == MouseDragRelease::Off);
+        assert_eq!(
+            (t.tio.c_iflag, t.tio.c_oflag, t.tio.c_cflag, t.tio.c_lflag),
+            (0, 0, 0, 0)
+        );
+        assert!(t.tio.c_cc.iter().all(|&b| b == 0));
+        assert!(t.cell.attr.is_empty() && t.last_cell.attr.is_empty());
+        assert_eq!((t.cell.fg, t.cell.bg, t.cell.us), (0, 0, 0));
+        for timer in [&t.start_timer, &t.clipboard_timer, &t.timer, &t.key_timer] {
+            assert!(!timer.initialized());
+        }
+    }
+
     /// The set-up of the tty of a client whose descriptor is a terminal (the master side of a
     /// pseudo terminal, which needs no process): the tty is reset, but the overlay, the theme, the
     /// theme colours and the count of lost bytes stay, and the tty takes a copy of the name.
@@ -4006,7 +4058,7 @@ mod tests {
         else {
             return;
         };
-        let mut c = crate::server_client::client_new(1);
+        let mut c = client::new(1);
         c.name = Some(Box::from(&b"client-1"[..]));
         c.fd = Some(Box::new(std::os::fd::OwnedFd::from(file)));
         // The size of a new client, and what the set-up must not reset.
@@ -4076,8 +4128,7 @@ mod tests {
     /// A client in the table of this thread that a write reaches: it has a session ID (no session
     /// has it) and a terminal. `drop_all` takes it out.
     fn ready_client(id: u64) -> ClientId {
-        let mut c = crate::server_client::client_new(id);
-        c.id = id;
+        let mut c = client::new(id);
         // The reference of the server: a popup that drops its reference does not free the client.
         c.references = 1;
         c.session = Some(SessionId(900));
@@ -4088,19 +4139,9 @@ mod tests {
 
     /// The global server options of this thread, which a new screen reads (the options are per
     /// thread, and each test runs in its own thread).
-    #[expect(unsafe_code)]
     fn server_options() {
         if global_options().is_null() {
-            // SAFETY: nothing else sets the global options in this thread; `options_default` gets
-            // entries of the table, which lives as long as the process.
-            unsafe {
-                set_global_options(options::new_root());
-                for oe in &OPTIONS_TABLE {
-                    if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                        crate::options_::options_default(global_options(), oe);
-                    }
-                }
-            }
+            options_make_global_defaults();
         }
     }
 
@@ -4269,22 +4310,12 @@ mod tests {
         drop_all(&[popup], &[a]);
     }
 
-    /// A pane in the table of this thread, from zero bytes, with no window.
-    #[expect(unsafe_code)]
-    fn zero_pane(id: u32) -> PaneId {
-        // SAFETY: all zero bytes are a valid pane, except the queue of resizes, the pty and the
-        // pipe descriptor (zero bytes would own descriptor 0), which are written before anything
-        // reads or drops them.
-        let mut wp = unsafe { crate::xcalloc_box::<window_pane>() };
-        // SAFETY: the fields are valid for writes, and the zero bytes are not dropped.
-        unsafe {
-            std::ptr::write(&raw mut wp.resize_queue, std::collections::VecDeque::new());
-            std::ptr::write(&raw mut wp.fd, None);
-            std::ptr::write(&raw mut wp.pipe_fd, None);
-        }
-        wp.id = id;
-        with_state(|st| st.panes.insert(PaneId(id), wp, 0));
-        PaneId(id)
+    /// A pane in the table of this thread: it is in a window that has no other pane, and it has no
+    /// cell in a layout and no images.
+    fn zero_pane() -> PaneId {
+        server_options();
+        let window = window_create_id(80, 24, 0, 0);
+        window_pane_create_id(window, 80, 24, 0).expect("the window is there")
     }
 
     /// A client of 30x9 on a window of 80x24, whose cursor is at `cursor`, with no sidebar and no
@@ -4405,7 +4436,7 @@ mod tests {
     #[test]
     fn the_images_of_a_pane_or_a_client_that_is_gone_are_not_drawn() {
         let a = ready_client(1);
-        let pane = zero_pane(5);
+        let pane = zero_pane();
         // No pane, no client, and a pane with no images: nothing is written and nothing panics.
         tty_draw_images(a, PaneId(77));
         tty_draw_images(ClientId(77), pane);
@@ -4420,7 +4451,7 @@ mod tests {
     #[test]
     fn an_image_command_is_not_set_for_a_pane_that_is_gone_or_has_no_layout() {
         let a = ready_client(1);
-        let pane = zero_pane(5);
+        let pane = zero_pane();
         let mut ctx = ctx_for(TtyTarget::PaneImage(pane));
         // The pane that is gone is not shown, and the zero pane has no cell in a layout.
         with_state(|st| {
@@ -4454,7 +4485,7 @@ mod tests {
 
     #[test]
     fn a_pane_is_marked_by_id_and_in_the_walk() {
-        let pane = zero_pane(5);
+        let pane = zero_pane();
         let a = ready_client(1);
         let marked = || {
             with_state(|st| st.panes.with_any(pane, |p| p.flags))

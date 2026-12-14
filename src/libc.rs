@@ -523,17 +523,6 @@ pub fn starts_with_nocase(s: &std::ffi::CStr, prefix: &std::ffi::CStr) -> bool {
     unsafe { ::libc::strncasecmp(s.as_ptr(), prefix.as_ptr(), prefix.to_bytes().len()) == 0 }
 }
 
-/// Set one value of type `T` to zero bytes (`memset`). The result is `dest`.
-///
-/// # Safety
-///
-/// `dest` must be valid for a write of one `T`, and all zero bytes must be a valid value of `T`.
-#[inline]
-pub unsafe fn memset0<T>(dest: *mut T) -> *mut T {
-    // SAFETY: the caller guarantees that `dest` is valid for `size_of::<T>()` bytes.
-    unsafe { libc::memset(dest.cast(), 0, size_of::<T>()).cast() }
-}
-
 /// Compile a POSIX regular expression (`regcomp`).
 ///
 /// # Safety
@@ -898,12 +887,13 @@ impl PartialOrd for timer {
     }
 }
 
-/// The text of an errno (`strerror`).
+/// The text of an errno (`strerror`): the test of `strerror_text` compares with it.
 ///
 /// # Safety
 ///
 /// No other thread may call `strerror` while the result is used, because the text can live in a
 /// buffer that the next call changes. The result must not live longer than that.
+#[cfg(test)]
 pub unsafe fn strerror<'a>(n: c_int) -> std::borrow::Cow<'a, str> {
     // SAFETY: `strerror` gives a valid NUL-terminated string. The caller guarantees that it stays
     // valid for the life of the result.

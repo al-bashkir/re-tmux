@@ -271,7 +271,7 @@ use crate::{
     window_buffer::{BufferMode, WINDOW_BUFFER_MODE},
     window_client::{ClientMode, WINDOW_CLIENT_MODE, window_client_how_many},
     window_clock::{ClockMode, WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
-    window_copy::{window_copy_add, *},
+    window_copy::*,
     window_customize::{CustomizeMode, WINDOW_CUSTOMIZE_MODE},
     window_panes_::{PanesMode, WINDOW_PANES_MODE},
     window_switch::{SwitchMode, WINDOW_SWITCH_MODE, window_switch_zoom},
@@ -2186,7 +2186,6 @@ struct tty_style_ctx {
 /// Client terminal.
 #[repr(C)]
 struct tty {
-    client: *mut client,
     /// The name of the client, as it was when the tty was set up (the client gets its name before
     /// that, and keeps it), or none: the tty writes it in the log. Zero bytes are none.
     name: Option<Box<[u8]>>,
@@ -3205,7 +3204,6 @@ const WINDOW_MAXIMUM: u32 = 10_000;
 
 #[repr(i32)]
 enum exit_type {
-    #[expect(dead_code)]
     CLIENT_EXIT_RETURN,
     CLIENT_EXIT_SHUTDOWN,
     CLIENT_EXIT_DETACH,
@@ -3358,6 +3356,7 @@ const fn concat_array<const N: usize, const M: usize, const O: usize, T: Copy>(
     out
 }
 
+#[cfg(test)]
 #[expect(unsafe_code, reason = "not converted yet")]
 pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const u8) -> Cow<'a, str> {
     unsafe { cstr_to_str_(ptr).unwrap() }
@@ -3366,6 +3365,7 @@ pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const u8) -> Cow<'a, str> {
 /// C strings hold bytes, not always UTF-8 (argv, shell output, pane
 /// titles). Borrow valid UTF-8; copy anything else with U+FFFD for each
 /// bad sequence, so bad bytes never panic the server.
+#[cfg(test)]
 #[expect(unsafe_code, reason = "not converted yet")]
 pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
     unsafe {

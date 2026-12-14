@@ -1519,31 +1519,11 @@ fn window_copy_mode_free(id: ModeId) {
     screen_free(&mut data.screen);
 }
 
-macro_rules! window_copy_add {
-   ($wp:expr, $parse:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::window_copy::window_copy_vadd($wp, $parse, format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use window_copy_add;
-
 /// The text that a line of the view mode of a pane adds: bytes for the input parser, or text to
 /// write as it is.
 enum WindowCopyAdd<'a> {
     Parsed(Vec<u8>),
     Plain(std::fmt::Arguments<'a>),
-}
-
-/// Add a line to the view mode of a pane (adapter for `server_client`, which has a pointer).
-///
-/// # Safety
-/// `wp` is a valid pane.
-#[expect(
-    unsafe_code,
-    reason = "server_client.rs calls this with the pane pointer that it holds"
-)]
-pub unsafe fn window_copy_vadd(wp: *mut window_pane, parse: i32, args: std::fmt::Arguments) {
-    // SAFETY: as the caller says.
-    window_copy_add_args(unsafe { pane_id_of(wp) }, parse != 0, args);
 }
 
 /// Add a line to the view mode of a pane: with `parse` the text goes through the input parser,

@@ -288,38 +288,100 @@ pub fn server_client_is_default_key_table(c: ClientId, table: KeyTableId) -> boo
     key_table_is(table, &server_client_get_key_table(c))
 }
 
-/// Make a client that is not in the table yet: the plain fields of a client that has just
-/// connected. The table owns the box from `server_client_create` until `server_client_free`, and
-/// the box does not move, so old code can keep the pointer.
-#[expect(unsafe_code)]
-pub(crate) fn client_new(id: u64) -> Box<client> {
-    // SAFETY: all zero bytes are a valid client: the fields that need more are written below, and
-    // the fields that have a drop glue (the timers, the lists and the options of boxes) are
-    // empty at zero, so the drop of the box is sound.
-    let mut c = unsafe { xcalloc_box::<client>() };
-    c.references = 1;
-    c.id = id;
+impl client {
+    /// Make a client that is not in the table yet: the plain fields of a client that has just
+    /// connected. The table owns the box from `server_client_create` until `server_client_free`,
+    /// and the box does not move, so old code can keep the pointer.
+    ///
+    /// Each field that is not set below has the value that all zero bytes had: 0, off, or none (an
+    /// empty timer, no string, no peer, no session, a hidden progress bar, no overlay).
+    pub(crate) fn new(id: u64) -> Box<client> {
+        let Some(creation_time) = now() else {
+            fatal("gettimeofday failed");
+        };
+        let mut tty = tty::new();
+        tty.sx = 80;
+        tty.sy = 24;
+        tty.theme_colours = [8; COLOUR_THEME_COUNT];
 
-    // SAFETY: `creation_time` is valid for writes.
-    if unsafe { libc::gettimeofday(&raw mut c.creation_time, null_mut()) } != 0 {
-        fatal("gettimeofday failed");
+        Box::new(client {
+            name: None,
+            peer: None,
+            user: None,
+            control_state: None,
+            pause_age: 0,
+            pid: 0,
+            fd: None,
+            out_fd: None,
+            retval: 0,
+            creation_time,
+            activity_time: creation_time,
+            last_activity_time: timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            environ: Some(Box::default()),
+            title: None,
+            path: None,
+            cwd: None,
+            progress_bar: progress_bar {
+                state: progress_bar_state::PROGRESS_BAR_HIDDEN,
+                progress: 0,
+            },
+            term_name: None,
+            term_features: 0,
+            term_nofeatures: 0,
+            term_type: None,
+            term_caps: None,
+            ttyname: None,
+            tty,
+            redraw: 0,
+            redraw_scene: None,
+            repeat_timer: Timer::new(),
+            click_timer: Timer::new(),
+            click_loc: 0,
+            click_wp: -1,
+            exit_timer: Timer::new(),
+            click_button: 0,
+            click_event: mouse_event::default(),
+            status: status_line {
+                timer: Timer::new(),
+                screen: screen::default(),
+                pushed: None,
+                references: 0,
+                prompt_cx: 0,
+                style: grid_cell::ZERO,
+                entries: std::array::from_fn(|_| style_line_entry {
+                    expanded: None,
+                    ranges: None,
+                }),
+            },
+            cycle_timer: Timer::new(),
+            flags: client_flag::FOCUSED,
+            exit_type: exit_type::CLIENT_EXIT_RETURN,
+            exit_msgtype: msgtype::MSG_ZERO,
+            exit_session: None,
+            exit_message: None,
+            keytable: None,
+            last_key: 0,
+            paste_time: 0,
+            message_ignore_keys: 0,
+            message_ignore_styles: 0,
+            message_string: None,
+            message_timer: Timer::new(),
+            prompt_id: None,
+            session: None,
+            last_session: None,
+            references: 1,
+            pan_window: None,
+            pan_ox: 0,
+            pan_oy: 0,
+            files: client_files::new(),
+            source_file_depth: 0,
+            id,
+            agent_sidebar: AgentSidebar::default(),
+        })
     }
-    c.activity_time = c.creation_time;
-
-    c.environ = Some(Box::default());
-
-    // SAFETY: the field is valid for writes, and the zero bytes of the map are not dropped.
-    unsafe { std::ptr::write(&raw mut c.files, client_files::new()) };
-
-    c.tty.sx = 80;
-    c.tty.sy = 24;
-    c.tty.theme_colours = [8; COLOUR_THEME_COUNT];
-    c.tty.theme = client_theme::THEME_UNKNOWN;
-
-    c.flags |= client_flag::FOCUSED;
-
-    c.click_wp = -1;
-    c
 }
 
 /// Queue a message for the peer of a client, with no fd: 0, or -1 when it is not queued. A client
@@ -337,43 +399,34 @@ pub(crate) fn client_peer_uid_or_unknown(c: &client) -> uid_t {
     c.peer.and_then(proc_peer_uid).unwrap_or(uid_t::MAX)
 }
 
-/// Create a new client.
-///
-/// # Safety
-/// `fd` is an open socket that nothing else owns: the peer of the client closes it.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_create(fd: i32) -> *mut client {
+/// Create a new client for a socket that the server accepted. The peer of the client owns the
+/// descriptor and closes it when the client is lost. The result is the ID of the client.
+pub fn server_client_create(fd: std::os::fd::OwnedFd) -> ClientId {
     static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(0);
 
-    unsafe {
-        setblocking(fd, 0);
+    // C ignores the result.
+    let _ = sys::setblocking(std::os::fd::AsFd::as_fd(&fd), false);
 
-        let mut cn = client_new(NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed));
-        let id = cn.id;
-        cn.peer = Some(proc_add_peer(
-            <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd),
-            PeerDispatch::ServerClient(ClientId(id)),
-        ));
-        let c: *mut client = with_state(|s| s.clients.insert(ClientId(id), cn, 0)).as_ptr();
+    let mut cn = client::new(NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed));
+    let id = ClientId(cn.id);
+    cn.peer = Some(proc_add_peer(fd, PeerDispatch::ServerClient(id)));
 
-        status_init(c);
+    status_init(&mut cn);
 
-        (*c).keytable = key_tables_get(b"root", true);
-        if let Some(table) = (*c).keytable {
-            key_tables_ref(table);
-        }
-
-        (*c).repeat_timer
-            .set(server_client_repeat_timer, id_bits(ClientId(id)));
-        (*c).click_timer
-            .set(server_client_click_timer, id_bits(ClientId(id)));
-        (*c).exit_timer
-            .set(server_client_exit_timer, id_bits(ClientId(id)));
-
-        cmdq_new(ClientId(id));
-        log_debug!("new client {:p}", c);
-        c
+    cn.keytable = key_tables_get(b"root", true);
+    if let Some(table) = cn.keytable {
+        key_tables_ref(table);
     }
+
+    cn.repeat_timer.set(server_client_repeat_timer, id_bits(id));
+    cn.click_timer.set(server_client_click_timer, id_bits(id));
+    cn.exit_timer.set(server_client_exit_timer, id_bits(id));
+
+    let c = with_state(|s| s.clients.insert(id, cn, 0));
+
+    cmdq_new(id);
+    log_debug!("new client {:p}", c);
+    id
 }
 
 /// Open the terminal of a client if it needs one. The error is the text of the cause. A client that
@@ -630,8 +683,8 @@ pub fn server_client_lost_id(id: ClientId) {
         unsafe { control_stop(c) };
     }
     if flags_of().intersects(client_flag::TERMINAL) {
-        // SAFETY: as above; the terminal is a field of the client.
-        unsafe { tty_free(&mut (*c).tty) };
+        // The tty stops and closes in a scope: it calls no server code.
+        client_update(id, tty_free);
     }
     client_update(id, |c| {
         drop(c.ttyname.take());
@@ -3504,15 +3557,15 @@ fn server_client_dispatch_resize(id: ClientId) {
         return;
     }
 
-    let c = client_ptr_any(id);
-    // SAFETY: `c` is the pointer of a client in the table, and no scope is open: the functions are
-    // old code that holds the client by pointer.
-    let (old_sx, old_sy) = unsafe {
-        server_client_update_latest(id);
-        let old = ((*c).tty.sx, (*c).tty.sy);
-        tty_resize(&mut (*c).tty);
-        tty_repeat_requests(&mut (*c).tty, false);
+    server_client_update_latest(id);
+    // The tty calls no server code.
+    let Some((old_sx, old_sy)) = client_update(id, |c| {
+        let old = (c.tty.sx, c.tty.sy);
+        tty_resize(c);
+        tty_repeat_requests(&mut c.tty, false);
         old
+    }) else {
+        return;
     };
     recalculate_sizes();
     if let Some((ops, popup)) = with_client(id, |c| c.tty.overlay).flatten() {
@@ -3520,24 +3573,22 @@ fn server_client_dispatch_resize(id: ClientId) {
     }
     server_redraw_client_id(id);
     if with_client(id, |c| c.session.is_some()).unwrap_or(false) {
-        // SAFETY: as above.
+        let c = client_ptr_any(id);
+        // SAFETY: `c` is the pointer of a client in the table, and no scope is open.
         unsafe { server_client_fire_resized(c, old_sx, old_sy) };
     }
 }
 
 /// The client is exiting: it leaves its session, its terminal is closed, and it is told.
-#[expect(unsafe_code)]
 fn server_client_dispatch_exiting(id: ClientId) {
     server_client_set_session_id(id, None);
     recalculate_sizes();
-    let c = client_ptr_any(id);
-    // SAFETY: `c` is the pointer of a client in the table, and no scope is open.
-    unsafe { tty_close(&mut (*c).tty) };
+    // The tty closes in a scope: it calls no server code.
+    client_update(id, tty_close);
     client_send(id, msgtype::MSG_EXITED, &[]);
 }
 
 /// The client is back from a suspend: its terminal starts again.
-#[expect(unsafe_code)]
 fn server_client_dispatch_wakeup(id: ClientId) {
     let Some((suspended, has_fd, session)) = with_client(id, |c| {
         (
@@ -3561,18 +3612,13 @@ fn server_client_dispatch_wakeup(id: ClientId) {
         return;
     };
 
-    with_state(|st| {
-        st.clients.with_mut_any(id, |c| {
-            // SAFETY: the field is valid for writes.
-            if unsafe { libc::gettimeofday(&raw mut c.activity_time, null_mut()) } != 0 {
-                fatal("gettimeofday failed");
-            }
-        })
-    });
+    let Some(now) = now() else {
+        fatal("gettimeofday failed");
+    };
+    client_update(id, |c| c.activity_time = now);
 
-    let c = client_ptr_any(id);
-    // SAFETY: `c` is the pointer of a client in the table, and no scope is open.
-    unsafe { tty_start_tty(&mut (*c).tty) };
+    // The tty starts in a scope: it calls no server code.
+    client_update(id, tty_start_tty);
     server_redraw_client_id(id);
     recalculate_sizes();
 
@@ -3868,7 +3914,7 @@ fn server_client_identify_done(id: ClientId) {
             if tty_init(&mut *c).is_err() {
                 drop((*c).fd.take());
             } else {
-                tty_resize(&mut (*c).tty);
+                tty_resize(&mut *c);
                 (*c).flags |= client_flag::TERMINAL;
             }
             drop((*c).out_fd.take());
@@ -4023,10 +4069,10 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                     null_mut(),
                 );
             }
+            let pane = pane_id_of(wp);
             if parse != 0 {
                 // The bytes go to the input parser as they are: a byte that is not valid UTF-8
                 // shows as U+FFFD, as in tmux 3.8.
-                let pane = pane_id_of(wp);
                 loop {
                     let line =
                         evbuffer_readln(evb, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
@@ -4044,7 +4090,7 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
                     window_copy_add_bytes(pane, until_nul(rest));
                 }
             } else {
-                window_copy_add!(wp, 0, "{}", _s(msg));
+                window_copy_add_args(pane, false, format_args!("{}", _s(msg)));
             }
         } // out:
         if parse == 0 {
@@ -4151,6 +4197,77 @@ mod tests {
         (m.x, m.y, m.statusat, m.statuslines) = (x, y, statusat, statuslines);
         mouse_to_window(&mut m, ox, oy);
         (m.x, m.y)
+    }
+
+    /// A new client has the state that all zero bytes had, and the values that a client that has
+    /// just connected gets (one reference, the focus, 80x24 cells, 8 for each theme colour, no
+    /// click pane, and an environment with no variables).
+    #[test]
+    fn a_new_client_is_blank_except_for_what_a_connected_client_gets() {
+        let c = client::new(7);
+        assert_eq!((c.id, c.references), (7, 1));
+        assert!(c.flags == client_flag::FOCUSED);
+        assert_eq!(c.click_wp, -1);
+        assert!(c.environ.is_some());
+        assert_eq!((c.tty.sx, c.tty.sy), (80, 24));
+        assert_eq!(c.tty.theme_colours, [8; COLOUR_THEME_COUNT]);
+        assert!(c.tty.theme == client_theme::THEME_UNKNOWN);
+        assert!(c.creation_time.tv_sec > 0);
+        assert_eq!(
+            (c.activity_time.tv_sec, c.activity_time.tv_usec),
+            (c.creation_time.tv_sec, c.creation_time.tv_usec)
+        );
+        assert_eq!(
+            (c.last_activity_time.tv_sec, c.last_activity_time.tv_usec),
+            (0, 0)
+        );
+
+        // None, off or 0.
+        assert!(c.name.is_none() && c.user.is_none() && c.title.is_none() && c.path.is_none());
+        assert!(c.cwd.is_none() && c.term_name.is_none() && c.term_type.is_none());
+        assert!(c.term_caps.is_none() && c.ttyname.is_none() && c.message_string.is_none());
+        assert!(c.exit_session.is_none() && c.exit_message.is_none());
+        assert!(c.peer.is_none() && c.fd.is_none() && c.out_fd.is_none());
+        assert!(c.session.is_none() && c.last_session.is_none() && c.pan_window.is_none());
+        assert!(c.keytable.is_none() && c.prompt_id.is_none() && c.control_state.is_none());
+        assert!(c.redraw_scene.is_none() && c.files.is_empty());
+        assert_eq!(
+            (c.pid, c.retval, c.redraw, c.last_key, c.paste_time),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!((c.term_features, c.term_nofeatures), (0, 0));
+        assert_eq!((c.pan_ox, c.pan_oy, c.pause_age), (0, 0, 0));
+        assert_eq!(
+            (c.click_loc, c.click_button, c.source_file_depth),
+            (0, 0, 0)
+        );
+        assert_eq!((c.message_ignore_keys, c.message_ignore_styles), (0, 0));
+        assert!(matches!(c.exit_type, exit_type::CLIENT_EXIT_RETURN));
+        assert!(matches!(c.exit_msgtype, msgtype::MSG_ZERO));
+        assert_eq!(
+            c.progress_bar.state,
+            progress_bar_state::PROGRESS_BAR_HIDDEN
+        );
+        assert_eq!(c.progress_bar.progress, 0);
+        assert!(!c.click_event.valid);
+        assert!(c.status.pushed.is_none() && c.status.references == 0);
+        assert_eq!(c.status.prompt_cx, 0);
+        assert!(
+            c.status
+                .entries
+                .iter()
+                .all(|e| e.expanded.is_none() && e.ranges.is_none())
+        );
+        for timer in [
+            &c.repeat_timer,
+            &c.click_timer,
+            &c.exit_timer,
+            &c.cycle_timer,
+            &c.message_timer,
+            &c.status.timer,
+        ] {
+            assert!(!timer.initialized());
+        }
     }
 
     #[test]

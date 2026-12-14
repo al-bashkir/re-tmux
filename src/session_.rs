@@ -426,20 +426,6 @@ pub fn session_has_window(s: SessionId, w: WindowId) -> bool {
     }) == Some(true)
 }
 
-/// Return if session has window (adapter for the old callers that have pointers). A null session
-/// has no window.
-///
-/// # Safety
-/// `s` is null or points to a live or closed session, and `w` to a live or closed window.
-pub unsafe fn session_has(s: *mut session, w: *mut window) -> bool {
-    if s.is_null() {
-        return false;
-    }
-
-    // SAFETY: the caller gives a valid session and window.
-    session_has_window(SessionId(unsafe { (*s).id }), WindowId(unsafe { (*w).id }))
-}
-
 /// Return 1 if a window is linked outside this session (not including session groups). The window
 /// must be in this session!
 pub fn session_is_linked(s: SessionId, w: WindowId) -> bool {

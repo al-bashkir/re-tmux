@@ -12,15 +12,14 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The server process: its start, its loop, its socket, its signals and its message log. What is
-//! still unsafe is marked with `expect(unsafe_code)`: the call of the raw `server_client_create`
-//! of `server_client.rs` (`server_new_client`), and the old form of `server_update_socket_mode`
+//! still unsafe is marked with `expect(unsafe_code)`: the old form of `server_update_socket_mode`
 //! for the callers in that file.
 #![deny(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::os::fd::{AsFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -381,7 +380,7 @@ pub fn server_start(
     }
     let mut c = None;
     if let Some(fd) = client_fd {
-        c = Some(server_new_client(fd));
+        c = Some(server_client_create(fd));
     } else {
         options_write(OptionsOwner::Server, |set| set.set_number("exit-empty", 0));
     }
@@ -433,17 +432,6 @@ pub fn server_start(
     prompt_save_history();
 
     std::process::exit(0)
-}
-
-/// Make a client from the descriptor of a socket that the server accepted, or from the end of the
-/// socket pair of the first client. The client owns the descriptor and closes it when it is lost.
-/// The client has the ID that is the result. The function calls the raw `server_client_create` of
-/// `server_client.rs`: it is the only place that does.
-#[expect(unsafe_code)]
-fn server_new_client(fd: OwnedFd) -> ClientId {
-    // SAFETY: the descriptor is open and nothing else owns it after `into_raw_fd`. The client that
-    // `server_client_create` made is live, and its ID is read at once.
-    unsafe { client_id_of(server_client_create(fd.into_raw_fd())) }
 }
 
 /// What the server does after each pass of its event loop: run the queued commands and the checks
@@ -614,7 +602,7 @@ extern "C-unwind" fn server_accept(_fd: i32, events: i16, _data: *mut c_void) {
         drop(newfd);
         return;
     }
-    let c = server_new_client(newfd);
+    let c = server_client_create(newfd);
     if !server_acl_join(c) {
         with_state(|st| {
             st.clients.with_mut_any(c, |c| {

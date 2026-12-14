@@ -250,11 +250,8 @@ fn status_pop_screen(c: ClientId) {
 }
 
 /// Initialize status line.
-#[expect(unsafe_code, reason = "the caller holds a client pointer")]
-pub unsafe fn status_init(c: *mut client) {
-    // SAFETY: the caller gives a live client, and no reference to it is live.
-    let cl = unsafe { &mut *c };
-    cl.status.screen = screen_new(cl.tty.sx, 1, 0);
+pub fn status_init(c: &mut client) {
+    c.status.screen = screen_new(c.tty.sx, 1, 0);
 }
 
 /// Free status line.

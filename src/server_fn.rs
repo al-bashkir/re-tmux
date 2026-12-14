@@ -282,29 +282,23 @@ pub fn server_lock_client_id(c: ClientId) {
     }
     cmd.push(b'\0');
 
-    // The tty calls write to the terminal only (see `with_client_tty`).
-    with_client_tty(c, |tty| {
-        tty_stop_tty(tty);
-        if let Some(fd) = tty.client_fd()
-            && let Some(term) = tty.term.as_deref()
-        {
-            tty_raw(fd, term.string(tty_code_code::TTYC_SMCUP));
-            tty_raw(fd, term.string(tty_code_code::TTYC_CLEAR));
-            tty_raw(fd, term.string(tty_code_code::TTYC_E3));
-        }
-    });
-
-    // The message is sent outside the scope of the table. A client with no peer gets nothing.
-    let peer = with_state(|st| {
+    // The tty writes to the terminal in a scope: it calls no server code.
+    with_state(|st| {
         st.clients.with_mut_any(c, |c| {
+            tty_stop_tty(c);
+            if let Some(fd) = c.fd.as_deref()
+                && let Some(term) = c.tty.term.as_deref()
+            {
+                let fd = std::os::fd::AsFd::as_fd(fd);
+                tty_raw(fd, term.string(tty_code_code::TTYC_SMCUP));
+                tty_raw(fd, term.string(tty_code_code::TTYC_CLEAR));
+                tty_raw(fd, term.string(tty_code_code::TTYC_E3));
+            }
             c.flags |= client_flag::SUSPENDED;
-            c.peer
         })
-    })
-    .flatten();
-    if let Some(peer) = peer {
-        let _ = proc_send_id(peer, msgtype::MSG_LOCK, None, &cmd);
-    }
+    });
+    // A client with no peer gets nothing.
+    client_send(c, msgtype::MSG_LOCK, &cmd);
 }
 
 /// Remove the pointer of a pane from the clients that use it (adapter for the client code).
@@ -520,10 +514,11 @@ pub fn server_client_suspend_id(c: ClientId) {
     if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
         return;
     }
-    with_client_tty(c, tty_stop_tty);
     with_state(|st| {
-        st.clients
-            .with_mut_any(c, |c| c.flags |= client_flag::SUSPENDED)
+        st.clients.with_mut_any(c, |c| {
+            tty_stop_tty(c);
+            c.flags |= client_flag::SUSPENDED;
+        })
     });
     client_send(c, msgtype::MSG_SUSPEND, &[]);
 }

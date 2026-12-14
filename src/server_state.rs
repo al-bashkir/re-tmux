@@ -1825,9 +1825,7 @@ mod tests {
 
     /// A client that is not connected, in a box.
     fn client_with(id: u64) -> Box<client> {
-        let mut c = crate::server_client::client_new(id);
-        c.id = id;
-        c
+        client::new(id)
     }
 
     fn live_keys(t: &Table<WindowId, u32>) -> Vec<u32> {

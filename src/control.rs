@@ -1219,13 +1219,11 @@ mod tests {
     // identifying) has no control_state: stopping it does nothing.
     #[test]
     fn control_stop_without_state() {
-        // SAFETY: a zeroed client has no state, no peer and no events.
-        unsafe {
-            let mut c: client = zeroed();
-            c.flags = client_flag::CONTROL;
-            stop_client(&mut c);
-            assert!(c.control_state.is_none());
-        }
+        // A new client has no state, no peer and no events.
+        let mut c = client::new(TEST_CLIENT);
+        c.flags = client_flag::CONTROL;
+        stop_client(&mut c);
+        assert!(c.control_state.is_none());
     }
 
     /// The ID of the client that `client_with_block` puts in the table.
@@ -1239,12 +1237,10 @@ mod tests {
         drop(with_state(|st| st.clients.remove(ClientId(TEST_CLIENT))));
     }
 
-    /// A blank client in the table of this thread, so that the code that looks a client up by ID
+    /// A new client in the table of this thread, so that the code that looks a client up by ID
     /// finds it. `stop_client` takes it out and drops it.
     fn table_client() -> &'static mut client {
-        // SAFETY: an all-zero client is a valid blank client with no events.
-        let mut c: Box<client> = unsafe { Box::new(zeroed()) };
-        c.id = TEST_CLIENT;
+        let c = client::new(TEST_CLIENT);
         let p = with_state(|st| st.clients.insert(ClientId(TEST_CLIENT), c, 0));
         // SAFETY: the client is in the table until `stop_client` drops it, and the test does not
         // use the reference after that.

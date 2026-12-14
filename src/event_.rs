@@ -345,6 +345,28 @@ impl EvBuffer {
         unsafe { evbuffer_drain(self.0.as_ptr(), len) };
     }
 
+    /// Read from a descriptor to the end of the buffer (`evbuffer_read`): at most `howmuch` bytes,
+    /// or as many as libevent chooses if it is -1. The result is the number of bytes read, 0 at the
+    /// end of the file, or -1 for an error (`errno` has the cause).
+    pub fn read(&mut self, fd: std::os::fd::BorrowedFd<'_>, howmuch: i32) -> i32 {
+        // SAFETY: the buffer is valid, and the descriptor is open while it is borrowed.
+        unsafe {
+            evbuffer_read(
+                self.0.as_ptr(),
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                howmuch,
+            )
+        }
+    }
+
+    /// Write the start of the buffer to a descriptor and remove what was written
+    /// (`evbuffer_write`). The result is the number of bytes written, or -1 for an error (`errno`
+    /// has the cause).
+    pub fn write(&mut self, fd: std::os::fd::BorrowedFd<'_>) -> i32 {
+        // SAFETY: the buffer is valid, and the descriptor is open while it is borrowed.
+        unsafe { evbuffer_write(self.0.as_ptr(), std::os::fd::AsRawFd::as_raw_fd(&fd)) }
+    }
+
     /// The evbuffer (adapter for the old callbacks that take one).
     pub fn as_ptr(&self) -> *mut evbuffer {
         self.0.as_ptr()

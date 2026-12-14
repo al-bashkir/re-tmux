@@ -16,10 +16,10 @@
 //!
 //! The tree (`tty_keys_build`, `tty_keys_free`, `tty_keys_add`) and the parsers of the bytes of
 //! a key are safe. What is still unsafe is marked with `expect(unsafe_code)`: the functions that
-//! get the `*mut tty` of the input (`tty_keys_next` and the parsers it calls). They go on from the
-//! tty to its client, and call the code of the server (the key table, the session, the window and
-//! the mouse) with raw client pointers, and a reference to the tty would alias the client that
-//! those calls reach. The calls of C library parsers (`strtoul`, `sscanf`) are in the tests.
+//! get the `*mut client` or the `*mut tty` of the input (`tty_keys_next` and the parsers it calls).
+//! They call the code of the server (the key table, the session, the window and the mouse) with raw
+//! client pointers, and a reference to the tty would alias the client that those calls reach. The
+//! calls of C library parsers (`strtoul`, `sscanf`) are in the tests.
 #![deny(unsafe_code)]
 
 use crate::compat::b64::b64_pton;
@@ -974,11 +974,10 @@ fn tty_keys_partial_paste_end(buf: &[u8]) -> bool {
 /// of an incomplete key has run out, so that the start of a longer key is a key as it is.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `tty` points to the tty of a client.
 #[expect(unsafe_code)]
 unsafe fn tty_keys_next1(tty: *mut tty, buf: &[u8], expired: bool) -> Reply<(key_code, usize)> {
     unsafe {
-        let c = (*tty).client;
         let Some(&first) = buf.first() else {
             return Err(Stop::No);
         };
@@ -994,7 +993,7 @@ unsafe fn tty_keys_next1(tty: *mut tty, buf: &[u8], expired: bool) -> Reply<(key
             while let Some(k) = tk1 {
                 log_debug!(
                     "{}: keys in list: %#{}",
-                    _b(client_name_of(&(*c).name)),
+                    _b(client_name_of(&(*tty).name)),
                     k.key
                 );
                 tk1 = k.next.as_deref();
@@ -1600,7 +1599,7 @@ fn tty_keys_clipboard_parse(buf: &[u8]) -> Reply<ClipboardReply> {
 /// Process window size change escape sequences.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `tty` points to the tty of a client.
 #[expect(unsafe_code)]
 unsafe fn tty_keys_winsz(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
     unsafe {
@@ -1642,7 +1641,7 @@ unsafe fn tty_keys_winsz(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
             WinszReply::Unknown(text) => {
                 log_debug!(
                     "{}: unrecognized window size sequence: {}",
-                    _b(client_name_of(&(*(*tty).client).name)),
+                    _b(client_name_of(&(*tty).name)),
                     _b(&text)
                 );
                 Err(Stop::No)
@@ -1672,11 +1671,11 @@ enum Step {
 /// are done here; the key is not given to the client.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty, and `input` is not empty.
+/// `c` is a client in the table with an open tty, and `input` is not empty.
 #[expect(unsafe_code)]
-unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bool) -> Step {
+unsafe fn tty_keys_parse(c: *mut client, input: &[u8], replies: bool, expired: bool) -> Step {
     unsafe {
-        let c = (*tty).client;
+        let tty = &raw mut (*c).tty;
         let mut size: usize;
         let mut key: key_code;
         let mut onlykey: key_code;
@@ -1688,7 +1687,7 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                 'partial_key: {
                     if replies {
                         // Is this a clipboard response?
-                        match tty_keys_clipboard(tty, input) {
+                        match tty_keys_clipboard(c, input) {
                             Ok(n) => {
                                 // yes
                                 size = n;
@@ -1700,7 +1699,7 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                         }
 
                         // Is this a synchronized update mode response?
-                        match tty_keys_sync(tty, input) {
+                        match tty_keys_sync(c, input) {
                             Ok(n) => {
                                 // yes
                                 size = n;
@@ -1712,7 +1711,7 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                         }
 
                         // Is this a primary device attributes response?
-                        match tty_keys_device_attributes(tty, input) {
+                        match tty_keys_device_attributes(c, input) {
                             Ok(n) => {
                                 // yes
                                 size = n;
@@ -1724,7 +1723,7 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                         }
 
                         // Is this a secondary device attributes response?
-                        match tty_keys_device_attributes2(tty, input) {
+                        match tty_keys_device_attributes2(c, input) {
                             Ok(n) => {
                                 // yes
                                 size = n;
@@ -1736,7 +1735,7 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                         }
 
                         // Is this an extended device attributes response?
-                        match tty_keys_extended_device_attributes(tty, input) {
+                        match tty_keys_extended_device_attributes(c, input) {
                             Ok(n) => {
                                 // yes
                                 size = n;
@@ -1761,7 +1760,7 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                                 if (*tty).bg != bg {
                                     server_client_update_theme_colours(c);
                                 }
-                                session_theme_changed_ptr((*(*tty).client).session_ptr());
+                                session_theme_changed_ptr((*c).session_ptr());
                                 break 'complete_key;
                             }
                             Err(Stop::No) => (), // no, or not valid
@@ -1769,13 +1768,13 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
                                 if (*tty).bg != bg {
                                     server_client_update_theme_colours(c);
                                 }
-                                session_theme_changed_ptr((*(*tty).client).session_ptr());
+                                session_theme_changed_ptr((*c).session_ptr());
                                 break 'partial_key;
                             }
                         }
 
                         // Is this a palette response?
-                        match tty_keys_palette(tty, input) {
+                        match tty_keys_palette(c, input) {
                             Ok(n) => {
                                 // yes
                                 size = n;
@@ -1949,11 +1948,11 @@ unsafe fn tty_keys_parse(tty: *mut tty, input: &[u8], replies: bool, expired: bo
 /// taken as a key.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `c` is a client in the table with an open tty.
 #[expect(unsafe_code)]
-unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
+unsafe fn tty_keys_start_timer(c: *mut client, input: &[u8]) {
     unsafe {
-        let c = (*tty).client;
+        let tty = &raw mut (*c).tty;
         let mut tv: timeval = zeroed();
 
         // Get the time period.
@@ -2006,11 +2005,11 @@ unsafe fn tty_keys_start_timer(tty: *mut tty, input: &[u8]) {
 /// goes to the client when nothing of the input is held any more.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `c` is a client in the table with an open tty.
 #[expect(unsafe_code)]
-pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
+unsafe fn tty_keys_next(c: *mut client) -> i32 {
     unsafe {
-        let c = (*tty).client;
+        let tty = &raw mut (*c).tty;
 
         // Get key buffer.
         let in_ = (*tty).in_ptr();
@@ -2039,7 +2038,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
 
         let (mut replies, mut expired) = (true, false);
         let (key, size, m, copy) = loop {
-            match tty_keys_parse(tty, input, replies, expired) {
+            match tty_keys_parse(c, input, replies, expired) {
                 Step::Partial => {
                     // If timer is going, check for expiration.
                     if (*tty).flags.intersects(tty_flags::TTY_TIMER) {
@@ -2049,7 +2048,7 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
                         }
                         return 0;
                     }
-                    tty_keys_start_timer(tty, input);
+                    tty_keys_start_timer(c, input);
                     return 0;
                 }
                 Step::Discard { size } => {
@@ -2102,28 +2101,34 @@ pub unsafe fn tty_keys_next(tty: *mut tty) -> i32 {
     }
 }
 
-/// Key timer callback. The argument holds the ID of the client.
+/// Process at least one key in the buffer of the terminal of a client (`tty_keys_next`): 0 if no
+/// keys are present, or the client is gone. The key handler can lose the client, whose entry then
+/// stays in the table until it is freed, so the client is looked up again for each call.
 #[expect(unsafe_code)]
-extern "C-unwind" fn tty_keys_callback(_fd: i32, _events: i16, arg: *mut c_void) {
-    let c = client_ptr_any(id_from_bits(arg));
+pub fn tty_keys_next_id(id: ClientId) -> i32 {
+    let c = client_ptr_any(id);
     if c.is_null() {
-        return;
+        return 0;
     }
     // SAFETY: the table gave the pointer of a client that is still there, so its terminal is
     // valid.
-    unsafe {
-        let tty = &raw mut (*c).tty;
-        if (*tty).flags.intersects(tty_flags::TTY_TIMER) {
-            while tty_keys_next(tty) != 0 {}
-        }
+    unsafe { tty_keys_next(c) }
+}
+
+/// Key timer callback. The argument holds the ID of the client.
+extern "C-unwind" fn tty_keys_callback(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: ClientId = id_from_bits(arg);
+    if with_client(id, |c| c.tty.flags.intersects(tty_flags::TTY_TIMER)) != Some(true) {
+        return;
     }
+    while tty_keys_next_id(id) != 0 {}
 }
 
 /// Handle extended key input: the size and the key. This has two forms: \x1b[27;m;k~ and
 /// \x1b[k;mu, where k is key as a number and m is a modifier.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `tty` points to the tty of a client.
 #[expect(unsafe_code)]
 unsafe fn tty_keys_extended_key(tty: *mut tty, buf: &[u8]) -> Reply<(usize, key_code)> {
     unsafe {
@@ -2136,7 +2141,7 @@ unsafe fn tty_keys_extended_key(tty: *mut tty, buf: &[u8]) -> Reply<(usize, key_
         if log_get_level() != 0 {
             log_debug!(
                 "{}: extended key {} is {:#x} ({})",
-                _b(client_name_of(&(*(*tty).client).name)),
+                _b(client_name_of(&(*tty).name)),
                 _b(buf.get(..size).unwrap_or_default()),
                 nkey,
                 _b(&key_string_lookup_key(nkey, 1))
@@ -2160,14 +2165,14 @@ enum Mouse {
 /// that it is a mouse sequence that is dropped.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `tty` points to the tty of a client.
 #[expect(unsafe_code)]
 unsafe fn tty_keys_mouse(tty: *mut tty, buf: &[u8], m: &mut mouse_event) -> Reply<Mouse> {
     unsafe {
         let seq = tty_keys_mouse_parse(buf)?;
         log_debug!(
             "{}: {}: {}",
-            _b(client_name_of(&(*(*tty).client).name)),
+            _b(client_name_of(&(*tty).name)),
             if seq.sgr {
                 "mouse input (SGR)"
             } else {
@@ -2201,10 +2206,11 @@ unsafe fn tty_keys_mouse(tty: *mut tty, buf: &[u8], m: &mut mouse_event) -> Repl
 /// Handle OSC 52 clipboard input.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `c` is a client in the table with an open tty.
 #[expect(unsafe_code)]
-unsafe fn tty_keys_clipboard(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
+unsafe fn tty_keys_clipboard(c: *mut client, buf: &[u8]) -> Reply<usize> {
     unsafe {
+        let tty = &raw mut (*c).tty;
         let reply = tty_keys_clipboard_parse(buf)?;
         let Some((clip, decoded)) = reply.data else {
             return Ok(reply.size);
@@ -2212,7 +2218,7 @@ unsafe fn tty_keys_clipboard(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
 
         // Set reply if any.
         input_request_reply(
-            client_id_of((*tty).client),
+            client_id_of(c),
             InputReply::Clipboard {
                 buf: &decoded,
                 clip,
@@ -2233,11 +2239,11 @@ unsafe fn tty_keys_clipboard(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
 /// Handle primary device attributes input.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `c` is a client in the table with an open tty.
 #[expect(unsafe_code)]
-unsafe fn tty_keys_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
+unsafe fn tty_keys_device_attributes(c: *mut client, buf: &[u8]) -> Reply<usize> {
     unsafe {
-        let c = (*tty).client;
+        let tty = &raw mut (*c).tty;
 
         if (*tty).flags.intersects(tty_flags::TTY_HAVEDA) {
             return Err(Stop::No);
@@ -2264,11 +2270,11 @@ unsafe fn tty_keys_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> 
 /// Handle a synchronized update mode response.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `c` is a client in the table with an open tty.
 #[expect(unsafe_code)]
-unsafe fn tty_keys_sync(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
+unsafe fn tty_keys_sync(c: *mut client, buf: &[u8]) -> Reply<usize> {
     unsafe {
-        let c = (*tty).client;
+        let tty = &raw mut (*c).tty;
 
         if (*tty).flags.intersects(tty_flags::TTY_HAVESYNC) {
             return Err(Stop::No);
@@ -2298,11 +2304,11 @@ unsafe fn tty_keys_sync(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
 /// Handle secondary device attributes input.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `c` is a client in the table with an open tty.
 #[expect(unsafe_code)]
-unsafe fn tty_keys_device_attributes2(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
+unsafe fn tty_keys_device_attributes2(c: *mut client, buf: &[u8]) -> Reply<usize> {
     unsafe {
-        let c = (*tty).client;
+        let tty = &raw mut (*c).tty;
 
         if (*tty).flags.intersects(tty_flags::TTY_HAVEDA2) {
             return Err(Stop::No);
@@ -2326,11 +2332,11 @@ unsafe fn tty_keys_device_attributes2(tty: *mut tty, buf: &[u8]) -> Reply<usize>
 /// Handle extended device attributes input.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `c` is a client in the table with an open tty.
 #[expect(unsafe_code)]
-unsafe fn tty_keys_extended_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
+unsafe fn tty_keys_extended_device_attributes(c: *mut client, buf: &[u8]) -> Reply<usize> {
     unsafe {
-        let c = (*tty).client;
+        let tty = &raw mut (*c).tty;
 
         if (*tty).flags.intersects(tty_flags::TTY_HAVEXDA) {
             return Err(Stop::No);
@@ -2480,9 +2486,9 @@ fn tty_keys_palette_parse(buf: &[u8]) -> palette_parse {
 /// Handle OSC 4 palette colour responses.
 ///
 /// # Safety
-/// `tty.client` is the valid client of the tty.
+/// `c` is a client in the table.
 #[expect(unsafe_code)]
-unsafe fn tty_keys_palette(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
+unsafe fn tty_keys_palette(c: *mut client, buf: &[u8]) -> Reply<usize> {
     unsafe {
         match tty_keys_palette_parse(buf) {
             palette_parse::No => Err(Stop::No),
@@ -2495,11 +2501,11 @@ unsafe fn tty_keys_palette(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
                 // Work out the colour.
                 text.truncate(text.iter().position(|&b| b == 0).unwrap_or(text.len()));
                 text.push(0);
-                let c = colour_parse_x11(&text);
-                if c == -1 {
+                let colour = colour_parse_x11(&text);
+                if colour == -1 {
                     return Ok(size);
                 }
-                input_request_reply(client_id_of((*tty).client), InputReply::Palette { idx, c });
+                input_request_reply(client_id_of(c), InputReply::Palette { idx, c: colour });
 
                 Ok(size)
             }
@@ -2595,33 +2601,29 @@ mod tests {
 
     /// Run `tty_keys_winsz` on `input` for a tty of 80x24 cells.
     fn winsz(input: &[u8], query: bool) -> (i32, usize, tty) {
-        // SAFETY: an all-zero tty is a valid blank tty; the zero client is only used for logging.
-        unsafe {
-            let mut c: client = zeroed();
-            let mut t: tty = zeroed();
-            t.client = &raw mut c;
-            t.sx = 80;
-            t.sy = 24;
-            if query {
-                t.flags |= tty_flags::TTY_WINSIZEQUERY;
-            }
-            let (rc, size) = code(tty_keys_winsz(&raw mut t, input));
-            (rc, size, t)
+        let mut c = client::new(1);
+        c.tty.sx = 80;
+        c.tty.sy = 24;
+        if query {
+            c.tty.flags |= tty_flags::TTY_WINSIZEQUERY;
         }
+        // SAFETY: the tty is a field of the client, which lives for the call.
+        let (rc, size) = code(unsafe { tty_keys_winsz(&raw mut c.tty, input) });
+        (rc, size, c.tty)
     }
 
     /// Run `tty_keys_device_attributes` or the secondary one on `input`: the return value.
     fn da(input: &[u8], secondary: bool) -> i32 {
-        // SAFETY: an all-zero tty and client are blank; only the parser is run, and the tests only
-        // use input which it does not accept or which is partial (it does not touch the terminal).
+        let mut c = client::new(1);
+        let cp: *mut client = &mut *c;
+        // SAFETY: `cp` is the client in the box, which lives for the call. Only the parser is run,
+        // and the tests only use input which it does not accept or which is partial (it does not
+        // touch the terminal).
         unsafe {
-            let mut c: client = zeroed();
-            let mut t: tty = zeroed();
-            t.client = &raw mut c;
             if secondary {
-                code(tty_keys_device_attributes2(&raw mut t, input)).0
+                code(tty_keys_device_attributes2(cp, input)).0
             } else {
-                code(tty_keys_device_attributes(&raw mut t, input)).0
+                code(tty_keys_device_attributes(cp, input)).0
             }
         }
     }
@@ -2629,18 +2631,15 @@ mod tests {
     /// Run `tty_keys_sync` on `input`: the return value, the size and the tty. Only a status that
     /// adds no feature is used for a complete reply (a feature updates the terminal).
     fn sync(input: &[u8], have: bool) -> (i32, usize, tty) {
-        // SAFETY: an all-zero tty and client are blank; a reply that adds no feature does not
-        // touch the terminal.
-        unsafe {
-            let mut c: client = zeroed();
-            let mut t: tty = zeroed();
-            t.client = &raw mut c;
-            if have {
-                t.flags |= tty_flags::TTY_HAVESYNC;
-            }
-            let (rc, size) = code(tty_keys_sync(&raw mut t, input));
-            (rc, size, t)
+        let mut c = client::new(1);
+        if have {
+            c.tty.flags |= tty_flags::TTY_HAVESYNC;
         }
+        let cp: *mut client = &mut *c;
+        // SAFETY: `cp` is the client in the box, which lives for the call. A reply that adds no
+        // feature does not touch the terminal.
+        let (rc, size) = code(unsafe { tty_keys_sync(cp, input) });
+        (rc, size, c.tty)
     }
 
     #[test]

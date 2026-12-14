@@ -6167,8 +6167,6 @@ mod tests {
             assert!(session_has_window(sid, WindowId(942)));
             assert!(!session_has_window(sid, WindowId(943)));
             assert!(!session_has_window(SessionId(7), WindowId(942)));
-            assert!(session_has(s, window_find_by_id(942)));
-            assert!(!session_has(null_mut(), window_find_by_id(942)));
             // A window with one reference is not linked outside the session (the C quirk: the
             // count of the references decides). The other has 5.
             assert!(session_is_linked(sid, WindowId(942)));
