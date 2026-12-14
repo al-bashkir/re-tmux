@@ -711,6 +711,20 @@ pub(crate) fn malloc_trim() {
     }
 }
 
+/// Close descriptor 0 of the process, whatever it is (`close(0)`). The result is ignored.
+///
+/// This is for the server that systemd starts: tmux 3.8 passes 0 as the lock file to `server_start`,
+/// which closes it. It is not a safe `OwnedFd`, because the descriptor of the standard input is
+/// not owned by the program.
+#[cfg(feature = "systemd")]
+pub(crate) fn close_stdin() {
+    // SAFETY: `close` takes no pointer. The standard input is not used after the call: the server
+    // process does not read it, and a descriptor that is opened later can get the number 0, as in C.
+    unsafe {
+        libc::close(0);
+    }
+}
+
 /// Can the process run the file (`access` with `X_OK`)?
 pub(crate) fn can_execute(path: &std::ffi::CStr) -> bool {
     // SAFETY: `path` is a C string that lives for the call, and `access` keeps no pointer.

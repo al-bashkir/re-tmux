@@ -248,7 +248,9 @@ pub fn client_connect(base: &EventBase, path: &[u8], flags: client_flag) -> Resu
         }
         // The lock file and its path go to the server: the server process removes the file and
         // closes it, and does not return; the parent process closes it when the call returns.
-        let lock = lockfd.take().map(|fd| (fd, lockname.clone()));
+        let lock = lockfd
+            .take()
+            .map(|fd| ServerLock::File(fd, lockname.clone()));
         break server_start(client_proc(), flags, base, lock);
     };
 
@@ -344,8 +346,9 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
     #[cfg(feature = "systemd")]
     {
         if crate::compat::systemd::systemd_activated() {
-            // The socket is ready, and there is no lock file.
-            fd = Ok(server_start(proc_, flags, &base, None));
+            // There is no lock file. As in tmux 3.8 the server gets 0 in its place, and closes
+            // descriptor 0.
+            fd = Ok(server_start(proc_, flags, &base, Some(ServerLock::Stdin)));
         } else {
             fd = client_connect(&base, socket_path, client_flags_now);
         }

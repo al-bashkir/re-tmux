@@ -241,20 +241,31 @@ fn server_fork_and_daemon() -> (pid_t, OwnedFd) {
     }
 }
 
+/// What the server drops when its socket is made.
+pub enum ServerLock {
+    /// The lock file that guards the start, open, with its path: the server removes the file and
+    /// closes it, and the parent closes it when `server_start` returns.
+    File(OwnedFd, CString),
+    /// Descriptor 0. The client that systemd starts has no lock file, and tmux 3.8 passes 0 in its
+    /// place (`server_start (..., 0, NULL)`), so the server closes descriptor 0 where it would
+    /// close the lock file (`if (lockfd >= 0) { unlink (lockfile); free (lockfile); close (lockfd); }`).
+    #[cfg(feature = "systemd")]
+    Stdin,
+}
+
 /// Start the server. Unless `NOFORK` is set, the process forks: the parent (the client) gets its
 /// end of the socket pair, and the child (the server) never returns. The order is fixed: block all
 /// signals, fork, then in the server child clear the signals of the client process, make the
 /// process of the server with its signals, and only then restore the mask.
 ///
-/// `base` is the event base of the process of the client. `lock` is the lock file that guards the
-/// start, open, with its path: the server removes the file and closes it when its socket is made,
-/// and the parent closes it when this function returns. Like the other calls that fork, the
-/// function stops with a panic if a thread was started.
+/// `base` is the event base of the process of the client. `lock` is what the server drops when its
+/// socket is made (see `ServerLock`). Like the other calls that fork, the function stops with a
+/// panic if a thread was started.
 pub fn server_start(
     client: &tmuxproc,
     flags: client_flag,
     base: &EventBase,
-    lock: Option<(OwnedFd, CString)>,
+    lock: Option<ServerLock>,
 ) -> OwnedFd {
     crate::sys::assert_one_thread("server_start");
     let tv: timeval = timeval {
@@ -375,10 +386,15 @@ pub fn server_start(
         options_write(OptionsOwner::Server, |set| set.set_number("exit-empty", 0));
     }
 
-    if let Some((lockfd, lockfile)) = lock {
-        // C ignores the result: the file can be gone.
-        let _ = sys::unlink(&lockfile);
-        drop(lockfd);
+    match lock {
+        Some(ServerLock::File(lockfd, lockfile)) => {
+            // C ignores the result: the file can be gone.
+            let _ = sys::unlink(&lockfile);
+            drop(lockfd);
+        }
+        #[cfg(feature = "systemd")]
+        Some(ServerLock::Stdin) => sys::close_stdin(),
+        None => {}
     }
 
     if let Some(text) = cause {
