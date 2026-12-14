@@ -697,6 +697,16 @@ pub(crate) fn monotonic_ms() -> u64 {
     (ts.tv_sec as u64 * 1000) + (ts.tv_nsec as u64 / 1000000)
 }
 
+/// Give free memory of the heap back to the system (`malloc_trim` of glibc). It does nothing where
+/// the C library has no such call.
+pub(crate) fn malloc_trim() {
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: `malloc_trim` takes no pointer, and it does not change memory that the program uses.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Can the process run the file (`access` with `X_OK`)?
 pub(crate) fn can_execute(path: &std::ffi::CStr) -> bool {
     // SAFETY: `path` is a C string that lives for the call, and `access` keeps no pointer.

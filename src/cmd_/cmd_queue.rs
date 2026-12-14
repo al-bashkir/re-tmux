@@ -12,10 +12,10 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 // No forbid: the raw C name of a client (`c.name`, read with `_s` and `cstr_bytes`), the raw
-// command of an item (`item.cmd()`), `server_add_message!` and `server_add_message_bytes` (unsafe
-// functions), `getuid` and `getpwuid` (the user of the log line), `control_write_guard` and
-// `control_write_bytes` (the control client), and `evbuffer_new`, `evbuffer_add`, `evbuffer_free`
-// and `server_client_print` (a message to a client takes a raw buffer).
+// command of an item (`item.cmd()`), `getuid` and `getpwuid` (the user of the log line),
+// `control_write_guard` and `control_write_bytes` (the control client), and `evbuffer_new`,
+// `evbuffer_add`, `evbuffer_free` and `server_client_print` (a message to a client takes a raw
+// buffer).
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::cell::{Cell, RefCell};
@@ -671,8 +671,7 @@ fn cmdq_add_message(item: CmdqItemId, cmd: &cmd) {
         })
     });
     let Some((name, peer, has_session)) = client else {
-        // SAFETY: the global options are valid.
-        unsafe { server_add_message!("command: {}", _b(&tmp)) };
+        server_add_message!("command: {}", _b(&tmp));
         return;
     };
 
@@ -693,14 +692,11 @@ fn cmdq_add_message(item: CmdqItemId, cmd: &cmd) {
         }
     }
 
-    // SAFETY: the global options are valid.
-    unsafe {
-        if has_session && key != KEYC_NONE {
-            let key = key_string_lookup_key(key, 0);
-            server_add_message!("{}{} key {}: {}", _b(&name), user, _b(&key), _b(&tmp));
-        } else {
-            server_add_message!("{}{} command: {}", _b(&name), user, _b(&tmp));
-        }
+    if has_session && key != KEYC_NONE {
+        let key = key_string_lookup_key(key, 0);
+        server_add_message!("{}{} key {}: {}", _b(&name), user, _b(&key), _b(&tmp));
+    } else {
+        server_add_message!("{}{} command: {}", _b(&name), user, _b(&tmp));
     }
 }
 
@@ -1109,15 +1105,11 @@ pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
             }
         } else if let Some(file) = file {
             let line = line.to_string();
-            // SAFETY: the global options are valid.
-            unsafe {
-                server_add_message_bytes(
-                    &[b"message: ", file, b":", line.as_bytes(), b": ", text].concat(),
-                );
-            }
+            server_add_message_bytes(
+                &[b"message: ", file, b":", line.as_bytes(), b": ", text].concat(),
+            );
         } else {
-            // SAFETY: the global options are valid.
-            unsafe { server_add_message_bytes(&[b"message: ", text].concat()) };
+            server_add_message_bytes(&[b"message: ", text].concat());
         }
         return;
     };
@@ -1125,8 +1117,7 @@ pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
     // The pointer of a client entry lives until the client is freed. Nothing below frees it.
     let cp = client_ptr_any(c);
     if no_session || flags.intersects(client_flag::CONTROL) {
-        // SAFETY: the global options are valid.
-        unsafe { server_add_message_bytes(&[name.as_slice(), b" message: ", text].concat()) };
+        server_add_message_bytes(&[name.as_slice(), b" message: ", text].concat());
         // C writes the text up to its first NUL.
         let mut line = if flags.intersects(client_flag::UTF8) {
             until_nul(text).to_vec()

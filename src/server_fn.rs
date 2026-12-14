@@ -753,9 +753,8 @@ pub fn server_link_window_id(
     };
     let dstwl = session_attach(dst, w, dstidx)?;
 
-    let marked = marked_wl();
-    if !marked.is_null() && marked == winlink_ptr(srcwl) {
-        set_marked_wl(winlink_ptr(dstwl));
+    if marked_winlink() == Some(srcwl) {
+        set_marked_winlink(Some(dstwl));
     }
     if selectflag && let Some(idx) = winlink_idx(dstwl) {
         session_select_id(dst, idx);

@@ -12,21 +12,21 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The server process: its start, its loop, its socket, its signals and its message log. What is
-//! still unsafe is marked with `expect(unsafe_code)`: the functions that take or give raw pointers
-//! of sessions, windows, panes and clients (the marked pane, the loop, the accept and the exit of
-//! a pane), the start of the process (fork, the events and the process of `proc.rs`), the global
-//! options, and the path of the socket, which is a C global.
+//! still unsafe is marked with `expect(unsafe_code)`: the call of the raw `server_client_create`
+//! of `server_client.rs` (`server_new_client`), and the old form of `server_update_socket_mode`
+//! for the callers in that file.
 #![deny(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::os::fd::{AsFd, IntoRawFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-use crate::compat::ACCESSPERMS;
 use crate::libc::{
-    ECHILD, S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IXGRP, S_IXOTH, S_IXUSR, SIGCONT,
-    SIGTTIN, SIGTTOU, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WNOHANG, WSTOPSIG, WUNTRACED, chmod,
-    gettimeofday, stat,
+    ECHILD, S_IRWXG, S_IRWXO, S_IXGRP, S_IXUSR, SIGCONT, SIGTTIN, SIGTTOU, WIFEXITED, WIFSIGNALED,
+    WIFSTOPPED, WNOHANG, WSTOPSIG, WUNTRACED,
 };
 use crate::options_::*;
 use crate::sys::{self, Errno, sigprocmask_block_all, sigprocmask_set};
@@ -128,22 +128,25 @@ pub fn marked_wl() -> *mut winlink {
     marked_state().wl_ptr()
 }
 
-/// Set the winlink of the marked pane (adapter for old code that has a pointer).
-#[expect(unsafe_code)]
-pub fn set_marked_wl(wl: *mut winlink) {
+/// The ID of the winlink of the marked pane, or none. The winlink can be gone.
+pub fn marked_winlink() -> Option<WinlinkId> {
+    marked_state().wl
+}
+
+/// Set the winlink of the marked pane.
+pub fn set_marked_winlink(wl: Option<WinlinkId>) {
     let mut marked = marked_state();
-    // SAFETY: the caller gives a live winlink or null.
-    marked.wl = (!wl.is_null()).then(|| unsafe { winlink_id_of(wl) });
+    marked.wl = wl;
     set_marked_state(marked);
 }
 
-/// The marked pane, or null (adapter for old code that reads a pointer).
-pub fn marked_wp() -> *mut window_pane {
-    marked_state().wp.map_or(null_mut(), pane_ptr_any)
+/// The ID of the marked pane, or none. The pane can be gone.
+pub fn marked_pane() -> Option<PaneId> {
+    marked_state().wp
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn server_clear_marked() {
+/// Clear the marked pane.
+pub fn server_clear_marked() {
     set_marked_state(cmd_find_state {
         idx: -1,
         ..cmd_find_state::default()
@@ -196,29 +199,22 @@ pub fn server_create_socket(flags: client_flag) -> Result<OwnedFd, Vec<u8>> {
 }
 
 /// Tidy up every hour.
-#[expect(unsafe_code)]
 extern "C-unwind" fn server_tidy_event(_fd: i32, _events: i16, _data: *mut c_void) {
     let tv = timeval {
         tv_sec: 3600,
         tv_usec: 0,
     };
-    unsafe {
-        let t = get_timer();
+    let t = get_timer();
 
-        format_tidy_jobs();
-        plugin_tidy(std::time::Instant::now());
+    format_tidy_jobs();
+    plugin_tidy(std::time::Instant::now());
+    sys::malloc_trim();
 
-        #[cfg(not(target_os = "macos"))]
-        {
-            libc::malloc_trim(0);
-        }
-
-        log_debug!(
-            "{}: took {} milliseconds",
-            "server_tidy_event",
-            get_timer() - t
-        );
-    }
+    log_debug!(
+        "{}: took {} milliseconds",
+        "server_tidy_event",
+        get_timer() - t
+    );
     with_state(|st| st.server.tidy.get().map(|tidy| tidy.add(Some(&tv))));
 }
 
@@ -254,7 +250,6 @@ fn server_fork_and_daemon() -> (pid_t, OwnedFd) {
 /// start, open, with its path: the server removes the file and closes it when its socket is made,
 /// and the parent closes it when this function returns. Like the other calls that fork, the
 /// function stops with a panic if a thread was started.
-#[expect(unsafe_code)]
 pub fn server_start(
     client: &tmuxproc,
     flags: client_flag,
@@ -262,7 +257,6 @@ pub fn server_start(
     lock: Option<(OwnedFd, CString)>,
 ) -> OwnedFd {
     crate::sys::assert_one_thread("server_start");
-    let mut cause: *mut u8 = null_mut();
     let tv: timeval = timeval {
         tv_sec: 3600,
         tv_usec: 0,
@@ -348,15 +342,16 @@ pub fn server_start(
         tv_usec: 0,
     }));
 
+    // The text of the error for the client, if the socket could not be made. A C string ends at
+    // its first NUL byte.
+    let mut cause: Option<Vec<u8>> = None;
     let socket = if cfg!(feature = "systemd") {
         // TODO we could be truncating important bits
         match crate::compat::systemd::systemd_create_socket(flags.bits() as i32) {
             Ok(fd) => Some(fd),
             Err(text) => {
                 // The client shows nothing if the C function gave no text.
-                if let Some(text) = text {
-                    cause = xstrdup_bytes(&text).as_ptr();
-                }
+                cause = text;
                 None
             }
         }
@@ -364,20 +359,18 @@ pub fn server_start(
         match server_create_socket(flags) {
             Ok(fd) => Some(fd),
             Err(text) => {
-                cause = xstrdup_bytes(&text).as_ptr();
+                cause = Some(text);
                 None
             }
         }
     };
     if let Some(socket) = socket {
         server_set_socket(socket);
-        // SAFETY: the server has one thread.
-        unsafe { server_update_socket() };
+        server_update_socket_mode();
     }
-    let mut c: *mut client = null_mut();
+    let mut c = None;
     if let Some(fd) = client_fd {
-        // SAFETY: the client takes the descriptor and closes it when it is lost.
-        c = unsafe { server_client_create(fd.into_raw_fd()) };
+        c = Some(server_new_client(fd));
     } else {
         options_write(OptionsOwner::Server, |set| set.set_number("exit-empty", 0));
     }
@@ -388,22 +381,19 @@ pub fn server_start(
         drop(lockfd);
     }
 
-    if !cause.is_null() {
-        if !c.is_null() {
-            // SAFETY: `c` is the client that was just made, and `cause` is a malloc'ed text
-            // that the client gets as a copy.
-            unsafe {
-                (*c).exit_message = cstr_bytes(cause).map(Box::from);
-                free_(cause);
-                (*c).retval = 1;
-                (*c).flags |= client_flag::EXIT;
-            }
+    if let Some(text) = cause {
+        let text = until_nul(&text);
+        if let Some(c) = c {
+            with_state(|st| {
+                st.clients.with_mut_any(c, |c| {
+                    c.exit_message = Some(Box::from(text));
+                    c.retval = 1;
+                    c.flags |= client_flag::EXIT;
+                })
+            });
         } else {
-            // SAFETY: `cause` is a C string that the socket code made.
-            let text = [unsafe { cstr_bytes(cause) }.unwrap_or_default(), b"\n"].concat();
-            _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
-            // SAFETY: exit takes no pointer.
-            unsafe { libc::exit(1) };
+            _ = std::io::Write::write_all(&mut std::io::stderr(), &[text, b"\n"].concat());
+            std::process::exit(1);
         }
     }
 
@@ -426,68 +416,74 @@ pub fn server_start(
     job_kill_all();
     prompt_save_history();
 
-    // SAFETY: exit takes no pointer.
-    unsafe { libc::exit(0) }
+    std::process::exit(0)
+}
+
+/// Make a client from the descriptor of a socket that the server accepted, or from the end of the
+/// socket pair of the first client. The client owns the descriptor and closes it when it is lost.
+/// The client has the ID that is the result. The function calls the raw `server_client_create` of
+/// `server_client.rs`: it is the only place that does.
+#[expect(unsafe_code)]
+fn server_new_client(fd: OwnedFd) -> ClientId {
+    // SAFETY: the descriptor is open and nothing else owns it after `into_raw_fd`. The client that
+    // `server_client_create` made is live, and its ID is read at once.
+    unsafe { client_id_of(server_client_create(fd.into_raw_fd())) }
 }
 
 /// What the server does after each pass of its event loop: run the queued commands and the checks
 /// of the clients. The result is not 0 when the server ends.
-#[expect(unsafe_code)]
 fn server_loop() -> i32 {
-    // SAFETY: only `server_start` runs this, in the loop of the server, after the global options
-    // and the tables are made. The pointers that the body reads come from the tables just now.
-    unsafe {
-        set_current_time(libc::time(null_mut()));
+    // The time of the clock in whole seconds; it is zero if the clock fails.
+    set_current_time(now().map_or(0, |time| time.tv_sec));
 
-        loop {
-            let mut items = cmdq_next_in(None);
-            for c in all_client_ids() {
-                let flags = with_state(|st| st.clients.with_any(c, |c| c.flags));
-                if flags.is_some_and(|flags| flags.intersects(client_flag::IDENTIFIED)) {
-                    items += cmdq_next_in(Some(c));
-                }
-            }
-
-            if items == 0 {
-                break;
+    loop {
+        let mut items = cmdq_next_in(None);
+        for c in all_client_ids() {
+            let flags = with_state(|st| st.clients.with_any(c, |c| c.flags));
+            if flags.is_some_and(|flags| flags.intersects(client_flag::IDENTIFIED)) {
+                items += cmdq_next_in(Some(c));
             }
         }
 
-        server_client_loop();
-
-        #[cfg(debug_assertions)]
-        graph_check();
-
-        if options_global_number("exit-empty") == 0 && !server_exit() {
-            return 0;
+        if items == 0 {
+            break;
         }
-
-        if options_global_number("exit-unattached") == 0 && all_sessions().next().is_some() {
-            return 0;
-        }
-
-        for c in all_clients() {
-            if (*c.as_ptr()).session.is_some() {
-                return 0;
-            }
-        }
-
-        // No attached clients therefore want to exit - flush any waiting
-        // clients but don't actually exit until they've gone.
-        cmd_wait_for_flush();
-        if !with_state(|s| s.clients.is_empty_live()) {
-            return 0;
-        }
-
-        if job_still_running() {
-            return 0;
-        }
-
-        // The last session is closed (no signal): the saved state must not bring it back.
-        persist_exit_empty();
-
-        1
     }
+
+    server_client_loop();
+
+    #[cfg(debug_assertions)]
+    graph_check();
+
+    if options_global_number("exit-empty") == 0 && !server_exit() {
+        return 0;
+    }
+
+    if options_global_number("exit-unattached") == 0 && all_session_ids().next().is_some() {
+        return 0;
+    }
+
+    for c in all_client_ids() {
+        if with_state(|st| st.clients.with_any(c, |c| c.session.is_some())) == Some(true) {
+            return 0;
+        }
+    }
+
+    // No attached clients therefore want to exit - flush any waiting
+    // clients but don't actually exit until they've gone.
+    cmd_wait_for_flush();
+    if !with_state(|s| s.clients.is_empty_live()) {
+        return 0;
+    }
+
+    if job_still_running() {
+        return 0;
+    }
+
+    // The last session is closed (no signal): the saved state must not bring it back.
+    persist_exit_empty();
+
+    1
 }
 
 fn server_send_exit() {
@@ -519,49 +515,58 @@ fn server_send_exit() {
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn server_update_socket() {
-    unsafe {
-        let mut sb: stat = zeroed(); // TODO remove unecessary init
+/// Give the socket the execute bits of its read bits while a session is attached, and take them
+/// away when none is: a shell prompt can show that the server has a client by that mode. It does
+/// the work only when the state (attached or not) changed since the last call.
+pub fn server_update_socket_mode() {
+    let n = i32::from(
+        all_session_ids()
+            .any(|s| with_state(|st| st.sessions.with_any(s, |s| s.attached != 0)) == Some(true)),
+    );
 
-        let mut n = 0;
-        for s in all_sessions().map(std::ptr::NonNull::as_ptr) {
-            if (*s).attached != 0 {
-                n += 1;
-                break;
+    if n != with_state(|st| st.server.last_attached.get()) {
+        with_state(|st| st.server.last_attached.set(n));
+
+        // A path with a NUL byte or no path is no file: `metadata` fails, as `stat` does.
+        let path =
+            std::path::PathBuf::from(OsString::from_vec(socket_path_bytes().unwrap_or_default()));
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            return;
+        };
+        // The bits of the permissions: read and execute for the owner, the group and the others.
+        let (rusr, rgrp, roth) = (0o400, 0o040, 0o004);
+        let (xusr, xgrp, xoth) = (0o100, 0o010, 0o001);
+        let mut mode = metadata.mode() & 0o777;
+        if n != 0 {
+            if mode & rusr != 0 {
+                mode |= xusr;
             }
+            if mode & rgrp != 0 {
+                mode |= xgrp;
+            }
+            if mode & roth != 0 {
+                mode |= xoth;
+            }
+        } else {
+            mode &= !(xusr | xgrp | xoth);
         }
-
-        if n != with_state(|st| st.server.last_attached.get()) {
-            with_state(|st| st.server.last_attached.set(n));
-
-            // A path with a NUL byte or no path is no file: `stat` fails, as for a null path.
-            let Ok(path) = CString::new(socket_path_bytes().unwrap_or_default()) else {
-                return;
-            };
-            if stat(path.as_ptr().cast(), &raw mut sb) != 0 {
-                return;
-            }
-            let mut mode = sb.st_mode & ACCESSPERMS;
-            if n != 0 {
-                if mode & S_IRUSR != 0 {
-                    mode |= S_IXUSR;
-                }
-                if mode & S_IRGRP != 0 {
-                    mode |= S_IXGRP;
-                }
-                if mode & S_IROTH != 0 {
-                    mode |= S_IXOTH;
-                }
-            } else {
-                mode &= !(S_IXUSR | S_IXGRP | S_IXOTH);
-            }
-            chmod(path.as_ptr().cast(), mode);
-        }
+        // C ignores the result.
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
     }
 }
 
+/// The old form of `server_update_socket_mode` for the callers in `server_client.rs`, which call it
+/// in an `unsafe` block.
+///
+/// # Safety
+///
+/// There is no condition. The function is `unsafe` only for those callers; they can call
+/// `server_update_socket_mode` when their file changes.
 #[expect(unsafe_code)]
+pub unsafe fn server_update_socket() {
+    server_update_socket_mode();
+}
+
 extern "C-unwind" fn server_accept(_fd: i32, events: i16, _data: *mut c_void) {
     server_add_accept(0);
     if events & EV_READ == 0 {
@@ -593,15 +598,15 @@ extern "C-unwind" fn server_accept(_fd: i32, events: i16, _data: *mut c_void) {
         drop(newfd);
         return;
     }
-    // SAFETY: the client takes the descriptor (it closes it when it is lost) and the new client is
-    // live; the server has one thread.
-    unsafe {
-        let c = server_client_create(newfd.into_raw_fd());
-        if !server_acl_join(client_id_of(c)) {
-            (*c).exit_message = Some(Box::from(*b"access not allowed"));
-            (*c).retval = 1;
-            (*c).flags |= client_flag::EXIT;
-        }
+    let c = server_new_client(newfd);
+    if !server_acl_join(c) {
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                c.exit_message = Some(Box::from(*b"access not allowed"));
+                c.retval = 1;
+                c.flags |= client_flag::EXIT;
+            })
+        });
     }
 }
 
@@ -638,7 +643,6 @@ pub fn server_add_accept(timeout: c_int) {
 }
 
 /// Signal handler.
-#[expect(unsafe_code)]
 fn server_signal(sig: i32) {
     log_debug!("{}: {}", "server_signal", _b(&sys::strsignal(sig)));
     match sig {
@@ -661,8 +665,7 @@ fn server_signal(sig: i32) {
             if let Ok(socket) = server_create_socket(flags) {
                 // The old socket closes here, as C closes it.
                 server_set_socket(socket);
-                // SAFETY: the server has one thread.
-                unsafe { server_update_socket() };
+                server_update_socket_mode();
             }
             server_add_accept(0);
         }
@@ -748,28 +751,22 @@ macro_rules! server_add_message {
     };
 }
 pub(crate) use server_add_message;
-/// Add a message to the log (adapter for the callers that have text).
-#[expect(unsafe_code)]
-pub unsafe fn server_add_message_(args: std::fmt::Arguments) {
-    unsafe { server_add_message_bytes(args.to_string().as_bytes()) }
+/// Add a message to the log (for the callers that have text).
+pub fn server_add_message_(args: std::fmt::Arguments) {
+    server_add_message_bytes(args.to_string().as_bytes());
 }
 
 /// Add a message to the log. The bytes that are not valid UTF-8 stay as they are.
-///
-/// # Safety
-/// The global options are valid.
-#[expect(unsafe_code)]
-pub unsafe fn server_add_message_bytes(text: &[u8]) {
+pub fn server_add_message_bytes(text: &[u8]) {
     // A C string ends at the first NUL byte.
     let msg = text.split(|&b| b == 0).next().unwrap_or_default().to_vec();
     log_debug!("message: {}", _b(&msg));
 
-    let mut msg_time: timeval = timeval {
+    // C ignores the result: the time is zero if the call fails.
+    let msg_time = now().unwrap_or(timeval {
         tv_sec: 0,
         tv_usec: 0,
-    };
-    // SAFETY: `msg_time` is a valid timeval, and the time zone is not asked for.
-    unsafe { gettimeofday(&raw mut msg_time, null_mut()) };
+    });
     let limit = options_global_number("message-limit") as u32;
     MESSAGE_LOG.with_borrow_mut(|log| log.add(msg, msg_time, limit));
 }
@@ -777,6 +774,40 @@ pub unsafe fn server_add_message_bytes(text: &[u8]) {
 /// The messages of the log, the newest first (show-messages).
 pub fn server_messages() -> Vec<message_entry> {
     MESSAGE_LOG.with_borrow(|log| log.entries.iter().rev().cloned().collect())
+}
+
+#[cfg(test)]
+mod socket_mode_tests {
+    use super::*;
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    // Each test runs in its own thread, so it has its own server state and socket path.
+    #[test]
+    fn the_execute_bits_go_when_no_session_is_attached_and_the_work_is_done_once() {
+        let path = std::env::temp_dir().join(format!("retmux-socket-mode-{}", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        set_socket_path(path.as_os_str().as_encoded_bytes());
+
+        server_update_socket_mode();
+        assert_eq!(mode_of(&path), 0o644);
+
+        // The state did not change, so the second call leaves the file alone.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        server_update_socket_mode();
+        assert_eq!(mode_of(&path), 0o755);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_socket_that_is_not_there_is_left_alone() {
+        set_socket_path(b"/nonexistent/retmux-socket");
+        server_update_socket_mode();
+        assert_eq!(with_state(|st| st.server.last_attached.get()), 0);
+    }
 }
 
 #[cfg(test)]

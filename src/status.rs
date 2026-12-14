@@ -521,10 +521,6 @@ fn status_session_number(st: &ServerState, cl: &client, name: &str) -> i64 {
 
 /// Set a status line message. The bytes that are not valid UTF-8 stay as they are. A message with
 /// no client goes to the log of messages.
-#[expect(
-    unsafe_code,
-    reason = "server_add_message_bytes is an unsafe function that other files call too"
-)]
 pub fn status_message_set_id(
     c: Option<ClientId>,
     mut delay: i32,
@@ -534,8 +530,7 @@ pub fn status_message_set_id(
     text: &[u8],
 ) {
     let Some(c) = c else {
-        // SAFETY: the global options are valid.
-        unsafe { server_add_message_bytes(&[b"message: ", text].concat()) };
+        server_add_message_bytes(&[b"message: ", text].concat());
         return;
     };
 
@@ -547,8 +542,7 @@ pub fn status_message_set_id(
         })
     });
     let line = [client_name_bytes(c).as_slice(), b" message: ", text].concat();
-    // SAFETY: the global options are valid.
-    unsafe { server_add_message_bytes(&line) };
+    server_add_message_bytes(&line);
 
     // With delay -1, the display-time option is used; zero means wait for
     // key press; more than zero is the actual delay time in milliseconds.

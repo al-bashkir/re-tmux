@@ -854,7 +854,7 @@ pub fn session_renumber_windows(s: SessionId) {
         winlink_update_flags(wl_new, |f| *f |= alerts);
 
         let idx_new = winlink_idx(wl_new).unwrap_or(new_idx);
-        if marked_wl() == winlink_ptr(wl) {
+        if marked_winlink() == Some(wl) {
             marked_idx = idx_new;
         }
         if Some(wl) == curw {
@@ -884,11 +884,10 @@ pub fn session_renumber_windows(s: SessionId) {
 
     // Set the current window.
     if marked_idx != -1 {
-        let marked = session_winlink_at(s, marked_idx).map_or(null_mut(), winlink_ptr);
-        set_marked_wl(marked);
-        if marked.is_null() {
-            // SAFETY: the function only clears the state of the marked pane.
-            unsafe { server_clear_marked() };
+        let marked = session_winlink_at(s, marked_idx);
+        set_marked_winlink(marked);
+        if marked.is_none() {
+            server_clear_marked();
         }
     }
     session_set_curw_id(s, session_winlink_at(s, new_curw_idx));

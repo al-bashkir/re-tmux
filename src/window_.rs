@@ -1924,10 +1924,8 @@ pub fn window_lost_pane_after_remove_id(w: WindowId, wp: PaneId, stale: Option<P
     if wptr.is_null() {
         return;
     }
-    if pane_ptr_any(wp) == marked_wp() {
-        // SAFETY: the function has no `with` scope or reference of the server state open here, and
-        // clears the marked pane, which is the pane that this function removes.
-        unsafe { server_clear_marked() };
+    if marked_pane() == Some(wp) {
+        server_clear_marked();
     }
     with_state(|st| {
         st.windows.with_mut_any(w, |w| {
