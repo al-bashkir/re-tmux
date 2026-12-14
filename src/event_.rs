@@ -10,9 +10,16 @@ use std::{
 
 use ::libc::timeval;
 
+/// Add formatted text to a buffer (`evbuffer_add_printf`).
+///
+/// # Safety
+///
+/// `buf` must point to a live `evbuffer`, and no other code may use it during the call.
 #[expect(clippy::disallowed_methods)]
 pub unsafe fn evbuffer_add_vprintf(buf: *mut evbuffer, args: std::fmt::Arguments) -> i32 {
     let s = args.to_string(); // TODO this is doing unecessary allocating and freeing
+    // SAFETY: the caller guarantees that `buf` is a live evbuffer. `s` is valid for `s.len()`
+    // bytes, and `evbuffer_add` copies them.
     unsafe { evbuffer_add(buf, s.as_ptr().cast(), s.len()) }
 }
 
@@ -33,24 +40,53 @@ pub const EV_WRITE: i16 = 0x04;
 
 // /usr/include/event2/event.h
 
+/// Set up a timer event that has no argument (`evtimer_set` with a null argument).
+///
+/// # Safety
+///
+/// `ev` must be valid for a write of an `event`, and it must not be pending in an event base. It
+/// must not move or be freed until the event is deleted. `cb` must be sound to call from the
+/// event loop of the process.
 pub unsafe fn evtimer_set_no_args(
     ev: *mut event,
     cb: unsafe extern "C-unwind" fn(_: c_int, _: c_short, _: *mut c_void),
 ) {
+    // SAFETY: the caller guarantees that `ev` is writable and not pending, and that `cb` is sound
+    // to call. The argument is null.
     unsafe { event_set(ev, -1, 0, Some(cb), std::ptr::null_mut()) }
 }
 
 // #define evtimer_add(ev, tv)		event_add((ev), (tv))
+/// Start a timer event (`evtimer_add`).
+///
+/// # Safety
+///
+/// `ev` must point to an `event` that was set up and that stays valid and in place while it is
+/// pending. `tv` must be null or valid for a read of a `timeval`.
 pub unsafe fn evtimer_add(ev: *mut event, tv: *const timeval) -> c_int {
+    // SAFETY: the caller guarantees that `ev` is a set up event and `tv` is null or readable.
     unsafe { event_add(ev, tv) }
 }
 
+/// Was the event set up (`evtimer_initialized`)?
+///
+/// # Safety
+///
+/// `ev` must be valid for a read of an `event`.
 pub unsafe fn evtimer_initialized(ev: *mut event) -> bool {
+    // SAFETY: the caller guarantees that `ev` is readable.
     unsafe { event_initialized(ev) != 0 }
 }
 
 // #define evtimer_pending(ev, tv)		event_pending((ev), EV_TIMEOUT, (tv))
+/// Is the timer event pending (`evtimer_pending`)?
+///
+/// # Safety
+///
+/// `ev` must point to an `event` that was set up. `tv` must be null or valid for a write of a
+/// `timeval`.
 pub unsafe fn evtimer_pending(ev: *const event, tv: *mut libc::timeval) -> c_int {
+    // SAFETY: the caller guarantees that `ev` is a set up event and `tv` is null or writable.
     unsafe { event_pending(ev, EV_TIMEOUT, tv) }
 }
 
@@ -547,6 +583,11 @@ unsafe fn log_message<'a>(msg: *const u8) -> &'a [u8] {
 }
 
 /// The log callback of libevent: the message goes to the log file of retmux.
+///
+/// # Safety
+///
+/// `msg` must be null or a C string that is valid until the call returns. Only libevent calls this
+/// function.
 unsafe extern "C-unwind" fn log_cb(_severity: c_int, msg: *const u8) {
     // SAFETY: libevent gives a C string, which lives until the callback returns.
     crate::log::log_event_message(unsafe { log_message(msg) });
@@ -559,27 +600,52 @@ pub fn event_log_to_file(on: bool) {
     unsafe { event_set_log_callback(cb) };
 }
 
+/// The number of bytes in a buffer.
+///
+/// # Safety
+///
+/// `x` must point to a live `evbuffer`.
 #[expect(non_snake_case)]
 #[inline]
 pub unsafe fn EVBUFFER_LENGTH(x: *mut evbuffer) -> usize {
+    // SAFETY: the caller guarantees that `x` is a live evbuffer.
     unsafe { evbuffer_get_length(x) }
 }
 
+/// The data of a buffer as one block. The result is valid until the buffer changes.
+///
+/// # Safety
+///
+/// `x` must point to a live `evbuffer`, and no other code may use it during the call. The caller
+/// must not use the result after the next change of the buffer.
 #[expect(non_snake_case)]
 #[inline]
 pub unsafe fn EVBUFFER_DATA(x: *mut evbuffer) -> *mut u8 {
+    // SAFETY: the caller guarantees that `x` is a live evbuffer that nothing else uses.
     unsafe { evbuffer_pullup(x, -1) }
 }
 
+/// The input buffer of a `bufferevent`. The result lives as long as `x`.
+///
+/// # Safety
+///
+/// `x` must point to a live `bufferevent`.
 #[expect(non_snake_case)]
 #[inline]
 pub unsafe fn EVBUFFER_INPUT(x: *mut bufferevent) -> *mut evbuffer {
+    // SAFETY: the caller guarantees that `x` is a live bufferevent.
     unsafe { bufferevent_get_input(x) }
 }
 
+/// The output buffer of a `bufferevent`. The result lives as long as `x`.
+///
+/// # Safety
+///
+/// `x` must point to a live `bufferevent`.
 #[expect(non_snake_case)]
 #[inline]
 pub unsafe fn EVBUFFER_OUTPUT(x: *mut bufferevent) -> *mut evbuffer {
+    // SAFETY: the caller guarantees that `x` is a live bufferevent.
     unsafe { bufferevent_get_output(x) }
 }
 

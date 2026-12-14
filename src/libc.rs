@@ -6,10 +6,19 @@ pub use ::libc::*;
 pub type wchar_t = core::ffi::c_int;
 
 unsafe extern "C" {
+    /// The environment of the process. Every access needs `unsafe`, because C code and `setenv`
+    /// change it, and the pointer array can move.
     pub static mut environ: *mut *mut u8;
 }
 
+/// Free memory that `malloc`, `calloc`, `realloc` or `strdup` gave (`free`).
+///
+/// # Safety
+///
+/// `p` must be null, or a pointer from the C allocator that is not freed yet. The caller must not
+/// use the memory after this call.
 pub unsafe fn free_<T>(p: *mut T) {
+    // SAFETY: the caller guarantees that `p` is null or a live C allocation.
     unsafe { ::libc::free(p as *mut c_void) }
 }
 
@@ -54,7 +63,13 @@ impl Drop for StdioFile {
     }
 }
 
+/// Match a shell pattern against a name (`fnmatch`).
+///
+/// # Safety
+///
+/// `pattern` and `name` must point to NUL-terminated strings that live for the whole call.
 pub unsafe fn fnmatch(pattern: *const u8, name: *const u8, flags: c_int) -> c_int {
+    // SAFETY: the caller guarantees that both are NUL-terminated strings that live for the call.
     unsafe { ::libc::fnmatch(pattern.cast(), name.cast(), flags) }
 }
 
@@ -64,36 +79,89 @@ pub fn fnmatch_c(pattern: &std::ffi::CStr, name: &std::ffi::CStr, flags: c_int) 
     unsafe { ::libc::fnmatch(pattern.as_ptr(), name.as_ptr(), flags) == 0 }
 }
 
+/// Get the host name (`gethostname`).
+///
+/// # Safety
+///
+/// `name` must be valid for a write of `len` bytes.
 pub unsafe fn gethostname(name: *mut u8, len: size_t) -> c_int {
+    // SAFETY: the caller guarantees that `name` is valid for `len` bytes.
     unsafe { ::libc::gethostname(name.cast(), len) }
 }
 
+/// Copy one value of type `T` (`memcpy` of `size_of::<T>()` bytes). The result is `dest`.
+///
+/// # Safety
+///
+/// `src` must be valid for a read and `dest` for a write of one `T`, and the two ranges must not
+/// overlap. The caller must make sure that a bitwise copy of the value is correct for `T`.
 pub unsafe fn memcpy__<T>(dest: *mut T, src: *const T) -> *mut T {
+    // SAFETY: the caller guarantees that both pointers are valid for `size_of::<T>()` bytes and
+    // that the ranges do not overlap.
     unsafe { ::libc::memcpy(dest as *mut c_void, src as *const c_void, size_of::<T>()).cast() }
 }
 
+/// Set or read the locale of the process (`setlocale`).
+///
+/// # Safety
+///
+/// `locale` must be null or point to a NUL-terminated string that lives for the call. No other
+/// thread may use the locale at the same time. The result is null or points to a string that is
+/// valid only until the next `setlocale` call.
 pub unsafe fn setlocale(category: i32, locale: *const u8) -> *mut u8 {
+    // SAFETY: the caller guarantees that `locale` is null or a NUL-terminated string and that no
+    // other thread uses the locale.
     unsafe { ::libc::setlocale(category, locale.cast()).cast() }
 }
 
+/// Copy a C string to new memory (`strdup`). The caller frees the result with [`free_`].
+///
+/// # Safety
+///
+/// `cs` must point to a NUL-terminated string that lives for the call.
 pub unsafe fn strdup(cs: *const u8) -> *mut u8 {
+    // SAFETY: the caller guarantees that `cs` is a NUL-terminated string.
     unsafe { ::libc::strdup(cs.cast()).cast() }
 }
 
+/// The length of a C string (`strlen`).
+///
+/// # Safety
+///
+/// `cs` must point to a NUL-terminated string.
 pub unsafe fn strlen(cs: *const u8) -> usize {
+    // SAFETY: the caller guarantees that `cs` is a NUL-terminated string.
     unsafe { ::libc::strlen(cs.cast()) }
 }
 
+/// The length of a C string, at most `maxlen` (`strnlen`).
+///
+/// # Safety
+///
+/// `cs` must be valid for a read up to its NUL byte or up to `maxlen` bytes, the first of the two.
 pub unsafe fn strnlen(cs: *const u8, maxlen: usize) -> usize {
+    // SAFETY: the caller guarantees that `cs` is readable up to its NUL or `maxlen` bytes.
     unsafe { ::libc::strnlen(cs.cast(), maxlen) }
 }
 
+/// Find the last byte `c` in a C string (`strrchr`). The result is null or points into `cs`.
+///
+/// # Safety
+///
+/// `cs` must point to a NUL-terminated string. The result is valid only as long as `cs` is.
 pub unsafe fn strrchr(cs: *const u8, c: c_int) -> *mut u8 {
+    // SAFETY: the caller guarantees that `cs` is a NUL-terminated string.
     unsafe { ::libc::strrchr(cs.cast(), c).cast() }
 }
 
+/// Parse an unsigned number (`strtoul`). For tests that compare a parser with glibc.
+///
+/// # Safety
+///
+/// `s` must point to a NUL-terminated string, and `endp` must be valid for a write of one pointer.
 #[cfg(all(test, feature = "sixel"))]
 pub unsafe fn strtoul(s: *const u8, endp: *mut *mut u8, base: i32) -> u64 {
+    // SAFETY: the caller guarantees that `s` is a NUL-terminated string and `endp` is writable.
     unsafe { ::libc::strtoul(s.cast(), endp.cast(), base) }
 }
 
@@ -120,14 +188,27 @@ pub fn time(t: *mut time_t) -> time_t {
         .as_secs() as time_t
 }
 
+/// Read the time zone from the `TZ` variable and the system files (`tzset`).
+///
+/// # Safety
+///
+/// No other thread may change the environment or use the time zone state at the same time.
 pub unsafe fn tzset() {
     unsafe extern "C" {
         fn tzset();
     }
+    // SAFETY: the function has no argument. The caller guarantees that no other thread changes
+    // the environment or the time zone state during the call.
     unsafe { tzset() }
 }
 
+/// Remove a file (`unlink`).
+///
+/// # Safety
+///
+/// `c` must point to a NUL-terminated string that lives for the call.
 pub unsafe fn unlink(c: *const u8) -> i32 {
+    // SAFETY: the caller guarantees that `c` is a NUL-terminated string.
     unsafe { ::libc::unlink(c.cast()) }
 }
 
@@ -459,21 +540,45 @@ pub fn starts_with_nocase(s: &std::ffi::CStr, prefix: &std::ffi::CStr) -> bool {
     unsafe { ::libc::strncasecmp(s.as_ptr(), prefix.as_ptr(), prefix.to_bytes().len()) == 0 }
 }
 
+/// Set one value of type `T` to zero bytes (`memset`). The result is `dest`.
+///
+/// # Safety
+///
+/// `dest` must be valid for a write of one `T`, and all zero bytes must be a valid value of `T`.
 #[inline]
 pub unsafe fn memset0<T>(dest: *mut T) -> *mut T {
+    // SAFETY: the caller guarantees that `dest` is valid for `size_of::<T>()` bytes.
     unsafe { libc::memset(dest.cast(), 0, size_of::<T>()).cast() }
 }
 
+/// Compile a POSIX regular expression (`regcomp`).
+///
+/// # Safety
+///
+/// `preg` must be valid for a write of a `regex_t`, and `pattern` must point to a NUL-terminated
+/// string that lives for the call. If the result is 0, the caller must free the `regex_t` with
+/// `regfree` and must not use it before it is compiled.
 pub unsafe fn regcomp(preg: *mut regex_t, pattern: *const u8, cflags: i32) -> i32 {
+    // SAFETY: the caller guarantees that `preg` is writable and `pattern` is a NUL-terminated
+    // string.
     unsafe { ::libc::regcomp(preg, pattern.cast(), cflags) }
 }
 
+/// Find the paths that match a pattern (`glob`).
+///
+/// # Safety
+///
+/// `pattern` must point to a NUL-terminated string that lives for the call. `pglob` must be valid
+/// for a write of a `glob_t`. If the call fills `pglob`, the caller must free it with `globfree`.
+/// `errfunc` is None or a function that is sound to call with a path and an errno.
 pub unsafe fn glob(
     pattern: *const u8,
     flags: i32,
     errfunc: Option<extern "C" fn(epath: *const c_char, errno: c_int) -> c_int>,
     pglob: *mut glob_t,
 ) -> i32 {
+    // SAFETY: the caller guarantees that `pattern` is a NUL-terminated string and `pglob` is
+    // writable.
     unsafe { ::libc::glob(pattern.cast(), flags, errfunc, pglob) }
 }
 
@@ -505,6 +610,13 @@ pub fn glob_paths(pattern: &[u8]) -> Result<Vec<Vec<u8>>, c_int> {
     }
 }
 
+/// Run a compiled regular expression on a string (`regexec`).
+///
+/// # Safety
+///
+/// `preg` must point to a `regex_t` that `regcomp` compiled and that is not freed. `input` must
+/// point to a NUL-terminated string. `pmatch` must be valid for a write of `nmatch` values of
+/// `regmatch_t`, or `nmatch` must be 0.
 pub unsafe fn regexec(
     preg: *const regex_t,
     input: *const u8,
@@ -512,6 +624,8 @@ pub unsafe fn regexec(
     pmatch: *mut regmatch_t,
     eflags: i32,
 ) -> i32 {
+    // SAFETY: the caller guarantees that `preg` is compiled, `input` is a NUL-terminated string
+    // and `pmatch` has room for `nmatch` values.
     unsafe { ::libc::regexec(preg, input.cast(), nmatch, pmatch, eflags) }
 }
 
@@ -753,8 +867,14 @@ pub fn dirname_bytes(path: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
+/// A pointer to a `timeval` that compares by the time it points to.
 pub struct timer(*const libc::timeval);
 impl timer {
+    /// Make a `timer` from a pointer.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a valid `timeval` for as long as the `timer` is compared.
     pub unsafe fn new(ptr: *const libc::timeval) -> Self {
         Self(ptr)
     }
@@ -762,11 +882,13 @@ impl timer {
 impl Eq for timer {}
 impl PartialEq for timer {
     fn eq(&self, other: &Self) -> bool {
+        // SAFETY: `timer::new` makes the caller keep both pointers valid while they are compared.
         unsafe { (*self.0).tv_sec == (*other.0).tv_sec && (*self.0).tv_usec == (*other.0).tv_usec }
     }
 }
 impl Ord for timer {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // SAFETY: `timer::new` makes the caller keep both pointers valid while they are compared.
         unsafe {
             if (*self.0).tv_sec == (*other.0).tv_sec {
                 (*self.0).tv_usec.cmp(&(*other.0).tv_usec)
@@ -782,7 +904,15 @@ impl PartialOrd for timer {
     }
 }
 
+/// Compare a C string with a Rust string, with the case of ASCII letters ignored.
+///
+/// # Safety
+///
+/// `left` must point to a NUL-terminated string that lives for the call.
 pub unsafe fn strcasecmp_(left: *const u8, right: &'static str) -> std::cmp::Ordering {
+    // SAFETY: the caller guarantees that `left` is NUL-terminated. Every read is at an index
+    // whose earlier bytes are all not NUL (the loop returns at the first NUL), so no read goes
+    // past the NUL.
     unsafe {
         for (i, r_ch) in right.bytes().enumerate() {
             let l_ch = *left.add(i);
@@ -805,11 +935,25 @@ pub unsafe fn strcasecmp_(left: *const u8, right: &'static str) -> std::cmp::Ord
     }
 }
 
+/// Are a C string and a Rust string equal, with the case of ASCII letters ignored?
+///
+/// # Safety
+///
+/// `left` must point to a NUL-terminated string that lives for the call.
 pub unsafe fn strcaseeq_(left: *const u8, right: &'static str) -> bool {
+    // SAFETY: the caller guarantees that `left` is a NUL-terminated string.
     unsafe { matches!(strcasecmp_(left, right), std::cmp::Ordering::Equal) }
 }
 
+/// The text of an errno (`strerror`).
+///
+/// # Safety
+///
+/// No other thread may call `strerror` while the result is used, because the text can live in a
+/// buffer that the next call changes. The result must not live longer than that.
 pub unsafe fn strerror<'a>(n: c_int) -> std::borrow::Cow<'a, str> {
+    // SAFETY: `strerror` gives a valid NUL-terminated string. The caller guarantees that it stays
+    // valid for the life of the result.
     unsafe { crate::cstr_to_str(::libc::strerror(n).cast()) }
 }
 
@@ -823,7 +967,15 @@ pub fn strerror_text(n: c_int) -> String {
     }
 }
 
+/// The name of the terminal of a file descriptor (`ttyname`). The result is null on failure.
+///
+/// # Safety
+///
+/// The result points to a static buffer that the next `ttyname` call changes. The caller must
+/// copy the name at once and must not call `ttyname` from another thread at the same time.
 pub unsafe fn ttyname(fd: i32) -> *mut u8 {
+    // SAFETY: `ttyname` takes no pointer. The caller guarantees the use rules of its static
+    // buffer.
     unsafe { ::libc::ttyname(fd).cast() }
 }
 

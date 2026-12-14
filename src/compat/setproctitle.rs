@@ -16,6 +16,11 @@
 // setproctitle( c!("%s (%s)"), name, socket_path);
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+/// Set the name of the process to `tmux: NAME (SOCKET)`, cut to the 15 bytes that the kernel keeps.
+///
+/// # Safety
+///
+/// `name` and `socket_path` must point to NUL-terminated strings that live for the call.
 #[cfg(target_os = "linux")]
 pub unsafe fn setproctitle_(_fmt: *const u8, name: *const u8, socket_path: *const u8) {
     use crate::libc;
@@ -42,5 +47,11 @@ pub unsafe fn setproctitle_(_fmt: *const u8, name: *const u8, socket_path: *cons
     }
 }
 
+/// Do nothing: macOS keeps the name of the process.
+///
+/// # Safety
+///
+/// There is no condition: the function reads none of its arguments. It is `unsafe` only to have
+/// the same signature as the Linux function, which reads two C strings.
 #[cfg(target_os = "macos")]
 pub unsafe fn setproctitle_(_: *const u8, _: *const u8, _: *const u8) {}

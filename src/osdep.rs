@@ -146,9 +146,18 @@ pub unsafe fn osdep_event_init() -> *mut event_base {
 
 // osdep darwin
 
+/// The name of the process of a pane as a C string that the caller frees with `free_`, or null.
+///
+/// # Safety
+///
+/// `fd` is an open descriptor, or it is negative.
 #[cfg(target_os = "macos")]
 pub unsafe fn osdep_get_name(fd: i32, _tty: *const u8) -> *mut u8 {
     // note only bothering to port the version for > Mac OS X 10.7 SDK or later
+    // SAFETY: `bsdinfo` is plain data that the system fills, and all zero bytes are valid for it.
+    // `proc_pidinfo` gets a buffer and its exact size. `pbsi_comm` is NUL-terminated and
+    // not empty when `strdup` copies it. The caller gives that `fd` is open or negative, and
+    // `tcgetpgrp` gives -1 for a bad descriptor.
     unsafe {
         use libc::proc_pidinfo;
 
@@ -181,9 +190,20 @@ pub unsafe fn osdep_get_name(fd: i32, _tty: *const u8) -> *mut u8 {
     }
 }
 
+/// The working directory of the process of a pane as a C string, or null. The string is in a
+/// static buffer that the next call replaces.
+///
+/// # Safety
+///
+/// `fd` is an open descriptor, or it is negative. No other thread calls this function at the same
+/// time, and the caller copies the string before the next call.
 #[cfg(target_os = "macos")]
 pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
     static mut WD: [u8; libc::PATH_MAX as usize] = [0; libc::PATH_MAX as usize];
+    // SAFETY: `pathinfo` is plain data that the system fills, and all zero bytes are valid for it.
+    // `proc_pidinfo` gets a buffer and its exact size. `strlcpy` copies at most `PATH_MAX` bytes
+    // from the NUL-terminated path into `WD`, which has that size. The caller gives that no other
+    // thread uses `WD`.
     unsafe {
         let mut pathinfo: libc::proc_vnodepathinfo = zeroed();
 
@@ -212,8 +232,16 @@ pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
     }
 }
 
+/// Make the event base. libevent reads the environment when it makes the base, so the variables
+/// that turn off kqueue and poll are set for that call only.
+///
+/// # Safety
+///
+/// No other thread reads or changes the environment while this function runs.
 #[cfg(target_os = "macos")]
 pub unsafe fn osdep_event_init() -> *mut event_base {
+    // SAFETY: the caller gives that no other thread uses the environment. `event_init` has no
+    // argument and reads the environment on this thread.
     unsafe {
         // On OS X, kqueue and poll are both completely broken and don't
         // work on anything except socket file descriptors (yes, really).
