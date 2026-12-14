@@ -13,9 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 // No forbid: this file is the parent of every command file, and a `forbid` here would reach the
-// files that still have `unsafe`: cmd_display_message, cmd_find, cmd_lock_server, cmd_next_agent,
-// cmd_pipe_pane, cmd_queue, cmd_send_keys, cmd_set_agent_state, cmd_show_messages and
-// cmd_toggle_agents. The tests of this file make a mouse event from zero bytes (`zeroed`).
+// files that still have `unsafe`: cmd_display_message, cmd_lock_server, cmd_queue and
+// cmd_send_keys.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::rc::Rc;
@@ -923,8 +922,7 @@ mod test {
         scroll: (u32, u32),
         statuslines: u32,
     ) -> Option<(u32, u32)> {
-        // SAFETY: an all-zero mouse event is valid; only the fields set here are read.
-        let mut m: mouse_event = unsafe { zeroed() };
+        let mut m = mouse_event::default();
         (m.x, m.y, m.ox, m.oy) = (mouse.0, mouse.1, scroll.0, scroll.1);
         (m.lx, m.ly) = (mouse.0 + 1, mouse.1 + 1);
         m.statuslines = statuslines;
@@ -966,9 +964,10 @@ mod test {
 
     #[test]
     fn the_window_area_starts_after_the_sidebar() {
-        // SAFETY: as in mouse_in_pane.
-        let mut m: mouse_event = unsafe { zeroed() };
-        m.sidebar = 26;
+        let mut m = mouse_event {
+            sidebar: 26,
+            ..mouse_event::default()
+        };
         (m.x, m.lx) = (26 + 12, 26 + 15);
         assert_eq!(mouse_at_in((10, 0, 20, 5), &m, false), Some((2, 0)));
         assert_eq!(mouse_at_in((10, 0, 20, 5), &m, true), Some((5, 0)));
@@ -979,8 +978,7 @@ mod test {
 
     #[test]
     fn the_last_position_of_the_mouse_can_be_used() {
-        // SAFETY: as in mouse_in_pane.
-        let mut m: mouse_event = unsafe { zeroed() };
+        let mut m = mouse_event::default();
         (m.x, m.y, m.lx, m.ly) = (1, 1, 3, 4);
         assert_eq!(mouse_at_in((0, 0, 5, 5), &m, true), Some((3, 4)));
         assert_eq!(mouse_at_in((0, 0, 5, 5), &m, false), Some((1, 1)));

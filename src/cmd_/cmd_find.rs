@@ -12,8 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-// No forbid: the test `zeroed_state_is_empty` makes a state from zero bytes.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -1359,9 +1358,16 @@ pub fn cmd_find_current_client(item: Option<CmdqItemId>, quiet: i32) -> Option<C
     log_debug!(
         "{}: no target, return {:p}",
         __func__,
-        found.map_or(null_mut(), client_ptr_any)
+        client_log_addr(found)
     );
     found
+}
+
+/// The address of a client, for the text of the log only (null if there is none or it is gone).
+/// Nothing is read through it.
+fn client_log_addr(c: Option<ClientId>) -> *const client {
+    c.and_then(|c| with_state(|st| st.clients.with_any(c, std::ptr::from_ref)))
+        .unwrap_or(std::ptr::null())
 }
 
 /// Report that a session, window, pane or client is not found, with the bytes of its target (as
@@ -1427,7 +1433,7 @@ pub fn cmd_find_client(
         "{}: target {}, return {:p}",
         __func__,
         String::from_utf8_lossy(target),
-        c.map_or(null_mut(), client_ptr_any)
+        client_log_addr(c)
     );
     c
 }
@@ -1436,13 +1442,10 @@ pub fn cmd_find_client(
 mod tests {
     use super::*;
 
-    /// Some structs that hold a state are made from zero bytes (`xcalloc`): such a state has to
-    /// be the empty state.
+    /// Some structs that hold a state start with the default state: it has to be the empty state.
     #[test]
-    fn zeroed_state_is_empty() {
-        // SAFETY: the fields are integers and `Option` of integer IDs. The test checks that the
-        // zero bytes are a valid value.
-        let fs: cmd_find_state = unsafe { zeroed() };
+    fn default_state_is_empty() {
+        let fs = cmd_find_state::default();
         assert!(fs.is_empty());
         assert_eq!(fs.idx, 0);
         assert!(fs.flags.is_empty());
