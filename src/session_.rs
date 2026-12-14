@@ -24,6 +24,12 @@ pub fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
     with_state(|st| st.sessions.find(SessionId(id)))
 }
 
+/// The live session with this number, as an ID (none if there is no such session).
+pub fn session_find_id(id: u32) -> Option<SessionId> {
+    let id = SessionId(id);
+    with_state(|st| st.sessions.find(id)).map(|_| id)
+}
+
 /// The IDs of the winlinks of a session in index order. The walk has the next winlink before the
 /// body of a loop runs, so the body can remove the current winlink (see `IdWalk`).
 pub fn session_winlink_ids(s: SessionId) -> impl Iterator<Item = WinlinkId> {

@@ -190,7 +190,7 @@ struct Pulled {
 
 fn window_tree_pull_item(item: &TreeItem) -> Pulled {
     let s = item.session;
-    if session_find_by_id(s.0).is_none() {
+    if session_find_id(s.0).is_none() {
         return Pulled::default();
     }
 

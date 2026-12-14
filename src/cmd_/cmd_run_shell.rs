@@ -118,9 +118,7 @@ pub fn cmd_run_shell_args_parse(args: &args, _idx: u32) -> args_parse_type {
 /// of the item, else in the pane of the client or of the best session, in view mode.
 fn cmd_run_shell_print(data: &RunShell, msg: &[u8]) {
     let msg = until_nul(msg);
-    let mut wp = data
-        .wp
-        .filter(|&wp| !window_pane_find_by_id(wp.0).is_null());
+    let mut wp = data.wp.filter(|&wp| window_pane_find_id(wp.0).is_some());
 
     if wp.is_none() {
         if let Some(item) = data.item {

@@ -220,7 +220,7 @@ impl cmd_command_prompt_cdata {
         let input = prompt.input.as_deref().unwrap_or_default();
         match self.wp_id {
             Some(wp_id) => {
-                if !window_pane_find_by_id(wp_id.0).is_null() {
+                if window_pane_find_id(wp_id.0).is_some() {
                     window_pane_update_prompt(wp_id, &prompt.prompt, input);
                 }
             }
