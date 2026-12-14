@@ -14,9 +14,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::compat::imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE};
-use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG, close};
-#[cfg(feature = "utempter")]
-use crate::utempter::utempter_remove_record;
+use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG};
 use crate::*;
 
 /// Fire the event for a pane that has exited or died, with its exit status or the signal that
@@ -768,33 +766,7 @@ pub fn server_unlink_window_id(s: SessionId, wl: WinlinkId) {
 
 /// Close the pty and the pipe of a pane, if it has them: the output of the pane ends here.
 fn server_close_pane_files(wp: PaneId) {
-    // The handles are taken out of the pane in one scope; the calls that close them run after it.
-    let fd = with_state(|st| {
-        st.panes.with_mut_any(wp, |p| {
-            (p.fd != -1).then(|| {
-                let taken = (p.fd, p.event.take());
-                p.fd = -1;
-                taken
-            })
-        })
-    })
-    .flatten();
-    if let Some((fd, event)) = fd {
-        #[cfg(feature = "utempter")]
-        {
-            // SAFETY: `fd` is the descriptor of the pty of the pane, which stays open until the
-            // close below.
-            unsafe { utempter_remove_record(fd) };
-            // SAFETY: the signal goes to this process, as the C code does, to tell the signal
-            // handler that a child has gone.
-            unsafe { libc::kill(libc::getpid(), libc::SIGCHLD) };
-        }
-        // The event is freed first.
-        drop(event);
-        // SAFETY: `fd` is the descriptor of the pty of the pane. The field is -1 now, so nothing
-        // closes it again.
-        unsafe { close(fd) };
-    }
+    window_pane_close_pty(wp);
 
     // The event goes first, then the descriptor (the order of the C code).
     let pipe = with_state(|st| {

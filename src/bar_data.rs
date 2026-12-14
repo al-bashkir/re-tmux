@@ -1162,10 +1162,22 @@ fn read_addresses() -> Vec<(Vec<u8>, Ipv4Addr)> {
 
 // ---- Values of one client ----
 
-/// The terminal of the active pane of the window, or None if it has no pane.
-fn active_fd(w: WindowId) -> Option<i32> {
+/// The working directory of the foreground process of the terminal of the active pane of the
+/// window, or None if the window has no pane, the pane has no terminal, or the system says nothing.
+fn active_cwd(w: WindowId) -> Option<Vec<u8>> {
     let pane = window_active_id(w)?;
-    with_state(|st| st.panes.with_any(pane, |p| p.fd))
+    with_state(|st| st.panes.with_any(pane, |p| p.pty().and_then(process_cwd))).flatten()
+}
+
+/// The command line of the foreground process of the terminal of the active pane of the window: the
+/// words are separated by NUL. The outer None is for a window that has no pane, the inner one for a
+/// pane that has no terminal or no known command line.
+fn active_cmdline(w: WindowId) -> Option<Option<Vec<u8>>> {
+    let pane = window_active_id(w)?;
+    with_state(|st| {
+        st.panes
+            .with_any(pane, |p| p.pty().and_then(foreground_cmdline))
+    })
 }
 
 /// The home of the server (the one that tmux uses for `~`), empty if it has none.
@@ -1209,10 +1221,15 @@ fn ssh_user_from_config(host: &[u8]) -> Option<Vec<u8>> {
         })
 }
 
-/// The text of `ssh-session` for the pane on terminal `fd`: `user@host` (with `:port`) when its
-/// foreground program is ssh, else `user@hostname` of this machine (empty if `only_when_connected`).
-fn ssh_session_text(fd: i32, show_port: bool, only_when_connected: bool) -> Vec<u8> {
-    match foreground_cmdline(fd).and_then(|line| ssh_target(&line)) {
+/// The text of `ssh-session` for a pane whose foreground program has the command line `cmdline`:
+/// `user@host` (with `:port`) when the program is ssh, else `user@hostname` of this machine (empty
+/// if `only_when_connected`).
+fn ssh_session_text(
+    cmdline: Option<Vec<u8>>,
+    show_port: bool,
+    only_when_connected: bool,
+) -> Vec<u8> {
+    match cmdline.and_then(|line| ssh_target(&line)) {
         Some(target) => {
             let user = target
                 .user
@@ -1422,7 +1439,7 @@ pub fn data_markup(word: BarWord, c: ClientId) -> Vec<u8> {
         }
         BarWord::Cwd => {
             // The path is that of `pane_current_path`.
-            let path = client_window(c).and_then(active_fd).and_then(process_cwd);
+            let path = client_window(c).and_then(active_cwd);
             cwd_text(
                 &path.unwrap_or_default(),
                 home(),
@@ -1465,10 +1482,10 @@ pub fn data_markup(word: BarWord, c: ClientId) -> Vec<u8> {
             }
         }
         BarWord::SshSession => {
-            let fd = client_window(c).and_then(active_fd);
-            fd.map_or_default(|fd| {
+            let cmdline = client_window(c).and_then(active_cmdline);
+            cmdline.map_or_default(|cmdline| {
                 ssh_session_text(
-                    fd,
+                    cmdline,
                     flag_option(oo, &opt("show-port"), false),
                     flag_option(oo, &opt("only-when-connected"), false),
                 )

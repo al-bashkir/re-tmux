@@ -18,14 +18,11 @@ use std::rc::Rc;
 use crate::compat::HOST_NAME_MAX;
 use crate::json::is_c_space;
 use crate::libc::{
-    FIONREAD, FNM_CASEFOLD, TIOCSWINSZ, close, fnmatch, gethostname, gettimeofday, ioctl, regcomp,
-    regex_t, regexec, regfree, winsize,
+    FNM_CASEFOLD, fnmatch, gethostname, gettimeofday, regcomp, regex_t, regexec, regfree, winsize,
 };
 use crate::options_::{
     OptionsOwner, options_get_number___, options_global_number, options_set_parent,
 };
-#[cfg(feature = "utempter")]
-use crate::utempter::utempter_remove_record;
 use crate::*;
 
 /// Default pixel cell sizes.
@@ -706,9 +703,7 @@ pub fn window_pane_destroy_ready_id(id: PaneId) -> bool {
 }
 
 pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
-    let mut n = 0;
-    // SAFETY: the caller gives a live or closed pane. `fd` is the pty of the pane, and `n` is a
-    // local int for the ioctl.
+    // SAFETY: the caller gives a live or closed pane.
     unsafe {
         if (*wp).pipe_fd.is_some()
             && (*wp)
@@ -719,7 +714,10 @@ pub unsafe fn window_pane_destroy_ready(wp: *mut window_pane) -> bool {
             return false;
         }
         // Not while the pty still has output to read, piped or not.
-        if ioctl((*wp).fd, FIONREAD, &raw mut n) != -1 && n > 0 {
+        if (*wp)
+            .pty()
+            .is_some_and(|fd| crate::sys::fionread(fd).is_ok_and(|n| n > 0))
+        {
             return false;
         }
 
@@ -1004,18 +1002,48 @@ pub fn window_resize_id(id: WindowId, sx: u32, sy: u32, mut xpixel: i32, mut ypi
     redraw_invalidate_scene_id(id);
 }
 
-/// Tell the kernel the size of the terminal of a pty (adapter for `ioctl`).
-fn pty_set_window_size(fd: c_int, ws: winsize) -> bool {
-    // SAFETY: TIOCSWINSZ reads a `winsize` and keeps no pointer to it.
-    unsafe { ioctl(fd, TIOCSWINSZ, &ws) != -1 }
+impl window_pane {
+    /// The pty of the pane, if it has one.
+    pub fn pty(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.fd.as_ref().map(std::os::fd::AsFd::as_fd)
+    }
+
+    /// Does the pane have a pty (a process runs in it, or did and has not been closed yet)?
+    pub fn has_pty(&self) -> bool {
+        self.fd.is_some()
+    }
+}
+
+/// Close the pty of a pane, if it has one: the record of the terminal is removed (with utempter),
+/// the event of the pty is freed first, and then the descriptor closes.
+pub fn window_pane_close_pty(id: PaneId) {
+    // The pty and the event are taken out of the pane in one scope; the calls that free them run
+    // after it.
+    let taken = with_state(|st| {
+        st.panes
+            .with_mut_any(id, |p| p.fd.take().map(|fd| (fd, p.event.take())))
+    })
+    .flatten();
+    let Some((fd, event)) = taken else {
+        return;
+    };
+    #[cfg(feature = "utempter")]
+    {
+        crate::utempter::remove_record(std::os::fd::AsFd::as_fd(&fd));
+        let _ = crate::sys::kill(std::process::id() as i32, libc::SIGCHLD);
+    }
+    drop(event);
+    crate::sys::close(fd);
 }
 
 /// Tell the program in a pane that the pane has a new size.
 pub fn window_pane_send_resize_id(wp: PaneId, sx: u32, sy: u32) {
-    let Some((fd, window)) = with_state(|st| st.panes.with_any(wp, |p| (p.fd, p.window_id))) else {
+    let Some((has_pty, window)) =
+        with_state(|st| st.panes.with_any(wp, |p| (p.has_pty(), p.window_id)))
+    else {
         return;
     };
-    if fd == -1 {
+    if !has_pty {
         return;
     }
 
@@ -1030,17 +1058,22 @@ pub fn window_pane_send_resize_id(wp: PaneId, sx: u32, sy: u32) {
     let (xpixel, ypixel) = window
         .and_then(|w| with_state(|st| st.windows.with_any(w, |win| (win.xpixel, win.ypixel))))
         .unwrap_or((0, 0));
-    // SAFETY: all zero bytes are a valid `winsize`.
-    let mut ws: winsize = unsafe { core::mem::zeroed() };
-    ws.ws_col = sx as u16;
-    ws.ws_row = sy as u16;
-    // C makes these sums in unsigned int and truncates them to 16 bits.
-    ws.ws_xpixel = (xpixel as u16).wrapping_mul(ws.ws_col);
-    ws.ws_ypixel = (ypixel as u16).wrapping_mul(ws.ws_row);
+    let ws = winsize {
+        ws_row: sy as u16,
+        ws_col: sx as u16,
+        // C makes these sums in unsigned int and truncates them to 16 bits.
+        ws_xpixel: (xpixel as u16).wrapping_mul(sx as u16),
+        ws_ypixel: (ypixel as u16).wrapping_mul(sy as u16),
+    };
 
     // TODO sun ifdef
 
-    if !pty_set_window_size(fd, ws) {
+    let done = with_state(|st| {
+        st.panes
+            .with_any(wp, |p| p.pty().map(|fd| crate::sys::tiocswinsz(fd, &ws)))
+    })
+    .flatten();
+    if done.is_some_and(|result| result.is_err()) {
         fatal("ioctl failed");
     }
 }
@@ -2319,8 +2352,8 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
         cmd_start_time: 0,
         cmd_end_time: 0,
         cmd_status: -1,
-        fd: -1,
         event: None,
+        fd: None,
         offset: window_pane_offset { used: 0 },
         base_offset: 0,
         resize_queue: VecDeque::new(),
@@ -2596,23 +2629,7 @@ unsafe fn window_pane_destroy_id(id: PaneId) {
         window_pane_free_modes(wp);
         screen_write_clear_dirty(wp);
 
-        let pty = with_state(|s| s.panes.with_any(id, |p| (p.fd != -1).then_some(p.fd))).flatten();
-        if let Some(fd) = pty {
-            #[cfg(feature = "utempter")]
-            {
-                utempter_remove_record(fd);
-                libc::kill(libc::getpid(), libc::SIGCHLD);
-            }
-            // The event is freed first, then the descriptor closes.
-            let event = with_state(|s| {
-                s.panes.with_mut_any(id, |p| {
-                    p.fd = -1;
-                    p.event.take()
-                })
-            });
-            drop(event);
-            close(fd);
-        }
+        window_pane_close_pty(id);
         // The parser goes out of the table first: its drop calls server code.
         let ictx = with_state(|s| s.panes.with_mut_any(id, |p| p.ictx.take())).flatten();
         drop(ictx);
@@ -2758,31 +2775,34 @@ pub fn window_pane_set_event_id(id: PaneId) {
         return;
     };
     let wp = wp.as_ptr();
-    let fd = with_state(|s| s.panes.with_any(id, |p| p.fd)).unwrap_or(-1);
-
-    // SAFETY: `fd` is the open pty of the pane, or -1 (the call refuses a negative number).
-    unsafe { setblocking(fd, 0) };
-
-    // A pane that runs no command (`SPAWN_EMPTY`) has no pty: its event has no descriptor.
-    let event = if fd == -1 {
-        BufferEvent::without_fd(
-            Some(window_pane_read_callback),
-            None,
-            Some(window_pane_error_callback),
-            id_bits(id),
-        )
-    } else {
-        // SAFETY: `fd` is the open pty of the pane. The pane closes it after it drops the event.
-        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-        BufferEvent::new(
-            borrowed,
-            Some(window_pane_read_callback),
-            None,
-            Some(window_pane_error_callback),
-            id_bits(id),
-        )
+    // A pane that runs no command (`SPAWN_EMPTY`) has no pty: its event has no descriptor. The pane
+    // closes the pty after it drops the event.
+    let event = with_state(|s| {
+        s.panes.with_any(id, |p| match p.pty() {
+            Some(fd) => {
+                let _ = crate::sys::setblocking(fd, false);
+                BufferEvent::new(
+                    fd,
+                    Some(window_pane_read_callback),
+                    None,
+                    Some(window_pane_error_callback),
+                    id_bits(id),
+                )
+            }
+            None => BufferEvent::without_fd(
+                Some(window_pane_read_callback),
+                None,
+                Some(window_pane_error_callback),
+                id_bits(id),
+            ),
+        })
+    });
+    let Some(event) = event else {
+        return;
     };
-    with_state(|s| s.panes.with_mut(id, |p| p.event = Some(event)));
+    // An old event (if any) drops outside the scope.
+    let old = with_state(|s| s.panes.with_mut(id, |p| p.event.replace(event))).flatten();
+    drop(old);
     // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The parser
     // keeps a pointer to the palette of the pane, which lives as long as the pane does.
     let ictx = unsafe { input_init(&raw mut (*wp).palette, InputOwner::Pane(id)) };
@@ -3402,7 +3422,7 @@ fn synchronized_panes(id: PaneId) -> Vec<PaneId> {
                 && with_state(|st| {
                     st.panes.with_any(other, |p| {
                         p.modes.is_empty()
-                            && p.fd != -1
+                            && p.has_pty()
                             && !p.flags.intersects(window_pane_flags::PANE_INPUTOFF)
                     })
                 }) == Some(true)
@@ -3455,7 +3475,7 @@ pub fn window_pane_paste_id(id: PaneId, key: key_code, buf: &[u8]) {
     let Some(sync) = with_state(|st| {
         st.panes.with_any(id, |p| {
             if !p.modes.is_empty()
-                || p.fd == -1
+                || !p.has_pty()
                 || p.flags.intersects(window_pane_flags::PANE_INPUTOFF)
             {
                 return None;
@@ -3516,7 +3536,7 @@ pub unsafe fn window_pane_key_id(
         st.panes.with_any(id, |p| {
             (
                 p.modes.first().and_then(|&m| st.modes.find(m)),
-                p.fd == -1 || p.flags.intersects(window_pane_flags::PANE_INPUTOFF),
+                !p.has_pty() || p.flags.intersects(window_pane_flags::PANE_INPUTOFF),
                 pane_synchronizes(p),
             )
         })
@@ -3595,7 +3615,7 @@ pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
 pub fn window_pane_exited_id(id: PaneId) -> bool {
     with_state(|st| {
         st.panes.with_any(id, |p| {
-            p.fd == -1 || p.flags.intersects(window_pane_flags::PANE_EXITED)
+            !p.has_pty() || p.flags.intersects(window_pane_flags::PANE_EXITED)
         })
     })
     .unwrap_or(true)
@@ -6519,10 +6539,14 @@ mod tests {
         new_window(id, 1);
         let panes = (0..n)
             .map(|i| {
-                // SAFETY: all zero bytes are a valid pane, except the queue of resizes.
+                // SAFETY: all zero bytes are a valid pane, except the queue of resizes and the pty
+                // (zero bytes would own descriptor 0).
                 let mut b = unsafe { xcalloc_box::<window_pane>() };
-                // SAFETY: the field is valid for a write, and the zero bytes are not dropped.
-                unsafe { std::ptr::write(&raw mut b.resize_queue, VecDeque::new()) };
+                // SAFETY: the fields are valid for writes, and the zero bytes are not dropped.
+                unsafe {
+                    std::ptr::write(&raw mut b.resize_queue, VecDeque::new());
+                    std::ptr::write(&raw mut b.fd, None);
+                }
                 b.id = i;
                 with_state(|s| s.panes.insert(PaneId(i), b, 1)).as_ptr()
             })

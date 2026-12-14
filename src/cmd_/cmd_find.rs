@@ -64,7 +64,7 @@ pub fn cmd_find_inside_pane(c: ClientId) -> Option<PaneId> {
     let mut found = all_pane_ids().find(|&wp| {
         with_state(|st| {
             st.panes
-                .with(wp, |wp| wp.fd != -1 && until_nul(&wp.tty) == ttyname)
+                .with(wp, |wp| wp.has_pty() && until_nul(&wp.tty) == ttyname)
         }) == Some(true)
     });
 

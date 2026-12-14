@@ -2412,12 +2412,13 @@ pub fn server_client_loop() {
     // Any windows will have been redrawn as part of clients, so clear their flags now.
     for w in all_window_ids() {
         for wp in window_pane_ids_of(w, PaneList::Panes) {
-            let Some((fd, queued)) =
-                with_state(|st| st.panes.with(wp, |p| (p.fd, !p.resize_queue.is_empty())))
-            else {
+            let Some((has_pty, queued)) = with_state(|st| {
+                st.panes
+                    .with(wp, |p| (p.has_pty(), !p.resize_queue.is_empty()))
+            }) else {
                 continue;
             };
-            if fd != -1 {
+            if has_pty {
                 // The queue is empty almost always: skip the lookup of the pane then.
                 if queued {
                     server_client_check_pane_resize(wp);

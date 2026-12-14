@@ -285,10 +285,21 @@ fn search_options() -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-/// The agent of the foreground job of the pane terminal `fd`, whose shell is `pid`.
-fn pane_agent(fd: i32, pid: i32) -> Option<Found> {
+/// The agent of the foreground job of the terminal of pane `id`.
+fn pane_agent(id: PaneId) -> Option<Found> {
     let (names, ignore) = search_options();
-    foreground_agent(fd, pid, &names, &ignore)
+    pane_agent_with(id, &names, &ignore)
+}
+
+/// The agent of the foreground job of the terminal of pane `id`, with the options of the search
+/// (`search_options`) already read.
+fn pane_agent_with(id: PaneId, names: &[u8], ignore: &[u8]) -> Option<Found> {
+    with_pane_pty(id, |fd, pid| foreground_agent(fd?, pid, names, ignore)).flatten()
+}
+
+/// The process group of the foreground job of the terminal of pane `id`.
+fn pane_group(id: PaneId) -> Option<i32> {
+    with_pane_pty(id, |fd, _| foreground_pgrp(fd?)).flatten()
 }
 
 /// Where the state of an agent comes from.
@@ -609,9 +620,14 @@ fn pane_seen(id: PaneId) -> bool {
     })
 }
 
-/// The terminal descriptor and the process ID of a pane in the table.
-fn pane_fd_pid(id: PaneId) -> Option<(i32, i32)> {
-    with_state(|st| st.panes.with_any(id, |p| (p.fd, p.pid)))
+/// Run `f` with the terminal of a pane in the table (none if the pane has no process) and the
+/// process ID of the pane. The result is none if the pane is gone. `f` reads the process table of
+/// the system only: it calls no other server code.
+fn with_pane_pty<R>(
+    id: PaneId,
+    f: impl FnOnce(Option<std::os::fd::BorrowedFd<'_>>, i32) -> R,
+) -> Option<R> {
+    with_state(|st| st.panes.with_any(id, |p| f(p.pty(), p.pid)))
 }
 
 /// The state of the agent in pane `id`, if the pane is an agent.
@@ -1055,18 +1071,18 @@ pub fn agents_report(pane: PaneId, state: Option<AgentState>) {
 /// program of the pane is a known agent. False if it is not (or the pane is gone): nothing
 /// changed.
 pub fn agents_report_session(pane: PaneId, id: &[u8]) -> bool {
-    let Some((fd, pid)) = pane_fd_pid(pane) else {
+    if with_pane_pty(pane, |_, _| ()).is_none() {
         return false;
-    };
+    }
     let known = AGENTS.with_borrow(|map| map.contains_key(&pane));
     let name = if known {
         Vec::new()
-    } else if let Some(name) = pane_agent(fd, pid).and_then(Found::name) {
+    } else if let Some(name) = pane_agent(pane).and_then(Found::name) {
         name
     } else {
         return false;
     };
-    let group = foreground_pgrp(fd);
+    let group = pane_group(pane);
     agents_update(|map| apply_session(map, pane, &name, id, group));
     true
 }
@@ -1077,10 +1093,9 @@ pub fn agents_program_status(pane: PaneId, payload: &[u8]) {
     let Some(status) = parse_program_status(payload) else {
         return;
     };
-    let Some((fd, _)) = pane_fd_pid(pane) else {
+    let Some(group) = with_pane_pty(pane, |fd, _| foreground_pgrp(fd?)) else {
         return;
     };
-    let group = foreground_pgrp(fd);
     agents_apply_report(
         pane,
         status.state,
@@ -1092,15 +1107,15 @@ pub fn agents_program_status(pane: PaneId, payload: &[u8]) {
 /// Report the state of pane `id` from `source`. `app` is the name that the program gave itself. A
 /// pane that is not an agent yet gets `app`, or else the name of its foreground program.
 fn agents_apply_report(id: PaneId, state: Option<AgentState>, source: Source, app: Option<&[u8]>) {
-    let Some((fd, pid)) = pane_fd_pid(id) else {
+    if with_pane_pty(id, |_, _| ()).is_none() {
         return;
-    };
+    }
     let now = monotonic_ms();
     let known = AGENTS.with_borrow(|map| map.contains_key(&id));
     let found = if known || state.is_none() {
         None
     } else {
-        pane_agent(fd, pid)
+        pane_agent(id)
     };
     // A run that @agents-ignore leaves out does not make an agent pane, also from its hooks. When
     // the check cannot tell, the report is lost: the next report or output makes the agent.
@@ -1111,7 +1126,11 @@ fn agents_apply_report(id: PaneId, state: Option<AgentState>, source: Source, ap
         (Some(app), _) => app.to_vec(),
         (None, Some(Found::Agent(name))) => name,
         (None, _) if known || state.is_none() => Vec::new(),
-        (None, _) => command_name(&foreground_cmdline(fd).unwrap_or_default()),
+        (None, _) => command_name(
+            &with_pane_pty(id, |fd, _| foreground_cmdline(fd?))
+                .flatten()
+                .unwrap_or_default(),
+        ),
     };
     let seen = state.is_some() && pane_seen(id);
     let report = StateReport {
@@ -1138,9 +1157,9 @@ fn agents_pane_event(ep: &event_payload, event: PaneEvent) {
         return;
     };
     // The payload keeps a reference to the pane.
-    let Some((fd, pid)) = pane_fd_pid(id) else {
+    if with_pane_pty(id, |_, _| ()).is_none() {
         return;
-    };
+    }
     let now = monotonic_ms();
 
     match event {
@@ -1155,7 +1174,7 @@ fn agents_pane_event(ep: &event_payload, event: PaneEvent) {
                 })
             })
             .unwrap_or(false);
-            let name = due.then(|| checked_name(pane_agent(fd, pid))).flatten();
+            let name = due.then(|| checked_name(pane_agent(id))).flatten();
             agents_update(|map| apply_output(map, id, name, now));
         }
         PaneEvent::Bell => {
@@ -1227,10 +1246,10 @@ fn pane_view(p: &window_pane) -> PaneView {
     }
 }
 
-/// Where a pane with terminal `fd` works: its foreground process has the directory. None if the
+/// Where pane `id` works: the foreground process of its terminal has the directory. None if the
 /// system does not say.
-fn pane_place(fd: i32) -> Option<Place> {
-    let dir = process_cwd(fd)?;
+fn pane_place(id: PaneId) -> Option<Place> {
+    let dir = with_pane_pty(id, |fd, _| process_cwd(fd?)).flatten()?;
     (!dir.is_empty()).then(|| place_of(&dir, find_home().map(CStr::to_bytes)))
 }
 
@@ -1246,15 +1265,15 @@ extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) 
     let mut infos = BTreeMap::new();
     for (id, source, has_session) in ids {
         // The pane is live.
-        let Some((fd, pid)) = with_state(|s| s.panes.with(id, |p| (p.fd, p.pid))) else {
+        if with_state(|s| s.panes.with(id, |_| ())).is_none() {
             continue;
-        };
+        }
         if window_pane_exited_id(id) {
             continue;
         }
         let guessed = source == Source::Guessed;
         let found = if guessed {
-            foreground_agent(fd, pid, &names, &ignore)
+            pane_agent_with(id, &names, &ignore)
         } else {
             None
         };
@@ -1265,7 +1284,7 @@ extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) 
             Signal::Nothing
         };
         let group = if has_session || matches!(source, Source::Program { .. }) {
-            foreground_pgrp(fd)
+            pane_group(id)
         } else {
             None
         };
@@ -1276,7 +1295,7 @@ extern "C-unwind" fn agents_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) 
                 seen: pane_seen(id),
                 signal,
                 group,
-                place: pane_place(fd),
+                place: pane_place(id),
             },
         );
     }

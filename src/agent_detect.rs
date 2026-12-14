@@ -6,6 +6,7 @@
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
+use std::os::fd::BorrowedFd;
 #[cfg(target_os = "linux")]
 use std::{fs::File, io::Read};
 
@@ -433,19 +434,20 @@ fn procargs(pid: libc::pid_t) -> Option<Vec<u8>> {
 }
 
 /// The process group of the foreground job of the terminal `fd`.
-pub fn foreground_pgrp(fd: i32) -> Option<i32> {
-    if fd == -1 {
-        return None;
-    }
-    // A bad descriptor is an error.
-    let pgrp = crate::sys::tcgetpgrp_raw(fd).ok()?;
+pub fn foreground_pgrp(fd: BorrowedFd<'_>) -> Option<i32> {
+    let pgrp = crate::sys::tcgetpgrp(fd).ok()?;
     (pgrp > 0).then_some(pgrp)
 }
 
 /// The agent of the foreground job of the terminal `fd`, whose shell is `shell`. `extra` is the
 /// option @agents-names, `ignore` the option @agents-ignore.
 #[cfg(target_os = "linux")]
-pub fn foreground_agent(fd: i32, shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
+pub fn foreground_agent(
+    fd: BorrowedFd<'_>,
+    shell: i32,
+    extra: &[u8],
+    ignore: &[u8],
+) -> Option<Found> {
     let pgrp = foreground_pgrp(fd)?;
     job_agent_name(
         pgrp,
@@ -466,7 +468,7 @@ pub fn foreground_agent(fd: i32, shell: i32, extra: &[u8], ignore: &[u8]) -> Opt
 /// The command line of the leader of the foreground job of the terminal `fd`: the words are
 /// separated by NUL.
 #[cfg(target_os = "linux")]
-pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
+pub fn foreground_cmdline(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
     read_proc(foreground_pgrp(fd)?, "cmdline")
 }
 
@@ -474,7 +476,12 @@ pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
 /// then the other processes of the group (at most `JOB_MAX`). The first agent found decides, as on
 /// Linux.
 #[cfg(target_os = "macos")]
-pub fn foreground_agent(fd: i32, _shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
+pub fn foreground_agent(
+    fd: BorrowedFd<'_>,
+    _shell: i32,
+    extra: &[u8],
+    ignore: &[u8],
+) -> Option<Found> {
     let pgrp = foreground_pgrp(fd)?;
     let mut pids = [0 as libc::pid_t; JOB_MAX];
     let bytes = crate::sys::proc_listpids(PROC_PGRP_ONLY, pgrp as u32, &mut pids);
@@ -492,20 +499,25 @@ pub fn foreground_agent(fd: i32, _shell: i32, extra: &[u8], ignore: &[u8]) -> Op
 
 /// The command line of the leader of the foreground job of the terminal `fd` on macOS.
 #[cfg(target_os = "macos")]
-pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
+pub fn foreground_cmdline(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
     procargs(foreground_pgrp(fd)?)
 }
 
 /// Other systems have no guessed agents.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn foreground_agent(fd: i32, shell: i32, extra: &[u8], ignore: &[u8]) -> Option<Found> {
+pub fn foreground_agent(
+    fd: BorrowedFd<'_>,
+    shell: i32,
+    extra: &[u8],
+    ignore: &[u8],
+) -> Option<Found> {
     let _ = (fd, shell, extra, ignore);
     None
 }
 
 /// Other systems have no guessed agents.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn foreground_cmdline(fd: i32) -> Option<Vec<u8>> {
+pub fn foreground_cmdline(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
     let _ = fd;
     None
 }

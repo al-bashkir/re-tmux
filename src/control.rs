@@ -848,7 +848,7 @@ fn control_write_pending(id: ClientId, pane: u32, limit: usize) -> bool {
         let t = get_timer();
 
         let wp = control_window_pane(c, (*cp).pane);
-        if wp.is_none() || (*wp.unwrap().as_ptr()).fd == -1 {
+        if wp.is_none() || !(*wp.unwrap().as_ptr()).has_pty() {
             (*cs).discard_pane((*cp).pane);
             control_flush_all_blocks(id);
             return false;

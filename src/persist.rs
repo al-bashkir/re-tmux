@@ -364,15 +364,20 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
                 if Some(id) == active {
                     window.active_pane = index as u32;
                 }
-                let (fd, saved) = with_state(|st| {
+                // The directory of the process is read of the system while the pane is borrowed:
+                // it calls no server code.
+                let (running, saved) = with_state(|st| {
                     st.panes.with_any(id, |p| {
-                        (p.fd, p.cwd.as_ref().map(|cwd| cwd.to_bytes().to_vec()))
+                        (
+                            p.pty().and_then(process_cwd),
+                            p.cwd.as_ref().map(|cwd| cwd.to_bytes().to_vec()),
+                        )
                     })
                 })
-                .unwrap_or((-1, None));
+                .unwrap_or((None, None));
                 window.panes.push(SavedPane {
                     index: index as u32,
-                    cwd: process_cwd(fd)
+                    cwd: running
                         .filter(|dir| !dir.is_empty())
                         .or(saved)
                         .unwrap_or_default(),
@@ -835,13 +840,15 @@ fn save(now: u64, text_on: bool) {
 fn check_programs(now: u64, list: &[u8]) {
     let mut seen = BTreeMap::new();
     for id in all_pane_ids() {
-        let Some(fd) = with_state(|st| st.panes.with_any(id, |p| p.fd)) else {
+        // The command line is read of the system while the pane is borrowed: it calls no server
+        // code.
+        let Some(line) = with_state(|st| {
+            st.panes
+                .with_any(id, |p| p.pty().and_then(foreground_cmdline))
+        }) else {
             continue;
         };
-        seen.insert(
-            id,
-            foreground_cmdline(fd).and_then(|c| program_of(&c, list)),
-        );
+        seen.insert(id, line.and_then(|c| program_of(&c, list)));
     }
     SAVER.with_borrow_mut(|saver| {
         saver.programs.retain(|id, _| seen.contains_key(id));
@@ -1152,7 +1159,7 @@ fn c_string(bytes: &[u8], fallback: &'static CStr) -> CString {
 fn type_line(id: PaneId, line: &[u8]) {
     let open = with_state(|st| {
         st.panes.with_any(id, |p| {
-            p.fd != -1 && !p.flags.intersects(window_pane_flags::PANE_INPUTOFF)
+            p.has_pty() && !p.flags.intersects(window_pane_flags::PANE_INPUTOFF)
         })
     });
     if open == Some(true) {

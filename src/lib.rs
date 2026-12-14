@@ -1571,10 +1571,12 @@ struct window_pane {
     cmd_end_time: time_t,
     cmd_status: i32,
 
-    /// The pty of the pane, or -1. It closes after the event is dropped.
-    fd: i32,
-    /// The event of the pty, set with `fd` and cleared with it: none if the pty is closed.
+    /// The event of the pty, set with `fd` and cleared with it: none if the pty is closed. It is
+    /// before `fd`, so that a drop of the pane frees the event before the descriptor closes.
     event: Option<BufferEvent>,
+    /// The pty of the pane (the master side), or none: a pane that runs no process, or that is
+    /// closed. The code that closes it drops the event first.
+    fd: Option<std::os::fd::OwnedFd>,
 
     offset: window_pane_offset,
     base_offset: usize,

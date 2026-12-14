@@ -70,18 +70,6 @@ pub(crate) fn tcgetpgrp(fd: BorrowedFd<'_>) -> Result<libc::pid_t, Errno> {
     Ok(pgrp)
 }
 
-/// As `tcgetpgrp`, for the number of a descriptor that can be closed or not a terminal: the call
-/// only reads state, so a descriptor that is not open gives `EBADF`.
-pub(crate) fn tcgetpgrp_raw(fd: libc::c_int) -> Result<libc::pid_t, Errno> {
-    // SAFETY: tcgetpgrp takes no pointer and changes nothing; a descriptor that is not open is an
-    // error.
-    let pgrp = unsafe { libc::tcgetpgrp(fd) };
-    if pgrp == -1 {
-        return Err(Errno::last());
-    }
-    Ok(pgrp)
-}
-
 /// The size in bytes of the data that `sysctl` gives for `mib` (a call with no buffer).
 #[cfg(target_os = "macos")]
 pub(crate) fn sysctl_size(mib: &mut [libc::c_int]) -> Result<usize, Errno> {
@@ -1142,6 +1130,17 @@ pub(crate) fn tiocswinsz(fd: BorrowedFd<'_>, ws: &libc::winsize) -> Result<(), E
     Ok(())
 }
 
+/// The number of bytes that wait to be read from a file descriptor (`ioctl` `FIONREAD`).
+pub(crate) fn fionread(fd: BorrowedFd<'_>) -> Result<libc::c_int, Errno> {
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int through the pointer, and `n` lives for the call; the
+    // descriptor is open while it is borrowed.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &raw mut n) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(n)
+}
+
 /// Shut down the write side of a socket (`shutdown` with `SHUT_WR`).
 pub(crate) fn shutdown_write(sock: BorrowedFd<'_>) -> Result<(), Errno> {
     // SAFETY: shutdown takes two ints and no pointer; the descriptor is open while it is borrowed.
@@ -1461,14 +1460,16 @@ mod tests {
     fn a_pipe_has_no_foreground_process_group() {
         let (read, _write) = std::io::pipe().unwrap();
         assert_eq!(tcgetpgrp(read.as_fd()), Err(Errno(libc::ENOTTY)));
-        assert_eq!(tcgetpgrp_raw(read.as_raw_fd()), Err(Errno(libc::ENOTTY)));
         #[cfg(target_os = "linux")]
         assert_eq!(tiocgsid(read.as_fd()), Err(Errno(libc::ENOTTY)));
     }
 
     #[test]
-    fn a_descriptor_that_is_not_open_has_no_foreground_process_group() {
-        assert_eq!(tcgetpgrp_raw(-1), Err(Errno(libc::EBADF)));
+    fn fionread_counts_the_bytes_that_wait_in_a_pipe() {
+        let (read, mut write) = std::io::pipe().unwrap();
+        assert_eq!(fionread(read.as_fd()), Ok(0));
+        write.write_all(b"abc").unwrap();
+        assert_eq!(fionread(read.as_fd()), Ok(3));
     }
 
     #[test]

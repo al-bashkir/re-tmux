@@ -299,7 +299,7 @@ fn monitor_check_pane(id: MonitorId, name: &[u8]) {
         return;
     };
     // The pane is live and has a process.
-    if with_state(|st| st.panes.with(wp, |wp| wp.fd == -1)) != Some(false) {
+    if with_state(|st| st.panes.with(wp, |wp| !wp.has_pty())) != Some(false) {
         return;
     }
     let Some(w) = pane_window_id(wp) else {

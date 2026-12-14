@@ -23,14 +23,12 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::OsStr;
-use std::os::fd::{AsFd, IntoRawFd};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::cmd_::{argv_log, argv_stringify};
-use crate::libc::{STDERR_FILENO, TCSANOW, VERASE, close};
+use crate::libc::{STDERR_FILENO, TCSANOW, VERASE};
 use crate::options_::*;
-#[cfg(feature = "utempter")]
-use crate::utempter::utempter_add_record;
 use crate::*;
 
 /// The graph part of a spawn context, as IDs. The command code makes the context with pointers:
@@ -370,7 +368,7 @@ unsafe fn spawn_window_graph(sc: *mut spawn_context, g: &mut Spawn) -> Result<Wi
 fn window_has_active_pane(w: WindowId) -> bool {
     window_pane_ids_of(w, PaneList::Panes)
         .into_iter()
-        .any(|wp| with_state(|st| st.panes.with_any(wp, |p| p.fd != -1)) == Some(true))
+        .any(|wp| with_state(|st| st.panes.with_any(wp, window_pane::has_pty)) == Some(true))
 }
 
 /// The current winlink of a session.
@@ -532,10 +530,10 @@ unsafe fn spawn_reset_pane(wp: PaneId) {
     // SAFETY: the table gave the pane just now. Its buffer, descriptor, parser and offsets are
     // written by the pane code (window_.rs, input.rs), which does not run here.
     unsafe {
+        // The event goes first, then the descriptor.
         drop((*wp).event.take());
-        if (*wp).fd != -1 {
-            close((*wp).fd);
-            (*wp).fd = -1;
+        if let Some(fd) = (*wp).fd.take() {
+            sys::close(fd);
         }
         window_pane_reset_mode_all(wp);
         screen_reinit(&mut (*wp).base);
@@ -656,7 +654,7 @@ unsafe fn spawn_pane_graph(sc: *mut spawn_context, g: &Spawn) -> Result<PaneId, 
         let Some(wp0) = g.wp0 else {
             return Err(String::new());
         };
-        let active = with_state(|st| st.panes.with_any(wp0, |p| p.fd != -1)) == Some(true);
+        let active = with_state(|st| st.panes.with_any(wp0, window_pane::has_pty)) == Some(true);
         if active && !g.flags.intersects(SPAWN_KILL) {
             let (idx, _) = window_pane_index_id(wp0);
             return Err(format!(
@@ -891,7 +889,7 @@ unsafe fn spawn_process(
                     (*new_wp).pid = -1;
                     restore_cwd();
                     let cause = format!("fork failed: {error}");
-                    (*new_wp).fd = -1;
+                    (*new_wp).fd = None;
                     if !g.flags.intersects(SPAWN_RESPAWN) {
                         server_client_remove_pane_id(pane_id_of(new_wp));
                         layout_close_pane(wp);
@@ -902,7 +900,7 @@ unsafe fn spawn_process(
                 }
                 Ok(sys::ForkPty::Parent(pid, master)) => {
                     (*new_wp).pid = pid;
-                    (*new_wp).fd = master.into_raw_fd();
+                    (*new_wp).fd = Some(master);
                 }
                 Ok(sys::ForkPty::Child(token)) => {
                     (*new_wp).pid = 0;
@@ -1000,7 +998,9 @@ unsafe fn spawn_process(
                     (*new_wp).id
                 ))
                 .unwrap_or_default();
-                utempter_add_record((*new_wp).fd, cp.as_ptr().cast());
+                if let Some(fd) = (*new_wp).pty() {
+                    crate::utempter::add_record(fd, &cp);
+                }
                 kill(std::process::id() as i32, SIGCHLD);
             }
         }

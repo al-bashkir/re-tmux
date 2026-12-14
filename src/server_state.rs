@@ -1809,13 +1809,14 @@ mod tests {
         reason = "a pane is made from zero bytes, and its queue is written"
     )]
     fn zero_pane(id: u32) -> Box<window_pane> {
-        // SAFETY: all zero bytes are a valid pane, except for the queue of resizes and the pipe
-        // descriptor (zero bytes would own descriptor 0), which are written before anything
+        // SAFETY: all zero bytes are a valid pane, except for the queue of resizes, the pty and the
+        // pipe descriptor (zero bytes would own descriptor 0), which are written before anything
         // reads or drops them.
         let mut wp = unsafe { crate::xcalloc_box::<window_pane>() };
         // SAFETY: the fields are valid for writes, and the zero bytes are not dropped.
         unsafe {
             std::ptr::write(&raw mut wp.resize_queue, VecDeque::new());
+            std::ptr::write(&raw mut wp.fd, None);
             std::ptr::write(&raw mut wp.pipe_fd, None);
         }
         wp.id = id;

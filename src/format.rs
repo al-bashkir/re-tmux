@@ -1105,19 +1105,22 @@ pub fn format_cb_start_path(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_current_command`.
 pub fn format_cb_current_command(ft: &format_tree) -> format_table_type {
-    // Copy what the callback needs out of the pane: the process and the shell are asked outside the
-    // scope of the table.
-    let Some((fd, tty, argv, shell)) = ft
+    // The name of the process is read of the system while the pane is borrowed: it calls no server
+    // code.
+    let Some((name, argv, shell)) = ft
         .with_pane(|wp| {
             let shell = pane_shell(wp)?;
-            Some((wp.fd, wp.tty, pane_start_command(wp), shell))
+            let name = wp
+                .pty()
+                .and_then(|fd| crate::osdep::process_name_of(fd, wp.tty));
+            Some((name, pane_start_command(wp), shell))
         })
         .flatten()
     else {
         return format_table_type::None;
     };
 
-    let mut cmd = process_name(fd, tty);
+    let mut cmd = name.unwrap_or_default();
     if cmd.is_empty() {
         // A name with a NUL ends there, as for a C string.
         cmd = until_nul(argv.as_bytes()).to_vec();
@@ -1130,11 +1133,11 @@ pub fn format_cb_current_command(ft: &format_tree) -> format_table_type {
 
 /// Callback for `pane_current_path`.
 pub fn format_cb_current_path(ft: &format_tree) -> format_table_type {
-    let Some(fd) = ft.with_pane(|wp| wp.fd) else {
+    let Some(cwd) = ft.with_pane(|wp| wp.pty().and_then(crate::osdep::process_cwd)) else {
         return format_table_type::None;
     };
 
-    crate::osdep::process_cwd(fd).map_or_default(format_table_type::Bytes)
+    cwd.map_or_default(format_table_type::Bytes)
 }
 
 /// The size of a grid line in tmux 3.8. A line of retmux has more bytes, but the formats
@@ -1967,7 +1970,7 @@ pub fn format_cb_pane_bottom(ft: &format_tree) -> format_table_type {
 /// Callback for `pane_dead`.
 pub fn format_cb_pane_dead(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
-        format_flag(wp.fd == -1 && wp.flags.intersects(window_pane_flags::PANE_STATUSREADY))
+        format_flag(!wp.has_pty() && wp.flags.intersects(window_pane_flags::PANE_STATUSREADY))
     })
     .unwrap_or_default()
 }
@@ -2217,7 +2220,7 @@ pub fn format_cb_pane_pb_state(ft: &format_tree) -> format_table_type {
 /// Callback for `pane_pid`.
 pub fn format_cb_pane_pid(ft: &format_tree) -> format_table_type {
     ft.with_pane(|wp| {
-        if wp.fd != -1 {
+        if wp.has_pty() {
             format!("{}", wp.pid as i64).into()
         } else {
             format_table_type::None
@@ -3623,11 +3626,6 @@ fn pane_start_path(wp: &window_pane) -> Option<Vec<u8>> {
 /// The shell of a pane, or none if it has none.
 fn pane_shell(wp: &window_pane) -> Option<Vec<u8>> {
     wp.shell.as_ref().map(|shell| shell.to_bytes().to_vec())
-}
-
-/// The name of the process that runs in a pane, or nothing if it is not known.
-fn process_name(fd: i32, tty: [u8; TTY_NAME_MAX]) -> Vec<u8> {
-    crate::osdep::process_name_of(fd, tty).unwrap_or_default()
 }
 
 /// The flags of a pane as text (`window_pane_printable_flags`), or none if the pane is not in the
