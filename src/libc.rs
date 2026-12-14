@@ -204,16 +204,6 @@ pub unsafe fn tzset() {
     unsafe { tzset() }
 }
 
-/// Remove a file (`unlink`).
-///
-/// # Safety
-///
-/// `c` must point to a NUL-terminated string that lives for the call.
-pub unsafe fn unlink(c: *const u8) -> i32 {
-    // SAFETY: the caller guarantees that `c` is a NUL-terminated string.
-    unsafe { ::libc::unlink(c.cast()) }
-}
-
 #[cfg(target_os = "linux")]
 macro_rules! errno {
     () => {
@@ -951,6 +941,21 @@ pub unsafe fn ttyname(fd: i32) -> *mut u8 {
     unsafe { ::libc::ttyname(fd).cast() }
 }
 
+/// The name of the terminal of a file descriptor (`ttyname_r`), or none if the descriptor is not
+/// a terminal, is not open, or the name does not fit in `PATH_MAX` bytes.
+pub fn ttyname_bytes(fd: i32) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; ::libc::PATH_MAX as usize];
+    // SAFETY: the buffer is valid for a write of its exact length.
+    let status = unsafe { ::libc::ttyname_r(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+    if status != 0 {
+        return None;
+    }
+    // On success the buffer has a NUL-terminated name.
+    std::ffi::CStr::from_bytes_until_nul(&buffer)
+        .ok()
+        .map(|name| name.to_bytes().to_vec())
+}
+
 /// The last part of a path, as POSIX `basename` gives it: slashes at the end do not count, "/" and
 /// "//" give "/", an empty path gives ".", and "." and ".." are names. (`Path::file_name` skips
 /// "." and has no name for "/", "" and "..".)
@@ -1023,6 +1028,13 @@ mod errno_tests {
             assert_eq!(strerror_text(n), text);
         }
         assert_eq!(strerror_text(::libc::ENOENT), "No such file or directory");
+    }
+
+    #[test]
+    fn a_descriptor_that_is_not_a_terminal_has_no_name() {
+        let (read, _write) = std::io::pipe().unwrap();
+        assert_eq!(ttyname_bytes(std::os::fd::AsRawFd::as_raw_fd(&read)), None);
+        assert_eq!(ttyname_bytes(-1), None);
     }
 }
 

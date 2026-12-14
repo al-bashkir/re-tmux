@@ -20,13 +20,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, IntoRawFd, OwnedFd};
 
 use crate::compat::ACCESSPERMS;
 use crate::libc::{
     ECHILD, S_IRGRP, S_IROTH, S_IRUSR, S_IRWXG, S_IRWXO, S_IXGRP, S_IXOTH, S_IXUSR, SIGCONT,
     SIGTTIN, SIGTTOU, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WNOHANG, WSTOPSIG, WUNTRACED, chmod,
-    close, gettimeofday, stat, unlink,
+    gettimeofday, stat,
 };
 use crate::options_::*;
 use crate::sys::{self, Errno, sigprocmask_block_all, sigprocmask_set};
@@ -250,18 +250,18 @@ fn server_fork_and_daemon() -> (pid_t, OwnedFd) {
 /// signals, fork, then in the server child clear the signals of the client process, make the
 /// process of the server with its signals, and only then restore the mask.
 ///
-/// # Safety
-/// The process has one thread; `base` is the event base of the process of the client; `lockfd` is
-/// -1 or a lock file that is open, with `lockfile` its malloc'ed path, which this function frees
-/// (the caller does not use them after the call).
+/// `base` is the event base of the process of the client. `lock` is the lock file that guards the
+/// start, open, with its path: the server removes the file and closes it when its socket is made,
+/// and the parent closes it when this function returns. Like the other calls that fork, the
+/// function stops with a panic if a thread was started.
 #[expect(unsafe_code)]
-pub unsafe fn server_start(
+pub fn server_start(
     client: &tmuxproc,
     flags: client_flag,
-    base: *mut event_base,
-    lockfd: c_int,
-    lockfile: *mut u8,
-) -> c_int {
+    base: &EventBase,
+    lock: Option<(OwnedFd, CString)>,
+) -> OwnedFd {
+    crate::sys::assert_one_thread("server_start");
     let mut cause: *mut u8 = null_mut();
     let tv: timeval = timeval {
         tv_sec: 3600,
@@ -279,7 +279,7 @@ pub unsafe fn server_start(
         if pid != 0 {
             // in parent process i.e. client
             let _ = sigprocmask_set(&oldset);
-            return fd.into_raw_fd();
+            return fd;
         }
         client_fd = Some(fd);
     }
@@ -319,9 +319,7 @@ pub unsafe fn server_start(
     proc_clear_signals(client, 0);
     with_state(|st| st.server.client_flags.set(flags));
 
-    // SAFETY: the caller gives the event base of the client process, and the events of the
-    // client are not used by the server.
-    if unsafe { event_reinit(base) } != 0 {
+    if !base.reinit() {
         fatalx("event_reinit failed");
     }
     let server = proc_start(c"server");
@@ -352,9 +350,16 @@ pub unsafe fn server_start(
 
     let socket = if cfg!(feature = "systemd") {
         // TODO we could be truncating important bits
-        let fd = crate::compat::systemd::systemd_create_socket(flags.bits() as i32, &raw mut cause);
-        // SAFETY: the systemd code gave a new open descriptor that nothing else owns, or -1.
-        (fd != -1).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+        match crate::compat::systemd::systemd_create_socket(flags.bits() as i32) {
+            Ok(fd) => Some(fd),
+            Err(text) => {
+                // The client shows nothing if the C function gave no text.
+                if let Some(text) = text {
+                    cause = xstrdup_bytes(&text).as_ptr();
+                }
+                None
+            }
+        }
     } else {
         match server_create_socket(flags) {
             Ok(fd) => Some(fd),
@@ -377,14 +382,10 @@ pub unsafe fn server_start(
         options_write(OptionsOwner::Server, |set| set.set_number("exit-empty", 0));
     }
 
-    if lockfd >= 0 {
-        // SAFETY: the caller says that `lockfile` is a malloc'ed path and `lockfd` an open
-        // descriptor, and that it does not use them after this call.
-        unsafe {
-            unlink(lockfile);
-            free_(lockfile);
-            close(lockfd);
-        }
+    if let Some((lockfd, lockfile)) = lock {
+        // C ignores the result: the file can be gone.
+        let _ = sys::unlink(&lockfile);
+        drop(lockfd);
     }
 
     if !cause.is_null() {

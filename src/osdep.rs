@@ -140,24 +140,19 @@ pub fn process_cwd(fd: i32) -> Option<Vec<u8>> {
 }
 
 /// Make the event base. libevent reads the environment when it makes the base, so the variable
-/// that turns off epoll is set for that call only.
-///
-/// # Safety
-///
-/// No other thread reads or changes the environment while this function runs.
+/// that turns off epoll is set for that call only. It is for the start of the process, before a
+/// thread starts: it stops with a panic after that. It stops the process with a message if libevent
+/// cannot make the base.
 #[cfg(target_os = "linux")]
-pub unsafe fn osdep_event_init() -> *mut event_base {
+pub fn osdep_event_init() -> EventBase {
     // On Linux, epoll doesn't work on /dev/null (yes, really).
-    // SAFETY: the caller gives that no other thread uses the environment.
-    unsafe { std::env::set_var("EVENT_NOEPOLL", "1") };
+    crate::sys::set_env(b"EVENT_NOEPOLL", b"1");
 
-    // SAFETY: event_init has no argument. It reads the environment on this thread.
-    let base = unsafe { event_init() };
+    let base = EventBase::new();
 
-    // SAFETY: the caller gives that no other thread uses the environment.
-    unsafe { std::env::remove_var("EVENT_NOEPOLL") };
+    crate::sys::unset_env(b"EVENT_NOEPOLL");
 
-    base
+    base.unwrap_or_else(|| fatalx("event_init failed"))
 }
 
 // osdep darwin
@@ -249,26 +244,20 @@ pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
 }
 
 /// Make the event base. libevent reads the environment when it makes the base, so the variables
-/// that turn off kqueue and poll are set for that call only.
-///
-/// # Safety
-///
-/// No other thread reads or changes the environment while this function runs.
+/// that turn off kqueue and poll are set for that call only. It is for the start of the process,
+/// before a thread starts: it stops with a panic after that. It stops the process with a message
+/// if libevent cannot make the base.
 #[cfg(target_os = "macos")]
-pub unsafe fn osdep_event_init() -> *mut event_base {
-    // SAFETY: the caller gives that no other thread uses the environment. `event_init` has no
-    // argument and reads the environment on this thread.
-    unsafe {
-        // On OS X, kqueue and poll are both completely broken and don't
-        // work on anything except socket file descriptors (yes, really).
-        std::env::set_var("EVENT_NOKQUEUE", "1");
-        std::env::set_var("EVENT_NOPOLL", "1");
+pub fn osdep_event_init() -> EventBase {
+    // On OS X, kqueue and poll are both completely broken and don't
+    // work on anything except socket file descriptors (yes, really).
+    crate::sys::set_env(b"EVENT_NOKQUEUE", b"1");
+    crate::sys::set_env(b"EVENT_NOPOLL", b"1");
 
-        let base: *mut event_base = event_init();
+    let base = EventBase::new();
 
-        std::env::remove_var("EVENT_NOKQUEUE");
-        std::env::remove_var("EVENT_NOPOLL");
+    crate::sys::unset_env(b"EVENT_NOKQUEUE");
+    crate::sys::unset_env(b"EVENT_NOPOLL");
 
-        base
-    }
+    base.unwrap_or_else(|| fatalx("event_init failed"))
 }

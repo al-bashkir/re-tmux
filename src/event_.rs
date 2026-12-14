@@ -38,6 +38,33 @@ pub const EV_SIGNAL: i16 = 0x08;
 pub const EV_TIMEOUT: i16 = 0x01;
 pub const EV_WRITE: i16 = 0x04;
 
+/// The event base of the process, which `event_init` made. The process keeps it for its whole life,
+/// so there is no free.
+pub struct EventBase(NonNull<event_base>);
+
+impl EventBase {
+    /// Make the event base (`event_init`), or none if libevent cannot. libevent reads the
+    /// environment when it makes the base: the caller sets the variables that it needs first, so
+    /// this is for the start of the process, before a thread starts (it stops with a panic after
+    /// that).
+    pub fn new() -> Option<EventBase> {
+        crate::sys::assert_one_thread("EventBase::new");
+        // SAFETY: event_init has no argument. No thread was started (the check above), so no
+        // other thread changes the environment that it reads.
+        NonNull::new(unsafe { event_init() }).map(EventBase)
+    }
+
+    /// Make the base work in a new process after a `fork` (`event_reinit`). The result is false if
+    /// libevent cannot. Like `new`, it stops with a panic if a thread was started: libevent does
+    /// not lock its base.
+    pub fn reinit(&self) -> bool {
+        crate::sys::assert_one_thread("EventBase::reinit");
+        // SAFETY: the base is the one that `event_init` made, and it lives for the process. No
+        // thread was started (the check above), so nothing else uses the base.
+        unsafe { event_reinit(self.0.as_ptr()) == 0 }
+    }
+}
+
 // /usr/include/event2/event.h
 
 /// Set up a timer event that has no argument (`evtimer_set` with a null argument).

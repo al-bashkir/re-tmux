@@ -621,6 +621,37 @@ pub(crate) fn environ_entries() -> Vec<Vec<u8>> {
     out
 }
 
+/// Set a variable of the environment of this process (`setenv`, with overwrite). It is for the
+/// start of the process, before a thread starts: it stops with a panic after that. `name` and
+/// `value` end at their first NUL byte, as C strings do; a name that is empty or has an `=` is not
+/// set (`setenv` refuses it).
+pub(crate) fn set_env(name: &[u8], value: &[u8]) {
+    assert_one_thread("set_env");
+    let (Ok(name), Ok(value)) = (
+        std::ffi::CString::new(crate::until_nul(name)),
+        std::ffi::CString::new(crate::until_nul(value)),
+    ) else {
+        return;
+    };
+    // SAFETY: both are NUL-terminated strings that live for the call (`setenv` copies them). No
+    // thread was started (the check above), so no other code reads the environment. An error is
+    // not reported.
+    unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), 1) };
+}
+
+/// Remove a variable from the environment of this process (`unsetenv`). It is for the start of the
+/// process, before a thread starts: it stops with a panic after that. The name ends at its first
+/// NUL byte.
+pub(crate) fn unset_env(name: &[u8]) {
+    assert_one_thread("unset_env");
+    let Ok(name) = std::ffi::CString::new(crate::until_nul(name)) else {
+        return;
+    };
+    // SAFETY: the name is a NUL-terminated string that lives for the call. No thread was started
+    // (the check above), so no other code reads the environment. An error is not reported.
+    unsafe { libc::unsetenv(name.as_ptr()) };
+}
+
 /// Set the locale of a category (`setlocale`) to the one that `locale` names ("" is the one of the
 /// environment). The result is true if the system has that locale. It is for the start of the
 /// process, before a thread starts: it stops with a panic after that.
@@ -996,6 +1027,25 @@ pub(crate) fn execv(path: &std::ffi::CStr, args: &[&std::ffi::CStr]) -> Errno {
     // SAFETY: the path is a NUL-terminated string, and argv is a list of NUL-terminated strings
     // that ends with a null pointer; the strings live for the call.
     unsafe { libc::execv(path.as_ptr(), argv.as_ptr()) };
+    Errno::last()
+}
+
+/// Run a program in place of this process (`execve`): `path` is the file (no search in `PATH`),
+/// `args` is the list of arguments with the name of the program first, and `env` is the list of
+/// `NAME=value` strings of the new environment (the environment of this process does not change).
+/// It returns only when the program could not be run, and the result is the errno.
+pub(crate) fn execve(
+    path: &std::ffi::CStr,
+    args: &[&std::ffi::CStr],
+    env: &[std::ffi::CString],
+) -> Errno {
+    let mut argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    let mut envp: Vec<_> = env.iter().map(|var| var.as_ptr()).collect();
+    envp.push(std::ptr::null());
+    // SAFETY: the path is a NUL-terminated string, and argv and envp are lists of NUL-terminated
+    // strings that end with a null pointer; the strings live for the call.
+    unsafe { libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
     Errno::last()
 }
 
@@ -1411,6 +1461,11 @@ mod tests {
             .unwrap();
         let result = std::panic::catch_unwind(|| assert_one_thread("a test"));
         assert!(result.is_err());
+        // The calls that change the environment stop before they change it.
+        assert!(std::panic::catch_unwind(|| set_env(b"RETMUX_SYS_TEST", b"1")).is_err());
+        assert!(std::panic::catch_unwind(|| unset_env(b"PATH")).is_err());
+        assert!(std::env::var_os("RETMUX_SYS_TEST").is_none());
+        assert!(std::env::var_os("PATH").is_some());
     }
 
     #[test]
