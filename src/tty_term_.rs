@@ -44,7 +44,7 @@ impl tty_term {
     /// A terminal that has no capability.
     pub fn blank() -> Self {
         Self {
-            id: TermId(0),
+            seq: 0,
             name: Vec::new(),
             applied_features: 0,
             acs: [[0; 2]; c_uchar::MAX as usize + 1],
@@ -611,8 +611,8 @@ const NO_CLEAR: &[u8] = b"terminal does not support clear";
 const NO_CUP: &[u8] = b"terminal does not support cup";
 
 /// Make the terminal `name` for a client from the list of "code=value" strings that the client
-/// sent. The terminal has no ID and no `tty` yet: the caller puts it in the table. A string without
-/// a '=' gives an empty value (C reads the bytes after the string there).
+/// sent. The terminal has the next number of the order of creation, and the caller puts it in its
+/// tty. A string without a '=' gives an empty value (C reads the bytes after the string there).
 pub fn tty_term_create(
     client: &mut dyn TermClient,
     name: &[u8],
@@ -620,6 +620,7 @@ pub fn tty_term_create(
 ) -> Result<Box<tty_term>, Vec<u8>> {
     log_debug!("adding term {}", _b(name));
     let mut term = Box::new(tty_term::blank());
+    term.seq = next_term_seq();
     term.name = until_nul(name).to_vec();
 
     // Fill in codes.
@@ -728,9 +729,9 @@ pub fn tty_term_create(
     Ok(term)
 }
 
-/// Drop a terminal that is out of the table.
-pub fn tty_term_drop(term: Removed<tty_term>) {
-    tty_term_log_drop(&term.borrow());
+/// Drop the terminal of a tty that closes.
+pub fn tty_term_drop(term: Box<tty_term>) {
+    tty_term_log_drop(&term);
 }
 
 /// The log line of the drop of a terminal.
@@ -995,7 +996,7 @@ mod tests {
     use super::tty_term_colorterm_feature as feature;
     use super::tty_term_uses_two_params as two;
     use super::{SetupError, TtyCode, locate_error, setupterm_cause, tty_term_strip};
-    use super::{TermClient, tty_term_create};
+    use super::{TermClient, tty_term_create, tty_term_drop};
     use crate::{term_flags, tty_code_code, tty_term};
     use std::path::PathBuf;
 
@@ -1325,20 +1326,19 @@ mod tests {
     }
 
     #[test]
-    fn terms_are_listed_newest_first() {
-        use crate::{TermId, all_terms_newest_first, insert_term, remove_term};
-        let a = insert_term(Box::new(tty_term::blank()));
-        let b = insert_term(Box::new(tty_term::blank()));
-        let c = insert_term(Box::new(tty_term::blank()));
-        assert_eq!(all_terms_newest_first(), [c, b, a]);
-        // The IDs come from a counter of this thread: a, b and c have 0, 1 and 2.
-        let id = TermId(1);
-        assert!(remove_term(id).is_some());
-        assert_eq!(all_terms_newest_first(), [c, a]);
-        // A term that comes later is newer than all of them, also after a remove.
-        let d = insert_term(Box::new(tty_term::blank()));
-        assert_eq!(all_terms_newest_first(), [d, c, a]);
-        assert!(remove_term(id).is_none());
+    fn a_terminal_that_is_made_later_has_a_greater_number() {
+        let mut client = FakeClient::default();
+        let list = caps(&[b"clear=x", b"cup=y"]);
+        let a = tty_term_create(&mut client, b"a", &list).unwrap();
+        let b = tty_term_create(&mut client, b"b", &list).unwrap();
+        let c = tty_term_create(&mut client, b"c", &list).unwrap();
+        // The numbers come from a counter of this thread: they go up by one each time.
+        assert_eq!(b.seq, a.seq + 1);
+        assert_eq!(c.seq, b.seq + 1);
+        // A terminal that is dropped does not give its number again.
+        tty_term_drop(b);
+        let d = tty_term_create(&mut client, b"d", &list).unwrap();
+        assert_eq!(d.seq, c.seq + 1);
     }
 
     #[test]

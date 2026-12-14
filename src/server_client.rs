@@ -238,25 +238,26 @@ pub fn client_default_key_table(c: ClientId) -> Option<Vec<u8>> {
 }
 
 /// Does the terminal of a client have the capability `name` (`tty_term_has_name`)? False if the
-/// client is gone or has no terminal (adapter for the formats: the client holds the terminal as a
-/// pointer).
-#[expect(unsafe_code)]
+/// client is gone or has no terminal.
 pub fn client_term_has_cap(c: ClientId, name: &str) -> bool {
-    let term = with_client(c, |c| c.tty.term).unwrap_or(null_mut());
-    // SAFETY: the terminal of a client that has one lives as long as the client.
-    !term.is_null() && unsafe { tty_term_has_name(term, name) }
+    with_client(c, |c| {
+        c.tty
+            .term
+            .as_deref()
+            .is_some_and(|term| term.has_name(name))
+    })
+    .unwrap_or(false)
 }
 
 /// Does the terminal of a client have the feature `name` (`tty_feature_present`)? False if the
-/// client is gone or has no terminal (adapter for the formats: the client holds the terminal as a
-/// pointer).
-#[expect(unsafe_code)]
+/// client is gone or has no terminal.
 pub fn client_term_has_feature(c: ClientId, name: &str) -> bool {
-    let (term, flags) =
-        with_client(c, |c| (c.tty.term, c.flags)).unwrap_or((null_mut(), client_flag::empty()));
-    // SAFETY: the terminal of a client that has one lives as long as the client.
-    !term.is_null()
-        && tty_feature_present(unsafe { &*term }, name, flags.intersects(client_flag::UTF8))
+    with_client(c, |c| {
+        c.tty.term.as_deref().is_some_and(|term| {
+            tty_feature_present(term, name, c.flags.intersects(client_flag::UTF8))
+        })
+    })
+    .unwrap_or(false)
 }
 
 /// The key table of a client: a client has one from the moment it is made.
@@ -1612,15 +1613,17 @@ fn server_client_is_fast(activity: timeval, last: timeval, t: i32) -> bool {
 }
 
 /// Is this fast enough to probably be a paste?
-#[expect(unsafe_code)]
 fn server_client_is_assume_paste(c: ClientId) -> bool {
-    let Some((flags, session, activity, last, term)) = with_client(c, |c| {
+    let Some((flags, session, activity, last, bracketed_paste)) = with_client(c, |c| {
         (
             c.flags,
             client_session_id(c),
             c.activity_time,
             c.last_activity_time,
-            c.tty.term,
+            c.tty
+                .term
+                .as_deref()
+                .is_some_and(|term| term.has(tty_code_code::TTYC_ENBP)),
         )
     }) else {
         return false;
@@ -1640,8 +1643,7 @@ fn server_client_is_assume_paste(c: ClientId) -> bool {
     if t == 0 {
         return false;
     }
-    // SAFETY: the terminal of a client is null or valid while the client is in the table.
-    if unsafe { tty_term_has(term, tty_code_code::TTYC_ENBP) } {
+    if bracketed_paste {
         return false;
     }
 

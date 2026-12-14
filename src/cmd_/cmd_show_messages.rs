@@ -11,9 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: `-T` walks the raw list of terminals (`all_terms_newest_first`) and reads the tty, the
-// client and the terminal of the target client through their pointers.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -35,38 +33,40 @@ pub static CMD_SHOW_MESSAGES_ENTRY: cmd_entry = cmd_entry {
 };
 
 /// The lines for the terminals of the clients (all of them, or with -t the one of the target
-/// client). Nothing is printed inside the walk of the list of terminals.
+/// client), the newest terminal first. Nothing is printed inside the walk of the clients.
 fn cmd_show_messages_terminal_lines(args: &args, item: CmdqItemId) -> Vec<String> {
-    let tc = cmdq_get_target_client_id(item).map_or(null_mut(), client_ptr_any);
+    let tc = cmdq_get_target_client_id(item);
+
+    // For each terminal: its number in the order of creation, the end of its first line and the
+    // lines of its capabilities. The client has the terminal while its tty is open.
+    let mut terms: Vec<(u64, String, Vec<String>)> = Vec::new();
+    for c in all_client_ids() {
+        if args.has(b't') && tc.is_some_and(|tc| tc != c) {
+            continue;
+        }
+        let term = with_client(c, |client| {
+            let term = client.tty.term.as_deref()?;
+            let first = format!(
+                "{} for {}, flags=0x{:x}:",
+                _b(&term.name),
+                _b(client_name_of(&client.name)),
+                term.flags,
+            );
+            let codes = (0..tty_term_ncodes())
+                .filter_map(|i| tty_code_code::try_from(i).ok())
+                .map(|code| format!("{}", _b(&term.describe(code))))
+                .collect();
+            Some((term.seq, first, codes))
+        })
+        .flatten();
+        terms.extend(term);
+    }
+    terms.sort_by_key(|term| std::cmp::Reverse(term.0));
 
     let mut lines = Vec::new();
-    let mut n = 0u32;
-    // SAFETY: the terminals, the clients of their ttys and the client `tc` are valid for this walk:
-    // it calls no code that frees one of them, and it prints nothing.
-    unsafe {
-        for term in all_terms_newest_first().into_iter().map(NonNull::as_ptr) {
-            if args.has(b't') && !tc.is_null() && term != (*tc).tty.term {
-                continue;
-            }
-            // The client of the terminal is the one whose tty has it.
-            let owner = all_clients()
-                .map(NonNull::as_ptr)
-                .find(|&c| (*c).tty.term == term);
-            lines.push(format!(
-                "Terminal {}: {} for {}, flags=0x{:x}:",
-                n,
-                _b(&(*term).name),
-                _b(owner.map_or(b"(null)", |c| client_name_of(&(*c).name))),
-                (*term).flags,
-            ));
-            n += 1;
-            for i in 0..tty_term_ncodes() {
-                lines.push(format!(
-                    "{}",
-                    _b(&(&*term).describe(tty_code_code::try_from(i).unwrap())),
-                ));
-            }
-        }
+    for (n, (_, first, codes)) in terms.into_iter().enumerate() {
+        lines.push(format!("Terminal {n}: {first}"));
+        lines.extend(codes);
     }
     lines
 }

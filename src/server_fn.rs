@@ -299,16 +299,12 @@ pub unsafe fn server_lock_client_id(c: ClientId) {
     // client in these calls. The tty and the peer are valid as the caller says.
     unsafe {
         tty_stop_tty(&mut (*c).tty);
-        if let Some(fd) = client_fd(c) {
-            tty_raw(
-                fd,
-                tty_term_string((*c).tty.term, tty_code_code::TTYC_SMCUP),
-            );
-            tty_raw(
-                fd,
-                tty_term_string((*c).tty.term, tty_code_code::TTYC_CLEAR),
-            );
-            tty_raw(fd, tty_term_string((*c).tty.term, tty_code_code::TTYC_E3));
+        if let Some(fd) = client_fd(c)
+            && let Some(term) = (*c).tty.term.as_deref()
+        {
+            tty_raw(fd, term.string(tty_code_code::TTYC_SMCUP));
+            tty_raw(fd, term.string(tty_code_code::TTYC_CLEAR));
+            tty_raw(fd, term.string(tty_code_code::TTYC_E3));
         }
 
         (*c).flags |= client_flag::SUSPENDED;

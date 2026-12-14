@@ -19,13 +19,15 @@
 //! and the life of the tty after it is open (`tty_start_tty`, `tty_stop_tty`, `tty_resize`,
 //! `tty_send_requests`, `tty_repeat_requests`, `tty_close`, `tty_free`) take `&mut tty` and are
 //! safe. What is still unsafe is marked with `expect(unsafe_code)`, and this is the whole list:
-//! - the back pointer of the tty to its client, and the pointer to its terminal. The tty is a field
+//! - the back pointer of the tty to its client. The tty is a field
 //!   of the client, and it reads client fields (the descriptor, the name, the overlay, the theme,
 //!   the discard count) through the back pointer, one field at a time, so that no reference to the
-//!   whole client is made. These pointers stay and are not replaced by identifiers: a read by
+//!   whole client is made. This pointer stays and is not replaced by an identifier: a read by
 //!   identifier under a live `&mut tty` makes a second reference to the same client, and it costs
-//!   a lookup in the table for each read, on the path that draws every cell. The terminal is
-//!   owned by the table of terminals; `tty.term()` gives a reference to it;
+//!   a lookup in the table for each read, on the path that draws every cell. The tty owns its
+//!   terminal (`tty.term()` gives a reference to it);
+//! - the adapters of the list of capabilities (`tty_term_read_list`, `tty_term_free_list`), for the
+//!   client process and the server client;
 //! - the walk over the clients of a write (`tty_write`): the table gives each client as a pointer,
 //!   and the command gets the only reference to it. The targets of a command (`TtyTarget`) and the
 //!   image commands (`tty_draw_images`, `tty_image_set_client`) take pane pointers from the table;
@@ -35,8 +37,6 @@
 //!   a pointer;
 //! - the window offset (`tty_window_offset1`, `tty_update_window_offset`,
 //!   `tty_update_client_offset`), which take window and client pointers;
-//! - the adapters of the terminal table (`tty_term_*`), for the code of the options and of the
-//!   commands that keep a terminal pointer;
 //! - the tests that build a tty from zero bytes.
 #![deny(unsafe_code)]
 
@@ -215,11 +215,8 @@ impl tty {
 
     /// The terminal of an open tty. A tty that is not open has none: C reads a null pointer
     /// there, and so the program stops here.
-    #[expect(unsafe_code)]
     pub fn term(&self) -> &tty_term {
-        // SAFETY: the terminal of a tty is in the table of terminals from `tty_open` to
-        // `tty_close`, which takes it out and clears the pointer, and the table does not move it.
-        unsafe { self.term.as_ref() }.expect("the tty has no terminal")
+        self.term.as_deref().expect("the tty has no terminal")
     }
 
     /// Does the terminal have the capability?
@@ -505,7 +502,7 @@ pub unsafe fn tty_open(tty_ptr: *mut tty, cause: *mut *mut u8) -> i32 {
         let c = tty.client;
 
         tty.term = term;
-        if tty.term.is_null() {
+        if tty.term.is_none() {
             tty_close(tty);
             return -1;
         }
@@ -825,7 +822,9 @@ pub fn tty_close(tty: &mut tty) {
         tty.out = None;
         tty.event_out = None;
 
-        tty_term_free(tty.term().id);
+        if let Some(term) = tty.term.take() {
+            tty_term_drop(term);
+        }
         tty_keys_free(tty);
 
         tty.flags &= !tty_flags::TTY_OPENED;
@@ -849,8 +848,9 @@ pub unsafe fn tty_update_features(tty_ptr: *mut tty) {
         let tty = &mut *tty_ptr;
         let c = tty.client;
 
-        if tty_apply_client_features(c, &mut *tty.term) {
-            tty_term_apply_overrides(&mut *tty.term, &tty_option_strings("terminal-overrides"));
+        let term = tty.term.as_deref_mut().expect("the tty has no terminal");
+        if tty_apply_client_features(c, term) {
+            tty_term_apply_overrides(term, &tty_option_strings("terminal-overrides"));
         }
 
         if tty_use_margin(tty) {
@@ -890,14 +890,13 @@ pub fn tty_raw(fd: std::os::fd::BorrowedFd<'_>, mut s: &[u8]) {
     }
 }
 
-#[expect(unsafe_code)]
 pub fn tty_putcode(tty: &mut tty, code: tty_code_code) {
     // The capability string is in the terminal, and the output is in the tty: they are two
-    // parts of the tty, but the borrow checker sees one.
-    let s = std::ptr::from_ref(tty.term().string(code));
-    // SAFETY: the string is in the terminal, which `tty_puts_` does not touch (it changes the
-    // output, the counters and the events), and which stays in the table while the tty is open.
-    tty_puts_(tty, unsafe { &*s });
+    // parts of the tty, but the borrow checker sees one. The terminal is out of the tty for the
+    // call, and `tty_puts_` does not read it (it changes the output, the counters and the events).
+    let term = tty.term.take().expect("the tty has no terminal");
+    tty_puts_(tty, term.string(code));
+    tty.term = Some(term);
 }
 
 pub fn tty_putcode_i(tty: &mut tty, code: tty_code_code, a: i32) {
@@ -1973,7 +1972,7 @@ pub fn tty_sync_end(tty: &mut tty) {
 }
 
 pub fn tty_client_ready(ctx: &tty_ctx, c: &client) -> bool {
-    if c.session.is_none() || c.tty.term.is_null() {
+    if c.session.is_none() || c.tty.term.is_none() {
         return false;
     }
     if c.flags.intersects(client_flag::SUSPENDED) {
@@ -3813,14 +3812,13 @@ unsafe fn tty_apply_client_features(c: *mut client, term: &mut tty_term) -> bool
     }
 }
 
-/// Make the terminal of a tty from the name and the capabilities that its client sent, and put it
-/// in the table. It gives null and the text of the error in `cause` (the caller frees it) if the
-/// terminal cannot be used.
+/// Make the terminal of a tty from the name and the capabilities that its client sent. It gives
+/// none and the text of the error in `cause` (the caller frees it) if the terminal cannot be used.
 ///
 /// # Safety
 /// `tty` is the tty of a client, and `cause` can be written.
 #[expect(unsafe_code)]
-pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> *mut tty_term {
+pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> Option<Box<tty_term>> {
     // SAFETY: as the caller says. The capabilities are C strings that the client owns.
     unsafe {
         let c = (*tty).client;
@@ -3831,62 +3829,13 @@ pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> *mut tty_t
             .collect();
         let name = (*c).term_name.as_deref().unwrap_or_default();
         match tty_term_create(&mut TermHost(c), name, &caps) {
-            Ok(term) => insert_term(term).as_ptr(),
+            Ok(term) => Some(term),
             Err(text) => {
                 *cause = xstrdup_bytes(&text).as_ptr();
-                null_mut()
+                None
             }
         }
     }
-}
-
-/// Take the terminal out of the table and drop it.
-pub fn tty_term_free(id: TermId) {
-    if let Some(term) = remove_term(id) {
-        tty_term_drop(term);
-    }
-}
-
-/// Does the terminal have the capability (adapter for the code that holds a pointer to the
-/// terminal).
-///
-/// # Safety
-/// `term` points to a terminal of the table.
-#[expect(unsafe_code)]
-pub unsafe fn tty_term_has(term: *mut tty_term, code: tty_code_code) -> bool {
-    // SAFETY: as the caller says.
-    unsafe { (&*term).has(code) }
-}
-
-/// Does the terminal have the capability with this name (adapter, see `tty_term_has`).
-///
-/// # Safety
-/// `term` points to a terminal of the table.
-#[expect(unsafe_code)]
-pub unsafe fn tty_term_has_name(term: *mut tty_term, name: &str) -> bool {
-    // SAFETY: as the caller says.
-    unsafe { (&*term).has_name(name) }
-}
-
-/// The string of the capability (adapter, see `tty_term_has`). It is valid until the terminal
-/// changes or goes: the caller uses it at once.
-///
-/// # Safety
-/// `term` points to a terminal of the table.
-#[expect(unsafe_code)]
-pub unsafe fn tty_term_string<'a>(term: *mut tty_term, code: tty_code_code) -> &'a [u8] {
-    // SAFETY: as the caller says.
-    unsafe { (&*term).string(code) }
-}
-
-/// The number of the capability (adapter, see `tty_term_has`).
-///
-/// # Safety
-/// `term` points to a terminal of the table.
-#[expect(unsafe_code)]
-pub unsafe fn tty_term_number(term: *mut tty_term, code: tty_code_code) -> i32 {
-    // SAFETY: as the caller says.
-    unsafe { (&*term).number(code) }
 }
 
 /// Read the terminfo entry of the terminal `name` as a C array of "code=value" strings (adapter
@@ -3974,7 +3923,7 @@ mod tests {
             let mut term = tty_term::blank();
             term.codes[tty_code_code::TTYC_COLORS as usize] = TtyCode::Number(colours);
             let mut t: tty = zeroed();
-            t.term = &raw mut term;
+            t.term = Some(Box::new(term));
             let mut gc = GRID_DEFAULT_CELL;
             gc.flags |= grid_flag::NOPALETTE;
             gc.fg = fg | COLOUR_FLAG_256;
@@ -4023,9 +3972,9 @@ mod tests {
         // SAFETY: the terminal has no code, so no code is written, and the zero tty is only read
         // for its term and its cell.
         unsafe {
-            let mut term = tty_term::blank();
+            let term = tty_term::blank();
             let mut t: tty = zeroed();
-            t.term = &raw mut term;
+            t.term = Some(Box::new(term));
             memcpy__(&raw mut t.cell, &raw const GRID_DEFAULT_CELL);
             t.cell.attr = grid_attr::GRID_ATTR_BRIGHT;
             t.cell.fg = old;

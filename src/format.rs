@@ -3745,7 +3745,7 @@ fn client_environ_items(c: ClientId) -> Option<Vec<LoopEnviron>> {
 /// of the environment of the client.
 fn client_term_info(c: ClientId, flags: format_modifiers, name: &[u8]) -> Vec<u8> {
     let attached = with_client(c, |c| {
-        !c.tty.term.is_null() && !c.flags.intersects(CLIENT_UNATTACHEDFLAGS)
+        c.tty.term.is_some() && !c.flags.intersects(CLIENT_UNATTACHEDFLAGS)
     });
     if attached != Some(true) {
         // No terminal, an attach that is not done, or no client: no value.

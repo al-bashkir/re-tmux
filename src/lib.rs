@@ -2135,8 +2135,9 @@ bitflags::bitflags! {
 /// Terminal definition.
 #[repr(C)]
 struct tty_term {
-    /// Set by `insert_term`, when the table takes the terminal.
-    id: TermId,
+    /// The number of the terminal in the order of creation (`next_term_seq`): `show-messages -T`
+    /// lists the newest first.
+    seq: u64,
     name: Vec<u8>,
     applied_features: i32,
 
@@ -2246,7 +2247,9 @@ struct tty {
 
     flags: tty_flags,
 
-    term: *mut tty_term,
+    /// The terminal description: made by `tty_open` and dropped by `tty_close`. None for a tty that
+    /// is not open.
+    term: Option<Box<tty_term>>,
 
     mouse_last_x: u32,
     mouse_last_y: u32,
@@ -2987,34 +2990,30 @@ impl client {
     /// The number of colours of the terminal: none if it is not started or has no terminal
     /// description.
     fn tty_colours(&self) -> Option<u32> {
-        let term = self.tty.term;
-        if !self.tty.flags.intersects(tty_flags::TTY_STARTED) || term.is_null() {
+        let term = self.tty.term.as_deref()?;
+        if !self.tty.flags.intersects(tty_flags::TTY_STARTED) {
             return None;
         }
-        // SAFETY: a terminal that is started has its terminal description, which `tty_term_free`
-        // frees when the terminal stops, and the caller has the client.
-        unsafe {
-            Some(if (*term).flags.intersects(term_flags::TERM_RGBCOLOURS) {
-                16777216
-            } else if (*term).flags.intersects(term_flags::TERM_256COLOURS) {
-                256
-            } else {
-                match tty_term_number(term, tty_code_code::TTYC_COLORS) as u32 {
-                    0..8 => 2,
-                    8..16 => 8,
-                    _ => 16,
-                }
-            })
-        }
+        Some(if term.flags.intersects(term_flags::TERM_RGBCOLOURS) {
+            16777216
+        } else if term.flags.intersects(term_flags::TERM_256COLOURS) {
+            256
+        } else {
+            match term.number(tty_code_code::TTYC_COLORS) as u32 {
+                0..8 => 2,
+                8..16 => 8,
+                _ => 16,
+            }
+        })
     }
 
     /// Does the terminal lack the `Ms` capability in a valid form (`TERM_INVALIDMS`)? It is false
     /// if the client has no terminal description.
     fn has_invalid_ms(&self) -> bool {
-        let term = self.tty.term;
-        // SAFETY: the terminal description of a client is valid while the client is (`tty_term_free`
-        // frees it when the terminal stops, and nothing runs while the caller has the client).
-        !term.is_null() && unsafe { (*term).flags.intersects(term_flags::TERM_INVALIDMS) }
+        self.tty
+            .term
+            .as_deref()
+            .is_some_and(|term| term.flags.intersects(term_flags::TERM_INVALIDMS))
     }
 
     /// Is the client attached to a session and able to show a mode (`choose-client` lists these)?

@@ -267,7 +267,7 @@ pub fn colour_toescape(c: Option<ClientId>, mut colour: i32, bg: bool) -> Option
     // The terminal flags and the theme colours of the client, if it is in its table.
     let client = c.and_then(|c| {
         with_client(c, |c| {
-            let open = c.tty.flags.intersects(tty_flags::TTY_OPENED) && !c.tty.term.is_null();
+            let open = c.tty.flags.intersects(tty_flags::TTY_OPENED) && c.tty.term.is_some();
             (open.then(|| c.tty.term().flags), c.theme_colours)
         })
     });
