@@ -11,7 +11,7 @@
 // called by a name other than "ssh" or "Secure Shell".
 use std::{ffi::c_void, mem::MaybeUninit, ptr::NonNull};
 
-use crate::{compat::reallocarray::reallocarray, fatal, fatalx};
+use crate::{fatal, fatalx};
 
 pub fn xmalloc(size: usize) -> NonNull<c_void> {
     debug_assert_ne!(size, 0, "xmalloc: zero size");
@@ -46,26 +46,6 @@ pub fn xcalloc_<T>(nmemb: usize) -> NonNull<T> {
 pub unsafe fn xcalloc_box<T>() -> Box<T> {
     // SAFETY: the caller promises that zero bytes are a valid `T`.
     unsafe { Box::<T>::new_zeroed().assume_init() }
-}
-
-pub unsafe fn xreallocarray(ptr: *mut c_void, nmemb: usize, size: usize) -> NonNull<c_void> {
-    unsafe { xreallocarray_old(ptr, nmemb, size) }
-}
-
-pub unsafe fn xreallocarray_old<T>(ptr: *mut T, nmemb: usize, size: usize) -> NonNull<T> {
-    unsafe {
-        if nmemb == 0 || size == 0 {
-            fatalx("xreallocarray: zero size");
-        }
-
-        match NonNull::new(reallocarray(ptr as _, nmemb, size)) {
-            None => fatal(&format!(
-                "xreallocarray: allocating {} bytes",
-                size.wrapping_mul(nmemb)
-            )),
-            Some(new_ptr) => new_ptr.cast(),
-        }
-    }
 }
 
 pub unsafe fn xstrdup(str: *const u8) -> NonNull<u8> {

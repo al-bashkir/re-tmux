@@ -35,6 +35,3 @@ pub unsafe fn reallocarray(
         libc::realloc(optr, size * nmemb)
     }
 }
-
-#[cfg(target_os = "linux")]
-pub(crate) use libc::reallocarray;

@@ -401,7 +401,7 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
 
     let mut caps = Vec::new();
     if std::io::stdin().is_terminal() && !termname.is_empty() {
-        match client_read_caps(&termname) {
+        match tty_term_read_caps(termname.to_bytes()) {
             Ok(list) => caps = list,
             Err(cause) => {
                 // The text has the bytes of the terminal name as they are.
@@ -526,37 +526,6 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
 
     // The wait for the exit of a control client can run the dispatcher of the peer.
     with_client(|c| c.exit_val)
-}
-
-/// Read the terminfo entry of the terminal `term` as a list of "code=value" strings. The error is
-/// the text that the client shows. It uses the raw adapter of `tty_.rs` (the list is a C array).
-#[expect(unsafe_code)]
-fn client_read_caps(term: &CStr) -> Result<Vec<Vec<u8>>, Vec<u8>> {
-    let mut caps: *mut *mut u8 = null_mut();
-    let mut ncaps: u32 = 0;
-    let mut cause: *mut u8 = null_mut();
-    // SAFETY: `term` is a C string, and the three places can be written. On success the array
-    // has `ncaps` C strings, which are copied and then freed with the array. On failure `cause` is
-    // a malloc'ed C string, which is copied and freed.
-    unsafe {
-        if tty_term_read_list(
-            term.as_ptr().cast(),
-            STDIN_FILENO,
-            &raw mut caps,
-            &raw mut ncaps,
-            &raw mut cause,
-        ) != 0
-        {
-            let text = CStr::from_ptr(cause.cast()).to_bytes().to_vec();
-            free_(cause);
-            return Err(text);
-        }
-        let list = (0..ncaps as usize)
-            .map(|i| CStr::from_ptr((*caps.add(i)).cast()).to_bytes().to_vec())
-            .collect();
-        tty_term_free_list(caps, ncaps);
-        Ok(list)
-    }
 }
 
 /// Wait for the terminal to send an empty line or to close, after `%exit` of a control client.

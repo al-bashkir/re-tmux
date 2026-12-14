@@ -26,8 +26,6 @@
 //!   identifier under a live `&mut tty` makes a second reference to the same client, and it costs
 //!   a lookup in the table for each read, on the path that draws every cell. The tty owns its
 //!   terminal (`tty.term()` gives a reference to it);
-//! - the adapters of the list of capabilities (`tty_term_read_list`, `tty_term_free_list`), for the
-//!   client process and the server client;
 //! - the walk over the clients of a write (`tty_write`): the table gives each client as a pointer,
 //!   and the command gets the only reference to it. The targets of a command (`TtyTarget`) and the
 //!   image commands (`tty_draw_images`, `tty_image_set_client`) take pane pointers from the table;
@@ -3835,61 +3833,6 @@ pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> Option<Box
                 None
             }
         }
-    }
-}
-
-/// Read the terminfo entry of the terminal `name` as a C array of "code=value" strings (adapter
-/// for the client, which sends the array to the server). It gives 0, or -1 and the text of the
-/// error in `cause`. The caller frees `cause` and the array (`tty_term_free_list`).
-///
-/// # Safety
-/// `name` is a C string, and `caps`, `ncaps` and `cause` can be written.
-#[expect(unsafe_code)]
-pub unsafe fn tty_term_read_list(
-    name: *const u8,
-    _fd: i32,
-    caps: *mut *mut *mut u8,
-    ncaps: *mut u32,
-    cause: *mut *mut u8,
-) -> i32 {
-    // SAFETY: as the caller says. The array is made with `xreallocarray` and its strings with
-    // `xstrdup_bytes`, which `tty_term_free_list` frees.
-    unsafe {
-        match tty_term_read_caps(CStr::from_ptr(name.cast()).to_bytes()) {
-            Ok(list) => {
-                *ncaps = 0;
-                *caps = null_mut();
-                for cap in &list {
-                    *caps =
-                        xreallocarray((*caps).cast(), (*ncaps) as usize + 1, size_of::<*mut u8>())
-                            .as_ptr()
-                            .cast();
-                    *(*caps).add(*ncaps as usize) = xstrdup_bytes(cap).as_ptr();
-                    (*ncaps) += 1;
-                }
-                0
-            }
-            Err(text) => {
-                *cause = xstrdup_bytes(&text).as_ptr();
-                -1
-            }
-        }
-    }
-}
-
-/// Free the array of `tty_term_read_list` (adapter for the client and for the server client).
-///
-/// # Safety
-/// `caps` and its `ncaps` strings are from `tty_term_read_list` or from `xstrdup`, or `caps` is
-/// null and `ncaps` is 0.
-#[expect(unsafe_code)]
-pub unsafe fn tty_term_free_list(caps: *mut *mut u8, ncaps: u32) {
-    // SAFETY: as the caller says.
-    unsafe {
-        for i in 0..ncaps {
-            free_(*caps.add(i as usize));
-        }
-        free_(caps);
     }
 }
 
