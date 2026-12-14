@@ -248,15 +248,18 @@ pub fn environ_update_global_id(c: ClientId, dst: &mut Environ) {
     });
 }
 
-/// Make the environment of the child process the variables of `env` (the variables that are
-/// removed, hidden or have no name are left out).
-pub fn environ_push(child: &crate::sys::ChildProcess, env: &Environ) {
-    let vars: Vec<(&[u8], &[u8])> = env
-        .iter()
+/// The variables that go to a child process (the variables that are removed, hidden or have no name
+/// are left out), as name and value.
+pub fn environ_vars(env: &Environ) -> Vec<(&[u8], &[u8])> {
+    env.iter()
         .filter(|envent| !envent.name().is_empty() && !envent.flags.intersects(ENVIRON_HIDDEN))
         .filter_map(|envent| Some((envent.name(), envent.value()?)))
-        .collect();
-    crate::sys::set_environment(child, &vars);
+        .collect()
+}
+
+/// Make the environment of the child process the variables of `env` (see `environ_vars`).
+pub fn environ_push(child: &crate::sys::ChildProcess, env: &Environ) {
+    crate::sys::set_environment(child, &environ_vars(env));
 }
 
 /// Run `f` with the global environment, or give none if it is not set up. `f` calls no other

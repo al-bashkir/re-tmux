@@ -13,13 +13,11 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 // No forbid: two items use `unsafe`, each with its own `expect`: `spawn_reset_control_clients`
 // (the control code takes pointers of the client and of the pane), and
-// `spawn_editor_draw_waiting` (the screen write takes the pointer of a screen). The same is true of
-// the file of the editor, which `spawn_editor` makes with `mkstemp`.
+// `spawn_editor_draw_waiting` (the screen write takes the pointer of a screen).
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::OsStr;
-use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt as _;
 
 use crate::cmd_::{argv_log, argv_stringify};
@@ -615,6 +613,34 @@ fn spawn_pane_graph(g: &Spawn<'_>) -> Result<PaneId, String> {
     Ok(new_wp)
 }
 
+/// The program that the child of a pane runs, with its arguments and its environment `env`. With
+/// more than one argument it is the first argument, found in the `PATH` of the child. With one
+/// argument it is `$SHELL -c` that argument, and with none it is a login shell. A pane with no shell
+/// has no program (the exec of a null shell fails in C, and the child ends).
+fn spawn_child_exec(
+    env: &Environ,
+    shell: Option<&CStr>,
+    argv: &[CString],
+) -> Option<sys::ChildExec> {
+    let vars = environ_vars(env);
+    if argv.len() > 1 {
+        return Some(sys::ChildExec::new(
+            &vars,
+            argv[0].clone(),
+            argv.to_vec(),
+            true,
+        ));
+    }
+    let shell = shell?;
+    let argv0 =
+        CString::new(shell_argv0_bytes(shell.to_bytes(), argv.is_empty())).unwrap_or_default();
+    let args = match argv {
+        [tmp] => vec![argv0, c"-c".to_owned(), tmp.clone()],
+        _ => vec![argv0],
+    };
+    Some(sys::ChildExec::new(&vars, shell.to_owned(), args, false))
+}
+
 /// Start the process of a pane: its environment, its size, and the fork. The child changes its
 /// terminal and runs the command or the shell. The parent gives the pane its descriptor, its
 /// process and its event. A pane of an empty command has no process. If the fork fails, a pane
@@ -777,6 +803,15 @@ fn spawn_process(
             }
         };
 
+        // Everything that the child needs is made here, before the fork: the PWD variable, the
+        // program with its arguments and its environment, and the process of the server (for the
+        // signals).
+        if let Some(cwd) = actual_cwd {
+            child.set(b"PWD", none, cwd.to_bytes());
+        }
+        let exec = spawn_child_exec(&child, shell.as_deref(), &argv);
+        let tp = server_proc();
+
         // Fork the new process. The name of the terminal comes in `tty`: the child keeps its copy
         // of the tables, so only the parent writes it into the pane.
         let mut proc_child = None;
@@ -832,15 +867,12 @@ fn spawn_process(
             break 'complete;
         };
 
-        // Child process. Set PWD to the working directory.
-        if let Some(cwd) = actual_cwd {
-            child.set(b"PWD", none, cwd.to_bytes());
-        }
-
+        // Child process. It takes no lock and makes no allocation: all that it needs was made
+        // before the fork (see `sys::fork` for why, and for the order of the steps).
+        // The PWD variable is in the environment that `exec` holds.
         // Update terminal escape characters from the session if available and
         // force VERASE to tmux's backspace.
-        let stdin = std::io::stdin();
-        let Ok(mut now) = sys::tcgetattr(stdin.as_fd()) else {
+        let Ok(mut now) = sys::tcgetattr_stdin() else {
             sys::exit_now(1);
         };
         if let Some(cc) = session_cc {
@@ -849,39 +881,22 @@ fn spawn_process(
         now.c_cc[VERASE] = verase;
         // Both supported targets (Linux, macOS) have IUTF8.
         now.c_iflag |= crate::libc::IUTF8;
-        if sys::tcsetattr(stdin.as_fd(), TCSANOW, &now).is_err() {
+        if sys::tcsetattr_stdin(TCSANOW, &now).is_err() {
             sys::exit_now(1);
         }
 
-        // Clean up file descriptors and signals and update the environment.
-        proc_clear_signals(server_proc(), 1);
+        // Clean up file descriptors and signals. (3.8 closes the log file after `closefrom`, so
+        // it can only write to a closed descriptor: the child does not close it.)
+        proc_clear_signals(tp, 1);
         sys::closefrom(STDERR_FILENO + 1);
         let _ = sys::sigprocmask_set(&oldset);
-        log_close();
-        environ_push(&proc_child, &child);
 
-        // If given multiple arguments, use execvp().
-        if argv.len() > 1 {
-            let args: Vec<&CStr> = argv.iter().map(CString::as_c_str).collect();
-            sys::execvp(args[0], &args);
-            sys::exit_now(1);
+        // Update the environment and run the command, or the shell. (A pane with no shell
+        // has no program, and the child ends.)
+        match &exec {
+            Some(exec) => exec.run(&proc_child),
+            None => sys::exit_now(1),
         }
-
-        // If one argument, pass it to $SHELL -c. Otherwise create a login
-        // shell. (A pane with no shell passes null, and the exec fails.)
-        let argv0 = CString::new(shell_argv0_bytes(
-            shell.as_deref().map_or(&[][..], CStr::to_bytes),
-            argv.is_empty(),
-        ))
-        .unwrap_or_default();
-        if let Some(shell) = &shell {
-            if let [tmp] = argv.as_slice() {
-                sys::execv(shell, &[argv0.as_c_str(), c"-c", tmp.as_c_str()]);
-                sys::exit_now(1);
-            }
-            sys::execv(shell, &[argv0.as_c_str()]);
-        }
-        sys::exit_now(1);
     }
 
     // complete:
@@ -1041,10 +1056,6 @@ pub fn spawn_editor_finish(wp: PaneId) {
 /// Run the editor on a copy of `buf` in a floating pane of the current window of the session of
 /// the client `client`. When it has exited, `done` gets the new text. Return the pane of the
 /// editor, or none if the editor could not be started (`done` is dropped then).
-#[expect(
-    unsafe_code,
-    reason = "mkstemp gives a raw descriptor, which becomes a file"
-)]
 pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<PaneId> {
     let s = with_state(|st| st.clients.with(client, client_session_id)).flatten()?;
     let wl = session_curw(s)?;
@@ -1061,15 +1072,9 @@ pub fn spawn_editor(client: ClientId, buf: &[u8], done: EditDone) -> Option<Pane
 
     // The file is made by mkstemp, so that it is private to the user and nobody else can have
     // made it before.
-    let mut path = *b"/tmp/tmux.XXXXXXXX\0";
-    // SAFETY: `path` is a writable C string that ends in the six `X` that mkstemp wants.
-    let fd = unsafe { libc::mkstemp(path.as_mut_ptr().cast()) };
-    if fd == -1 {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&path[..path.len() - 1]).into_owned();
-    // SAFETY: fd is a file that mkstemp has just opened and nothing else owns.
-    let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let (fd, path) = sys::mkstemp(b"/tmp/tmux.XXXXXXXX").ok()?;
+    let path = String::from_utf8_lossy(&path).into_owned();
+    let mut f = std::fs::File::from(fd);
     if std::io::Write::write_all(&mut f, buf).is_err() {
         drop(f);
         _ = std::fs::remove_file(&path);

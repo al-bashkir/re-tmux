@@ -365,9 +365,55 @@ pub(crate) enum Fork {
 
 /// Make a child process (`fork`). The child has copies of all the descriptors and signal handlers
 /// of the parent.
+///
+/// # Why a fork is sound in a process that has threads
+///
+/// A fork copies only the thread that calls it. If another thread holds a lock at that moment (the
+/// allocator, the environment, a `Mutex`, the lock of the log file), the child has the lock in the
+/// locked state and no thread that can release it: the first step of the child that takes the lock
+/// waits for ever. Rust and the C library only promise that the child can call functions that are
+/// async-signal-safe (system calls, `_exit`, `execve`), so the child of a fork must run only code that
+/// takes no lock and makes no allocation until it runs a program. Each caller keeps this rule:
+/// everything that needs a lock or the allocator (the strings, the arrays, the log, the tables) is
+/// made or read before the fork, and the child gets it by value.
+///
+/// The child of a pane (`spawn_process` in spawn.rs) runs these steps, in the order of tmux 3.8
+/// (`spawn_pane` of spawn.c), and no other:
+///
+/// 1. `PWD` goes into the environment. 3.8 does it in the child, on the environment object that
+///    the child owns, so no later step can see a difference: here it goes into the object before
+///    the fork, and the array of the child is made from it.
+/// 2. `tcgetattr` of descriptor 0 (an `ioctl`; no lock). The result is not an error, or the child
+///    ends with `_exit(1)`.
+/// 3. The `c_cc` bytes of the session, the erase byte (read from the options before the fork) and
+///    `IUTF8` change the copy of the mode, then `tcsetattr` of descriptor 0 (an `ioctl`; no lock).
+///    An error ends the child with `_exit(1)`. It uses the raw descriptor 0 and not
+///    `std::io::stdin()`, which has a lock (`OnceLock` and a `Mutex`) and a buffer.
+/// 4. `proc_clear_signals`: two `sigaction` calls, the delete of each signal event of the process
+///    (`event_del` of libevent: it takes a lock only when threads are enabled for libevent with
+///    `evthread_use_pthreads`, which this program never calls, and it makes no allocation; the list
+///    of the events is a `RefCell` that only the thread that forked uses), then nine `sigaction`
+///    calls. The process of the server is read before the fork.
+/// 5. `closefrom(3)`: `close_range`, or, on a kernel that does not have it, a read of
+///    `/proc/self/fd` with a buffer on the stack (no allocation).
+/// 6. `sigprocmask`: back to the mask that the parent had before the fork (the parent blocked all the
+///    signals for the fork, so no handler ran in the child until now, and step 4 has put the
+///    default action on every signal that the process catches).
+/// 7. `environ` is set to the array that was made before the fork (`ChildExec::run`), then `execvp`
+///    or `execv` (the search in `PATH` reads the new `environ` and uses the stack of the child), and
+///    if the program cannot run, `_exit(1)`.
+///
+/// Step 7 replaces 3.8's `environ_push` (`clearenv` and `setenv`, which take the lock of the
+/// environment and allocate). 3.8 also calls `log_close` between steps 6 and 7: it is not here. In 3.8
+/// it runs after `closefrom`, so its `fclose` can only flush to a descriptor that is closed (and the
+/// log has no unwritten bytes, because every line ends with a newline and the log file is line
+/// buffered). Here the log file is behind a `Mutex`, which the child must not take.
+///
+/// The other children of this program (`job_.rs`, `cmd_pipe_pane.rs`, the client shell, `daemon`)
+/// have not been changed to this rule; they still take the lock of the environment in `environ_push`.
 pub(crate) fn fork() -> Result<Fork, Errno> {
-    // SAFETY: fork takes no argument. The child runs only code that makes no lock of the process
-    // wait (see the callers), as in C.
+    // SAFETY: fork takes no argument. The child runs only code that takes no lock and makes no
+    // allocation until it runs a program (see above).
     match unsafe { libc::fork() } {
         -1 => Err(Errno::last()),
         0 => Ok(Fork::Child(ChildProcess(()))),
@@ -555,6 +601,138 @@ pub(crate) fn set_variable(_child: &ChildProcess, name: &[u8], value: &[u8]) {
     // child has one thread (`_child` is the proof), so no other code reads the environment. An
     // error is not reported.
     unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), 1) };
+}
+
+/// The program that a child runs when it has finished its set-up, with its arguments and its
+/// environment, all made as C strings before the fork. The child then needs no allocation and no
+/// lock to run it: it sets the environment of the process to the prepared array and runs the program.
+///
+/// Why: another thread of the parent can hold the lock of the allocator (or of the environment, or of
+/// a Rust `Mutex`) at the moment of the fork. The child has only the thread that forked, so it would
+/// wait for ever for a lock that nobody can release. A child that allocates, or that takes a lock,
+/// is therefore not sound in a process that has threads (see `fork`).
+pub(crate) struct ChildExec {
+    /// The strings of the environment (`NAME=value`) that `envp` points to. Nothing reads this
+    /// field: it keeps the strings alive.
+    _env: Vec<std::ffi::CString>,
+    /// Pointers to `env`, then a null pointer. They point into the heap buffers of the strings, so
+    /// they stay valid when the struct moves.
+    envp: Vec<*const u8>,
+    file: std::ffi::CString,
+    /// The arguments that `argp` points to (kept alive, as `_env`).
+    _args: Vec<std::ffi::CString>,
+    /// Pointers to `_args`, then a null pointer.
+    argp: Vec<*const u8>,
+    /// Look for the file in `PATH` of the new environment (`execvp`), or use it as it is (`execv`).
+    search_path: bool,
+}
+
+impl ChildExec {
+    /// Prepare the run of `file` with the arguments `args` (the name of the program first). The
+    /// environment is `vars` and nothing else, as `set_environment` makes it: a name or a value ends
+    /// at its first NUL byte, a name that is empty or has an `=` is left out, and a name that comes
+    /// twice has the last value.
+    pub(crate) fn new(
+        vars: &[(&[u8], &[u8])],
+        file: std::ffi::CString,
+        args: Vec<std::ffi::CString>,
+        search_path: bool,
+    ) -> ChildExec {
+        let mut env: Vec<std::ffi::CString> = Vec::with_capacity(vars.len());
+        for (name, value) in vars {
+            let (name, value) = (crate::until_nul(name), crate::until_nul(value));
+            if name.is_empty() || name.contains(&b'=') {
+                continue;
+            }
+            let mut text = Vec::with_capacity(name.len() + 1 + value.len());
+            text.extend_from_slice(name);
+            text.push(b'=');
+            text.extend_from_slice(value);
+            // The pieces have no NUL byte, so the conversion cannot fail.
+            let entry = std::ffi::CString::new(text).unwrap_or_default();
+            let old = env.iter().position(|old| {
+                old.to_bytes()
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.first() == Some(&b'='))
+            });
+            match old {
+                Some(at) => env[at] = entry,
+                None => env.push(entry),
+            }
+        }
+        let mut envp: Vec<*const u8> = env.iter().map(|var| var.as_ptr().cast()).collect();
+        envp.push(std::ptr::null());
+        let mut argp: Vec<*const u8> = args.iter().map(|arg| arg.as_ptr().cast()).collect();
+        argp.push(std::ptr::null());
+        ChildExec {
+            _env: env,
+            envp,
+            file,
+            _args: args,
+            argp,
+            search_path,
+        }
+    }
+
+    /// Run the program in place of the child (`environ` is set to the prepared array, then `execvp`
+    /// or `execv`); if it cannot run, the child ends at once with status 1 (`_exit`). It makes no
+    /// allocation and takes no lock. `child` is the proof that this is the child of a fork.
+    pub(crate) fn run(&self, _child: &ChildProcess) -> ! {
+        // SAFETY: the child has one thread (`_child` is the proof), so nothing else reads or changes
+        // `environ`. The array and its strings belong to `self`, which lives until the process ends
+        // or runs the program, and nothing changes them.
+        unsafe { crate::libc::environ = self.envp.as_ptr().cast_mut().cast() };
+        // SAFETY: the file is a NUL-terminated string, and the argument list is a list of
+        // NUL-terminated strings that ends with a null pointer; all of them belong to `self`.
+        unsafe {
+            if self.search_path {
+                libc::execvp(self.file.as_ptr(), self.argp.as_ptr().cast());
+            } else {
+                libc::execv(self.file.as_ptr(), self.argp.as_ptr().cast());
+            }
+        }
+        exit_now(1)
+    }
+}
+
+/// The terminal mode of the standard input of this process (`tcgetattr` of descriptor 0), for a
+/// child between the fork and the exec: it needs no lock, so it does not use `std::io::stdin()`.
+pub(crate) fn tcgetattr_stdin() -> Result<libc::termios, Errno> {
+    let mut tio = termios_zeroed();
+    // SAFETY: tio is a termios that lives for the call, and the call writes it; descriptor 0 is a
+    // number that the call checks, and it does not give ownership.
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &raw mut tio) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(tio)
+}
+
+/// Set the terminal mode of the standard input of this process (`tcsetattr` of descriptor 0). See
+/// `tcgetattr_stdin`.
+pub(crate) fn tcsetattr_stdin(action: libc::c_int, tio: &libc::termios) -> Result<(), Errno> {
+    // SAFETY: tio is a termios that lives for the call, and the call only reads it; descriptor 0 is
+    // a number that the call checks, and it does not give ownership.
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, action, &raw const *tio) } != 0 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// Make a private file from a template that ends in six `X` (`mkstemp`): the file is new, and only
+/// the user can use it. The result is the open file and its path.
+pub(crate) fn mkstemp(template: &[u8]) -> Result<(OwnedFd, Vec<u8>), Errno> {
+    let mut path = std::ffi::CString::new(template)
+        .map_err(|_| Errno(libc::EINVAL))?
+        .into_bytes_with_nul();
+    // SAFETY: `path` is a writable C string that ends in the six `X` that mkstemp wants (an
+    // invalid template gives an error, and the call writes only inside the string).
+    let fd = unsafe { libc::mkstemp(path.as_mut_ptr().cast()) };
+    if fd == -1 {
+        return Err(Errno::last());
+    }
+    path.pop();
+    // SAFETY: mkstemp made the descriptor, and nothing else owns it.
+    Ok((unsafe { OwnedFd::from_raw_fd(fd) }, path))
 }
 
 /// True once this process has started a thread (see `spawn_thread`).
@@ -1433,6 +1611,51 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::fd::AsFd;
+
+    #[test]
+    fn the_prepared_environment_is_what_setenv_would_make() {
+        let vars: [(&[u8], &[u8]); 6] = [
+            (b"A", b"1"),
+            (b"", b"no name"),
+            (b"B=C", b"has an equal sign"),
+            (b"D", b"cut\0here"),
+            (b"A", b"2"),
+            (b"E", b""),
+        ];
+        let exec = ChildExec::new(
+            &vars,
+            c"/bin/true".to_owned(),
+            vec![c"true".to_owned()],
+            false,
+        );
+        // SAFETY: each pointer before the null one points to a string that `exec` owns.
+        let env: Vec<&[u8]> = exec.envp[..exec.envp.len() - 1]
+            .iter()
+            .map(|&var| unsafe { std::ffi::CStr::from_ptr(var.cast()) }.to_bytes())
+            .collect();
+        // The old value of A is replaced where it was, and the empty name and the name with = are out.
+        assert_eq!(env, [&b"A=2"[..], b"D=cut", b"E="]);
+        assert_eq!(exec.envp.len(), 4);
+        assert!(exec.envp[3].is_null());
+        assert_eq!(exec.argp.len(), 2);
+        assert!(exec.argp[1].is_null());
+    }
+
+    #[test]
+    fn mkstemp_makes_a_private_new_file_and_gives_its_path() {
+        let (fd, path) = mkstemp(b"/tmp/retmux-mkstemp.XXXXXX").unwrap();
+        assert!(path.starts_with(b"/tmp/retmux-mkstemp."));
+        assert!(!path.ends_with(b"XXXXXX"));
+        let path = std::path::PathBuf::from(
+            <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path),
+        );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&path).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+        drop(fd);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn setblocking_sets_and_clears_the_flag_and_keeps_the_others() {
