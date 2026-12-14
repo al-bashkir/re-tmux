@@ -3208,53 +3208,6 @@ const SPAWN_FULLSIZE: spawn_flags = spawn_flags::SPAWN_FULLSIZE;
 const SPAWN_EMPTY: spawn_flags = spawn_flags::SPAWN_EMPTY;
 const SPAWN_ZOOM: spawn_flags = spawn_flags::SPAWN_ZOOM;
 
-/// Spawn common context.
-#[repr(C)]
-struct spawn_context {
-    /// The ID of the command queue item, plus one (so that the zeroed value is none).
-    item: Option<std::num::NonZeroU64>,
-
-    s: *mut session,
-    wl: *mut winlink,
-    tc: *mut client,
-
-    wp0: *mut window_pane,
-    /// The ID of the layout cell of the new pane, plus one (so that the zeroed value is none).
-    lc: Option<std::num::NonZeroU64>,
-
-    name: *const u8,
-    argv: *mut *mut u8,
-    argc: i32,
-    environ: *mut Environ,
-
-    idx: i32,
-    cwd: *const u8,
-
-    flags: spawn_flags,
-}
-
-impl spawn_context {
-    /// Set the command queue item that makes the window or pane.
-    fn set_item(&mut self, item: CmdqItemId) {
-        self.item = std::num::NonZeroU64::new(item.0.wrapping_add(1));
-    }
-
-    /// The command queue item that makes the window or pane, if there is one.
-    fn item(&self) -> Option<CmdqItemId> {
-        self.item.map(|id| CmdqItemId(id.get().wrapping_sub(1)))
-    }
-
-    /// Set the layout cell of the new pane.
-    fn set_cell(&mut self, lc: LayoutCellId) {
-        self.lc = std::num::NonZeroU64::new(lc.0.wrapping_add(1));
-    }
-
-    /// The layout cell of the new pane, if there is one.
-    fn cell(&self) -> Option<LayoutCellId> {
-        self.lc.map(|id| LayoutCellId(id.get().wrapping_sub(1)))
-    }
-}
-
 const WINDOW_MINIMUM: u32 = PANE_MINIMUM;
 const WINDOW_MAXIMUM: u32 = 10_000;
 
@@ -3444,13 +3397,6 @@ pub(crate) unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
 pub(crate) fn until_nul(s: &[u8]) -> &[u8] {
     s.split_at(s.iter().position(|&b| b == 0).unwrap_or(s.len()))
         .0
-}
-
-/// The raw bytes as an `OsStr`, for paths and environment values, which must
-/// not change (`cstr_to_str` would replace bytes that are not UTF-8).
-pub(crate) unsafe fn cstr_to_os<'a>(ptr: *const u8) -> &'a std::ffi::OsStr {
-    use std::os::unix::ffi::OsStrExt as _;
-    unsafe { std::ffi::OsStr::from_bytes(CStr::from_ptr(ptr.cast()).to_bytes()) }
 }
 
 // ideally we could just use c string literal until we transition to &str everywhere

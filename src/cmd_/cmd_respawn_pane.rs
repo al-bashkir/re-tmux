@@ -50,10 +50,11 @@ fn cmd_respawn_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         flags |= SPAWN_KILL;
     }
 
-    let mut spec = PaneSpec {
+    let spec = PaneSpec {
         item: Some(item),
         s,
         wl,
+        tc: None,
         wp0: Some(wp),
         cell: None,
         argv: args.to_vector(),
@@ -61,7 +62,7 @@ fn cmd_respawn_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cwd: args.flag_values(b'c').last().map(args_value::as_string),
         flags,
     };
-    if let Err(cause) = spawn_pane_spec(&mut spec) {
+    if let Err(cause) = spawn_pane_spec(&spec) {
         cmdq_error_id!(item, "respawn pane failed: {}", cause);
         return cmd_retval::CMD_RETURN_ERROR;
     }

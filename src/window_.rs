@@ -3099,16 +3099,6 @@ pub fn window_pane_reset_mode_id(id: PaneId) {
     }
 }
 
-/// Leave all the modes of a pane, and do not kill the pane (adapter for the old callers that have
-/// a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_reset_mode_all(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_reset_mode_all_id(unsafe { pane_id_of(wp) });
-}
-
 /// Leave all the modes of a pane, and do not kill the pane (a pane that is gone changes nothing).
 pub fn window_pane_reset_mode_all_id(id: PaneId) {
     // The callers (pane destroy, respawn, clear-history) go on using the pane: do not kill it here.
@@ -4654,6 +4644,20 @@ pub unsafe fn window_respawn_first_pane(w: *mut window) -> *mut window_pane {
         window_pane_list_insert(w, PaneList::Panes, wp0, PaneListPos::Head);
         wp0
     }
+}
+
+/// Respawn the first pane of a window (adapter for `window_respawn_first_pane`). None if the window
+/// is gone or has no pane.
+pub fn window_respawn_first_pane_id(w: WindowId) -> Option<PaneId> {
+    let w = window_ptr(w);
+    if w.is_null() {
+        return None;
+    }
+    // SAFETY: the table gave the pointer of a live window just now, and nothing removes it before
+    // this call ends.
+    let wp0 = unsafe { window_respawn_first_pane(w) };
+    // SAFETY: the pane is the first pane of the window, which the call above gave back.
+    NonNull::new(wp0).map(|wp| unsafe { pane_id_of(wp.as_ptr()) })
 }
 
 /// Clear the alert flags of the window of a winlink, and of all the winlinks that show it. A

@@ -251,10 +251,11 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     for av in args.flag_values(b'e') {
         env.put(av.as_string().to_bytes(), environ_flags::empty());
     }
-    let mut spec = PaneSpec {
+    let spec = PaneSpec {
         item: Some(item),
         s,
         wl,
+        tc: None,
         wp0: Some(wp),
         cell: Some(lc),
         argv: args.to_vector(),
@@ -262,7 +263,7 @@ fn cmd_split_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cwd: args.flag_values(b'c').last().map(args_value::as_string),
         flags,
     };
-    let new_wp = match spawn_pane_spec(&mut spec) {
+    let new_wp = match spawn_pane_spec(&spec) {
         Ok(new_wp) => new_wp,
         Err(cause) => {
             cmdq_error_id!(item, "create pane failed: {}", cause);

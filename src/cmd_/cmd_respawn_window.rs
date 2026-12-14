@@ -54,7 +54,7 @@ fn cmd_respawn_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         flags |= SPAWN_KILL;
     }
 
-    let mut spec = WindowSpec {
+    let spec = WindowSpec {
         item: Some(item),
         s,
         wl: Some(wl),
@@ -66,7 +66,7 @@ fn cmd_respawn_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cwd: args.flag_values(b'c').last().map(args_value::as_string),
         flags,
     };
-    if let Err(cause) = spawn_window_spec(&mut spec) {
+    if let Err(cause) = spawn_window_spec(&spec) {
         cmdq_error_id!(item, "respawn window failed: {}", cause);
         return cmd_retval::CMD_RETURN_ERROR;
     }

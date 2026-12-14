@@ -1244,7 +1244,7 @@ fn restore_window(r: &Restore, s: SessionId, sw: &SavedWindow) -> bool {
         .ok()
         .filter(|n| !n.is_empty());
 
-    let mut spec = WindowSpec {
+    let spec = WindowSpec {
         item: None,
         s,
         wl: None,
@@ -1256,7 +1256,7 @@ fn restore_window(r: &Restore, s: SessionId, sw: &SavedWindow) -> bool {
         cwd: Some(cwd_c.as_c_str()),
         flags: spawn_flags::SPAWN_DETACHED,
     };
-    let wl = match spawn_window_spec(&mut spec) {
+    let wl = match spawn_window_spec(&spec) {
         Ok(wl) => wl,
         Err(cause) => {
             log_debug!(
@@ -1314,10 +1314,11 @@ fn restore_window(r: &Restore, s: SessionId, sw: &SavedWindow) -> bool {
         };
         let (cwd, note) = r.start_dir(&saved.cwd);
         let cwd_c = c_string(&cwd, c"/");
-        let mut spec = PaneSpec {
+        let spec = PaneSpec {
             item: None,
             s,
             wl,
+            tc: None,
             wp0: Some(last),
             cell: Some(lc),
             argv: Vec::new(),
@@ -1325,7 +1326,7 @@ fn restore_window(r: &Restore, s: SessionId, sw: &SavedWindow) -> bool {
             cwd: Some(cwd_c.as_c_str()),
             flags,
         };
-        match spawn_pane_spec(&mut spec) {
+        match spawn_pane_spec(&spec) {
             Ok(wp) => made.push(Made {
                 wp,
                 saved,

@@ -366,7 +366,7 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     );
 
     // Spawn the initial window.
-    let mut spec = WindowSpec {
+    let spec = WindowSpec {
         item: Some(item),
         s,
         wl: None,
@@ -378,7 +378,7 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         cwd: value(b'c').map(args_value::as_string),
         flags: spawn_flags::empty(),
     };
-    if let Err(cause) = spawn_window_spec(&mut spec) {
+    if let Err(cause) = spawn_window_spec(&spec) {
         session_destroy_id(s, false, "cmd_new_session_exec");
         cmdq_error_id!(item, "create window failed: {}", cause);
         return cmd_retval::CMD_RETURN_ERROR;
