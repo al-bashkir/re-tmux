@@ -409,8 +409,21 @@ pub(crate) enum Fork {
 /// log has no unwritten bytes, because every line ends with a newline and the log file is line
 /// buffered). Here the log file is behind a `Mutex`, which the child must not take.
 ///
-/// The other children of this program (`job_.rs`, `cmd_pipe_pane.rs`, the client shell, `daemon`)
-/// have not been changed to this rule; they still take the lock of the environment in `environ_push`.
+/// The child of a job (`job_child` in job_.rs) and the child of pipe-pane (`cmd_pipe_pane_child`)
+/// follow the same rule, with a `ChildExec` that was made before the fork. The job child runs: the
+/// signals (as step 4), `sigprocmask` (as step 6), `chdir` to the first directory that it can enter
+/// (the job directory, the home directory, `/`; each has its own environment, with its own PWD),
+/// the descriptors (`dup2`, `open` of `/dev/null`), `closefrom`, then the environment and the
+/// program (`SHELL` for a command is already in the array). The child of pipe-pane runs: the signals,
+/// `sigprocmask`, `setpgid`, the descriptors, `closefrom`, then the program with the environment
+/// that the process has. Both are in the order of 3.8 (`job_run` of job.c, `cmd_pipe_pane_exec`),
+/// except that the environment comes with the exec at the end, as in step 7.
+///
+/// The code that is not changed to this rule runs in the client process, before any thread can
+/// start (`assert_one_thread` guards `server_start` and `client_main`, which are the only callers):
+/// the fork of `daemon` (`server_fork_and_daemon`), and the shell of the client (`client_exec`).
+/// There is no other thread that can hold a lock, so they can take the lock of the environment and
+/// allocate.
 pub(crate) fn fork() -> Result<Fork, Errno> {
     // SAFETY: fork takes no argument. The child runs only code that takes no lock and makes no
     // allocation until it runs a program (see above).
@@ -547,60 +560,14 @@ pub(crate) fn exit_now(status: libc::c_int) -> ! {
     unsafe { libc::_exit(status) }
 }
 
-/// Run a program in place of this process (`execvp`): `file` is searched in the `PATH` of the
-/// process if it has no `/`. `args` is the list of arguments, with the name of the program first.
-/// It returns only when the program could not be run, and the result is the errno.
-pub(crate) fn execvp(file: &std::ffi::CStr, args: &[&std::ffi::CStr]) -> Errno {
-    let mut argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
-    argv.push(std::ptr::null());
-    // SAFETY: the file is a NUL-terminated string, and argv is a list of NUL-terminated strings
-    // that ends with a null pointer; the strings live for the call.
-    unsafe { libc::execvp(file.as_ptr(), argv.as_ptr()) };
-    Errno::last()
-}
-
-/// Set the environment of a child to the variables of `vars` and nothing else: the old variables
-/// go (`clearenv` on Linux, `unsetenv` for each of them on macOS), then `setenv` sets each pair.
-/// A name or a value ends at its first NUL byte, as a C string does. A pair that `setenv` refuses
-/// (an empty name, or a name with `=`) is left out.
-pub(crate) fn set_environment(child: &ChildProcess, vars: &[(&[u8], &[u8])]) {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: clearenv takes no argument. The child has one thread (`child` is the proof), so
-        // no other code reads the environment.
-        unsafe { libc::clearenv() };
+/// Make `path` the current directory of this process (`chdir`). It makes no allocation and takes no
+/// lock, so a child between the fork and the exec can call it.
+pub(crate) fn chdir(path: &std::ffi::CStr) -> Result<(), Errno> {
+    // SAFETY: the path is a NUL-terminated string that lives for the call.
+    if unsafe { libc::chdir(path.as_ptr()) } == -1 {
+        return Err(Errno::last());
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let names: Vec<Vec<u8>> = std::env::vars_os()
-            .map(|(name, _)| std::os::unix::ffi::OsStrExt::as_bytes(name.as_os_str()).to_vec())
-            .collect();
-        for name in names {
-            if let Ok(name) = std::ffi::CString::new(name) {
-                // SAFETY: the name is a NUL-terminated string. The child has one thread.
-                unsafe { libc::unsetenv(name.as_ptr()) };
-            }
-        }
-    }
-    for (name, value) in vars {
-        set_variable(child, name, value);
-    }
-}
-
-/// Set one variable of the environment of a child (`setenv`, replacing an old value). A name or a
-/// value ends at its first NUL byte, as a C string does. An empty name, or a name with `=`, is not
-/// set.
-pub(crate) fn set_variable(_child: &ChildProcess, name: &[u8], value: &[u8]) {
-    let (Ok(name), Ok(value)) = (
-        std::ffi::CString::new(crate::until_nul(name)),
-        std::ffi::CString::new(crate::until_nul(value)),
-    ) else {
-        return;
-    };
-    // SAFETY: both are NUL-terminated strings that live for the call (`setenv` copies them). The
-    // child has one thread (`_child` is the proof), so no other code reads the environment. An
-    // error is not reported.
-    unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), 1) };
+    Ok(())
 }
 
 /// The program that a child runs when it has finished its set-up, with its arguments and its
@@ -625,13 +592,28 @@ pub(crate) struct ChildExec {
     argp: Vec<*const u8>,
     /// Look for the file in `PATH` of the new environment (`execvp`), or use it as it is (`execv`).
     search_path: bool,
+    /// Set `environ` to `envp` before the exec; if not, the program gets the environment that the
+    /// process has.
+    set_environ: bool,
 }
 
 impl ChildExec {
+    /// Prepare the run of `file` with the arguments `args` (the name of the program first), with the
+    /// environment that the process has (it is not changed).
+    pub(crate) fn inherit(
+        file: std::ffi::CString,
+        args: Vec<std::ffi::CString>,
+        search_path: bool,
+    ) -> ChildExec {
+        let mut exec = ChildExec::new(&[], file, args, search_path);
+        exec.set_environ = false;
+        exec
+    }
+
     /// Prepare the run of `file` with the arguments `args` (the name of the program first). The
-    /// environment is `vars` and nothing else, as `set_environment` makes it: a name or a value ends
-    /// at its first NUL byte, a name that is empty or has an `=` is left out, and a name that comes
-    /// twice has the last value.
+    /// environment is `vars` and nothing else, as `clearenv` and then `setenv` of each pair would
+    /// make it: a name or a value ends at its first NUL byte, a name that is empty or has an `=` is
+    /// left out, and a name that comes twice has the last value, at the place of the first.
     pub(crate) fn new(
         vars: &[(&[u8], &[u8])],
         file: std::ffi::CString,
@@ -671,17 +653,21 @@ impl ChildExec {
             _args: args,
             argp,
             search_path,
+            set_environ: true,
         }
     }
 
-    /// Run the program in place of the child (`environ` is set to the prepared array, then `execvp`
-    /// or `execv`); if it cannot run, the child ends at once with status 1 (`_exit`). It makes no
-    /// allocation and takes no lock. `child` is the proof that this is the child of a fork.
+    /// Run the program in place of the child (`environ` is set to the prepared array, if it has one,
+    /// then `execvp` or `execv`); if it cannot run, the child ends at once with status 1 (`_exit`).
+    /// It makes no allocation and takes no lock. `child` is the proof that this is the child of a
+    /// fork.
     pub(crate) fn run(&self, _child: &ChildProcess) -> ! {
-        // SAFETY: the child has one thread (`_child` is the proof), so nothing else reads or changes
-        // `environ`. The array and its strings belong to `self`, which lives until the process ends
-        // or runs the program, and nothing changes them.
-        unsafe { crate::libc::environ = self.envp.as_ptr().cast_mut().cast() };
+        if self.set_environ {
+            // SAFETY: the child has one thread (`_child` is the proof), so nothing else reads or
+            // changes `environ`. The array and its strings belong to `self`, which lives until the
+            // process ends or runs the program, and nothing changes them.
+            unsafe { crate::libc::environ = self.envp.as_ptr().cast_mut().cast() };
+        }
         // SAFETY: the file is a NUL-terminated string, and the argument list is a list of
         // NUL-terminated strings that ends with a null pointer; all of them belong to `self`.
         unsafe {
@@ -1211,19 +1197,6 @@ pub(crate) fn system(command: &std::ffi::CStr) -> libc::c_int {
     unsafe { libc::system(command.as_ptr()) }
 }
 
-/// Run a program in place of this process (`execv`): `path` is the file (no search in `PATH`), and
-/// `args` is the list of arguments, with the name of the program first. It returns only when the
-/// program could not be run, and the result is the errno. The descriptors that are not
-/// close-on-exec stay open in the program.
-pub(crate) fn execv(path: &std::ffi::CStr, args: &[&std::ffi::CStr]) -> Errno {
-    let mut argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
-    argv.push(std::ptr::null());
-    // SAFETY: the path is a NUL-terminated string, and argv is a list of NUL-terminated strings
-    // that ends with a null pointer; the strings live for the call.
-    unsafe { libc::execv(path.as_ptr(), argv.as_ptr()) };
-    Errno::last()
-}
-
 /// Run a program in place of this process (`execve`): `path` is the file (no search in `PATH`),
 /// `args` is the list of arguments with the name of the program first, and `env` is the list of
 /// `NAME=value` strings of the new environment (the environment of this process does not change).
@@ -1639,6 +1612,19 @@ mod tests {
         assert!(exec.envp[3].is_null());
         assert_eq!(exec.argp.len(), 2);
         assert!(exec.argp[1].is_null());
+    }
+
+    #[test]
+    fn a_program_that_inherits_the_environment_does_not_set_it() {
+        let exec = ChildExec::inherit(c"/bin/true".to_owned(), vec![c"true".to_owned()], false);
+        assert!(!exec.set_environ);
+        assert_eq!(exec.argp.len(), 2);
+        assert!(exec.argp[1].is_null());
+    }
+
+    #[test]
+    fn chdir_gives_the_errno_of_a_directory_that_is_not_there() {
+        assert_eq!(chdir(c"/nonexistent/dir"), Err(Errno(libc::ENOENT)));
     }
 
     #[test]
@@ -2090,20 +2076,6 @@ mod tests {
         let back = tcgetattr(slave.as_fd()).unwrap();
         assert_eq!(back.c_lflag, saved.c_lflag);
         assert_eq!(back.c_iflag, saved.c_iflag);
-    }
-
-    #[test]
-    fn execv_returns_the_errno_when_it_cannot_run_the_program() {
-        let dir = test_dir("execv");
-        assert_eq!(
-            execv(&c_path(&dir.join("none")), &[c"none"]),
-            Errno(libc::ENOENT)
-        );
-        // A file that is not executable.
-        let plain = dir.join("plain");
-        std::fs::write(&plain, b"x").unwrap();
-        assert_eq!(execv(&c_path(&plain), &[c"plain"]), Errno(libc::EACCES));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

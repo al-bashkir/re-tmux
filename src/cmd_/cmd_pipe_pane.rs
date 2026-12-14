@@ -16,7 +16,7 @@
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
 use crate::libc::{O_WRONLY, STDERR_FILENO, STDOUT_FILENO};
-use crate::sys::{self, Fork, SignalMask, StdFd};
+use crate::sys::{self, ChildExec, ChildProcess, Fork, SignalMask, StdFd};
 use crate::*;
 
 pub static CMD_PIPE_PANE_ENTRY: cmd_entry = cmd_entry {
@@ -47,16 +47,21 @@ fn cmd_pipe_pane_close(wp: PaneId) -> bool {
 
 /// The child of pipe-pane: set up the descriptors and run the command with the shell. It never
 /// returns. `parent_end` and `child_end` are the two ends of the socket pair, and `oldset` is the
-/// mask of signals from before the fork. A call that fails ends the child, as in C.
+/// mask of signals from before the fork. `tp` is the process of the server, and `exec` is the
+/// shell with the command (it keeps the environment that the process has): both were made before
+/// the fork, because the child takes no lock and makes no allocation (see `sys::fork`). A call
+/// that fails ends the child, as in C.
 fn cmd_pipe_pane_child(
     parent_end: OwnedFd,
     child_end: OwnedFd,
     out: bool,
     in_: bool,
     oldset: &SignalMask,
-    cmd: &CStr,
+    tp: &tmuxproc,
+    child: &ChildProcess,
+    exec: &ChildExec,
 ) -> ! {
-    proc_clear_signals(server_proc(), 1);
+    proc_clear_signals(tp, 1);
     let _ = sys::sigprocmask_set(oldset);
     drop(parent_end);
 
@@ -92,8 +97,7 @@ fn cmd_pipe_pane_child(
     std::mem::forget(null_fd);
     sys::closefrom(STDERR_FILENO + 1);
 
-    sys::execv(c"/bin/sh", &[c"sh", c"-c", cmd]);
-    sys::exit_now(1)
+    exec.run(child)
 }
 
 fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
@@ -161,11 +165,20 @@ fn cmd_pipe_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     let cmd = CString::new(until_nul(&ft.expand_time(command.to_bytes()))).unwrap_or_default();
     drop(ft);
 
-    // Fork the child. The order is fixed: block all signals, fork, then the child clears the
-    // signals of the server and restores the old mask, and the parent restores it.
+    // Fork the child. What the child needs is made first. The order is fixed: block all signals,
+    // fork, then the child clears the signals of the server and restores the old mask, and the
+    // parent restores it.
+    let exec = ChildExec::inherit(
+        c"/bin/sh".to_owned(),
+        vec![c"sh".to_owned(), c"-c".to_owned(), cmd],
+        false,
+    );
+    let tp = server_proc();
     let oldset = sys::sigprocmask_block_all().unwrap_or_default();
     let (pid, error) = match sys::fork() {
-        Ok(Fork::Child(_)) => cmd_pipe_pane_child(parent_end, child_end, out, in_, &oldset, &cmd),
+        Ok(Fork::Child(child)) => {
+            cmd_pipe_pane_child(parent_end, child_end, out, in_, &oldset, tp, &child, &exec)
+        }
         Ok(Fork::Parent(pid)) => (pid, None),
         Err(error) => (-1, Some(error)),
     };

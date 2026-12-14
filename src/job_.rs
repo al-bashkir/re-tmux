@@ -23,8 +23,6 @@
 
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 use std::rc::Rc;
 
 use crate::libc::{
@@ -108,45 +106,49 @@ fn job_handler(id: JobId) -> Option<Rc<dyn JobHandler>> {
     with_state(|s| s.jobs.with(id, |job| Rc::clone(&job.handler)))
 }
 
-/// What a child needs between `fork` and `exec` (all made before the fork).
-struct JobChild<'a> {
+/// A directory where the child can start, and the program that it runs there. The program has the
+/// environment with the PWD of the directory, so the child makes nothing after the fork.
+struct JobPlace {
+    /// The directory that the child enters (`chdir`), or none if the job has no directory.
+    dir: Option<CString>,
+    /// The program with its arguments and its environment, or none if there is nothing to run (no
+    /// command and no arguments).
+    exec: Option<sys::ChildExec>,
+}
+
+/// What a child needs between `fork` and `exec`. All of it is made before the fork, because the
+/// child takes no lock and makes no allocation (see `sys::fork`).
+struct JobChild {
     flags: job_flag,
-    cwd: Option<&'a [u8]>,
-    shell: &'a CStr,
-    argv0: &'a CStr,
-    /// The shell command; if it is `None`, `argv` is run.
-    cmd: Option<&'a CStr>,
-    argv: &'a [&'a CStr],
+    /// The process of the server, for the signals.
+    proc: &'static tmuxproc,
+    /// The places in the order that the child tries them: the directory of the job, the home
+    /// directory, then `/`. The child starts in the first one that it can enter. A job that has no
+    /// directory has one place, with no directory.
+    places: Vec<JobPlace>,
 }
 
 /// The part of a job that runs in the child, between `fork` and `exec`. It never returns. `pipe`
 /// has the two ends of the socket pair (the end of the parent and the end of the child) if the job
-/// has no pty. A call that fails ends the child, as in C.
+/// has no pty. A call that fails ends the child, as in C. The steps are in the order of tmux 3.8:
+/// the signals, the directory, the descriptors, `closefrom`, then the environment and the program.
 fn job_child(
     args: &JobChild,
     child: &ChildProcess,
-    env: &mut Environ,
     oldset: &SignalMask,
     pipe: Option<(OwnedFd, OwnedFd)>,
 ) -> ! {
-    proc_clear_signals(server_proc(), 1);
+    proc_clear_signals(args.proc, 1);
     let _ = sys::sigprocmask_set(oldset);
 
-    if let Some(cwd) = args.cwd {
-        if std::env::set_current_dir(std::ffi::OsStr::from_bytes(cwd)).is_ok() {
-            env.set(b"PWD", environ_flags::empty(), cwd);
-        } else if let Some(home) = find_home()
-            && std::env::set_current_dir(std::ffi::OsStr::from_bytes(home.to_bytes())).is_ok()
-        {
-            env.set(b"PWD", environ_flags::empty(), home.to_bytes());
-        } else if std::env::set_current_dir(Path::new("/")).is_ok() {
-            env.set(b"PWD", environ_flags::empty(), b"/");
-        } else {
-            sys::exit_now(1);
-        }
-    }
-
-    environ_push(child, env);
+    let Some(place) = args.places.iter().find(|place| {
+        place
+            .dir
+            .as_deref()
+            .is_none_or(|dir| sys::chdir(dir).is_ok())
+    }) else {
+        sys::exit_now(1);
+    };
 
     if let Some((parent_end, child_end)) = pipe {
         // The end of the child stays open if it is one of the standard descriptors.
@@ -182,15 +184,10 @@ fn job_child(
     }
     sys::closefrom(STDERR_FILENO + 1);
 
-    if let Some(cmd) = args.cmd {
-        if args.flags.intersects(job_flag::JOB_DEFAULTSHELL) {
-            sys::set_variable(child, b"SHELL", args.shell.to_bytes());
-        }
-        sys::execv(args.shell, &[args.argv0, c"-c", cmd]);
-    } else if let Some(first) = args.argv.first() {
-        sys::execvp(first, args.argv);
+    match &place.exec {
+        Some(exec) => exec.run(child),
+        None => sys::exit_now(1),
     }
-    sys::exit_now(1)
 }
 
 /// Start a job. It returns the ID of the job, or `None` if the pipe or the process could not be
@@ -228,44 +225,75 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         .iter()
         .map_while(|arg| CString::new(arg.as_slice()).ok())
         .collect();
-    let argv_refs: Vec<&CStr> = argv_c.iter().map(CString::as_c_str).collect();
     if spec.cmd.is_some() && cmd_c.is_none() {
         // A command with a NUL byte cannot come from a C string.
         return None;
     }
 
-    let pty = spec.flags.intersects(job_flag::JOB_PTY);
-
-    // The order is fixed: block all signals, fork, then the child clears the signals of the server
-    // and restores the old mask, and the parent restores it.
-    let oldset = sys::sigprocmask_block_all().unwrap_or_default();
-
-    let mut pipe = None;
-    let forked = if pty {
-        let ws = winsize {
-            ws_row: spec.sy as u16,
-            ws_col: spec.sx as u16,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        sys::forkpty(&ws, None).map(|forked| match forked {
-            ForkPty::Parent(pid, master) => (Fork::Parent(pid), Some(master)),
-            ForkPty::Child(child) => (Fork::Child(child), None),
-        })
-    } else {
-        match sys::socketpair() {
-            Ok(ends) => {
-                pipe = Some(ends);
-                sys::fork().map(|forked| (forked, None))
-            }
-            Err(_) => {
-                let _ = sys::sigprocmask_set(&oldset);
-                return None;
+    // The program: the shell with the command, else the first argument (found in the PATH of the
+    // environment of the child), else none.
+    let program = match &cmd_c {
+        Some(cmd) => Some((
+            shell.clone(),
+            vec![argv0, c"-c".to_owned(), cmd.clone()],
+            false,
+        )),
+        None => argv_c
+            .first()
+            .map(|first| (first.clone(), argv_c.clone(), true)),
+    };
+    // The shell sets SHELL for a command only (an argument list has no shell).
+    let set_shell = cmd_c.is_some() && spec.flags.intersects(job_flag::JOB_DEFAULTSHELL);
+    // The environment of the child, with `env` as the base: the order of its variables is the one
+    // that the child had when it set them one after the other (`SHELL` goes at the end if the
+    // environment has none).
+    let make_exec = |env: &Environ| {
+        let (file, args, search_path) = program.as_ref()?;
+        let mut vars = environ_vars(env);
+        if set_shell {
+            vars.push((&b"SHELL"[..], shell.to_bytes()));
+        }
+        Some(sys::ChildExec::new(
+            &vars,
+            file.clone(),
+            args.clone(),
+            *search_path,
+        ))
+    };
+    // The child tries the directory of the job, then the home directory, then `/`, and its PWD is
+    // the one that it entered. A directory with a NUL byte cannot be entered, so it is left out.
+    let mut places = Vec::new();
+    match spec.cwd {
+        None => places.push(JobPlace {
+            dir: None,
+            exec: make_exec(&env),
+        }),
+        Some(cwd) => {
+            let mut dirs: Vec<&[u8]> = vec![cwd];
+            dirs.extend(find_home().map(CStr::to_bytes));
+            dirs.push(b"/");
+            for dir in dirs {
+                let Ok(dir_c) = CString::new(dir) else {
+                    continue;
+                };
+                env.set(b"PWD", environ_flags::empty(), dir);
+                places.push(JobPlace {
+                    dir: Some(dir_c),
+                    exec: make_exec(&env),
+                });
             }
         }
+    }
+    let child_args = JobChild {
+        flags: spec.flags,
+        proc: server_proc(),
+        places,
     };
 
-    match spec.cmd {
+    // 3.8 logs these lines after the fork, so the parent and the child both write them. The child
+    // takes no lock here: the parent writes the first copy before the fork and the second one
+    // after it.
+    let log_start = || match spec.cmd {
         None => {
             argv_log(__func__, spec.argv);
             log_debug!(
@@ -282,7 +310,40 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
             _b(spec.cwd.unwrap_or_default()),
             _b(shell.to_bytes()),
         ),
-    }
+    };
+
+    let pty = spec.flags.intersects(job_flag::JOB_PTY);
+
+    // The order is fixed: block all signals, fork, then the child clears the signals of the server
+    // and restores the old mask, and the parent restores it.
+    let oldset = sys::sigprocmask_block_all().unwrap_or_default();
+
+    let mut pipe = None;
+    let forked = if pty {
+        let ws = winsize {
+            ws_row: spec.sy as u16,
+            ws_col: spec.sx as u16,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        log_start();
+        sys::forkpty(&ws, None).map(|forked| match forked {
+            ForkPty::Parent(pid, master) => (Fork::Parent(pid), Some(master)),
+            ForkPty::Child(child) => (Fork::Child(child), None),
+        })
+    } else {
+        match sys::socketpair() {
+            Ok(ends) => {
+                pipe = Some(ends);
+                log_start();
+                sys::fork().map(|forked| (forked, None))
+            }
+            Err(_) => {
+                let _ = sys::sigprocmask_set(&oldset);
+                return None;
+            }
+        }
+    };
 
     let Ok((forked, master)) = forked else {
         drop(pipe);
@@ -290,18 +351,11 @@ pub fn job_start(spec: &JobSpec, handler: Rc<dyn JobHandler>) -> Option<JobId> {
         return None;
     };
     let pid = match forked {
-        Fork::Child(child) => {
-            let args = JobChild {
-                flags: spec.flags,
-                cwd: spec.cwd,
-                shell: &shell,
-                argv0: &argv0,
-                cmd: cmd_c.as_deref(),
-                argv: &argv_refs,
-            };
-            job_child(&args, &child, &mut env, &oldset, pipe)
+        Fork::Child(child) => job_child(&child_args, &child, &oldset, pipe),
+        Fork::Parent(pid) => {
+            log_start();
+            pid
         }
-        Fork::Parent(pid) => pid,
     };
 
     let _ = sys::sigprocmask_set(&oldset);

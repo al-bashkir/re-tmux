@@ -257,11 +257,6 @@ pub fn environ_vars(env: &Environ) -> Vec<(&[u8], &[u8])> {
         .collect()
 }
 
-/// Make the environment of the child process the variables of `env` (see `environ_vars`).
-pub fn environ_push(child: &crate::sys::ChildProcess, env: &Environ) {
-    crate::sys::set_environment(child, &environ_vars(env));
-}
-
 /// Run `f` with the global environment, or give none if it is not set up. `f` calls no other
 /// server code: it stops with a panic if `f` asks for the global environment again.
 pub fn with_global_environ<R>(f: impl FnOnce(&mut Environ) -> R) -> Option<R> {
