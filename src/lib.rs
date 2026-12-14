@@ -24,6 +24,7 @@
     non_camel_case_types,
     reason = "this lint is here instead of in Cargo.toml because of a bug in rust analyzer"
 )]
+#![deny(unsafe_code)]
 
 mod libc;
 pub(crate) use crate::libc::errno;
@@ -338,6 +339,7 @@ const fn transmute_ptr<T>(value: Option<NonNull<T>>) -> *mut T {
 }
 
 #[inline]
+#[expect(unsafe_code, reason = "not converted yet")]
 const unsafe fn ptr_to_ref<'a, T>(value: *const T) -> Option<&'a T> {
     unsafe { if value.is_null() { None } else { Some(&*value) } }
 }
@@ -1631,6 +1633,7 @@ impl window_pane {
     }
 
     /// Is the pane the active pane of its window? It looks the window up once.
+    #[expect(unsafe_code, reason = "not converted yet")]
     fn is_active(&self) -> bool {
         let w = self.window_ptr();
         // SAFETY: `window_ptr` gives null or the pointer of a window in its table, and nothing frees
@@ -3223,6 +3226,7 @@ impl SyncCharPtr {
     }
 }
 
+#[expect(unsafe_code, reason = "not converted yet")]
 unsafe fn _s(ptr: impl ToU8Ptr) -> DisplayCStrPtr {
     DisplayCStrPtr(ptr.to_u8_ptr())
 }
@@ -3258,6 +3262,7 @@ impl ToU8Ptr for SyncCharPtr {
 /// Display wrapper for a *`c_char` pointer
 #[repr(transparent)]
 struct DisplayCStrPtr(*const u8);
+#[expect(unsafe_code, reason = "not converted yet")]
 impl std::fmt::Display for DisplayCStrPtr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.0.is_null() {
@@ -3344,6 +3349,7 @@ const fn concat_array<const N: usize, const M: usize, const O: usize, T: Copy>(
     out
 }
 
+#[expect(unsafe_code, reason = "not converted yet")]
 pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const u8) -> Cow<'a, str> {
     unsafe { cstr_to_str_(ptr).unwrap() }
 }
@@ -3351,6 +3357,7 @@ pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const u8) -> Cow<'a, str> {
 /// C strings hold bytes, not always UTF-8 (argv, shell output, pane
 /// titles). Borrow valid UTF-8; copy anything else with U+FFFD for each
 /// bad sequence, so bad bytes never panic the server.
+#[expect(unsafe_code, reason = "not converted yet")]
 pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
     unsafe {
         if ptr.is_null() {
@@ -3368,6 +3375,7 @@ pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
 ///
 /// # Safety
 /// `p` is null or a NUL-terminated string which lives as long as `'a`.
+#[expect(unsafe_code, reason = "not converted yet")]
 pub(crate) unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
     // SAFETY: as the caller says.
     (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_bytes())
@@ -3417,6 +3425,7 @@ impl Reverseable for cmp::Ordering {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code, reason = "not converted yet")]
 mod static_table_tests {
     use super::*;
 
@@ -3452,6 +3461,7 @@ mod static_table_tests {
 }
 
 #[cfg(test)]
+#[expect(unsafe_code, reason = "not converted yet")]
 mod display_string_tests {
     use super::*;
 

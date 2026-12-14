@@ -17,6 +17,7 @@
 // `evbuffer_add`, `evbuffer_free` and `server_client_print` (a message to a client takes a raw
 // buffer).
 #![deny(clippy::undocumented_unsafe_blocks)]
+#![expect(unsafe_code, reason = "not converted yet")]
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;

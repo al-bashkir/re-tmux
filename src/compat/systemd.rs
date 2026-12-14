@@ -1,4 +1,5 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
+#![expect(unsafe_code, reason = "not converted yet")]
 
 use std::os::fd::{FromRawFd, OwnedFd};
 

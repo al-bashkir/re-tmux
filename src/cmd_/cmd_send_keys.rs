@@ -17,6 +17,7 @@
 // session, winlink and client, `server_client_handle_key` and `server_client_handle_key_after` take
 // a raw client and key event, and `key_bindings_get` gives the raw pointer of a binding.
 #![deny(clippy::undocumented_unsafe_blocks)]
+#![expect(unsafe_code, reason = "not converted yet")]
 
 use crate::libc::strtol_prefix;
 use crate::*;

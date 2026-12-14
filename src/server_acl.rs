@@ -14,6 +14,7 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 // No forbid: the test `an_update_ends_a_client_with_no_entry` makes a client from zero bytes.
 #![deny(clippy::undocumented_unsafe_blocks)]
+#![cfg_attr(test, expect(unsafe_code, reason = "not converted yet"))]
 
 use crate::libc::id_t;
 use crate::*;

@@ -5,6 +5,7 @@
 //! error comes out as `Errno`. A function does not retry: the caller handles `EINTR` and
 //! `EAGAIN`, as the C code does. Each `unsafe` block has one call and a `// SAFETY:` comment.
 #![deny(clippy::undocumented_unsafe_blocks)]
+#![expect(unsafe_code, reason = "not converted yet")]
 
 use std::fmt;
 use std::io::IoSlice;

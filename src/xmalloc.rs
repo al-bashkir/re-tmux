@@ -9,6 +9,7 @@
 // software must be clearly marked as such, and if the derived work is
 // incompatible with the protocol description in the RFC file, it must be
 // called by a name other than "ssh" or "Secure Shell".
+#![expect(unsafe_code, reason = "not converted yet")]
 use std::{ffi::c_void, mem::MaybeUninit, ptr::NonNull};
 
 use crate::{fatal, fatalx};

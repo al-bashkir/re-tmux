@@ -15,6 +15,7 @@
 // state of a client, and `update_window_offset` calls `tty_update_window_offset`, which follows the
 // session pointers of the clients.
 #![deny(clippy::undocumented_unsafe_blocks)]
+#![expect(unsafe_code, reason = "not converted yet")]
 
 use crate::libc::sscanf_size;
 use crate::options_::*;

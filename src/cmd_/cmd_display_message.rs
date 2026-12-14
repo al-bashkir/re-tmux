@@ -14,6 +14,7 @@
 // No forbid: the message for a control client goes in a raw buffer (`evbuffer_new`,
 // `evbuffer_add`, `evbuffer_free`) to `server_client_print`.
 #![deny(clippy::undocumented_unsafe_blocks)]
+#![expect(unsafe_code, reason = "not converted yet")]
 
 use crate::*;
 
