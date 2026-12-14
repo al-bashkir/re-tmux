@@ -122,16 +122,8 @@ fn zoom_pane(wp: PaneId) {
 }
 
 /// Update the offsets of the clients that show a window, and redraw them if they changed.
-///
-/// (adapter for tty_.rs; known gap: it follows the session pointer of each client)
 fn update_window_offset(w: WindowId) {
-    let wp = window_ptr(w);
-    if !wp.is_null() {
-        // SAFETY: `wp` is the pointer of a live window, from the table just now. The call
-        // reads the sessions of the clients, and `curw` of their sessions, by ID; no scope of a
-        // table is open, so no reference to a client or a session lives.
-        unsafe { tty_update_window_offset(wp) };
-    }
+    tty_update_window_offset(w);
 }
 
 /// Fire the event for a resized window, with the size before and after.

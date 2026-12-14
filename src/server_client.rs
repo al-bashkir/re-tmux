@@ -554,7 +554,7 @@ pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
             libc::gettimeofday(&raw mut (*s).last_attached_time, null_mut());
             (*(*s).curw_ptr()).flags &= !WINLINK_ALERTFLAGS;
             alerts_check_session(session_id_of(s));
-            tty_update_client_offset(c);
+            tty_update_client_offset(client_id_of(c));
             status_timer_start(client_id_of(c));
             server_client_fire_session_changed(c, old);
             server_redraw_client(c);

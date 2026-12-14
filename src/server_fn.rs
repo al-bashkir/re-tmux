@@ -457,11 +457,7 @@ pub fn tty_set_size_id(c: ClientId, sx: u32, sy: u32, xpixel: u32, ypixel: u32) 
 /// Update the offsets of a client for its window (adapter for the commands that have a client ID).
 /// The client has a session with a current window.
 pub fn tty_update_client_offset_id(c: ClientId) {
-    let c = client_ptr_any(c);
-    if !c.is_null() {
-        // SAFETY: the table gave the pointer of a client just now.
-        unsafe { tty_update_client_offset(c) };
-    }
+    tty_update_client_offset(c);
 }
 
 /// Run `f` on the terminal of a client. A client that is gone gives none. `f` writes to the terminal

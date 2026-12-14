@@ -210,16 +210,12 @@ fn screen_write_new_ttyctx() -> tty_ctx {
 
 /// The timer that delays the update of the offset of the clients after a cursor move (`arg` has
 /// the ID of the window in the bits, see `id_bits`). A window that is gone does nothing.
-#[expect(
-    unsafe_code,
-    reason = "the timer callback of libevent calls the tty code with the window pointer"
-)]
 extern "C-unwind" fn screen_write_offset_timer(_fd: i32, _events: i16, arg: *mut c_void) {
-    let Some(w) = with_state(|st| st.windows.find(id_from_bits::<WindowId>(arg))) else {
+    let w = id_from_bits::<WindowId>(arg);
+    if with_state(|st| st.windows.find(w)).is_none() {
         return;
-    };
-    // SAFETY: the entry is live, so the window is valid.
-    unsafe { tty_update_window_offset(w.as_ptr()) };
+    }
+    tty_update_window_offset(w);
 }
 
 /// Update context for client. `wp` is the pane of the context (`TtyTarget::Pane`).

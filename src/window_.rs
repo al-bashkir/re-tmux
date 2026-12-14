@@ -1264,7 +1264,7 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
             window_pane_update_focus(wpptr);
         }
 
-        tty_update_window_offset(wptr);
+        tty_update_window_offset(w);
         server_redraw_window_id(w);
 
         if notify {

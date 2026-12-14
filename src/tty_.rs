@@ -33,8 +33,6 @@
 //!   `tty_term_for_tty`), which take the client and the tty as pointers because they set up the
 //!   back pointer and the flags of the client, and the callbacks of the libevent events, which get
 //!   a pointer;
-//! - the window offset (`tty_window_offset1`, `tty_update_window_offset`,
-//!   `tty_update_client_offset`), which take window and client pointers;
 //! - the tests that build a tty from zero bytes.
 #![deny(unsafe_code)]
 
@@ -1273,146 +1271,211 @@ pub fn tty_window_offset(tty: &tty) -> (i32, u32, u32, u32, u32) {
     (tty.oflag, tty.oox, tty.ooy, tty.osx, tty.osy)
 }
 
-/// What offset should this window be drawn at?
-#[expect(unsafe_code)]
-pub unsafe fn tty_window_offset1(
-    tty_ptr: *mut tty,
-    ox: *mut u32,
-    oy: *mut u32,
-    sx: *mut u32,
-    sy: *mut u32,
-) -> i32 {
-    unsafe {
-        let tty = &*tty_ptr;
-        let c = tty.client;
-        let w = (*(*(*c).session_ptr()).curw_ptr()).window_ptr();
-        let wp = (*w).active_ptr();
-        let cx: u32;
-        let cy: u32;
+/// What the offset of a client depends on. The sizes of the window area are the terminal less the
+/// sidebar and the status lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OffsetInput {
+    tty_sx: u32,
+    tty_sy: u32,
+    sidebar: u32,
+    lines: u32,
+    /// The window that the client shows, and its size.
+    window: WindowId,
+    wsx: u32,
+    wsy: u32,
+    /// The pan of the client (`refresh-client -L -R -U -D`).
+    pan_window: Option<WindowId>,
+    pan_ox: u32,
+    pan_oy: u32,
+    /// The cursor of the active pane in the window, or none if the screen that the pane shows has
+    /// no cursor.
+    cursor: Option<(u32, u32)>,
+}
 
-        let lines: u32 = status_line_size(c);
-        // The window area: the terminal less the sidebar and the status lines.
-        let tsx = tty.sx - sidebar_width(&*c);
+/// What the offset of a client is: the flag (the window is bigger than the client), the offset
+/// and the size of the area that the client shows, and the pan that the client keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Offset {
+    flag: i32,
+    ox: u32,
+    oy: u32,
+    sx: u32,
+    sy: u32,
+    pan_window: Option<WindowId>,
+    pan_ox: u32,
+    pan_oy: u32,
+}
 
-        if tsx >= (*w).sx && tty.sy - lines >= (*w).sy {
-            *ox = 0;
-            *oy = 0;
-            *sx = (*w).sx;
-            *sy = (*w).sy;
+/// What offset should this window be drawn at? The same sums as the C code, with the same wraps.
+fn tty_window_offset1(i: &OffsetInput) -> Offset {
+    // The window area: the terminal less the sidebar and the status lines.
+    let tsx = i.tty_sx - i.sidebar;
+    let mut out = Offset {
+        flag: 0,
+        ox: 0,
+        oy: 0,
+        sx: i.wsx,
+        sy: i.wsy,
+        pan_window: i.pan_window,
+        pan_ox: i.pan_ox,
+        pan_oy: i.pan_oy,
+    };
 
-            (*c).pan_window = None;
-            return 0;
-        }
-
-        *sx = tsx;
-        *sy = tty.sy - lines;
-
-        if (*c).pan_window == Some(WindowId((*w).id)) {
-            if *sx >= (*w).sx {
-                (*c).pan_ox = 0;
-            } else if (*c).pan_ox + *sx > (*w).sx {
-                (*c).pan_ox = (*w).sx - *sx;
-            }
-            *ox = (*c).pan_ox;
-            if *sy >= (*w).sy {
-                (*c).pan_oy = 0;
-            } else if (*c).pan_oy + *sy > (*w).sy {
-                (*c).pan_oy = (*w).sy - *sy;
-            }
-            *oy = (*c).pan_oy;
-            return 1;
-        }
-
-        let shown = window_pane_screen_ptr(wp);
-        if !(*shown).mode.intersects(mode_flag::MODE_CURSOR) {
-            *ox = 0;
-            *oy = 0;
-        } else {
-            cx = ((*wp).xoff as u32).wrapping_add((*shown).cx);
-            cy = ((*wp).yoff as u32).wrapping_add((*shown).cy);
-
-            if cx < *sx {
-                *ox = 0;
-            } else if cx > (*w).sx - *sx {
-                *ox = (*w).sx - *sx;
-            } else {
-                *ox = cx - *sx / 2;
-            }
-
-            if cy < *sy {
-                *oy = 0;
-            } else if cy > (*w).sy - *sy {
-                *oy = (*w).sy - *sy;
-            } else {
-                *oy = (cy - *sy).wrapping_add(1);
-            }
-        }
-
-        (*c).pan_window = None;
-        1
+    if tsx >= i.wsx && i.tty_sy - i.lines >= i.wsy {
+        out.pan_window = None;
+        return out;
     }
+
+    out.flag = 1;
+    out.sx = tsx;
+    out.sy = i.tty_sy - i.lines;
+
+    if i.pan_window == Some(i.window) {
+        if out.sx >= i.wsx {
+            out.pan_ox = 0;
+        } else if out.pan_ox + out.sx > i.wsx {
+            out.pan_ox = i.wsx - out.sx;
+        }
+        out.ox = out.pan_ox;
+        if out.sy >= i.wsy {
+            out.pan_oy = 0;
+        } else if out.pan_oy + out.sy > i.wsy {
+            out.pan_oy = i.wsy - out.sy;
+        }
+        out.oy = out.pan_oy;
+        return out;
+    }
+
+    if let Some((cx, cy)) = i.cursor {
+        out.ox = if cx < out.sx {
+            0
+        } else if cx > i.wsx - out.sx {
+            i.wsx - out.sx
+        } else {
+            cx - out.sx / 2
+        };
+
+        out.oy = if cy < out.sy {
+            0
+        } else if cy > i.wsy - out.sy {
+            i.wsy - out.sy
+        } else {
+            (cy - out.sy).wrapping_add(1)
+        };
+    }
+
+    out.pan_window = None;
+    out
+}
+
+/// The cursor of a pane at `xoff`,`yoff` in its window that shows the screen `s`: none if the
+/// screen has no cursor.
+fn pane_cursor(s: &screen, xoff: i32, yoff: i32) -> Option<(u32, u32)> {
+    s.mode.intersects(mode_flag::MODE_CURSOR).then(|| {
+        (
+            (xoff as u32).wrapping_add(s.cx),
+            (yoff as u32).wrapping_add(s.cy),
+        )
+    })
+}
+
+/// What the offset of a client depends on, read from the tables, and the offset it has now (the
+/// offset and the size). None if the client has no terminal, or no window or active pane to show.
+/// Each table is read in a scope of its own: no table is in a scope when this returns.
+fn offset_input(cid: ClientId) -> Option<(OffsetInput, (u32, u32, u32, u32))> {
+    let (terminal, tty_sx, tty_sy, sidebar, lines, pan_window, pan_ox, pan_oy, old) =
+        with_state(|st| {
+            st.clients.with_any(cid, |c| {
+                (
+                    c.flags.intersects(client_flag::TERMINAL),
+                    c.tty.sx,
+                    c.tty.sy,
+                    sidebar_width(c),
+                    status_line_size_in(st, c),
+                    c.pan_window,
+                    c.pan_ox,
+                    c.pan_oy,
+                    (c.tty.oox, c.tty.ooy, c.tty.osx, c.tty.osy),
+                )
+            })
+        })?;
+    if !terminal {
+        return None;
+    }
+    let window = client_window(cid)?;
+    let (wsx, wsy, active) =
+        with_state(|st| st.windows.with_any(window, |w| (w.sx, w.sy, w.active_id)))?;
+    let cursor = with_state(|st| {
+        st.panes.with_any(active?, |wp| {
+            let (xoff, yoff) = (wp.xoff, wp.yoff);
+            // A pane whose mode is gone shows its base screen.
+            window_pane_with_shown_screen(wp, |s| pane_cursor(s, xoff, yoff))
+                .unwrap_or_else(|| pane_cursor(&wp.base, xoff, yoff))
+        })
+    })?;
+    let input = OffsetInput {
+        tty_sx,
+        tty_sy,
+        sidebar,
+        lines,
+        window,
+        wsx,
+        wsy,
+        pan_window,
+        pan_ox,
+        pan_oy,
+        cursor,
+    };
+    Some((input, old))
 }
 
 /// Update stored offsets for a window and redraw if necessary.
-#[expect(unsafe_code)]
-pub unsafe fn tty_update_window_offset(w: *mut window) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session.is_some()
-                && !(*(*c).session_ptr()).curw_ptr().is_null()
-                && (*(*(*c).session_ptr()).curw_ptr()).window_ptr() == w
-            {
-                tty_update_client_offset(c);
-            }
+pub fn tty_update_window_offset(w: WindowId) {
+    for c in all_client_ids() {
+        if client_window(c) == Some(w) {
+            tty_update_client_offset(c);
         }
     }
 }
 
-/// Update stored offsets for a client and redraw if necessary.
-#[expect(unsafe_code)]
-pub unsafe fn tty_update_client_offset(c: *mut client) {
-    unsafe {
-        let mut ox: u32 = 0;
-        let mut oy: u32 = 0;
-        let mut sx: u32 = 0;
-        let mut sy: u32 = 0;
+/// Update stored offsets for a client and redraw if necessary. No table is in a scope when this
+/// runs: it reads the client, its session, its window and the active pane, each in a scope of its
+/// own, and then writes the client.
+pub fn tty_update_client_offset(cid: ClientId) {
+    let Some((input, old)) = offset_input(cid) else {
+        return;
+    };
+    let out = tty_window_offset1(&input);
+    let new = (out.ox, out.oy, out.sx, out.sy);
 
-        if !(*c).flags.intersects(client_flag::TERMINAL) {
-            return;
-        }
+    with_state(|st| {
+        st.clients.with_mut_any(cid, |c| {
+            c.tty.oflag = out.flag;
+            c.pan_window = out.pan_window;
+            c.pan_ox = out.pan_ox;
+            c.pan_oy = out.pan_oy;
+            if new == old {
+                return;
+            }
 
-        (*c).tty.oflag = tty_window_offset1(
-            &raw mut (*c).tty,
-            &raw mut ox,
-            &raw mut oy,
-            &raw mut sx,
-            &raw mut sy,
-        );
-        if ox == (*c).tty.oox && oy == (*c).tty.ooy && sx == (*c).tty.osx && sy == (*c).tty.osy {
-            return;
-        }
+            log_debug!(
+                "{}: {} offset has changed ({},{} {}x{} -> {},{} {}x{})",
+                "tty_update_client_offset",
+                _b(client_name_of(&c.name)),
+                old.0,
+                old.1,
+                old.2,
+                old.3,
+                new.0,
+                new.1,
+                new.2,
+                new.3,
+            );
 
-        log_debug!(
-            "{}: {} offset has changed ({},{} {}x{} -> {},{} {}x{})",
-            "tty_update_client_offset",
-            _b(client_name_of(&(*c).name)),
-            (*c).tty.oox,
-            (*c).tty.ooy,
-            (*c).tty.osx,
-            (*c).tty.osy,
-            ox,
-            oy,
-            sx,
-            sy,
-        );
-
-        (*c).tty.oox = ox;
-        (*c).tty.ooy = oy;
-        (*c).tty.osx = sx;
-        (*c).tty.osy = sy;
-
-        (*c).flags |= client_flag::REDRAWWINDOW | client_flag::REDRAWSTATUS;
-    }
+            (c.tty.oox, c.tty.ooy, c.tty.osx, c.tty.osy) = new;
+            c.flags |= client_flag::REDRAWWINDOW | client_flag::REDRAWSTATUS;
+        })
+    });
 }
 
 /// Is the region large enough to be worth redrawing once later rather than
@@ -4207,6 +4270,120 @@ mod tests {
         wp.id = id;
         with_state(|st| st.panes.insert(PaneId(id), wp, 0));
         PaneId(id)
+    }
+
+    /// A client of 30x9 on a window of 80x24, whose cursor is at `cursor`, with no sidebar and no
+    /// status line.
+    fn offset_input_at(cursor: Option<(u32, u32)>) -> OffsetInput {
+        OffsetInput {
+            tty_sx: 30,
+            tty_sy: 9,
+            sidebar: 0,
+            lines: 0,
+            window: WindowId(3),
+            wsx: 80,
+            wsy: 24,
+            pan_window: None,
+            pan_ox: 0,
+            pan_oy: 0,
+            cursor,
+        }
+    }
+
+    #[test]
+    fn a_window_that_fits_has_no_offset_and_ends_the_pan() {
+        let mut i = offset_input_at(Some((5, 5)));
+        i.tty_sx = 80;
+        i.tty_sy = 25;
+        i.lines = 1;
+        i.pan_window = Some(WindowId(3));
+        i.pan_ox = 7;
+        let out = tty_window_offset1(&i);
+        assert_eq!(
+            (out.flag, out.ox, out.oy, out.sx, out.sy),
+            (0, 0, 0, 80, 24)
+        );
+        assert_eq!(out.pan_window, None);
+        // The window area is the terminal less the sidebar: with 4 columns taken it does not fit.
+        i.sidebar = 4;
+        let out = tty_window_offset1(&i);
+        assert_eq!((out.flag, out.sx, out.sy), (1, 76, 24));
+    }
+
+    #[test]
+    fn the_offset_follows_the_cursor() {
+        let at = |cx, cy| {
+            let out = tty_window_offset1(&offset_input_at(Some((cx, cy))));
+            (out.flag, out.ox, out.oy, out.sx, out.sy)
+        };
+        // Near the left and top edges the area starts at the edge.
+        assert_eq!(at(5, 3), (1, 0, 0, 30, 9));
+        // In the middle the column is centred, and the row is the one after the cursor less the
+        // height (as in C).
+        assert_eq!(at(40, 12), (1, 25, 4, 30, 9));
+        // At the right and bottom edges the area ends at the edge of the window.
+        assert_eq!(at(70, 20), (1, 50, 15, 30, 9));
+    }
+
+    #[test]
+    fn a_screen_with_no_cursor_has_offset_zero_and_a_window_that_does_not_fit_has_flag_one() {
+        let out = tty_window_offset1(&offset_input_at(None));
+        assert_eq!((out.flag, out.ox, out.oy, out.sx, out.sy), (1, 0, 0, 30, 9));
+    }
+
+    #[test]
+    fn a_pan_of_the_window_is_kept_and_clamped() {
+        let mut i = offset_input_at(Some((70, 20)));
+        i.pan_window = Some(WindowId(3));
+        i.pan_ox = 7;
+        i.pan_oy = 2;
+        let out = tty_window_offset1(&i);
+        // The pan wins over the cursor and stays.
+        assert_eq!((out.flag, out.ox, out.oy), (1, 7, 2));
+        assert_eq!(out.pan_window, Some(WindowId(3)));
+        // A pan past the edge is brought back to the edge: 80 - 30 and 24 - 9.
+        i.pan_ox = 60;
+        i.pan_oy = 20;
+        let out = tty_window_offset1(&i);
+        assert_eq!((out.ox, out.oy, out.pan_ox, out.pan_oy), (50, 15, 50, 15));
+        // The pan of another window does not count, and it ends.
+        i.pan_window = Some(WindowId(4));
+        let out = tty_window_offset1(&i);
+        assert_eq!((out.ox, out.oy), (50, 15));
+        assert_eq!(out.pan_window, None);
+    }
+
+    #[test]
+    fn an_update_of_a_client_with_no_window_changes_nothing() {
+        let a = ready_client(1);
+        // No status lines: with a status line and no session the size is a global option.
+        with_state(|st| {
+            st.clients.with_mut(a, |c| {
+                c.flags |= client_flag::TERMINAL | client_flag::STATUSOFF;
+            })
+        });
+        // The session of the client is not in the table, so it shows no window.
+        tty_update_client_offset(a);
+        tty_update_window_offset(WindowId(3));
+        assert_eq!(
+            with_client(a, |c| (
+                c.tty.oflag,
+                c.flags.intersects(client_flag::REDRAWWINDOW)
+            )),
+            Some((0, false))
+        );
+        drop_all(&[], &[a]);
+    }
+
+    #[test]
+    #[should_panic(expected = "already mutably borrowed")]
+    fn an_update_of_the_client_that_the_walk_holds_panics() {
+        let a = ready_client(1);
+        // The update reads the client by its ID: in the walk it is the one that is borrowed.
+        for_each_client_mut(|_| {
+            tty_update_client_offset(a);
+            ControlFlow::Continue(())
+        });
     }
 
     #[test]
