@@ -12,11 +12,10 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-//! The popup. A popup is in the table of popups and is used by its ID. The unsafe code that is left
-//! is in two items that carry `#[expect(unsafe_code)]` and the reason: the parse of the output of
-//! the job and the input parser, which take pointers of the screen and of the palette of the popup.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+//! The popup. A popup is in the table of popups and is used by its ID. The file has no unsafe code:
+//! the parse of the output of the job takes the screen of the popup out of the popup and puts it
+//! back, and the input parser finds the palette of the popup by its ID.
+#![forbid(unsafe_code)]
 
 use std::rc::Rc;
 
@@ -618,32 +617,34 @@ struct PopupJobHandler {
 }
 
 impl JobHandler for PopupJobHandler {
-    #[expect(
-        unsafe_code,
-        reason = "input_parse_screen takes the screen of the popup as a pointer"
-    )]
     fn update(&self, job: JobId) {
         let data = job_take_output_id(job);
         if data.is_empty() {
             return;
         }
-        let Some((c, s)) = popup_with_mut(self.popup, |pd| (pd.c.id(), &raw mut pd.s)) else {
+        // The screen of the popup is out of the popup for the parse (an empty screen stays in its
+        // place), so no scope of the table is open while the parser writes. The parse reaches the
+        // tty through the callbacks of the popup, which find the popup by its ID and do not read
+        // its screen. The context finds the popup by its ID too.
+        let Some((c, mut s)) =
+            popup_with_mut(self.popup, |pd| (pd.c.id(), std::mem::take(&mut pd.s)))
+        else {
             return;
         };
         popup_set_overlay_clip(c, false);
-        // SAFETY: `s` is the screen of the popup in the table, which stays where it is until the
-        // popup is freed. The parse reaches the tty through the callbacks of the popup and the
-        // screen of the popup, and no scope of the table is open here. The context finds the
-        // popup by its ID.
-        unsafe {
-            input_parse_screen(
-                InputOwner::Popup(self.popup),
-                s,
-                WriteTarget::Popup(self.popup),
-                &data,
-            );
-        }
+        input_parse_screen(
+            InputOwner::Popup(self.popup),
+            &mut s,
+            WriteTarget::Popup(self.popup),
+            &data,
+        );
         popup_set_overlay_clip(c, true);
+        // The popup can be gone after the parse (the job of the popup can close it): the screen
+        // is then not put back, and it is freed here.
+        let put_back = popup_with_mut(self.popup, |pd| std::mem::swap(&mut pd.s, &mut s));
+        if put_back.is_none() {
+            screen_free(&mut s);
+        }
     }
 
     fn complete(&self, job: JobId) {

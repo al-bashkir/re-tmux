@@ -33,17 +33,11 @@
 //! - Special handling for ESC inside a DCS to allow arbitrary byte sequences to
 //!   be passed to the underlying terminals.
 //!
-//! The unsafe code of the file is in the items with `expect(unsafe_code)`. The file is not
-//! `forbid(unsafe_code)` for these items only:
-//!
-//! - `input_parse_screen`: the popup and the view mode give the screen to write to as a raw
-//!   pointer.
-//! - The test helper that parses random streams (`parse_streams`).
-//!
-//! The parser finds the palette of its pane or popup by the ID of its owner, when it needs it. A
-//! view mode has no palette, and the parser of the test that parses random streams holds a palette
-//! of its own.
-#![deny(unsafe_code)]
+//! The file has no unsafe code. The parser finds the palette of its pane or popup by the ID of its
+//! owner, when it needs it. A view mode has no palette, and the parser of the test that parses
+//! random streams holds a palette of its own. The popup and the view mode give the screen to write
+//! to as a borrow that they take out of their owner for the parse.
+#![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1410,29 +1404,18 @@ fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
 }
 
 /// Parse given input for the screen `s` of an owner (a popup or a view mode). `target` starts the
-/// screen write context.
-///
-/// # Safety
-/// `s` is valid for the parse.
-#[expect(unsafe_code)]
-pub unsafe fn input_parse_screen(
-    owner: InputOwner,
-    s: *mut screen,
-    target: WriteTarget,
-    buf: &[u8],
-) {
+/// screen write context. The caller takes the screen out of its owner and puts it back after the
+/// parse, so no table is open while the parser writes (the target finds the owner by its ID).
+pub fn input_parse_screen(owner: InputOwner, s: &mut screen, target: WriteTarget, buf: &[u8]) {
     if buf.is_empty() {
         return;
     }
     let Some(mut ictx) = input_take(owner) else {
         return;
     };
-    // SAFETY: the caller gives the screen, and the context is started for the parse.
-    unsafe {
-        let mut sctx = screen_write_start_target(s, target);
-        input_parse(&mut ictx, &mut sctx, buf);
-        sctx.stop();
-    }
+    let mut sctx = screen_write_start_screen(s, target);
+    input_parse(&mut ictx, &mut sctx, buf);
+    sctx.stop();
     input_put(owner, ictx);
 }
 
@@ -4355,7 +4338,7 @@ mod no_panic_tests {
     use std::process::Command;
 
     use super::*;
-    use crate::options_::options_default;
+    use crate::options_::options_make_global_defaults;
 
     /// The variable that makes a run the child. Its value is the number of byte streams.
     const STREAMS: &str = "RETMUX_INPUT_NO_PANIC_STREAMS";
@@ -4505,27 +4488,10 @@ mod no_panic_tests {
     }
 
     /// Parse `streams` byte streams, each in pieces, on a new parser and a new screen.
-    #[expect(unsafe_code)]
     fn parse_streams(streams: usize) {
-        // SAFETY: this is the child process: nothing else sets the globals or uses libevent. The
-        // entries of the options table live as long as the process.
-        unsafe {
-            event_init();
-            set_global_options(options::new_root());
-            set_global_s_options(options::new_root());
-            set_global_w_options(options::new_root());
-            for oe in &OPTIONS_TABLE {
-                if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                    options_default(global_options(), oe);
-                }
-                if oe.scope & OPTIONS_TABLE_SESSION != 0 {
-                    options_default(global_s_options(), oe);
-                }
-                if oe.scope & OPTIONS_TABLE_WINDOW != 0 {
-                    options_default(global_w_options(), oe);
-                }
-            }
-        }
+        // This is the child process: nothing else sets the globals or uses libevent.
+        let _base = EventBase::new().expect("event base");
+        options_make_global_defaults();
 
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         for _ in 0..streams {
@@ -4537,26 +4503,24 @@ mod no_panic_tests {
                 rng.below(50) as u32,
             );
             let with_palette = rng.below(2) == 0;
-            // SAFETY: the parser has no pane and no client, so the parse reads only its screen, its
+            // The parser has no pane and no client, so the parse reads only its screen, its
             // palette (which it holds) and the globals above. Each piece of bytes is a started and
             // stopped screen write.
-            unsafe {
-                let mut s = screen_new(sx, sy, limit);
-                let mut ictx = input_new(InputOwner::Copy(ModeId(0)));
-                if with_palette {
-                    ictx.own_palette = Some(colour_palette_init());
-                }
-                let mut rest = &data[..];
-                while !rest.is_empty() {
-                    let (piece, after) = rest.split_at((1 + rng.below(64)).min(rest.len()));
-                    let mut sctx = screen_write_start_target(&raw mut s, WriteTarget::None);
-                    input_parse(&mut ictx, &mut sctx, piece);
-                    sctx.stop();
-                    rest = after;
-                }
-                drop(ictx);
-                screen_free(&mut s);
+            let mut s = screen_new(sx, sy, limit);
+            let mut ictx = input_new(InputOwner::Copy(ModeId(0)));
+            if with_palette {
+                ictx.own_palette = Some(colour_palette_init());
             }
+            let mut rest = &data[..];
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at((1 + rng.below(64)).min(rest.len()));
+                let mut sctx = screen_write_start_screen(&mut s, WriteTarget::None);
+                input_parse(&mut ictx, &mut sctx, piece);
+                sctx.stop();
+                rest = after;
+            }
+            drop(ictx);
+            screen_free(&mut s);
         }
     }
 

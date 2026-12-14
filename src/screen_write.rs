@@ -614,19 +614,21 @@ pub fn screen_write_start_input_id(id: PaneId) -> Option<screen_write_ctx<'stati
     }
 }
 
-/// Initialize writing with a target that has no pane.
-///
-/// # Safety
-/// `s` is a screen with a grid. For the rest, see `screen_write_init`.
+/// Initialize writing to a screen with a target that has no pane. The context holds the borrow of
+/// the screen for its whole life, so nothing else changes or frees the screen while it writes. This
+/// panics if the screen has no grid (it is not initialised).
 #[expect(
     unsafe_code,
-    reason = "a context is made from a screen pointer: it keeps it for the writes"
+    reason = "the init function takes a screen pointer: the context keeps the screen borrowed"
 )]
-pub unsafe fn screen_write_start_target<'a>(
-    s: *mut screen,
+pub fn screen_write_start_screen<'a>(
+    s: &'a mut screen,
     target: WriteTarget,
 ) -> screen_write_ctx<'a> {
-    // SAFETY: as the caller says.
+    // The panic is the one of `screen::grid`.
+    s.grid();
+    // SAFETY: `s` is a screen with a grid (checked above), and it stays borrowed for `'a`, the
+    // life of the context.
     let mut ctx = unsafe { screen_write_init(s) };
     ctx.target = target;
     ctx

@@ -708,6 +708,32 @@ pub unsafe fn options_default(
     unsafe { options_default_parsed(oo, oe, None) }
 }
 
+/// Make the global sets of options of this thread, each with the default values of the table (for
+/// the tests of code that reads the options).
+#[cfg(test)]
+#[expect(unsafe_code)]
+pub fn options_make_global_defaults() {
+    set_global_options(options::new_root());
+    set_global_s_options(options::new_root());
+    set_global_w_options(options::new_root());
+
+    // SAFETY: each global set was just made, and the entries of the table live as long as the
+    // process. Nothing else uses the sets here.
+    unsafe {
+        for oe in &OPTIONS_TABLE {
+            if oe.scope & OPTIONS_TABLE_SERVER != 0 {
+                options_default(global_options(), oe);
+            }
+            if oe.scope & OPTIONS_TABLE_SESSION != 0 {
+                options_default(global_s_options(), oe);
+            }
+            if oe.scope & OPTIONS_TABLE_WINDOW != 0 {
+                options_default(global_w_options(), oe);
+            }
+        }
+    }
+}
+
 /// The list that the default value of a command option makes (none for another option). The parse
 /// reads the aliases from the options of the server, so a caller that is inside a write gets the
 /// list before the write and gives it to `options_default_parsed`.

@@ -14,9 +14,9 @@
 
 //! The copy mode and the view mode. The data of a mode is in the table of the modes and is used by
 //! the mode ID, in scopes of the table. The unsafe code that is left is in items that carry
-//! `#[expect(unsafe_code)]` and the reason: the grid beside the data, the write contexts and the
-//! parse into the backing screen (they take screen pointers), and the adapter for a caller that has
-//! a pane pointer.
+//! `#[expect(unsafe_code)]` and the reason: the grid beside the data, the write contexts (they take
+//! screen pointers), and the adapter for a caller that has a pane pointer. The parse into the
+//! backing screen takes the screen out of the data and puts it back.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -148,7 +148,7 @@ enum ModeCtx {
 /// Start a write context for a screen of the copy mode or view mode `id`. It gives none if the
 /// mode has no data. The caller stops the context before it returns, and starts no other context
 /// for the screen while this one is live (but for the parse of `window_copy_parse_backing`, which
-/// the backing screen takes while it is written).
+/// takes the backing screen out of its box while it writes, and does not move the box).
 #[expect(unsafe_code, reason = "a write context starts from a screen pointer")]
 fn window_copy_start_ctx(id: ModeId, to: ModeCtx) -> Option<screen_write_ctx<'static>> {
     let screen = with_state(|st| {
@@ -1621,25 +1621,20 @@ fn window_copy_add_text(pane: PaneId, add: WindowCopyAdd) {
 }
 
 /// Parse text into the backing screen of the copy mode or view mode `id`, as the parser of the mode
-/// reads it (nothing is parsed for a mode that has no parser). The parser takes the screen as a
-/// pointer: the context of the caller writes to the same screen.
-#[expect(
-    unsafe_code,
-    reason = "input_parse_screen takes the screen as a pointer, and the write context holds it too"
-)]
+/// reads it (nothing is parsed for a mode that has no parser). The backing screen is out of the
+/// data for the parse (an empty screen stays in its box, which does not move, so the write context
+/// of the caller keeps its pointer), and the parser writes to it as to a screen that it owns.
 fn window_copy_parse_backing(id: ModeId, text: &[u8]) {
-    let Some(screen) = window_copy_mode_get_screen(id) else {
+    let Some(mut backing) = window_copy_with_data(id, |data| std::mem::take(&mut *data.backing))
+    else {
         return;
     };
-    // SAFETY: the backing screen is in the data of the mode, which stays at its place until the
-    // mode is freed, and has a grid.
-    unsafe {
-        input_parse_screen(
-            InputOwner::Copy(id),
-            screen.as_ptr(),
-            WriteTarget::Copy,
-            text,
-        );
+    input_parse_screen(InputOwner::Copy(id), &mut backing, WriteTarget::Copy, text);
+    // The mode is not freed by a parse, but a screen that cannot go back is freed here.
+    let put_back =
+        window_copy_with_data(id, |data| std::mem::swap(&mut *data.backing, &mut backing));
+    if put_back.is_none() {
+        screen_free(&mut backing);
     }
 }
 
