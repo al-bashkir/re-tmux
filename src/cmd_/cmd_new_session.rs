@@ -267,7 +267,7 @@ fn cmd_new_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     if let Some(c) = c
         && !detached
         && !already_attached
-        && let Err(cause) = server_client_open_id(c)
+        && let Err(cause) = server_client_open(c)
     {
         cmdq_error_id!(item, "open terminal failed: {}", _b(&cause));
         return cmd_retval::CMD_RETURN_ERROR;

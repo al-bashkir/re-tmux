@@ -49,10 +49,6 @@ pub unsafe fn xcalloc_box<T>() -> Box<T> {
     unsafe { Box::<T>::new_zeroed().assume_init() }
 }
 
-pub unsafe fn xstrdup(str: *const u8) -> NonNull<u8> {
-    NonNull::new(unsafe { crate::libc::strdup(str) }).unwrap_or_else(|| fatal("xstrdup"))
-}
-
 /// Copy the bytes to new memory, with a NUL after them: for code that still frees a string with
 /// `free_`.
 pub fn xstrdup_bytes(bytes: &[u8]) -> NonNull<u8> {
@@ -63,16 +59,4 @@ pub fn xstrdup_bytes(bytes: &[u8]) -> NonNull<u8> {
         out.as_ptr().add(bytes.len()).write(b'\0');
     }
     out
-}
-
-macro_rules! format_nul {
-   ($fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::xmalloc::format_nul_(format_args!($fmt $(, $args)*))
-    };
-}
-pub(crate) use format_nul;
-pub(crate) fn format_nul_(args: std::fmt::Arguments) -> *mut u8 {
-    let mut s = args.to_string();
-    s.push('\0');
-    s.leak().as_mut_ptr()
 }

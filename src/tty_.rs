@@ -27,10 +27,10 @@
 //! - the pane target of a command (`TtyTarget::set_client`), which takes a pane pointer from the
 //!   table (the walk over the clients of a write, `tty_write`, borrows each client through the
 //!   table, and the image commands go by the IDs of the client and the pane);
-//! - the start of the life of the tty (`tty_init`, `tty_open`, `tty_update_features`, and
-//!   `tty_term_for_tty`), which take the client and the tty as pointers because they set up the
-//!   back pointer and the flags of the client, and the callbacks of the libevent events, which get
-//!   a pointer;
+//! - the set-up of the tty (`tty_init`), which zeroes the tty and sets the back pointer, and the
+//!   callbacks of the libevent events, which find the client by a pointer from the table. The
+//!   rest of the life of the tty before it is open (`tty_open`, `tty_update_features`,
+//!   `tty_term_for_tty`) takes `&mut client` and is safe;
 //! - the tests that build a tty from zero bytes.
 #![deny(unsafe_code)]
 
@@ -90,65 +90,52 @@ pub fn tty_create_log() {
     TTY_LOG.with_borrow_mut(|log| *log = file);
 }
 
-/// The descriptor of a client, or None if it has none: the client owns it, and this borrow has no
-/// lifetime of its own.
-///
-/// # Safety
-/// `c` points to a client, and its descriptor is open as long as the result is used.
+/// Set up the tty of a client for its descriptor. It fails with the tty as it was if the client has
+/// no descriptor or the descriptor is not a terminal. It fails after the reset of the tty (the size
+/// is 0 then) if the attributes of the terminal cannot be read.
 #[expect(unsafe_code)]
-pub unsafe fn client_fd<'a>(c: *const client) -> Option<std::os::fd::BorrowedFd<'a>> {
-    // SAFETY: as the caller says; a negative number is no descriptor.
-    unsafe {
-        let fd = (*c).fd_raw();
-        (fd >= 0).then(|| std::os::fd::BorrowedFd::borrow_raw(fd))
+pub fn tty_init(c: &mut client) -> Result<(), ()> {
+    let client_ptr: *mut client = std::ptr::from_mut(c);
+    let Some(fd) = c.fd.as_deref().map(std::os::fd::AsFd::as_fd) else {
+        return Err(());
+    };
+    if !sys::isatty(fd) {
+        return Err(());
     }
-}
 
-#[expect(unsafe_code)]
-pub unsafe fn tty_init(tty_ptr: *mut tty, c: *mut client) -> i32 {
-    unsafe {
-        let Some(fd) = client_fd(c) else {
-            return -1;
-        };
-        if !sys::isatty(fd) {
-            return -1;
-        }
+    let tty = &mut c.tty;
+    // The fields that the client had before the tty took them (the overlay, the theme and the
+    // count of lost bytes) are not a part of the set-up: they stay as they are.
+    let (overlay, overlay_clip, theme, theme_colours, total_discarded) = (
+        tty.overlay,
+        tty.overlay_clip,
+        tty.theme,
+        tty.theme_colours,
+        tty.total_discarded,
+    );
+    // SAFETY: all zero bytes are a valid tty. The tty drops nothing here: the client made it with
+    // no event, buffer, terminal or timer set, and it is set up once.
+    unsafe { memset0(tty) };
+    tty.client = client_ptr;
+    tty.name.clone_from(&c.name);
+    tty.overlay = overlay;
+    tty.overlay_clip = overlay_clip;
+    tty.theme = theme;
+    tty.theme_colours = theme_colours;
+    tty.total_discarded = total_discarded;
 
-        // The fields that the client had before the tty took them (the overlay, the theme and the
-        // count of lost bytes) are not a part of the set-up: they stay as they are.
-        let (overlay, overlay_clip, theme, theme_colours, total_discarded) = {
-            let tty = &*tty_ptr;
-            (
-                tty.overlay,
-                tty.overlay_clip,
-                tty.theme,
-                tty.theme_colours,
-                tty.total_discarded,
-            )
-        };
-        memset0(tty_ptr);
-        let tty = &mut *tty_ptr;
-        tty.client = c;
-        tty.name.clone_from(&(*c).name);
-        tty.overlay = overlay;
-        tty.overlay_clip = overlay_clip;
-        tty.theme = theme;
-        tty.theme_colours = theme_colours;
-        tty.total_discarded = total_discarded;
+    tty.cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
+    tty.ccolour = -1;
+    tty.fg = -1;
+    tty.bg = -1;
+    tty.mouse_last_pane = -1;
 
-        tty.cstyle = screen_cursor_style::SCREEN_CURSOR_DEFAULT;
-        tty.ccolour = -1;
-        tty.fg = -1;
-        tty.bg = -1;
-        tty.mouse_last_pane = -1;
-
-        match sys::tcgetattr(fd) {
-            Ok(tio) => tty.tio = tio,
-            Err(_) => return -1,
-        }
-
-        0
+    match sys::tcgetattr(fd) {
+        Ok(tio) => tty.tio = tio,
+        Err(_) => return Err(()),
     }
+
+    Ok(())
 }
 
 pub fn tty_resize(tty: &mut tty) {
@@ -464,52 +451,55 @@ pub extern "C-unwind" fn tty_write_callback(_fd: i32, _events: i16, data: *mut c
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn tty_open(tty_ptr: *mut tty, cause: *mut *mut u8) -> i32 {
-    unsafe {
-        let c = (*tty_ptr).client;
-        // The flag of the client is copied when the tty opens: only the features of the terminal
-        // change it later (`tty_apply_client_features`).
-        (*tty_ptr).utf8 = (*c).flags.intersects(client_flag::UTF8);
-        let term = tty_term_for_tty(tty_ptr, cause);
-        let tty = &mut *tty_ptr;
-
-        tty.term = term;
-        if tty.term.is_none() {
-            tty_close(tty);
-            return -1;
+/// Open the tty of a client: make its terminal from what the client sent, make the events and the
+/// buffers of the descriptor, and start the tty. The error is the text of the cause: the terminal
+/// cannot be used. A client that has no descriptor (it is not a terminal) is an error too.
+pub fn tty_open(c: &mut client) -> Result<(), Vec<u8>> {
+    // The flag of the client is copied when the tty opens: only the features of the terminal
+    // change it later (`tty_apply_client_features`).
+    c.tty.utf8 = c.flags.intersects(client_flag::UTF8);
+    let term = match tty_term_for_tty(c) {
+        Ok(term) => term,
+        Err(cause) => {
+            tty_close(&mut c.tty);
+            return Err(cause);
         }
-        tty.flags |= tty_flags::TTY_OPENED;
+    };
+    c.tty.term = Some(term);
+    c.tty.flags |= tty_flags::TTY_OPENED;
 
-        tty.flags &= !(tty_flags::TTY_NOCURSOR
-            | tty_flags::TTY_FREEZE
-            | tty_flags::TTY_BLOCK
-            | tty_flags::TTY_TIMER);
+    c.tty.flags &= !(tty_flags::TTY_NOCURSOR
+        | tty_flags::TTY_FREEZE
+        | tty_flags::TTY_BLOCK
+        | tty_flags::TTY_TIMER);
 
-        // SAFETY: the descriptor of the client is open while its tty is open: the events go before
-        // it is closed (`tty_close`).
-        let fd = std::os::fd::BorrowedFd::borrow_raw((*c).fd_raw());
-        let bits = id_bits(client_id_of(c));
-        tty.event_in = Some(Event::new_fd(
-            fd,
-            EV_PERSIST | EV_READ,
-            tty_read_callback,
-            bits,
-        ));
-        tty.in_ = Some(EvBuffer::new());
+    let bits = id_bits(ClientId(c.id));
+    let Some(fd) = c.fd.as_deref().map(std::os::fd::AsFd::as_fd) else {
+        tty_close(&mut c.tty);
+        return Err(b"not a terminal".to_vec());
+    };
+    let tty = &mut c.tty;
+    // The descriptor of the client is open while its tty is open: the events go before it is
+    // closed (`tty_close`).
+    tty.event_in = Some(Event::new_fd(
+        fd,
+        EV_PERSIST | EV_READ,
+        tty_read_callback,
+        bits,
+    ));
+    tty.in_ = Some(EvBuffer::new());
 
-        tty.event_out = Some(Event::new_fd(fd, EV_WRITE, tty_write_callback, bits));
-        tty.out = Some(EvBuffer::new());
+    tty.event_out = Some(Event::new_fd(fd, EV_WRITE, tty_write_callback, bits));
+    tty.out = Some(EvBuffer::new());
 
-        tty.clipboard_timer.set(tty_clipboard_query_callback, bits);
-        tty.start_timer.set(tty_start_timer_callback, bits);
-        tty.timer.set(tty_timer_callback, bits);
+    tty.clipboard_timer.set(tty_clipboard_query_callback, bits);
+    tty.start_timer.set(tty_start_timer_callback, bits);
+    tty.timer.set(tty_timer_callback, bits);
 
-        tty_start_tty(tty);
-        tty_keys_build(tty);
+    tty_start_tty(tty);
+    tty_keys_build(tty);
 
-        0
-    }
+    Ok(())
 }
 
 #[expect(unsafe_code)]
@@ -517,21 +507,21 @@ pub extern "C-unwind" fn tty_start_timer_callback(_fd: i32, _events: i16, data: 
     let Some(c) = tty_event_client(data) else {
         return;
     };
-    // SAFETY: `c` is a client that is not freed (see `tty_event_client`), and the tty is a part
-    // of it. No reference to the tty lives across `tty_update_features`, which takes a pointer.
-    unsafe {
-        let tty = &raw mut (*c.as_ptr()).tty;
-        log_debug!("{}: start timer fired", (*tty).client_name());
-        if !(*tty)
-            .flags
-            .intersects(tty_flags::TTY_HAVEDA | tty_flags::TTY_HAVEDA2 | tty_flags::TTY_HAVEXDA)
-        {
-            tty_update_features(tty);
-        }
-        (*tty).flags |= TTY_ALL_REQUEST_FLAGS;
-
-        (*tty).flags &= !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG);
+    // SAFETY: `c` is a client that is not freed (see `tty_event_client`). The function calls no
+    // server code (the update of the features only writes the output of the tty and sets a flag
+    // of the client), so nothing reaches the client by another path while this reference lives.
+    let c = unsafe { &mut *c.as_ptr() };
+    log_debug!("{}: start timer fired", c.tty.client_name());
+    if !c
+        .tty
+        .flags
+        .intersects(tty_flags::TTY_HAVEDA | tty_flags::TTY_HAVEDA2 | tty_flags::TTY_HAVEXDA)
+    {
+        tty_update_features(c);
     }
+    c.tty.flags |= TTY_ALL_REQUEST_FLAGS;
+
+    c.tty.flags &= !(tty_flags::TTY_WAITBG | tty_flags::TTY_WAITFG);
 }
 
 fn tty_start_start_timer(tty: &tty) {
@@ -815,38 +805,37 @@ pub fn tty_free(tty: &mut tty) {
     tty.r = None;
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn tty_update_features(tty_ptr: *mut tty) {
-    unsafe {
-        let tty = &mut *tty_ptr;
-        let c = tty.client;
-
-        let term = tty.term.as_deref_mut().expect("the tty has no terminal");
-        let applied = tty_apply_client_features(c, term);
-        if applied.utf8 {
-            tty.utf8 = true;
-        }
-        if applied.new {
-            tty_term_apply_overrides(term, &tty_option_strings("terminal-overrides"));
-        }
-
-        if tty_use_margin(tty) {
-            tty_putcode(tty, tty_code_code::TTYC_ENMG);
-        }
-        if options_global_number("extended-keys") != 0 {
-            tty_putcode(tty, tty_code_code::TTYC_ENEKS);
-        }
-        if options_global_number("focus-events") != 0 {
-            tty_putcode(tty, tty_code_code::TTYC_ENFCS);
-        }
-        tty_putcode(tty, tty_code_code::TTYC_ENESC);
-
-        // Features might have changed since the first draw during attach. For
-        // example, this happens when DA responses are received.
-        server_redraw_client(c);
-
-        tty_invalidate(tty);
+/// Apply the features of a client to its terminal, and redraw the client. The client is in the table
+/// and has an open terminal. This calls no server code: the client is not looked up by its ID, and
+/// the redraw is the flags that `server_redraw_client` sets.
+pub fn tty_update_features(c: &mut client) {
+    let term = c.tty.term.as_deref_mut().expect("the tty has no terminal");
+    if tty_apply_client_features(
+        c.term_features & !c.term_nofeatures,
+        &mut c.flags,
+        &mut c.tty.utf8,
+        term,
+    ) {
+        tty_term_apply_overrides(term, &tty_option_strings("terminal-overrides"));
     }
+
+    let tty = &mut c.tty;
+    if tty_use_margin(tty) {
+        tty_putcode(tty, tty_code_code::TTYC_ENMG);
+    }
+    if options_global_number("extended-keys") != 0 {
+        tty_putcode(tty, tty_code_code::TTYC_ENEKS);
+    }
+    if options_global_number("focus-events") != 0 {
+        tty_putcode(tty, tty_code_code::TTYC_ENFCS);
+    }
+    tty_putcode(tty, tty_code_code::TTYC_ENESC);
+
+    // Features might have changed since the first draw during attach. For
+    // example, this happens when DA responses are received.
+    c.flags |= CLIENT_ALLREDRAWFLAGS;
+
+    tty_invalidate(&mut c.tty);
 }
 
 /// Write the bytes straight to the descriptor of the terminal, up to 5 tries: the output buffer
@@ -3821,15 +3810,11 @@ pub fn tty_option_strings(option: &str) -> Vec<Vec<u8>> {
 
 /// The client that a terminal is made for (adapter for `tty_term_create`: the client, its
 /// environment and its features are not rewritten).
-struct TermHost(*mut client);
+struct TermHost<'a>(&'a mut client);
 
-#[expect(unsafe_code)]
-impl TermClient for TermHost {
+impl TermClient for TermHost<'_> {
     fn name(&self) -> Vec<u8> {
-        // SAFETY: the client of a tty that opens is valid.
-        unsafe { (*self.0).name.as_deref() }
-            .unwrap_or_default()
-            .to_vec()
+        self.0.name.as_deref().unwrap_or_default().to_vec()
     }
 
     fn option_strings(&self, option: &str) -> Vec<Vec<u8>> {
@@ -3837,79 +3822,61 @@ impl TermClient for TermHost {
     }
 
     fn parse_features(&mut self, features: &[u8], sep: &[u8]) {
-        // SAFETY: the client of a tty that opens is valid, and nothing else uses its features now.
-        unsafe {
-            tty_parse_features(
-                features,
-                sep,
-                &mut (*self.0).term_features,
-                Some(&mut (*self.0).term_nofeatures),
-            );
-        }
+        tty_parse_features(
+            features,
+            sep,
+            &mut self.0.term_features,
+            Some(&mut self.0.term_nofeatures),
+        );
     }
 
     fn colorterm(&self) -> Option<Vec<u8>> {
-        // SAFETY: the client of a tty that opens is valid.
-        unsafe { (*self.0).environ.as_deref() }?
+        self.0
+            .environ
+            .as_deref()?
             .find(b"COLORTERM")?
             .value()
             .map(<[u8]>::to_vec)
     }
 
     fn apply_features(&mut self, term: &mut tty_term) -> bool {
-        // SAFETY: the client of a tty that opens is valid, and no reference to its tty lives now.
-        unsafe {
-            let applied = tty_apply_client_features(self.0, term);
-            if applied.utf8 {
-                (*self.0).tty.utf8 = true;
-            }
-            applied.new
-        }
+        let c = &mut *self.0;
+        tty_apply_client_features(
+            c.term_features & !c.term_nofeatures,
+            &mut c.flags,
+            &mut c.tty.utf8,
+            term,
+        )
     }
 }
 
-/// Apply the features of the client `c` to its terminal. The client shows UTF-8 after the feature
-/// "utf8": the flag of the client is set, and the caller sets the copy of it in the tty (adapter
-/// for the client, which the tty holds by pointer).
-///
-/// # Safety
-/// `c` points to a client.
-#[expect(unsafe_code)]
-unsafe fn tty_apply_client_features(c: *mut client, term: &mut tty_term) -> AppliedFeatures {
-    // SAFETY: as the caller says. Each field is read and written by itself.
-    unsafe {
-        let applied = tty_apply_features((*c).term_features & !(*c).term_nofeatures, term);
-        if applied.utf8 {
-            (*c).flags |= client_flag::UTF8;
-        }
-        applied
+/// Apply the features `features` of a client to its terminal. True if the terminal gets a new
+/// feature. The client shows UTF-8 after the feature "utf8": its flag and the copy of the flag in
+/// its tty are set.
+fn tty_apply_client_features(
+    features: i32,
+    flags: &mut client_flag,
+    utf8: &mut bool,
+    term: &mut tty_term,
+) -> bool {
+    let applied = tty_apply_features(features, term);
+    if applied.utf8 {
+        *flags |= client_flag::UTF8;
+        *utf8 = true;
     }
+    applied.new
 }
 
-/// Make the terminal of a tty from the name and the capabilities that its client sent. It gives
-/// none and the text of the error in `cause` (the caller frees it) if the terminal cannot be used.
-///
-/// # Safety
-/// `tty` is the tty of a client, and `cause` can be written.
-#[expect(unsafe_code)]
-pub unsafe fn tty_term_for_tty(tty: *mut tty, cause: *mut *mut u8) -> Option<Box<tty_term>> {
-    // SAFETY: as the caller says. The capabilities are C strings that the client owns.
-    unsafe {
-        let c = (*tty).client;
-        let caps: Vec<Vec<u8>> = (*c)
-            .term_caps
-            .iter()
-            .flat_map(|caps| caps.iter().map(|cap| cap.to_vec()))
-            .collect();
-        let name = (*c).term_name.as_deref().unwrap_or_default();
-        match tty_term_create(&mut TermHost(c), name, &caps) {
-            Ok(term) => Some(term),
-            Err(text) => {
-                *cause = xstrdup_bytes(&text).as_ptr();
-                None
-            }
-        }
-    }
+/// Make the terminal of a client from the name and the capabilities that it sent. The error is the
+/// text of the cause: the terminal cannot be used.
+pub fn tty_term_for_tty(c: &mut client) -> Result<Box<tty_term>, Vec<u8>> {
+    let caps: Vec<Vec<u8>> = c
+        .term_caps
+        .iter()
+        .flat_map(|caps| caps.iter().map(|cap| cap.to_vec()))
+        .collect();
+    let name = c.term_name.as_deref().unwrap_or_default().to_vec();
+    tty_term_create(&mut TermHost(c), &name, &caps)
 }
 
 /// Decode the vis(3) escapes of the text (as `strunvis` does, up to the first NUL byte of the
@@ -4031,7 +3998,6 @@ mod tests {
     /// pseudo terminal, which needs no process): the tty is reset, but the overlay, the theme, the
     /// theme colours and the count of lost bytes stay, and the tty takes a copy of the name.
     #[test]
-    #[expect(unsafe_code)]
     fn the_set_up_of_a_tty_keeps_the_fields_that_the_client_had_before() {
         let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
@@ -4054,9 +4020,7 @@ mod tests {
         c.tty.written = 9;
         c.tty.utf8 = true;
 
-        let cp: *mut client = &mut *c;
-        // SAFETY: `cp` is the client in the box, which is not moved, and nothing else uses it.
-        assert_eq!(unsafe { tty_init(&raw mut (*cp).tty, cp) }, 0);
+        assert!(tty_init(&mut c).is_ok());
 
         assert!(c.tty.overlay_clip);
         assert!(c.tty.overlay.is_none());

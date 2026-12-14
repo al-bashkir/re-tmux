@@ -341,33 +341,6 @@ pub fn server_client_check_nested_id(c: ClientId) -> bool {
     })
 }
 
-/// Open the terminal of a client if it needs one (adapter for the client code). The error is the
-/// text of the cause. A client that is gone opens nothing.
-pub fn server_client_open_id(c: ClientId) -> Result<(), Vec<u8>> {
-    let c = client_ptr_any(c);
-    if c.is_null() {
-        return Ok(());
-    }
-    let mut cause: *mut u8 = null_mut();
-    // SAFETY: the table gave the pointer of a client just now, and `cause` is a place for the text.
-    let result = unsafe { server_client_open(c, &raw mut cause) };
-    if result == 0 {
-        return Ok(());
-    }
-    let text = if cause.is_null() {
-        b"(null)".to_vec()
-    } else {
-        // SAFETY: a cause that is set is a C string that came from `xstrdup` or `format_nul`, and
-        // nothing uses it after this block.
-        unsafe {
-            let text = CStr::from_ptr(cause.cast()).to_bytes().to_vec();
-            free_(cause);
-            text
-        }
-    };
-    Err(text)
-}
-
 /// The flag that a name sets on a control client, and the pause age that goes with it: `pause-after`
 /// and `pause-after=N` (N in seconds, kept in milliseconds).
 fn server_client_control_flag(next: &[u8]) -> Option<(client_flag, Option<u32>)> {

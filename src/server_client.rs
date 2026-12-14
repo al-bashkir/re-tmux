@@ -376,19 +376,29 @@ pub unsafe fn server_client_create(fd: i32) -> *mut client {
     }
 }
 
-/// Open client terminal if needed.
+/// Open the terminal of a client if it needs one. The error is the text of the cause. A client that
+/// is gone opens nothing.
 #[expect(unsafe_code)]
-pub unsafe fn server_client_open(c: *mut client, cause: *mut *mut u8) -> i32 {
-    unsafe {
+pub fn server_client_open(id: ClientId) -> Result<(), Vec<u8>> {
+    let Some((control, terminal, ttyname)) = with_client(id, |c| {
+        (
+            c.flags.intersects(client_flag::CONTROL),
+            c.flags.intersects(client_flag::TERMINAL),
+            c.ttyname.as_deref().unwrap_or_default().to_vec(),
+        )
+    }) else {
+        return Ok(());
+    };
+    if control {
+        return Ok(());
+    }
+
+    // SAFETY: `isatty` and `ttyname` take a standard descriptor number, and the name that
+    // `ttyname` gives is a C string (or null) that `same` reads before the next call.
+    let used = unsafe {
         let mut ttynam = _PATH_TTY;
-
-        if (*c).flags.intersects(client_flag::CONTROL) {
-            return 0;
-        }
-
-        let ttyname = (*c).ttyname.as_deref().unwrap_or_default();
-        let same = |p: *const u8| cstr_bytes(p) == Some(ttyname);
-        if same(ttynam)
+        let same = |p: *const u8| cstr_bytes(p) == Some(&ttyname[..]);
+        same(ttynam)
             || ((libc::isatty(libc::STDIN_FILENO) != 0
                 && ({
                     ttynam = libc::ttyname(libc::STDIN_FILENO);
@@ -407,23 +417,22 @@ pub unsafe fn server_client_open(c: *mut client, cause: *mut *mut u8) -> i32 {
                         !ttynam.is_null()
                     })
                     && same(ttynam)))
-        {
-            *cause = format_nul!("can't use {}", _b(ttyname));
-            return -1;
-        }
-
-        if !(*c).flags.intersects(client_flag::TERMINAL) {
-            *cause = xstrdup(c!("not a terminal")).as_ptr();
-            return -1;
-        }
-
-        if tty_open(&raw mut (*c).tty, cause) != 0 {
-            return -1;
-        }
-
-        server_client_update_theme_colours(c);
-        0
+    };
+    if used {
+        return Err(format!("can't use {}", _b(&ttyname)).into_bytes());
     }
+
+    if !terminal {
+        return Err(b"not a terminal".to_vec());
+    }
+
+    // The tty opens in a scope of the client: it calls no server code, and no client is looked up
+    // by its ID (the events carry the ID, and the callbacks look the client up when they run).
+    client_update(id, tty_open).unwrap_or(Ok(()))?;
+
+    // SAFETY: the table gave the pointer of the client just now.
+    unsafe { server_client_update_theme_colours(client_ptr_any(id)) };
+    Ok(())
 }
 
 /// Lost an attached client.
@@ -3856,7 +3865,7 @@ fn server_client_identify_done(id: ClientId) {
         if (*c).flags.intersects(client_flag::CONTROL) {
             control_start(c);
         } else if (*c).fd.is_some() {
-            if tty_init(&raw mut (*c).tty, c) != 0 {
+            if tty_init(&mut *c).is_err() {
                 drop((*c).fd.take());
             } else {
                 tty_resize(&mut (*c).tty);

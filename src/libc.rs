@@ -117,16 +117,6 @@ pub unsafe fn setlocale(category: i32, locale: *const u8) -> *mut u8 {
     unsafe { ::libc::setlocale(category, locale.cast()).cast() }
 }
 
-/// Copy a C string to new memory (`strdup`). The caller frees the result with [`free_`].
-///
-/// # Safety
-///
-/// `cs` must point to a NUL-terminated string that lives for the call.
-pub unsafe fn strdup(cs: *const u8) -> *mut u8 {
-    // SAFETY: the caller guarantees that `cs` is a NUL-terminated string.
-    unsafe { ::libc::strdup(cs.cast()).cast() }
-}
-
 /// The length of a C string (`strlen`).
 ///
 /// # Safety

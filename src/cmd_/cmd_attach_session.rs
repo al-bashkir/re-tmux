@@ -152,7 +152,7 @@ pub fn cmd_attach_session(
             server_client_set_key_table(c, None);
         }
     } else {
-        if let Err(cause) = server_client_open_id(c) {
+        if let Err(cause) = server_client_open(c) {
             cmdq_error_id!(item, "open terminal failed: {}", _b(&cause));
             return cmd_retval::CMD_RETURN_ERROR;
         }

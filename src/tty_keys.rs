@@ -2254,7 +2254,7 @@ unsafe fn tty_keys_device_attributes(tty: *mut tty, buf: &[u8]) -> Reply<usize> 
             );
         }
 
-        tty_update_features(tty);
+        tty_update_features(&mut *c);
         (*tty).flags |= tty_flags::TTY_HAVEDA;
 
         Ok(size)
@@ -2282,7 +2282,7 @@ unsafe fn tty_keys_sync(tty: *mut tty, buf: &[u8]) -> Reply<usize> {
                 &mut (*c).term_features,
                 Some(&mut (*c).term_nofeatures),
             );
-            tty_update_features(tty);
+            tty_update_features(&mut *c);
         }
         log_debug!(
             "{}: received DECRPM {}",
@@ -2316,7 +2316,7 @@ unsafe fn tty_keys_device_attributes2(tty: *mut tty, buf: &[u8]) -> Reply<usize>
             tty_default_features(&mut (*c).term_features, &mut (*c).term_nofeatures, name, 0);
         }
 
-        tty_update_features(tty);
+        tty_update_features(&mut *c);
         (*tty).flags |= tty_flags::TTY_HAVEDA2;
 
         Ok(size)
@@ -2346,7 +2346,7 @@ unsafe fn tty_keys_extended_device_attributes(tty: *mut tty, buf: &[u8]) -> Repl
         let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
         (*c).term_type = Some(Box::from(&text[..end]));
 
-        tty_update_features(tty);
+        tty_update_features(&mut *c);
         (*tty).flags |= tty_flags::TTY_HAVEXDA;
 
         Ok(size)
