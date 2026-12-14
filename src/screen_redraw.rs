@@ -40,11 +40,11 @@
 //! working out the style and content, and writing to the client terminal. Until it is invalidated,
 //! the scene may be redrawn multiple times without being rebuilt.
 //!
-//! The draw is by client ID. The unsafe code that is left is in items that carry
-//! `#[expect(unsafe_code)]` and the reason: the draw of a line of a screen (the tty code runs in a
-//! scope of the table of clients, and the screen is in another table, so the draw holds a screen
-//! pointer), the calls that take a pane or a client pointer (the dirty list, the sidebar and the
-//! sixel images), and the adapters for the callers in other files that hold a pointer.
+//! The draw is by client ID. A line of a screen is drawn inside a scope of the table that has the
+//! screen (a pane, a menu), and the tty code runs in a scope of the table of clients inside it:
+//! the tty code reads no pane and no menu by ID. The unsafe code that is left is in items that
+//! carry `#[expect(unsafe_code)]` and the reason: the call that takes a pane pointer (the dirty
+//! list), and the adapters for the callers in other files that hold a pointer.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -305,10 +305,9 @@ struct redraw_draw_ctx<'a> {
     isolates: bool,
     status_top: bool,
 
-    /// The size of the tty, the status screen of the client, whether a message or a prompt is
-    /// shown instead of the status line, and the overlay, when the draw began.
+    /// The size of the tty, whether a message or a prompt is shown instead of the status line,
+    /// and the overlay, when the draw began.
     tty_size: (u32, u32),
-    status_screen: *const screen,
     status_busy: bool,
     overlay: Option<(&'static overlay_ops, PopupId)>,
 }
@@ -332,21 +331,15 @@ impl redraw_draw_ctx<'_> {
         .unwrap_or_default()
     }
 
-    /// Draw a line of a screen on the tty (`tty_draw_line`).
-    #[expect(
-        unsafe_code,
-        reason = "the screen of a pane or a menu is in another table than the tty, so it is a pointer"
-    )]
+    /// Draw a line of a screen on the tty (`tty_draw_line`). The screen is in a scope of its own
+    /// table (a pane, a menu) or is a local one, so the tty code must not read that table.
     fn draw_line(
         &self,
-        s: *mut screen,
+        s: &screen,
         (px, py, n): (u32, u32, u32),
         (x, y): (u32, u32),
-        style_ctx: *const tty_style_ctx,
+        style_ctx: Option<&tty_style_ctx>,
     ) {
-        // SAFETY: the caller gives a screen that is valid for the call and a null or valid style
-        // context.
-        let (s, style_ctx) = unsafe { (&*s, ptr_to_ref(style_ctx)) };
         self.with_tty(|tty| tty_draw_line(tty, s, px, py, n, x, y, style_ctx));
     }
 
@@ -360,21 +353,16 @@ impl redraw_draw_ctx<'_> {
         self.with_tty(|tty| tty_cell(tty, gc, None));
     }
 
-    /// Draw a line of a screen on the part of the tty that the overlay leaves visible
-    /// (`tty_draw_line_visible`).
-    #[expect(
-        unsafe_code,
-        reason = "the screen of a pane or the status line is in another table than the tty, so it is a pointer"
-    )]
-    fn draw_line_visible(
-        &self,
-        s: *const screen,
-        (px, py, n): (u32, u32, u32),
-        (x, y): (u32, u32),
-    ) {
-        // SAFETY: the caller gives a screen that is valid for the call.
-        let scr = unsafe { &*s };
-        self.with_tty(|tty| tty_draw_line_visible(tty, scr, px, py, n, x, y, None));
+    /// Draw a line of the status screen of the client (the pushed screen of a message or a prompt,
+    /// or its own) on the part of the tty that the overlay leaves visible
+    /// (`tty_draw_line_visible`). The screen is a field of the client, as the tty is.
+    fn draw_status_line_visible(&self, (px, py, n): (u32, u32, u32), (x, y): (u32, u32)) {
+        with_state(|st| {
+            st.clients.with_mut_any(self.cid, |c| {
+                let s = c.status.pushed.as_deref().unwrap_or(&c.status.screen);
+                tty_draw_line_visible(&mut c.tty, s, px, py, n, x, y, None);
+            })
+        });
     }
 
     /// Begin the draw: start the synchronized update and hide the cursor.
@@ -1303,29 +1291,13 @@ fn redraw_get_scene(cid: ClientId) -> Option<Box<redraw_scene>> {
 }
 
 /// Draw a pane span.
-#[expect(
-    unsafe_code,
-    reason = "the screen and the palette of the pane are drawn through pointers"
-)]
 fn redraw_draw_pane_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
     let redraw_span_data::Pane { wp: id, px, py } = span.data else {
         return;
     };
-    let wp = pane_ptr_any(id);
-    if wp.is_null() {
-        return;
-    }
-    // SAFETY: the pointer is of a pane that is in the table, and its screen and palette are parts
-    // of it that stay while the span is drawn.
-    let (s, palette) = unsafe { (window_pane_screen_ptr(wp), &raw mut (*wp).palette) };
 
-    // The pane can be smaller than the scene says if the scene is about to be rebuilt.
-    // SAFETY: the screen of a pane is valid.
-    if py >= unsafe { (*s).size_y() } {
-        return;
-    }
-
-    // The colours can make the pane work out its styles, which runs outside any scope.
+    // The colours can make the pane work out its styles, which runs outside any scope: they are
+    // first, then the pane is read in a scope of its own.
     let Some((fg, bg, dim)) = tty_default_colours(id) else {
         return;
     };
@@ -1334,16 +1306,29 @@ fn redraw_draw_pane_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: 
         bg,
         ..GRID_DEFAULT_CELL
     };
-    let style_ctx = tty_style_ctx {
-        defaults: &raw const defaults,
-        palette,
-        dim,
-        // SAFETY: the screen of a pane is valid.
-        hyperlinks: unsafe { (*s).hyperlinks },
-    };
-
     let px = px.saturating_add(x.saturating_sub(span.x));
-    dctx.draw_line(s, (px, py, n), (x, y), &raw const style_ctx);
+
+    with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            let draw = |s: &screen| {
+                // The pane can be smaller than the scene says if the scene is about to be rebuilt.
+                if py >= s.size_y() {
+                    return;
+                }
+                let style_ctx = tty_style_ctx {
+                    defaults: &raw const defaults,
+                    palette: &raw const wp.palette,
+                    dim,
+                    hyperlinks: s.hyperlinks,
+                };
+                dctx.draw_line(s, (px, py, n), (x, y), Some(&style_ctx));
+            };
+            // A pane whose mode is gone shows its base screen.
+            if window_pane_with_shown_screen(wp, draw).is_none() {
+                draw(&wp.base);
+            }
+        })
+    });
 }
 
 /// Get default border style for spans without a pane.
@@ -1466,29 +1451,20 @@ fn redraw_draw_border_span(dctx: &mut redraw_draw_ctx, span: &redraw_span, x: u3
 }
 
 /// Draw a pane status span.
-#[expect(
-    unsafe_code,
-    reason = "the status screen of the pane is drawn through a pointer"
-)]
-fn redraw_draw_status_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, mut n: u32) {
+fn redraw_draw_status_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: u32, n: u32) {
     let redraw_span_data::Status { wp, offset, .. } = span.data else {
         return;
     };
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
-        return;
-    }
-    // SAFETY: the pointer is of a pane that is in the table, and its status screen is a part of it
-    // that stays while the span is drawn.
-    let s = unsafe { &raw mut (*wp).status_screen };
-    // SAFETY: the status screen of a pane is valid.
-    let sx = unsafe { (*s).size_x() };
-
     let px = offset.saturating_add(x.saturating_sub(span.x));
-    if px < sx {
-        n = min(n, sx - px);
-        dctx.draw_line(s, (px, 0, n), (x, y), null());
-    }
+    with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            let s = &p.status_screen;
+            let sx = s.size_x();
+            if px < sx {
+                dctx.draw_line(s, (px, 0, min(n, sx - px)), (x, y), None);
+            }
+        })
+    });
 }
 
 /// Draw a scrollbar span.
@@ -1599,13 +1575,12 @@ fn redraw_draw_menu_span(dctx: &redraw_draw_ctx, span: &redraw_span, x: u32, y: 
     let redraw_span_data::Menu { md, px, py } = span.data else {
         return;
     };
-    let s = menu_screen(md);
-    if s.is_null() {
-        return;
-    }
-
     let px = px.wrapping_add(x.wrapping_sub(span.x));
-    dctx.draw_line(s, (px, py, n), (x, y), null());
+    with_state(|st| {
+        st.menus.with(md, |data| {
+            dctx.draw_line(&data.s, (px, py, n), (x, y), None);
+        })
+    });
 }
 
 /// Draw a span.
@@ -1781,21 +1756,18 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         .then_some(mark.wp)
         .flatten();
 
-    let (status_lines, sidebar, isolates, tty_size, status_screen, status_busy, overlay) =
-        with_state(|st| {
-            st.clients.with_any(cid, |c| {
-                (
-                    status_line_size_in(st, c),
-                    sidebar_width(c),
-                    c.flags.intersects(client_flag::UTF8)
-                        && c.tty.term().has(tty_code_code::TTYC_BIDI),
-                    (c.tty.sx, c.tty.sy),
-                    c.status.active_ptr(),
-                    c.message_string.is_some() || c.prompt_id.is_some(),
-                    c.overlay,
-                )
-            })
-        })?;
+    let (status_lines, sidebar, isolates, tty_size, status_busy, overlay) = with_state(|st| {
+        st.clients.with_any(cid, |c| {
+            (
+                status_line_size_in(st, c),
+                sidebar_width(c),
+                c.flags.intersects(client_flag::UTF8) && c.tty.term().has(tty_code_code::TTYC_BIDI),
+                (c.tty.sx, c.tty.sy),
+                c.message_string.is_some() || c.prompt_id.is_some(),
+                c.overlay,
+            )
+        })
+    })?;
 
     Some(redraw_draw_ctx {
         cid,
@@ -1810,7 +1782,6 @@ fn redraw_set_draw_context(cid: ClientId, scene: &redraw_scene) -> Option<redraw
         isolates,
         status_top: OptionsSource::Session(s).number("status-position") == Some(0),
         tty_size,
-        status_screen,
         status_busy,
         overlay,
     })
@@ -1930,10 +1901,10 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
 
     // The first cell of the screen to draw, the line, the width, then where on the tty.
     dctx.draw_line(
-        &raw mut screen,
+        &screen,
         (offset as u32, 0, width as u32),
         (px as u32 + dctx.sidebar, cy as u32),
-        null(),
+        None,
     );
     screen_free(&mut screen);
 }
@@ -1955,10 +1926,6 @@ fn redraw_pane_clean(id: PaneId) {
 }
 
 /// Draw a scene to client.
-#[cfg_attr(
-    feature = "sixel",
-    expect(unsafe_code, reason = "the sixel images take the client as a pointer")
-)]
 fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &redraw_scene) {
     let Some(mut dctx) = redraw_set_draw_context(cid, scene) else {
         return;
@@ -2068,7 +2035,7 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
             tty_sy.saturating_sub(lines)
         };
         for i in 0..lines {
-            dctx.draw_line_visible(dctx.status_screen, (0, i, tty_sx), (0, y.saturating_add(i)));
+            dctx.draw_status_line_visible((0, i, tty_sx), (0, y.saturating_add(i)));
         }
     }
     if let Some((ops, id)) = dctx.overlay
@@ -2083,10 +2050,8 @@ fn redraw_draw_scene(cid: ClientId, wp: Option<PaneId>, mut flags: i32, scene: &
     #[cfg(feature = "sixel")]
     if flags & REDRAW_PANE != 0 {
         let draw_images = |id: PaneId| {
-            let (c, pane) = (client_ptr_any(cid), pane_ptr_any(id));
-            if !c.is_null() && !pane.is_null() && window_pane_is_visible_id(id) {
-                // SAFETY: the client and the pane are in the tables.
-                unsafe { tty_draw_images(c, pane) };
+            if window_pane_is_visible_id(id) {
+                tty_draw_images(cid, id);
             }
         };
         if let Some(wp) = wp {

@@ -202,7 +202,7 @@ impl screen_write_cline {
     unsafe_code,
     reason = "a tty_ctx of zero bytes: it holds raw pointers and callbacks, which have no Default"
 )]
-fn screen_write_new_ttyctx() -> tty_ctx {
+pub fn screen_write_new_ttyctx() -> tty_ctx {
     // SAFETY: all zero bytes are a valid tty_ctx: the pointers are null, the callbacks are None,
     // the flags are empty, and the data is a count of 0 (a unit test pins it).
     unsafe { zeroed() }

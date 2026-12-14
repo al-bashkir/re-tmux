@@ -26,9 +26,9 @@
 //!   identifier under a live `&mut tty` makes a second reference to the same client, and it costs
 //!   a lookup in the table for each read, on the path that draws every cell. The tty owns its
 //!   terminal (`tty.term()` gives a reference to it);
-//! - the targets of a command (`TtyTarget::set_client`) and the image commands
-//!   (`tty_draw_images`, `tty_image_set_client`), which take pane pointers from the table (the walk
-//!   over the clients of a write, `tty_write`, borrows each client through the table);
+//! - the pane target of a command (`TtyTarget::set_client`), which takes a pane pointer from the
+//!   table (the walk over the clients of a write, `tty_write`, borrows each client through the
+//!   table, and the image commands go by the IDs of the client and the pane);
 //! - the start of the life of the tty (`tty_init`, `tty_open`, `tty_update_features`, and
 //!   `tty_term_for_tty`), which take the client and the tty as pointers because they set up the
 //!   back pointer and the flags of the client, and the callbacks of the libevent events, which get
@@ -1926,79 +1926,111 @@ pub fn tty_check_overlay_range(tty: &mut tty, px: u32, py: u32, nx: u32) -> usiz
     r.ranges.len()
 }
 
-/// Update context for client (the image commands of a pane).
+/// Update context for client (the image commands of a pane). The pane is read in the table of
+/// panes and the session of the client in the table of sessions: the client that is given is
+/// borrowed by the caller, so no client is looked up.
 #[cfg(feature = "sixel")]
-#[expect(unsafe_code)]
-unsafe fn tty_image_set_client(wp: *mut window_pane, ttyctx: &mut tty_ctx, c: &mut client) -> i32 {
-    unsafe {
-        if (*(*c.session_ptr()).curw_ptr()).window_ptr() != (*wp).window_ptr() {
-            return 0;
-        }
-        if (*wp).layout_cell.is_none() {
-            return 0;
-        }
-
-        // Set the properties relevant to the current client.
-        let (bigger, wox, woy, wsx, wsy) = tty_window_offset(&c.tty);
-        (ttyctx.wox, ttyctx.woy, ttyctx.wsx, ttyctx.wsy) = (wox, woy, wsx, wsy);
-        if bigger != 0 {
-            ttyctx.flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
-        } else {
-            ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
-        }
-
-        ttyctx.xoff = ttyctx.rxoff.wrapping_add(sidebar_width(c));
-
-        ttyctx.yoff = (*wp).yoff as u32;
-        ttyctx.ryoff = (*wp).yoff as u32;
-        if status_at_line(c) == 0 {
-            ttyctx.yoff += status_line_size(c);
-        }
-
-        1
+fn tty_image_set_client(id: PaneId, ttyctx: &mut tty_ctx, c: &client) -> i32 {
+    let Some((window, has_layout, yoff)) = with_state(|st| {
+        st.panes
+            .with_any(id, |wp| (wp.window_id, wp.layout_cell.is_some(), wp.yoff))
+    }) else {
+        return 0;
+    };
+    if client_session_id(c)
+        .and_then(session_curw)
+        .and_then(winlink_window)
+        != window
+    {
+        return 0;
     }
+    if !has_layout {
+        return 0;
+    }
+
+    // Set the properties relevant to the current client.
+    let (bigger, wox, woy, wsx, wsy) = tty_window_offset(&c.tty);
+    (ttyctx.wox, ttyctx.woy, ttyctx.wsx, ttyctx.wsy) = (wox, woy, wsx, wsy);
+    if bigger != 0 {
+        ttyctx.flags |= tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+    } else {
+        ttyctx.flags &= !tty_ctx_flags::TTY_CTX_WINDOW_BIGGER;
+    }
+
+    ttyctx.xoff = ttyctx.rxoff.wrapping_add(sidebar_width(c));
+
+    ttyctx.yoff = yoff as u32;
+    ttyctx.ryoff = yoff as u32;
+    let (at_line, lines) = with_state(|st| (status_at_line_in(st, c), status_line_size_in(st, c)));
+    if at_line == 0 {
+        ttyctx.yoff += lines;
+    }
+
+    1
 }
 
+/// The image `n` of the screen that a pane shows, with the region of the screen and the place of
+/// the pane: none if there is no such image or no pane. The pane is read in a scope of its own.
 #[cfg(feature = "sixel")]
-#[expect(unsafe_code)]
-pub unsafe fn tty_draw_images(c: *mut client, wp: *mut window_pane) {
-    unsafe {
-        use crate::server_state::with_images;
-
-        let s = window_pane_screen_ptr(wp);
-        let mut n = 0;
-        // Drawing an image does not change the list; an ID that the store does not know is no image.
-        while let Some(&id) = (*s).images.as_deref().and_then(|list| list.get(n)) {
-            n += 1;
-            let Some((px, py)) = with_images(|st| st.get(id).map(|im| (im.px, im.py))) else {
-                continue;
+fn pane_image(pid: PaneId, n: usize) -> Option<(ImageId, u32, u32, i32, u32, u32)> {
+    with_state(|st| {
+        st.panes.with_any(pid, |wp| {
+            let pick = |s: &screen| {
+                s.images
+                    .as_deref()
+                    .and_then(|list| list.get(n))
+                    .map(|&id| (id, s.rlower, s.rupper))
             };
-            let mut ttyctx: tty_ctx = zeroed();
-            memset0(&raw mut ttyctx);
+            // A pane whose mode is gone shows its base screen.
+            let (id, rlower, rupper) =
+                window_pane_with_shown_screen(wp, pick).unwrap_or_else(|| pick(&wp.base))?;
+            Some((id, rlower, rupper, wp.xoff, wp.sx, wp.sy))
+        })
+    })
+    .flatten()
+}
 
-            // Set the client independent properties.
-            ttyctx.ocx = px;
-            ttyctx.ocy = py;
+/// Draw the images of a pane to a client (the images are part of the content of the pane).
+#[cfg(feature = "sixel")]
+pub fn tty_draw_images(cid: ClientId, pid: PaneId) {
+    use crate::server_state::with_images;
 
-            ttyctx.orlower = (*s).rlower;
-            ttyctx.orupper = (*s).rupper;
+    let mut n = 0;
+    // Drawing an image does not change the list; an ID that the store does not know is no image.
+    while let Some((id, rlower, rupper, xoff, sx, sy)) = pane_image(pid, n) {
+        n += 1;
+        let Some((px, py)) = with_images(|st| st.get(id).map(|im| (im.px, im.py))) else {
+            continue;
+        };
+        let mut ttyctx = screen_write_new_ttyctx();
 
-            ttyctx.xoff = (*wp).xoff as u32;
-            ttyctx.rxoff = (*wp).xoff as u32;
-            ttyctx.sx = (*wp).sx;
-            ttyctx.sy = (*wp).sy;
+        // Set the client independent properties.
+        ttyctx.ocx = px;
+        ttyctx.ocy = py;
 
-            ttyctx.data = tty_ctx_data::Image(id);
-            ttyctx.target = TtyTarget::PaneImage(pane_id_of(wp));
-            ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
-            let src = tty_src {
-                s: None,
-                cell: None,
-                bytes: &[],
-                clip: None,
-            };
-            tty_write_one(tty_cmd_sixelimage, &mut *c, &mut ttyctx, &src);
-        }
+        ttyctx.orlower = rlower;
+        ttyctx.orupper = rupper;
+
+        ttyctx.xoff = xoff as u32;
+        ttyctx.rxoff = xoff as u32;
+        ttyctx.sx = sx;
+        ttyctx.sy = sy;
+
+        ttyctx.data = tty_ctx_data::Image(id);
+        ttyctx.target = TtyTarget::PaneImage(pid);
+        ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
+        let src = tty_src {
+            s: None,
+            cell: None,
+            bytes: &[],
+            clip: None,
+        };
+        // The client is borrowed for its own command, as in the walk of a write.
+        with_state(|st| {
+            st.clients.with_mut_any(cid, |c| {
+                tty_write_one(tty_cmd_sixelimage, c, &mut ttyctx, &src);
+            })
+        });
     }
 }
 
@@ -2090,8 +2122,7 @@ impl TtyTarget {
     fn pane_ptr(self) -> *mut window_pane {
         match self {
             TtyTarget::Pane(id) => pane_ptr_any(id),
-            #[cfg(feature = "sixel")]
-            TtyTarget::PaneImage(id) => pane_ptr_any(id),
+            // The image commands find their pane by ID (`tty_image_set_client`).
             _ => null_mut(),
         }
     }
@@ -2109,9 +2140,7 @@ impl TtyTarget {
                 TtyTarget::Pane(_) if wp.is_null() => 0,
                 TtyTarget::Pane(_) => screen_write_set_client(wp, ctx, c),
                 #[cfg(feature = "sixel")]
-                TtyTarget::PaneImage(_) if wp.is_null() => 0,
-                #[cfg(feature = "sixel")]
-                TtyTarget::PaneImage(_) => tty_image_set_client(wp, ctx, c),
+                TtyTarget::PaneImage(id) => tty_image_set_client(id, ctx, c),
                 TtyTarget::Popup(id) => popup_set_client(id, ctx, c),
             }
         }
@@ -4384,6 +4413,57 @@ mod tests {
             tty_update_client_offset(a);
             ControlFlow::Continue(())
         });
+    }
+
+    #[cfg(feature = "sixel")]
+    #[test]
+    fn the_images_of_a_pane_or_a_client_that_is_gone_are_not_drawn() {
+        let a = ready_client(1);
+        let pane = zero_pane(5);
+        // No pane, no client, and a pane with no images: nothing is written and nothing panics.
+        tty_draw_images(a, PaneId(77));
+        tty_draw_images(ClientId(77), pane);
+        tty_draw_images(a, pane);
+        assert!(pane_image(pane, 0).is_none());
+        assert!(pane_image(PaneId(77), 0).is_none());
+        drop_all(&[], &[a]);
+        drop(with_state(|st| st.panes.remove(pane)));
+    }
+
+    #[cfg(feature = "sixel")]
+    #[test]
+    fn an_image_command_is_not_set_for_a_pane_that_is_gone_or_has_no_layout() {
+        let a = ready_client(1);
+        let pane = zero_pane(5);
+        let mut ctx = ctx_for(TtyTarget::PaneImage(pane));
+        // The pane that is gone is not shown, and the zero pane has no cell in a layout.
+        with_state(|st| {
+            st.clients.with_mut(a, |c| {
+                assert_eq!(tty_image_set_client(PaneId(77), &mut ctx, c), 0);
+                assert_eq!(tty_image_set_client(pane, &mut ctx, c), 0);
+            })
+        });
+        // The write walk gives the same answer for the target.
+        WROTE.with_borrow_mut(Vec::clear);
+        tty_write_one_for_test(&mut ctx, a);
+        assert!(wrote().is_empty());
+        drop_all(&[], &[a]);
+        drop(with_state(|st| st.panes.remove(pane)));
+    }
+
+    /// `tty_write_one` for the client `cid`, with the command that notes its client.
+    #[cfg(feature = "sixel")]
+    fn tty_write_one_for_test(ctx: &mut tty_ctx, cid: ClientId) {
+        with_state(|st| {
+            st.clients
+                .with_mut(cid, |c| tty_write_one(note_cmd_alone, c, ctx, &NO_SRC))
+        });
+    }
+
+    /// A command that notes its client and reads no other client.
+    #[cfg(feature = "sixel")]
+    fn note_cmd_alone(c: &mut client, _ctx: &tty_ctx, _src: &tty_src<'_>) {
+        WROTE.with_borrow_mut(|wrote| wrote.push(c.id));
     }
 
     #[test]
