@@ -56,26 +56,14 @@ pub fn session_string_option(s: SessionId, name: &str) -> Option<Vec<u8>> {
     .flatten()
 }
 
-/// Unzoom a window and note that it was zoomed, so that `server_pop_zoom` can zoom it again
-/// (adapter for the zoom code of window_.rs, which takes the pointer of a window).
+/// Unzoom a window and note that it was zoomed, so that `server_pop_zoom` can zoom it again.
 fn server_push_zoom(w: WindowId, flag: bool) {
-    let w = window_ptr(w);
-    if !w.is_null() {
-        // SAFETY: the table gave the pointer of a live window just now, and nothing removes it
-        // before this call ends.
-        unsafe { window_push_zoom(w, false, flag) };
-    }
+    window_push_zoom_id(w, false, flag);
 }
 
-/// Zoom the pane again, if `server_push_zoom` noted a zoom (adapter for the zoom code of
-/// window_.rs).
+/// Zoom the pane again, if `server_push_zoom` noted a zoom.
 fn server_pop_zoom(w: WindowId) {
-    let w = window_ptr(w);
-    if !w.is_null() {
-        // SAFETY: the table gave the pointer of a live window just now, and nothing removes it
-        // before this call ends.
-        unsafe { window_pop_zoom(w) };
-    }
+    window_pop_zoom_id(w);
 }
 
 /// Set flags on a client, if it is in the table.
@@ -1031,23 +1019,15 @@ pub fn pane_default_colour(wp: PaneId, pick: fn(&grid_cell) -> i32) -> Option<i3
     }))
 }
 
-/// The flags of a winlink as text (`window_printable_flags`), or none if the winlink is not in
-/// the table (adapter for the formats: the window code takes a winlink pointer).
+/// The flags of a winlink as text (`window_printable_flags_id`), or none if the winlink is not in
+/// the table.
 pub fn winlink_printable_flags(wl: WinlinkId, escape: i32) -> Option<String> {
-    let wl = winlink_ptr(wl);
-    // SAFETY: the pointer is the one of a winlink in the table, and nothing here frees an object.
-    (!wl.is_null()).then(|| unsafe { window_printable_flags(wl, escape) })
+    window_printable_flags_id(wl, escape != 0)
 }
 
 /// Unzoom a window and redraw it, if it was zoomed.
 pub fn server_unzoom_window_id(w: WindowId) {
-    let wp = window_ptr(w);
-    if wp.is_null() {
-        return;
-    }
-    // SAFETY: the table gave the pointer of a live window just now, and nothing removes it before
-    // this call ends.
-    if unsafe { window_unzoom(wp, 1) } == 0 {
+    if window_unzoom_id(w, true) == 0 {
         server_redraw_window_id(w);
     }
 }
