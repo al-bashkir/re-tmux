@@ -1633,12 +1633,13 @@ impl window_pane {
     }
 
     /// Is the pane the active pane of its window? It looks the window up once.
-    #[expect(unsafe_code, reason = "not converted yet")]
     fn is_active(&self) -> bool {
-        let w = self.window_ptr();
-        // SAFETY: `window_ptr` gives null or the pointer of a window in its table, and nothing frees
-        // a window while this function reads one field.
-        !w.is_null() && unsafe { (*w).active_id == Some(PaneId(self.id)) }
+        self.window_id.is_some_and(|w| {
+            with_state(|st| {
+                st.windows
+                    .with_any(w, |w| w.active_id == Some(PaneId(self.id)))
+            }) == Some(true)
+        })
     }
 
     /// The text of the last search as a C string, or null if the pane has none (for the tests that

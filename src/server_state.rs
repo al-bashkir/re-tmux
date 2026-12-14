@@ -1781,46 +1781,14 @@ mod tests {
         t.insert(id, Box::new(v), 0);
     }
 
-    /// A window with no panes, no options and no layout cell, from zero bytes.
-    #[expect(
-        unsafe_code,
-        reason = "a window is made from zero bytes, and its lists are written"
-    )]
+    /// A window with no panes, no options and no layout cell.
     fn zero_window(id: u32) -> Box<window> {
-        // SAFETY: all zero bytes are a valid window, except for the lists, the tree and the
-        // name, which are written before anything reads or drops them.
-        let mut w = unsafe { crate::xcalloc_box::<window>() };
-        // SAFETY: the fields are valid for writes, and the zero bytes are not dropped.
-        unsafe {
-            std::ptr::write(&raw mut w.winlinks, Vec::new());
-            std::ptr::write(&raw mut w.panes, Vec::new());
-            std::ptr::write(&raw mut w.z_index, Vec::new());
-            std::ptr::write(&raw mut w.last_panes, Vec::new());
-            std::ptr::write(&raw mut w.layout, crate::LayoutTree::new());
-            std::ptr::write(&raw mut w.name, std::ffi::CString::default());
-        }
-        w.id = id;
-        w
+        Box::new(window::new(id, 0, 0, 0, 0, None))
     }
 
-    /// A pane with no window and no screen content, from zero bytes.
-    #[expect(
-        unsafe_code,
-        reason = "a pane is made from zero bytes, and its queue is written"
-    )]
+    /// A pane with no window and no screen content.
     fn zero_pane(id: u32) -> Box<window_pane> {
-        // SAFETY: all zero bytes are a valid pane, except for the queue of resizes, the pty and the
-        // pipe descriptor (zero bytes would own descriptor 0), which are written before anything
-        // reads or drops them.
-        let mut wp = unsafe { crate::xcalloc_box::<window_pane>() };
-        // SAFETY: the fields are valid for writes, and the zero bytes are not dropped.
-        unsafe {
-            std::ptr::write(&raw mut wp.resize_queue, VecDeque::new());
-            std::ptr::write(&raw mut wp.fd, None);
-            std::ptr::write(&raw mut wp.pipe_fd, None);
-        }
-        wp.id = id;
-        wp
+        Box::new(window_pane::new(id, None, None, 0, 0))
     }
 
     /// A client that is not connected, in a box.
@@ -2952,22 +2920,17 @@ mod tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "the test writes the ID of zeroed objects and calls the adapters"
+        reason = "the test calls the adapters that read a pointer"
     )]
     fn id_of_adapters_read_the_id_of_the_object() {
         let (w, wp) = (zero_window(11), zero_pane(12));
-        // A session and a client have fields that are not valid as zero bytes (a name, a
-        // Box), so the test writes only the ID, through the pointer.
-        let mut s = Box::<session>::new_zeroed();
-        let mut c = Box::<client>::new_zeroed();
-        // SAFETY: the pointers are valid for a write of the ID and nothing reads the rest.
+        let (s, c) = (session_with(13, "adapters"), client_with(14));
+        // SAFETY: the pointers are those of boxes that live to the end of the test.
         unsafe {
-            (&raw mut (*s.as_mut_ptr()).id).write(13);
-            (&raw mut (*c.as_mut_ptr()).id).write(14);
             assert_eq!(window_id_of(&*w), WindowId(11));
             assert_eq!(pane_id_of(&*wp), PaneId(12));
-            assert_eq!(session_id_of(s.as_ptr()), SessionId(13));
-            assert_eq!(client_id_of(c.as_ptr()), ClientId(14));
+            assert_eq!(session_id_of(&*s), SessionId(13));
+            assert_eq!(client_id_of(&*c), ClientId(14));
         }
     }
 

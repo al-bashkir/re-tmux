@@ -16,11 +16,8 @@
 
 use std::rc::Rc;
 
-use crate::compat::HOST_NAME_MAX;
 use crate::json::is_c_space;
-use crate::libc::{
-    FNM_CASEFOLD, fnmatch, gethostname, regcomp, regex_t, regexec, regfree, winsize,
-};
+use crate::libc::{FNM_CASEFOLD, Regex, fnmatch_c, host_name, winsize};
 use crate::options_::{
     OptionsOwner, options_get_number___, options_global_number, options_set_parent,
 };
@@ -532,6 +529,70 @@ pub fn window_size_id(id: WindowId) -> Option<(u32, u32, u32, u32)> {
     })
 }
 
+impl window {
+    /// A window with no pane, no link and no flag, created now, with a size in cells and in pixels
+    /// of a cell. The scrollbar options (`sb`, `sb_pos`) are 0: the caller reads them from the
+    /// options.
+    pub(crate) fn new(
+        id: u32,
+        sx: u32,
+        sy: u32,
+        xpixel: u32,
+        ypixel: u32,
+        options: Option<Box<options>>,
+    ) -> Self {
+        let zero_time = timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        Self {
+            id,
+            latest: None,
+            name: CString::default(),
+            name_event: Timer::new(),
+            name_time: zero_time,
+            alerts_timer: Timer::new(),
+            offset_timer: Timer::new(),
+            activity_time: zero_time,
+            creation_time: now().unwrap_or_else(|| fatal("gettimeofday failed")),
+            active_id: None,
+            modal_id: None,
+            modal_last: None,
+            was_zoomed: None,
+            last_panes: Vec::new(),
+            z_index: Vec::new(),
+            panes: Vec::new(),
+            lastlayout: -1,
+            layout: LayoutTree::new(),
+            old_layout: None,
+            sx,
+            sy,
+            manual_sx: sx,
+            manual_sy: sy,
+            xpixel,
+            ypixel,
+            new_sx: 0,
+            new_sy: 0,
+            new_xpixel: 0,
+            new_ypixel: 0,
+            redraw_scene_generation: 0,
+            menu: None,
+            menu_last_px: 0,
+            menu_last_py: 0,
+            last_new_pane_x: 0,
+            last_new_pane_y: 0,
+            sb: 0,
+            sb_pos: 0,
+            inside_cell: grid_cell::ZERO,
+            outside_cell: grid_cell::ZERO,
+            flags: window_flag::empty(),
+            alerts_queued: 0,
+            options,
+            winlinks: Vec::new(),
+        }
+    }
+}
+
 /// Make a window of a size in cells and in pixels of a cell (0 pixels: the default).
 pub fn window_create_id(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) -> WindowId {
     if xpixel == 0 {
@@ -542,55 +603,11 @@ pub fn window_create_id(sx: u32, sy: u32, mut xpixel: u32, mut ypixel: u32) -> W
     }
     let id = take_next_window_id();
     let options = options::new(Some(OptionsOwner::GlobalWindow));
-    let zero_time = timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let wn = Box::new(window {
-        id,
-        latest: None,
-        name: CString::default(),
-        name_event: Timer::new(),
-        name_time: zero_time,
-        alerts_timer: Timer::new(),
-        offset_timer: Timer::new(),
-        activity_time: zero_time,
-        creation_time: now().unwrap_or_else(|| fatal("gettimeofday failed")),
-        active_id: None,
-        modal_id: None,
-        modal_last: None,
-        was_zoomed: None,
-        last_panes: Vec::new(),
-        z_index: Vec::new(),
-        panes: Vec::new(),
-        lastlayout: -1,
-        layout: LayoutTree::new(),
-        old_layout: None,
-        sx,
-        sy,
-        manual_sx: sx,
-        manual_sy: sy,
-        xpixel,
-        ypixel,
-        new_sx: 0,
-        new_sy: 0,
-        new_xpixel: 0,
-        new_ypixel: 0,
-        redraw_scene_generation: 0,
-        menu: None,
-        menu_last_px: 0,
-        menu_last_py: 0,
-        last_new_pane_x: 0,
-        last_new_pane_y: 0,
-        sb: options_get_number___(&options, "pane-scrollbars"),
-        sb_pos: options_get_number___(&options, "pane-scrollbars-position"),
-        inside_cell: grid_cell::ZERO,
-        outside_cell: grid_cell::ZERO,
-        flags: window_flag::empty(),
-        alerts_queued: 0,
-        options: Some(options),
-        winlinks: Vec::new(),
-    });
+    let sb = options_get_number___(&options, "pane-scrollbars");
+    let sb_pos = options_get_number___(&options, "pane-scrollbars-position");
+    let mut wn = Box::new(window::new(id, sx, sy, xpixel, ypixel, Some(options)));
+    wn.sb = sb;
+    wn.sb_pos = sb_pos;
     // The table owns the window until window_destroy takes it back.
     let w = WindowId(id);
     with_state(|s| s.windows.insert(w, wn, 0));
@@ -2231,16 +2248,95 @@ pub fn window_pane_find_id(id: u32) -> Option<PaneId> {
     with_state(|s| s.panes.find(id)).map(|_| id)
 }
 
-/// The name of this host as bytes, or none if the system call fails.
-fn host_name() -> Option<Vec<u8>> {
-    let mut host = [0u8; HOST_NAME_MAX + 1];
-    // SAFETY: the buffer is valid for a write of its length, and `gethostname` ends the name with
-    // NUL when it fits (the last byte of the buffer stays 0 when it does not).
-    let ok = unsafe { gethostname(host.as_mut_ptr(), size_of_val(&host)) } == 0;
-    ok.then(|| {
-        let end = host.iter().position(|&b| b == 0).unwrap_or(host.len());
-        host[..end].to_vec()
-    })
+impl window_pane {
+    /// A pane with no pty, no pipe, no mode, no layout cell and no flag, in no list. `window_id`
+    /// and `options` are what the pane has of its window, if it has any. The screens are empty
+    /// (`screen::default`): a screen that works needs the global options, so the caller makes
+    /// `base` and `status_screen` with `screen_new`.
+    pub(crate) fn new(
+        id: u32,
+        window_id: Option<WindowId>,
+        options: Option<Box<options>>,
+        sx: u32,
+        sy: u32,
+    ) -> Self {
+        let zero_time = timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        Self {
+            id,
+            active_point: 0,
+            window_id,
+            options,
+            layout_cell: None,
+            saved_layout_cell: None,
+            sx,
+            sy,
+            xoff: 0,
+            yoff: 0,
+            flags: window_pane_flags::empty(),
+            sb_slider_y: 0,
+            sb_slider_h: 0,
+            sb_auto_visible: false,
+            sb_auto_timer: Timer::new(),
+            scrollbar_style: style::ZERO,
+            argv: Vec::new(),
+            shell: None,
+            cwd: None,
+            pid: 0,
+            tty: [0; TTY_NAME_MAX],
+            status: 0,
+            dead_time: zero_time,
+            wait_item: None,
+            editor: None,
+            output_generation: 0,
+            agent_checked: 0,
+            last_output_time: 0,
+            last_prompt_time: 0,
+            cmd_start_time: 0,
+            cmd_end_time: 0,
+            cmd_status: -1,
+            event: None,
+            fd: None,
+            offset: window_pane_offset { used: 0 },
+            base_offset: 0,
+            resize_queue: VecDeque::new(),
+            resize_timer: Timer::new(),
+            sync_timer: Timer::new(),
+            sync_dirty: null_mut(),
+            sync_dirty_size: 0,
+            ictx: None,
+            cached_gc: grid_cell::ZERO,
+            cached_active_gc: grid_cell::ZERO,
+            cached_dim: 0,
+            cached_active_dim: 0,
+            palette: colour_palette_init(),
+            last_theme: client_theme::THEME_UNKNOWN,
+            border_status_line: style_line_entry {
+                expanded: None,
+                ranges: None,
+            },
+            pipe_event: None,
+            pipe_fd: None,
+            pipe_pid: 0,
+            pipe_offset: window_pane_offset { used: 0 },
+            screen: ShownScreen::Base,
+            base: screen::default(),
+            status_screen: screen::default(),
+            modes: Vec::new(),
+            searchstr: None,
+            searchregex: 0,
+            prompt_id: None,
+            prompt_cx: 0,
+            border_gc_set: 0,
+            border_gc: grid_cell::ZERO,
+            active_border_gc_set: 0,
+            active_border_gc: grid_cell::ZERO,
+            control_bg: -1,
+            control_fg: -1,
+        }
+    }
 }
 
 /// Make a pane in a window, with one reference (the window one: `window_pane_destroy` removes it).
@@ -2249,85 +2345,13 @@ pub fn window_pane_create_id(w: WindowId, sx: u32, sy: u32, hlimit: u32) -> Opti
     // None if the window is gone.
     with_state(|st| st.windows.with_any(w, |_| ()))?;
     let id = take_next_pane_id();
-    let zero_time = timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
     let options = Some(options::new(Some(OptionsOwner::Window(w))));
     // The list heads and `screen` point into the pane itself, so they are set after the pane has
     // its place.
-    let mut wpn = Box::new(window_pane {
-        id,
-        active_point: 0,
-        window_id: Some(w),
-        options,
-        layout_cell: None,
-        saved_layout_cell: None,
-        sx,
-        sy,
-        xoff: 0,
-        yoff: 0,
-        flags: window_pane_flags::PANE_STYLECHANGED,
-        sb_slider_y: 0,
-        sb_slider_h: 0,
-        sb_auto_visible: false,
-        sb_auto_timer: Timer::new(),
-        scrollbar_style: style::ZERO,
-        argv: Vec::new(),
-        shell: None,
-        cwd: None,
-        pid: 0,
-        tty: [0; TTY_NAME_MAX],
-        status: 0,
-        dead_time: zero_time,
-        wait_item: None,
-        editor: None,
-        output_generation: 0,
-        agent_checked: 0,
-        last_output_time: 0,
-        last_prompt_time: 0,
-        cmd_start_time: 0,
-        cmd_end_time: 0,
-        cmd_status: -1,
-        event: None,
-        fd: None,
-        offset: window_pane_offset { used: 0 },
-        base_offset: 0,
-        resize_queue: VecDeque::new(),
-        resize_timer: Timer::new(),
-        sync_timer: Timer::new(),
-        sync_dirty: null_mut(),
-        sync_dirty_size: 0,
-        ictx: None,
-        cached_gc: grid_cell::ZERO,
-        cached_active_gc: grid_cell::ZERO,
-        cached_dim: 0,
-        cached_active_dim: 0,
-        palette: colour_palette_init(),
-        last_theme: client_theme::THEME_UNKNOWN,
-        border_status_line: style_line_entry {
-            expanded: None,
-            ranges: None,
-        },
-        pipe_event: None,
-        pipe_fd: None,
-        pipe_pid: 0,
-        pipe_offset: window_pane_offset { used: 0 },
-        screen: ShownScreen::Base,
-        base: screen_new(sx, sy, hlimit),
-        status_screen: screen_new(1, 1, 0),
-        modes: Vec::new(),
-        searchstr: None,
-        searchregex: 0,
-        prompt_id: None,
-        prompt_cx: 0,
-        border_gc_set: 0,
-        border_gc: grid_cell::ZERO,
-        active_border_gc_set: 0,
-        active_border_gc: grid_cell::ZERO,
-        control_bg: -1,
-        control_fg: -1,
-    });
+    let mut wpn = Box::new(window_pane::new(id, Some(w), options, sx, sy));
+    wpn.flags = window_pane_flags::PANE_STYLECHANGED;
+    wpn.base = screen_new(sx, sy, hlimit);
+    wpn.status_screen = screen_new(1, 1, 0);
 
     // These do not depend on the place of the pane.
     let set = wpn
@@ -3595,14 +3619,14 @@ pub fn window_pane_search_id(id: PaneId, term: &CStr, regex: bool, ignore: bool)
     // The glob has the bytes of the text, also when they are not UTF-8.
     let glob =
         (!regex).then(|| CString::new([b"*", term.to_bytes(), b"*"].concat()).unwrap_or_default());
-    // SAFETY: `regex_t` is plain C data, and `regcomp` fills it before it is read.
-    let mut r: regex_t = unsafe { zeroed() };
-    if regex {
-        // SAFETY: `r` is a local `regex_t`, and `term` is a C string.
-        if unsafe { regcomp(&raw mut r, term.as_ptr().cast(), flags | REG_EXTENDED) } != 0 {
+    let re = if regex {
+        let Some(re) = Regex::new(term, flags | REG_EXTENDED) else {
             return 0;
-        }
-    }
+        };
+        Some(re)
+    } else {
+        None
+    };
 
     // The scope only reads the base screen of the pane and runs the matching functions of libc:
     // they call no server code.
@@ -3620,26 +3644,25 @@ pub fn window_pane_search_id(id: PaneId, term: &CStr, regex: bool, ignore: bool)
                     .map_or(0, |n| n + 1);
                 line.truncate(len);
                 line.push(b'\0');
-                let line = line.as_ptr();
 
-                // SAFETY: `line` is a C string of the vector that lives to the end of this
-                // closure.
-                log_debug!("{}: {}", "window_pane_search", unsafe { _s(line) });
-                match &glob {
-                    // SAFETY: `pattern` and `line` are C strings.
-                    Some(pattern) => unsafe { fnmatch(pattern.as_ptr().cast(), line, flags) == 0 },
-                    // SAFETY: `r` was filled by `regcomp`, and `line` is a C string.
-                    None => unsafe { regexec(&r, line, 0, null_mut(), 0) == 0 },
+                log_debug!(
+                    "{}: {}",
+                    "window_pane_search",
+                    String::from_utf8_lossy(&line[..line.len() - 1])
+                );
+                match (&glob, &re) {
+                    (Some(pattern), _) => fnmatch_c(
+                        pattern,
+                        CStr::from_bytes_with_nul(&line).unwrap_or_default(),
+                        flags,
+                    ),
+                    (None, Some(re)) => re.exec(&line).is_some(),
+                    (None, None) => false,
                 }
             })
         })
     })
     .flatten();
-
-    if regex {
-        // SAFETY: `r` was filled by a successful `regcomp`, and is not used after this.
-        unsafe { regfree(&raw mut r) };
-    }
 
     found.map_or(0, |i| i + 1)
 }
@@ -5750,20 +5773,7 @@ mod tests {
 
     /// A window with no panes and no session, in the table with `refs` references.
     fn new_window(id: u32, refs: u32) {
-        // SAFETY: all zero bytes are a valid window, except for the lists (Vecs), which are
-        // written before anything reads them.
-        let mut b = unsafe { xcalloc_box::<window>() };
-        // SAFETY: the fields are valid for writes, and the zero bytes are not dropped.
-        unsafe {
-            std::ptr::write(&raw mut b.winlinks, Vec::new());
-            std::ptr::write(&raw mut b.panes, Vec::new());
-            std::ptr::write(&raw mut b.z_index, Vec::new());
-            std::ptr::write(&raw mut b.last_panes, Vec::new());
-            std::ptr::write(&raw mut b.layout, LayoutTree::new());
-            std::ptr::write(&raw mut b.name, CString::default());
-        }
-        b.id = id;
-        b.options = Some(options::new_root());
+        let b = Box::new(window::new(id, 0, 0, 0, 0, Some(options::new_root())));
         with_state(|s| s.windows.insert(WindowId(id), b, refs));
     }
 
@@ -6593,15 +6603,7 @@ mod tests {
         new_window(id, 1);
         let panes = (0..n)
             .map(|i| {
-                // SAFETY: all zero bytes are a valid pane, except the queue of resizes and the pty
-                // (zero bytes would own descriptor 0).
-                let mut b = unsafe { xcalloc_box::<window_pane>() };
-                // SAFETY: the fields are valid for writes, and the zero bytes are not dropped.
-                unsafe {
-                    std::ptr::write(&raw mut b.resize_queue, VecDeque::new());
-                    std::ptr::write(&raw mut b.fd, None);
-                }
-                b.id = i;
+                let b = Box::new(window_pane::new(i, None, None, 0, 0));
                 with_state(|s| s.panes.insert(PaneId(i), b, 1)).as_ptr()
             })
             .collect();

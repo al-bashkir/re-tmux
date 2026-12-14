@@ -64,30 +64,10 @@ impl Drop for StdioFile {
     }
 }
 
-/// Match a shell pattern against a name (`fnmatch`).
-///
-/// # Safety
-///
-/// `pattern` and `name` must point to NUL-terminated strings that live for the whole call.
-pub unsafe fn fnmatch(pattern: *const u8, name: *const u8, flags: c_int) -> c_int {
-    // SAFETY: the caller guarantees that both are NUL-terminated strings that live for the call.
-    unsafe { ::libc::fnmatch(pattern.cast(), name.cast(), flags) }
-}
-
 /// Does the shell pattern match the name (`fnmatch`)? An error of `fnmatch` is no match.
 pub fn fnmatch_c(pattern: &std::ffi::CStr, name: &std::ffi::CStr, flags: c_int) -> bool {
     // SAFETY: both are NUL-terminated strings that live for the whole call.
     unsafe { ::libc::fnmatch(pattern.as_ptr(), name.as_ptr(), flags) == 0 }
-}
-
-/// Get the host name (`gethostname`).
-///
-/// # Safety
-///
-/// `name` must be valid for a write of `len` bytes.
-pub unsafe fn gethostname(name: *mut u8, len: size_t) -> c_int {
-    // SAFETY: the caller guarantees that `name` is valid for `len` bytes.
-    unsafe { ::libc::gethostname(name.cast(), len) }
 }
 
 /// Copy one value of type `T` (`memcpy` of `size_of::<T>()` bytes). The result is `dest`.
@@ -523,19 +503,6 @@ pub fn starts_with_nocase(s: &std::ffi::CStr, prefix: &std::ffi::CStr) -> bool {
     unsafe { ::libc::strncasecmp(s.as_ptr(), prefix.as_ptr(), prefix.to_bytes().len()) == 0 }
 }
 
-/// Compile a POSIX regular expression (`regcomp`).
-///
-/// # Safety
-///
-/// `preg` must be valid for a write of a `regex_t`, and `pattern` must point to a NUL-terminated
-/// string that lives for the call. If the result is 0, the caller must free the `regex_t` with
-/// `regfree` and must not use it before it is compiled.
-pub unsafe fn regcomp(preg: *mut regex_t, pattern: *const u8, cflags: i32) -> i32 {
-    // SAFETY: the caller guarantees that `preg` is writable and `pattern` is a NUL-terminated
-    // string.
-    unsafe { ::libc::regcomp(preg, pattern.cast(), cflags) }
-}
-
 /// Find the paths that match a pattern (`glob`).
 ///
 /// # Safety
@@ -580,25 +547,6 @@ pub fn glob_paths(pattern: &[u8]) -> Result<Vec<Vec<u8>>, c_int> {
         globfree(g.as_mut_ptr());
         Ok(paths)
     }
-}
-
-/// Run a compiled regular expression on a string (`regexec`).
-///
-/// # Safety
-///
-/// `preg` must point to a `regex_t` that `regcomp` compiled and that is not freed. `input` must
-/// point to a NUL-terminated string. `pmatch` must be valid for a write of `nmatch` values of
-/// `regmatch_t`, or `nmatch` must be 0.
-pub unsafe fn regexec(
-    preg: *const regex_t,
-    input: *const u8,
-    nmatch: usize,
-    pmatch: *mut regmatch_t,
-    eflags: i32,
-) -> i32 {
-    // SAFETY: the caller guarantees that `preg` is compiled, `input` is a NUL-terminated string
-    // and `pmatch` has room for `nmatch` values.
-    unsafe { ::libc::regexec(preg, input.cast(), nmatch, pmatch, eflags) }
 }
 
 /// A compiled POSIX regular expression, freed when it is dropped.
