@@ -245,11 +245,6 @@ impl tty {
         self.out.as_ref().map_or(0, EvBuffer::len)
     }
 
-    /// The input buffer for the libevent calls of the key code: null if the tty is not open.
-    pub fn in_ptr(&self) -> *mut evbuffer {
-        self.in_.as_ref().map_or(null_mut(), EvBuffer::as_ptr)
-    }
-
     /// The visible ranges that the last `tty_check_overlay_range` made.
     pub fn ranges(&self) -> &[visible_range] {
         self.r.as_ref().map_or(&[], |r| &r.ranges)
@@ -372,7 +367,7 @@ pub extern "C-unwind" fn tty_read_callback(_fd: i32, _events: i16, data: *mut c_
         server_client_lost_id(id);
         return;
     }
-    while tty_keys_next_id(id) != 0 {}
+    while tty_keys_next(id) != 0 {}
 }
 
 /// Run `f` on the client of an event of its tty: none if the client is gone. The callbacks get the

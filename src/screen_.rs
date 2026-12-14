@@ -109,8 +109,9 @@ impl screen {
             .cast()
     }
 
-    /// The path as a C string, null if there is none (adapter for code that reads a C string). It
-    /// is valid until the path changes or the screen is freed.
+    /// The path as a C string, null if there is none. It is valid until the path changes or the
+    /// screen is freed. Only a test reads it: the code reads `path`.
+    #[cfg(test)]
     pub fn path_ptr(&self) -> *const u8 {
         self.path.as_deref().map_or(null(), |p| p.as_ptr().cast())
     }

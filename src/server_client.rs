@@ -483,8 +483,7 @@ pub fn server_client_open(id: ClientId) -> Result<(), Vec<u8>> {
     // by its ID (the events carry the ID, and the callbacks look the client up when they run).
     client_update(id, tty_open).unwrap_or(Ok(()))?;
 
-    // SAFETY: the table gave the pointer of the client just now.
-    unsafe { server_client_update_theme_colours(client_ptr_any(id)) };
+    server_client_update_theme_colours(id);
     Ok(())
 }
 
@@ -2336,13 +2335,11 @@ fn server_client_handle_key0(
 
     // Handle theme reporting keys before overlays so they work even when a popup is open.
     if ev.key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
-        // SAFETY: `c` is the pointer of a client in the table.
-        unsafe { server_client_report_theme(c, client_theme::THEME_LIGHT) };
+        server_client_report_theme(id, client_theme::THEME_LIGHT);
         return Err(event);
     }
     if ev.key == keyc::KEYC_REPORT_DARK_THEME as u64 {
-        // SAFETY: as above.
-        unsafe { server_client_report_theme(c, client_theme::THEME_DARK) };
+        server_client_report_theme(id, client_theme::THEME_DARK);
         return Err(event);
     }
 
@@ -2451,8 +2448,7 @@ pub fn server_client_loop() {
         if ptr.is_null() {
             continue;
         }
-        // SAFETY: the pointer is the one of the client in the table.
-        unsafe { server_client_check_exit(ptr, 0) };
+        server_client_check_exit(c, 0);
         if client_window(c).is_some() {
             server_client_check_modes(c);
             server_client_check_redraw(c);
@@ -2985,157 +2981,151 @@ pub unsafe fn server_client_reset_state(c: *mut client) {
     }
 }
 
-/// The client of a timer callback (`arg` has its ID in the bits, see `id_bits`), or null if it is
-/// gone. The timers are deleted in `server_client_lost`, so a client is there when one fires.
-fn timer_client(arg: *mut c_void) -> *mut client {
-    client_ptr_any(id_from_bits(arg))
-}
-
-/// Repeat time callback.
-#[expect(unsafe_code)]
+/// Repeat time callback (`arg` has the ID of the client in the bits, see `id_bits`). The timers
+/// are deleted in `server_client_lost`, so a client is there when one fires: if it is not, nothing
+/// is done.
 extern "C-unwind" fn server_client_repeat_timer(_fd: i32, _events: i16, arg: *mut c_void) {
-    unsafe {
-        let c = timer_client(arg);
-        if c.is_null() {
-            return;
-        }
-
-        if (*c).flags.intersects(client_flag::REPEAT) {
-            server_client_set_key_table(client_id_of(c), None);
-            (*c).flags &= !client_flag::REPEAT;
-            server_status_client(c);
-        }
+    let id: ClientId = id_from_bits(arg);
+    if with_client(id, |c| c.flags.intersects(client_flag::REPEAT)) != Some(true) {
+        return;
     }
+    server_client_set_key_table(id, None);
+    client_update(id, |c| c.flags &= !client_flag::REPEAT);
+    server_status_client_id(id);
 }
 
-/// Double-click callback.
-#[expect(unsafe_code)]
+/// Double-click callback (`arg` has the ID of the client).
 extern "C-unwind" fn server_client_click_timer(_fd: i32, _events: i16, arg: *mut c_void) {
-    unsafe {
-        let c = timer_client(arg);
-        if c.is_null() {
-            return;
-        }
-        log_debug!("click timer expired");
+    let id: ClientId = id_from_bits(arg);
+    let Some((triple, click_event)) = with_client(id, |c| {
+        (c.flags.intersects(client_flag::TRIPLECLICK), c.click_event)
+    }) else {
+        return;
+    };
+    log_debug!("click timer expired");
 
-        if (*c).flags.intersects(client_flag::TRIPLECLICK) {
-            // Waiting for a third click that hasn't happened, so this must have been a double click.
-            // A key that is not queued is dropped.
-            let _ = server_client_handle_key(
-                client_id_of(c),
-                Box::new(key_event {
-                    client: None,
-                    key: keyc::KEYC_DOUBLECLICK as u64,
-                    m: (*c).click_event,
-                    buf: None,
-                }),
-            );
-        }
-        (*c).flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
+    if triple {
+        // Waiting for a third click that hasn't happened, so this must have been a double click.
+        // A key that is not queued is dropped.
+        let _ = server_client_handle_key(
+            id,
+            Box::new(key_event {
+                client: None,
+                key: keyc::KEYC_DOUBLECLICK as u64,
+                m: click_event,
+                buf: None,
+            }),
+        );
     }
+    client_update(id, |c| {
+        c.flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
+    });
 }
 
 /// Start client exit timer.
-#[expect(unsafe_code)]
-unsafe fn server_client_start_exit_timer(c: *mut client) {
-    unsafe {
-        let tv = libc::timeval {
-            tv_sec: 10,
-            tv_usec: 0,
-        };
+fn server_client_start_exit_timer(c: &client) {
+    let tv = libc::timeval {
+        tv_sec: 10,
+        tv_usec: 0,
+    };
 
-        if !(*c).exit_timer.pending() {
-            (*c).exit_timer.add(Some(&tv));
-        }
+    if !c.exit_timer.pending() {
+        c.exit_timer.add(Some(&tv));
     }
 }
 
-/// Exit timer has expired: stop waiting for the client.
-#[expect(unsafe_code)]
+/// Exit timer has expired: stop waiting for the client (`arg` has the ID of the client).
 extern "C-unwind" fn server_client_exit_timer(_fd: i32, _events: i16, arg: *mut c_void) {
-    unsafe {
-        let c = timer_client(arg);
-        if c.is_null() {
-            return;
-        }
+    let id: ClientId = id_from_bits(arg);
+    let Some((flags, name)) = with_client(id, |c| (c.flags, c.name.clone())) else {
+        return;
+    };
 
-        if (*c)
-            .flags
-            .intersects(client_flag::DEAD | client_flag::SUSPENDED)
-        {
-            return;
-        }
+    if flags.intersects(client_flag::DEAD | client_flag::SUSPENDED) {
+        return;
+    }
 
-        if (*c).flags.intersects(client_flag::EXITED) {
-            log_debug!(
-                "server_client_exit_timer: {} took too long to exit",
-                _b(client_name_of(&(*c).name))
-            );
-            server_client_lost(c);
-        } else if (*c).flags.intersects(client_flag::EXIT) {
-            log_debug!(
-                "server_client_exit_timer: {} took too long to flush",
-                _b(client_name_of(&(*c).name))
-            );
-            server_client_check_exit(c, 1);
-        }
+    if flags.intersects(client_flag::EXITED) {
+        log_debug!(
+            "server_client_exit_timer: {} took too long to exit",
+            _b(client_name_of(&name))
+        );
+        server_client_lost_id(id);
+    } else if flags.intersects(client_flag::EXIT) {
+        log_debug!(
+            "server_client_exit_timer: {} took too long to flush",
+            _b(client_name_of(&name))
+        );
+        server_client_check_exit(id, 1);
     }
 }
 
-/// Check if client should be exited, abandoning buffered output if forced.
+/// Check if client should be exited, abandoning buffered output if forced. A client that is gone is
+/// left alone.
 #[expect(unsafe_code)]
-pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
-    unsafe {
-        if (*c)
-            .flags
-            .intersects(client_flag::DEAD | client_flag::EXITED)
-        {
-            return;
-        }
-        if !(*c).flags.intersects(client_flag::EXIT) {
-            return;
-        }
+pub fn server_client_check_exit(id: ClientId, force: i32) {
+    let Some((flags, has_control_state)) =
+        with_client(id, |c| (c.flags, c.control_state.is_some()))
+    else {
+        return;
+    };
+    if flags.intersects(client_flag::DEAD | client_flag::EXITED) {
+        return;
+    }
+    if !flags.intersects(client_flag::EXIT) {
+        return;
+    }
 
-        if (*c).flags.intersects(client_flag::CONTROL) && (*c).control_state.is_some() {
-            if force != 0 {
-                control_discard_all(c);
-            } else {
+    if flags.intersects(client_flag::CONTROL) && has_control_state {
+        let c = client_ptr_any(id);
+        if force != 0 {
+            // SAFETY: the table gave the pointer of the client just now, and no scope is open.
+            unsafe { control_discard_all(c) };
+        } else {
+            // SAFETY: as above.
+            let done = unsafe {
                 control_discard(c);
-                if control_all_done(c) == 0 {
-                    server_client_start_exit_timer(c);
-                    return;
-                }
+                control_all_done(c)
+            };
+            if done == 0 {
+                client_update(id, |c| server_client_start_exit_timer(c));
+                return;
             }
         }
-        if force == 0 && file_has_unsent(client_id_of(c)) {
-            server_client_start_exit_timer(c);
-            return;
-        }
-        (*c).flags |= client_flag::EXITED;
+    }
+    if force == 0 && file_has_unsent(id) {
+        client_update(id, |c| server_client_start_exit_timer(c));
+        return;
+    }
 
-        (*c).exit_timer.del();
+    // The client is borrowed to set the flag, to start the timer and to send the message: none of
+    // these calls looks a client up by its ID.
+    client_update(id, |c| {
+        c.flags |= client_flag::EXITED;
+
+        c.exit_timer.del();
         server_client_start_exit_timer(c);
 
-        match (*c).exit_type {
+        match c.exit_type {
             exit_type::CLIENT_EXIT_RETURN => {
-                let mut data = (*c).retval.to_ne_bytes().to_vec();
-                if let Some(message) = &(*c).exit_message {
+                let mut data = c.retval.to_ne_bytes().to_vec();
+                if let Some(message) = &c.exit_message {
                     data.extend_from_slice(message);
                     data.push(b'\0');
                 }
-                client_peer_send(&*c, msgtype::MSG_EXIT, &data);
+                client_peer_send(c, msgtype::MSG_EXIT, &data);
             }
             exit_type::CLIENT_EXIT_SHUTDOWN => {
-                client_peer_send(&*c, msgtype::MSG_SHUTDOWN, &[]);
+                client_peer_send(c, msgtype::MSG_SHUTDOWN, &[]);
             }
             exit_type::CLIENT_EXIT_DETACH => {
                 // C reads a null name here and stops; the name is set with the exit type.
-                let mut name = (*c).exit_session.as_deref().unwrap_or_default().to_vec();
+                let mut name = c.exit_session.as_deref().unwrap_or_default().to_vec();
                 name.push(b'\0');
-                client_peer_send(&*c, (*c).exit_msgtype, &name);
+                client_peer_send(c, c.exit_msgtype, &name);
             }
         }
-    }
+    });
 }
 
 thread_local! {
@@ -3346,10 +3336,10 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
         // aren't here just to redraw panes).
         if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
             if (*s).options_ref().number("set-titles") != 0 {
-                server_client_set_title(c);
-                server_client_set_path(c);
+                server_client_set_title(id);
+                server_client_set_path(id);
             }
-            server_client_set_progress_bar(c);
+            server_client_set_progress_bar(id);
             redraw_screen(c);
         }
 
@@ -3374,69 +3364,69 @@ unsafe fn server_client_redraw_client(c: *mut client, id: ClientId) {
     }
 }
 
-/// Set client title.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_set_title(c: *mut client) {
-    unsafe {
-        let s = (*c).session_ptr();
+/// Set client title. The title is expanded with no client borrowed: the expansion reads the client
+/// by its ID.
+pub fn server_client_set_title(id: ClientId) {
+    let Some(s) = with_client(id, client_session_id).flatten() else {
+        return;
+    };
+    let Some(template) = session_string_option(s, "set-titles-string") else {
+        return;
+    };
 
-        let template = options_get_string_((*s).options_ref(), "set-titles-string");
-
-        let id = client_id_of(c);
+    let title = {
         let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::empty());
         ft.defaults(Some(id), None, None, None);
-
         // The title is a C string: it ends at its first NUL byte.
-        let title = ft.expand_time(cstr_bytes(template).unwrap_or_default());
-        let text = until_nul(&title);
-        if (*c).title.as_deref() != Some(text) {
-            (*c).title = Some(text.into());
-            tty_set_title(&mut (*c).tty, text);
+        ft.expand_time(until_nul(&template))
+    };
+    let text = until_nul(&title);
+    client_update(id, |c| {
+        if c.title.as_deref() != Some(text) {
+            c.title = Some(text.into());
+            tty_set_title(&mut c.tty, text);
         }
-    }
+    });
 }
 
-/// Set client path.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_set_path(c: *mut client) {
-    unsafe {
-        let s = (*c).session_ptr();
-
-        if (*s).curw_ptr().is_null() || (*(*(*s).curw_ptr()).window_ptr()).active_ptr().is_null() {
-            return;
+/// Set client path: the path of the active pane of the current window, or "".
+pub fn server_client_set_path(id: ClientId) {
+    let Some(wp) = client_window(id).and_then(window_active_id) else {
+        return;
+    };
+    let Some(path) = with_state(|st| {
+        st.panes.with(wp, |p| {
+            p.base
+                .path
+                .as_deref()
+                .map_or_else(Vec::new, |path| path.to_bytes().to_vec())
+        })
+    }) else {
+        return;
+    };
+    client_update(id, |c| {
+        if c.path.as_deref() != Some(&path[..]) {
+            c.path = Some(path.as_slice().into());
+            tty_set_path(&mut c.tty, &path);
         }
-        let path = (*(*(*(*s).curw_ptr()).window_ptr()).active_ptr())
-            .base
-            .path_ptr();
-        let path = if path.is_null() { c!("") } else { path };
-        let text = cstr_bytes(path).unwrap_or_default();
-        if (*c).path.as_deref() != Some(text) {
-            (*c).path = Some(text.into());
-            tty_set_path(&mut (*c).tty, text);
-        }
-    }
+    });
 }
 
-/// Set client progress bar.
-#[expect(unsafe_code)]
-unsafe fn server_client_set_progress_bar(c: *mut client) {
-    unsafe {
-        let s = (*c).session_ptr();
-
-        if (*s).curw_ptr().is_null() || (*(*(*s).curw_ptr()).window_ptr()).active_ptr().is_null() {
+/// Set client progress bar: the one of the active pane of the current window.
+fn server_client_set_progress_bar(id: ClientId) {
+    let Some(wp) = client_window(id).and_then(window_active_id) else {
+        return;
+    };
+    let Some(pane_pb) = with_state(|st| st.panes.with(wp, |p| p.base.progress_bar)) else {
+        return;
+    };
+    client_update(id, |c| {
+        if pane_pb.state == c.progress_bar.state && pane_pb.progress == c.progress_bar.progress {
             return;
         }
-        let pane_pb = (*(*(*(*s).curw_ptr()).window_ptr()).active_ptr())
-            .base
-            .progress_bar;
-        if pane_pb.state == (*c).progress_bar.state
-            && pane_pb.progress == (*c).progress_bar.progress
-        {
-            return;
-        }
-        (*c).progress_bar = pane_pb;
-        tty_set_progress_bar(&mut (*c).tty, (*c).progress_bar);
-    }
+        c.progress_bar = pane_pb;
+        tty_set_progress_bar(&mut c.tty, c.progress_bar);
+    });
 }
 
 /// Dispatch a message from a client. `msg` is none when the peer of the client is lost or has an
@@ -4090,80 +4080,86 @@ pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer
     }
 }
 
-/// Update the theme colours of a client from the server options.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_update_theme_colours(c: *mut client) {
-    unsafe {
-        if c.is_null() {
-            return;
-        }
-
-        let option = options_global_number("theme");
-        if option == 1 {
-            for i in 0..COLOUR_THEME_COUNT {
-                (*c).tty.theme_colours[i] = colour_theme_terminal_colour(i as u32);
+/// Update the theme colours of a client from the server options. A client that is gone is left
+/// alone. The client is borrowed for each write of a colour, not while a format is expanded: the
+/// expansion reads the client by its ID.
+pub fn server_client_update_theme_colours(id: ClientId) {
+    let option = options_global_number("theme");
+    if option == 1 {
+        client_update(id, |c| {
+            for (i, colour) in c
+                .tty
+                .theme_colours
+                .iter_mut()
+                .enumerate()
+                .take(COLOUR_THEME_COUNT)
+            {
+                *colour = colour_theme_terminal_colour(i as u32);
             }
-            return;
-        }
+        });
+        return;
+    }
 
-        let id = client_id_of(c);
-        let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
-        ft.defaults(Some(id), None, None, None);
+    let Some((mut theme, bg)) = with_client(id, |c| (c.tty.theme, c.tty.bg)) else {
+        return;
+    };
+    let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+    ft.defaults(Some(id), None, None, None);
 
-        // Without a theme report from the terminal, use the theme of its background colour.
-        let mut theme = (*c).tty.theme;
-        if theme == client_theme::THEME_UNKNOWN {
-            theme = colour_totheme((*c).tty.bg);
+    // Without a theme report from the terminal, use the theme of its background colour.
+    if theme == client_theme::THEME_UNKNOWN {
+        theme = colour_totheme(bg);
+    }
+    match option {
+        2 => theme = client_theme::THEME_LIGHT,
+        3 => theme = client_theme::THEME_DARK,
+        _ => (),
+    }
+    for i in 0..COLOUR_THEME_COUNT {
+        client_update(id, |c| c.tty.theme_colours[i] = 8);
+        let Some(name) = colour_theme_option(i as u32, theme) else {
+            continue;
+        };
+        let value = CString::new(options_global_string(name)).unwrap_or_default();
+        // The expanded text is a C string: it ends at its first NUL byte.
+        let expanded = ft.expand(value.to_bytes());
+        let colour = colour_fromstring(&String::from_utf8_lossy(until_nul(&expanded)));
+        if colour == -1 || colour & COLOUR_FLAG_THEME != 0 {
+            continue;
         }
-        match option {
-            2 => theme = client_theme::THEME_LIGHT,
-            3 => theme = client_theme::THEME_DARK,
-            _ => (),
-        }
-        for i in 0..COLOUR_THEME_COUNT {
-            (*c).tty.theme_colours[i] = 8;
-            let Some(name) = colour_theme_option(i as u32, theme) else {
-                continue;
-            };
-            let value = CString::new(options_global_string(name)).unwrap_or_default();
-            // The expanded text is a C string: it ends at its first NUL byte.
-            let expanded = ft.expand(value.to_bytes());
-            let colour = colour_fromstring(&String::from_utf8_lossy(until_nul(&expanded)));
-            if colour == -1 || colour & COLOUR_FLAG_THEME != 0 {
-                continue;
-            }
-            (*c).tty.theme_colours[i] = colour;
-        }
+        client_update(id, |c| c.tty.theme_colours[i] = colour);
     }
 }
 
 /// A client terminal has reported its theme.
-#[expect(unsafe_code)]
-unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
-    unsafe {
-        let old = (*c).tty.theme;
+fn server_client_report_theme(id: ClientId, theme: client_theme) {
+    let Some(old) = with_client(id, |c| c.tty.theme) else {
+        return;
+    };
 
-        if theme == client_theme::THEME_LIGHT {
-            (*c).tty.theme = client_theme::THEME_LIGHT;
-            events_fire_client("client-light-theme", client_id_of(c));
-        } else {
-            (*c).tty.theme = client_theme::THEME_DARK;
-            events_fire_client("client-dark-theme", client_id_of(c));
-        }
-
-        // If the theme has changed, update the theme colours and redraw the client.
-        if (*c).tty.theme != old {
-            server_client_update_theme_colours(c);
-            if (*c).tty.flags.intersects(tty_flags::TTY_OPENED) {
-                tty_invalidate(&mut (*c).tty);
-            }
-            server_redraw_client(c);
-        }
-
-        // Request foreground and background colour again. Don't forward 2031 to panes until a
-        // response is received.
-        tty_repeat_requests(&mut (*c).tty, true);
+    // The theme is set before the event fires: a hook reads it.
+    if theme == client_theme::THEME_LIGHT {
+        client_update(id, |c| c.tty.theme = client_theme::THEME_LIGHT);
+        events_fire_client("client-light-theme", id);
+    } else {
+        client_update(id, |c| c.tty.theme = client_theme::THEME_DARK);
+        events_fire_client("client-dark-theme", id);
     }
+
+    // If the theme has changed, update the theme colours and redraw the client.
+    if with_client(id, |c| c.tty.theme != old) == Some(true) {
+        server_client_update_theme_colours(id);
+        client_update(id, |c| {
+            if c.tty.flags.intersects(tty_flags::TTY_OPENED) {
+                tty_invalidate(&mut c.tty);
+            }
+        });
+        server_redraw_client_id(id);
+    }
+
+    // Request foreground and background colour again. Don't forward 2031 to panes until a
+    // response is received.
+    client_update(id, |c| tty_repeat_requests(&mut c.tty, true));
 }
 
 #[cfg(test)]
@@ -4822,5 +4818,70 @@ mod tests {
             matches!(format_cb_client_tty(ft), format_table_type::String(s) if s == "/dev/pts/9")
         );
         drop(owner);
+    }
+
+    /// A client that is to exit and has nothing left to send is marked exited: the check borrows
+    /// the client to set the flag and to send the message, and no call in that scope looks the
+    /// client up again by its ID.
+    #[test]
+    fn a_client_that_is_to_exit_is_marked_exited() {
+        let c = blank_client();
+        server_client_check_exit(c.key, 0);
+        assert!(c.flags.intersects(client_flag::EXITED));
+        // A second check leaves an exited client alone.
+        server_client_check_exit(c.key, 1);
+        assert!(c.flags.intersects(client_flag::EXITED));
+    }
+
+    #[test]
+    fn a_client_that_is_not_to_exit_or_is_gone_is_left_alone() {
+        let mut c = blank_client();
+        c.flags = client_flag::empty();
+        server_client_check_exit(c.key, 1);
+        assert!(!c.flags.intersects(client_flag::EXITED));
+        c.flags = client_flag::EXIT | client_flag::DEAD;
+        server_client_check_exit(c.key, 1);
+        assert!(!c.flags.intersects(client_flag::EXITED));
+
+        let key = c.key;
+        drop(c);
+        server_client_check_exit(key, 1);
+    }
+
+    /// The exit timer of a client that took too long to flush forces the exit; it does nothing for
+    /// a client that is dead or suspended, or gone.
+    #[test]
+    fn the_exit_timer_forces_the_exit_of_a_client_that_took_too_long_to_flush() {
+        let mut c = blank_client();
+        c.flags = client_flag::EXIT | client_flag::SUSPENDED;
+        server_client_exit_timer(-1, 0, id_bits(c.key));
+        assert!(!c.flags.intersects(client_flag::EXITED));
+
+        c.flags = client_flag::EXIT;
+        server_client_exit_timer(-1, 0, id_bits(c.key));
+        assert!(c.flags.intersects(client_flag::EXITED));
+
+        let key = c.key;
+        drop(c);
+        server_client_exit_timer(-1, 0, id_bits(key));
+    }
+
+    /// The repeat timer clears the repeat flag, and the click timer the click flags; both leave a
+    /// client that is gone alone.
+    #[test]
+    fn the_repeat_and_click_timers_clear_their_flags() {
+        let mut c = blank_client();
+        c.flags = client_flag::REPEAT | client_flag::DOUBLECLICK;
+        server_client_click_timer(-1, 0, id_bits(c.key));
+        assert!(!c.flags.intersects(client_flag::DOUBLECLICK));
+        assert!(c.flags.intersects(client_flag::REPEAT));
+
+        server_client_repeat_timer(-1, 0, id_bits(c.key));
+        assert!(!c.flags.intersects(client_flag::REPEAT));
+
+        let key = c.key;
+        drop(c);
+        server_client_repeat_timer(-1, 0, id_bits(key));
+        server_client_click_timer(-1, 0, id_bits(key));
     }
 }

@@ -197,7 +197,9 @@ impl OptionsValue {
         Self::String(CString::new(until_nul(text)).unwrap_or_default())
     }
 
-    /// The C string of a string option or of an item of a string array, or null.
+    /// The C string of a string option or of an item of a string array, or null. Only a test
+    /// reads it: the code reads `bytes`.
+    #[cfg(test)]
     pub(crate) fn string_ptr(&self) -> *const u8 {
         match self {
             Self::String(string) => string.as_ptr().cast(),
@@ -641,14 +643,6 @@ impl options {
     /// process for a name that is not an option or not a string.
     pub fn string(&self, name: impl ByteName) -> Vec<u8> {
         self.with_string(name, <[u8]>::to_vec)
-    }
-
-    /// The C string of a string option, or null (adapter for readers that use the pointer). It
-    /// stays valid until the option is set. It stops the process, as `string`.
-    fn string_ptr(&self, name: &str) -> *const u8 {
-        self.expect_with(name, options_entry::is_string, "string", |o| {
-            o.value.string_ptr()
-        })
     }
 
     /// The command list of a command option here or in a parent, or None. The caller gets its own
@@ -1244,12 +1238,6 @@ pub fn options_match_name(
     found
         .map(|oe| (oe.name.as_bytes().to_vec(), key))
         .ok_or(OptionsMatchError::Unknown)
-}
-
-/// The C string of the string option `name` (adapter for old callers that use the pointer; see
-/// `options::string`). It stays valid until the option is set.
-pub fn options_get_string_(oo: &options, name: &str) -> *const u8 {
-    oo.string_ptr(name)
 }
 
 /// The value of the user option `name` (it starts with @) in `oo` or a parent, None if it is not
@@ -2310,7 +2298,7 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
         for loop_ in all_clients().map(NonNull::as_ptr) {
             // SAFETY: as above, `loop_` is a live client.
             unsafe {
-                server_client_update_theme_colours(loop_);
+                server_client_update_theme_colours(client_id_of(loop_));
                 if (*loop_).tty.flags.intersects(tty_flags::TTY_OPENED) {
                     tty_invalidate(&mut (*loop_).tty);
                 }
