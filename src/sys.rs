@@ -576,6 +576,10 @@ static THREAD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// process knows if it is single-threaded: the functions that change or read the state of the whole
 /// process, that C does without a lock (the environment, the locale, the time zone), stop with a
 /// panic once a thread was started, in place of a data race.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is the one place that starts a thread"
+)]
 pub(crate) fn spawn_thread<F, T>(
     name: Option<&str>,
     f: F,

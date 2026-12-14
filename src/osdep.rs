@@ -202,19 +202,21 @@ pub unsafe fn osdep_get_name(fd: i32, _tty: *const u8) -> *mut u8 {
 }
 
 /// The working directory of the process of a pane as a C string, or null. The string is in a
-/// static buffer that the next call replaces.
+/// buffer of the thread that the next call replaces.
 ///
 /// # Safety
 ///
-/// `fd` is an open descriptor, or it is negative. No other thread calls this function at the same
-/// time, and the caller copies the string before the next call.
+/// `fd` is an open descriptor, or it is negative. The caller copies the string before the next call
+/// of this function in the same thread.
 #[cfg(target_os = "macos")]
 pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
-    static mut WD: [u8; libc::PATH_MAX as usize] = [0; libc::PATH_MAX as usize];
+    thread_local! {
+        static CWD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     // SAFETY: `pathinfo` is plain data that the system fills, and all zero bytes are valid for it.
-    // `proc_pidinfo` gets a buffer and its exact size. `strlcpy` copies at most `PATH_MAX` bytes
-    // from the NUL-terminated path into `WD`, which has that size. The caller gives that no other
-    // thread uses `WD`.
+    // `proc_pidinfo` gets a buffer and its exact size. The path is read as bytes of the array that
+    // holds it, up to the first NUL byte and at most `PATH_MAX - 1` of them (as `strlcpy` into a
+    // buffer of `PATH_MAX` bytes did), so no read goes past the array.
     unsafe {
         let mut pathinfo: libc::proc_vnodepathinfo = zeroed();
 
@@ -231,12 +233,21 @@ pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
             size_of::<libc::proc_vnodepathinfo>() as _,
         );
         if ret == size_of::<libc::proc_vnodepathinfo>() as i32 {
-            crate::compat::strlcpy(
-                &raw mut WD as *mut u8,
-                &raw const pathinfo.pvi_cdir.vip_path as *const u8,
-                libc::PATH_MAX as usize,
+            let all = std::slice::from_raw_parts(
+                (&raw const pathinfo.pvi_cdir.vip_path).cast::<u8>(),
+                size_of_val(&pathinfo.pvi_cdir.vip_path),
             );
-            return &raw const WD as *const u8;
+            let end = all
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(all.len())
+                .min(libc::PATH_MAX as usize - 1);
+            let mut path = all[..end].to_vec();
+            path.push(b'\0');
+            return CWD.with_borrow_mut(|buf| {
+                *buf = path;
+                buf.as_ptr()
+            });
         }
 
         null_mut()

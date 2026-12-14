@@ -6,16 +6,11 @@ pub mod reallocarray;
 pub mod systemd;
 
 mod setproctitle;
-// osdep_get_cwd of macOS is the last user.
-#[cfg(any(target_os = "macos", test))]
-mod strlcpy;
 mod strtonum;
 mod unvis;
 mod vis;
 
 pub use setproctitle::setproctitle_;
-#[cfg(target_os = "macos")]
-pub use strlcpy::strlcpy;
 pub use strtonum::strtonum_;
 pub use unvis::strunvis;
 pub use vis::*;
