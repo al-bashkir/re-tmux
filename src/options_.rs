@@ -154,7 +154,9 @@ pub struct options_entry {
     /// The name, which is the key of the entry in the map of its options. It is bytes: the name
     /// of a user option can have bytes that are not valid UTF-8.
     name: Box<[u8]>,
-    tableentry: *const options_table_entry,
+    /// The entry of the options table that this option has, None for a user option. The table
+    /// lives as long as the process.
+    tableentry: Option<&'static options_table_entry>,
     value: OptionsValue,
     /// The items of an array option, which has no other value.
     array: options_array,
@@ -237,11 +239,8 @@ impl OptionsValue {
 
 impl options_entry {
     /// The entry of the options table that this option has, None for a user option.
-    #[expect(unsafe_code)]
     pub fn table(&self) -> Option<&'static options_table_entry> {
-        // SAFETY: `tableentry` is null or points to an entry of the options table, which lives
-        // as long as the process (see `options_empty`).
-        unsafe { self.tableentry.as_ref() }
+        self.tableentry
     }
 
     /// A string option; a user option is a string option.
@@ -454,7 +453,7 @@ fn options_map_name(name: &[u8]) -> Option<&'static str> {
 }
 
 #[expect(unsafe_code)]
-unsafe fn options_parent_table_entry(oo: *mut options, s: &[u8]) -> *const options_table_entry {
+unsafe fn options_parent_table_entry(oo: *mut options, s: &[u8]) -> &'static options_table_entry {
     // SAFETY: the caller gives a valid set.
     let parent = unsafe { (*oo).parent };
     // The table entry is read inside the walk of the parent; it lives as long as the process.
@@ -462,8 +461,9 @@ unsafe fn options_parent_table_entry(oo: *mut options, s: &[u8]) -> *const optio
         .and_then(|parent| options_with_set(parent, |set| set.find_with(s, |o| o.tableentry)));
     match found {
         None => fatalx_!("no parent options for {}", _b(s)),
-        Some(None) => fatalx_!("{} not in parent options", _b(s)),
-        Some(Some(tableentry)) => tableentry,
+        // A user option of the parent has no table entry, and no caller asks for one.
+        Some(None) | Some(Some(None)) => fatalx_!("{} not in parent options", _b(s)),
+        Some(Some(Some(tableentry))) => tableentry,
     }
 }
 
@@ -682,13 +682,12 @@ impl options {
 #[expect(unsafe_code)]
 pub unsafe fn options_empty(
     oo: *mut options,
-    oe: *const options_table_entry,
+    oe: &'static options_table_entry,
 ) -> *mut options_entry {
-    // SAFETY: the caller gives a valid set and a valid table entry. `options_add` gives a valid
-    // entry of the set.
+    // SAFETY: the caller gives a valid set. `options_add` gives a valid entry of the set.
     unsafe {
-        let o = options_add(oo, (*oe).name.as_bytes());
-        (*o).tableentry = oe;
+        let o = options_add(oo, oe.name.as_bytes());
+        (*o).tableentry = Some(oe);
         o
     }
 }
@@ -696,9 +695,9 @@ pub unsafe fn options_empty(
 #[expect(unsafe_code)]
 pub unsafe fn options_default(
     oo: *mut options,
-    oe: *const options_table_entry,
+    oe: &'static options_table_entry,
 ) -> *mut options_entry {
-    // SAFETY: the caller gives a valid set and a valid table entry.
+    // SAFETY: the caller gives a valid set.
     unsafe { options_default_parsed(oo, oe, None) }
 }
 
@@ -743,17 +742,16 @@ pub fn options_default_command(name: &[u8]) -> Option<Result<Rc<cmd_list>, Vec<u
 #[expect(unsafe_code)]
 unsafe fn options_default_parsed(
     oo: *mut options,
-    oe: *const options_table_entry,
+    oe: &'static options_table_entry,
     command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
 ) -> *mut options_entry {
-    // SAFETY: the caller gives a valid set and a valid table entry. `options_empty` gives a valid
-    // entry of the set.
+    // SAFETY: the caller gives a valid set. `options_empty` gives a valid entry of the set.
     unsafe {
         let o = options_empty(oo, oe);
-        if (*oe).flags & OPTIONS_TABLE_IS_ARRAY != 0 {
-            let default_arr = (*oe).default_arr;
+        if oe.flags & OPTIONS_TABLE_IS_ARRAY != 0 {
+            let default_arr = oe.default_arr;
             if default_arr.is_empty() {
-                _ = options_array_assign(o, (*oe).default_str.unwrap());
+                _ = options_array_assign(o, oe.default_str.unwrap());
                 return o;
             }
             for (i, item) in default_arr.iter().enumerate() {
@@ -762,22 +760,22 @@ unsafe fn options_default_parsed(
             return o;
         }
 
-        match (*oe).type_ {
+        match oe.type_ {
             options_table_type::OPTIONS_TABLE_STRING => {
-                (*o).value = match (*oe).default_str {
+                (*o).value = match oe.default_str {
                     Some(default) => OptionsValue::string(default.as_bytes()),
                     None => OptionsValue::Unset,
                 };
             }
             options_table_type::OPTIONS_TABLE_COMMAND => {
-                let default = (*oe).default_str.unwrap_or_default();
+                let default = oe.default_str.unwrap_or_default();
                 let parsed = command.unwrap_or_else(|| cmd_parse_bytes(default.as_bytes(), None));
                 if let Ok(cmdlist) = parsed {
                     (*o).value = OptionsValue::Command(cmdlist);
                 }
             }
             _ => {
-                (*o).value = OptionsValue::Number((*oe).default_num);
+                (*o).value = OptionsValue::Number(oe.default_num);
             }
         }
         o
@@ -822,7 +820,7 @@ unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
 
         let mut entry = Box::new(options_entry {
             name: name.into(),
-            tableentry: null(),
+            tableentry: None,
             value: OptionsValue::Unset,
             array: BTreeMap::new(),
             cached: Cell::new(false),
@@ -1052,8 +1050,9 @@ unsafe fn options_array_set_parsed(
             return Ok(());
         }
 
-        if !(*o).tableentry.is_null()
-            && (*(*o).tableentry).type_ == options_table_type::OPTIONS_TABLE_COLOUR
+        if (*o)
+            .tableentry
+            .is_some_and(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_COLOUR)
         {
             let number = colour_fromstring(&String::from_utf8_lossy(value));
             if number == -1 {
@@ -1129,7 +1128,7 @@ unsafe fn options_array_assign_parsed(
 ) -> Result<(), CString> {
     // SAFETY: the caller gives a valid entry that has a table entry (see `# Safety`).
     unsafe {
-        let separator = (*(*o).tableentry).separator.unwrap_or(" ,");
+        let separator = (*o).tableentry.and_then(|oe| oe.separator).unwrap_or(" ,");
         let s = until_nul(s);
         if separator.is_empty() {
             if s.is_empty() {
@@ -2507,8 +2506,10 @@ pub fn options_remove_or_default_parsed(
         }
 
         let Some(key) = key else {
-            if !(*o).tableentry.is_null() && options_is_global(oo) {
-                options_default_parsed(oo, (*o).tableentry, command);
+            if let Some(oe) = (*o).tableentry
+                && options_is_global(oo)
+            {
+                options_default_parsed(oo, oe, command);
             } else {
                 options_remove(oo, o);
             }
