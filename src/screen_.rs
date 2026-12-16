@@ -1007,12 +1007,9 @@ mod tests {
     #[test]
     fn the_default_cursor_of_an_owner_expands_the_format_of_its_colour() {
         set_global_w_options(options::new_root());
-        // SAFETY: the global set is valid, and no scope is open: nothing else uses it.
-        unsafe {
-            options_default(global_w_options(), options_search("cursor-colour").unwrap());
-            options_default(global_w_options(), options_search("cursor-style").unwrap());
-        }
         let owner = OptionsOwner::GlobalWindow;
+        options_set_default(owner, options_search("cursor-colour").unwrap());
+        options_set_default(owner, options_search("cursor-style").unwrap());
         options_write(owner, |set| {
             set.set_string("cursor-colour", false, b"#{?#{==:1,1},red,blue}");
             set.set_number("cursor-style", 3);

@@ -4135,9 +4135,7 @@ mod tests {
     /// The global server options of this thread, which a new screen reads (the options are per
     /// thread, and each test runs in its own thread).
     fn server_options() {
-        if global_options().is_null() {
-            options_make_global_defaults();
-        }
+        options_ensure_global_defaults();
     }
 
     /// A popup of the client `cid`, at 3,2 and with no border.

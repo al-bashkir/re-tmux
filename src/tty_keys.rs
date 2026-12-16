@@ -2598,9 +2598,7 @@ mod tests {
     /// A client in the table of this thread whose terminal holds `input`, with a session ID (no
     /// session has it) if `session` is true. `drop_client` takes it out.
     fn client_with_input(id: u64, input: &[u8], session: bool) -> ClientId {
-        if global_options().is_null() {
-            options_make_global_defaults();
-        }
+        options_ensure_global_defaults();
         let mut c = client::new(id);
         c.references = 1;
         c.session = session.then_some(SessionId(900));

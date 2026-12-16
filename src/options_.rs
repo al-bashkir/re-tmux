@@ -428,28 +428,22 @@ fn options_map_name(name: &[u8]) -> Option<&'static str> {
     None
 }
 
-#[expect(unsafe_code)]
-unsafe fn options_parent_table_entry(oo: *mut options, s: &[u8]) -> &'static options_table_entry {
-    // SAFETY: the caller gives a valid set.
-    let parent = unsafe { (*oo).parent };
-    // The table entry is read inside the walk of the parent; it lives as long as the process.
-    let found = parent
-        .and_then(|parent| options_with_set(parent, |set| set.find_with(s, |o| o.tableentry)));
-    match found {
-        None => fatalx_!("no parent options for {}", _b(s)),
-        // A user option of the parent has no table entry, and no caller asks for one.
-        Some(None) | Some(Some(None)) => fatalx_!("{} not in parent options", _b(s)),
-        Some(Some(Some(tableentry))) => tableentry,
-    }
-}
-
-/// Make a set of options for the tests, as a raw pointer (see `options::new`).
-#[cfg(test)]
-fn options_create(parent: Option<OptionsOwner>) -> *mut options {
-    Box::into_raw(options::new(parent))
-}
-
 impl options {
+    /// The table entry of the option of this name in the parents of this set. It stops the process
+    /// if there is no parent or no such option, as C does.
+    fn parent_table_entry(&self, s: &[u8]) -> &'static options_table_entry {
+        // The table entry is read inside the walk of the parent; it lives as long as the process.
+        let found = self
+            .parent
+            .and_then(|parent| options_with_set(parent, |set| set.find_with(s, |o| o.tableentry)));
+        match found {
+            None => fatalx_!("no parent options for {}", _b(s)),
+            // A user option of the parent has no table entry, and no caller asks for one.
+            Some(None) | Some(Some(None)) => fatalx_!("{} not in parent options", _b(s)),
+            Some(Some(Some(tableentry))) => tableentry,
+        }
+    }
+
     /// A set of options. The parent is the owner of the options that have the entries that the
     /// new set has not (none for a global set). The owner of the set drops it where C frees it:
     /// the drop of a set can end hook monitors, so the place is behaviour.
@@ -497,38 +491,9 @@ fn options_entry_release(mut o: Box<options_entry>) {
     }
 }
 
-/// Free a set that `options_create` made (for the tests).
-///
-/// # Safety
-/// `oo` is a set that `options_create` made and that nothing else uses after this call.
-#[cfg(test)]
-#[expect(unsafe_code)]
-unsafe fn options_free(oo: *mut options) {
-    // SAFETY: as the caller says. The drop of the set frees its entries.
-    unsafe { drop(Box::from_raw(oo)) };
-}
-
 /// Set the parent of a set of options.
 pub fn options_set_parent(oo: &mut options, parent: Option<OptionsOwner>) {
     oo.parent = parent;
-}
-
-/// The entry of this name in these options only, or of the name that the table of other names has
-/// for it, or null. The name is bytes (a `&str` or a `String` is bytes too).
-#[expect(unsafe_code)]
-pub unsafe fn options_get_only(oo: *mut options, name: impl ByteName) -> *mut options_entry {
-    let name = name.byte_name();
-    // SAFETY: the caller gives a valid set.
-    unsafe {
-        let tree = &mut (*oo).tree;
-        if let Some(o) = tree.get_mut(name) {
-            return &raw mut **o;
-        }
-        match options_map_name(name).and_then(|name| tree.get_mut(name.as_bytes())) {
-            Some(o) => &raw mut **o,
-            None => null_mut(),
-        }
-    }
 }
 
 impl options {
@@ -655,90 +620,43 @@ impl options {
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn options_empty(
-    oo: *mut options,
-    oe: &'static options_table_entry,
-) -> *mut options_entry {
-    // SAFETY: the caller gives a valid set. `options_add` gives a valid entry of the set.
-    unsafe {
-        let o = options_add(oo, oe.name.as_bytes());
-        (*o).tableentry = Some(oe);
+impl options {
+    /// Make an entry of the table in this set, with no value. It takes the place of an entry that
+    /// has the name already.
+    fn empty(&mut self, oe: &'static options_table_entry) -> &mut options_entry {
+        let o = self.add(oe.name.as_bytes());
+        o.tableentry = Some(oe);
         o
     }
-}
 
-#[expect(unsafe_code)]
-pub unsafe fn options_default(
-    oo: *mut options,
-    oe: &'static options_table_entry,
-) -> *mut options_entry {
-    // SAFETY: the caller gives a valid set.
-    unsafe { options_default_parsed(oo, oe, None) }
-}
-
-/// Make the global sets of options of this thread, each with the default values of the table (for
-/// the tests of code that reads the options).
-#[cfg(test)]
-#[expect(unsafe_code)]
-pub fn options_make_global_defaults() {
-    set_global_options(options::new_root());
-    set_global_s_options(options::new_root());
-    set_global_w_options(options::new_root());
-
-    // SAFETY: each global set was just made, and the entries of the table live as long as the
-    // process. Nothing else uses the sets here.
-    unsafe {
-        for oe in &OPTIONS_TABLE {
-            if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                options_default(global_options(), oe);
-            }
-            if oe.scope & OPTIONS_TABLE_SESSION != 0 {
-                options_default(global_s_options(), oe);
-            }
-            if oe.scope & OPTIONS_TABLE_WINDOW != 0 {
-                options_default(global_w_options(), oe);
-            }
-        }
+    /// Make an entry of the table in this set, with its default value.
+    pub fn default_entry(&mut self, oe: &'static options_table_entry) -> &mut options_entry {
+        self.default_parsed(oe, None)
     }
-}
 
-/// The list that the default value of a command option makes (none for another option). The parse
-/// reads the aliases from the options of the server, so a caller that is inside a write gets the
-/// list before the write and gives it to `options_default_parsed`.
-pub fn options_default_command(name: &[u8]) -> Option<Result<Rc<cmd_list>, Vec<u8>>> {
-    let oe = options_search(std::str::from_utf8(name).ok()?)?;
-    (oe.type_ == options_table_type::OPTIONS_TABLE_COMMAND
-        && oe.flags & OPTIONS_TABLE_IS_ARRAY == 0)
-        .then(|| cmd_parse_bytes(oe.default_str.unwrap_or_default().as_bytes(), None))
-}
-
-/// Make the entry with its default value, as `options_default`. `command` is the list that the
-/// default of a command option makes, if it was parsed before (else it is parsed here).
-#[expect(unsafe_code)]
-unsafe fn options_default_parsed(
-    oo: *mut options,
-    oe: &'static options_table_entry,
-    command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
-) -> *mut options_entry {
-    // SAFETY: the caller gives a valid set. `options_empty` gives a valid entry of the set.
-    unsafe {
-        let o = options_empty(oo, oe);
+    /// Make the entry with its default value, as `default_entry`. `command` is the list that the
+    /// default of a command option makes, if it was parsed before (else it is parsed here).
+    fn default_parsed(
+        &mut self,
+        oe: &'static options_table_entry,
+        command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
+    ) -> &mut options_entry {
+        let o = self.empty(oe);
         if oe.flags & OPTIONS_TABLE_IS_ARRAY != 0 {
             let default_arr = oe.default_arr;
             if default_arr.is_empty() {
-                _ = (*o).array_assign_bytes(oe.default_str.unwrap().as_bytes());
+                _ = o.array_assign_bytes(oe.default_str.unwrap().as_bytes());
                 return o;
             }
             for (i, item) in default_arr.iter().enumerate() {
-                _ = (*o).array_set_bytes(i.to_string(), Some(item.as_bytes()), false);
+                _ = o.array_set_bytes(i.to_string(), Some(item.as_bytes()), false);
             }
             return o;
         }
 
         match oe.type_ {
             options_table_type::OPTIONS_TABLE_STRING => {
-                (*o).value = match oe.default_str {
+                o.value = match oe.default_str {
                     Some(default) => OptionsValue::string(default.as_bytes()),
                     None => OptionsValue::Unset,
                 };
@@ -747,15 +665,68 @@ unsafe fn options_default_parsed(
                 let default = oe.default_str.unwrap_or_default();
                 let parsed = command.unwrap_or_else(|| cmd_parse_bytes(default.as_bytes(), None));
                 if let Ok(cmdlist) = parsed {
-                    (*o).value = OptionsValue::Command(cmdlist);
+                    o.value = OptionsValue::Command(cmdlist);
                 }
             }
             _ => {
-                (*o).value = OptionsValue::Number(oe.default_num);
+                o.value = OptionsValue::Number(oe.default_num);
             }
         }
         o
     }
+}
+
+/// Make the global sets of options of this thread, each with the default values of the table. The
+/// default of a command option is parsed before its set is written: the parse reads the aliases
+/// from the options of the server.
+pub fn options_make_global_defaults() {
+    set_global_options(options::new_root());
+    set_global_s_options(options::new_root());
+    set_global_w_options(options::new_root());
+
+    for oe in &OPTIONS_TABLE {
+        if oe.scope & OPTIONS_TABLE_SERVER != 0 {
+            options_set_default(OptionsOwner::Server, oe);
+        }
+        if oe.scope & OPTIONS_TABLE_SESSION != 0 {
+            options_set_default(OptionsOwner::GlobalSession, oe);
+        }
+        if oe.scope & OPTIONS_TABLE_WINDOW != 0 {
+            options_set_default(OptionsOwner::GlobalWindow, oe);
+        }
+    }
+}
+
+/// Make the global sets of this thread with their defaults, unless they are there (for the tests
+/// of code that reads the options: each test runs in its own thread).
+#[cfg(test)]
+pub fn options_ensure_global_defaults() {
+    if options_read(&[OptionsOwner::Server], |_| ()).is_none() {
+        options_make_global_defaults();
+    }
+}
+
+/// Make an entry of the table with its default value in the set of an owner (nothing if the owner
+/// is gone). The default of a command option is parsed first, as `options_default_command` says.
+pub fn options_set_default(owner: OptionsOwner, oe: &'static options_table_entry) {
+    let command = options_default_command_of(oe);
+    options_write(owner, |set| {
+        set.default_parsed(oe, command);
+    });
+}
+
+/// The list that the default value of a command option makes (none for another option). The parse
+/// reads the aliases from the options of the server, so a caller that is inside a write gets the
+/// list before the write and gives it to `options::default_parsed`.
+pub fn options_default_command(name: &[u8]) -> Option<Result<Rc<cmd_list>, Vec<u8>>> {
+    options_default_command_of(options_search(std::str::from_utf8(name).ok()?)?)
+}
+
+/// `options_default_command` for an entry of the table.
+fn options_default_command_of(oe: &options_table_entry) -> Option<Result<Rc<cmd_list>, Vec<u8>>> {
+    (oe.type_ == options_table_type::OPTIONS_TABLE_COMMAND
+        && oe.flags & OPTIONS_TABLE_IS_ARRAY == 0)
+        .then(|| cmd_parse_bytes(oe.default_str.unwrap_or_default().as_bytes(), None))
 }
 
 /// The text of the default value of an option (for an array option, the text of the default string).
@@ -784,17 +755,15 @@ pub fn options_default_to_string(oe: &options_table_entry) -> Vec<u8> {
     }
 }
 
-#[expect(unsafe_code)]
-unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
-    // SAFETY: the caller gives a valid set. The new entry is in a box that the set owns, so its
-    // pointer stays valid until `options_remove`.
-    unsafe {
-        let mut o = options_get_only(oo, name);
-        if !o.is_null() {
-            options_remove(oo, o);
+impl options {
+    /// Make an entry of this name in this set, with no table entry and no value. An entry that
+    /// `find_only` finds for the name is taken out first.
+    fn add(&mut self, name: &[u8]) -> &mut options_entry {
+        if let Some(old) = self.find_only(name).map(|o| o.name.clone()) {
+            self.remove(&old);
         }
 
-        let mut entry = Box::new(options_entry {
+        let entry = Box::new(options_entry {
             name: name.into(),
             tableentry: None,
             value: OptionsValue::Unset,
@@ -805,10 +774,15 @@ unsafe fn options_add(oo: *mut options, name: &[u8]) -> *mut options_entry {
             fire_count: 0,
             fire_time: 0,
         });
-        o = &raw mut *entry;
+        self.tree.entry(name.into()).insert_entry(entry).into_mut()
+    }
 
-        (*oo).tree.insert(name.into(), entry);
-        o
+    /// Take the entry with this exact name out of this set (nothing if there is none). The entry
+    /// is ended later, when no reference to a set is live (see `options_release_removed`).
+    fn remove(&mut self, name: &[u8]) {
+        if let Some(entry) = self.tree.remove(name) {
+            REMOVED.with(|removed| removed.borrow_mut().push(*entry));
+        }
     }
 }
 
@@ -830,23 +804,6 @@ pub fn options_release_removed() {
         }
         for entry in entries {
             options_entry_release(Box::new(entry));
-        }
-    }
-}
-
-/// Take an entry out of the set that has it.
-///
-/// # Safety
-/// `oo` is a valid set, and `o` is a valid entry of it. The caller does not use `o` after the call.
-#[expect(unsafe_code)]
-unsafe fn options_remove(oo: *mut options, o: *mut options_entry) {
-    // SAFETY: as the caller says. The entry is not used after it is taken out of the set.
-    unsafe {
-        let name = (*o).name.clone();
-        // The entry goes with its box, which is its only owner. It is ended later, when no
-        // reference to the set is live.
-        if let Some(entry) = (*oo).tree.remove(&*name) {
-            REMOVED.with(|removed| removed.borrow_mut().push(*entry));
         }
     }
 }
@@ -1170,133 +1127,96 @@ pub fn options_get_number___<T: TryFrom<i64>>(oo: &options, name: &str) -> T {
     }
 }
 
-/// The entry of this name in these options only. If there is none, make it with the default of the
-/// entry of the parent (it stops the process if the parent has none). Null if it cannot be made.
-#[expect(unsafe_code)]
-unsafe fn options_entry_to_set(oo: *mut options, name: &[u8]) -> *mut options_entry {
-    // SAFETY: the caller gives a valid set. The entries that the callees give are valid, and the
-    // parent is valid (see `options_create`).
-    unsafe {
-        let mut o = options_get_only(oo, name);
-        if o.is_null() {
-            o = options_default(oo, options_parent_table_entry(oo, name));
-        }
-        o
-    }
-}
-
 impl options {
+    /// The entry of this name in this set only. If there is none, `make` makes it (it stops the
+    /// process if the entry is not there after that).
+    fn entry_or_make(&mut self, name: &[u8], make: impl FnOnce(&mut Self)) -> &mut options_entry {
+        if self.find_only(name).is_none() {
+            make(self);
+        }
+        match self.find_only_mut(name) {
+            Some(o) => o,
+            None => fatalx_!("missing option {}", _b(name)),
+        }
+    }
+
+    /// The entry of this name in this set only. If there is none, make it with the default of the
+    /// entry of the parent (it stops the process if the parent has none).
+    fn entry_to_set(&mut self, name: &[u8]) -> &mut options_entry {
+        self.entry_or_make(name, |set| {
+            let oe = set.parent_table_entry(name);
+            set.default_entry(oe);
+        })
+    }
+
     /// Set a string option from bytes, which end at their first NUL. A name that starts with `@`
     /// is a user option, which is made if it is not here. With `append`, the new text goes after the
-    /// old text and the separator of the option. Give the entry, or None if it cannot be made.
-    /// It stops the process or panics, as C does, for a name that is not a string option.
-    #[expect(unsafe_code)]
-    pub fn set_string(
-        &mut self,
-        name: impl ByteName,
-        append: bool,
-        new: &[u8],
-    ) -> Option<NonNull<options_entry>> {
+    /// old text and the separator of the option. It stops the process or panics, as C does, for a
+    /// name that is not a string option.
+    pub fn set_string(&mut self, name: impl ByteName, append: bool, new: &[u8]) {
         let name = name.byte_name();
-        let oo: *mut options = self;
-        // SAFETY: `oo` is valid as it comes from a reference, the entries are boxes in its map, and
-        // its parent is valid (see `options_create`).
-        unsafe {
-            let new = until_nul(new);
-            let mut o = options_get_only(oo, name);
-            let value = if !o.is_null() && append && (*o).is_string() {
+        let new = until_nul(new);
+        let value = match self.find_only(name) {
+            Some(o) if append && o.is_string() => {
                 let separator = if is_user_option_name(name) {
                     ""
                 } else {
-                    (*o).table().and_then(|oe| oe.separator).unwrap_or("")
+                    o.table().and_then(|oe| oe.separator).unwrap_or("")
                 };
-                let mut joined = match &(*o).value {
+                let mut joined = match &o.value {
                     OptionsValue::String(old) => old.to_bytes().to_vec(),
                     _ => Vec::new(),
                 };
                 joined.extend_from_slice(separator.as_bytes());
                 joined.extend_from_slice(new);
                 OptionsValue::string(&joined)
-            } else {
-                OptionsValue::string(new)
-            };
-
-            if o.is_null() && is_user_option_name(name) {
-                o = options_add(oo, name);
-            } else if o.is_null() {
-                o = options_entry_to_set(oo, name);
-                if o.is_null() {
-                    return None;
-                }
             }
+            _ => OptionsValue::string(new),
+        };
 
-            if !(*o).is_string() {
-                panic!("option {} is not a string", _b(name));
-            }
-            (*o).value = value;
-            (*o).cached.set(false);
-            NonNull::new(o)
+        let o = if is_user_option_name(name) {
+            self.entry_or_make(name, |set| {
+                set.add(name);
+            })
+        } else {
+            self.entry_to_set(name)
+        };
+        if !o.is_string() {
+            panic!("option {} is not a string", _b(name));
         }
+        o.value = value;
+        o.cached.set(false);
     }
 
-    /// Set a number option. Give the entry, or None if it cannot be made. It panics, as C stops,
-    /// for a user option and for a name that is not a number option.
-    #[expect(unsafe_code)]
-    pub fn set_number(
-        &mut self,
-        name: impl ByteName,
-        value: i64,
-    ) -> Option<NonNull<options_entry>> {
+    /// Set a number option. It panics, as C stops, for a user option and for a name that is not a
+    /// number option.
+    pub fn set_number(&mut self, name: impl ByteName, value: i64) {
         let name = name.byte_name();
-        let oo: *mut options = self;
-        // SAFETY: as for `set_string`.
-        unsafe {
-            if is_user_option_name(name) {
-                panic!("user option {} must be a string", _b(name));
-            }
-
-            let o = options_entry_to_set(oo, name);
-            if o.is_null() {
-                return None;
-            }
-
-            if !(*o).is_number() {
-                panic!("option {} is not a number", _b(name));
-            }
-            (*o).value = OptionsValue::Number(value);
-            NonNull::new(o)
+        if is_user_option_name(name) {
+            panic!("user option {} must be a string", _b(name));
         }
+
+        let o = self.entry_to_set(name);
+        if !o.is_number() {
+            panic!("option {} is not a number", _b(name));
+        }
+        o.value = OptionsValue::Number(value);
     }
 
-    /// Set a command option. The old command list is dropped first. Give the entry, or None if it
-    /// cannot be made. It panics, as C stops, for a user option and for a name that is not a
-    /// command option.
-    #[expect(unsafe_code)]
-    pub fn set_command(
-        &mut self,
-        name: impl ByteName,
-        value: Rc<cmd_list>,
-    ) -> Option<NonNull<options_entry>> {
+    /// Set a command option. The old command list is dropped first. It panics, as C stops, for a
+    /// user option and for a name that is not a command option.
+    pub fn set_command(&mut self, name: impl ByteName, value: Rc<cmd_list>) {
         let name = name.byte_name();
-        let oo: *mut options = self;
-        // SAFETY: as for `set_string`.
-        unsafe {
-            if is_user_option_name(name) {
-                panic!("user option {} must be a string", _b(name));
-            }
-
-            let o = options_entry_to_set(oo, name);
-            if o.is_null() {
-                return None;
-            }
-
-            if !(*o).is_command() {
-                panic!("option {} is not a command", _b(name));
-            }
-            // The old list is dropped here, before the new one is set, as C does.
-            (*o).value = OptionsValue::Command(value);
-            NonNull::new(o)
+        if is_user_option_name(name) {
+            panic!("user option {} must be a string", _b(name));
         }
+
+        let o = self.entry_to_set(name);
+        if !o.is_command() {
+            panic!("option {} is not a command", _b(name));
+        }
+        // The old list is dropped here, before the new one is set, as C does.
+        o.value = OptionsValue::Command(value);
     }
 
     /// Set the item with this key of an array option here, or with no key add the items of a list
@@ -1316,7 +1236,6 @@ impl options {
 
     /// Like `set_array`, for an array option of commands with the list that the value makes, if
     /// the caller parsed it before (see `options_set_array`).
-    #[expect(unsafe_code)]
     pub fn set_array_parsed(
         &mut self,
         name: impl ByteName,
@@ -1329,31 +1248,25 @@ impl options {
         let Some(oe) = self.table_entry(name) else {
             return Err(CString::new("not an array").unwrap_or_default());
         };
-        let oo: *mut options = self;
-        // SAFETY: `oo` is valid as it comes from a reference, and the entry is a box in its map.
-        unsafe {
-            let mut o = options_get_only(oo, name);
-            if o.is_null() {
-                o = options_empty(oo, oe);
-            }
-            match key {
-                Some(key) => (*o).array_set_parsed(key, Some(value), append, command),
-                None => {
-                    if !append {
-                        (*o).array_clear();
-                    }
-                    (*o).array_assign_parsed(value, command)
+        let o = self.entry_or_make(name, |set| {
+            set.empty(oe);
+        });
+        match key {
+            Some(key) => o.array_set_parsed(key, Some(value), append, command),
+            None => {
+                if !append {
+                    o.array_clear();
                 }
+                o.array_assign_parsed(value, command)
             }
         }
     }
-}
 
-/// If these options are the global server, session or window options.
-pub fn options_is_global(oo: *const options) -> bool {
-    std::ptr::eq(oo, global_options())
-        || std::ptr::eq(oo, global_s_options())
-        || std::ptr::eq(oo, global_w_options())
+    /// If these options are a global set: the server, session or window options, which have no
+    /// parent.
+    fn is_global(&self) -> bool {
+        self.parent.is_none()
+    }
 }
 
 /// The owner of a set of options: a global set, or the object that has the set. It is a plain
@@ -1619,7 +1532,6 @@ impl options_entry {
     /// If the option, or the item of an array option with this key, differs from its default.
     /// An option that has no table entry, and a hook with a subscription, always differs. A key
     /// that only one of them has is a difference.
-    #[expect(unsafe_code)]
     pub fn differs_from_default(&self, key: Option<&[u8]>) -> bool {
         let Some(oe) = self.table() else {
             return true;
@@ -1632,10 +1544,7 @@ impl options_entry {
         }
 
         let mut set = options::new_root();
-        // SAFETY: the set is valid, and the table entry lives as long as the process.
-        let entry = unsafe { options_default(&raw mut *set, oe) };
-        // SAFETY: the entry is a box in the set, which lives until the end of this function.
-        let defaults = unsafe { &*entry };
+        let defaults = set.default_entry(oe);
         if let Some(key) = key
             && (!self.has_array_item(key) || !defaults.has_array_item(key))
         {
@@ -2337,7 +2246,6 @@ pub fn options_remove_or_default_name(
 
 /// As `options_remove_or_default_name`. A caller that is inside a write gives the list that the
 /// default of a command option makes (see `options_default_command`).
-#[expect(unsafe_code)]
 pub fn options_remove_or_default_parsed(
     set: &mut options,
     name: impl ByteName,
@@ -2345,28 +2253,27 @@ pub fn options_remove_or_default_parsed(
     command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
 ) -> Result<(), Vec<u8>> {
     let name = name.byte_name();
-    let oo: *mut options = set;
-    // SAFETY: `oo` is valid as it comes from a reference. The entry is a box in its map, and it is
-    // not used after it is removed or set again.
-    unsafe {
-        let o = options_get_only(oo, name);
-        if o.is_null() {
-            return Ok(());
-        }
+    let Some(o) = set.find_only(name) else {
+        return Ok(());
+    };
 
-        let Some(key) = key else {
-            if let Some(oe) = (*o).tableentry
-                && options_is_global(oo)
-            {
-                options_default_parsed(oo, oe, command);
-            } else {
-                options_remove(oo, o);
+    let Some(key) = key else {
+        match o.tableentry {
+            Some(oe) if set.is_global() => {
+                set.default_parsed(oe, command);
             }
-            return Ok(());
-        };
-        (*o).array_set_bytes(key, None, false)
-            .map_err(CString::into_bytes)
+            _ => {
+                let entry_name = o.name.clone();
+                set.remove(&entry_name);
+            }
+        }
+        return Ok(());
+    };
+    match set.find_only_mut(name) {
+        Some(o) => o.array_set_bytes(key, None, false),
+        None => Ok(()),
     }
+    .map_err(CString::into_bytes)
 }
 
 /// Unset an option in the set that has its entry: the set of this owner, or the first of its
@@ -2445,13 +2352,13 @@ mod tests {
             Some(OptionsOwner::GlobalSession)
         );
         let parent = child.as_deref().unwrap().parent.unwrap();
-        assert_eq!(
-            options_with_set(parent, |set| std::ptr::from_ref(set).cast_mut()),
-            Some(global_s_options())
-        );
+        // The owner gives the set that was made, which has no parent.
+        assert_eq!(options_with_set(parent, |set| set.parent), Some(None));
         assert!(child.as_deref().is_some());
-        // SAFETY: the global set is valid.
-        assert!(unsafe { &mut *global_s_options() }.tree.is_empty());
+        assert_eq!(
+            options_with_set(parent, |set| set.tree.is_empty()),
+            Some(true)
+        );
         drop(child);
         free_global_options();
     }
@@ -2476,15 +2383,10 @@ mod tests {
     fn a_command_option_of_the_server_is_set_with_the_aliases_of_the_server() {
         // The parse of the command reads the aliases from the set that the write changes.
         set_global_options(options::new_root());
-        // SAFETY: the global set is valid, and no scope is open: nothing else uses it. The default
-        // of a command option is parsed, which reads the aliases from the same set.
-        unsafe {
-            options_default(global_options(), options_search("command-alias").unwrap());
-            options_default(
-                global_options(),
-                options_search("default-client-command").unwrap(),
-            );
-        }
+        // The default of a command option is parsed, which reads the aliases from the same set.
+        let server = OptionsOwner::Server;
+        options_set_default(server, options_search("command-alias").unwrap());
+        options_set_default(server, options_search("default-client-command").unwrap());
         options_write(OptionsOwner::Server, |set| {
             set.set_array("command-alias", Some(b"0"), b"mynew=new-session -d", false)
                 .unwrap();
@@ -2514,14 +2416,9 @@ mod tests {
         // The default of a command option is parsed, which reads the aliases from the set that the
         // unset changes: the parse is done before the write.
         set_global_options(options::new_root());
-        // SAFETY: the global set is valid, and no scope is open: nothing else uses it.
-        unsafe {
-            options_default(global_options(), options_search("command-alias").unwrap());
-            options_default(
-                global_options(),
-                options_search("default-client-command").unwrap(),
-            );
-        }
+        let server = OptionsOwner::Server;
+        options_set_default(server, options_search("command-alias").unwrap());
+        options_set_default(server, options_search("default-client-command").unwrap());
         let command = || {
             options_read(&[OptionsOwner::Server], |sets| {
                 sets[0].command("default-client-command")
@@ -2596,8 +2493,7 @@ mod tests {
         let owner = OptionsOwner::GlobalSession;
         options_write(owner, |set| {
             set.set_string("@x", false, b"1");
-            // SAFETY: the pointer comes from the reference of the set, which nothing else uses.
-            unsafe { options_default(set, options_search("after-new-window").unwrap()) };
+            set.default_entry(options_search("after-new-window").unwrap());
         })
         .unwrap();
         let text = b"%if #{==:#{@x},1}\nlist-keys\n%endif";
@@ -2764,9 +2660,7 @@ mod tests {
     }
 
     /// The names of the entries in a walk of the set.
-    fn names(oo: *mut options) -> Vec<String> {
-        // SAFETY: oo is a set made by the test, and the walk changes nothing.
-        let set = unsafe { &*oo };
+    fn names(set: &options) -> Vec<String> {
         set.entries()
             .map(|o| String::from_utf8_lossy(o.name()).into_owned())
             .collect()
@@ -2776,8 +2670,7 @@ mod tests {
     fn an_option_differs_from_its_default_by_its_value() {
         let mut set = options::new_root();
         let oe = options_search("escape-time").unwrap();
-        // SAFETY: the set is valid, and the table entry lives as long as the process.
-        unsafe { options_default(&raw mut *set, oe) };
+        set.default_entry(oe);
         let o = |set: &options| {
             set.find_with("escape-time", |o| o.differs_from_default(None))
                 .unwrap()
@@ -2801,8 +2694,7 @@ mod tests {
     fn an_item_of_an_array_differs_from_its_default_by_its_value_or_its_key() {
         let mut set = options::new_root();
         let oe = options_search("status-format").unwrap();
-        // SAFETY: as above.
-        unsafe { options_default(&raw mut *set, oe) };
+        set.default_entry(oe);
         let differs = |set: &options, key: Option<&str>| {
             set.find_with("status-format", |o| {
                 o.differs_from_default(key.map(str::as_bytes))
@@ -2826,87 +2718,81 @@ mod tests {
 
     #[test]
     fn entries_are_walked_by_name_and_found_by_the_other_name() {
-        // SAFETY: the sets are made here, nothing else uses them, and they are freed at the end.
-        unsafe {
-            set_global_s_options(options::new_root());
-            let parent = global_s_options();
-            let oo = options_create(Some(OptionsOwner::GlobalSession));
-            for name in ["status", "@b", "Zed", "exit-empty", "@a"] {
-                options_add(oo, name.as_bytes());
-            }
-            assert_eq!(names(oo), ["@a", "@b", "Zed", "exit-empty", "status"]);
-            assert!(names(parent).is_empty());
-
-            // A name that is in the table of other names finds the entry of the table name.
-            options_default(oo, options_search("cursor-colour").unwrap());
-            let o = options_get_only(oo, "cursor-colour");
-            assert!(!o.is_null());
-            assert_eq!(options_get_only(oo, "cursor-color"), o);
-            assert_eq!(
-                (*oo).find_only("cursor-color").map(std::ptr::from_ref),
-                Some(o.cast_const())
-            );
-            assert!(options_get_only(oo, "cursor-colors").is_null());
-
-            // The entry of a parent is found with `options_get` and not with `options_get_only`.
-            options_default(parent, options_search("status").unwrap());
-            options_remove(oo, options_get_only(oo, "status"));
-            assert!(options_get_only(oo, "status").is_null());
-            assert!((*oo).find_with("status", |_| ()).is_some());
-
-            // A new entry of a name takes the place of the old one.
-            options_add(oo, b"@a");
-            let o = options_add(oo, b"@a");
-            assert_eq!(options_get_only(oo, "@a"), o);
-            assert_eq!(
-                names(oo),
-                ["@a", "@b", "Zed", "cursor-colour", "exit-empty"]
-            );
-
-            options_free(oo);
-            free_global_options();
+        let parent = OptionsOwner::GlobalSession;
+        set_global_s_options(options::new_root());
+        let mut oo = options::new(Some(parent));
+        for name in ["status", "@b", "Zed", "exit-empty", "@a"] {
+            oo.add(name.as_bytes());
         }
+        assert_eq!(names(&oo), ["@a", "@b", "Zed", "exit-empty", "status"]);
+        assert!(options_with_set(parent, names).unwrap().is_empty());
+
+        // A name that is in the table of other names finds the entry of the table name.
+        oo.default_entry(options_search("cursor-colour").unwrap());
+        let o = oo.find_only("cursor-colour").map(std::ptr::from_ref);
+        assert!(o.is_some());
+        assert_eq!(oo.find_only("cursor-color").map(std::ptr::from_ref), o);
+        assert!(oo.find_only("cursor-colors").is_none());
+
+        // The entry of a parent is found with `find_with` and not with `find_only`.
+        options_set_default(parent, options_search("status").unwrap());
+        oo.remove(b"status");
+        assert!(oo.find_only("status").is_none());
+        assert!(oo.find_with("status", |_| ()).is_some());
+
+        // A new entry of a name takes the place of the old one.
+        oo.add(b"@a");
+        let o = std::ptr::from_ref(&*oo.add(b"@a"));
+        assert_eq!(oo.find_only("@a").map(std::ptr::from_ref), Some(o));
+        assert_eq!(
+            names(&oo),
+            ["@a", "@b", "Zed", "cursor-colour", "exit-empty"]
+        );
+
+        drop(oo);
+        free_global_options();
     }
 
     #[test]
     fn the_getters_and_setters_work_on_references_and_parents() {
-        // SAFETY: the sets are made here, nothing else uses them, and they are freed at the end.
-        unsafe {
-            set_global_s_options(options::new_root());
-            let parent = global_s_options();
-            let oo = options_create(Some(OptionsOwner::GlobalSession));
-            options_default(parent, options_search("status-interval").unwrap());
-            options_default(parent, options_search("status-left").unwrap());
-            let (parent_ref, child) = (&mut *parent, &mut *oo);
+        let parent = OptionsOwner::GlobalSession;
+        set_global_s_options(options::new_root());
+        let mut child = options::new(Some(parent));
+        options_set_default(parent, options_search("status-interval").unwrap());
+        options_set_default(parent, options_search("status-left").unwrap());
 
-            // A child reads the options of its parent.
-            assert_eq!(child.number("status-interval"), 15);
-            assert_eq!(child.string("status-left"), b"[#{session_name}] ");
-            assert_eq!(options_get_number___::<u32>(child, "status-interval"), 15);
+        // A child reads the options of its parent.
+        assert_eq!(child.number("status-interval"), 15);
+        assert_eq!(child.string("status-left"), b"[#{session_name}] ");
+        assert_eq!(options_get_number___::<u32>(&child, "status-interval"), 15);
 
-            // A set makes the entry in the child from the entry of the parent, and not in the
-            // parent.
-            assert!(child.set_number("status-interval", 3).is_some());
-            assert_eq!(child.number("status-interval"), 3);
-            assert_eq!(parent_ref.number("status-interval"), 15);
-            assert!(!options_get_only(oo, "status-interval").is_null());
+        // A set makes the entry in the child from the entry of the parent, and not in the
+        // parent.
+        child.set_number("status-interval", 3);
+        assert_eq!(child.number("status-interval"), 3);
+        assert_eq!(
+            options_read(&[parent], |sets| sets[0].number("status-interval")),
+            Some(15)
+        );
+        assert!(child.find_only("status-interval").is_some());
 
-            // A string is added to only when this set has the option; the text ends at its first NUL.
-            assert!(child.set_string("status-left", true, b"<>\0no").is_some());
-            assert_eq!(child.string("status-left"), b"<>");
-            assert!(child.set_string("status-left", true, b"!").is_some());
-            assert_eq!(child.string("status-left"), b"<>!");
-            assert_eq!(parent_ref.string("status-left"), b"[#{session_name}] ");
-            assert!(child.set_string("@user", false, b"ab\0cd").is_some());
-            assert!(child.set_string("@user", true, b"ef").is_some());
-            assert_eq!(child.string("@user"), b"abef");
-            let o = child.set_string("@user", false, b"new");
-            assert!(o.is_some());
-            assert_eq!(child.string("@user"), b"new");
+        // A string is added to only when this set has the option; the text ends at its first NUL.
+        child.set_string("status-left", true, b"<>\0no");
+        assert_eq!(child.string("status-left"), b"<>");
+        child.set_string("status-left", true, b"!");
+        assert_eq!(child.string("status-left"), b"<>!");
+        assert_eq!(
+            options_read(&[parent], |sets| sets[0].string("status-left")),
+            Some(b"[#{session_name}] ".to_vec())
+        );
+        child.set_string("@user", false, b"ab\0cd");
+        child.set_string("@user", true, b"ef");
+        assert_eq!(child.string("@user"), b"abef");
+        child.set_string("@user", false, b"new");
+        assert_eq!(child.string("@user"), b"new");
 
-            options_free(oo);
-            free_global_options();
-        }
+        drop(child);
+        free_global_options();
     }
 
     #[test]
@@ -3014,45 +2900,40 @@ mod tests {
         assert_eq!(default("status-fg"), b"default");
         assert_eq!(default("default-client-command"), b"new-session");
 
-        // SAFETY: the sets are made here, nothing else uses them, and they are freed at the end.
-        unsafe {
-            let oo = options_create(None);
-            let to_bytes = |name: &str, key: Option<&str>, numeric: i32| {
-                let o = options_get_only(oo, name);
-                assert!(!o.is_null());
-                (*o).to_bytes(key.map(str::as_bytes), numeric)
-            };
-            for name in [
-                "status-interval",
-                "exit-empty",
-                "prefix",
-                "status-fg",
-                "status",
-            ] {
-                options_default(oo, options_search(name).unwrap());
-            }
-            assert_eq!(to_bytes("status-interval", None, 0), b"15");
-            assert_eq!(to_bytes("exit-empty", None, 0), b"on");
-            assert_eq!(to_bytes("exit-empty", None, 1), b"1");
-            assert_eq!(to_bytes("prefix", None, 0), b"C-b");
-            assert_eq!(to_bytes("status-fg", None, 0), b"default");
-            assert_eq!(to_bytes("status", None, 0), b"on");
-
-            // An array option: the items in the order of the keys, with a space between.
-            let o = options_empty(oo, options_search("user-keys").unwrap());
-            assert_eq!(to_bytes("user-keys", None, 0), b"");
-            for (key, value) in [("b", "text"), ("10", "ten"), ("2", "two")] {
-                (*o).array_set_bytes(key, Some(value.as_bytes()), false)
-                    .unwrap();
-            }
-            assert_eq!(to_bytes("user-keys", None, 0), b"two ten text");
-            assert_eq!(to_bytes("user-keys", Some("10"), 0), b"ten");
-            assert_eq!(to_bytes("user-keys", Some("002"), 0), b"two");
-            assert_eq!(to_bytes("user-keys", Some("3"), 0), b"");
-            assert_eq!(to_bytes("user-keys", Some("99999999999"), 0), b"");
-
-            options_free(oo);
+        let mut oo = options::new_root();
+        let to_bytes = |oo: &options, name: &str, key: Option<&str>, numeric: i32| {
+            let o = oo.find_only(name).unwrap();
+            o.to_bytes(key.map(str::as_bytes), numeric)
+        };
+        for name in [
+            "status-interval",
+            "exit-empty",
+            "prefix",
+            "status-fg",
+            "status",
+        ] {
+            oo.default_entry(options_search(name).unwrap());
         }
+        assert_eq!(to_bytes(&oo, "status-interval", None, 0), b"15");
+        assert_eq!(to_bytes(&oo, "exit-empty", None, 0), b"on");
+        assert_eq!(to_bytes(&oo, "exit-empty", None, 1), b"1");
+        assert_eq!(to_bytes(&oo, "prefix", None, 0), b"C-b");
+        assert_eq!(to_bytes(&oo, "status-fg", None, 0), b"default");
+        assert_eq!(to_bytes(&oo, "status", None, 0), b"on");
+
+        // An array option: the items in the order of the keys, with a space between.
+        oo.empty(options_search("user-keys").unwrap());
+        assert_eq!(to_bytes(&oo, "user-keys", None, 0), b"");
+        for (key, value) in [("b", "text"), ("10", "ten"), ("2", "two")] {
+            let o = oo.find_only_mut("user-keys").unwrap();
+            o.array_set_bytes(key, Some(value.as_bytes()), false)
+                .unwrap();
+        }
+        assert_eq!(to_bytes(&oo, "user-keys", None, 0), b"two ten text");
+        assert_eq!(to_bytes(&oo, "user-keys", Some("10"), 0), b"ten");
+        assert_eq!(to_bytes(&oo, "user-keys", Some("002"), 0), b"two");
+        assert_eq!(to_bytes(&oo, "user-keys", Some("3"), 0), b"");
+        assert_eq!(to_bytes(&oo, "user-keys", Some("99999999999"), 0), b"");
     }
 
     #[test]
@@ -3109,178 +2990,170 @@ mod tests {
 
     #[test]
     fn an_array_item_keeps_the_bytes_of_its_value() {
-        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
-        unsafe {
-            let oo = options_create(None);
-            let o = options_empty(oo, options_search("status-format").unwrap());
-            (*o).array_set_bytes("0", Some(b"a\xffb"), false).unwrap();
-            (*o).array_set_bytes("0", Some(b"\x80c"), true).unwrap();
-            assert_eq!((*o).to_bytes(Some(b"0"), 0), b"a\xffb\x80c");
-            (*o).array_set_bytes("01", Some(b"z"), false).unwrap();
-            assert_eq!((*o).to_bytes(None, 0), b"a\xffb\x80c z");
-            // The same as a string.
-            (*o).array_set_bytes("1", Some(b"y"), true).unwrap();
-            assert_eq!((*o).to_bytes(Some(b"1"), 0), b"zy");
-            // No value removes the item, and a key that is not a key is an error.
-            (*o).array_set_bytes("0", None, false).unwrap();
-            assert_eq!((*o).to_bytes(None, 0), b"zy");
-            let err = (*o).array_set_bytes("", Some(b"v"), false).unwrap_err();
-            assert_eq!(err.to_bytes(), b"bad array key: ");
+        let mut oo = options::new_root();
+        let o = oo.empty(options_search("status-format").unwrap());
+        o.array_set_bytes("0", Some(b"a\xffb"), false).unwrap();
+        o.array_set_bytes("0", Some(b"\x80c"), true).unwrap();
+        assert_eq!(o.to_bytes(Some(b"0"), 0), b"a\xffb\x80c");
+        o.array_set_bytes("01", Some(b"z"), false).unwrap();
+        assert_eq!(o.to_bytes(None, 0), b"a\xffb\x80c z");
+        // The same as a string.
+        o.array_set_bytes("1", Some(b"y"), true).unwrap();
+        assert_eq!(o.to_bytes(Some(b"1"), 0), b"zy");
+        // No value removes the item, and a key that is not a key is an error.
+        o.array_set_bytes("0", None, false).unwrap();
+        assert_eq!(o.to_bytes(None, 0), b"zy");
+        let err = o.array_set_bytes("", Some(b"v"), false).unwrap_err();
+        assert_eq!(err.to_bytes(), b"bad array key: ");
 
-            // The error for a colour of an array has the bytes of the value.
-            let colours = options_empty(oo, options_search("pane-colours").unwrap());
-            let err = (*colours)
-                .array_set_bytes("0", Some(b"x\x80\xe9"), false)
-                .unwrap_err();
-            assert_eq!(err.to_bytes(), b"bad colour: x\x80\xe9");
+        // The error for a colour of an array has the bytes of the value.
+        let colours = oo.empty(options_search("pane-colours").unwrap());
+        let err = colours
+            .array_set_bytes("0", Some(b"x\x80\xe9"), false)
+            .unwrap_err();
+        assert_eq!(err.to_bytes(), b"bad colour: x\x80\xe9");
 
-            // A list is cut at the separators, and the empty pieces are left out.
-            let o = options_empty(oo, options_search("command-alias").unwrap());
-            (*o).array_assign_bytes(b"a=b,,c=d e\xff,").unwrap();
-            assert_eq!((*o).to_bytes(Some(b"0"), 0), b"a=b");
-            assert_eq!((*o).to_bytes(Some(b"1"), 0), b"c=d e\xff");
-            assert_eq!((*o).to_bytes(Some(b"2"), 0), b"");
-            (*o).array_assign_bytes(b"f=g").unwrap();
-            assert_eq!((*o).to_bytes(Some(b"2"), 0), b"f=g");
-            (*o).array_assign_bytes(b"").unwrap();
-            (*o).array_assign_bytes(b"\0x").unwrap();
-            assert_eq!((*o).to_bytes(Some(b"3"), 0), b"");
+        // A list is cut at the separators, and the empty pieces are left out.
+        let o = oo.empty(options_search("command-alias").unwrap());
+        o.array_assign_bytes(b"a=b,,c=d e\xff,").unwrap();
+        assert_eq!(o.to_bytes(Some(b"0"), 0), b"a=b");
+        assert_eq!(o.to_bytes(Some(b"1"), 0), b"c=d e\xff");
+        assert_eq!(o.to_bytes(Some(b"2"), 0), b"");
+        o.array_assign_bytes(b"f=g").unwrap();
+        assert_eq!(o.to_bytes(Some(b"2"), 0), b"f=g");
+        o.array_assign_bytes(b"").unwrap();
+        o.array_assign_bytes(b"\0x").unwrap();
+        assert_eq!(o.to_bytes(Some(b"3"), 0), b"");
 
-            // A colour array: a colour that is not right.
-            let o = options_empty(oo, options_search("pane-colours").unwrap());
-            (*o).array_set_bytes("0", Some(b"red"), false).unwrap();
-            let err = (*o)
-                .array_set_bytes("1", Some(b"nonsense"), false)
-                .unwrap_err();
-            assert_eq!(err.to_bytes(), b"bad colour: nonsense");
-            options_free(oo);
-        }
+        // A colour array: a colour that is not right.
+        let o = oo.empty(options_search("pane-colours").unwrap());
+        o.array_set_bytes("0", Some(b"red"), false).unwrap();
+        let err = o
+            .array_set_bytes("1", Some(b"nonsense"), false)
+            .unwrap_err();
+        assert_eq!(err.to_bytes(), b"bad colour: nonsense");
     }
 
     #[test]
     fn a_value_is_set_by_the_type_of_the_option() {
-        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
-        unsafe {
-            let oo = options_create(None);
-            for name in [
-                "mouse",
-                "history-limit",
-                "prefix",
-                "status-fg",
-                "status-position",
-                "status-left",
-                "default-shell",
-            ] {
-                options_default(oo, options_search(name).unwrap());
-            }
-            let set = |name: &str, value: Option<&[u8]>, append: bool| {
-                options_from_string_set(
-                    &mut *oo,
-                    options_search(name),
-                    name.as_bytes(),
-                    value,
-                    append,
-                    None,
-                )
-            };
-            let err = |text: &str| Err(text.as_bytes().to_vec());
-
-            // A flag: no value toggles it.
-            assert_eq!(set("mouse", Some(b"off"), false), Ok(()));
-            assert_eq!((*oo).number("mouse"), 0);
-            assert_eq!(set("mouse", None, false), Ok(()));
-            assert_eq!((*oo).number("mouse"), 1);
-            assert_eq!(set("mouse", Some(b"maybe"), false), err("bad value: maybe"));
-            // A number.
-            assert_eq!(set("history-limit", Some(b"42"), false), Ok(()));
-            assert_eq!((*oo).number("history-limit"), 42);
-            assert_eq!(
-                set("history-limit", Some(b"abc"), false),
-                err("value is invalid: abc")
-            );
-            assert_eq!(
-                set("history-limit", Some(b"-1"), false),
-                err("value is too small: -1")
-            );
-            assert_eq!(
-                set("history-limit", Some(b"99999999999"), false),
-                err("value is too large: 99999999999")
-            );
-            assert_eq!(set("history-limit", Some(b"7\0x"), false), Ok(()));
-            assert_eq!((*oo).number("history-limit"), 7);
-            assert_eq!(set("history-limit", None, false), err("empty value"));
-            // The text of an error keeps the bytes of the value that are not valid UTF-8.
-            let bad = |text: &[u8], value: &[u8]| Err([text, value].concat());
-            let value = b"x\xffy\x80";
-            assert_eq!(set("mouse", Some(value), false), bad(b"bad value: ", value));
-            assert_eq!(
-                set("history-limit", Some(value), false),
-                bad(b"value is invalid: ", value)
-            );
-            assert_eq!(set("prefix", Some(value), false), bad(b"bad key: ", value));
-            assert_eq!(
-                set("status-fg", Some(value), false),
-                bad(b"bad colour: ", value)
-            );
-            assert_eq!(
-                set("status-position", Some(value), false),
-                bad(b"unknown value: ", value)
-            );
-            assert_eq!(
-                set("default-shell", Some(value), false),
-                bad(b"not a suitable shell: ", value)
-            );
-            // A key and a colour.
-            assert_eq!(set("prefix", Some(b"C-a"), false), Ok(()));
-            assert_eq!(
-                (*oo).number("prefix"),
-                (KEYC_CTRL | key_code::from(b'a')) as i64
-            );
-            assert_eq!(
-                set("prefix", Some(b"nonsense"), false),
-                err("bad key: nonsense")
-            );
-            assert_eq!(set("status-fg", Some(b"red"), false), Ok(()));
-            assert_eq!((*oo).number("status-fg"), 1);
-            assert_eq!(
-                set("status-fg", Some(b"nonsense"), false),
-                err("bad colour: nonsense")
-            );
-            // A choice: no value goes to the next one.
-            let position = (*oo).number("status-position");
-            assert_eq!(set("status-position", None, false), Ok(()));
-            assert_eq!((*oo).number("status-position"), 1 - position);
-            assert_eq!(
-                set("status-position", Some(b"nonsense"), false),
-                err("unknown value: nonsense")
-            );
-            // A string, with an add, and a check that gives the old text back.
-            assert_eq!(set("status-left", Some(b"ab"), false), Ok(()));
-            assert_eq!(set("status-left", Some(b"cd"), true), Ok(()));
-            assert_eq!((*oo).string("status-left"), b"abcd");
-            assert_eq!(set("default-shell", Some(b"/bin/sh"), false), Ok(()));
-            assert_eq!(
-                set("default-shell", Some(b"sh"), false),
-                err("not a suitable shell: sh")
-            );
-            assert_eq!((*oo).string("default-shell"), b"/bin/sh");
-            // A user option has no entry, and its name starts with @.
-            (*oo).set_string("@u", false, b"a");
-            assert_eq!(
-                options_from_string_set(&mut *oo, None, b"@u", Some(b"x"), true, None),
-                Ok(())
-            );
-            assert_eq!((*oo).string("@u"), b"ax");
-            assert_eq!(
-                options_from_string_set(&mut *oo, None, b"u", Some(b"x"), false, None),
-                err("bad option name")
-            );
-            assert_eq!(
-                options_from_string_set(&mut *oo, None, b"@u", None, false, None),
-                err("empty value")
-            );
-            options_free(oo);
+        let oo = RefCell::new(options::new_root());
+        for name in [
+            "mouse",
+            "history-limit",
+            "prefix",
+            "status-fg",
+            "status-position",
+            "status-left",
+            "default-shell",
+        ] {
+            oo.borrow_mut().default_entry(options_search(name).unwrap());
         }
+        let set = |name: &str, value: Option<&[u8]>, append: bool| {
+            options_from_string_set(
+                &mut oo.borrow_mut(),
+                options_search(name),
+                name.as_bytes(),
+                value,
+                append,
+                None,
+            )
+        };
+        let err = |text: &str| Err(text.as_bytes().to_vec());
+
+        // A flag: no value toggles it.
+        assert_eq!(set("mouse", Some(b"off"), false), Ok(()));
+        assert_eq!(oo.borrow().number("mouse"), 0);
+        assert_eq!(set("mouse", None, false), Ok(()));
+        assert_eq!(oo.borrow().number("mouse"), 1);
+        assert_eq!(set("mouse", Some(b"maybe"), false), err("bad value: maybe"));
+        // A number.
+        assert_eq!(set("history-limit", Some(b"42"), false), Ok(()));
+        assert_eq!(oo.borrow().number("history-limit"), 42);
+        assert_eq!(
+            set("history-limit", Some(b"abc"), false),
+            err("value is invalid: abc")
+        );
+        assert_eq!(
+            set("history-limit", Some(b"-1"), false),
+            err("value is too small: -1")
+        );
+        assert_eq!(
+            set("history-limit", Some(b"99999999999"), false),
+            err("value is too large: 99999999999")
+        );
+        assert_eq!(set("history-limit", Some(b"7\0x"), false), Ok(()));
+        assert_eq!(oo.borrow().number("history-limit"), 7);
+        assert_eq!(set("history-limit", None, false), err("empty value"));
+        // The text of an error keeps the bytes of the value that are not valid UTF-8.
+        let bad = |text: &[u8], value: &[u8]| Err([text, value].concat());
+        let value = b"x\xffy\x80";
+        assert_eq!(set("mouse", Some(value), false), bad(b"bad value: ", value));
+        assert_eq!(
+            set("history-limit", Some(value), false),
+            bad(b"value is invalid: ", value)
+        );
+        assert_eq!(set("prefix", Some(value), false), bad(b"bad key: ", value));
+        assert_eq!(
+            set("status-fg", Some(value), false),
+            bad(b"bad colour: ", value)
+        );
+        assert_eq!(
+            set("status-position", Some(value), false),
+            bad(b"unknown value: ", value)
+        );
+        assert_eq!(
+            set("default-shell", Some(value), false),
+            bad(b"not a suitable shell: ", value)
+        );
+        // A key and a colour.
+        assert_eq!(set("prefix", Some(b"C-a"), false), Ok(()));
+        assert_eq!(
+            oo.borrow().number("prefix"),
+            (KEYC_CTRL | key_code::from(b'a')) as i64
+        );
+        assert_eq!(
+            set("prefix", Some(b"nonsense"), false),
+            err("bad key: nonsense")
+        );
+        assert_eq!(set("status-fg", Some(b"red"), false), Ok(()));
+        assert_eq!(oo.borrow().number("status-fg"), 1);
+        assert_eq!(
+            set("status-fg", Some(b"nonsense"), false),
+            err("bad colour: nonsense")
+        );
+        // A choice: no value goes to the next one.
+        let position = oo.borrow().number("status-position");
+        assert_eq!(set("status-position", None, false), Ok(()));
+        assert_eq!(oo.borrow().number("status-position"), 1 - position);
+        assert_eq!(
+            set("status-position", Some(b"nonsense"), false),
+            err("unknown value: nonsense")
+        );
+        // A string, with an add, and a check that gives the old text back.
+        assert_eq!(set("status-left", Some(b"ab"), false), Ok(()));
+        assert_eq!(set("status-left", Some(b"cd"), true), Ok(()));
+        assert_eq!(oo.borrow().string("status-left"), b"abcd");
+        assert_eq!(set("default-shell", Some(b"/bin/sh"), false), Ok(()));
+        assert_eq!(
+            set("default-shell", Some(b"sh"), false),
+            err("not a suitable shell: sh")
+        );
+        assert_eq!(oo.borrow().string("default-shell"), b"/bin/sh");
+        // A user option has no entry, and its name starts with @.
+        oo.borrow_mut().set_string("@u", false, b"a");
+        assert_eq!(
+            options_from_string_set(&mut oo.borrow_mut(), None, b"@u", Some(b"x"), true, None),
+            Ok(())
+        );
+        assert_eq!(oo.borrow().string("@u"), b"ax");
+        assert_eq!(
+            options_from_string_set(&mut oo.borrow_mut(), None, b"u", Some(b"x"), false, None),
+            err("bad option name")
+        );
+        assert_eq!(
+            options_from_string_set(&mut oo.borrow_mut(), None, b"@u", None, false, None),
+            err("empty value")
+        );
     }
 
     #[test]
@@ -3426,180 +3299,192 @@ mod tests {
 
     #[test]
     fn an_option_is_unset_by_its_name() {
-        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
-        unsafe {
-            let oo = options_create(None);
-            let o = options_empty(oo, options_search("status-format").unwrap());
-            (*o).array_set_bytes("0", Some(b"a"), false).unwrap();
-            (*o).array_set_bytes("1", Some(b"b"), false).unwrap();
-            let unset = |name: &str, key: Option<&str>| {
-                options_remove_or_default_name(&mut *oo, name, key.map(str::as_bytes))
-            };
-            // A name that is not here is no error.
-            assert_eq!(unset("nonsense", None), Ok(()));
-            assert_eq!(unset("status-format", Some("7")), Ok(()));
-            // One item of an array.
-            assert_eq!(unset("status-format", Some("0")), Ok(()));
-            assert_eq!((*o).to_bytes(None, 0), b"b");
-            // Not the global options: the entry goes.
-            assert_eq!(unset("status-format", None), Ok(()));
-            assert!(options_get_only(oo, "status-format").is_null());
-            options_free(oo);
-        }
+        // The set has a parent, so it is not a global set: the entry goes.
+        let mut oo = options::new(Some(OptionsOwner::GlobalSession));
+        let o = oo.empty(options_search("status-format").unwrap());
+        o.array_set_bytes("0", Some(b"a"), false).unwrap();
+        o.array_set_bytes("1", Some(b"b"), false).unwrap();
+        let unset = |oo: &mut options, name: &str, key: Option<&str>| {
+            options_remove_or_default_name(oo, name, key.map(str::as_bytes))
+        };
+        // A name that is not here is no error.
+        assert_eq!(unset(&mut oo, "nonsense", None), Ok(()));
+        assert_eq!(unset(&mut oo, "status-format", Some("7")), Ok(()));
+        // One item of an array.
+        assert_eq!(unset(&mut oo, "status-format", Some("0")), Ok(()));
+        let o = oo.find_only("status-format").unwrap();
+        assert_eq!(o.to_bytes(None, 0), b"b");
+        // Not the global options: the entry goes.
+        assert_eq!(unset(&mut oo, "status-format", None), Ok(()));
+        assert!(oo.find_only("status-format").is_none());
     }
 
     #[test]
     fn an_array_option_is_set_in_a_set_from_the_option_of_its_parent() {
-        // SAFETY: the sets are made here, nothing else uses them, and they are freed at the end.
-        unsafe {
-            set_global_s_options(options::new_root());
-            let parent = global_s_options();
-            let oo = options_create(Some(OptionsOwner::GlobalSession));
-            options_default(parent, options_search("status-format").unwrap());
-            options_default(parent, options_search("mouse").unwrap());
-            let (parent_ref, child) = (&mut *parent, &mut *oo);
+        let parent = OptionsOwner::GlobalSession;
+        set_global_s_options(options::new_root());
+        let mut child = options::new(Some(parent));
+        options_set_default(parent, options_search("status-format").unwrap());
+        options_set_default(parent, options_search("mouse").unwrap());
+        let in_parent = |name: &str, key: &str| {
+            options_read(&[parent], |sets| sets[0].has_array_key(name, key)).unwrap()
+        };
 
-            // The child sees the array of the parent, and has not set it.
-            assert!(child.is_array("status-format"));
-            assert!(!child.is_array("mouse"));
-            assert!(!child.is_array("nonsense"));
-            assert!(!child.is_set("status-format"));
-            assert!(child.table_entry("status-format").is_some());
-            assert!(child.table_entry("@user").is_none());
+        // The child sees the array of the parent, and has not set it.
+        assert!(child.is_array("status-format"));
+        assert!(!child.is_array("mouse"));
+        assert!(!child.is_array("nonsense"));
+        assert!(!child.is_set("status-format"));
+        assert!(child.table_entry("status-format").is_some());
+        assert!(child.table_entry("@user").is_none());
 
-            // One item makes the array in the child, and the parent keeps its items.
-            assert_eq!(
-                child.set_array("status-format", Some(b"3"), b"a", false),
-                Ok(())
-            );
-            assert!(child.is_set("status-format"));
-            assert!(child.has_array_key("status-format", "3"));
-            assert!(child.has_array_key("status-format", "003"));
-            assert!(!child.has_array_key("status-format", "4"));
-            assert!(!child.has_array_key("mouse", "0"));
-            assert_eq!(
-                child.set_array("status-format", Some(b"3"), b"b", true),
-                Ok(())
-            );
-            let child_entry = options_get_only(oo, "status-format");
-            assert_eq!((*child_entry).to_bytes(Some(b"3"), 0), b"ab");
-            assert_ne!(
-                parent_ref.has_array_key("status-format", "3"),
-                child.has_array_key("status-format", "3")
-            );
+        // One item makes the array in the child, and the parent keeps its items.
+        assert_eq!(
+            child.set_array("status-format", Some(b"3"), b"a", false),
+            Ok(())
+        );
+        assert!(child.is_set("status-format"));
+        assert!(child.has_array_key("status-format", "3"));
+        assert!(child.has_array_key("status-format", "003"));
+        assert!(!child.has_array_key("status-format", "4"));
+        assert!(!child.has_array_key("mouse", "0"));
+        assert_eq!(
+            child.set_array("status-format", Some(b"3"), b"b", true),
+            Ok(())
+        );
+        let child_entry = |child: &options, key: Option<&[u8]>| {
+            child.find_only("status-format").unwrap().to_bytes(key, 0)
+        };
+        assert_eq!(child_entry(&child, Some(b"3")), b"ab");
+        assert_ne!(
+            in_parent("status-format", "3"),
+            child.has_array_key("status-format", "3")
+        );
 
-            // No key: the items of a list, and the array is cleared first unless it is added to.
-            assert_eq!(
-                child.set_array("status-format", None, b"p,q", false),
-                Ok(())
-            );
-            assert_eq!((*child_entry).to_bytes(None, 0), b"p q");
-            assert_eq!(child.set_array("status-format", None, b"r", true), Ok(()));
-            assert_eq!((*child_entry).to_bytes(None, 0), b"p q r");
-            // The value keeps its bytes that are not UTF-8.
-            assert_eq!(
-                child.set_array("status-format", Some(b"0"), b"\xff\x80", false),
-                Ok(())
-            );
-            assert_eq!((*child_entry).to_bytes(Some(b"0"), 0), b"\xff\x80");
-            // The causes: a key that is not a key, and an option that is not an array.
-            assert_eq!(
-                child.set_array("status-format", Some(b""), b"a", false),
-                Err(c"bad array key: ".to_owned())
-            );
-            assert_eq!(
-                child.set_array("mouse", Some(b"0"), b"a", false),
-                Err(c"not an array".to_owned())
-            );
-            assert_eq!(
-                child.set_array("nonsense", None, b"a", false),
-                Err(c"not an array".to_owned())
-            );
+        // No key: the items of a list, and the array is cleared first unless it is added to.
+        assert_eq!(
+            child.set_array("status-format", None, b"p,q", false),
+            Ok(())
+        );
+        assert_eq!(child_entry(&child, None), b"p q");
+        assert_eq!(child.set_array("status-format", None, b"r", true), Ok(()));
+        assert_eq!(child_entry(&child, None), b"p q r");
+        // The value keeps its bytes that are not UTF-8.
+        assert_eq!(
+            child.set_array("status-format", Some(b"0"), b"\xff\x80", false),
+            Ok(())
+        );
+        assert_eq!(child_entry(&child, Some(b"0")), b"\xff\x80");
+        // The causes: a key that is not a key, and an option that is not an array.
+        assert_eq!(
+            child.set_array("status-format", Some(b""), b"a", false),
+            Err(c"bad array key: ".to_owned())
+        );
+        assert_eq!(
+            child.set_array("mouse", Some(b"0"), b"a", false),
+            Err(c"not an array".to_owned())
+        );
+        assert_eq!(
+            child.set_array("nonsense", None, b"a", false),
+            Err(c"not an array".to_owned())
+        );
 
-            options_free(oo);
-            free_global_options();
-        }
+        drop(child);
+        free_global_options();
     }
 
     #[test]
     fn the_entries_and_the_keys_of_a_set_come_in_order() {
-        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
-        unsafe {
-            let oo = options_create(None);
-            options_empty(oo, options_search("status-format").unwrap());
-            let set = &mut *oo;
-            set.set_string("@b", false, b"1");
-            set.set_string("@a", false, b"2");
-            set.set_array("status-format", Some(b"10"), b"x", false)
-                .unwrap();
-            set.set_array("status-format", Some(b"2"), b"y", false)
-                .unwrap();
-            let names: Vec<_> = set.entries().map(options_entry::name).collect();
-            assert_eq!(names, [&b"@a"[..], b"@b", b"status-format"]);
-            let o = set.find_only("status-format").unwrap();
-            assert_eq!(o.array_keys(), [b"2".as_slice(), b"10"]);
-            assert!(o.is_array() && o.is_string() && o.table().is_some());
-            assert!(!o.has_monitor());
-            assert_eq!((o.fire_count(), o.fire_time()), (0, 0));
-            let user = set.find_only("@a").unwrap();
-            assert!(user.is_string() && user.table().is_none() && user.array_keys().is_empty());
-            options_free(oo);
-        }
+        let mut set = options::new_root();
+        set.empty(options_search("status-format").unwrap());
+        set.set_string("@b", false, b"1");
+        set.set_string("@a", false, b"2");
+        set.set_array("status-format", Some(b"10"), b"x", false)
+            .unwrap();
+        set.set_array("status-format", Some(b"2"), b"y", false)
+            .unwrap();
+        let names: Vec<_> = set.entries().map(options_entry::name).collect();
+        assert_eq!(names, [&b"@a"[..], b"@b", b"status-format"]);
+        let o = set.find_only("status-format").unwrap();
+        assert_eq!(o.array_keys(), [b"2".as_slice(), b"10"]);
+        assert!(o.is_array() && o.is_string() && o.table().is_some());
+        assert!(!o.has_monitor());
+        assert_eq!((o.fire_count(), o.fire_time()), (0, 0));
+        let user = set.find_only("@a").unwrap();
+        assert!(user.is_string() && user.table().is_none() && user.array_keys().is_empty());
     }
 
     #[test]
     fn a_key_that_is_not_valid_utf8_is_a_key_of_its_own() {
-        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
-        unsafe {
-            let oo = options_create(None);
-            let set = &mut *oo;
-            options_empty(oo, options_search("user-keys").unwrap());
-            // The keys do not meet at U+FFFD, and they sort by their bytes, as strcmp does,
-            // after the numbers.
-            for (key, value) in [
-                (&b"x\xe9y"[..], &b"e"[..]),
-                (b"x\x80y", b"a"),
-                (b"x~", b"t"),
-                (b"7", b"n"),
-            ] {
-                set.set_array("user-keys", Some(key), value, false).unwrap();
-            }
-            let o = set.find_only("user-keys").unwrap();
-            assert_eq!(o.array_keys(), [&b"7"[..], b"x~", b"x\x80y", b"x\xe9y"]);
-            assert_eq!(o.to_bytes(Some(b"x\x80y"), 0), b"a");
-            assert_eq!(o.to_bytes(Some(b"x\xe9y"), 0), b"e");
-            assert!(set.has_array_key("user-keys", b"x\x80y"));
-            assert!(!set.has_array_key("user-keys", "x\u{fffd}y"));
-            options_free(oo);
+        let mut set = options::new_root();
+        set.empty(options_search("user-keys").unwrap());
+        // The keys do not meet at U+FFFD, and they sort by their bytes, as strcmp does,
+        // after the numbers.
+        for (key, value) in [
+            (&b"x\xe9y"[..], &b"e"[..]),
+            (b"x\x80y", b"a"),
+            (b"x~", b"t"),
+            (b"7", b"n"),
+        ] {
+            set.set_array("user-keys", Some(key), value, false).unwrap();
         }
+        let o = set.find_only("user-keys").unwrap();
+        assert_eq!(o.array_keys(), [&b"7"[..], b"x~", b"x\x80y", b"x\xe9y"]);
+        assert_eq!(o.to_bytes(Some(b"x\x80y"), 0), b"a");
+        assert_eq!(o.to_bytes(Some(b"x\xe9y"), 0), b"e");
+        assert!(set.has_array_key("user-keys", b"x\x80y"));
+        assert!(!set.has_array_key("user-keys", "x\u{fffd}y"));
     }
 
     #[test]
     fn a_name_that_is_not_valid_utf8_is_a_name_of_its_own() {
-        // SAFETY: the set is made here, nothing else uses it, and it is freed at the end.
-        unsafe {
-            let oo = options_create(None);
-            let set = &mut *oo;
-            // The two names do not meet at U+FFFD, and they sort by their bytes, as strcmp does.
-            set.set_string(b"@x\xe9y", false, b"e");
-            set.set_string(b"@x\x80y", false, b"a");
-            set.set_string(b"@x~", false, b"t");
-            set.set_string("@xz", false, b"z");
-            let names: Vec<_> = set.entries().map(options_entry::name).collect();
-            assert_eq!(names, [&b"@xz"[..], b"@x~", b"@x\x80y", b"@x\xe9y"]);
-            assert_eq!(set.string(b"@x\x80y"), b"a");
-            assert_eq!(set.string(b"@x\xe9y"), b"e");
-            assert!(set.find_with("@x\u{fffd}y", |_| ()).is_none());
-            // The name that is found has its bytes.
-            assert_eq!(
-                options_match_name(b"@x\x80y[3]"),
-                Ok((b"@x\x80y".to_vec(), Some(b"3".to_vec())))
-            );
-            // An option of such a name is unset by its name.
-            assert!(options_remove_or_default_name(set, b"@x\x80y", None).is_ok());
-            assert!(!set.is_set(b"@x\x80y"));
-            assert!(set.is_set(b"@x\xe9y"));
-            options_free(oo);
-        }
+        let mut set = options::new_root();
+        // The two names do not meet at U+FFFD, and they sort by their bytes, as strcmp does.
+        set.set_string(b"@x\xe9y", false, b"e");
+        set.set_string(b"@x\x80y", false, b"a");
+        set.set_string(b"@x~", false, b"t");
+        set.set_string("@xz", false, b"z");
+        let names: Vec<_> = set.entries().map(options_entry::name).collect();
+        assert_eq!(names, [&b"@xz"[..], b"@x~", b"@x\x80y", b"@x\xe9y"]);
+        assert_eq!(set.string(b"@x\x80y"), b"a");
+        assert_eq!(set.string(b"@x\xe9y"), b"e");
+        assert!(set.find_with("@x\u{fffd}y", |_| ()).is_none());
+        // The name that is found has its bytes.
+        assert_eq!(
+            options_match_name(b"@x\x80y[3]"),
+            Ok((b"@x\x80y".to_vec(), Some(b"3".to_vec())))
+        );
+        // An option of such a name is unset by its name.
+        assert!(options_remove_or_default_name(&mut set, b"@x\x80y", None).is_ok());
+        assert!(!set.is_set(b"@x\x80y"));
+        assert!(set.is_set(b"@x\xe9y"));
+    }
+
+    #[test]
+    fn an_option_of_a_global_set_is_reset_to_its_default_when_it_is_unset() {
+        // A global set has no parent; any other set loses the entry.
+        let mut set = options::new_root();
+        set.default_entry(options_search("escape-time").unwrap());
+        set.set_number("escape-time", 99);
+        assert!(options_remove_or_default_name(&mut set, "escape-time", None).is_ok());
+        assert_eq!(set.number("escape-time"), 10);
+        let mut child = options::new(Some(OptionsOwner::GlobalSession));
+        child.default_entry(options_search("escape-time").unwrap());
+        assert!(options_remove_or_default_name(&mut child, "escape-time", None).is_ok());
+        assert!(!child.is_set("escape-time"));
+    }
+
+    #[test]
+    fn the_global_defaults_parse_a_command_before_the_set_is_written() {
+        // The default of `default-client-command` is parsed with the aliases of the server set,
+        // which the defaults of `command-alias` make before it.
+        options_make_global_defaults();
+        let command = options_read(&[OptionsOwner::Server], |sets| {
+            sets[0].command("default-client-command")
+        })
+        .flatten();
+        assert!(command.is_some());
+        assert!(!options_global_array("command-alias").is_empty());
+        free_global_options();
     }
 }

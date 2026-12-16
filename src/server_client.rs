@@ -1825,7 +1825,7 @@ fn server_client_handle_dead_key(wp: Option<PaneId>, key: key_code) -> bool {
         return false;
     }
     options_write(OptionsOwner::Pane(wp), |oo| {
-        oo.set_number("remain-on-exit", 0)
+        oo.set_number("remain-on-exit", 0);
     });
     server_destroy_pane_id(wp, false);
     true

@@ -1769,14 +1769,14 @@ pub fn window_pane_string_option_id(wp: PaneId, name: &str) -> Option<Vec<u8>> {
     .flatten()
 }
 
-/// Set a string option of a pane. False if the pane or its options are gone, or the option cannot
-/// be made.
+/// Set a string option of a pane. False if the pane or its options are gone.
 pub fn window_pane_set_string_option_id(wp: PaneId, name: &str, value: &[u8]) -> bool {
     with_state(|st| {
         st.panes.with_mut_any(wp, |p| {
             p.options
                 .as_mut()
-                .is_some_and(|o| o.set_string(name, false, value).is_some())
+                .map(|o| o.set_string(name, false, value))
+                .is_some()
         })
     }) == Some(true)
 }

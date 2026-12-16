@@ -3860,6 +3860,7 @@ impl screen_write_ctx<'_> {
 )]
 mod tests {
     use super::*;
+    use crate::options_::{OptionsOwner, options_read, options_set_default};
 
     #[test]
     fn tty_ctx_data_zeroed_is_no_count() {
@@ -4240,15 +4241,11 @@ mod tests {
     fn drawn(text: &[u8], sx: u32, available: u32) -> Vec<u8> {
         // `format_draw` makes screens, and a new screen reads the global server options. The
         // options are per thread, and each test runs in its own thread.
-        if global_options().is_null() {
-            // SAFETY: nothing else sets the global options in the tests; `options_default` gets
-            // entries of the table, which lives as long as the process.
-            unsafe {
-                set_global_options(options::new_root());
-                for oe in &OPTIONS_TABLE {
-                    if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                        crate::options_::options_default(global_options(), oe);
-                    }
+        if options_read(&[OptionsOwner::Server], |_| ()).is_none() {
+            set_global_options(options::new_root());
+            for oe in &OPTIONS_TABLE {
+                if oe.scope & OPTIONS_TABLE_SERVER != 0 {
+                    options_set_default(OptionsOwner::Server, oe);
                 }
             }
         }

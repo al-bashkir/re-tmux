@@ -12,10 +12,10 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The start of the program: the globals of the process (options, environment, socket path, pty
-//! master, shell command), the checks of a shell, and `tmux_main`. What is still unsafe is marked
-//! with `expect(unsafe_code)`: the readers of raw pointers of old code (the global sets of
-//! options). The calls of the system are in `sys.rs` and `libc.rs`.
-#![deny(unsafe_code)]
+//! master, shell command), the checks of a shell, and `tmux_main`. The global sets of options are
+//! read and changed with `options_read` and `options_write`. The calls of the system are in
+//! `sys.rs` and `libc.rs`.
+#![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 
 use crate::compat::getopt::{GetOpt, Opt};
 use crate::libc::{EEXIST, LC_CTYPE, LC_TIME, strerror_text, user_home, user_shell};
-use crate::options_::{OptionsOwner, options, options_default, options_write};
+use crate::options_::{OptionsOwner, options, options_make_global_defaults, options_write};
 use crate::*;
 
 thread_local! {
@@ -38,17 +38,6 @@ thread_local! {
     static START_TIME: Cell<timeval> = const { Cell::new(timeval { tv_sec: 0, tv_usec: 0 }) };
 }
 
-/// The global set of options of a kind (null before `tmux_main` makes it). The server state owns
-/// the set (adapter for the old code that reads options through a raw pointer).
-fn global_set_ptr(kind: GlobalSet) -> *mut options {
-    with_state(|st| st.global_sets.table(kind).find(kind)).map_or(null_mut(), NonNull::as_ptr)
-}
-
-/// The global server options (null before `tmux_main` makes them).
-pub fn global_options() -> *mut options {
-    global_set_ptr(GlobalSet::Server)
-}
-
 /// Make the server state own the global server options.
 pub fn set_global_options(oo: Box<options>) {
     with_state(|st| {
@@ -58,11 +47,6 @@ pub fn set_global_options(oo: Box<options>) {
     });
 }
 
-/// The global session options (null before `tmux_main` makes them).
-pub fn global_s_options() -> *mut options {
-    global_set_ptr(GlobalSet::Session)
-}
-
 /// Make the server state own the global session options.
 pub fn set_global_s_options(oo: Box<options>) {
     with_state(|st| {
@@ -70,11 +54,6 @@ pub fn set_global_s_options(oo: Box<options>) {
             .table(GlobalSet::Session)
             .insert(GlobalSet::Session, oo, 0)
     });
-}
-
-/// The global window options (null before `tmux_main` makes them).
-pub fn global_w_options() -> *mut options {
-    global_set_ptr(GlobalSet::Window)
 }
 
 /// Make the server state own the global window options.
@@ -591,11 +570,11 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
         }
     }
 
-    init_global_options();
+    options_make_global_defaults();
 
     // The default shell comes from SHELL or from the user's passwd entry if available.
     _ = options_write(OptionsOwner::GlobalSession, |oo| {
-        oo.set_string("default-shell", false, &getshell())
+        oo.set_string("default-shell", false, &getshell());
     });
 
     // Override keys to vi if VISUAL or EDITOR are set. The bytes are kept, also when they are
@@ -615,10 +594,10 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
             modekey::MODEKEY_EMACS
         };
         options_write(OptionsOwner::GlobalSession, |oo| {
-            oo.set_number("status-keys", keys as _)
+            oo.set_number("status-keys", keys as _);
         });
         options_write(OptionsOwner::GlobalWindow, |oo| {
-            oo.set_number("mode-keys", keys as _)
+            oo.set_number("mode-keys", keys as _);
         });
     }
 
@@ -662,30 +641,6 @@ pub fn tmux_main(args: Vec<CString>) -> ! {
 
     // Pass control to the client: its argv is the command.
     std::process::exit(client_main(command, flags, feat))
-}
-
-/// Make the global sets of options, each with the default values of the table of options.
-#[expect(unsafe_code)]
-fn init_global_options() {
-    set_global_options(options::new_root());
-    set_global_s_options(options::new_root());
-    set_global_w_options(options::new_root());
-
-    // SAFETY: each global set was just made, and `oe` is a reference to an entry of the table.
-    // Nothing else uses the sets here.
-    unsafe {
-        for oe in &OPTIONS_TABLE {
-            if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                options_default(global_options(), oe);
-            }
-            if oe.scope & OPTIONS_TABLE_SESSION != 0 {
-                options_default(global_s_options(), oe);
-            }
-            if oe.scope & OPTIONS_TABLE_WINDOW != 0 {
-                options_default(global_w_options(), oe);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
