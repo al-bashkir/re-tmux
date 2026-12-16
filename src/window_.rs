@@ -4789,9 +4789,11 @@ pub fn window_pane_update_used_data_id(
 ) -> window_pane_offset {
     with_state(|s| {
         s.panes.with_any(id, |p| {
-            let used = wpo.used - p.base_offset;
+            // An offset that is behind the start of the buffer (a paused pane that the server cut
+            // the buffer after) wraps, as in C: the offset goes to the end of the buffer.
+            let used = wpo.used.wrapping_sub(p.base_offset);
             let len = p.event.as_ref().map_or(0, |event| event.input().len());
-            wpo.used += size.min(len.saturating_sub(used));
+            wpo.used = wpo.used.wrapping_add(size.min(len.wrapping_sub(used)));
         })
     });
     wpo
@@ -6572,6 +6574,15 @@ mod tests {
         assert_eq!(
             window_pane_update_used_data_id(PaneId(1), offset, usize::MAX).used,
             0
+        );
+
+        // An offset behind the start of the buffer wraps as in C: it goes to the end of the buffer
+        // (the start plus its length, here 10 + 0).
+        with_state(|s| s.panes.with_mut_any(PaneId(1), |p| p.base_offset = 10));
+        let behind = window_pane_offset { used: 3 };
+        assert_eq!(
+            window_pane_update_used_data_id(PaneId(1), behind, usize::MAX).used,
+            10
         );
     }
 
