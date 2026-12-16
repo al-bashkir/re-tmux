@@ -4789,11 +4789,6 @@ pub fn window_pane_default_cursor_id(id: PaneId) {
     unsafe { screen_apply_default_cursor(&mut *s, cursor) };
 }
 
-pub unsafe fn window_pane_default_cursor(wp: *mut window_pane) {
-    // SAFETY: the caller gives a live pane `wp`.
-    window_pane_default_cursor_id(unsafe { pane_id_of(wp) });
-}
-
 /// What the scrollbar functions need of a pane and of its window, read in one scope by
 /// `scrollbar_facts`.
 #[derive(Clone, Copy)]
@@ -4965,15 +4960,6 @@ pub fn window_pane_scrollbar_hide_id(id: PaneId) {
     if was_visible == Some(true) {
         window_pane_scrollbar_redraw_visibility(id);
     }
-}
-
-/// Hide an auto-hide scrollbar now (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_scrollbar_hide(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_scrollbar_hide_id(unsafe { pane_id_of(wp) });
 }
 
 /// Ask for a redraw of the scrollbar of a pane, if it has one.

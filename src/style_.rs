@@ -500,11 +500,15 @@ pub fn style_copy(dst: &mut style, src: &style) {
 /// Set the scrollbar style from the options of a pane. The default of the option is the base: the
 /// style of the user only changes what it sets.
 pub fn style_set_scrollbar_style_from_option(sb: &mut style, oo: &options) {
+    style_set_scrollbar_style_from_text(sb, &oo.string("pane-scrollbars-style"));
+}
+
+/// Set the scrollbar style from the text of the option `pane-scrollbars-style` of a pane, as
+/// `style_set_scrollbar_style_from_option` does. The text is expanded here, so a caller reads it
+/// from the options first and calls this outside the read.
+pub fn style_set_scrollbar_style_from_text(sb: &mut style, text: &[u8]) {
     style_set(sb, &GRID_DEFAULT_CELL);
-    let Some(table) = oo.find_with("pane-scrollbars-style", options_entry::table) else {
-        fatalx("missing pane-scrollbars-style");
-    };
-    let Some(oe) = table else {
+    let Some(oe) = options_search("pane-scrollbars-style") else {
         fatalx("missing pane-scrollbars-style");
     };
     let style = FormatTree::single(
@@ -519,14 +523,7 @@ pub fn style_set_scrollbar_style_from_option(sb: &mut style, oo: &options) {
         fatalx("bad pane-scrollbars-style default");
     }
 
-    let expanded = FormatTree::single(
-        None,
-        &oo.string("pane-scrollbars-style"),
-        None,
-        None,
-        None,
-        None,
-    );
+    let expanded = FormatTree::single(None, text, None, None, None, None);
     if style_parse(sb, &GRID_DEFAULT_CELL, &expanded).is_err() {
         _ = style_parse(sb, &GRID_DEFAULT_CELL, &style);
     }

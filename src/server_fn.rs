@@ -105,15 +105,6 @@ pub fn server_redraw_client_id(c: ClientId) {
     server_set_client_flags(c, CLIENT_ALLREDRAWFLAGS);
 }
 
-/// Redraw a client (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `c` points to a live or closed client.
-pub unsafe fn server_redraw_client(c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    server_redraw_client_id(unsafe { client_id_of(c) });
-}
-
 /// Redraw the status line of a client.
 pub fn server_status_client_id(c: ClientId) {
     server_set_client_flags(c, client_flag::REDRAWSTATUS);

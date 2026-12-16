@@ -85,26 +85,6 @@ pub unsafe fn setlocale(category: i32, locale: *const u8) -> *mut u8 {
     unsafe { ::libc::setlocale(category, locale.cast()).cast() }
 }
 
-/// The length of a C string (`strlen`).
-///
-/// # Safety
-///
-/// `cs` must point to a NUL-terminated string.
-pub unsafe fn strlen(cs: *const u8) -> usize {
-    // SAFETY: the caller guarantees that `cs` is a NUL-terminated string.
-    unsafe { ::libc::strlen(cs.cast()) }
-}
-
-/// The length of a C string, at most `maxlen` (`strnlen`).
-///
-/// # Safety
-///
-/// `cs` must be valid for a read up to its NUL byte or up to `maxlen` bytes, the first of the two.
-pub unsafe fn strnlen(cs: *const u8, maxlen: usize) -> usize {
-    // SAFETY: the caller guarantees that `cs` is readable up to its NUL or `maxlen` bytes.
-    unsafe { ::libc::strnlen(cs.cast(), maxlen) }
-}
-
 /// Find the last byte `c` in a C string (`strrchr`). The result is null or points into `cs`.
 ///
 /// # Safety

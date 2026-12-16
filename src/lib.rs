@@ -3192,74 +3192,11 @@ impl SyncCharPtr {
     const fn new(value: &'static CStr) -> Self {
         Self(value)
     }
-    const fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr().cast()
-    }
 }
 
-#[expect(unsafe_code, reason = "not converted yet")]
-unsafe fn _s(ptr: impl ToU8Ptr) -> DisplayCStrPtr {
-    DisplayCStrPtr(ptr.to_u8_ptr())
-}
-trait ToU8Ptr {
-    fn to_u8_ptr(self) -> *const u8;
-}
-impl ToU8Ptr for *mut u8 {
-    fn to_u8_ptr(self) -> *const u8 {
-        self.cast()
-    }
-}
-impl ToU8Ptr for *const u8 {
-    fn to_u8_ptr(self) -> *const u8 {
-        self
-    }
-}
-impl ToU8Ptr for *mut i8 {
-    fn to_u8_ptr(self) -> *const u8 {
-        self.cast()
-    }
-}
-impl ToU8Ptr for *const i8 {
-    fn to_u8_ptr(self) -> *const u8 {
-        self.cast()
-    }
-}
-impl ToU8Ptr for SyncCharPtr {
-    fn to_u8_ptr(self) -> *const u8 {
-        self.as_ptr()
-    }
-}
-// TODO struct should have some sort of lifetime
-/// Display wrapper for a *`c_char` pointer
-#[repr(transparent)]
-struct DisplayCStrPtr(*const u8);
-#[expect(unsafe_code, reason = "not converted yet")]
-impl std::fmt::Display for DisplayCStrPtr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0.is_null() {
-            return f.write_str("(null)");
-        }
-
-        // TODO alignment
-
-        let len = if let Some(width) = f.precision() {
-            unsafe { libc::strnlen(self.0, width) }
-        } else if let Some(width) = f.width() {
-            unsafe { libc::strnlen(self.0, width) }
-        } else {
-            unsafe { libc::strlen(self.0) }
-        };
-
-        let s: &[u8] = unsafe { std::slice::from_raw_parts(self.0, len) };
-        let s = std::str::from_utf8(s).unwrap_or("%s-invalid-utf8");
-        f.write_str(s)
-    }
-}
-
-/// The safe twin of `_s` for bytes that are not a C string pointer. It prints
-/// by the same rules (see `DisplayCStrPtr`): it stops at the first NUL, a
-/// precision or a width is the most bytes it prints, and bytes that are not
-/// valid UTF-8 print as `%s-invalid-utf8`.
+/// Display wrapper for bytes, as the `%s` of C prints a string: it stops at the first NUL, a
+/// precision or a width is the most bytes it prints, and bytes that are not valid UTF-8 print as
+/// `%s-invalid-utf8`.
 fn _b(bytes: &[u8]) -> DisplayBytes<'_> {
     DisplayBytes(bytes)
 }
@@ -3336,9 +3273,7 @@ pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
         if ptr.is_null() {
             return None;
         }
-        let len = libc::strlen(ptr);
-
-        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+        let bytes = std::ffi::CStr::from_ptr(ptr.cast()).to_bytes();
 
         Some(String::from_utf8_lossy(bytes))
     }
@@ -3405,7 +3340,6 @@ mod static_table_tests {
     /// A table built when the program is compiled, as the tables of the input parser are.
     static JOINED: [u8; 5] = concat_array([1, 2], [3, 4, 5]);
     static JOINED_WITH_EMPTY: [u8; 3] = concat_array([], [7, 8, 9]);
-    static NAMES: [SyncCharPtr; 2] = [SyncCharPtr::new(c"first"), SyncCharPtr::new(c"second")];
 
     #[test]
     fn concat_array_keeps_the_items_in_order() {
@@ -3413,13 +3347,6 @@ mod static_table_tests {
         assert_eq!(JOINED_WITH_EMPTY, [7, 8, 9]);
         let tail: [u8; 2] = concat_array([6, 5], []);
         assert_eq!(tail, [6, 5]);
-    }
-
-    #[test]
-    fn a_static_c_string_gives_its_pointer() {
-        // SAFETY: the pointers are the ones of C strings that live for ever.
-        let names = NAMES.map(|name| unsafe { CStr::from_ptr(name.as_ptr().cast()) });
-        assert_eq!(names, [c"first", c"second"]);
     }
 
     #[test]
@@ -3434,7 +3361,6 @@ mod static_table_tests {
 }
 
 #[cfg(test)]
-#[expect(unsafe_code, reason = "not converted yet")]
 mod display_string_tests {
     use super::*;
 
@@ -3450,23 +3376,7 @@ mod display_string_tests {
         WidthPrecision(usize, usize),
     }
 
-    /// Format `bytes` (they have no NUL terminator) with one of the Display
-    /// wrappers of a C string.
-    type Render = fn(&[u8], Spec) -> String;
-
-    fn render_s(bytes: &[u8], spec: Spec) -> String {
-        let mut c_string = bytes.to_vec();
-        c_string.push(0);
-        let ptr = c_string.as_ptr();
-        // SAFETY: `c_string` ends with a NUL and lives for the whole call.
-        match spec {
-            Spec::Plain => format!("{}", unsafe { _s(ptr) }),
-            Spec::Precision(p) => format!("{:.*}", p, unsafe { _s(ptr) }),
-            Spec::Width(w) => format!("{:w$}", unsafe { _s(ptr) }),
-            Spec::WidthPrecision(w, p) => format!("{:w$.p$}", unsafe { _s(ptr) }),
-        }
-    }
-
+    /// Format `bytes` (they have no NUL terminator) with the Display wrapper of bytes.
     fn render_b(bytes: &[u8], spec: Spec) -> String {
         match spec {
             Spec::Plain => format!("{}", _b(bytes)),
@@ -3476,11 +3386,8 @@ mod display_string_tests {
         }
     }
 
-    const RENDERERS: &[(&str, Render)] = &[("_s", render_s), ("_b", render_b)];
-
-    /// The result of `_s` today and of `_b`, also where it looks wrong: a width cuts the
-    /// string like a precision does and never pads, and bytes that are not
-    /// valid UTF-8 (after the cut) give a fixed text.
+    /// The result of `_b`, also where it looks wrong: a width cuts the string like a precision
+    /// does and never pads, and bytes that are not valid UTF-8 (after the cut) give a fixed text.
     #[test]
     fn display_rules() {
         use Spec::*;
@@ -3532,22 +3439,8 @@ mod display_string_tests {
             ("overlong", b"\xc0\x80", Plain, BAD),
             ("surrogate", b"\xed\xa0\x80", Plain, BAD),
         ];
-        for (name, render) in RENDERERS {
-            for (case, bytes, spec, want) in cases {
-                assert_eq!(render(bytes, *spec), *want, "{name}: {case}");
-            }
-        }
-    }
-
-    #[test]
-    fn null_pointer() {
-        let null: *const u8 = std::ptr::null();
-        // SAFETY: a null pointer is allowed.
-        unsafe {
-            assert_eq!(format!("{}", _s(null)), "(null)");
-            assert_eq!(format!("{:.2}", _s(null)), "(null)");
-            assert_eq!(format!("{:8}", _s(null)), "(null)");
-            assert_eq!(format!("{}", _s(null.cast_mut())), "(null)");
+        for (case, bytes, spec, want) in cases {
+            assert_eq!(render_b(bytes, *spec), *want, "_b: {case}");
         }
     }
 }

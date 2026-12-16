@@ -11,8 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -197,16 +196,6 @@ impl OptionsValue {
     /// A string value: the text up to its first NUL, as `xstrdup` of a C string.
     fn string(text: &[u8]) -> Self {
         Self::String(CString::new(until_nul(text)).unwrap_or_default())
-    }
-
-    /// The C string of a string option or of an item of a string array, or null. Only a test
-    /// reads it: the code reads `bytes`.
-    #[cfg(test)]
-    pub(crate) fn string_ptr(&self) -> *const u8 {
-        match self {
-            Self::String(string) => string.as_ptr().cast(),
-            _ => null(),
-        }
     }
 
     /// The text of a string option or of an item of a string array, up to its first NUL, or None
@@ -1487,15 +1476,6 @@ pub fn options_set_array(
     })
 }
 
-/// Tell the server that the option `name` changed: the code that depends on an option runs again
-/// (see `options_push_changes`).
-#[expect(unsafe_code)]
-pub fn options_changed(name: impl ByteName) {
-    // SAFETY: the function takes no pointer. It reads the tables and the global options, which
-    // exist from the start of the server.
-    unsafe { options_push_changes(name) }
-}
-
 impl options_entry {
     /// How often a hook has fired and when it fired last: the numbers of its subscription if it
     /// has one, else those of the option.
@@ -2036,59 +2016,46 @@ fn options_from_string_set(
     }
 }
 
-#[expect(unsafe_code)]
-pub unsafe fn options_push_changes(name: impl ByteName) {
+/// Tell the server that the option `name` changed: the code that depends on an option runs again
+/// (C: `options_push_changes`).
+pub fn options_changed(name: impl ByteName) {
     // The options that were removed end first, as C ends them when it removes them.
     options_release_removed();
-    let __func__ = c!("options_push_changes");
     let bytes = name.byte_name();
     // The names of the options of the table are ASCII, so a name that is not valid UTF-8 is the
     // name of a user option, and "@" does the same as it.
     let name = std::str::from_utf8(bytes).unwrap_or("@");
-    // Each block below has one pointer from an `all_*` cursor, which gives live objects, and uses
-    // it in its own pass of the loop. The callees are old code that take a live client, window,
-    // pane or session.
-    // SAFETY: `__func__` is a C string.
-    log_debug!("{}: {}", unsafe { _s(__func__) }, _b(bytes));
+    // Each loop walks the objects with a cursor, which gives IDs of live objects, and each step
+    // looks the object up again, so a step can end or change any object.
+    log_debug!("options_push_changes: {}", _b(bytes));
 
     if name == "theme" || name.starts_with("dark-theme-") || name.starts_with("light-theme-") {
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            // SAFETY: as above, `loop_` is a live client.
-            unsafe {
-                server_client_update_theme_colours(client_id_of(loop_));
-                if (*loop_).tty.flags.intersects(tty_flags::TTY_OPENED) {
-                    tty_invalidate(&mut (*loop_).tty);
+        for c in all_client_ids() {
+            server_client_update_theme_colours(c);
+            with_client_tty(c, |tty| {
+                if tty.flags.intersects(tty_flags::TTY_OPENED) {
+                    tty_invalidate(tty);
                 }
-                server_redraw_client(loop_);
-            }
+            });
+            server_redraw_client_id(c);
         }
     }
 
     if name == "automatic-rename" {
-        for w in all_windows().map(NonNull::as_ptr) {
-            // SAFETY: as above, `w` is a live window, and its active pane is null or live.
-            unsafe {
-                if (*w).active_ptr().is_null() {
-                    continue;
-                }
-                if (*w).options_ref().number(name) != 0 {
-                    (*(*w).active_ptr()).flags |= window_pane_flags::PANE_CHANGED;
-                }
+        for w in all_window_ids() {
+            let Some(active) = window_active_id(w) else {
+                continue;
+            };
+            let on = options_read(&[OptionsOwner::Window(w)], |sets| sets[0].number(name));
+            if on.is_some_and(|on| on != 0) {
+                window_pane_set_flags_id(active, window_pane_flags::PANE_CHANGED);
             }
         }
     }
 
-    if name == "cursor-colour" {
-        for wp in all_panes() {
-            // SAFETY: as above, `wp` is a live pane.
-            unsafe { window_pane_default_cursor(wp.as_ptr()) };
-        }
-    }
-
-    if name == "cursor-style" {
-        for wp in all_panes() {
-            // SAFETY: as above, `wp` is a live pane.
-            unsafe { window_pane_default_cursor(wp.as_ptr()) };
+    if name == "cursor-colour" || name == "cursor-style" {
+        for wp in all_pane_ids() {
+            window_pane_default_cursor_id(wp);
         }
     }
 
@@ -2105,13 +2072,12 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
     }
 
     if name == "user-keys" {
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            // SAFETY: as above, `loop_` is a live client.
-            unsafe {
-                if (*loop_).tty.flags.intersects(tty_flags::TTY_OPENED) {
-                    tty_keys_build(&mut (*loop_).tty);
+        for c in all_client_ids() {
+            with_client_tty(c, |tty| {
+                if tty.flags.intersects(tty_flags::TTY_OPENED) {
+                    tty_keys_build(tty);
                 }
-            }
+            });
         }
     }
 
@@ -2139,30 +2105,23 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
     }
 
     if name == "window-style" || name == "window-active-style" {
-        for wp in all_panes() {
-            // SAFETY: as above, `wp` is a live pane.
-            unsafe {
-                (*wp.as_ptr()).flags |=
-                    window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
-            }
+        for wp in all_pane_ids() {
+            window_pane_set_flags_id(
+                wp,
+                window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED,
+            );
         }
     }
 
     if name.starts_with('@') {
-        for wp in all_panes() {
-            // SAFETY: as above, `wp` is a live pane.
-            unsafe { (*wp.as_ptr()).flags |= window_pane_flags::PANE_STYLECHANGED };
+        for wp in all_pane_ids() {
+            window_pane_set_flags_id(wp, window_pane_flags::PANE_STYLECHANGED);
         }
     }
 
     if name == "pane-colours" {
-        for wp in all_panes().map(NonNull::as_ptr) {
-            // SAFETY: as above, `wp` is a live pane.
-            unsafe {
-                if let Some(oo) = (*wp).options.as_deref() {
-                    colour_palette_from_option(Some(&mut (*wp).palette), oo);
-                }
-            }
+        for wp in all_pane_ids() {
+            window_pane_palette_from_options_id(wp);
         }
     }
 
@@ -2170,38 +2129,46 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
         || name == "pane-scrollbars"
         || name == "pane-scrollbars-position"
     {
-        for w in all_windows() {
-            // SAFETY: as above, `w` is a live window.
-            unsafe {
-                (*w.as_ptr()).sb = (*w.as_ptr()).options_ref().number("pane-scrollbars") as i32;
-                (*w.as_ptr()).sb_pos = (*w.as_ptr())
-                    .options_ref()
-                    .number("pane-scrollbars-position")
-                    as i32;
-                layout_fix_panes(window_id_of(w.as_ptr()), None);
+        for w in all_window_ids() {
+            let sb = options_read(&[OptionsOwner::Window(w)], |sets| {
+                (
+                    sets[0].number("pane-scrollbars") as i32,
+                    sets[0].number("pane-scrollbars-position") as i32,
+                )
+            });
+            if let Some((sb, sb_pos)) = sb {
+                with_state(|st| {
+                    st.windows.with_mut_any(w, |win| {
+                        win.sb = sb;
+                        win.sb_pos = sb_pos;
+                    })
+                });
             }
+            layout_fix_panes(w, None);
         }
     }
 
     if name == "pane-scrollbars" {
-        for wp in all_panes().map(NonNull::as_ptr) {
-            // SAFETY: as above, `wp` is a live pane.
-            unsafe { window_pane_scrollbar_hide(wp) };
+        for wp in all_pane_ids() {
+            window_pane_scrollbar_hide_id(wp);
         }
     }
 
     if name == "pane-scrollbars-style" {
-        for wp in all_panes().map(NonNull::as_ptr) {
-            // SAFETY: as above, `wp` is a live pane.
-            unsafe {
-                if let Some(oo) = (*wp).options.as_deref() {
-                    style_set_scrollbar_style_from_option(&mut (*wp).scrollbar_style, oo);
-                }
+        for wp in all_pane_ids() {
+            // The text is read first, and the style is made after the read: the expansion of a
+            // format reads options.
+            let text = options_read(&[OptionsOwner::Pane(wp)], |sets| {
+                sets[0].string("pane-scrollbars-style")
+            });
+            let sb = with_state(|st| st.panes.with(wp, |p| p.scrollbar_style));
+            if let (Some(text), Some(mut sb)) = (text, sb) {
+                style_set_scrollbar_style_from_text(&mut sb, &text);
+                with_state(|st| st.panes.with_mut_any(wp, |p| p.scrollbar_style = sb));
             }
         }
-        for w in all_windows() {
-            // SAFETY: as above, `w` is a live window.
-            layout_fix_panes(unsafe { window_id_of(w.as_ptr()) }, None);
+        for w in all_window_ids() {
+            layout_fix_panes(w, None);
         }
     }
 
@@ -2212,9 +2179,8 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
         input_set_buffer_size(options_global_number(name) as usize);
     }
     if name == "history-limit" {
-        for s in all_sessions() {
-            // SAFETY: as above, `s` is a live session.
-            session_update_history(unsafe { session_id_of(s.as_ptr()) });
+        for s in all_session_ids() {
+            session_update_history(s);
         }
     }
     for s in all_session_ids() {
@@ -2223,12 +2189,9 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
 
     recalculate_sizes();
 
-    for loop_ in all_clients().map(NonNull::as_ptr) {
-        // SAFETY: as above, `loop_` is a live client.
-        unsafe {
-            if (*loop_).session.is_some() {
-                server_redraw_client(loop_);
-            }
+    for c in all_client_ids() {
+        if with_client(c, |c| c.session.is_some()) == Some(true) {
+            server_redraw_client_id(c);
         }
     }
 }
@@ -2318,7 +2281,6 @@ pub fn options_unset_chain(owner: OptionsOwner, name: impl ByteName) {
 }
 
 #[cfg(test)]
-#[expect(unsafe_code)]
 mod tests {
     use super::*;
 
@@ -2962,30 +2924,24 @@ mod tests {
     #[test]
     fn a_string_value_ends_at_the_first_nul() {
         let value = OptionsValue::string(b"ab\0cd");
-        // SAFETY: a string value is a C string.
-        let text = unsafe { CStr::from_ptr(value.string_ptr().cast()) };
-        assert_eq!(text.to_bytes(), b"ab");
+        assert_eq!(value.bytes(), Some(&b"ab"[..]));
         let value = OptionsValue::string(b"");
-        assert_eq!(
-            // SAFETY: as above.
-            unsafe { CStr::from_ptr(value.string_ptr().cast()) }.to_bytes(),
-            b""
-        );
+        assert_eq!(value.bytes(), Some(&b""[..]));
     }
 
     #[test]
     fn a_value_of_another_kind_reads_as_null_or_zero() {
-        assert!(OptionsValue::Unset.string_ptr().is_null());
+        assert!(OptionsValue::Unset.bytes().is_none());
         assert_eq!(OptionsValue::Unset.number(), 0);
         assert!(OptionsValue::Unset.cmdlist().is_none());
-        assert!(OptionsValue::Number(7).string_ptr().is_null());
+        assert!(OptionsValue::Number(7).bytes().is_none());
         assert!(OptionsValue::Number(7).cmdlist().is_none());
         assert_eq!(OptionsValue::string(b"7").number(), 0);
         assert_eq!(OptionsValue::Number(-7).number(), -7);
         let list = Rc::new(cmd_list_new());
         let value = OptionsValue::Command(Rc::clone(&list));
         assert!(Rc::ptr_eq(value.cmdlist().unwrap(), &list));
-        assert!(value.string_ptr().is_null());
+        assert!(value.bytes().is_none());
     }
 
     #[test]

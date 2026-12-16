@@ -1137,7 +1137,8 @@ fn live_id_cursor<K: Ord + Copy, T>(
     })
 }
 
-/// All live windows in window ID order (a cursor).
+/// All live windows in window ID order (a cursor; for the tests of the cursor).
+#[cfg(test)]
 pub fn all_windows() -> impl Iterator<Item = NonNull<window>> {
     live_cursor(|s| &s.windows)
 }
@@ -1155,11 +1156,6 @@ pub fn all_pane_ids() -> impl Iterator<Item = PaneId> {
 /// All live clients in arrival order, as IDs (a cursor).
 pub fn all_client_ids() -> impl Iterator<Item = ClientId> {
     live_id_cursor(|s| &s.clients)
-}
-
-/// All live panes in pane ID order (a cursor).
-pub fn all_panes() -> impl Iterator<Item = NonNull<window_pane>> {
-    live_cursor(|s| &s.panes)
 }
 
 /// All live clients in arrival order (a cursor).
