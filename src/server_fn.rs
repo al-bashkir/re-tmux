@@ -956,23 +956,12 @@ pub fn server_destroy_session_id(s: SessionId) {
         }
 
         client_clear_session_id(c);
-        server_client_set_session_id(c, use_s);
+        server_client_set_session(c, use_s);
         if use_s.is_none() {
             server_set_client_flags(c, client_flag::EXIT);
         }
     }
     recalculate_sizes();
-}
-
-/// Set the session of a client (adapter for the client code).
-pub fn server_client_set_session_id(c: ClientId, s: Option<SessionId>) {
-    let c = client_ptr_any(c);
-    let s = s.map_or(null_mut(), session_ptr);
-    if !c.is_null() {
-        // SAFETY: the table gave the pointer of the client just now, and `s` is the pointer of a
-        // live session or null. The client code owns the rest of the client.
-        unsafe { server_client_set_session(c, s) };
-    }
 }
 
 /// Destroy the sessions that are not attached and have `destroy-unattached` set (`keep-last`

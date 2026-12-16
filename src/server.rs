@@ -11,10 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-//! The server process: its start, its loop, its socket, its signals and its message log. What is
-//! still unsafe is marked with `expect(unsafe_code)`: the old form of `server_update_socket_mode`
-//! for the callers in that file.
-#![deny(unsafe_code)]
+//! The server process: its start, its loop, its socket, its signals and its message log.
+#![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -557,18 +555,6 @@ pub fn server_update_socket_mode() {
         // C ignores the result.
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
     }
-}
-
-/// The old form of `server_update_socket_mode` for the callers in `server_client.rs`, which call it
-/// in an `unsafe` block.
-///
-/// # Safety
-///
-/// There is no condition. The function is `unsafe` only for those callers; they can call
-/// `server_update_socket_mode` when their file changes.
-#[expect(unsafe_code)]
-pub unsafe fn server_update_socket() {
-    server_update_socket_mode();
 }
 
 extern "C-unwind" fn server_accept(_fd: i32, events: i16, _data: *mut c_void) {

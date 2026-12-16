@@ -1155,13 +1155,6 @@ pub fn window_update_focus_id(w: WindowId) {
     unsafe { window_pane_update_focus(active.map_or(null_mut(), pane_ptr_any)) };
 }
 
-pub unsafe fn window_update_focus(w: *mut window) {
-    if !w.is_null() {
-        // SAFETY: the caller gives a valid window.
-        window_update_focus_id(unsafe { window_id_of(w) });
-    }
-}
-
 pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
     // SAFETY: the caller gives a live pane `wp`, or null (the block checks for it). The pointers
     // it follows are `window_ptr()` of the pane, `active_ptr()` of the window, and for each client

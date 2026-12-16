@@ -544,28 +544,25 @@ fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
 }
 
 /// Fire the event for a client that is attached to another session, with the old and new session.
-#[expect(unsafe_code)]
-unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs = cmd_find_state::default();
+fn server_client_fire_session_changed(c: ClientId, old: Option<SessionId>) {
+    let mut ep = event_payload_create();
+    let mut fs = cmd_find_state::default();
 
-        fs.store(
-            cmd_find_state::from_client_id(Some(client_id_of(c)), cmd_find_flags::empty()),
-            cmd_find_flags::empty(),
-        );
-        event_payload_set_target(&mut ep, &fs);
-        event_payload_set_client_id(&mut ep, "client", client_id_of(c));
-        if let Some(s) = fs.live_s() {
-            event_payload_set_session_id(&mut ep, "session", s);
-            event_payload_set_session_id(&mut ep, "new_session", s);
-        }
-        if !old.is_null() {
-            event_payload_set_session_id(&mut ep, "old_session", session_id_of(old));
-        }
-        server_client_add_target(&mut ep, &fs);
-        events_fire("client-session-changed", ep);
+    fs.store(
+        cmd_find_state::from_client_id(Some(c), cmd_find_flags::empty()),
+        cmd_find_flags::empty(),
+    );
+    event_payload_set_target(&mut ep, &fs);
+    event_payload_set_client_id(&mut ep, "client", c);
+    if let Some(s) = fs.live_s() {
+        event_payload_set_session_id(&mut ep, "session", s);
+        event_payload_set_session_id(&mut ep, "new_session", s);
     }
+    if let Some(old) = old {
+        event_payload_set_session_id(&mut ep, "old_session", old);
+    }
+    server_client_add_target(&mut ep, &fs);
+    events_fire("client-session-changed", ep);
 }
 
 /// Fire the event for a resized client, with the size before and after. A client that is gone
@@ -595,41 +592,50 @@ fn server_client_fire_resized(id: ClientId, old_sx: u32, old_sy: u32) {
 }
 
 /// Set client session.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
-    unsafe {
-        let old = (*c).session_ptr();
-        let new = (!s.is_null()).then(|| session_id_of(s));
+pub fn server_client_set_session(c: ClientId, s: Option<SessionId>) {
+    // A client that is not in the table is left alone.
+    let Some((_, old)) = client_flags_and_session(c) else {
+        return;
+    };
 
-        if new.is_some() && (*c).session.is_some() && (*c).session != new {
-            client_save_last_session_id(client_id_of(c));
-        } else if s.is_null() {
-            client_clear_last_session_id(client_id_of(c));
-        }
-        client_store_session(client_id_of(c), new);
-        (*c).flags |= client_flag::FOCUSED;
-
-        if !old.is_null() && !(*old).curw_ptr().is_null() {
-            window_update_focus((*(*old).curw_ptr()).window_ptr());
-        }
-        if !s.is_null() {
-            (*(*(*s).curw_ptr()).window_ptr()).latest = Some(client_id_of(c));
-            recalculate_sizes();
-            window_update_focus((*(*s).curw_ptr()).window_ptr());
-            session_update_activity_id(session_id_of(s), None);
-            session_theme_changed(session_id_of(s));
-            libc::gettimeofday(&raw mut (*s).last_attached_time, null_mut());
-            (*(*s).curw_ptr()).flags &= !WINLINK_ALERTFLAGS;
-            alerts_check_session(session_id_of(s));
-            tty_update_client_offset(client_id_of(c));
-            status_timer_start(client_id_of(c));
-            server_client_fire_session_changed(c, old);
-            server_redraw_client(c);
-        }
-
-        server_check_unattached();
-        server_update_socket();
+    if s.is_some() && old.is_some() && old != s {
+        client_save_last_session_id(c);
+    } else if s.is_none() {
+        client_clear_last_session_id(c);
     }
+    client_store_session(c, s);
+    client_update(c, |c| c.flags |= client_flag::FOCUSED);
+
+    if let Some(w) = old.and_then(session_curw).and_then(winlink_window) {
+        window_update_focus_id(w);
+    }
+    if let Some(s) = s {
+        // C reads the current window of the session again at each step.
+        let curw_window = || session_curw(s).and_then(winlink_window);
+        if let Some(w) = curw_window() {
+            window_set_latest_id(w, c);
+        }
+        recalculate_sizes();
+        if let Some(w) = curw_window() {
+            window_update_focus_id(w);
+        }
+        session_update_activity_id(s, None);
+        session_theme_changed(s);
+        if let Some(tv) = now() {
+            with_state(|st| st.sessions.with_mut_any(s, |s| s.last_attached_time = tv));
+        }
+        if let Some(wl) = session_curw(s) {
+            winlink_update_flags(wl, |f| *f &= !WINLINK_ALERTFLAGS);
+        }
+        alerts_check_session(s);
+        tty_update_client_offset(c);
+        status_timer_start(c);
+        server_client_fire_session_changed(c, old);
+        server_redraw_client_id(c);
+    }
+
+    server_check_unattached();
+    server_update_socket_mode();
 }
 
 /// Run `f` on a client of the table (live or closed) to change it. The scope lasts for `f` only:
@@ -732,9 +738,7 @@ pub fn server_client_lost_id(id: ClientId) {
 
     recalculate_sizes();
     server_check_unattached();
-    // SAFETY: the function reads the tables and the socket path of the server, and the server
-    // thread is the only one that runs.
-    unsafe { server_update_socket() };
+    server_update_socket_mode();
 }
 
 /// Remove reference from a client. A client that is gone is left alone. At the last reference the
@@ -3547,7 +3551,7 @@ fn server_client_dispatch_resize(id: ClientId) {
 
 /// The client is exiting: it leaves its session, its terminal is closed, and it is told.
 fn server_client_dispatch_exiting(id: ClientId) {
-    server_client_set_session_id(id, None);
+    server_client_set_session(id, None);
     recalculate_sizes();
     // The tty closes in a scope: it calls no server code.
     client_update(id, tty_close);

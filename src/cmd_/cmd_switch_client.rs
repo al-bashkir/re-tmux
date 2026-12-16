@@ -149,7 +149,7 @@ fn cmd_switch_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         environ_update_session_id(tc, s);
     }
 
-    server_client_set_session_id(tc, Some(s));
+    server_client_set_session(tc, Some(s));
     if !cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {
         server_client_set_key_table(tc, None);
     }
