@@ -2460,9 +2460,8 @@ pub unsafe fn options_push_changes(name: impl ByteName) {
             session_update_history(unsafe { session_id_of(s.as_ptr()) });
         }
     }
-    for s in all_sessions() {
-        // SAFETY: as above, `s` is a live session.
-        unsafe { status_update_cache(s.as_ptr()) };
+    for s in all_session_ids() {
+        status_update_cache_id(s);
     }
 
     recalculate_sizes();

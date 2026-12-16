@@ -2555,7 +2555,7 @@ unsafe fn window_pane_destroy_id(id: PaneId) {
         window_pane_clear_prompt(id);
 
         window_pane_free_modes(wp);
-        screen_write_clear_dirty(wp);
+        screen_write_clear_dirty(id);
 
         window_pane_close_pty(id);
         // The parser goes out of the table first: its drop calls server code.

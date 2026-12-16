@@ -42,11 +42,8 @@
 //!
 //! The draw is by client ID. A line of a screen is drawn inside a scope of the table that has the
 //! screen (a pane, a menu), and the tty code runs in a scope of the table of clients inside it:
-//! the tty code reads no pane and no menu by ID. The unsafe code that is left is in items that
-//! carry `#[expect(unsafe_code)]` and the reason: the call that takes a pane pointer (the dirty
-//! list), and the adapters for the callers in other files that hold a pointer.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+//! the tty code reads no pane and no menu by ID.
+#![forbid(unsafe_code)]
 
 use std::cmp::{max, min};
 use std::ops::RangeInclusive;
@@ -1910,19 +1907,10 @@ fn redraw_draw_pane_prompt(dctx: &redraw_draw_ctx, id: PaneId) {
 }
 
 /// End the synchronized update of a pane and clear what is dirty in it.
-#[expect(
-    unsafe_code,
-    reason = "the clear of the dirty list of a pane takes the pane as a pointer"
-)]
 fn redraw_pane_clean(id: PaneId) {
     // The stop does nothing for a pane that is not in sync mode.
     screen_write_stop_sync_id(id);
-    let wp = pane_ptr_any(id);
-    if wp.is_null() {
-        return;
-    }
-    // SAFETY: the pointer is of a pane that is in the table.
-    unsafe { screen_write_clear_dirty(wp) };
+    screen_write_clear_dirty(id);
 }
 
 /// Draw a scene to client.

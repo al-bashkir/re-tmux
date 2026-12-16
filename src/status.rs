@@ -13,12 +13,8 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 //! The status line, the message and the prompt. They are used by the client ID, and the options
-//! are read by the session ID. The unsafe code that is left is in items that carry
-//! `#[expect(unsafe_code)]` and the reason: the adapters for the callers that hold a client or
-//! session pointer, the two calls of the bar code (it takes a client pointer), and the add of a line
-//! to the log of messages (an unsafe function that other files call too).
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+//! are read by the session ID.
+#![forbid(unsafe_code)]
 
 use std::rc::Rc;
 
@@ -115,14 +111,9 @@ pub fn status_update_cache_of(s: &mut session) {
     s.statusat = statusat;
 }
 
-/// Update status cache (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `s` points to a valid session, and no reference to it is live.
-#[expect(unsafe_code, reason = "the callers hold a session pointer")]
-pub unsafe fn status_update_cache(s: *mut session) {
-    // SAFETY: the caller gives a valid session.
-    status_update_cache_of(unsafe { &mut *s });
+/// Update the status cache of a session by its ID. A session that is gone is not changed.
+pub fn status_update_cache_id(s: SessionId) {
+    with_state(|st| st.sessions.with_mut_any(s, status_update_cache_of));
 }
 
 /// Get screen line of status line, for code that has a reference to the client in a scope of the

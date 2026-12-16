@@ -402,25 +402,25 @@ unsafe fn screen_write_flush_dirty(wp: *mut window_pane) {
         );
 
         ctx.stop();
-        screen_write_clear_dirty(wp);
+        screen_write_clear_dirty(pane_id_of(wp));
     }
 }
 
-/// Clear any dirty lines.
-#[expect(
-    unsafe_code,
-    reason = "the pane has the dirty list as a malloc block, and callers pass a pane pointer"
-)]
-pub unsafe fn screen_write_clear_dirty(wp: *mut window_pane) {
-    // SAFETY: `wp` is null or a valid pane, and its dirty list is null or one that
-    // `screen_write_should_draw_lines` made with xcalloc.
-    unsafe {
-        if !wp.is_null() && !(*wp).sync_dirty.is_null() {
-            free_((*wp).sync_dirty);
-            (*wp).sync_dirty = null_mut();
-            (*wp).sync_dirty_size = 0;
-        }
-    }
+/// Clear any dirty lines of a pane (live or closed). A pane that is gone has none. No server code
+/// runs in the scope: the free of the list.
+#[expect(unsafe_code, reason = "the pane has the dirty list as a malloc block")]
+pub fn screen_write_clear_dirty(id: PaneId) {
+    with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            if !wp.sync_dirty.is_null() {
+                // SAFETY: the dirty list is one that `screen_write_should_draw_lines` made with
+                // xcalloc, and the pointer is cleared with the free.
+                unsafe { free_(wp.sync_dirty) };
+                wp.sync_dirty = null_mut();
+                wp.sync_dirty_size = 0;
+            }
+        })
+    });
 }
 
 /// The tty context of a write, and the redraw of lines.
