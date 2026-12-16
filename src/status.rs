@@ -255,10 +255,8 @@ pub fn status_init(c: &mut client) {
 }
 
 /// Free status line.
-#[expect(unsafe_code, reason = "the caller holds a client pointer")]
-pub unsafe fn status_free(c: *mut client) {
-    // SAFETY: the caller gives a live client that nothing uses after this call.
-    let sl = unsafe { &mut (*c).status };
+pub fn status_free(c: &mut client) {
+    let sl = &mut c.status;
 
     for entry in &mut sl.entries {
         style_ranges_free(&mut entry.ranges);

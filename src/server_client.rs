@@ -488,34 +488,39 @@ pub fn server_client_open(id: ClientId) -> Result<(), Vec<u8>> {
 }
 
 /// Lost an attached client.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_attached_lost(c: *mut client) {
-    unsafe {
-        log_debug!("lost attached client {:p}", c);
+pub fn server_client_attached_lost(id: ClientId) {
+    with_client(id, |c| {
+        log_debug!("lost attached client {:p}", std::ptr::from_ref(c));
+    });
 
-        // By this point the session in the client has been cleared so walk all
-        // windows to find any with this client as the latest.
-        for w in all_windows().map(NonNull::as_ptr) {
-            if (*w).latest != Some(client_id_of(c)) {
+    // By this point the session in the client has been cleared so walk all
+    // windows to find any with this client as the latest.
+    for w in all_window_ids() {
+        if with_state(|st| st.windows.with_any(w, |win| win.latest)) != Some(Some(id)) {
+            continue;
+        }
+
+        // The client that shows the window and was active last.
+        let mut found: Option<(ClientId, timeval)> = None;
+        for loop_ in all_client_ids() {
+            if loop_ == id {
                 continue;
             }
-
-            let mut found: *mut client = null_mut();
-            for loop_ in all_clients().map(NonNull::as_ptr) {
-                let s = (*loop_).session_ptr();
-                if loop_ == c || s.is_null() || (*(*s).curw_ptr()).window_ptr() != w {
-                    continue;
-                }
-                if found.is_null()
-                    || timer::new(&raw const (*loop_).activity_time)
-                        > timer::new(&raw const (*found).activity_time)
-                {
-                    found = loop_;
-                }
+            let Some((Some(s), activity)) = with_client(loop_, |c| (c.session, c.activity_time))
+            else {
+                continue;
+            };
+            if session_curw(s).and_then(winlink_window) != Some(w) {
+                continue;
             }
-            if !found.is_null() {
-                server_client_update_latest(client_id_of(found));
+            if found.is_none_or(|(_, last)| {
+                (activity.tv_sec, activity.tv_usec) > (last.tv_sec, last.tv_usec)
+            }) {
+                found = Some((loop_, activity));
             }
+        }
+        if let Some((found, _)) = found {
+            server_client_update_latest(found);
         }
     }
 }
@@ -563,29 +568,30 @@ unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) 
     }
 }
 
-/// Fire the event for a resized client, with the size before and after.
-#[expect(unsafe_code)]
-unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs = cmd_find_state::default();
+/// Fire the event for a resized client, with the size before and after. A client that is gone
+/// fires nothing.
+fn server_client_fire_resized(id: ClientId, old_sx: u32, old_sy: u32) {
+    let Some((sx, sy)) = with_client(id, |c| (c.tty.sx, c.tty.sy)) else {
+        return;
+    };
+    let mut ep = event_payload_create();
+    let mut fs = cmd_find_state::default();
 
-        fs.store(
-            cmd_find_state::from_client_id(Some(client_id_of(c)), cmd_find_flags::empty()),
-            cmd_find_flags::empty(),
-        );
-        event_payload_set_target(&mut ep, &fs);
-        event_payload_set_client_id(&mut ep, "client", client_id_of(c));
-        if let Some(s) = fs.live_s() {
-            event_payload_set_session_id(&mut ep, "session", s);
-        }
-        server_client_add_target(&mut ep, &fs);
-        event_payload_set_uint(&mut ep, "width", (*c).tty.sx);
-        event_payload_set_uint(&mut ep, "height", (*c).tty.sy);
-        event_payload_set_uint(&mut ep, "old_width", old_sx);
-        event_payload_set_uint(&mut ep, "old_height", old_sy);
-        events_fire("client-resized", ep);
+    fs.store(
+        cmd_find_state::from_client_id(Some(id), cmd_find_flags::empty()),
+        cmd_find_flags::empty(),
+    );
+    event_payload_set_target(&mut ep, &fs);
+    event_payload_set_client_id(&mut ep, "client", id);
+    if let Some(s) = fs.live_s() {
+        event_payload_set_session_id(&mut ep, "session", s);
     }
+    server_client_add_target(&mut ep, &fs);
+    event_payload_set_uint(&mut ep, "width", sx);
+    event_payload_set_uint(&mut ep, "height", sy);
+    event_payload_set_uint(&mut ep, "old_width", old_sx);
+    event_payload_set_uint(&mut ep, "old_height", old_sy);
+    events_fire("client-resized", ep);
 }
 
 /// Set client session.
@@ -632,16 +638,6 @@ fn client_update<R>(id: ClientId, f: impl FnOnce(&mut client) -> R) -> Option<R>
     with_state(|st| st.clients.with_mut_any(id, f))
 }
 
-/// Lost a client (adapter for the callers that hold a client pointer).
-///
-/// # Safety
-/// `c` is a client in the table.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_lost(c: *mut client) {
-    // SAFETY: as the caller says.
-    server_client_lost_id(unsafe { client_id_of(c) });
-}
-
 /// Lost a client. The steps are in the order of C; the descriptors are closed where C closes them.
 #[expect(unsafe_code)]
 pub fn server_client_lost_id(id: ClientId) {
@@ -668,8 +664,7 @@ pub fn server_client_lost_id(id: ClientId) {
 
     let flags_of = || with_client(id, |c| c.flags).unwrap_or(client_flag::empty());
     if flags_of().intersects(client_flag::ATTACHED) {
-        // SAFETY: as above.
-        unsafe { server_client_attached_lost(c) };
+        server_client_attached_lost(id);
         events_fire_client("client-detached", id);
     }
     let named = with_client(id, |c| c.name.is_some()) == Some(true);
@@ -692,10 +687,8 @@ pub fn server_client_lost_id(id: ClientId) {
         drop(c.term_type.take());
     });
 
-    // SAFETY: as above.
-    unsafe {
-        status_free(c);
-    }
+    // The status line frees in a scope: it calls no server code.
+    client_update(id, status_free);
     input_cancel_requests(id);
 
     let keytable = client_update(id, |c| {
@@ -733,8 +726,7 @@ pub fn server_client_lost_id(id: ClientId) {
         drop(out_fd);
         drop(fd);
     }
-    // SAFETY: `c` is valid until the unref (see above).
-    unsafe { server_client_unref(c) };
+    server_client_unref(id);
 
     server_add_accept(0); // may be more file descriptors now
 
@@ -745,39 +737,36 @@ pub fn server_client_lost_id(id: ClientId) {
     unsafe { server_update_socket() };
 }
 
-/// Remove reference from a client.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_unref(c: *mut client) {
-    unsafe {
-        log_debug!("unref client {:p} ({} references)", c, (*c).references);
+/// Remove reference from a client. A client that is gone is left alone. At the last reference the
+/// free is queued.
+pub fn server_client_unref(id: ClientId) {
+    let Some(references) = client_update(id, |c| {
+        log_debug!(
+            "unref client {:p} ({} references)",
+            std::ptr::from_ref(c),
+            c.references
+        );
+        c.references -= 1;
+        c.references
+    }) else {
+        return;
+    };
 
-        (*c).references -= 1;
-        if (*c).references == 0 {
-            let arg = id_bits(ClientId((*c).id));
-            event_once(-1, EV_TIMEOUT, Some(server_client_free), arg, null_mut());
-        }
+    if references == 0 {
+        event_once_id(server_client_free, id);
     }
 }
 
 /// A held ID of a client counts in the `references` field of the client: the table entry has no
 /// count, and the free comes from `server_client_unref` at the last reference, as in C (adapter
 /// for the code that keeps the count in the client).
-#[expect(unsafe_code)]
 impl Counted for ClientId {
     fn add_ref(self, _from: &'static str) {
-        let c = client_ptr_any(self);
-        if !c.is_null() {
-            // SAFETY: the entry exists, so the client is valid until `server_client_free`.
-            unsafe { (*c).references += 1 };
-        }
+        client_update(self, |c| c.references += 1);
     }
 
     fn remove_ref(self, _from: &'static str) {
-        let c = client_ptr_any(self);
-        if !c.is_null() {
-            // SAFETY: the entry exists, so the client is valid until `server_client_free`.
-            unsafe { server_client_unref(c) };
-        }
+        server_client_unref(self);
     }
 }
 
@@ -785,39 +774,41 @@ impl Counted for ClientId {
 /// reference again is freed when that reference goes. When the references go 0, 1, 0, the free is
 /// scheduled twice: the second call finds no client and does nothing. C frees the queue on each
 /// call, so it frees it twice, or stops on a queue that is not empty yet.
-#[expect(unsafe_code)]
-pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: *mut c_void) {
+extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: *mut c_void) {
     let id: ClientId = id_from_bits(arg);
-    let Some(c) = with_state(|s| s.clients.get(id)) else {
+    let Some(references) = with_client(id, |c| {
+        log_debug!(
+            "free client {:p} ({} references)",
+            std::ptr::from_ref(c),
+            c.references
+        );
+        c.references
+    }) else {
         return;
     };
-    let c = c.as_ptr();
-    // SAFETY: the table holds `c` until the remove below, so it is valid here.
-    unsafe {
-        log_debug!("free client {:p} ({} references)", c, (*c).references);
 
-        if (*c).references == 0 {
-            drop((*c).redraw_scene.take());
-            // The files hold a reference to the client, so none is left.
-            drop(std::mem::take(&mut (*c).files));
-            // The timers are deleted when they drop.
-            drop((*c).message_string.take());
-            drop(std::mem::take(&mut (*c).status.timer));
-            drop(std::mem::take(&mut (*c).cycle_timer));
-            drop(std::mem::take(&mut (*c).message_timer));
-            cmdq_free(id);
-            drop((*c).name.take());
-            drop((*c).user.take());
-            let removed = with_state(|s| s.clients.remove(id));
-            debug_assert!(
-                removed
-                    .as_deref()
-                    .is_some_and(|b| std::ptr::eq(b.as_ptr(), c))
-            );
-            // The box is the owner: this is the free of the client.
-            drop(removed);
-        }
+    if references != 0 {
+        return;
     }
+    // The parts leave the client in a scope and drop after it, so that no drop runs with the client
+    // borrowed. The files hold a reference to the client, so none is left. The timers are deleted
+    // when they drop.
+    let parts = client_update(id, |c| {
+        (
+            c.redraw_scene.take(),
+            std::mem::take(&mut c.files),
+            c.message_string.take(),
+            std::mem::take(&mut c.status.timer),
+            std::mem::take(&mut c.cycle_timer),
+            std::mem::take(&mut c.message_timer),
+        )
+    });
+    drop(parts);
+    cmdq_free(id);
+    let names = client_update(id, |c| (c.name.take(), c.user.take()));
+    drop(names);
+    // The box is the owner: this is the free of the client.
+    drop(with_state(|s| s.clients.remove(id)));
 }
 
 /// Execute command to replace a client.
@@ -2165,7 +2156,7 @@ unsafe fn server_client_key_callback(item_id: CmdqItemId, owned: &mut key_event)
             server_client_update_latest(client_id_of(c));
         }
         if let Some(ec) = ec {
-            server_client_unref(client_ptr_any(ec));
+            server_client_unref(ec);
         }
         cmd_retval::CMD_RETURN_NORMAL
     }
@@ -3190,7 +3181,7 @@ fn client_flags_now(id: ClientId) -> client_flag {
     with_client(id, |c| c.flags).unwrap_or(client_flag::empty())
 }
 
-/// Log a line of the redraw of a client, with its name: the name is read only if the log is on.
+/// The log line of the name of a client: the name is read only if the log is on.
 fn log_client_redraw(id: ClientId, what: std::fmt::Arguments) {
     if log_get_level() != 0 {
         log_debug!("{}: {}", _b(&client_name_bytes(id)), what);
@@ -3431,7 +3422,6 @@ fn server_client_set_progress_bar(id: ClientId) {
 
 /// Dispatch a message from a client. `msg` is none when the peer of the client is lost or has an
 /// error. A client that is gone gets nothing (C would use the freed client).
-#[expect(unsafe_code)]
 pub fn server_client_dispatch(id: ClientId, msg: Option<&mut Imsg>) {
     let Some(flags) = with_client(id, |c| c.flags) else {
         return;
@@ -3441,9 +3431,7 @@ pub fn server_client_dispatch(id: ClientId, msg: Option<&mut Imsg>) {
     }
 
     let Some(msg) = msg else {
-        // SAFETY: the pointer is the one of a client in the table, which is not freed while it is
-        // in the table.
-        unsafe { server_client_lost(client_ptr_any(id)) };
+        server_client_lost_id(id);
         return;
     };
 
@@ -3532,7 +3520,6 @@ fn client_kill(c: ClientId) {
 }
 
 /// The client has a new size: a control client has none, so it is left as it is.
-#[expect(unsafe_code)]
 fn server_client_dispatch_resize(id: ClientId) {
     if with_client(id, |c| c.flags.intersects(client_flag::CONTROL)).unwrap_or(true) {
         return;
@@ -3554,9 +3541,7 @@ fn server_client_dispatch_resize(id: ClientId) {
     }
     server_redraw_client_id(id);
     if with_client(id, |c| c.session.is_some()).unwrap_or(false) {
-        let c = client_ptr_any(id);
-        // SAFETY: `c` is the pointer of a client in the table, and no scope is open.
-        unsafe { server_client_fire_resized(c, old_sx, old_sy) };
+        server_client_fire_resized(id, old_sx, old_sy);
     }
 }
 
@@ -3982,101 +3967,77 @@ pub fn server_client_get_flags(c: &client) -> Vec<u8> {
     flags.into_bytes()
 }
 
-/// Print to a client.
-#[expect(unsafe_code)]
-pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer) {
-    unsafe {
-        let data = EVBUFFER_DATA(evb);
-        let mut size = EVBUFFER_LENGTH(evb);
-        let msg: *mut u8;
-
-        'out: {
-            if parse == 0 {
-                // SAFETY: the evbuffer owns size bytes at data.
-                let bytes: &[u8] = if size == 0 {
-                    &[]
-                } else {
-                    std::slice::from_raw_parts(data.cast::<u8>(), size)
-                };
-                msg = xstrdup_bytes(&utf8_stravis(
-                    bytes,
-                    vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_NOSLASH,
-                ))
-                .as_ptr();
-            } else if size == 0 {
-                msg = c!("").cast_mut();
-            } else {
-                if *EVBUFFER_DATA(evb).add(size - 1) != b'\0' {
-                    evbuffer_add(evb, c!("").cast(), 1);
-                }
-                // Read the data after the add, which can move it.
-                msg = EVBUFFER_DATA(evb).cast();
-            }
-            log_debug!("server_client_print: {}", _s(msg));
-
-            if c.is_null() {
-                break 'out;
-            }
-
-            if (*c).session.is_none() || (*c).flags.intersects(client_flag::CONTROL) {
-                if !(*c).flags.intersects(client_flag::UTF8) {
-                    let sanitized = utf8_sanitize(CStr::from_ptr(msg.cast()).to_bytes());
-                    if (*c).flags.intersects(client_flag::CONTROL) {
-                        control_write!(c, "{}", _b(&sanitized));
-                    } else {
-                        file_vprint_id(client_id_of(c), format_args!("{}\n", _b(&sanitized)));
-                    }
-                } else {
-                    // SAFETY: msg is NUL-terminated (checked above) and the bytes are written as they are.
-                    let mut line = CStr::from_ptr(msg.cast()).to_bytes().to_vec();
-                    if (*c).flags.intersects(client_flag::CONTROL) {
-                        control_write_bytes(c, &line);
-                    } else {
-                        line.push(b'\n');
-                        file_print_bytes(client_id_of(c), &line);
-                    }
-                }
-                break 'out;
-            }
-
-            let wp = (*(*(*(*c).session_ptr()).curw_ptr()).window_ptr()).active_ptr();
-            if window_pane_mode_first_of(wp, &raw const WINDOW_VIEW_MODE).is_null() {
-                window_pane_set_mode(
-                    wp,
-                    null_mut(),
-                    &raw const WINDOW_VIEW_MODE,
-                    None,
-                    null_mut(),
-                    null_mut(),
-                );
-            }
-            let pane = pane_id_of(wp);
-            if parse != 0 {
-                // The bytes go to the input parser as they are: a byte that is not valid UTF-8
-                // shows as U+FFFD, as in tmux 3.8.
-                loop {
-                    let line =
-                        evbuffer_readln(evb, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
-                    if line.is_null() {
-                        break;
-                    }
-                    window_copy_add_bytes(pane, CStr::from_ptr(line.cast()).to_bytes());
-                    free_(line);
-                }
-
-                size = EVBUFFER_LENGTH(evb);
-                if size != 0 {
-                    // SAFETY: the evbuffer owns size bytes at its data.
-                    let rest = std::slice::from_raw_parts(EVBUFFER_DATA(evb).cast::<u8>(), size);
-                    window_copy_add_bytes(pane, until_nul(rest));
-                }
-            } else {
-                window_copy_add_args(pane, false, format_args!("{}", _s(msg)));
-            }
-        } // out:
-        if parse == 0 {
-            free_(msg);
+/// Print to a client (`None`: to nobody, the text is only logged). The text goes to the standard
+/// output of a client with no session, to the output of a control client, and else to the view
+/// mode of the active pane of the client.
+///
+/// Without `parse`, `data` is a message: the view mode shows it with the bytes that are not
+/// printable escaped. With `parse`, `data` is text as an evbuffer holds it for C code: it ends at
+/// the first NUL (or at its end, which then counts as one), and the view mode gets it line by line.
+pub fn server_client_print(c: Option<ClientId>, parse: bool, data: &[u8]) {
+    // With `parse` the text has a NUL at its end, as C code adds one if the data has none.
+    let mut buf = Vec::new();
+    let msg: Vec<u8> = if parse {
+        buf.extend_from_slice(data);
+        if buf.last().is_some_and(|&last| last != b'\0') {
+            buf.push(b'\0');
         }
+        until_nul(&buf).to_vec()
+    } else {
+        utf8_stravis(
+            data,
+            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_NOSLASH,
+        )
+    };
+    log_debug!("server_client_print: {}", _b(&msg));
+
+    let Some(id) = c else {
+        return;
+    };
+    let Some((has_session, flags)) = with_client(id, |c| (c.session.is_some(), c.flags)) else {
+        return;
+    };
+
+    let control = flags.intersects(client_flag::CONTROL);
+    if !has_session || control {
+        if !flags.intersects(client_flag::UTF8) {
+            let sanitized = utf8_sanitize(&msg);
+            if control {
+                control_write_bytes_id(id, &sanitized);
+            } else {
+                file_vprint_id(id, format_args!("{}\n", _b(&sanitized)));
+            }
+        } else if control {
+            control_write_bytes_id(id, &msg);
+        } else {
+            let mut line = msg;
+            line.push(b'\n');
+            file_print_bytes(id, &line);
+        }
+        return;
+    }
+
+    // C reads the active pane of the current window of the session, which a client with a session
+    // has: a client without a window gets nothing here.
+    let Some(pane) = client_window(id).and_then(window_active_id) else {
+        return;
+    };
+    if window_pane_mode_id(pane) != WINDOW_PANE_VIEW_MODE {
+        window_pane_set_mode_id(pane, None, &WINDOW_VIEW_MODE, None, None, None);
+    }
+    if parse {
+        // The bytes go to the input parser as they are: a byte that is not valid UTF-8 shows as
+        // U+FFFD, as in tmux 3.8. Each line ends at its first NUL.
+        let mut rest = &buf[..];
+        while let Some(end) = rest.iter().position(|&byte| byte == b'\n') {
+            window_copy_add_bytes(pane, until_nul(&rest[..end]));
+            rest = &rest[end + 1..];
+        }
+        if !rest.is_empty() {
+            window_copy_add_bytes(pane, until_nul(rest));
+        }
+    } else {
+        window_copy_add_args(pane, false, format_args!("{}", _b(&msg)));
     }
 }
 

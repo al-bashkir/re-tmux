@@ -2858,33 +2858,6 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
     events_fire("pane-resized", ep);
 }
 
-/// Put a pane in a mode (adapter for the old callers that have pointers; see
-/// `window_pane_set_mode_id`).
-///
-/// # Safety
-/// `wp` is a live pane. `mode` is a mode static. `swp`, `fs` and `args` are null or valid for the
-/// `init` function of the mode.
-pub unsafe fn window_pane_set_mode(
-    wp: *mut window_pane,
-    swp: *mut window_pane,
-    mode: *const window_mode,
-    item: Option<CmdqItemId>,
-    fs: *mut cmd_find_state,
-    args: *mut args,
-) -> i32 {
-    // SAFETY: the caller gives valid pointers (see above); a mode static lives for the whole run.
-    unsafe {
-        window_pane_set_mode_id(
-            pane_id_of(wp),
-            (!swp.is_null()).then(|| pane_id_of(swp)),
-            &*mode,
-            item,
-            fs.as_ref(),
-            args.as_ref(),
-        )
-    }
-}
-
 /// Put a pane in a mode, or make a mode of the pane the first one. The result is 0 if the pane is
 /// in the mode now, and 1 if it was in the mode already (the first one), or the mode cannot start,
 /// or the pane is gone. A mode that does not stack (`WINDOW_MODE_NO_STACK`) first leaves the mode
@@ -5245,28 +5218,6 @@ pub unsafe fn window_pane_mode_first(wp: *mut window_pane) -> *mut window_mode_e
     window_pane_mode_first_id(id)
         .and_then(window_mode_entry_find)
         .map_or(null_mut(), NonNull::as_ptr)
-}
-
-/// The first mode of a pane if its mode is `mode` (one of the mode statics), else null.
-///
-/// # Safety
-/// `wp` is a live or closed pane, and `mode` is a mode static.
-pub unsafe fn window_pane_mode_first_of(
-    wp: *mut window_pane,
-    mode: *const window_mode,
-) -> *mut window_mode_entry {
-    // SAFETY: the caller gives a valid pane and a mode static.
-    let (id, mode) = unsafe { (pane_id_of(wp), &*mode) };
-    window_pane_mode_first_of_id(id, mode)
-        .and_then(window_mode_entry_find)
-        .map_or(null_mut(), NonNull::as_ptr)
-}
-
-/// The first mode of a pane if its mode is `mode` (one of the mode statics), else none.
-pub fn window_pane_mode_first_of_id(id: PaneId, mode: &'static window_mode) -> Option<ModeId> {
-    let first = window_pane_mode_first_id(id)?;
-    let same = with_state(|st| st.modes.with_any(first, |wme| std::ptr::eq(wme.mode, mode)));
-    (same == Some(true)).then_some(first)
 }
 
 /// Tell the first mode of a pane that the styles of the pane changed, if the mode wants to know.

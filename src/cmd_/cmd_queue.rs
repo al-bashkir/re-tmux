@@ -1002,18 +1002,6 @@ pub fn cmdq_guard_id(item: CmdqItemId, guard: &CStr, flags: bool) {
     }
 }
 
-/// Print an evbuffer to the client of an item (to its standard output, its control output, or
-/// the view mode of its pane).
-///
-/// # Safety
-/// `evb` is a valid evbuffer.
-pub unsafe fn cmdq_print_data_id(item: CmdqItemId, evb: *mut evbuffer) {
-    let c = cmdq_get_client_id(item).map_or(null_mut(), client_ptr_any);
-    // SAFETY: `c` is null or the pointer of a client entry (it lives until the client is freed),
-    // and `evb` is valid as the caller says.
-    unsafe { server_client_print(c, 1, evb) }
-}
-
 macro_rules! cmdq_print_id {
    ($item:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
         crate::cmd_::cmd_queue::cmdq_print_id_($item, format_args!($fmt $(, $args)*))
@@ -1026,20 +1014,10 @@ pub fn cmdq_print_id_(item: CmdqItemId, args: std::fmt::Arguments) {
     cmdq_print_bytes_id(item, args.to_string().as_bytes());
 }
 
-/// Print a message as it is, without a check that it is valid UTF-8.
+/// Print a message as it is, without a check that it is valid UTF-8: to the standard output of
+/// the client of the item, to its control output, or to the view mode of its pane.
 pub fn cmdq_print_bytes_id(item: CmdqItemId, msg: &[u8]) {
-    // SAFETY: `evb` is a new buffer that this function frees, and `msg` is valid for its length.
-    unsafe {
-        let evb = evbuffer_new();
-        if evb.is_null() {
-            fatalx("out of memory");
-        }
-
-        evbuffer_add(evb, msg.as_ptr().cast(), msg.len());
-
-        cmdq_print_data_id(item, evb);
-        evbuffer_free(evb);
-    }
+    server_client_print(cmdq_get_client_id(item), true, msg);
 }
 
 macro_rules! cmdq_error_id {

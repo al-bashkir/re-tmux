@@ -11,10 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: the message for a control client goes in a raw buffer (`evbuffer_new`,
-// `evbuffer_add`, `evbuffer_free`) to `server_client_print`.
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -148,17 +145,7 @@ fn cmd_display_message_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
     } else if let Some(tc) = tc
         && control
     {
-        // SAFETY: the buffer is made and freed here, and the client is in the table.
-        unsafe {
-            let evb = evbuffer_new();
-            if evb.is_null() {
-                fatalx("out of memory");
-            }
-            let line = [b"%message ", msg.as_slice()].concat();
-            evbuffer_add(evb, line.as_ptr().cast(), line.len());
-            server_client_print(client_ptr_any(tc), 0, evb);
-            evbuffer_free(evb);
-        }
+        server_client_print(Some(tc), false, &[b"%message ", msg.as_slice()].concat());
     } else if let Some(tc) = tc {
         status_message_set_id(Some(tc), delay as i32, 0, nflag, cflag, &msg);
     }

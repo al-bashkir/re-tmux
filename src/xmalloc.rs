@@ -10,21 +10,9 @@
 // incompatible with the protocol description in the RFC file, it must be
 // called by a name other than "ssh" or "Secure Shell".
 #![expect(unsafe_code, reason = "not converted yet")]
-use std::{ffi::c_void, mem::MaybeUninit, ptr::NonNull};
+use std::{ffi::c_void, ptr::NonNull};
 
 use crate::{fatal, fatalx};
-
-pub fn xmalloc(size: usize) -> NonNull<c_void> {
-    debug_assert_ne!(size, 0, "xmalloc: zero size");
-
-    // Allocate using max_align_t to have the same allignment as malloc.
-    // We allocate a bit too much when size is not a multiple of max_align_t.
-    let count = size.div_ceil(size_of::<libc::max_align_t>());
-    let alloc = vec![MaybeUninit::<libc::max_align_t>::uninit(); count].into_boxed_slice();
-    NonNull::new(Box::into_raw(alloc))
-        .expect("box pointer is not null")
-        .cast()
-}
 
 pub fn xcalloc(nmemb: usize, size: usize) -> NonNull<c_void> {
     debug_assert!(size != 0 && nmemb != 0, "xcalloc: zero size");
@@ -47,16 +35,4 @@ pub fn xcalloc_<T>(nmemb: usize) -> NonNull<T> {
 pub unsafe fn xcalloc_box<T>() -> Box<T> {
     // SAFETY: the caller promises that zero bytes are a valid `T`.
     unsafe { Box::<T>::new_zeroed().assume_init() }
-}
-
-/// Copy the bytes to new memory, with a NUL after them: for code that still frees a string with
-/// `free_`.
-pub fn xstrdup_bytes(bytes: &[u8]) -> NonNull<u8> {
-    let out = xmalloc(bytes.len() + 1).cast::<u8>();
-    // SAFETY: out has room for the bytes and the NUL, and it is new memory.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_ptr(), bytes.len());
-        out.as_ptr().add(bytes.len()).write(b'\0');
-    }
-    out
 }

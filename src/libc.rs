@@ -798,43 +798,6 @@ pub fn dirname_bytes(path: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-/// A pointer to a `timeval` that compares by the time it points to.
-pub struct timer(*const libc::timeval);
-impl timer {
-    /// Make a `timer` from a pointer.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must point to a valid `timeval` for as long as the `timer` is compared.
-    pub unsafe fn new(ptr: *const libc::timeval) -> Self {
-        Self(ptr)
-    }
-}
-impl Eq for timer {}
-impl PartialEq for timer {
-    fn eq(&self, other: &Self) -> bool {
-        // SAFETY: `timer::new` makes the caller keep both pointers valid while they are compared.
-        unsafe { (*self.0).tv_sec == (*other.0).tv_sec && (*self.0).tv_usec == (*other.0).tv_usec }
-    }
-}
-impl Ord for timer {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // SAFETY: `timer::new` makes the caller keep both pointers valid while they are compared.
-        unsafe {
-            if (*self.0).tv_sec == (*other.0).tv_sec {
-                (*self.0).tv_usec.cmp(&(*other.0).tv_usec)
-            } else {
-                (*self.0).tv_sec.cmp(&(*other.0).tv_sec)
-            }
-        }
-    }
-}
-impl PartialOrd for timer {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// The text of an errno (`strerror`): the test of `strerror_text` compares with it.
 ///
 /// # Safety

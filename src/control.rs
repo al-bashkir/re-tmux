@@ -343,7 +343,6 @@ macro_rules! control_write {
         crate::control::control_write_($c, format_args!($fmt $(, $args)*))
     };
 }
-pub(crate) use control_write;
 
 pub unsafe fn control_write_(c: *mut client, args: std::fmt::Arguments) {
     unsafe { control_write_bytes(c, args.to_string().as_bytes()) }

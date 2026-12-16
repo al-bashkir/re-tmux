@@ -199,7 +199,7 @@ use crate::{
     cmd_parse::*,
     colour::*,
     compat::*,
-    control::{control_write, *},
+    control::*,
     control_notify::*,
     control_state::*,
     environ_::*,
