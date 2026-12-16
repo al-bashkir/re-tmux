@@ -11,8 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![forbid(unsafe_code)]
 
 use std::cell::Cell;
 use std::os::unix::ffi::OsStrExt;
@@ -240,12 +239,7 @@ fn cfg_take_causes() -> Vec<Vec<u8>> {
 
 /// Write a cause to a control client, as a notification.
 fn cfg_notify_control(c: ClientId, cause: &[u8]) {
-    let cp = client_ptr_any(c);
-    if cp.is_null() {
-        return;
-    }
-    // SAFETY: `cp` is the pointer of a client entry, which lives until the client is freed.
-    unsafe { control_notify_write_bytes(cp, &[b"%config-error ", cause].concat()) };
+    control_notify_write_bytes(c, &[b"%config-error ", cause].concat());
 }
 
 /// Is this a control client?

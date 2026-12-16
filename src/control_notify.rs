@@ -43,7 +43,7 @@ fn control_notify_client_bytes(id: ClientId, line: &[u8]) {
     if with_state(|st| st.clients.find(id)).is_none() {
         return;
     }
-    control_notify_write_bytes_id(id, line);
+    control_notify_write_bytes(id, line);
 }
 
 /// Write a notification line to a control client.
@@ -81,7 +81,7 @@ fn control_write_layout(c: ClientId, s: SessionId, wl: WinlinkId) {
     let mut ft = FormatTree::new(Some(c), None, FORMAT_NONE, format_flags::empty());
     ft.defaults(Some(c), s, wl, None);
     let line = ft.expand(TEMPLATE);
-    control_notify_write_bytes_id(c, &line);
+    control_notify_write_bytes(c, &line);
 }
 
 /// Notify control clients that window layout changed.

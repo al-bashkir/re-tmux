@@ -2644,7 +2644,7 @@ extern "C-unwind" fn window_pane_read_callback(_bufev: *mut bufferevent, data: *
             })
         });
         if control == Some(true) {
-            control_write_output_id(c, id);
+            control_write_output(c, id);
         }
     }
     input_parse_pane(id);

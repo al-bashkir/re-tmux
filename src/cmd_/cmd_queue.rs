@@ -988,17 +988,7 @@ pub fn cmdq_guard_id(item: CmdqItemId, guard: &CStr, flags: bool) {
         return;
     };
     if client_flags_of(c).intersects(client_flag::CONTROL) {
-        // SAFETY: the client has the control flag, so it has an entry, and the entry lives until
-        // the client is freed. `guard` is a C string.
-        unsafe {
-            control_write_guard(
-                client_ptr_any(c),
-                guard.as_ptr().cast(),
-                time,
-                number,
-                flags as i32,
-            );
-        }
+        control_write_guard(c, guard.to_bytes(), time, number, flags as i32);
     }
 }
 
@@ -1093,8 +1083,6 @@ pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
         return;
     };
 
-    // The pointer of a client entry lives until the client is freed. Nothing below frees it.
-    let cp = client_ptr_any(c);
     if no_session || flags.intersects(client_flag::CONTROL) {
         server_add_message_bytes(&[name.as_slice(), b" message: ", text].concat());
         // C writes the text up to its first NUL.
@@ -1104,8 +1092,7 @@ pub fn cmdq_error_bytes_id(item: CmdqItemId, text: &[u8]) {
             utf8_sanitize(until_nul(text))
         };
         if flags.intersects(client_flag::CONTROL) {
-            // SAFETY: `cp` is the pointer of a client entry.
-            unsafe { control_write_bytes(cp, &line) };
+            control_write_bytes(c, &line);
         } else {
             line.push(b'\n');
             file_error_bytes(c, &line);

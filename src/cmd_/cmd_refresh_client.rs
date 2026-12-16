@@ -31,14 +31,14 @@ pub static CMD_REFRESH_CLIENT_ENTRY: cmd_entry = cmd_entry {
 
 fn cmd_refresh_client_update_subscription(tc: ClientId, value: &CStr) {
     let Some((name, type_, id, format)) = monitor_parse_bytes(value.to_bytes()) else {
-        control_remove_sub_id(tc, value);
+        control_remove_sub(tc, value);
         return;
     };
     // A name or a format has no NUL: it came from a C string.
     let (Ok(name), Ok(format)) = (CString::new(name), CString::new(format)) else {
         return;
     };
-    control_add_sub_id(tc, &name, type_, id, &format);
+    control_add_sub(tc, &name, type_, id, &format);
 }
 
 /// The name of a client as text for the log.
@@ -73,7 +73,7 @@ fn cmd_refresh_client_control_client_size(
             x,
             y
         );
-        control_set_window_size_id(tc, w, x, y);
+        control_set_window_size(tc, w, x, y);
         server_set_client_flags(tc, client_flag::WINDOWSIZECHANGED);
         recalculate_sizes_now(true);
         return cmd_retval::CMD_RETURN_NORMAL;
@@ -85,7 +85,7 @@ fn cmd_refresh_client_control_client_size(
             client_name_lossy(tc),
             w
         );
-        control_clear_window_size_id(tc, w);
+        control_clear_window_size(tc, w);
         recalculate_sizes_now(true);
         return cmd_retval::CMD_RETURN_NORMAL;
     }
@@ -124,10 +124,10 @@ fn cmd_refresh_client_update_offset(tc: ClientId, value: &[u8]) {
         return;
     };
     match state {
-        b"on" => control_set_pane_state_id(tc, wp, ControlPaneState::On),
-        b"off" => control_set_pane_state_id(tc, wp, ControlPaneState::Off),
-        b"continue" => control_set_pane_state_id(tc, wp, ControlPaneState::Continue),
-        b"pause" => control_set_pane_state_id(tc, wp, ControlPaneState::Pause),
+        b"on" => control_set_pane_state(tc, wp, ControlPaneState::On),
+        b"off" => control_set_pane_state(tc, wp, ControlPaneState::Off),
+        b"continue" => control_set_pane_state(tc, wp, ControlPaneState::Continue),
+        b"pause" => control_set_pane_state(tc, wp, ControlPaneState::Pause),
         _ => (),
     }
 }

@@ -12,11 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The clients of the server: the messages that they send, their keys and mouse events, the
-//! loop that redraws them and resizes the windows, and the loss of a client. What is still unsafe
-//! is marked with `expect(unsafe_code)`: the two calls of the control code that start and stop the
-//! control state of a client (`control_start`, `control_stop`: they hold the client as a pointer for
-//! the subscriptions), and the tests that put a blank client in the table.
-#![deny(unsafe_code)]
+//! loop that redraws them and resizes the windows, and the loss of a client.
+#![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 
@@ -630,7 +627,6 @@ fn client_update<R>(id: ClientId, f: impl FnOnce(&mut client) -> R) -> Option<R>
 }
 
 /// Lost a client. The steps are in the order of C; the descriptors are closed where C closes them.
-#[expect(unsafe_code)]
 pub fn server_client_lost_id(id: ClientId) {
     let c = client_ptr_any(id);
     if c.is_null() {
@@ -664,8 +660,7 @@ pub fn server_client_lost_id(id: ClientId) {
     }
 
     if flags_of().intersects(client_flag::CONTROL) {
-        // SAFETY: as above.
-        unsafe { control_stop(c) };
+        control_stop(id);
     }
     if flags_of().intersects(client_flag::TERMINAL) {
         // The tty stops and closes in a scope: it calls no server code.
@@ -3167,7 +3162,7 @@ pub fn server_client_check_exit(id: ClientId, force: i32) {
         if force != 0 {
             control_discard_all(id);
         } else {
-            control_discard_id(id);
+            control_discard(id);
             if !control_all_done(id) {
                 client_update(id, |c| server_client_start_exit_timer(c));
                 return;
@@ -3936,7 +3931,6 @@ fn identify_cwd(text: &[u8]) -> Vec<u8> {
 
 /// The end of the identification: the client gets its name and its terminal, and the first client
 /// loads the configuration.
-#[expect(unsafe_code)]
 fn server_client_identify_done(id: ClientId) {
     let name_set = with_state(|st| {
         st.clients.with_mut_any(id, |c| {
@@ -3961,9 +3955,7 @@ fn server_client_identify_done(id: ClientId) {
     }
 
     if with_client(id, |c| c.flags.intersects(client_flag::CONTROL)) == Some(true) {
-        // SAFETY: the pointer is the one of a client in the table, and no scope is open. The
-        // control code is old code that holds the pointer.
-        unsafe { control_start(client_ptr_any(id)) };
+        control_start(id);
     } else {
         // The tty is set up in a scope of the client: it calls no server code.
         client_update(id, |c| {
@@ -4095,12 +4087,12 @@ pub fn server_client_print(c: Option<ClientId>, parse: bool, data: &[u8]) {
         if !flags.intersects(client_flag::UTF8) {
             let sanitized = utf8_sanitize(&msg);
             if control {
-                control_write_bytes_id(id, &sanitized);
+                control_write_bytes(id, &sanitized);
             } else {
                 file_vprint_id(id, format_args!("{}\n", _b(&sanitized)));
             }
         } else if control {
-            control_write_bytes_id(id, &msg);
+            control_write_bytes(id, &msg);
         } else {
             let mut line = msg;
             line.push(b'\n');
@@ -4216,10 +4208,7 @@ fn server_client_report_theme(id: ClientId, theme: client_theme) {
 }
 
 #[cfg(test)]
-#[expect(unsafe_code)]
 mod tests {
-    use std::mem::zeroed;
-
     use super::*;
     use crate::compat::imsg::{IMSG_HEADER_SIZE, ImsgHdr};
 
@@ -4234,8 +4223,7 @@ mod tests {
     /// The position (x, y) of a mouse event after `mouse_to_window` with the status lines at
     /// `statusat` (`statuslines` of them) and the window scrolled by (ox, oy).
     fn to_window(x: u32, y: u32, statusat: i32, statuslines: u32, ox: u32, oy: u32) -> (u32, u32) {
-        // SAFETY: an all-zero mouse event is valid.
-        let mut m: mouse_event = unsafe { zeroed() };
+        let mut m = mouse_event::default();
         (m.x, m.y, m.statusat, m.statuslines) = (x, y, statusat, statuslines);
         mouse_to_window(&mut m, ox, oy);
         (m.x, m.y)
@@ -4328,8 +4316,7 @@ mod tests {
 
     #[test]
     fn a_menu_mouse_position_is_after_the_sidebar() {
-        // SAFETY: an all-zero mouse event is valid.
-        let mut m: mouse_event = unsafe { zeroed() };
+        let mut m = mouse_event::default();
         (m.x, m.y, m.statusat, m.statuslines, m.sidebar) = (30, 6, 0, 1, 26);
         mouse_to_window(&mut m, 2, 3);
         assert_eq!((m.x, m.y), (6, 8));
@@ -4418,23 +4405,21 @@ mod tests {
     /// load the configuration.
     struct Blank {
         key: ClientId,
-        /// The client in the table, which keeps its box until the drop of this value.
-        c: NonNull<client>,
     }
 
-    impl std::ops::Deref for Blank {
-        type Target = client;
-        fn deref(&self) -> &client {
-            // SAFETY: the client is in the table until the drop of this value, and the test is
-            // the only code that changes it while it holds this reference.
-            unsafe { self.c.as_ref() }
+    impl Blank {
+        /// Run `f` on the client, which is in the table until the drop of this value. `f` calls no
+        /// server code.
+        fn with<R>(&self, f: impl FnOnce(&mut client) -> R) -> R {
+            with_state(|st| st.clients.with_mut_any(self.key, f)).expect("the client is there")
         }
-    }
 
-    impl std::ops::DerefMut for Blank {
-        fn deref_mut(&mut self) -> &mut client {
-            // SAFETY: as in `deref`.
-            unsafe { self.c.as_mut() }
+        fn flags(&self) -> client_flag {
+            self.with(|c| c.flags)
+        }
+
+        fn set_flags(&self, flags: client_flag) {
+            self.with(|c| c.flags = flags);
         }
     }
 
@@ -4446,24 +4431,22 @@ mod tests {
 
     fn blank_client() -> Blank {
         static NEXT: AtomicU64 = AtomicU64::new(1000);
-        // SAFETY: an all-zero client is a valid blank client.
-        let mut c: Box<client> = unsafe { Box::new(zeroed()) };
         let key = ClientId(NEXT.fetch_add(1, atomic::Ordering::Relaxed));
-        c.id = key.0;
+        let mut c = client::new(key.0);
         c.flags = client_flag::EXIT;
-        let c = with_state(|st| st.clients.insert(key, c, 0));
-        Blank { key, c }
+        with_state(|st| st.clients.insert(key, c, 0));
+        Blank { key }
     }
 
     #[test]
     fn a_client_with_no_peer_gets_no_message_and_has_no_user() {
         let c = blank_client();
-        // All zero bytes are none for the peer and the pan window.
-        assert_eq!(c.peer, None);
-        assert_eq!(c.pan_window, None);
+        // A new client has no peer and no pan window.
+        assert_eq!(c.with(|c| c.peer), None);
+        assert_eq!(c.with(|c| c.pan_window), None);
         // C passes the null peer to proc_send and proc_get_peer_uid and crashes.
-        assert_eq!(client_peer_send(&c, msgtype::MSG_READY, &[]), -1);
-        assert_eq!(client_peer_uid_or_unknown(&c), uid_t::MAX);
+        assert_eq!(c.with(|c| client_peer_send(c, msgtype::MSG_READY, &[])), -1);
+        assert_eq!(c.with(|c| client_peer_uid_or_unknown(c)), uid_t::MAX);
         client_kill(c.key);
     }
 
@@ -4492,7 +4475,7 @@ mod tests {
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_STDIN, b"\0"), -1);
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_STDOUT, b"\0"), -1);
         // None of them identified the client.
-        assert!(!c.flags.intersects(client_flag::IDENTIFIED));
+        assert!(!c.flags().intersects(client_flag::IDENTIFIED));
     }
 
     /// A message of `type_` that carries the descriptor `fd`.
@@ -4536,44 +4519,52 @@ mod tests {
         // No TERM message, then an empty one: both are "unknown".
         let c = blank_client();
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-        assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
+        assert_eq!(term_name_of(&c), Some(b"unknown".to_vec()));
         // The name of the client comes from the process ID with no terminal name.
-        assert_eq!(c.name.as_deref(), Some(&b"client-0"[..]));
+        assert_eq!(
+            c.with(|c| c.name.as_deref().map(<[u8]>::to_vec)),
+            Some(b"client-0".to_vec())
+        );
 
         let c = blank_client();
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"), 0);
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-        assert_eq!(c.term_name.as_deref(), Some(&b"unknown"[..]));
-        assert_eq!(c.name.as_deref(), Some(&b"/dev/x"[..]));
+        assert_eq!(term_name_of(&c), Some(b"unknown".to_vec()));
+        assert_eq!(
+            c.with(|c| c.name.as_deref().map(<[u8]>::to_vec)),
+            Some(b"/dev/x".to_vec())
+        );
 
         let c = blank_client();
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-        assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
+        assert_eq!(term_name_of(&c), Some(b"xterm".to_vec()));
         // A message after the end of the identification is out of order.
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
         assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
-        assert_eq!(c.term_name.as_deref(), Some(&b"xterm"[..]));
+        assert_eq!(term_name_of(&c), Some(b"xterm".to_vec()));
     }
 
     /// The directory, terminal name and tty name that the identify messages stored in `c`.
-    fn cwd_of(c: &client) -> Option<Vec<u8>> {
-        c.cwd.as_deref().map(<[u8]>::to_vec)
+    fn cwd_of(c: &Blank) -> Option<Vec<u8>> {
+        c.with(|c| c.cwd.as_deref().map(<[u8]>::to_vec))
     }
-    fn term_name_of(c: &client) -> Option<Vec<u8>> {
-        c.term_name.as_deref().map(<[u8]>::to_vec)
+    fn term_name_of(c: &Blank) -> Option<Vec<u8>> {
+        c.with(|c| c.term_name.as_deref().map(<[u8]>::to_vec))
     }
-    fn ttyname_of(c: &client) -> Option<Vec<u8>> {
-        c.ttyname.as_deref().map(<[u8]>::to_vec)
+    fn ttyname_of(c: &Blank) -> Option<Vec<u8>> {
+        c.with(|c| c.ttyname.as_deref().map(<[u8]>::to_vec))
     }
 
     /// The capabilities that the identify messages stored in `c`, in the order they came.
-    fn caps_of(c: &client) -> Vec<Vec<u8>> {
-        c.term_caps
-            .iter()
-            .flat_map(|caps| caps.iter().map(|cap| cap.to_vec()))
-            .collect()
+    fn caps_of(c: &Blank) -> Vec<Vec<u8>> {
+        c.with(|c| {
+            c.term_caps
+                .iter()
+                .flat_map(|caps| caps.iter().map(|cap| cap.to_vec()))
+                .collect()
+        })
     }
 
     #[test]
@@ -4658,10 +4649,10 @@ mod tests {
         assert!(!server_client_is_bracket_paste(c.key, 'a' as u64));
         // The start key and the end key are not pasted themselves.
         assert!(!server_client_is_bracket_paste(c.key, start));
-        assert!(c.flags.intersects(client_flag::BRACKETPASTING));
+        assert!(c.flags().intersects(client_flag::BRACKETPASTING));
         assert!(server_client_is_bracket_paste(c.key, 'a' as u64));
         assert!(!server_client_is_bracket_paste(c.key, end));
-        assert!(!c.flags.intersects(client_flag::BRACKETPASTING));
+        assert!(!c.flags().intersects(client_flag::BRACKETPASTING));
     }
 
     fn press(b: u32, x: u32, y: u32) -> mouse_event {
@@ -4850,7 +4841,7 @@ mod tests {
     /// are not set: the formats for them have no value, not the text "(null)".
     #[test]
     fn a_client_that_is_not_identified_has_no_name_terminal_or_tty() {
-        let mut blank = blank_client();
+        let blank = blank_client();
         // The tree holds the client by its ID: the client is in the table.
         let mut owner = FormatTree::new(None, None, 0, format_flags::empty());
         owner.tree_mut().c = Some(blank.key);
@@ -4862,9 +4853,11 @@ mod tests {
         ));
         assert!(matches!(format_cb_client_tty(ft), format_table_type::None));
 
-        blank.name = Some(Box::from(*b"main"));
-        blank.term_name = Some(Box::from(*b"xterm"));
-        blank.ttyname = Some(Box::from(*b"/dev/pts/9"));
+        blank.with(|c| {
+            c.name = Some(Box::from(*b"main"));
+            c.term_name = Some(Box::from(*b"xterm"));
+            c.ttyname = Some(Box::from(*b"/dev/pts/9"));
+        });
         assert!(matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main"));
         assert!(
             matches!(format_cb_client_termname(ft), format_table_type::String(s) if s == "xterm")
@@ -4882,21 +4875,21 @@ mod tests {
     fn a_client_that_is_to_exit_is_marked_exited() {
         let c = blank_client();
         server_client_check_exit(c.key, 0);
-        assert!(c.flags.intersects(client_flag::EXITED));
+        assert!(c.flags().intersects(client_flag::EXITED));
         // A second check leaves an exited client alone.
         server_client_check_exit(c.key, 1);
-        assert!(c.flags.intersects(client_flag::EXITED));
+        assert!(c.flags().intersects(client_flag::EXITED));
     }
 
     #[test]
     fn a_client_that_is_not_to_exit_or_is_gone_is_left_alone() {
-        let mut c = blank_client();
-        c.flags = client_flag::empty();
+        let c = blank_client();
+        c.set_flags(client_flag::empty());
         server_client_check_exit(c.key, 1);
-        assert!(!c.flags.intersects(client_flag::EXITED));
-        c.flags = client_flag::EXIT | client_flag::DEAD;
+        assert!(!c.flags().intersects(client_flag::EXITED));
+        c.set_flags(client_flag::EXIT | client_flag::DEAD);
         server_client_check_exit(c.key, 1);
-        assert!(!c.flags.intersects(client_flag::EXITED));
+        assert!(!c.flags().intersects(client_flag::EXITED));
 
         let key = c.key;
         drop(c);
@@ -4907,14 +4900,14 @@ mod tests {
     /// a client that is dead or suspended, or gone.
     #[test]
     fn the_exit_timer_forces_the_exit_of_a_client_that_took_too_long_to_flush() {
-        let mut c = blank_client();
-        c.flags = client_flag::EXIT | client_flag::SUSPENDED;
+        let c = blank_client();
+        c.set_flags(client_flag::EXIT | client_flag::SUSPENDED);
         server_client_exit_timer(-1, 0, id_bits(c.key));
-        assert!(!c.flags.intersects(client_flag::EXITED));
+        assert!(!c.flags().intersects(client_flag::EXITED));
 
-        c.flags = client_flag::EXIT;
+        c.set_flags(client_flag::EXIT);
         server_client_exit_timer(-1, 0, id_bits(c.key));
-        assert!(c.flags.intersects(client_flag::EXITED));
+        assert!(c.flags().intersects(client_flag::EXITED));
 
         let key = c.key;
         drop(c);
@@ -4925,14 +4918,14 @@ mod tests {
     /// client that is gone alone.
     #[test]
     fn the_repeat_and_click_timers_clear_their_flags() {
-        let mut c = blank_client();
-        c.flags = client_flag::REPEAT | client_flag::DOUBLECLICK;
+        let c = blank_client();
+        c.set_flags(client_flag::REPEAT | client_flag::DOUBLECLICK);
         server_client_click_timer(-1, 0, id_bits(c.key));
-        assert!(!c.flags.intersects(client_flag::DOUBLECLICK));
-        assert!(c.flags.intersects(client_flag::REPEAT));
+        assert!(!c.flags().intersects(client_flag::DOUBLECLICK));
+        assert!(c.flags().intersects(client_flag::REPEAT));
 
         server_client_repeat_timer(-1, 0, id_bits(c.key));
-        assert!(!c.flags.intersects(client_flag::REPEAT));
+        assert!(!c.flags().intersects(client_flag::REPEAT));
 
         let key = c.key;
         drop(c);

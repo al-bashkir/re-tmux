@@ -12,7 +12,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![expect(unsafe_code, reason = "not converted yet")]
+#![forbid(unsafe_code)]
 use std::os::fd::AsFd;
 
 use crate::*;
@@ -531,7 +531,7 @@ impl Ctl<'_> {
 
 /// Set window size for this client. A client that is gone or has no control state is left as it
 /// is.
-pub fn control_set_window_size_id(c: ClientId, window: u32, sx: u32, sy: u32) {
+pub fn control_set_window_size(c: ClientId, window: u32, sx: u32, sy: u32) {
     with_control_state(c, |cs| cs.windows.insert(window, (sx, sy)));
 }
 
@@ -543,7 +543,7 @@ pub fn control_get_window_size(c: ClientId, window: u32) -> Option<(u32, u32)> {
 
 /// Clear window size for this client. A client that is gone or has no control state is left as it
 /// is.
-pub fn control_clear_window_size_id(c: ClientId, window: u32) {
+pub fn control_clear_window_size(c: ClientId, window: u32) {
     with_control_state(c, |cs| cs.windows.remove(&window));
 }
 
@@ -614,75 +614,34 @@ pub fn control_pane_offset_with<R>(
 /// content: guard tracking is done only in `control_write_guard`.
 macro_rules! control_write {
    ($c:expr, $fmt:literal $(, $args:expr)* $(,)?) => {
-        crate::control::control_write_bytes_id($c, format!($fmt $(, $args)*).as_bytes())
+        crate::control::control_write_bytes($c, format!($fmt $(, $args)*).as_bytes())
     };
 }
 
 /// Write a line as it is, without a check that it is valid UTF-8. The line ends at the first NUL.
 /// A client that is gone or has no control state is left as it is.
-pub fn control_write_bytes_id(c: ClientId, msg: &[u8]) {
+pub fn control_write_bytes(c: ClientId, msg: &[u8]) {
     with_control(c, |ctl| ctl.write_line(until_nul(msg).to_vec()));
-}
-
-/// Write a line as it is (adapter for the callers that hold a client pointer).
-///
-/// # Safety
-/// `c` points to a valid client.
-pub unsafe fn control_write_bytes(c: *mut client, msg: &[u8]) {
-    // SAFETY: the caller gives a valid client.
-    control_write_bytes_id(unsafe { client_id_of(c) }, msg);
 }
 
 /// Write a %begin, %end or %error guard around the output of a command. `guard` is always one of
 /// the fixed strings from `cmdq_guard`, never user text. A client that is gone or has no control
 /// state is left as it is.
-pub fn control_write_guard_id(c: ClientId, guard: &[u8], t: time_t, number: u32, flags: i32) {
+pub fn control_write_guard(c: ClientId, guard: &[u8], t: time_t, number: u32, flags: i32) {
     with_control(c, |ctl| ctl.guard(guard, t, number, flags));
-}
-
-/// Write a guard line (adapter for the callers that hold a client pointer).
-///
-/// # Safety
-/// `c` points to a valid client, and `guard` to a C string.
-pub unsafe fn control_write_guard(
-    c: *mut client,
-    guard: *const u8,
-    t: time_t,
-    number: u32,
-    flags: i32,
-) {
-    // SAFETY: the caller gives a valid client and a C string.
-    unsafe {
-        control_write_guard_id(
-            client_id_of(c),
-            CStr::from_ptr(guard.cast()).to_bytes(),
-            t,
-            number,
-            flags,
-        );
-    }
 }
 
 /// Write a notification line. Notifications must never appear inside the %begin/%end guard block
 /// of a command, so if one is open the line is deferred until it closes. The text is written as it
 /// is, also when it is not valid UTF-8. A client that is gone or has no control state is left as it
 /// is.
-pub fn control_notify_write_bytes_id(c: ClientId, text: &[u8]) {
+pub fn control_notify_write_bytes(c: ClientId, text: &[u8]) {
     with_control(c, |ctl| ctl.notify_write(text));
-}
-
-/// Write a notification line (adapter for the callers that hold a client pointer).
-///
-/// # Safety
-/// `c` points to a valid client.
-pub unsafe fn control_notify_write_bytes(c: *mut client, text: &[u8]) {
-    // SAFETY: the caller gives a valid client.
-    control_notify_write_bytes_id(unsafe { client_id_of(c) }, text);
 }
 
 /// Queue the new output of a pane for a control client. Nothing happens if the client or the pane
 /// is gone, or the client has no control state.
-pub fn control_write_output_id(c: ClientId, wp: PaneId) {
+pub fn control_write_output(c: ClientId, wp: PaneId) {
     with_control(c, |ctl| ctl.write_output(wp));
 }
 
@@ -695,7 +654,7 @@ fn control_error(item: CmdqItemId, error: &[u8]) -> cmd_retval {
     let mut text = b"parse error: ".to_vec();
     text.extend_from_slice(until_nul(error));
     if let Some(c) = c {
-        control_write_bytes_id(c, &text);
+        control_write_bytes(c, &text);
     }
     cmdq_guard_id(item, c"error", true);
 
@@ -836,7 +795,7 @@ fn control_event(
 
 /// Start the control state of a client: its events and its subscriptions. A client that is gone is
 /// left as it is.
-pub fn control_start_id(id: ClientId) {
+pub fn control_start(id: ClientId) {
     with_state(|st| {
         st.clients.with_mut_any(id, |c| {
             if c.flags.intersects(client_flag::CONTROLCONTROL) {
@@ -876,15 +835,6 @@ pub fn control_start_id(id: ClientId) {
     });
 }
 
-/// Start the control state of a client (adapter for the callers that hold a client pointer).
-///
-/// # Safety
-/// `c` points to a valid client.
-pub unsafe fn control_start(c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    control_start_id(unsafe { client_id_of(c) });
-}
-
 /// Start to read the commands of a control client. A client that is gone, or has no control state,
 /// is left as it is.
 pub fn control_ready(c: ClientId) {
@@ -897,7 +847,7 @@ pub fn control_ready(c: ClientId) {
 
 /// Drop the queued output of all the panes of a client and stop reading its commands (by ID). A
 /// client that is gone, or has no control state, is left as it is.
-pub fn control_discard_id(c: ClientId) {
+pub fn control_discard(c: ClientId) {
     with_control_state(c, ControlState::discard);
 }
 
@@ -919,7 +869,7 @@ pub fn control_all_done(c: ClientId) -> bool {
 /// Stop the control state of a client: its subscriptions, its events and its panes. The client is
 /// freed after this, and the state is out of it while this runs, so nothing that runs here reaches
 /// it. A client that is gone, or has no control state, is left as it is.
-pub fn control_stop_id(id: ClientId) {
+pub fn control_stop(id: ClientId) {
     let Some(mut cs) =
         with_state(|st| st.clients.with_mut_any(id, |c| c.control_state.take())).flatten()
     else {
@@ -940,15 +890,6 @@ pub fn control_stop_id(id: ClientId) {
     cs.reset_offsets();
     cs.windows.clear();
     cs.all_blocks.clear();
-}
-
-/// Stop the control state of a client (adapter for the callers that hold a client pointer).
-///
-/// # Safety
-/// `c` points to a valid client.
-pub unsafe fn control_stop(c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    control_stop_id(unsafe { client_id_of(c) });
 }
 
 /// Write a subscription change.
@@ -972,12 +913,12 @@ pub fn control_sub_change(c: ClientId, change: &MonitorChange<'_>) {
     text.extend_from_slice(place.as_bytes());
     text.extend_from_slice(b" : ");
     text.extend_from_slice(change.value);
-    control_notify_write_bytes_id(c, &text);
+    control_notify_write_bytes(c, &text);
 }
 
 /// Add a subscription to a control client. A client that is gone or has no control state is left as
 /// it is. The set only keeps the subscription: it calls no server code.
-pub fn control_add_sub_id(c: ClientId, name: &CStr, type_: monitor_type, id: i32, format: &CStr) {
+pub fn control_add_sub(c: ClientId, name: &CStr, type_: monitor_type, id: i32, format: &CStr) {
     with_state(|st| {
         st.clients.with_any(c, |c| {
             if let Some(subs) = c.control_state.as_deref().and_then(|cs| cs.subs.as_ref()) {
@@ -995,7 +936,7 @@ pub fn control_add_sub_id(c: ClientId, name: &CStr, type_: monitor_type, id: i32
 
 /// Remove a subscription of a control client. A client that is gone or has no control state is left
 /// as it is.
-pub fn control_remove_sub_id(c: ClientId, name: &CStr) {
+pub fn control_remove_sub(c: ClientId, name: &CStr) {
     with_state(|st| {
         st.clients.with_any(c, |c| {
             if let Some(subs) = c.control_state.as_deref().and_then(|cs| cs.subs.as_ref()) {
@@ -1016,7 +957,7 @@ pub enum ControlPaneState {
 
 /// Set the state of a pane for a control client. A client or pane that is gone, or a client with no
 /// control state, is left as it is.
-pub fn control_set_pane_state_id(c: ClientId, wp: PaneId, state: ControlPaneState) {
+pub fn control_set_pane_state(c: ClientId, wp: PaneId, state: ControlPaneState) {
     // The pane is live: a pane that is closed has no state to set.
     let Some(offset) = with_state(|st| st.panes.with(wp, |p| p.offset)) else {
         return;
@@ -1035,7 +976,7 @@ mod tests {
         // A new client has no state, no peer and no events.
         table_client();
         with_test_client(|c| c.flags = client_flag::CONTROL);
-        control_stop_id(ClientId(TEST_CLIENT));
+        control_stop(ClientId(TEST_CLIENT));
         assert!(with_test_client(|c| c.control_state.is_none()));
         remove_client();
     }
@@ -1075,7 +1016,7 @@ mod tests {
 
     /// Stop a client (nothing happens if it has no state).
     fn stop_client() {
-        control_stop_id(ClientId(TEST_CLIENT));
+        control_stop(ClientId(TEST_CLIENT));
         remove_client();
     }
 
@@ -1257,13 +1198,13 @@ mod tests {
         });
         with_state(|st| st.clients.close(ClientId(TEST_CLIENT)));
         // A guard block is open: the line is deferred, and no event is needed.
-        control_notify_write_bytes_id(ClientId(TEST_CLIENT), b"%x");
+        control_notify_write_bytes(ClientId(TEST_CLIENT), b"%x");
         assert_eq!(first_deferred().as_deref(), Some(&b"%x"[..]));
         stop_client();
         // The client is gone: nothing happens, and nothing panics.
-        control_notify_write_bytes_id(ClientId(TEST_CLIENT), b"%y");
-        control_write_bytes_id(ClientId(TEST_CLIENT), b"%y");
-        control_stop_id(ClientId(TEST_CLIENT));
+        control_notify_write_bytes(ClientId(TEST_CLIENT), b"%y");
+        control_write_bytes(ClientId(TEST_CLIENT), b"%y");
+        control_stop(ClientId(TEST_CLIENT));
     }
 
     // The state is out of the client while a function of the scope runs: a function that reads the
@@ -1277,7 +1218,7 @@ mod tests {
             client_with_block(c, 0);
         });
         // A pane that is not in the session of the client (it has none) is no work.
-        control_write_output_id(ClientId(TEST_CLIENT), PaneId(5));
+        control_write_output(ClientId(TEST_CLIENT), PaneId(5));
         control_reset_pane(ClientId(TEST_CLIENT), PaneId(5));
         assert!(with_test_client(|c| c.control_state.is_some()));
         assert_eq!(with_test_state(|cs| cs.all_blocks.len()), 1);
