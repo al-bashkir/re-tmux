@@ -144,15 +144,10 @@ pub fn status_at_line_in(st: &ServerState, c: &client) -> i32 {
     c.tty.sy as i32 - status_line_size_in(st, c) as i32
 }
 
-/// Get screen line of status line (adapter for the code that has a client pointer). -1 means off.
-///
-/// # Safety
-/// `c` points to a live client with a session, and no reference to it is live that a read through
-/// this pointer breaks.
-#[expect(unsafe_code, reason = "the callers hold a client pointer")]
-pub unsafe fn status_at_line(c: *mut client) -> i32 {
-    // SAFETY: the caller gives a valid client. Only the table of sessions is read.
-    with_state(|st| status_at_line_in(st, unsafe { &*c }))
+/// Get screen line of status line of a client by its ID. -1 means off (also for a client that is
+/// gone).
+pub fn status_at_line_id(c: ClientId) -> i32 {
+    with_state(|st| st.clients.with_any(c, |cl| status_at_line_in(st, cl))).unwrap_or(-1)
 }
 
 /// Get size of status line for a client, as `status_line_size`, for code that has a reference to
@@ -168,16 +163,10 @@ pub fn status_line_size_in(st: &ServerState, c: &client) -> u32 {
         .unwrap_or_else(|| options_global_s_number("status") as u32)
 }
 
-/// Get size of status line for client's session (adapter for the code that has a client pointer).
-/// 0 means off.
-///
-/// # Safety
-/// `c` points to a live client, and no reference to it is live that a read through this pointer
-/// breaks.
-#[expect(unsafe_code, reason = "the callers hold a client pointer")]
-pub unsafe fn status_line_size(c: *mut client) -> u32 {
-    // SAFETY: the caller gives a valid client. Only the table of sessions is read.
-    with_state(|st| status_line_size_in(st, unsafe { &*c }))
+/// Get size of status line for the session of a client by its ID. 0 means off (also for a client
+/// that is gone).
+pub fn status_line_size_id(c: ClientId) -> u32 {
+    with_state(|st| st.clients.with_any(c, |cl| status_line_size_in(st, cl))).unwrap_or(0)
 }
 
 /// Get the prompt line number for client's session, for code that has a reference to the client

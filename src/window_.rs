@@ -136,16 +136,6 @@ pub unsafe fn winlink_find_by_window(
         .and_then(|id| NonNull::new(winlink_ptr(id)))
 }
 
-/// The winlink at a window index, or null (adapter for the old callers that have the index as a
-/// pointer).
-///
-/// # Safety
-/// `wwl` points to an index that stays valid for this call.
-pub unsafe fn winlink_find_by_index(wwl: *mut winlinks, idx: i32) -> *mut winlink {
-    // SAFETY: the caller gives a valid index. The reference lives for this call only.
-    index_at(unsafe { &*wwl }, idx).map_or(null_mut(), winlink_ptr)
-}
-
 /// Take a winlink out of the list of the winlinks of a window.
 fn window_unlink_winlink(w: WindowId, wl: WinlinkId) {
     with_state(|st| {
@@ -1139,15 +1129,6 @@ pub fn window_pane_contains_id(wp: PaneId, x: u32, y: u32) -> bool {
     pane_geometry(wp).is_some_and(|g| g.contains(x, y))
 }
 
-/// Is the cell at x,y inside the pane (adapter for the old callers that have a pointer)?
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_contains(wp: *mut window_pane, x: u32, y: u32) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_contains_id(unsafe { pane_id_of(wp) }, x, y)
-}
-
 pub fn window_update_focus_id(w: WindowId) {
     log_debug!("{}: @{}", "window_update_focus", w.0);
     let active = window_links(w).and_then(|l| l.0);
@@ -1268,24 +1249,12 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
     true
 }
 
-pub unsafe fn window_set_active_pane(w: *mut window, wp: *mut window_pane, notify: i32) -> i32 {
-    // SAFETY: the caller gives a valid window and pane.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
-    i32::from(window_set_active_pane_id(w, wp, notify != 0))
-}
-
 fn window_pane_get_palette(wp: Option<&window_pane>, c: i32) -> i32 {
     if let Some(wp) = wp {
         colour_palette_get(Some(&wp.palette), c)
     } else {
         -1
     }
-}
-
-pub unsafe fn window_redraw_active_switch(w: *mut window, wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid window and pane.
-    let (w, wp) = unsafe { (window_id_of(w), pane_id_of(wp)) };
-    window_redraw_active_switch_id(w, wp);
 }
 
 /// Redraw the panes from `wp` to the active pane if their active and inactive styles differ, and
@@ -1388,15 +1357,6 @@ pub fn window_get_active_at_id(w: WindowId, x: u32, y: u32) -> Option<PaneId> {
         .filter_map(|id| pane_geometry_in(id, &win))
         .collect();
     active_at(win.status, &z, x, y)
-}
-
-/// The pane at the cell x,y of a window (adapter for the old callers that have pointers).
-///
-/// # Safety
-/// `w` is a live or closed window.
-pub unsafe fn window_get_active_at(w: *mut window, x: u32, y: u32) -> *mut window_pane {
-    // SAFETY: the caller gives a valid window.
-    window_get_active_at_id(unsafe { window_id_of(w) }, x, y).map_or(null_mut(), pane_ptr_any)
 }
 
 /// The pane at a place of a window that a name gives: top, bottom, left, right, top-left,
@@ -2208,7 +2168,7 @@ pub fn window_pane_printable_flags_id(wp: PaneId) -> String {
 
 /// Is a pane floating? False if the pane is gone. The flag is in the layout cell of the pane,
 /// which is in the layout of the window of the pane.
-fn pane_is_floating_id(id: PaneId) -> bool {
+pub fn pane_is_floating_id(id: PaneId) -> bool {
     let Some((cell, w)) = with_state(|st| st.panes.with_any(id, |p| (p.layout_cell, p.window_id)))
     else {
         return false;
@@ -3237,10 +3197,7 @@ fn window_pane_prompt_mouse(
         return not_handled;
     };
     // The prompt is on the last row of the pane, the first one with the status line at the top.
-    // SAFETY: the pointer of a client that the table holds; the function reads it.
-    let at_top = c
-        .map(client_ptr_any)
-        .is_some_and(|c| !c.is_null() && unsafe { status_at_line(c) } == 0);
+    let at_top = c.is_some_and(|c| status_at_line_id(c) == 0);
     let py = if at_top { Some(0) } else { sy.checked_sub(1) };
     if py != Some(y) {
         return not_handled;
@@ -4989,41 +4946,14 @@ pub fn window_pane_scrollbar_reserve_id(id: PaneId) -> bool {
     scrollbar_facts(id).is_some_and(|f| f.shows(id) && f.sb == PANE_SCROLLBARS_ALWAYS)
 }
 
-/// Does the scrollbar take space from the pane? (adapter for the old callers that have a pointer)
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_scrollbar_reserve(wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_scrollbar_reserve_id(unsafe { pane_id_of(wp) })
-}
-
 /// Is the scrollbar drawn over the pane (it can be hidden) rather than beside it?
 pub fn window_pane_scrollbar_overlay_id(id: PaneId) -> bool {
     scrollbar_facts(id).is_some_and(|f| f.shows(id) && f.auto_hide())
 }
 
-/// Is the scrollbar drawn over the pane? (adapter for the old callers that have a pointer)
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_scrollbar_overlay(wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_scrollbar_overlay_id(unsafe { pane_id_of(wp) })
-}
-
 /// Is the scrollbar drawn now? An auto-hide scrollbar is drawn only while it is shown.
 pub fn window_pane_scrollbar_visible_id(id: PaneId) -> bool {
     scrollbar_facts(id).is_some_and(|f| f.shows(id) && (!f.auto_hide() || f.auto_visible))
-}
-
-/// Is the scrollbar drawn now? (adapter for the old callers that have a pointer)
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_scrollbar_visible(wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_scrollbar_visible_id(unsafe { pane_id_of(wp) })
 }
 
 /// Is an overlay scrollbar drawn over the pane now?
@@ -5094,16 +5024,6 @@ pub fn window_pane_scrollbar_start_timer_id(id: PaneId) {
     });
 }
 
-/// Start the timer that hides an auto-hide scrollbar (adapter for the old callers that have a
-/// pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_scrollbar_start_timer(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_scrollbar_start_timer_id(unsafe { pane_id_of(wp) });
-}
-
 /// Show an auto-hide scrollbar, and hide it again after the timeout if `start_timer` is true.
 pub fn window_pane_scrollbar_show_id(id: PaneId, start_timer: bool) {
     let Some(f) = scrollbar_facts(id) else {
@@ -5124,15 +5044,6 @@ pub fn window_pane_scrollbar_show_id(id: PaneId, start_timer: bool) {
     if !f.auto_visible {
         window_pane_scrollbar_redraw_visibility(id);
     }
-}
-
-/// Show an auto-hide scrollbar (adapter for the old callers that have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_scrollbar_show(wp: *mut window_pane, start_timer: bool) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_scrollbar_show_id(unsafe { pane_id_of(wp) }, start_timer);
 }
 
 /// Hide an auto-hide scrollbar now.
@@ -5532,22 +5443,6 @@ pub fn window_pane_send_theme_update_id(id: PaneId) {
     }
 }
 
-/// Get the range at a position of the pane border status line, if there is one there.
-///
-/// # Safety
-/// `wp` is null, or a live or closed pane.
-pub unsafe fn window_pane_status_get_range(
-    wp: *mut window_pane,
-    x: u32,
-    y: u32,
-) -> Option<style_range> {
-    if wp.is_null() {
-        return None;
-    }
-    // SAFETY: the caller gives a valid pane, and `wp` is not null here.
-    window_pane_status_get_range_id(unsafe { pane_id_of(wp) }, x, y)
-}
-
 /// Get the range at a position of the pane border status line, if there is one there. None if the
 /// pane is gone.
 pub fn window_pane_status_get_range_id(id: PaneId, x: u32, y: u32) -> Option<style_range> {
@@ -5606,16 +5501,6 @@ pub fn window_pane_get_pane_lines_id(id: PaneId) -> pane_lines {
     } else {
         pane_window_id(id).map_or_else(Default::default, window_get_pane_lines_id)
     }
-}
-
-/// Get the pane-border-lines setting of a pane (adapter for the old callers that have a
-/// pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_get_pane_lines(wp: *mut window_pane) -> pane_lines {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_get_pane_lines_id(unsafe { pane_id_of(wp) })
 }
 
 /// Get the pane-border-status setting of a window, for its tiled panes. A window with no options
@@ -5677,16 +5562,6 @@ pub fn window_pane_get_pane_status_id(id: PaneId) -> i32 {
         return pane_status::PANE_STATUS_BOTTOM as i32;
     }
     status
-}
-
-/// Get the pane-border-status setting of a pane (adapter for the old callers that have a
-/// pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_get_pane_status(wp: *mut window_pane) -> i32 {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_get_pane_status_id(unsafe { pane_id_of(wp) })
 }
 
 #[cfg(test)]
@@ -5892,6 +5767,13 @@ mod tests {
     unsafe fn indexes(s: *mut session) -> Vec<i32> {
         // SAFETY: the callers give a session from `new_session`, and the walk is read only.
         unsafe { session_winlinks(s).map(|wl| (*wl.as_ptr()).idx).collect() }
+    }
+
+    /// The winlink at a window index of an index, or null (the tests look winlinks up in the index
+    /// of a session that they hold as a pointer).
+    unsafe fn winlink_find_by_index(wwl: *mut winlinks, idx: i32) -> *mut winlink {
+        // SAFETY: the callers give the index of a session from `new_session`.
+        index_at(unsafe { &*wwl }, idx).map_or(null_mut(), winlink_ptr)
     }
 
     /// The number of winlinks in an index.

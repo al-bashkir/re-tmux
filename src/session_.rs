@@ -18,11 +18,6 @@ use std::rc::Rc;
 use crate::options_::*;
 use crate::*;
 
-/// Find session by id.
-pub fn session_find_by_id(id: u32) -> Option<NonNull<session>> {
-    with_state(|st| st.sessions.find(SessionId(id)))
-}
-
 /// The live session with this number, as an ID (none if there is no such session).
 pub fn session_find_id(id: u32) -> Option<SessionId> {
     let id = SessionId(id);

@@ -211,16 +211,6 @@ pub fn server_status_window_id(w: WindowId) {
     }
 }
 
-/// Redraw the status line of the clients that have a window (adapter for the old callers that
-/// have a pointer).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-pub unsafe fn server_status_window(w: *mut window) {
-    // SAFETY: the caller gives a valid window.
-    server_status_window_id(unsafe { window_id_of(w) });
-}
-
 /// Lock all the clients that have a session.
 pub fn server_lock() {
     for c in all_client_ids() {
