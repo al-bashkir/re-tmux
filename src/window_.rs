@@ -5128,25 +5128,6 @@ pub fn window_mode_command_id(
     }
 }
 
-/// Tell the first mode of a pane that the styles of the pane changed, if the mode wants to know.
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_mode_style_changed(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_mode_style_changed_id(unsafe { pane_id_of(wp) });
-}
-
-/// Let the first mode of a pane update itself (before a redraw), if the mode has an update
-/// function.
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_mode_update(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_mode_update_id(unsafe { pane_id_of(wp) });
-}
-
 /// The name of the key table of the mode of an entry, a C string that stays valid, or none if the
 /// mode has no key table.
 ///

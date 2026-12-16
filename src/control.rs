@@ -161,31 +161,41 @@ pub fn control_reset_offsets(c: ClientId) {
     });
 }
 
-pub unsafe fn control_pane_offset(
-    c: *mut client,
-    wp: *mut window_pane,
-    off: *mut i32,
-) -> *mut window_pane_offset {
-    unsafe {
-        let cs = control_state_ptr(c);
-
-        if (*c).flags.intersects(client_flag::CONTROL_NOOUTPUT) || cs.is_null() {
-            *off = 0;
-            return null_mut();
-        }
-
-        let cp = control_get_pane(c, wp);
-        if cp.is_null() || ((*cp).flags & CONTROL_PANE_PAUSED != 0) {
-            *off = 0;
-            return null_mut();
-        }
-        if (*cp).flags & CONTROL_PANE_OFF != 0 {
-            *off = 1;
-            return null_mut();
-        }
-        *off = ((*cs).write_event().output().len() >= CONTROL_BUFFER_LOW as usize) as i32;
-        &raw mut (*cp).offset
-    }
+/// Give `f` the offset of a pane for a control client, and the `off` flag (the pane is off, or the
+/// output of the client is over the low mark). The offset is None if the client has no output, no
+/// control state, no such pane, or a paused or off pane. None if the client is gone. `f` calls no
+/// server code.
+pub fn control_pane_offset_with<R>(
+    c: ClientId,
+    wp: PaneId,
+    f: impl FnOnce(Option<&mut window_pane_offset>, i32) -> R,
+) -> Option<R> {
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            if c.flags.intersects(client_flag::CONTROL_NOOUTPUT) {
+                return f(None, 0);
+            }
+            let Some(cs) = c.control_state.as_deref_mut() else {
+                return f(None, 0);
+            };
+            let Some(pane_flags) = cs.panes.get(&wp.0).map(|cp| cp.flags) else {
+                return f(None, 0);
+            };
+            if pane_flags & CONTROL_PANE_PAUSED != 0 {
+                return f(None, 0);
+            }
+            if pane_flags & CONTROL_PANE_OFF != 0 {
+                return f(None, 1);
+            }
+            // The write event is read only now: a client with no event stops the process here, as
+            // in C only when the pane is not paused or off.
+            let low = cs.write_event().output().len() >= CONTROL_BUFFER_LOW as usize;
+            f(
+                cs.panes.get_mut(&wp.0).map(|cp| &mut cp.offset),
+                i32::from(low),
+            )
+        })
+    })
 }
 
 pub unsafe fn control_set_pane_on(c: *mut client, wp: *mut window_pane) {
@@ -707,17 +717,6 @@ extern "C-unwind" fn control_read_callback(_bufev: *mut bufferevent, data: *mut 
     }
 }
 
-pub unsafe fn control_all_done(c: *mut client) -> i32 {
-    unsafe {
-        let cs = control_state_ptr(c);
-
-        if !(*cs).all_blocks.is_empty() {
-            return 0;
-        }
-        (*cs).write_event().output().is_empty() as i32
-    }
-}
-
 /// Wait for the terminal to send an empty line or close, used by a control client after printing
 /// %exit so a wrapping terminal (such as iTerm2) can finish reading.
 pub unsafe fn control_wait_exit(fd: i32) {
@@ -1041,15 +1040,55 @@ pub unsafe fn control_start(c: *mut client) {
     }
 }
 
-pub unsafe fn control_ready(c: *mut client) {
-    unsafe {
-        let cs = control_state_ptr(c);
-        if !cs.is_null()
-            && let Some(bev) = (*cs).read_event.as_ref()
-        {
-            bev.enable(EV_READ);
-        }
-    }
+/// Start to read the commands of a control client. A client that is gone, or has no control state,
+/// is left as it is.
+pub fn control_ready(c: ClientId) {
+    with_state(|st| {
+        st.clients.with_any(c, |c| {
+            if let Some(cs) = c.control_state.as_deref()
+                && let Some(bev) = cs.read_event.as_ref()
+            {
+                bev.enable(EV_READ);
+            }
+        })
+    });
+}
+
+/// Drop the queued output of all the panes of a client and stop reading its commands (by ID). A
+/// client that is gone, or has no control state, is left as it is.
+pub fn control_discard_id(c: ClientId) {
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            if let Some(cs) = c.control_state.as_deref_mut() {
+                cs.discard();
+            }
+        })
+    });
+}
+
+/// Discard all tmux-owned queued control blocks and stop writing (by ID). A client that is gone, or
+/// has no control state, is left as it is.
+pub fn control_discard_all(c: ClientId) {
+    with_state(|st| {
+        st.clients.with_mut_any(c, |c| {
+            if let Some(cs) = c.control_state.as_deref_mut() {
+                cs.discard_all();
+            }
+        })
+    });
+}
+
+/// Is all the output of a control client written (no queued block, nothing in the output buffer)?
+/// A client that is gone, or has no control state, has nothing to write.
+pub fn control_all_done(c: ClientId) -> bool {
+    with_state(|st| {
+        st.clients.with_any(c, |c| {
+            c.control_state
+                .as_deref()
+                .is_none_or(|cs| cs.all_blocks.is_empty() && cs.write_event().output().is_empty())
+        })
+    })
+    .unwrap_or(true)
 }
 
 /// Drop the queued output of all the panes of a client and stop reading its commands. A client
@@ -1058,15 +1097,6 @@ pub unsafe fn control_discard(c: *mut client) {
     // SAFETY: the caller gives a valid client.
     if let Some(cs) = unsafe { (*c).control_state.as_deref_mut() } {
         cs.discard();
-    }
-}
-
-/// Discard all tmux-owned queued control blocks and stop writing. A client that has no control
-/// state is left as it is.
-pub unsafe fn control_discard_all(c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    if let Some(cs) = unsafe { (*c).control_state.as_deref_mut() } {
-        cs.discard_all();
     }
 }
 
@@ -1223,6 +1253,48 @@ mod tests {
         c.flags = client_flag::CONTROL;
         stop_client(&mut c);
         assert!(c.control_state.is_none());
+    }
+
+    // The offset of a pane for a client is none if the client has no output, no state, no such
+    // pane, or a pane that is paused or off. A pane that is off sets the flag. (The case that
+    // reads the write event needs an event.)
+    #[test]
+    fn control_pane_offset_with_gives_no_offset_for_a_pane_that_cannot_be_read() {
+        let get = |pane: u32| {
+            control_pane_offset_with(ClientId(TEST_CLIENT), PaneId(pane), |wpo, flag| {
+                (wpo.is_some(), flag)
+            })
+        };
+        assert_eq!(get(5), None, "no client");
+
+        let c = table_client();
+        c.flags = client_flag::CONTROL;
+        assert_eq!(get(5), Some((false, 0)), "no state");
+
+        client_with_block(c, 0);
+        assert_eq!(get(6), Some((false, 0)), "no such pane");
+
+        c.control_state
+            .as_mut()
+            .unwrap()
+            .panes
+            .get_mut(&5)
+            .unwrap()
+            .flags = CONTROL_PANE_PAUSED;
+        assert_eq!(get(5), Some((false, 0)), "paused");
+
+        c.control_state
+            .as_mut()
+            .unwrap()
+            .panes
+            .get_mut(&5)
+            .unwrap()
+            .flags = CONTROL_PANE_OFF;
+        assert_eq!(get(5), Some((false, 1)), "off");
+
+        c.flags |= client_flag::CONTROL_NOOUTPUT;
+        assert_eq!(get(5), Some((false, 0)), "no output");
+        stop_client(c);
     }
 
     /// The ID of the client that `client_with_block` puts in the table.

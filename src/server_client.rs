@@ -13,9 +13,9 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The clients of the server: the messages that they send, their keys and mouse events, the
 //! loop that redraws them and resizes the windows, and the loss of a client. What is still unsafe
-//! is marked with `expect(unsafe_code)`: the functions that take or give raw pointers of clients,
-//! sessions, windows and panes (the tty code, the key tables and bindings, the screen redraw and
-//! the old callers of the adapters), and the C globals.
+//! is marked with `expect(unsafe_code)`: the two calls of the control code that start and stop the
+//! control state of a client (`control_start`, `control_stop`: they hold the client as a pointer for
+//! the subscriptions), and the tests that put a blank client in the table.
 #![deny(unsafe_code)]
 
 use std::cell::RefCell;
@@ -437,7 +437,6 @@ pub fn server_client_create(fd: std::os::fd::OwnedFd) -> ClientId {
 
 /// Open the terminal of a client if it needs one. The error is the text of the cause. A client that
 /// is gone opens nothing.
-#[expect(unsafe_code)]
 pub fn server_client_open(id: ClientId) -> Result<(), Vec<u8>> {
     let Some((control, terminal, ttyname)) = with_client(id, |c| {
         (
@@ -452,31 +451,11 @@ pub fn server_client_open(id: ClientId) -> Result<(), Vec<u8>> {
         return Ok(());
     }
 
-    // SAFETY: `isatty` and `ttyname` take a standard descriptor number, and the name that
-    // `ttyname` gives is a C string (or null) that `same` reads before the next call.
-    let used = unsafe {
-        let mut ttynam = _PATH_TTY;
-        let same = |p: *const u8| cstr_bytes(p) == Some(&ttyname[..]);
-        same(ttynam)
-            || ((libc::isatty(libc::STDIN_FILENO) != 0
-                && ({
-                    ttynam = libc::ttyname(libc::STDIN_FILENO);
-                    !ttynam.is_null()
-                })
-                && same(ttynam))
-                || (libc::isatty(libc::STDOUT_FILENO) != 0
-                    && ({
-                        ttynam = libc::ttyname(libc::STDOUT_FILENO);
-                        !ttynam.is_null()
-                    })
-                    && same(ttynam))
-                || (libc::isatty(libc::STDERR_FILENO) != 0
-                    && ({
-                        ttynam = libc::ttyname(libc::STDERR_FILENO);
-                        !ttynam.is_null()
-                    })
-                    && same(ttynam)))
-    };
+    // A descriptor that is not a terminal has no name.
+    let used = ttyname == b"/dev/tty"
+        || [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
+            .into_iter()
+            .any(|fd| crate::libc::ttyname_bytes(fd).is_some_and(|name| name == ttyname));
     if used {
         return Err(format!("can't use {}", _b(&ttyname)).into_bytes());
     }
@@ -2417,7 +2396,6 @@ pub fn server_client_handle_key_after(
 }
 
 /// Client functions that need to happen every loop.
-#[expect(unsafe_code)]
 pub fn server_client_loop() {
     // Check for window resize. This is done before redrawing.
     for w in all_window_ids() {
@@ -2427,9 +2405,7 @@ pub fn server_client_loop() {
     // Notify modes that pane styles may have changed.
     for w in all_window_ids() {
         for wp in window_pane_ids_with_flags(w, window_pane_flags::PANE_STYLECHANGED) {
-            // SAFETY: the pane is a pane of the table that was found just now, and no scope is
-            // open.
-            unsafe { window_pane_mode_style_changed(pane_ptr_any(wp)) };
+            window_pane_mode_style_changed_id(wp);
         }
     }
 
@@ -2629,120 +2605,127 @@ pub fn server_client_check_pane_resize(id: PaneId) {
 }
 
 /// Check pane buffer size.
-#[expect(unsafe_code)]
+/// Drain what every client has used from the buffer of a pane and stop or go on reading it. A pane
+/// that is gone, or that has no event (its pty is closed), has nothing to trim.
 fn server_client_check_pane_buffer(id: PaneId) {
-    let wp = pane_ptr(id);
-    if wp.is_null() {
-        return;
-    }
-    // SAFETY: the pointer is the one of a live pane in the table, and no scope is open.
-    unsafe { server_client_trim_pane_buffer(wp) }
-}
-
-/// Drain what every client has used from the buffer of a pane and stop or go on reading it.
-///
-/// # Safety
-/// `wp` is a live pane.
-#[expect(unsafe_code)]
-unsafe fn server_client_trim_pane_buffer(wp: *mut window_pane) {
-    unsafe {
-        // A pane that has no event has nothing to trim.
-        let Some(event) = (*wp).event.as_ref() else {
-            return;
-        };
-        let mut minimum: usize;
-        let mut wpo: *mut window_pane_offset;
-        let mut off = 1;
-        let mut flag: i32 = 0;
-        let mut attached_clients = 0;
-        let mut new_size: usize = 0;
-
-        'out: {
+    // The pane is read in one scope; the clients are asked with no pane scope open.
+    let Some((mut minimum, base_offset)) = with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            wp.event.as_ref()?;
             // Work out the minimum used size. This is the most that can be removed
             // from the buffer.
-            minimum = (*wp).offset.used;
-            if (*wp).pipe_fd.is_some() && (*wp).pipe_offset.used < minimum {
-                minimum = (*wp).pipe_offset.used;
+            let mut minimum = wp.offset.used;
+            if wp.pipe_fd.is_some() && wp.pipe_offset.used < minimum {
+                minimum = wp.pipe_offset.used;
             }
-            for c in all_clients().map(NonNull::as_ptr) {
-                if (*c).session.is_none() {
-                    continue;
-                }
-                attached_clients += 1;
+            Some((minimum, wp.base_offset))
+        })
+    })
+    .flatten() else {
+        return;
+    };
+    let mut off = 1;
+    let mut attached_clients = 0;
 
-                if !(*c).flags.intersects(client_flag::CONTROL) {
-                    off = 0;
-                    continue;
-                }
-                wpo = control_pane_offset(c, wp, &raw mut flag);
-                if wpo.is_null() {
-                    if flag == 0 {
-                        off = 0;
-                    }
-                    continue;
-                }
-                if flag == 0 {
-                    off = 0;
-                }
-
-                window_pane_get_new_data(wp, wpo, &raw mut new_size);
-                // log_debug("%s: %s has %zu bytes used and %zu left for %%%u", __func__, (*c).name, (*wpo).used - (*wp).base_offset, new_size, (*wp).id);
-                if (*wpo).used < minimum {
-                    minimum = (*wpo).used;
-                }
+    'out: {
+        for c in all_client_ids() {
+            let Some((flags, session)) = client_flags_and_session(c) else {
+                continue;
+            };
+            if session.is_none() {
+                continue;
             }
-            if attached_clients == 0 {
+            attached_clients += 1;
+
+            if !flags.intersects(client_flag::CONTROL) {
+                off = 0;
+                continue;
+            }
+            let Some((used, flag)) =
+                control_pane_offset_with(c, id, |wpo, flag| (wpo.map(|wpo| wpo.used), flag))
+            else {
+                continue;
+            };
+            if flag == 0 {
                 off = 0;
             }
-            minimum -= (*wp).base_offset;
-            if minimum == 0 {
-                break 'out;
+            if let Some(used) = used
+                && used < minimum
+            {
+                minimum = used;
             }
-
-            // Drain the buffer.
-            log_debug!(
-                "{}: %%{} has {} minimum (of {}) bytes used",
-                "server_client_check_pane_buffer",
-                (*wp).id,
-                minimum,
-                event.input().len()
-            );
-            event.input().drain(minimum);
-
-            // Adjust the base offset. If it would roll over, all the offsets into
-            // the buffer need to be adjusted.
-            if (*wp).base_offset > (usize::MAX - minimum) {
-                // log_debug("%s: %%%u base offset has wrapped", __func__, (*wp).id);
-                (*wp).offset.used -= (*wp).base_offset;
-                if (*wp).pipe_fd.is_some() {
-                    (*wp).pipe_offset.used -= (*wp).base_offset;
-                }
-                for c in all_clients().map(NonNull::as_ptr) {
-                    if (*c).session.is_none() || !(*c).flags.intersects(client_flag::CONTROL) {
-                        continue;
-                    }
-                    wpo = control_pane_offset(c, wp, &raw mut flag);
-                    if !wpo.is_null() && flag == 0 {
-                        (*wpo).used -= (*wp).base_offset;
-                    }
-                }
-                (*wp).base_offset = minimum;
-            } else {
-                (*wp).base_offset += minimum;
-            }
-        } // 'out:
-
-        // If there is data remaining, and there are no clients able to consume
-        // it, do not read any more. This is true when there are attached
-        // clients, all of which are control clients which are not able to
-        // accept any more data.
-        // log_debug("%s: pane %%%u is %s", __func__, (*wp).id, off ? "off" : "on");
-        if off != 0 {
-            event.disable(EV_READ);
-        } else {
-            event.enable(EV_READ);
         }
-    }
+        if attached_clients == 0 {
+            off = 0;
+        }
+        minimum -= base_offset;
+        if minimum == 0 {
+            break 'out;
+        }
+
+        // Drain the buffer.
+        with_state(|st| {
+            st.panes.with_any(id, |wp| {
+                if let Some(event) = wp.event.as_ref() {
+                    log_debug!(
+                        "{}: %%{} has {} minimum (of {}) bytes used",
+                        "server_client_check_pane_buffer",
+                        wp.id,
+                        minimum,
+                        event.input().len()
+                    );
+                    event.input().drain(minimum);
+                }
+            })
+        });
+
+        // Adjust the base offset. If it would roll over, all the offsets into
+        // the buffer need to be adjusted.
+        if base_offset > (usize::MAX - minimum) {
+            with_state(|st| {
+                st.panes.with_mut_any(id, |wp| {
+                    wp.offset.used -= wp.base_offset;
+                    if wp.pipe_fd.is_some() {
+                        wp.pipe_offset.used -= wp.base_offset;
+                    }
+                })
+            });
+            for c in all_client_ids() {
+                let Some((flags, session)) = client_flags_and_session(c) else {
+                    continue;
+                };
+                if session.is_none() || !flags.intersects(client_flag::CONTROL) {
+                    continue;
+                }
+                control_pane_offset_with(c, id, |wpo, flag| {
+                    if let Some(wpo) = wpo
+                        && flag == 0
+                    {
+                        wpo.used -= base_offset;
+                    }
+                });
+            }
+            with_state(|st| st.panes.with_mut_any(id, |wp| wp.base_offset = minimum));
+        } else {
+            with_state(|st| st.panes.with_mut_any(id, |wp| wp.base_offset += minimum));
+        }
+    } // 'out:
+
+    // If there is data remaining, and there are no clients able to consume
+    // it, do not read any more. This is true when there are attached
+    // clients, all of which are control clients which are not able to
+    // accept any more data.
+    with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            if let Some(event) = wp.event.as_ref() {
+                if off != 0 {
+                    event.disable(EV_READ);
+                } else {
+                    event.enable(EV_READ);
+                }
+            }
+        })
+    });
 }
 
 /// Move the cursor for the prompt of a pane. Returns false if the pane has no prompt. The cursor
@@ -3167,7 +3150,6 @@ extern "C-unwind" fn server_client_exit_timer(_fd: i32, _events: i16, arg: *mut 
 
 /// Check if client should be exited, abandoning buffered output if forced. A client that is gone is
 /// left alone.
-#[expect(unsafe_code)]
 pub fn server_client_check_exit(id: ClientId, force: i32) {
     let Some((flags, has_control_state)) =
         with_client(id, |c| (c.flags, c.control_state.is_some()))
@@ -3182,17 +3164,11 @@ pub fn server_client_check_exit(id: ClientId, force: i32) {
     }
 
     if flags.intersects(client_flag::CONTROL) && has_control_state {
-        let c = client_ptr_any(id);
         if force != 0 {
-            // SAFETY: the table gave the pointer of the client just now, and no scope is open.
-            unsafe { control_discard_all(c) };
+            control_discard_all(id);
         } else {
-            // SAFETY: as above.
-            let done = unsafe {
-                control_discard(c);
-                control_all_done(c)
-            };
-            if done == 0 {
+            control_discard_id(id);
+            if !control_all_done(id) {
                 client_update(id, |c| server_client_start_exit_timer(c));
                 return;
             }
@@ -3245,7 +3221,6 @@ extern "C-unwind" fn server_client_redraw_timer(_fd: i32, _events: i16, _: *mut 
 
 // Check if modes need to be updated. Only modes in the current window are
 // updated and it is done when the status line is redrawn.
-#[expect(unsafe_code)]
 fn server_client_check_modes(c: ClientId) {
     let Some(flags) = with_client(c, |c| c.flags) else {
         return;
@@ -3260,11 +3235,7 @@ fn server_client_check_modes(c: ClientId) {
         return;
     };
     for wp in window_pane_ids_of(w, PaneList::Panes) {
-        let ptr = pane_ptr(wp);
-        if !ptr.is_null() {
-            // SAFETY: the pointer is the one of a live pane in the table, and no scope is open.
-            unsafe { window_pane_mode_update(ptr) };
-        }
+        window_pane_mode_update_id(wp);
     }
 }
 
@@ -3748,7 +3719,6 @@ fn server_client_default_command(item: CmdqItemId) -> cmd_retval {
 }
 
 /// Callback when command is done.
-#[expect(unsafe_code)]
 fn server_client_command_done(item: CmdqItemId) -> cmd_retval {
     let Some(id) = cmdq_get_client_id(item) else {
         return cmd_retval::CMD_RETURN_NORMAL;
@@ -3763,14 +3733,11 @@ fn server_client_command_done(item: CmdqItemId) -> cmd_retval {
                 .with_mut_any(id, |c| c.flags |= client_flag::EXIT)
         });
     } else if !flags.intersects(client_flag::EXIT) {
-        let c = client_ptr_any(id);
-        // SAFETY: `c` is the pointer of a client in the table.
-        unsafe {
-            if flags.intersects(client_flag::CONTROL) {
-                control_ready(c);
-            }
-            tty_send_requests(&mut (*c).tty);
+        if flags.intersects(client_flag::CONTROL) {
+            control_ready(id);
         }
+        // The requests are written to the terminal in a scope of the client: no server code runs.
+        client_update(id, |c| tty_send_requests(&mut c.tty));
     }
     cmd_retval::CMD_RETURN_NORMAL
 }
@@ -3956,11 +3923,8 @@ fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
 
 /// The directory that a client gives: it, if it can be entered, else the home directory, else the
 /// root.
-#[expect(unsafe_code)]
 fn identify_cwd(text: &[u8]) -> Vec<u8> {
-    // SAFETY: `path` is a C string for the call.
-    let enter = CString::new(text)
-        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0);
+    let enter = CString::new(text).is_ok_and(|path| crate::sys::can_execute(&path));
     if enter {
         text.to_vec()
     } else if let Some(home) = find_home() {
@@ -3996,21 +3960,23 @@ fn server_client_identify_done(id: ClientId) {
         return;
     }
 
-    let c = client_ptr_any(id);
-    // SAFETY: `c` is the pointer of a client in the table. These functions are old code that holds
-    // the pointer.
-    unsafe {
-        if (*c).flags.intersects(client_flag::CONTROL) {
-            control_start(c);
-        } else if (*c).fd.is_some() {
-            if tty_init(&mut *c).is_err() {
-                drop((*c).fd.take());
-            } else {
-                tty_resize(&mut *c);
-                (*c).flags |= client_flag::TERMINAL;
+    if with_client(id, |c| c.flags.intersects(client_flag::CONTROL)) == Some(true) {
+        // SAFETY: the pointer is the one of a client in the table, and no scope is open. The
+        // control code is old code that holds the pointer.
+        unsafe { control_start(client_ptr_any(id)) };
+    } else {
+        // The tty is set up in a scope of the client: it calls no server code.
+        client_update(id, |c| {
+            if c.fd.is_some() {
+                if tty_init(c).is_err() {
+                    drop(c.fd.take());
+                } else {
+                    tty_resize(c);
+                    c.flags |= client_flag::TERMINAL;
+                }
+                drop(c.out_fd.take());
             }
-            drop((*c).out_fd.take());
-        }
+        });
     }
     let flags = with_client(id, |c| c.flags).unwrap_or_else(client_flag::empty);
     if flags.intersects(client_flag::CONTROL | client_flag::TERMINAL) {

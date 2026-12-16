@@ -821,18 +821,6 @@ pub fn strerror_text(n: c_int) -> String {
     }
 }
 
-/// The name of the terminal of a file descriptor (`ttyname`). The result is null on failure.
-///
-/// # Safety
-///
-/// The result points to a static buffer that the next `ttyname` call changes. The caller must
-/// copy the name at once and must not call `ttyname` from another thread at the same time.
-pub unsafe fn ttyname(fd: i32) -> *mut u8 {
-    // SAFETY: `ttyname` takes no pointer. The caller guarantees the use rules of its static
-    // buffer.
-    unsafe { ::libc::ttyname(fd).cast() }
-}
-
 /// The name of the terminal of a file descriptor (`ttyname_r`), or none if the descriptor is not
 /// a terminal, is not open, or the name does not fit in `PATH_MAX` bytes.
 pub fn ttyname_bytes(fd: i32) -> Option<Vec<u8>> {
