@@ -414,30 +414,6 @@ impl options_entry {
     }
 }
 
-#[expect(non_snake_case)]
-#[inline]
-#[expect(unsafe_code)]
-unsafe fn OPTIONS_IS_STRING(o: *const options_entry) -> bool {
-    // SAFETY: the caller gives a valid entry.
-    unsafe { (*o).is_string() }
-}
-
-#[expect(non_snake_case)]
-#[inline]
-#[expect(unsafe_code)]
-unsafe fn OPTIONS_IS_COMMAND(o: *const options_entry) -> bool {
-    // SAFETY: the caller gives a valid entry.
-    unsafe { (*o).is_command() }
-}
-
-#[expect(non_snake_case)]
-#[inline]
-#[expect(unsafe_code)]
-unsafe fn OPTIONS_IS_ARRAY(o: *const options_entry) -> bool {
-    // SAFETY: the caller gives a valid entry.
-    unsafe { (*o).is_array() }
-}
-
 /// If a name is the name of a user option: it starts with `@`.
 pub fn is_user_option_name(name: &[u8]) -> bool {
     name.first() == Some(&b'@')
@@ -751,11 +727,11 @@ unsafe fn options_default_parsed(
         if oe.flags & OPTIONS_TABLE_IS_ARRAY != 0 {
             let default_arr = oe.default_arr;
             if default_arr.is_empty() {
-                _ = options_array_assign(o, oe.default_str.unwrap());
+                _ = (*o).array_assign_bytes(oe.default_str.unwrap().as_bytes());
                 return o;
             }
             for (i, item) in default_arr.iter().enumerate() {
-                _ = options_array_set(o, i.to_string(), Some(item), false);
+                _ = (*o).array_set_bytes(i.to_string(), Some(item.as_bytes()), false);
             }
             return o;
         }
@@ -894,163 +870,89 @@ impl options_entry {
     }
 }
 
-/// Find an item by its key.
-#[expect(unsafe_code)]
-unsafe fn options_array_find(o: *mut options_entry, key: &ArrayKey) -> *mut options_array_item {
-    // SAFETY: the caller gives a valid entry.
-    unsafe {
-        match (*o).array.get_mut(key) {
-            Some(item) => &raw mut **item,
-            None => null_mut(),
+impl options_entry {
+    /// The item of an array option that has this key, made if the option has none. `key` is the
+    /// key as it is stored (see `options_array_correct_key`) and `map_key` its place in the map.
+    fn array_slot(&mut self, map_key: ArrayKey, key: Vec<u8>) -> &mut options_array_item {
+        self.array.entry(map_key).or_insert_with(|| {
+            Box::new(options_array_item {
+                key,
+                value: OptionsValue::Unset,
+            })
+        })
+    }
+
+    /// Remove all the items of an array option (nothing for another option). The items go in the
+    /// order of their keys, as one by one.
+    fn array_clear(&mut self) {
+        if self.is_array() {
+            drop(std::mem::take(&mut self.array));
         }
     }
-}
 
-/// Find an item by its key, which has to be a key as it is stored (see
-/// `options_array_correct_key`).
-#[expect(unsafe_code)]
-unsafe fn options_array_item(o: *mut options_entry, key: &[u8]) -> *mut options_array_item {
-    // SAFETY: the caller gives a valid entry.
-    unsafe {
-        match ArrayKey::parse(key) {
-            Some(key) => options_array_find(o, &key),
-            None => null_mut(),
-        }
+    /// Set the item of an array option from the bytes of a value (no value removes the item). A
+    /// string keeps the bytes as they are, also with `append`, and so does a command that is parsed
+    /// from the value. A colour is read from the value with the bytes that are not valid UTF-8
+    /// replaced (no colour has such a byte).
+    fn array_set_bytes(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        value: Option<&[u8]>,
+        append: bool,
+    ) -> Result<(), CString> {
+        self.array_set_parsed(key, value, append, None)
     }
-}
 
-/// Make an item with this key, which has to be a key as it is stored and has to be free.
-#[expect(unsafe_code)]
-unsafe fn options_array_new(o: *mut options_entry, key: &[u8]) -> *mut options_array_item {
-    // SAFETY: the caller gives a valid entry. The new item is in a box that the entry owns, so its
-    // pointer stays valid until `options_array_free`.
-    unsafe {
-        // A key that is not a key is not stored by any caller; the text key is a safe answer.
-        let map_key = ArrayKey::parse(key).unwrap_or_else(|| ArrayKey::Text(key.to_vec()));
-        let mut item = Box::new(options_array_item {
-            key: key.to_vec(),
-            value: OptionsValue::Unset,
-        });
-        let a = &raw mut *item;
-        (*o).array.insert(map_key, item);
-        a
-    }
-}
-
-#[expect(unsafe_code)]
-unsafe fn options_array_free(o: *mut options_entry, a: *mut options_array_item) {
-    // SAFETY: the caller gives a valid entry and a valid item of it. The item is not used after its
-    // box is dropped at the end.
-    unsafe {
-        let key = (*a).key.clone();
-        if let Some(key) = ArrayKey::parse(&key) {
-            // The value goes first, as C frees it first; the item goes with the box.
-            drop(std::mem::take(&mut (*a).value));
-            drop((*o).array.remove(&key));
-        }
-    }
-}
-
-#[expect(unsafe_code)]
-pub unsafe fn options_array_clear(o: *mut options_entry) {
-    // SAFETY: the caller gives a valid entry. The items are not used after their boxes are dropped.
-    unsafe {
-        if !options_is_array(o) {
-            return;
-        }
-
-        // The items go in the order of their keys, as one by one.
-        drop(std::mem::take(&mut (*o).array));
-    }
-}
-
-/// Set the item of an array option from the bytes of a value (no value removes the item). A string
-/// keeps the bytes as they are, also with `append`, and so does a command that is parsed from the
-/// value. A colour is read from the value with the bytes that are not valid UTF-8 replaced (no
-/// colour has such a byte).
-///
-/// # Safety
-/// `o` points to a valid entry.
-#[expect(unsafe_code)]
-pub unsafe fn options_array_set_bytes(
-    o: *mut options_entry,
-    key: impl AsRef<[u8]>,
-    value: Option<&[u8]>,
-    append: bool,
-) -> Result<(), CString> {
-    // SAFETY: as the caller says.
-    unsafe { options_array_set_parsed(o, key, value, append, None) }
-}
-
-/// Like `options_array_set_bytes`, with the list that the value of an option of commands makes,
-/// if the caller parsed it before.
-///
-/// # Safety
-/// `o` points to a valid entry.
-#[expect(unsafe_code)]
-unsafe fn options_array_set_parsed(
-    o: *mut options_entry,
-    key: impl AsRef<[u8]>,
-    value: Option<&[u8]>,
-    append: bool,
-    command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
-) -> Result<(), CString> {
-    let key = key.as_ref();
-    // SAFETY: the caller gives a valid entry. An item that `options_array_item` or
-    // `options_array_new` gives is valid until `options_array_free`, and the code frees none
-    // while it uses one.
-    unsafe {
-        if !OPTIONS_IS_ARRAY(o) {
+    /// Like `array_set_bytes`, with the list that the value of an option of commands makes, if the
+    /// caller parsed it before.
+    fn array_set_parsed(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        value: Option<&[u8]>,
+        append: bool,
+        command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
+    ) -> Result<(), CString> {
+        let key = key.as_ref();
+        if !self.is_array() {
             return Err(CString::new("not an array").unwrap());
         }
 
-        let Some(new_key) = options_array_correct_key(key) else {
+        // A key is valid for both of these, or for none.
+        let (Some(key), Some(map_key)) = (options_array_correct_key(key), ArrayKey::parse(key))
+        else {
             return Err(CString::new([b"bad array key: ", key].concat()).unwrap_or_default());
         };
-        let key = new_key.as_slice();
 
         let Some(value) = value else {
-            let a = options_array_item(o, key);
-            if !a.is_null() {
-                options_array_free(o, a);
-            }
+            self.array.remove(&map_key);
             return Ok(());
         };
 
-        if OPTIONS_IS_COMMAND(o) {
+        if self.is_command() {
             let cmdlist = match command.unwrap_or_else(|| cmd_parse_bytes(value, None)) {
                 Err(error) => return Err(CString::new(until_nul(&error)).unwrap_or_default()),
                 Ok(cmdlist) => cmdlist,
             };
-
-            let mut a = options_array_item(o, key);
-            if a.is_null() {
-                a = options_array_new(o, key);
-            }
-            (*a).value = OptionsValue::Command(cmdlist);
+            self.array_slot(map_key, key).value = OptionsValue::Command(cmdlist);
             return Ok(());
         }
 
-        if OPTIONS_IS_STRING(o) {
-            let mut a = options_array_item(o, key);
-            let new = if !a.is_null() && append {
-                let old = match &(*a).value {
-                    OptionsValue::String(old) => old.to_bytes(),
-                    _ => b"",
-                };
-                OptionsValue::string(&[old, value].concat())
-            } else {
-                OptionsValue::string(value)
+        if self.is_string() {
+            let new = match self.array.get(&map_key) {
+                Some(a) if append => {
+                    let old = match &a.value {
+                        OptionsValue::String(old) => old.to_bytes(),
+                        _ => b"",
+                    };
+                    OptionsValue::string(&[old, value].concat())
+                }
+                _ => OptionsValue::string(value),
             };
-
-            if a.is_null() {
-                a = options_array_new(o, key);
-            }
-            (*a).value = new;
+            self.array_slot(map_key, key).value = new;
             return Ok(());
         }
 
-        if (*o)
+        if self
             .tableentry
             .is_some_and(|oe| oe.type_ == options_table_type::OPTIONS_TABLE_COLOUR)
         {
@@ -1058,115 +960,62 @@ unsafe fn options_array_set_parsed(
             if number == -1 {
                 return Err(options_value_error("bad colour: ", until_nul(value)));
             }
-            let mut a = options_array_item(o, key);
-            if a.is_null() {
-                a = options_array_new(o, key);
-            }
-            (*a).value = OptionsValue::Number(number as i64);
+            self.array_slot(map_key, key).value = OptionsValue::Number(number as i64);
             return Ok(());
         }
 
         Err(CString::new("wrong array type").unwrap())
     }
-}
 
-/// Set the item of an array option from a string (adapter for the commands and the customize
-/// mode; see `options_array_set_bytes`).
-///
-/// # Safety
-/// `o` points to a valid entry.
-#[expect(unsafe_code)]
-pub unsafe fn options_array_set(
-    o: *mut options_entry,
-    key: impl AsRef<[u8]>,
-    value: Option<&str>,
-    append: bool,
-) -> Result<(), CString> {
-    // SAFETY: as the caller says.
-    unsafe { options_array_set_bytes(o, key, value.map(str::as_bytes), append) }
-}
-
-/// The first number that is not the key of an item, or `u32::MAX` if there is none.
-#[expect(unsafe_code)]
-unsafe fn options_array_free_index(o: *mut options_entry) -> u32 {
-    // SAFETY: the caller gives a valid entry.
-    unsafe {
+    /// The first number that is not the key of an item, or `u32::MAX` if there is none.
+    fn array_free_index(&self) -> u32 {
         let mut i = 0;
         while i < u32::MAX {
-            if !(*o).array.contains_key(&ArrayKey::Number(i)) {
+            if !self.array.contains_key(&ArrayKey::Number(i)) {
                 break;
             }
             i += 1;
         }
         i
     }
-}
 
-/// Add the items of a list to an array option: the bytes are cut at the separators of the option
-/// (a space and a comma if the table has none), and an empty piece is left out. An option with an
-/// empty separator takes the whole value as one item. The list ends at its first NUL, as a C string
-/// does.
-///
-/// # Safety
-/// `o` points to a valid entry that has a table entry.
-#[expect(unsafe_code)]
-pub unsafe fn options_array_assign_bytes(o: *mut options_entry, s: &[u8]) -> Result<(), CString> {
-    // SAFETY: as the caller says.
-    unsafe { options_array_assign_parsed(o, s, None) }
-}
+    /// Add the items of a list to an array option: the bytes are cut at the separators of the
+    /// option (a space and a comma if the table has none), and an empty piece is left out. An
+    /// option with an empty separator takes the whole value as one item. The list ends at its first
+    /// NUL, as a C string does.
+    fn array_assign_bytes(&mut self, s: &[u8]) -> Result<(), CString> {
+        self.array_assign_parsed(s, None)
+    }
 
-/// Like `options_array_assign_bytes`, with the list that the value of an option of commands
-/// makes, if the caller parsed it before.
-///
-/// # Safety
-/// `o` points to a valid entry that has a table entry.
-#[expect(unsafe_code)]
-unsafe fn options_array_assign_parsed(
-    o: *mut options_entry,
-    s: &[u8],
-    command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
-) -> Result<(), CString> {
-    // SAFETY: the caller gives a valid entry that has a table entry (see `# Safety`).
-    unsafe {
-        let separator = (*o).tableentry.and_then(|oe| oe.separator).unwrap_or(" ,");
+    /// Like `array_assign_bytes`, with the list that the value of an option of commands makes, if
+    /// the caller parsed it before.
+    fn array_assign_parsed(
+        &mut self,
+        s: &[u8],
+        command: Option<Result<Rc<cmd_list>, Vec<u8>>>,
+    ) -> Result<(), CString> {
+        let separator = self.tableentry.and_then(|oe| oe.separator).unwrap_or(" ,");
         let s = until_nul(s);
         if separator.is_empty() {
             if s.is_empty() {
                 return Ok(());
             }
-            let i = options_array_free_index(o);
-            return options_array_set_parsed(o, i.to_string(), Some(s), false, command);
+            let i = self.array_free_index();
+            return self.array_set_parsed(i.to_string(), Some(s), false, command);
         }
 
         for piece in s
             .split(|b| separator.as_bytes().contains(b))
             .filter(|piece| !piece.is_empty())
         {
-            let i = options_array_free_index(o);
+            let i = self.array_free_index();
             if i == u32::MAX {
                 break;
             }
-            options_array_set_bytes(o, i.to_string(), Some(piece), false)?;
+            self.array_set_bytes(i.to_string(), Some(piece), false)?;
         }
         Ok(())
     }
-}
-
-/// Add the items of a list to an array option (adapter for the commands; see
-/// `options_array_assign_bytes`).
-///
-/// # Safety
-/// `o` points to a valid entry that has a table entry.
-#[expect(unsafe_code)]
-pub unsafe fn options_array_assign(o: *mut options_entry, s: &str) -> Result<(), CString> {
-    // SAFETY: as the caller says.
-    unsafe { options_array_assign_bytes(o, s.as_bytes()) }
-}
-
-#[expect(unsafe_code)]
-pub unsafe fn options_is_array(o: *mut options_entry) -> bool {
-    // SAFETY: the caller gives a valid entry.
-    unsafe { OPTIONS_IS_ARRAY(o) }
 }
 
 /// Split an option name into the name and the key of an array item: `name[key]`. The key is in
@@ -1488,12 +1337,12 @@ impl options {
                 o = options_empty(oo, oe);
             }
             match key {
-                Some(key) => options_array_set_parsed(o, key, Some(value), append, command),
+                Some(key) => (*o).array_set_parsed(key, Some(value), append, command),
                 None => {
                     if !append {
-                        options_array_clear(o);
+                        (*o).array_clear();
                     }
-                    options_array_assign_parsed(o, value, command)
+                    (*o).array_assign_parsed(value, command)
                 }
             }
         }
@@ -2515,7 +2364,8 @@ pub fn options_remove_or_default_parsed(
             }
             return Ok(());
         };
-        options_array_set(o, key, None, false).map_err(CString::into_bytes)
+        (*o).array_set_bytes(key, None, false)
+            .map_err(CString::into_bytes)
     }
 }
 
@@ -3192,7 +3042,8 @@ mod tests {
             let o = options_empty(oo, options_search("user-keys").unwrap());
             assert_eq!(to_bytes("user-keys", None, 0), b"");
             for (key, value) in [("b", "text"), ("10", "ten"), ("2", "two")] {
-                options_array_set(o, key, Some(value), false).unwrap();
+                (*o).array_set_bytes(key, Some(value.as_bytes()), false)
+                    .unwrap();
             }
             assert_eq!(to_bytes("user-keys", None, 0), b"two ten text");
             assert_eq!(to_bytes("user-keys", Some("10"), 0), b"ten");
@@ -3262,41 +3113,45 @@ mod tests {
         unsafe {
             let oo = options_create(None);
             let o = options_empty(oo, options_search("status-format").unwrap());
-            options_array_set_bytes(o, "0", Some(b"a\xffb"), false).unwrap();
-            options_array_set_bytes(o, "0", Some(b"\x80c"), true).unwrap();
+            (*o).array_set_bytes("0", Some(b"a\xffb"), false).unwrap();
+            (*o).array_set_bytes("0", Some(b"\x80c"), true).unwrap();
             assert_eq!((*o).to_bytes(Some(b"0"), 0), b"a\xffb\x80c");
-            options_array_set_bytes(o, "01", Some(b"z"), false).unwrap();
+            (*o).array_set_bytes("01", Some(b"z"), false).unwrap();
             assert_eq!((*o).to_bytes(None, 0), b"a\xffb\x80c z");
             // The same as a string.
-            options_array_set(o, "1", Some("y"), true).unwrap();
+            (*o).array_set_bytes("1", Some(b"y"), true).unwrap();
             assert_eq!((*o).to_bytes(Some(b"1"), 0), b"zy");
             // No value removes the item, and a key that is not a key is an error.
-            options_array_set_bytes(o, "0", None, false).unwrap();
+            (*o).array_set_bytes("0", None, false).unwrap();
             assert_eq!((*o).to_bytes(None, 0), b"zy");
-            let err = options_array_set_bytes(o, "", Some(b"v"), false).unwrap_err();
+            let err = (*o).array_set_bytes("", Some(b"v"), false).unwrap_err();
             assert_eq!(err.to_bytes(), b"bad array key: ");
 
             // The error for a colour of an array has the bytes of the value.
             let colours = options_empty(oo, options_search("pane-colours").unwrap());
-            let err = options_array_set_bytes(colours, "0", Some(b"x\x80\xe9"), false).unwrap_err();
+            let err = (*colours)
+                .array_set_bytes("0", Some(b"x\x80\xe9"), false)
+                .unwrap_err();
             assert_eq!(err.to_bytes(), b"bad colour: x\x80\xe9");
 
             // A list is cut at the separators, and the empty pieces are left out.
             let o = options_empty(oo, options_search("command-alias").unwrap());
-            options_array_assign_bytes(o, b"a=b,,c=d e\xff,").unwrap();
+            (*o).array_assign_bytes(b"a=b,,c=d e\xff,").unwrap();
             assert_eq!((*o).to_bytes(Some(b"0"), 0), b"a=b");
             assert_eq!((*o).to_bytes(Some(b"1"), 0), b"c=d e\xff");
             assert_eq!((*o).to_bytes(Some(b"2"), 0), b"");
-            options_array_assign(o, "f=g").unwrap();
+            (*o).array_assign_bytes(b"f=g").unwrap();
             assert_eq!((*o).to_bytes(Some(b"2"), 0), b"f=g");
-            options_array_assign_bytes(o, b"").unwrap();
-            options_array_assign_bytes(o, b"\0x").unwrap();
+            (*o).array_assign_bytes(b"").unwrap();
+            (*o).array_assign_bytes(b"\0x").unwrap();
             assert_eq!((*o).to_bytes(Some(b"3"), 0), b"");
 
             // A colour array: a colour that is not right.
             let o = options_empty(oo, options_search("pane-colours").unwrap());
-            options_array_set_bytes(o, "0", Some(b"red"), false).unwrap();
-            let err = options_array_set_bytes(o, "1", Some(b"nonsense"), false).unwrap_err();
+            (*o).array_set_bytes("0", Some(b"red"), false).unwrap();
+            let err = (*o)
+                .array_set_bytes("1", Some(b"nonsense"), false)
+                .unwrap_err();
             assert_eq!(err.to_bytes(), b"bad colour: nonsense");
             options_free(oo);
         }
@@ -3575,8 +3430,8 @@ mod tests {
         unsafe {
             let oo = options_create(None);
             let o = options_empty(oo, options_search("status-format").unwrap());
-            options_array_set_bytes(o, "0", Some(b"a"), false).unwrap();
-            options_array_set_bytes(o, "1", Some(b"b"), false).unwrap();
+            (*o).array_set_bytes("0", Some(b"a"), false).unwrap();
+            (*o).array_set_bytes("1", Some(b"b"), false).unwrap();
             let unset = |name: &str, key: Option<&str>| {
                 options_remove_or_default_name(&mut *oo, name, key.map(str::as_bytes))
             };
