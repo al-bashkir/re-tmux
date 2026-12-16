@@ -15,7 +15,7 @@
 //! The state of a control client (the queue of its output, its panes and window sizes, its
 //! events) and the rules that need no client: what the age of a block decides, which lines go out,
 //! how output bytes are escaped and how input is cut into lines. `control.rs` has the functions
-//! that read the client and the panes through pointers and call these.
+//! that read the client and the panes by ID and call these.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
@@ -36,8 +36,6 @@ pub const CONTROL_PANE_PAUSED: i32 = 2;
 
 /// What a control client has for a pane.
 pub struct ControlPane {
-    pub pane: u32,
-
     pub offset: window_pane_offset,
     pub queued: window_pane_offset,
 
@@ -52,17 +50,15 @@ pub struct ControlPane {
 }
 
 impl ControlPane {
-    /// A pane that starts at `offset`. It is in a box that does not move: `control_pane_offset`
-    /// gives a pointer to its offset.
-    pub fn new(pane: u32, offset: window_pane_offset) -> Box<Self> {
-        Box::new(Self {
-            pane,
+    /// A pane that starts at `offset`.
+    pub fn new(offset: window_pane_offset) -> Self {
+        Self {
             offset,
             queued: offset,
             flags: 0,
             pending: false,
             blocks: VecDeque::new(),
-        })
+        }
     }
 }
 
@@ -93,7 +89,7 @@ pub enum AgeCheck {
 /// The state of a control client. The client owns it from `control_start` to `control_stop`.
 pub struct ControlState {
     /// The panes by ID (the order of the IDs).
-    pub panes: BTreeMap<u32, Box<ControlPane>>,
+    pub panes: BTreeMap<u32, ControlPane>,
     /// The window sizes that the client set, by window ID.
     pub windows: BTreeMap<u32, (u32, u32)>,
 
@@ -116,7 +112,9 @@ pub struct ControlState {
     /// client it is none: the read event writes (see `write_event`).
     pub write_event: Option<BufferEvent>,
 
-    pub subs: *mut monitor_set,
+    /// The subscriptions of the client (`refresh-client -B`). The client owns the set from
+    /// `control_start`, and `control_stop` ends it.
+    pub subs: Option<MonitorSet>,
 
     /// Depth of open %begin/%end guard blocks and notifications deferred until the outermost
     /// block closes.
@@ -138,7 +136,7 @@ impl ControlState {
             queued_reply_bytes: 0,
             read_event: None,
             write_event: None,
-            subs: std::ptr::null_mut(),
+            subs: None,
             guard_depth: 0,
             deferred: VecDeque::new(),
         })
@@ -216,6 +214,16 @@ impl ControlState {
             self.write_event().write(&line);
             self.write_event().write(b"\n");
         }
+    }
+
+    /// Drop the panes with the output queued for them, and the list of the panes that have output to
+    /// write. The panes go in the order of their IDs.
+    pub fn reset_offsets(&mut self) {
+        while let Some(&id) = self.panes.keys().next() {
+            self.discard_pane(id);
+            self.panes.remove(&id);
+        }
+        self.pending.clear();
     }
 
     /// Drop the queued output of all the panes and stop reading commands (`control_discard`).
@@ -378,7 +386,7 @@ mod tests {
     /// block behind it.
     fn state_with_block(t: u64) -> Box<ControlState> {
         let mut state = ControlState::new();
-        let mut cp = ControlPane::new(5, window_pane_offset { used: 0 });
+        let mut cp = ControlPane::new(window_pane_offset { used: 0 });
         let seq = state.push_block(ControlBlock {
             size: 10,
             line: None,
@@ -402,7 +410,7 @@ mod tests {
         assert_eq!(state.check_age(5, 1000, None, b"c"), None);
         state
             .panes
-            .insert(5, ControlPane::new(5, window_pane_offset { used: 0 }));
+            .insert(5, ControlPane::new(window_pane_offset { used: 0 }));
         assert_eq!(state.check_age(5, 1000, None, b"c"), None);
 
         // A block from the future, or of this time, is no age.

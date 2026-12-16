@@ -70,18 +70,6 @@ pub fn fnmatch_c(pattern: &std::ffi::CStr, name: &std::ffi::CStr, flags: c_int) 
     unsafe { ::libc::fnmatch(pattern.as_ptr(), name.as_ptr(), flags) == 0 }
 }
 
-/// Copy one value of type `T` (`memcpy` of `size_of::<T>()` bytes). The result is `dest`.
-///
-/// # Safety
-///
-/// `src` must be valid for a read and `dest` for a write of one `T`, and the two ranges must not
-/// overlap. The caller must make sure that a bitwise copy of the value is correct for `T`.
-pub unsafe fn memcpy__<T>(dest: *mut T, src: *const T) -> *mut T {
-    // SAFETY: the caller guarantees that both pointers are valid for `size_of::<T>()` bytes and
-    // that the ranges do not overlap.
-    unsafe { ::libc::memcpy(dest as *mut c_void, src as *const c_void, size_of::<T>()).cast() }
-}
-
 /// Set or read the locale of the process (`setlocale`).
 ///
 /// # Safety
@@ -209,20 +197,6 @@ pub unsafe fn tzset() {
     // the environment or the time zone state during the call.
     unsafe { tzset() }
 }
-
-#[cfg(target_os = "linux")]
-macro_rules! errno {
-    () => {
-        *::libc::__errno_location()
-    };
-}
-#[cfg(target_os = "macos")]
-macro_rules! errno {
-    () => {
-        *::libc::__error()
-    };
-}
-pub(crate) use errno;
 
 /// The `errno` of this thread.
 #[cfg(target_os = "linux")]

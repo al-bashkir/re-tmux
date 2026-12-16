@@ -27,10 +27,9 @@
 #![deny(unsafe_code)]
 
 mod libc;
-pub(crate) use crate::libc::errno;
+pub(crate) use crate::libc::free_;
 pub(crate) use crate::libc::*;
 pub(crate) use crate::libc::{c_eprintln, c_println};
-pub(crate) use crate::libc::{free_, memcpy__};
 
 // libevent2
 mod event_;
@@ -165,7 +164,7 @@ use std::{
     ffi::{
         CStr, CString, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulonglong, c_void,
     },
-    mem::{size_of, zeroed},
+    mem::size_of,
     ptr::{NonNull, null, null_mut},
     sync::{
         Mutex,
@@ -329,14 +328,6 @@ const _PATH_DEFPATH_STR: &str = "/usr/bin:/bin";
 const _PATH_DEVNULL: *const u8 = c!("/dev/null");
 const _PATH_VI: &str = "/usr/bin/vi";
 const TTY_NAME_MAX: usize = 32;
-
-#[inline]
-const fn transmute_ptr<T>(value: Option<NonNull<T>>) -> *mut T {
-    match value {
-        Some(ptr) => ptr.as_ptr(),
-        None => null_mut(),
-    }
-}
 
 #[inline]
 #[expect(unsafe_code, reason = "not converted yet")]
@@ -3019,13 +3010,6 @@ impl client {
             .as_deref()
             .map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
     }
-
-    /// The number of the output descriptor, or -1 if there is none: see `fd_raw`.
-    fn out_fd_raw(&self) -> c_int {
-        self.out_fd
-            .as_deref()
-            .map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
-    }
 }
 
 /// Monitor.
@@ -3042,18 +3026,6 @@ enum monitor_type {
 const MONITOR_NOTIFY_INITIAL: u32 = 0x1;
 /// Report only a value that is true.
 const MONITOR_NOTIFY_TRUE: u32 = 0x2;
-/// A change that a monitor reports: the strings end at their first NUL, as C strings do.
-struct monitor_change<'a> {
-    name: &'a [u8],
-    value: &'a [u8],
-    last: Option<&'a [u8]>,
-
-    c: *mut client,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-}
-type monitor_cb = unsafe fn(*mut monitor_change<'_>, *mut c_void);
 
 const KEY_BINDING_REPEAT: i32 = 0x1;
 

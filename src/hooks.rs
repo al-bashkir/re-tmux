@@ -13,10 +13,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The hooks: commands that run when an event fires, and the hooks that run when the value of a
-//! subscription changes (`set-hook -B`). The callback of a monitor set gets a pointer from the
-//! monitor code; it is the only unsafe code of the file.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+//! subscription changes (`set-hook -B`).
+#![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -50,7 +48,7 @@ struct hooks_monitor {
     owner: OptionsOwner,
 
     /// The set of the subscription. It ends with the monitor (`hooks_monitor_free`).
-    set: Option<Box<monitor_set>>,
+    set: Option<MonitorSet>,
     sink: Option<EventsSinkId>,
     fs: cmd_find_state,
 
@@ -412,18 +410,12 @@ fn hooks_pane_window(wp: PaneId) -> Option<WindowId> {
 /// Fire a hook monitor event: the value of a subscription changed. The formats of the
 /// subscription do not start jobs, and neither do the formats that expand the hook.
 ///
-/// # Safety
-/// `change_ptr` points to a monitor change that is valid for this call, and its objects are live.
-/// `data` is the ID of the monitor that `hooks_monitor_add` made for the monitor set, in its bits.
-#[expect(unsafe_code)]
-unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change<'_>, data: *mut c_void) {
-    let hm: HooksMonitorId = id_from_bits(data);
-    // The monitor set is destroyed when the monitor is freed, so the monitor is there.
+/// `hm` is the monitor that `hooks_monitor_add` made for the monitor set. The set is dropped when
+/// the monitor is freed, so the monitor is there.
+pub fn hooks_monitor_fire(hm: HooksMonitorId, change: &MonitorChange<'_>) {
     let Some((sink, monitor_fs)) = hooks_monitor_with(hm, |hm| (hm.sink, hm.fs)) else {
         return;
     };
-    // SAFETY: the caller gives a valid change.
-    let change = unsafe { &*change_ptr };
     let mut ep = event_payload_create();
 
     // The sink of the monitor takes the event, and no other sink does.
@@ -431,15 +423,7 @@ unsafe fn hooks_monitor_cb(change_ptr: *mut monitor_change<'_>, data: *mut c_voi
         event_payload_set_sink(&mut ep, "_hooks_monitor", sink);
     }
 
-    // SAFETY: the caller gives live objects: each pointer is null or valid for this call.
-    let (c, s, wl, wp) = unsafe {
-        (
-            NonNull::new(change.c).map(|c| client_id_of(c.as_ptr())),
-            NonNull::new(change.s).map(|s| session_id_of(s.as_ptr())),
-            NonNull::new(change.wl).map(|wl| winlink_id_of(wl.as_ptr())),
-            NonNull::new(change.wp).map(|wp| pane_id_of(wp.as_ptr())),
-        )
-    };
+    let (c, s, wl, wp) = (change.c, change.s, change.wl, change.wp);
     let wl_parts = wl.map(|wl| hooks_winlink_parts(wl).unwrap_or((None, None, 0)));
 
     let flags = cmd_find_flags::empty();
@@ -542,10 +526,9 @@ pub fn hooks_monitor_add(
     });
     // A session that is gone from its table is left out. The monitor is freed only by
     // `hooks_monitor_free`, which removes the sink and ends the set first.
-    let set = monitor_set::new_session(
+    let set = MonitorSet::for_session(
         s.filter(|&s| !session_ptr_any(s).is_null()),
-        hooks_monitor_cb,
-        id_bits(hm),
+        MonitorTarget::Hook(hm),
     );
     let sink = events_add_sink(name, hooks_monitor_hook_cb, id_bits(hm));
     // The monitor set copies the name and the format.

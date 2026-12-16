@@ -11,9 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: two items use `unsafe`, each with its own `expect`: `spawn_reset_control_clients`
-// (the control code takes pointers of the client and of the pane), and
-// `spawn_editor_draw_waiting` (the screen write takes the pointer of a screen).
+// No forbid: `spawn_editor_draw_waiting` uses `unsafe`, with its own `expect` (the screen write
+// takes the pointer of a screen).
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -390,23 +389,13 @@ fn spawn_cwd(g: &Spawn<'_>, c: Option<ClientId>, ts: Option<SessionId>) -> Optio
 }
 
 /// Tell the control clients that the buffer of a pane is replaced: what they had queued of the old
-/// buffer is dropped (adapter for the control code, which takes pointers).
-#[expect(
-    unsafe_code,
-    reason = "control_reset_pane takes the pointers of a client and of a pane"
-)]
+/// buffer is dropped.
 fn spawn_reset_control_clients(wp: PaneId) {
-    let wp = pane_ptr_any(wp);
-    if wp.is_null() {
-        return;
-    }
-    for c in all_clients().map(NonNull::as_ptr) {
-        // SAFETY: the table gave the client just now, and the pane is the pointer of a pane that
-        // the table holds. `control_reset_pane` removes neither of them.
-        unsafe {
-            if (*c).flags.intersects(client_flag::CONTROL) {
-                control_reset_pane(c, wp);
-            }
+    for c in all_client_ids() {
+        if client_flags_and_session(c)
+            .is_some_and(|(flags, _)| flags.intersects(client_flag::CONTROL))
+        {
+            control_reset_pane(c, wp);
         }
     }
 }

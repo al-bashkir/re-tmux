@@ -13,13 +13,9 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The client process: it connects to the server (and starts it when it has to), tells the server
 //! who it is, sends the command, and handles the messages of the server until the server is done.
-//! The state of the process is in one struct (`ClientProcess`). What is still unsafe is marked
-//! with `expect(unsafe_code)`: the wait of a control client for its terminal
-//! (`client_wait_control_exit`), which calls an unsafe function of `control.rs`. The shell that the
-//! client runs gets `SHELL` in the environment of the exec, and the environment of the client does
-//! not change.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+//! The state of the process is in one struct (`ClientProcess`). The shell that the client runs gets
+//! `SHELL` in the environment of the exec, and the environment of the client does not change.
+#![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::io::{IsTerminal, Write};
@@ -529,11 +525,8 @@ pub fn client_main(command: &[CString], mut flags: client_flag, feat: i32) -> i3
 }
 
 /// Wait for the terminal to send an empty line or to close, after `%exit` of a control client.
-#[expect(unsafe_code)]
 fn client_wait_control_exit() {
-    // SAFETY: the standard input is open for the whole life of the process, and the function only
-    // reads it. The function is for the main thread of the client, which owns the terminal.
-    unsafe { control_wait_exit(STDIN_FILENO) };
+    control_wait_exit(std::io::stdin().as_fd());
 }
 
 /// Tell the server who the client is: its flags, terminal, directory, terminal capabilities,

@@ -12,26 +12,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![expect(unsafe_code, reason = "not converted yet")]
+// Only the code for macOS uses `unsafe`: a Linux build has none left.
+#![cfg_attr(target_os = "macos", expect(unsafe_code, reason = "not converted yet"))]
 #[cfg(target_os = "macos")]
 use crate::libc;
 use crate::*;
-
-/// Make reads and writes on `fd` block (`state` is not 0) or not (`state` is 0). An error is
-/// ignored, as in C (adapter for the callers that hold a raw descriptor).
-///
-/// # Safety
-///
-/// `fd` is an open descriptor, or it is negative.
-pub unsafe fn setblocking(fd: c_int, state: c_int) {
-    // A negative number is no descriptor, and `BorrowedFd` cannot hold it: `fcntl` refuses it.
-    if fd < 0 {
-        return;
-    }
-    // SAFETY: the caller gives an open descriptor. The borrow ends in this function.
-    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-    let _ = crate::sys::setblocking(fd, state != 0);
-}
 
 /// The name of the process that runs in the foreground of the terminal `fd`: the first word of its
 /// command line (it ends at the first NUL). None if the terminal has no such process, or the name

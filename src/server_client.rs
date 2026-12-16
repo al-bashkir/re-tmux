@@ -4218,6 +4218,8 @@ fn server_client_report_theme(id: ClientId, theme: client_theme) {
 #[cfg(test)]
 #[expect(unsafe_code)]
 mod tests {
+    use std::mem::zeroed;
+
     use super::*;
     use crate::compat::imsg::{IMSG_HEADER_SIZE, ImsgHdr};
 

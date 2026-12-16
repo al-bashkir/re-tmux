@@ -11,11 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: `control_window_size` calls `control_get_window_size`, which reads the raw control
-// state of a client, and `update_window_offset` calls `tty_update_window_offset`, which follows the
-// session pointers of the clients.
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![forbid(unsafe_code)]
 
 use crate::libc::sscanf_size;
 use crate::options_::*;
@@ -75,20 +71,8 @@ fn client_size(c: ClientId) -> Option<ClientSize> {
 }
 
 /// The size that a control client has for a window (`refresh-client -C @window:WxH`), or none.
-///
-/// (adapter for control.rs; known gap: the control state of a client is a raw field)
 fn control_window_size(c: ClientId, w: WindowId) -> Option<(u32, u32)> {
-    let cp = client_ptr_any(c);
-    if cp.is_null() {
-        return None;
-    }
-    let (mut cx, mut cy) = (0, 0);
-    // SAFETY: `cp` is the pointer of the client with this ID, from the table just now, and the
-    // call runs no other server code, so the client stays valid. The call reads the field
-    // `control_state` of the client and the tree of control windows that it points to. The
-    // control client code (control.rs) is the only writer of them, and it does not run here.
-    let found = unsafe { control_get_window_size(cp, w.0, &raw mut cx, &raw mut cy) };
-    found.then_some((cx, cy))
+    control_get_window_size(c, w.0)
 }
 
 /// The pane that a window is zoomed on, or none if it is not zoomed.

@@ -122,20 +122,6 @@ fn index_add(index: &mut winlinks, idx: i32) -> Option<WinlinkId> {
     Some(id)
 }
 
-/// The winlink in an index that shows a window (adapter for the old callers that have the index
-/// and the window as pointers).
-///
-/// # Safety
-/// `wwl` points to an index that stays valid for this call.
-pub unsafe fn winlink_find_by_window(
-    wwl: *mut winlinks,
-    w: *mut window,
-) -> Option<NonNull<winlink>> {
-    // SAFETY: the caller gives a valid index. The reference lives for this call only.
-    index_find(unsafe { &*wwl }, |wl| wl.window_ptr() == w)
-        .and_then(|id| NonNull::new(winlink_ptr(id)))
-}
-
 /// Take a winlink out of the list of the winlinks of a window.
 fn window_unlink_winlink(w: WindowId, wl: WinlinkId) {
     with_state(|st| {
@@ -2191,10 +2177,6 @@ pub fn pane_is_floating_id(id: PaneId) -> bool {
 pub fn window_pane_find_by_id_str(s: &str) -> Option<PaneId> {
     let id = PaneId(strtonum_(s.strip_prefix('%')?, 0, u32::MAX).ok()?);
     with_state(|st| st.panes.find(id)).map(|_| id)
-}
-
-pub fn window_pane_find_by_id(id: u32) -> *mut window_pane {
-    with_state(|s| s.panes.find(PaneId(id))).map_or(null_mut(), NonNull::as_ptr)
 }
 
 /// The live pane with this number, as an ID (none if there is no such pane).
@@ -4672,25 +4654,6 @@ pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, 
     Ok(true)
 }
 
-pub unsafe fn window_pane_get_new_data(
-    wp: *mut window_pane,
-    wpo: *mut window_pane_offset,
-    size: *mut usize,
-) -> *mut c_void {
-    // SAFETY: the caller gives a live pane `wp`, an offset `wpo` (the offset of the pane or of a
-    // pipe or control reader) that is valid, and `size` that is valid to write. `used` is not
-    // less than `base_offset` and not more than the buffer length (the callers keep the offsets
-    // with `window_pane_update_used_data`), so the pointer is inside the buffer. A pane that has
-    // no event (its pty is closed) has no data.
-    unsafe {
-        let (data, len) =
-            window_pane_get_new_data_id(pane_id_of(wp), *wpo, |d| (d.as_ptr(), d.len()))
-                .unwrap_or((std::ptr::null(), 0));
-        *size = len;
-        data.cast_mut().cast()
-    }
-}
-
 /// Give `f` the new data of a live pane (what the offset of the pane has not used), and then mark
 /// it as used. The time of the last output is set if there is data. A pane that is gone, or that
 /// has no event, has no data. `f` does not change the input of the event of the pane: the replies
@@ -4735,20 +4698,10 @@ pub fn window_pane_with_new_data(id: PaneId, f: impl FnOnce(&[u8])) {
     });
 }
 
-pub unsafe fn window_pane_update_used_data(
-    wp: *mut window_pane,
-    wpo: *mut window_pane_offset,
-    size: usize,
-) {
-    // SAFETY: the caller gives a live pane `wp` and a valid offset `wpo` (see
-    // `window_pane_get_new_data`).
-    unsafe { *wpo = window_pane_update_used_data_id(pane_id_of(wp), *wpo, size) };
-}
-
 /// Give `f` the new data of a pane for an offset (what the offset has not used), and give back
 /// what `f` gives. None if the pane is gone. A pane that has no event (its pty is closed) has no
-/// data: `f` gets an empty slice. The caller keeps the offset: `window_pane_update_used_data_id`
-/// gives the next one. `f` does not change the input of the event of the pane.
+/// data: `f` gets an empty slice. The caller keeps the offset (`PaneBuffer::advance` gives the next
+/// one). `f` does not change the input of the event of the pane.
 pub fn window_pane_get_new_data_id<R>(
     id: PaneId,
     wpo: window_pane_offset,
@@ -4779,24 +4732,44 @@ pub fn window_pane_get_new_data_id<R>(
     Some(f(data))
 }
 
-/// Mark up to `size` bytes of the new data of a pane as used in an offset, and give the new offset.
-/// The size is cut to what the buffer still has after the offset (a pane that has no event has no
-/// data). A pane that is gone leaves the offset as it is.
-pub fn window_pane_update_used_data_id(
-    id: PaneId,
-    mut wpo: window_pane_offset,
-    size: usize,
-) -> window_pane_offset {
+/// What the code of a control client needs of the buffer of a pane, read in one scope: the offset
+/// of the pane, its window, the start of the buffer in the offsets (`base_offset`) and the length of
+/// the input (0 for a pane that has no event).
+#[derive(Clone, Copy)]
+pub struct PaneBuffer {
+    pub offset: window_pane_offset,
+    pub window: Option<WindowId>,
+    base: usize,
+    len: usize,
+}
+
+impl PaneBuffer {
+    /// The size of the new data for an offset. An offset that is behind the start of the buffer or
+    /// after its end has none (C reads outside the buffer there).
+    pub fn new_size(&self, wpo: window_pane_offset) -> usize {
+        self.len.saturating_sub(wpo.used.wrapping_sub(self.base))
+    }
+
+    /// Mark up to `size` bytes of the new data as used in an offset. The size is cut to what the
+    /// buffer still has after the offset. An offset that is behind the start of the buffer (a paused
+    /// pane that the server cut the buffer after) wraps, as in C: the offset goes to the end of the
+    /// buffer.
+    pub fn advance(&self, wpo: &mut window_pane_offset, size: usize) {
+        let used = wpo.used.wrapping_sub(self.base);
+        wpo.used = wpo.used.wrapping_add(size.min(self.len.wrapping_sub(used)));
+    }
+}
+
+/// The buffer of a pane, live or closed. None if the pane is gone.
+pub fn window_pane_buffer(id: PaneId) -> Option<PaneBuffer> {
     with_state(|s| {
-        s.panes.with_any(id, |p| {
-            // An offset that is behind the start of the buffer (a paused pane that the server cut
-            // the buffer after) wraps, as in C: the offset goes to the end of the buffer.
-            let used = wpo.used.wrapping_sub(p.base_offset);
-            let len = p.event.as_ref().map_or(0, |event| event.input().len());
-            wpo.used = wpo.used.wrapping_add(size.min(len.wrapping_sub(used)));
+        s.panes.with_any(id, |p| PaneBuffer {
+            offset: p.offset,
+            window: p.window_id,
+            base: p.base_offset,
+            len: p.event.as_ref().map_or(0, |event| event.input().len()),
         })
-    });
-    wpo
+    })
 }
 
 /// Set the cursor of the screen that a pane shows to the default of its options (the options are read
@@ -5724,8 +5697,9 @@ mod tests {
             assert_eq!(session_winlink_count(SessionId((*s).id)), 5);
             // The two that index_add made last have no window yet.
             assert_eq!(
-                winlink_find_by_window(&raw mut (*s).windows, window_find_by_id(920))
-                    .map(|wl| (*wl.as_ptr()).idx),
+                index_find(&(*s).windows, |wl| wl.window_ptr()
+                    == window_find_by_id(920))
+                .map(|wl| (*winlink_ptr(wl)).idx),
                 Some(0)
             );
         }
@@ -6571,19 +6545,21 @@ mod tests {
             window_pane_get_new_data_id(PaneId(7), offset, <[u8]>::len),
             None
         );
-        assert_eq!(
-            window_pane_update_used_data_id(PaneId(1), offset, usize::MAX).used,
-            0
-        );
+        let advance = |mut offset: window_pane_offset, size| {
+            let buffer = window_pane_buffer(PaneId(1)).expect("the pane is in the table");
+            buffer.advance(&mut offset, size);
+            offset.used
+        };
+        assert_eq!(advance(offset, usize::MAX), 0);
 
         // An offset behind the start of the buffer wraps as in C: it goes to the end of the buffer
         // (the start plus its length, here 10 + 0).
         with_state(|s| s.panes.with_mut_any(PaneId(1), |p| p.base_offset = 10));
         let behind = window_pane_offset { used: 3 };
-        assert_eq!(
-            window_pane_update_used_data_id(PaneId(1), behind, usize::MAX).used,
-            10
-        );
+        assert_eq!(advance(behind, usize::MAX), 10);
+        // It has no new data.
+        let buffer = window_pane_buffer(PaneId(1)).expect("the pane is in the table");
+        assert_eq!(buffer.new_size(behind), 0);
     }
 
     #[test]

@@ -13,11 +13,10 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 //! The subscriptions of a client (control mode) and of a hook (`-B`). A set checks its
 //! subscriptions once a second and reports a value that changed. The sets are in a table by ID:
-//! the timer gets the ID and looks the set up when it runs. The pointer functions at the end are
-//! the adapters for the code that holds a `*mut monitor_set` (`control.rs`); they are the only
-//! unsafe code of the file. The hooks own their sets as boxes and use the methods of `monitor_set`.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+//! the timer gets the ID and looks the set up when it runs. The owner of a set (a control client or
+//! a hook monitor) holds a `MonitorSet`, which ends the set when it drops. A change goes to the
+//! target that the set has (`MonitorTarget`).
+#![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -80,13 +79,34 @@ impl MonitorItem {
     }
 }
 
+/// Who gets the changes of a set.
+#[derive(Clone, Copy)]
+pub enum MonitorTarget {
+    /// The hook monitor that runs a hook (`set-hook -B`).
+    Hook(HooksMonitorId),
+    /// The control client that gets a `%subscription-changed` line.
+    Control(ClientId),
+}
+
+/// A change that a set reports: the strings end at their first NUL, as C strings do. The objects
+/// are those that the check found the value for.
+pub struct MonitorChange<'a> {
+    pub name: &'a [u8],
+    pub value: &'a [u8],
+    pub last: Option<&'a [u8]>,
+
+    pub c: Option<ClientId>,
+    pub s: Option<SessionId>,
+    pub wl: Option<WinlinkId>,
+    pub wp: Option<PaneId>,
+}
+
 /// Monitored subscription set.
-struct MonitorSet {
+struct SetEntry {
     client: Option<ClientId>,
     /// The session of a set that has no client. The set holds a reference to it.
     session: Option<SessionId>,
-    cb: monitor_cb,
-    data: *mut c_void,
+    target: MonitorTarget,
 
     /// The subscriptions by name (the order of the bytes, as `strcmp` gives it).
     items: BTreeMap<Vec<u8>, MonitorItem>,
@@ -96,13 +116,13 @@ struct MonitorSet {
 
 thread_local! {
     /// The sets of the server, by ID.
-    static SETS: RefCell<BTreeMap<MonitorId, MonitorSet>> = const { RefCell::new(BTreeMap::new()) };
+    static SETS: RefCell<BTreeMap<MonitorId, SetEntry>> = const { RefCell::new(BTreeMap::new()) };
     static NEXT_SET: Cell<u64> = const { Cell::new(1) };
 }
 
 /// Run `f` on the set with this ID. It gives none if the set is gone. `f` calls nothing outside
-/// this file: a callback of a set runs after `f`.
-fn with_set<R>(id: MonitorId, f: impl FnOnce(&mut MonitorSet) -> R) -> Option<R> {
+/// this file: the target of a set is told after `f`.
+fn with_set<R>(id: MonitorId, f: impl FnOnce(&mut SetEntry) -> R) -> Option<R> {
     SETS.with(|sets| sets.borrow_mut().get_mut(&id).map(f))
 }
 
@@ -191,7 +211,6 @@ fn monitor_forget_unseen(entries: &mut BTreeMap<(u32, u32), MonitorLast>, genera
 }
 
 /// Report a changed value.
-#[expect(unsafe_code)]
 fn monitor_report(
     id: MonitorId,
     name: &[u8],
@@ -201,11 +220,11 @@ fn monitor_report(
     value: &[u8],
     last: Option<&[u8]>,
 ) {
-    let Some((client, cb, data)) = with_set(id, |ms| {
+    let Some((client, target)) = with_set(id, |ms| {
         let me = ms.items.get_mut(name)?;
         me.fire_count = me.fire_count.wrapping_add(1);
         me.fire_time = current_time();
-        Some((ms.client, ms.cb, ms.data))
+        Some((ms.client, ms.target))
     })
     .flatten() else {
         return;
@@ -217,19 +236,20 @@ fn monitor_report(
         _b(value)
     );
 
-    let mut change = monitor_change {
+    let change = MonitorChange {
         name: until_nul(name),
         value: until_nul(value),
         last: last.map(until_nul),
-        c: client.map_or(std::ptr::null_mut(), client_ptr_any),
-        s: s.map_or(std::ptr::null_mut(), session_ptr_any),
-        wl: wl.map_or(std::ptr::null_mut(), winlink_ptr),
-        wp: wp.map_or(std::ptr::null_mut(), pane_ptr_any),
+        c: client,
+        s,
+        wl,
+        wp,
     };
-    // SAFETY: `cb` and `data` are the callback and the data that the caller of the creation gave
-    // together. The pointers of the change are null or of objects that are in their tables. No
-    // borrow of the sets is open.
-    unsafe { cb(&raw mut change, data) };
+    // No borrow of the sets is open.
+    match target {
+        MonitorTarget::Hook(hm) => hooks_monitor_fire(hm, &change),
+        MonitorTarget::Control(c) => control_sub_change(c, &change),
+    }
 }
 
 /// Check a value against its last value and report if changed.
@@ -507,8 +527,7 @@ extern "C-unwind" fn monitor_timer(_fd: i32, _events: i16, arg: *mut c_void) {
 fn monitor_create_id(
     client: Option<ClientId>,
     session: Option<SessionId>,
-    cb: monitor_cb,
-    data: *mut c_void,
+    target: MonitorTarget,
 ) -> MonitorId {
     let id = MonitorId(NEXT_SET.replace(NEXT_SET.get() + 1));
     if let Some(s) = session {
@@ -517,11 +536,10 @@ fn monitor_create_id(
     SETS.with(|sets| {
         sets.borrow_mut().insert(
             id,
-            MonitorSet {
+            SetEntry {
                 client,
                 session,
-                cb,
-                data,
+                target,
                 items: BTreeMap::new(),
                 timer: Timer::new(),
                 generation: 0,
@@ -646,35 +664,43 @@ fn monitor_get_fire_time_id(id: MonitorId, name: &[u8]) -> time_t {
     with_set(id, |ms| ms.items.get(name).map_or(0, |me| me.fire_time)).unwrap_or(0)
 }
 
-/// The handle that old code holds for a set: a pointer to a box that has the ID. The set itself is
-/// in the table, so the callbacks of the timer need no pointer.
-pub struct monitor_set {
+/// The handle of a set: its ID. The set itself is in the table, so the callbacks of the timer need
+/// no pointer. The owner ends the set with `end`; a handle that drops with no `end` (the server
+/// state at the exit of the thread) leaves the set where it is, as C does. A set that has a
+/// session holds a reference to it: `end` must not run inside a scope of a table.
+pub struct MonitorSet {
     id: MonitorId,
 }
 
-/// The handle of a new set.
-fn monitor_handle(id: MonitorId) -> *mut monitor_set {
-    Box::into_raw(Box::new(monitor_set { id }))
-}
-
-impl monitor_set {
-    /// Make a monitor set for a session, or for no session, and own its handle. End it with
-    /// `end`.
-    pub fn new_session(s: Option<SessionId>, cb: monitor_cb, data: *mut c_void) -> Box<Self> {
-        Box::new(Self {
-            id: monitor_create_id(None, s, cb, data),
-        })
-    }
-
+impl MonitorSet {
     /// End the set, with its timer and its subscriptions.
     pub fn end(self) {
         monitor_destroy_id(self.id);
+    }
+
+    /// Make a monitor set for a session, or for no session.
+    pub fn for_session(s: Option<SessionId>, target: MonitorTarget) -> Self {
+        Self {
+            id: monitor_create_id(None, s, target),
+        }
+    }
+
+    /// Make a monitor set for a client.
+    pub fn for_client(c: ClientId, target: MonitorTarget) -> Self {
+        Self {
+            id: monitor_create_id(Some(c), None, target),
+        }
     }
 
     /// Add a subscription. It replaces one of the same name. The name and the format are bytes
     /// as they are.
     pub fn add(&self, name: &[u8], type_: monitor_type, id: i32, format: &[u8], flags: u32) {
         monitor_add_id(self.id, name, type_, id, format, flags);
+    }
+
+    /// Remove a subscription.
+    pub fn remove(&self, name: &[u8]) {
+        monitor_remove_id(self.id, name);
     }
 
     /// The number of times a subscription has fired.
@@ -686,96 +712,6 @@ impl monitor_set {
     pub fn fire_time(&self, name: &[u8]) -> time_t {
         monitor_get_fire_time_id(self.id, name)
     }
-}
-
-/// The ID of a set, from its handle.
-///
-/// # Safety
-/// `ms` is a handle that `monitor_create_client` or `monitor_create_session` gave, and
-/// `monitor_destroy` has not freed.
-#[expect(unsafe_code)]
-unsafe fn monitor_id_of(ms: *const monitor_set) -> MonitorId {
-    // SAFETY: the caller gives a handle that is valid.
-    unsafe { (*ms).id }
-}
-
-/// The bytes of a C string.
-///
-/// # Safety
-/// `s` points to a C string.
-#[expect(unsafe_code)]
-unsafe fn monitor_c_bytes<'a>(s: *const u8) -> &'a [u8] {
-    // SAFETY: the caller gives a C string.
-    unsafe { CStr::from_ptr(s.cast()) }.to_bytes()
-}
-
-/// Create a client monitor set.
-///
-/// # Safety
-/// `c` points to a valid client.
-#[expect(unsafe_code)]
-pub unsafe fn monitor_create_client(
-    c: *mut client,
-    cb: monitor_cb,
-    data: *mut c_void,
-) -> *mut monitor_set {
-    // SAFETY: the caller gives a valid client.
-    monitor_handle(monitor_create_id(
-        Some(unsafe { client_id_of(c) }),
-        None,
-        cb,
-        data,
-    ))
-}
-
-/// Destroy a monitor set.
-///
-/// # Safety
-/// `ms` is null or a handle that `monitor_destroy` has not freed. Nothing uses it after the call.
-#[expect(unsafe_code)]
-pub unsafe fn monitor_destroy(ms: *mut monitor_set) {
-    if ms.is_null() {
-        return;
-    }
-    // SAFETY: the caller gives a handle that is valid, and it is made by `Box::into_raw`.
-    let handle = unsafe { Box::from_raw(ms) };
-    monitor_destroy_id(handle.id);
-}
-
-/// Add a subscription.
-///
-/// # Safety
-/// `ms` is a valid handle, and `name` and `format` are C strings.
-#[expect(unsafe_code)]
-pub unsafe fn monitor_add(
-    ms: *mut monitor_set,
-    name: *const u8,
-    type_: monitor_type,
-    id: i32,
-    format: *const u8,
-    flags: u32,
-) {
-    // SAFETY: the caller gives a valid handle and C strings.
-    unsafe {
-        monitor_add_id(
-            monitor_id_of(ms),
-            monitor_c_bytes(name),
-            type_,
-            id,
-            monitor_c_bytes(format),
-            flags,
-        );
-    }
-}
-
-/// Remove a subscription.
-///
-/// # Safety
-/// `ms` is a valid handle, and `name` is a C string.
-#[expect(unsafe_code)]
-pub unsafe fn monitor_remove(ms: *mut monitor_set, name: *const u8) {
-    // SAFETY: the caller gives a valid handle and a C string.
-    unsafe { monitor_remove_id(monitor_id_of(ms), monitor_c_bytes(name)) };
 }
 
 #[cfg(test)]
