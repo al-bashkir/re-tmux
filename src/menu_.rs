@@ -414,11 +414,10 @@ pub fn menu_rect(id: MenuId) -> Option<(u32, u32, u32, u32)> {
     })
 }
 
-/// The screen of a menu, for the code that draws it on a terminal (adapter for the scene and the
-/// cursor of a client: they read the screen through a pointer). The pointer is valid until the
-/// menu closes; null if there is no such menu.
-pub fn menu_screen(id: MenuId) -> *mut screen {
-    with_state(|st| st.menus.with_mut(id, |md| &raw mut md.s)).unwrap_or(null_mut())
+/// Run `f` on the screen of a menu. It gives none if there is no such menu. `f` calls no server
+/// code that changes the table of the menus.
+pub fn menu_with_screen<R>(id: MenuId, f: impl FnOnce(&screen) -> R) -> Option<R> {
+    with_state(|st| st.menus.with(id, |md| f(&md.s)))
 }
 
 /// What a key does to a menu.

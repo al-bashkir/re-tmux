@@ -1778,8 +1778,9 @@ impl window {
         self.active_id.map_or(null_mut(), pane_ptr_any)
     }
 
-    /// The pointer of the modal pane, or null if there is none (adapter for the old code that
-    /// reads it through a raw pointer). It dereferences nothing.
+    /// The pointer of the modal pane, or null if there is none (for the tests that hold panes as
+    /// pointers). It dereferences nothing.
+    #[cfg(test)]
     fn modal_ptr(&self) -> *mut window_pane {
         self.modal_id.map_or(null_mut(), pane_ptr_any)
     }
@@ -2002,14 +2003,6 @@ impl session {
     /// reads it through a raw pointer). It dereferences nothing.
     fn curw_ptr(&self) -> *mut winlink {
         self.curw_id.map_or(null_mut(), winlink_ptr)
-    }
-
-    /// The options of the session. A session has them from its creation until `session_free`, so
-    /// this stops the process if they are gone.
-    fn options_ref(&self) -> &options {
-        self.options
-            .as_deref()
-            .unwrap_or_else(|| fatalx("the session has no options"))
     }
 
     /// The working directory as a C string, or null after `session_destroy`. Only the tests of the
@@ -2669,11 +2662,9 @@ struct status_line {
 }
 
 impl status_line {
-    /// The pointer of the active screen: the pushed screen, or the own screen (adapter for the
-    /// code that keeps a screen pointer to read it). It is valid until the screen is popped or the
-    /// client is freed (the box of the pushed screen does not move), and it is for reads only.
-    fn active_ptr(&self) -> *const screen {
-        std::ptr::from_ref(self.pushed.as_deref().unwrap_or(&self.screen))
+    /// The active screen: the pushed screen, or the own screen.
+    fn active(&self) -> &screen {
+        self.pushed.as_deref().unwrap_or(&self.screen)
     }
 }
 

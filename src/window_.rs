@@ -490,6 +490,8 @@ pub unsafe fn session_lastw_first(s: *const session) -> *mut winlink {
     unsafe { (*s).lastw.first() }.map_or(null_mut(), |&id| winlink_ptr(id))
 }
 
+/// The live window with this number, as a pointer (for the tests that hold windows as pointers).
+#[cfg(test)]
 pub fn window_find_by_id(id: u32) -> *mut window {
     window_find_id(id).map_or(null_mut(), window_ptr)
 }
@@ -3158,15 +3160,6 @@ pub fn window_pane_has_prompt_id(wp: PaneId) -> bool {
     window_pane_prompt_id(wp).is_some()
 }
 
-/// Does this pane have an open prompt (adapter for the code that has a pane pointer)?
-///
-/// # Safety
-/// `wp` points to a live or closed pane.
-pub unsafe fn window_pane_has_prompt(wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_has_prompt_id(unsafe { pane_id_of(wp) })
-}
-
 /// Replace the message and input of an open pane prompt.
 pub fn window_pane_update_prompt(wp: PaneId, msg: &[u8], input: &[u8]) {
     if let Some(id) = window_pane_prompt_id(wp) {
@@ -3242,29 +3235,6 @@ pub fn window_pane_prompt_key_id(
         window_pane_set_flags(wp, window_pane_flags::PANE_REDRAW);
     }
     result
-}
-
-/// Pass a key to a pane prompt (adapter for the code that has pointers).
-///
-/// # Safety
-/// `wp` points to a live pane. `c` is null or points to a live client. `m` is null or points to a
-/// valid mouse event.
-pub unsafe fn window_pane_prompt_key(
-    wp: *mut window_pane,
-    c: *mut client,
-    key: key_code,
-    m: *mut mouse_event,
-) -> prompt_key_result {
-    // SAFETY: the caller gives a live pane, a client that is null or live, and a mouse event
-    // that is null or valid.
-    unsafe {
-        window_pane_prompt_key_id(
-            pane_id_of(wp),
-            prompt_client(c),
-            key,
-            (!m.is_null()).then(|| *m),
-        )
-    }
 }
 
 /// Does the option `synchronize-panes` of the pane say that its input goes to the other panes of
@@ -3385,22 +3355,6 @@ pub fn window_pane_paste_id(id: PaneId, key: key_code, buf: &[u8]) {
     }
 }
 
-/// Write pasted data to the pane exactly as it was received (adapter for the old callers that have
-/// a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane. `buf` is null, or valid for `len` bytes.
-pub unsafe fn window_pane_paste(wp: *mut window_pane, key: key_code, buf: *mut u8, len: usize) {
-    let buf = if buf.is_null() {
-        &[]
-    } else {
-        // SAFETY: the caller gives a buffer of `len` bytes.
-        unsafe { std::slice::from_raw_parts(buf, len) }
-    };
-    // SAFETY: the caller gives a valid pane.
-    window_pane_paste_id(unsafe { pane_id_of(wp) }, key, buf);
-}
-
 /// Send a key to a pane: to its mode, or to its program, and to the other panes if the panes are
 /// synchronized. The mode gets the client, the session and the winlink that the key came from. A
 /// mouse key needs a mouse event: without one the result is -1.
@@ -3507,18 +3461,6 @@ pub unsafe fn window_pane_key(
 ) -> i32 {
     // SAFETY: the caller gives a valid pane and valid `c`, `s`, `wl` and `m`.
     unsafe { window_pane_key_id(pane_id_of(wp), c, s, wl, key, m) }
-}
-
-pub unsafe fn window_pane_is_visible(wp: *const window_pane) -> bool {
-    // SAFETY: the caller gives a live pane `wp` in a window: `window_ptr()` looks the window up
-    // by `window_id`, and the window is valid while the pane is in it. The function runs for
-    // each cell that the visible ranges find.
-    unsafe {
-        if !(*(*wp).window_ptr()).flags.intersects(window_flag::ZOOMED) {
-            return true;
-        }
-        (*wp).layout_cell.is_some()
-    }
 }
 
 /// Has the program in the pane exited (or has the pane no pty)? A pane that is gone has.
@@ -4455,10 +4397,11 @@ pub fn window_z_pane_ids(w: WindowId) -> PaneIdWalk {
     }))
 }
 
-/// The panes of a window in list order (adapter for the old loops over `w.panes`).
+/// The panes of a window in list order (for the tests that hold panes as pointers).
 ///
 /// # Safety
 /// `w` points to a live or closed window.
+#[cfg(test)]
 pub unsafe fn window_panes(w: *mut window) -> PaneWalk {
     PaneWalk::new(PaneIds {
         // SAFETY: the caller gives a valid window.

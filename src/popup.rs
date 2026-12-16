@@ -89,6 +89,7 @@ pub struct popup_data {
 pub static POPUP_OVERLAY: overlay_ops = overlay_ops {
     check: popup_check_cb,
     mode: popup_mode_cb,
+    with_screen: popup_with_screen_cb,
     draw: popup_draw_cb,
     key: popup_key_cb,
     free: popup_free_cb,
@@ -173,16 +174,21 @@ pub fn popup_init_ttyctx(id: PopupId, ttyctx: &mut tty_ctx) {
     ttyctx.target = TtyTarget::Popup(id);
 }
 
-/// The screen of a popup and the place of its cursor on the terminal.
-fn popup_mode_cb(id: PopupId) -> Option<(*mut screen, u32, u32)> {
-    popup_with_mut(id, |pd| {
+/// The mode of the screen of a popup and the place of its cursor on the terminal.
+fn popup_mode_cb(id: PopupId) -> Option<(mode_flag, u32, u32)> {
+    popup_with(id, |pd| {
         let border = u32::from(pd.border_lines != box_lines::BOX_LINES_NONE);
         (
-            &raw mut pd.s,
+            pd.s.mode,
             pd.px + border + pd.s.cx,
             pd.py + border + pd.s.cy,
         )
     })
+}
+
+/// Run a function on the screen of a popup. A popup that is gone gets no call.
+fn popup_with_screen_cb(id: PopupId, f: &mut OnScreen<'_>) {
+    popup_with(id, |pd| f(&pd.s));
 }
 
 /// Return parts of the input range which are not obstructed by the popup.

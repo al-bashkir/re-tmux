@@ -288,6 +288,22 @@ pub fn key_bindings_get(table: KeyTableId, key: key_code) -> *mut key_binding {
     key_bindings_with(table, false, |b| b.get_mut(&key).map(|bd| &raw mut **bd))
 }
 
+/// A copy of the binding of a key in a table, or none if there is no such binding. The commands
+/// are shared with the binding, not copied.
+pub fn key_bindings_get_copy(table: KeyTableId, key: key_code) -> Option<key_binding> {
+    with_state(|st| {
+        st.key_tables.with(table, |t| {
+            t.key_bindings.get(&key).map(|bd| key_binding {
+                key: bd.key,
+                cmdlist: Rc::clone(&bd.cmdlist),
+                note: bd.note.clone(),
+                flags: bd.flags,
+            })
+        })
+    })
+    .flatten()
+}
+
 /// What list-keys shows of a key binding, copied out of the table.
 pub struct KeyBindingInfo {
     pub key: key_code,
