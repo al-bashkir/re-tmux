@@ -408,33 +408,6 @@ pub fn tty_clipboard_query_id(c: ClientId) {
     with_client_tty(c, tty_clipboard_query);
 }
 
-/// Read a reply with the foreground or background colour of a terminal (adapter for the commands
-/// that have a client ID). It gives the result of `tty_keys_colours` (0, -1 or 1), and sets `fg`
-/// or `bg` when the colour is valid. A client that is gone gives -1.
-pub fn tty_keys_colours_id(c: ClientId, text: &[u8], fg: &mut i32, bg: &mut i32) -> i32 {
-    let c = client_ptr_any(c);
-    // C reads the first byte of a string that is empty: it is NUL, not an escape. A slice that is
-    // empty has no byte to read.
-    if c.is_null() || text.is_empty() {
-        return -1;
-    }
-    let mut size = 0usize;
-    // SAFETY: the table gave the pointer of a client just now, so its terminal is valid. `text`
-    // is valid for reads of its length, and the function reads a byte only after it checked that
-    // the length reaches it (the first byte is there, as the text is not empty). `size`, `fg` and
-    // `bg` are valid for a write.
-    unsafe {
-        tty_keys_colours(
-            &raw mut (*c).tty,
-            text.as_ptr(),
-            text.len(),
-            &raw mut size,
-            fg,
-            bg,
-        )
-    }
-}
-
 /// Make a table the key table of a client: the client takes a reference to the new table and gives
 /// up the one of the old table.
 pub fn server_client_replace_key_table_id(c: ClientId, table: KeyTableId) {

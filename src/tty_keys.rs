@@ -17,10 +17,9 @@
 //! The code of the input is safe. `tty_keys_next` looks at the input of a client in one scope of
 //! the table of clients (`tty_keys_scan`): the parsers get `&mut client` or `&mut tty`, and what
 //! looks a client up by its ID (the replies for a request of a pane, the theme, the focus events
-//! and the key itself) is left to run after the scope. What is still unsafe is marked with
-//! `expect(unsafe_code)`: `tty_keys_colours`, which takes raw pointers for `server_fn.rs`, and the
-//! calls of C library parsers (`strtoul`, `sscanf`) in the tests.
-#![deny(unsafe_code)]
+//! and the key itself) is left to run after the scope. The tests compare the parsers with `strtoul`
+//! and `sscanf` of the C library through the functions of `libc.rs`.
+#![forbid(unsafe_code)]
 
 use crate::compat::b64::b64_pton;
 use crate::options_::*;
@@ -2144,8 +2143,10 @@ pub fn tty_keys_next(id: ClientId) -> i32 {
                 if colours {
                     server_client_update_theme_colours(id);
                 }
-                // The call skips a session that is gone.
-                session_theme_changed_ptr(session.map_or(null_mut(), session_ptr));
+                // A session that is gone has no panes.
+                if let Some(session) = session {
+                    session_theme_changed(session);
+                }
             }
         }
     }
@@ -2403,31 +2404,23 @@ fn tty_keys_colours_set(
     Ok(reply.size)
 }
 
-/// Handle foreground or background input. Returns 0 for success, -1 for failure, 1 for partial
-/// (adapter for `server_fn.rs`).
-///
-/// # Safety
-/// `buf` is valid for reads of `len` bytes, and `size`, `fg` and `bg` are valid for a write.
-#[expect(unsafe_code)]
-pub unsafe fn tty_keys_colours(
-    tty: *mut tty,
-    buf: *const u8,
-    len: usize,
-    size: *mut usize,
-    fg: *mut i32,
-    bg: *mut i32,
-) -> i32 {
-    unsafe {
-        *size = 0;
-        let buf = std::slice::from_raw_parts(buf, len);
-        match tty_keys_colours_set(&mut (*tty).flags, &mut *fg, &mut *bg, buf) {
-            Ok(n) => {
-                *size = n;
-                0
-            }
-            Err(Stop::No) => -1,
-            Err(Stop::Partial) => 1,
-        }
+/// Read a reply with the foreground or background colour of the terminal of a client (for the
+/// commands that have a client ID). It gives 0 for success, -1 for failure and 1 for partial, and
+/// sets `fg` or `bg` when the colour is valid. A client that is gone gives -1.
+pub fn tty_keys_colours_id(c: ClientId, text: &[u8], fg: &mut i32, bg: &mut i32) -> i32 {
+    // C reads the first byte of a string that is empty: it is NUL, not an escape. A slice that is
+    // empty has no byte to read.
+    if text.is_empty() {
+        return -1;
+    }
+    let reply = with_state(|st| {
+        st.clients
+            .with_mut_any(c, |c| tty_keys_colours_set(&mut c.tty.flags, fg, bg, text))
+    });
+    match reply {
+        Some(Ok(_)) => 0,
+        Some(Err(Stop::Partial)) => 1,
+        Some(Err(Stop::No)) | None => -1,
     }
 }
 
@@ -2527,7 +2520,6 @@ fn tty_keys_palette(buf: &[u8], effects: &mut Vec<Effect>) -> Reply<usize> {
 }
 
 #[cfg(test)]
-#[expect(unsafe_code)]
 mod tests {
     use super::*;
 
@@ -2790,25 +2782,36 @@ mod tests {
         assert_eq!(winsz(b"\x1b[9;3;4t", true).0, -1);
     }
 
+    // The reply of a client by ID: 0 and the colour for a good reply (the wait flag of the colour
+    // goes), 1 for a partial one, -1 for a bad or empty one and for a client that is gone.
+    #[test]
+    fn colours_by_id_gives_the_result_and_sets_the_colour() {
+        let id = ClientId(9101);
+        let mut c = client::new(id.0);
+        c.tty.flags |= tty_flags::TTY_WAITFG | tty_flags::TTY_WAITBG;
+        with_state(|st| st.clients.insert(id, c, 0));
+        let waits = |flag| {
+            with_state(|st| st.clients.with_any(id, |c| c.tty.flags.intersects(flag))) == Some(true)
+        };
+
+        let (mut fg, mut bg) = (-1, -1);
+        let red = b"\x1b]10;rgb:ff/00/00\x1b\\";
+        assert_eq!(tty_keys_colours_id(id, red, &mut fg, &mut bg), 0);
+        assert_ne!(fg, -1);
+        assert_eq!(bg, -1);
+        assert!(!waits(tty_flags::TTY_WAITFG) && waits(tty_flags::TTY_WAITBG));
+        assert_eq!(tty_keys_colours_id(id, b"\x1b]11", &mut fg, &mut bg), 1);
+        assert_eq!(tty_keys_colours_id(id, b"x", &mut fg, &mut bg), -1);
+        assert_eq!(tty_keys_colours_id(id, b"", &mut fg, &mut bg), -1);
+
+        drop(with_state(|st| st.clients.remove(id)));
+        assert_eq!(tty_keys_colours_id(id, red, &mut fg, &mut bg), -1);
+    }
+
     #[test]
     fn strtoul_is_the_one_of_libc() {
         // What libc gives for a text, and for `sscanf(text, "%u")`.
-        fn libc_strtoul(s: &[u8]) -> Option<(u64, usize)> {
-            let c = std::ffi::CString::new(s).unwrap();
-            let mut end: *mut u8 = std::ptr::null_mut();
-            // SAFETY: `c` is a C string and `end` is valid for a write.
-            let value = unsafe { ::libc::strtoul(c.as_ptr(), (&raw mut end).cast(), 10) };
-            // SAFETY: `end` points into `c`.
-            let used = unsafe { end.cast_const().offset_from(c.as_ptr().cast()) } as usize;
-            (used != 0).then_some((value as u64, used))
-        }
-        fn libc_scan_u(s: &[u8]) -> Option<u32> {
-            let c = std::ffi::CString::new(s).unwrap();
-            let mut value: u32 = 0;
-            // SAFETY: `c` is a C string and `value` is valid for a write.
-            let n = unsafe { libc::sscanf(c.as_ptr(), c"%u".as_ptr(), &raw mut value) };
-            (n == 1).then_some(value)
-        }
+        use crate::libc::{sscanf_u_oracle as libc_scan_u, strtoul_oracle as libc_strtoul};
         let texts: [&[u8]; 28] = [
             b"",
             b"0",
@@ -2868,13 +2871,7 @@ mod tests {
 
     #[test]
     fn scan_two_numbers_is_sscanf() {
-        let libc_scan = |s: &[u8], format: &CStr| {
-            let c = std::ffi::CString::new(s).unwrap();
-            let (mut a, mut b) = (0u32, 0u32);
-            // SAFETY: `c` and `format` are C strings and the two pointers are valid for a write.
-            let n = unsafe { libc::sscanf(c.as_ptr(), format.as_ptr(), &raw mut a, &raw mut b) };
-            (n == 2).then_some((a, b))
-        };
+        let libc_scan = crate::libc::sscanf_uu_oracle;
         for (text, prefix, format) in [
             (&b"8;30;100"[..], &b"8;"[..], c"8;%u;%u"),
             (b"8;30", b"8;", c"8;%u;%u"),

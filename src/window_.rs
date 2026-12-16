@@ -4449,16 +4449,6 @@ pub unsafe fn window_pane_z_prev(w: *mut window, wp: *mut window_pane) -> *mut w
     window_pane_z_prev_id(w, wp).map_or(null_mut(), pane_ptr_any)
 }
 
-/// Set the `PANE_THEMECHANGED` flag for every pane in the session of a client (adapter for the old
-/// callers that have pointers: `session_theme_changed` has the logic). A client that has not
-/// attached yet has no session.
-pub fn session_theme_changed_ptr(s: *mut session) {
-    if !s.is_null() {
-        // SAFETY: a session pointer that a client has is live, so it is valid.
-        session_theme_changed(unsafe { session_id_of(s) });
-    }
-}
-
 /// The pane over a pane in the z order of its window `w`, if there is one.
 pub fn window_pane_z_prev_id(w: WindowId, wp: PaneId) -> Option<PaneId> {
     pane_list_neighbour(w, PaneList::ZIndex, wp, false).map(|i| i.id)

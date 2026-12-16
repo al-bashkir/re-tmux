@@ -138,6 +138,41 @@ pub unsafe fn strtoul(s: *const u8, endp: *mut *mut u8, base: i32) -> u64 {
     unsafe { ::libc::strtoul(s.cast(), endp.cast(), base) }
 }
 
+/// What glibc `strtoul(s, &end, 10)` reads from `s`: the value and the number of bytes it uses; none
+/// if it uses none. For tests that compare a parser with glibc.
+#[cfg(test)]
+pub(crate) fn strtoul_oracle(s: &[u8]) -> Option<(u64, usize)> {
+    let c = std::ffi::CString::new(s).unwrap();
+    let mut end: *mut u8 = std::ptr::null_mut();
+    // SAFETY: `c` is a C string and `end` is valid for a write.
+    let value = unsafe { ::libc::strtoul(c.as_ptr(), (&raw mut end).cast(), 10) };
+    // SAFETY: `end` points into `c`.
+    let used = unsafe { end.cast_const().offset_from(c.as_ptr().cast()) } as usize;
+    (used != 0).then_some((value as u64, used))
+}
+
+/// What glibc `sscanf(s, "%u")` reads from `s`; none unless it matches. For tests that compare a
+/// parser with glibc.
+#[cfg(test)]
+pub(crate) fn sscanf_u_oracle(s: &[u8]) -> Option<u32> {
+    let c = std::ffi::CString::new(s).unwrap();
+    let mut value: u32 = 0;
+    // SAFETY: `c` is a C string and `value` is valid for a write.
+    let n = unsafe { ::libc::sscanf(c.as_ptr(), c"%u".as_ptr(), &raw mut value) };
+    (n == 1).then_some(value)
+}
+
+/// What glibc `sscanf(s, format)` reads from `s` for a format of two `%u`; none unless both match.
+/// For tests that compare a parser with glibc.
+#[cfg(test)]
+pub(crate) fn sscanf_uu_oracle(s: &[u8], format: &std::ffi::CStr) -> Option<(u32, u32)> {
+    let c = std::ffi::CString::new(s).unwrap();
+    let (mut a, mut b) = (0u32, 0u32);
+    // SAFETY: `c` and `format` are C strings and the two pointers are valid for a write.
+    let n = unsafe { ::libc::sscanf(c.as_ptr(), format.as_ptr(), &raw mut a, &raw mut b) };
+    (n == 2).then_some((a, b))
+}
+
 /// strtoul in base 10 of `src` followed by a NUL: the value and the index where the number
 /// ends. For tests that compare a parser with glibc.
 #[cfg(all(test, feature = "sixel"))]
