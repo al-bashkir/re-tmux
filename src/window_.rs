@@ -2241,8 +2241,7 @@ impl window_pane {
             resize_queue: VecDeque::new(),
             resize_timer: Timer::new(),
             sync_timer: Timer::new(),
-            sync_dirty: null_mut(),
-            sync_dirty_size: 0,
+            sync_dirty: Vec::new(),
             ictx: None,
             cached_gc: grid_cell::ZERO,
             cached_active_gc: grid_cell::ZERO,
@@ -2752,8 +2751,7 @@ pub fn window_pane_resize_id(id: PaneId, sx: u32, sy: u32) {
         return;
     }
 
-    // SAFETY: the table gives a pointer to a live or closed pane.
-    unsafe { screen_write_stop_sync(pane_ptr_any(id)) };
+    screen_write_stop_sync_id(id);
 
     // The queue, the size and the screen change in one scope. The mode and the event come after
     // it.

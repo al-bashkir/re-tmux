@@ -10,25 +10,8 @@
 // incompatible with the protocol description in the RFC file, it must be
 // called by a name other than "ssh" or "Secure Shell".
 #![expect(unsafe_code, reason = "not converted yet")]
-use std::{ffi::c_void, ptr::NonNull};
 
-use crate::{fatal, fatalx};
-
-pub fn xcalloc(nmemb: usize, size: usize) -> NonNull<c_void> {
-    debug_assert!(size != 0 && nmemb != 0, "xcalloc: zero size");
-
-    if nmemb != 0 && usize::MAX / nmemb < size {
-        fatalx("xcalloc: nmemb * size > SIZE_MAX");
-    }
-    NonNull::new(unsafe { ::libc::calloc(nmemb, size) })
-        .unwrap_or_else(|| fatal(&format!("xcalloc: allocating {} bytes", size * nmemb)))
-}
-
-pub fn xcalloc_<T>(nmemb: usize) -> NonNull<T> {
-    xcalloc(nmemb, size_of::<T>()).cast()
-}
-
-/// A `Box` of `T` made from zero bytes, as `xcalloc_` makes it (for a struct that a table owns).
+/// A `Box` of `T` made from zero bytes, as `xcalloc` makes it (for a struct that a table owns).
 ///
 /// # Safety
 /// All zero bytes are a valid `T`.

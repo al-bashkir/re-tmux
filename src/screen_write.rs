@@ -368,59 +368,71 @@ fn screen_write_cell_is_single(gc: &grid_cell) -> bool {
             .intersects(grid_flag::CLEARED | grid_flag::PADDING | grid_flag::TAB)
 }
 
-/// Redraw the lines that changed while the pane was in sync mode.
+/// Redraw the lines that changed while the pane was in sync mode. Nothing happens if no line
+/// changed, or if the pane is gone.
 #[expect(
     unsafe_code,
-    reason = "the sync timer of the pane and its end of sync give a pane pointer, and the dirty list is a malloc block"
+    reason = "the context is started with the pane pointer and the pointer of its base screen"
 )]
-unsafe fn screen_write_flush_dirty(wp: *mut window_pane) {
-    // SAFETY: `wp` is a valid pane (the callers are the sync timer of the pane and its end of
-    // sync). The context is started with the base screen of the pane.
-    unsafe {
-        if (*wp).sync_dirty.is_null() {
-            return;
-        }
-
-        let s = &raw mut (*wp).base;
-        let mut ttyctx = screen_write_new_ttyctx();
-        let mut lines = 0;
-
-        let mut ctx = screen_write_start_pane(wp, s);
-        ctx.initctx(&mut ttyctx, 1, 1);
-
-        // SAFETY: sync_dirty has sync_dirty_size bytes.
-        let dirty = std::slice::from_raw_parts((*wp).sync_dirty, (*wp).sync_dirty_size as usize);
-        for y in 0..(*s).size_y() {
-            if dirty.get(y as usize) == Some(&1) {
-                ctx.redraw_line(&mut ttyctx, y);
-                lines += 1;
-            }
-        }
-        log_debug!(
-            "screen_write_flush_dirty: %{} had {lines} dirty lines",
-            (*wp).id
-        );
-
-        ctx.stop();
-        screen_write_clear_dirty(pane_id_of(wp));
+fn screen_write_flush_dirty(id: PaneId) {
+    // The list goes out of the pane, so no scope of the table is open while the lines are drawn.
+    // The draw does not read the list: the pane is not in sync mode (the callers cleared it).
+    let dirty = with_state(|st| {
+        st.panes
+            .with_mut_any(id, |wp| std::mem::take(&mut wp.sync_dirty))
+    })
+    .unwrap_or_default();
+    if dirty.is_empty() {
+        return;
     }
+    let wp = pane_ptr_any(id);
+
+    let mut ttyctx = screen_write_new_ttyctx();
+    let mut lines = 0;
+
+    // SAFETY: the table gave the pointer of a live or closed pane (the list was not empty, so the
+    // pane was there), and its base screen has a grid. The pane stays while the context lives:
+    // the draw frees no pane.
+    let mut ctx = unsafe { screen_write_start_pane(wp, &raw mut (*wp).base) };
+    ctx.initctx(&mut ttyctx, 1, 1);
+
+    let (_, sy) = ctx.size();
+    for y in 0..sy {
+        if dirty.get(y as usize) == Some(&1) {
+            ctx.redraw_line(&mut ttyctx, y);
+            lines += 1;
+        }
+    }
+    log_debug!(
+        "screen_write_flush_dirty: %{} had {lines} dirty lines",
+        id.0
+    );
+
+    ctx.stop();
+    screen_write_clear_dirty(id);
 }
 
 /// Clear any dirty lines of a pane (live or closed). A pane that is gone has none. No server code
 /// runs in the scope: the free of the list.
-#[expect(unsafe_code, reason = "the pane has the dirty list as a malloc block")]
 pub fn screen_write_clear_dirty(id: PaneId) {
-    with_state(|st| {
-        st.panes.with_mut_any(id, |wp| {
-            if !wp.sync_dirty.is_null() {
-                // SAFETY: the dirty list is one that `screen_write_should_draw_lines` made with
-                // xcalloc, and the pointer is cleared with the free.
-                unsafe { free_(wp.sync_dirty) };
-                wp.sync_dirty = null_mut();
-                wp.sync_dirty_size = 0;
-            }
-        })
-    });
+    with_state(|st| st.panes.with_mut_any(id, |wp| wp.sync_dirty = Vec::new()));
+}
+
+/// Mark the `ny` lines from `y` of a screen of `sy` lines as changed in the dirty list `dirty`
+/// (empty: no line changed yet). The caller checks that `y < sy` and `ny != 0`. A list for a screen
+/// of another size is no use: then all lines are marked.
+fn screen_write_mark_dirty(dirty: &mut Vec<u8>, sy: u32, mut y: u32, mut ny: u32) {
+    ny = ny.min(sy - y);
+    if dirty.len() != sy as usize {
+        if !dirty.is_empty() {
+            y = 0;
+            ny = sy;
+        }
+        *dirty = vec![0; sy as usize];
+    }
+    if let Some(lines) = dirty.get_mut(y as usize..(y + ny) as usize) {
+        lines.fill(1);
+    }
 }
 
 /// The tty context of a write, and the redraw of lines.
@@ -989,7 +1001,7 @@ impl screen_write_ctx<'_> {
     /// Stop the sync mode of the pane of the context.
     fn pane_stop_sync(&self) {
         // SAFETY: `wp` is a valid pane (the start functions say so): callers check `has_pane`.
-        unsafe { screen_write_stop_sync(self.wp) };
+        screen_write_stop_sync_id(unsafe { pane_id_of(self.wp) });
     }
 
     /// The colours, the palette and the target of the pane of the context go in `ttyctx` (nothing
@@ -1242,7 +1254,7 @@ impl screen_write_ctx<'_> {
     /// redrawn (or its output dropped): what is drawn now would be replaced. Not while the pane
     /// is in sync mode either, but then the lines are marked dirty so that they are drawn when it
     /// stops.
-    fn should_draw_lines(&self, mut y: u32, mut ny: u32) -> bool {
+    fn should_draw_lines(&self, y: u32, ny: u32) -> bool {
         let wp = self.wp;
         let (_, sy) = self.size();
 
@@ -1251,25 +1263,14 @@ impl screen_write_ctx<'_> {
         }
         if self.screen().mode.intersects(mode_flag::MODE_SYNC) {
             if !wp.is_null() && y < sy && ny != 0 {
-                ny = ny.min(sy - y);
-                // SAFETY: `wp` is a valid pane (the start functions say so). The dirty list of the
-                // pane has `sync_dirty_size` bytes and is made again here when its size is not the
-                // height of the screen.
-                unsafe {
-                    if (*wp).sync_dirty.is_null() || (*wp).sync_dirty_size != sy {
-                        // A dirty list for a screen of another size is no use: redraw everything.
-                        if !(*wp).sync_dirty.is_null() {
-                            y = 0;
-                            ny = sy;
-                        }
-                        free_((*wp).sync_dirty);
-                        (*wp).sync_dirty = xcalloc_::<u8>(sy as usize).as_ptr();
-                        (*wp).sync_dirty_size = sy;
-                    }
-                    // SAFETY: sync_dirty has sync_dirty_size == sy bytes and y + ny <= sy.
-                    std::slice::from_raw_parts_mut((*wp).sync_dirty.add(y as usize), ny as usize)
-                        .fill(1);
-                }
+                // SAFETY: `wp` is a valid pane (the start functions say so). No server code runs in
+                // the scope.
+                let id = unsafe { pane_id_of(wp) };
+                with_state(|st| {
+                    st.panes.with_mut_any(id, |p| {
+                        screen_write_mark_dirty(&mut p.sync_dirty, sy, y, ny);
+                    })
+                });
             }
             return false;
         }
@@ -2705,10 +2706,6 @@ pub unsafe fn screen_write_preview(ctx: *mut screen_write_ctx, src: *mut screen,
 
 /// Sync timeout callback (`arg` has the ID of the pane in the bits, see `id_bits`). A pane that is
 /// gone does nothing.
-#[expect(
-    unsafe_code,
-    reason = "the timer callback of libevent flushes the dirty lines with the pane pointer of the table"
-)]
 extern "C-unwind" fn screen_write_sync_callback(_fd: i32, _events: i16, arg: *mut c_void) {
     let id: PaneId = id_from_bits(arg);
     // Leave the scope before the flush: it draws on the clients.
@@ -2717,17 +2714,13 @@ extern "C-unwind" fn screen_write_sync_callback(_fd: i32, _events: i16, arg: *mu
             log_debug!("screen_write_sync_callback: %{} sync timer expired", wp.id);
             wp.sync_timer.del();
 
-            if wp.base.mode.intersects(mode_flag::MODE_SYNC) {
-                wp.base.mode &= !mode_flag::MODE_SYNC;
-                return Some(NonNull::from(wp));
-            }
-            None
+            let in_sync = wp.base.mode.intersects(mode_flag::MODE_SYNC);
+            wp.base.mode &= !mode_flag::MODE_SYNC;
+            in_sync
         })
-    })
-    .flatten();
-    if let Some(wp) = flush {
-        // SAFETY: the table gave the pointer of a pane that it holds, and the scope is over.
-        unsafe { screen_write_flush_dirty(wp.as_ptr()) };
+    });
+    if flush == Some(true) {
+        screen_write_flush_dirty(id);
     }
 }
 
@@ -2752,34 +2745,25 @@ pub fn screen_write_start_sync_id(id: PaneId) {
 }
 
 /// Stop sync mode of a pane. A pane that is gone does nothing.
-#[expect(
-    unsafe_code,
-    reason = "the pointer of the pane in the table goes to the function that takes a pane pointer"
-)]
 pub fn screen_write_stop_sync_id(id: PaneId) {
-    // SAFETY: the table gave the pointer of a live or closed pane, or null.
-    unsafe { screen_write_stop_sync(pane_ptr_any(id)) };
-}
-
-/// Stop sync mode.
-#[expect(
-    unsafe_code,
-    reason = "callers pass a pane pointer that can be null, and the timer of the pane is a field of it"
-)]
-pub unsafe fn screen_write_stop_sync(wp: *mut window_pane) {
-    // SAFETY: `wp` is null or a valid pane.
-    unsafe {
-        if wp.is_null() || !(*wp).base.mode.intersects(mode_flag::MODE_SYNC) {
-            return;
-        }
-
-        (*wp).sync_timer.del();
-        (*wp).base.mode &= !mode_flag::MODE_SYNC;
-
-        screen_write_flush_dirty(wp);
-
-        log_debug!("screen_write_stop_sync: %{} stopped sync mode", (*wp).id);
+    // The scope ends before the flush: it draws on the clients.
+    let stopped = with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            if !wp.base.mode.intersects(mode_flag::MODE_SYNC) {
+                return false;
+            }
+            wp.sync_timer.del();
+            wp.base.mode &= !mode_flag::MODE_SYNC;
+            true
+        })
+    });
+    if stopped != Some(true) {
+        return;
     }
+
+    screen_write_flush_dirty(id);
+
+    log_debug!("screen_write_stop_sync: %{} stopped sync mode", id.0);
 }
 
 /// Where the cursor at (`cx`, `cy`) goes for cursor up by `ny` (0 is 1): not above the region
@@ -3861,6 +3845,27 @@ impl screen_write_ctx<'_> {
 mod tests {
     use super::*;
     use crate::options_::{OptionsOwner, options_read, options_set_default};
+
+    #[test]
+    fn the_dirty_list_marks_the_lines_that_changed() {
+        let mut dirty = Vec::new();
+        screen_write_mark_dirty(&mut dirty, 5, 1, 2);
+        assert_eq!(dirty, [0, 1, 1, 0, 0]);
+        // A range past the last line is cut.
+        screen_write_mark_dirty(&mut dirty, 5, 4, 9);
+        assert_eq!(dirty, [0, 1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn a_dirty_list_for_another_height_marks_all_lines() {
+        let mut dirty = vec![1, 0, 0];
+        screen_write_mark_dirty(&mut dirty, 5, 4, 1);
+        assert_eq!(dirty, [1; 5]);
+        // An empty list is made for the height, and only the range is marked.
+        let mut dirty = Vec::new();
+        screen_write_mark_dirty(&mut dirty, 3, 2, 1);
+        assert_eq!(dirty, [0, 0, 1]);
+    }
 
     #[test]
     fn tty_ctx_data_zeroed_is_no_count() {

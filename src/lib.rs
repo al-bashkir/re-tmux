@@ -27,7 +27,6 @@
 #![deny(unsafe_code)]
 
 mod libc;
-pub(crate) use crate::libc::free_;
 pub(crate) use crate::libc::*;
 pub(crate) use crate::libc::{c_eprintln, c_println};
 
@@ -276,7 +275,6 @@ use crate::{
     window_switch::{SwitchMode, WINDOW_SWITCH_MODE, window_switch_zoom},
     window_tree::{TreeMode, WINDOW_TREE_MODE},
     window_visible::*,
-    xmalloc::*,
 };
 
 #[cfg(feature = "sixel")]
@@ -1567,9 +1565,9 @@ struct window_pane {
     resize_queue: VecDeque<window_pane_resize>,
     resize_timer: Timer,
     sync_timer: Timer,
-    /// The lines (one byte each, 1 for dirty) that were changed while the pane was in sync mode.
-    sync_dirty: *mut u8,
-    sync_dirty_size: u32,
+    /// The lines (one byte each, 1 for dirty) that were changed while the pane was in sync mode:
+    /// empty if none changed, else one byte for each line of the screen at the first change.
+    sync_dirty: Vec<u8>,
 
     /// The input parser of the pty of the pane. The pane drops it in `window_pane_destroy`, before
     /// the pane itself goes (its drop writes to the pane).
