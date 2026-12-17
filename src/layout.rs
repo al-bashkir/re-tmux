@@ -278,7 +278,7 @@ fn layout_pane_env(w: WindowId, wp: PaneId) -> Option<LayoutEnv> {
     })
 }
 
-/// The setting `pane-border-lines` of a pane (adapter for the option code, which takes pointers).
+/// The setting `pane-border-lines` of a pane, or none if the pane is gone.
 fn pane_lines_of(wp: PaneId) -> Option<pane_lines> {
     pane_exists_any(wp).then_some(())?;
     Some(window_pane_get_pane_lines_id(wp))

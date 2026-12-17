@@ -3823,8 +3823,8 @@ pub fn tty_option_strings(option: &str) -> Vec<Vec<u8>> {
     .unwrap_or_default()
 }
 
-/// The client that a terminal is made for (adapter for `tty_term_create`: the client, its
-/// environment and its features are not rewritten).
+/// The client that a terminal is made for: it gives `tty_term_create` the name, the environment and
+/// the features of the client.
 struct TermHost<'a>(&'a mut client);
 
 impl TermClient for TermHost<'_> {

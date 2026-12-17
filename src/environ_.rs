@@ -212,8 +212,7 @@ fn environ_update_patterns(owner: OptionsOwner) -> Option<Vec<Vec<u8>>> {
 }
 
 /// Update the environment of a session from the environment of a client, with the patterns of
-/// `update-environment` of the session (adapter for the commands that attach a client). A client
-/// or a session that is gone changes nothing.
+/// `update-environment` of the session. A client or a session that is gone changes nothing.
 pub fn environ_update_session_id(c: ClientId, s: SessionId) {
     // The options are read before the scope of the session table starts: they are in that table.
     let Some(patterns) = environ_update_patterns(OptionsOwner::Session(s)) else {
@@ -233,8 +232,7 @@ pub fn environ_update_session_id(c: ClientId, s: SessionId) {
 }
 
 /// Update an environment from the environment of a client, with the patterns of
-/// `update-environment` of the global session options (adapter for the commands that make a
-/// session). A client that is gone changes nothing.
+/// `update-environment` of the global session options. A client that is gone changes nothing.
 pub fn environ_update_global_id(c: ClientId, dst: &mut Environ) {
     let Some(patterns) = environ_update_patterns(OptionsOwner::GlobalSession) else {
         return;

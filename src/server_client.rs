@@ -233,8 +233,7 @@ pub fn server_client_get_key_table(c: ClientId) -> Vec<u8> {
         .unwrap_or_else(|| b"root".to_vec())
 }
 
-/// The name of the key table that a client uses when it has no prefix: none if the client is gone
-/// (adapter for the formats, which have the ID of the client).
+/// The name of the key table that a client uses when it has no prefix: none if the client is gone.
 pub fn client_default_key_table(c: ClientId) -> Option<Vec<u8>> {
     with_client(c, |_| ())?;
     Some(server_client_get_key_table(c))

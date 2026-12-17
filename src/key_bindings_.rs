@@ -283,7 +283,7 @@ fn key_bindings_with(
 }
 
 /// The binding of a key in a table, or null. The pointer stays valid until the binding is
-/// removed from the table (adapter for old code that keeps the pointer of a binding).
+/// removed from the table.
 pub fn key_bindings_get(table: KeyTableId, key: key_code) -> *mut key_binding {
     key_bindings_with(table, false, |b| b.get_mut(&key).map(|bd| &raw mut **bd))
 }

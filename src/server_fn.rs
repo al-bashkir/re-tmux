@@ -250,7 +250,7 @@ pub fn server_lock_client_id(c: ClientId) {
     client_send(c, msgtype::MSG_LOCK, &cmd);
 }
 
-/// Remove the pointer of a pane from the clients that use it (adapter for the client code).
+/// Remove the pointer of a pane from the clients that use it.
 pub fn server_client_remove_pane_id(wp: PaneId) {
     if with_state(|st| st.panes.with_any(wp, |_| ())).is_none() {
         return;
@@ -269,7 +269,7 @@ pub fn server_client_remove_pane_id(wp: PaneId) {
 }
 
 /// True if the client is inside this server: the environment has `$TMUX` and a pane has the
-/// terminal of the client (adapter for the client code). A client that is gone is not nested.
+/// terminal of the client. A client that is gone is not nested.
 pub fn server_client_check_nested_id(c: ClientId) -> bool {
     let Some(ttyname) = with_client(c, |c| {
         let tmux = c.environ.as_deref().and_then(|env| env.find(b"TMUX"));
@@ -308,9 +308,8 @@ fn server_client_control_flag(next: &[u8]) -> Option<(client_flag, Option<u32>)>
     })
 }
 
-/// Set the flags of a client from a list in a C string, then tell the client its flags (adapter for
-/// the client code). A name can have a `!` before it to clear the flag. A client that is gone
-/// changes nothing.
+/// Set the flags of a client from a list in a C string, then tell the client its flags. A name can
+/// have a `!` before it to clear the flag. A client that is gone changes nothing.
 pub fn server_client_set_flags_id(c: ClientId, flags: &CStr) {
     for next in flags.to_bytes().split(|&b| b == b',') {
         let (not, next) = match next.strip_prefix(b"!") {
@@ -360,15 +359,9 @@ pub fn server_client_set_flags_id(c: ClientId, flags: &CStr) {
     }
 }
 
-/// Set the size of the terminal of a client (adapter for the commands that have a client ID).
+/// Set the size of the terminal of a client. A client that is gone changes nothing.
 pub fn tty_set_size_id(c: ClientId, sx: u32, sy: u32, xpixel: u32, ypixel: u32) {
     with_client_tty(c, |tty| tty_set_size(tty, sx, sy, xpixel, ypixel));
-}
-
-/// Update the offsets of a client for its window (adapter for the commands that have a client ID).
-/// The client has a session with a current window.
-pub fn tty_update_client_offset_id(c: ClientId) {
-    tty_update_client_offset(c);
 }
 
 /// Run `f` on the terminal of a client. A client that is gone gives none. `f` runs in a scope of the
@@ -377,7 +370,7 @@ pub fn with_client_tty<R>(c: ClientId, f: impl FnOnce(&mut tty) -> R) -> Option<
     with_state(|st| st.clients.with_mut_any(c, |client| f(&mut client.tty)))
 }
 
-/// Ask the terminal of a client for its clipboard (adapter for the commands that have a client ID).
+/// Ask the terminal of a client for its clipboard. A client that is gone changes nothing.
 pub fn tty_clipboard_query_id(c: ClientId) {
     with_client_tty(c, tty_clipboard_query);
 }
@@ -439,20 +432,15 @@ pub fn server_client_suspend_id(c: ClientId) {
     client_send(c, msgtype::MSG_SUSPEND, &[]);
 }
 
-/// Tell a client to run a shell command in its place (adapter for the client code).
-pub fn server_client_exec_id(c: ClientId, cmd: &CStr) {
-    server_client_exec(c, cmd.to_bytes());
-}
-
-/// Tell a client that it is ready, if it is not a control client (adapter for the client code).
+/// Tell a client that it is ready, if it is not a control client.
 pub fn server_client_send_ready_id(c: ClientId) {
     if with_client(c, |c| !c.flags.intersects(client_flag::CONTROL)) == Some(true) {
         client_send(c, msgtype::MSG_READY, &[]);
     }
 }
 
-/// True if the process at the other end of a client belongs to another user than the server
-/// (adapter for the client code). A client that is gone is not another user.
+/// True if the process at the other end of a client belongs to another user than the server. A
+/// client that is gone is not another user.
 pub fn server_client_is_other_user_id(c: ClientId) -> bool {
     with_client(c, |c| client_peer_uid_or_unknown(c) != crate::sys::getuid()) == Some(true)
 }

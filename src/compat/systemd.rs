@@ -34,7 +34,7 @@ pub fn systemd_move_pid_to_new_cgroup(pid: i32) -> Result<(), Option<Vec<u8>>> {
         .to_bytes()
         .to_vec();
     // SAFETY: as above, the string came from malloc and nothing uses it after this.
-    unsafe { crate::libc::free_(cause) };
+    unsafe { crate::libc::free(cause.cast()) };
     Err(Some(text))
 }
 
@@ -60,6 +60,6 @@ pub fn systemd_create_socket(flags: i32) -> Result<OwnedFd, Option<Vec<u8>>> {
         .to_bytes()
         .to_vec();
     // SAFETY: as above, the string came from malloc and nothing uses it after this.
-    unsafe { crate::libc::free_(cause) };
+    unsafe { crate::libc::free(cause.cast()) };
     Err(Some(text))
 }

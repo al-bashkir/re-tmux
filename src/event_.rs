@@ -141,8 +141,8 @@ impl Timer {
     pub fn set(&mut self, cb: IdCallback, arg: *mut c_void) {
         self.del();
         let ev = *self.ev.get_or_insert_with(|| {
-            // SAFETY: all zero bytes are a valid event: `event_set` sets it up.
-            NonNull::from(Box::leak(unsafe { crate::xmalloc::xcalloc_box::<event>() }))
+            // All zero: `event_set` sets it up.
+            NonNull::from(Box::leak(Box::new(event::zero())))
         });
         // SAFETY: `ev` is the event of this timer, valid until the drop. libevent calls `cb` with
         // the signature it has and does not read `arg`.
@@ -367,7 +367,7 @@ impl EvBuffer {
         unsafe { evbuffer_write(self.0.as_ptr(), std::os::fd::AsRawFd::as_raw_fd(&fd)) }
     }
 
-    /// The evbuffer (adapter for the old callbacks that take one).
+    /// The raw evbuffer, for the libevent calls and callbacks that take one.
     pub fn as_ptr(&self) -> *mut evbuffer {
         self.0.as_ptr()
     }
@@ -567,7 +567,7 @@ impl EvBufferRef<'_> {
         }
     }
 
-    /// The evbuffer (adapter for old code that takes one).
+    /// The raw evbuffer, for the libevent calls that take one.
     pub fn as_ptr(&self) -> *mut evbuffer {
         self.evb.as_ptr()
     }

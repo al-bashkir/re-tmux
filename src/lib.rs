@@ -151,7 +151,6 @@ cfg_pub_mods! {
     mod window_switch;
     mod window_tree;
     mod window_visible;
-    mod xmalloc;
 }
 
 #[macro_use] // log_debug
@@ -1344,8 +1343,8 @@ const WINDOW_PANE_NO_MODE: i32 = 0;
 const WINDOW_PANE_COPY_MODE: i32 = 1;
 const WINDOW_PANE_VIEW_MODE: i32 = 2;
 
-/// An item that code gives to a menu (adapter for the modes that have a static list of items with
-/// a name and a key, and no command): the menu expands it into a `MenuEntry`.
+/// An item that code gives to a menu, for the modes that have a static list of items with a name
+/// and a key, and no command: the menu expands it into a `MenuEntry`.
 #[derive(Default)]
 struct menu_item {
     name: Cow<'static, str>,
@@ -3235,28 +3234,6 @@ const fn concat_array<const N: usize, const M: usize, const O: usize, T: Copy>(
     }
 
     out
-}
-
-#[cfg(test)]
-#[expect(unsafe_code, reason = "not converted yet")]
-pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const u8) -> Cow<'a, str> {
-    unsafe { cstr_to_str_(ptr).unwrap() }
-}
-
-/// C strings hold bytes, not always UTF-8 (argv, shell output, pane
-/// titles). Borrow valid UTF-8; copy anything else with U+FFFD for each
-/// bad sequence, so bad bytes never panic the server.
-#[cfg(test)]
-#[expect(unsafe_code, reason = "not converted yet")]
-pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
-    unsafe {
-        if ptr.is_null() {
-            return None;
-        }
-        let bytes = std::ffi::CStr::from_ptr(ptr.cast()).to_bytes();
-
-        Some(String::from_utf8_lossy(bytes))
-    }
 }
 
 /// The bytes of `s` before its first NUL: the text a C function reads from it.

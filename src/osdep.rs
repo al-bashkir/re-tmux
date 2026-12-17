@@ -77,7 +77,7 @@ pub fn process_name_of(
     unsafe {
         let p = osdep_get_name(fd.as_raw_fd(), tty.as_ptr());
         let name = (!p.is_null()).then(|| CStr::from_ptr(p.cast()).to_bytes().to_vec());
-        free_(p);
+        libc::free(p.cast());
         name
     }
 }
@@ -121,7 +121,7 @@ pub fn osdep_event_init() -> EventBase {
 
 // osdep darwin
 
-/// The name of the process of a pane as a C string that the caller frees with `free_`, or null.
+/// The name of the process of a pane as a C string that the caller frees with `free`, or null.
 ///
 /// # Safety
 ///

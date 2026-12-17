@@ -228,7 +228,7 @@ fn cmd_refresh_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
                     })
                 });
             }
-            tty_update_client_offset_id(tc);
+            tty_update_client_offset(tc);
             server_redraw_client_id(tc);
             return cmd_retval::CMD_RETURN_NORMAL;
         }

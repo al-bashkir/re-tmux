@@ -1094,7 +1094,7 @@ fn input_restore_state(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     sctx.cursormove(ictx.old_cx as i32, ictx.old_cy as i32, 0);
 }
 
-/// A parser cell of all zero bytes, the state of C `xcalloc`: `input_reset` sets the cells to the
+/// A parser cell of all zero bytes, the state of a zeroed C allocation: `input_reset` sets the cells to the
 /// default cell.
 const INPUT_ZERO_CELL: input_cell = input_cell {
     cell: grid_cell::ZERO,

@@ -13,7 +13,7 @@ use crate::*;
 /// The columns of the sidebar, the border included, when `@agents-width` is not a number above 0.
 const DEFAULT_WIDTH: u32 = 30;
 
-/// The agents sidebar of a client. All zero (xcalloc) means hidden.
+/// The agents sidebar of a client. All zero means hidden.
 #[derive(Clone, Copy, Default)]
 pub struct AgentSidebar {
     /// The sidebar is open now: the value that the layout reads. `agent_sidebar_apply_all` sets it
@@ -842,7 +842,7 @@ pub fn agent_sidebar_toggle(c: ClientId) {
     match with_sidebar(c, |sidebar| toggle(sidebar, locked)) {
         Some(Toggle::Resize) => {
             recalculate_sizes();
-            tty_update_client_offset_id(c);
+            tty_update_client_offset(c);
             server_redraw_client_id(c);
         }
         Some(Toggle::Redraw) => server_status_client_id(c),
@@ -1159,7 +1159,7 @@ fn agent_sidebar_apply_all() {
     }
     recalculate_sizes();
     for c in changed {
-        tty_update_client_offset_id(c);
+        tty_update_client_offset(c);
         server_redraw_client_id(c);
     }
 }

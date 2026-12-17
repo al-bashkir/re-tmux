@@ -77,7 +77,7 @@ fn cmd_detach_client_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
         msgtype::MSG_DETACH
     };
     let detach = |client| match cmd {
-        Some(cmd) => server_client_exec_id(client, cmd),
+        Some(cmd) => server_client_exec(client, cmd.to_bytes()),
         None => server_client_detach_id(client, msgtype),
     };
 

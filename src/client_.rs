@@ -775,8 +775,6 @@ fn client_dispatch_exit_message(data: &[u8]) {
 
 /// The messages of the server that the client handles before it shows a session.
 fn client_dispatch_wait(msg: &ServerMessage) {
-    // static mut PLEDGE_APPLIED: i32 = 0;
-
     /*
     // TODO no pledge
     if pledge_applied == 0 {

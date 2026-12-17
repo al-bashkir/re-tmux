@@ -630,8 +630,7 @@ fn spawn_child_exec(
 /// Start the process of a pane: its environment, its size, and the fork. The child changes its
 /// terminal and runs the command or the shell. The parent gives the pane its descriptor, its
 /// process and its event. A pane of an empty command has no process. If the fork fails, a pane
-/// that was new is taken out of the window again and the error is the text that the user sees
-/// (adapter for the process, pty, environment and signal code, which take pointers).
+/// that was new is taken out of the window again and the error is the text that the user sees.
 fn spawn_process(
     g: &Spawn<'_>,
     wp: PaneId,

@@ -1347,7 +1347,7 @@ pub fn client_name_opt(c: ClientId) -> Option<Vec<u8>> {
 }
 
 /// The name of a client as bytes: "(null)" for a client with no name or that is not in the table,
-/// as `%s` of C prints a null pointer (adapter for the code that reads the name through the ID).
+/// as `%s` of C prints a null pointer.
 pub fn client_name_bytes(c: ClientId) -> Vec<u8> {
     client_name_opt(c).unwrap_or_else(|| b"(null)".to_vec())
 }

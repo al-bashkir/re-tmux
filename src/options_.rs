@@ -193,7 +193,7 @@ pub(crate) enum OptionsValue {
 }
 
 impl OptionsValue {
-    /// A string value: the text up to its first NUL, as `xstrdup` of a C string.
+    /// A string value: the text up to its first NUL, as C reads a string.
     fn string(text: &[u8]) -> Self {
         Self::String(CString::new(until_nul(text)).unwrap_or_default())
     }
@@ -1078,8 +1078,7 @@ pub fn options_global_s_string(name: &str) -> Vec<u8> {
     options_read_global(OptionsOwner::GlobalSession, |oo| oo.string(name))
 }
 
-/// A new set of options for a session: its parent is the global session options (adapter for the
-/// commands that make a session).
+/// A new set of options for a session: its parent is the global session options.
 pub fn options_create_session() -> Box<options> {
     options::new(Some(OptionsOwner::GlobalSession))
 }

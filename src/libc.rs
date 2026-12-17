@@ -12,17 +12,6 @@ unsafe extern "C" {
     pub static mut environ: *mut *mut u8;
 }
 
-/// Free memory that `malloc`, `calloc`, `realloc` or `strdup` gave (`free`).
-///
-/// # Safety
-///
-/// `p` must be null, or a pointer from the C allocator that is not freed yet. The caller must not
-/// use the memory after this call.
-pub unsafe fn free_<T>(p: *mut T) {
-    // SAFETY: the caller guarantees that `p` is null or a live C allocation.
-    unsafe { ::libc::free(p as *mut c_void) }
-}
-
 /// A C stdio stream (`FILE`). The drop closes it (`fclose`; an error of it is not seen).
 pub struct StdioFile(std::ptr::NonNull<FILE>);
 
@@ -797,7 +786,7 @@ pub fn dirname_bytes(path: &[u8]) -> Vec<u8> {
 pub unsafe fn strerror<'a>(n: c_int) -> std::borrow::Cow<'a, str> {
     // SAFETY: `strerror` gives a valid NUL-terminated string. The caller guarantees that it stays
     // valid for the life of the result.
-    unsafe { crate::cstr_to_str(::libc::strerror(n).cast()) }
+    unsafe { std::ffi::CStr::from_ptr(::libc::strerror(n)) }.to_string_lossy()
 }
 
 /// The text of an errno, as `strerror` gives it (the text of `std::io::Error` has the number of
