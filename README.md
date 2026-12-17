@@ -39,7 +39,7 @@ with ncurses).
 
 ```sh
 sudo apt-get install libncurses libevent-dev
-cargo install --git https://github.com/al-bashkir/re-tmux retmux
+cargo install --git https://github.com/al-bashkir/re-tmux --branch main retmux
 retmux
 ```
 
@@ -47,7 +47,7 @@ retmux
 
 ```sh
 brew install libevent ncurses
-cargo install --git https://github.com/al-bashkir/re-tmux retmux
+cargo install --git https://github.com/al-bashkir/re-tmux --branch main retmux
 retmux
 ```
 

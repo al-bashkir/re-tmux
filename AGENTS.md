@@ -33,8 +33,12 @@ touches it (see "How to change code").
   `regress/Makefile` (the Coverage job): a script that hangs gets a snapshot of
   its processes in the log. `regress-limit-test.sh` checks it.
 - `docs/retmux-vs-tmux-report.html` compares retmux with tmux 3.8.
-- Releases: the release skill (`.claude/skills/release/SKILL.md`) tags `vX.Y.Z`
-  on `main`, and `.github/workflows/release.yml` publishes the release.
+- Branches follow Git Flow (`CONTRIBUTING.md`): pull requests go to `develop`,
+  the default branch, and only `release/*` and `hotfix/*` merge into `main`.
+  A pull request merges with a merge commit.
+- Releases: the release skill (`.claude/skills/release/SKILL.md`) merges a
+  `release/X.Y.Z` branch into `main`, tags `vX.Y.Z` there and merges `main` back
+  into `develop`. `.github/workflows/release.yml` publishes the release.
 
 ## Build
 

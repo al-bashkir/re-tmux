@@ -1,0 +1,26 @@
+---
+name: git-flow
+
+# Git Flow: only a release/* or a hotfix/* branch merges into main. The ruleset of main
+# requires the check source-branch.
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  source-branch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: The pull request comes from release/* or hotfix/*
+        env:
+          HEAD_REF: ${{ github.head_ref }} # a branch name is untrusted: never put it in the script
+        run: |
+          case "$HEAD_REF" in
+          release/* | hotfix/*) ;;
+          *)
+            echo "::error::Only release/* and hotfix/* merge into main, not $HEAD_REF. Open the pull request against develop."
+            exit 1
+            ;;
+          esac

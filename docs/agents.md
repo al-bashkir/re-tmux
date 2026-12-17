@@ -211,11 +211,13 @@ A pane is an agent pane if its foreground job runs a known agent: the agents
 that herdr knows (for example `claude`, `codex`, `gemini`, `opencode`, `agy`
 for Antigravity, `omp` for Oh My Pi, `pi`, `cursor-agent`, `copilot`, `amp`,
 `qwen`), and `aider`, `goose` and `crush`. `@agents-names` adds names. retmux
-also finds an agent that runs under `node`, `bun`, `python` or a shell, or
-that a launcher script starts. On Linux it reads `/proc` (at most 32
-processes of the job); on macOS it uses `libproc` and `sysctl`. A program
-that has exited is not an agent, also while its parent has not yet read its
-exit status (a zombie): it can write its last output as it exits.
+also finds an agent that runs under `node`, `bun`, `npx`, `bunx`, `python`
+or a shell, or that a launcher script starts. An argument of another program
+is not an agent: `ssh hermes` is not the agent `hermes`. On Linux it reads
+`/proc` (at most 32 processes of the job); on macOS it uses `libproc` and
+`sysctl`. A program that has exited is not an agent, also while its parent
+has not yet read its exit status (a zombie): it can write its last output as
+it exits.
 
 ### Runs for one prompt
 
