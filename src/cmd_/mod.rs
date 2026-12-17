@@ -12,9 +12,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-// No forbid: this file is the parent of every command file, and a `forbid` here would reach the
-// files that still have `unsafe`: cmd_display_message, cmd_queue and cmd_send_keys.
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::rc::Rc;
 
