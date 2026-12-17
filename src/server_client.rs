@@ -11,120 +11,130 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+//! The clients of the server: the messages that they send, their keys and mouse events, the
+//! loop that redraws them and resizes the windows, and the loss of a client.
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+
+use crate::compat::imsg::Imsg;
 use crate::options_::*;
 use crate::*;
-use crate::{
-    compat::imsg::{IMSG_HEADER_SIZE, imsg_get_fd},
-    options_::options_get_number_,
-};
 
-/// Number of attached clients.
-pub unsafe fn server_client_how_many() -> u32 {
-    unsafe {
-        all_clients()
-            .filter(|c| {
-                !(*c.as_ptr()).session.is_null()
-                    && !(*c.as_ptr()).flags.intersects(CLIENT_UNATTACHEDFLAGS)
-            })
-            .count() as u32
+/// A function that runs on the screen of an overlay.
+pub type OnScreen<'a> = dyn FnMut(&screen) + 'a;
+
+/// What an overlay does for a client. Each function gets the ID of the data of the overlay (a
+/// popup): the overlay finds it in the table when it runs.
+pub struct overlay_ops {
+    /// The parts of the cells `px` to `px + nx` of the line `py` that the overlay does not hide.
+    pub check: fn(PopupId, u32, u32, u32, &mut visible_ranges),
+    /// The mode of the screen that sets the mode of the terminal, and the place of the cursor.
+    pub mode: fn(PopupId) -> Option<(mode_flag, u32, u32)>,
+    /// Run a function on the screen of the overlay (no call if the overlay is gone). The function
+    /// calls no server code.
+    pub with_screen: fn(PopupId, &mut OnScreen<'_>),
+    /// Draw the overlay on the client.
+    pub draw: fn(ClientId, PopupId),
+    /// Handle a key or a mouse event. It gives true when the overlay is to be cleared.
+    pub key: fn(ClientId, PopupId, &key_event) -> bool,
+    /// Free the data of the overlay.
+    pub free: fn(ClientId, PopupId),
+    /// The client has a new size.
+    pub resize: fn(PopupId),
+}
+
+/// What the mouse does on each move while a client drags (set by the command or the mode that
+/// begins the drag). `Off` is zero, so a client made from zero bytes has no drag.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum MouseDragUpdate {
+    #[default]
+    Off = 0,
+    /// move-pane -M: move the floating pane.
+    MovePane,
+    /// resize-pane -M of a floating pane: resize or move it.
+    ResizeFloating,
+    /// resize-pane -M of a tiled pane: resize the cells at the border.
+    ResizeTiled,
+    /// new-pane -M: size the new floating pane.
+    NewPane,
+    /// Copy mode: move the end of the selection.
+    CopyMode,
+}
+
+impl MouseDragUpdate {
+    /// Run the update for a move of the mouse. `Off` does nothing.
+    pub fn run(self, c: ClientId, m: &mouse_event) {
+        match self {
+            Self::Off => {}
+            Self::MovePane => cmd_join_pane::cmd_join_pane_mouse_move(c, m),
+            Self::ResizeFloating => cmd_resize_pane::cmd_resize_pane_mouse_move_floating(c, m),
+            Self::ResizeTiled => cmd_resize_pane::cmd_resize_pane_mouse_tiled(c, m),
+            Self::NewPane => cmd_split_window::cmd_split_window_mouse_move(c, m),
+            Self::CopyMode => window_copy_drag_update(Some(c), m),
+        }
     }
 }
 
-/// Overlay timer callback.
-pub unsafe extern "C-unwind" fn server_client_overlay_timer(
-    _fd: i32,
-    _events: i16,
-    c: NonNull<client>,
-) {
-    unsafe {
-        server_client_clear_overlay(c.as_ptr());
+/// What the mouse does when a client ends a drag. `Off` is zero (see `MouseDragUpdate`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum MouseDragRelease {
+    #[default]
+    Off = 0,
+    /// Copy mode: end the selection.
+    CopyMode,
+}
+
+impl MouseDragRelease {
+    /// Run the release for the end of the drag. `Off` does nothing.
+    pub fn run(self, c: ClientId, m: &mouse_event) {
+        match self {
+            Self::Off => {}
+            Self::CopyMode => window_copy_drag_release(Some(c), m),
+        }
     }
 }
 
 /// Set an overlay on client.
-pub unsafe fn server_client_set_overlay(
-    c: *mut client,
-    delay: u32,
-    checkcb: overlay_check_cb,
-    modecb: overlay_mode_cb,
-    drawcb: overlay_draw_cb,
-    keycb: overlay_key_cb,
-    freecb: overlay_free_cb,
-    resizecb: overlay_resize_cb,
-    data: *mut c_void,
-) {
-    unsafe {
-        if (*c).overlay_draw.is_some() {
-            server_client_clear_overlay(c);
-        }
-
-        let tv: libc::timeval = libc::timeval {
-            tv_sec: delay as i64 / 1000,
-            tv_usec: ((delay % 1000) * 1000) as libc::suseconds_t,
-        };
-
-        if event_initialized(&raw mut (*c).overlay_timer) != 0 {
-            evtimer_del(&raw mut (*c).overlay_timer);
-        }
-        evtimer_set(
-            &raw mut (*c).overlay_timer,
-            server_client_overlay_timer,
-            NonNull::new_unchecked(c),
-        );
-        if delay != 0 {
-            evtimer_add(&raw mut (*c).overlay_timer, &tv);
-        }
-
-        (*c).overlay_check = checkcb;
-        (*c).overlay_mode = modecb;
-        (*c).overlay_draw = drawcb;
-        (*c).overlay_key = keycb;
-        (*c).overlay_free = freecb;
-        (*c).overlay_resize = resizecb;
-        (*c).overlay_data = data;
-
-        if (*c).overlay_check.is_none() {
-            (*c).tty.flags |= tty_flags::TTY_FREEZE;
-        }
-        if (*c).overlay_mode.is_none() {
-            (*c).tty.flags |= tty_flags::TTY_NOCURSOR;
-        }
-        if !(*c).session.is_null() {
-            window_update_focus((*(*(*c).session).curw).window);
-        }
-        server_redraw_client(c);
+pub fn server_client_set_overlay(c: ClientId, ops: &'static overlay_ops, id: PopupId) {
+    if with_client(c, |cl| cl.tty.overlay.is_some()).unwrap_or(false) {
+        server_client_clear_overlay(c);
     }
+
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            cl.tty.overlay = Some((ops, id));
+            cl.tty.overlay_clip = true;
+        })
+    });
+
+    if let Some(w) = client_window(c) {
+        window_update_focus_id(w);
+    }
+    server_redraw_client_id(c);
 }
 
 /// Clear overlay mode on client.
-pub unsafe fn server_client_clear_overlay(c: *mut client) {
-    unsafe {
-        if (*c).overlay_draw.is_none() {
-            return;
-        }
+pub fn server_client_clear_overlay(c: ClientId) {
+    let Some((ops, id)) = with_client(c, |cl| cl.tty.overlay).flatten() else {
+        return;
+    };
 
-        if event_initialized(&raw mut (*c).overlay_timer) != 0 {
-            evtimer_del(&raw mut (*c).overlay_timer);
-        }
+    (ops.free)(c, id);
 
-        if let Some(overlay_free) = (*c).overlay_free {
-            overlay_free(c, (*c).overlay_data);
-        }
-
-        (*c).overlay_check = None;
-        (*c).overlay_mode = None;
-        (*c).overlay_draw = None;
-        (*c).overlay_key = None;
-        (*c).overlay_free = None;
-        (*c).overlay_resize = None;
-        (*c).overlay_data = null_mut();
-
-        (*c).tty.flags &= !(tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
-        if !(*c).session.is_null() {
-            window_update_focus((*(*(*c).session).curw).window);
-        }
-        server_redraw_client(c);
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            cl.tty.overlay = None;
+            cl.tty.overlay_clip = false;
+            cl.tty.flags &= !(tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
+        })
+    });
+    if let Some(w) = client_window(c) {
+        window_update_focus_id(w);
     }
+    server_redraw_client_id(c);
 }
 
 /// Are these ranges empty? That is, nothing is visible.
@@ -175,696 +185,856 @@ pub fn server_client_overlay_range(
     });
 }
 
-/// Check if this client is inside this server.
-pub unsafe fn server_client_check_nested(c: *mut client) -> bool {
-    unsafe {
-        let envent = environ_find((*c).environ, c!("TMUX"));
-        if envent.is_null() || *transmute_ptr((*envent).value) == b'\0' {
-            return false;
-        }
+/// Set client key table: the table with this name, or the default key table of the client if
+/// there is no name. The client gives up its old table, takes a reference to the new one and notes
+/// the time of the change in it.
+pub fn server_client_set_key_table(c: ClientId, name: Option<&[u8]>) {
+    let name = name.map_or_else(|| server_client_get_key_table(c), <[u8]>::to_vec);
 
-        for wp in all_panes() {
-            if libc::strcmp((&raw const (*wp.as_ptr()).tty) as _, (*c).ttyname) == 0 {
-                return true;
-            }
-        }
-        false
+    if let Some(old) = with_client(c, |c| c.keytable).flatten() {
+        key_tables_unref(old);
     }
-}
-
-/// Set client key table.
-pub unsafe fn server_client_set_key_table(c: *mut client, mut name: *const u8) {
-    unsafe {
-        if name.is_null() {
-            name = server_client_get_key_table(c);
-        }
-
-        key_bindings_unref_table((*c).keytable);
-        (*c).keytable = key_bindings_get_table(name, true);
-        (*(*c).keytable).references += 1;
-        if libc::gettimeofday(&raw mut (*(*c).keytable).activity_time, null_mut()) != 0 {
+    let table = key_tables_get(&name, true);
+    client_update(c, |c| c.keytable = table);
+    if let Some(table) = table {
+        key_tables_ref(table);
+        let Some(now) = crate::event_::now() else {
             fatal("gettimeofday failed");
+        };
+        key_table_touch(table, now);
+    }
+}
+
+/// The time in milliseconds from the last activity of the key table of a client (the activity
+/// time of the table is the time of its last set) to the last activity of the client.
+pub fn server_client_key_table_activity_diff(c: ClientId) -> u64 {
+    let Some((activity, table)) = with_client(c, |c| (c.activity_time, c.keytable)) else {
+        return 0;
+    };
+    let Some(table_time) = table.and_then(key_table_activity_time) else {
+        return 0;
+    };
+    let mut sec = activity.tv_sec - table_time.tv_sec;
+    let mut usec = activity.tv_usec - table_time.tv_usec;
+    if usec < 0 {
+        sec -= 1;
+        usec += 1000000;
+    }
+    (sec as u64 * 1000u64) + (usec as u64 / 1000u64)
+}
+
+/// Get default key table: the option `key-table` of the session of the client, or `root` if there
+/// is no session or the option is empty.
+pub fn server_client_get_key_table(c: ClientId) -> Vec<u8> {
+    with_client(c, client_session_id)
+        .flatten()
+        .and_then(|s| session_string_option(s, "key-table"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| b"root".to_vec())
+}
+
+/// The name of the key table that a client uses when it has no prefix: none if the client is gone.
+pub fn client_default_key_table(c: ClientId) -> Option<Vec<u8>> {
+    with_client(c, |_| ())?;
+    Some(server_client_get_key_table(c))
+}
+
+/// Does the terminal of a client have the capability `name` (`tty_term_has_name`)? False if the
+/// client is gone or has no terminal.
+pub fn client_term_has_cap(c: ClientId, name: &str) -> bool {
+    with_client(c, |c| {
+        c.tty
+            .term
+            .as_deref()
+            .is_some_and(|term| term.has_name(name))
+    })
+    .unwrap_or(false)
+}
+
+/// Does the terminal of a client have the feature `name` (`tty_feature_present`)? False if the
+/// client is gone or has no terminal.
+pub fn client_term_has_feature(c: ClientId, name: &str) -> bool {
+    with_client(c, |c| {
+        c.tty.term.as_deref().is_some_and(|term| {
+            tty_feature_present(term, name, c.flags.intersects(client_flag::UTF8))
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// The key table of a client: a client has one from the moment it is made.
+fn client_key_table(c: ClientId) -> KeyTableId {
+    with_client(c, |c| c.keytable)
+        .flatten()
+        .expect("a client has a key table")
+}
+
+/// The name of a key table for the log: looked up when the line is written.
+struct TableName(KeyTableId);
+
+impl std::fmt::Display for TableName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match key_table_name_any(self.0) {
+            Some(name) => write!(f, "{}", _b(&name)),
+            None => Ok(()),
         }
     }
 }
 
-pub unsafe fn server_client_key_table_activity_diff(c: *mut client) -> u64 {
-    unsafe {
-        let mut diff: libc::timeval = zeroed();
-        timersub(
-            &raw const (*c).activity_time,
-            &raw const (*(*c).keytable).activity_time,
-            &raw mut diff,
-        );
-        (diff.tv_sec as u64 * 1000u64) + (diff.tv_usec as u64 / 1000u64)
-    }
-}
-
-/// Get default key table.
-pub unsafe fn server_client_get_key_table(c: *mut client) -> *const u8 {
-    unsafe {
-        let s = (*c).session;
-        if s.is_null() {
-            return c!("root");
-        }
-
-        let name = options_get_string_((*s).options, "key-table");
-        if *name == b'\0' {
-            return c!("root");
-        }
-        name
-    }
+fn table_name(table: KeyTableId) -> TableName {
+    TableName(table)
 }
 
 /// Is this table the default key table?
-pub unsafe fn server_client_is_default_key_table(c: *mut client, table: *mut key_table) -> bool {
-    unsafe { libc::strcmp((*table).name, server_client_get_key_table(c)) == 0 }
+pub fn server_client_is_default_key_table(c: ClientId, table: KeyTableId) -> bool {
+    key_table_is(table, &server_client_get_key_table(c))
 }
 
-/// Create a new client.
-pub unsafe fn server_client_create(fd: i32) -> *mut client {
+impl client {
+    /// Make a client that is not in the table yet: the plain fields of a client that has just
+    /// connected. The table owns the box from `server_client_create` until `server_client_free`,
+    /// and the box does not move, so old code can keep the pointer.
+    ///
+    /// Each field that is not set below has the value that all zero bytes had: 0, off, or none (an
+    /// empty timer, no string, no peer, no session, a hidden progress bar, no overlay).
+    pub(crate) fn new(id: u64) -> Box<client> {
+        let Some(creation_time) = now() else {
+            fatal("gettimeofday failed");
+        };
+        let mut tty = tty::new();
+        tty.sx = 80;
+        tty.sy = 24;
+        tty.theme_colours = [8; COLOUR_THEME_COUNT];
+
+        Box::new(client {
+            name: None,
+            peer: None,
+            user: None,
+            control_state: None,
+            pause_age: 0,
+            pid: 0,
+            fd: None,
+            out_fd: None,
+            retval: 0,
+            creation_time,
+            activity_time: creation_time,
+            last_activity_time: timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            environ: Some(Box::default()),
+            title: None,
+            path: None,
+            cwd: None,
+            progress_bar: progress_bar {
+                state: progress_bar_state::PROGRESS_BAR_HIDDEN,
+                progress: 0,
+            },
+            term_name: None,
+            term_features: 0,
+            term_nofeatures: 0,
+            term_type: None,
+            term_caps: None,
+            ttyname: None,
+            tty,
+            redraw: 0,
+            redraw_scene: None,
+            repeat_timer: Timer::new(),
+            click_timer: Timer::new(),
+            click_loc: 0,
+            click_wp: -1,
+            exit_timer: Timer::new(),
+            click_button: 0,
+            click_event: mouse_event::default(),
+            status: status_line {
+                timer: Timer::new(),
+                screen: screen::default(),
+                pushed: None,
+                references: 0,
+                prompt_cx: 0,
+                style: grid_cell::ZERO,
+                entries: std::array::from_fn(|_| style_line_entry {
+                    expanded: None,
+                    ranges: None,
+                }),
+            },
+            cycle_timer: Timer::new(),
+            flags: client_flag::FOCUSED,
+            exit_type: exit_type::CLIENT_EXIT_RETURN,
+            exit_msgtype: msgtype::MSG_ZERO,
+            exit_session: None,
+            exit_message: None,
+            keytable: None,
+            last_key: 0,
+            paste_time: 0,
+            message_ignore_keys: 0,
+            message_ignore_styles: 0,
+            message_string: None,
+            message_timer: Timer::new(),
+            prompt_id: None,
+            session: None,
+            last_session: None,
+            references: 1,
+            pan_window: None,
+            pan_ox: 0,
+            pan_oy: 0,
+            files: client_files::new(),
+            source_file_depth: 0,
+            id,
+            agent_sidebar: AgentSidebar::default(),
+        })
+    }
+}
+
+/// Queue a message for the peer of a client, with no fd: 0, or -1 when it is not queued. A client
+/// with no peer (it is lost) gets nothing: C passes a null peer to `proc_send` and crashes.
+pub(crate) fn client_peer_send(c: &client, type_: msgtype, data: &[u8]) -> i32 {
+    let Some(peer) = c.peer else {
+        return -1;
+    };
+    proc_send_id(peer, type_, None, data).map_or(-1, |()| 0)
+}
+
+/// The user of the peer of a client, or `uid_t::MAX` (the unknown user, as for a peer that is
+/// gone) if it has none. C passes a null peer to `proc_get_peer_uid` and crashes.
+pub(crate) fn client_peer_uid_or_unknown(c: &client) -> uid_t {
+    c.peer.and_then(proc_peer_uid).unwrap_or(uid_t::MAX)
+}
+
+/// Create a new client for a socket that the server accepted. The peer of the client owns the
+/// descriptor and closes it when the client is lost. The result is the ID of the client.
+pub fn server_client_create(fd: std::os::fd::OwnedFd) -> ClientId {
     static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(0);
 
-    unsafe {
-        setblocking(fd, 0);
+    // C ignores the result.
+    let _ = sys::setblocking(std::os::fd::AsFd::as_fd(&fd), false);
 
-        let cn = xcalloc_::<client>(1);
-        let c: *mut client = cn.as_ptr();
-        (*c).references = 1;
-        (*c).peer = proc_add_peer(SERVER_PROC, fd, Some(server_client_dispatch), c.cast());
+    let mut cn = client::new(NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed));
+    let id = ClientId(cn.id);
+    cn.peer = Some(proc_add_peer(fd, PeerDispatch::ServerClient(id)));
 
-        if libc::gettimeofday(&raw mut (*c).creation_time, null_mut()) != 0 {
-            fatal("gettimeofday failed");
-        }
-        memcpy__(&raw mut (*c).activity_time, &raw mut (*c).creation_time);
+    status_init(&mut cn);
 
-        (*c).environ = environ_create().as_ptr();
-
-        (*c).fd = -1;
-        (*c).out_fd = -1;
-
-        (*c).queue = cmdq_new().as_ptr();
-        rb_init(&raw mut (*c).files);
-
-        (*c).tty.sx = 80;
-        (*c).tty.sy = 24;
-        (*c).theme_colours = [8; COLOUR_THEME_COUNT];
-        (*c).theme = client_theme::THEME_UNKNOWN;
-
-        status_init(c);
-        (*c).flags |= client_flag::FOCUSED;
-
-        (*c).keytable = key_bindings_get_table(c!("root"), true);
-        (*(*c).keytable).references += 1;
-
-        evtimer_set(
-            &raw mut (*c).repeat_timer,
-            server_client_repeat_timer,
-            NonNull::new_unchecked(c),
-        );
-        evtimer_set(
-            &raw mut (*c).click_timer,
-            server_client_click_timer,
-            NonNull::new_unchecked(c),
-        );
-        evtimer_set(
-            &raw mut (*c).exit_timer,
-            server_client_exit_timer,
-            NonNull::new_unchecked(c),
-        );
-
-        (*c).click_wp = -1;
-
-        tailq_init(&raw mut (*c).input_requests);
-
-        (*c).id = NEXT_CLIENT_ID.fetch_add(1, atomic::Ordering::Relaxed);
-        // SAFETY: `cn` is the client just allocated, valid until server_client_free calls remove.
-        with_state(|s| s.clients.insert(ClientId((*c).id), cn));
-        log_debug!("new client {:p}", c);
-        c
+    cn.keytable = key_tables_get(b"root", true);
+    if let Some(table) = cn.keytable {
+        key_tables_ref(table);
     }
+
+    cn.repeat_timer.set(server_client_repeat_timer, id_bits(id));
+    cn.click_timer.set(server_client_click_timer, id_bits(id));
+    cn.exit_timer.set(server_client_exit_timer, id_bits(id));
+
+    with_state(|s| s.clients.insert(id, cn, 0));
+
+    cmdq_new(id);
+    log_debug!("new client {:p}", id_bits(id));
+    id
 }
 
-/// Open client terminal if needed.
-pub unsafe fn server_client_open(c: *mut client, cause: *mut *mut u8) -> i32 {
-    unsafe {
-        let mut ttynam = _PATH_TTY;
-
-        if (*c).flags.intersects(client_flag::CONTROL) {
-            return 0;
-        }
-
-        if libc::strcmp((*c).ttyname, ttynam) == 0
-            || ((libc::isatty(libc::STDIN_FILENO) != 0
-                && ({
-                    ttynam = libc::ttyname(libc::STDIN_FILENO);
-                    !ttynam.is_null()
-                })
-                && libc::strcmp((*c).ttyname, ttynam) == 0)
-                || (libc::isatty(libc::STDOUT_FILENO) != 0
-                    && ({
-                        ttynam = libc::ttyname(libc::STDOUT_FILENO);
-                        !ttynam.is_null()
-                    })
-                    && libc::strcmp((*c).ttyname, ttynam) == 0)
-                || (libc::isatty(libc::STDERR_FILENO) != 0
-                    && ({
-                        ttynam = libc::ttyname(libc::STDERR_FILENO);
-                        !ttynam.is_null()
-                    })
-                    && libc::strcmp((*c).ttyname, ttynam) == 0))
-        {
-            *cause = format_nul!("can't use {}", _s((*c).ttyname));
-            return -1;
-        }
-
-        if !(*c).flags.intersects(client_flag::TERMINAL) {
-            *cause = xstrdup(c!("not a terminal")).as_ptr();
-            return -1;
-        }
-
-        if tty_open(&raw mut (*c).tty, cause) != 0 {
-            return -1;
-        }
-
-        server_client_update_theme_colours(c);
-        0
+/// Open the terminal of a client if it needs one. The error is the text of the cause. A client that
+/// is gone opens nothing.
+pub fn server_client_open(id: ClientId) -> Result<(), Vec<u8>> {
+    let Some((control, terminal, ttyname)) = with_client(id, |c| {
+        (
+            c.flags.intersects(client_flag::CONTROL),
+            c.flags.intersects(client_flag::TERMINAL),
+            c.ttyname.as_deref().unwrap_or_default().to_vec(),
+        )
+    }) else {
+        return Ok(());
+    };
+    if control {
+        return Ok(());
     }
+
+    // A descriptor that is not a terminal has no name.
+    let used = ttyname == b"/dev/tty"
+        || [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
+            .into_iter()
+            .any(|fd| crate::libc::ttyname_bytes(fd).is_some_and(|name| name == ttyname));
+    if used {
+        return Err(format!("can't use {}", _b(&ttyname)).into_bytes());
+    }
+
+    if !terminal {
+        return Err(b"not a terminal".to_vec());
+    }
+
+    // The tty opens in a scope of the client: it calls no server code, and no client is looked up
+    // by its ID (the events carry the ID, and the callbacks look the client up when they run).
+    client_update(id, tty_open).unwrap_or(Ok(()))?;
+
+    server_client_update_theme_colours(id);
+    Ok(())
 }
 
 /// Lost an attached client.
-pub unsafe fn server_client_attached_lost(c: *mut client) {
-    unsafe {
-        log_debug!("lost attached client {:p}", c);
+pub fn server_client_attached_lost(id: ClientId) {
+    with_client(id, |c| {
+        log_debug!("lost attached client {:p}", std::ptr::from_ref(c));
+    });
 
-        // By this point the session in the client has been cleared so walk all
-        // windows to find any with this client as the latest.
-        for w in all_windows().map(NonNull::as_ptr) {
-            if (*w).latest.cast() != c {
+    // By this point the session in the client has been cleared so walk all
+    // windows to find any with this client as the latest.
+    for w in all_window_ids() {
+        if with_state(|st| st.windows.with_any(w, |win| win.latest)) != Some(Some(id)) {
+            continue;
+        }
+
+        // The client that shows the window and was active last.
+        let mut found: Option<(ClientId, timeval)> = None;
+        for loop_ in all_client_ids() {
+            if loop_ == id {
                 continue;
             }
-
-            let mut found: *mut client = null_mut();
-            for loop_ in all_clients().map(NonNull::as_ptr) {
-                let s = (*loop_).session;
-                if loop_ == c || s.is_null() || (*(*s).curw).window != w {
-                    continue;
-                }
-                if found.is_null()
-                    || timer::new(&raw const (*loop_).activity_time)
-                        > timer::new(&raw const (*found).activity_time)
-                {
-                    found = loop_;
-                }
+            let Some((Some(s), activity)) = with_client(loop_, |c| (c.session, c.activity_time))
+            else {
+                continue;
+            };
+            if session_curw(s).and_then(winlink_window) != Some(w) {
+                continue;
             }
-            if !found.is_null() {
-                server_client_update_latest(found);
+            if found.is_none_or(|(_, last)| {
+                (activity.tv_sec, activity.tv_usec) > (last.tv_sec, last.tv_usec)
+            }) {
+                found = Some((loop_, activity));
             }
+        }
+        if let Some((found, _)) = found {
+            server_client_update_latest(found);
         }
     }
 }
 
 /// Add the session, window, window index and pane of the target of a client event to a payload.
-unsafe fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
-    unsafe {
-        if !fs.w.is_null() {
-            event_payload_set_window(ep, "window", fs.w);
-        }
-        if !fs.wl.is_null() {
-            event_payload_set_int(ep, "window_index", (*fs.wl).idx);
-        } else if fs.idx != -1 {
-            event_payload_set_int(ep, "window_index", fs.idx);
-        }
-        if !fs.wp.is_null() {
-            event_payload_set_pane(ep, "pane", fs.wp);
-        }
+fn server_client_add_target(ep: &mut event_payload, fs: &cmd_find_state) {
+    if let Some(w) = fs.live_w() {
+        event_payload_set_window_id(ep, "window", w);
+    }
+    if let Some(idx) = fs
+        .wl
+        .and_then(|wl| with_state(|st| st.winlinks.with(wl, |wl| wl.idx)))
+    {
+        event_payload_set_int(ep, "window_index", idx);
+    } else if fs.idx != -1 {
+        event_payload_set_int(ep, "window_index", fs.idx);
+    }
+    if let Some(wp) = fs.live_wp() {
+        event_payload_set_pane_id(ep, "pane", wp);
     }
 }
 
 /// Fire the event for a client that is attached to another session, with the old and new session.
-unsafe fn server_client_fire_session_changed(c: *mut client, old: *mut session) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+fn server_client_fire_session_changed(c: ClientId, old: Option<SessionId>) {
+    let mut ep = event_payload_create();
+    let mut fs = cmd_find_state::default();
 
-        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_client(&mut ep, "client", c);
-        if !fs.s.is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s);
-            event_payload_set_session(&mut ep, "new_session", fs.s);
-        }
-        if !old.is_null() {
-            event_payload_set_session(&mut ep, "old_session", old);
-        }
-        server_client_add_target(&mut ep, &fs);
-        events_fire("client-session-changed", ep);
+    fs.store(
+        cmd_find_state::from_client_id(Some(c), cmd_find_flags::empty()),
+        cmd_find_flags::empty(),
+    );
+    event_payload_set_target(&mut ep, &fs);
+    event_payload_set_client_id(&mut ep, "client", c);
+    if let Some(s) = fs.live_s() {
+        event_payload_set_session_id(&mut ep, "session", s);
+        event_payload_set_session_id(&mut ep, "new_session", s);
     }
+    if let Some(old) = old {
+        event_payload_set_session_id(&mut ep, "old_session", old);
+    }
+    server_client_add_target(&mut ep, &fs);
+    events_fire("client-session-changed", ep);
 }
 
-/// Fire the event for a resized client, with the size before and after.
-unsafe fn server_client_fire_resized(c: *mut client, old_sx: u32, old_sy: u32) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+/// Fire the event for a resized client, with the size before and after. A client that is gone
+/// fires nothing.
+fn server_client_fire_resized(id: ClientId, old_sx: u32, old_sy: u32) {
+    let Some((sx, sy)) = with_client(id, |c| (c.tty.sx, c.tty.sy)) else {
+        return;
+    };
+    let mut ep = event_payload_create();
+    let mut fs = cmd_find_state::default();
 
-        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_client(&mut ep, "client", c);
-        if !fs.s.is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s);
-        }
-        server_client_add_target(&mut ep, &fs);
-        event_payload_set_uint(&mut ep, "width", (*c).tty.sx);
-        event_payload_set_uint(&mut ep, "height", (*c).tty.sy);
-        event_payload_set_uint(&mut ep, "old_width", old_sx);
-        event_payload_set_uint(&mut ep, "old_height", old_sy);
-        events_fire("client-resized", ep);
+    fs.store(
+        cmd_find_state::from_client_id(Some(id), cmd_find_flags::empty()),
+        cmd_find_flags::empty(),
+    );
+    event_payload_set_target(&mut ep, &fs);
+    event_payload_set_client_id(&mut ep, "client", id);
+    if let Some(s) = fs.live_s() {
+        event_payload_set_session_id(&mut ep, "session", s);
     }
+    server_client_add_target(&mut ep, &fs);
+    event_payload_set_uint(&mut ep, "width", sx);
+    event_payload_set_uint(&mut ep, "height", sy);
+    event_payload_set_uint(&mut ep, "old_width", old_sx);
+    event_payload_set_uint(&mut ep, "old_height", old_sy);
+    events_fire("client-resized", ep);
 }
 
 /// Set client session.
-pub unsafe fn server_client_set_session(c: *mut client, s: *mut session) {
-    unsafe {
-        let old = (*c).session;
+pub fn server_client_set_session(c: ClientId, s: Option<SessionId>) {
+    // A client that is not in the table is left alone.
+    let Some((_, old)) = client_flags_and_session(c) else {
+        return;
+    };
 
-        if !s.is_null() && !(*c).session.is_null() && (*c).session != s {
-            (*c).last_session = (*c).session;
-        } else if s.is_null() {
-            (*c).last_session = null_mut();
-        }
-        (*c).session = s;
-        (*c).flags |= client_flag::FOCUSED;
-
-        if !old.is_null() && !(*old).curw.is_null() {
-            window_update_focus((*(*old).curw).window);
-        }
-        if !s.is_null() {
-            (*(*(*s).curw).window).latest = c.cast();
-            recalculate_sizes();
-            window_update_focus((*(*s).curw).window);
-            session_update_activity(s, null_mut());
-            session_theme_changed(s);
-            libc::gettimeofday(&raw mut (*s).last_attached_time, null_mut());
-            (*(*s).curw).flags &= !WINLINK_ALERTFLAGS;
-            alerts_check_session(&*s);
-            tty_update_client_offset(c);
-            status_timer_start(NonNull::new_unchecked(c));
-            server_client_fire_session_changed(c, old);
-            server_redraw_client(c);
-        }
-
-        server_check_unattached();
-        server_update_socket();
+    if s.is_some() && old.is_some() && old != s {
+        client_save_last_session_id(c);
+    } else if s.is_none() {
+        client_clear_last_session_id(c);
     }
-}
+    client_store_session(c, s);
+    client_update(c, |c| c.flags |= client_flag::FOCUSED);
 
-/// Lost a client.
-pub unsafe fn server_client_lost(c: *mut client) {
-    unsafe {
-        if CFG_CLIENT == c {
-            CFG_CLIENT = null_mut();
+    if let Some(w) = old.and_then(session_curw).and_then(winlink_window) {
+        window_update_focus_id(w);
+    }
+    if let Some(s) = s {
+        // C reads the current window of the session again at each step.
+        let curw_window = || session_curw(s).and_then(winlink_window);
+        if let Some(w) = curw_window() {
+            window_set_latest_id(w, c);
         }
-        (*c).flags |= client_flag::DEAD;
-
-        server_client_clear_overlay(c);
-        status_prompt_clear(c);
-        status_message_clear(NonNull::new_unchecked(c));
-
-        for cf in rb_foreach(&raw mut (*c).files).map(NonNull::as_ptr) {
-            (*cf).error = libc::EINTR;
-            file_fire_done(cf);
-        }
-
-        with_state(|s| s.clients.close(ClientId((*c).id)));
-        log_debug!("lost client {:p}", c);
-
-        cmd_wait_for_client_lost(c);
-        cmdq_next(c);
-
-        if (*c).flags.intersects(client_flag::ATTACHED) {
-            server_client_attached_lost(c);
-            events_fire_client("client-detached", c);
-        }
-        if !(*c).name.is_null()
-            && (*c)
-                .flags
-                .intersects(client_flag::CONTROL | client_flag::TERMINAL)
-        {
-            events_fire_client("client-closed", c);
-        }
-
-        if (*c).flags.intersects(client_flag::CONTROL) {
-            control_stop(c);
-        }
-        if (*c).flags.intersects(client_flag::TERMINAL) {
-            tty_free(&raw mut (*c).tty);
-        }
-        free_((*c).ttyname);
-
-        free_((*c).term_name);
-        free_((*c).term_type);
-        tty_term_free_list((*c).term_caps, (*c).term_ncaps);
-
-        status_free(c);
-        input_cancel_requests(c);
-
-        free_((*c).title);
-        free_((*c).path);
-        free_((*c).cwd.cast_mut()); // TODO cast away const
-        free_((*c).exit_session);
-        free_((*c).exit_message);
-
-        evtimer_del(&raw mut (*c).repeat_timer);
-        evtimer_del(&raw mut (*c).click_timer);
-        evtimer_del(&raw mut (*c).exit_timer);
-        if event_initialized(&raw const (*c).cycle_timer) != 0 {
-            evtimer_del(&raw mut (*c).cycle_timer);
-        }
-
-        key_bindings_unref_table((*c).keytable);
-
-        free_((*c).message_string);
-        if event_initialized(&raw mut (*c).message_timer) != 0 {
-            evtimer_del(&raw mut (*c).message_timer);
-        }
-
-        format_lost_client(c);
-        environ_free((*c).environ);
-
-        proc_remove_peer((*c).peer);
-        (*c).peer = null_mut();
-
-        if (*c).out_fd != -1 {
-            libc::close((*c).out_fd);
-        }
-        if (*c).fd != -1 {
-            libc::close((*c).fd);
-            (*c).fd = -1;
-        }
-        server_client_unref(c);
-
-        server_add_accept(0); // may be more file descriptors now
-
         recalculate_sizes();
-        server_check_unattached();
-        server_update_socket();
-    }
-}
-
-/// Remove reference from a client.
-pub unsafe fn server_client_unref(c: *mut client) {
-    unsafe {
-        log_debug!("unref client {:p} ({} references)", c, (*c).references);
-
-        (*c).references -= 1;
-        if (*c).references == 0 {
-            let arg = id_arg(ClientId((*c).id));
-            event_once(-1, EV_TIMEOUT, Some(server_client_free), arg, null_mut());
+        if let Some(w) = curw_window() {
+            window_update_focus_id(w);
         }
+        session_update_activity_id(s, None);
+        session_theme_changed(s);
+        if let Some(tv) = now() {
+            with_state(|st| st.sessions.with_mut_any(s, |s| s.last_attached_time = tv));
+        }
+        if let Some(wl) = session_curw(s) {
+            winlink_update_flags(wl, |f| *f &= !WINLINK_ALERTFLAGS);
+        }
+        alerts_check_session(s);
+        tty_update_client_offset(c);
+        status_timer_start(c);
+        server_client_fire_session_changed(c, old);
+        server_redraw_client_id(c);
+    }
+
+    server_check_unattached();
+    server_update_socket_mode();
+}
+
+/// Run `f` on a client of the table (live or closed) to change it. The scope lasts for `f` only:
+/// `f` calls no server code. It gives none if the client is gone.
+fn client_update<R>(id: ClientId, f: impl FnOnce(&mut client) -> R) -> Option<R> {
+    with_state(|st| st.clients.with_mut_any(id, f))
+}
+
+/// Lost a client. The steps are in the order of C; the descriptors are closed where C closes them.
+pub fn server_client_lost_id(id: ClientId) {
+    if !client_exists_any(id) {
+        return;
+    }
+    cfg_client_lost(id);
+    client_update(id, |c| c.flags |= client_flag::DEAD);
+
+    server_client_clear_overlay(id);
+    status_prompt_clear_id(id);
+    status_message_clear_id(id);
+
+    file_lost_client(id, libc::EINTR);
+
+    with_state(|s| s.clients.close(id));
+    log_debug!("lost client {:p}", id_bits(id));
+
+    // The entry is closed, not freed: the client holds a reference to itself until the unref at
+    // the end, so it is in the table for all the calls below, and no scope is open.
+    cmd_wait_for_client_lost(id);
+    cmdq_next_in(Some(id));
+
+    let flags_of = || with_client(id, |c| c.flags).unwrap_or(client_flag::empty());
+    if flags_of().intersects(client_flag::ATTACHED) {
+        server_client_attached_lost(id);
+        events_fire_client("client-detached", id);
+    }
+    let named = with_client(id, |c| c.name.is_some()) == Some(true);
+    if named && flags_of().intersects(client_flag::CONTROL | client_flag::TERMINAL) {
+        events_fire_client("client-closed", id);
+    }
+
+    if flags_of().intersects(client_flag::CONTROL) {
+        control_stop(id);
+    }
+    if flags_of().intersects(client_flag::TERMINAL) {
+        // The tty stops and closes in a scope: it calls no server code.
+        client_update(id, tty_free);
+    }
+    client_update(id, |c| {
+        drop(c.ttyname.take());
+        drop(c.term_name.take());
+        drop(c.term_caps.take());
+        drop(c.term_type.take());
+    });
+
+    // The status line frees in a scope: it calls no server code.
+    client_update(id, status_free);
+    input_cancel_requests(id);
+
+    let keytable = client_update(id, |c| {
+        drop(c.title.take());
+        drop(c.path.take());
+        drop(c.cwd.take());
+        drop(c.exit_session.take());
+        drop(c.exit_message.take());
+
+        c.repeat_timer.del();
+        c.click_timer.del();
+        c.exit_timer.del();
+        c.cycle_timer.del();
+        c.keytable
+    })
+    .flatten();
+
+    // The client holds a reference to its key table until this unref.
+    if let Some(keytable) = keytable {
+        key_tables_unref(keytable);
+    }
+
+    client_update(id, |c| c.message_timer.del());
+
+    format_lost_client(id);
+    client_update(id, |c| drop(c.environ.take()));
+
+    if let Some(peer) = client_update(id, |c| c.peer).flatten() {
+        proc_remove_peer(peer);
+    }
+    client_update(id, |c| c.peer = None);
+
+    // The descriptors close here, the output one first, as in C.
+    if let Some((out_fd, fd)) = client_update(id, |c| (c.out_fd.take(), c.fd.take())) {
+        drop(out_fd);
+        drop(fd);
+    }
+    server_client_unref(id);
+
+    server_add_accept(0); // may be more file descriptors now
+
+    recalculate_sizes();
+    server_check_unattached();
+    server_update_socket_mode();
+}
+
+/// Remove reference from a client. A client that is gone is left alone. At the last reference the
+/// free is queued.
+pub fn server_client_unref(id: ClientId) {
+    let Some(references) = client_update(id, |c| {
+        log_debug!(
+            "unref client {:p} ({} references)",
+            std::ptr::from_ref(c),
+            c.references
+        );
+        c.references -= 1;
+        c.references
+    }) else {
+        return;
+    };
+
+    if references == 0 {
+        event_once_id(server_client_free, id);
     }
 }
 
-/// Free a dead client that has no references (`arg` is an [`id_arg`] of its ID). A client with a
+/// A held ID of a client counts in the `references` field of the client: the table entry has no
+/// count, and the free comes from `server_client_unref` at the last reference, as in C (adapter
+/// for the code that keeps the count in the client).
+impl Counted for ClientId {
+    fn add_ref(self, _from: &'static str) {
+        client_update(self, |c| c.references += 1);
+    }
+
+    fn remove_ref(self, _from: &'static str) {
+        server_client_unref(self);
+    }
+}
+
+/// Free a dead client that has no references (`arg` is the [`id_bits`] of its ID). A client with a
 /// reference again is freed when that reference goes. When the references go 0, 1, 0, the free is
 /// scheduled twice: the second call finds no client and does nothing. C frees the queue on each
 /// call, so it frees it twice, or stops on a queue that is not empty yet.
-pub unsafe extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: *mut c_void) {
-    // SAFETY: `arg` comes from id_arg in server_client_unref, and libevent calls this once for it.
-    let id: ClientId = unsafe { take_id_arg(arg) };
-    let Some(c) = with_state(|s| s.clients.get(id)) else {
+extern "C-unwind" fn server_client_free(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: ClientId = id_from_bits(arg);
+    let Some(references) = with_client(id, |c| {
+        log_debug!(
+            "free client {:p} ({} references)",
+            std::ptr::from_ref(c),
+            c.references
+        );
+        c.references
+    }) else {
         return;
     };
-    let c = c.as_ptr();
-    // SAFETY: the table holds `c` until the remove below, so it is valid here.
-    unsafe {
-        log_debug!("free client {:p} ({} references)", c, (*c).references);
 
-        if (*c).references == 0 {
-            drop((*c).redraw_scene.take());
-            cmdq_free((*c).queue);
-            free_((*c).name.cast_mut());
-            free_((*c).user.cast_mut());
-            let removed = with_state(|s| s.clients.remove(id));
-            debug_assert_eq!(removed, NonNull::new(c));
-            free_(c);
-        }
+    if references != 0 {
+        return;
     }
-}
-
-/// Suspend a client.
-pub unsafe fn server_client_suspend(c: *mut client) {
-    unsafe {
-        let s: *mut session = (*c).session;
-
-        if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-            return;
-        }
-
-        tty_stop_tty(&raw mut (*c).tty);
-        (*c).flags |= client_flag::SUSPENDED;
-        proc_send((*c).peer, msgtype::MSG_SUSPEND, -1, null_mut(), 0);
-    }
-}
-
-/// Detach a client.
-pub unsafe fn server_client_detach(c: *mut client, msgtype: msgtype) {
-    unsafe {
-        let s = (*c).session;
-
-        if s.is_null() || (*c).flags.intersects(CLIENT_NODETACHFLAGS) {
-            return;
-        }
-
-        (*c).flags |= client_flag::EXIT;
-
-        (*c).exit_type = exit_type::CLIENT_EXIT_DETACH;
-        (*c).exit_msgtype = msgtype;
-        (*c).exit_session = xstrdup__(&(*s).name);
-    }
+    // The parts leave the client in a scope and drop after it, so that no drop runs with the client
+    // borrowed. The files hold a reference to the client, so none is left. The timers are deleted
+    // when they drop.
+    let parts = client_update(id, |c| {
+        (
+            c.redraw_scene.take(),
+            std::mem::take(&mut c.files),
+            c.message_string.take(),
+            std::mem::take(&mut c.status.timer),
+            std::mem::take(&mut c.cycle_timer),
+            std::mem::take(&mut c.message_timer),
+        )
+    });
+    drop(parts);
+    cmdq_free(id);
+    let names = client_update(id, |c| (c.name.take(), c.user.take()));
+    drop(names);
+    // The box is the owner: this is the free of the client.
+    drop(with_state(|s| s.clients.remove(id)));
 }
 
 /// Execute command to replace a client.
-pub unsafe fn server_client_exec(c: *mut client, cmd: *const u8) {
-    unsafe {
-        let s = (*c).session;
-        if *cmd == b'\0' {
-            return;
-        }
-        let cmdsize = strlen(cmd) + 1;
-
-        let mut shell = if !s.is_null() {
-            options_get_string_((*s).options, "default-shell")
-        } else {
-            options_get_string_(GLOBAL_S_OPTIONS, "default-shell")
-        };
-        if !checkshell_(shell) {
-            shell = _PATH_BSHELL;
-        }
-        let shellsize = strlen(shell) + 1;
-
-        let msg: *mut u8 = xmalloc(cmdsize + shellsize).as_ptr().cast();
-        libc::memcpy(msg.cast(), cmd.cast(), cmdsize);
-        libc::memcpy(msg.add(cmdsize).cast(), shell.cast(), shellsize);
-
-        proc_send(
-            (*c).peer,
-            msgtype::MSG_EXEC,
-            -1,
-            msg.cast(),
-            cmdsize + shellsize,
-        );
-        free_(msg);
+pub fn server_client_exec(c: ClientId, cmd: &[u8]) {
+    let session = with_client(c, client_session_id).flatten();
+    let cmd = until_nul(cmd);
+    if cmd.is_empty() {
+        return;
     }
+
+    let mut shell = session
+        .and_then(|s| {
+            options_read(&[OptionsOwner::Session(s)], |sets| {
+                sets.first().map(|oo| oo.string("default-shell"))
+            })
+            .flatten()
+        })
+        .unwrap_or_else(|| options_global_s_string("default-shell"));
+    if !checkshell_bytes(&shell) {
+        shell = _PATH_BSHELL_STR.as_bytes().to_vec();
+    }
+
+    // The message is the command and the shell, each as a C string.
+    let mut msg = cmd.to_vec();
+    msg.push(b'\0');
+    msg.extend_from_slice(&shell);
+    msg.push(b'\0');
+    client_send(c, msgtype::MSG_EXEC, &msg);
 }
 
 /// Is this point inside the area of an auto-hide scrollbar that reacts to the mouse?
-unsafe fn server_client_in_scrollbar_area(wp: *mut window_pane, px: i64, py: i64) -> bool {
-    unsafe {
-        let w = (*wp).window;
+/// The place and the scrollbar of a pane, as the checks of the mouse read them: the offsets are
+/// signed (a border can be at -1), and `sb_pos` is the one of the window of the pane.
+#[derive(Clone, Copy)]
+struct PaneBox {
+    xoff: i64,
+    yoff: i64,
+    sx: i64,
+    sy: i64,
+    sb_width: i64,
+    sb_pad: i64,
+    slider_y: i64,
+    slider_h: i64,
+    sb_pos: i32,
+}
 
-        if !window_pane_scrollbar_overlay(wp) {
-            return false;
-        }
-        let (yoff, psy) = (i64::from((*wp).yoff), i64::from((*wp).sy));
-        if py < yoff || py >= yoff + psy {
-            return false;
-        }
+/// The place and the scrollbar of a pane, or none if the pane or its window is gone.
+fn pane_box(id: PaneId) -> Option<PaneBox> {
+    with_state(|st| {
+        let (w, b) = st.panes.with_any(id, |p| {
+            (
+                p.window_id,
+                PaneBox {
+                    xoff: i64::from(p.xoff),
+                    yoff: i64::from(p.yoff),
+                    sx: i64::from(p.sx),
+                    sy: i64::from(p.sy),
+                    sb_width: i64::from(p.scrollbar_style.width),
+                    sb_pad: i64::from(p.scrollbar_style.pad),
+                    slider_y: i64::from(p.sb_slider_y),
+                    slider_h: i64::from(p.sb_slider_h),
+                    sb_pos: 0,
+                },
+            )
+        })?;
+        let sb_pos = st.windows.with_any(w?, |w| w.sb_pos)?;
+        Some(PaneBox { sb_pos, ..b })
+    })
+}
 
-        let psx = i64::from((*wp).sx);
-        let mut total =
-            i64::from((*wp).scrollbar_style.width) + i64::from((*wp).scrollbar_style.pad);
-        if total == 0 || total > psx {
-            total = psx;
-        }
-
-        let xoff = i64::from((*wp).xoff);
-        let (start, end) = if (*w).sb_pos == PANE_SCROLLBARS_LEFT {
-            (xoff, xoff + total - 1)
-        } else {
-            let end = xoff + psx - 1;
-            (end - total + 1, end)
-        };
-        px >= start && px <= end
+/// Is this point inside the area of an auto-hide scrollbar that reacts to the mouse?
+fn server_client_in_scrollbar_area(wp: PaneId, px: i64, py: i64) -> bool {
+    if !window_pane_scrollbar_overlay_id(wp) {
+        return false;
     }
+    let Some(b) = pane_box(wp) else {
+        return false;
+    };
+    if py < b.yoff || py >= b.yoff + b.sy {
+        return false;
+    }
+
+    let mut total = b.sb_width + b.sb_pad;
+    if total == 0 || total > b.sx {
+        total = b.sx;
+    }
+
+    let (start, end) = if b.sb_pos == PANE_SCROLLBARS_LEFT {
+        (b.xoff, b.xoff + total - 1)
+    } else {
+        let end = b.xoff + b.sx - 1;
+        (end - total + 1, end)
+    };
+    px >= start && px <= end
 }
 
 /// Show the auto-hide scrollbars the mouse is over, and start the timer of the others, when the
 /// mouse moves.
-unsafe fn server_client_update_scrollbar_hover(
-    c: *mut client,
-    type_: key_code_type,
-    px: i64,
-    py: i64,
-) {
-    unsafe {
-        if type_ != key_code_type::KEYC_TYPE_MOUSEMOVE {
-            return;
-        }
+fn server_client_update_scrollbar_hover(c: ClientId, type_: key_code_type, px: i64, py: i64) {
+    if type_ != key_code_type::KEYC_TYPE_MOUSEMOVE {
+        return;
+    }
 
-        let w = (*(*(*c).session).curw).window;
-        for wp in
-            tailq_foreach::<window_pane, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
-        {
-            if !window_pane_is_visible(wp) {
-                continue;
-            }
-            if server_client_in_scrollbar_area(wp, px, py) {
-                window_pane_scrollbar_show(wp, true);
-            } else {
-                window_pane_scrollbar_start_timer(wp);
-            }
+    let Some(w) = client_window(c) else {
+        return;
+    };
+    for wp in window_pane_ids(w) {
+        if !window_pane_is_visible_id(wp) {
+            continue;
+        }
+        if server_client_in_scrollbar_area(wp, px, py) {
+            window_pane_scrollbar_show_id(wp, true);
+        } else {
+            window_pane_scrollbar_start_timer_id(wp);
         }
     }
 }
 
 /// Work out where a position in the window is: pane, scrollbar, border or nowhere.
-unsafe fn server_client_check_mouse_in_pane(
-    wp: *mut window_pane,
+fn server_client_check_mouse_in_pane(
+    wp: PaneId,
     px: u32,
     py: u32,
     sl_mpos: &mut u32,
 ) -> key_code_mouse_location {
     use crate::key_code_mouse_location::*;
-    unsafe {
-        let w = (*wp).window;
-        let sb_pos = (*w).sb_pos;
-        let pane_status = window_pane_get_pane_status(wp);
+    // A pane that is gone (C reads a freed pane) is nowhere.
+    let Some(geom) = pane_box(wp) else {
+        return KEYC_MOUSE_LOCATION_NOWHERE;
+    };
+    let w = pane_window_id(wp);
+    let sb_pos = geom.sb_pos;
+    let pane_status = window_pane_get_pane_status_id(wp);
 
-        // Positions are signed (like the ints of C): a border can be at -1.
-        let (xoff, yoff) = ((*wp).xoff as i64, (*wp).yoff as i64);
-        let (psx, psy) = ((*wp).sx as i64, (*wp).sy as i64);
-        let (px, py) = (px as i64, py as i64);
-        let floating = window_pane_is_floating(wp);
+    // Positions are signed (like the ints of C): a border can be at -1.
+    let (xoff, yoff) = (geom.xoff, geom.yoff);
+    let (psx, psy) = (geom.sx, geom.sy);
+    let (px, py) = (px as i64, py as i64);
+    let floating = pane_is_floating_id(wp);
 
-        let sb_overlay = window_pane_scrollbar_overlay(wp);
-        let (mut sb_w, sb_pad) = if window_pane_scrollbar_visible(wp) {
-            (
-                (*wp).scrollbar_style.width as i64,
-                (*wp).scrollbar_style.pad as i64,
-            )
+    let sb_overlay = window_pane_scrollbar_overlay_id(wp);
+    let (mut sb_w, sb_pad) = if window_pane_scrollbar_visible_id(wp) {
+        (geom.sb_width, geom.sb_pad)
+    } else {
+        (0, 0)
+    };
+    if sb_overlay && sb_w > psx {
+        sb_w = psx;
+    }
+
+    let pane_status_line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
+        yoff - 1
+    } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
+        yoff + psy
+    } else {
+        -1 // not used
+    };
+    let mut bdr_left = xoff - 1;
+    if !sb_overlay && sb_pos == PANE_SCROLLBARS_LEFT {
+        bdr_left -= sb_pad + sb_w;
+    }
+
+    // An overlay scrollbar is inside the pane: the rest of the pane has no border.
+    if sb_overlay && sb_w != 0 && py >= yoff && py < yoff + psy && px >= xoff && px < xoff + psx {
+        let (sb_start, sb_end) = if sb_pos == PANE_SCROLLBARS_LEFT {
+            (xoff, xoff + sb_w - 1)
         } else {
-            (0, 0)
+            let sb_end = xoff + psx - 1;
+            (sb_end - sb_w + 1, sb_end)
         };
-        if sb_overlay && sb_w > psx {
-            sb_w = psx;
-        }
-
-        let pane_status_line = if pane_status == pane_status::PANE_STATUS_TOP as i32 {
-            yoff - 1
-        } else if pane_status == pane_status::PANE_STATUS_BOTTOM as i32 {
-            yoff + psy
-        } else {
-            -1 // not used
-        };
-        let mut bdr_left = xoff - 1;
-        if !sb_overlay && sb_pos == PANE_SCROLLBARS_LEFT {
-            bdr_left -= sb_pad + sb_w;
-        }
-
-        // An overlay scrollbar is inside the pane: the rest of the pane has no border.
-        if sb_overlay && sb_w != 0 && py >= yoff && py < yoff + psy && px >= xoff && px < xoff + psx
-        {
-            let (sb_start, sb_end) = if sb_pos == PANE_SCROLLBARS_LEFT {
-                (xoff, xoff + sb_w - 1)
+        if px >= sb_start && px <= sb_end {
+            let slider_y = geom.slider_y;
+            let sl_top = yoff + slider_y;
+            let sl_bottom = yoff + slider_y + geom.slider_h - 1;
+            return if py < sl_top {
+                KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+            } else if py <= sl_bottom {
+                *sl_mpos = (py - slider_y - yoff) as u32;
+                KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
             } else {
-                let sb_end = xoff + psx - 1;
-                (sb_end - sb_w + 1, sb_end)
+                KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
             };
-            if px >= sb_start && px <= sb_end {
-                let slider_y = (*wp).sb_slider_y as i64;
-                let sl_top = yoff + slider_y;
-                let sl_bottom = yoff + slider_y + (*wp).sb_slider_h as i64 - 1;
-                return if py < sl_top {
-                    KEYC_MOUSE_LOCATION_SCROLLBAR_UP
-                } else if py <= sl_bottom {
-                    *sl_mpos = (py - slider_y - yoff) as u32;
-                    KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
-                } else {
-                    KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
-                };
-            }
-            return KEYC_MOUSE_LOCATION_PANE;
         }
+        return KEYC_MOUSE_LOCATION_PANE;
+    }
 
-        // Check if point is within the pane or scrollbar.
-        if ((pane_status != pane_status::PANE_STATUS_OFF as i32
-            && py != pane_status_line
-            && py != yoff + psy)
-            || (yoff == 0 && py < psy)
-            || (py >= yoff && py < yoff + psy))
-            && ((sb_pos == PANE_SCROLLBARS_RIGHT && px < xoff + psx + sb_pad + sb_w)
-                || (sb_pos == PANE_SCROLLBARS_LEFT && px < xoff + psx - sb_pad - sb_w))
+    // Check if point is within the pane or scrollbar.
+    if ((pane_status != pane_status::PANE_STATUS_OFF as i32
+        && py != pane_status_line
+        && py != yoff + psy)
+        || (yoff == 0 && py < psy)
+        || (py >= yoff && py < yoff + psy))
+        && ((sb_pos == PANE_SCROLLBARS_RIGHT && px < xoff + psx + sb_pad + sb_w)
+            || (sb_pos == PANE_SCROLLBARS_LEFT && px < xoff + psx - sb_pad - sb_w))
+    {
+        // Check if in the scrollbar.
+        if (sb_pos == PANE_SCROLLBARS_RIGHT
+            && (px >= xoff + psx + sb_pad && px < xoff + psx + sb_pad + sb_w))
+            || (sb_pos == PANE_SCROLLBARS_LEFT
+                && (px >= xoff - sb_pad - sb_w && px < xoff - sb_pad))
         {
-            // Check if in the scrollbar.
-            if (sb_pos == PANE_SCROLLBARS_RIGHT
-                && (px >= xoff + psx + sb_pad && px < xoff + psx + sb_pad + sb_w))
-                || (sb_pos == PANE_SCROLLBARS_LEFT
-                    && (px >= xoff - sb_pad - sb_w && px < xoff - sb_pad))
-            {
-                // Check where inside the scrollbar.
-                let slider_y = (*wp).sb_slider_y as i64;
-                let sl_top = yoff + slider_y;
-                let sl_bottom = yoff + slider_y + (*wp).sb_slider_h as i64 - 1;
-                if py < sl_top {
-                    KEYC_MOUSE_LOCATION_SCROLLBAR_UP
-                } else if py >= sl_top && py <= sl_bottom {
-                    *sl_mpos = (py - slider_y - yoff) as u32;
-                    KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
-                } else {
-                    // py > sl_bottom
-                    KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
-                }
-            } else if floating
-                && window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE
-                && (px == bdr_left || py == yoff - 1 || py == yoff + psy)
-            {
-                // Floating pane left, bottom or top border.
-                KEYC_MOUSE_LOCATION_BORDER
+            // Check where inside the scrollbar.
+            let slider_y = geom.slider_y;
+            let sl_top = yoff + slider_y;
+            let sl_bottom = yoff + slider_y + geom.slider_h - 1;
+            if py < sl_top {
+                KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+            } else if py >= sl_top && py <= sl_bottom {
+                *sl_mpos = (py - slider_y - yoff) as u32;
+                KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
             } else {
-                // Must be inside the pane.
-                KEYC_MOUSE_LOCATION_PANE
+                // py > sl_bottom
+                KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
             }
+        } else if floating
+            && window_pane_get_pane_lines_id(wp) != pane_lines::PANE_LINES_NONE
+            && (px == bdr_left || py == yoff - 1 || py == yoff + psy)
+        {
+            // Floating pane left, bottom or top border.
+            KEYC_MOUSE_LOCATION_BORDER
         } else {
-            // Try the pane borders.
-            let border = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).any(|fwp| {
-                let fwp = fwp.as_ptr();
-                if !window_pane_is_visible(fwp) {
+            // Must be inside the pane.
+            KEYC_MOUSE_LOCATION_PANE
+        }
+    } else {
+        // Try the pane borders.
+        let border = w.is_some_and(|w| {
+            window_pane_ids(w).any(|fwp| {
+                if !window_pane_is_visible_id(fwp) {
                     return false;
                 }
-                if window_pane_is_floating(fwp)
-                    && window_pane_get_pane_lines(fwp) == pane_lines::PANE_LINES_NONE
+                if pane_is_floating_id(fwp)
+                    && window_pane_get_pane_lines_id(fwp) == pane_lines::PANE_LINES_NONE
                 {
                     return false;
                 }
-                let (fxoff, fyoff) = ((*fwp).xoff as i64, (*fwp).yoff as i64);
-                let (fsx, fsy) = ((*fwp).sx as i64, (*fwp).sy as i64);
+                let Some(fgeom) = pane_box(fwp) else {
+                    return false;
+                };
+                let (fxoff, fyoff) = (fgeom.xoff, fgeom.yoff);
+                let (fsx, fsy) = (fgeom.sx, fgeom.sy);
                 // The borders are outside the scrollbar of that pane.
-                let (sb_w, sb_pad) = if window_pane_scrollbar_reserve(fwp) {
-                    (
-                        (*fwp).scrollbar_style.width as i64,
-                        (*fwp).scrollbar_style.pad as i64,
-                    )
+                let (sb_w, sb_pad) = if window_pane_scrollbar_reserve_id(fwp) {
+                    (fgeom.sb_width, fgeom.sb_pad)
                 } else {
                     (0, 0)
                 };
@@ -887,982 +1057,1108 @@ unsafe fn server_client_check_mouse_in_pane(
                         // Floating pane, check left border.
                         || (floating && px == bdr_left)))
                     || (px >= bdr_left && px <= fxoff + fsx && (py == bdr_bottom || py == bdr_top))
-            });
-            if border {
-                KEYC_MOUSE_LOCATION_BORDER
-            } else {
-                KEYC_MOUSE_LOCATION_NOWHERE
-            }
+            })
+        });
+        if border {
+            KEYC_MOUSE_LOCATION_BORDER
+        } else {
+            KEYC_MOUSE_LOCATION_NOWHERE
         }
     }
+}
+
+/// What the type of a mouse event depends on in the client: its click flags and the state of the
+/// drag that it has in its terminal.
+#[derive(Clone, Copy)]
+struct MouseState {
+    flags: client_flag,
+    drag_flag: i32,
+    drag_status: i32,
+    drag_x: u32,
+    drag_y: u32,
+}
+
+/// The type of a mouse event, the position and the button that its key uses, and what the client
+/// has to do about the event.
+#[derive(Clone, Copy)]
+struct MouseStep {
+    type_: key_code_type,
+    x: u32,
+    y: u32,
+    b: u32,
+    ignore: i32,
+    /// The flags of the client after the event (the click flags change).
+    flags: client_flag,
+    /// The timer of the click is to be deleted.
+    delete_click_timer: bool,
+    /// A drag starts: it does not come from the status line (yet).
+    clear_drag_status: bool,
+}
+
+/// Work out what a mouse event is (as `server_client_check_mouse` does at its start), with no
+/// effect on the client. None for a drag that did not move: it is not a key.
+fn mouse_step(m: &mouse_event, key: key_code, state: &MouseState) -> Option<MouseStep> {
+    let mut step = MouseStep {
+        type_: key_code_type::KEYC_TYPE_NOTYPE,
+        x: 0,
+        y: 0,
+        b: 0,
+        ignore: 0,
+        flags: state.flags,
+        delete_click_timer: false,
+        clear_drag_status: false,
+    };
+    let (x, y) = (m.x, m.y);
+
+    if key == keyc::KEYC_DOUBLECLICK as u64 {
+        step.type_ = key_code_type::KEYC_TYPE_DOUBLECLICK;
+        (step.x, step.y, step.b, step.ignore) = (x, y, m.b, 1);
+        log_debug!("double-click at {},{}", step.x, step.y);
+    } else if (m.sgr_type != b' ' as u32 && MOUSE_DRAG(m.sgr_b) && MOUSE_RELEASE(m.sgr_b))
+        || (m.sgr_type == b' ' as u32
+            && MOUSE_DRAG(m.b)
+            && MOUSE_RELEASE(m.b)
+            && MOUSE_RELEASE(m.lb))
+    {
+        step.type_ = key_code_type::KEYC_TYPE_MOUSEMOVE;
+        (step.x, step.y, step.b) = (x, y, 0);
+        log_debug!("move at {},{}", step.x, step.y);
+    } else if MOUSE_DRAG(m.b) {
+        step.type_ = key_code_type::KEYC_TYPE_MOUSEDRAG;
+        if state.drag_flag != 0 {
+            (step.x, step.y, step.b) = (x, y, m.b);
+            if x == m.lx && y == m.ly {
+                return None;
+            }
+            if state.drag_status != 0 {
+                (step.x, step.y) = (state.drag_x, state.drag_y);
+            }
+            log_debug!("drag update at {},{}", step.x, step.y);
+        } else {
+            (step.x, step.y, step.b) = (m.lx, m.ly, m.lb);
+            step.clear_drag_status = true;
+            log_debug!("drag start at {},{}", step.x, step.y);
+        }
+    } else if MOUSE_WHEEL(m.b) {
+        step.type_ = if (m.b & MOUSE_MASK_BUTTONS) == MOUSE_WHEEL_UP {
+            key_code_type::KEYC_TYPE_WHEELUP
+        } else {
+            key_code_type::KEYC_TYPE_WHEELDOWN
+        };
+        (step.x, step.y, step.b) = (x, y, m.b);
+        log_debug!("wheel at {},{}", step.x, step.y);
+    } else if MOUSE_RELEASE(m.b) {
+        step.type_ = key_code_type::KEYC_TYPE_MOUSEUP;
+        (step.x, step.y, step.b) = (x, y, m.lb);
+        if m.sgr_type == b'm' as u32 {
+            step.b = m.sgr_b;
+        }
+        log_debug!("up at {},{}", step.x, step.y);
+    } else if step.flags.intersects(client_flag::DOUBLECLICK) {
+        step.delete_click_timer = true;
+        step.flags &= !client_flag::DOUBLECLICK;
+        step.type_ = key_code_type::KEYC_TYPE_SECONDCLICK;
+        (step.x, step.y, step.b) = (x, y, m.b);
+        log_debug!("second-click at {},{}", step.x, step.y);
+        step.flags |= client_flag::TRIPLECLICK;
+    } else if step.flags.intersects(client_flag::TRIPLECLICK) {
+        step.delete_click_timer = true;
+        step.flags &= !client_flag::TRIPLECLICK;
+        step.type_ = key_code_type::KEYC_TYPE_TRIPLECLICK;
+        (step.x, step.y, step.b) = (x, y, m.b);
+        log_debug!("triple-click at {},{}", step.x, step.y);
+    } else {
+        // DOWN is the only remaining event type.
+        step.type_ = key_code_type::KEYC_TYPE_MOUSEDOWN;
+        (step.x, step.y, step.b) = (x, y, m.b);
+        log_debug!("down at {},{}", step.x, step.y);
+        step.flags |= client_flag::DOUBLECLICK;
+    }
+    Some(step)
+}
+
+/// Does an event that continues a click sequence (a second or a third click) start the sequence
+/// again? It does if its button, its place or its pane is not the one of the click before.
+/// `event` and `last` are (button, place, pane).
+fn click_sequence_resets(
+    type_: key_code_type,
+    event: (u32, i32, i32),
+    last: (u32, i32, i32),
+) -> bool {
+    type_ != key_code_type::KEYC_TYPE_MOUSEDOWN && event != last
+}
+
+/// The number of the button in a mouse key. A move has no button: its `b` is 0, which is
+/// `MOUSE_BUTTON_1`, and the keys of the moves have button 0.
+fn mouse_key_button(type_: key_code_type, b: u32) -> u32 {
+    if type_ == key_code_type::KEYC_TYPE_MOUSEMOVE {
+        return 0;
+    }
+    match MOUSE_BUTTONS(b) {
+        crate::MOUSE_BUTTON_1 => 1,
+        crate::MOUSE_BUTTON_2 => 2,
+        crate::MOUSE_BUTTON_3 => 3,
+        crate::MOUSE_BUTTON_6 => 6,
+        crate::MOUSE_BUTTON_7 => 7,
+        crate::MOUSE_BUTTON_8 => 8,
+        crate::MOUSE_BUTTON_9 => 9,
+        crate::MOUSE_BUTTON_10 => 10,
+        crate::MOUSE_BUTTON_11 => 11,
+        _ => 0,
+    }
+}
+
+/// The modifier bits that a mouse key gets from the button bits of its event.
+fn mouse_key_modifiers(b: u32) -> key_code {
+    let mut key = 0;
+    if b & MOUSE_MASK_META != 0 {
+        key |= KEYC_META;
+    }
+    if b & MOUSE_MASK_CTRL != 0 {
+        key |= KEYC_CTRL;
+    }
+    if b & MOUSE_MASK_SHIFT != 0 {
+        key |= KEYC_SHIFT;
+    }
+    key
 }
 
 /// Check for mouse keys.
-pub unsafe fn server_client_check_mouse(c: *mut client, event: *mut key_event) -> key_code {
-    unsafe {
-        let m = &raw mut (*event).m;
-        let s = (*c).session;
-        let w = (*(*s).curw).window;
-        let fs: *mut session;
+pub fn server_client_check_mouse(c: ClientId, event: &mut key_event) -> key_code {
+    // The client has a session with a current window here (C reads them without a check).
+    let Some(s) = with_client(c, client_session_id).flatten() else {
+        return KEYC_UNKNOWN;
+    };
+    let Some(w) = session_curw(s).and_then(winlink_window) else {
+        return KEYC_UNKNOWN;
+    };
+    let event_key = event.key;
+    let m = &mut event.m;
 
-        let fwl: *mut winlink;
-        let mut wp: *mut window_pane = null_mut();
-        let fwp: *mut window_pane;
+    let mut wp: Option<PaneId> = None;
 
-        // u_int x, y, b, sx, sy, px, py;
-        let mut x: u32 = 0;
-        let mut y: u32 = 0;
-        let mut b: u32 = 0;
-        let mut sx: u32 = 0;
-        let mut sy: u32 = 0;
-        let mut px: u32 = 0;
-        let mut py: u32 = 0;
-        // Are px and py the position of the event in the window? (C reads them unset after a
-        // status line event.)
-        let mut have_pos = false;
-        let mut sl_mpos: u32 = 0;
-        let mut lwp: *mut window_pane = null_mut();
+    // u_int sx, sy, px, py;
+    let mut px: u32 = 0;
+    let mut py: u32 = 0;
+    // Are px and py the position of the event in the window? (C reads them unset after a
+    // status line event.)
+    let mut have_pos = false;
+    let mut sl_mpos: u32 = 0;
+    let mut lwp: Option<PaneId> = None;
 
-        let mut ignore = 0;
+    let mut key: key_code;
 
-        let mut key: key_code;
-        let mut tv: libc::timeval = zeroed();
-        let sr: *mut style_range;
+    let mut loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE;
 
-        let mut type_ = key_code_type::KEYC_TYPE_NOTYPE;
-        let mut loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE;
+    let Some((last_pane, state)) = with_client(c, |cl| {
+        (
+            cl.tty.mouse_last_pane,
+            MouseState {
+                flags: cl.flags,
+                drag_flag: cl.tty.mouse_drag_flag,
+                drag_status: cl.tty.mouse_drag_status,
+                drag_x: cl.tty.mouse_drag_x,
+                drag_y: cl.tty.mouse_drag_y,
+            },
+        )
+    }) else {
+        return KEYC_UNKNOWN;
+    };
+    log_client_line(
+        c,
+        format_args!(
+            "mouse 0x{:02x} at {},{} (last {},{}) ({})",
+            m.b, m.x, m.y, m.lx, m.ly, state.drag_flag
+        ),
+    );
 
-        'have_event: {
-            log_debug!(
-                "{} mouse 0x{:02x} at {},{} (last {},{}) ({})",
-                _s((*c).name),
-                (*m).b,
-                (*m).x,
-                (*m).y,
-                (*m).lx,
-                (*m).ly,
-                (*c).tty.mouse_drag_flag
-            );
+    // Find last pane, if any.
+    if last_pane != -1 {
+        lwp = window_pane_find_id(last_pane as u32);
+        if let Some(lwp) = lwp {
+            log_client_line(c, format_args!("mouse last pane %%{}", lwp.0));
+        }
+    }
 
-            // Find last pane, if any.
-            if (*c).tty.mouse_last_pane != -1 {
-                lwp = window_pane_find_by_id((*c).tty.mouse_last_pane as u32);
-                if !lwp.is_null() {
-                    log_debug!("{} mouse last pane %%{}", _s((*c).name), (*lwp).id);
+    // What type of event is this?
+    let Some(step) = mouse_step(m, event_key, &state) else {
+        return KEYC_UNKNOWN;
+    };
+    client_update(c, |cl| {
+        cl.flags = step.flags;
+        if step.clear_drag_status {
+            cl.tty.mouse_drag_status = 0;
+        }
+        if step.delete_click_timer {
+            cl.click_timer.del();
+        }
+    });
+    let MouseStep {
+        mut type_,
+        x,
+        y,
+        b,
+        ignore,
+        ..
+    } = step;
+    let drag_flag = || with_client(c, |cl| cl.tty.mouse_drag_flag).unwrap_or(0);
+
+    // Save the session.
+    m.s = s.0 as i32;
+    m.w = -1;
+    m.wp = -1;
+    m.ignore = ignore;
+
+    // Is this on the status line?
+    m.statusat = status_at_line_id(c);
+    m.statuslines = status_line_size_id(c);
+    m.sidebar = with_client(c, sidebar_width).unwrap_or(0);
+    if m.statusat != -1 && y >= m.statusat as u32 && y < m.statusat as u32 + m.statuslines {
+        if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && drag_flag() == 0 {
+            client_update(c, |cl| cl.tty.mouse_drag_status = 1);
+        }
+        if let Some(sr) = status_get_range(c, x, y - m.statusat as u32) {
+            match sr.type_ {
+                style_range_type::STYLE_RANGE_NONE => return KEYC_UNKNOWN,
+                style_range_type::STYLE_RANGE_LEFT => {
+                    log_debug!("mouse range: left");
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_LEFT;
                 }
-            }
-
-            // What type of event is this?
-            if (*event).key == keyc::KEYC_DOUBLECLICK as u64 {
-                type_ = key_code_type::KEYC_TYPE_DOUBLECLICK;
-                x = (*m).x;
-                y = (*m).y;
-                b = (*m).b;
-                ignore = 1;
-                log_debug!("double-click at {x},{y}");
-            } else if ((*m).sgr_type != b' ' as u32
-                && MOUSE_DRAG((*m).sgr_b)
-                && MOUSE_RELEASE((*m).sgr_b))
-                || ((*m).sgr_type == b' ' as u32
-                    && MOUSE_DRAG((*m).b)
-                    && MOUSE_RELEASE((*m).b)
-                    && MOUSE_RELEASE((*m).lb))
-            {
-                type_ = key_code_type::KEYC_TYPE_MOUSEMOVE;
-                x = (*m).x;
-                y = (*m).y;
-                b = 0;
-                log_debug!("move at {x},{y}");
-            } else if MOUSE_DRAG((*m).b) {
-                type_ = key_code_type::KEYC_TYPE_MOUSEDRAG;
-                if (*c).tty.mouse_drag_flag != 0 {
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).b;
-                    if x == (*m).lx && y == (*m).ly {
+                style_range_type::STYLE_RANGE_RIGHT => {
+                    log_debug!("mouse range: right");
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_RIGHT;
+                }
+                style_range_type::STYLE_RANGE_PANE => {
+                    if window_pane_find_id(sr.argument).is_none() {
                         return KEYC_UNKNOWN;
                     }
-                    if (*c).tty.mouse_drag_status != 0 {
-                        x = (*c).tty.mouse_drag_x;
-                        y = (*c).tty.mouse_drag_y;
-                    }
-                    log_debug!("drag update at {x},{y}");
-                } else {
-                    x = (*m).lx;
-                    y = (*m).ly;
-                    b = (*m).lb;
-                    (*c).tty.mouse_drag_status = 0;
-                    log_debug!("drag start at {x},{y}");
-                }
-            } else if MOUSE_WHEEL((*m).b) {
-                type_ = if ((*m).b & MOUSE_MASK_BUTTONS) == MOUSE_WHEEL_UP {
-                    key_code_type::KEYC_TYPE_WHEELUP
-                } else {
-                    key_code_type::KEYC_TYPE_WHEELDOWN
-                };
-                x = (*m).x;
-                y = (*m).y;
-                b = (*m).b;
-                log_debug!("wheel at {},{}", x, y);
-            } else if MOUSE_RELEASE((*m).b) {
-                type_ = key_code_type::KEYC_TYPE_MOUSEUP;
-                x = (*m).x;
-                y = (*m).y;
-                b = (*m).lb;
-                if (*m).sgr_type == b'm' as u32 {
-                    b = (*m).sgr_b;
-                }
-                log_debug!("up at {},{}", x, y);
-            } else {
-                if (*c).flags.intersects(client_flag::DOUBLECLICK) {
-                    evtimer_del(&raw mut (*c).click_timer);
-                    (*c).flags &= !client_flag::DOUBLECLICK;
-                    type_ = key_code_type::KEYC_TYPE_SECONDCLICK;
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).b;
-                    log_debug!("second-click at {},{}", x, y);
-                    (*c).flags |= client_flag::TRIPLECLICK;
-                } else if (*c).flags.intersects(client_flag::TRIPLECLICK) {
-                    evtimer_del(&raw mut (*c).click_timer);
-                    (*c).flags &= !client_flag::TRIPLECLICK;
-                    type_ = key_code_type::KEYC_TYPE_TRIPLECLICK;
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).b;
-                    log_debug!("triple-click at {},{}", x, y);
-                    break 'have_event;
-                }
+                    m.wp = sr.argument as i32;
 
-                // DOWN is the only remaining event type.
-                if type_ == key_code_type::KEYC_TYPE_NOTYPE {
-                    type_ = key_code_type::KEYC_TYPE_MOUSEDOWN;
-                    x = (*m).x;
-                    y = (*m).y;
-                    b = (*m).b;
-                    log_debug!("down at {},{}", x, y);
-                    (*c).flags |= client_flag::DOUBLECLICK;
+                    log_debug!("mouse range: pane %%{}", m.wp);
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                 }
-            }
-        } // have_event:
-        if type_ == key_code_type::KEYC_TYPE_NOTYPE {
-            return KEYC_UNKNOWN;
-        }
+                style_range_type::STYLE_RANGE_WINDOW => {
+                    let Some(fw) =
+                        session_winlink_at(s, sr.argument as i32).and_then(winlink_window)
+                    else {
+                        return KEYC_UNKNOWN;
+                    };
+                    m.w = fw.0 as i32;
 
-        // Save the session.
-        (*m).s = (*s).id as i32;
-        (*m).w = -1;
-        (*m).wp = -1;
-        (*m).ignore = ignore;
-
-        // Is this on the status line?
-        (*m).statusat = status_at_line(c);
-        (*m).statuslines = status_line_size(c);
-        (*m).sidebar = sidebar_width(&*c);
-        if (*m).statusat != -1
-            && y >= (*m).statusat as u32
-            && y < (*m).statusat as u32 + (*m).statuslines
-        {
-            if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && (*c).tty.mouse_drag_flag == 0 {
-                (*c).tty.mouse_drag_status = 1;
-            }
-            sr = status_get_range(c, x, y - (*m).statusat as u32);
-            if sr.is_null() {
-                loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_DEFAULT;
-            } else {
-                match (*sr).type_ {
-                    style_range_type::STYLE_RANGE_NONE => return KEYC_UNKNOWN,
-                    style_range_type::STYLE_RANGE_LEFT => {
-                        log_debug!("mouse range: left");
-                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_LEFT;
-                    }
-                    style_range_type::STYLE_RANGE_RIGHT => {
-                        log_debug!("mouse range: right");
-                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_RIGHT;
-                    }
-                    style_range_type::STYLE_RANGE_PANE => {
-                        fwp = window_pane_find_by_id((*sr).argument);
-                        if fwp.is_null() {
-                            return KEYC_UNKNOWN;
-                        }
-                        (*m).wp = (*sr).argument as i32;
-
-                        log_debug!("mouse range: pane %%{}", (*m).wp);
-                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                    }
-                    style_range_type::STYLE_RANGE_WINDOW => {
-                        fwl = winlink_find_by_index(&raw mut (*s).windows, (*sr).argument as i32);
-                        if fwl.is_null() {
-                            return KEYC_UNKNOWN;
-                        }
-                        (*m).w = (*(*fwl).window).id as i32;
-
-                        log_debug!("mouse range: window @{}", (*m).w);
-                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                    }
-                    style_range_type::STYLE_RANGE_SESSION => {
-                        fs = transmute_ptr(session_find_by_id((*sr).argument));
-                        if fs.is_null() {
-                            return KEYC_UNKNOWN;
-                        }
-                        (*m).s = (*sr).argument as i32;
-
-                        log_debug!("mouse range: session ${}", (*m).s);
-                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                    }
-                    style_range_type::STYLE_RANGE_USER => {
-                        log_debug!("mouse range: user");
-                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
-                    }
-                    style_range_type::STYLE_RANGE_CONTROL => {
-                        let n = (*sr).argument; // parsing keeps this < 10
-                        log_debug!("mouse range: control {}", n);
-                        loc = keyc_mouse_location_control(n);
-                    }
+                    log_debug!("mouse range: window @{}", m.w);
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                 }
-            }
-        }
-
-        // Not on status line. Adjust position and check for border, pane, or
-        // scrollbar.
-        if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE {
-            if (*c).tty.mouse_scrolling_flag != 0 {
-                if !lwp.is_null() {
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER;
-                    (*m).wp = (*lwp).id as i32;
-                    (*m).w = (*(*lwp).window).id as i32;
-                }
-            } else {
-                if (*m).statusat == 0 && y >= (*m).statuslines {
-                    py = y - (*m).statuslines;
-                } else if (*m).statusat > 0 && y >= (*m).statusat as u32 {
-                    py = (*m).statusat as u32 - 1;
-                } else {
-                    py = y;
-                }
-
-                // The window area starts after the sidebar. An event in the sidebar columns
-                // belongs to the sidebar and is not a key: it can click an entry or scroll.
-                // (A drag that is going on goes on in the window, at its left edge.)
-                if x < (*m).sidebar
-                    && (*c).tty.mouse_drag_flag == 0
-                    && !((*m).statusat > 0 && y >= (*m).statusat as u32)
-                {
-                    // No click sequence starts in the sidebar.
-                    (*c).flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
-                    server_client_update_scrollbar_hover(c, type_, -1, -1);
-                    agent_sidebar_mouse(c, type_, b, py);
-                    return KEYC_UNKNOWN;
-                }
-                px = x.saturating_sub((*m).sidebar);
-
-                tty_window_offset(
-                    &raw mut (*c).tty,
-                    &raw mut (*m).ox,
-                    &raw mut (*m).oy,
-                    &raw mut sx,
-                    &raw mut sy,
-                );
-                log_debug!(
-                    "mouse window @{} at {},{} ({}x{})",
-                    (*(*(*s).curw).window).id,
-                    (*m).ox,
-                    (*m).oy,
-                    sx,
-                    sy
-                );
-                if px > sx || py > sy {
-                    server_client_update_scrollbar_hover(c, type_, -1, -1);
-                    return KEYC_UNKNOWN;
-                }
-                px += (*m).ox;
-                py += (*m).oy;
-                let mut modal_drag = false;
-                if !(*w).modal.is_null() && !window_pane_contains((*w).modal, px, py) {
-                    if lwp == (*w).modal
-                        && (*c).tty.mouse_drag_flag != 0
-                        && matches!(
-                            type_,
-                            key_code_type::KEYC_TYPE_MOUSEDRAG | key_code_type::KEYC_TYPE_MOUSEUP
-                        )
-                    {
-                        modal_drag = true;
-                        wp = lwp;
-                        loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE;
-                        (*m).wp = (*wp).id as i32;
-                        (*m).w = (*(*wp).window).id as i32;
-                    } else {
-                        server_client_update_scrollbar_hover(c, type_, -1, -1);
-                        (*c).tty.mouse_drag_update = None;
-                        (*c).tty.mouse_drag_release = None;
-                        (*c).tty.mouse_drag_flag = 0;
-                        (*c).tty.mouse_scrolling_flag = 0;
-                        (*c).tty.mouse_slider_mpos = -1;
-                        (*c).tty.mouse_last_pane = -1;
-                        if (*(*w).modal)
-                            .flags
-                            .intersects(window_pane_flags::PANE_CLOSEONCLICK)
-                            && matches!(
-                                type_,
-                                key_code_type::KEYC_TYPE_MOUSEDOWN
-                                    | key_code_type::KEYC_TYPE_SECONDCLICK
-                                    | key_code_type::KEYC_TYPE_TRIPLECLICK
-                            )
-                        {
-                            server_kill_pane((*w).modal);
-                        }
+                style_range_type::STYLE_RANGE_SESSION => {
+                    if session_find_id(sr.argument).is_none() {
                         return KEYC_UNKNOWN;
                     }
+                    m.s = sr.argument as i32;
+
+                    log_debug!("mouse range: session ${}", m.s);
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                 }
-                server_client_update_scrollbar_hover(c, type_, i64::from(px), i64::from(py));
-
-                have_pos = true;
-
-                if modal_drag {
-                    // Keep the drag with the modal pane.
-                } else if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && !lwp.is_null() {
-                    // Use pane from last mouse event.
-                    wp = lwp;
-                } else {
-                    // Try inside the pane.
-                    wp = window_get_active_at((*(*s).curw).window, px, py);
+                style_range_type::STYLE_RANGE_USER => {
+                    log_debug!("mouse range: user");
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS;
                 }
-                if wp.is_null() {
-                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_EMPTY;
-                    (*m).w = (*(*(*s).curw).window).id as i32;
-                    log_debug!("mouse {},{} on empty area", x, y);
-                } else {
-                    if !modal_drag {
-                        loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos);
-                    }
-
-                    if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
-                        log_debug!("mouse {},{} on pane %%{}", x, y, (*wp).id);
-                    } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
-                        let sr = window_pane_status_get_range(wp, px, py);
-                        if !sr.is_null() {
-                            loc = keyc_mouse_location_control((*sr).argument);
-                        }
-                        log_debug!("mouse on pane %%{} border", (*wp).id);
-                    } else if matches!(
-                        loc,
-                        key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_UP
-                            | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
-                            | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
-                    ) {
-                        log_debug!("mouse on pane %%{} scrollbar", (*wp).id);
-                    }
-                    (*m).wp = (*wp).id as i32;
-                    (*m).w = (*(*wp).window).id as i32;
+                style_range_type::STYLE_RANGE_CONTROL => {
+                    let n = sr.argument; // parsing keeps this < 10
+                    log_debug!("mouse range: control {}", n);
+                    loc = keyc_mouse_location_control(n);
                 }
             }
         } else {
-            server_client_update_scrollbar_hover(c, type_, -1, -1);
+            loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_STATUS_DEFAULT;
         }
+    }
 
-        // Reset click type or add a click timer if needed.
-        if matches!(
-            type_,
-            key_code_type::KEYC_TYPE_MOUSEDOWN
-                | key_code_type::KEYC_TYPE_SECONDCLICK
-                | key_code_type::KEYC_TYPE_TRIPLECLICK
-        ) {
-            if type_ != key_code_type::KEYC_TYPE_MOUSEDOWN
-                && ((*m).b != (*c).click_button
-                    || loc as i32 != (*c).click_loc
-                    || (*m).wp != (*c).click_wp)
+    // Not on status line. Adjust position and check for border, pane, or
+    // scrollbar.
+    if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_NOWHERE {
+        if with_client(c, |cl| cl.tty.mouse_scrolling_flag).unwrap_or(0) != 0 {
+            if let Some(lwp) = lwp {
+                loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER;
+                m.wp = lwp.0 as i32;
+                m.w = pane_window_id(lwp).map_or(-1, |w| w.0 as i32);
+            }
+        } else {
+            if m.statusat == 0 && y >= m.statuslines {
+                py = y - m.statuslines;
+            } else if m.statusat > 0 && y >= m.statusat as u32 {
+                py = m.statusat as u32 - 1;
+            } else {
+                py = y;
+            }
+
+            // The window area starts after the sidebar. An event in the sidebar columns
+            // belongs to the sidebar and is not a key: it can click an entry or scroll.
+            // (A drag that is going on goes on in the window, at its left edge.)
+            if x < m.sidebar && drag_flag() == 0 && !(m.statusat > 0 && y >= m.statusat as u32) {
+                // No click sequence starts in the sidebar.
+                client_update(c, |cl| {
+                    cl.flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
+                });
+                server_client_update_scrollbar_hover(c, type_, -1, -1);
+                agent_sidebar_mouse(c, type_, b, py);
+                return KEYC_UNKNOWN;
+            }
+            px = x.saturating_sub(m.sidebar);
+
+            let (_, ox, oy, sx, sy) =
+                with_client(c, |cl| tty_window_offset(&cl.tty)).unwrap_or_default();
+            (m.ox, m.oy) = (ox, oy);
+            log_debug!("mouse window @{} at {},{} ({}x{})", w.0, m.ox, m.oy, sx, sy);
+            if px > sx || py > sy {
+                server_client_update_scrollbar_hover(c, type_, -1, -1);
+                return KEYC_UNKNOWN;
+            }
+            px += m.ox;
+            py += m.oy;
+            let mut modal_drag = false;
+            if let Some(modal) = window_modal_id(w)
+                && !window_pane_contains_id(modal, px, py)
             {
-                type_ = key_code_type::KEYC_TYPE_MOUSEDOWN;
-                log_debug!("click sequence reset at {},{}", x, y);
-                (*c).flags &= !client_flag::TRIPLECLICK;
-                (*c).flags |= client_flag::DOUBLECLICK;
-            }
-
-            if type_ != key_code_type::KEYC_TYPE_TRIPLECLICK && KEYC_CLICK_TIMEOUT != 0 {
-                memcpy__(&raw mut (*c).click_event, m);
-                (*c).click_button = (*m).b;
-                (*c).click_loc = loc as i32;
-                (*c).click_wp = (*m).wp;
-
-                log_debug!("click timer started");
-                tv.tv_sec = KEYC_CLICK_TIMEOUT as i64 / 1000;
-                tv.tv_usec = ((KEYC_CLICK_TIMEOUT % 1000) * 1000) as libc::suseconds_t;
-                evtimer_del(&raw mut (*c).click_timer);
-                evtimer_add(&raw mut (*c).click_timer, &raw const tv);
-            }
-        }
-
-        key = KEYC_UNKNOWN;
-
-        // Stop dragging if needed.
-        if !matches!(
-            type_,
-            key_code_type::KEYC_TYPE_MOUSEDRAG
-                | key_code_type::KEYC_TYPE_WHEELUP
-                | key_code_type::KEYC_TYPE_WHEELDOWN
-                | key_code_type::KEYC_TYPE_DOUBLECLICK
-                | key_code_type::KEYC_TYPE_TRIPLECLICK
-        ) && (*c).tty.mouse_drag_flag != 0
-        {
-            if let Some(mouse_drag_release) = (*c).tty.mouse_drag_release {
-                mouse_drag_release(c, m);
-            }
-
-            (*c).tty.mouse_drag_update = None;
-            (*c).tty.mouse_drag_release = None;
-            (*c).tty.mouse_scrolling_flag = 0;
-
-            // End a mouse drag by passing a MouseDragEnd key corresponding
-            // to the button that started the drag.
-            type_ = key_code_type::KEYC_TYPE_MOUSEDRAGEND;
-            (*c).tty.mouse_drag_flag = 0;
-            (*c).tty.mouse_slider_mpos = -1;
-            (*c).tty.mouse_last_pane = -1;
-        }
-
-        // Convert to a key binding.
-        if type_ == key_code_type::KEYC_TYPE_MOUSEMOVE
-            && loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE
-        {
-            key = KEYC_MOUSEMOVE_PANE;
-            if !wp.is_null()
-                && wp != (*w).active
-                && options_get_number_((*s).options, "focus-follows-mouse") != 0
-            {
-                window_redraw_active_switch(w, wp);
-                window_set_active_pane(w, wp, 1);
-                server_redraw_window_borders(w);
-                server_status_window(w);
-            }
-        }
-        if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG {
-            if (*c).tty.mouse_drag_update.is_some() {
-                key = keyc::KEYC_DRAGGING as u64;
-            }
-
-            // Begin a drag by setting the flag to a non-zero value that
-            // corresponds to the mouse button in use. If starting to drag
-            // the scrollbar, store the relative position in the slider
-            // where the user grabbed. (px and py are 0 after an event on the status line, where
-            // C reads them unset.)
-            if (*c).tty.mouse_drag_flag == 0 {
-                if (*c).tty.mouse_drag_status != 0 {
-                    (*c).tty.mouse_drag_x = x;
-                    (*c).tty.mouse_drag_y = y;
+                if lwp == Some(modal)
+                    && drag_flag() != 0
+                    && matches!(
+                        type_,
+                        key_code_type::KEYC_TYPE_MOUSEDRAG | key_code_type::KEYC_TYPE_MOUSEUP
+                    )
+                {
+                    modal_drag = true;
+                    wp = lwp;
+                    loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE;
+                    m.wp = modal.0 as i32;
+                    m.w = pane_window_id(modal).map_or(-1, |w| w.0 as i32);
                 } else {
-                    (*c).tty.mouse_drag_x = px;
-                    (*c).tty.mouse_drag_y = py;
+                    server_client_update_scrollbar_hover(c, type_, -1, -1);
+                    client_update(c, |cl| {
+                        cl.tty.mouse_drag_update = MouseDragUpdate::Off;
+                        cl.tty.mouse_drag_release = MouseDragRelease::Off;
+                        cl.tty.mouse_drag_flag = 0;
+                        cl.tty.mouse_scrolling_flag = 0;
+                        cl.tty.mouse_slider_mpos = -1;
+                        cl.tty.mouse_last_pane = -1;
+                    });
+                    if pane_flags_of(modal).intersects(window_pane_flags::PANE_CLOSEONCLICK)
+                        && matches!(
+                            type_,
+                            key_code_type::KEYC_TYPE_MOUSEDOWN
+                                | key_code_type::KEYC_TYPE_SECONDCLICK
+                                | key_code_type::KEYC_TYPE_TRIPLECLICK
+                        )
+                    {
+                        server_kill_pane_id(modal);
+                    }
+                    return KEYC_UNKNOWN;
                 }
             }
-            (*c).tty.mouse_drag_flag = MOUSE_BUTTONS(b) as i32 + 1;
+            server_client_update_scrollbar_hover(c, type_, i64::from(px), i64::from(py));
 
-            // Change the pane if the drag did not start on status line. (C does not check for a
-            // missing pane or for an event on the status line, where px and py are not set.)
-            if (*c).tty.mouse_drag_status == 0 && lwp.is_null() && have_pos {
-                let first_wp = window_get_active_at(w, px, py);
-                if !first_wp.is_null() {
-                    (*c).tty.mouse_last_pane = (*first_wp).id as i32;
+            have_pos = true;
+
+            if modal_drag {
+                // Keep the drag with the modal pane.
+            } else if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG && lwp.is_some() {
+                // Use pane from last mouse event.
+                wp = lwp;
+            } else {
+                // Try inside the pane.
+                wp = window_get_active_at_id(w, px, py);
+            }
+            if let Some(wp) = wp {
+                if !modal_drag {
+                    loc = server_client_check_mouse_in_pane(wp, px, py, &mut sl_mpos);
+                }
+
+                if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE {
+                    log_debug!("mouse {},{} on pane %%{}", x, y, wp.0);
+                } else if loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_BORDER {
+                    if let Some(sr) = window_pane_status_get_range_id(wp, px, py) {
+                        loc = keyc_mouse_location_control(sr.argument);
+                    }
+                    log_debug!("mouse on pane %%{} border", wp.0);
+                } else if matches!(
+                    loc,
+                    key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_UP
+                        | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
+                        | key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_DOWN
+                ) {
+                    log_debug!("mouse on pane %%{} scrollbar", wp.0);
+                }
+                m.wp = wp.0 as i32;
+                m.w = pane_window_id(wp).map_or(-1, |w| w.0 as i32);
+            } else {
+                loc = key_code_mouse_location::KEYC_MOUSE_LOCATION_EMPTY;
+                m.w = w.0 as i32;
+                log_debug!("mouse {},{} on empty area", x, y);
+            }
+        }
+    } else {
+        server_client_update_scrollbar_hover(c, type_, -1, -1);
+    }
+
+    // Reset click type or add a click timer if needed.
+    if matches!(
+        type_,
+        key_code_type::KEYC_TYPE_MOUSEDOWN
+            | key_code_type::KEYC_TYPE_SECONDCLICK
+            | key_code_type::KEYC_TYPE_TRIPLECLICK
+    ) {
+        let click =
+            with_client(c, |cl| (cl.click_button, cl.click_loc, cl.click_wp)).unwrap_or_default();
+        if click_sequence_resets(type_, (m.b, loc as i32, m.wp), click) {
+            type_ = key_code_type::KEYC_TYPE_MOUSEDOWN;
+            log_debug!("click sequence reset at {},{}", x, y);
+            client_update(c, |cl| {
+                cl.flags &= !client_flag::TRIPLECLICK;
+                cl.flags |= client_flag::DOUBLECLICK;
+            });
+        }
+
+        if type_ != key_code_type::KEYC_TYPE_TRIPLECLICK && KEYC_CLICK_TIMEOUT != 0 {
+            log_debug!("click timer started");
+            let tv = libc::timeval {
+                tv_sec: KEYC_CLICK_TIMEOUT as i64 / 1000,
+                tv_usec: ((KEYC_CLICK_TIMEOUT % 1000) * 1000) as libc::suseconds_t,
+            };
+            client_update(c, |cl| {
+                cl.click_event = *m;
+                cl.click_button = m.b;
+                cl.click_loc = loc as i32;
+                cl.click_wp = m.wp;
+                cl.click_timer.del();
+                cl.click_timer.add(Some(&tv));
+            });
+        }
+    }
+
+    key = KEYC_UNKNOWN;
+
+    // Stop dragging if needed.
+    if !matches!(
+        type_,
+        key_code_type::KEYC_TYPE_MOUSEDRAG
+            | key_code_type::KEYC_TYPE_WHEELUP
+            | key_code_type::KEYC_TYPE_WHEELDOWN
+            | key_code_type::KEYC_TYPE_DOUBLECLICK
+            | key_code_type::KEYC_TYPE_TRIPLECLICK
+    ) && drag_flag() != 0
+    {
+        // The event is copied: the release keeps no reference to it.
+        let ev = *m;
+        let release = with_client(c, |cl| cl.tty.mouse_drag_release).unwrap_or_default();
+        release.run(c, &ev);
+
+        // End a mouse drag by passing a MouseDragEnd key corresponding
+        // to the button that started the drag.
+        type_ = key_code_type::KEYC_TYPE_MOUSEDRAGEND;
+        client_update(c, |cl| {
+            cl.tty.mouse_drag_update = MouseDragUpdate::Off;
+            cl.tty.mouse_drag_release = MouseDragRelease::Off;
+            cl.tty.mouse_scrolling_flag = 0;
+            cl.tty.mouse_drag_flag = 0;
+            cl.tty.mouse_slider_mpos = -1;
+            cl.tty.mouse_last_pane = -1;
+        });
+    }
+
+    // Convert to a key binding.
+    if type_ == key_code_type::KEYC_TYPE_MOUSEMOVE
+        && loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_PANE
+    {
+        key = KEYC_MOUSEMOVE_PANE;
+        if let Some(wp) = wp
+            && Some(wp) != window_active_id(w)
+            && session_number_option(s, "focus-follows-mouse").unwrap_or(0) != 0
+        {
+            window_redraw_active_switch_id(w, wp);
+            window_set_active_pane_id(w, wp, true);
+            server_redraw_window_borders_id(w);
+            server_status_window_id(w);
+        }
+    }
+    if type_ == key_code_type::KEYC_TYPE_MOUSEDRAG {
+        // Begin a drag by setting the flag to a non-zero value that
+        // corresponds to the mouse button in use. If starting to drag
+        // the scrollbar, store the relative position in the slider
+        // where the user grabbed. (px and py are 0 after an event on the status line, where
+        // C reads them unset.)
+        let (update, drag_status) = client_update(c, |cl| {
+            let update = cl.tty.mouse_drag_update;
+            if cl.tty.mouse_drag_flag == 0 {
+                if cl.tty.mouse_drag_status != 0 {
+                    cl.tty.mouse_drag_x = x;
+                    cl.tty.mouse_drag_y = y;
+                } else {
+                    cl.tty.mouse_drag_x = px;
+                    cl.tty.mouse_drag_y = py;
                 }
             }
-            if (*c).tty.mouse_scrolling_flag == 0
+            cl.tty.mouse_drag_flag = MOUSE_BUTTONS(b) as i32 + 1;
+            (update, cl.tty.mouse_drag_status)
+        })
+        .unwrap_or_default();
+        if update != MouseDragUpdate::Off {
+            key = keyc::KEYC_DRAGGING as u64;
+        }
+
+        // Change the pane if the drag did not start on status line. (C does not check for a
+        // missing pane or for an event on the status line, where px and py are not set.)
+        if drag_status == 0
+            && lwp.is_none()
+            && have_pos
+            && let Some(first_wp) = window_get_active_at_id(w, px, py)
+        {
+            client_update(c, |cl| cl.tty.mouse_last_pane = first_wp.0 as i32);
+        }
+        client_update(c, |cl| {
+            if cl.tty.mouse_scrolling_flag == 0
                 && loc == key_code_mouse_location::KEYC_MOUSE_LOCATION_SCROLLBAR_SLIDER
             {
-                (*c).tty.mouse_scrolling_flag = 1;
-                if (*m).statusat == 0 {
-                    (*c).tty.mouse_slider_mpos = sl_mpos as i32 + (*m).statuslines as i32;
+                cl.tty.mouse_scrolling_flag = 1;
+                if m.statusat == 0 {
+                    cl.tty.mouse_slider_mpos = sl_mpos as i32 + m.statuslines as i32;
                 } else {
-                    (*c).tty.mouse_slider_mpos = sl_mpos as i32;
+                    cl.tty.mouse_slider_mpos = sl_mpos as i32;
                 }
             }
-        }
-
-        if key == KEYC_UNKNOWN {
-            // Adjust the button number. A move has no button: b is 0 here, which
-            // is MOUSE_BUTTON_1, and KEYC_MOUSEMOVE_* are the keys with button 0.
-            let bn = if type_ == key_code_type::KEYC_TYPE_MOUSEMOVE {
-                0
-            } else {
-                match MOUSE_BUTTONS(b) {
-                    crate::MOUSE_BUTTON_1 => 1,
-                    crate::MOUSE_BUTTON_2 => 2,
-                    crate::MOUSE_BUTTON_3 => 3,
-                    crate::MOUSE_BUTTON_6 => 6,
-                    crate::MOUSE_BUTTON_7 => 7,
-                    crate::MOUSE_BUTTON_8 => 8,
-                    crate::MOUSE_BUTTON_9 => 9,
-                    crate::MOUSE_BUTTON_10 => 10,
-                    crate::MOUSE_BUTTON_11 => 11,
-                    _ => 0,
-                }
-            };
-            key = KEYC_MAKE_MOUSE_KEY(type_, bn, loc);
-        }
-
-        // Apply modifiers if any.
-        if b & MOUSE_MASK_META != 0 {
-            key |= KEYC_META;
-        }
-        if b & MOUSE_MASK_CTRL != 0 {
-            key |= KEYC_CTRL;
-        }
-        if b & MOUSE_MASK_SHIFT != 0 {
-            key |= KEYC_SHIFT;
-        }
-
-        if log_get_level() != 0 {
-            log_debug!("mouse key is {}", _s(key_string_lookup_key(key, 1)));
-        }
-
-        key
+        });
     }
+
+    if key == KEYC_UNKNOWN {
+        key = KEYC_MAKE_MOUSE_KEY(type_, mouse_key_button(type_, b), loc);
+    }
+
+    // Apply modifiers if any.
+    key |= mouse_key_modifiers(b);
+
+    if log_get_level() != 0 {
+        log_debug!("mouse key is {}", _b(&key_string_lookup_key(key, 1)));
+    }
+
+    key
 }
 
 /// Is this a bracket paste key?
-pub unsafe fn server_client_is_bracket_paste(c: *mut client, key: key_code) -> bool {
-    unsafe {
-        if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
-            (*c).flags |= client_flag::BRACKETPASTING;
-            (*c).paste_time = CURRENT_TIME;
-            log_debug!("{}: bracket paste on", _s((*c).name));
-            return false;
-        }
-
-        if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
-            (*c).flags &= !client_flag::BRACKETPASTING;
-            log_debug!("{}: bracket paste off", _s((*c).name));
-            return false;
-        }
-
-        (*c).flags.intersects(client_flag::BRACKETPASTING)
+fn server_client_is_bracket_paste(c: ClientId, key: key_code) -> bool {
+    if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_START as u64 {
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                c.flags |= client_flag::BRACKETPASTING;
+                c.paste_time = current_time();
+            })
+        });
+        log_debug!("{}: bracket paste on", _b(&client_name_bytes(c)));
+        return false;
     }
+
+    if (key & KEYC_MASK_KEY) == keyc::KEYC_PASTE_END as u64 {
+        with_state(|st| {
+            st.clients
+                .with_mut_any(c, |c| c.flags &= !client_flag::BRACKETPASTING)
+        });
+        log_debug!("{}: bracket paste off", _b(&client_name_bytes(c)));
+        return false;
+    }
+
+    with_client(c, |c| c.flags.intersects(client_flag::BRACKETPASTING)).unwrap_or(false)
+}
+
+/// Is the gap between two events (the activity time and the one before it) shorter than `t`
+/// milliseconds? C takes the seconds and the microseconds of the difference.
+fn server_client_is_fast(activity: timeval, last: timeval, t: i32) -> bool {
+    let mut sec = activity.tv_sec - last.tv_sec;
+    let mut usec = activity.tv_usec - last.tv_usec;
+    if usec < 0 {
+        sec -= 1;
+        usec += 1000000;
+    }
+    sec == 0 && usec < t as libc::suseconds_t * 1000
 }
 
 /// Is this fast enough to probably be a paste?
-pub unsafe fn server_client_is_assume_paste(c: *mut client) -> bool {
-    unsafe {
-        let s = (*c).session;
-        let mut tv: timeval = zeroed();
+fn server_client_is_assume_paste(c: ClientId) -> bool {
+    let Some((flags, session, activity, last, bracketed_paste)) = with_client(c, |c| {
+        (
+            c.flags,
+            client_session_id(c),
+            c.activity_time,
+            c.last_activity_time,
+            c.tty
+                .term
+                .as_deref()
+                .is_some_and(|term| term.has(tty_code_code::TTYC_ENBP)),
+        )
+    }) else {
+        return false;
+    };
 
-        if (*c).flags.intersects(client_flag::BRACKETPASTING) {
-            return false;
-        }
-        let t: i32 = options_get_number_((*s).options, "assume-paste-time") as i32;
-        if t == 0 {
-            return false;
-        }
-        if tty_term_has((*c).tty.term, tty_code_code::TTYC_ENBP) {
-            return false;
-        }
-
-        timersub(
-            &raw const (*c).activity_time,
-            &raw const (*c).last_activity_time,
-            &raw mut tv,
-        );
-        if tv.tv_sec == 0 && tv.tv_usec < t as libc::suseconds_t * 1000 {
-            if (*c).flags.intersects(client_flag::ASSUMEPASTING) {
-                return true;
-            }
-            (*c).flags |= client_flag::ASSUMEPASTING;
-            (*c).paste_time = CURRENT_TIME;
-            log_debug!("{}: assume paste on", _s((*c).name));
-            return false;
-        }
-        if (*c).flags.intersects(client_flag::ASSUMEPASTING) {
-            (*c).flags &= !client_flag::ASSUMEPASTING;
-            log_debug!("{}: assume paste off", _s((*c).name));
-        }
-
-        false
+    if flags.intersects(client_flag::BRACKETPASTING) {
+        return false;
     }
+    let t = session
+        .and_then(|s| {
+            options_read(&[OptionsOwner::Session(s)], |sets| {
+                sets.first().map(|oo| oo.number("assume-paste-time") as i32)
+            })
+            .flatten()
+        })
+        .unwrap_or(0);
+    if t == 0 {
+        return false;
+    }
+    if bracketed_paste {
+        return false;
+    }
+
+    if server_client_is_fast(activity, last, t) {
+        if flags.intersects(client_flag::ASSUMEPASTING) {
+            return true;
+        }
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                c.flags |= client_flag::ASSUMEPASTING;
+                c.paste_time = current_time();
+            })
+        });
+        log_debug!("{}: assume paste on", _b(&client_name_bytes(c)));
+        return false;
+    }
+    if flags.intersects(client_flag::ASSUMEPASTING) {
+        with_state(|st| {
+            st.clients
+                .with_mut_any(c, |c| c.flags &= !client_flag::ASSUMEPASTING)
+        });
+        log_debug!("{}: assume paste off", _b(&client_name_bytes(c)));
+    }
+
+    false
 }
 
 /// Get repeat time.
-unsafe fn server_client_repeat_time(c: *mut client, bd: *mut key_binding) -> u32 {
-    unsafe {
-        let s = (*c).session;
-
-        if (*bd).flags & KEY_BINDING_REPEAT == 0 {
-            return 0;
-        }
-        let mut repeat = options_get_number_((*s).options, "repeat-time") as u32;
-        if repeat == 0 {
-            return 0;
-        }
-        if !(*c).flags.intersects(client_flag::REPEAT) || (*bd).key != (*c).last_key {
-            let initial = options_get_number_((*s).options, "initial-repeat-time") as u32;
-            if initial != 0 {
-                repeat = initial;
-            }
-        }
-        repeat
+fn server_client_repeat_time(c: ClientId, bd: &key_binding) -> u32 {
+    if bd.flags & KEY_BINDING_REPEAT == 0 {
+        return 0;
     }
+    let Some((session, repeating, last_key)) = with_client(c, |c| {
+        (
+            client_session_id(c),
+            c.flags.intersects(client_flag::REPEAT),
+            c.last_key,
+        )
+    }) else {
+        return 0;
+    };
+    let Some((mut repeat, initial)) = session.and_then(|s| {
+        options_read(&[OptionsOwner::Session(s)], |sets| {
+            sets.first().map(|oo| {
+                (
+                    oo.number("repeat-time") as u32,
+                    oo.number("initial-repeat-time") as u32,
+                )
+            })
+        })
+        .flatten()
+    }) else {
+        return 0;
+    };
+
+    if repeat == 0 {
+        return 0;
+    }
+    if (!repeating || bd.key != last_key) && initial != 0 {
+        repeat = initial;
+    }
+    repeat
 }
 
 /// Has the latest client changed?
-pub unsafe fn server_client_update_latest(c: *mut client) {
-    unsafe {
-        if (*c).session.is_null() {
-            return;
-        }
-        let w = (*(*(*c).session).curw).window;
+fn server_client_update_latest(c: ClientId) {
+    let Some(w) = client_window(c) else {
+        return;
+    };
 
-        if (*w).latest == c.cast() {
-            return;
-        }
-        (*w).latest = c.cast();
-
-        if window_size_option::try_from(options_get_number_((*w).options, "window-size") as i32)
-            == Ok(window_size_option::WINDOW_SIZE_LATEST)
-        {
-            recalculate_size(w, 0);
-        }
-
-        events_fire_client("client-active", c);
+    let latest = client_exists_any(c).then_some(c);
+    let changed = with_state(|st| {
+        st.windows.with_mut_any(w, |w| {
+            let changed = w.latest != latest;
+            w.latest = latest;
+            changed
+        })
+    });
+    if changed != Some(true) {
+        return;
     }
+
+    let size = options_read(&[OptionsOwner::Window(w)], |sets| {
+        sets.first().map(|oo| oo.number("window-size") as i32)
+    })
+    .flatten();
+    if size.map(window_size_option::try_from) == Some(Ok(window_size_option::WINDOW_SIZE_LATEST)) {
+        recalculate_size(w, false);
+    }
+
+    events_fire_client("client-active", c);
 }
 
 /// Handle data key input from client. This owns and can modify the key event it is given and is responsible for freeing it.
 /// Handle a key press which closes a dead pane.
-unsafe fn server_client_handle_dead_key(wp: *mut window_pane, key: key_code) -> bool {
-    unsafe {
-        if wp.is_null()
-            || !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
-            || KEYC_IS_MOUSE(key)
-            || KEYC_IS_PASTE(key)
-        {
-            return false;
-        }
-        let remain_on_exit = options_get_number_((*wp).options, "remain-on-exit");
-        if remain_on_exit != 3 && remain_on_exit != 4 {
-            return false;
-        }
-        options_set_number((*wp).options, "remain-on-exit", 0);
-        server_destroy_pane(wp, 0);
-        true
+fn server_client_handle_dead_key(wp: Option<PaneId>, key: key_code) -> bool {
+    let Some(wp) = wp else {
+        return false;
+    };
+    let exited = with_state(|st| {
+        st.panes
+            .with(wp, |p| p.flags.intersects(window_pane_flags::PANE_EXITED))
+    });
+    if exited != Some(true) || KEYC_IS_MOUSE(key) || KEYC_IS_PASTE(key) {
+        return false;
     }
+    let remain_on_exit = options_read(&[OptionsOwner::Pane(wp)], |sets| {
+        sets.first().map(|oo| oo.number("remain-on-exit"))
+    })
+    .flatten();
+    if remain_on_exit != Some(3) && remain_on_exit != Some(4) {
+        return false;
+    }
+    options_write(OptionsOwner::Pane(wp), |oo| {
+        oo.set_number("remain-on-exit", 0);
+    });
+    server_destroy_pane_id(wp, false);
+    true
 }
 
-pub unsafe fn server_client_key_callback(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let event = data as *mut key_event;
-        // The client of a key from send-keys -K is not the client of the queue.
-        let ec = (*event).client;
-        let c = if ec.is_null() {
-            cmdq_get_client(item)
-        } else {
-            ec
-        };
-        let mut key = (*event).key;
-        let m = &raw mut (*event).m;
-        let s = (*c).session;
-
-        let mut tv: libc::timeval = zeroed();
-        let mut bd: *mut key_binding;
-        let mut table: *mut key_table;
-        let mut first: *mut key_table;
-        let wme: *mut window_mode_entry;
-        let mut fs: cmd_find_state = zeroed();
-        let wl: *mut winlink;
-        let wp: *mut window_pane;
-
-        let repeat: u32;
-        let mut flags: client_flag;
-        let mut prefix_delay: u64;
-        let mut key0: key_code;
-        let mut prefix: key_code;
-        let mut prefix2: key_code;
-
-        'out: {
-            'paste_key: {
-                'forward_key: {
-                    // Check the client is good to accept input.
-                    if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-                        break 'out;
-                    }
-                    wl = (*s).curw;
-
-                    // Update the activity timer.
-                    (*c).last_activity_time = (*c).activity_time;
-                    if libc::gettimeofday(&raw mut (*c).activity_time, null_mut()) != 0 {
-                        fatal("gettimeofday failed");
-                    }
-                    session_update_activity(s, &raw mut (*c).activity_time);
-
-                    // Check for mouse keys.
-                    (*m).valid = false;
-                    if key == keyc::KEYC_MOUSE as u64 || key == keyc::KEYC_DOUBLECLICK as u64 {
-                        if (*c).flags.intersects(client_flag::READONLY) {
-                            break 'out;
-                        }
-                        key = server_client_check_mouse(c, event);
-                        if key == KEYC_UNKNOWN {
-                            break 'out;
-                        }
-
-                        (*m).valid = true;
-                        (*m).key = key;
-
-                        // Mouse drag is in progress, so fire the callback (now that
-                        // the mouse event is valid).
-                        if (key & KEYC_MASK_KEY) == keyc::KEYC_DRAGGING as u64 {
-                            (*c).tty.mouse_drag_update.unwrap()(c, m);
-                            break 'out;
-                        }
-                        (*event).key = key;
-                    }
-
-                    // Find affected pane.
-                    if !KEYC_IS_MOUSE(key)
-                        || cmd_find_from_mouse(&raw mut fs, m, cmd_find_flags::empty()) != 0
-                    {
-                        cmd_find_from_client(&raw mut fs, c, cmd_find_flags::empty());
-                    }
-                    wp = fs.wp;
-
-                    // Forward mouse keys if disabled.
-                    if KEYC_IS_MOUSE(key) && options_get_number_((*s).options, "mouse") == 0 {
-                        break 'forward_key;
-                    }
-
-                    // Forward if bracket pasting.
-                    if server_client_is_bracket_paste(c, key) {
-                        break 'paste_key;
-                    }
-
-                    // Treat everything as a regular key when pasting is detected.
-                    if !KEYC_IS_MOUSE(key)
-                        && key != keyc::KEYC_FOCUS_IN as u64
-                        && key != keyc::KEYC_FOCUS_OUT as u64
-                        && (!key & KEYC_SENT) != 0
-                        && server_client_is_assume_paste(c)
-                    {
-                        break 'paste_key;
-                    }
-
-                    // Forward keys directly if this pane is capturing all keys.
-                    if !wp.is_null()
-                        && (*wp)
-                            .flags
-                            .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
-                        && !(*wp).flags.intersects(window_pane_flags::PANE_EXITED)
-                        && !KEYC_IS_MOUSE(key)
-                        && tailq_empty(&raw mut (*wp).modes)
-                    {
-                        break 'forward_key;
-                    }
-
-                    // Focus events are not keys and cannot be bound.
-                    if key == keyc::KEYC_FOCUS_IN as u64 || key == keyc::KEYC_FOCUS_OUT as u64 {
-                        break 'forward_key;
-                    }
-
-                    // A sidebar with the focus takes its keys (not in server_client_handle_key0:
-                    // that runs when the key is read, before the prefix changes the key table).
-                    if agent_sidebar_key(c, key) {
-                        break 'out;
-                    }
-
-                    // Work out the current key table. If the pane is in a mode, use
-                    // the mode table instead of the default key table.
-                    table = if server_client_is_default_key_table(c, (*c).keytable)
-                        && !wp.is_null()
-                        && ({
-                            wme = tailq_first(&raw mut (*wp).modes);
-                            !wme.is_null()
-                        })
-                        && (*(*wme).mode).key_table.is_some()
-                    {
-                        key_bindings_get_table((*(*wme).mode).key_table.unwrap()(wme), true)
-                    } else {
-                        (*c).keytable
-                    };
-                    first = table;
-
-                    'table_changed: loop {
-                        // The prefix always takes precedence and forces a switch to the prefix
-                        // table, unless we are already there.
-                        prefix = options_get_number_((*s).options, "prefix") as key_code;
-                        prefix2 = options_get_number_((*s).options, "prefix2") as key_code;
-                        key0 = key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
-                        if (key0 == (prefix & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS))
-                            || key0 == (prefix2 & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS)))
-                            && !streq_((*table).name, "prefix")
-                        {
-                            server_client_set_key_table(c, c!("prefix"));
-                            server_status_client(c);
-                            break 'out;
-                        }
-                        flags = (*c).flags;
-
-                        'try_again: loop {
-                            // Log key table.
-                            if wp.is_null() {
-                                log_debug!("key table {} (no pane)", _s((*table).name));
-                            } else {
-                                log_debug!("key table {} (pane %%{})", _s((*table).name), (*wp).id);
-                            }
-                            if (*c).flags.intersects(client_flag::REPEAT) {
-                                log_debug!("currently repeating");
-                            }
-
-                            bd = key_bindings_get(
-                                NonNull::new(table).expect("just dereferenced"),
-                                key0,
-                            );
-
-                            // If prefix-timeout is enabled and we're in the prefix table, see if
-                            // the timeout has been exceeded. Revert to the root table if so.
-                            prefix_delay =
-                                options_get_number_(GLOBAL_OPTIONS, "prefix-timeout") as u64;
-                            if prefix_delay > 0
-                                && streq_((*table).name, "prefix")
-                                && server_client_key_table_activity_diff(c) > prefix_delay
-                            {
-                                if !bd.is_null()
-                                    && (*c).flags.intersects(client_flag::REPEAT)
-                                    && (*bd).flags & KEY_BINDING_REPEAT != 0
-                                {
-                                    log_debug!("prefix timeout ignored, repeat is active");
-                                } else {
-                                    log_debug!("prefix timeout exceeded");
-                                    server_client_set_key_table(c, null_mut());
-                                    table = (*c).keytable;
-                                    first = (*c).keytable;
-                                    server_status_client(c);
-                                    continue 'table_changed;
-                                }
-                            } // If repeating is active and this is a repeating binding,
-                            // ignore the timeout.
-
-                            // Try to see if there is a key binding in the current table.
-                            if !bd.is_null() {
-                                // Key was matched in this table. If currently repeating but a
-                                // non-repeating binding was found, stop repeating and try
-                                // again in the root table.
-                                if (*c).flags.intersects(client_flag::REPEAT)
-                                    && (*bd).flags & KEY_BINDING_REPEAT == 0
-                                {
-                                    log_debug!(
-                                        "found in key table {} (not repeating)",
-                                        _s((*table).name)
-                                    );
-                                    server_client_set_key_table(c, null_mut());
-                                    table = (*c).keytable;
-                                    first = (*c).keytable;
-                                    (*c).flags &= !client_flag::REPEAT;
-                                    server_status_client(c);
-                                    continue 'table_changed;
-                                }
-                                log_debug!("found in key table {}", _s((*table).name));
-
-                                // Take a reference to this table to make sure the key binding
-                                // doesn't disappear.
-                                (*table).references += 1;
-
-                                // If this is a repeating key, start the timer. Otherwise reset
-                                // the client back to the root table.
-                                repeat = server_client_repeat_time(c, bd);
-                                if repeat != 0 {
-                                    (*c).flags |= client_flag::REPEAT;
-                                    (*c).last_key = (*bd).key;
-
-                                    tv.tv_sec = (repeat / 1000) as libc::time_t;
-                                    tv.tv_usec = (repeat % 1000) as libc::suseconds_t * 1000;
-                                    evtimer_del(&raw mut (*c).repeat_timer);
-                                    evtimer_add(&raw mut (*c).repeat_timer, &tv);
-                                } else {
-                                    (*c).flags &= !client_flag::REPEAT;
-                                    server_client_set_key_table(c, null_mut());
-                                }
-                                server_status_client(c);
-
-                                // Execute the key binding.
-                                key_bindings_dispatch(bd, item, c, event, &raw mut fs);
-                                key_bindings_unref_table(table);
-                                break 'out;
-                            }
-
-                            // No match, try the ANY key.
-                            if key0 != keyc::KEYC_ANY as u64 {
-                                key0 = keyc::KEYC_ANY as u64;
-                                continue 'try_again;
-                            }
-
-                            // Binding movement keys is useless since we only turn them on when the
-                            // application requests, so don't let them exit the prefix table.
-                            if key == KEYC_MOUSEMOVE_PANE
-                                || key == KEYC_MOUSEMOVE_STATUS
-                                || key == KEYC_MOUSEMOVE_STATUS_LEFT
-                                || key == KEYC_MOUSEMOVE_STATUS_RIGHT
-                                || key == KEYC_MOUSEMOVE_STATUS_DEFAULT
-                                || key == KEYC_MOUSEMOVE_BORDER
-                            {
-                                break 'forward_key;
-                            }
-
-                            // No match in this table. If not in the root table or if repeating
-                            // switch the client back to the root table and try again.
-                            log_debug!("not found in key table {}", _s((*table).name));
-                            if !server_client_is_default_key_table(c, table)
-                                || (*c).flags.intersects(client_flag::REPEAT)
-                            {
-                                log_debug!("trying in root table");
-                                server_client_set_key_table(c, null_mut());
-                                table = (*c).keytable;
-                                if (*c).flags.intersects(client_flag::REPEAT) {
-                                    first = table;
-                                }
-                                (*c).flags &= !client_flag::REPEAT;
-                                server_status_client(c);
-                                continue 'table_changed;
-                            }
-
-                            // No match in the root table either. If this wasn't the first table
-                            // tried, don't pass the key to the pane.
-                            if first != table && !flags.intersects(client_flag::REPEAT) {
-                                server_client_set_key_table(c, null_mut());
-                                server_status_client(c);
-                                break 'out;
-                            }
-
-                            break;
-                        } // 'try_again
-                        break;
-                    } // 'table_changed
-                } // forward_key:
-                // Not for a read-only client (C closes the pane before the check).
-                if !(*c).flags.intersects(client_flag::READONLY)
-                    && server_client_handle_dead_key(wp, key)
-                {
-                    break 'out;
-                }
-                if (*c).flags.intersects(client_flag::READONLY) {
-                    break 'out;
-                }
-                if !wp.is_null() {
-                    window_pane_key(wp, c, s, wl, key, m);
-                }
-                break 'out;
-            } // paste_key:
-            if (*c).flags.intersects(client_flag::READONLY) {
-                break 'out;
-            }
-            if !(*event).buf.is_null() && !wp.is_null() {
-                window_pane_paste(wp, key, (*event).buf, (*event).len);
-            }
-            key = KEYC_NONE;
-        } // 'out:
-        if !s.is_null() && key != keyc::KEYC_FOCUS_OUT as u64 {
-            server_client_update_latest(c);
-        }
-        if !ec.is_null() {
+/// The callback of the queue item of a key: it handles the key. The callback of the queue owns the
+/// event (it is freed after the call, or with the item if the item is removed before).
+fn server_client_key_callback(item_id: CmdqItemId, event: &mut key_event) -> cmd_retval {
+    let item = cmdq_item_exists(item_id).then_some(item_id);
+    // The client of a key from send-keys -K is not the client of the queue.
+    let ec = event.client;
+    let c = ec.or_else(|| cmdq_get_client_id(item_id));
+    let Some((cid, s)) = c.map(|c| (c, with_client(c, client_session_id).flatten())) else {
+        // C reads a null client here.
+        if let Some(ec) = ec {
             server_client_unref(ec);
         }
-        free_((*event).buf);
-        free_(event);
-        cmd_retval::CMD_RETURN_NORMAL
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let flags_now = || with_client(cid, |cl| cl.flags).unwrap_or(client_flag::empty());
+    let mut key = event.key;
+
+    let mut table: KeyTableId;
+    let mut first: KeyTableId;
+    let mut fs = cmd_find_state::default();
+    let wl: Option<WinlinkId>;
+    let wp: Option<PaneId>;
+
+    let mut flags: client_flag;
+    let mut key0: key_code;
+
+    'out: {
+        'paste_key: {
+            'forward_key: {
+                // Check the client is good to accept input.
+                let Some(s) = s else {
+                    break 'out;
+                };
+                if flags_now().intersects(CLIENT_UNATTACHEDFLAGS) {
+                    break 'out;
+                }
+                wl = session_curw(s);
+
+                // Update the activity timer.
+                let Some(now) = now() else {
+                    fatal("gettimeofday failed");
+                };
+                client_update(cid, |cl| {
+                    cl.last_activity_time = cl.activity_time;
+                    cl.activity_time = now;
+                });
+                session_update_activity_id(s, Some(now));
+
+                // Check for mouse keys.
+                event.m.valid = false;
+                if key == keyc::KEYC_MOUSE as u64 || key == keyc::KEYC_DOUBLECLICK as u64 {
+                    if flags_now().intersects(client_flag::READONLY) {
+                        break 'out;
+                    }
+                    key = server_client_check_mouse(cid, event);
+                    if key == KEYC_UNKNOWN {
+                        break 'out;
+                    }
+
+                    event.m.valid = true;
+                    event.m.key = key;
+
+                    // Mouse drag is in progress, so fire the callback (now that
+                    // the mouse event is valid).
+                    if (key & KEYC_MASK_KEY) == keyc::KEYC_DRAGGING as u64 {
+                        // The key is KEYC_DRAGGING only when an update is set. The event is
+                        // copied: the update keeps no reference to it.
+                        let ev = event.m;
+                        let update =
+                            with_client(cid, |cl| cl.tty.mouse_drag_update).unwrap_or_default();
+                        update.run(cid, &ev);
+                        break 'out;
+                    }
+                    event.key = key;
+                }
+
+                // Find affected pane.
+                if !KEYC_IS_MOUSE(key)
+                    || fs.store(
+                        cmd_find_state::from_mouse(&event.m, cmd_find_flags::empty()),
+                        cmd_find_flags::empty(),
+                    ) != 0
+                {
+                    fs.store(
+                        cmd_find_state::from_client_id(Some(cid), cmd_find_flags::empty()),
+                        cmd_find_flags::empty(),
+                    );
+                }
+                wp = fs.wp;
+
+                // Forward mouse keys if disabled.
+                if KEYC_IS_MOUSE(key) && session_number_option(s, "mouse").unwrap_or(0) == 0 {
+                    break 'forward_key;
+                }
+
+                // Forward if bracket pasting.
+                if server_client_is_bracket_paste(cid, key) {
+                    break 'paste_key;
+                }
+
+                // Treat everything as a regular key when pasting is detected.
+                if !KEYC_IS_MOUSE(key)
+                    && key != keyc::KEYC_FOCUS_IN as u64
+                    && key != keyc::KEYC_FOCUS_OUT as u64
+                    && (!key & KEYC_SENT) != 0
+                    && server_client_is_assume_paste(cid)
+                {
+                    break 'paste_key;
+                }
+
+                // Forward keys directly if this pane is capturing all keys.
+                if let Some(wp) = wp
+                    && pane_flags_of(wp).intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
+                    && !pane_flags_of(wp).intersects(window_pane_flags::PANE_EXITED)
+                    && !KEYC_IS_MOUSE(key)
+                    && window_pane_mode_first_id(wp).is_none()
+                {
+                    break 'forward_key;
+                }
+
+                // Focus events are not keys and cannot be bound.
+                if key == keyc::KEYC_FOCUS_IN as u64 || key == keyc::KEYC_FOCUS_OUT as u64 {
+                    break 'forward_key;
+                }
+
+                // A sidebar with the focus takes its keys (not in server_client_handle_key0:
+                // that runs when the key is read, before the prefix changes the key table).
+                if agent_sidebar_key(cid, key) {
+                    break 'out;
+                }
+
+                // Work out the current key table. If the pane is in a mode, use
+                // the mode table instead of the default key table.
+                table = if server_client_is_default_key_table(cid, client_key_table(cid))
+                    && let Some(wp) = wp
+                    && let Some(wme) = window_pane_mode_first_id(wp)
+                    && let Some(name) = window_mode_key_table_id(wme)
+                    && let Some(mode_table) = key_tables_get(name.to_bytes(), true)
+                {
+                    mode_table
+                } else {
+                    client_key_table(cid)
+                };
+                first = table;
+
+                'table_changed: loop {
+                    // The prefix always takes precedence and forces a switch to the prefix
+                    // table, unless we are already there.
+                    let prefix = session_number_option(s, "prefix").unwrap_or(0) as key_code;
+                    let prefix2 = session_number_option(s, "prefix2").unwrap_or(0) as key_code;
+                    key0 = key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
+                    if (key0 == (prefix & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS))
+                        || key0 == (prefix2 & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS)))
+                        && !key_table_is(table, b"prefix")
+                    {
+                        server_client_set_key_table(cid, Some(b"prefix"));
+                        server_status_client_id(cid);
+                        break 'out;
+                    }
+                    flags = flags_now();
+
+                    'try_again: loop {
+                        // Log key table.
+                        match wp {
+                            None => log_debug!("key table {} (no pane)", table_name(table)),
+                            Some(wp) => {
+                                log_debug!("key table {} (pane %%{})", table_name(table), wp.0);
+                            }
+                        }
+                        if flags_now().intersects(client_flag::REPEAT) {
+                            log_debug!("currently repeating");
+                        }
+
+                        let bd = key_bindings_get_copy(table, key0);
+
+                        // If prefix-timeout is enabled and we're in the prefix table, see if
+                        // the timeout has been exceeded. Revert to the root table if so.
+                        let prefix_delay = options_global_number("prefix-timeout") as u64;
+                        if prefix_delay > 0
+                            && key_table_is(table, b"prefix")
+                            && server_client_key_table_activity_diff(cid) > prefix_delay
+                        {
+                            if bd
+                                .as_ref()
+                                .is_some_and(|bd| bd.flags & KEY_BINDING_REPEAT != 0)
+                                && flags_now().intersects(client_flag::REPEAT)
+                            {
+                                log_debug!("prefix timeout ignored, repeat is active");
+                            } else {
+                                log_debug!("prefix timeout exceeded");
+                                server_client_set_key_table(cid, None);
+                                table = client_key_table(cid);
+                                first = table;
+                                server_status_client_id(cid);
+                                continue 'table_changed;
+                            }
+                        } // If repeating is active and this is a repeating binding,
+                        // ignore the timeout.
+
+                        // Try to see if there is a key binding in the current table.
+                        if let Some(bd) = bd {
+                            // Key was matched in this table. If currently repeating but a
+                            // non-repeating binding was found, stop repeating and try
+                            // again in the root table.
+                            if flags_now().intersects(client_flag::REPEAT)
+                                && bd.flags & KEY_BINDING_REPEAT == 0
+                            {
+                                log_debug!(
+                                    "found in key table {} (not repeating)",
+                                    table_name(table)
+                                );
+                                server_client_set_key_table(cid, None);
+                                table = client_key_table(cid);
+                                first = table;
+                                client_update(cid, |cl| cl.flags &= !client_flag::REPEAT);
+                                server_status_client_id(cid);
+                                continue 'table_changed;
+                            }
+                            log_debug!("found in key table {}", table_name(table));
+
+                            // Take a reference to this table to make sure the key binding
+                            // doesn't disappear.
+                            key_tables_ref(table);
+
+                            // If this is a repeating key, start the timer. Otherwise reset
+                            // the client back to the root table.
+                            let repeat = server_client_repeat_time(cid, &bd);
+                            if repeat != 0 {
+                                let tv = libc::timeval {
+                                    tv_sec: (repeat / 1000) as libc::time_t,
+                                    tv_usec: (repeat % 1000) as libc::suseconds_t * 1000,
+                                };
+                                client_update(cid, |cl| {
+                                    cl.flags |= client_flag::REPEAT;
+                                    cl.last_key = bd.key;
+                                    cl.repeat_timer.del();
+                                    cl.repeat_timer.add(Some(&tv));
+                                });
+                            } else {
+                                client_update(cid, |cl| cl.flags &= !client_flag::REPEAT);
+                                server_client_set_key_table(cid, None);
+                            }
+                            server_status_client_id(cid);
+
+                            // Execute the key binding. The binding is a copy: the table can
+                            // change while the commands run, and the reference keeps it.
+                            key_bindings_dispatch(&bd, item, Some(cid), Some(&*event), Some(&fs));
+                            key_tables_unref(table);
+                            break 'out;
+                        }
+
+                        // No match, try the ANY key.
+                        if key0 != keyc::KEYC_ANY as u64 {
+                            key0 = keyc::KEYC_ANY as u64;
+                            continue 'try_again;
+                        }
+
+                        // Binding movement keys is useless since we only turn them on when the
+                        // application requests, so don't let them exit the prefix table.
+                        if key == KEYC_MOUSEMOVE_PANE
+                            || key == KEYC_MOUSEMOVE_STATUS
+                            || key == KEYC_MOUSEMOVE_STATUS_LEFT
+                            || key == KEYC_MOUSEMOVE_STATUS_RIGHT
+                            || key == KEYC_MOUSEMOVE_STATUS_DEFAULT
+                            || key == KEYC_MOUSEMOVE_BORDER
+                        {
+                            break 'forward_key;
+                        }
+
+                        // No match in this table. If not in the root table or if repeating
+                        // switch the client back to the root table and try again.
+                        log_debug!("not found in key table {}", table_name(table));
+                        if !server_client_is_default_key_table(cid, table)
+                            || flags_now().intersects(client_flag::REPEAT)
+                        {
+                            log_debug!("trying in root table");
+                            server_client_set_key_table(cid, None);
+                            table = client_key_table(cid);
+                            if flags_now().intersects(client_flag::REPEAT) {
+                                first = table;
+                            }
+                            client_update(cid, |cl| cl.flags &= !client_flag::REPEAT);
+                            server_status_client_id(cid);
+                            continue 'table_changed;
+                        }
+
+                        // No match in the root table either. If this wasn't the first table
+                        // tried, don't pass the key to the pane.
+                        if first != table && !flags.intersects(client_flag::REPEAT) {
+                            server_client_set_key_table(cid, None);
+                            server_status_client_id(cid);
+                            break 'out;
+                        }
+
+                        break;
+                    } // 'try_again
+                    break;
+                } // 'table_changed
+            } // forward_key:
+            // Not for a read-only client (C closes the pane before the check).
+            if !flags_now().intersects(client_flag::READONLY)
+                && server_client_handle_dead_key(wp, key)
+            {
+                break 'out;
+            }
+            if flags_now().intersects(client_flag::READONLY) {
+                break 'out;
+            }
+            if let Some(wp) = wp {
+                window_pane_key_ids(wp, Some(cid), s, wl, key, Some(&event.m));
+            }
+            break 'out;
+        } // paste_key:
+        if flags_now().intersects(client_flag::READONLY) {
+            break 'out;
+        }
+        if let Some(buf) = &event.buf
+            && let Some(wp) = wp
+        {
+            window_pane_paste_id(wp, key, buf);
+        }
+        key = KEYC_NONE;
+    } // 'out:
+    if s.is_some() && key != keyc::KEYC_FOCUS_OUT as u64 {
+        server_client_update_latest(cid);
     }
+    if let Some(ec) = ec {
+        server_client_unref(ec);
+    }
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Move a mouse event of the terminal to the window: the cells of the window area, scrolled by
@@ -1890,497 +2186,683 @@ fn mouse_to_window(m: &mut mouse_event, ox: u32, oy: u32) {
 }
 
 /// Handle a key event for the menu of the window, if there is one.
-unsafe fn server_client_handle_menu_key(c: &mut client, event: &key_event) -> bool {
-    // SAFETY: the client has a session with a current window; the pointers that the other
-    // functions get are made from the references, and the window is found again after the key.
-    unsafe {
-        let c_ptr = &raw mut *c;
-        let w = (*(*c.session).curw).window;
-        let Some(menu) = NonNull::new((*w).menu) else {
-            return false;
-        };
+fn server_client_handle_menu_key(c: ClientId, event: &key_event) -> bool {
+    let Some(w) = client_window(c) else {
+        return false;
+    };
+    let Some(menu) = with_state(|st| st.windows.with_any(w, |win| win.menu)).flatten() else {
+        return false;
+    };
 
-        // A shallow copy, as in C: it is never freed, the event keeps its buffer and client.
-        let mut new_event: key_event = std::ptr::read(event);
-        if KEYC_IS_MOUSE(event.key) {
-            let m = &mut new_event.m;
-            m.statusat = status_at_line(c_ptr);
-            m.statuslines = status_line_size(c_ptr);
-            m.sidebar = sidebar_width(c);
-            mouse_to_window(m, c.tty.oox, c.tty.ooy);
-        }
-
-        // The key may destroy the window (C closes the menu of the freed window then).
-        let id = (*w).id;
-        if menu_key(c_ptr, menu.as_ptr(), &raw mut new_event) == 1 && window_find_by_id(id) == w {
-            menu_close(w);
-        }
-        true
+    // A shallow copy, as in C: it is never freed, the event keeps its buffer and client.
+    let mut new_event: key_event = event.clone();
+    if KEYC_IS_MOUSE(event.key) {
+        let (oox, ooy, sidebar) =
+            with_client(c, |cl| (cl.tty.oox, cl.tty.ooy, sidebar_width(cl))).unwrap_or_default();
+        let m = &mut new_event.m;
+        m.statusat = status_at_line_id(c);
+        m.statuslines = status_line_size_id(c);
+        m.sidebar = sidebar;
+        mouse_to_window(m, oox, ooy);
     }
+
+    // The key may destroy the window (C closes the menu of the freed window then).
+    if menu_key(c, menu, &new_event) && window_find_id(w.0) == Some(w) {
+        menu_close(w);
+    }
+    true
+}
+
+/// The keys that a dead pane, a modal pane or a pane that captures all keys get at once, not
+/// through the queue. It gives true if the pane took the key.
+fn server_client_handle_capture_key(c: ClientId, s: SessionId, event: &key_event) -> bool {
+    let Some(w) = session_curw(s).and_then(winlink_window) else {
+        return false;
+    };
+    let capture = window_active_id(w);
+    if server_client_handle_dead_key(capture, event.key) {
+        return true;
+    }
+    if let Some(capture) = capture
+        && window_modal_id(w) == Some(capture)
+        && pane_flags_of(capture).intersects(window_pane_flags::PANE_CLOSEONCANCEL)
+        && (event.key == '\u{1b}' as key_code || event.key == ('c' as key_code | KEYC_CTRL))
+    {
+        server_kill_pane_id(capture);
+        return true;
+    }
+    if let Some(capture) = capture
+        && pane_flags_of(capture).intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
+        && window_pane_mode_first_id(capture).is_none()
+        && !KEYC_IS_MOUSE(event.key)
+        && !pane_flags_of(capture).intersects(window_pane_flags::PANE_EXITED)
+    {
+        window_pane_key_ids(
+            capture,
+            Some(c),
+            Some(s),
+            session_curw(s),
+            event.key,
+            Some(&event.m),
+        );
+        return true;
+    }
+
+    server_client_handle_menu_key(c, event)
+}
+
+/// A prompt of a pane: the active pane first, else a visible pane that has one. It gives true if
+/// the key is not to go on. The keys of a read-only client never get here.
+fn server_client_handle_pane_prompt_key(c: ClientId, s: SessionId, event: &key_event) -> bool {
+    let Some(w) = session_curw(s).and_then(winlink_window) else {
+        return false;
+    };
+    let mut wp = window_active_id(w);
+    if wp.is_none_or(|wp| !window_pane_has_prompt_id(wp)) {
+        wp = window_pane_ids(w)
+            .find(|&loop_| window_pane_has_prompt_id(loop_) && window_pane_is_visible_id(loop_));
+    }
+    if let Some(wp) = wp
+        && window_pane_has_prompt_id(wp)
+        && window_pane_is_visible_id(wp)
+    {
+        match window_pane_prompt_key_id(wp, Some(c), event.key, Some(event.m)) {
+            prompt_key_result::PROMPT_KEY_HANDLED
+            | prompt_key_result::PROMPT_KEY_CLOSE
+            | prompt_key_result::PROMPT_KEY_MOVE => return true,
+            prompt_key_result::PROMPT_KEY_NOT_HANDLED => {
+                if KEYC_IS_MOUSE(event.key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Handle a key event. With `after`, the key is run after that queue item (and the new item is
-/// given back in `next`) instead of at the end of the queue of the client.
-unsafe fn server_client_handle_key0(
-    c: *mut client,
-    event: *mut key_event,
-    after: *mut cmdq_item,
-    next: *mut *mut cmdq_item,
-) -> i32 {
-    unsafe {
-        let s = (*c).session;
+/// given back in `next`) instead of at the end of the queue of the client. The queued callback
+/// owns the event. A key that is not queued (the client is gone, has no session or cannot take
+/// input, or a prompt or an overlay took the key) gives the event back.
+fn server_client_handle_key0(
+    id: ClientId,
+    mut event: Box<key_event>,
+    after: Option<CmdqItemId>,
+    next: Option<&mut Option<CmdqItemId>>,
+) -> Result<(), Box<key_event>> {
+    let ev = &mut *event;
 
-        // Check the client is good to accept input.
-        if s.is_null() || (*c).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-            return 0;
-        }
-
-        // Handle theme reporting keys before overlays so they work even when a popup is open.
-        if (*event).key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
-            server_client_report_theme(c, client_theme::THEME_LIGHT);
-            return 0;
-        }
-        if (*event).key == keyc::KEYC_REPORT_DARK_THEME as u64 {
-            server_client_report_theme(c, client_theme::THEME_DARK);
-            return 0;
-        }
-
-        // Key presses in overlay mode, dead panes waiting for a key, modal cancel
-        // keys, panes capturing all keys and the command prompt are special cases.
-        // The queue might be blocked so they need to be processed immediately
-        // rather than queued.
-        if !(*c).flags.intersects(client_flag::READONLY) {
-            if !(*c).message_string.is_null() {
-                if (*c).message_ignore_keys != 0 {
-                    return 0;
-                }
-                status_message_clear(NonNull::new_unchecked(c));
-            }
-            if let Some(overlay_key) = (*c).overlay_key {
-                match overlay_key(c, (*c).overlay_data, event) {
-                    0 => return 0,
-                    1 => {
-                        server_client_clear_overlay(c);
-                        return 0;
-                    }
-                    _ => (),
-                }
-            }
-            server_client_clear_overlay(c);
-
-            // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
-            // captures all keys get them at once, not through the queue.
-            let capture = (*(*(*s).curw).window).active;
-            if server_client_handle_dead_key(capture, (*event).key) {
-                return 0;
-            }
-            if !capture.is_null()
-                && capture == (*(*capture).window).modal
-                && (*capture)
-                    .flags
-                    .intersects(window_pane_flags::PANE_CLOSEONCANCEL)
-                && ((*event).key == '\u{1b}' as key_code
-                    || (*event).key == ('c' as key_code | KEYC_CTRL))
-            {
-                server_kill_pane(capture);
-                return 0;
-            }
-            if !capture.is_null()
-                && (*capture)
-                    .flags
-                    .intersects(window_pane_flags::PANE_CAPTUREALLKEYS)
-                && tailq_empty(&raw mut (*capture).modes)
-                && !KEYC_IS_MOUSE((*event).key)
-                && !(*capture).flags.intersects(window_pane_flags::PANE_EXITED)
-            {
-                window_pane_key(capture, c, s, (*s).curw, (*event).key, &raw mut (*event).m);
-                return 0;
-            }
-
-            if server_client_handle_menu_key(&mut *c, &*event) {
-                return 0;
-            }
-            if !(*c).prompt.is_null() {
-                match status_prompt_key(c, (*event).key, &raw mut (*event).m) {
-                    prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
-                        return 0;
-                    }
-                    prompt_key_result::PROMPT_KEY_NOT_HANDLED
-                    | prompt_key_result::PROMPT_KEY_MOVE => (),
-                }
-            }
-
-            // A prompt of a pane: the active pane first, else a visible pane that has one. The
-            // keys of a read-only client never get here.
-            let w = (*(*s).curw).window;
-            let mut wp = (*w).active;
-            if wp.is_null() || !window_pane_has_prompt(wp) {
-                wp = tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
-                    .map(NonNull::as_ptr)
-                    .find(|&loop_| window_pane_has_prompt(loop_) && window_pane_is_visible(loop_))
-                    .unwrap_or(null_mut());
-            }
-            if !wp.is_null() && window_pane_has_prompt(wp) && window_pane_is_visible(wp) {
-                match window_pane_prompt_key(wp, c, (*event).key, &raw mut (*event).m) {
-                    prompt_key_result::PROMPT_KEY_HANDLED
-                    | prompt_key_result::PROMPT_KEY_CLOSE
-                    | prompt_key_result::PROMPT_KEY_MOVE => return 0,
-                    prompt_key_result::PROMPT_KEY_NOT_HANDLED => {
-                        if KEYC_IS_MOUSE((*event).key) {
-                            return 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Add the key to the queue so it happens after any commands queued by previous keys.
-        let item = cmdq_get_callback!(server_client_key_callback, event.cast());
-        if !after.is_null() {
-            (*event).client = c;
-            (*c).references += 1;
-            let item = cmdq_insert_after(after, item.as_ptr());
-            if !next.is_null() {
-                *next = item;
-            }
-            return 1;
-        }
-        cmdq_append(c, item.as_ptr());
-        1
+    // Check the client is good to accept input.
+    let Some((Some(s), flags)) = with_client(id, |c| (client_session_id(c), c.flags)) else {
+        return Err(event);
+    };
+    if flags.intersects(CLIENT_UNATTACHEDFLAGS) {
+        return Err(event);
     }
+    // Handle theme reporting keys before overlays so they work even when a popup is open.
+    if ev.key == keyc::KEYC_REPORT_LIGHT_THEME as u64 {
+        server_client_report_theme(id, client_theme::THEME_LIGHT);
+        return Err(event);
+    }
+    if ev.key == keyc::KEYC_REPORT_DARK_THEME as u64 {
+        server_client_report_theme(id, client_theme::THEME_DARK);
+        return Err(event);
+    }
+
+    // Key presses in overlay mode, dead panes waiting for a key, modal cancel
+    // keys, panes capturing all keys and the command prompt are special cases.
+    // The queue might be blocked so they need to be processed immediately
+    // rather than queued.
+    if !flags.intersects(client_flag::READONLY) {
+        let message = with_client(id, |c| {
+            c.message_string.is_some().then_some(c.message_ignore_keys)
+        });
+        if let Some(Some(ignore)) = message {
+            if ignore != 0 {
+                return Err(event);
+            }
+            status_message_clear_id(id);
+        }
+        if let Some((ops, popup)) = with_client(id, |c| c.tty.overlay).flatten() {
+            let close = (ops.key)(id, popup, ev);
+            if close {
+                server_client_clear_overlay(id);
+            }
+            return Err(event);
+        }
+
+        // A dead pane that waits for a key, the cancel keys of a modal pane and a pane that
+        // captures all keys get them at once, not through the queue.
+        if server_client_handle_capture_key(id, s, ev) {
+            return Err(event);
+        }
+        if with_client(id, |c| c.prompt_id.is_some()).unwrap_or(false) {
+            match status_prompt_key_id(id, ev.key, Some(ev.m)) {
+                prompt_key_result::PROMPT_KEY_HANDLED | prompt_key_result::PROMPT_KEY_CLOSE => {
+                    return Err(event);
+                }
+                prompt_key_result::PROMPT_KEY_NOT_HANDLED | prompt_key_result::PROMPT_KEY_MOVE => {}
+            }
+        }
+
+        if server_client_handle_pane_prompt_key(id, s, ev) {
+            return Err(event);
+        }
+    }
+
+    // Add the key to the queue so it happens after any commands queued by previous keys. The
+    // callback owns the event.
+    if after.is_some() {
+        event.client = Some(id);
+    }
+    let item = cmdq_new_callback("server_client_key_callback", move |item| {
+        server_client_key_callback(item, &mut event)
+    });
+    if let Some(after) = after {
+        with_state(|st| st.clients.with_mut_any(id, |c| c.references += 1));
+        let item = cmdq_insert_after_id(after, item);
+        if let Some(next) = next {
+            *next = item;
+        }
+        return Ok(());
+    }
+    cmdq_append_id(Some(id), item);
+    Ok(())
 }
 
-/// Handle a key event: queue it at the end of the queue of the client.
-pub unsafe fn server_client_handle_key(c: *mut client, event: *mut key_event) -> i32 {
-    unsafe { server_client_handle_key0(c, event, null_mut(), null_mut()) }
+/// Handle a key event: queue it at the end of the queue of the client. The queued callback owns
+/// the event; a key that is not queued gives the event back.
+pub fn server_client_handle_key(id: ClientId, event: Box<key_event>) -> Result<(), Box<key_event>> {
+    server_client_handle_key0(id, event, None, None)
 }
 
-/// Handle a key event: run it after a queue item (send-keys -K) and give back the last new item.
-pub unsafe fn server_client_handle_key_after(
-    c: *mut client,
-    event: *mut key_event,
-    after: *mut cmdq_item,
-    next: *mut *mut cmdq_item,
-) -> i32 {
-    unsafe { server_client_handle_key0(c, event, after, next) }
+/// Handle a key event: run it after a queue item (send-keys -K). It gives the result of the
+/// handler and the last new item. `after` is an item in a queue.
+pub fn server_client_handle_key_after(
+    id: ClientId,
+    event: Box<key_event>,
+    after: CmdqItemId,
+) -> (Result<(), Box<key_event>>, Option<CmdqItemId>) {
+    let mut last = None;
+    let result = server_client_handle_key0(id, event, Some(after), Some(&mut last));
+    (result, last)
 }
 
 /// Client functions that need to happen every loop.
-pub unsafe fn server_client_loop() {
-    unsafe {
-        // Check for window resize. This is done before redrawing.
-        for w in all_windows().map(NonNull::as_ptr) {
-            server_client_check_window_resize(w);
-        }
+pub fn server_client_loop() {
+    // Check for window resize. This is done before redrawing.
+    for w in all_window_ids() {
+        server_client_check_window_resize(w);
+    }
 
-        // Notify modes that pane styles may have changed.
-        for w in all_windows().map(NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED)
-                    && let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
-                    && let Some(style_changed) = (*(*wme.as_ptr()).mode).style_changed
-                {
-                    style_changed(wme);
-                }
-            }
-        }
-
-        // Check clients.
-        for c in all_clients().map(NonNull::as_ptr) {
-            server_client_check_exit(c, 0);
-            if !(*c).session.is_null() && !(*(*c).session).curw.is_null() {
-                server_client_check_modes(c);
-                server_client_check_redraw(c);
-                server_client_reset_state(c);
-            }
-        }
-
-        // Any windows will have been redrawn as part of clients, so clear their flags now.
-        for w in all_windows().map(NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if (*wp).fd != -1 {
-                    server_client_check_pane_resize(wp);
-                    server_client_check_pane_buffer(wp);
-                }
-                (*wp).flags &= !(window_pane_flags::PANE_REDRAW
-                    | window_pane_flags::PANE_REDRAWSCROLLBAR
-                    | window_pane_flags::PANE_ACTIVITY);
-            }
-            check_window_name(w);
-        }
-
-        // Send theme updates.
-        for w in all_windows().map(NonNull::as_ptr) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                window_pane_send_theme_update(wp);
-            }
+    // Notify modes that pane styles may have changed.
+    for w in all_window_ids() {
+        for wp in window_pane_ids_with_flags(w, window_pane_flags::PANE_STYLECHANGED) {
+            window_pane_mode_style_changed_id(wp);
         }
     }
+
+    // Check clients.
+    for c in all_client_ids() {
+        if client_flags_and_session(c).is_none() {
+            continue;
+        }
+        server_client_check_exit(c, 0);
+        if client_window(c).is_some() {
+            server_client_check_modes(c);
+            server_client_check_redraw(c);
+            server_client_reset_state(c);
+        }
+    }
+
+    // Any windows will have been redrawn as part of clients, so clear their flags now.
+    for w in all_window_ids() {
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            let Some((has_pty, queued)) = with_state(|st| {
+                st.panes
+                    .with(wp, |p| (p.has_pty(), !p.resize_queue.is_empty()))
+            }) else {
+                continue;
+            };
+            if has_pty {
+                // The queue is empty almost always: skip the lookup of the pane then.
+                if queued {
+                    server_client_check_pane_resize(wp);
+                }
+                server_client_check_pane_buffer(wp);
+            }
+            with_state(|st| {
+                st.panes.with_mut(wp, |p| {
+                    p.flags &= !(window_pane_flags::PANE_REDRAW
+                        | window_pane_flags::PANE_REDRAWSCROLLBAR
+                        | window_pane_flags::PANE_ACTIVITY);
+                })
+            });
+        }
+        check_window_name(w);
+    }
+
+    // Send theme updates.
+    for w in all_window_ids() {
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            window_pane_send_theme_update_id(wp);
+        }
+    }
+}
+
+/// The panes of a window (in list order) that have one of the flags. It makes no vector for a
+/// window that has none, so the loop that asks for every window does not allocate.
+fn window_pane_ids_with_flags(w: WindowId, flags: window_pane_flags) -> Vec<PaneId> {
+    with_state(|st| {
+        st.windows.with(w, |win| {
+            win.panes
+                .iter()
+                .filter(|i| st.panes.with(i.id, |p| p.flags.intersects(flags)) == Some(true))
+                .map(|i| i.id)
+                .collect()
+        })
+    })
+    .unwrap_or_default()
 }
 
 /// Check if window needs to be resized.
-pub unsafe fn server_client_check_window_resize(w: *mut window) {
-    unsafe {
-        if !(*w).flags.intersects(window_flag::RESIZE) {
-            return;
-        }
-
-        if !tailq_foreach::<_, discr_wentry>(&raw mut (*w).winlinks)
-            .map(NonNull::as_ptr)
-            .any(|wl| (*(*wl).session).attached != 0 && (*(*wl).session).curw == wl)
-        {
-            return;
-        }
-
-        log_debug!(
-            "{}: resizing window @{}",
-            "server_client_check_window_resize",
-            (*w).id
-        );
-        resize_window(
-            w,
-            (*w).new_sx,
-            (*w).new_sy,
-            (*w).new_xpixel as i32,
-            (*w).new_ypixel as i32,
-        );
+pub fn server_client_check_window_resize(w: WindowId) {
+    let Some((flags, sx, sy, xpixel, ypixel)) = with_state(|st| {
+        st.windows.with(w, |w| {
+            (w.flags, w.new_sx, w.new_sy, w.new_xpixel, w.new_ypixel)
+        })
+    }) else {
+        return;
+    };
+    if !flags.intersects(window_flag::RESIZE) {
+        return;
     }
+
+    // Is the window the current window of an attached session?
+    let shown = window_winlink_ids(w).any(|wl| {
+        winlink_session(wl).is_some_and(|s| {
+            session_curw(s) == Some(wl)
+                && with_state(|st| st.sessions.with_any(s, |s| s.attached != 0)) == Some(true)
+        })
+    });
+    if !shown {
+        return;
+    }
+
+    log_debug!(
+        "{}: resizing window @{}",
+        "server_client_check_window_resize",
+        w.0
+    );
+    resize_window(w, sx, sy, xpixel as i32, ypixel as i32);
 }
 
-/// Resize timer event.
-pub unsafe extern "C-unwind" fn server_client_resize_timer(
-    _fd: i32,
-    _events: i16,
-    wp: NonNull<window_pane>,
-) {
-    unsafe {
-        log_debug!(
-            "{}: %%{} resize timer expired",
-            "server_client_resize_timer",
-            (*wp.as_ptr()).id
-        );
-        evtimer_del(&raw mut (*wp.as_ptr()).resize_timer);
-    }
+/// Resize timer event (`arg` has the ID of the pane in the bits, see `id_bits`). A pane that is
+/// gone does nothing.
+extern "C-unwind" fn server_client_resize_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: PaneId = id_from_bits(arg);
+    with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            log_debug!(
+                "{}: %%{} resize timer expired",
+                "server_client_resize_timer",
+                wp.id
+            );
+            wp.resize_timer.del();
+        })
+    });
 }
 
 /// Check if pane should be resized.
-pub unsafe fn server_client_check_pane_resize(wp: *mut window_pane) {
-    unsafe {
-        let mut tv: libc::timeval = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 250000,
-        };
+pub fn server_client_check_pane_resize(id: PaneId) {
+    let mut tv: libc::timeval = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 250000,
+    };
 
-        if tailq_empty(&raw mut (*wp).resize_queue) {
-            return;
-        }
+    // The state of the queue and of the timer, read in one scope. The calls that tell the program
+    // and arm the timer come after it.
+    let queue = with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            if wp.resize_queue.is_empty() {
+                return None;
+            }
 
-        if event_initialized(&raw mut (*wp).resize_timer) == 0 {
-            evtimer_set(
-                &raw mut (*wp).resize_timer,
-                server_client_resize_timer,
-                NonNull::new_unchecked(wp.cast()),
-            );
-        }
-        if evtimer_pending(&raw mut (*wp).resize_timer, null_mut()) != 0 {
-            return;
-        }
+            if !wp.resize_timer.initialized() {
+                wp.resize_timer
+                    .set(server_client_resize_timer, id_bits(PaneId(wp.id)));
+            }
+            if wp.resize_timer.pending() {
+                return None;
+            }
 
-        log_debug!(
-            "{}: %%{} needs to be resized",
-            "server_client_check_pane_resize",
-            (*wp).id
-        );
-        for r in tailq_foreach(&raw mut (*wp).resize_queue).map(NonNull::as_ptr) {
             log_debug!(
-                "queued resize: {}x{} -> {}x{}",
-                (*r).osx,
-                (*r).osy,
-                (*r).sx,
-                (*r).sy
+                "{}: %%{} needs to be resized",
+                "server_client_check_pane_resize",
+                wp.id
             );
-        }
+            for r in &wp.resize_queue {
+                log_debug!("queued resize: {}x{} -> {}x{}", r.osx, r.osy, r.sx, r.sy);
+            }
+            // The first resize, the last one and the one before it (the same as the first one if
+            // the queue has one resize).
+            let first = *wp.resize_queue.front()?;
+            let last = *wp.resize_queue.back()?;
+            let before_last = wp
+                .resize_queue
+                .len()
+                .checked_sub(2)
+                .and_then(|i| wp.resize_queue.get(i).copied());
+            Some((first, last, before_last))
+        })
+    })
+    .flatten();
+    let Some((first, last, before_last)) = queue else {
+        return;
+    };
 
-        // There are three cases that matter:
-        //
-        // - Only one resize. It can just be applied.
-        //
-        // - Multiple resizes and the ending size is different from the
-        //   starting size. We can discard all resizes except the most recent.
-        //
-        // - Multiple resizes and the ending size is the same as the starting
-        //   size. We must resize at least twice to force the application to
-        //   redraw. So apply the first and leave the last on the queue for
-        //   next time.
-        let first = tailq_first(&raw mut (*wp).resize_queue);
-        let last = tailq_last(&raw mut (*wp).resize_queue);
-        if first == last {
+    // There are three cases that matter:
+    //
+    // - Only one resize. It can just be applied.
+    //
+    // - Multiple resizes and the ending size is different from the
+    //   starting size. We can discard all resizes except the most recent.
+    //
+    // - Multiple resizes and the ending size is the same as the starting
+    //   size. We must resize at least twice to force the application to
+    //   redraw. So apply the first and leave the last on the queue for
+    //   next time.
+    match before_last {
+        None => {
             // Only one resize.
-            window_pane_send_resize(wp, (*first).sx, (*first).sy);
-            tailq_remove(&raw mut (*wp).resize_queue, first);
-            free_(first);
-        } else if (*last).sx != (*first).osx || (*last).sy != (*first).osy {
+            window_pane_send_resize_id(id, first.sx, first.sy);
+            with_state(|st| st.panes.with_mut_any(id, |wp| wp.resize_queue.pop_front()));
+        }
+        Some(_) if last.sx != first.osx || last.sy != first.osy => {
             // Multiple resizes ending up with a different size.
-            window_pane_send_resize(wp, (*last).sx, (*last).sy);
-            window_pane_clear_resizes(wp, null_mut());
-        } else {
+            window_pane_send_resize_id(id, last.sx, last.sy);
+            window_pane_clear_resizes_id(id, false);
+        }
+        Some(r) => {
             // Multiple resizes ending up with the same size. There will
             // not be more than one to the same size in succession so we
             // can just use the last-but-one on the list and leave the last
             // for later. We reduce the time until the next check to avoid
             // a long delay between the resizes.
-            let r = tailq_prev(last);
-            window_pane_send_resize(wp, (*r).sx, (*r).sy);
-            window_pane_clear_resizes(wp, last);
+            window_pane_send_resize_id(id, r.sx, r.sy);
+            window_pane_clear_resizes_id(id, true);
             tv.tv_usec = 10000;
         }
-        evtimer_add(&raw mut (*wp).resize_timer, &raw const tv);
     }
+    with_state(|st| st.panes.with_any(id, |wp| wp.resize_timer.add(Some(&tv))));
 }
 
 /// Check pane buffer size.
-pub unsafe fn server_client_check_pane_buffer(wp: *mut window_pane) {
-    unsafe {
-        let evb = (*(*wp).event).input;
-        let mut minimum: usize;
-        let mut wpo: *mut window_pane_offset;
-        let mut off = 1;
-        let mut flag: i32 = 0;
-        let mut attached_clients = 0;
-        let mut new_size: usize = 0;
-
-        'out: {
+/// Drain what every client has used from the buffer of a pane and stop or go on reading it. A pane
+/// that is gone, or that has no event (its pty is closed), has nothing to trim.
+fn server_client_check_pane_buffer(id: PaneId) {
+    // The pane is read in one scope; the clients are asked with no pane scope open.
+    let Some((mut minimum, base_offset)) = with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            wp.event.as_ref()?;
             // Work out the minimum used size. This is the most that can be removed
             // from the buffer.
-            minimum = (*wp).offset.used;
-            if (*wp).pipe_fd != -1 && (*wp).pipe_offset.used < minimum {
-                minimum = (*wp).pipe_offset.used;
+            let mut minimum = wp.offset.used;
+            if wp.pipe_fd.is_some() && wp.pipe_offset.used < minimum {
+                minimum = wp.pipe_offset.used;
             }
-            for c in all_clients().map(NonNull::as_ptr) {
-                if (*c).session.is_null() {
-                    continue;
-                }
-                attached_clients += 1;
+            Some((minimum, wp.base_offset))
+        })
+    })
+    .flatten() else {
+        return;
+    };
+    let mut off = 1;
+    let mut attached_clients = 0;
 
-                if !(*c).flags.intersects(client_flag::CONTROL) {
-                    off = 0;
-                    continue;
-                }
-                wpo = control_pane_offset(c, wp, &raw mut flag);
-                if wpo.is_null() {
-                    if flag == 0 {
-                        off = 0;
-                    }
-                    continue;
-                }
-                if flag == 0 {
-                    off = 0;
-                }
-
-                window_pane_get_new_data(wp, wpo, &raw mut new_size);
-                // log_debug("%s: %s has %zu bytes used and %zu left for %%%u", __func__, (*c).name, (*wpo).used - (*wp).base_offset, new_size, (*wp).id);
-                if (*wpo).used < minimum {
-                    minimum = (*wpo).used;
-                }
+    'out: {
+        for c in all_client_ids() {
+            let Some((flags, session)) = client_flags_and_session(c) else {
+                continue;
+            };
+            if session.is_none() {
+                continue;
             }
-            if attached_clients == 0 {
+            attached_clients += 1;
+
+            if !flags.intersects(client_flag::CONTROL) {
+                off = 0;
+                continue;
+            }
+            let Some((used, flag)) =
+                control_pane_offset_with(c, id, |wpo, flag| (wpo.map(|wpo| wpo.used), flag))
+            else {
+                continue;
+            };
+            if flag == 0 {
                 off = 0;
             }
-            minimum -= (*wp).base_offset;
-            if minimum == 0 {
-                break 'out;
+            if let Some(used) = used
+                && used < minimum
+            {
+                minimum = used;
             }
-
-            // Drain the buffer.
-            log_debug!(
-                "{}: %%{} has {} minimum (of {}) bytes used",
-                "server_client_check_pane_buffer",
-                (*wp).id,
-                minimum,
-                EVBUFFER_LENGTH(evb)
-            );
-            evbuffer_drain(evb, minimum);
-
-            // Adjust the base offset. If it would roll over, all the offsets into
-            // the buffer need to be adjusted.
-            if (*wp).base_offset > (usize::MAX - minimum) {
-                // log_debug("%s: %%%u base offset has wrapped", __func__, (*wp).id);
-                (*wp).offset.used -= (*wp).base_offset;
-                if (*wp).pipe_fd != -1 {
-                    (*wp).pipe_offset.used -= (*wp).base_offset;
-                }
-                for c in all_clients().map(NonNull::as_ptr) {
-                    if (*c).session.is_null() || !(*c).flags.intersects(client_flag::CONTROL) {
-                        continue;
-                    }
-                    wpo = control_pane_offset(c, wp, &raw mut flag);
-                    if !wpo.is_null() && flag == 0 {
-                        (*wpo).used -= (*wp).base_offset;
-                    }
-                }
-                (*wp).base_offset = minimum;
-            } else {
-                (*wp).base_offset += minimum;
-            }
-        } // 'out:
-
-        // If there is data remaining, and there are no clients able to consume
-        // it, do not read any more. This is true when there are attached
-        // clients, all of which are control clients which are not able to
-        // accept any more data.
-        // log_debug("%s: pane %%%u is %s", __func__, (*wp).id, off ? "off" : "on");
-        if off != 0 {
-            bufferevent_disable((*wp).event, EV_READ);
-        } else {
-            bufferevent_enable((*wp).event, EV_READ);
         }
-    }
+        if attached_clients == 0 {
+            off = 0;
+        }
+        minimum -= base_offset;
+        if minimum == 0 {
+            break 'out;
+        }
+
+        // Drain the buffer.
+        with_state(|st| {
+            st.panes.with_any(id, |wp| {
+                if let Some(event) = wp.event.as_ref() {
+                    log_debug!(
+                        "{}: %%{} has {} minimum (of {}) bytes used",
+                        "server_client_check_pane_buffer",
+                        wp.id,
+                        minimum,
+                        event.input().len()
+                    );
+                    event.input().drain(minimum);
+                }
+            })
+        });
+
+        // Adjust the base offset. If it would roll over, all the offsets into
+        // the buffer need to be adjusted.
+        if base_offset > (usize::MAX - minimum) {
+            with_state(|st| {
+                st.panes.with_mut_any(id, |wp| {
+                    wp.offset.used -= wp.base_offset;
+                    if wp.pipe_fd.is_some() {
+                        wp.pipe_offset.used -= wp.base_offset;
+                    }
+                })
+            });
+            for c in all_client_ids() {
+                let Some((flags, session)) = client_flags_and_session(c) else {
+                    continue;
+                };
+                if session.is_none() || !flags.intersects(client_flag::CONTROL) {
+                    continue;
+                }
+                control_pane_offset_with(c, id, |wpo, flag| {
+                    if let Some(wpo) = wpo
+                        && flag == 0
+                    {
+                        wpo.used -= base_offset;
+                    }
+                });
+            }
+            with_state(|st| st.panes.with_mut_any(id, |wp| wp.base_offset = minimum));
+        } else {
+            with_state(|st| st.panes.with_mut_any(id, |wp| wp.base_offset += minimum));
+        }
+    } // 'out:
+
+    // If there is data remaining, and there are no clients able to consume
+    // it, do not read any more. This is true when there are attached
+    // clients, all of which are control clients which are not able to
+    // accept any more data.
+    with_state(|st| {
+        st.panes.with_any(id, |wp| {
+            if let Some(event) = wp.event.as_ref() {
+                if off != 0 {
+                    event.disable(EV_READ);
+                } else {
+                    event.enable(EV_READ);
+                }
+            }
+        })
+    });
 }
 
 /// Move the cursor for the prompt of a pane. Returns false if the pane has no prompt. The cursor
 /// of the pane is off; it is on only when the cursor of the prompt can be seen.
-unsafe fn server_client_prompt_cursor(
-    c: *mut client,
-    wp: *mut window_pane,
+fn server_client_prompt_cursor(
+    c: ClientId,
+    wp: PaneId,
     mode: &mut mode_flag,
     cx: &mut u32,
     cy: &mut u32,
 ) -> bool {
-    unsafe {
-        let tty = &raw mut (*c).tty;
-        let (mut ox, mut oy, mut sx, mut sy) = (0, 0, 0, 0);
-
-        if !window_pane_has_prompt(wp) {
-            return false;
-        }
-        *mode &= !mode_flag::MODE_CURSOR;
-
-        // The positions are signed: a floating pane can be partly outside the window.
-        tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
-        let (ox, oy, sx, sy) = (ox as i64, oy as i64, sx as i64, sy as i64);
-        let py = if status_at_line(c) == 0 {
-            (*wp).yoff as i64
-        } else {
-            (*wp).yoff as i64 + (*wp).sy as i64 - 1
-        };
-        let px = (*wp).xoff as i64 + (*wp).prompt_cx as i64;
-        if px < ox || px > ox + sx || py < oy || py > oy + sy {
-            return true;
-        }
-
-        *cx = (px - ox) as u32 + sidebar_width(&*c);
-        *cy = (py - oy) as u32;
-
-        // The cursor must not be under a floating pane (the ranges are in window positions).
-        let r = window_visible_ranges(wp, px as u32, py as u32, 1, None);
-        if window_position_is_visible(Some(&r), px as u32) {
-            if status_at_line(c) == 0 {
-                *cy += status_line_size(c);
-            }
-            *mode |= mode_flag::MODE_CURSOR;
-        }
-        true
+    if !window_pane_has_prompt_id(wp) {
+        return false;
     }
+    *mode &= !mode_flag::MODE_CURSOR;
+
+    // The positions are signed: a floating pane can be partly outside the window.
+    let Some(((_, ox, oy, sx, sy), sidebar)) =
+        with_client(c, |cl| (tty_window_offset(&cl.tty), sidebar_width(cl)))
+    else {
+        return true;
+    };
+    let (ox, oy, sx, sy) = (ox as i64, oy as i64, sx as i64, sy as i64);
+    let (Some(geom), Some(prompt_cx)) = (
+        pane_box(wp),
+        with_state(|st| st.panes.with_any(wp, |p| p.prompt_cx)),
+    ) else {
+        return true;
+    };
+    let at_top = status_at_line_id(c) == 0;
+    let py = if at_top {
+        geom.yoff
+    } else {
+        geom.yoff + geom.sy - 1
+    };
+    let px = geom.xoff + prompt_cx as i64;
+    if px < ox || px > ox + sx || py < oy || py > oy + sy {
+        return true;
+    }
+
+    *cx = (px - ox) as u32 + sidebar;
+    *cy = (py - oy) as u32;
+
+    // The cursor must not be under a floating pane (the ranges are in window positions).
+    let r = window_visible_ranges_id(wp, px as u32, py as u32, 1, None);
+    if window_position_is_visible(Some(&r), px as u32) {
+        if at_top {
+            *cy += status_line_size_id(c);
+        }
+        *mode |= mode_flag::MODE_CURSOR;
+    }
+    true
+}
+
+/// Where the screen comes from that sets the mode of the terminal.
+#[derive(Clone, Copy)]
+enum ModeScreen {
+    /// There is no screen (the overlay or the menu is gone).
+    None,
+    Overlay(&'static overlay_ops, PopupId),
+    Menu(MenuId),
+    /// The screen that a pane shows.
+    Pane(PaneId),
+    /// The active screen of the status line of the client.
+    Status,
+}
+
+/// Run `f` on the screen that a pane shows. A pane whose mode is gone shows its base screen. It
+/// gives none if the pane is gone. `f` calls no server code.
+fn with_pane_screen<R>(id: PaneId, f: impl FnOnce(&screen) -> R) -> Option<R> {
+    with_state(|st| {
+        st.panes.with_any(id, |p| {
+            let mut f = Some(f);
+            match window_pane_with_shown_screen(p, |s| f.take().map(|f| f(s))) {
+                Some(Some(r)) => Some(r),
+                _ => f.take().map(|f| f(&p.base)),
+            }
+        })
+    })
+    .flatten()
+}
+
+/// The mode of the screen of a source. None if there is no screen.
+fn mode_of_screen(c: ClientId, src: ModeScreen) -> Option<mode_flag> {
+    match src {
+        ModeScreen::None => None,
+        ModeScreen::Overlay(..) => None,
+        ModeScreen::Menu(id) => menu_with_screen(id, |s| s.mode),
+        ModeScreen::Pane(id) => with_pane_screen(id, |s| s.mode),
+        ModeScreen::Status => with_client(c, |cl| cl.status.active().mode),
+    }
+}
+
+/// Does a pane of the window show a screen that wants all the mouse events?
+fn window_has_mouse_all_pane(w: WindowId) -> bool {
+    with_state(|st| {
+        st.windows.with_any(w, |win| {
+            win.panes.iter().any(|item| {
+                st.panes.with_any(item.id, |p| {
+                    window_pane_with_shown_screen(p, |s| {
+                        s.mode.intersects(mode_flag::MODE_MOUSE_ALL)
+                    }) == Some(true)
+                }) == Some(true)
+            })
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Set the mode of the terminal of a client for the screen of a source, then reset the attributes,
+/// end the sync and put the flags back. A source with no screen sets the mode with no screen.
+fn server_client_set_tty_mode(c: ClientId, mode: mode_flag, src: ModeScreen, flags: tty_flags) {
+    client_update(c, |cl| {
+        let tty = &mut cl.tty;
+        let found = match src {
+            ModeScreen::None => false,
+            ModeScreen::Status => {
+                tty_update_mode(tty, mode, Some(cl.status.active()));
+                true
+            }
+            ModeScreen::Overlay(ops, id) => {
+                let mut found = false;
+                (ops.with_screen)(id, &mut |s| {
+                    tty_update_mode(tty, mode, Some(s));
+                    found = true;
+                });
+                found
+            }
+            ModeScreen::Menu(id) => {
+                menu_with_screen(id, |s| tty_update_mode(tty, mode, Some(s))).is_some()
+            }
+            ModeScreen::Pane(id) => {
+                with_pane_screen(id, |s| tty_update_mode(tty, mode, Some(s))).is_some()
+            }
+        };
+        if !found {
+            tty_update_mode(tty, mode, None);
+        }
+        tty_reset(tty);
+
+        // All writing must be done, send a sync end (if it was started).
+        tty_sync_end(tty);
+        tty.flags |= flags;
+    });
 }
 
 /// Update cursor position and mode settings. The scroll region and attributes
@@ -2390,1428 +2872,1343 @@ unsafe fn server_client_prompt_cursor(
 ///
 /// `tty_region/tty_reset/tty_update_mode` already take care of not resetting
 /// things that are already in their default state.
-pub unsafe fn server_client_reset_state(c: *mut client) {
-    unsafe {
-        let tty = &raw mut (*c).tty;
-        let w = (*(*(*c).session).curw).window;
-        let wp = (*w).active;
-        let mut s = null_mut();
-        let oo = (*(*c).session).options;
-        let mut mode = mode_flag::empty();
-        let mut pane_mode = mode_flag::empty();
-        let mut cursor;
-        let mut prompt = false;
+pub fn server_client_reset_state(c: ClientId) {
+    let Some((client_flags, overlay, has_prompt, session)) = with_client(c, |cl| {
+        (
+            cl.flags,
+            cl.tty.overlay,
+            cl.prompt_id.is_some(),
+            client_session_id(cl),
+        )
+    }) else {
+        return;
+    };
+    // The caller checks that the client has a session with a current window.
+    let Some(s) = session else {
+        return;
+    };
+    let Some(w) = session_curw(s).and_then(winlink_window) else {
+        return;
+    };
+    let wp = window_active_id(w);
+    let mut mode = mode_flag::empty();
+    let mut pane_mode = mode_flag::empty();
+    let mut prompt = false;
 
-        let mut cx = 0;
-        let mut cy = 0;
-        let mut ox = 0;
-        let mut oy = 0;
-        let mut sx = 0;
-        let mut sy = 0;
+    let mut cx = 0;
+    let mut cy = 0;
 
-        if (*c)
-            .flags
-            .intersects(client_flag::CONTROL | client_flag::SUSPENDED)
+    if client_flags.intersects(client_flag::CONTROL | client_flag::SUSPENDED) {
+        return;
+    }
+
+    // Disable the block flag.
+    let flags = client_update(c, |cl| {
+        let flags = cl.tty.flags & tty_flags::TTY_BLOCK;
+        cl.tty.flags &= !tty_flags::TTY_BLOCK;
+        flags
+    })
+    .unwrap_or(tty_flags::empty());
+
+    // Get mode from overlay if any, else from screen.
+    let menu = with_state(|st| st.windows.with_any(w, |win| win.menu)).flatten();
+    let mut src = ModeScreen::None;
+    if let Some((ops, id)) = overlay {
+        if let Some((overlay_mode, overlay_cx, overlay_cy)) = (ops.mode)(id) {
+            (mode, cx, cy) = (overlay_mode, overlay_cx, overlay_cy);
+            src = ModeScreen::Overlay(ops, id);
+        }
+    } else {
+        src = if let Some(menu) = menu {
+            if let Some(cursor) = menu_get_cursor(menu) {
+                (cx, cy) = cursor;
+            }
+            ModeScreen::Menu(menu)
+        } else if let Some(wp) = wp
+            && !has_prompt
         {
-            return;
-        }
-
-        // Disable the block flag.
-        let flags = (*tty).flags & tty_flags::TTY_BLOCK;
-        (*tty).flags &= !tty_flags::TTY_BLOCK;
-
-        // Get mode from overlay if any, else from screen.
-        if (*c).overlay_draw.is_some() {
-            if let Some(overlay_mode) = (*c).overlay_mode {
-                s = overlay_mode(c, (*c).overlay_data, &raw mut cx, &raw mut cy);
-            }
-        } else if !(*w).menu.is_null() {
-            menu_get_cursor((*w).menu, &raw mut cx, &raw mut cy);
-            s = &raw mut (*(*w).menu).s;
-        } else if !wp.is_null() && (*c).prompt.is_null() {
-            s = (*wp).screen;
+            ModeScreen::Pane(wp)
         } else {
-            s = (*c).status.active;
+            ModeScreen::Status
+        };
+        match mode_of_screen(c, src) {
+            Some(screen_mode) => mode = screen_mode,
+            None => src = ModeScreen::None,
         }
-        if !s.is_null() {
-            mode = (*s).mode;
-        }
-        if log_get_level() != 0 {
-            // log_debug( "%s: client %s mode %s", __func__, (*c).name, screen_mode_to_string(mode),);
-        }
+    }
 
-        // Reset region and margin.
-        tty_region_off(tty);
-        tty_margin_off(tty);
+    // Reset region and margin.
+    client_update(c, |cl| {
+        tty_region_off(&mut cl.tty);
+        tty_margin_off(&mut cl.tty);
+    });
 
-        // Move cursor to pane cursor and offset.
-        if !(*c).prompt.is_null() {
-            prompt = true;
-            (cx, cy) = status_prompt_cursor(c);
-        } else if !wp.is_null() && (*c).overlay_draw.is_none() {
-            if !(*w).menu.is_null() {
-                tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
-                if cx < ox || cx >= ox.wrapping_add(sx) || cy < oy || cy >= oy.wrapping_add(sy) {
-                    mode &= !mode_flag::MODE_CURSOR;
-                } else {
-                    cx = cx - ox + sidebar_width(&*c);
-                    cy -= oy;
-                    if status_at_line(c) == 0 {
-                        cy += status_line_size(c);
-                    }
-                }
-                prompt = true;
+    // Move cursor to pane cursor and offset.
+    if has_prompt {
+        prompt = true;
+        (cx, cy) = status_prompt_cursor(c);
+    } else if let Some(wp) = wp
+        && overlay.is_none()
+    {
+        let offset = || {
+            with_client(c, |cl| (tty_window_offset(&cl.tty), sidebar_width(cl))).unwrap_or_default()
+        };
+        if menu.is_some() {
+            let ((_, ox, oy, sx, sy), sidebar) = offset();
+            if cx < ox || cx >= ox.wrapping_add(sx) || cy < oy || cy >= oy.wrapping_add(sy) {
+                mode &= !mode_flag::MODE_CURSOR;
             } else {
-                prompt = server_client_prompt_cursor(c, wp, &mut mode, &mut cx, &mut cy);
+                cx = cx - ox + sidebar;
+                cy -= oy;
+                if status_at_line_id(c) == 0 {
+                    cy += status_line_size_id(c);
+                }
             }
-            if !prompt {
-                cursor = 0;
-                pane_mode = (*s).mode;
+            prompt = true;
+        } else {
+            prompt = server_client_prompt_cursor(c, wp, &mut mode, &mut cx, &mut cy);
+        }
+        if !prompt {
+            let mut cursor = false;
+            if let Some((screen_mode, screen_cx, screen_cy)) =
+                with_pane_screen(wp, |s| (s.mode, s.cx, s.cy))
+                && let Some(geom) = pane_box(wp)
+            {
+                pane_mode = screen_mode;
 
-                tty_window_offset(tty, &raw mut ox, &raw mut oy, &raw mut sx, &raw mut sy);
+                let ((_, ox, oy, sx, sy), sidebar) = offset();
                 // The pane offsets are signed (a floating pane can be partly outside the window).
-                let wcx = (*wp).xoff as i64 + (*s).cx as i64;
-                let wcy = (*wp).yoff as i64 + (*s).cy as i64;
-                if wcx >= ox as i64
-                    && wcx <= ox as i64 + sx as i64
-                    && wcy >= oy as i64
-                    && wcy <= oy as i64 + sy as i64
+                let wcx = geom.xoff + i64::from(screen_cx);
+                let wcy = geom.yoff + i64::from(screen_cy);
+                if wcx >= i64::from(ox)
+                    && wcx <= i64::from(ox) + i64::from(sx)
+                    && wcy >= i64::from(oy)
+                    && wcy <= i64::from(oy) + i64::from(sy)
                 {
-                    cursor = 1;
+                    cursor = true;
 
-                    cx = (wcx - ox as i64) as u32 + sidebar_width(&*c);
-                    cy = (wcy - oy as i64) as u32;
+                    cx = (wcx - i64::from(ox)) as u32 + sidebar;
+                    cy = (wcy - i64::from(oy)) as u32;
 
-                    if status_at_line(c) == 0 {
-                        cy += status_line_size(c);
+                    if status_at_line_id(c) == 0 {
+                        cy += status_line_size_id(c);
                     }
 
                     // The cursor must not be under a floating pane. The ranges are in window
                     // positions (differences.md).
-                    let r = window_visible_ranges(wp, wcx as u32, wcy as u32, 1, None);
+                    let r = window_visible_ranges_id(wp, wcx as u32, wcy as u32, 1, None);
                     if !window_position_is_visible(Some(&r), wcx as u32) {
-                        cursor = 0;
+                        cursor = false;
                     }
 
                     // The cursor must not be under an overlay scrollbar.
-                    if window_pane_scrollbar_overlay_visible(wp) {
-                        let sb_w = ((*wp).scrollbar_style.width.max(0) as u32).min((*wp).sx);
-                        if sb_w != 0 && (*w).sb_pos == PANE_SCROLLBARS_LEFT {
-                            if (*s).cx < sb_w {
-                                cursor = 0;
+                    if window_pane_scrollbar_overlay_visible_id(wp) {
+                        let pane_sx = geom.sx as u32;
+                        let sb_w = (geom.sb_width.max(0) as u32).min(pane_sx);
+                        if sb_w != 0 && geom.sb_pos == PANE_SCROLLBARS_LEFT {
+                            if screen_cx < sb_w {
+                                cursor = false;
                             }
-                        } else if sb_w != 0 && (*s).cx >= (*wp).sx - sb_w {
-                            cursor = 0;
+                        } else if sb_w != 0 && screen_cx >= pane_sx - sb_w {
+                            cursor = false;
                         }
                     }
                 }
-                if cursor == 0 {
-                    mode &= !mode_flag::MODE_CURSOR;
-                }
             }
-        } else if (*c).overlay_mode.is_none() || s.is_null() {
-            mode &= !mode_flag::MODE_CURSOR;
+            if !cursor {
+                mode &= !mode_flag::MODE_CURSOR;
+            }
         }
-        if !pane_mode.intersects(mode_flag::MODE_SYNC) {
-            // log_debug!("%s: cursor to %u,%u", __func__, cx, cy);
-            tty_cursor(tty, cx, cy);
-        } else {
-            mode &= !CURSOR_MODES;
-            mode |= (*tty).mode & CURSOR_MODES;
-            s = null_mut();
-        }
+    } else if overlay.is_none() || matches!(src, ModeScreen::None) {
+        mode &= !mode_flag::MODE_CURSOR;
+    }
+    if !pane_mode.intersects(mode_flag::MODE_SYNC) {
+        client_update(c, |cl| tty_cursor(&mut cl.tty, cx, cy));
+    } else {
+        let tty_mode = with_client(c, |cl| cl.tty.mode).unwrap_or(mode_flag::empty());
+        mode &= !CURSOR_MODES;
+        mode |= tty_mode & CURSOR_MODES;
+        src = ModeScreen::None;
+    }
 
-        // Set mouse mode if requested. To support dragging, always use button
-        // mode.
-        // For focus-follows-mouse, we need all-motion mode to receive
-        // movement events.
-        if options_get_number_(oo, "mouse") != 0 {
-            if (*c).overlay_draw.is_none() && (*w).menu.is_null() {
-                mode &= !ALL_MOUSE_MODES;
-                for loop_ in
-                    tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
-                {
-                    if (*(*loop_).screen)
-                        .mode
-                        .intersects(mode_flag::MODE_MOUSE_ALL)
-                    {
-                        mode |= mode_flag::MODE_MOUSE_ALL;
-                    }
-                }
-            }
-            if options_get_number_(oo, "focus-follows-mouse") != 0
-                || (*w).sb == PANE_SCROLLBARS_MODAL
-                || (*w).sb == PANE_SCROLLBARS_AUTOHIDE
-            {
+    // Set mouse mode if requested. To support dragging, always use button
+    // mode.
+    // For focus-follows-mouse, we need all-motion mode to receive
+    // movement events.
+    if session_number_option(s, "mouse").unwrap_or(0) != 0 {
+        if overlay.is_none() && menu.is_none() {
+            mode &= !ALL_MOUSE_MODES;
+            if window_has_mouse_all_pane(w) {
                 mode |= mode_flag::MODE_MOUSE_ALL;
-            } else if !mode.intersects(mode_flag::MODE_MOUSE_ALL) {
-                mode |= mode_flag::MODE_MOUSE_BUTTON;
             }
         }
-
-        // Clear bracketed paste mode if at the prompt.
-        if (*c).overlay_draw.is_none() && prompt {
-            mode &= !mode_flag::MODE_BRACKETPASTE;
-        }
-
-        // Set the terminal mode and reset attributes.
-        tty_update_mode(tty, mode, s);
-        tty_reset(tty);
-
-        // All writing must be done, send a sync end (if it was started).
-        tty_sync_end(tty);
-        (*tty).flags |= flags;
-    }
-}
-
-/// Repeat time callback.
-pub unsafe extern "C-unwind" fn server_client_repeat_timer(
-    _fd: i32,
-    _events: i16,
-    c: NonNull<client>,
-) {
-    unsafe {
-        let c = c.as_ptr();
-
-        if (*c).flags.intersects(client_flag::REPEAT) {
-            server_client_set_key_table(c, null_mut());
-            (*c).flags &= !client_flag::REPEAT;
-            server_status_client(c);
+        let sb = with_state(|st| st.windows.with_any(w, |win| win.sb)).unwrap_or_default();
+        if session_number_option(s, "focus-follows-mouse").unwrap_or(0) != 0
+            || sb == PANE_SCROLLBARS_MODAL
+            || sb == PANE_SCROLLBARS_AUTOHIDE
+        {
+            mode |= mode_flag::MODE_MOUSE_ALL;
+        } else if !mode.intersects(mode_flag::MODE_MOUSE_ALL) {
+            mode |= mode_flag::MODE_MOUSE_BUTTON;
         }
     }
+
+    // Clear bracketed paste mode if at the prompt.
+    if overlay.is_none() && prompt {
+        mode &= !mode_flag::MODE_BRACKETPASTE;
+    }
+
+    // Set the terminal mode and reset attributes.
+    server_client_set_tty_mode(c, mode, src, flags);
 }
 
-/// Double-click callback.
-pub unsafe extern "C-unwind" fn server_client_click_timer(
-    _fd: i32,
-    _events: i16,
-    c: NonNull<client>,
-) {
-    unsafe {
-        let c = c.as_ptr();
-        log_debug!("click timer expired");
+/// Repeat time callback (`arg` has the ID of the client in the bits, see `id_bits`). The timers
+/// are deleted in `server_client_lost`, so a client is there when one fires: if it is not, nothing
+/// is done.
+extern "C-unwind" fn server_client_repeat_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: ClientId = id_from_bits(arg);
+    if with_client(id, |c| c.flags.intersects(client_flag::REPEAT)) != Some(true) {
+        return;
+    }
+    server_client_set_key_table(id, None);
+    client_update(id, |c| c.flags &= !client_flag::REPEAT);
+    server_status_client_id(id);
+}
 
-        if (*c).flags.intersects(client_flag::TRIPLECLICK) {
-            // Waiting for a third click that hasn't happened, so this must have been a double click.
-            let event = Box::leak(Box::new(key_event {
-                client: null_mut(),
+/// Double-click callback (`arg` has the ID of the client).
+extern "C-unwind" fn server_client_click_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: ClientId = id_from_bits(arg);
+    let Some((triple, click_event)) = with_client(id, |c| {
+        (c.flags.intersects(client_flag::TRIPLECLICK), c.click_event)
+    }) else {
+        return;
+    };
+    log_debug!("click timer expired");
+
+    if triple {
+        // Waiting for a third click that hasn't happened, so this must have been a double click.
+        // A key that is not queued is dropped.
+        let _ = server_client_handle_key(
+            id,
+            Box::new(key_event {
+                client: None,
                 key: keyc::KEYC_DOUBLECLICK as u64,
-                m: (*c).click_event,
-                buf: null_mut(),
-                len: 0,
-            })) as *mut key_event;
-            if server_client_handle_key(c, event) == 0 {
-                free_(event);
-            }
-        }
-        (*c).flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
+                m: click_event,
+                buf: None,
+            }),
+        );
     }
+    client_update(id, |c| {
+        c.flags &= !(client_flag::DOUBLECLICK | client_flag::TRIPLECLICK);
+    });
 }
 
 /// Start client exit timer.
-unsafe fn server_client_start_exit_timer(c: *mut client) {
-    unsafe {
-        let tv = libc::timeval {
-            tv_sec: 10,
-            tv_usec: 0,
-        };
+fn server_client_start_exit_timer(c: &client) {
+    let tv = libc::timeval {
+        tv_sec: 10,
+        tv_usec: 0,
+    };
 
-        if evtimer_pending(&raw mut (*c).exit_timer, null_mut()) == 0 {
-            evtimer_add(&raw mut (*c).exit_timer, &raw const tv);
-        }
+    if !c.exit_timer.pending() {
+        c.exit_timer.add(Some(&tv));
     }
 }
 
-/// Exit timer has expired: stop waiting for the client.
-pub unsafe extern "C-unwind" fn server_client_exit_timer(
-    _fd: i32,
-    _events: i16,
-    c: NonNull<client>,
-) {
-    unsafe {
-        let c = c.as_ptr();
+/// Exit timer has expired: stop waiting for the client (`arg` has the ID of the client).
+extern "C-unwind" fn server_client_exit_timer(_fd: i32, _events: i16, arg: *mut c_void) {
+    let id: ClientId = id_from_bits(arg);
+    let Some((flags, name)) = with_client(id, |c| (c.flags, c.name.clone())) else {
+        return;
+    };
 
-        if (*c)
-            .flags
-            .intersects(client_flag::DEAD | client_flag::SUSPENDED)
-        {
-            return;
-        }
+    if flags.intersects(client_flag::DEAD | client_flag::SUSPENDED) {
+        return;
+    }
 
-        if (*c).flags.intersects(client_flag::EXITED) {
-            log_debug!(
-                "server_client_exit_timer: {} took too long to exit",
-                _s((*c).name)
-            );
-            server_client_lost(c);
-        } else if (*c).flags.intersects(client_flag::EXIT) {
-            log_debug!(
-                "server_client_exit_timer: {} took too long to flush",
-                _s((*c).name)
-            );
-            server_client_check_exit(c, 1);
-        }
+    if flags.intersects(client_flag::EXITED) {
+        log_debug!(
+            "server_client_exit_timer: {} took too long to exit",
+            _b(client_name_of(&name))
+        );
+        server_client_lost_id(id);
+    } else if flags.intersects(client_flag::EXIT) {
+        log_debug!(
+            "server_client_exit_timer: {} took too long to flush",
+            _b(client_name_of(&name))
+        );
+        server_client_check_exit(id, 1);
     }
 }
 
-/// Check if client should be exited, abandoning buffered output if forced.
-pub unsafe fn server_client_check_exit(c: *mut client, force: i32) {
-    unsafe {
-        let name = (*c).exit_session;
+/// Check if client should be exited, abandoning buffered output if forced. A client that is gone is
+/// left alone.
+pub fn server_client_check_exit(id: ClientId, force: i32) {
+    let Some((flags, has_control_state)) =
+        with_client(id, |c| (c.flags, c.control_state.is_some()))
+    else {
+        return;
+    };
+    if flags.intersects(client_flag::DEAD | client_flag::EXITED) {
+        return;
+    }
+    if !flags.intersects(client_flag::EXIT) {
+        return;
+    }
 
-        if (*c)
-            .flags
-            .intersects(client_flag::DEAD | client_flag::EXITED)
-        {
-            return;
-        }
-        if !(*c).flags.intersects(client_flag::EXIT) {
-            return;
-        }
-
-        if (*c).flags.intersects(client_flag::CONTROL) && !(*c).control_state.is_null() {
-            if force != 0 {
-                control_discard_all(c);
-            } else {
-                control_discard(c);
-                if control_all_done(c) == 0 {
-                    server_client_start_exit_timer(c);
-                    return;
-                }
+    if flags.intersects(client_flag::CONTROL) && has_control_state {
+        if force != 0 {
+            control_discard_all(id);
+        } else {
+            control_discard(id);
+            if !control_all_done(id) {
+                client_update(id, |c| server_client_start_exit_timer(c));
+                return;
             }
         }
-        if force == 0 {
-            for cf in rb_foreach(&raw mut (*c).files).map(NonNull::as_ptr) {
-                if EVBUFFER_LENGTH((*cf).buffer) != 0 {
-                    server_client_start_exit_timer(c);
-                    return;
-                }
-            }
-        }
-        (*c).flags |= client_flag::EXITED;
+    }
+    if force == 0 && file_has_unsent(id) {
+        client_update(id, |c| server_client_start_exit_timer(c));
+        return;
+    }
 
-        evtimer_del(&raw mut (*c).exit_timer);
+    // The client is borrowed to set the flag, to start the timer and to send the message: none of
+    // these calls looks a client up by its ID.
+    client_update(id, |c| {
+        c.flags |= client_flag::EXITED;
+
+        c.exit_timer.del();
         server_client_start_exit_timer(c);
 
-        match (*c).exit_type {
+        match c.exit_type {
             exit_type::CLIENT_EXIT_RETURN => {
-                let msize = if !(*c).exit_message.is_null() {
-                    strlen((*c).exit_message) + 1
-                } else {
-                    0
-                };
-                let size = size_of::<i32>() + msize;
-                let data = xmalloc(size).as_ptr();
-                libc::memcpy(data, (&raw mut (*c).retval).cast(), size_of::<i32>());
-                if !(*c).exit_message.is_null() {
-                    libc::memcpy(
-                        data.add(size_of::<i32>()).cast(),
-                        (*c).exit_message.cast(),
-                        msize,
-                    );
+                let mut data = c.retval.to_ne_bytes().to_vec();
+                if let Some(message) = &c.exit_message {
+                    data.extend_from_slice(message);
+                    data.push(b'\0');
                 }
-                proc_send((*c).peer, msgtype::MSG_EXIT, -1, data, size);
-                free_(data);
+                client_peer_send(c, msgtype::MSG_EXIT, &data);
             }
             exit_type::CLIENT_EXIT_SHUTDOWN => {
-                proc_send((*c).peer, msgtype::MSG_SHUTDOWN, -1, null(), 0);
+                client_peer_send(c, msgtype::MSG_SHUTDOWN, &[]);
             }
             exit_type::CLIENT_EXIT_DETACH => {
-                proc_send(
-                    (*c).peer,
-                    (*c).exit_msgtype,
-                    -1,
-                    name.cast(),
-                    libc::strlen(name) + 1,
-                );
+                // C reads a null name here and stops; the name is set with the exit type.
+                let mut name = c.exit_session.as_deref().unwrap_or_default().to_vec();
+                name.push(b'\0');
+                client_peer_send(c, c.exit_msgtype, &name);
             }
         }
-    }
+    });
+}
+
+thread_local! {
+    /// The timer that ends the wait for the output of a client to go (one for all clients).
+    static REDRAW_TIMER: RefCell<Timer> = const { RefCell::new(Timer::new()) };
 }
 
 /// Redraw timer callback.
-pub unsafe extern "C-unwind" fn server_client_redraw_timer(_fd: i32, _events: i16, _: *mut c_void) {
+extern "C-unwind" fn server_client_redraw_timer(_fd: i32, _events: i16, _: *mut c_void) {
     log_debug!("redraw timer fired");
 }
 
 // Check if modes need to be updated. Only modes in the current window are
 // updated and it is done when the status line is redrawn.
-pub unsafe fn server_client_check_modes(c: *mut client) {
-    unsafe {
-        let w = (*(*(*c).session).curw).window;
-
-        if (*c)
-            .flags
-            .intersects(client_flag::CONTROL | client_flag::SUSPENDED)
-        {
-            return;
-        }
-        if !(*c).flags.intersects(client_flag::REDRAWSTATUS) {
-            return;
-        }
-        for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-            if let Some(wme) = NonNull::new(tailq_first(&raw mut (*wp).modes))
-                && let Some(update) = (*(*wme.as_ptr()).mode).update
-            {
-                update(wme);
-            }
-        }
+fn server_client_check_modes(c: ClientId) {
+    let Some(flags) = with_client(c, |c| c.flags) else {
+        return;
+    };
+    if flags.intersects(client_flag::CONTROL | client_flag::SUSPENDED) {
+        return;
+    }
+    if !flags.intersects(client_flag::REDRAWSTATUS) {
+        return;
+    }
+    let Some(w) = client_window(c) else {
+        return;
+    };
+    for wp in window_pane_ids_of(w, PaneList::Panes) {
+        window_pane_mode_update_id(wp);
     }
 }
 
 /// Check if any panes need to be redrawn.
-unsafe fn server_client_any_pane_redraw(c: *mut client) -> bool {
-    unsafe {
-        let w = (*(*(*c).session).curw).window;
+fn server_client_any_pane_redraw(c: ClientId) -> bool {
+    if with_client(c, |c| c.flags.intersects(client_flag::REDRAWWINDOW)) == Some(true) {
+        return true;
+    }
+    let Some(w) = client_window(c) else {
+        return false;
+    };
+    !window_pane_ids_with_flags(
+        w,
+        window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
+    )
+    .is_empty()
+}
 
-        if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
-            return true;
-        }
-        tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
-            .map(NonNull::as_ptr)
-            .any(|wp| {
-                (*wp).flags.intersects(
-                    window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_REDRAWSCROLLBAR,
-                )
-            })
+/// Check for client redraws. A client with no current window (or that is gone) has none.
+fn server_client_check_redraw(id: ClientId) {
+    if let Some(w) = client_window(id) {
+        server_client_redraw_client(id, w);
     }
 }
 
-/// Check for client redraws.
-pub unsafe fn server_client_check_redraw(c: *mut client) {
-    static mut EV: event = unsafe { zeroed() };
-    unsafe {
-        let s = (*c).session;
-        let tty = &raw mut (*c).tty;
-        let w = (*(*s).curw).window;
+/// The flags of a client now: none for a client that is gone.
+fn client_flags_now(id: ClientId) -> client_flag {
+    with_client(id, |c| c.flags).unwrap_or(client_flag::empty())
+}
 
-        let mode = (*tty).mode;
-        let tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 1000,
-        };
+/// A log line that starts with the name of a client: the name is read only if the log is on.
+fn log_client_line(id: ClientId, what: std::fmt::Arguments) {
+    if log_get_level() != 0 {
+        log_debug!("{} {}", _b(&client_name_bytes(id)), what);
+    }
+}
 
-        if (*c)
-            .flags
-            .intersects(client_flag::CONTROL | client_flag::SUSPENDED)
-        {
-            return;
-        }
-        if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
-            log_debug!(
-                "{}: redraw{}{}{}{}{}",
-                _s((*c).name),
-                if (*c).flags.intersects(client_flag::REDRAWWINDOW) {
+/// The flags of a pane (none if the pane is gone).
+fn pane_flags_of(id: PaneId) -> window_pane_flags {
+    with_state(|st| st.panes.with_any(id, |p| p.flags)).unwrap_or(window_pane_flags::empty())
+}
+
+/// The log line of the name of a client: the name is read only if the log is on.
+fn log_client_redraw(id: ClientId, what: std::fmt::Arguments) {
+    if log_get_level() != 0 {
+        log_debug!("{}: {}", _b(&client_name_bytes(id)), what);
+    }
+}
+
+/// Check for client redraws: `w` is the current window of the client. The client is borrowed to
+/// read or change its own fields; the redraw of the panes and of the screen runs with no client
+/// borrowed.
+fn server_client_redraw_client(id: ClientId, w: WindowId) {
+    let Some((s, flags, mode)) = with_client(id, |c| (c.session, c.flags, c.tty.mode)) else {
+        return;
+    };
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 1000,
+    };
+
+    if flags.intersects(client_flag::CONTROL | client_flag::SUSPENDED) {
+        return;
+    }
+    if flags.intersects(CLIENT_ALLREDRAWFLAGS) {
+        log_client_redraw(
+            id,
+            format_args!(
+                "redraw{}{}{}{}{}",
+                if flags.intersects(client_flag::REDRAWWINDOW) {
                     " window"
                 } else {
                     ""
                 },
-                if (*c).flags.intersects(client_flag::REDRAWSTATUS) {
+                if flags.intersects(client_flag::REDRAWSTATUS) {
                     " status"
                 } else {
                     ""
                 },
-                if (*c).flags.intersects(client_flag::REDRAWBORDERS) {
+                if flags.intersects(client_flag::REDRAWBORDERS) {
                     " borders"
                 } else {
                     ""
                 },
-                if (*c).flags.intersects(client_flag::REDRAWOVERLAY) {
+                if flags.intersects(client_flag::REDRAWOVERLAY) {
                     " overlay"
                 } else {
                     ""
                 },
-                if (*c).flags.intersects(client_flag::REDRAWMENU) {
+                if flags.intersects(client_flag::REDRAWMENU) {
                     " menu"
                 } else {
                     ""
                 },
-            );
-        }
+            ),
+        );
+    }
 
-        // Work out if a redraw is actually needed.
-        let needed = (*c)
-            .flags
-            .intersects(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS)
-            || server_client_any_pane_redraw(c);
-        if !needed {
-            (*c).flags &= !client_flag::STATUSFORCE;
-            return;
+    // Work out if a redraw is actually needed.
+    let needed = flags.intersects(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS)
+        || server_client_any_pane_redraw(id);
+    if !needed {
+        if flags.intersects(client_flag::STATUSFORCE) {
+            client_update(id, |c| c.flags &= !client_flag::STATUSFORCE);
         }
+        return;
+    }
 
-        // If there is outstanding data, defer the redraw until it has been
-        // consumed. We can just add a timer to get out of the event loop and
-        // end up back here.
-        let n = EVBUFFER_LENGTH((*tty).out);
-        if n != 0 || (*tty).flags.intersects(tty_flags::TTY_BLOCK) {
-            if n != 0 {
-                log_debug!("{}: redraw deferred ({} left)", _s((*c).name), n);
-            } else {
-                log_debug!("{}: redraw deferred (blocked)", _s((*c).name));
+    // If there is outstanding data, defer the redraw until it has been
+    // consumed. We can just add a timer to get out of the event loop and
+    // end up back here.
+    let Some((n, tty_flags_now)) = with_client(id, |c| (c.tty.out_len(), c.tty.flags)) else {
+        return;
+    };
+    if n != 0 || tty_flags_now.intersects(tty_flags::TTY_BLOCK) {
+        if n != 0 {
+            log_client_redraw(id, format_args!("redraw deferred ({n} left)"));
+        } else {
+            log_client_redraw(id, format_args!("redraw deferred (blocked)"));
+        }
+        REDRAW_TIMER.with_borrow_mut(|timer| {
+            if !timer.initialized() {
+                timer.set(server_client_redraw_timer, null_mut());
             }
-            if !evtimer_initialized(&raw mut EV) {
-                evtimer_set_no_args(&raw mut EV, server_client_redraw_timer);
-            }
-            if evtimer_pending(&raw mut EV, null_mut()) == 0 {
+            if !timer.pending() {
                 log_debug!("redraw timer started");
-                evtimer_add(&raw mut EV, &raw const tv);
+                timer.add(Some(&tv));
             }
-            // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
-            // are cleared at the end of the loop, the client flag stays. A pane that wants only
-            // its scrollbar redrawn does not redraw the whole window.
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
-                    (*c).flags |= client_flag::REDRAWWINDOW;
-                    break;
-                }
-                if (*wp)
-                    .flags
-                    .intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
-                {
-                    (*c).flags |= client_flag::REDRAWSCROLLBARS;
-                }
+        });
+        // Check the panes again, so the flag is set if a pane wants a redraw: the pane flags
+        // are cleared at the end of the loop, the client flag stays. A pane that wants only
+        // its scrollbar redrawn does not redraw the whole window.
+        let mut add = client_flag::empty();
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            let Some(pane_flags) = with_state(|st| st.panes.with(wp, |p| p.flags)) else {
+                continue;
+            };
+            if pane_flags.intersects(window_pane_flags::PANE_REDRAW) {
+                add |= client_flag::REDRAWWINDOW;
+                break;
             }
-            return;
+            if pane_flags.intersects(window_pane_flags::PANE_REDRAWSCROLLBAR) {
+                add |= client_flag::REDRAWSCROLLBARS;
+            }
         }
+        client_update(id, |c| c.flags |= add);
+        return;
+    }
 
-        // Unfreeze the tty and turn off the cursor.
-        log_debug!("{}: redraw needed", _s((*c).name));
+    // Unfreeze the tty and turn off the cursor.
+    log_client_redraw(id, format_args!("redraw needed"));
+    let Some(tflags) = client_update(id, |c| {
         let tflags =
-            (*tty).flags & (tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
-        (*tty).flags = ((*tty).flags & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE))
+            c.tty.flags & (tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR);
+        c.tty.flags = (c.tty.flags & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE))
             | tty_flags::TTY_NOCURSOR;
+        tflags
+    }) else {
+        return;
+    };
 
-        // If not redrawing the entire window, check whether each pane needs to
-        // be redrawn.
-        if !(*c).flags.intersects(client_flag::REDRAWWINDOW) {
-            for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr) {
-                if (*wp).flags.intersects(window_pane_flags::PANE_REDRAW) {
-                    log_debug!(
-                        "{}: redraw pane %{}",
-                        "server_client_check_redraw",
-                        (*wp).id
-                    );
-                    redraw_pane(c, wp);
-                } else if (*wp)
-                    .flags
-                    .intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
-                    || (*c).flags.intersects(client_flag::REDRAWSCROLLBARS)
-                {
-                    log_debug!(
-                        "{}: redraw scrollbar %{}",
-                        "server_client_check_redraw",
-                        (*wp).id
-                    );
-                    redraw_pane_scrollbar(c, wp);
-                }
+    // If not redrawing the entire window, check whether each pane needs to
+    // be redrawn.
+    if !client_flags_now(id).intersects(client_flag::REDRAWWINDOW) {
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            let Some(pane_flags) = with_state(|st| st.panes.with(wp, |p| p.flags)) else {
+                continue;
+            };
+            if pane_flags.intersects(window_pane_flags::PANE_REDRAW) {
+                log_debug!("{}: redraw pane %{}", "server_client_check_redraw", wp.0);
+                redraw_pane_id(id, wp);
+            } else if pane_flags.intersects(window_pane_flags::PANE_REDRAWSCROLLBAR)
+                || client_flags_now(id).intersects(client_flag::REDRAWSCROLLBARS)
+            {
+                log_debug!(
+                    "{}: redraw scrollbar %{}",
+                    "server_client_check_redraw",
+                    wp.0
+                );
+                redraw_pane_scrollbar_id(id, wp);
             }
         }
+    }
 
-        // Set titles etc and do the redraw if there are redraw flags (and we
-        // aren't here just to redraw panes).
-        if (*c).flags.intersects(CLIENT_ALLREDRAWFLAGS) {
-            if options_get_number_((*s).options, "set-titles") != 0 {
-                server_client_set_title(c);
-                server_client_set_path(c);
-            }
-            server_client_set_progress_bar(c);
-            redraw_screen(c);
+    // Set titles etc and do the redraw if there are redraw flags (and we
+    // aren't here just to redraw panes).
+    if client_flags_now(id).intersects(CLIENT_ALLREDRAWFLAGS) {
+        if s.and_then(|s| session_number_option(s, "set-titles"))
+            .is_some_and(|set_titles| set_titles != 0)
+        {
+            server_client_set_title(id);
+            server_client_set_path(id);
         }
+        server_client_set_progress_bar(id);
+        redraw_screen_id(id);
+    }
 
-        // Put the tty back how it was.
-        (*tty).flags =
-            ((*tty).flags & !tty_flags::TTY_NOCURSOR) | (tflags & tty_flags::TTY_NOCURSOR);
-        tty_update_mode(tty, mode, null_mut());
-        (*tty).flags = ((*tty).flags
+    // Put the tty back how it was, then all the redraw flags can be cleared. Also record how many
+    // bytes were written.
+    let redraw = client_update(id, |c| {
+        c.tty.flags = (c.tty.flags & !tty_flags::TTY_NOCURSOR) | (tflags & tty_flags::TTY_NOCURSOR);
+        tty_update_mode(&mut c.tty, mode, None);
+        c.tty.flags = (c.tty.flags
             & !(tty_flags::TTY_BLOCK | tty_flags::TTY_FREEZE | tty_flags::TTY_NOCURSOR))
             | tflags;
 
-        // All the redraw flags can now be cleared. Also record how many bytes
-        // were written.
-        (*c).flags &=
+        c.flags &=
             !(CLIENT_ALLREDRAWFLAGS | client_flag::REDRAWSCROLLBARS | client_flag::STATUSFORCE);
-        (*c).redraw = EVBUFFER_LENGTH((*tty).out);
-        log_debug!("{}: redraw added {} bytes", _s((*c).name), (*c).redraw);
+        c.redraw = c.tty.out_len();
+        c.redraw
+    });
+    if let Some(redraw) = redraw {
+        log_client_redraw(id, format_args!("redraw added {redraw} bytes"));
     }
 }
 
-/// Set client title.
-pub unsafe fn server_client_set_title(c: *mut client) {
-    unsafe {
-        let s = (*c).session;
+/// Set client title. The title is expanded with no client borrowed: the expansion reads the client
+/// by its ID.
+pub fn server_client_set_title(id: ClientId) {
+    let Some(s) = with_client(id, client_session_id).flatten() else {
+        return;
+    };
+    let Some(template) = session_string_option(s, "set-titles-string") else {
+        return;
+    };
 
-        let template = options_get_string_((*s).options, "set-titles-string");
-
-        let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::empty());
-        format_defaults(ft, c, None, None, None);
-
-        let title = format_expand_time(ft, template);
-        if (*c).title.is_null() || libc::strcmp(title, (*c).title) != 0 {
-            free_((*c).title);
-            (*c).title = xstrdup(title).as_ptr();
-            tty_set_title(&raw mut (*c).tty, (*c).title);
+    let title = {
+        let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::empty());
+        ft.defaults(Some(id), None, None, None);
+        // The title is a C string: it ends at its first NUL byte.
+        ft.expand_time(until_nul(&template))
+    };
+    let text = until_nul(&title);
+    client_update(id, |c| {
+        if c.title.as_deref() != Some(text) {
+            c.title = Some(text.into());
+            tty_set_title(&mut c.tty, text);
         }
-        free_(title);
+    });
+}
 
-        format_free(ft);
+/// Set client path: the path of the active pane of the current window, or "".
+pub fn server_client_set_path(id: ClientId) {
+    let Some(wp) = client_window(id).and_then(window_active_id) else {
+        return;
+    };
+    let Some(path) = with_state(|st| {
+        st.panes.with(wp, |p| {
+            p.base
+                .path
+                .as_deref()
+                .map_or_else(Vec::new, |path| path.to_bytes().to_vec())
+        })
+    }) else {
+        return;
+    };
+    client_update(id, |c| {
+        if c.path.as_deref() != Some(&path[..]) {
+            c.path = Some(path.as_slice().into());
+            tty_set_path(&mut c.tty, &path);
+        }
+    });
+}
+
+/// Set client progress bar: the one of the active pane of the current window.
+fn server_client_set_progress_bar(id: ClientId) {
+    let Some(wp) = client_window(id).and_then(window_active_id) else {
+        return;
+    };
+    let Some(pane_pb) = with_state(|st| st.panes.with(wp, |p| p.base.progress_bar)) else {
+        return;
+    };
+    client_update(id, |c| {
+        if pane_pb.state == c.progress_bar.state && pane_pb.progress == c.progress_bar.progress {
+            return;
+        }
+        c.progress_bar = pane_pb;
+        tty_set_progress_bar(&mut c.tty, c.progress_bar);
+    });
+}
+
+/// Dispatch a message from a client. `msg` is none when the peer of the client is lost or has an
+/// error. A client that is gone gets nothing (C would use the freed client).
+pub fn server_client_dispatch(id: ClientId, msg: Option<&mut Imsg>) {
+    let Some(flags) = with_client(id, |c| c.flags) else {
+        return;
+    };
+    if flags.intersects(client_flag::DEAD) {
+        return;
+    }
+
+    let Some(msg) = msg else {
+        server_client_lost_id(id);
+        return;
+    };
+
+    server_client_dispatch_message(id, msg);
+
+    // The fd of a message that nobody took stays open, as in tmux 3.8.
+    if let Some(fd) = msg.fd.take() {
+        let _ = std::os::fd::IntoRawFd::into_raw_fd(fd);
     }
 }
 
-/// Set client path.
-pub unsafe fn server_client_set_path(c: *mut client) {
-    unsafe {
-        let s = (*c).session;
+/// Handle a message of a client (see `server_client_dispatch`).
+fn server_client_dispatch_message(id: ClientId, msg: &mut Imsg) {
+    let datalen = msg.data.len();
 
-        if (*s).curw.is_null() || (*(*(*s).curw).window).active.is_null() {
-            return;
-        }
-        let path = if (*(*(*(*s).curw).window).active).base.path.is_null() {
-            c!("")
-        } else {
-            (*(*(*(*s).curw).window).active).base.path
-        };
-        if (*c).path.is_null() || libc::strcmp(path, (*c).path) != 0 {
-            free_((*c).path);
-            (*c).path = xstrdup(path).as_ptr();
-            tty_set_path(&raw mut (*c).tty, (*c).path);
-        }
-    }
-}
-
-/// Set client progress bar.
-unsafe fn server_client_set_progress_bar(c: *mut client) {
-    unsafe {
-        let s = (*c).session;
-
-        if (*s).curw.is_null() || (*(*(*s).curw).window).active.is_null() {
-            return;
-        }
-        let pane_pb = (*(*(*(*s).curw).window).active).base.progress_bar;
-        if pane_pb.state == (*c).progress_bar.state
-            && pane_pb.progress == (*c).progress_bar.progress
-        {
-            return;
-        }
-        (*c).progress_bar = pane_pb;
-        tty_set_progress_bar(&raw mut (*c).tty, &raw const (*c).progress_bar);
-    }
-}
-
-/// Dispatch message from client.
-pub unsafe fn server_client_dispatch(imsg: *mut imsg, arg: *mut c_void) {
-    unsafe {
-        let c: *mut client = arg.cast();
-
-        if (*c).flags.intersects(client_flag::DEAD) {
-            return;
-        }
-
-        if imsg.is_null() {
-            server_client_lost(c);
-            return;
-        }
-
-        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-
-        // A type which is not known is ignored, as for the types handled elsewhere.
-        let Ok(type_) = msgtype::try_from((*imsg).hdr.type_) else {
-            return;
-        };
-        // A message which is not valid disconnects the client, the server does not exit.
-        'bad: {
-            match type_ {
-                msgtype::MSG_IDENTIFY_CLIENTPID
-                | msgtype::MSG_IDENTIFY_CWD
-                | msgtype::MSG_IDENTIFY_ENVIRON
-                | msgtype::MSG_IDENTIFY_FEATURES
-                | msgtype::MSG_IDENTIFY_FLAGS
-                | msgtype::MSG_IDENTIFY_LONGFLAGS
-                | msgtype::MSG_IDENTIFY_STDIN
-                | msgtype::MSG_IDENTIFY_STDOUT
-                | msgtype::MSG_IDENTIFY_TERM
-                | msgtype::MSG_IDENTIFY_TERMINFO
-                | msgtype::MSG_IDENTIFY_TTYNAME
-                | msgtype::MSG_IDENTIFY_DONE => {
-                    if server_client_dispatch_identify(c, imsg) != 0 {
-                        break 'bad;
-                    }
-                }
-                msgtype::MSG_COMMAND => {
-                    if server_client_dispatch_command(c, imsg) != 0 {
-                        break 'bad;
-                    }
-                }
-                msgtype::MSG_RESIZE => {
-                    if datalen != 0 {
-                        break 'bad;
-                    }
-
-                    if !(*c).flags.intersects(client_flag::CONTROL) {
-                        server_client_update_latest(c);
-                        let old_sx = (*c).tty.sx;
-                        let old_sy = (*c).tty.sy;
-                        tty_resize(&raw mut (*c).tty);
-                        tty_repeat_requests(&raw mut (*c).tty, false);
-                        recalculate_sizes();
-                        if let Some(overlay_resize) = (*c).overlay_resize {
-                            overlay_resize(c, (*c).overlay_data);
-                        } else {
-                            server_client_clear_overlay(c);
-                        }
-                        server_redraw_client(c);
-                        if !(*c).session.is_null() {
-                            server_client_fire_resized(c, old_sx, old_sy);
-                        }
-                    }
-                }
-                msgtype::MSG_EXITING => {
-                    if datalen != 0 {
-                        break 'bad;
-                    }
-                    server_client_set_session(c, null_mut());
-                    recalculate_sizes();
-                    tty_close(&raw mut (*c).tty);
-                    proc_send((*c).peer, msgtype::MSG_EXITED, -1, null_mut(), 0);
-                }
-                msgtype::MSG_WAKEUP | msgtype::MSG_UNLOCK => {
-                    if datalen != 0 {
-                        break 'bad;
-                    }
-
-                    if !(*c).flags.intersects(client_flag::SUSPENDED) {
-                        return;
-                    }
-                    (*c).flags &= !client_flag::SUSPENDED;
-
-                    if (*c).fd == -1 || (*c).session.is_null() {
-                        return;
-                    } // exited already
-                    let s = (*c).session;
-
-                    if libc::gettimeofday(&raw mut (*c).activity_time, null_mut()) != 0 {
-                        fatal("gettimeofday failed");
-                    }
-
-                    tty_start_tty(&raw mut (*c).tty);
-                    server_redraw_client(c);
-                    recalculate_sizes();
-
-                    if !s.is_null() {
-                        session_update_activity(s, &raw mut (*c).activity_time);
-                    }
-                }
-                msgtype::MSG_SHELL => {
-                    if datalen != 0 {
-                        break 'bad;
-                    }
-                    if server_client_dispatch_shell(c) != 0 {
-                        break 'bad;
-                    }
-                }
-                msgtype::MSG_WRITE_READY
-                | msgtype::MSG_WRITE_DONE
-                | msgtype::MSG_READ
-                | msgtype::MSG_READ_DONE => {
-                    let files = &raw mut (*c).files;
-                    let error = match type_ {
-                        msgtype::MSG_WRITE_READY => file_write_ready(files, imsg),
-                        msgtype::MSG_WRITE_DONE => file_write_done(files, imsg),
-                        msgtype::MSG_READ => file_read_data(files, imsg),
-                        _ => file_read_done(files, imsg),
-                    };
-                    if error != 0 {
-                        break 'bad;
-                    }
-                }
-                _ => (),
+    // A type which is not known is ignored, as for the types handled elsewhere.
+    let Ok(type_) = msgtype::try_from(msg.hdr.type_) else {
+        return;
+    };
+    // A message which is not valid disconnects the client, the server does not exit.
+    let valid = match type_ {
+        msgtype::MSG_IDENTIFY_CLIENTPID
+        | msgtype::MSG_IDENTIFY_CWD
+        | msgtype::MSG_IDENTIFY_ENVIRON
+        | msgtype::MSG_IDENTIFY_FEATURES
+        | msgtype::MSG_IDENTIFY_FLAGS
+        | msgtype::MSG_IDENTIFY_LONGFLAGS
+        | msgtype::MSG_IDENTIFY_STDIN
+        | msgtype::MSG_IDENTIFY_STDOUT
+        | msgtype::MSG_IDENTIFY_TERM
+        | msgtype::MSG_IDENTIFY_TERMINFO
+        | msgtype::MSG_IDENTIFY_TTYNAME
+        | msgtype::MSG_IDENTIFY_DONE => server_client_dispatch_identify(id, msg) == 0,
+        msgtype::MSG_COMMAND => server_client_dispatch_command(id, msg) == 0,
+        msgtype::MSG_RESIZE => {
+            datalen == 0 && {
+                server_client_dispatch_resize(id);
+                true
             }
-
-            return;
         }
-
-        log_debug!("client {:p} invalid message type {}", c, (*imsg).hdr.type_);
-        proc_kill_peer((*c).peer);
+        msgtype::MSG_EXITING => {
+            datalen == 0 && {
+                server_client_dispatch_exiting(id);
+                true
+            }
+        }
+        msgtype::MSG_WAKEUP | msgtype::MSG_UNLOCK => {
+            datalen == 0 && {
+                server_client_dispatch_wakeup(id);
+                true
+            }
+        }
+        msgtype::MSG_SHELL => datalen == 0 && server_client_dispatch_shell(id) == 0,
+        msgtype::MSG_WRITE_READY => file_write_ready(id, &msg.data) == 0,
+        msgtype::MSG_WRITE_DONE => file_write_done(id, &msg.data) == 0,
+        msgtype::MSG_READ => file_read_data(id, &msg.data) == 0,
+        msgtype::MSG_READ_DONE => file_read_done(id, &msg.data) == 0,
+        _ => true,
+    };
+    if valid {
+        return;
     }
+
+    log_debug!(
+        "client {:p} invalid message type {}",
+        id_bits(id),
+        msg.hdr.type_
+    );
+    client_kill(id);
+}
+
+/// Queue a message with no fd for the peer of a client: 0, or -1 when it is not queued. A client
+/// that is gone or has no peer gets nothing.
+pub(crate) fn client_send(c: ClientId, type_: msgtype, data: &[u8]) -> i32 {
+    let Some(peer) = with_client(c, |c| c.peer).flatten() else {
+        return -1;
+    };
+    proc_send_id(peer, type_, None, data).map_or(-1, |()| 0)
+}
+
+/// Make the peer of a client bad. A client that is gone or has no peer has nothing to kill.
+fn client_kill(c: ClientId) {
+    if let Some(peer) = with_client(c, |c| c.peer).flatten() {
+        proc_kill_peer_id(peer);
+    }
+}
+
+/// The client has a new size: a control client has none, so it is left as it is.
+fn server_client_dispatch_resize(id: ClientId) {
+    if with_client(id, |c| c.flags.intersects(client_flag::CONTROL)).unwrap_or(true) {
+        return;
+    }
+
+    server_client_update_latest(id);
+    // The tty calls no server code.
+    let Some((old_sx, old_sy)) = client_update(id, |c| {
+        let old = (c.tty.sx, c.tty.sy);
+        tty_resize(c);
+        tty_repeat_requests(&mut c.tty, false);
+        old
+    }) else {
+        return;
+    };
+    recalculate_sizes();
+    if let Some((ops, popup)) = with_client(id, |c| c.tty.overlay).flatten() {
+        (ops.resize)(popup);
+    }
+    server_redraw_client_id(id);
+    if with_client(id, |c| c.session.is_some()).unwrap_or(false) {
+        server_client_fire_resized(id, old_sx, old_sy);
+    }
+}
+
+/// The client is exiting: it leaves its session, its terminal is closed, and it is told.
+fn server_client_dispatch_exiting(id: ClientId) {
+    server_client_set_session(id, None);
+    recalculate_sizes();
+    // The tty closes in a scope: it calls no server code.
+    client_update(id, tty_close);
+    client_send(id, msgtype::MSG_EXITED, &[]);
+}
+
+/// The client is back from a suspend: its terminal starts again.
+fn server_client_dispatch_wakeup(id: ClientId) {
+    let Some((suspended, has_fd, session)) = with_client(id, |c| {
+        (
+            c.flags.intersects(client_flag::SUSPENDED),
+            c.fd.is_some(),
+            client_session_id(c),
+        )
+    }) else {
+        return;
+    };
+    if !suspended {
+        return;
+    }
+    with_state(|st| {
+        st.clients
+            .with_mut_any(id, |c| c.flags &= !client_flag::SUSPENDED)
+    });
+
+    // The client has exited already.
+    let Some(session) = session.filter(|_| has_fd) else {
+        return;
+    };
+
+    let Some(now) = now() else {
+        fatal("gettimeofday failed");
+    };
+    client_update(id, |c| c.activity_time = now);
+
+    // The tty starts in a scope: it calls no server code.
+    client_update(id, tty_start_tty);
+    server_redraw_client_id(id);
+    recalculate_sizes();
+
+    let activity = with_client(id, |c| c.activity_time);
+    session_update_activity_id(session, activity);
 }
 
 /// Callback when command is not allowed.
-pub unsafe fn server_client_read_only(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    unsafe {
-        cmdq_error!(item, "client is read-only");
-        cmd_retval::CMD_RETURN_ERROR
-    }
+fn server_client_read_only(item: CmdqItemId) -> cmd_retval {
+    cmdq_error_id!(item, "client is read-only");
+    cmd_retval::CMD_RETURN_ERROR
 }
 
 /// Callback for default command.
-unsafe fn server_client_default_command(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let c = cmdq_get_client(item);
-        let cmdlist =
-            options_get_command(GLOBAL_OPTIONS, "default-client-command") as *mut cmd_list;
+fn server_client_default_command(item: CmdqItemId) -> cmd_retval {
+    let Some(c) = cmdq_get_client_id(item) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(cmdlist) = options_read(&[OptionsOwner::Server], |sets| {
+        sets.first()
+            .and_then(|oo| oo.command("default-client-command"))
+    })
+    .flatten() else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        let new_item = if (*c).flags.intersects(client_flag::READONLY)
-            && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
-        {
-            cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr()
-        } else {
-            cmdq_get_command(cmdlist, null_mut())
-        };
-        cmdq_insert_after(item, new_item);
-        cmd_retval::CMD_RETURN_NORMAL
-    }
+    let read_only = with_client(c, |c| c.flags.intersects(client_flag::READONLY)).unwrap_or(false);
+    let new_item = if read_only && !cmdlist.all_have(cmd_flag::CMD_READONLY) {
+        cmdq_new_callback("server_client_read_only", server_client_read_only)
+    } else {
+        cmdq_new_commands(&cmdlist, None)
+    };
+    cmdq_insert_after_id(item, new_item);
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Callback when command is done.
-pub unsafe fn server_client_command_done(item: *mut cmdq_item, _data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let c = cmdq_get_client(item);
+fn server_client_command_done(item: CmdqItemId) -> cmd_retval {
+    let Some(id) = cmdq_get_client_id(item) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(flags) = with_client(id, |c| c.flags) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        if !(*c).flags.intersects(client_flag::ATTACHED) {
-            (*c).flags |= client_flag::EXIT;
-        } else if !(*c).flags.intersects(client_flag::EXIT) {
-            if (*c).flags.intersects(client_flag::CONTROL) {
-                control_ready(c);
-            }
-            tty_send_requests(&raw mut (*c).tty);
+    if !flags.intersects(client_flag::ATTACHED) {
+        with_state(|st| {
+            st.clients
+                .with_mut_any(id, |c| c.flags |= client_flag::EXIT)
+        });
+    } else if !flags.intersects(client_flag::EXIT) {
+        if flags.intersects(client_flag::CONTROL) {
+            control_ready(id);
         }
-        cmd_retval::CMD_RETURN_NORMAL
+        // The requests are written to the terminal in a scope of the client: no server code runs.
+        client_update(id, |c| tty_send_requests(&mut c.tty));
     }
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Handle command message. Returns 0, or -1 if the message is not valid.
-pub unsafe fn server_client_dispatch_command(c: *mut client, imsg: *mut imsg) -> i32 {
-    unsafe {
-        let mut data: msg_command = zeroed();
-        let buf;
-        let len: usize;
-        // Not set until the argument vector is unpacked, since cmd_unpack_argv frees it on failure.
-        let mut argc = 0;
-        let mut argv: *mut *mut u8 = null_mut();
-        let cause: *mut u8;
-        let values;
-        let new_item;
-
-        'error: {
-            if (*c).flags.intersects(client_flag::EXIT) {
-                return 0;
-            }
-
-            if ((*imsg).hdr.len as usize) - IMSG_HEADER_SIZE < size_of::<msg_command>() {
-                return -1;
-            }
-            memcpy__(&raw mut data, (*imsg).data.cast());
-
-            buf = (*imsg).data.cast::<u8>().add(size_of::<msg_command>());
-            len = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE - size_of::<msg_command>();
-            if len > 0 && *buf.add(len - 1) != b'\0' {
-                return -1;
-            }
-
-            if cmd_unpack_argv(buf, len, data.argc, &raw mut argv) != 0 {
-                cause = xstrdup(c!("command too long")).as_ptr();
-                break 'error;
-            }
-            argc = data.argc;
-
-            if argc == 0 {
-                new_item = cmdq_get_callback!(server_client_default_command, null_mut()).as_ptr();
-            } else {
-                values = args_from_vector(argc, argv);
-                let cmdlist = match cmd_parse_from_arguments(values, argc as u32, None) {
-                    Ok(cmdlist) => cmdlist,
-                    Err(err) => {
-                        cause = err;
-                        break 'error;
-                    }
-                };
-                args_free_values(values, argc as u32);
-                free_(values);
-                cmd_free_argv(argc, argv);
-
-                if (*c).flags.intersects(client_flag::READONLY)
-                    && !cmd_list_all_have(cmdlist, cmd_flag::CMD_READONLY)
-                {
-                    new_item = cmdq_get_callback!(server_client_read_only, null_mut()).as_ptr();
-                } else {
-                    new_item = cmdq_get_command(cmdlist, null_mut());
-                }
-                cmd_list_free(cmdlist);
-            }
-            cmdq_append(c, new_item);
-            cmdq_append(
-                c,
-                cmdq_get_callback!(server_client_command_done, null_mut()).as_ptr(),
-            );
-
-            return 0;
-        }
-        // error:
-        cmd_free_argv(argc, argv);
-
-        cmdq_append(c, cmdq_get_error(cause).as_ptr());
-        free_(cause);
-
-        (*c).flags |= client_flag::EXIT;
-        0
+fn server_client_dispatch_command(id: ClientId, msg: &Imsg) -> i32 {
+    if with_client(id, |c| c.flags.intersects(client_flag::EXIT)).unwrap_or(true) {
+        return 0;
     }
+
+    // The data is the number of arguments and then the arguments as C strings.
+    let Some((head, args)) = msg.data.split_first_chunk::<{ size_of::<msg_command>() }>() else {
+        return -1;
+    };
+    let argc = i32::from_ne_bytes(*head);
+    if args.last().is_some_and(|&last| last != b'\0') {
+        return -1;
+    }
+
+    let parsed = argv_unpack(&mut args.to_vec(), argc)
+        .map_err(|_| b"command too long".to_vec())
+        .and_then(|argv| {
+            if argv.is_empty() {
+                return Ok(cmdq_new_callback(
+                    "server_client_default_command",
+                    server_client_default_command,
+                ));
+            }
+            let values: Vec<args_value> = argv.iter().map(|arg| args_value::string(arg)).collect();
+            let cmdlist = cmd_parse_arguments(&values, None)?;
+            let read_only =
+                with_client(id, |c| c.flags.intersects(client_flag::READONLY)).unwrap_or(false);
+            Ok(if read_only && !cmdlist.all_have(cmd_flag::CMD_READONLY) {
+                cmdq_new_callback("server_client_read_only", server_client_read_only)
+            } else {
+                cmdq_new_commands(&cmdlist, None)
+            })
+        });
+
+    match parsed {
+        Ok(new_item) => {
+            cmdq_append_id(Some(id), new_item);
+            cmdq_append_id(
+                Some(id),
+                cmdq_new_callback("server_client_command_done", server_client_command_done),
+            );
+        }
+        Err(cause) => {
+            let error = cmdq_new_callback("cmdq_error_callback", move |item| {
+                cmdq_error_bytes_id(item, &cause);
+                cmd_retval::CMD_RETURN_NORMAL
+            });
+            cmdq_append_id(Some(id), error);
+            with_state(|st| {
+                st.clients
+                    .with_mut_any(id, |c| c.flags |= client_flag::EXIT)
+            });
+        }
+    }
+    0
+}
+
+/// A message of the identification of a client, checked: the numbers and the strings that it
+/// carries. A string is the bytes before the first NUL.
+enum Identify<'a> {
+    Features(i32),
+    Flags(u64),
+    Term(&'a [u8]),
+    Terminfo(&'a [u8]),
+    TtyName(&'a [u8]),
+    Cwd(&'a [u8]),
+    Environ(&'a [u8]),
+    Stdin,
+    Stdout,
+    ClientPid(i32),
+    Done,
+    /// A type that is not an identify message: it is ignored.
+    Other,
+}
+
+/// Check an identify message and read what it carries. None if the message is not valid.
+fn identify_parse(type_: u32, data: &[u8]) -> Option<Identify<'_>> {
+    // The data of a string ends with a NUL: it is not empty, and its last byte is the NUL.
+    let string = || {
+        data.last()
+            .is_some_and(|&last| last == b'\0')
+            .then(|| until_nul(data))
+    };
+    let number = |size: usize| (data.len() == size).then_some(data);
+    let none = || data.is_empty().then_some(());
+
+    Some(match msgtype::try_from(type_) {
+        Ok(msgtype::MSG_IDENTIFY_FEATURES) => Identify::Features(i32::from_ne_bytes(
+            number(size_of::<i32>())?.try_into().ok()?,
+        )),
+        // The flags are a number of 32 bits that C widens with its sign.
+        Ok(msgtype::MSG_IDENTIFY_FLAGS) => {
+            Identify::Flags(i32::from_ne_bytes(number(size_of::<i32>())?.try_into().ok()?) as u64)
+        }
+        Ok(msgtype::MSG_IDENTIFY_LONGFLAGS) => Identify::Flags(u64::from_ne_bytes(
+            number(size_of::<u64>())?.try_into().ok()?,
+        )),
+        Ok(msgtype::MSG_IDENTIFY_TERM) => Identify::Term(string()?),
+        Ok(msgtype::MSG_IDENTIFY_TERMINFO) => Identify::Terminfo(string()?),
+        Ok(msgtype::MSG_IDENTIFY_TTYNAME) => Identify::TtyName(string()?),
+        Ok(msgtype::MSG_IDENTIFY_CWD) => Identify::Cwd(string()?),
+        Ok(msgtype::MSG_IDENTIFY_STDIN) => {
+            none()?;
+            Identify::Stdin
+        }
+        Ok(msgtype::MSG_IDENTIFY_STDOUT) => {
+            none()?;
+            Identify::Stdout
+        }
+        Ok(msgtype::MSG_IDENTIFY_ENVIRON) => Identify::Environ(string()?),
+        Ok(msgtype::MSG_IDENTIFY_CLIENTPID) => Identify::ClientPid(i32::from_ne_bytes(
+            number(size_of::<i32>())?.try_into().ok()?,
+        )),
+        Ok(msgtype::MSG_IDENTIFY_DONE) => Identify::Done,
+        _ => Identify::Other,
+    })
 }
 
 /// Handle identify message. Returns 0, or -1 if the message is not valid.
-pub unsafe fn server_client_dispatch_identify(c: *mut client, imsg: *mut imsg) -> i32 {
-    unsafe {
-        let mut feat: i32 = 0;
-        let mut flags: i32 = 0;
-        let mut longflags: u64 = 0;
+fn server_client_dispatch_identify(id: ClientId, msg: &mut Imsg) -> i32 {
+    match with_client(id, |c| c.flags.intersects(client_flag::IDENTIFIED)) {
+        Some(false) => {}
+        _ => return -1,
+    }
 
-        if (*c).flags.intersects(client_flag::IDENTIFIED) {
-            return -1;
-        }
+    let Some(identify) = identify_parse(msg.hdr.type_, &msg.data) else {
+        return -1;
+    };
 
-        let data = (*imsg).data;
-        let datalen = (*imsg).hdr.len as usize - IMSG_HEADER_SIZE;
-        // The data of a string is not null when it is not empty, and ends with a NUL.
-        let bad_string = datalen == 0 || *data.cast::<u8>().add(datalen - 1) != b'\0';
+    // The string of the directory is checked outside the scope of the client.
+    let cwd = match identify {
+        Identify::Cwd(text) => Some(identify_cwd(text)),
+        _ => None,
+    };
+    // The client owns the descriptor of the message from here.
+    let fd = match identify {
+        Identify::Stdin | Identify::Stdout => msg.fd.take().map(Box::new),
+        _ => None,
+    };
 
-        match msgtype::try_from((*imsg).hdr.type_) {
-            Ok(msgtype::MSG_IDENTIFY_FEATURES) => {
-                if datalen != size_of::<i32>() {
-                    return -1;
-                }
-                memcpy__(&raw mut feat, data.cast());
-                (*c).term_features |= feat;
-                // log_debug("client %p IDENTIFY_FEATURES %s", c, tty_get_features(feat));
+    with_state(|st| {
+        st.clients.with_mut_any(id, |c| match identify {
+            Identify::Features(features) => c.term_features |= features,
+            Identify::Flags(bits) => c.flags |= client_flag::from_bits_truncate(bits),
+            Identify::Term(text) => c.term_name = Some(text.into()),
+            Identify::Terminfo(text) => {
+                let mut caps = c.term_caps.take().map_or_else(Vec::new, Vec::from);
+                caps.push(text.into());
+                c.term_caps = Some(caps.into_boxed_slice());
             }
-            Ok(msgtype::MSG_IDENTIFY_FLAGS) => {
-                if datalen != size_of::<i32>() {
-                    return -1;
+            Identify::TtyName(text) => c.ttyname = Some(text.into()),
+            Identify::Cwd(_) => c.cwd = cwd.map(Into::into),
+            // A second message closes the earlier descriptor. tmux 3.8 overwrites it and leaks it.
+            Identify::Stdin => c.fd = fd,
+            Identify::Stdout => c.out_fd = fd,
+            Identify::Environ(text) => {
+                if let Some(env) = &mut c.environ {
+                    env.put(text, environ_flags::empty());
                 }
-                memcpy__(&raw mut flags, data.cast());
-                (*c).flags |= client_flag::from_bits_truncate(flags as u64);
-                // log_debug("client %p IDENTIFY_FLAGS %#x", c, flags);
             }
-            Ok(msgtype::MSG_IDENTIFY_LONGFLAGS) => {
-                if datalen != size_of::<u64>() {
-                    return -1;
-                }
-                memcpy__(&raw mut longflags, data.cast());
-                (*c).flags |= client_flag::from_bits_truncate(longflags);
-                // log_debug("client %p IDENTIFY_LONGFLAGS %#llx", c, (unsigned long long)longflags);
+            Identify::ClientPid(pid) => {
+                c.pid = pid;
+                log_debug!(
+                    "client {:p} IDENTIFY_CLIENTPID {}",
+                    std::ptr::from_ref(c),
+                    c.pid
+                );
             }
-            Ok(msgtype::MSG_IDENTIFY_TERM) => {
-                if bad_string {
-                    return -1;
-                }
-                free_((*c).term_name);
-                (*c).term_name = xstrdup(data.cast()).as_ptr();
-                // log_debug("client %p IDENTIFY_TERM %s", c, data);
-            }
-            Ok(msgtype::MSG_IDENTIFY_TERMINFO) => {
-                if bad_string {
-                    return -1;
-                }
-                (*c).term_caps =
-                    xreallocarray_((*c).term_caps, (*c).term_ncaps as usize + 1).as_ptr();
-                *(*c).term_caps.add((*c).term_ncaps as usize) = xstrdup(data.cast()).as_ptr();
-                (*c).term_ncaps += 1;
-                // log_debug("client %p IDENTIFY_TERMINFO %s", c, data);
-            }
-            Ok(msgtype::MSG_IDENTIFY_TTYNAME) => {
-                if bad_string {
-                    return -1;
-                }
-                free_((*c).ttyname);
-                (*c).ttyname = xstrdup(data.cast()).as_ptr();
-                // log_debug("client %p IDENTIFY_TTYNAME %s", c, data);
-            }
-            Ok(msgtype::MSG_IDENTIFY_CWD) => {
-                if bad_string {
-                    return -1;
-                }
-                free_((*c).cwd.cast_mut());
-                if libc::access(data.cast(), libc::X_OK) == 0 {
-                    (*c).cwd = xstrdup(data.cast()).as_ptr();
-                } else if let Some(home) = find_home() {
-                    (*c).cwd = xstrdup_(home).as_ptr();
-                } else {
-                    (*c).cwd = xstrdup(c!("/")).as_ptr();
-                }
-                // log_debug("client %p IDENTIFY_CWD %s", c, data);
-            }
-            Ok(msgtype::MSG_IDENTIFY_STDIN) => {
-                if datalen != 0 {
-                    return -1;
-                }
-                (*c).fd = imsg_get_fd(imsg);
-                // log_debug("client %p IDENTIFY_STDIN %d", c, (*c).fd);
-            }
-            Ok(msgtype::MSG_IDENTIFY_STDOUT) => {
-                if datalen != 0 {
-                    return -1;
-                }
-                (*c).out_fd = imsg_get_fd(imsg);
-                // log_debug("client %p IDENTIFY_STDOUT %d", c, (*c).out_fd);
-            }
-            Ok(msgtype::MSG_IDENTIFY_ENVIRON) => {
-                if bad_string {
-                    return -1;
-                }
-                if !libc::strchr(data.cast(), b'=' as i32).is_null() {
-                    environ_put((*c).environ, data.cast(), environ_flags::empty());
-                }
-                // log_debug("client %p IDENTIFY_ENVIRON %s", c, data);
-            }
-            Ok(msgtype::MSG_IDENTIFY_CLIENTPID) => {
-                if datalen != size_of::<i32>() {
-                    return -1;
-                }
-                memcpy__(&raw mut (*c).pid, data.cast());
-                log_debug!("client {:p} IDENTIFY_CLIENTPID {}", c, (*c).pid);
-            }
-            _ => (),
-        }
+            Identify::Done | Identify::Other => {}
+        })
+    });
 
-        if (*imsg).hdr.type_ != msgtype::MSG_IDENTIFY_DONE as u32 {
-            return 0;
-        }
-        (*c).flags |= client_flag::IDENTIFIED;
+    if matches!(identify, Identify::Done) {
+        server_client_identify_done(id);
+    }
+    0
+}
 
-        if (*c).term_name.is_null() || *(*c).term_name == b'\0' {
-            free_((*c).term_name);
-            (*c).term_name = xstrdup(c!("unknown")).as_ptr();
-        }
+/// The directory that a client gives: it, if it can be entered, else the home directory, else the
+/// root.
+fn identify_cwd(text: &[u8]) -> Vec<u8> {
+    let enter = CString::new(text).is_ok_and(|path| crate::sys::can_execute(&path));
+    if enter {
+        text.to_vec()
+    } else if let Some(home) = find_home() {
+        home.to_bytes().to_vec()
+    } else {
+        b"/".to_vec()
+    }
+}
 
-        // Other code compares the name of the terminal, so it is never null (C 3.8 allows null).
-        if (*c).ttyname.is_null() {
-            (*c).ttyname = xstrdup(c!("")).as_ptr();
-        }
-        let name = if *(*c).ttyname != b'\0' {
-            xstrdup((*c).ttyname).as_ptr()
-        } else {
-            format_nul!("client-{}", (*c).pid)
-        };
-        (*c).name = name;
-        // log_debug("client %p name is %s", c, (*c).name);
+/// The end of the identification: the client gets its name and its terminal, and the first client
+/// loads the configuration.
+fn server_client_identify_done(id: ClientId) {
+    let name_set = with_state(|st| {
+        st.clients.with_mut_any(id, |c| {
+            c.flags |= client_flag::IDENTIFIED;
 
-        // #[cfg(feature = "cygwin")] // I don't think rust even works on cygwin
-        // {
-        //     (*c).fd = open((*c).ttyname, O_RDWR | O_NOCTTY);
-        // }
+            if c.term_name.as_deref().is_none_or(<[u8]>::is_empty) {
+                c.term_name = Some(Box::from(*b"unknown"));
+            }
 
-        if (*c).flags.intersects(client_flag::CONTROL) {
-            control_start(c);
-        } else if (*c).fd != -1 {
-            if tty_init(&raw mut (*c).tty, c) != 0 {
-                libc::close((*c).fd);
-                (*c).fd = -1;
+            // Other code compares the name of the terminal, so it is never null (C 3.8 allows
+            // null).
+            let ttyname = c.ttyname.get_or_insert_default();
+            c.name = Some(if ttyname.is_empty() {
+                format!("client-{}", c.pid).into_bytes().into_boxed_slice()
             } else {
-                tty_resize(&raw mut (*c).tty);
-                (*c).flags |= client_flag::TERMINAL;
+                ttyname.clone()
+            });
+        })
+    });
+    if name_set.is_none() {
+        return;
+    }
+
+    if with_client(id, |c| c.flags.intersects(client_flag::CONTROL)) == Some(true) {
+        control_start(id);
+    } else {
+        // The tty is set up in a scope of the client: it calls no server code.
+        client_update(id, |c| {
+            if c.fd.is_some() {
+                if tty_init(c).is_err() {
+                    drop(c.fd.take());
+                } else {
+                    tty_resize(c);
+                    c.flags |= client_flag::TERMINAL;
+                }
+                drop(c.out_fd.take());
             }
-            if (*c).out_fd != -1 {
-                libc::close((*c).out_fd);
+        });
+    }
+    let flags = with_client(id, |c| c.flags).unwrap_or_else(client_flag::empty);
+    if flags.intersects(client_flag::CONTROL | client_flag::TERMINAL) {
+        events_fire_client("client-created", id);
+    }
+
+    // If pasting has taken too long, turn it off. (As in C 3.8 this runs only when the client
+    // is identified, when it cannot be pasting yet.)
+    with_state(|st| {
+        st.clients.with_mut_any(id, |c| {
+            if c.flags
+                .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
+                && current_time() - c.paste_time > CLIENT_PASTE_TIME_LIMIT
+            {
+                log_debug!("{}: paste time limit exceeded", _b(client_name_of(&c.name)));
+                c.flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
             }
-            (*c).out_fd = -1;
-        }
-        if (*c)
-            .flags
-            .intersects(client_flag::CONTROL | client_flag::TERMINAL)
-        {
-            events_fire_client("client-created", c);
-        }
+        })
+    });
 
-        // If pasting has taken too long, turn it off. (As in C 3.8 this runs only when the client
-        // is identified, when it cannot be pasting yet.)
-        if (*c)
-            .flags
-            .intersects(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING)
-            && CURRENT_TIME - (*c).paste_time > CLIENT_PASTE_TIME_LIMIT
-        {
-            log_debug!("{}: paste time limit exceeded", _s((*c).name));
-            (*c).flags &= !(client_flag::BRACKETPASTING | client_flag::ASSUMEPASTING);
-        }
-
-        // If this is the first client, load configuration files. Any later
-        // clients are allowed to continue with their command even if the
-        // config has not been loaded - they might have been run from inside it
-        if !(*c).flags.intersects(client_flag::EXIT)
-            && !CFG_FINISHED.load(atomic::Ordering::Acquire)
-            && NonNull::new(c) == with_state(|s| s.clients.first_live())
-        {
-            start_cfg();
-        }
-
-        0
+    // If this is the first client, load configuration files. Any later
+    // clients are allowed to continue with their command even if the
+    // config has not been loaded - they might have been run from inside it
+    if !with_client(id, |c| c.flags.intersects(client_flag::EXIT)).unwrap_or(true)
+        && !CFG_FINISHED.load(atomic::Ordering::Acquire)
+        && with_state(|s| s.clients.next_live(None)) == Some(id)
+    {
+        start_cfg();
     }
 }
 
 /// Handle shell message. Returns 0, or -1 if the message is not valid.
-pub unsafe fn server_client_dispatch_shell(c: *mut client) -> i32 {
-    unsafe {
-        let mut shell = options_get_string_(GLOBAL_S_OPTIONS, "default-shell");
-        if !checkshell_(shell) {
-            shell = _PATH_BSHELL;
-        }
-        proc_send(
-            (*c).peer,
-            msgtype::MSG_SHELL,
-            -1,
-            shell.cast(),
-            strlen(shell) + 1,
-        );
-
-        proc_kill_peer((*c).peer);
-        0
+fn server_client_dispatch_shell(id: ClientId) -> i32 {
+    let mut shell = options_global_s_string("default-shell");
+    if !checkshell_bytes(&shell) {
+        shell = _PATH_BSHELL_STR.as_bytes().to_vec();
     }
-}
+    // The shell is sent as a C string.
+    shell.push(b'\0');
+    client_send(id, msgtype::MSG_SHELL, &shell);
 
-/// Get client working directory.
-pub unsafe fn server_client_get_cwd(c: *const client, s: *const session) -> *const u8 {
-    unsafe {
-        if !CFG_FINISHED.load(atomic::Ordering::Acquire) && !CFG_CLIENT.is_null() {
-            (*CFG_CLIENT).cwd
-        } else if !c.is_null() && (*c).session.is_null() && !(*c).cwd.is_null() {
-            (*c).cwd
-        } else if !s.is_null() && !(*s).cwd.is_null() {
-            (*s).cwd
-        } else if !c.is_null()
-            && let session = (*c).session
-            && !session.is_null()
-            && !(*session).cwd.is_null()
-        {
-            (*session).cwd
-        } else if let Some(home) = find_home() {
-            home.as_ptr().cast()
-        } else {
-            c!("/")
-        }
-    }
-}
-
-/// Get control client flags.
-pub unsafe fn server_client_control_flags(c: *mut client, next: *const u8) -> client_flag {
-    unsafe {
-        if streq_(next, "pause-after") {
-            (*c).pause_age = 0;
-            client_flag::CONTROL_PAUSEAFTER
-        } else if libc::sscanf(
-            next.cast(),
-            c"pause-after=%u".as_ptr(),
-            &raw mut (*c).pause_age,
-        ) == 1
-        {
-            (*c).pause_age *= 1000;
-            client_flag::CONTROL_PAUSEAFTER
-        } else if streq_(next, "no-output") {
-            client_flag::CONTROL_NOOUTPUT
-        } else if streq_(next, "wait-exit") {
-            client_flag::CONTROL_WAITEXIT
-        } else if streq_(next, "new-layouts") {
-            client_flag::CONTROL_NEWLAYOUTS
-        } else {
-            client_flag::empty()
-        }
-    }
-}
-
-/// Set client flags.
-pub unsafe fn server_client_set_flags(c: *mut client, flags: *const u8) {
-    unsafe {
-        let mut next;
-        let mut flag: client_flag;
-        let mut not;
-
-        let copy = xstrdup(flags).as_ptr();
-        let mut s = copy;
-        while {
-            next = strsep(&raw mut s, c!(","));
-            !next.is_null()
-        } {
-            not = *next == b'!';
-            if not {
-                next = next.add(1);
-            }
-
-            if (*c).flags.intersects(client_flag::CONTROL) {
-                flag = server_client_control_flags(c, next);
-            } else {
-                flag = client_flag::empty();
-            }
-            if streq_(next, "read-only") {
-                flag = client_flag::READONLY;
-            } else if streq_(next, "ignore-size") {
-                flag = client_flag::IGNORESIZE;
-            } else if streq_(next, "no-detach-on-destroy") {
-                flag = client_flag::NO_DETACH_ON_DESTROY;
-            }
-            if flag == client_flag::empty() {
-                continue;
-            }
-
-            // log_debug("client %s set flag %s", (*c).name, next);
-            if not {
-                if (*c).flags.intersects(client_flag::READONLY) {
-                    flag &= !client_flag::READONLY;
-                }
-                (*c).flags &= !flag;
-            } else {
-                (*c).flags |= flag;
-            }
-            if flag == client_flag::CONTROL_NOOUTPUT {
-                control_reset_offsets(c);
-            }
-        }
-        free_(copy);
-        proc_send(
-            (*c).peer,
-            msgtype::MSG_FLAGS,
-            -1,
-            (&raw mut (*c).flags).cast(),
-            size_of::<client_flag>(),
-        );
-    }
+    client_kill(id);
+    0
 }
 
 /// Get client flags. This is only flags useful to show to users.
-pub unsafe fn server_client_get_flags(c: *mut client) -> *const u8 {
-    unsafe {
-        const SIZEOF_S: usize = 256;
-        const SIZEOF_TMP: usize = 32;
-        static mut S: [u8; SIZEOF_S] = [0; SIZEOF_S];
-        static mut TMP: [u8; SIZEOF_TMP] = [0; SIZEOF_TMP];
-
-        S[0] = b'\0';
-        if (*c).flags.intersects(client_flag::ATTACHED) {
-            strlcat((&raw mut S).cast(), c!("attached,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::FOCUSED) {
-            strlcat((&raw mut S).cast(), c!("focused,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::CONTROL) {
-            strlcat((&raw mut S).cast(), c!("control-mode,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::IGNORESIZE) {
-            strlcat((&raw mut S).cast(), c!("ignore-size,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::NO_DETACH_ON_DESTROY) {
-            strlcat((&raw mut S).cast(), c!("no-detach-on-destroy,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::CONTROL_NOOUTPUT) {
-            strlcat((&raw mut S).cast(), c!("no-output,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::CONTROL_WAITEXIT) {
-            strlcat((&raw mut S).cast(), c!("wait-exit,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::CONTROL_NEWLAYOUTS) {
-            strlcat((&raw mut S).cast(), c!("new-layouts,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::CONTROL_PAUSEAFTER) {
-            _ = xsnprintf_!(
-                (&raw mut TMP).cast(),
-                SIZEOF_TMP,
-                "pause-after={},",
-                (*c).pause_age / 1000,
-            );
-            strlcat((&raw mut S).cast(), (&raw mut TMP).cast(), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::READONLY) {
-            strlcat((&raw mut S).cast(), c!("read-only,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::SUSPENDED) {
-            strlcat((&raw mut S).cast(), c!("suspended,"), SIZEOF_S);
-        }
-        if (*c).flags.intersects(client_flag::UTF8) {
-            strlcat((&raw mut S).cast(), c!("UTF-8,"), SIZEOF_S);
-        }
-        if S[0] != b'\0' {
-            S[strlen((&raw const S).cast()) - 1] = b'\0';
-        }
-        (&raw const S) as *const u8
-    }
-}
-
-/// Remove pane from client state.
-pub unsafe fn server_client_remove_pane(wp: *mut window_pane) {
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).tty.mouse_last_pane == (*wp).id as i32 {
-                (*c).tty.mouse_last_pane = -1;
-                (*c).tty.mouse_drag_update = None;
-                (*c).tty.mouse_scrolling_flag = 0;
-            }
+///
+/// The text is at most about 140 bytes, so the 255 bytes that C keeps never cut it.
+pub fn server_client_get_flags(c: &client) -> Vec<u8> {
+    let mut flags = String::new();
+    for (flag, name) in [
+        (client_flag::ATTACHED, "attached"),
+        (client_flag::FOCUSED, "focused"),
+        (client_flag::CONTROL, "control-mode"),
+        (client_flag::IGNORESIZE, "ignore-size"),
+        (client_flag::NO_DETACH_ON_DESTROY, "no-detach-on-destroy"),
+        (client_flag::CONTROL_NOOUTPUT, "no-output"),
+        (client_flag::CONTROL_WAITEXIT, "wait-exit"),
+        (client_flag::CONTROL_NEWLAYOUTS, "new-layouts"),
+    ] {
+        if c.flags.intersects(flag) {
+            flags.push_str(name);
+            flags.push(',');
         }
     }
+    if c.flags.intersects(client_flag::CONTROL_PAUSEAFTER) {
+        flags.push_str(&format!("pause-after={},", c.pause_age / 1000));
+    }
+    for (flag, name) in [
+        (client_flag::READONLY, "read-only"),
+        (client_flag::SUSPENDED, "suspended"),
+        (client_flag::UTF8, "UTF-8"),
+    ] {
+        if c.flags.intersects(flag) {
+            flags.push_str(name);
+            flags.push(',');
+        }
+    }
+    flags.pop();
+    flags.into_bytes()
 }
 
-/// Print to a client.
-pub unsafe fn server_client_print(c: *mut client, parse: i32, evb: *mut evbuffer) {
-    unsafe {
-        let data = EVBUFFER_DATA(evb);
-        let mut size = EVBUFFER_LENGTH(evb);
-        let mut msg = null_mut();
+/// Print to a client (`None`: to nobody, the text is only logged). The text goes to the standard
+/// output of a client with no session, to the output of a control client, and else to the view
+/// mode of the active pane of the client.
+///
+/// Without `parse`, `data` is a message: the view mode shows it with the bytes that are not
+/// printable escaped. With `parse`, `data` is text as an evbuffer holds it for C code: it ends at
+/// the first NUL (or at its end, which then counts as one), and the view mode gets it line by line.
+pub fn server_client_print(c: Option<ClientId>, parse: bool, data: &[u8]) {
+    // With `parse` the text has a NUL at its end, as C code adds one if the data has none.
+    let mut buf = Vec::new();
+    let msg: Vec<u8> = if parse {
+        buf.extend_from_slice(data);
+        if buf.last().is_some_and(|&last| last != b'\0') {
+            buf.push(b'\0');
+        }
+        until_nul(&buf).to_vec()
+    } else {
+        utf8_stravis(
+            data,
+            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_NOSLASH,
+        )
+    };
+    log_debug!("server_client_print: {}", _b(&msg));
 
-        'out: {
-            if parse == 0 {
-                utf8_stravisx(
-                    &raw mut msg,
-                    data.cast(),
-                    size,
-                    vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_NOSLASH,
-                );
-            } else if size == 0 {
-                msg = c!("").cast_mut();
+    let Some(id) = c else {
+        return;
+    };
+    let Some((has_session, flags)) = with_client(id, |c| (c.session.is_some(), c.flags)) else {
+        return;
+    };
+
+    let control = flags.intersects(client_flag::CONTROL);
+    if !has_session || control {
+        if !flags.intersects(client_flag::UTF8) {
+            let sanitized = utf8_sanitize(&msg);
+            if control {
+                control_write_bytes(id, &sanitized);
             } else {
-                if *EVBUFFER_DATA(evb).add(size - 1) != b'\0' {
-                    evbuffer_add(evb, c!("").cast(), 1);
-                }
-                // Read the data after the add, which can move it.
-                msg = EVBUFFER_DATA(evb).cast();
+                file_vprint_id(id, format_args!("{}\n", _b(&sanitized)));
             }
-            log_debug!("server_client_print: {}", _s(msg));
-
-            if c.is_null() {
-                break 'out;
-            }
-
-            if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
-                if !(*c).flags.intersects(client_flag::UTF8) {
-                    let sanitized = utf8_sanitize(msg);
-                    if (*c).flags.intersects(client_flag::CONTROL) {
-                        control_write!(c, "{}", _s(sanitized));
-                    } else {
-                        file_print!(c, "{}\n", _s(sanitized));
-                    }
-                    free_(sanitized);
-                } else {
-                    // SAFETY: msg is NUL-terminated (checked above) and the bytes are written as they are.
-                    let mut line = CStr::from_ptr(msg.cast()).to_bytes().to_vec();
-                    if (*c).flags.intersects(client_flag::CONTROL) {
-                        control_write_bytes(c, &line);
-                    } else {
-                        line.push(b'\n');
-                        file_print_buffer(c, line.as_mut_ptr().cast(), line.len());
-                    }
-                }
-                break 'out;
-            }
-
-            let wp = (*(*(*(*c).session).curw).window).active;
-            let wme = tailq_first(&raw mut (*wp).modes);
-            if wme.is_null() || !std::ptr::eq((*wme).mode, &raw const WINDOW_VIEW_MODE) {
-                window_pane_set_mode(
-                    wp,
-                    null_mut(),
-                    &raw const WINDOW_VIEW_MODE,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                );
-            }
-            if parse != 0 {
-                loop {
-                    let line =
-                        evbuffer_readln(evb, null_mut(), evbuffer_eol_style::EVBUFFER_EOL_LF);
-                    if !line.is_null() {
-                        window_copy_add!(wp, 1, "{}", _s(line));
-                        free_(line);
-                    }
-                    if line.is_null() {
-                        break;
-                    }
-                }
-
-                size = EVBUFFER_LENGTH(evb);
-                if size != 0 {
-                    let line = EVBUFFER_DATA(evb);
-                    window_copy_add!(wp, 1, "{:.1$}", _s(line), size);
-                }
-            } else {
-                window_copy_add!(wp, 0, "{}", _s(msg));
-            }
-        } // out:
-        if parse == 0 {
-            free_(msg);
+        } else if control {
+            control_write_bytes(id, &msg);
+        } else {
+            let mut line = msg;
+            line.push(b'\n');
+            file_print_bytes(id, &line);
         }
+        return;
+    }
+
+    // C reads the active pane of the current window of the session, which a client with a session
+    // has: a client without a window gets nothing here.
+    let Some(pane) = client_window(id).and_then(window_active_id) else {
+        return;
+    };
+    if window_pane_mode_id(pane) != WINDOW_PANE_VIEW_MODE {
+        window_pane_set_mode_id(pane, None, &WINDOW_VIEW_MODE, None, None, None);
+    }
+    if parse {
+        // The bytes go to the input parser as they are: a byte that is not valid UTF-8 shows as
+        // U+FFFD, as in tmux 3.8. Each line ends at its first NUL.
+        let mut rest = &buf[..];
+        while let Some(end) = rest.iter().position(|&byte| byte == b'\n') {
+            window_copy_add_bytes(pane, until_nul(&rest[..end]));
+            rest = &rest[end + 1..];
+        }
+        if !rest.is_empty() {
+            window_copy_add_bytes(pane, until_nul(rest));
+        }
+    } else {
+        window_copy_add_args(pane, false, format_args!("{}", _b(&msg)));
     }
 }
 
-/// Update the theme colours of a client from the server options.
-pub unsafe fn server_client_update_theme_colours(c: *mut client) {
-    unsafe {
-        if c.is_null() {
-            return;
-        }
-
-        let option = options_get_number_(GLOBAL_OPTIONS, "theme");
-        if option == 1 {
-            for i in 0..COLOUR_THEME_COUNT {
-                (*c).theme_colours[i] = colour_theme_terminal_colour(i as u32);
+/// Update the theme colours of a client from the server options. A client that is gone is left
+/// alone. The client is borrowed for each write of a colour, not while a format is expanded: the
+/// expansion reads the client by its ID.
+pub fn server_client_update_theme_colours(id: ClientId) {
+    let option = options_global_number("theme");
+    if option == 1 {
+        client_update(id, |c| {
+            for (i, colour) in c
+                .tty
+                .theme_colours
+                .iter_mut()
+                .enumerate()
+                .take(COLOUR_THEME_COUNT)
+            {
+                *colour = colour_theme_terminal_colour(i as u32);
             }
-            return;
-        }
+        });
+        return;
+    }
 
-        let ft = format_create(c, null_mut(), FORMAT_NONE, format_flags::FORMAT_NOJOBS);
-        format_defaults(ft, c, None, None, None);
+    let Some((mut theme, bg)) = with_client(id, |c| (c.tty.theme, c.tty.bg)) else {
+        return;
+    };
+    let mut ft = FormatTree::new(Some(id), None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+    ft.defaults(Some(id), None, None, None);
 
-        // Without a theme report from the terminal, use the theme of its background colour.
-        let mut theme = (*c).theme;
-        if theme == client_theme::THEME_UNKNOWN {
-            theme = colour_totheme((*c).tty.bg);
+    // Without a theme report from the terminal, use the theme of its background colour.
+    if theme == client_theme::THEME_UNKNOWN {
+        theme = colour_totheme(bg);
+    }
+    match option {
+        2 => theme = client_theme::THEME_LIGHT,
+        3 => theme = client_theme::THEME_DARK,
+        _ => (),
+    }
+    for i in 0..COLOUR_THEME_COUNT {
+        client_update(id, |c| c.tty.theme_colours[i] = 8);
+        let Some(name) = colour_theme_option(i as u32, theme) else {
+            continue;
+        };
+        let value = CString::new(options_global_string(name)).unwrap_or_default();
+        // The expanded text is a C string: it ends at its first NUL byte.
+        let expanded = ft.expand(value.to_bytes());
+        let colour = colour_fromstring(&String::from_utf8_lossy(until_nul(&expanded)));
+        if colour == -1 || colour & COLOUR_FLAG_THEME != 0 {
+            continue;
         }
-        match option {
-            2 => theme = client_theme::THEME_LIGHT,
-            3 => theme = client_theme::THEME_DARK,
-            _ => (),
-        }
-        for i in 0..COLOUR_THEME_COUNT {
-            (*c).theme_colours[i] = 8;
-            let Some(name) = colour_theme_option(i as u32, theme) else {
-                continue;
-            };
-            let value = options_get_string(GLOBAL_OPTIONS, name);
-            let expanded = format_expand(ft, value);
-            let colour = colour_fromstring(&cstr_to_str(expanded));
-            free_(expanded);
-            if colour == -1 || colour & COLOUR_FLAG_THEME != 0 {
-                continue;
-            }
-            (*c).theme_colours[i] = colour;
-        }
-
-        format_free(ft);
+        client_update(id, |c| c.tty.theme_colours[i] = colour);
     }
 }
 
 /// A client terminal has reported its theme.
-unsafe fn server_client_report_theme(c: *mut client, theme: client_theme) {
-    unsafe {
-        let old = (*c).theme;
+fn server_client_report_theme(id: ClientId, theme: client_theme) {
+    let Some(old) = with_client(id, |c| c.tty.theme) else {
+        return;
+    };
 
-        if theme == client_theme::THEME_LIGHT {
-            (*c).theme = client_theme::THEME_LIGHT;
-            events_fire_client("client-light-theme", c);
-        } else {
-            (*c).theme = client_theme::THEME_DARK;
-            events_fire_client("client-dark-theme", c);
-        }
-
-        // If the theme has changed, update the theme colours and redraw the client.
-        if (*c).theme != old {
-            server_client_update_theme_colours(c);
-            if (*c).tty.flags.intersects(tty_flags::TTY_OPENED) {
-                tty_invalidate(&raw mut (*c).tty);
-            }
-            server_redraw_client(c);
-        }
-
-        // Request foreground and background colour again. Don't forward 2031 to panes until a
-        // response is received.
-        tty_repeat_requests(&raw mut (*c).tty, true);
+    // The theme is set before the event fires: a hook reads it.
+    if theme == client_theme::THEME_LIGHT {
+        client_update(id, |c| c.tty.theme = client_theme::THEME_LIGHT);
+        events_fire_client("client-light-theme", id);
+    } else {
+        client_update(id, |c| c.tty.theme = client_theme::THEME_DARK);
+        events_fire_client("client-dark-theme", id);
     }
+
+    // If the theme has changed, update the theme colours and redraw the client.
+    if with_client(id, |c| c.tty.theme != old) == Some(true) {
+        server_client_update_theme_colours(id);
+        client_update(id, |c| {
+            if c.tty.flags.intersects(tty_flags::TTY_OPENED) {
+                tty_invalidate(&mut c.tty);
+            }
+        });
+        server_redraw_client_id(id);
+    }
+
+    // Request foreground and background colour again. Don't forward 2031 to panes until a
+    // response is received.
+    client_update(id, |c| tty_repeat_requests(&mut c.tty, true));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compat::imsg::{IMSG_HEADER_SIZE, ImsgHdr};
 
     /// The ranges of the line `py`, from `px` for `nx` cells, outside of an overlay at 10,5 of
     /// 20x3 cells, as (start, length) pairs.
@@ -3824,11 +4221,81 @@ mod tests {
     /// The position (x, y) of a mouse event after `mouse_to_window` with the status lines at
     /// `statusat` (`statuslines` of them) and the window scrolled by (ox, oy).
     fn to_window(x: u32, y: u32, statusat: i32, statuslines: u32, ox: u32, oy: u32) -> (u32, u32) {
-        // SAFETY: an all-zero mouse event is valid.
-        let mut m: mouse_event = unsafe { zeroed() };
+        let mut m = mouse_event::default();
         (m.x, m.y, m.statusat, m.statuslines) = (x, y, statusat, statuslines);
         mouse_to_window(&mut m, ox, oy);
         (m.x, m.y)
+    }
+
+    /// A new client has the state that all zero bytes had, and the values that a client that has
+    /// just connected gets (one reference, the focus, 80x24 cells, 8 for each theme colour, no
+    /// click pane, and an environment with no variables).
+    #[test]
+    fn a_new_client_is_blank_except_for_what_a_connected_client_gets() {
+        let c = client::new(7);
+        assert_eq!((c.id, c.references), (7, 1));
+        assert!(c.flags == client_flag::FOCUSED);
+        assert_eq!(c.click_wp, -1);
+        assert!(c.environ.is_some());
+        assert_eq!((c.tty.sx, c.tty.sy), (80, 24));
+        assert_eq!(c.tty.theme_colours, [8; COLOUR_THEME_COUNT]);
+        assert!(c.tty.theme == client_theme::THEME_UNKNOWN);
+        assert!(c.creation_time.tv_sec > 0);
+        assert_eq!(
+            (c.activity_time.tv_sec, c.activity_time.tv_usec),
+            (c.creation_time.tv_sec, c.creation_time.tv_usec)
+        );
+        assert_eq!(
+            (c.last_activity_time.tv_sec, c.last_activity_time.tv_usec),
+            (0, 0)
+        );
+
+        // None, off or 0.
+        assert!(c.name.is_none() && c.user.is_none() && c.title.is_none() && c.path.is_none());
+        assert!(c.cwd.is_none() && c.term_name.is_none() && c.term_type.is_none());
+        assert!(c.term_caps.is_none() && c.ttyname.is_none() && c.message_string.is_none());
+        assert!(c.exit_session.is_none() && c.exit_message.is_none());
+        assert!(c.peer.is_none() && c.fd.is_none() && c.out_fd.is_none());
+        assert!(c.session.is_none() && c.last_session.is_none() && c.pan_window.is_none());
+        assert!(c.keytable.is_none() && c.prompt_id.is_none() && c.control_state.is_none());
+        assert!(c.redraw_scene.is_none() && c.files.is_empty());
+        assert_eq!(
+            (c.pid, c.retval, c.redraw, c.last_key, c.paste_time),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!((c.term_features, c.term_nofeatures), (0, 0));
+        assert_eq!((c.pan_ox, c.pan_oy, c.pause_age), (0, 0, 0));
+        assert_eq!(
+            (c.click_loc, c.click_button, c.source_file_depth),
+            (0, 0, 0)
+        );
+        assert_eq!((c.message_ignore_keys, c.message_ignore_styles), (0, 0));
+        assert!(matches!(c.exit_type, exit_type::CLIENT_EXIT_RETURN));
+        assert!(matches!(c.exit_msgtype, msgtype::MSG_ZERO));
+        assert_eq!(
+            c.progress_bar.state,
+            progress_bar_state::PROGRESS_BAR_HIDDEN
+        );
+        assert_eq!(c.progress_bar.progress, 0);
+        assert!(!c.click_event.valid);
+        assert!(c.status.pushed.is_none() && c.status.references == 0);
+        assert_eq!(c.status.prompt_cx, 0);
+        assert!(
+            c.status
+                .entries
+                .iter()
+                .all(|e| e.expanded.is_none() && e.ranges.is_none())
+        );
+        for timer in [
+            &c.repeat_timer,
+            &c.click_timer,
+            &c.exit_timer,
+            &c.cycle_timer,
+            &c.message_timer,
+            &c.status.timer,
+        ] {
+            assert!(!timer.initialized());
+        }
     }
 
     #[test]
@@ -3847,8 +4314,7 @@ mod tests {
 
     #[test]
     fn a_menu_mouse_position_is_after_the_sidebar() {
-        // SAFETY: an all-zero mouse event is valid.
-        let mut m: mouse_event = unsafe { zeroed() };
+        let mut m = mouse_event::default();
         (m.x, m.y, m.statusat, m.statuslines, m.sidebar) = (30, 6, 0, 1, 26);
         mouse_to_window(&mut m, 2, 3);
         assert_eq!((m.x, m.y), (6, 8));
@@ -3906,18 +4372,24 @@ mod tests {
         assert!(!server_client_ranges_is_empty(&r));
     }
 
+    /// A message with `data`.
+    fn message(type_: u32, data: &[u8]) -> Imsg {
+        Imsg {
+            hdr: ImsgHdr {
+                type_,
+                len: (IMSG_HEADER_SIZE + data.len()) as u32,
+                peerid: 0,
+                pid: 0,
+            },
+            fd: None,
+            data: data.to_vec(),
+        }
+    }
+
     /// Make an imsg header of `type_` with no data, and dispatch it to a blank client.
     fn dispatch_no_data(type_: u32) {
-        // SAFETY: an all-zero client is a valid blank client (no flags, no session) and the
-        // messages used here are ignored or rejected before they use anything else of it.
-        unsafe {
-            let mut c: client = zeroed();
-            let mut m: imsg = zeroed();
-            m.hdr.type_ = type_;
-            m.hdr.len = IMSG_HEADER_SIZE as u32;
-            m.fd = -1;
-            server_client_dispatch(&raw mut m, (&raw mut c).cast());
-        }
+        let c = blank_client();
+        server_client_dispatch(c.key, Some(&mut message(type_, &[])));
     }
 
     #[test]
@@ -3926,99 +4398,536 @@ mod tests {
         dispatch_no_data(0xffff_ffff);
     }
 
-    /// A blank client without a terminal, as before its identify messages.
-    fn blank_client() -> Box<client> {
-        // SAFETY: an all-zero client is a valid blank client.
-        let mut c: Box<client> = unsafe { Box::new(zeroed()) };
-        c.fd = -1;
-        c.out_fd = -1;
-        c
+    /// A blank client without a terminal, as before its identify messages. It is in the table of
+    /// clients while it lives. It has the EXIT flag, so that the first identified client does not
+    /// load the configuration.
+    struct Blank {
+        key: ClientId,
+    }
+
+    impl Blank {
+        /// Run `f` on the client, which is in the table until the drop of this value. `f` calls no
+        /// server code.
+        fn with<R>(&self, f: impl FnOnce(&mut client) -> R) -> R {
+            with_state(|st| st.clients.with_mut_any(self.key, f)).expect("the client is there")
+        }
+
+        fn flags(&self) -> client_flag {
+            self.with(|c| c.flags)
+        }
+
+        fn set_flags(&self, flags: client_flag) {
+            self.with(|c| c.flags = flags);
+        }
+    }
+
+    impl Drop for Blank {
+        fn drop(&mut self) {
+            drop(with_state(|st| st.clients.remove(self.key)));
+        }
+    }
+
+    fn blank_client() -> Blank {
+        static NEXT: AtomicU64 = AtomicU64::new(1000);
+        let key = ClientId(NEXT.fetch_add(1, atomic::Ordering::Relaxed));
+        let mut c = client::new(key.0);
+        c.flags = client_flag::EXIT;
+        with_state(|st| st.clients.insert(key, c, 0));
+        Blank { key }
+    }
+
+    #[test]
+    fn a_client_with_no_peer_gets_no_message_and_has_no_user() {
+        let c = blank_client();
+        // A new client has no peer and no pan window.
+        assert_eq!(c.with(|c| c.peer), None);
+        assert_eq!(c.with(|c| c.pan_window), None);
+        // C passes the null peer to proc_send and proc_get_peer_uid and crashes.
+        assert_eq!(c.with(|c| client_peer_send(c, msgtype::MSG_READY, &[])), -1);
+        assert_eq!(c.with(|c| client_peer_uid_or_unknown(c)), uid_t::MAX);
+        client_kill(c.key);
     }
 
     /// Dispatch an identify message of `type_` with `data` to `c`: the return value.
-    fn identify(c: &mut client, type_: msgtype, data: &[u8]) -> i32 {
-        // SAFETY: the imsg only points to data, which lives until the call returns.
-        unsafe {
-            let mut m: imsg = zeroed();
-            m.hdr.type_ = type_ as u32;
-            m.hdr.len = (IMSG_HEADER_SIZE + data.len()) as u32;
-            m.fd = -1;
-            if !data.is_empty() {
-                m.data = data.as_ptr().cast_mut().cast();
-            }
-            server_client_dispatch_identify(c, &raw mut m)
-        }
+    fn identify(c: &Blank, type_: msgtype, data: &[u8]) -> i32 {
+        server_client_dispatch_identify(c.key, &mut message(type_ as u32, data))
     }
 
     #[test]
     fn identify_rejects_bad_strings_and_sizes() {
-        let mut c = blank_client();
+        let c = blank_client();
         // No NUL at the end, and no data at all (the data pointer is null).
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b""), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CWD, b""), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_ENVIRON, b"A=b"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERMINFO, b""), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"xterm"), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TTYNAME, b""), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_CWD, b""), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_ENVIRON, b"A=b"), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERMINFO, b""), -1);
         // A wrong size for a number, or data where there must be none.
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_FLAGS, b"\0"), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_FLAGS, b"\0"), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_FEATURES, b"\0\0"), -1);
         assert_eq!(
-            identify(&mut c, msgtype::MSG_IDENTIFY_FEATURES, b"\0\0"),
+            identify(&c, msgtype::MSG_IDENTIFY_LONGFLAGS, b"\0\0\0\0"),
             -1
         );
-        assert_eq!(
-            identify(&mut c, msgtype::MSG_IDENTIFY_LONGFLAGS, b"\0\0\0\0"),
-            -1
-        );
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_CLIENTPID, b"\0"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDIN, b"\0"), -1);
-        assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_STDOUT, b"\0"), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_CLIENTPID, b"\0"), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_STDIN, b"\0"), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_STDOUT, b"\0"), -1);
         // None of them identified the client.
-        assert!(!c.flags.intersects(client_flag::IDENTIFIED));
+        assert!(!c.flags().intersects(client_flag::IDENTIFIED));
+    }
+
+    /// A message of `type_` that carries the descriptor `fd`.
+    fn message_with_fd(type_: msgtype, fd: std::os::fd::OwnedFd) -> Imsg {
+        let mut msg = message(type_ as u32, b"");
+        msg.fd = Some(fd);
+        msg
+    }
+
+    #[test]
+    fn a_second_stdin_or_stdout_message_closes_the_earlier_descriptor() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        // tmux 3.8 overwrites the descriptor and leaks it: this closes it, on purpose. A closed
+        // end gives the other end of the pair end-of-file; an open one gives "would block".
+        for type_ in [msgtype::MSG_IDENTIFY_STDIN, msgtype::MSG_IDENTIFY_STDOUT] {
+            let c = blank_client();
+            let (mut kept, first) = UnixStream::pair().unwrap();
+            let (mut kept2, second) = UnixStream::pair().unwrap();
+            kept.set_nonblocking(true).unwrap();
+            kept2.set_nonblocking(true).unwrap();
+            let mut byte = [0u8; 1];
+
+            let mut msg = message_with_fd(type_, first.into());
+            assert_eq!(server_client_dispatch_identify(c.key, &mut msg), 0);
+            let err = kept.read(&mut byte).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+            let mut msg = message_with_fd(type_, second.into());
+            assert_eq!(server_client_dispatch_identify(c.key, &mut msg), 0);
+            assert_eq!(kept.read(&mut byte).unwrap(), 0);
+            // The new descriptor is still open.
+            let err = kept2.read(&mut byte).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        }
     }
 
     #[test]
     fn identify_done_sets_a_term_name_once() {
-        // SAFETY: the name strings are set by the dispatch and are NUL-terminated.
-        unsafe {
-            // No TERM message, then an empty one: both are "unknown".
-            let mut c = blank_client();
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-            assert_eq!(cstr_to_str(c.term_name), "unknown");
-            // The name of the client comes from the process ID with no terminal name.
-            assert_eq!(cstr_to_str(c.name), "client-0");
-            free_identified(&c);
+        // No TERM message, then an empty one: both are "unknown".
+        let c = blank_client();
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+        assert_eq!(term_name_of(&c), Some(b"unknown".to_vec()));
+        // The name of the client comes from the process ID with no terminal name.
+        assert_eq!(
+            c.with(|c| c.name.as_deref().map(<[u8]>::to_vec)),
+            Some(b"client-0".to_vec())
+        );
 
-            let mut c = blank_client();
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
-            assert_eq!(
-                identify(&mut c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"),
-                0
-            );
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-            assert_eq!(cstr_to_str(c.term_name), "unknown");
-            assert_eq!(cstr_to_str(c.name), "/dev/x");
-            free_identified(&c);
+        let c = blank_client();
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"\0"), 0);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/x\0"), 0);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+        assert_eq!(term_name_of(&c), Some(b"unknown".to_vec()));
+        assert_eq!(
+            c.with(|c| c.name.as_deref().map(<[u8]>::to_vec)),
+            Some(b"/dev/x".to_vec())
+        );
 
-            let mut c = blank_client();
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
-            assert_eq!(cstr_to_str(c.term_name), "xterm");
-            // A message after the end of the identification is out of order.
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
-            assert_eq!(identify(&mut c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
-            assert_eq!(cstr_to_str(c.term_name), "xterm");
-            free_identified(&c);
+        let c = blank_client();
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"xterm\0"), 0);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+        assert_eq!(term_name_of(&c), Some(b"xterm".to_vec()));
+        // A message after the end of the identification is out of order.
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), -1);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), -1);
+        assert_eq!(term_name_of(&c), Some(b"xterm".to_vec()));
+    }
+
+    /// The directory, terminal name and tty name that the identify messages stored in `c`.
+    fn cwd_of(c: &Blank) -> Option<Vec<u8>> {
+        c.with(|c| c.cwd.as_deref().map(<[u8]>::to_vec))
+    }
+    fn term_name_of(c: &Blank) -> Option<Vec<u8>> {
+        c.with(|c| c.term_name.as_deref().map(<[u8]>::to_vec))
+    }
+    fn ttyname_of(c: &Blank) -> Option<Vec<u8>> {
+        c.with(|c| c.ttyname.as_deref().map(<[u8]>::to_vec))
+    }
+
+    /// The capabilities that the identify messages stored in `c`, in the order they came.
+    fn caps_of(c: &Blank) -> Vec<Vec<u8>> {
+        c.with(|c| {
+            c.term_caps
+                .iter()
+                .flat_map(|caps| caps.iter().map(|cap| cap.to_vec()))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn identify_terminfo_keeps_each_capability_in_order() {
+        let c = blank_client();
+        assert!(caps_of(&c).is_empty());
+        for cap in [&b"am\0"[..], b"cup=\x1b[%i%p1%d;%p2%dH\0", b"x\0y\0", b"\0"] {
+            assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERMINFO, cap), 0);
+        }
+        // An empty string is kept, a message that does not end with a NUL is not.
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERMINFO, b"ab"), -1);
+        assert_eq!(
+            caps_of(&c),
+            [
+                b"am".to_vec(),
+                b"cup=\x1b[%i%p1%d;%p2%dH".to_vec(),
+                b"x".to_vec(),
+                Vec::new()
+            ]
+        );
+    }
+
+    /// The directory that a command of `c` runs in (no session is given).
+    fn get_cwd(c: &Blank) -> Vec<u8> {
+        server_client_get_cwd_id(Some(c.key), None).into_bytes()
+    }
+
+    #[test]
+    fn the_directory_of_a_client_with_no_session_is_its_cwd_or_the_home() {
+        let c = blank_client();
+        let home = find_home().map_or(b"/".to_vec(), |home| home.to_bytes().to_vec());
+        assert_eq!(get_cwd(&c), home);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_CWD, b"/tmp\0"), 0);
+        assert_eq!(get_cwd(&c), b"/tmp");
+    }
+
+    #[test]
+    fn identify_cwd_is_the_directory_or_the_home() {
+        let c = blank_client();
+        assert_eq!(cwd_of(&c), None);
+        // A directory that can be entered is kept.
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_CWD, b"/\0"), 0);
+        assert_eq!(cwd_of(&c), Some(b"/".to_vec()));
+        // One that cannot is the home directory, or the root without one.
+        let want = find_home().map_or(b"/".to_vec(), |home| home.to_bytes().to_vec());
+        assert_eq!(
+            identify(&c, msgtype::MSG_IDENTIFY_CWD, b"/no/such/directory\0"),
+            0
+        );
+        assert_eq!(cwd_of(&c), Some(want));
+    }
+
+    #[test]
+    fn identify_strings_stop_at_the_first_nul() {
+        let c = blank_client();
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"xt\0erm\0"), 0);
+        assert_eq!(term_name_of(&c), Some(b"xt".to_vec()));
+        // A new message replaces the string.
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_TERM, b"vt100\0"), 0);
+        assert_eq!(term_name_of(&c), Some(b"vt100".to_vec()));
+        assert_eq!(
+            identify(&c, msgtype::MSG_IDENTIFY_TTYNAME, b"/dev/a\0b\0"),
+            0
+        );
+        assert_eq!(ttyname_of(&c), Some(b"/dev/a".to_vec()));
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_CWD, b"/\0x\0"), 0);
+        assert_eq!(cwd_of(&c), Some(b"/".to_vec()));
+    }
+
+    #[test]
+    fn identify_done_makes_an_empty_tty_name_when_none_came() {
+        let c = blank_client();
+        assert_eq!(ttyname_of(&c), None);
+        assert_eq!(identify(&c, msgtype::MSG_IDENTIFY_DONE, b""), 0);
+        assert_eq!(ttyname_of(&c), Some(Vec::new()));
+    }
+
+    #[test]
+    fn the_paste_keys_set_and_clear_the_bracket_paste_flag() {
+        let c = blank_client();
+        let (start, end) = (keyc::KEYC_PASTE_START as u64, keyc::KEYC_PASTE_END as u64);
+        assert!(!server_client_is_bracket_paste(c.key, 'a' as u64));
+        // The start key and the end key are not pasted themselves.
+        assert!(!server_client_is_bracket_paste(c.key, start));
+        assert!(c.flags().intersects(client_flag::BRACKETPASTING));
+        assert!(server_client_is_bracket_paste(c.key, 'a' as u64));
+        assert!(!server_client_is_bracket_paste(c.key, end));
+        assert!(!c.flags().intersects(client_flag::BRACKETPASTING));
+    }
+
+    fn press(b: u32, x: u32, y: u32) -> mouse_event {
+        mouse_event {
+            b,
+            x,
+            y,
+            sgr_type: b' ' as u32,
+            ..Default::default()
         }
     }
 
-    /// Free the strings that the identify messages stored in `c`.
-    unsafe fn free_identified(c: &client) {
-        // SAFETY: each one is null or was allocated by server_client_dispatch_identify.
-        unsafe {
-            free_(c.term_name);
-            free_(c.ttyname);
-            free_(c.name.cast_mut());
-            free_(c.cwd.cast_mut());
+    fn idle() -> MouseState {
+        MouseState {
+            flags: client_flag::empty(),
+            drag_flag: 0,
+            drag_status: 0,
+            drag_x: 0,
+            drag_y: 0,
         }
+    }
+
+    #[test]
+    fn a_press_is_a_down_that_starts_a_click_sequence_and_the_next_ones_continue_it() {
+        let m = press(MOUSE_BUTTON_1, 4, 2);
+        let down = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert!(down.type_ == key_code_type::KEYC_TYPE_MOUSEDOWN);
+        assert_eq!((down.x, down.y, down.b, down.ignore), (4, 2, 0, 0));
+        assert!(down.flags == client_flag::DOUBLECLICK);
+        assert!(!down.delete_click_timer);
+
+        let state = MouseState {
+            flags: down.flags,
+            ..idle()
+        };
+        let second = mouse_step(&m, keyc::KEYC_MOUSE as u64, &state).unwrap();
+        assert!(second.type_ == key_code_type::KEYC_TYPE_SECONDCLICK);
+        assert!(second.flags == client_flag::TRIPLECLICK);
+        assert!(second.delete_click_timer);
+
+        let state = MouseState {
+            flags: second.flags,
+            ..idle()
+        };
+        let third = mouse_step(&m, keyc::KEYC_MOUSE as u64, &state).unwrap();
+        assert!(third.type_ == key_code_type::KEYC_TYPE_TRIPLECLICK);
+        assert!(third.flags.is_empty());
+        assert!(third.delete_click_timer);
+    }
+
+    #[test]
+    fn a_double_click_event_is_ignored_by_the_pane_and_keeps_the_flags() {
+        let m = press(MOUSE_BUTTON_1, 1, 1);
+        let step = mouse_step(&m, keyc::KEYC_DOUBLECLICK as u64, &idle()).unwrap();
+        assert!(step.type_ == key_code_type::KEYC_TYPE_DOUBLECLICK);
+        assert_eq!(step.ignore, 1);
+        assert!(step.flags.is_empty());
+    }
+
+    #[test]
+    fn a_release_has_the_button_of_the_press_and_sgr_gives_its_own() {
+        let mut m = press(3, 7, 8);
+        m.lb = MOUSE_BUTTON_3;
+        let up = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert!(up.type_ == key_code_type::KEYC_TYPE_MOUSEUP);
+        assert_eq!(up.b, MOUSE_BUTTON_3);
+
+        m.sgr_type = b'm' as u32;
+        m.sgr_b = MOUSE_BUTTON_2;
+        let up = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert_eq!(up.b, MOUSE_BUTTON_2);
+    }
+
+    #[test]
+    fn a_drag_starts_at_the_last_position_and_is_no_key_if_it_did_not_move() {
+        let mut m = press(MOUSE_MASK_DRAG, 5, 5);
+        (m.lx, m.ly, m.lb) = (3, 4, MOUSE_BUTTON_1);
+        let start = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert!(start.type_ == key_code_type::KEYC_TYPE_MOUSEDRAG);
+        assert_eq!((start.x, start.y), (3, 4));
+        assert!(start.clear_drag_status);
+
+        let going = MouseState {
+            drag_flag: 1,
+            ..idle()
+        };
+        let update = mouse_step(&m, keyc::KEYC_MOUSE as u64, &going).unwrap();
+        assert_eq!((update.x, update.y), (5, 5));
+        assert!(!update.clear_drag_status);
+
+        // The drag that began on the status line goes on at the place that it began.
+        let from_status = MouseState {
+            drag_status: 1,
+            drag_x: 9,
+            drag_y: 0,
+            ..going
+        };
+        let update = mouse_step(&m, keyc::KEYC_MOUSE as u64, &from_status).unwrap();
+        assert_eq!((update.x, update.y), (9, 0));
+
+        (m.lx, m.ly) = (5, 5);
+        assert!(mouse_step(&m, keyc::KEYC_MOUSE as u64, &going).is_none());
+    }
+
+    #[test]
+    fn a_wheel_is_up_or_down_and_a_move_has_no_button() {
+        let up = mouse_step(
+            &press(MOUSE_WHEEL_UP, 1, 1),
+            keyc::KEYC_MOUSE as u64,
+            &idle(),
+        );
+        assert!(up.unwrap().type_ == key_code_type::KEYC_TYPE_WHEELUP);
+        let down = mouse_step(
+            &press(MOUSE_WHEEL_DOWN, 1, 1),
+            keyc::KEYC_MOUSE as u64,
+            &idle(),
+        );
+        assert!(down.unwrap().type_ == key_code_type::KEYC_TYPE_WHEELDOWN);
+
+        let mut m = press(MOUSE_MASK_DRAG | 3, 2, 2);
+        m.lb = 3;
+        let mv = mouse_step(&m, keyc::KEYC_MOUSE as u64, &idle()).unwrap();
+        assert!(mv.type_ == key_code_type::KEYC_TYPE_MOUSEMOVE);
+        assert_eq!(mv.b, 0);
+    }
+
+    #[test]
+    fn a_click_sequence_goes_on_only_for_the_same_button_place_and_pane() {
+        let second = key_code_type::KEYC_TYPE_SECONDCLICK;
+        let last = (MOUSE_BUTTON_1, 3, 7);
+        assert!(!click_sequence_resets(second, last, last));
+        assert!(click_sequence_resets(second, (MOUSE_BUTTON_2, 3, 7), last));
+        assert!(click_sequence_resets(second, (MOUSE_BUTTON_1, 4, 7), last));
+        assert!(click_sequence_resets(second, (MOUSE_BUTTON_1, 3, 8), last));
+        // A down starts a sequence, so it never starts it again.
+        let down = key_code_type::KEYC_TYPE_MOUSEDOWN;
+        assert!(!click_sequence_resets(down, (MOUSE_BUTTON_2, 0, 0), last));
+    }
+
+    #[test]
+    fn the_button_of_a_mouse_key_has_its_number_and_a_move_has_none() {
+        let down = key_code_type::KEYC_TYPE_MOUSEDOWN;
+        assert_eq!(mouse_key_button(down, MOUSE_BUTTON_1), 1);
+        assert_eq!(mouse_key_button(down, MOUSE_BUTTON_3), 3);
+        assert_eq!(mouse_key_button(down, crate::MOUSE_BUTTON_11), 11);
+        // The modifier and drag bits are not part of the button.
+        assert_eq!(
+            mouse_key_button(down, MOUSE_BUTTON_1 | MOUSE_MASK_CTRL | MOUSE_MASK_DRAG),
+            1
+        );
+        // A button that has no key gives 0 (the wheel is one).
+        assert_eq!(mouse_key_button(down, MOUSE_WHEEL_UP), 0);
+        assert_eq!(
+            mouse_key_button(key_code_type::KEYC_TYPE_MOUSEMOVE, MOUSE_BUTTON_3),
+            0
+        );
+    }
+
+    #[test]
+    fn the_modifier_bits_of_a_mouse_event_are_the_modifiers_of_its_key() {
+        assert_eq!(mouse_key_modifiers(MOUSE_BUTTON_1), 0);
+        assert_eq!(mouse_key_modifiers(MOUSE_MASK_META), KEYC_META);
+        assert_eq!(
+            mouse_key_modifiers(MOUSE_MASK_CTRL | MOUSE_MASK_SHIFT),
+            KEYC_CTRL | KEYC_SHIFT
+        );
+        assert_eq!(
+            mouse_key_modifiers(MOUSE_MASK_META | MOUSE_MASK_CTRL | MOUSE_MASK_SHIFT),
+            KEYC_META | KEYC_CTRL | KEYC_SHIFT
+        );
+    }
+
+    #[test]
+    fn a_gap_shorter_than_the_paste_time_is_fast() {
+        let tv = |tv_sec, tv_usec| timeval { tv_sec, tv_usec };
+        assert!(server_client_is_fast(tv(5, 20_000), tv(5, 10_000), 20));
+        // The limit is not inside the range.
+        assert!(!server_client_is_fast(tv(5, 30_000), tv(5, 10_000), 20));
+        // The microseconds borrow from the seconds.
+        assert!(server_client_is_fast(tv(6, 5_000), tv(5, 990_000), 20));
+        // A gap of seconds is never fast.
+        assert!(!server_client_is_fast(tv(7, 0), tv(5, 0), 20_000));
+    }
+
+    /// The name, terminal name and tty of a client that has not sent its identify messages yet
+    /// are not set: the formats for them have no value, not the text "(null)".
+    #[test]
+    fn a_client_that_is_not_identified_has_no_name_terminal_or_tty() {
+        let blank = blank_client();
+        // The tree holds the client by its ID: the client is in the table.
+        let mut owner = FormatTree::new(None, None, 0, format_flags::empty());
+        owner.tree_mut().c = Some(blank.key);
+        let ft = owner.tree();
+        assert!(matches!(format_cb_client_name(ft), format_table_type::None));
+        assert!(matches!(
+            format_cb_client_termname(ft),
+            format_table_type::None
+        ));
+        assert!(matches!(format_cb_client_tty(ft), format_table_type::None));
+
+        blank.with(|c| {
+            c.name = Some(Box::from(*b"main"));
+            c.term_name = Some(Box::from(*b"xterm"));
+            c.ttyname = Some(Box::from(*b"/dev/pts/9"));
+        });
+        assert!(matches!(format_cb_client_name(ft), format_table_type::String(s) if s == "main"));
+        assert!(
+            matches!(format_cb_client_termname(ft), format_table_type::String(s) if s == "xterm")
+        );
+        assert!(
+            matches!(format_cb_client_tty(ft), format_table_type::String(s) if s == "/dev/pts/9")
+        );
+        drop(owner);
+    }
+
+    /// A client that is to exit and has nothing left to send is marked exited: the check borrows
+    /// the client to set the flag and to send the message, and no call in that scope looks the
+    /// client up again by its ID.
+    #[test]
+    fn a_client_that_is_to_exit_is_marked_exited() {
+        let c = blank_client();
+        server_client_check_exit(c.key, 0);
+        assert!(c.flags().intersects(client_flag::EXITED));
+        // A second check leaves an exited client alone.
+        server_client_check_exit(c.key, 1);
+        assert!(c.flags().intersects(client_flag::EXITED));
+    }
+
+    #[test]
+    fn a_client_that_is_not_to_exit_or_is_gone_is_left_alone() {
+        let c = blank_client();
+        c.set_flags(client_flag::empty());
+        server_client_check_exit(c.key, 1);
+        assert!(!c.flags().intersects(client_flag::EXITED));
+        c.set_flags(client_flag::EXIT | client_flag::DEAD);
+        server_client_check_exit(c.key, 1);
+        assert!(!c.flags().intersects(client_flag::EXITED));
+
+        let key = c.key;
+        drop(c);
+        server_client_check_exit(key, 1);
+    }
+
+    /// The exit timer of a client that took too long to flush forces the exit; it does nothing for
+    /// a client that is dead or suspended, or gone.
+    #[test]
+    fn the_exit_timer_forces_the_exit_of_a_client_that_took_too_long_to_flush() {
+        let c = blank_client();
+        c.set_flags(client_flag::EXIT | client_flag::SUSPENDED);
+        server_client_exit_timer(-1, 0, id_bits(c.key));
+        assert!(!c.flags().intersects(client_flag::EXITED));
+
+        c.set_flags(client_flag::EXIT);
+        server_client_exit_timer(-1, 0, id_bits(c.key));
+        assert!(c.flags().intersects(client_flag::EXITED));
+
+        let key = c.key;
+        drop(c);
+        server_client_exit_timer(-1, 0, id_bits(key));
+    }
+
+    /// The repeat timer clears the repeat flag, and the click timer the click flags; both leave a
+    /// client that is gone alone.
+    #[test]
+    fn the_repeat_and_click_timers_clear_their_flags() {
+        let c = blank_client();
+        c.set_flags(client_flag::REPEAT | client_flag::DOUBLECLICK);
+        server_client_click_timer(-1, 0, id_bits(c.key));
+        assert!(!c.flags().intersects(client_flag::DOUBLECLICK));
+        assert!(c.flags().intersects(client_flag::REPEAT));
+
+        server_client_repeat_timer(-1, 0, id_bits(c.key));
+        assert!(!c.flags().intersects(client_flag::REPEAT));
+
+        let key = c.key;
+        drop(c);
+        server_client_repeat_timer(-1, 0, id_bits(key));
+        server_client_click_timer(-1, 0, id_bits(key));
     }
 }

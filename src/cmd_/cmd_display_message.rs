@@ -11,12 +11,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
 
 use crate::*;
 
-const DISPLAY_MESSAGE_TEMPLATE: *const u8 = c!(
-    "[#{session_name}] #{window_index}:#{window_name}, current pane #{pane_index} - (%H:%M %d-%b-%y)"
-);
+const DISPLAY_MESSAGE_TEMPLATE: &[u8] =
+    b"[#{session_name}] #{window_index}:#{window_name}, current pane #{pane_index} - (%H:%M %d-%b-%y)";
 
 pub static CMD_DISPLAY_MESSAGE_ENTRY: cmd_entry = cmd_entry {
     name: "display-message",
@@ -34,150 +34,121 @@ pub static CMD_DISPLAY_MESSAGE_ENTRY: cmd_entry = cmd_entry {
     flags: cmd_flag::CMD_AFTERHOOK
         .union(cmd_flag::CMD_CLIENT_CFLAG)
         .union(cmd_flag::CMD_CLIENT_CANFAIL),
-    exec: cmd_display_message_exec,
+    exec: CmdExec::Safe(cmd_display_message_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_display_message_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let tc = cmdq_get_target_client(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let wp = (*target).wp;
-        let mut cause: *mut u8 = null_mut();
-        let mut delay = -1;
-        let nflag = args_has(args, 'N');
-        let cflag = args_has(args, 'C');
-        let count = args_count(args);
-        let jflag = args_has(args, 'j');
+fn cmd_display_message_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let tc = cmdq_get_target_client_id(item);
+    let (s, wl, wp) = (target.s, target.wl, target.wp);
+    let mut delay = -1;
+    let nflag = args.has(b'N');
+    let cflag = args.has(b'C');
+    let count = args.count();
+    let jflag = args.has(b'j');
 
-        if args_has(args, 'I') && !jflag {
-            if wp.is_null() {
-                return cmd_retval::CMD_RETURN_NORMAL;
+    if args.has(b'I') && !jflag {
+        let Some(wp) = wp else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        match window_pane_start_input_id(wp, item) {
+            Err(cause) => {
+                cmdq_error_id!(item, "{}", cause);
+                return cmd_retval::CMD_RETURN_ERROR;
             }
-            match window_pane_start_input(wp, item, &raw mut cause) {
-                -1 => {
-                    cmdq_error!(item, "{}", _s(cause));
-                    free_(cause);
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-                1 => {
-                    return cmd_retval::CMD_RETURN_NORMAL;
-                }
-                0 => {
-                    return cmd_retval::CMD_RETURN_WAIT;
-                }
-                _ => (),
-            }
+            Ok(false) => return cmd_retval::CMD_RETURN_NORMAL,
+            Ok(true) => return cmd_retval::CMD_RETURN_WAIT,
         }
+    }
 
-        if args_has(args, 'F') && count != 0 {
-            cmdq_error!(item, "only one of -F or argument must be given");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
+    if args.has(b'F') && count != 0 {
+        cmdq_error_id!(item, "only one of -F or argument must be given");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
 
-        if args_has(args, 'd') {
-            delay = args_strtonum(args, b'd', 0, u32::MAX as i64, &raw mut cause);
-            if !cause.is_null() {
-                cmdq_error!(item, "delay {}", _s(cause));
-                free_(cause);
+    if args.has(b'd') {
+        match args.strtonum(b'd', 0, u32::MAX as i64) {
+            Ok(value) => delay = value,
+            Err(cause) => {
+                cmdq_error_id!(item, "delay {}", _b(cause.to_bytes()));
                 return cmd_retval::CMD_RETURN_ERROR;
             }
         }
-
-        let mut template = if count != 0 {
-            args_string(args, 0)
-        } else {
-            args_get_(args, 'F')
-        };
-        if template.is_null() {
-            template = if jflag {
-                c!("")
-            } else {
-                DISPLAY_MESSAGE_TEMPLATE
-            };
-        }
-
-        // -c is intended to be the client where the message should be
-        // displayed if -p is not given. But it makes sense to use it for the
-        // formats too, assuming it matches the session. If it doesn't, use the
-        // best client for the session.
-        let c = if !tc.is_null() && (*tc).session == s {
-            tc
-        } else if !s.is_null() {
-            cmd_find_best_client(s)
-        } else {
-            null_mut()
-        };
-
-        let flags = if args_has(args, 'v') {
-            format_flags::FORMAT_VERBOSE
-        } else {
-            format_flags::empty()
-        };
-        let ft = format_create(cmdq_get_client(item), item, FORMAT_NONE, flags);
-        format_defaults(ft, c, NonNull::new(s), NonNull::new(wl), NonNull::new(wp));
-
-        if args_has(args, 'a') && !jflag {
-            format_each(ft, |key, value| {
-                cmdq_print_bytes(item, &[key, b"=", value].concat());
-            });
-            format_free(ft);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let mut msg = if args_has(args, 'l') {
-            xstrdup(template).as_ptr()
-        } else {
-            format_expand_time(ft, template)
-        };
-        if jflag {
-            // SAFETY: msg is a NUL-terminated string from xstrdup or format_expand_time.
-            let input = CStr::from_ptr(msg.cast()).to_bytes();
-            let jn = match json_parse(input) {
-                Ok(jn) => jn,
-                Err(cause) => {
-                    cmdq_error!(item, "{}", cause);
-                    free_(msg);
-                    format_free(ft);
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-            };
-            free_(msg);
-            let mut out = json_to_string(&jn);
-            out.push(b'\0');
-            // SAFETY: out is NUL-terminated and has no other NUL (a parsed string has none).
-            msg = xstrdup(out.as_ptr()).as_ptr();
-        }
-
-        if cmdq_get_client(item).is_null() {
-            cmdq_error!(item, "{}", _s(msg));
-        } else if args_has(args, 'p') {
-            cmdq_print_bytes(item, CStr::from_ptr(msg.cast()).to_bytes());
-        } else if !tc.is_null() && (*tc).flags.intersects(client_flag::CONTROL) {
-            let evb = evbuffer_new();
-            if evb.is_null() {
-                fatalx("out of memory");
-            }
-            evbuffer_add_printf!(evb, "%message {}", _s(msg));
-            server_client_print(tc, 0, evb);
-            evbuffer_free(evb);
-        } else if !tc.is_null() {
-            status_message_set_bytes(
-                tc,
-                delay as i32,
-                0,
-                nflag,
-                cflag,
-                CStr::from_ptr(msg.cast()).to_bytes(),
-            );
-        }
-        free_(msg);
-
-        format_free(ft);
-
-        cmd_retval::CMD_RETURN_NORMAL
     }
+
+    let template = if count != 0 {
+        args.string(0).map(CStr::to_bytes)
+    } else {
+        args.flag_values(b'F').last().and_then(args_value::as_bytes)
+    };
+    let template = template.unwrap_or(if jflag {
+        &b""[..]
+    } else {
+        DISPLAY_MESSAGE_TEMPLATE
+    });
+
+    // -c is intended to be the client where the message should be
+    // displayed if -p is not given. But it makes sense to use it for the
+    // formats too, assuming it matches the session. If it doesn't, use the
+    // best client for the session.
+    let c = if let Some(tc) = tc
+        && client_flags_and_session(tc).is_some_and(|(_, session)| session == s)
+    {
+        Some(tc)
+    } else if s.is_some() {
+        cmd_find_best_client_id(s)
+    } else {
+        None
+    };
+
+    let flags = if args.has(b'v') {
+        format_flags::FORMAT_VERBOSE
+    } else {
+        format_flags::empty()
+    };
+    let mut ft = FormatTree::new(cmdq_get_client_id(item), Some(item), FORMAT_NONE, flags);
+    ft.defaults(c, s, wl, wp);
+
+    if args.has(b'a') && !jflag {
+        let mut lines = Vec::new();
+        ft.each(|key, value| lines.push([key, b"=", value].concat()));
+        for line in lines {
+            cmdq_print_bytes_id(item, &line);
+        }
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    let mut msg = if args.has(b'l') {
+        until_nul(template).to_vec()
+    } else {
+        ft.expand_time(template)
+    };
+    if jflag {
+        match json_parse(&msg) {
+            Ok(jn) => msg = json_to_string(&jn),
+            Err(cause) => {
+                cmdq_error_id!(item, "{}", cause);
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        }
+    }
+
+    let control = tc
+        .and_then(client_flags_and_session)
+        .is_some_and(|(flags, _)| flags.intersects(client_flag::CONTROL));
+    if cmdq_get_client_id(item).is_none() {
+        cmdq_error_bytes_id(item, &msg);
+    } else if args.has(b'p') {
+        cmdq_print_bytes_id(item, &msg);
+    } else if let Some(tc) = tc
+        && control
+    {
+        server_client_print(Some(tc), false, &[b"%message ", msg.as_slice()].concat());
+    } else if let Some(tc) = tc {
+        status_message_set_id(Some(tc), delay as i32, 0, nflag, cflag, &msg);
+    }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

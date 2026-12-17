@@ -12,13 +12,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::cell::RefCell;
-use std::cmp::Ordering;
+#![forbid(unsafe_code)]
 
-use crate::compat::{
-    queue::{tailq_empty, tailq_first, tailq_foreach, tailq_init, tailq_insert_tail, tailq_remove},
-    tree::{rb_find, rb_foreach, rb_initializer, rb_insert, rb_remove},
-};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+
 use crate::*;
 
 pub static CMD_WAIT_FOR_ENTRY: cmd_entry = cmd_entry {
@@ -29,518 +27,462 @@ pub static CMD_WAIT_FOR_ENTRY: cmd_entry = cmd_entry {
     usage: "[-ELSUlv] [-F format] [-w waiter] name",
 
     flags: cmd_flag::empty(),
-    exec: cmd_wait_for_exec,
+    exec: CmdExec::Safe(cmd_wait_for_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-impl_tailq_entry!(wait_item, entry, tailq_entry<wait_item>);
-#[repr(C)]
-pub struct wait_item {
-    item: *mut cmdq_item,
-    // #[entry]
-    entry: tailq_entry<wait_item>,
-}
-
 /// A command that waits for an event: the sink gets the event and continues the command, if the
 /// filter is true.
 struct wait_event_item {
-    item: *mut cmdq_item,
-    sink: *mut events_sink,
+    /// The key of the waiter: the sink gets it in the bits of its data.
+    id: u64,
+    item: CmdqItemId,
+    sink: Option<EventsSinkId>,
     name: String,
-    filter: Option<CString>,
+    filter: Option<Vec<u8>>,
     verbose: bool,
 }
 
+/// The key of a `wait_event_item`, in the bits of the data of its sink.
+#[derive(Clone, Copy)]
+struct WaitEventId(u64);
+
+impl IdBits for WaitEventId {
+    fn to_bits(self) -> u64 {
+        self.0
+    }
+
+    fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+}
+
 thread_local! {
-    static WAIT_EVENT_ITEMS: RefCell<Vec<NonNull<wait_event_item>>> = const { RefCell::new(Vec::new()) };
+    static WAIT_EVENT_ITEMS: RefCell<Vec<wait_event_item>> = const { RefCell::new(Vec::new()) };
+    static NEXT_WAIT_EVENT: Cell<u64> = const { Cell::new(0) };
 }
 
-#[repr(C)]
-pub struct wait_channel {
-    pub name: *mut u8,
-    pub locked: bool,
-    pub woken: bool,
-
-    pub waiters: tailq_head<wait_item>,
-    pub lockers: tailq_head<wait_item>,
-
-    pub entry: rb_entry<wait_channel>,
+/// A channel: the items that wait for its signal and for its lock, each in the order it came.
+#[derive(Default)]
+struct wait_channel {
+    locked: bool,
+    woken: bool,
+    waiters: VecDeque<CmdqItemId>,
+    lockers: VecDeque<CmdqItemId>,
 }
 
-pub type wait_channels = rb_head<wait_channel>;
+/// The channels by name, in the order of `strcmp` (the order of the bytes).
+type wait_channels = BTreeMap<Vec<u8>, wait_channel>;
 
-static mut WAIT_CHANNELS: wait_channels = rb_initializer();
-
-RB_GENERATE!(
-    wait_channels,
-    wait_channel,
-    entry,
-    discr_entry,
-    wait_channel_cmp
-);
-
-pub fn wait_channel_cmp(wc1: &wait_channel, wc2: &wait_channel) -> Ordering {
-    unsafe { i32_to_ordering(libc::strcmp(wc1.name, wc2.name)) }
+thread_local! {
+    static WAIT_CHANNELS: RefCell<wait_channels> = const { RefCell::new(BTreeMap::new()) };
 }
 
-pub unsafe fn cmd_wait_for_add(name: *const u8) -> *mut wait_channel {
-    unsafe {
-        let wc = Box::leak(Box::new(wait_channel {
-            name: xstrdup(name).as_ptr(),
-            locked: false,
-            woken: false,
-            waiters: zeroed(),
-            lockers: zeroed(),
-            entry: zeroed(),
-        })) as *mut wait_channel;
+/// Run `f` on the channels. `f` calls no code that waits for or signals a channel.
+fn with_channels<R>(f: impl FnOnce(&mut wait_channels) -> R) -> R {
+    WAIT_CHANNELS.with_borrow_mut(f)
+}
 
-        tailq_init(&raw mut (*wc).waiters);
-        tailq_init(&raw mut (*wc).lockers);
+/// The channel with this name, made if there is none.
+fn cmd_wait_for_add<'a>(channels: &'a mut wait_channels, name: &[u8]) -> &'a mut wait_channel {
+    channels.entry(name.to_vec()).or_insert_with(|| {
+        log_debug!("add wait channel {}", _b(name));
+        wait_channel::default()
+    })
+}
 
-        rb_insert(&raw mut WAIT_CHANNELS, wc);
-
-        log_debug!("add wait channel {}", _s((*wc).name));
-
-        wc
+/// Remove a channel that was signalled and has no waiters, and is not locked.
+fn cmd_wait_for_remove(channels: &mut wait_channels, name: &[u8]) {
+    let Some(wc) = channels.get(name) else {
+        return;
+    };
+    if wc.locked {
+        return;
     }
-}
-
-pub unsafe fn cmd_wait_for_remove(wc: *mut wait_channel) {
-    unsafe {
-        if (*wc).locked {
-            return;
-        }
-        if !tailq_empty(&raw mut (*wc).waiters) || !(*wc).woken {
-            return;
-        }
-
-        log_debug!("remove wait channel {}", _s((*wc).name));
-
-        rb_remove(&raw mut WAIT_CHANNELS, wc);
-
-        free_((*wc).name);
-        free_(wc);
+    if !wc.waiters.is_empty() || !wc.woken {
+        return;
     }
+
+    log_debug!("remove wait channel {}", _b(name));
+    channels.remove(name);
 }
 
 /// Remove a channel that is not woken, locked or waited for.
-pub unsafe fn cmd_wait_for_remove_empty(wc: *mut wait_channel) {
-    unsafe {
-        if (*wc).locked || (*wc).woken {
-            return;
-        }
-        if !tailq_empty(&raw mut (*wc).waiters) || !tailq_empty(&raw mut (*wc).lockers) {
-            return;
-        }
-
-        log_debug!("remove empty wait channel {}", _s((*wc).name));
-
-        rb_remove(&raw mut WAIT_CHANNELS, wc);
-
-        free_((*wc).name);
-        free_(wc);
+fn cmd_wait_for_remove_empty(channels: &mut wait_channels, name: &[u8]) {
+    let Some(wc) = channels.get(name) else {
+        return;
+    };
+    if wc.locked || wc.woken {
+        return;
     }
+    if !wc.waiters.is_empty() || !wc.lockers.is_empty() {
+        return;
+    }
+
+    log_debug!("remove empty wait channel {}", _b(name));
+    channels.remove(name);
 }
 
 /// The name of the client of an item: empty if it has no client or the client has no name.
-unsafe fn cmd_wait_for_item_client_name<'a>(item: *mut cmdq_item) -> &'a [u8] {
-    unsafe {
-        let c = cmdq_get_client(item);
-        if c.is_null() || (*c).name.is_null() {
-            return b"";
-        }
-        CStr::from_ptr((*c).name.cast()).to_bytes()
-    }
+fn cmd_wait_for_item_client_name(item: CmdqItemId) -> Vec<u8> {
+    cmdq_get_client_id(item)
+        .and_then(client_name_opt)
+        .unwrap_or_default()
 }
 
-pub unsafe fn cmd_wait_for_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let name = args_string(args, 0);
-        // struct wait_channel *wc, find;
+fn cmd_wait_for_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let name = args.string(0).map_or(&[][..], CStr::to_bytes);
 
-        if args_has(args, 'E') {
-            return cmd_wait_for_event(item, name, args);
-        }
-
-        let mut find: wait_channel = zeroed();
-        find.name = name as *mut u8; // TODO casting away const
-        let wc = rb_find(&raw mut WAIT_CHANNELS, &raw mut find);
-
-        if args_has(args, 'l') {
-            return cmd_wait_for_list(item, wc);
-        }
-        if args_has(args, 'w') {
-            return cmd_wait_for_wake(args, wc);
-        }
-        if args_has(args, 'S') {
-            return cmd_wait_for_signal(item, name, wc);
-        }
-        if args_has(args, 'L') {
-            return cmd_wait_for_lock(item, name, wc);
-        }
-        if args_has(args, 'U') {
-            return cmd_wait_for_unlock(item, name, wc);
-        }
-
-        cmd_wait_for_wait(item, name, wc)
+    if args.has(b'E') {
+        return cmd_wait_for_event(self_, item, name);
     }
-}
 
-/// Print the items of a payload for a waiter that wants them.
-unsafe fn cmd_wait_for_event_print(wei: *mut wait_event_item, ep: &event_payload) {
-    unsafe {
-        for (key, value) in event_payload_texts(ep) {
-            cmdq_print!((*wei).item, "{}={}", key, String::from_utf8_lossy(&value));
-        }
+    if args.has(b'l') {
+        return cmd_wait_for_list(item, name);
     }
+    if args.has(b'w') {
+        return cmd_wait_for_wake(self_, name);
+    }
+    if args.has(b'S') {
+        return cmd_wait_for_signal(name);
+    }
+    if args.has(b'L') {
+        return cmd_wait_for_lock(item, name);
+    }
+    if args.has(b'U') {
+        return cmd_wait_for_unlock(item, name);
+    }
+
+    cmd_wait_for_wait(item, name)
 }
 
 /// Handle an event for a waiter: print it if wanted and continue the command if the filter is
-/// true or there is none.
-unsafe fn cmd_wait_for_event_cb(_name: &str, ep: &event_payload, item_data: *mut c_void) {
-    unsafe {
-        let wei: *mut wait_event_item = item_data.cast();
+/// true or there is none. The data of the sink is the key of the waiter in its bits.
+fn cmd_wait_for_event_cb(_name: &str, ep: &event_payload, data: *mut c_void) {
+    let key: WaitEventId = id_from_bits(data);
+    let Some((item, sink, verbose, filter)) = WAIT_EVENT_ITEMS.with_borrow(|items| {
+        items
+            .iter()
+            .find(|wei| wei.id == key.0)
+            .map(|wei| (wei.item, wei.sink, wei.verbose, wei.filter.clone()))
+    }) else {
+        return;
+    };
 
-        if (*wei).verbose {
-            cmd_wait_for_event_print(wei, ep);
+    if verbose {
+        for (name, value) in event_payload_texts(ep) {
+            cmdq_print_id!(item, "{}={}", name, String::from_utf8_lossy(&value));
         }
+    }
 
-        if let Some(filter) = &(*wei).filter {
-            let ft = format_create(
-                cmdq_get_client((*wei).item),
-                (*wei).item,
-                FORMAT_NONE,
-                format_flags::FORMAT_NOJOBS,
-            );
-            event_payload_add_formats(ep, ft, None);
-            let expanded = format_expand(ft, filter.as_ptr().cast());
-            let flag = format_true(expanded);
-            free_(expanded);
-            format_free(ft);
-
-            if !flag {
-                return;
-            }
+    if let Some(filter) = filter {
+        let mut ft = FormatTree::new(
+            cmdq_get_client_id(item),
+            Some(item),
+            FORMAT_NONE,
+            format_flags::FORMAT_NOJOBS,
+        );
+        event_payload_add_formats(ep, &mut ft, None);
+        if !format_true_bytes(&ft.expand(&filter)) {
+            return;
         }
+    }
 
-        WAIT_EVENT_ITEMS.with_borrow_mut(|items| items.retain(|&i| i.as_ptr() != wei));
-        cmdq_continue((*wei).item);
-        cmd_wait_for_event_free(wei);
+    WAIT_EVENT_ITEMS.with_borrow_mut(|items| items.retain(|wei| wei.id != key.0));
+    cmdq_continue_id(item);
+    if let Some(sink) = sink {
+        events_remove_sink(sink);
     }
 }
 
-/// Free a waiter for an event: it is already out of the list.
-unsafe fn cmd_wait_for_event_free(wei: *mut wait_event_item) {
-    unsafe {
-        events_remove_sink((*wei).sink);
-        drop(Box::from_raw(wei));
+/// Take a waiter for an event out of the list, let its command go on and remove its sink.
+fn cmd_wait_for_event_release(key: u64) {
+    let Some(wei) = WAIT_EVENT_ITEMS.with_borrow_mut(|items| {
+        let i = items.iter().position(|wei| wei.id == key)?;
+        Some(items.remove(i))
+    }) else {
+        return;
+    };
+    cmdq_continue_id(wei.item);
+    if let Some(sink) = wei.sink {
+        events_remove_sink(sink);
     }
 }
 
-/// The waiters for events that were added before now, in order.
-fn cmd_wait_for_event_items() -> Vec<NonNull<wait_event_item>> {
-    WAIT_EVENT_ITEMS.with_borrow(Clone::clone)
+/// The keys of the waiters for events that are there now, in order.
+fn cmd_wait_for_event_items() -> Vec<u64> {
+    WAIT_EVENT_ITEMS.with_borrow(|items| items.iter().map(|wei| wei.id).collect())
 }
 
 /// Wait for an event, or list or wake the waiters for it.
-unsafe fn cmd_wait_for_event(item: *mut cmdq_item, name: *const u8, args: *mut args) -> cmd_retval {
-    unsafe {
-        let name = cstr_to_str(name);
-        let filter = args_get(args, b'F');
+fn cmd_wait_for_event(self_: &cmd, item: CmdqItemId, name: &[u8]) -> cmd_retval {
+    let args = &self_.args;
+    let raw_name = name;
+    let name = String::from_utf8_lossy(name);
+    let filter = args.flag_values(b'F').last().and_then(args_value::as_bytes);
 
-        if !hooks_valid_event_name(&name) {
-            cmdq_error!(item, "invalid event: {}", name);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-        if args_has(args, 'l') {
-            return cmd_wait_for_event_list(item, &name);
-        }
-        if args_has(args, 'w') {
-            return cmd_wait_for_event_wake(item, &name, args);
-        }
-
-        if cmdq_get_client(item).is_null() {
-            cmdq_error!(item, "not able to wait");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let wei = Box::into_raw(Box::new(wait_event_item {
-            item,
-            sink: null_mut(),
-            name: name.to_string(),
-            filter: if filter.is_null() {
-                None
-            } else {
-                Some(CStr::from_ptr(filter.cast()).to_owned())
-            },
-            verbose: args_has(args, 'v'),
-        }));
-        (*wei).sink = events_add_sink(&name, cmd_wait_for_event_cb, wei.cast());
-        WAIT_EVENT_ITEMS.with_borrow_mut(|items| items.push(NonNull::new_unchecked(wei)));
+    if !hooks_valid_event_name(&name) {
+        cmdq_error_bytes_id(item, &[b"invalid event: ", raw_name].concat());
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+    if args.has(b'l') {
+        return cmd_wait_for_event_list(item, &name);
+    }
+    if args.has(b'w') {
+        return cmd_wait_for_event_wake(self_, item, &name);
+    }
+
+    if cmdq_get_client_id(item).is_none() {
+        cmdq_error_id!(item, "not able to wait");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let id = NEXT_WAIT_EVENT.with(|next| {
+        next.set(next.get() + 1);
+        next.get()
+    });
+    let sink = events_add_sink(&name, cmd_wait_for_event_cb, id_bits(WaitEventId(id)));
+    WAIT_EVENT_ITEMS.with_borrow_mut(|items| {
+        items.push(wait_event_item {
+            id,
+            item,
+            sink: Some(sink),
+            name: name.to_string(),
+            filter: filter.map(<[u8]>::to_vec),
+            verbose: args.has(b'v'),
+        });
+    });
     cmd_retval::CMD_RETURN_WAIT
 }
 
 /// Print the clients that wait for an event.
-unsafe fn cmd_wait_for_event_list(item: *mut cmdq_item, name: &str) -> cmd_retval {
-    unsafe {
-        for wei in cmd_wait_for_event_items() {
-            if (*wei.as_ptr()).name == name {
-                let client_name = cmd_wait_for_item_client_name((*wei.as_ptr()).item);
-                cmdq_print!(item, "{}", String::from_utf8_lossy(client_name));
-            }
-        }
+fn cmd_wait_for_event_list(item: CmdqItemId, name: &str) -> cmd_retval {
+    let waiters: Vec<CmdqItemId> = WAIT_EVENT_ITEMS.with_borrow(|items| {
+        items
+            .iter()
+            .filter(|wei| wei.name == name)
+            .map(|wei| wei.item)
+            .collect()
+    });
+    for waiter in waiters {
+        let client_name = cmd_wait_for_item_client_name(waiter);
+        cmdq_print_id!(item, "{}", String::from_utf8_lossy(&client_name));
     }
     cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Wake the client that waits for an event.
-unsafe fn cmd_wait_for_event_wake(item: *mut cmdq_item, name: &str, args: *mut args) -> cmd_retval {
-    unsafe {
-        let client_name = CStr::from_ptr(args_get(args, b'w').cast()).to_bytes();
+fn cmd_wait_for_event_wake(self_: &cmd, item: CmdqItemId, name: &str) -> cmd_retval {
+    let client_name = self_
+        .args
+        .flag_values(b'w')
+        .last()
+        .and_then(args_value::as_bytes)
+        .unwrap_or_default();
 
-        for wei in cmd_wait_for_event_items() {
-            let wei = wei.as_ptr();
-            if (*wei).name != name {
-                continue;
-            }
-            if cmd_wait_for_item_client_name((*wei).item) != client_name {
-                continue;
-            }
-
-            WAIT_EVENT_ITEMS.with_borrow_mut(|items| items.retain(|&i| i.as_ptr() != wei));
-            cmdq_continue((*wei).item);
-            cmd_wait_for_event_free(wei);
-            return cmd_retval::CMD_RETURN_NORMAL;
+    for key in cmd_wait_for_event_items() {
+        let Some(waiter) = WAIT_EVENT_ITEMS.with_borrow(|items| {
+            items
+                .iter()
+                .find(|wei| wei.id == key && wei.name == name)
+                .map(|wei| wei.item)
+        }) else {
+            continue;
+        };
+        if cmd_wait_for_item_client_name(waiter) != client_name {
+            continue;
         }
 
-        cmdq_error!(
-            item,
-            "waiter {} not found",
-            String::from_utf8_lossy(client_name)
-        );
+        cmd_wait_for_event_release(key);
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    cmdq_error_id!(
+        item,
+        "waiter {} not found",
+        String::from_utf8_lossy(client_name)
+    );
     cmd_retval::CMD_RETURN_ERROR
 }
 
 /// Print the clients that wait for or lock a channel.
-unsafe fn cmd_wait_for_list(item: *mut cmdq_item, wc: *mut wait_channel) -> cmd_retval {
-    unsafe {
-        if wc.is_null() {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        for wi in tailq_foreach::<_, ()>(&raw mut (*wc).waiters).map(NonNull::as_ptr) {
-            let client_name = cmd_wait_for_item_client_name((*wi).item);
-            cmdq_print!(item, "{}", String::from_utf8_lossy(client_name));
-        }
-        for wi in tailq_foreach::<_, ()>(&raw mut (*wc).lockers).map(NonNull::as_ptr) {
-            let client_name = cmd_wait_for_item_client_name((*wi).item);
-            cmdq_print!(item, "{}", String::from_utf8_lossy(client_name));
-        }
+fn cmd_wait_for_list(item: CmdqItemId, name: &[u8]) -> cmd_retval {
+    let items: Vec<CmdqItemId> = with_channels(|channels| {
+        channels.get(name).map_or_else(Vec::new, |wc| {
+            wc.waiters.iter().chain(&wc.lockers).copied().collect()
+        })
+    });
+    for waiter in items {
+        let client_name = cmd_wait_for_item_client_name(waiter);
+        cmdq_print_id!(item, "{}", String::from_utf8_lossy(&client_name));
     }
     cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Wake the client that waits for or locks a channel.
-unsafe fn cmd_wait_for_wake(args: *mut args, wc: *mut wait_channel) -> cmd_retval {
-    unsafe {
-        let client_name = CStr::from_ptr(args_get(args, b'w').cast()).to_bytes();
+fn cmd_wait_for_wake(self_: &cmd, name: &[u8]) -> cmd_retval {
+    let client_name = self_
+        .args
+        .flag_values(b'w')
+        .last()
+        .and_then(args_value::as_bytes)
+        .unwrap_or_default();
 
-        if !wc.is_null() {
-            for wi in tailq_foreach::<_, ()>(&raw mut (*wc).waiters).map(NonNull::as_ptr) {
-                if cmd_wait_for_item_client_name((*wi).item) != client_name {
-                    continue;
+    with_channels(|channels| {
+        let found = channels.get_mut(name).is_some_and(|wc| {
+            [&mut wc.waiters, &mut wc.lockers].into_iter().any(|queue| {
+                let Some(i) = queue
+                    .iter()
+                    .position(|&wi| cmd_wait_for_item_client_name(wi) == client_name)
+                else {
+                    return false;
+                };
+                if let Some(wi) = queue.remove(i) {
+                    cmdq_continue_id(wi);
                 }
-                cmdq_continue((*wi).item);
-                tailq_remove::<_, ()>(&raw mut (*wc).waiters, wi);
-                free_(wi);
-                cmd_wait_for_remove_empty(wc);
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            for wi in tailq_foreach::<_, ()>(&raw mut (*wc).lockers).map(NonNull::as_ptr) {
-                if cmd_wait_for_item_client_name((*wi).item) != client_name {
-                    continue;
-                }
-                cmdq_continue((*wi).item);
-                tailq_remove::<_, ()>(&raw mut (*wc).lockers, wi);
-                free_(wi);
-                cmd_wait_for_remove_empty(wc);
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
+                true
+            })
+        });
+        if found {
+            cmd_wait_for_remove_empty(channels, name);
         }
-    }
+    });
     cmd_retval::CMD_RETURN_NORMAL
 }
 
-pub unsafe fn cmd_wait_for_signal(
-    _item: *const cmdq_item,
-    name: *const u8,
-    mut wc: *mut wait_channel,
-) -> cmd_retval {
-    unsafe {
-        if wc.is_null() {
-            wc = cmd_wait_for_add(name);
+fn cmd_wait_for_signal(name: &[u8]) -> cmd_retval {
+    with_channels(|channels| {
+        let wc = cmd_wait_for_add(channels, name);
+
+        if wc.waiters.is_empty() && !wc.woken {
+            log_debug!("signal wait channel {}, no waiters", _b(name));
+            wc.woken = true;
+            return;
+        }
+        log_debug!("signal wait channel {}, with waiters", _b(name));
+
+        for wi in wc.waiters.drain(..) {
+            cmdq_continue_id(wi);
         }
 
-        if tailq_empty(&raw mut (*wc).waiters) && !(*wc).woken {
-            log_debug!("signal wait channel {}, no waiters", _s((*wc).name));
-            (*wc).woken = true;
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        log_debug!("signal wait channel {}, with waiters", _s((*wc).name));
-
-        for wi in tailq_foreach::<_, ()>(&raw mut (*wc).waiters).map(NonNull::as_ptr) {
-            cmdq_continue((*wi).item);
-
-            tailq_remove::<_, ()>(&raw mut (*wc).waiters, wi);
-            free_(wi);
-        }
-
-        cmd_wait_for_remove(wc);
-
-        cmd_retval::CMD_RETURN_NORMAL
-    }
+        cmd_wait_for_remove(channels, name);
+    });
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
-pub unsafe fn cmd_wait_for_wait(
-    item: *mut cmdq_item,
-    name: *const u8,
-    mut wc: *mut wait_channel,
-) -> cmd_retval {
-    unsafe {
-        let c = cmdq_get_client(item);
+fn cmd_wait_for_wait(item: CmdqItemId, name: &[u8]) -> cmd_retval {
+    let Some(c) = cmdq_get_client_id(item) else {
+        cmdq_error_id!(item, "not able to wait");
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
 
-        if c.is_null() {
-            cmdq_error!(item, "not able to wait");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
+    with_channels(|channels| {
+        let wc = cmd_wait_for_add(channels, name);
 
-        if wc.is_null() {
-            wc = cmd_wait_for_add(name);
-        }
-
-        if (*wc).woken {
-            log_debug!("wait channel {} already woken ({:p})", _s((*wc).name), c);
-            cmd_wait_for_remove(wc);
+        if wc.woken {
+            log_debug!("wait channel {} already woken ({:p})", _b(name), id_bits(c));
+            cmd_wait_for_remove(channels, name);
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        log_debug!("wait channel {} not woken ({:p})", _s((*wc).name), c);
+        log_debug!("wait channel {} not woken ({:p})", _b(name), id_bits(c));
 
-        let wi: *mut wait_item = xcalloc1();
-        (*wi).item = item;
-        tailq_insert_tail(&raw mut (*wc).waiters, wi);
-    }
-    cmd_retval::CMD_RETURN_WAIT
+        wc.waiters.push_back(item);
+        cmd_retval::CMD_RETURN_WAIT
+    })
 }
 
-pub unsafe fn cmd_wait_for_lock(
-    item: *mut cmdq_item,
-    name: *const u8,
-    mut wc: *mut wait_channel,
-) -> cmd_retval {
-    unsafe {
-        if cmdq_get_client(item).is_null() {
-            cmdq_error!(item, "not able to lock");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
+fn cmd_wait_for_lock(item: CmdqItemId, name: &[u8]) -> cmd_retval {
+    if cmdq_get_client_id(item).is_none() {
+        cmdq_error_id!(item, "not able to lock");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
 
-        if wc.is_null() {
-            wc = cmd_wait_for_add(name);
-        }
+    with_channels(|channels| {
+        let wc = cmd_wait_for_add(channels, name);
 
-        if (*wc).locked {
-            let wi = xcalloc1::<wait_item>();
-            wi.item = item;
-            tailq_insert_tail(&raw mut (*wc).lockers, wi);
+        if wc.locked {
+            wc.lockers.push_back(item);
             return cmd_retval::CMD_RETURN_WAIT;
         }
-        (*wc).locked = true;
-    }
-    cmd_retval::CMD_RETURN_NORMAL
+        wc.locked = true;
+        cmd_retval::CMD_RETURN_NORMAL
+    })
 }
 
-pub unsafe fn cmd_wait_for_unlock(
-    item: *mut cmdq_item,
-    name: *const u8,
-    wc: *mut wait_channel,
-) -> cmd_retval {
-    unsafe {
-        if wc.is_null() || !(*wc).locked {
-            cmdq_error!(item, "channel {} not locked", _s(name));
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
+fn cmd_wait_for_unlock(item: CmdqItemId, name: &[u8]) -> cmd_retval {
+    let found = with_channels(|channels| {
+        let Some(wc) = channels.get_mut(name).filter(|wc| wc.locked) else {
+            return false;
+        };
 
-        let wi = tailq_first(&raw mut (*wc).lockers);
-        if !wi.is_null() {
-            cmdq_continue((*wi).item);
-            tailq_remove(&raw mut (*wc).lockers, wi);
-            free_(wi);
+        if let Some(wi) = wc.lockers.pop_front() {
+            cmdq_continue_id(wi);
         } else {
-            (*wc).locked = false;
-            cmd_wait_for_remove(wc);
+            wc.locked = false;
+            cmd_wait_for_remove(channels, name);
         }
+        true
+    });
+    if !found {
+        cmdq_error_bytes_id(item, &[b"channel ", name, b" not locked"].concat());
+        return cmd_retval::CMD_RETURN_ERROR;
     }
     cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Release the waiters and lockers that belong to a client that is gone.
-pub unsafe fn cmd_wait_for_client_lost(c: *mut client) {
-    unsafe {
-        for wei in cmd_wait_for_event_items() {
-            let wei = wei.as_ptr();
-            if cmdq_get_client((*wei).item) == c {
-                WAIT_EVENT_ITEMS.with_borrow_mut(|items| items.retain(|&i| i.as_ptr() != wei));
-                cmdq_continue((*wei).item);
-                cmd_wait_for_event_free(wei);
-            }
+pub fn cmd_wait_for_client_lost(c: ClientId) {
+    for key in cmd_wait_for_event_items() {
+        let waiter = WAIT_EVENT_ITEMS
+            .with_borrow(|items| items.iter().find(|wei| wei.id == key).map(|wei| wei.item));
+        if waiter.is_some_and(|waiter| cmdq_get_client_id(waiter) == Some(c)) {
+            cmd_wait_for_event_release(key);
         }
+    }
 
-        for wc in rb_foreach(&raw mut WAIT_CHANNELS).map(NonNull::as_ptr) {
-            for wi in tailq_foreach(&raw mut (*wc).waiters).map(NonNull::as_ptr) {
-                if cmdq_get_client((*wi).item) == c {
-                    cmdq_continue((*wi).item);
-                    tailq_remove(&raw mut (*wc).waiters, wi);
-                    free_(wi);
-                }
+    let names: Vec<Vec<u8>> = with_channels(|channels| channels.keys().cloned().collect());
+    for name in names {
+        with_channels(|channels| {
+            let Some(wc) = channels.get_mut(&name) else {
+                return;
+            };
+            for queue in [&mut wc.waiters, &mut wc.lockers] {
+                queue.retain(|&wi| {
+                    let mine = cmdq_get_client_id(wi) == Some(c);
+                    if mine {
+                        cmdq_continue_id(wi);
+                    }
+                    !mine
+                });
             }
-            for wi in tailq_foreach(&raw mut (*wc).lockers).map(NonNull::as_ptr) {
-                if cmdq_get_client((*wi).item) == c {
-                    cmdq_continue((*wi).item);
-                    tailq_remove(&raw mut (*wc).lockers, wi);
-                    free_(wi);
-                }
-            }
-            cmd_wait_for_remove_empty(wc);
-        }
+            cmd_wait_for_remove_empty(channels, &name);
+        });
     }
 }
 
-pub unsafe fn cmd_wait_for_flush() {
-    unsafe {
-        for wei in cmd_wait_for_event_items() {
-            let wei = wei.as_ptr();
-            WAIT_EVENT_ITEMS.with_borrow_mut(|items| items.retain(|&i| i.as_ptr() != wei));
-            cmdq_continue((*wei).item);
-            cmd_wait_for_event_free(wei);
-        }
+/// Let every waiter and locker go on, at the end of the server.
+pub fn cmd_wait_for_flush() {
+    for key in cmd_wait_for_event_items() {
+        cmd_wait_for_event_release(key);
+    }
 
-        for wc in rb_foreach(&raw mut WAIT_CHANNELS).map(NonNull::as_ptr) {
-            for wi in tailq_foreach(&raw mut (*wc).waiters).map(NonNull::as_ptr) {
-                cmdq_continue((*wi).item);
-                tailq_remove(&raw mut (*wc).waiters, wi);
-                free_(wi);
+    let names: Vec<Vec<u8>> = with_channels(|channels| channels.keys().cloned().collect());
+    for name in names {
+        with_channels(|channels| {
+            let Some(wc) = channels.get_mut(&name) else {
+                return;
+            };
+            for wi in wc.waiters.drain(..) {
+                cmdq_continue_id(wi);
             }
-            (*wc).woken = true;
-            for wi in tailq_foreach(&raw mut (*wc).lockers).map(NonNull::as_ptr) {
-                cmdq_continue((*wi).item);
-                tailq_remove(&raw mut (*wc).lockers, wi);
-                free_(wi);
+            wc.woken = true;
+            for wi in wc.lockers.drain(..) {
+                cmdq_continue_id(wi);
             }
-            (*wc).locked = false;
-            cmd_wait_for_remove(wc);
-        }
+            wc.locked = false;
+            cmd_wait_for_remove(channels, &name);
+        });
     }
 }

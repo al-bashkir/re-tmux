@@ -1,4 +1,6 @@
 // retmux only, tmux 3.8 has no such command.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_SET_AGENT_STATE_ENTRY: cmd_entry = cmd_entry {
@@ -12,51 +14,50 @@ pub static CMD_SET_AGENT_STATE_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::empty(),
-    exec: cmd_set_agent_state_exec,
+    exec: CmdExec::Safe(cmd_set_agent_state_exec),
 };
 
-unsafe fn cmd_set_agent_state_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    // SAFETY: the command has at most one argument and a target pane; the value of -i is a C
-    // string.
-    unsafe {
-        let args = cmd_get_args(self_);
-        let wp = (*cmdq_get_target(item)).wp;
+fn cmd_set_agent_state_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    // The target pane is found: the target flag does not allow a missing pane.
+    let Some(wp) = cmdq_get_target_id(item).wp.filter(|&wp| pane_exists(wp)) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
 
-        let id = cstr_bytes(args_get(args, b'i'));
-        if args_count(args) == 0 && id.is_none() {
-            let entry = cmd_get_entry(self_);
-            let usage = format!("usage: {} {}", entry.name, entry.usage);
-            cmdq_error_bytes(item, usage.as_bytes());
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
+    let id = args.flag_values(b'i').last().and_then(args_value::as_bytes);
+    if args.count() == 0 && id.is_none() {
+        let usage = format!("usage: {} {}", self_.entry.name, self_.entry.usage);
+        cmdq_error_bytes_id(item, usage.as_bytes());
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
 
-        // Check both words before anything changes.
-        if let Some(id) = id
-            && !persist_state::valid_agent_id(id)
-        {
-            cmdq_error_bytes(item, &[b"invalid session id: ", id].concat());
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-        let state = if args_count(args) == 0 {
-            None
-        } else {
-            let word = CStr::from_ptr(args_string(args, 0).cast()).to_bytes();
+    // Check both words before anything changes.
+    if let Some(id) = id
+        && !persist_state::valid_agent_id(id)
+    {
+        cmdq_error_bytes_id(item, &[b"invalid session id: ", id].concat());
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    let state = match args.string(0) {
+        None => None,
+        Some(word) => {
+            let word = word.to_bytes();
             let Ok(state) = AgentState::parse_report(word) else {
-                cmdq_error_bytes(item, &[b"invalid agent state: ", word].concat());
+                cmdq_error_bytes_id(item, &[b"invalid agent state: ", word].concat());
                 return cmd_retval::CMD_RETURN_ERROR;
             };
             Some(state)
-        };
+        }
+    };
 
-        if let Some(state) = state {
-            agents_report(wp, state);
-        }
-        if let Some(id) = id
-            && !agents_report_session(wp, id)
-        {
-            cmdq_error_bytes(item, b"no agent in pane");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
+    if let Some(state) = state {
+        agents_report(wp, state);
+    }
+    if let Some(id) = id
+        && !agents_report_session(wp, id)
+    {
+        cmdq_error_bytes_id(item, b"no agent in pane");
+        return cmd_retval::CMD_RETURN_ERROR;
     }
 
     cmd_retval::CMD_RETURN_NORMAL

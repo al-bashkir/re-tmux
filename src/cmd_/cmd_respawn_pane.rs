@@ -12,6 +12,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_RESPAWN_PANE_ENTRY: cmd_entry = cmd_entry {
@@ -24,64 +26,51 @@ pub static CMD_RESPAWN_PANE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::empty(),
-    exec: cmd_respawn_pane_exec,
+    exec: CmdExec::Safe(cmd_respawn_pane_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_respawn_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let mut sc: spawn_context = zeroed();
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let wp = (*target).wp;
-        let mut cause = null_mut();
+fn cmd_respawn_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let (Some(s), Some(wl), Some(wp)) = (target.s, target.wl, target.wp) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        sc.item = item;
-        sc.s = s;
-        sc.wl = wl;
-
-        sc.wp0 = wp;
-
-        args_to_vector(args, &raw mut sc.argc, &raw mut sc.argv);
-        sc.environ = environ_create().as_ptr();
-
-        let mut av = args_first_value(args, b'e');
-        while !av.is_null() {
-            environ_put(sc.environ, (*av).union_.string, environ_flags::empty());
-            av = args_next_value(av);
-        }
-
-        sc.idx = -1;
-        sc.cwd = args_get(args, b'c');
-
-        sc.flags = SPAWN_RESPAWN;
-        if args_has(args, 'E') {
-            sc.flags |= SPAWN_EMPTY;
-        }
-        if args_has(args, 'k') {
-            sc.flags |= SPAWN_KILL;
-        }
-
-        if spawn_pane(&raw mut sc, &raw mut cause).is_null() {
-            cmdq_error!(item, "respawn pane failed: {}", _s(cause));
-            free_(cause);
-            if !sc.argv.is_null() {
-                cmd_free_argv(sc.argc, sc.argv);
-            }
-            environ_free(sc.environ);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        (*wp).flags |= window_pane_flags::PANE_REDRAW;
-        server_redraw_window_borders((*wp).window);
-        server_status_window((*wp).window);
-
-        if !sc.argv.is_null() {
-            cmd_free_argv(sc.argc, sc.argv);
-        }
-        environ_free(sc.environ);
-        cmd_retval::CMD_RETURN_NORMAL
+    let mut env = Environ::new();
+    for av in args.flag_values(b'e') {
+        env.put(av.as_string().to_bytes(), environ_flags::empty());
     }
+
+    let mut flags = SPAWN_RESPAWN;
+    if args.has(b'E') {
+        flags |= SPAWN_EMPTY;
+    }
+    if args.has(b'k') {
+        flags |= SPAWN_KILL;
+    }
+
+    let spec = PaneSpec {
+        item: Some(item),
+        s,
+        wl,
+        tc: None,
+        wp0: Some(wp),
+        cell: None,
+        argv: args.to_vector(),
+        environ: env,
+        cwd: args.flag_values(b'c').last().map(args_value::as_string),
+        flags,
+    };
+    if let Err(cause) = spawn_pane_spec(&spec) {
+        cmdq_error_id!(item, "respawn pane failed: {}", cause);
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    window_pane_set_flags_id(wp, window_pane_flags::PANE_REDRAW);
+    if let Some(w) = pane_window_id(wp) {
+        server_redraw_window_borders_id(w);
+        server_status_window_id(w);
+    }
+    cmd_retval::CMD_RETURN_NORMAL
 }

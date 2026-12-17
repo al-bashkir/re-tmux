@@ -28,6 +28,8 @@
 // tokenizer is as lax as the C one (a value is read up to the next comma,
 // bracket, brace or white space), so the error texts and the places they point
 // at are the same as in tmux 3.8.
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 const ERROR_CTX_LEN: usize = 8;
@@ -78,7 +80,7 @@ fn byte_at(input: &[u8], i: usize) -> u8 {
 }
 
 /// Same set as C isspace.
-fn is_c_space(c: u8) -> bool {
+pub(crate) fn is_c_space(c: u8) -> bool {
     matches!(c, b' ' | 0x09..=0x0d)
 }
 

@@ -11,9 +11,10 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::libc::{SIGTERM, kill, pid_t};
+#![forbid(unsafe_code)]
+
+use crate::libc::{SIGTERM, pid_t};
 use crate::*;
-use crate::{args_parse, cmd, cmd_entry, cmd_flag, cmd_get_entry, cmd_retval, cmdq_item};
 
 pub static CMD_KILL_SERVER_ENTRY: cmd_entry = cmd_entry {
     name: "kill-server",
@@ -23,7 +24,7 @@ pub static CMD_KILL_SERVER_ENTRY: cmd_entry = cmd_entry {
     usage: "",
 
     flags: cmd_flag::empty(),
-    exec: cmd_kill_server_exec,
+    exec: CmdExec::Safe(cmd_kill_server_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
@@ -34,16 +35,15 @@ pub static CMD_START_SERVER_ENTRY: cmd_entry = cmd_entry {
     args: args_parse::new("", 0, 0, None),
     usage: "",
     flags: cmd_flag::CMD_STARTSERVER,
-    exec: cmd_kill_server_exec,
+    exec: CmdExec::Safe(cmd_kill_server_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_kill_server_exec(self_: *mut cmd, _: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_KILL_SERVER_ENTRY) {
-            kill(std::process::id() as pid_t, SIGTERM);
-        }
+fn cmd_kill_server_exec(self_: &cmd, _: CmdqItemId) -> cmd_retval {
+    if std::ptr::eq(self_.entry, &raw const CMD_KILL_SERVER_ENTRY) {
+        // The signal goes to this process, and C ignores the result.
+        let _ = sys::kill(std::process::id() as pid_t, SIGTERM);
     }
 
     cmd_retval::CMD_RETURN_NORMAL

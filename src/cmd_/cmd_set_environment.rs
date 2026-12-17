@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_SET_ENVIRONMENT_ENTRY: cmd_entry = cmd_entry {
@@ -27,87 +29,85 @@ pub static CMD_SET_ENVIRONMENT_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_set_environment_exec,
+    exec: CmdExec::Safe(cmd_set_environment_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_set_environment_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let env: *mut environ;
-        let name = args_string(args, 0);
-        let mut value: *const u8;
-        let tflag;
-        let mut expanded = null_mut();
-        let mut retval = cmd_retval::CMD_RETURN_NORMAL;
+/// What `set-environment` does to the variable.
+enum Change<'a> {
+    Unset,
+    Clear,
+    Set(environ_flags, &'a [u8]),
+}
 
-        'out: {
-            if *name == b'\0' {
-                cmdq_error!(item, "empty variable name");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            if !strchr_(name, '=').is_null() {
-                cmdq_error!(item, "variable name contains =");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
+fn cmd_set_environment_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let name = args.string(0).map_or(&[][..], CStr::to_bytes);
 
-            if args_count(args) < 2 {
-                value = null_mut();
-            } else {
-                value = args_string(args, 1);
-            }
-            if !value.is_null() && args_has(args, 'F') {
-                expanded = format_single_from_target(item, value);
-                value = expanded;
-            }
-            if args_has(args, 'g') {
-                env = GLOBAL_ENVIRON;
-            } else {
-                if (*target).s.is_null() {
-                    tflag = args_get_(args, 't');
-                    if !tflag.is_null() {
-                        cmdq_error!(item, "no such session: {}", _s(tflag));
-                    } else {
-                        cmdq_error!(item, "no current session");
-                    }
-                    retval = cmd_retval::CMD_RETURN_ERROR;
-                    break 'out;
-                }
-                env = (*(*target).s).environ;
-            }
-
-            if args_has(args, 'u') {
-                if !value.is_null() {
-                    cmdq_error!(item, "can't specify a value with -u");
-                    retval = cmd_retval::CMD_RETURN_ERROR;
-                    break 'out;
-                }
-                environ_unset(env, name);
-            } else if args_has(args, 'r') {
-                if !value.is_null() {
-                    cmdq_error!(item, "can't specify a value with -r");
-                    retval = cmd_retval::CMD_RETURN_ERROR;
-                    break 'out;
-                }
-                environ_clear(env, name);
-            } else {
-                if value.is_null() {
-                    cmdq_error!(item, "no value specified");
-                    retval = cmd_retval::CMD_RETURN_ERROR;
-                    break 'out;
-                }
-
-                if args_has(args, 'h') {
-                    environ_set_cstr(env, name, ENVIRON_HIDDEN, value);
-                } else {
-                    environ_set_cstr(env, name, environ_flags::empty(), value);
-                }
-            }
-        }
-
-        // out:
-        free_(expanded);
-        retval
+    if name.is_empty() {
+        cmdq_error_id!(item, "empty variable name");
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+    if name.contains(&b'=') {
+        cmdq_error_id!(item, "variable name contains =");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let mut value = args.string(1).map(|value| value.to_bytes().to_vec());
+    if args.has(b'F')
+        && let Some(text) = &value
+    {
+        value = Some(format_single_from_target_bytes(item, text));
+    }
+
+    let session = if args.has(b'g') {
+        None
+    } else {
+        let Some(s) = target.s else {
+            match args.flag_values(b't').last().and_then(args_value::as_bytes) {
+                Some(tflag) => cmdq_error_bytes_id(item, &[b"no such session: ", tflag].concat()),
+                None => cmdq_error_id!(item, "no current session"),
+            }
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+        Some(s)
+    };
+
+    let change = if args.has(b'u') {
+        if value.is_some() {
+            cmdq_error_id!(item, "can't specify a value with -u");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        Change::Unset
+    } else if args.has(b'r') {
+        if value.is_some() {
+            cmdq_error_id!(item, "can't specify a value with -r");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        Change::Clear
+    } else {
+        let Some(value) = &value else {
+            cmdq_error_id!(item, "no value specified");
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+        let flags = if args.has(b'h') {
+            ENVIRON_HIDDEN
+        } else {
+            environ_flags::empty()
+        };
+        Change::Set(flags, value)
+    };
+
+    let apply = |env: &mut Environ| match change {
+        Change::Unset => env.unset(name),
+        Change::Clear => env.clear(name),
+        Change::Set(flags, value) => env.set(name, flags, value),
+    };
+    match session {
+        Some(s) => with_session_environ(s, apply),
+        None => with_global_environ(apply),
+    };
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

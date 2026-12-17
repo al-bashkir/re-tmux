@@ -11,11 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
-const LIST_CLIENTS_TEMPLATE: *const u8 = c!(
-    "#{client_name}: #{session_name} [#{client_width}x#{client_height} #{client_termname}] #{?#{!=:#{client_uid},#{uid}},[user #{?client_user,#{client_user},#{client_uid},}] ,}#{?client_flags,(,}#{client_flags}#{?client_flags,),}"
-);
+const LIST_CLIENTS_TEMPLATE: &[u8] = b"#{client_name}: #{session_name} [#{client_width}x#{client_height} #{client_termname}] #{?#{!=:#{client_uid},#{uid}},[user #{?client_user,#{client_user},#{client_uid},}] ,}#{?client_flags,(,}#{client_flags}#{?client_flags,),}";
 
 pub static CMD_LIST_CLIENTS_ENTRY: cmd_entry = cmd_entry {
     name: "list-clients",
@@ -31,65 +31,46 @@ pub static CMD_LIST_CLIENTS_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_READONLY.union(cmd_flag::CMD_AFTERHOOK),
-    exec: cmd_list_clients_exec,
+    exec: CmdExec::Safe(cmd_list_clients_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_list_clients_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
+fn cmd_list_clients_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let s = if args.has(b't') {
+        cmdq_get_target_id(item).s
+    } else {
+        None
+    };
+    let c = cmdq_get_client_id(item);
 
-        let s = if args_has(args, 't') {
-            (*target).s
-        } else {
-            null_mut()
-        };
+    let template = args
+        .flag_values(b'F')
+        .last()
+        .and_then(args_value::as_bytes)
+        .unwrap_or(LIST_CLIENTS_TEMPLATE);
+    let filter = args.flag_values(b'f').last().and_then(args_value::as_bytes);
 
-        let mut template = args_get(args, b'F');
-        if template.is_null() {
-            template = LIST_CLIENTS_TEMPLATE;
-        }
-        let filter = args_get(args, b'f');
+    let Some(sort_crit) = sort_criteria_of_args_checked(args, item) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
 
-        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
-            return cmd_retval::CMD_RETURN_ERROR;
-        };
-
-        let mut idx = 0;
-        for c in sort_get_clients(&sort_crit) {
-            if (*c).session.is_null() || (!s.is_null() && s != (*c).session) {
-                continue;
-            }
-
-            let ft = format_create(
-                cmdq_get_client(item),
-                item,
-                FORMAT_NONE,
-                format_flags::empty(),
-            );
-            format_add!(ft, "line", "{idx}");
-            format_defaults(ft, c, None, None, None);
-
-            let flag;
-            if !filter.is_null() {
-                let expanded = format_expand(ft, filter);
-                flag = format_true(expanded);
-                free_(expanded);
-            } else {
-                flag = true;
-            }
-            if flag {
-                let line = format_expand(ft, template);
-                cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
-                free_(line);
-            }
-
-            format_free(ft);
-
-            idx += 1;
+    // tmux 3.8 sets line to the place in the list of all the clients, also for the clients that
+    // are not listed.
+    for (idx, tc) in sort_get_client_ids(&sort_crit).into_iter().enumerate() {
+        let session = client_flags_and_session(tc).and_then(|(_, session)| session);
+        if session.is_none() || (s.is_some() && s != session) {
+            continue;
         }
 
-        cmd_retval::CMD_RETURN_NORMAL
+        let mut ft = FormatTree::new(c, Some(item), FORMAT_NONE, format_flags::empty());
+        ft.add("line", idx);
+        ft.defaults(Some(tc), None, None, None);
+
+        if filter.is_none_or(|filter| format_true_bytes(&ft.expand(filter))) {
+            cmdq_print_bytes_id(item, &ft.expand(template));
+        }
     }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

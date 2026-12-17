@@ -11,12 +11,17 @@
 //!
 //! `RETMUX_TEST_SYSROOT` is a prefix for the /proc and /sys paths, so a regress script can give
 //! fixed values. It is not for the values of one client, nor for the memory of tmux.
-use crate::agent_sidebar::client_options;
+//!
+//! The calls of the system (the time zone, the list of interfaces, the user database, the name of
+//! the host, the size of a page and the calls of macOS) are in `libc.rs` and `sys.rs`.
+#![forbid(unsafe_code)]
+
+use crate::agent_sidebar::ClientOptions;
 use crate::bar_plugin::tool_result;
 #[cfg(target_os = "macos")]
 use crate::bar_tools::{PMSET_COMMAND, pmset_batteries};
 use crate::bar_tools::{TAILSCALE_COMMAND, tailscale_text};
-use crate::options_::{options_get_number___, options_get_user};
+use crate::options_::{OptionsOwner, options_get_user, options_read};
 use crate::*;
 use std::cell::RefCell;
 #[cfg(not(target_os = "macos"))]
@@ -838,14 +843,9 @@ pub struct ContinuumOptions {
 /// A time as `%F %T` in the local time zone (the form of `date '+%F %T'`).
 pub fn local_time_text(secs: i64) -> Vec<u8> {
     // shortcut: a 32-bit time_t wraps the dates after 2038; use a wider type if one is needed.
-    let secs = secs as libc::time_t;
-    // SAFETY: tm holds integers (and a pointer to a name that all zero bytes leave null), so all
-    // zero bytes are a valid value.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers are valid for the call, which writes only to `tm`.
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+    let Some(tm) = crate::libc::local_time(secs as libc::time_t) else {
         return Vec::new();
-    }
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         i64::from(tm.tm_year) + 1900,
@@ -945,9 +945,8 @@ fn read_batteries() -> Vec<Battery> {
 
 /// The batteries of a Mac: `pmset` runs as a job (see `bar_tools.rs`); no result yet is no battery.
 #[cfg(target_os = "macos")]
-unsafe fn read_batteries(c: *mut client) -> Vec<Battery> {
-    // SAFETY: the caller gives a valid client.
-    match unsafe { tool_result(b"battery", PMSET_COMMAND, 5, c) } {
+fn read_batteries(c: ClientId) -> Vec<Battery> {
+    match tool_result(b"battery", PMSET_COMMAND, 5, c) {
         Some(r) if r.exit == Some(0) => pmset_batteries(&r.output),
         _ => Vec::new(),
     }
@@ -960,25 +959,7 @@ fn read_cpu_times() -> Option<CpuTimes> {
 
 #[cfg(target_os = "macos")]
 fn read_cpu_times() -> Option<CpuTimes> {
-    let mut info = libc::host_cpu_load_info {
-        cpu_ticks: [0; libc::CPU_STATE_MAX as usize],
-    };
-    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
-    // SAFETY: `info` is a host_cpu_load_info and `count` is its size in integers, as the call needs;
-    // the call writes at most `count` integers into it.
-    #[expect(deprecated)]
-    let rc = unsafe {
-        libc::host_statistics(
-            libc::mach_host_self(),
-            libc::HOST_CPU_LOAD_INFO,
-            (&raw mut info).cast(),
-            &mut count,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let ticks = info.cpu_ticks.map(u64::from);
+    let ticks = crate::sys::host_cpu_ticks()?.map(u64::from);
     Some(CpuTimes {
         total: ticks.iter().sum(),
         idle: ticks[libc::CPU_STATE_IDLE as usize],
@@ -999,10 +980,7 @@ fn read_load() -> Option<[f64; 3]> {
 
 #[cfg(target_os = "macos")]
 fn read_load() -> Option<[f64; 3]> {
-    let mut load = [0.0; 3];
-    // SAFETY: `load` has the 3 doubles that the call may write.
-    let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
-    (n == 3).then_some(load)
+    crate::sys::getloadavg()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1014,45 +992,15 @@ fn read_memory() -> Option<(u64, u64)> {
 /// (the active, wired, compressed and speculative pages are used).
 #[cfg(target_os = "macos")]
 fn read_memory() -> Option<(u64, u64)> {
-    let mut total: u64 = 0;
-    let mut len = size_of::<u64>();
-    // SAFETY: `total` has the `len` bytes that the call may write; the name is a C string.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&raw mut total).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    // SAFETY: vm_statistics64 holds integers only, so all zero bytes are a valid value.
-    let mut info: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
-    let mut count = libc::HOST_VM_INFO64_COUNT;
-    // SAFETY: `info` is a vm_statistics64 and `count` is its size in integers, as the call needs;
-    // the call writes at most `count` integers into it.
-    #[expect(deprecated)]
-    let rc = unsafe {
-        libc::host_statistics64(
-            libc::mach_host_self(),
-            libc::HOST_VM_INFO64,
-            (&raw mut info).cast(),
-            &mut count,
-        )
-    };
-    // SAFETY: sysconf has no pointer argument.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if rc != 0 || page <= 0 {
-        return None;
-    }
-    let pages = u64::from(info.active_count)
-        + u64::from(info.wire_count)
-        + u64::from(info.compressor_page_count)
-        + u64::from(info.speculative_count);
-    let used = pages.saturating_mul(page as u64);
+    let total = crate::sys::hw_memsize()?;
+    let info = crate::sys::host_vm_pages();
+    let page = crate::sys::page_size().filter(|&page| page > 0)?;
+    let info = info?;
+    let pages = u64::from(info.active)
+        + u64::from(info.wired)
+        + u64::from(info.compressor)
+        + u64::from(info.speculative);
+    let used = pages.saturating_mul(page);
     Some((total / 1024, total.saturating_sub(used) / 1024))
 }
 
@@ -1064,46 +1012,18 @@ fn read_uptime() -> Option<u64> {
 /// The seconds since the boot time of the system.
 #[cfg(target_os = "macos")]
 fn read_uptime() -> Option<u64> {
-    let mut boot = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let mut len = size_of::<libc::timeval>();
-    // SAFETY: `boot` has the `len` bytes that the call may write; the name is a C string.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.boottime".as_ptr(),
-            (&raw mut boot).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
+    let boot = crate::sys::boot_time_secs()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    now.checked_sub(u64::try_from(boot.tv_sec).ok()?)
+    now.checked_sub(u64::try_from(boot).ok()?)
 }
 
 /// The machine of `uname` (it does not change while the server runs).
 fn machine() -> &'static [u8] {
     static MACHINE: OnceLock<Vec<u8>> = OnceLock::new();
-    MACHINE.get_or_init(|| {
-        // SAFETY: utsname holds arrays of characters only, so all zero bytes are a valid value.
-        let mut name: libc::utsname = unsafe { std::mem::zeroed() };
-        // SAFETY: `name` is a utsname, which the call fills.
-        if unsafe { libc::uname(&mut name) } != 0 {
-            return Vec::new();
-        }
-        // SAFETY: after a good call `machine` is a C string inside the array.
-        unsafe { CStr::from_ptr(name.machine.as_ptr()) }
-            .to_bytes()
-            .to_vec()
-    })
+    MACHINE.get_or_init(|| crate::sys::uname().map_or_default(|name| name.machine))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1149,9 +1069,7 @@ fn read_temp() -> Option<(i64, bool)> {
 /// `/proc/<pid>/task/<tid>/children`, not by a scan of /proc, and /proc is the real one.
 #[cfg(not(target_os = "macos"))]
 fn read_tmux_ram() -> Option<u64> {
-    // SAFETY: sysconf has no pointer argument.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let page_kb = u64::try_from(page).ok()? / 1024;
+    let page_kb = crate::sys::page_size()? / 1024;
     let mut seen = HashSet::new();
     let mut todo = vec![std::process::id()];
     let mut total = 0u64;
@@ -1239,72 +1157,27 @@ fn read_bandwidth(
 
 /// The IPv4 address of each interface that has one.
 fn read_addresses() -> Vec<(Vec<u8>, Ipv4Addr)> {
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `list` is the place where the call puts the head of its list; it is freed below.
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut node = list;
-    while !node.is_null() {
-        // SAFETY: `node` is an entry of the list of getifaddrs, which lives until freeifaddrs.
-        let entry = unsafe { &*node };
-        node = entry.ifa_next;
-        if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
-            continue;
-        }
-        // SAFETY: `ifa_addr` is not null, so it points to a sockaddr.
-        if i32::from(unsafe { (*entry.ifa_addr).sa_family }) != libc::AF_INET {
-            continue;
-        }
-        // SAFETY: the family is AF_INET, so the address is a sockaddr_in; the name is a C string.
-        let (sin, name) = unsafe {
-            (
-                &*entry.ifa_addr.cast::<libc::sockaddr_in>(),
-                CStr::from_ptr(entry.ifa_name),
-            )
-        };
-        let address = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-        out.push((name.to_bytes().to_vec(), address));
-    }
-    // SAFETY: `list` came from a good getifaddrs and nothing points into it any more.
-    unsafe { libc::freeifaddrs(list) };
-    out
+    crate::sys::ipv4_addresses()
 }
 
 // ---- Values of one client ----
 
-/// The window that the client shows, or None for a client with no session.
-///
-/// # Safety
-/// `c` is a valid client.
-unsafe fn client_window(c: *mut client) -> Option<*mut window> {
-    // SAFETY: the caller gives a valid client; its session, the current link of that and the window
-    // of the link are valid when they are not null.
-    unsafe {
-        let s = (*c).session;
-        if s.is_null() {
-            return None;
-        }
-        let wl = (*s).curw;
-        if wl.is_null() {
-            return None;
-        }
-        Some((*wl).window).filter(|w| !w.is_null())
-    }
+/// The working directory of the foreground process of the terminal of the active pane of the
+/// window, or None if the window has no pane, the pane has no terminal, or the system says nothing.
+fn active_cwd(w: WindowId) -> Option<Vec<u8>> {
+    let pane = window_active_id(w)?;
+    with_state(|st| st.panes.with_any(pane, |p| p.pty().and_then(process_cwd))).flatten()
 }
 
-/// The terminal of the active pane of the window, or None if it has no pane.
-///
-/// # Safety
-/// `w` is a valid window.
-unsafe fn active_fd(w: *mut window) -> Option<i32> {
-    // SAFETY: the caller gives a valid window; its active pane is valid when it is not null.
-    unsafe {
-        Some((*w).active)
-            .filter(|wp| !wp.is_null())
-            .map(|wp| (*wp).fd)
-    }
+/// The command line of the foreground process of the terminal of the active pane of the window: the
+/// words are separated by NUL. The outer None is for a window that has no pane, the inner one for a
+/// pane that has no terminal or no known command line.
+fn active_cmdline(w: WindowId) -> Option<Option<Vec<u8>>> {
+    let pane = window_active_id(w)?;
+    with_state(|st| {
+        st.panes
+            .with_any(pane, |p| p.pty().and_then(foreground_cmdline))
+    })
 }
 
 /// The home of the server (the one that tmux uses for `~`), empty if it has none.
@@ -1322,29 +1195,12 @@ fn now_secs() -> i64 {
 /// The name of the user of the server (it does not change while the server runs).
 fn local_user() -> &'static [u8] {
     static USER: OnceLock<Vec<u8>> = OnceLock::new();
-    USER.get_or_init(|| {
-        // SAFETY: getuid has no arguments; getpwuid gives NULL or a valid entry.
-        let entry = unsafe { libc::getpwuid(libc::getuid()) };
-        if entry.is_null() {
-            return Vec::new();
-        }
-        // SAFETY: the entry is valid, so its name is a C string.
-        unsafe { CStr::from_ptr((*entry).pw_name) }
-            .to_bytes()
-            .to_vec()
-    })
+    USER.get_or_init(|| crate::libc::user_name(crate::sys::getuid()).unwrap_or_default())
 }
 
 /// The name of this machine, as the command `hostname` shows it.
 fn hostname() -> Vec<u8> {
-    let mut name = [0u8; 256];
-    // SAFETY: `name` has the number of bytes that is given; the call writes at most that many.
-    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
-        return Vec::new();
-    }
-    // A name that was cut has no NUL at the end.
-    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    name[..end].to_vec()
+    crate::libc::host_name().unwrap_or_default()
 }
 
 /// The `User` for `host` in `~/.ssh/config`, else in `/etc/ssh/ssh_config`.
@@ -1365,10 +1221,15 @@ fn ssh_user_from_config(host: &[u8]) -> Option<Vec<u8>> {
         })
 }
 
-/// The text of `ssh-session` for the pane on terminal `fd`: `user@host` (with `:port`) when its
-/// foreground program is ssh, else `user@hostname` of this machine (empty if `only_when_connected`).
-fn ssh_session_text(fd: i32, show_port: bool, only_when_connected: bool) -> Vec<u8> {
-    match foreground_cmdline(fd).and_then(|line| ssh_target(&line)) {
+/// The text of `ssh-session` for a pane whose foreground program has the command line `cmdline`:
+/// `user@host` (with `:port`) when the program is ssh, else `user@hostname` of this machine (empty
+/// if `only_when_connected`).
+fn ssh_session_text(
+    cmdline: Option<Vec<u8>>,
+    show_port: bool,
+    only_when_connected: bool,
+) -> Vec<u8> {
+    match cmdline.and_then(|line| ssh_target(&line)) {
         Some(target) => {
             let user = target
                 .user
@@ -1387,14 +1248,14 @@ fn ssh_session_text(fd: i32, show_port: bool, only_when_connected: bool) -> Vec<
 
 /// The time of the last save of tmux-resurrect: the date of its file `last`, in the directory
 /// `@resurrect-dir`, else `~/.tmux/resurrect` if that exists, else under `$XDG_DATA_HOME`.
-fn resurrect_last_save(oo: &options) -> Option<i64> {
+fn resurrect_last_save(oo: ClientOptions) -> Option<i64> {
     if home().is_empty() {
         return None;
     }
     let home_dir = Path::new(OsStr::from_bytes(home()));
-    let dir = match options_get_user(oo, "@resurrect-dir").filter(|dir| !dir.is_empty()) {
+    let dir = match oo.user("@resurrect-dir").filter(|dir| !dir.is_empty()) {
         Some(dir) => {
-            let dir = expand_resurrect_dir(dir, home(), &hostname());
+            let dir = expand_resurrect_dir(&dir, home(), &hostname());
             PathBuf::from(OsStr::from_bytes(&dir))
         }
         None if home_dir.join(".tmux/resurrect").is_dir() => home_dir.join(".tmux/resurrect"),
@@ -1414,21 +1275,46 @@ fn is_true(value: &[u8]) -> bool {
     matches!(value, b"true" | b"on" | b"yes" | b"1")
 }
 
-pub(crate) fn text_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
-    options_get_user(oo, name).map_or_else(|| default.as_bytes().to_vec(), <[u8]>::to_vec)
+/// The options that the option readers below read: the options of a client, or the set of an owner
+/// (the persist code reads the global session options).
+pub(crate) trait UserOptions: Copy {
+    /// The value of the user option `name` (it starts with @), or none if it is not set.
+    fn user_value(self, name: &str) -> Option<Vec<u8>>;
 }
 
-pub(crate) fn flag_option(oo: &options, name: &str, default: bool) -> bool {
-    options_get_user(oo, name).map_or(default, is_true)
+impl UserOptions for ClientOptions {
+    fn user_value(self, name: &str) -> Option<Vec<u8>> {
+        self.user(name)
+    }
+}
+
+impl UserOptions for OptionsOwner {
+    fn user_value(self, name: &str) -> Option<Vec<u8>> {
+        options_read(&[self], |sets| options_get_user(sets[0], name)).flatten()
+    }
+}
+
+pub(crate) fn text_option(oo: impl UserOptions, name: &str, default: &str) -> Vec<u8> {
+    oo.user_value(name)
+        .unwrap_or_else(|| default.as_bytes().to_vec())
+}
+
+pub(crate) fn flag_option(oo: impl UserOptions, name: &str, default: bool) -> bool {
+    oo.user_value(name).map_or(default, |value| is_true(&value))
 }
 
 /// A number option; a value that is not a number (or is below 0) is 0, and no value is `default`.
-pub(crate) fn number_option<T: FromStr + Default>(oo: &options, name: &str, default: T) -> T {
-    options_get_user(oo, name).map_or(default, |value| parse_number(value).unwrap_or_default())
+pub(crate) fn number_option<T: FromStr + Default>(
+    oo: impl UserOptions,
+    name: &str,
+    default: T,
+) -> T {
+    oo.user_value(name)
+        .map_or(default, |value| parse_number(&value).unwrap_or_default())
 }
 
 /// A label that is the word `false` is no label.
-fn label_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
+fn label_option(oo: ClientOptions, name: &str, default: &str) -> Vec<u8> {
     let label = text_option(oo, name, default);
     if label == b"false" { Vec::new() } else { label }
 }
@@ -1444,12 +1330,10 @@ pub(crate) fn padded(text: &[u8]) -> Vec<u8> {
 
 /// The markup of one data word for the client: its text with the padding spaces, escaped as a text
 /// of the line (the time is a strftime format on purpose); empty when there is nothing to show.
-///
-/// # Safety
-/// `c` is a valid client.
-pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
-    // SAFETY: the caller gives a valid client.
-    let oo = unsafe { client_options(&*c) };
+pub fn data_markup(word: BarWord, c: ClientId) -> Vec<u8> {
+    let Some(oo) = with_client(c, ClientOptions::of) else {
+        return Vec::new();
+    };
     let now = Instant::now();
     let opt = |name: &str| format!("@bar-{}-{name}", data_name(word));
     let text = match word {
@@ -1458,8 +1342,7 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             let list = CACHES
                 .with_borrow_mut(|c| c.batteries.get(now, FRESH, |_| read_batteries()).clone());
             #[cfg(target_os = "macos")]
-            // SAFETY: the caller gives a valid client.
-            let list = unsafe { read_batteries(c) };
+            let list = read_batteries(c);
             battery_text(
                 &list,
                 &BatteryOptions {
@@ -1546,24 +1429,17 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             if text.is_empty() {
                 // No VPN interface: Tailscale with an exit node counts as a VPN.
                 let interval = number_option(oo, &opt("interval"), 5);
-                // SAFETY: the caller gives a valid client.
-                unsafe { tool_result(b"network-vpn", TAILSCALE_COMMAND, interval, c) }
+                tool_result(b"network-vpn", TAILSCALE_COMMAND, interval, c)
                     .map_or_else(Vec::new, |r| {
-                        tailscale_text(&r, options_get_user(oo, &opt("label")), verbose)
+                        tailscale_text(&r, oo.user(&opt("label")).as_deref(), verbose)
                     })
             } else {
                 text
             }
         }
         BarWord::Cwd => {
-            // SAFETY: the client is valid; so is the active pane of its window. The path is
-            // that of `pane_current_path` and is copied at once (the call gives a buffer).
-            let path = unsafe {
-                client_window(c).and_then(|w| active_fd(w)).and_then(|fd| {
-                    let cwd = osdep_get_cwd(fd);
-                    (!cwd.is_null()).then(|| CStr::from_ptr(cwd.cast()).to_bytes().to_vec())
-                })
-            };
+            // The path is that of `pane_current_path`.
+            let path = client_window(c).and_then(active_cwd);
             cwd_text(
                 &path.unwrap_or_default(),
                 home(),
@@ -1572,11 +1448,9 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             )
         }
         BarWord::AttachedClients => {
-            // SAFETY: the client is valid, and so is its session when it is not null.
-            let attached = unsafe {
-                let s = (*c).session;
-                (!s.is_null()).then(|| (*s).attached as usize)
-            };
+            let attached = with_client(c, client_session_id)
+                .flatten()
+                .and_then(|s| with_state(|st| st.sessions.with_any(s, |s| s.attached as usize)));
             attached.map_or_default(|n| {
                 clients_text(
                     n,
@@ -1589,11 +1463,11 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             })
         }
         BarWord::SynchronizePanes => {
-            // SAFETY: the client is valid; so is its window, with its options.
-            let on = unsafe {
-                client_window(c)
-                    .map(|w| options_get_number___::<i64>(&*(*w).options, "synchronize-panes") != 0)
-            };
+            let on = client_window(c).and_then(|w| {
+                OptionsSource::Window(w)
+                    .number("synchronize-panes")
+                    .map(|number| number != 0)
+            });
             let label = text_option(oo, &opt("label"), "Sync");
             match on {
                 None => Vec::new(),
@@ -1608,11 +1482,10 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             }
         }
         BarWord::SshSession => {
-            // SAFETY: the client is valid; so is its window.
-            let fd = unsafe { client_window(c).and_then(|w| active_fd(w)) };
-            fd.map_or_default(|fd| {
+            let cmdline = client_window(c).and_then(active_cmdline);
+            cmdline.map_or_default(|cmdline| {
                 ssh_session_text(
-                    fd,
+                    cmdline,
                     flag_option(oo, &opt("show-port"), false),
                     flag_option(oo, &opt("only-when-connected"), false),
                 )
@@ -1622,8 +1495,8 @@ pub unsafe fn data_markup(word: BarWord, c: *mut client) -> Vec<u8> {
             // The numbers are those of tmux-continuum; a value that is not a number is 0 (off).
             let interval: i64 = number_option(oo, "@continuum-save-interval", 15);
             let last: Option<i64> = if interval > 0 {
-                options_get_user(oo, "@continuum-save-last-timestamp")
-                    .and_then(parse_number)
+                oo.user("@continuum-save-last-timestamp")
+                    .and_then(|text| parse_number(&text))
                     .or_else(|| resurrect_last_save(oo))
             } else {
                 None

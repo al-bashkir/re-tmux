@@ -12,6 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_KILL_PANE_ENTRY: cmd_entry = cmd_entry {
@@ -24,95 +26,85 @@ pub static CMD_KILL_PANE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_kill_pane_exec,
+    exec: CmdExec::Safe(cmd_kill_pane_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_kill_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let wp = (*target).wp;
-        let filter = args_get_(args, 'f');
+fn cmd_kill_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let filter = args.flag_values(b'f').last().and_then(args_value::as_bytes);
 
-        if !filter.is_null() && !args_has(args, 'a') {
-            cmdq_error!(item, "-f only valid with -a");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        if args_has(args, 'a') {
-            return cmd_kill_pane_all(item, filter);
-        }
-
-        if wp.is_null() {
-            cmdq_error!(item, "no active pane to kill");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-        server_kill_pane(wp);
-        cmd_retval::CMD_RETURN_NORMAL
+    if filter.is_some() && !args.has(b'a') {
+        cmdq_error_id!(item, "-f only valid with -a");
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+
+    if args.has(b'a') {
+        let (Some(s), Some(wl)) = (target.s, target.wl) else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        return cmd_kill_pane_all(item, s, wl, target.wp, filter);
+    }
+
+    let Some(wp) = target.wp else {
+        cmdq_error_id!(item, "no active pane to kill");
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    server_kill_pane_id(wp);
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Kill all panes except the target, or those of them for which `filter` is true.
-unsafe fn cmd_kill_pane_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retval {
-    unsafe {
-        let target = cmdq_get_target(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let wp = (*target).wp;
+fn cmd_kill_pane_all(
+    item: CmdqItemId,
+    s: SessionId,
+    wl: WinlinkId,
+    wp: Option<PaneId>,
+    filter: Option<&[u8]>,
+) -> cmd_retval {
+    let Some(w) = winlink_window(wl) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        server_unzoom_window((*wl).window);
-        for loopwp in
-            tailq_foreach::<_, discr_entry>(&raw mut (*(*wl).window).panes).map(NonNull::as_ptr)
-        {
-            if loopwp == wp {
-                continue;
-            }
-            if !cmd_kill_filter(item, s, wl, loopwp, filter) {
-                continue;
-            }
-            server_client_remove_pane(loopwp);
-            layout_close_pane(loopwp);
-            window_remove_pane((*wl).window, loopwp);
+    server_unzoom_window_id(w);
+    for loopwp in window_pane_ids_of(w, PaneList::Panes) {
+        if Some(loopwp) == wp {
+            continue;
         }
-        server_redraw_window((*wl).window);
-        cmd_retval::CMD_RETURN_NORMAL
+        if !cmd_kill_filter_id(item, Some(s), Some(wl), Some(loopwp), filter) {
+            continue;
+        }
+        server_client_remove_pane_id(loopwp);
+        layout_close_pane(loopwp);
+        window_remove_pane_id(w, loopwp);
     }
+    server_redraw_window_id(w);
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// True if there is no filter or the filter format is true for the session, window and pane (the
-/// window and pane may be null). C has one copy of this per kill command.
-pub unsafe fn cmd_kill_filter(
-    item: *mut cmdq_item,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-    filter: *const u8,
+/// window and pane may be none). C has one copy of this per kill command.
+pub fn cmd_kill_filter_id(
+    item: CmdqItemId,
+    s: Option<SessionId>,
+    wl: Option<WinlinkId>,
+    wp: Option<PaneId>,
+    filter: Option<&[u8]>,
 ) -> bool {
-    unsafe {
-        if filter.is_null() {
-            return true;
-        }
+    let Some(filter) = filter else {
+        return true;
+    };
 
-        let ft = format_create(
-            cmdq_get_client(item),
-            item,
-            FORMAT_NONE,
-            format_flags::empty(),
-        );
-        format_defaults(
-            ft,
-            null_mut(),
-            NonNull::new(s),
-            NonNull::new(wl),
-            NonNull::new(wp),
-        );
+    let mut ft = FormatTree::new(
+        cmdq_get_client_id(item),
+        Some(item),
+        FORMAT_NONE,
+        format_flags::empty(),
+    );
+    ft.defaults(None, s, wl, wp);
 
-        let expanded = format_expand(ft, filter);
-        let flag = format_true(expanded);
-        free_(expanded);
-
-        format_free(ft);
-        flag
-    }
+    // The result is true if it is not empty and not "0" (`format_true`).
+    let expanded = ft.expand(filter);
+    !expanded.is_empty() && expanded != b"0"
 }

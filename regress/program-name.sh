@@ -1,9 +1,10 @@
 #!/bin/sh
 
-# The program calls itself retmux: the usage text, the option errors and the
-# socket directory (TMUX_TMPDIR/retmux-UID) carry that name, so retmux does not
-# use the server of a C tmux on the same machine. Fails on tmux 3.8 on purpose:
-# C tmux says tmux and uses the directory tmux-UID.
+# Run as retmux, the program calls itself retmux: the usage text and the option
+# errors carry the name that the program runs as, and the socket directory
+# (TMUX_TMPDIR/retmux-UID) is fixed, so retmux does not use the server of a C
+# tmux on the same machine. Fails on tmux 3.8 on purpose: C tmux says tmux and
+# uses the directory tmux-UID.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -13,14 +14,18 @@ TMP=$(mktemp -d) || exit 1
 trap 'TMUX_TMPDIR=$TMP $TEST_TMUX -Ltest kill-server 2>/dev/null; rm -rf "$TMP"' 0 1 15
 fail() { echo "$1"; exit 1; }
 
-case "$($TEST_TMUX -h 2>&1)" in
+# The usage text and the option errors carry the short name of argv[0]: run the
+# program as retmux (see program-name-argv0.sh for other names).
+ln -s "$(readlink -f "$TEST_TMUX")" "$TMP/retmux" || exit 1
+
+case "$("$TMP/retmux" -h 2>&1)" in
 "usage: retmux "*) ;;
-*) fail "usage: $($TEST_TMUX -h 2>&1 | head -n 1)" ;;
+*) fail "usage: $("$TMP/retmux" -h 2>&1 | head -n 1)" ;;
 esac
 
-case "$($TEST_TMUX -Z 2>&1 | head -n 1)" in
+case "$("$TMP/retmux" -Z 2>&1 | head -n 1)" in
 "retmux: unknown option -- Z") ;;
-*) fail "option error: $($TEST_TMUX -Z 2>&1 | head -n 1)" ;;
+*) fail "option error: $("$TMP/retmux" -Z 2>&1 | head -n 1)" ;;
 esac
 
 export TMUX_TMPDIR=$TMP

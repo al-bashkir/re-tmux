@@ -3,13 +3,14 @@
 //! pure function builds the shell command (every value is quoted) and a pure function turns the
 //! result of the run (the exit code and the whole output) into the text of the block. The server
 //! never waits for a tool, and never reads a directory of a pane: the tool does, in a job.
-use crate::agent_sidebar::client_options;
+#![forbid(unsafe_code)]
+
+use crate::agent_sidebar::ClientOptions;
 use crate::bar_data::{
     Battery, data_name, flag_option, labelled, number_option, padded, parse_battery, parse_number,
     sys_path, text_option,
 };
 use crate::bar_plugin::{ToolResult, clean_text, expand_bytes, sh_quote, tool_result};
-use crate::options_::options_get_user;
 use crate::*;
 
 /// The platform that a command is made for. The builders take it as an argument, so the commands
@@ -70,8 +71,8 @@ impl Default for VcsOptions {
 }
 
 /// The first word of a symbol option (the value is split on spaces); no value is `default`.
-fn symbol_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
-    options_get_user(oo, name).map_or_else(
+fn symbol_option(oo: ClientOptions, name: &str, default: &str) -> Vec<u8> {
+    oo.user(name).map_or_else(
         || default.as_bytes().to_vec(),
         |value| {
             value
@@ -84,7 +85,7 @@ fn symbol_option(oo: &options, name: &str, default: &str) -> Vec<u8> {
 }
 
 /// The options of a version control word.
-pub fn vcs_options(oo: &options, word: &str) -> VcsOptions {
+pub fn vcs_options(oo: ClientOptions, word: &str) -> VcsOptions {
     let opt = |name: &str| format!("@bar-{word}-{name}");
     VcsOptions {
         disable_status: flag_option(oo, &opt("disable-status"), false),
@@ -94,8 +95,9 @@ pub fn vcs_options(oo: &options, word: &str) -> VcsOptions {
         no_untracked: flag_option(oo, &opt("no-untracked-files"), false),
         show_remote: flag_option(oo, &opt("show-remote-status"), false),
         show_repo_name: flag_option(oo, &opt("show-repo-name"), false),
-        truncate: options_get_user(oo, &opt("truncate-length"))
-            .and_then(parse_number::<usize>)
+        truncate: oo
+            .user(&opt("truncate-length"))
+            .and_then(|text| parse_number::<usize>(&text))
             .filter(|&n| n > 0),
     }
 }
@@ -1243,13 +1245,12 @@ pub fn tailscale_text(r: &ToolResult, label: Option<&[u8]>, verbose: bool) -> Ve
 // ---- The line builder ----
 
 /// The block text of a tool word for the client: padded and escaped, or empty when the word has
-/// nothing to show (then the bar draws nothing for it).
-///
-/// # Safety
-/// `c` is a valid client with a session; `ft` is a valid format tree of it, with no jobs.
-pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -> Vec<u8> {
-    // SAFETY: the caller gives a valid client.
-    let oo = unsafe { client_options(&*c) };
+/// nothing to show (then the bar draws nothing for it). `ft` is a format tree of the client, with
+/// no jobs.
+pub fn tool_markup(word: BarWord, c: ClientId, ft: &FormatTree) -> Vec<u8> {
+    let Some(oo) = with_client(c, ClientOptions::of) else {
+        return Vec::new();
+    };
     let name = data_name(word);
     let opt = |suffix: &str| format!("@bar-{name}-{suffix}");
     let default_interval = match word {
@@ -1257,8 +1258,7 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
         _ => DEFAULT_INTERVAL,
     };
     let interval: u64 = number_option(oo, &opt("interval"), default_interval);
-    // SAFETY: the caller gives a valid tree.
-    let dir = unsafe { expand_bytes(ft, b"#{pane_current_path}") };
+    let dir = expand_bytes(ft, b"#{pane_current_path}");
     // These words run in the directory of the session (see `start_run`), not in that of the pane.
     let needs_dir = !matches!(
         word,
@@ -1280,10 +1280,7 @@ pub unsafe fn tool_markup(word: BarWord, c: *mut client, ft: *mut format_tree) -
     if needs_dir && dir.is_empty() {
         return Vec::new();
     }
-    let run = |command: &[u8]| {
-        // SAFETY: the caller gives a valid client.
-        unsafe { tool_result(name.as_bytes(), command, interval, c) }
-    };
+    let run = |command: &[u8]| tool_result(name.as_bytes(), command, interval, c);
     let text = match word {
         BarWord::Git => {
             let o = vcs_options(oo, name);

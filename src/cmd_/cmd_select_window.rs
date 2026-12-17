@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -28,7 +29,7 @@ pub static CMD_SELECT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: cmd_select_window_exec,
+    exec: CmdExec::Safe(cmd_select_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -46,7 +47,7 @@ pub static CMD_NEXT_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: cmd_select_window_exec,
+    exec: CmdExec::Safe(cmd_select_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -64,7 +65,7 @@ pub static CMD_PREVIOUS_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: cmd_select_window_exec,
+    exec: CmdExec::Safe(cmd_select_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -82,77 +83,83 @@ pub static CMD_LAST_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: cmd_select_window_exec,
+    exec: CmdExec::Safe(cmd_select_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_select_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let c = cmdq_get_client(item);
-        let current = cmdq_get_current(item);
-        let target = cmdq_get_target(item);
-        let wl = (*target).wl;
-        let s = (*target).s;
+fn cmd_select_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let c = cmdq_get_client_id(item);
+    let target = cmdq_get_target_id(item);
+    let Some(s) = target.s else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        let mut next = std::ptr::eq(cmd_get_entry(self_), &CMD_NEXT_WINDOW_ENTRY);
-        if args_has(args, 'n') {
-            next = true;
-        }
-        let mut previous = std::ptr::eq(cmd_get_entry(self_), &CMD_PREVIOUS_WINDOW_ENTRY);
-        if args_has(args, 'p') {
-            previous = true;
-        }
-        let mut last = std::ptr::eq(cmd_get_entry(self_), &CMD_LAST_WINDOW_ENTRY);
-        if args_has(args, 'l') {
-            last = true;
-        }
+    let next = std::ptr::eq(self_.entry, &raw const CMD_NEXT_WINDOW_ENTRY) || args.has(b'n');
+    let previous =
+        std::ptr::eq(self_.entry, &raw const CMD_PREVIOUS_WINDOW_ENTRY) || args.has(b'p');
+    let last = std::ptr::eq(self_.entry, &raw const CMD_LAST_WINDOW_ENTRY) || args.has(b'l');
 
-        if next || previous || last {
-            let activity = args_has(args, 'a');
-            #[expect(clippy::collapsible_else_if)]
-            if next {
-                if session_next(s, activity) != 0 {
-                    cmdq_error!(item, "no next window");
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-            } else if previous {
-                if session_previous(s, activity) != 0 {
-                    cmdq_error!(item, "no previous window");
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-            } else {
-                if session_last(s) != 0 {
-                    cmdq_error!(item, "no last window");
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
+    // The session of the command is the current state for the commands after it, and for the hook.
+    let from_session = || {
+        let current = cmd_find_state::from_session(s, cmd_find_flags::empty());
+        cmdq_set_current_id(item, current);
+    };
+    let fire_hook = || {
+        let current = cmdq_get_current_id(item);
+        cmdq_insert_hook_id(item, Some(&current), format_args!("after-select-window"));
+    };
+
+    if next || previous || last {
+        let activity = args.has(b'a');
+        #[expect(clippy::collapsible_else_if)]
+        if next {
+            if session_next_id(s, activity) != WindowMove::Moved {
+                cmdq_error_id!(item, "no next window");
+                return cmd_retval::CMD_RETURN_ERROR;
             }
-            cmd_find_from_session(current, s, cmd_find_flags::empty());
-            server_redraw_session(s);
-            cmdq_insert_hook!(s, item, current, "after-select-window");
+        } else if previous {
+            if session_previous_id(s, activity) != WindowMove::Moved {
+                cmdq_error_id!(item, "no previous window");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
         } else {
-            // If -T and select-window is invoked on same window as
-            // current, switch to previous window.
-            if args_has(args, 'T') && wl == (*s).curw {
-                if session_last(s) != 0 {
-                    cmdq_error!(item, "no last window");
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-                if (*current).s == s {
-                    cmd_find_from_session(current, s, cmd_find_flags::empty());
-                }
-                server_redraw_session(s);
-            } else if session_select(s, (*wl).idx) == 0 {
-                cmd_find_from_session(current, s, cmd_find_flags::empty());
-                server_redraw_session(s);
+            if session_last_id(s) != WindowMove::Moved {
+                cmdq_error_id!(item, "no last window");
+                return cmd_retval::CMD_RETURN_ERROR;
             }
-            cmdq_insert_hook!(s, item, current, "after-select-window");
         }
-        if !c.is_null() && !(*c).session.is_null() {
-            (*(*(*s).curw).window).latest = c as _;
+        from_session();
+        server_redraw_session_id(s);
+        fire_hook();
+    } else {
+        // If -T and select-window is invoked on same window as
+        // current, switch to previous window.
+        let wl = target.wl;
+        if args.has(b'T') && wl.is_some() && wl == session_curw(s) {
+            if session_last_id(s) != WindowMove::Moved {
+                cmdq_error_id!(item, "no last window");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+            if cmdq_get_current_id(item).s == Some(s) {
+                from_session();
+            }
+            server_redraw_session_id(s);
+        } else if let Some(idx) = wl.and_then(winlink_idx)
+            && session_select_id(s, idx) == WindowMove::Moved
+        {
+            from_session();
+            server_redraw_session_id(s);
         }
-        recalculate_sizes();
-
-        cmd_retval::CMD_RETURN_NORMAL
+        fire_hook();
     }
+    if let Some(c) = c
+        && with_state(|st| st.clients.with_any(c, |c| client_session_id(c).is_some())) == Some(true)
+        && let Some(w) = session_curw(s).and_then(winlink_window)
+    {
+        window_set_latest_id(w, c);
+    }
+    recalculate_sizes();
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

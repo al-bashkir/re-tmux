@@ -11,7 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::queue::tailq_foreach;
+#![forbid(unsafe_code)]
+
 use crate::options_::*;
 use crate::*;
 
@@ -29,7 +30,7 @@ pub static CMD_SET_OPTION_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_set_option_exec,
+    exec: CmdExec::Safe(cmd_set_option_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -47,7 +48,7 @@ pub static CMD_SET_WINDOW_OPTION_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_set_option_exec,
+    exec: CmdExec::Safe(cmd_set_option_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -65,17 +66,13 @@ pub static CMD_SET_HOOK_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_set_option_exec,
+    exec: CmdExec::Safe(cmd_set_option_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-pub fn cmd_set_option_args_parse(
-    args: *mut args,
-    idx: u32,
-    _cause: *mut *mut u8,
-) -> args_parse_type {
+pub fn cmd_set_option_args_parse(args: &args, idx: u32) -> args_parse_type {
     // With -B the only argument is the command.
-    if unsafe { args_has(args, 'B') } {
+    if args.has(b'B') {
         return args_parse_type::ARGS_PARSE_COMMANDS_OR_STRING;
     }
     match idx {
@@ -84,315 +81,279 @@ pub fn cmd_set_option_args_parse(
     }
 }
 
+/// The text of an argument, or nothing if it is not there.
+fn cmd_set_option_argument(args: &args, idx: u32) -> &[u8] {
+    args.string(idx).map_or(&[][..], CStr::to_bytes)
+}
+
 /// set-hook -E: fire a user event (its name starts with @) with the target as its payload.
-unsafe fn cmd_set_hook_event_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
+fn cmd_set_hook_event_exec(args: &args, item: CmdqItemId) -> cmd_retval {
+    let target = cmdq_get_target_id(item);
 
-        if args_count(args) == 0 {
-            cmdq_error!(item, "missing argument");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-        if args_count(args) != 1 {
-            cmdq_error!(item, "too many arguments");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let argument = format_single_from_target(item, args_string(args, 0));
-        if *argument != b'@' {
-            cmdq_error!(item, "event name must start with @");
-            free_(argument);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let mut ep = event_payload_create();
-        event_payload_set_target(&mut ep, target);
-        let c = cmdq_get_client(item);
-        if !c.is_null() {
-            event_payload_set_client(&mut ep, "client", c);
-        }
-        if !(*target).s.is_null() {
-            event_payload_set_session(&mut ep, "session", (*target).s);
-        }
-        if !(*target).w.is_null() {
-            event_payload_set_window(&mut ep, "window", (*target).w);
-        }
-        if !(*target).wl.is_null() {
-            event_payload_set_int(&mut ep, "window_index", (*(*target).wl).idx);
-        } else if (*target).idx != -1 {
-            event_payload_set_int(&mut ep, "window_index", (*target).idx);
-        }
-        if !(*target).wp.is_null() {
-            event_payload_set_pane(&mut ep, "pane", (*target).wp);
-        }
-        events_fire(&cstr_to_str(argument), ep);
-        free_(argument);
+    if args.count() == 0 {
+        cmdq_error_id!(item, "missing argument");
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+    if args.count() != 1 {
+        cmdq_error_id!(item, "too many arguments");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let argument = format_single_from_target_bytes(item, cmd_set_option_argument(args, 0));
+    if argument.first() != Some(&b'@') {
+        cmdq_error_id!(item, "event name must start with @");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let mut ep = event_payload_create();
+    event_payload_set_target(&mut ep, &target);
+    if let Some(c) = cmdq_get_client_id(item) {
+        event_payload_set_client_id(&mut ep, "client", c);
+    }
+    if let Some(s) = target.s.filter(|&s| session_exists_any(s)) {
+        event_payload_set_session_id(&mut ep, "session", s);
+    }
+    if let Some(w) = target.w.filter(|&w| window_exists_any(w)) {
+        event_payload_set_window_id(&mut ep, "window", w);
+    }
+    if let Some(idx) = target.wl.and_then(winlink_idx) {
+        event_payload_set_int(&mut ep, "window_index", idx);
+    } else if target.idx != -1 {
+        event_payload_set_int(&mut ep, "window_index", target.idx);
+    }
+    if let Some(wp) = target.wp.filter(|&wp| pane_exists_any(wp)) {
+        event_payload_set_pane_id(&mut ep, "pane", wp);
+    }
+    events_fire(&argument, ep);
     cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// set-hook -B: install a subscription that runs a hook when the value of a format changes, or
 /// remove it with -u.
-unsafe fn cmd_set_hook_monitor_exec(item: *mut cmdq_item, args: *mut args) -> cmd_retval {
-    unsafe {
-        let target = cmdq_get_target(item);
-        let mut oo: *mut options = null_mut();
-        let mut cause: *mut u8 = null_mut();
+fn cmd_set_hook_monitor_exec(args: &args, item: CmdqItemId) -> cmd_retval {
+    let target = cmdq_get_target_id(item);
 
-        if args_count(args) > 1 {
-            cmdq_error!(item, "too many arguments");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let value = cstr_to_str(args_get(args, b'B')).into_owned();
-        let (name, type_, id, format) = match monitor_parse(&value) {
-            Some((name, type_, id, format)) if !args_has(args, 'u') => (name, type_, id, format),
-            Some((name, type_, id, _)) => (name, type_, id, String::new()),
-            None if args_has(args, 'u') => (
-                value.clone(),
-                monitor_type::MONITOR_SESSION,
-                -1,
-                String::new(),
-            ),
-            None => {
-                cmdq_error!(item, "invalid subscription: {}", value);
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        };
-
-        if !name.starts_with('@') {
-            cmdq_error!(item, "monitor hook name must start with @");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let scope = options_scope_from_name(args, 0, &name, target, &raw mut oo, &raw mut cause);
-        if scope == OPTIONS_TABLE_NONE {
-            cmdq_error!(item, "{}", _s(cause));
-            free_(cause);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-        let mut fs: cmd_find_state = zeroed();
-        cmd_find_copy_state(&raw mut fs, target);
-
-        if args_has(args, 'u') {
-            hooks_monitor_remove(oo, &name);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if args_count(args) != 0 {
-            let mut command = cstr_to_str(args_string(args, 0)).into_owned();
-            if args_has(args, 'a') && !options_get_only(oo, &name).is_null() {
-                command = format!("{}{command}", _s(options_get_string(oo, &name)));
-            }
-            options_set_string!(oo, &name, false, "{}", command);
-            options_push_changes(&name);
-        }
-
-        let s = if oo != GLOBAL_OPTIONS && oo != GLOBAL_S_OPTIONS && oo != GLOBAL_W_OPTIONS {
-            (*target).s
-        } else {
-            null_mut()
-        };
-        let flags = if args_has(args, 'T') {
-            MONITOR_NOTIFY_TRUE
-        } else {
-            0
-        };
-        hooks_monitor_add(oo, &name, type_, id, &format, flags, &raw mut fs, s);
-        cmd_retval::CMD_RETURN_NORMAL
+    if args.count() > 1 {
+        cmdq_error_id!(item, "too many arguments");
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+
+    let value = args
+        .flag_values(b'B')
+        .last()
+        .and_then(args_value::as_bytes)
+        .unwrap_or_default();
+    let (name, type_, id, format) = match monitor_parse_bytes(value) {
+        Some((name, type_, id, format)) if !args.has(b'u') => (name, type_, id, format),
+        Some((name, type_, id, _)) => (name, type_, id, Vec::new()),
+        None if args.has(b'u') => (
+            value.to_vec(),
+            monitor_type::MONITOR_SESSION,
+            -1,
+            Vec::new(),
+        ),
+        None => {
+            cmdq_error_bytes_id(item, &[b"invalid subscription: ", value].concat());
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    };
+    if !is_user_option_name(&name) {
+        cmdq_error_id!(item, "monitor hook name must start with @");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let flags = OptionsScopeFlags::from_args(args);
+    let owner = match options_scope_from_name_state(&flags, false, &name, &target) {
+        Ok((_, owner)) => owner,
+        Err(cause) => {
+            cmdq_error_bytes_id(item, &cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    };
+    let mut fs = cmd_find_state::default();
+    fs.copy_from(&target);
+
+    if args.has(b'u') {
+        hooks_monitor_remove(owner, &name);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    if args.count() != 0 {
+        let command = cmd_set_option_argument(args, 0);
+        options_write(owner, |set| {
+            let command = if args.has(b'a') && set.is_set(&name) {
+                [set.string(&name).as_slice(), command].concat()
+            } else {
+                command.to_vec()
+            };
+            set.set_string(&name, false, &command);
+        });
+        options_changed(&name);
+    }
+
+    let s = if owner.is_global() { None } else { target.s };
+    let flags = if args.has(b'T') {
+        MONITOR_NOTIFY_TRUE
+    } else {
+        0
+    };
+    hooks_monitor_add(owner, &name, type_, id, &format, flags, &fs, s);
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
-pub unsafe fn cmd_set_option_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let append = args_has(args, 'a');
-        let target = cmdq_get_target(item);
-        let mut oo: *mut options = null_mut();
-        let parent: *mut options_entry;
-        let mut o: *mut options_entry;
-        let argument: *mut u8;
-        let mut expanded: *mut u8 = null_mut();
-        let mut value: *const u8;
-        let mut array_key: Option<String> = None;
-        let already: i32;
-        let mut ambiguous: i32 = 0;
-        let scope: i32;
+fn cmd_set_option_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let append = args.has(b'a');
+    let target = cmdq_get_target_id(item);
+    let hook = std::ptr::eq(self_.entry, &raw const CMD_SET_HOOK_ENTRY);
+    let window = std::ptr::eq(self_.entry, &raw const CMD_SET_WINDOW_OPTION_ENTRY);
 
-        'fail: {
-            'out: {
-                let window =
-                    std::ptr::eq(cmd_get_entry(self_), &CMD_SET_WINDOW_OPTION_ENTRY) as i32;
-                if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) && args_has(args, 'E') {
-                    return cmd_set_hook_event_exec(self_, item);
-                }
-                if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) && args_has(args, 'B') {
-                    return cmd_set_hook_monitor_exec(item, args);
-                }
-                if args_count(args) == 0 {
-                    cmdq_error!(item, "missing argument");
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
+    if hook && args.has(b'E') {
+        return cmd_set_hook_event_exec(args, item);
+    }
+    if hook && args.has(b'B') {
+        return cmd_set_hook_monitor_exec(args, item);
+    }
+    if args.count() == 0 {
+        cmdq_error_id!(item, "missing argument");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
 
-                // Expand argument.
-                argument = format_single_from_target(item, args_string(args, 0));
+    // Expand argument.
+    let argument = format_single_from_target_bytes(item, cmd_set_option_argument(args, 0));
 
-                // If set-hook -R, fire the hook straight away.
-                if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) && args_has(args, 'R') {
-                    hooks_run(item, &cstr_to_str(argument));
-                    free_(argument);
-                    return cmd_retval::CMD_RETURN_NORMAL;
-                }
+    // If set-hook -R, fire the hook straight away.
+    if hook && args.has(b'R') {
+        hooks_run(item, &argument);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
 
-                // Parse option name and array key.
-                let Some(name) =
-                    options_match(&cstr_to_str(argument), &mut array_key, &raw mut ambiguous)
-                else {
-                    if args_has(args, 'q') {
-                        break 'out;
-                    }
-                    if ambiguous != 0 {
-                        cmdq_error!(item, "ambiguous option: {}", _s(argument));
-                    } else {
-                        cmdq_error!(item, "invalid option: {}", _s(argument));
-                    }
-                    break 'fail;
-                };
-                if args_count(args) < 2 {
-                    value = null_mut();
-                } else {
-                    value = args_string(args, 1);
-                }
-                if !value.is_null() && args_has(args, 'F') {
-                    expanded = format_single_from_target(item, value);
-                    value = expanded;
-                }
-
-                let mut cause = null_mut();
-                // Get the scope and table for the option .
-                scope = options_scope_from_name(
-                    args,
-                    window,
-                    &name,
-                    target,
-                    &raw mut oo,
-                    &raw mut cause,
-                );
-                if scope == OPTIONS_TABLE_NONE {
-                    if args_has(args, 'q') {
-                        break 'out;
-                    }
-                    cmdq_error!(item, "{}", _s(cause));
-                    free_(cause);
-                    break 'fail;
-                }
-                o = options_get_only(oo, &name);
-                parent = options_get(&mut *oo, &name);
-
-                // Check that array options and keys match up.
-                if array_key.is_some() && (name.starts_with('@') || !options_is_array(parent)) {
-                    cmdq_error!(item, "not an array: {}", _s(argument));
-                    break 'fail;
-                }
-
-                // With -o, check this option is not already set.
-                if !args_has(args, 'u') && args_has(args, 'o') {
-                    if let Some(key) = &array_key {
-                        already = (!o.is_null() && !options_array_get(o, key).is_null()) as i32;
-                    } else {
-                        already = !o.is_null() as i32;
-                    }
-                    if already != 0 {
-                        if args_has(args, 'q') {
-                            break 'out;
-                        }
-                        cmdq_error!(item, "already set: {}", _s(argument));
-                        break 'fail;
-                    }
-                }
-
-                // Change the option.
-                if args_has(args, 'U') && scope == OPTIONS_TABLE_WINDOW {
-                    for loop_ in tailq_foreach::<_, discr_entry>(&raw mut (*(*target).w).panes)
-                        .map(NonNull::as_ptr)
-                    {
-                        let po = options_get_only((*loop_).options, &name);
-                        if po.is_null() {
-                            continue;
-                        }
-                        if let Err(cause) = options_remove_or_default(po, array_key.as_deref()) {
-                            cmdq_error!(item, "{}", cause.to_str().unwrap());
-                            break 'fail;
-                        }
-                    }
-                }
-                if args_has(args, 'u') || args_has(args, 'U') {
-                    if o.is_null() {
-                        break 'out;
-                    }
-                    if let Err(cause) = options_remove_or_default(o, array_key.as_deref()) {
-                        cmdq_error!(item, "{}", cause.to_str().unwrap());
-                        break 'fail;
-                    }
-                } else if name.starts_with('@') {
-                    if value.is_null() {
-                        cmdq_error!(item, "empty value");
-                        break 'fail;
-                    }
-                    options_set_string_cstr(oo, &name, append, value);
-                    if std::ptr::eq(cmd_get_entry(self_), &CMD_SET_HOOK_ENTRY) {
-                        hooks_add_event(&name);
-                    }
-                } else if array_key.is_none() && !options_is_array(parent) {
-                    if let Err(cause) = options_from_string(
-                        oo,
-                        options_table_entry(parent),
-                        (*options_table_entry(parent)).name,
-                        value,
-                        args_has(args, 'a'),
-                    ) {
-                        cmdq_error!(item, "{}", cause.to_str().unwrap());
-                        break 'fail;
-                    }
-                } else {
-                    if value.is_null() {
-                        cmdq_error!(item, "empty value");
-                        break 'fail;
-                    }
-                    if o.is_null() {
-                        o = options_empty(oo, options_table_entry(parent));
-                    }
-                    if let Some(key) = &array_key {
-                        if let Err(cause) =
-                            options_array_set(o, key, Some(&cstr_to_str(value)), append)
-                        {
-                            cmdq_error!(item, "{}", cause.to_str().unwrap());
-                            break 'fail;
-                        }
-                    } else {
-                        if !append {
-                            options_array_clear(o);
-                        }
-                        if let Err(cause) = options_array_assign(o, &cstr_to_str(value)) {
-                            cmdq_error!(item, "{}", cause.to_str().unwrap());
-                            break 'fail;
-                        }
-                    }
-                }
-
-                options_push_changes(&name);
+    // Parse option name and array key.
+    let (name, array_key) = match options_match_name(&argument) {
+        Ok(found) => found,
+        Err(why) => {
+            if args.has(b'q') {
+                return cmd_retval::CMD_RETURN_NORMAL;
             }
-            // out:
-            free_(argument);
-            free_(expanded);
-            // free_(name);
+            if why == OptionsMatchError::Ambiguous {
+                cmdq_error_bytes_id(item, &[b"ambiguous option: ", argument.as_slice()].concat());
+            } else {
+                cmdq_error_bytes_id(item, &[b"invalid option: ", argument.as_slice()].concat());
+            }
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    };
+    let mut value = args.string(1).map(|value| value.to_bytes().to_vec());
+    if args.has(b'F')
+        && let Some(text) = &value
+    {
+        value = Some(format_single_from_target_bytes(item, text));
+    }
+
+    // Get the scope and table for the option.
+    let flags = OptionsScopeFlags::from_args(args);
+    let (scope, owner) = match options_scope_from_name_state(&flags, window, &name, &target) {
+        Ok(found) => found,
+        Err(cause) => {
+            if args.has(b'q') {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+            cmdq_error_bytes_id(item, &cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    };
+    let array_key = array_key.as_deref();
+
+    // Read what the checks and the change need. The scope found the owner a moment ago, so its
+    // options are there.
+    let Some((is_array, is_set, has_key, oe)) = options_read(&[owner], |sets| {
+        (
+            sets[0].is_array(&name),
+            sets[0].is_set(&name),
+            array_key.is_some_and(|key| sets[0].has_array_key(&name, key)),
+            sets[0].table_entry(&name),
+        )
+    }) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+
+    // Check that array options and keys match up.
+    if array_key.is_some() && (is_user_option_name(&name) || !is_array) {
+        cmdq_error_bytes_id(item, &[b"not an array: ", argument.as_slice()].concat());
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    // With -o, check this option is not already set.
+    if !args.has(b'u') && args.has(b'o') {
+        let already = if array_key.is_some() { has_key } else { is_set };
+        if already {
+            if args.has(b'q') {
+                return cmd_retval::CMD_RETURN_NORMAL;
+            }
+            cmdq_error_bytes_id(item, &[b"already set: ", argument.as_slice()].concat());
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    }
+
+    // Change the option. Each write ends the options that it removed.
+    if args.has(b'U')
+        && scope == OPTIONS_TABLE_WINDOW
+        && let Some(w) = target.w
+    {
+        for wp in window_pane_ids_of(w, PaneList::Panes) {
+            let removed = options_write(OptionsOwner::Pane(wp), |po| {
+                po.is_set(&name)
+                    .then(|| options_remove_or_default_name(po, &name, array_key))
+            })
+            .flatten();
+            if let Some(Err(cause)) = removed {
+                cmdq_error_bytes_id(item, &cause);
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        }
+    }
+    if args.has(b'u') || args.has(b'U') {
+        if !is_set {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-        // fail:
-        free_(argument);
-        free_(expanded);
-        // free_(name);
-        cmd_retval::CMD_RETURN_ERROR
+        // A default that is a command is parsed before the write (it reads the aliases).
+        let command = options_default_command(&name);
+        let removed = options_write(owner, |set| {
+            options_remove_or_default_parsed(set, &name, array_key, command)
+        });
+        if let Some(Err(cause)) = removed {
+            cmdq_error_bytes_id(item, &cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    } else if is_user_option_name(&name) {
+        let Some(value) = &value else {
+            cmdq_error_id!(item, "empty value");
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+        options_write(owner, |set| set.set_string(&name, append, value));
+        if hook {
+            hooks_add_event(&name);
+        }
+    } else if array_key.is_none() && !is_array {
+        let oname = oe.map_or(name.as_slice(), |oe| oe.name.as_bytes());
+        if let Some(Err(cause)) =
+            options_from_string_bytes(owner, oe, oname, value.as_deref(), append)
+        {
+            cmdq_error_bytes_id(item, &cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    } else {
+        let Some(value) = &value else {
+            cmdq_error_id!(item, "empty value");
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+        let result = options_set_array(owner, &name, array_key, until_nul(value), append);
+        if let Some(Err(cause)) = result {
+            cmdq_error_bytes_id(item, cause.to_bytes());
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
     }
+
+    options_changed(&name);
+    cmd_retval::CMD_RETURN_NORMAL
 }

@@ -11,11 +11,13 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::options_::options_get_number_;
+#![forbid(unsafe_code)]
+
+use crate::options_::options_global_s_number;
 use crate::*;
 
 /// List key bindings.
-const LIST_KEYS_TEMPLATE: &CStr = cstring_concat!(
+const LIST_KEYS_TEMPLATE: &[u8] = concat!(
     "#{?notes_only,",
     "#{key_prefix} ",
     "#{p|#{key_string_width}:key_string} ",
@@ -25,7 +27,8 @@ const LIST_KEYS_TEMPLATE: &CStr = cstring_concat!(
     "-T #{p|#{key_table_width}:key_table} ",
     "#{p|#{key_string_width}:#{q|a:key_string}} ",
     "#{key_command}}"
-);
+)
+.as_bytes();
 
 pub static CMD_LIST_KEYS_ENTRY: cmd_entry = cmd_entry {
     name: "list-keys",
@@ -35,210 +38,169 @@ pub static CMD_LIST_KEYS_ENTRY: cmd_entry = cmd_entry {
     usage: "[-1aNr] [-F format] [-O order] [-P prefix-string][-T key-table] [key]",
 
     flags: cmd_flag::CMD_STARTSERVER.union(cmd_flag::CMD_AFTERHOOK),
-    exec: cmd_list_keys_exec,
+    exec: CmdExec::Safe(cmd_list_keys_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
 /// The prefix to show: the argument of -P, or else the key of the prefix option.
-unsafe fn cmd_list_keys_get_prefix(args: *mut args) -> String {
-    unsafe {
-        if args_has(args, 'P') {
-            return cstr_to_str(args_get(args, b'P')).into_owned();
-        }
-
-        let prefix = options_get_number_(GLOBAL_S_OPTIONS, "prefix") as key_code;
-        if prefix == KEYC_NONE {
-            return String::new();
-        }
-        cstr_to_str(key_string_lookup_key(prefix, 0)).into_owned()
+fn cmd_list_keys_get_prefix(args: &args) -> Vec<u8> {
+    if args.has(b'P') {
+        let prefix = args.flag_values(b'P').last().and_then(args_value::as_bytes);
+        return prefix.unwrap_or_default().to_vec();
     }
+
+    let prefix = options_global_s_number("prefix") as key_code;
+    if prefix == KEYC_NONE {
+        return Vec::new();
+    }
+    key_string_lookup_key(prefix, 0)
 }
 
 /// The width of the widest key string.
-unsafe fn cmd_list_keys_get_width(l: &[*mut key_binding]) -> u32 {
-    // SAFETY: the bindings in the list are valid.
-    unsafe {
-        l.iter()
-            .map(|&bd| utf8_cstrwidth(key_string_lookup_key((*bd).key, 0)))
-            .max()
-            .unwrap_or(0)
-    }
+fn cmd_list_keys_get_width(l: &[KeyBindingInfo]) -> u32 {
+    l.iter()
+        .map(|bd| utf8_cstrwidth(&key_string_lookup_key(bd.key, 0)))
+        .max()
+        .unwrap_or(0)
 }
 
 /// The width of the widest table name.
-unsafe fn cmd_list_keys_get_table_width(l: &[*mut key_binding]) -> u32 {
-    // SAFETY: the bindings in the list are valid and so are the names of their tables.
-    unsafe {
-        l.iter()
-            .map(|&bd| utf8_cstrwidth((*bd).tablename))
-            .max()
-            .unwrap_or(0)
-    }
+fn cmd_list_keys_get_table_width(l: &[KeyBindingInfo]) -> u32 {
+    l.iter()
+        .map(|bd| utf8_cstrwidth(&bd.table))
+        .max()
+        .unwrap_or(0)
 }
 
 /// The bindings of the prefix table and then of the root table, each sorted.
-unsafe fn cmd_list_keys_get_root_and_prefix(sort_crit: &sort_criteria) -> Vec<*mut key_binding> {
-    // SAFETY: a null table (there is none of that name) gives no bindings.
-    unsafe {
-        let mut l =
-            sort_get_key_bindings_table(key_bindings_get_table(c!("prefix"), false), sort_crit);
-        l.extend(sort_get_key_bindings_table(
-            key_bindings_get_table(c!("root"), false),
-            sort_crit,
-        ));
-        l
+fn cmd_list_keys_get_root_and_prefix(sort_crit: &sort_criteria) -> Vec<(KeyTableId, key_code)> {
+    let mut l = Vec::new();
+    // A table that does not exist gives no bindings.
+    for name in [&b"prefix"[..], b"root"] {
+        if let Some(table) = key_tables_find(name) {
+            l.extend(sort_get_key_binding_ids_table(table, sort_crit));
+        }
     }
+    l
 }
 
 /// Keep the bindings with a note (if `filter_notes`), and for a key (if `filter_key`).
-unsafe fn cmd_list_keys_filter_key_list(
+fn cmd_list_keys_filter_key_list(
     filter_notes: bool,
     filter_key: bool,
     only: key_code,
-    l: &mut Vec<*mut key_binding>,
+    l: &mut Vec<KeyBindingInfo>,
 ) {
-    // SAFETY: the bindings in the list are valid.
-    unsafe {
-        l.retain(|&bd| {
-            let key = (*bd).key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
-            !(filter_key && only != key) && !(filter_notes && (*bd).note.is_null())
-        });
-    }
+    l.retain(|bd| {
+        let key = bd.key & (KEYC_MASK_KEY | KEYC_MASK_MODIFIERS);
+        !(filter_key && only != key) && !(filter_notes && bd.note.is_none())
+    });
 }
 
 /// Add the formats for a binding.
-unsafe fn cmd_list_keys_format_add_key_binding(
-    ft: *mut format_tree,
-    bd: *mut key_binding,
-    prefix: &str,
-) {
-    unsafe {
-        if (*bd).flags & KEY_BINDING_REPEAT != 0 {
-            format_add!(ft, "key_repeat", "1");
-        } else {
-            format_add!(ft, "key_repeat", "0");
-        }
-
-        if !(*bd).note.is_null() {
-            format_add!(ft, "key_note", "{}", _s((*bd).note));
-        } else {
-            format_add!(ft, "key_note", "{}", "");
-        }
-
-        format_add!(ft, "key_prefix", "{}", prefix);
-        format_add!(ft, "key_table", "{}", _s((*bd).tablename));
-
-        format_add!(
-            ft,
-            "key_string",
-            "{}",
-            _s(key_string_lookup_key((*bd).key, 0))
-        );
-
-        let s = cmd_list_print(
-            &*(*bd).cmdlist,
-            CMD_LIST_PRINT_ESCAPED | CMD_LIST_PRINT_NO_GROUPS,
-        );
-        format_add!(ft, "key_command", "{}", _s(s));
-        free_(s);
-    }
+fn cmd_list_keys_format_add_key_binding(ft: &mut FormatTree, bd: &KeyBindingInfo, prefix: &[u8]) {
+    ft.add("key_repeat", if bd.repeat { "1" } else { "0" });
+    ft.add_bytes("key_note", bd.note.as_deref().unwrap_or_default());
+    ft.add_bytes("key_prefix", prefix);
+    ft.add_bytes("key_table", &bd.table);
+    ft.add_bytes("key_string", &key_string_lookup_key(bd.key, 0));
+    ft.add_bytes("key_command", &bd.command);
 }
 
-unsafe fn cmd_list_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let tc = cmdq_get_target_client(item);
-        let mut only: key_code = KEYC_UNKNOWN;
+fn cmd_list_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let tc = cmdq_get_target_client_id(item);
+    let mut only: key_code = KEYC_UNKNOWN;
 
-        let keystr = args_string(args, 0);
-        if !keystr.is_null() {
-            only = key_string_lookup_string(keystr);
-            if only == KEYC_UNKNOWN {
-                cmdq_error!(item, "invalid key: {}", _s(keystr));
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            only &= KEYC_MASK_KEY | KEYC_MASK_MODIFIERS;
-        }
-
-        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
-            return cmd_retval::CMD_RETURN_ERROR;
-        };
-
-        let tablename = args_get(args, b'T');
-        let mut table = null_mut();
-        if !tablename.is_null() {
-            table = key_bindings_get_table(tablename, false);
-            if table.is_null() {
-                cmdq_error!(item, "table {} doesn't exist", _s(tablename));
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        }
-
-        let prefix = cmd_list_keys_get_prefix(args);
-        let single = args_has(args, '1');
-        let notes_only = args_has(args, 'N');
-
-        let mut template = args_get(args, b'F');
-        if template.is_null() {
-            template = LIST_KEYS_TEMPLATE.as_ptr().cast();
-        }
-
-        let mut l = if !table.is_null() {
-            sort_get_key_bindings_table(table, &sort_crit)
-        } else if notes_only {
-            cmd_list_keys_get_root_and_prefix(&sort_crit)
-        } else {
-            sort_get_key_bindings(&sort_crit)
-        };
-
-        let filter_notes = notes_only && !args_has(args, 'a');
-        let filter_key = only != KEYC_UNKNOWN;
-        if filter_notes || filter_key {
-            cmd_list_keys_filter_key_list(filter_notes, filter_key, only, &mut l);
-        }
-        if filter_key && l.is_empty() {
-            cmdq_error!(item, "unknown key: {}", _s(keystr));
+    let keystr = args.string(0).map(CStr::to_bytes);
+    if let Some(keystr) = keystr {
+        only = key_string_lookup_string(keystr);
+        if only == KEYC_UNKNOWN {
+            cmdq_error_bytes_id(item, &[b"invalid key: ", keystr].concat());
             return cmd_retval::CMD_RETURN_ERROR;
         }
-        if single {
-            l.truncate(1);
-        }
-
-        let ft = format_create(
-            cmdq_get_client(item),
-            item,
-            FORMAT_NONE,
-            format_flags::empty(),
-        );
-        format_defaults(ft, tc, None, None, None);
-        format_add!(ft, "notes_only", "{}", notes_only as i32);
-        format_add!(
-            ft,
-            "key_has_repeat",
-            "{}",
-            key_bindings_has_repeat(&l) as i32
-        );
-        format_add!(ft, "key_string_width", "{}", cmd_list_keys_get_width(&l));
-        format_add!(
-            ft,
-            "key_table_width",
-            "{}",
-            cmd_list_keys_get_table_width(&l)
-        );
-        for &bd in &l {
-            cmd_list_keys_format_add_key_binding(ft, bd, &prefix);
-
-            let line = format_expand(ft, template);
-            if single && !tc.is_null() && !(*tc).flags.intersects(client_flag::CONTROL) {
-                status_message_set!(tc, -1, 1, false, false, "{}", _s(line));
-            } else if *line != b'\0' {
-                cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
-            }
-            free_(line);
-        }
-        format_free(ft);
-
-        cmd_retval::CMD_RETURN_NORMAL
+        only &= KEYC_MASK_KEY | KEYC_MASK_MODIFIERS;
     }
+
+    let Some(sort_crit) = sort_criteria_of_args_checked(args, item) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+
+    let mut table = None;
+    if let Some(tablename) = args.flag_values(b'T').last().and_then(args_value::as_bytes) {
+        let Some(id) = key_tables_find(tablename) else {
+            cmdq_error_bytes_id(item, &[b"table ", tablename, b" doesn't exist"].concat());
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+        table = Some(id);
+    }
+
+    let prefix = cmd_list_keys_get_prefix(args);
+    let single = args.has(b'1');
+    let notes_only = args.has(b'N');
+
+    let template = args
+        .flag_values(b'F')
+        .last()
+        .and_then(args_value::as_bytes)
+        .unwrap_or(LIST_KEYS_TEMPLATE);
+
+    let ids = if let Some(table) = table {
+        sort_get_key_binding_ids_table(table, &sort_crit)
+    } else if notes_only {
+        cmd_list_keys_get_root_and_prefix(&sort_crit)
+    } else {
+        sort_get_key_binding_ids(&sort_crit)
+    };
+    let mut l: Vec<KeyBindingInfo> = ids
+        .into_iter()
+        .filter_map(|(table, key)| key_binding_info(table, key))
+        .collect();
+
+    let filter_notes = notes_only && !args.has(b'a');
+    let filter_key = only != KEYC_UNKNOWN;
+    if filter_notes || filter_key {
+        cmd_list_keys_filter_key_list(filter_notes, filter_key, only, &mut l);
+    }
+    if filter_key && l.is_empty() {
+        cmdq_error_bytes_id(
+            item,
+            &[b"unknown key: ", keystr.unwrap_or_default()].concat(),
+        );
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    if single {
+        l.truncate(1);
+    }
+
+    // With -1 the line goes to the status line of a client that is not a control client.
+    let status_client = tc.filter(|&tc| {
+        client_flags_and_session(tc)
+            .is_some_and(|(flags, _)| !flags.intersects(client_flag::CONTROL))
+    });
+
+    let mut ft = FormatTree::new(
+        cmdq_get_client_id(item),
+        Some(item),
+        FORMAT_NONE,
+        format_flags::empty(),
+    );
+    ft.defaults(tc, None, None, None);
+    ft.add("notes_only", i32::from(notes_only));
+    ft.add("key_has_repeat", i32::from(l.iter().any(|bd| bd.repeat)));
+    ft.add("key_string_width", cmd_list_keys_get_width(&l));
+    ft.add("key_table_width", cmd_list_keys_get_table_width(&l));
+    for bd in &l {
+        cmd_list_keys_format_add_key_binding(&mut ft, bd, &prefix);
+
+        let line = ft.expand(template);
+        if single && let Some(tc) = status_client {
+            status_message_set_id(Some(tc), -1, 1, false, false, &line);
+        } else if !line.is_empty() {
+            cmdq_print_bytes_id(item, &line);
+        }
+    }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

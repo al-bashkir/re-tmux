@@ -12,8 +12,9 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-use super::cmd_kill_pane::cmd_kill_filter;
-use crate::compat::tree::{rb_foreach, rb_next, rb_prev};
+#![forbid(unsafe_code)]
+
+use super::cmd_kill_pane::cmd_kill_filter_id;
 use crate::*;
 
 pub static CMD_KILL_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -30,7 +31,7 @@ pub static CMD_KILL_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: cmd_kill_window_exec,
+    exec: CmdExec::Safe(cmd_kill_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
@@ -48,90 +49,92 @@ pub static CMD_UNLINK_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::empty(),
-    exec: cmd_kill_window_exec,
+    exec: CmdExec::Safe(cmd_kill_window_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_kill_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let wl = (*target).wl;
-        let w = (*wl).window;
-        let s = (*target).s;
-        let filter = args_get_(args, 'f');
+fn cmd_kill_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let (Some(wl), Some(s)) = (target.wl, target.s) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(w) = winlink_window(wl) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let filter = args.flag_values(b'f').last().and_then(args_value::as_bytes);
 
-        if !filter.is_null() && !args_has(args, 'a') {
-            cmdq_error!(item, "-f only valid with -a");
+    if filter.is_some() && !args.has(b'a') {
+        cmdq_error_id!(item, "-f only valid with -a");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    if std::ptr::eq(self_.entry, &raw const CMD_UNLINK_WINDOW_ENTRY) {
+        if !args.has(b'k') && !session_is_linked(s, w) {
+            cmdq_error_id!(item, "window only linked to one session");
             return cmd_retval::CMD_RETURN_ERROR;
         }
-
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_UNLINK_WINDOW_ENTRY) {
-            if !args_has(args, 'k') && !session_is_linked(s, w) {
-                cmdq_error!(item, "window only linked to one session");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            server_unlink_window(s, wl);
-            recalculate_sizes();
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if args_has(args, 'a') {
-            return cmd_kill_window_all(item, filter);
-        }
-
-        server_kill_window((*wl).window, 1);
-        cmd_retval::CMD_RETURN_NORMAL
+        server_unlink_window_id(s, wl);
+        recalculate_sizes();
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    if args.has(b'a') {
+        return cmd_kill_window_all(item, s, wl, w, filter);
+    }
+
+    server_kill_window_id(w, true);
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Kill all windows except the target, or those of them for which `filter` is true.
-unsafe fn cmd_kill_window_all(item: *mut cmdq_item, filter: *const u8) -> cmd_retval {
-    unsafe {
-        let target = cmdq_get_target(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let mut found;
-        let mut kill_current = false;
+fn cmd_kill_window_all(
+    item: CmdqItemId,
+    s: SessionId,
+    wl: WinlinkId,
+    w: WindowId,
+    filter: Option<&[u8]>,
+) -> cmd_retval {
+    let mut kill_current = false;
 
-        if rb_prev(wl).is_null() && rb_next(wl).is_null() {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
+    if winlink_previous_id(wl).is_none() && winlink_next_id(wl).is_none() {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
 
-        // Kill all windows except the current one.
-        loop {
-            found = 0;
-            for loop_ in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-                if (*loop_).window != (*wl).window
-                    && cmd_kill_filter(item, s, loop_, null_mut(), filter)
-                {
-                    server_kill_window((*loop_).window, 0);
-                    found += 1;
-                    break;
-                }
-            }
-
-            if found == 0 {
+    // Kill all windows except the current one.
+    loop {
+        let mut found = false;
+        for loop_ in session_winlink_ids(s) {
+            let Some(loop_w) = winlink_window(loop_) else {
+                continue;
+            };
+            if loop_w != w && cmd_kill_filter_id(item, Some(s), Some(loop_), None, filter) {
+                server_kill_window_id(loop_w, false);
+                found = true;
                 break;
             }
         }
 
-        // If the current window appears in the session more than once, kill it as well if it
-        // matches the filter.
-        found = 0;
-        for loop_ in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-            if (*loop_).window == (*wl).window {
-                found += 1;
-                if cmd_kill_filter(item, s, loop_, null_mut(), filter) {
-                    kill_current = true;
-                }
+        if !found {
+            break;
+        }
+    }
+
+    // If the current window appears in the session more than once, kill it as well if it
+    // matches the filter.
+    let mut found = 0;
+    for loop_ in session_winlink_ids(s) {
+        if winlink_window(loop_) == Some(w) {
+            found += 1;
+            if cmd_kill_filter_id(item, Some(s), Some(loop_), None, filter) {
+                kill_current = true;
             }
         }
-        if kill_current && found > 1 {
-            server_kill_window((*wl).window, 0);
-        }
-
-        server_renumber_all();
-        cmd_retval::CMD_RETURN_NORMAL
     }
+    if kill_current && found > 1 {
+        server_kill_window_id(w, false);
+    }
+
+    server_renumber_all();
+    cmd_retval::CMD_RETURN_NORMAL
 }

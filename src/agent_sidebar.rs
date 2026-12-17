@@ -3,15 +3,17 @@
 // The agents sidebar: a column on the left of the window area of one client that lists the agents
 // of every session (src/agents.rs has the model). The sidebar takes columns of the terminal as
 // the status line takes rows: the window area starts after them.
-use std::{cmp::min, collections::BTreeSet};
+#![forbid(unsafe_code)]
 
-use crate::options_::{options_get_number_, options_get_user};
+use std::{cell::RefCell, cmp::min, collections::BTreeSet};
+
+use crate::options_::{OptionsOwner, options_get_user, options_read};
 use crate::*;
 
 /// The columns of the sidebar, the border included, when `@agents-width` is not a number above 0.
 const DEFAULT_WIDTH: u32 = 30;
 
-/// The agents sidebar of a client. All zero (xcalloc) means hidden.
+/// The agents sidebar of a client. All zero means hidden.
 #[derive(Clone, Copy, Default)]
 pub struct AgentSidebar {
     /// The sidebar is open now: the value that the layout reads. `agent_sidebar_apply_all` sets it
@@ -51,9 +53,8 @@ impl SidebarMode {
 
     /// The mode of a client: the option of its session, else the global one.
     fn of(c: &client) -> Self {
-        // SAFETY: the options are those of the session of the client.
-        let option = options_get_user(unsafe { client_options(c) }, "@agents-sidebar");
-        Self::parse(option)
+        let option = ClientOptions::of(c).user("@agents-sidebar");
+        Self::parse(option.as_deref())
     }
 
     /// True if the sidebar must be open, when the user wants it open (`opened`) or not, and when an
@@ -89,16 +90,33 @@ fn apply(sidebar: &mut AgentSidebar, mode: SidebarMode, any_agent: bool) -> bool
     true
 }
 
-/// The options of the session of a client, or the global session options if it has no session.
-pub unsafe fn client_options<'a>(c: &client) -> &'a options {
-    // SAFETY: the session of a client and the global options are valid while the client is.
-    unsafe {
-        if c.session.is_null() {
-            let global = GLOBAL_S_OPTIONS;
-            &*global
-        } else {
-            &*(*c.session).options
-        }
+/// The owner of the options that a client reads: its session, or the global session options if it
+/// has no session.
+fn client_owner(session: Option<SessionId>) -> OptionsOwner {
+    session.map_or(OptionsOwner::GlobalSession, OptionsOwner::Session)
+}
+
+/// The options of the session of a client, or the global session options if it has no session. It
+/// is a handle on the owner of the options: each read looks the owner up, so a session that is gone
+/// gives no value, and the handle never outlives what it reads.
+#[derive(Clone, Copy)]
+pub struct ClientOptions(OptionsOwner);
+
+impl ClientOptions {
+    /// The options of a client.
+    pub fn of(c: &client) -> Self {
+        Self(client_owner(c.session))
+    }
+
+    /// The value of the user option `name` (it starts with @), or none if it is not set.
+    pub fn user(self, name: &str) -> Option<Vec<u8>> {
+        options_read(&[self.0], |sets| options_get_user(sets[0], name)).flatten()
+    }
+
+    /// The cell that has the colours of the style option `name`; the style is expanded for the
+    /// client.
+    pub fn style_cell(self, client: ClientId, name: &str) -> grid_cell {
+        style_cell(self.0, client, name)
     }
 }
 
@@ -123,9 +141,8 @@ pub fn sidebar_width(c: &client) -> u32 {
     if !c.agent_sidebar.shown || c.flags.intersects(client_flag::CONTROL) {
         return 0;
     }
-    // SAFETY: the options are those of the session of the client.
-    let option = options_get_user(unsafe { client_options(c) }, "@agents-width");
-    width(c.tty.sx, max_width(option))
+    let option = ClientOptions::of(c).user("@agents-width");
+    width(c.tty.sx, max_width(option.as_deref()))
 }
 
 /// One agent in the list.
@@ -146,31 +163,36 @@ struct Entry {
 fn agent_entries() -> Vec<Entry> {
     let mut seen = BTreeSet::new();
     let mut entries = Vec::new();
-    // SAFETY: the sessions, the winlinks and the panes are valid while they are found in the
-    // tables, and nothing here changes them.
-    unsafe {
-        for s in all_sessions().map(NonNull::as_ptr) {
-            for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-                let w = (*wl).window;
-                for wp in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes).map(NonNull::as_ptr)
-                {
-                    let Some((name, state, place)) = agent_get(PaneId((*wp).id)) else {
-                        continue;
-                    };
-                    if !seen.insert((*wp).id) {
-                        continue;
-                    }
-                    entries.push(Entry {
-                        session: SessionId((*s).id),
-                        window: WindowId((*w).id),
-                        pane: PaneId((*wp).id),
-                        name,
-                        state,
-                        session_name: (*s).name.as_bytes().to_vec(),
-                        window_name: cstr_bytes((*w).name).unwrap_or_default().to_vec(),
-                        place,
-                    });
+    for session in all_session_ids() {
+        for wl in session_winlink_ids(session) {
+            let Some(window) = winlink_window(wl) else {
+                continue;
+            };
+            for pane in window_pane_ids_of(window, PaneList::Panes) {
+                let Some((name, state, place)) = agent_get(pane) else {
+                    continue;
+                };
+                if !seen.insert(pane.0) {
+                    continue;
                 }
+                let session_name = with_state(|st| {
+                    st.sessions
+                        .with_any(session, |s| s.name.as_bytes().to_vec())
+                })
+                .unwrap_or_default();
+                let window_name =
+                    with_state(|st| st.windows.with_any(window, |w| w.name.to_bytes().to_vec()))
+                        .unwrap_or_default();
+                entries.push(Entry {
+                    session,
+                    window,
+                    pane,
+                    name,
+                    state,
+                    session_name,
+                    window_name,
+                    place,
+                });
             }
         }
     }
@@ -218,20 +240,14 @@ const DEFAULT_BRANCH_STYLE: &str = "fg=thememagenta";
 /// The colours and attributes of the style `text`: plain text when it does not parse (as an option
 /// that is a style).
 pub(crate) fn parse_style(text: &str) -> Style {
-    let Ok(text) = CString::new(text) else {
+    if text.contains('\0') {
         return PLAIN;
-    };
-    // SAFETY: the style is made here, and the parse only reads the text, which ends with a NUL.
-    unsafe {
-        let mut sy: style = zeroed();
-        style_set(&raw mut sy, &raw const GRID_DEFAULT_CELL);
-        style_parse(
-            &raw mut sy,
-            &raw const GRID_DEFAULT_CELL,
-            text.as_ptr().cast(),
-        );
-        cell_style(&sy.gc)
     }
+    let mut sy = style::ZERO;
+    style_set(&mut sy, &GRID_DEFAULT_CELL);
+    // A style that does not parse keeps what was read before the error.
+    let _ = style_parse(&mut sy, &GRID_DEFAULT_CELL, text.as_bytes());
+    cell_style(&sy.gc)
 }
 
 /// The colours and attributes of a cell.
@@ -264,26 +280,22 @@ fn char_width(ch: char) -> usize {
     if ch.is_ascii() {
         return 1;
     }
-    // SAFETY: the data is made from the bytes of one valid character.
-    unsafe { utf8_data_of(ch).map_or(1, |ud| ud.width as usize) }
+    utf8_data_of(ch).map_or(1, |ud| ud.width as usize)
 }
 
 /// The `utf8_data` of a character, with its width.
-unsafe fn utf8_data_of(ch: char) -> Option<utf8_data> {
-    // SAFETY: an all-zero utf8_data is valid; utf8_open and utf8_append fill it.
-    unsafe {
-        let mut buf = [0; 4];
-        let bytes = ch.encode_utf8(&mut buf).as_bytes();
-        let mut ud: utf8_data = zeroed();
-        if utf8_open(&raw mut ud, bytes[0]) != utf8_state::UTF8_MORE {
-            return None;
-        }
-        let mut state = utf8_state::UTF8_MORE;
-        for &b in &bytes[1..] {
-            state = utf8_append(&raw mut ud, b);
-        }
-        (state == utf8_state::UTF8_DONE).then_some(ud)
+fn utf8_data_of(ch: char) -> Option<utf8_data> {
+    let mut buf = [0; 4];
+    let bytes = ch.encode_utf8(&mut buf).as_bytes();
+    let mut ud = utf8_data::default();
+    if utf8_open(&mut ud, bytes[0]) != utf8_state::UTF8_MORE {
+        return None;
     }
+    let mut state = utf8_state::UTF8_MORE;
+    for &b in &bytes[1..] {
+        state = utf8_append(&mut ud, b);
+    }
+    (state == utf8_state::UTF8_DONE).then_some(ud)
 }
 
 /// The part of `text` that fits in `max` cells, and its width. Like the cells of a pane, bytes
@@ -599,113 +611,79 @@ fn first_visible(selected: usize, per_page: usize) -> usize {
     selected.saturating_sub(per_page.saturating_sub(1))
 }
 
-/// Write the character `ch` at the cursor of the context.
-unsafe fn put_char(ctx: *mut screen_write_ctx, gc: &mut grid_cell, ch: char) {
-    // SAFETY: the caller gives a valid context and the cell is a copy.
-    unsafe {
-        if ch.is_ascii() {
-            screen_write_putc(ctx, gc, ch as u8);
-        } else if let Some(ud) = utf8_data_of(ch) {
-            gc.data = ud;
-            screen_write_cell(ctx, gc);
-        }
+/// Write the character `ch` at the cursor of the writer.
+fn put_char(ctx: &mut ScreenWriter, gc: &mut grid_cell, ch: char) {
+    if ch.is_ascii() {
+        ctx.putc(gc, ch as u8);
+    } else if let Some(ud) = utf8_data_of(ch) {
+        gc.data = ud;
+        ctx.cell(gc);
     }
 }
 
-/// Write the row at the line `y` of the context.
-unsafe fn write_row(ctx: *mut screen_write_ctx, y: u32, row: &Row) {
-    // SAFETY: the caller gives a valid context.
-    unsafe {
-        screen_write_cursormove(ctx, 0, y as i32, 0);
-        for run in row {
-            let mut gc = GRID_DEFAULT_CELL;
-            gc.fg = run.fg;
-            gc.bg = run.bg;
-            gc.attr |= grid_attr::from_bits_truncate(run.attr);
-            if run.reverse {
-                gc.attr |= grid_attr::GRID_ATTR_REVERSE;
-            }
-            for ch in run.text.chars() {
-                put_char(ctx, &mut gc, ch);
-            }
+/// Write the row at the line `y` of the writer.
+fn write_row(ctx: &mut ScreenWriter, y: u32, row: &Row) {
+    ctx.cursormove(0, y as i32);
+    for run in row {
+        let mut gc = GRID_DEFAULT_CELL;
+        gc.fg = run.fg;
+        gc.bg = run.bg;
+        gc.attr |= grid_attr::from_bits_truncate(run.attr);
+        if run.reverse {
+            gc.attr |= grid_attr::GRID_ATTR_REVERSE;
+        }
+        for ch in run.text.chars() {
+            put_char(ctx, &mut gc, ch);
         }
     }
 }
 
 /// The active pane of the current window of the client.
-unsafe fn current_pane(c: *mut client) -> Option<PaneId> {
-    // SAFETY: the caller gives a valid client with a session, which has a current window.
-    unsafe {
-        let wp = (*(*(*(*c).session).curw).window).active;
-        (!wp.is_null()).then(|| PaneId((*wp).id))
-    }
+fn current_pane(c: ClientId) -> Option<PaneId> {
+    client_window(c).and_then(window_active_id)
 }
 
-/// The cell that has the colours of the style option `name` of `oo`; the style is expanded for
-/// the client.
-pub(crate) unsafe fn style_cell(c: *mut client, oo: &options, name: &CStr) -> grid_cell {
-    // SAFETY: the caller gives a valid client; the format tree is made and freed here, and the
-    // style options only read the options.
-    unsafe {
-        let ft = format_create_defaults(null_mut(), c, null_mut(), null_mut(), null_mut());
-        let mut gc: grid_cell = zeroed();
-        style_apply(
-            &raw mut gc,
-            std::ptr::from_ref(oo).cast_mut(),
-            name.as_ptr().cast(),
-            ft,
-        );
-        format_free(ft);
-        gc
-    }
+/// The cell that has the colours of the style option `name` of the options of `owner`, expanded for
+/// the client. The default cell if the owner is gone.
+pub(crate) fn style_cell(owner: OptionsOwner, client: ClientId, name: &str) -> grid_cell {
+    let mut ft = FormatTree::defaulted(None, Some(client), None, None, None);
+    options_style_cell(owner, name.as_bytes(), &mut ft)
 }
 
 /// The mark of the current agent: the style `@agents-current-style` if it is set, else
 /// `message-style`, which is the surface colour of a theme.
-unsafe fn current_mark(c: *mut client) -> Mark {
-    // SAFETY: the caller gives a valid client.
-    unsafe {
-        let oo = client_options(&*c);
-        let name = if options_get_user(oo, "@agents-current-style").is_some() {
-            c"@agents-current-style"
-        } else {
-            c"message-style"
-        };
-        cell_style(&style_cell(c, oo, name))
-    }
+fn current_mark(c: ClientId, oo: ClientOptions) -> Mark {
+    let name = if oo.user("@agents-current-style").is_some() {
+        "@agents-current-style"
+    } else {
+        "message-style"
+    };
+    cell_style(&oo.style_cell(c, name))
 }
 
 /// The styles of the session, the window and the place: each one is the value of its option
 /// (expanded for the client) when that is set, else the style by default.
-unsafe fn entry_styles(c: *mut client) -> EntryStyles {
-    // SAFETY: the caller gives a valid client.
-    unsafe {
-        let oo = client_options(&*c);
-        let get = |name: &CStr, default| {
-            let set = name
-                .to_str()
-                .is_ok_and(|name| options_get_user(oo, name).is_some());
-            if set {
-                cell_style(&style_cell(c, oo, name))
-            } else {
-                parse_style(default)
-            }
-        };
-        EntryStyles {
-            session: get(c"@agents-session-style", DEFAULT_SESSION_STYLE),
-            window: get(c"@agents-window-style", DEFAULT_WINDOW_STYLE),
-            branch: get(c"@agents-branch-style", DEFAULT_BRANCH_STYLE),
+fn entry_styles(c: ClientId, oo: ClientOptions) -> EntryStyles {
+    let get = |name: &str, default| {
+        if oo.user(name).is_some() {
+            cell_style(&oo.style_cell(c, name))
+        } else {
+            parse_style(default)
         }
+    };
+    EntryStyles {
+        session: get("@agents-session-style", DEFAULT_SESSION_STYLE),
+        window: get("@agents-window-style", DEFAULT_WINDOW_STYLE),
+        branch: get("@agents-branch-style", DEFAULT_BRANCH_STYLE),
     }
 }
 
-/// The cell of the border column: `pane-border-style` of the current window.
-unsafe fn border_cell(c: *mut client) -> grid_cell {
-    // SAFETY: the caller gives a valid client with a session, which has a current window.
-    unsafe {
-        let w = (*(*(*c).session).curw).window;
-        style_cell(c, &*(*w).options, c"pane-border-style")
-    }
+/// The cell of the border column: `pane-border-style` of the current window (the default cell if
+/// the client has none).
+fn border_cell(c: ClientId) -> grid_cell {
+    client_window(c).map_or(GRID_DEFAULT_CELL, |w| {
+        style_cell(OptionsOwner::Window(w), c, "pane-border-style")
+    })
 }
 
 /// The characters of the scroll bar in the `track` cells of the border column below the title,
@@ -744,59 +722,56 @@ fn scrollbar(len: usize, first: usize, page: usize, track: usize) -> Vec<char> {
 
 /// Draw the sidebar of the client in `rows` rows of the tty from row `top`. The rows are the
 /// window area, so a popup over the sidebar stays on top.
-pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
-    // SAFETY: the caller gives a valid client with a session; the screen and the context are
-    // made here and freed at the end.
-    unsafe {
-        let w = sidebar_width(&*c);
-        if w == 0 || rows == 0 {
-            return;
-        }
-        let cells = (w - 1) as usize;
-        let tty = &raw mut (*c).tty;
+pub fn agent_sidebar_draw(c: ClientId, top: u32, rows: u32) {
+    let Some((w, sidebar, oo)) = with_client(c, |cl| {
+        (sidebar_width(cl), cl.agent_sidebar, ClientOptions::of(cl))
+    }) else {
+        return;
+    };
+    if w == 0 || rows == 0 {
+        return;
+    }
+    let cells = (w - 1) as usize;
 
-        let entries = agent_entries();
-        let sidebar = (*c).agent_sidebar;
-        let selected = min(sidebar.selected as usize, entries.len().saturating_sub(1));
-        let oo = client_options(&*c);
-        let per_entry = rows_per_entry(options_get_user(oo, "@agents-rows"));
-        let page = per_page(rows, per_entry);
-        let first = first_visible(selected, page);
+    let entries = agent_entries();
+    let selected = min(sidebar.selected as usize, entries.len().saturating_sub(1));
+    let per_entry = rows_per_entry(oo.user("@agents-rows").as_deref());
+    let page = per_page(rows, per_entry);
+    let first = first_visible(selected, page);
 
-        let preset = options_get_user(oo, "@agents-icons");
-        let current = current_pane(c);
-        let mark = current
-            .filter(|pane| entries.iter().any(|entry| entry.pane == *pane))
-            .map(|_| current_mark(c));
-        let styles = entry_styles(c);
-        let mut lines = vec![title_row(cells)];
-        for (i, entry) in entries.iter().enumerate().skip(first).take(page) {
-            let name = entry.state.as_str();
-            let colour = options_get_user(oo, &format!("@agents-colour-{name}"));
-            let own = options_get_user(oo, &format!("@agents-icon-{name}"));
-            lines.extend(entry_rows(
-                entry,
-                per_entry,
-                cells,
-                sidebar.focused && i == selected,
-                &state_icon(entry.state, preset, own),
-                state_colour(entry.state, colour),
-                mark.filter(|_| Some(entry.pane) == current),
-                &styles,
-            ));
-        }
+    let preset = oo.user("@agents-icons");
+    let current = current_pane(c);
+    let mark = current
+        .filter(|pane| entries.iter().any(|entry| entry.pane == *pane))
+        .map(|_| current_mark(c, oo));
+    let styles = entry_styles(c, oo);
+    let mut lines = vec![title_row(cells)];
+    for (i, entry) in entries.iter().enumerate().skip(first).take(page) {
+        let name = entry.state.as_str();
+        let colour = oo.user(&format!("@agents-colour-{name}"));
+        let own = oo.user(&format!("@agents-icon-{name}"));
+        lines.extend(entry_rows(
+            entry,
+            per_entry,
+            cells,
+            sidebar.focused && i == selected,
+            &state_icon(entry.state, preset.as_deref(), own.as_deref()),
+            state_colour(entry.state, colour.as_deref()),
+            mark.filter(|_| Some(entry.pane) == current),
+            &styles,
+        ));
+    }
 
-        let mut screen: screen = zeroed();
-        let mut ctx: screen_write_ctx = zeroed();
-        screen_init(&raw mut screen, w, rows, 0);
-        screen_write_start(&raw mut ctx, &raw mut screen);
+    let mut screen = screen_new(w, rows, 0);
+    {
+        let mut ctx = ScreenWriter::start(&mut screen);
         for (y, row) in lines.iter().enumerate() {
-            write_row(&raw mut ctx, y as u32, row);
+            write_row(&mut ctx, y as u32, row);
         }
         // The border is the last column.
-        screen_write_cursormove(&raw mut ctx, w as i32 - 1, 0, 0);
+        ctx.cursormove(w as i32 - 1, 0);
         let border = border_cell(c);
-        screen_write_vline(&raw mut ctx, rows, 0, 0, &raw const border);
+        ctx.vline(rows, 0, 0, &border);
         // The scroll bar replaces the border below the title when not all agents fit.
         if entries.len() > page {
             let mut gc = border;
@@ -804,17 +779,21 @@ pub unsafe fn agent_sidebar_draw(c: *mut client, top: u32, rows: u32) {
                 .into_iter()
                 .enumerate()
             {
-                screen_write_cursormove(&raw mut ctx, w as i32 - 1, y as i32 + 1, 0);
-                put_char(&raw mut ctx, &mut gc, ch);
+                ctx.cursormove(w as i32 - 1, y as i32 + 1);
+                put_char(&mut ctx, &mut gc, ch);
             }
         }
-        screen_write_stop(&raw mut ctx);
-
-        for y in 0..rows {
-            tty_draw_line_visible(tty, &raw mut screen, 0, y, w, 0, top + y, null());
-        }
-        screen_free(&raw mut screen);
     }
+
+    // The screen is made here, so it is not in a table: the tty gets it by reference.
+    with_state(|st| {
+        st.clients.with_mut_any(c, |cl| {
+            for y in 0..rows {
+                tty_draw_line_visible(&mut cl.tty, &screen, 0, y, w, 0, top + y, None);
+            }
+        })
+    });
+    screen_free(&mut screen);
 }
 
 /// What a toggle of the sidebar needs next.
@@ -848,19 +827,26 @@ fn toggle(sidebar: &mut AgentSidebar, locked: bool) -> Toggle {
     }
 }
 
+/// Run `f` on the sidebar of a client, to change it. It gives none if the client is gone. The
+/// function calls no server code: it runs in the scope of the table of clients.
+fn with_sidebar<R>(c: ClientId, f: impl FnOnce(&mut AgentSidebar) -> R) -> Option<R> {
+    with_state(|st| st.clients.with_mut_any(c, |cl| f(&mut cl.agent_sidebar)))
+}
+
 /// Toggle the sidebar of the client.
-pub unsafe fn agent_sidebar_toggle(c: *mut client) {
-    // SAFETY: the caller gives a valid client with a session.
-    unsafe {
-        let locked = SidebarMode::of(&*c).locked(agents_any());
-        match toggle(&mut (*c).agent_sidebar, locked) {
-            Toggle::Resize => {
-                recalculate_sizes();
-                tty_update_client_offset(c);
-                server_redraw_client(c);
-            }
-            Toggle::Redraw => server_status_client(c),
+pub fn agent_sidebar_toggle(c: ClientId) {
+    let Some(mode) = with_client(c, SidebarMode::of) else {
+        return;
+    };
+    let locked = mode.locked(agents_any());
+    match with_sidebar(c, |sidebar| toggle(sidebar, locked)) {
+        Some(Toggle::Resize) => {
+            recalculate_sizes();
+            tty_update_client_offset(c);
+            server_redraw_client_id(c);
         }
+        Some(Toggle::Redraw) => server_status_client_id(c),
+        None => (),
     }
 }
 
@@ -909,41 +895,28 @@ fn move_selection(selected: u32, len: usize, down: bool) -> u32 {
 }
 
 /// Give the focus back to the pane and redraw the sidebar.
-unsafe fn unfocus(c: *mut client) {
-    // SAFETY: the caller gives a valid client.
-    unsafe {
-        (*c).agent_sidebar.focused = false;
-        server_status_client(c);
-    }
+fn unfocus(c: ClientId) {
+    with_sidebar(c, |sidebar| sidebar.focused = false);
+    server_status_client_id(c);
 }
 
 /// Unfocus the sidebar and switch the client to the entry.
-unsafe fn switch_to(c: *mut client, entry: &Entry) {
-    // SAFETY: the caller gives a valid client.
-    unsafe {
-        unfocus(c);
-        switch_client_to(c, entry);
-    }
+fn switch_to(c: ClientId, entry: &Entry) {
+    unfocus(c);
+    switch_client_to(c, entry);
 }
 
 /// Switch the client to the entry. The pane, the window and the session are by ID: the command
 /// finds them when it runs, and fails with a message if they are gone.
-unsafe fn switch_client_to(c: *mut client, entry: &Entry) {
-    // SAFETY: the caller gives a valid client; the state and the error are freed here.
-    unsafe {
-        let command = format!(
-            "switch-client -Zt '${}:@{}.%{}'",
-            entry.session.0, entry.window.0, entry.pane.0
-        );
-        // Not mode_tree_run_command: it replaces %1 in the command, and the target has a pane ID.
-        let state = cmdq_new_state(null(), null(), cmdq_state_flags::empty());
-        let mut error = null_mut();
-        if cmd_parse_and_append(&command, None, c, state, &mut error)
-            == cmd_parse_status::CMD_PARSE_ERROR
-        {
-            free_(error);
-        }
-        cmdq_free_state(state);
+fn switch_client_to(c: ClientId, entry: &Entry) {
+    let command = format!(
+        "switch-client -Zt '${}:@{}.%{}'",
+        entry.session.0, entry.window.0, entry.pane.0
+    );
+    // Not mode_tree_run_command: it replaces %1 in the command, and the target has a pane ID.
+    if let Ok(cmdlist) = cmd_parse_bytes(command.as_bytes(), None) {
+        let state = std::rc::Rc::new(cmdq_state::new(None, None, cmdq_state_flags::empty()));
+        cmdq_append_list(Some(c), &cmdlist, &state);
     }
 }
 
@@ -994,94 +967,99 @@ mod cycle_tests {
 /// Switch the client to the next or previous agent in the order of the sidebar, from the active
 /// pane of its current window. With `only_waiting` only the blocked and done agents count. The
 /// sidebar keeps its focus: its selection moves to the agent. The error is the text for the user.
-pub unsafe fn agent_sidebar_cycle(
-    c: *mut client,
+pub fn agent_sidebar_cycle(
+    c: ClientId,
     only_waiting: bool,
     forward: bool,
 ) -> Result<(), &'static str> {
-    // SAFETY: the caller gives a valid client with a session, which has a current window.
-    unsafe {
-        let current = current_pane(c);
+    let current = current_pane(c);
 
-        // The indexes in the whole list of the agents that count.
-        let entries = agent_entries();
-        let counted: Vec<usize> = (0..entries.len())
-            .filter(|&i| {
-                !only_waiting || matches!(entries[i].state, AgentState::Blocked | AgentState::Done)
-            })
-            .collect();
-        let at = counted
-            .iter()
-            .position(|&i| Some(entries[i].pane) == current);
-        let Some(index) = cycle(counted.len(), at, forward).map(|k| counted[k]) else {
-            return Err(if only_waiting {
-                "no agents are blocked or done"
-            } else {
-                "no agents"
-            });
-        };
+    // The indexes in the whole list of the agents that count.
+    let entries = agent_entries();
+    let counted: Vec<usize> = (0..entries.len())
+        .filter(|&i| {
+            !only_waiting || matches!(entries[i].state, AgentState::Blocked | AgentState::Done)
+        })
+        .collect();
+    let at = counted
+        .iter()
+        .position(|&i| Some(entries[i].pane) == current);
+    let Some(index) = cycle(counted.len(), at, forward).map(|k| counted[k]) else {
+        return Err(if only_waiting {
+            "no agents are blocked or done"
+        } else {
+            "no agents"
+        });
+    };
 
-        (*c).agent_sidebar.selected = index as u32;
-        switch_client_to(c, &entries[index]);
-        if (*c).agent_sidebar.shown {
-            server_status_client(c);
-        }
-        Ok(())
+    with_sidebar(c, |sidebar| sidebar.selected = index as u32);
+    switch_client_to(c, &entries[index]);
+    if with_client(c, |cl| cl.agent_sidebar.shown) == Some(true) {
+        server_status_client_id(c);
     }
+    Ok(())
 }
 
 /// Handle a key of a client whose sidebar has the focus. Returns true if the sidebar took the key.
 /// Only a key of the root table counts, so the prefix and the keys after it work as usual, and
 /// the prefix itself is never taken.
-pub unsafe fn agent_sidebar_key(c: *mut client, key: key_code) -> bool {
-    // SAFETY: the caller gives a valid client with a session.
-    unsafe {
-        if !(*c).agent_sidebar.focused
-            || sidebar_width(&*c) == 0
-            || KEYC_IS_MOUSE(key)
-            || !server_client_is_default_key_table(c, (*c).keytable)
-        {
-            return false;
-        }
-        let mask = KEYC_MASK_KEY | KEYC_MASK_MODIFIERS;
-        let key = key & mask;
-        let options = (*(*c).session).options;
-        if key == options_get_number_(options, "prefix") as key_code & mask
-            || key == options_get_number_(options, "prefix2") as key_code & mask
-        {
-            return false;
-        }
-
-        let action = key_action(key);
-        match action {
-            KeyAction::Up | KeyAction::Down => {
-                let len = agent_entries().len();
-                let sidebar = &mut (*c).agent_sidebar;
-                sidebar.selected = move_selection(sidebar.selected, len, action == KeyAction::Down);
-                server_status_client(c);
-            }
-            KeyAction::Unfocus => unfocus(c),
-            // The sidebar has the focus, so a toggle hides it, or only gives the focus back if it is
-            // locked.
-            KeyAction::Hide => agent_sidebar_toggle(c),
-            KeyAction::Select => {
-                let entries = agent_entries();
-                let selected = min(
-                    (*c).agent_sidebar.selected as usize,
-                    entries.len().saturating_sub(1),
-                );
-                match entries.get(selected) {
-                    Some(entry) => switch_to(c, entry),
-                    None => unfocus(c),
-                }
-            }
-            KeyAction::Other => {
-                unfocus(c);
-                return false;
-            }
-        }
-        true
+pub fn agent_sidebar_key(c: ClientId, key: key_code) -> bool {
+    let Some((focused, keytable, session)) = with_client(c, |cl| {
+        (cl.agent_sidebar.focused, cl.keytable, client_session_id(cl))
+    }) else {
+        return false;
+    };
+    if !focused
+        || with_client(c, sidebar_width).unwrap_or(0) == 0
+        || KEYC_IS_MOUSE(key)
+        || keytable.is_none_or(|table| !server_client_is_default_key_table(c, table))
+    {
+        return false;
     }
+    let mask = KEYC_MASK_KEY | KEYC_MASK_MODIFIERS;
+    let key = key & mask;
+    let Some(session) = session else {
+        return false;
+    };
+    let Some((prefix, prefix2)) = options_read(&[OptionsOwner::Session(session)], |sets| {
+        (sets[0].number("prefix"), sets[0].number("prefix2"))
+    }) else {
+        return false;
+    };
+    if key == prefix as key_code & mask || key == prefix2 as key_code & mask {
+        return false;
+    }
+
+    let action = key_action(key);
+    match action {
+        KeyAction::Up | KeyAction::Down => {
+            let len = agent_entries().len();
+            with_sidebar(c, |sidebar| {
+                sidebar.selected = move_selection(sidebar.selected, len, action == KeyAction::Down);
+            });
+            server_status_client_id(c);
+        }
+        KeyAction::Unfocus => unfocus(c),
+        // The sidebar has the focus, so a toggle hides it, or only gives the focus back if it is
+        // locked.
+        KeyAction::Hide => agent_sidebar_toggle(c),
+        KeyAction::Select => {
+            let entries = agent_entries();
+            let selected = min(
+                with_client(c, |cl| cl.agent_sidebar.selected).unwrap_or(0) as usize,
+                entries.len().saturating_sub(1),
+            );
+            match entries.get(selected) {
+                Some(entry) => switch_to(c, entry),
+                None => unfocus(c),
+            }
+        }
+        KeyAction::Other => {
+            unfocus(c);
+            return false;
+        }
+    }
+    true
 }
 
 /// The index of the entry on `row` of the sidebar, in a list of `len` entries with the entry
@@ -1105,38 +1083,44 @@ fn entry_at_row(
 
 /// A mouse event in the sidebar, on `row` of the window area (the first row is the title). A click
 /// of button 1 on an entry selects it and does what Enter does; the wheel moves the selection.
-pub unsafe fn agent_sidebar_mouse(c: *mut client, type_: key_code_type, b: u32, row: u32) {
-    // SAFETY: the caller gives a valid client with a session.
-    unsafe {
-        match type_ {
-            // A second click that follows a click in a pane at once is a click here too.
-            key_code_type::KEYC_TYPE_MOUSEDOWN
-            | key_code_type::KEYC_TYPE_SECONDCLICK
-            | key_code_type::KEYC_TYPE_TRIPLECLICK
-                if MOUSE_BUTTONS(b) == MOUSE_BUTTON_1 =>
-            {
-                let entries = agent_entries();
-                let rows = (*c).tty.sy.saturating_sub(status_line_size(c));
-                let selected = (*c).agent_sidebar.selected as usize;
-                let per_entry =
-                    rows_per_entry(options_get_user(client_options(&*c), "@agents-rows"));
-                if let Some(index) = entry_at_row(row, rows, per_entry, selected, entries.len()) {
-                    (*c).agent_sidebar.selected = index as u32;
-                    switch_to(c, &entries[index]);
-                }
+pub fn agent_sidebar_mouse(c: ClientId, type_: key_code_type, b: u32, row: u32) {
+    match type_ {
+        // A second click that follows a click in a pane at once is a click here too.
+        key_code_type::KEYC_TYPE_MOUSEDOWN
+        | key_code_type::KEYC_TYPE_SECONDCLICK
+        | key_code_type::KEYC_TYPE_TRIPLECLICK
+            if MOUSE_BUTTONS(b) == MOUSE_BUTTON_1 =>
+        {
+            let entries = agent_entries();
+            let Some((rows, selected, oo)) = with_state(|st| {
+                st.clients.with_any(c, |cl| {
+                    (
+                        cl.tty.sy.saturating_sub(status_line_size_in(st, cl)),
+                        cl.agent_sidebar.selected as usize,
+                        ClientOptions::of(cl),
+                    )
+                })
+            }) else {
+                return;
+            };
+            let per_entry = rows_per_entry(oo.user("@agents-rows").as_deref());
+            if let Some(index) = entry_at_row(row, rows, per_entry, selected, entries.len()) {
+                with_sidebar(c, |sidebar| sidebar.selected = index as u32);
+                switch_to(c, &entries[index]);
             }
-            key_code_type::KEYC_TYPE_WHEELUP | key_code_type::KEYC_TYPE_WHEELDOWN => {
-                let len = agent_entries().len();
-                let sidebar = &mut (*c).agent_sidebar;
+        }
+        key_code_type::KEYC_TYPE_WHEELUP | key_code_type::KEYC_TYPE_WHEELDOWN => {
+            let len = agent_entries().len();
+            with_sidebar(c, |sidebar| {
                 sidebar.selected = move_selection(
                     sidebar.selected,
                     len,
                     type_ == key_code_type::KEYC_TYPE_WHEELDOWN,
                 );
-                server_status_client(c);
-            }
-            _ => (),
+            });
+            server_status_client_id(c);
         }
+        _ => (),
     }
 }
 
@@ -1144,12 +1128,9 @@ pub unsafe fn agent_sidebar_mouse(c: *mut client, type_: key_code_type, b: u32, 
 /// with it the sidebar), so the sidebar, `#{pane_agent_state}` and `#{window_agent_state}` in a
 /// status line follow at once.
 pub fn agent_sidebar_changed() {
-    // SAFETY: the clients are valid while they are found in the table.
-    unsafe {
-        for c in all_clients().map(NonNull::as_ptr) {
-            if !(*c).session.is_null() {
-                server_status_client(c);
-            }
+    for c in all_client_ids() {
+        if with_client(c, |cl| cl.session.is_some()) == Some(true) {
+            server_status_client_id(c);
         }
     }
     // An agent that appears or goes can open or close a sidebar.
@@ -1160,33 +1141,35 @@ pub fn agent_sidebar_changed() {
 /// get the focus.
 fn agent_sidebar_apply_all() {
     let any_agent = agents_any();
-    // SAFETY: the clients are valid while they are found in the table. recalculate_sizes does not
-    // free a client.
-    unsafe {
-        let mut changed = Vec::new();
-        for c in all_clients().map(NonNull::as_ptr) {
-            if (*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
-                continue;
-            }
-            if apply(&mut (*c).agent_sidebar, SidebarMode::of(&*c), any_agent) {
-                changed.push(c);
-            }
+    let mut changed = Vec::new();
+    for c in all_client_ids() {
+        let mode = with_client(c, |cl| {
+            (cl.session.is_some() && !cl.flags.intersects(client_flag::CONTROL))
+                .then(|| SidebarMode::of(cl))
+        })
+        .flatten();
+        if let Some(mode) = mode
+            && with_sidebar(c, |sidebar| apply(sidebar, mode, any_agent)) == Some(true)
+        {
+            changed.push(c);
         }
-        if changed.is_empty() {
-            return;
-        }
-        recalculate_sizes();
-        for c in changed {
-            tty_update_client_offset(c);
-            server_redraw_client(c);
-        }
+    }
+    if changed.is_empty() {
+        return;
+    }
+    recalculate_sizes();
+    for c in changed {
+        tty_update_client_offset(c);
+        server_redraw_client_id(c);
     }
 }
 
-// libevent needs the event at a fixed address. The timer is global: it needs no object.
-static mut APPLY_TIMER: event = unsafe { zeroed() };
+thread_local! {
+    /// The timer that applies the modes of the sidebars from the event loop (one for all clients).
+    static APPLY_TIMER: RefCell<Timer> = const { RefCell::new(Timer::new()) };
+}
 
-unsafe extern "C-unwind" fn agent_sidebar_apply_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
+extern "C-unwind" fn agent_sidebar_apply_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
     agent_sidebar_apply_all();
 }
 
@@ -1198,36 +1181,27 @@ pub fn agent_sidebar_schedule() {
         tv_sec: 0,
         tv_usec: 0,
     };
-    // SAFETY: the server is one thread; the timer is set before its first use.
-    unsafe {
-        if !evtimer_initialized(&raw mut APPLY_TIMER) {
-            evtimer_set_no_args(&raw mut APPLY_TIMER, agent_sidebar_apply_cb);
+    APPLY_TIMER.with_borrow_mut(|timer| {
+        if !timer.initialized() {
+            timer.set(agent_sidebar_apply_cb, null_mut());
         }
-        if evtimer_pending(&raw const APPLY_TIMER, null_mut()) == 0 {
-            evtimer_add(&raw mut APPLY_TIMER, &raw const tv);
+        if !timer.pending() {
+            timer.add(Some(&tv));
         }
-    }
+    });
 }
 
 /// A client that starts (it has a session now, and had none) in the mode `start` wants the
 /// sidebar open. The options are per session: a new session can change the mode of a client, so
 /// the modes are applied in each case.
-unsafe fn agent_sidebar_session_changed_cb(
-    _name: &str,
-    ep: &event_payload,
-    _sink_data: *mut c_void,
-) {
-    if let Some(c) = event_payload_get_client(ep, "client") {
-        let c = c.as_ptr();
-        // SAFETY: the payload keeps a reference to the client.
-        unsafe {
-            if event_payload_get_session(ep, "old_session").is_none()
-                && !(*c).session.is_null()
-                && SidebarMode::of(&*c) == SidebarMode::Start
-            {
-                (*c).agent_sidebar.opened = true;
-            }
-        }
+fn agent_sidebar_session_changed_cb(_name: &str, ep: &event_payload, _sink_data: *mut c_void) {
+    if let Some(c) = event_payload_get_client(ep, "client")
+        && event_payload_get_session(ep, "old_session").is_none()
+        && with_client(c, |cl| {
+            cl.session.is_some() && SidebarMode::of(cl) == SidebarMode::Start
+        }) == Some(true)
+    {
+        with_sidebar(c, |sidebar| sidebar.opened = true);
     }
     agent_sidebar_schedule();
 }
@@ -1244,6 +1218,15 @@ pub fn agent_sidebar_init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_reads_its_session_or_the_global_session_options() {
+        assert_eq!(client_owner(None), OptionsOwner::GlobalSession);
+        assert_eq!(
+            client_owner(Some(SessionId(7))),
+            OptionsOwner::Session(SessionId(7))
+        );
+    }
 
     const YELLOW: i32 = COLOUR_THEME_YELLOW | COLOUR_FLAG_THEME;
     const RED: i32 = COLOUR_THEME_RED | COLOUR_FLAG_THEME;

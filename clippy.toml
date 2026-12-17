@@ -18,4 +18,10 @@ disallowed-macros = [
 
 disallowed-methods = [
     { path = "str::as_ptr", reason = "likely an error from refactoring" },
+    { path = "std::thread::spawn", reason = "start threads with sys::spawn_thread: the process must know that it has more than one thread" },
+    { path = "std::thread::Builder::spawn", reason = "start threads with sys::spawn_thread: the process must know that it has more than one thread" },
+    { path = "std::thread::Builder::spawn_scoped", reason = "start threads with sys::spawn_thread: the process must know that it has more than one thread" },
+    { path = "std::thread::scope", reason = "start threads with sys::spawn_thread: the process must know that it has more than one thread" },
+    { path = "std::env::set_var", reason = "use sys::set_env: it stops with a panic once a thread was started" },
+    { path = "std::env::remove_var", reason = "use sys::unset_env: it stops with a panic once a thread was started" },
 ]

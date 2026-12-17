@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use super::*;
 
 pub static CMD_ATTACH_SESSION_ENTRY: cmd_entry = cmd_entry {
@@ -21,174 +23,176 @@ pub static CMD_ATTACH_SESSION_ENTRY: cmd_entry = cmd_entry {
     usage: "[-dErx] [-c working-directory] [-f flags] [-t target-session]",
 
     flags: cmd_flag::CMD_STARTSERVER.union(cmd_flag::CMD_READONLY),
-    exec: cmd_attach_session_exec,
+    exec: CmdExec::Safe(cmd_attach_session_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-pub unsafe fn cmd_attach_session(
-    item: *mut cmdq_item,
-    tflag: Option<&str>,
-    dflag: bool,
-    xflag: bool,
-    rflag: bool,
-    cflag: *const u8,
-    eflag: bool,
-    fflag: *const u8,
-) -> cmd_retval {
-    unsafe {
-        let current: *mut cmd_find_state = cmdq_get_current(item);
-        let mut target: cmd_find_state = zeroed(); // TODO can be uninit
-        let c: *mut client = cmdq_get_client(item);
-
-        let cwd: *mut u8;
-        let mut cause: *mut u8 = null_mut();
-
-        let msgtype: msgtype;
-
-        if all_sessions().next().is_none() {
-            cmdq_error!(item, "no sessions");
-            return cmd_retval::CMD_RETURN_ERROR;
+/// Detach the clients of a session but one (`-d` and `-x`).
+fn cmd_attach_session_detach_others(s: SessionId, c: ClientId, msgtype: msgtype) {
+    for c_loop in all_client_ids() {
+        let session = with_state(|st| st.clients.with_any(c_loop, client_session_id)).flatten();
+        if session != Some(s) || c == c_loop {
+            continue;
         }
-
-        if c.is_null() {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if server_client_check_nested(c) {
-            cmdq_error!(
-                item,
-                "sessions should be nested with care, unset $TMUX to force",
-            );
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let (type_, flags) =
-            if tflag.is_some_and(|tflag| !tflag.trim_start_matches([':', '.']).is_empty()) {
-                (cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty())
-            } else {
-                (
-                    cmd_find_type::CMD_FIND_SESSION,
-                    cmd_find_flags::CMD_FIND_PREFER_UNATTACHED,
-                )
-            };
-        if cmd_find_target(&raw mut target, item, tflag, type_, flags) != 0 {
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let s = target.s;
-        let wl = target.wl;
-        let wp = target.wp;
-
-        if !wl.is_null() {
-            if !wp.is_null() {
-                window_set_active_pane((*wp).window, wp, 1);
-            }
-            session_set_current(s, wl);
-            if !wp.is_null() {
-                cmd_find_from_winlink_pane(current, wl, wp, cmd_find_flags::empty());
-            } else {
-                cmd_find_from_winlink(current, wl, cmd_find_flags::empty());
-            }
-        }
-
-        if !cflag.is_null() {
-            cwd = format_single_cstr(item, cflag, c, s, wl, wp);
-            free_((*s).cwd);
-            (*s).cwd = cwd;
-        }
-        if !fflag.is_null() {
-            server_client_set_flags(c, fflag);
-        }
-        if rflag {
-            if (*c).flags.intersects(client_flag::READONLY)
-                && proc_get_peer_uid((*c).peer) != libc::getuid()
-            {
-                cmdq_error!(item, "client is read-only");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            (*c).flags |= client_flag::READONLY | client_flag::IGNORESIZE;
-        }
-
-        (*c).last_session = (*c).session;
-        if !(*c).session.is_null() {
-            if dflag || xflag {
-                if xflag {
-                    msgtype = msgtype::MSG_DETACHKILL;
-                } else {
-                    msgtype = msgtype::MSG_DETACH;
-                }
-                for c_loop in all_clients().map(NonNull::as_ptr) {
-                    {
-                        if (*c_loop).session != s || c == c_loop {
-                            continue;
-                        }
-                        server_client_detach(c_loop, msgtype);
-                    }
-                }
-            }
-            if !eflag {
-                environ_update((*s).options, (*c).environ, (*s).environ);
-            }
-
-            server_client_set_session(c, s);
-            if !cmdq_get_flags(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {
-                server_client_set_key_table(c, null_mut());
-            }
-        } else {
-            if server_client_open(c, &raw mut cause) != 0 {
-                cmdq_error!(item, "open terminal failed: {}", _s(cause));
-                free_(cause);
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-
-            if dflag || xflag {
-                msgtype = if xflag {
-                    msgtype::MSG_DETACHKILL
-                } else {
-                    msgtype::MSG_DETACH
-                };
-                for c_loop in all_clients().map(NonNull::as_ptr) {
-                    if (*c_loop).session != s || c == c_loop {
-                        continue;
-                    }
-                    server_client_detach(c_loop, msgtype);
-                }
-            }
-            if !eflag {
-                environ_update((*s).options, (*c).environ, (*s).environ);
-            }
-
-            server_client_set_session(c, s);
-            server_client_set_key_table(c, null_mut());
-
-            if !(*c).flags.intersects(client_flag::CONTROL) {
-                proc_send((*c).peer, msgtype::MSG_READY, -1, null_mut(), 0);
-            }
-            events_fire_client("client-attached", c);
-            (*c).flags |= client_flag::ATTACHED;
-
-            if CFG_FINISHED.load(atomic::Ordering::Acquire) {
-                cfg_show_causes(s);
-            }
-        }
-        cmd_retval::CMD_RETURN_NORMAL
+        server_client_detach_id(c_loop, msgtype);
     }
 }
 
-unsafe fn cmd_attach_session_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
+/// Attach the client of an item to the session that a target names. `cflag` is the working
+/// directory of the session (a format), `fflag` the flags of the client.
+#[expect(clippy::too_many_arguments, reason = "the arguments of the command")]
+pub fn cmd_attach_session(
+    item: CmdqItemId,
+    tflag: Option<&[u8]>,
+    dflag: bool,
+    xflag: bool,
+    rflag: bool,
+    cflag: Option<&CStr>,
+    eflag: bool,
+    fflag: Option<&CStr>,
+) -> cmd_retval {
+    let c = cmdq_get_client_id(item);
 
-        cmd_attach_session(
-            item,
-            cstr_to_str_(args_get(args, b't')).as_deref(),
-            args_has(args, 'd'),
-            args_has(args, 'x'),
-            args_has(args, 'r'),
-            args_get(args, b'c'),
-            args_has(args, 'E'),
-            args_get(args, b'f'),
-        )
+    if all_session_ids().next().is_none() {
+        cmdq_error_id!(item, "no sessions");
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+
+    let Some(c) = c else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+
+    if server_client_check_nested_id(c) {
+        cmdq_error_id!(
+            item,
+            "sessions should be nested with care, unset $TMUX to force",
+        );
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let (type_, flags) = if tflag.is_some_and(|tflag| tflag.iter().any(|&b| b == b':' || b == b'.'))
+    {
+        (cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty())
+    } else {
+        (
+            cmd_find_type::CMD_FIND_SESSION,
+            cmd_find_flags::CMD_FIND_PREFER_UNATTACHED,
+        )
+    };
+    let mut target = cmd_find_state::default();
+    if target.find_target(item, tflag, type_, flags) != 0 {
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let Some(s) = target.s else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let (wl, wp) = (target.wl, target.wp);
+
+    if let Some(wl) = wl {
+        if let Some(wp) = wp
+            && let Some(w) = pane_window_id(wp)
+        {
+            window_set_active_pane_id(w, wp, true);
+        }
+        session_set_current_id(s, Some(wl));
+        let current = match wp {
+            Some(wp) => cmd_find_state::from_winlink_pane(wl, wp, cmd_find_flags::empty()),
+            None => cmd_find_state::from_winlink(wl, cmd_find_flags::empty()),
+        };
+        cmdq_set_current_id(item, current);
+    }
+
+    if let Some(cflag) = cflag {
+        let mut ft = FormatTree::new(
+            cmdq_get_client_id(item),
+            Some(item),
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        ft.defaults(Some(c), Some(s), wl, wp);
+        let cwd = CString::new(until_nul(&ft.expand(cflag.to_bytes()))).unwrap_or_default();
+        session_set_cwd(s, &cwd);
+    }
+    if let Some(fflag) = fflag {
+        server_client_set_flags_id(c, fflag);
+    }
+    if rflag {
+        let readonly = client_flags_and_session(c)
+            .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY));
+        if readonly && server_client_is_other_user_id(c) {
+            cmdq_error_id!(item, "client is read-only");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        with_state(|st| {
+            st.clients.with_mut_any(c, |c| {
+                c.flags |= client_flag::READONLY | client_flag::IGNORESIZE;
+            })
+        });
+    }
+
+    client_save_last_session_id(c);
+    let has_session = client_flags_and_session(c).is_some_and(|(_, s)| s.is_some());
+    let msgtype = if xflag {
+        msgtype::MSG_DETACHKILL
+    } else {
+        msgtype::MSG_DETACH
+    };
+    if has_session {
+        if dflag || xflag {
+            cmd_attach_session_detach_others(s, c, msgtype);
+        }
+        if !eflag {
+            environ_update_session_id(c, s);
+        }
+
+        server_client_set_session(c, Some(s));
+        if !cmdq_get_flags_id(item).intersects(cmdq_state_flags::CMDQ_STATE_REPEAT) {
+            server_client_set_key_table(c, None);
+        }
+    } else {
+        if let Err(cause) = server_client_open(c) {
+            cmdq_error_id!(item, "open terminal failed: {}", _b(&cause));
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+
+        if dflag || xflag {
+            cmd_attach_session_detach_others(s, c, msgtype);
+        }
+        if !eflag {
+            environ_update_session_id(c, s);
+        }
+
+        server_client_set_session(c, Some(s));
+        server_client_set_key_table(c, None);
+
+        server_client_send_ready_id(c);
+        events_fire_client("client-attached", c);
+        with_state(|st| {
+            st.clients
+                .with_mut_any(c, |c| c.flags |= client_flag::ATTACHED)
+        });
+
+        if CFG_FINISHED.load(atomic::Ordering::Acquire) {
+            cfg_show_causes_id(Some(s));
+        }
+    }
+    cmd_retval::CMD_RETURN_NORMAL
+}
+
+fn cmd_attach_session_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let value = |flag| args.flag_values(flag).last();
+
+    cmd_attach_session(
+        item,
+        value(b't').and_then(args_value::as_bytes),
+        args.has(b'd'),
+        args.has(b'x'),
+        args.has(b'r'),
+        value(b'c').and_then(args_value::as_c_str),
+        args.has(b'E'),
+        value(b'f').and_then(args_value::as_c_str),
+    )
 }

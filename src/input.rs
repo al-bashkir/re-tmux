@@ -32,12 +32,19 @@
 //!
 //! - Special handling for ESC inside a DCS to allow arbitrary byte sequences to
 //!   be passed to the underlying terminals.
+//!
+//! The file has no unsafe code. The parser finds the palette of its pane or popup by the ID of its
+//! owner, when it needs it. A view mode has no palette, and the parser of the test that parses
+//! random streams holds a palette of its own. The popup and the view mode give the screen to write
+//! to as a borrow that they take out of their owner for the parse.
+#![forbid(unsafe_code)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::compat::b64::{b64_ntop, b64_pton};
-use crate::libc::{strchr, strpbrk, strtol};
 use crate::options_::{
-    options_get_number_, options_get_only, options_remove_or_default, options_set_number,
+    OptionsOwner, options_global_number, options_global_w_number, options_read,
+    options_remove_or_default_name, options_write,
 };
 use crate::*;
 
@@ -50,24 +57,13 @@ pub enum input_request_type {
     INPUT_REQUEST_QUEUE,
 }
 
-/// Palette request reply data.
-pub struct input_request_palette_data {
-    pub idx: i32,
-    pub c: i32,
-}
-
-/// Clipboard request reply data.
-pub struct input_request_clipboard_data {
-    pub buf: *mut u8,
-    pub len: usize,
-    pub clip: u8,
-}
-
-/// Request sent by a pane.
-#[repr(C)]
+/// Request sent by a pane. It is in the table of requests (see `ServerState.requests`), in the list
+/// of its parser and, if a client is asked, in the list of that client.
 pub struct input_request {
-    c: *mut client,
-    ictx: *mut input_ctx,
+    /// The client that is asked (none for a reply that waits).
+    c: Option<ClientId>,
+    /// What owns the parser that holds the request.
+    owner: InputOwner,
 
     type_: input_request_type,
     idx: i32,
@@ -75,26 +71,13 @@ pub struct input_request {
     /// The terminator of the query of the pane, used for the reply.
     end: input_end_type,
     /// A reply that waits for the requests before it (type `INPUT_REQUEST_QUEUE`).
-    data: *mut u8,
-
-    entry: tailq_entry<input_request>,
-    centry: tailq_entry<input_request>,
+    data: Option<Vec<u8>>,
 }
 const INPUT_REQUEST_TIMEOUT: u64 = 500;
 
-impl Entry<input_request, discr_entry> for input_request {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<input_request> {
-        unsafe { &raw mut (*this).entry }
-    }
-}
-impl Entry<input_request, discr_centry> for input_request {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<input_request> {
-        unsafe { &raw mut (*this).centry }
-    }
-}
-
 // Input parser cell.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct input_cell {
     cell: grid_cell,
     set: i32,
@@ -102,25 +85,18 @@ struct input_cell {
     g1set: i32, // 1 if ACS
 }
 
-#[repr(i32)]
-#[derive(Eq, PartialEq)]
-enum input_param_type {
-    INPUT_MISSING,
-    INPUT_NUMBER,
-    INPUT_STRING,
-}
-#[repr(C)]
-union input_param_union {
-    num: i32,
-    str: *mut u8,
+/// Input parser argument.
+#[derive(Debug, PartialEq)]
+enum InputParam {
+    /// An empty field, as in the first one of `CSI ;5 H`.
+    Missing,
+    Number(i32),
+    /// A field with colons, as in `38:2::1:2:3` (the bytes, without a NUL).
+    String(Vec<u8>),
 }
 
-/// Input parser argument.
-#[repr(C)]
-struct input_param {
-    type_: input_param_type,
-    union_: input_param_union,
-}
+/// The most parameters that a sequence can have.
+const INPUT_PARAMS: usize = 24;
 
 const INPUT_BUF_START: usize = 32;
 pub const INPUT_BUF_DEFAULT_SIZE: usize = 1048576;
@@ -143,14 +119,22 @@ enum input_end_type {
     INPUT_END_BEL,
 }
 
+/// What owns a parser. The timers of the parser carry the ID, and look the owner up when they
+/// fire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputOwner {
+    Pane(PaneId),
+    Popup(PopupId),
+    /// The view mode of a pane (an entry of the modes).
+    Copy(ModeId),
+}
+
 /// Input parser context.
 #[repr(C)]
 pub struct input_ctx {
-    wp: *mut window_pane,
-    event: *mut bufferevent,
-    ctx: screen_write_ctx,
-    palette: *mut colour_palette,
-    c: *mut client,
+    /// A palette that the parser holds itself. A parser that has none finds the palette of its
+    /// owner when it needs it (`input_with_palette`).
+    own_palette: Option<colour_palette>,
 
     cell: input_cell,
 
@@ -165,12 +149,15 @@ pub struct input_ctx {
     param_buf: [u8; 64],
     param_len: usize,
 
-    input_buf: *mut u8,
-    input_len: usize,
+    /// The string that a DCS, OSC, APC or rename sequence collects, and a NUL after it (the
+    /// handlers read it as a C string). It is never empty: it has at least the NUL.
+    input_buf: Vec<u8>,
+    /// The size that C allocates for the string: 32 bytes, doubled up to the limit of
+    /// `input-buffer-size`. It sets when the string is too long; the vector grows by itself.
     input_space: usize,
     input_end: input_end_type,
 
-    param_list: [input_param; 24],
+    param_list: [InputParam; INPUT_PARAMS],
     param_list_len: u32,
 
     utf8data: utf8_data,
@@ -181,16 +168,91 @@ pub struct input_ctx {
 
     flags: input_flags,
 
-    state: *const input_state,
+    state: &'static input_state,
 
-    ground_timer: event,
+    /// What owns the parser: the timers carry its ID.
+    owner: InputOwner,
+    ground_timer: Timer,
 
-    requests: tailq_head<input_request>,
-    request_count: u32,
-    request_timer: event,
+    /// The requests of the parser, the oldest first.
+    requests: Vec<RequestId>,
+    request_timer: Timer,
 
     /// All input received since we were last in the ground state. Sent to control clients on connection.
-    since_ground: *mut evbuffer,
+    since_ground: Vec<u8>,
+}
+
+impl input_ctx {
+    /// The number of bytes in the collected string.
+    fn input_len(&self) -> usize {
+        self.input_buf.len().saturating_sub(1)
+    }
+
+    /// The pane of the parser (none for the parser of a popup or of a view mode).
+    fn pane(&self) -> Option<PaneId> {
+        match self.owner {
+            InputOwner::Pane(id) => Some(id),
+            InputOwner::Popup(_) | InputOwner::Copy(_) => None,
+        }
+    }
+}
+
+/// The value of a number option of the pane of the parser (it inherits from its window and
+/// session), or of the global window options for a parser with no pane.
+fn input_pane_number(ictx: &input_ctx, name: &str) -> i64 {
+    ictx.pane()
+        .and_then(|id| options_read(&[OptionsOwner::Pane(id)], |sets| sets[0].number(name)))
+        .unwrap_or_else(|| options_global_w_number(name))
+}
+
+/// Run a function on the palette of the parser: the one that it holds, else the one of its owner
+/// (none for a view mode, which has no palette, or for an owner that is gone). The palette of the
+/// owner is out of the owner while the function runs, so the function must call no code that reads
+/// the palette by another way (it is only the code that sets and gets the colours).
+fn input_with_palette<R>(
+    ictx: &mut input_ctx,
+    f: impl FnOnce(Option<&mut colour_palette>) -> R,
+) -> R {
+    if let Some(palette) = ictx.own_palette.as_mut() {
+        return f(Some(palette));
+    }
+    let mut palette = input_palette_take(ictx.owner);
+    let result = f(palette.as_mut());
+    if let Some(palette) = palette {
+        input_palette_put(ictx.owner, palette);
+    }
+    result
+}
+
+/// Take the palette out of the pane or popup that owns a parser: an empty palette stays in its
+/// place. Nothing for a view mode, or an owner that is gone.
+fn input_palette_take(owner: InputOwner) -> Option<colour_palette> {
+    match owner {
+        InputOwner::Pane(id) => with_state(|st| {
+            st.panes.with_mut_any(id, |p| {
+                std::mem::replace(&mut p.palette, colour_palette_init())
+            })
+        }),
+        InputOwner::Popup(id) => with_state(|st| {
+            st.popups.with_mut(id, |pd| {
+                std::mem::replace(&mut pd.palette, colour_palette_init())
+            })
+        }),
+        InputOwner::Copy(_) => None,
+    }
+}
+
+/// Give the palette back to the pane or popup that owns a parser (see `input_palette_take`).
+fn input_palette_put(owner: InputOwner, palette: colour_palette) {
+    match owner {
+        InputOwner::Pane(id) => {
+            with_state(|st| st.panes.with_mut_any(id, |p| p.palette = palette));
+        }
+        InputOwner::Popup(id) => {
+            with_state(|st| st.popups.with_mut(id, |pd| pd.palette = palette));
+        }
+        InputOwner::Copy(_) => (),
+    }
 }
 
 // Command table entry.
@@ -352,6 +414,13 @@ static INPUT_CSI_TABLE: [input_table_entry; 43] = [
     input_table_entry::new_csi('u', c"", input_csi_type::INPUT_CSI_RCP),
 ];
 
+/// The handler of a transition: it gets the parser and the writer of the parse that runs. A
+/// non-zero result keeps the state.
+type InputHandler = fn(&mut input_ctx, &mut screen_write_ctx<'_>) -> i32;
+
+/// The exit function of a state: it gets the parser and the writer of the parse that runs.
+type InputExit = fn(&mut input_ctx, &mut screen_write_ctx<'_>);
+
 /// Input transition.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -359,7 +428,7 @@ pub struct input_transition {
     first: i32,
     last: i32,
 
-    handler: Option<unsafe fn(*mut input_ctx) -> i32>,
+    handler: Option<InputHandler>,
     handler_is_input_print: bool,
     state: Option<&'static input_state>,
 }
@@ -367,7 +436,7 @@ impl input_transition {
     const fn new(
         first: i32,
         last: i32,
-        handler: Option<unsafe fn(*mut input_ctx) -> i32>,
+        handler: Option<InputHandler>,
         state: Option<&'static input_state>,
     ) -> Self {
         Self {
@@ -394,16 +463,16 @@ impl input_transition {
 #[repr(C)]
 pub struct input_state {
     name: SyncCharPtr,
-    enter: Option<unsafe fn(*mut input_ctx)>,
-    exit: Option<unsafe fn(*mut input_ctx)>,
+    enter: Option<fn(&mut input_ctx)>,
+    exit: Option<InputExit>,
     transitions: Option<&'static [input_transition]>,
 }
 
 impl input_state {
     const fn new(
         name: &'static CStr,
-        enter: Option<unsafe fn(*mut input_ctx)>,
-        exit: Option<unsafe fn(*mut input_ctx)>,
+        enter: Option<fn(&mut input_ctx)>,
+        exit: Option<InputExit>,
         transitions: Option<&'static [input_transition]>,
     ) -> Self {
         Self {
@@ -545,7 +614,7 @@ pub static INPUT_STATE_APC_STRING: input_state = input_state::new(
 pub static INPUT_STATE_RENAME_STRING: input_state = input_state::new(
     c"rename_string",
     Some(input_enter_rename),
-    Some(input_exit_rename),
+    Some(|ictx, _| input_exit_rename(ictx)),
     Some(&INPUT_STATE_RENAME_STRING_TABLE),
 );
 
@@ -578,7 +647,7 @@ static INPUT_STATE_ESC_ENTER_TABLE: [input_transition; 22] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_ESC_INTERMEDIATE),
         ),
         input_transition::new(
@@ -640,7 +709,7 @@ static INPUT_STATE_ESC_INTERMEDIATE_TABLE: [input_transition; 9] = concat_array(
         input_transition::new(0x00, 0x17, Some(input_c0_dispatch), None),
         input_transition::new(0x19, 0x19, Some(input_c0_dispatch), None),
         input_transition::new(0x1c, 0x1f, Some(input_c0_dispatch), None),
-        input_transition::new(0x20, 0x2f, Some(input_intermediate), None),
+        input_transition::new(0x20, 0x2f, Some(|ictx, _| input_intermediate(ictx)), None),
         input_transition::new(
             0x30,
             0x7e,
@@ -660,31 +729,31 @@ static INPUT_STATE_CSI_ENTER_TABLE: [input_transition; 13] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_CSI_INTERMEDIATE),
         ),
         input_transition::new(
             0x30,
             0x39,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_CSI_PARAMETER),
         ),
         input_transition::new(
             0x3a,
             0x3a,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_CSI_PARAMETER),
         ),
         input_transition::new(
             0x3b,
             0x3b,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_CSI_PARAMETER),
         ),
         input_transition::new(
             0x3c,
             0x3f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_CSI_PARAMETER),
         ),
         input_transition::new(
@@ -706,12 +775,12 @@ static INPUT_STATE_CSI_PARAMETER_TABLE: [input_transition; 13] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_CSI_INTERMEDIATE),
         ),
-        input_transition::new(0x30, 0x39, Some(input_parameter), None),
-        input_transition::new(0x3a, 0x3a, Some(input_parameter), None),
-        input_transition::new(0x3b, 0x3b, Some(input_parameter), None),
+        input_transition::new(0x30, 0x39, Some(|ictx, _| input_parameter(ictx)), None),
+        input_transition::new(0x3a, 0x3a, Some(|ictx, _| input_parameter(ictx)), None),
+        input_transition::new(0x3b, 0x3b, Some(|ictx, _| input_parameter(ictx)), None),
         input_transition::new(0x3c, 0x3f, None, Some(&INPUT_STATE_CSI_IGNORE)),
         input_transition::new(
             0x40,
@@ -729,7 +798,7 @@ static INPUT_STATE_CSI_INTERMEDIATE_TABLE: [input_transition; 10] = concat_array
         input_transition::new(0x00, 0x17, Some(input_c0_dispatch), None),
         input_transition::new(0x19, 0x19, Some(input_c0_dispatch), None),
         input_transition::new(0x1c, 0x1f, Some(input_c0_dispatch), None),
-        input_transition::new(0x20, 0x2f, Some(input_intermediate), None),
+        input_transition::new(0x20, 0x2f, Some(|ictx, _| input_intermediate(ictx)), None),
         input_transition::new(0x30, 0x3f, None, Some(&INPUT_STATE_CSI_IGNORE)),
         input_transition::new(
             0x40,
@@ -762,32 +831,32 @@ static INPUT_STATE_DCS_ENTER_TABLE: [input_transition; 13] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_DCS_INTERMEDIATE),
         ),
         input_transition::new(
             0x30,
             0x39,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_DCS_PARAMETER),
         ),
         input_transition::new(0x3a, 0x3a, None, Some(&INPUT_STATE_DCS_IGNORE)),
         input_transition::new(
             0x3b,
             0x3b,
-            Some(input_parameter),
+            Some(|ictx, _| input_parameter(ictx)),
             Some(&INPUT_STATE_DCS_PARAMETER),
         ),
         input_transition::new(
             0x3c,
             0x3f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_DCS_PARAMETER),
         ),
         input_transition::new(
             0x40,
             0x7e,
-            Some(input_input),
+            Some(|ictx, _| input_input(ictx)),
             Some(&INPUT_STATE_DCS_HANDLER),
         ),
         input_transition::new(0x7f, 0xff, None, None),
@@ -803,17 +872,17 @@ static INPUT_STATE_DCS_PARAMETER_TABLE: [input_transition; 13] = concat_array(
         input_transition::new(
             0x20,
             0x2f,
-            Some(input_intermediate),
+            Some(|ictx, _| input_intermediate(ictx)),
             Some(&INPUT_STATE_DCS_INTERMEDIATE),
         ),
-        input_transition::new(0x30, 0x39, Some(input_parameter), None),
+        input_transition::new(0x30, 0x39, Some(|ictx, _| input_parameter(ictx)), None),
         input_transition::new(0x3a, 0x3a, None, Some(&INPUT_STATE_DCS_IGNORE)),
-        input_transition::new(0x3b, 0x3b, Some(input_parameter), None),
+        input_transition::new(0x3b, 0x3b, Some(|ictx, _| input_parameter(ictx)), None),
         input_transition::new(0x3c, 0x3f, None, Some(&INPUT_STATE_DCS_IGNORE)),
         input_transition::new(
             0x40,
             0x7e,
-            Some(input_input),
+            Some(|ictx, _| input_input(ictx)),
             Some(&INPUT_STATE_DCS_HANDLER),
         ),
         input_transition::new(0x7f, 0xff, None, None),
@@ -826,12 +895,12 @@ static INPUT_STATE_DCS_INTERMEDIATE_TABLE: [input_transition; 10] = concat_array
         input_transition::new(0x00, 0x17, None, None),
         input_transition::new(0x19, 0x19, None, None),
         input_transition::new(0x1c, 0x1f, None, None),
-        input_transition::new(0x20, 0x2f, Some(input_intermediate), None),
+        input_transition::new(0x20, 0x2f, Some(|ictx, _| input_intermediate(ictx)), None),
         input_transition::new(0x30, 0x3f, None, Some(&INPUT_STATE_DCS_IGNORE)),
         input_transition::new(
             0x40,
             0x7e,
-            Some(input_input),
+            Some(|ictx, _| input_input(ictx)),
             Some(&INPUT_STATE_DCS_HANDLER),
         ),
         input_transition::new(0x7f, 0xff, None, None),
@@ -840,9 +909,9 @@ static INPUT_STATE_DCS_INTERMEDIATE_TABLE: [input_transition; 10] = concat_array
 
 static INPUT_STATE_DCS_HANDLER_TABLE: [input_transition; 3] = [
     // No INPUT_STATE_ANYWHERE
-    input_transition::new(0x00, 0x1a, Some(input_input), None),
+    input_transition::new(0x00, 0x1a, Some(|ictx, _| input_input(ictx)), None),
     input_transition::new(0x1b, 0x1b, None, Some(&INPUT_STATE_DCS_ESCAPE)),
-    input_transition::new(0x1c, 0xff, Some(input_input), None),
+    input_transition::new(0x1c, 0xff, Some(|ictx, _| input_input(ictx)), None),
 ];
 
 static INPUT_STATE_DCS_ESCAPE_TABLE: [input_transition; 3] = [
@@ -850,7 +919,7 @@ static INPUT_STATE_DCS_ESCAPE_TABLE: [input_transition; 3] = [
     input_transition::new(
         0x00,
         0x5b,
-        Some(input_input),
+        Some(|ictx, _| input_input(ictx)),
         Some(&INPUT_STATE_DCS_HANDLER),
     ),
     input_transition::new(
@@ -862,7 +931,7 @@ static INPUT_STATE_DCS_ESCAPE_TABLE: [input_transition; 3] = [
     input_transition::new(
         0x5d,
         0xff,
-        Some(input_input),
+        Some(|ictx, _| input_input(ictx)),
         Some(&INPUT_STATE_DCS_HANDLER),
     ),
 ];
@@ -881,11 +950,16 @@ static INPUT_STATE_OSC_STRING_TABLE: [input_transition; 9] = concat_array(
     INPUT_STATE_ANYWHERE!(),
     [
         input_transition::new(0x00, 0x06, None, None),
-        input_transition::new(0x07, 0x07, Some(input_end_bel), Some(&INPUT_STATE_GROUND)),
+        input_transition::new(
+            0x07,
+            0x07,
+            Some(|ictx, _| input_end_bel(ictx)),
+            Some(&INPUT_STATE_GROUND),
+        ),
         input_transition::new(0x08, 0x17, None, None),
         input_transition::new(0x19, 0x19, None, None),
         input_transition::new(0x1c, 0x1f, None, None),
-        input_transition::new(0x20, 0xff, Some(input_input), None),
+        input_transition::new(0x20, 0xff, Some(|ictx, _| input_input(ictx)), None),
     ],
 );
 
@@ -895,7 +969,7 @@ static INPUT_STATE_APC_STRING_TABLE: [input_transition; 7] = concat_array(
         input_transition::new(0x00, 0x17, None, None),
         input_transition::new(0x19, 0x19, None, None),
         input_transition::new(0x1c, 0x1f, None, None),
-        input_transition::new(0x20, 0xff, Some(input_input), None),
+        input_transition::new(0x20, 0xff, Some(|ictx, _| input_input(ictx)), None),
     ],
 );
 
@@ -905,7 +979,7 @@ static INPUT_STATE_RENAME_STRING_TABLE: [input_transition; 7] = concat_array(
         input_transition::new(0x00, 0x17, None, None),
         input_transition::new(0x19, 0x19, None, None),
         input_transition::new(0x1c, 0x1f, None, None),
-        input_transition::new(0x20, 0xff, Some(input_input), None),
+        input_transition::new(0x20, 0xff, Some(|ictx, _| input_input(ictx)), None),
     ],
 );
 
@@ -919,434 +993,475 @@ static INPUT_STATE_CONSUME_ST_TABLE: [input_transition; 7] = concat_array(
     ],
 );
 
-unsafe fn input_table_compare(
-    ictx: *const input_ctx,
-    entry: &input_table_entry,
-) -> std::cmp::Ordering {
-    unsafe {
-        (*ictx).ch.cmp(&entry.ch).then_with(|| {
-            i32_to_ordering(libc::strcmp(
-                (&raw const (*ictx).interm_buf).cast(),
-                entry.interm.as_ptr().cast(),
-            ))
-        })
-    }
+fn input_table_compare(ictx: &input_ctx, entry: &input_table_entry) -> std::cmp::Ordering {
+    // The buffer of the intermediates has a NUL after its bytes (the collector keeps one).
+    ictx.ch
+        .cmp(&entry.ch)
+        .then_with(|| until_nul(&ictx.interm_buf).cmp(entry.interm.0.to_bytes()))
 }
 
 /// Stop UTF-8 and enter an invalid character.
-unsafe fn input_stop_utf8(ictx: *mut input_ctx) {
+fn input_stop_utf8(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
     static REPLACEMENT_CHARACTER: utf8_data = utf8_data::new(*b"\xef\xbf\xbd", 3, 3, 1);
 
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-
-        if (*ictx).utf8started != 0 {
-            utf8_copy(&raw mut (*ictx).cell.cell.data, &REPLACEMENT_CHARACTER);
-            screen_write_collect_add(sctx, &raw mut (*ictx).cell.cell);
-        }
-        (*ictx).utf8started = 0;
+    if ictx.utf8started != 0 {
+        utf8_copy(&mut ictx.cell.cell.data, &REPLACEMENT_CHARACTER);
+        sctx.collect_add(&ictx.cell.cell);
     }
+    ictx.utf8started = 0;
 }
 
 /// Timer
 ///
 /// if this expires then have been waiting for a terminator for too long, so reset to ground.
-unsafe extern "C-unwind" fn input_ground_timer_callback(
-    _fd: i32,
-    _events: i16,
-    ictx: NonNull<input_ctx>,
-) {
-    unsafe {
+fn input_ground_timer_callback(owner: InputOwner) {
+    // The owner is gone if the parser is: the timer goes with the parser, so this is only a check.
+    input_with_owner(owner, |ictx| {
         log_debug!(
             "{}: {} expired",
             "input_ground_timer_callback",
-            _s((*(*ictx.as_ptr()).state).name.as_ptr())
+            _b(ictx.state.name.0.to_bytes())
         );
-        input_reset(ictx.as_ptr(), 0);
+        input_reset(ictx, 0);
+    });
+}
+
+/// The parser of a pane, a popup or a view mode. The timer of each kind of owner has its own small
+/// callback, which gets the ID of the owner.
+extern "C-unwind" fn input_ground_timer_pane(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    input_ground_timer_callback(InputOwner::Pane(id_from_bits(arg)));
+}
+
+extern "C-unwind" fn input_ground_timer_popup(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    input_ground_timer_callback(InputOwner::Popup(id_from_bits(arg)));
+}
+
+extern "C-unwind" fn input_ground_timer_copy(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    input_ground_timer_callback(InputOwner::Copy(id_from_bits(arg)));
+}
+
+/// Run a function on the parser of an owner, if the owner has one. The parser is out of the owner
+/// while the function runs (see `input_take`), so the function reaches no parser of this owner by
+/// another way.
+fn input_with_owner(owner: InputOwner, f: impl FnOnce(&mut input_ctx)) {
+    if let Some(mut ictx) = input_take(owner) {
+        f(&mut ictx);
+        input_put(owner, ictx);
     }
 }
 
 /// Start the timer.
-unsafe fn input_start_ground_timer(ictx: *mut input_ctx) {
-    unsafe {
-        let tv: timeval = timeval {
-            tv_sec: 5,
-            tv_usec: 0,
-        };
+fn input_start_ground_timer(ictx: &input_ctx) {
+    let tv: timeval = timeval {
+        tv_sec: 5,
+        tv_usec: 0,
+    };
 
-        event_del(&raw mut (*ictx).ground_timer);
-        event_add(&raw mut (*ictx).ground_timer, &raw const tv);
-    }
+    ictx.ground_timer.del();
+    ictx.ground_timer.add(Some(&tv));
 }
 
 /// Reset cell state to default.
-unsafe fn input_reset_cell(ictx: *mut input_ctx) {
-    unsafe {
-        memcpy__(&raw mut (*ictx).cell.cell, &raw const GRID_DEFAULT_CELL);
-        (*ictx).cell.set = 0;
-        (*ictx).cell.g0set = 0;
-        (*ictx).cell.g1set = 0;
+fn input_reset_cell(ictx: &mut input_ctx) {
+    ictx.cell.cell = GRID_DEFAULT_CELL;
+    ictx.cell.set = 0;
+    ictx.cell.g0set = 0;
+    ictx.cell.g1set = 0;
 
-        memcpy__(&raw mut (*ictx).old_cell, &raw const (*ictx).cell);
-        (*ictx).old_cx = 0;
-        (*ictx).old_cy = 0;
-    }
+    ictx.old_cell = ictx.cell;
+    ictx.old_cx = 0;
+    ictx.old_cy = 0;
 }
 
 /// Save screen state.
-unsafe fn input_save_state(ictx: *mut input_ctx) {
-    unsafe {
-        let sctx: *mut screen_write_ctx = &raw mut (*ictx).ctx;
-        let s: *mut screen = (*sctx).s;
+fn input_save_state(ictx: &mut input_ctx, sctx: &screen_write_ctx<'_>) {
+    let s = sctx.screen();
 
-        memcpy__(&raw mut (*ictx).old_cell, &raw const (*ictx).cell);
-        (*ictx).old_cx = (*s).cx;
-        (*ictx).old_cy = (*s).cy;
-        (*ictx).old_mode = (*s).mode;
-    }
+    ictx.old_cell = ictx.cell;
+    ictx.old_cx = s.cx;
+    ictx.old_cy = s.cy;
+    ictx.old_mode = s.mode;
 }
 
 /// Restore screen state.
-unsafe fn input_restore_state(ictx: *mut input_ctx) {
-    unsafe {
-        let sctx: *mut screen_write_ctx = &raw mut (*ictx).ctx;
-
-        memcpy__(&raw mut (*ictx).cell, &raw const (*ictx).old_cell);
-        if (*ictx).old_mode.intersects(mode_flag::MODE_ORIGIN) {
-            screen_write_mode_set(sctx, mode_flag::MODE_ORIGIN);
-        } else {
-            screen_write_mode_clear(sctx, mode_flag::MODE_ORIGIN);
-        }
-        screen_write_cursormove(sctx, (*ictx).old_cx as i32, (*ictx).old_cy as i32, 0);
+fn input_restore_state(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    ictx.cell = ictx.old_cell;
+    if ictx.old_mode.intersects(mode_flag::MODE_ORIGIN) {
+        sctx.mode_set(mode_flag::MODE_ORIGIN);
+    } else {
+        sctx.mode_clear(mode_flag::MODE_ORIGIN);
     }
+    sctx.cursormove(ictx.old_cx as i32, ictx.old_cy as i32, 0);
 }
 
-/// Initialise input parser.
-pub unsafe fn input_init(
-    wp: *mut window_pane,
-    bev: *mut bufferevent,
-    palette: *mut colour_palette,
-    c: *mut client,
-) -> *mut input_ctx {
-    unsafe {
-        let ictx = Box::into_raw(Box::new(input_ctx {
-            wp,
-            event: bev,
-            palette,
-            c,
-            input_space: INPUT_BUF_START,
-            input_buf: xmalloc(INPUT_BUF_START).as_ptr().cast(),
-            since_ground: evbuffer_new(),
-            ..zeroed()
-        }));
+/// A parser cell of all zero bytes, the state of a zeroed C allocation: `input_reset` sets the cells to the
+/// default cell.
+const INPUT_ZERO_CELL: input_cell = input_cell {
+    cell: grid_cell::ZERO,
+    set: 0,
+    g0set: 0,
+    g1set: 0,
+};
 
-        if (*ictx).since_ground.is_null() {
-            fatalx("out of memory");
+/// Make an input parser. The owner (a pane, a popup or a copy mode) holds the box, and drops it to
+/// destroy the parser; its address stays the same while the owner holds it. The parser finds the
+/// palette of its pane or popup by the ID of the owner, when it needs it.
+pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
+    let mut ictx = Box::new(input_ctx {
+        own_palette: None,
+        cell: INPUT_ZERO_CELL,
+        old_cell: INPUT_ZERO_CELL,
+        old_cx: 0,
+        old_cy: 0,
+        old_mode: mode_flag::empty(),
+        interm_buf: [0; 4],
+        interm_len: 0,
+        param_buf: [0; 64],
+        param_len: 0,
+        input_buf: {
+            let mut buf = Vec::with_capacity(INPUT_BUF_START);
+            buf.push(0);
+            buf
+        },
+        input_space: INPUT_BUF_START,
+        input_end: input_end_type::INPUT_END_ST,
+        param_list: [const { InputParam::Missing }; INPUT_PARAMS],
+        param_list_len: 0,
+        utf8data: utf8_data::new(*b"", 0, 0, 0),
+        utf8started: 0,
+        ch: 0,
+        last: utf8_data::new(*b"", 0, 0, 0),
+        flags: input_flags::empty(),
+        state: &INPUT_STATE_GROUND,
+        owner,
+        ground_timer: Timer::new(),
+        requests: Vec::new(),
+        request_timer: Timer::new(),
+        since_ground: Vec::new(),
+    });
+
+    // Only a pane asks the terminal of a client for something (a request), so only a pane has a
+    // request timer.
+    match owner {
+        InputOwner::Pane(id) => {
+            ictx.ground_timer.set(input_ground_timer_pane, id_bits(id));
+            ictx.request_timer
+                .set(input_request_timer_pane, id_bits(id));
         }
-
-        evtimer_set(
-            &raw mut (*ictx).ground_timer,
-            input_ground_timer_callback,
-            NonNull::new(ictx).unwrap(),
-        );
-
-        tailq_init(&raw mut (*ictx).requests);
-        evtimer_set(
-            &raw mut (*ictx).request_timer,
-            input_request_timer_callback,
-            NonNull::new(ictx).unwrap(),
-        );
-
-        input_reset(ictx, 0);
-        ictx
+        InputOwner::Popup(id) => ictx.ground_timer.set(input_ground_timer_popup, id_bits(id)),
+        InputOwner::Copy(id) => ictx.ground_timer.set(input_ground_timer_copy, id_bits(id)),
     }
+
+    input_reset(&mut ictx, 0);
+    ictx
 }
 
-/// Destroy input parser.
-pub unsafe fn input_free(ictx: *mut input_ctx) {
-    unsafe {
-        for i in 0..(*ictx).param_list_len {
-            if (*ictx).param_list[i as usize].type_ == input_param_type::INPUT_STRING {
-                free_((*ictx).param_list[i as usize].union_.str);
-            }
+/// Destroy input parser: its requests, its timers and its buffers go, and a sync mode of its pane
+/// stops.
+impl Drop for input_ctx {
+    fn drop(&mut self) {
+        // The requests of the parser go: out of the table and out of the list of their client.
+        for id in std::mem::take(&mut self.requests) {
+            input_remove_request(id);
         }
+        // The timers delete their events when they are dropped with the parser.
 
-        for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            input_free_request(ir);
+        // A pane that is gone has no sync mode to stop.
+        if let Some(pane) = self.pane() {
+            screen_write_stop_sync_id(pane);
         }
-        event_del(&raw mut (*ictx).request_timer);
-
-        free_((*ictx).input_buf);
-        evbuffer_free((*ictx).since_ground);
-        event_del(&raw mut (*ictx).ground_timer);
-
-        screen_write_stop_sync((*ictx).wp);
-
-        free_(ictx);
     }
 }
 
 // Reset input state and clear screen.
 
-pub unsafe fn input_reset(ictx: *mut input_ctx, clear: i32) {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let wp = (*ictx).wp;
+fn input_reset(ictx: &mut input_ctx, clear: i32) {
+    input_reset_cell(ictx);
 
-        input_reset_cell(ictx);
+    if clear != 0
+        && let Some(mut sctx) = ictx.pane().and_then(screen_write_start_input_id)
+    {
+        sctx.reset();
+        sctx.stop();
+    }
 
-        if clear != 0 && !wp.is_null() {
-            if tailq_empty(&raw const (*wp).modes) {
-                screen_write_start_pane(sctx, wp, &raw mut (*wp).base);
-            } else {
-                screen_write_start(sctx, &raw mut (*wp).base);
-            }
-            screen_write_reset(sctx);
-            screen_write_stop(sctx);
-        }
+    input_clear(ictx);
 
-        input_clear(ictx);
+    ictx.state = &INPUT_STATE_GROUND;
+    ictx.flags = input_flags::empty();
+}
 
-        (*ictx).state = &raw const INPUT_STATE_GROUND;
-        (*ictx).flags = input_flags::empty();
+/// Reset the parser of a pane (no parser, nothing to reset).
+pub fn input_reset_pane(id: PaneId, clear: i32) {
+    input_with_owner(InputOwner::Pane(id), |ictx| input_reset(ictx, clear));
+}
+
+/// Return pending data: the input since the parser was last in the ground state.
+pub fn input_pending(ictx: &input_ctx) -> &[u8] {
+    &ictx.since_ground
+}
+
+/// Leave the state of the parser and enter the state of the transition (a transition without a
+/// state keeps the state, and enters it again).
+fn input_set_state(
+    ictx: &mut input_ctx,
+    sctx: &mut screen_write_ctx<'_>,
+    itr: &'static input_transition,
+) {
+    if let Some(exit) = ictx.state.exit {
+        exit(ictx, sctx);
+    }
+
+    if let Some(state) = itr.state {
+        ictx.state = state;
+    }
+
+    if let Some(enter) = ictx.state.enter {
+        enter(ictx);
     }
 }
 
-/// Return pending data.
-pub unsafe fn input_pending(ictx: *mut input_ctx) -> *mut evbuffer {
-    unsafe { (*ictx).since_ground }
-}
-
-pub unsafe fn input_set_state(ictx: *mut input_ctx, itr: *const input_transition) {
-    unsafe {
-        if let Some(exit) = (*(*ictx).state).exit {
-            exit(ictx);
+/// The parser of an owner, taken out of the owner for a parse. The owner has no parser while the
+/// parse runs, so nothing else reaches the parser then: the readers of the parser of an owner (the
+/// timers of the parser, `input_pending` for `capture-pane -P`, `input_reset_pane` for `send-keys
+/// -R`, the free of the pane, the popup and the view mode, and the respawn of a pane) all run from
+/// the event loop or the command queue, and a parse does not return to either: it runs the
+/// handlers of the parser, and these call only the sinks of events, the tty and the screen. The
+/// parser of an owner that has none (a pane that has no pty) gives none.
+fn input_take(owner: InputOwner) -> Option<Box<input_ctx>> {
+    match owner {
+        InputOwner::Pane(id) => {
+            with_state(|st| st.panes.with_mut_any(id, |p| p.ictx.take())).flatten()
         }
-
-        (*ictx).state = (*itr).state.map_or_default(|e| &raw const *e);
-
-        if let Some(enter) = (*(*ictx).state).enter {
-            enter(ictx);
+        InputOwner::Popup(id) => {
+            with_state(|st| st.popups.with_mut(id, |pd| pd.ictx.take())).flatten()
         }
+        InputOwner::Copy(id) => window_copy_input_take(id),
     }
 }
 
-/// Parse data.
-fn input_parse(ictx: *mut input_ctx, buf: *const u8, len: usize) {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let mut state: *const input_state = null();
-        let mut itr: Option<&input_transition> = None;
-        let mut off = 0usize;
+/// Give the parser back to its owner after the parse. An owner that is gone (it is not, see
+/// `input_take`) cannot take it: the parser stays allocated and nothing frees it, since its pane
+/// pointer may be dangling by then.
+fn input_put(owner: InputOwner, ictx: Box<input_ctx>) {
+    let rest = match owner {
+        InputOwner::Pane(id) => with_state(|st| {
+            st.panes.with_mut_any(id, |p| match p.ictx {
+                None => {
+                    p.ictx = Some(ictx);
+                    None
+                }
+                Some(_) => Some(ictx),
+            })
+        })
+        .unwrap_or(None),
+        InputOwner::Popup(id) => with_state(|st| {
+            st.popups.with_mut(id, |pd| match pd.ictx {
+                None => {
+                    pd.ictx = Some(ictx);
+                    None
+                }
+                Some(_) => Some(ictx),
+            })
+        })
+        .unwrap_or(None),
+        InputOwner::Copy(id) => window_copy_input_put(id, ictx),
+    };
+    if let Some(ictx) = rest {
+        log_debug!("input_put: the owner of the parser is gone");
+        Box::leak(ictx);
+    }
+}
 
-        // Parse the input.
-        while off < len {
-            (*ictx).ch = *buf.add(off) as i32;
-            off += 1;
+/// Parse data. The writer of the parse is made for the buffer by the caller, and the caller stops it
+/// after the parse.
+fn input_parse(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, buf: &[u8]) {
+    // The state of the last search, and the transition that it found.
+    let mut state: Option<&'static input_state> = None;
+    let mut found: Option<&'static input_transition> = None;
 
-            // Find the transition.
-            if (*ictx).state != state
-                || itr.is_none()
-                || (*ictx).ch < itr.as_ref().unwrap().first
-                || (*ictx).ch > itr.as_ref().unwrap().last
-            {
-                itr = (*(*ictx).state)
+    // Parse the input.
+    for &byte in buf {
+        let ch = byte as i32;
+        ictx.ch = ch;
+
+        // Find the transition.
+        let current: &'static input_state = ictx.state;
+        let same = state.is_some_and(|state| std::ptr::eq(state, current));
+        let itr = match found.filter(|itr| same && ch >= itr.first && ch <= itr.last) {
+            Some(itr) => itr,
+            None => {
+                let Some(itr) = current
                     .transitions
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .find(|&itr| (*ictx).ch >= itr.first && (*ictx).ch <= itr.last);
-
-                if itr.is_none() {
+                    .and_then(|ts| ts.iter().find(|t| ch >= t.first && ch <= t.last))
+                else {
+                    /* No transition? Eh? */
                     fatalx("no transition from state");
-                } /* No transition? Eh? */
+                };
+                itr
             }
-            state = (*ictx).state;
+        };
+        found = Some(itr);
+        state = Some(current);
 
-            // Any state except print stops the current collection. This is
-            // an optimization to avoid checking if the attributes have
-            // changed for every character. It will stop unnecessarily for
-            // sequences that don't make a terminal change, but they should
-            // be the minority.
-            if !itr.as_ref().unwrap().handler_is_input_print {
-                screen_write_collect_end(sctx);
-            }
+        // Any state except print stops the current collection. This is
+        // an optimization to avoid checking if the attributes have
+        // changed for every character. It will stop unnecessarily for
+        // sequences that don't make a terminal change, but they should
+        // be the minority.
+        if !itr.handler_is_input_print {
+            sctx.collect_end();
+        }
 
-            // Execute the handler, if any. Don't switch state if it
-            // returns non-zero.
-            if let Some(handler) = itr.as_ref().unwrap().handler
-                && handler(ictx) != 0
-            {
-                continue;
-            }
+        // Execute the handler, if any. Don't switch state if it
+        // returns non-zero.
+        if let Some(handler) = itr.handler
+            && handler(ictx, sctx) != 0
+        {
+            continue;
+        }
 
-            // And switch state, if necessary.
-            if itr.as_ref().unwrap().state.is_some() {
-                input_set_state(ictx, itr.map_or_default(|e| &raw const *e));
-            }
+        // And switch state, if necessary.
+        if itr.state.is_some() {
+            input_set_state(ictx, sctx, itr);
+        }
 
-            // If not in ground state, save input.
-            if (*ictx).state != &raw const INPUT_STATE_GROUND {
-                evbuffer_add((*ictx).since_ground, (&raw const (*ictx).ch).cast(), 1);
-            }
+        // If not in ground state, save input.
+        if !std::ptr::eq(ictx.state, &raw const INPUT_STATE_GROUND) {
+            ictx.since_ground.push(ictx.ch as u8);
         }
     }
 }
 
 /// Parse input from pane.
-pub unsafe fn input_parse_pane(wp: *mut window_pane) {
-    unsafe {
-        let mut new_size: usize = 0;
-        let new_data = window_pane_get_new_data(wp, &raw mut (*wp).offset, &raw mut new_size);
-        if new_size != 0 {
-            (*wp).last_output_time = libc::time(null_mut());
-        }
-        input_parse_buffer(wp, new_data.cast(), new_size);
-        window_pane_update_used_data(wp, &raw mut (*wp).offset, new_size);
-    }
+pub fn input_parse_pane(id: PaneId) {
+    window_pane_with_new_data(id, |data| input_parse_buffer(id, data));
 }
 
 /// Parse given input.
-pub unsafe fn input_parse_buffer(wp: *mut window_pane, buf: *const u8, len: usize) {
-    unsafe {
-        let ictx = (*wp).ictx;
-        let sctx = &raw mut (*ictx).ctx;
-        if len == 0 {
-            return;
-        }
+pub fn input_parse_buffer(id: PaneId, buf: &[u8]) {
+    let owner = InputOwner::Pane(id);
+    // A pane without a parser has no pty: there is nothing to parse (C reads a null pointer).
+    let Some(mut boxed) = input_take(owner) else {
+        return;
+    };
+    if !buf.is_empty() {
+        input_parse_pane_buffer(&mut boxed, buf);
+    }
+    input_put(owner, boxed);
+}
 
-        (*wp).output_generation = (*wp).output_generation.wrapping_add(1);
-        window_update_activity(NonNull::new((*wp).window).unwrap());
-        if !(*wp).flags.intersects(window_pane_flags::PANE_ACTIVITY) {
-            (*wp).flags |= window_pane_flags::PANE_ACTIVITY;
-            events_fire_pane("pane-activity", wp);
-        }
-        (*wp).flags |= window_pane_flags::PANE_CHANGED;
+/// Parse the input of a pane with its parser (taken out of the pane).
+fn input_parse_pane_buffer(ictx: &mut input_ctx, buf: &[u8]) {
+    // The pane of the parser is live: the parser is taken out of a live pane, and nothing frees the
+    // pane in the parse (see `input_take`).
+    let Some(id) = ictx.pane() else {
+        return;
+    };
 
-        // Flag new input while in a mode.
-        if !tailq_empty(&raw const (*wp).modes) {
-            (*wp).flags |= window_pane_flags::PANE_UNSEENCHANGES;
-        }
+    with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            wp.output_generation = wp.output_generation.wrapping_add(1);
+        })
+    });
+    if let Some(w) = pane_window_id(id) {
+        window_update_activity(w);
+    }
+    let first_activity = with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            let first = !wp.flags.intersects(window_pane_flags::PANE_ACTIVITY);
+            wp.flags |= window_pane_flags::PANE_ACTIVITY;
+            first
+        })
+    });
+    if first_activity == Some(true) {
+        events_fire_pane("pane-activity", id);
+    }
+    // Flag new input while in a mode.
+    let in_mode = window_pane_mode_first_id(id).is_some();
+    with_state(|st| {
+        st.panes.with_mut_any(id, |wp| {
+            wp.flags |= window_pane_flags::PANE_CHANGED;
+            if in_mode {
+                wp.flags |= window_pane_flags::PANE_UNSEENCHANGES;
+            }
+        })
+    });
 
-        // NULL wp if there is a mode set as don't want to update the tty.
-        if tailq_empty(&raw mut (*wp).modes) {
-            screen_write_start_pane(sctx, wp, &raw mut (*wp).base);
+    // The writer has no pane if there is a mode set, as the tty is not to update.
+    let Some(mut sctx) = screen_write_start_input_id(id) else {
+        return;
+    };
+
+    input_parse(ictx, &mut sctx, buf);
+    sctx.stop();
+}
+
+/// Parse given input for the screen `s` of an owner (a popup or a view mode). `target` starts the
+/// screen write context. The caller takes the screen out of its owner and puts it back after the
+/// parse, so no table is open while the parser writes (the target finds the owner by its ID).
+pub fn input_parse_screen(owner: InputOwner, s: &mut screen, target: WriteTarget, buf: &[u8]) {
+    if buf.is_empty() {
+        return;
+    }
+    let Some(mut ictx) = input_take(owner) else {
+        return;
+    };
+    let mut sctx = screen_write_start_screen(s, target);
+    input_parse(&mut ictx, &mut sctx, buf);
+    sctx.stop();
+    input_put(owner, ictx);
+}
+
+/// Split the parameter list (if any). An error stops the split: the parameters before it stay.
+fn input_split(ictx: &mut input_ctx) -> Result<(), ()> {
+    // The strings of the last split go.
+    let old = ictx.param_list_len as usize;
+    ictx.param_list[..old].fill_with(|| InputParam::Missing);
+    ictx.param_list_len = 0;
+
+    if ictx.param_len == 0 {
+        return Ok(());
+    }
+
+    // The collector stores the bytes of the parameters (digits, `:` and `;`) and a NUL after them.
+    for field in ictx.param_buf[..ictx.param_len].split(|&b| b == b';') {
+        let param = if field.is_empty() {
+            InputParam::Missing
+        } else if field.contains(&b':') {
+            InputParam::String(field.to_vec())
         } else {
-            screen_write_start(sctx, &raw mut (*wp).base);
+            let number = std::str::from_utf8(field).map_err(|_| ())?;
+            InputParam::Number(strtonum_(number, 0, i32::MAX).map_err(|_| ())?)
+        };
+        ictx.param_list[ictx.param_list_len as usize] = param;
+        ictx.param_list_len += 1;
+        if ictx.param_list_len as usize == INPUT_PARAMS {
+            return Err(());
         }
-
-        // log_debug!("{}: %%{} {}, {} bytes: %.*s", "input_parse_buffer", (*wp).id, (*ictx).state).name, len, (int)len, buf);
-
-        input_parse(ictx, buf, len);
-        screen_write_stop(sctx);
     }
-}
 
-/// Parse given input for screen.
-pub unsafe fn input_parse_screen(
-    ictx: *mut input_ctx,
-    s: *mut screen,
-    cb: screen_write_init_ctx_cb,
-    arg: *mut c_void,
-    buf: *const u8,
-    len: usize,
-) {
-    unsafe {
-        let sctx: *mut screen_write_ctx = &raw mut (*ictx).ctx;
-
-        if len == 0 {
-            return;
+    for (i, param) in ictx.param_list[..ictx.param_list_len as usize]
+        .iter()
+        .enumerate()
+    {
+        match param {
+            InputParam::Missing => log_debug!("parameter {}: missing", i),
+            InputParam::String(s) => log_debug!("parameter {}: string {}", i, _b(s)),
+            InputParam::Number(n) => log_debug!("parameter {}: number {}", i, n),
         }
-
-        screen_write_start_callback(sctx, s, cb, arg);
-        input_parse(ictx, buf, len);
-        screen_write_stop(sctx);
     }
-}
 
-/// Split the parameter list (if any).
-unsafe fn input_split(ictx: *mut input_ctx) -> i32 {
-    unsafe {
-        // const char *errstr;
-        // char *ptr, *out;
-        // struct input_param *ip;
-        // u_int i;
-
-        for i in 0..(*ictx).param_list_len {
-            if (*ictx).param_list[i as usize].type_ == input_param_type::INPUT_STRING {
-                free_((*ictx).param_list[i as usize].union_.str);
-            }
-        }
-        (*ictx).param_list_len = 0;
-
-        if (*ictx).param_len == 0 {
-            return 0;
-        }
-
-        let mut ip = &raw mut (*ictx).param_list[0];
-
-        let mut out;
-
-        let mut ptr: *mut u8 = (&raw mut (*ictx).param_buf).cast();
-        while {
-            out = strsep(&raw mut ptr, c!(";"));
-            !out.is_null()
-        } {
-            if *out == b'\0' {
-                (*ip).type_ = input_param_type::INPUT_MISSING;
-            } else if !libc::strchr(out, b':' as i32).is_null() {
-                (*ip).type_ = input_param_type::INPUT_STRING;
-                (*ip).union_.str = xstrdup(out).as_ptr();
-            } else {
-                (*ip).type_ = input_param_type::INPUT_NUMBER;
-                (*ip).union_.num = match strtonum(out, 0, i32::MAX) {
-                    Ok(n) => n,
-                    Err(_errstr) => return -1,
-                };
-            }
-            (*ictx).param_list_len += 1;
-            if (*ictx).param_list_len == (*ictx).param_list.len() as u32 {
-                return -1;
-            }
-            ip = &raw mut (*ictx).param_list[(*ictx).param_list_len as usize];
-        }
-
-        for i in 0..(*ictx).param_list_len {
-            ip = &raw mut (*ictx).param_list[i as usize];
-            match (*ip).type_ {
-                input_param_type::INPUT_MISSING => {
-                    log_debug!("parameter {}: missing", i);
-                }
-                input_param_type::INPUT_STRING => {
-                    log_debug!("parameter {}: string {}", i, _s((*ip).union_.str));
-                }
-                input_param_type::INPUT_NUMBER => {
-                    log_debug!("parameter {}: number {}", i, (*ip).union_.num);
-                }
-            }
-        }
-
-        0
-    }
+    Ok(())
 }
 
 /// Get an argument or return default value.
-pub unsafe fn input_get(ictx: *mut input_ctx, validx: u32, minval: i32, defval: i32) -> i32 {
-    unsafe {
-        if validx >= (*ictx).param_list_len {
-            return defval;
-        }
-        let ip = &raw mut (*ictx).param_list[validx as usize];
-        if (*ip).type_ == input_param_type::INPUT_MISSING {
-            return defval;
-        }
-        if (*ip).type_ == input_param_type::INPUT_STRING {
-            return -1;
-        }
-        (*ip).union_.num.max(minval)
+pub fn input_get(ictx: &input_ctx, validx: u32, minval: i32, defval: i32) -> i32 {
+    let (list, len) = (&ictx.param_list, ictx.param_list_len);
+    match list.get(validx as usize).filter(|_| validx < len) {
+        None | Some(InputParam::Missing) => defval,
+        Some(InputParam::String(_)) => -1,
+        Some(InputParam::Number(n)) => (*n).max(minval),
     }
 }
 
@@ -1359,855 +1474,810 @@ macro_rules! input_reply {
 }
 
 /// Send reply.
-unsafe fn input_send_reply(ictx: *mut input_ctx, reply: *const u8) {
-    unsafe {
-        let bev = (*ictx).event;
-
-        if !bev.is_null() {
-            log_debug!("input_send_reply: {}", _s(reply));
-            bufferevent_write(bev, reply.cast(), strlen(reply.cast()));
-        }
-    }
+fn input_send_reply(ictx: &input_ctx, reply: &[u8]) {
+    log_debug!("input_send_reply: {}", String::from_utf8_lossy(reply));
+    input_write(ictx.owner, reply);
 }
 
 /// Reply to terminal query.
-unsafe fn input_reply_(ictx: *mut input_ctx, add: bool, args: std::fmt::Arguments) {
-    unsafe {
-        let reply = crate::xmalloc::format_nul_(args);
+fn input_reply_(ictx: &mut input_ctx, add: bool, args: std::fmt::Arguments) {
+    let reply = args.to_string().into_bytes();
 
-        if add && !tailq_empty(&raw mut (*ictx).requests) {
-            let ir = input_make_request(ictx, input_request_type::INPUT_REQUEST_QUEUE);
-            (*ir).data = reply;
-        } else {
-            input_send_reply(ictx, reply);
-            free_(reply);
-        }
+    if add && !ictx.requests.is_empty() {
+        let id = input_make_request(ictx, input_request_type::INPUT_REQUEST_QUEUE);
+        with_state(|st| st.requests.with_mut(id, |ir| ir.data = Some(reply)));
+    } else {
+        input_send_reply(ictx, &reply);
     }
 }
 
 /// Clear saved state.
-unsafe fn input_clear(ictx: *mut input_ctx) {
-    unsafe {
-        event_del(&raw mut (*ictx).ground_timer);
+fn input_clear(ictx: &mut input_ctx) {
+    ictx.ground_timer.del();
 
-        (*ictx).interm_buf[0] = b'\0';
-        (*ictx).interm_len = 0;
+    ictx.interm_buf[0] = b'\0';
+    ictx.interm_len = 0;
 
-        (*ictx).param_buf[0] = b'\0';
-        (*ictx).param_len = 0;
+    ictx.param_buf[0] = b'\0';
+    ictx.param_len = 0;
 
-        *(*ictx).input_buf = b'\0';
-        (*ictx).input_len = 0;
+    ictx.input_buf.clear();
+    ictx.input_buf.push(0);
 
-        (*ictx).input_end = input_end_type::INPUT_END_ST;
+    ictx.input_end = input_end_type::INPUT_END_ST;
 
-        (*ictx).flags &= !input_flags::INPUT_DISCARD;
-    }
+    ictx.flags &= !input_flags::INPUT_DISCARD;
 }
 
 /// Reset for ground state.
-unsafe fn input_ground(ictx: *mut input_ctx) {
-    unsafe {
-        event_del(&raw mut (*ictx).ground_timer);
-        evbuffer_drain((*ictx).since_ground, EVBUFFER_LENGTH((*ictx).since_ground));
+fn input_ground(ictx: &mut input_ctx) {
+    ictx.ground_timer.del();
+    ictx.since_ground.clear();
+    ictx.since_ground.shrink_to(INPUT_BUF_START);
 
-        if (*ictx).input_space > INPUT_BUF_START {
-            (*ictx).input_space = INPUT_BUF_START;
-            (*ictx).input_buf = xrealloc_((*ictx).input_buf, INPUT_BUF_START).as_ptr();
-        }
+    if ictx.input_space > INPUT_BUF_START {
+        ictx.input_space = INPUT_BUF_START;
+        // The string is not read in the ground state (C cuts it with realloc).
+        ictx.input_buf.clear();
+        ictx.input_buf.push(0);
+        ictx.input_buf.shrink_to(INPUT_BUF_START);
     }
 }
 
 /// Output this character to the screen.
-unsafe fn input_print(ictx: *mut input_ctx) -> i32 {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
+fn input_print(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
+    input_stop_utf8(ictx, sctx); // can't be valid UTF-8
 
-        input_stop_utf8(ictx); // can't be valid UTF-8
-
-        let set = if (*ictx).cell.set == 0 {
-            (*ictx).cell.g0set
-        } else {
-            (*ictx).cell.g1set
-        };
-        if set == 1 {
-            (*ictx).cell.cell.attr |= grid_attr::GRID_ATTR_CHARSET;
-        } else {
-            (*ictx).cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
-        }
-
-        utf8_set(&raw mut (*ictx).cell.cell.data, (*ictx).ch as u8);
-        screen_write_collect_add(sctx, &(*ictx).cell.cell);
-
-        utf8_copy(&raw mut (*ictx).last, &raw mut (*ictx).cell.cell.data);
-        (*ictx).flags |= input_flags::INPUT_LAST;
-
-        (*ictx).cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
+    let set = if ictx.cell.set == 0 {
+        ictx.cell.g0set
+    } else {
+        ictx.cell.g1set
+    };
+    if set == 1 {
+        ictx.cell.cell.attr |= grid_attr::GRID_ATTR_CHARSET;
+    } else {
+        ictx.cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
     }
+
+    utf8_set(&mut ictx.cell.cell.data, ictx.ch as u8);
+    sctx.collect_add(&ictx.cell.cell);
+
+    utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
+    ictx.flags |= input_flags::INPUT_LAST;
+
+    ictx.cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
 
     0
 }
 
 /// Collect intermediate string.
-unsafe fn input_intermediate(ictx: *mut input_ctx) -> i32 {
+fn input_intermediate(ictx: &mut input_ctx) -> i32 {
     let sizeof_interm_buf = 4;
-    unsafe {
-        if (*ictx).interm_len == sizeof_interm_buf - 1 {
-            (*ictx).flags |= input_flags::INPUT_DISCARD;
-        } else {
-            (*ictx).interm_buf[(*ictx).interm_len] = (*ictx).ch as u8;
-            (*ictx).interm_len += 1;
-            (*ictx).interm_buf[(*ictx).interm_len] = b'\0';
-        }
+    if ictx.interm_len == sizeof_interm_buf - 1 {
+        ictx.flags |= input_flags::INPUT_DISCARD;
+    } else {
+        ictx.interm_buf[ictx.interm_len] = ictx.ch as u8;
+        ictx.interm_len += 1;
+        ictx.interm_buf[ictx.interm_len] = b'\0';
     }
     0
 }
 
 /// Collect parameter string.
-unsafe fn input_parameter(ictx: *mut input_ctx) -> i32 {
+fn input_parameter(ictx: &mut input_ctx) -> i32 {
     let sizeof_param_buf = 64;
-    unsafe {
-        if (*ictx).param_len == sizeof_param_buf - 1 {
-            (*ictx).flags |= input_flags::INPUT_DISCARD;
-        } else {
-            (*ictx).param_buf[(*ictx).param_len] = (*ictx).ch as u8;
-            (*ictx).param_len += 1;
-            (*ictx).param_buf[(*ictx).param_len] = b'\0';
-        }
+    if ictx.param_len == sizeof_param_buf - 1 {
+        ictx.flags |= input_flags::INPUT_DISCARD;
+    } else {
+        ictx.param_buf[ictx.param_len] = ictx.ch as u8;
+        ictx.param_len += 1;
+        ictx.param_buf[ictx.param_len] = b'\0';
     }
 
     0
 }
 
 /// Collect input string.
-unsafe fn input_input(ictx: *mut input_ctx) -> i32 {
-    unsafe {
-        let mut available: usize = (*ictx).input_space;
-        while (*ictx).input_len + 1 >= available {
-            available *= 2;
-            if available > INPUT_BUFFER_SIZE.load(Ordering::Relaxed) {
-                (*ictx).flags |= input_flags::INPUT_DISCARD;
-                return 0;
-            }
-            (*ictx).input_buf = xrealloc_((*ictx).input_buf, available).as_ptr();
-            (*ictx).input_space = available;
+fn input_input(ictx: &mut input_ctx) -> i32 {
+    let mut available: usize = ictx.input_space;
+    while ictx.input_len() + 1 >= available {
+        available *= 2;
+        if available > INPUT_BUFFER_SIZE.load(Ordering::Relaxed) {
+            ictx.flags |= input_flags::INPUT_DISCARD;
+            return 0;
         }
-        *(*ictx).input_buf.add((*ictx).input_len) = (*ictx).ch as u8;
-        (*ictx).input_len += 1;
-        *(*ictx).input_buf.add((*ictx).input_len) = b'\0';
-
-        0
+        ictx.input_space = available;
     }
+    // The byte takes the place of the NUL, and a new NUL follows it.
+    let buf = &mut ictx.input_buf;
+    buf.pop();
+    buf.push(ictx.ch as u8);
+    buf.push(0);
+
+    0
 }
 
 /// Execute C0 control sequence.
-unsafe fn input_c0_dispatch(ictx: *mut input_ctx) -> i32 {
+fn input_c0_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let func = "input_c0_dispatch";
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let wp = (*ictx).wp;
-        let s = (*sctx).s;
 
-        input_stop_utf8(ictx); // can't be valid UTF-8
+    input_stop_utf8(ictx, sctx); // can't be valid UTF-8
 
-        log_debug!("{}: '{}'", "input_c0_dispatch", (*ictx).ch as u8 as char);
+    log_debug!("{}: '{}'", "input_c0_dispatch", ictx.ch as u8 as char);
 
-        const NUL: u8 = 0o00;
-        const BEL: u8 = 0o07;
-        const BS: u8 = 0o10;
-        const HT: u8 = 0o11;
+    const NUL: u8 = 0o00;
+    const BEL: u8 = 0o07;
+    const BS: u8 = 0o10;
+    const HT: u8 = 0o11;
 
-        const LF: u8 = 0o12;
-        const VT: u8 = 0o13;
-        const FF: u8 = 0o14;
+    const LF: u8 = 0o12;
+    const VT: u8 = 0o13;
+    const FF: u8 = 0o14;
 
-        const CR: u8 = 0o15;
-        const SO: u8 = 0o16;
-        const SI: u8 = 0o17;
+    const CR: u8 = 0o15;
+    const SO: u8 = 0o16;
+    const SI: u8 = 0o17;
 
-        match (*ictx).ch as u8 {
-            NUL => (),
-            BEL => {
-                if !wp.is_null() {
-                    events_fire_pane("pane-bell", wp);
-                    alerts_queue(NonNull::new((*wp).window).unwrap(), window_flag::BELL);
+    match ictx.ch as u8 {
+        NUL => (),
+        BEL => {
+            if let Some(pane) = ictx.pane() {
+                events_fire_pane("pane-bell", pane);
+                if let Some(w) = pane_window_id(pane) {
+                    alerts_queue_id(w, window_flag::BELL);
                 }
             }
-            BS => screen_write_backspace(sctx),
-            HT => {
-                // Don't tab beyond the end of the line.
-                if (*s).cx < screen_size_x(s) - 1 {
-                    let mut cx = (*s).cx;
-                    let line = (*s).cy + (*(*s).grid).hsize;
-                    let mut gc: grid_cell = zeroed();
-                    let mut first_gc: grid_cell = zeroed();
-                    let mut has_content = false;
-
-                    // Find the next tab point, or use the last column if none.
-                    grid_get_cell((*s).grid, (*s).cx, line, &raw mut first_gc);
-                    loop {
-                        if !has_content {
-                            grid_get_cell((*s).grid, cx, line, &raw mut gc);
-                            if gc.data.size != 1
-                                || gc.data.data[0] != b' '
-                                || grid_cells_look_equal(&raw const gc, &raw const first_gc) == 0
-                            {
-                                has_content = true;
-                            }
-                        }
-                        cx += 1;
-                        if (*s).tabs.as_ref().unwrap().borrow().bit_test(cx)
-                            || cx >= screen_size_x(s) - 1
-                        {
-                            break;
-                        }
-                    }
-
-                    // A tab over empty cells is stored as one tab cell so it can be copied.
-                    let width = cx - (*s).cx;
-                    if has_content || width as usize > gc.data.data.len() {
-                        (*s).cx = cx;
-                    } else {
-                        grid_get_cell((*s).grid, (*s).cx, line, &raw mut gc);
-                        grid_set_tab(&raw mut gc, width);
-                        screen_write_collect_add(sctx, &raw const gc);
-                    }
-                }
-            }
-
-            LF | VT | FF => {
-                screen_write_linefeed(sctx, false, (*ictx).cell.cell.bg as u32);
-                if (*s).mode.intersects(mode_flag::MODE_CRLF) {
-                    screen_write_carriagereturn(sctx);
-                }
-            }
-            CR => screen_write_carriagereturn(sctx),
-            SO => (*ictx).cell.set = 1,
-            SI => (*ictx).cell.set = 0,
-            _ => log_debug!("{}: unknown '{}'", func, (*ictx).ch),
         }
+        BS => sctx.backspace(),
+        HT => input_tab(sctx),
+        LF | VT | FF => {
+            sctx.linefeed(false, ictx.cell.cell.bg as u32);
+            if sctx.screen().mode.intersects(mode_flag::MODE_CRLF) {
+                sctx.carriagereturn();
+            }
+        }
+        CR => sctx.carriagereturn(),
+        SO => ictx.cell.set = 1,
+        SI => ictx.cell.set = 0,
+        _ => log_debug!("{}: unknown '{}'", func, ictx.ch),
+    }
 
-        (*ictx).flags &= !input_flags::INPUT_LAST;
-        0
+    ictx.flags &= !input_flags::INPUT_LAST;
+    0
+}
+
+/// Move the cursor to the next tab stop (HT), or write a tab cell over empty cells.
+fn input_tab(sctx: &mut screen_write_ctx<'_>) {
+    let s = sctx.screen();
+    let sx = s.grid().sx;
+
+    // Don't tab beyond the end of the line.
+    if s.cx >= sx - 1 {
+        return;
+    }
+    let mut cx = s.cx;
+    let line = s.cy + s.grid().hsize;
+    // The first pass of the loop sets the cell.
+    let mut gc = GRID_DEFAULT_CELL;
+    let mut has_content = false;
+
+    // Find the next tab point, or use the last column if none.
+    let first_gc = grid_get_cell(s.grid(), s.cx, line);
+    loop {
+        if !has_content {
+            gc = grid_get_cell(s.grid(), cx, line);
+            if gc.data.size != 1
+                || gc.data.data[0] != b' '
+                || !grid_cells_look_equal(&gc, &first_gc)
+            {
+                has_content = true;
+            }
+        }
+        cx += 1;
+        if s.tabs.as_ref().unwrap().bit_test(cx) || cx >= sx - 1 {
+            break;
+        }
+    }
+
+    // A tab over empty cells is stored as one tab cell so it can be copied.
+    let width = cx - s.cx;
+    if has_content || width as usize > gc.data.data.len() {
+        sctx.screen_mut().cx = cx;
+    } else {
+        gc = grid_get_cell(sctx.screen().grid(), sctx.screen().cx, line);
+        grid_set_tab(&mut gc, width);
+        sctx.collect_add(&gc);
     }
 }
 
 /// Execute escape sequence.
-unsafe fn input_esc_dispatch(ictx: *mut input_ctx) -> i32 {
+fn input_esc_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let __func__ = "input_esc_dispatch";
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let s = (*sctx).s;
 
-        if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
-            return 0;
-        }
-        log_debug!(
-            "{}: '{}', {}",
-            __func__,
-            (*ictx).ch as u8 as char,
-            _s((*ictx).interm_buf.as_ptr().cast::<u8>())
-        );
-
-        let Ok(entry) =
-            INPUT_ESC_TABLE.binary_search_by(|e| input_table_compare(ictx, e).reverse())
-        else {
-            log_debug!("{}: unknown '{}'", __func__, (*ictx).ch);
-            return 0;
-        };
-
-        match input_esc_type::try_from((INPUT_ESC_TABLE[entry]).type_) {
-            Ok(input_esc_type::INPUT_ESC_RIS) => {
-                colour_palette_clear(NonNull::new((*ictx).palette).map(|e| &mut *e.as_ptr()));
-                input_reset_cell(ictx);
-                screen_write_reset(sctx);
-                screen_write_fullredraw(sctx);
-            }
-            Ok(input_esc_type::INPUT_ESC_IND) => {
-                screen_write_linefeed(sctx, false, (*ictx).cell.cell.bg as u32);
-            }
-            Ok(input_esc_type::INPUT_ESC_NEL) => {
-                screen_write_carriagereturn(sctx);
-                screen_write_linefeed(sctx, false, (*ictx).cell.cell.bg as u32);
-            }
-            Ok(input_esc_type::INPUT_ESC_HTS) => {
-                if (*s).cx < screen_size_x(s) {
-                    (*s).tabs.as_ref().unwrap().borrow_mut().bit_set((*s).cx);
-                }
-            }
-            Ok(input_esc_type::INPUT_ESC_RI) => {
-                screen_write_reverseindex(sctx, (*ictx).cell.cell.bg as u32);
-            }
-            Ok(input_esc_type::INPUT_ESC_DECKPAM) => {
-                screen_write_mode_set(sctx, mode_flag::MODE_KKEYPAD);
-            }
-            Ok(input_esc_type::INPUT_ESC_DECKPNM) => {
-                screen_write_mode_clear(sctx, mode_flag::MODE_KKEYPAD);
-            }
-            Ok(input_esc_type::INPUT_ESC_DECSC) => input_save_state(ictx),
-            Ok(input_esc_type::INPUT_ESC_DECRC) => input_restore_state(ictx),
-            Ok(input_esc_type::INPUT_ESC_DECALN) => screen_write_alignmenttest(sctx),
-            Ok(input_esc_type::INPUT_ESC_SCSG0_ON) => (*ictx).cell.g0set = 1,
-            Ok(input_esc_type::INPUT_ESC_SCSG0_OFF) => (*ictx).cell.g0set = 0,
-            Ok(input_esc_type::INPUT_ESC_SCSG1_ON) => (*ictx).cell.g1set = 1,
-            Ok(input_esc_type::INPUT_ESC_SCSG1_OFF) => (*ictx).cell.g1set = 0,
-            Ok(input_esc_type::INPUT_ESC_ST) => (),
-            // ST terminates OSC but the state transition already did it.
-            Err(_) => (),
-        }
-
-        (*ictx).flags &= !input_flags::INPUT_LAST;
-        0
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        return 0;
     }
+    log_debug!(
+        "{}: '{}', {}",
+        __func__,
+        ictx.ch as u8 as char,
+        _b(&ictx.interm_buf)
+    );
+
+    let Ok(entry) = INPUT_ESC_TABLE.binary_search_by(|e| input_table_compare(ictx, e).reverse())
+    else {
+        log_debug!("{}: unknown '{}'", __func__, ictx.ch);
+        return 0;
+    };
+
+    match input_esc_type::try_from((INPUT_ESC_TABLE[entry]).type_) {
+        Ok(input_esc_type::INPUT_ESC_RIS) => {
+            input_with_palette(ictx, colour_palette_clear);
+            input_reset_cell(ictx);
+            sctx.reset();
+            sctx.fullredraw();
+        }
+        Ok(input_esc_type::INPUT_ESC_IND) => {
+            sctx.linefeed(false, ictx.cell.cell.bg as u32);
+        }
+        Ok(input_esc_type::INPUT_ESC_NEL) => {
+            sctx.carriagereturn();
+            sctx.linefeed(false, ictx.cell.cell.bg as u32);
+        }
+        Ok(input_esc_type::INPUT_ESC_HTS) => {
+            let s = sctx.screen_mut();
+            if s.cx < s.grid().sx {
+                s.tabs.as_mut().unwrap().bit_set(s.cx);
+            }
+        }
+        Ok(input_esc_type::INPUT_ESC_RI) => {
+            sctx.reverseindex(ictx.cell.cell.bg as u32);
+        }
+        Ok(input_esc_type::INPUT_ESC_DECKPAM) => {
+            sctx.mode_set(mode_flag::MODE_KKEYPAD);
+        }
+        Ok(input_esc_type::INPUT_ESC_DECKPNM) => {
+            sctx.mode_clear(mode_flag::MODE_KKEYPAD);
+        }
+        Ok(input_esc_type::INPUT_ESC_DECSC) => input_save_state(ictx, sctx),
+        Ok(input_esc_type::INPUT_ESC_DECRC) => input_restore_state(ictx, sctx),
+        Ok(input_esc_type::INPUT_ESC_DECALN) => sctx.alignmenttest(),
+        Ok(input_esc_type::INPUT_ESC_SCSG0_ON) => ictx.cell.g0set = 1,
+        Ok(input_esc_type::INPUT_ESC_SCSG0_OFF) => ictx.cell.g0set = 0,
+        Ok(input_esc_type::INPUT_ESC_SCSG1_ON) => ictx.cell.g1set = 1,
+        Ok(input_esc_type::INPUT_ESC_SCSG1_OFF) => ictx.cell.g1set = 0,
+        Ok(input_esc_type::INPUT_ESC_ST) => (),
+        // ST terminates OSC but the state transition already did it.
+        Err(_) => (),
+    }
+
+    ictx.flags &= !input_flags::INPUT_LAST;
+    0
 }
 
 /// Execute control sequence.
-unsafe fn input_csi_dispatch(ictx: *mut input_ctx) -> i32 {
+fn input_csi_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
     let __func__ = "input_csi_dispatch";
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let s = (*sctx).s;
-        // int i, n, m, ek;
-        let mut cx: u32;
-        let bg: u32 = (*ictx).cell.cell.bg as u32;
+    // int i, n, m, ek;
+    let bg: u32 = ictx.cell.cell.bg as u32;
 
-        if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
-            return 0;
-        }
-
-        log_debug!(
-            "{}: '{}' \"{}\" \"{}\"",
-            __func__,
-            (*ictx).ch as u8 as char,
-            _s((&raw const (*ictx).interm_buf).cast::<u8>()),
-            _s((&raw const (*ictx).param_buf).cast::<u8>())
-        );
-
-        if input_split(ictx) != 0 {
-            return 0;
-        }
-
-        let Ok(entry) =
-            INPUT_CSI_TABLE.binary_search_by(|e| input_table_compare(ictx.cast(), e).reverse())
-        else {
-            log_debug!("{}: unknown '{}'", __func__, (*ictx).ch);
-            return 0;
-        };
-
-        match input_csi_type::try_from(INPUT_CSI_TABLE[entry].type_) {
-            Ok(input_csi_type::INPUT_CSI_CBT) => {
-                // Find the previous tab point, n times.
-                cx = (*s).cx;
-                if cx > screen_size_x(s) - 1 {
-                    cx = screen_size_x(s) - 1;
-                }
-                let mut n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    while cx > 0 && n > 0 {
-                        n -= 1;
-                        loop {
-                            cx -= 1;
-                            if cx == 0 || (*s).tabs.as_ref().unwrap().borrow().bit_test(cx) {
-                                break;
-                            }
-                        }
-                    }
-                    (*s).cx = cx;
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_CUB) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_cursorleft(sctx, n as u32);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_CUD) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_cursordown(sctx, n as u32);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_CUF) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_cursorright(sctx, n as u32);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_CUP) => {
-                let n = input_get(ictx, 0, 1, 1);
-                let m = input_get(ictx, 1, 1, 1);
-                if n != -1 && m != -1 {
-                    screen_write_cursormove(sctx, m - 1, n - 1, 1);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_MODSET) => {
-                let n = input_get(ictx, 0, 0, 0);
-                if n == 4 {
-                    let m = input_get(ictx, 1, 0, 0);
-
-                    // Set the extended key reporting mode as per the client
-                    // request, unless "extended-keys" is set to "off".
-                    let ek = options_get_number_(GLOBAL_OPTIONS, "extended-keys");
-                    if ek != 0 {
-                        screen_write_mode_clear(sctx, EXTENDED_KEY_MODES);
-                        if m == 2 {
-                            screen_write_mode_set(sctx, mode_flag::MODE_KEYS_EXTENDED_2);
-                        } else if m == 1 || ek == 2 {
-                            screen_write_mode_set(sctx, mode_flag::MODE_KEYS_EXTENDED);
-                        }
-                    }
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_MODOFF) => {
-                let n = input_get(ictx, 0, 0, 0);
-                if n == 4 {
-                    // Clear the extended key reporting mode as per the client
-                    // request, unless "extended-keys always" forces into mode 1.
-                    screen_write_mode_clear(
-                        sctx,
-                        mode_flag::MODE_KEYS_EXTENDED | mode_flag::MODE_KEYS_EXTENDED_2,
-                    );
-                    if options_get_number_(GLOBAL_OPTIONS, "extended-keys") == 2 {
-                        screen_write_mode_set(sctx, mode_flag::MODE_KEYS_EXTENDED);
-                    }
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_WINOPS) => input_csi_dispatch_winops(ictx),
-            Ok(input_csi_type::INPUT_CSI_CUU) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_cursorup(sctx, n as u32);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_CNL) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_carriagereturn(sctx);
-                    screen_write_cursordown(sctx, n as u32);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_CPL) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_carriagereturn(sctx);
-                    screen_write_cursorup(sctx, n as u32);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_DA) => match input_get(ictx, 0, 0, 0) {
-                -1 => (),
-                0 => {
-                    #[cfg(feature = "sixel")]
-                    {
-                        input_reply!(ictx, "\x1b[?1;2;4c");
-                    }
-                    #[cfg(not(feature = "sixel"))]
-                    {
-                        input_reply!(ictx, "\x1b[?1;2c");
-                    }
-                }
-                _ => log_debug!("{}: unknown '{}'", __func__, (*ictx).ch),
-            },
-            Ok(input_csi_type::INPUT_CSI_DA_TWO) => match input_get(ictx, 0, 0, 0) {
-                -1 => (),
-                0 => input_reply!(ictx, "\x1b[>84;0;0c"),
-                _ => log_debug!("{}: unknown '{}'", __func__, (*ictx).ch as u8 as char),
-            },
-            Ok(input_csi_type::INPUT_CSI_ECH) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_clearcharacter(sctx, n as u32, bg);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_DCH) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_deletecharacter(sctx, n as u32, bg);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_DECSTBM) => {
-                let n = input_get(ictx, 0, 1, 1);
-                let m = input_get(ictx, 1, 1, screen_size_y(s) as i32);
-                if n != -1 && m != -1 {
-                    screen_write_scrollregion(sctx, (n - 1) as u32, (m - 1) as u32);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_DL) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_deleteline(sctx, n as u32, bg);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_DSR_PRIVATE) => {
-                if input_get(ictx, 0, 0, 0) == 996 {
-                    input_report_current_theme(ictx);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_QUERY) => {
-                // 1 = set, 2 = reset, 0 = not recognised.
-                let m = input_get(ictx, 0, 0, 0);
-                let n = match m {
-                    4 => {
-                        // IRM.
-                        if (*s).mode.intersects(mode_flag::MODE_INSERT) {
-                            1
-                        } else {
-                            2
-                        }
-                    }
-                    _ => 0,
-                };
-                if m > 0 {
-                    input_reply!(ictx, "\x1b[{};{}$y", m, n);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_QUERY_PRIVATE) => {
-                let m = input_get(ictx, 0, 0, 0);
-                let set = |flags: mode_flag| if (*s).mode.intersects(flags) { 1 } else { 2 };
-                let n = match m {
-                    1 => set(mode_flag::MODE_KCURSOR), // DECCKM
-                    3 => 4,                            // DECCOLM: always reset
-                    6 => set(mode_flag::MODE_ORIGIN),  // DECOM
-                    7 => set(mode_flag::MODE_WRAP),    // DECAWM
-                    12 => {
-                        // Cursor blink: 1 = blink, 2 = steady.
-                        if (*s).cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT
-                            || (*s).mode.intersects(mode_flag::MODE_CURSOR_BLINKING_SET)
-                        {
-                            set(mode_flag::MODE_CURSOR_BLINKING)
-                        } else {
-                            let oo = if !(*ictx).wp.is_null() {
-                                (*(*ictx).wp).options
-                            } else {
-                                GLOBAL_W_OPTIONS
-                            };
-                            let p = options_get_number_(oo, "cursor-style");
-
-                            // Blink for 1, 3 and 5, steady for 0, 2, 4 and 6.
-                            if p == 1 || p == 3 || p == 5 { 1 } else { 2 }
-                        }
-                    }
-                    25 => set(mode_flag::MODE_CURSOR), // DECTCEM
-                    // Alternate screen.
-                    47 | 1047 | 1049 => {
-                        if SCREEN_IS_ALTERNATE(s) {
-                            1
-                        } else {
-                            2
-                        }
-                    }
-                    1000 => set(mode_flag::MODE_MOUSE_STANDARD), // mouse: normal tracking
-                    1002 => set(mode_flag::MODE_MOUSE_BUTTON),   // mouse: button-event tracking
-                    1003 => set(mode_flag::MODE_MOUSE_ALL),      // mouse: any-event tracking
-                    1004 => set(mode_flag::MODE_FOCUSON),        // focus reporting
-                    1005 => set(mode_flag::MODE_MOUSE_UTF8),     // mouse: UTF-8
-                    1006 => set(mode_flag::MODE_MOUSE_SGR),      // mouse: SGR
-                    2004 => set(mode_flag::MODE_BRACKETPASTE),   // bracketed paste
-                    2026 => set(mode_flag::MODE_SYNC),           // synchronized output
-                    2031 => set(mode_flag::MODE_THEME_UPDATES),  // theme update notifications
-                    _ => 0,
-                };
-                if m > 0 {
-                    input_reply!(ictx, "\x1b[?{};{}$y", m, n);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_DSR) => match input_get(ictx, 0, 0, 0) {
-                -1 => (),
-                5 => input_reply!(ictx, "\x1b[0n"),
-                6 => input_reply!(ictx, "\x1b[{};{}R", (*s).cy + 1, (*s).cx + 1),
-                _ => log_debug!("{}: unknown '{}'", __func__, (*ictx).ch as u8 as char),
-            },
-            Ok(input_csi_type::INPUT_CSI_ED) => {
-                match input_get(ictx, 0, 0, 0) {
-                    -1 => (),
-                    0 => screen_write_clearendofscreen(sctx, bg),
-                    1 => screen_write_clearstartofscreen(sctx, bg),
-                    2 => screen_write_clearscreen(sctx, bg),
-                    3 => {
-                        if input_get(ictx, 1, 0, 0) == 0 {
-                            // Linux console extension to clear history
-                            // (for example before locking the screen).
-                            screen_write_clearhistory(sctx);
-                        }
-                    }
-                    _ => log_debug!("{}: unknown '{}'", __func__, (*ictx).ch as u8 as char),
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_EL) => match input_get(ictx, 0, 0, 0) {
-                -1 => (),
-                0 => screen_write_clearendofline(sctx, bg),
-                1 => screen_write_clearstartofline(sctx, bg),
-                2 => screen_write_clearline(sctx, bg),
-                _ => log_debug!("{}: unknown '{}'", __func__, (*ictx).ch as u8 as char),
-            },
-            Ok(input_csi_type::INPUT_CSI_HPA) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_cursormove(sctx, n - 1, -1, 1);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_ICH) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_insertcharacter(sctx, n as u32, bg);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_IL) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_insertline(sctx, n as u32, bg);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_REP) => {
-                let mut n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    let m = screen_size_x(s) - (*s).cx;
-                    if n as u32 > m {
-                        n = m as i32;
-                    }
-
-                    if (*ictx).flags.intersects(input_flags::INPUT_LAST) {
-                        let set = if (*ictx).cell.set == 0 {
-                            (*ictx).cell.g0set
-                        } else {
-                            (*ictx).cell.g1set
-                        };
-                        if set == 1 {
-                            (*ictx).cell.cell.attr |= grid_attr::GRID_ATTR_CHARSET;
-                        } else {
-                            (*ictx).cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
-                        }
-                        utf8_copy(&raw mut (*ictx).cell.cell.data, &raw const (*ictx).last);
-                        for _ in 0..n {
-                            screen_write_collect_add(sctx, &raw const (*ictx).cell.cell);
-                        }
-                    }
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_RCP) => input_restore_state(ictx),
-            Ok(input_csi_type::INPUT_CSI_RM) => input_csi_dispatch_rm(ictx),
-            Ok(input_csi_type::INPUT_CSI_RM_PRIVATE) => input_csi_dispatch_rm_private(ictx),
-            Ok(input_csi_type::INPUT_CSI_SCP) => input_save_state(ictx),
-            Ok(input_csi_type::INPUT_CSI_SGR) => input_csi_dispatch_sgr(ictx),
-            Ok(input_csi_type::INPUT_CSI_SM) => input_csi_dispatch_sm(ictx),
-            Ok(input_csi_type::INPUT_CSI_SM_PRIVATE) => input_csi_dispatch_sm_private(ictx),
-            Ok(input_csi_type::INPUT_CSI_SM_GRAPHICS) => input_csi_dispatch_sm_graphics(ictx),
-            Ok(input_csi_type::INPUT_CSI_SU) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_scrollup(sctx, n as u32, bg);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_SD) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_scrolldown(sctx, n as u32, bg);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_TBC) => match input_get(ictx, 0, 0, 0) {
-                -1 => (),
-                0 => {
-                    if (*s).cx < screen_size_x(s) {
-                        (*s).tabs.as_ref().unwrap().borrow_mut().bit_clear((*s).cx);
-                    }
-                }
-                3 => (*s)
-                    .tabs
-                    .as_ref()
-                    .unwrap()
-                    .borrow_mut()
-                    .bit_nclear(0, screen_size_x(s) - 1),
-                _ => log_debug!("{}: unknown '{}'", __func__, (*ictx).ch as u8 as char),
-            },
-            Ok(input_csi_type::INPUT_CSI_VPA) => {
-                let n = input_get(ictx, 0, 1, 1);
-                if n != -1 {
-                    screen_write_cursormove(sctx, -1, n - 1, 1);
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_DECSCUSR) => {
-                let n = input_get(ictx, 0, 0, 0);
-                if n != -1 {
-                    screen_set_cursor_style(n as u32, &raw mut (*s).cstyle, &raw mut (*s).mode);
-                    if n == 0 {
-                        // Go back to default blinking state.
-                        screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR_BLINKING_SET);
-                    }
-                }
-            }
-            Ok(input_csi_type::INPUT_CSI_XDA) => {
-                if input_get(ictx, 0, 0, 0) == 0 {
-                    input_reply!(ictx, "\x1bP>|tmux {}\x1b\\", getversion());
-                }
-            }
-            Err(_) => (),
-        }
-
-        (*ictx).flags &= !input_flags::INPUT_LAST;
-        0
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        return 0;
     }
+
+    log_debug!(
+        "{}: '{}' \"{}\" \"{}\"",
+        __func__,
+        ictx.ch as u8 as char,
+        _b(&ictx.interm_buf),
+        _b(&ictx.param_buf)
+    );
+
+    if input_split(&mut *ictx).is_err() {
+        return 0;
+    }
+
+    let Ok(entry) = INPUT_CSI_TABLE.binary_search_by(|e| input_table_compare(ictx, e).reverse())
+    else {
+        log_debug!("{}: unknown '{}'", __func__, ictx.ch);
+        return 0;
+    };
+
+    match input_csi_type::try_from(INPUT_CSI_TABLE[entry].type_) {
+        Ok(input_csi_type::INPUT_CSI_CBT) => {
+            // Find the previous tab point, n times.
+            let s = sctx.screen_mut();
+            let mut cx = s.cx;
+            if cx > s.grid().sx - 1 {
+                cx = s.grid().sx - 1;
+            }
+            let mut n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                while cx > 0 && n > 0 {
+                    n -= 1;
+                    loop {
+                        cx -= 1;
+                        if cx == 0 || s.tabs.as_ref().unwrap().bit_test(cx) {
+                            break;
+                        }
+                    }
+                }
+                s.cx = cx;
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_CUB) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.cursorleft(n as u32);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_CUD) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.cursordown(n as u32);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_CUF) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.cursorright(n as u32);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_CUP) => {
+            let n = input_get(ictx, 0, 1, 1);
+            let m = input_get(ictx, 1, 1, 1);
+            if n != -1 && m != -1 {
+                sctx.cursormove(m - 1, n - 1, 1);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_MODSET) => {
+            let n = input_get(ictx, 0, 0, 0);
+            if n == 4 {
+                let m = input_get(ictx, 1, 0, 0);
+
+                // Set the extended key reporting mode as per the client
+                // request, unless "extended-keys" is set to "off".
+                let ek = options_global_number("extended-keys");
+                if ek != 0 {
+                    sctx.mode_clear(EXTENDED_KEY_MODES);
+                    if m == 2 {
+                        sctx.mode_set(mode_flag::MODE_KEYS_EXTENDED_2);
+                    } else if m == 1 || ek == 2 {
+                        sctx.mode_set(mode_flag::MODE_KEYS_EXTENDED);
+                    }
+                }
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_MODOFF) => {
+            let n = input_get(ictx, 0, 0, 0);
+            if n == 4 {
+                // Clear the extended key reporting mode as per the client
+                // request, unless "extended-keys always" forces into mode 1.
+                sctx.mode_clear(mode_flag::MODE_KEYS_EXTENDED | mode_flag::MODE_KEYS_EXTENDED_2);
+                if options_global_number("extended-keys") == 2 {
+                    sctx.mode_set(mode_flag::MODE_KEYS_EXTENDED);
+                }
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_WINOPS) => input_csi_dispatch_winops(ictx, sctx),
+        Ok(input_csi_type::INPUT_CSI_CUU) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.cursorup(n as u32);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_CNL) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.carriagereturn();
+                sctx.cursordown(n as u32);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_CPL) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.carriagereturn();
+                sctx.cursorup(n as u32);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_DA) => match input_get(ictx, 0, 0, 0) {
+            -1 => (),
+            0 => {
+                #[cfg(feature = "sixel")]
+                {
+                    input_reply!(ictx, "\x1b[?1;2;4c");
+                }
+                #[cfg(not(feature = "sixel"))]
+                {
+                    input_reply!(ictx, "\x1b[?1;2c");
+                }
+            }
+            _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch),
+        },
+        Ok(input_csi_type::INPUT_CSI_DA_TWO) => match input_get(ictx, 0, 0, 0) {
+            -1 => (),
+            0 => input_reply!(ictx, "\x1b[>84;0;0c"),
+            _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch as u8 as char),
+        },
+        Ok(input_csi_type::INPUT_CSI_ECH) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.clearcharacter(n as u32, bg);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_DCH) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.deletecharacter(n as u32, bg);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_DECSTBM) => {
+            let n = input_get(ictx, 0, 1, 1);
+            let m = input_get(ictx, 1, 1, sctx.screen().grid().sy as i32);
+            if n != -1 && m != -1 {
+                sctx.scrollregion((n - 1) as u32, (m - 1) as u32);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_DL) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.deleteline(n as u32, bg);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_DSR_PRIVATE) => {
+            if input_get(ictx, 0, 0, 0) == 996 {
+                input_report_current_theme(ictx);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_QUERY) => {
+            // 1 = set, 2 = reset, 0 = not recognised.
+            let m = input_get(ictx, 0, 0, 0);
+            let n = match m {
+                4 => {
+                    // IRM.
+                    if sctx.screen().mode.intersects(mode_flag::MODE_INSERT) {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                _ => 0,
+            };
+            if m > 0 {
+                input_reply!(ictx, "\x1b[{};{}$y", m, n);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_QUERY_PRIVATE) => {
+            let m = input_get(ictx, 0, 0, 0);
+            let s = sctx.screen();
+            let set = |flags: mode_flag| if s.mode.intersects(flags) { 1 } else { 2 };
+            let n = match m {
+                1 => set(mode_flag::MODE_KCURSOR), // DECCKM
+                3 => 4,                            // DECCOLM: always reset
+                6 => set(mode_flag::MODE_ORIGIN),  // DECOM
+                7 => set(mode_flag::MODE_WRAP),    // DECAWM
+                12 => {
+                    // Cursor blink: 1 = blink, 2 = steady.
+                    if s.cstyle != screen_cursor_style::SCREEN_CURSOR_DEFAULT
+                        || s.mode.intersects(mode_flag::MODE_CURSOR_BLINKING_SET)
+                    {
+                        set(mode_flag::MODE_CURSOR_BLINKING)
+                    } else {
+                        let p = input_pane_number(ictx, "cursor-style");
+
+                        // Blink for 1, 3 and 5, steady for 0, 2, 4 and 6.
+                        if p == 1 || p == 3 || p == 5 { 1 } else { 2 }
+                    }
+                }
+                25 => set(mode_flag::MODE_CURSOR), // DECTCEM
+                // Alternate screen.
+                47 | 1047 | 1049 => {
+                    if s.saved_grid.is_some() {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                1000 => set(mode_flag::MODE_MOUSE_STANDARD), // mouse: normal tracking
+                1002 => set(mode_flag::MODE_MOUSE_BUTTON),   // mouse: button-event tracking
+                1003 => set(mode_flag::MODE_MOUSE_ALL),      // mouse: any-event tracking
+                1004 => set(mode_flag::MODE_FOCUSON),        // focus reporting
+                1005 => set(mode_flag::MODE_MOUSE_UTF8),     // mouse: UTF-8
+                1006 => set(mode_flag::MODE_MOUSE_SGR),      // mouse: SGR
+                2004 => set(mode_flag::MODE_BRACKETPASTE),   // bracketed paste
+                2026 => set(mode_flag::MODE_SYNC),           // synchronized output
+                2031 => set(mode_flag::MODE_THEME_UPDATES),  // theme update notifications
+                _ => 0,
+            };
+            if m > 0 {
+                input_reply!(ictx, "\x1b[?{};{}$y", m, n);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_DSR) => match input_get(ictx, 0, 0, 0) {
+            -1 => (),
+            5 => input_reply!(ictx, "\x1b[0n"),
+            6 => {
+                let s = sctx.screen();
+                input_reply!(ictx, "\x1b[{};{}R", s.cy + 1, s.cx + 1);
+            }
+            _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch as u8 as char),
+        },
+        Ok(input_csi_type::INPUT_CSI_ED) => {
+            match input_get(ictx, 0, 0, 0) {
+                -1 => (),
+                0 => sctx.clearendofscreen(bg),
+                1 => sctx.clearstartofscreen(bg),
+                2 => sctx.clearscreen(bg),
+                3 => {
+                    if input_get(ictx, 1, 0, 0) == 0 {
+                        // Linux console extension to clear history
+                        // (for example before locking the screen).
+                        sctx.clearhistory();
+                    }
+                }
+                _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch as u8 as char),
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_EL) => match input_get(ictx, 0, 0, 0) {
+            -1 => (),
+            0 => sctx.clearendofline(bg),
+            1 => sctx.clearstartofline(bg),
+            2 => sctx.clearline(bg),
+            _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch as u8 as char),
+        },
+        Ok(input_csi_type::INPUT_CSI_HPA) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.cursormove(n - 1, -1, 1);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_ICH) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.insertcharacter(n as u32, bg);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_IL) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.insertline(n as u32, bg);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_REP) => {
+            let mut n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                let m = sctx.screen().grid().sx - sctx.screen().cx;
+                if n as u32 > m {
+                    n = m as i32;
+                }
+
+                if ictx.flags.intersects(input_flags::INPUT_LAST) {
+                    let set = if ictx.cell.set == 0 {
+                        ictx.cell.g0set
+                    } else {
+                        ictx.cell.g1set
+                    };
+                    if set == 1 {
+                        ictx.cell.cell.attr |= grid_attr::GRID_ATTR_CHARSET;
+                    } else {
+                        ictx.cell.cell.attr &= !grid_attr::GRID_ATTR_CHARSET;
+                    }
+                    utf8_copy(&mut ictx.cell.cell.data, &ictx.last);
+                    for _ in 0..n {
+                        sctx.collect_add(&ictx.cell.cell);
+                    }
+                }
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_RCP) => input_restore_state(ictx, sctx),
+        Ok(input_csi_type::INPUT_CSI_RM) => input_csi_dispatch_rm(ictx, sctx),
+        Ok(input_csi_type::INPUT_CSI_RM_PRIVATE) => input_csi_dispatch_rm_private(ictx, sctx),
+        Ok(input_csi_type::INPUT_CSI_SCP) => input_save_state(ictx, sctx),
+        Ok(input_csi_type::INPUT_CSI_SGR) => input_csi_dispatch_sgr(ictx),
+        Ok(input_csi_type::INPUT_CSI_SM) => input_csi_dispatch_sm(ictx, sctx),
+        Ok(input_csi_type::INPUT_CSI_SM_PRIVATE) => input_csi_dispatch_sm_private(ictx, sctx),
+        Ok(input_csi_type::INPUT_CSI_SM_GRAPHICS) => input_csi_dispatch_sm_graphics(ictx),
+        Ok(input_csi_type::INPUT_CSI_SU) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.scrollup(n as u32, bg);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_SD) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.scrolldown(n as u32, bg);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_TBC) => match input_get(ictx, 0, 0, 0) {
+            -1 => (),
+            0 => {
+                let s = sctx.screen_mut();
+                if s.cx < s.grid().sx {
+                    s.tabs.as_mut().unwrap().bit_clear(s.cx);
+                }
+            }
+            3 => {
+                let s = sctx.screen_mut();
+                let sx = s.grid().sx;
+                s.tabs.as_mut().unwrap().bit_nclear(0, sx - 1);
+            }
+            _ => log_debug!("{}: unknown '{}'", __func__, ictx.ch as u8 as char),
+        },
+        Ok(input_csi_type::INPUT_CSI_VPA) => {
+            let n = input_get(ictx, 0, 1, 1);
+            if n != -1 {
+                sctx.cursormove(-1, n - 1, 1);
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_DECSCUSR) => {
+            let n = input_get(ictx, 0, 0, 0);
+            if n != -1 {
+                let s = sctx.screen_mut();
+                screen_set_cursor_style(n as u32, &mut s.cstyle, &mut s.mode);
+                if n == 0 {
+                    // Go back to default blinking state.
+                    sctx.mode_clear(mode_flag::MODE_CURSOR_BLINKING_SET);
+                }
+            }
+        }
+        Ok(input_csi_type::INPUT_CSI_XDA) => {
+            if input_get(ictx, 0, 0, 0) == 0 {
+                input_reply!(ictx, "\x1bP>|tmux {}\x1b\\", getversion());
+            }
+        }
+        Err(_) => (),
+    }
+
+    ictx.flags &= !input_flags::INPUT_LAST;
+    0
 }
 
 /// Handle CSI RM.
-unsafe fn input_csi_dispatch_rm(ictx: *mut input_ctx) {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-
-        for i in 0..(*ictx).param_list_len {
-            match input_get(ictx, i, 0, -1) {
-                -1 => (),
-                4 => screen_write_mode_clear(sctx, mode_flag::MODE_INSERT), // IRM
-                34 => screen_write_mode_set(sctx, mode_flag::MODE_CURSOR_VERY_VISIBLE),
-                _ => log_debug!(
-                    "input_csi_dispatch_rm: unknown '{}'",
-                    (*ictx).ch as u8 as char
-                ),
-            }
+fn input_csi_dispatch_rm(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    for i in 0..ictx.param_list_len {
+        match input_get(ictx, i, 0, -1) {
+            -1 => (),
+            4 => sctx.mode_clear(mode_flag::MODE_INSERT), // IRM
+            34 => sctx.mode_set(mode_flag::MODE_CURSOR_VERY_VISIBLE),
+            _ => log_debug!("input_csi_dispatch_rm: unknown '{}'", ictx.ch as u8 as char),
         }
     }
 }
 
 /// Handle CSI private RM.
-unsafe fn input_csi_dispatch_rm_private(ictx: *mut input_ctx) {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let gc = &raw mut (*ictx).cell.cell;
+fn input_csi_dispatch_rm_private(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    for i in 0..ictx.param_list_len {
+        match input_get(ictx, i, 0, -1) {
+            -1 => (),
 
-        for i in 0..(*ictx).param_list_len {
-            match input_get(ictx, i, 0, -1) {
-                -1 => (),
-
-                1 => screen_write_mode_clear(sctx, mode_flag::MODE_KCURSOR), // DECCKM
-                3 => {
-                    // DECCOLM
-                    screen_write_cursormove(sctx, 0, 0, 1);
-                    screen_write_clearscreen(sctx, (*gc).bg as u32);
-                }
-                6 => {
-                    // DECOM
-                    screen_write_mode_clear(sctx, mode_flag::MODE_ORIGIN);
-                    screen_write_cursormove(sctx, 0, 0, 1);
-                }
-                7 => screen_write_mode_clear(sctx, mode_flag::MODE_WRAP), // DECAWM
-                12 => {
-                    screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR_BLINKING);
-                    screen_write_mode_set(sctx, mode_flag::MODE_CURSOR_BLINKING_SET);
-                }
-                25 => screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR), // TCEM
-                1000..=1003 => screen_write_mode_clear(sctx, ALL_MOUSE_MODES),
-                1004 => screen_write_mode_clear(sctx, mode_flag::MODE_FOCUSON),
-                1005 => screen_write_mode_clear(sctx, mode_flag::MODE_MOUSE_UTF8),
-                1006 => screen_write_mode_clear(sctx, mode_flag::MODE_MOUSE_SGR),
-                47 | 1047 => screen_write_alternateoff(sctx, gc, 0),
-                1049 => screen_write_alternateoff(sctx, gc, 1),
-                2004 => screen_write_mode_clear(sctx, mode_flag::MODE_BRACKETPASTE),
-                2031 => {
-                    screen_write_mode_clear(sctx, mode_flag::MODE_THEME_UPDATES);
-                    if !(*ictx).wp.is_null() {
-                        (*(*ictx).wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
-                    }
-                }
-                // Synchronized output.
-                2026 => screen_write_end_sync(sctx),
-                _ => log_debug!(
-                    "{}: unknown '{}'",
-                    "input_csi_dispatch_rm_private",
-                    (*ictx).ch as u8 as char
-                ),
+            1 => sctx.mode_clear(mode_flag::MODE_KCURSOR), // DECCKM
+            3 => {
+                // DECCOLM
+                sctx.cursormove(0, 0, 1);
+                sctx.clearscreen(ictx.cell.cell.bg as u32);
             }
+            6 => {
+                // DECOM
+                sctx.mode_clear(mode_flag::MODE_ORIGIN);
+                sctx.cursormove(0, 0, 1);
+            }
+            7 => sctx.mode_clear(mode_flag::MODE_WRAP), // DECAWM
+            12 => {
+                sctx.mode_clear(mode_flag::MODE_CURSOR_BLINKING);
+                sctx.mode_set(mode_flag::MODE_CURSOR_BLINKING_SET);
+            }
+            25 => sctx.mode_clear(mode_flag::MODE_CURSOR), // TCEM
+            1000..=1003 => sctx.mode_clear(ALL_MOUSE_MODES),
+            1004 => sctx.mode_clear(mode_flag::MODE_FOCUSON),
+            1005 => sctx.mode_clear(mode_flag::MODE_MOUSE_UTF8),
+            1006 => sctx.mode_clear(mode_flag::MODE_MOUSE_SGR),
+            47 | 1047 => sctx.alternateoff(Some(&mut ictx.cell.cell), false),
+            1049 => sctx.alternateoff(Some(&mut ictx.cell.cell), true),
+            2004 => sctx.mode_clear(mode_flag::MODE_BRACKETPASTE),
+            2031 => {
+                sctx.mode_clear(mode_flag::MODE_THEME_UPDATES);
+                if let Some(pane) = ictx.pane() {
+                    window_pane_clear_flags_id(pane, window_pane_flags::PANE_THEMECHANGED);
+                }
+            }
+            // Synchronized output.
+            2026 => sctx.end_sync(),
+            _ => log_debug!(
+                "{}: unknown '{}'",
+                "input_csi_dispatch_rm_private",
+                ictx.ch as u8 as char
+            ),
         }
     }
 }
 
 /// Handle CSI SM.
-unsafe fn input_csi_dispatch_sm(ictx: *mut input_ctx) {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-
-        for i in 0..(*ictx).param_list_len {
-            match input_get(ictx, i, 0, -1) {
-                -1 => (),
-                4 => screen_write_mode_set(sctx, mode_flag::MODE_INSERT), // IRM
-                34 => screen_write_mode_clear(sctx, mode_flag::MODE_CURSOR_VERY_VISIBLE),
-                _ => log_debug!(
-                    "{}: unknown '{}'",
-                    "input_csi_dispatch_sm",
-                    (*ictx).ch as u8 as char
-                ),
-            }
+fn input_csi_dispatch_sm(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    for i in 0..ictx.param_list_len {
+        match input_get(ictx, i, 0, -1) {
+            -1 => (),
+            4 => sctx.mode_set(mode_flag::MODE_INSERT), // IRM
+            34 => sctx.mode_clear(mode_flag::MODE_CURSOR_VERY_VISIBLE),
+            _ => log_debug!(
+                "{}: unknown '{}'",
+                "input_csi_dispatch_sm",
+                ictx.ch as u8 as char
+            ),
         }
     }
 }
 
 /// Handle CSI private SM.
-unsafe fn input_csi_dispatch_sm_private(ictx: *mut input_ctx) {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let gc = &raw mut (*ictx).cell.cell;
-
-        for i in 0..(*ictx).param_list_len {
-            match input_get(ictx, i, 0, -1) {
-                -1 => (),
-                1 => screen_write_mode_set(sctx, mode_flag::MODE_KCURSOR), // DECCKM
-                3 => {
-                    // DECCOLM
-                    screen_write_cursormove(sctx, 0, 0, 1);
-                    screen_write_clearscreen(sctx, (*ictx).cell.cell.bg as u32);
-                }
-                6 => {
-                    // DECOM
-                    screen_write_mode_set(sctx, mode_flag::MODE_ORIGIN);
-                    screen_write_cursormove(sctx, 0, 0, 1);
-                }
-                7 => screen_write_mode_set(sctx, mode_flag::MODE_WRAP), // DECAWM
-                12 => {
-                    screen_write_mode_set(sctx, mode_flag::MODE_CURSOR_BLINKING);
-                    screen_write_mode_set(sctx, mode_flag::MODE_CURSOR_BLINKING_SET);
-                }
-                25 => screen_write_mode_set(sctx, mode_flag::MODE_CURSOR), // TCEM
-                1000 => {
-                    screen_write_mode_clear(sctx, ALL_MOUSE_MODES);
-                    screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_STANDARD);
-                }
-                1002 => {
-                    screen_write_mode_clear(sctx, ALL_MOUSE_MODES);
-                    screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_BUTTON);
-                }
-                1003 => {
-                    screen_write_mode_clear(sctx, ALL_MOUSE_MODES);
-                    screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_ALL);
-                }
-                1004 => screen_write_mode_set(sctx, mode_flag::MODE_FOCUSON),
-                1005 => screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_UTF8),
-                1006 => screen_write_mode_set(sctx, mode_flag::MODE_MOUSE_SGR),
-                47 | 1047 => screen_write_alternateon(sctx, gc, 0),
-                1049 => screen_write_alternateon(sctx, gc, 1),
-                2004 => screen_write_mode_set(sctx, mode_flag::MODE_BRACKETPASTE),
-                2031 => {
-                    screen_write_mode_set(sctx, mode_flag::MODE_THEME_UPDATES);
-                    if !(*ictx).wp.is_null() {
-                        (*(*ictx).wp).last_theme = window_pane_get_theme((*ictx).wp);
-                        (*(*ictx).wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
-                    }
-                }
-                // Synchronized output.
-                2026 => screen_write_start_sync((*ictx).wp),
-                _ => log_debug!(
-                    "{}: unknown '{}'",
-                    "input_csi_dispatch_sm_private",
-                    (*ictx).ch as u8 as char
-                ),
+fn input_csi_dispatch_sm_private(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    for i in 0..ictx.param_list_len {
+        match input_get(ictx, i, 0, -1) {
+            -1 => (),
+            1 => sctx.mode_set(mode_flag::MODE_KCURSOR), // DECCKM
+            3 => {
+                // DECCOLM
+                sctx.cursormove(0, 0, 1);
+                sctx.clearscreen(ictx.cell.cell.bg as u32);
             }
+            6 => {
+                // DECOM
+                sctx.mode_set(mode_flag::MODE_ORIGIN);
+                sctx.cursormove(0, 0, 1);
+            }
+            7 => sctx.mode_set(mode_flag::MODE_WRAP), // DECAWM
+            12 => {
+                sctx.mode_set(mode_flag::MODE_CURSOR_BLINKING);
+                sctx.mode_set(mode_flag::MODE_CURSOR_BLINKING_SET);
+            }
+            25 => sctx.mode_set(mode_flag::MODE_CURSOR), // TCEM
+            1000 => {
+                sctx.mode_clear(ALL_MOUSE_MODES);
+                sctx.mode_set(mode_flag::MODE_MOUSE_STANDARD);
+            }
+            1002 => {
+                sctx.mode_clear(ALL_MOUSE_MODES);
+                sctx.mode_set(mode_flag::MODE_MOUSE_BUTTON);
+            }
+            1003 => {
+                sctx.mode_clear(ALL_MOUSE_MODES);
+                sctx.mode_set(mode_flag::MODE_MOUSE_ALL);
+            }
+            1004 => sctx.mode_set(mode_flag::MODE_FOCUSON),
+            1005 => sctx.mode_set(mode_flag::MODE_MOUSE_UTF8),
+            1006 => sctx.mode_set(mode_flag::MODE_MOUSE_SGR),
+            47 | 1047 => sctx.alternateon(&ictx.cell.cell, false),
+            1049 => sctx.alternateon(&ictx.cell.cell, true),
+            2004 => sctx.mode_set(mode_flag::MODE_BRACKETPASTE),
+            2031 => {
+                sctx.mode_set(mode_flag::MODE_THEME_UPDATES);
+                if let Some(pane) = ictx.pane() {
+                    input_update_last_theme(pane);
+                }
+            }
+            // Synchronized output.
+            2026 => {
+                if let Some(pane) = ictx.pane() {
+                    screen_write_start_sync_id(pane);
+                }
+            }
+            _ => log_debug!(
+                "{}: unknown '{}'",
+                "input_csi_dispatch_sm_private",
+                ictx.ch as u8 as char
+            ),
         }
     }
 }
 
 /// Handle CSI graphics SM.
-unsafe fn input_csi_dispatch_sm_graphics(ictx: *mut input_ctx) {
+#[cfg_attr(not(feature = "sixel"), expect(unused_variables))]
+#[cfg_attr(not(feature = "sixel"), expect(clippy::needless_pass_by_ref_mut))]
+fn input_csi_dispatch_sm_graphics(ictx: &mut input_ctx) {
     #[cfg(feature = "sixel")]
-    unsafe {
+    {
         use crate::image_sixel::SIXEL_COLOUR_REGISTERS;
 
-        if (*ictx).param_list_len > 3 {
+        if ictx.param_list_len > 3 {
             return;
         }
         let n = input_get(ictx, 0, 0, 0);
@@ -2223,925 +2293,878 @@ unsafe fn input_csi_dispatch_sm_graphics(ictx: *mut input_ctx) {
 }
 
 /// Handle CSI window operations.
-unsafe fn input_csi_dispatch_winops(ictx: *mut input_ctx) {
-    unsafe {
-        let sctx = &(*ictx).ctx;
-        let s = sctx.s;
-        let wp = (*ictx).wp;
-        let mut w: *mut window = null_mut();
-        let x: u32 = screen_size_x(s);
-        let y: u32 = screen_size_y(s);
+fn input_csi_dispatch_winops(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    let (x, y) = {
+        let gd = sctx.screen().grid();
+        (gd.sx, gd.sy)
+    };
+    // The window of the pane, and the size of a cell in pixels (none for a parser with no pane).
+    let w = ictx.pane().and_then(pane_window_id);
+    let pixels = w.and_then(window_size_id);
 
-        if !wp.is_null() {
-            w = (*wp).window;
-        }
-
-        let mut n: i32;
-        let mut m: i32 = 0;
-        while {
-            n = input_get(ictx, m as u32, 0, -1);
-            n != -1
-        } {
-            match n {
-                1 | 2 | 5 | 6 | 7 | 11 | 13 | 20 | 21 | 24 => (),
-                3 | 4 | 8 => {
-                    m += 1;
-                    if input_get(ictx, m as u32, 0, -1) == -1 {
-                        return;
-                    }
-                    // FALLTHROUGH
-                    m += 1;
-                    if input_get(ictx, m as u32, 0, -1) == -1 {
-                        return;
-                    }
+    let mut n: i32;
+    let mut m: i32 = 0;
+    while {
+        n = input_get(ictx, m as u32, 0, -1);
+        n != -1
+    } {
+        match n {
+            1 | 2 | 5 | 6 | 7 | 11 | 13 | 20 | 21 | 24 => (),
+            3 | 4 | 8 => {
+                m += 1;
+                if input_get(ictx, m as u32, 0, -1) == -1 {
+                    return;
                 }
-                9 | 10 => {
-                    m += 1;
-                    if input_get(ictx, m as u32, 0, -1) == -1 {
-                        return;
-                    }
+                // FALLTHROUGH
+                m += 1;
+                if input_get(ictx, m as u32, 0, -1) == -1 {
+                    return;
                 }
-                14 => {
-                    if !w.is_null() {
-                        input_reply!(ictx, "\x1b[4;{};{}t", y * (*w).ypixel, x * (*w).xpixel);
-                    }
+            }
+            9 | 10 => {
+                m += 1;
+                if input_get(ictx, m as u32, 0, -1) == -1 {
+                    return;
                 }
-                15 => {
-                    if !w.is_null() {
-                        input_reply!(ictx, "\x1b[5;{};{}t", y * (*w).ypixel, x * (*w).xpixel,);
-                    }
+            }
+            14 => {
+                if let Some((_, _, xpixel, ypixel)) = pixels {
+                    input_reply!(ictx, "\x1b[4;{};{}t", y * ypixel, x * xpixel);
                 }
-                16 => {
-                    if !w.is_null() {
-                        input_reply!(ictx, "\x1b[6;{};{}t", (*w).ypixel, (*w).xpixel);
-                    }
+            }
+            15 => {
+                if let Some((_, _, xpixel, ypixel)) = pixels {
+                    input_reply!(ictx, "\x1b[5;{};{}t", y * ypixel, x * xpixel,);
                 }
-                18 => input_reply!(ictx, "\x1b[8;{};{}t", y, x),
-                19 => input_reply!(ictx, "\x1b[9;{};{}t", y, x),
-                22 => {
-                    m += 1;
-                    match input_get(ictx, m as u32, 0, -1) {
-                        -1 => return,
-                        0 | 2 => screen_push_title(sctx.s),
-                        _ => (),
-                    }
+            }
+            16 => {
+                if let Some((_, _, xpixel, ypixel)) = pixels {
+                    input_reply!(ictx, "\x1b[6;{};{}t", ypixel, xpixel);
                 }
-                23 => {
-                    m += 1;
-                    match input_get(ictx, m as u32, 0, -1) {
-                        -1 => return,
-                        0 | 2 => {
-                            screen_pop_title(sctx.s);
-                            if !wp.is_null() {
-                                input_fire_pane_title_changed(wp, (*sctx.s).title);
-                                server_redraw_window_borders(w);
-                                server_status_window(w);
+            }
+            18 => input_reply!(ictx, "\x1b[8;{};{}t", y, x),
+            19 => input_reply!(ictx, "\x1b[9;{};{}t", y, x),
+            22 => {
+                m += 1;
+                match input_get(ictx, m as u32, 0, -1) {
+                    -1 => return,
+                    0 | 2 => screen_push_title(sctx.screen_mut()),
+                    _ => (),
+                }
+            }
+            23 => {
+                m += 1;
+                match input_get(ictx, m as u32, 0, -1) {
+                    -1 => return,
+                    0 | 2 => {
+                        screen_pop_title(sctx.screen_mut());
+                        if let Some(pane) = ictx.pane() {
+                            // A copy: a hook of the event can set the title of the screen.
+                            let title = sctx.screen().title().to_vec();
+                            input_fire_pane_title_changed(pane, &title);
+                            if let Some(w) = w {
+                                server_redraw_window_borders_id(w);
+                                server_status_window_id(w);
                             }
                         }
-                        _ => (),
                     }
+                    _ => (),
                 }
-                _ => log_debug!(
-                    "{}: unknown '{}'",
-                    "input_csi_dispatch_winops",
-                    (*ictx).ch as u8 as char
-                ),
             }
-            m += 1;
+            _ => log_debug!(
+                "{}: unknown '{}'",
+                "input_csi_dispatch_winops",
+                ictx.ch as u8 as char
+            ),
         }
+        m += 1;
     }
 }
 
 /// Helper for 256 colour SGR.
-unsafe fn input_csi_dispatch_sgr_256_do(ictx: *mut input_ctx, fgbg: i32, c: i32) -> i32 {
-    unsafe {
-        let gc = &raw mut (*ictx).cell.cell;
+fn input_csi_dispatch_sgr_256_do(ictx: &mut input_ctx, fgbg: i32, c: i32) -> i32 {
+    let gc = &mut ictx.cell.cell;
 
-        if c == -1 || c > 255 {
-            match fgbg {
-                38 => (*gc).fg = 8,
-                48 => (*gc).bg = 8,
-                _ => (),
-            }
-        } else {
-            match fgbg {
-                38 => (*gc).fg = c | COLOUR_FLAG_256,
-                48 => (*gc).bg = c | COLOUR_FLAG_256,
-                58 => (*gc).us = c | COLOUR_FLAG_256,
-                _ => (),
-            }
+    if c == -1 || c > 255 {
+        match fgbg {
+            38 => gc.fg = 8,
+            48 => gc.bg = 8,
+            _ => (),
         }
-
-        1
+    } else {
+        match fgbg {
+            38 => gc.fg = c | COLOUR_FLAG_256,
+            48 => gc.bg = c | COLOUR_FLAG_256,
+            58 => gc.us = c | COLOUR_FLAG_256,
+            _ => (),
+        }
     }
+
+    1
 }
 
 /// Handle CSI SGR for 256 colours.
-unsafe fn input_csi_dispatch_sgr_256(ictx: *mut input_ctx, fgbg: i32, i: *mut u32) {
-    unsafe {
-        let c = input_get(ictx, (*i) + 1, 0, -1);
-        if input_csi_dispatch_sgr_256_do(ictx, fgbg, c) != 0 {
-            (*i) += 1;
-        }
+fn input_csi_dispatch_sgr_256(ictx: &mut input_ctx, fgbg: i32, i: &mut u32) {
+    let c = input_get(ictx, *i + 1, 0, -1);
+    if input_csi_dispatch_sgr_256_do(ictx, fgbg, c) != 0 {
+        *i += 1;
     }
 }
 
 /// Helper for RGB colour SGR.
-unsafe fn input_csi_dispatch_sgr_rgb_do(
-    ictx: *mut input_ctx,
-    fgbg: i32,
-    r: i32,
-    g: i32,
-    b: i32,
-) -> i32 {
-    unsafe {
-        let gc = &raw mut (*ictx).cell.cell;
+fn input_csi_dispatch_sgr_rgb_do(ictx: &mut input_ctx, fgbg: i32, r: i32, g: i32, b: i32) -> i32 {
+    let gc = &mut ictx.cell.cell;
 
-        if r == -1 || r > 255 || g == -1 || g > 255 || b == -1 || b > 255 {
-            return 0;
-        }
-
-        match fgbg {
-            38 => (*gc).fg = colour_join_rgb(r as u8, g as u8, b as u8),
-            48 => (*gc).bg = colour_join_rgb(r as u8, g as u8, b as u8),
-            58 => (*gc).us = colour_join_rgb(r as u8, g as u8, b as u8),
-            _ => (),
-        }
-
-        1
+    if r == -1 || r > 255 || g == -1 || g > 255 || b == -1 || b > 255 {
+        return 0;
     }
+
+    match fgbg {
+        38 => gc.fg = colour_join_rgb(r as u8, g as u8, b as u8),
+        48 => gc.bg = colour_join_rgb(r as u8, g as u8, b as u8),
+        58 => gc.us = colour_join_rgb(r as u8, g as u8, b as u8),
+        _ => (),
+    }
+
+    1
 }
 
 /// Handle CSI SGR for RGB colours.
-unsafe fn input_csi_dispatch_sgr_rgb(ictx: *mut input_ctx, fgbg: i32, i: *mut u32) {
-    unsafe {
-        let r = input_get(ictx, (*i) + 1, 0, -1);
-        let g = input_get(ictx, (*i) + 2, 0, -1);
-        let b = input_get(ictx, (*i) + 3, 0, -1);
-        if input_csi_dispatch_sgr_rgb_do(ictx, fgbg, r, g, b) != 0 {
-            (*i) += 3;
-        }
+fn input_csi_dispatch_sgr_rgb(ictx: &mut input_ctx, fgbg: i32, i: &mut u32) {
+    let r = input_get(ictx, *i + 1, 0, -1);
+    let g = input_get(ictx, *i + 2, 0, -1);
+    let b = input_get(ictx, *i + 3, 0, -1);
+    if input_csi_dispatch_sgr_rgb_do(ictx, fgbg, r, g, b) != 0 {
+        *i += 3;
     }
 }
 
+/// The fields of a colon list as numbers (-1 for an empty field) and how many there are. None if a
+/// field is not a number, or if the list has eight fields or more: SGR does nothing then.
+fn input_sgr_colon_fields(s: &[u8]) -> Option<([i32; 8], usize)> {
+    let mut n = 0;
+    let mut p: [i32; 8] = [-1; 8];
+
+    for field in s.split(|&b| b == b':') {
+        if !field.is_empty() {
+            let number = std::str::from_utf8(field).ok()?;
+            p[n] = strtonum_(number, 0, i32::MAX).ok()?;
+        }
+        n += 1;
+        if n == p.len() {
+            return None;
+        }
+        log_debug!("input_csi_dispatch_sgr_colon: {} = {}", n - 1, p[n - 1]);
+    }
+    Some((p, n))
+}
+
 /// Handle CSI SGR with a ISO parameter.
-unsafe fn input_csi_dispatch_sgr_colon(ictx: *mut input_ctx, mut i: u32) {
-    let __func__ = "input_csi_dispatch_sgr_colon";
-    unsafe {
-        let gc = &raw mut (*ictx).cell.cell;
-        let s = (*ictx).param_list[i as usize].union_.str;
+fn input_csi_dispatch_sgr_colon(ictx: &mut input_ctx, mut i: u32) {
+    let InputParam::String(s) = &ictx.param_list[i as usize] else {
+        return;
+    };
+    let Some((p, n)) = input_sgr_colon_fields(s) else {
+        return;
+    };
 
-        let mut n = 0;
-        let mut p: [i32; 8] = [-1; 8];
-
-        let mut ptr = xstrdup(s).as_ptr();
-        let copy = ptr;
-        let mut out: *mut u8;
-        while {
-            out = strsep(&raw mut ptr, c!(":"));
-            !out.is_null()
-        } {
-            if *out != b'\0' {
-                match strtonum(out, 0, i32::MAX) {
-                    Ok(x) => {
-                        p[n] = x;
-                        n += 1;
-                    }
-                    Err(_) => {
-                        free_(copy);
-                        return;
-                    }
-                }
-
-                if n == p.len() {
-                    free_(copy);
-                    return;
-                }
-            } else {
-                n += 1;
-                if n == p.len() {
-                    free_(copy);
-                    return;
-                }
-            }
-            log_debug!("{}: {} = {}", __func__, n - 1, p[n - 1]);
-        }
-        free_(copy);
-
-        if n == 0 {
+    if n == 0 {
+        return;
+    }
+    if p[0] == 4 {
+        if n != 2 {
             return;
         }
-        if p[0] == 4 {
-            if n != 2 {
-                return;
-            }
-            match p[1] {
-                0 => (*gc).attr &= !GRID_ATTR_ALL_UNDERSCORE,
-                1 => {
-                    (*gc).attr &= !GRID_ATTR_ALL_UNDERSCORE;
-                    (*gc).attr |= grid_attr::GRID_ATTR_UNDERSCORE;
-                }
-                2 => {
-                    (*gc).attr &= !GRID_ATTR_ALL_UNDERSCORE;
-                    (*gc).attr |= grid_attr::GRID_ATTR_UNDERSCORE_2;
-                }
-                3 => {
-                    (*gc).attr &= !GRID_ATTR_ALL_UNDERSCORE;
-                    (*gc).attr |= grid_attr::GRID_ATTR_UNDERSCORE_3;
-                }
-                4 => {
-                    (*gc).attr &= !GRID_ATTR_ALL_UNDERSCORE;
-                    (*gc).attr |= grid_attr::GRID_ATTR_UNDERSCORE_4;
-                }
-                5 => {
-                    (*gc).attr &= !GRID_ATTR_ALL_UNDERSCORE;
-                    (*gc).attr |= grid_attr::GRID_ATTR_UNDERSCORE_5;
-                }
-                _ => (),
-            }
-            return;
-        }
-        if n < 2 || (p[0] != 38 && p[0] != 48 && p[0] != 58) {
-            return;
-        }
+        let gc = &mut ictx.cell.cell;
         match p[1] {
-            2 => {
-                if n >= 3 {
-                    if n == 5 {
-                        i = 2;
-                    } else {
-                        i = 3;
-                    }
-                    if n >= i as usize + 3 {
-                        input_csi_dispatch_sgr_rgb_do(
-                            ictx,
-                            p[0],
-                            p[i as usize],
-                            p[i as usize + 1],
-                            p[i as usize + 2],
-                        );
-                    }
-                }
+            0 => gc.attr &= !GRID_ATTR_ALL_UNDERSCORE,
+            1 => {
+                gc.attr &= !GRID_ATTR_ALL_UNDERSCORE;
+                gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE;
             }
-            5 if n >= 3 => {
-                input_csi_dispatch_sgr_256_do(ictx, p[0], p[2]);
+            2 => {
+                gc.attr &= !GRID_ATTR_ALL_UNDERSCORE;
+                gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE_2;
+            }
+            3 => {
+                gc.attr &= !GRID_ATTR_ALL_UNDERSCORE;
+                gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE_3;
+            }
+            4 => {
+                gc.attr &= !GRID_ATTR_ALL_UNDERSCORE;
+                gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE_4;
+            }
+            5 => {
+                gc.attr &= !GRID_ATTR_ALL_UNDERSCORE;
+                gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE_5;
             }
             _ => (),
         }
+        return;
+    }
+    if n < 2 || (p[0] != 38 && p[0] != 48 && p[0] != 58) {
+        return;
+    }
+    match p[1] {
+        2 => {
+            if n >= 3 {
+                if n == 5 {
+                    i = 2;
+                } else {
+                    i = 3;
+                }
+                if n >= i as usize + 3 {
+                    input_csi_dispatch_sgr_rgb_do(
+                        ictx,
+                        p[0],
+                        p[i as usize],
+                        p[i as usize + 1],
+                        p[i as usize + 2],
+                    );
+                }
+            }
+        }
+        5 if n >= 3 => {
+            input_csi_dispatch_sgr_256_do(ictx, p[0], p[2]);
+        }
+        _ => (),
     }
 }
 
 /// Handle CSI SGR.
-unsafe fn input_csi_dispatch_sgr(ictx: *mut input_ctx) {
-    unsafe {
-        let gc = &raw mut (*ictx).cell.cell;
+fn input_csi_dispatch_sgr(ictx: &mut input_ctx) {
+    if ictx.param_list_len == 0 {
+        ictx.cell.cell = GRID_DEFAULT_CELL;
+        return;
+    }
 
-        if (*ictx).param_list_len == 0 {
-            memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-            return;
+    let mut i: u32 = 0;
+    while i < ictx.param_list_len {
+        if matches!(ictx.param_list[i as usize], InputParam::String(_)) {
+            input_csi_dispatch_sgr_colon(ictx, i);
+            i += 1;
+            continue;
+        }
+        let n = input_get(ictx, i, 0, 0);
+        if n == -1 {
+            i += 1;
+            continue;
         }
 
-        let mut i: u32 = 0;
-        while i < (*ictx).param_list_len {
-            if (*ictx).param_list[i as usize].type_ == input_param_type::INPUT_STRING {
-                input_csi_dispatch_sgr_colon(ictx, i);
-                i += 1;
-                continue;
-            }
-            let n = input_get(ictx, i, 0, 0);
-            if n == -1 {
-                i += 1;
-                continue;
-            }
-
-            if n == 38 || n == 48 || n == 58 {
-                i += 1;
-                match input_get(ictx, i, 0, -1) {
-                    2 => input_csi_dispatch_sgr_rgb(ictx, n, &raw mut i),
-                    5 => input_csi_dispatch_sgr_256(ictx, n, &raw mut i),
-                    _ => (),
-                }
-                i += 1;
-                continue;
-            }
-
-            match n {
-                0 => {
-                    let link = (*gc).link;
-                    memcpy__(gc, &raw const GRID_DEFAULT_CELL);
-                    (*gc).link = link;
-                }
-                1 => (*gc).attr |= grid_attr::GRID_ATTR_BRIGHT,
-                2 => (*gc).attr |= grid_attr::GRID_ATTR_DIM,
-                3 => (*gc).attr |= grid_attr::GRID_ATTR_ITALICS,
-                4 => {
-                    (*gc).attr &= !GRID_ATTR_ALL_UNDERSCORE;
-                    (*gc).attr |= grid_attr::GRID_ATTR_UNDERSCORE;
-                }
-                5 | 6 => (*gc).attr |= grid_attr::GRID_ATTR_BLINK,
-                7 => (*gc).attr |= grid_attr::GRID_ATTR_REVERSE,
-                8 => (*gc).attr |= grid_attr::GRID_ATTR_HIDDEN,
-                9 => (*gc).attr |= grid_attr::GRID_ATTR_STRIKETHROUGH,
-                21 => {
-                    (*gc).attr &= !GRID_ATTR_ALL_UNDERSCORE;
-                    (*gc).attr |= grid_attr::GRID_ATTR_UNDERSCORE_2;
-                }
-                22 => (*gc).attr &= !(grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_DIM),
-                23 => (*gc).attr &= !grid_attr::GRID_ATTR_ITALICS,
-                24 => (*gc).attr &= !GRID_ATTR_ALL_UNDERSCORE,
-                25 => (*gc).attr &= !grid_attr::GRID_ATTR_BLINK,
-                27 => (*gc).attr &= !grid_attr::GRID_ATTR_REVERSE,
-                28 => (*gc).attr &= !grid_attr::GRID_ATTR_HIDDEN,
-                29 => (*gc).attr &= !grid_attr::GRID_ATTR_STRIKETHROUGH,
-                30..=37 => (*gc).fg = n - 30,
-                39 => (*gc).fg = 8,
-                40..=47 => (*gc).bg = n - 40,
-                49 => (*gc).bg = 8,
-                53 => (*gc).attr |= grid_attr::GRID_ATTR_OVERLINE,
-                55 => (*gc).attr &= !grid_attr::GRID_ATTR_OVERLINE,
-                59 => (*gc).us = 8,
-                90..=97 => (*gc).fg = n,
-                100..=107 => (*gc).bg = n - 10,
+        if n == 38 || n == 48 || n == 58 {
+            i += 1;
+            match input_get(ictx, i, 0, -1) {
+                2 => input_csi_dispatch_sgr_rgb(ictx, n, &mut i),
+                5 => input_csi_dispatch_sgr_256(ictx, n, &mut i),
                 _ => (),
             }
             i += 1;
+            continue;
         }
+
+        let gc = &mut ictx.cell.cell;
+        match n {
+            0 => {
+                let link = gc.link;
+                *gc = GRID_DEFAULT_CELL;
+                gc.link = link;
+            }
+            1 => gc.attr |= grid_attr::GRID_ATTR_BRIGHT,
+            2 => gc.attr |= grid_attr::GRID_ATTR_DIM,
+            3 => gc.attr |= grid_attr::GRID_ATTR_ITALICS,
+            4 => {
+                gc.attr &= !GRID_ATTR_ALL_UNDERSCORE;
+                gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE;
+            }
+            5 | 6 => gc.attr |= grid_attr::GRID_ATTR_BLINK,
+            7 => gc.attr |= grid_attr::GRID_ATTR_REVERSE,
+            8 => gc.attr |= grid_attr::GRID_ATTR_HIDDEN,
+            9 => gc.attr |= grid_attr::GRID_ATTR_STRIKETHROUGH,
+            21 => {
+                gc.attr &= !GRID_ATTR_ALL_UNDERSCORE;
+                gc.attr |= grid_attr::GRID_ATTR_UNDERSCORE_2;
+            }
+            22 => gc.attr &= !(grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_DIM),
+            23 => gc.attr &= !grid_attr::GRID_ATTR_ITALICS,
+            24 => gc.attr &= !GRID_ATTR_ALL_UNDERSCORE,
+            25 => gc.attr &= !grid_attr::GRID_ATTR_BLINK,
+            27 => gc.attr &= !grid_attr::GRID_ATTR_REVERSE,
+            28 => gc.attr &= !grid_attr::GRID_ATTR_HIDDEN,
+            29 => gc.attr &= !grid_attr::GRID_ATTR_STRIKETHROUGH,
+            30..=37 => gc.fg = n - 30,
+            39 => gc.fg = 8,
+            40..=47 => gc.bg = n - 40,
+            49 => gc.bg = 8,
+            53 => gc.attr |= grid_attr::GRID_ATTR_OVERLINE,
+            55 => gc.attr &= !grid_attr::GRID_ATTR_OVERLINE,
+            59 => gc.us = 8,
+            90..=97 => gc.fg = n,
+            100..=107 => gc.bg = n - 10,
+            _ => (),
+        }
+        i += 1;
     }
 }
 
 /// End of input with BEL.
-unsafe fn input_end_bel(ictx: *mut input_ctx) -> i32 {
+fn input_end_bel(ictx: &mut input_ctx) -> i32 {
     log_debug!("input_end_bel");
 
-    unsafe {
-        (*ictx).input_end = input_end_type::INPUT_END_BEL;
-    }
+    ictx.input_end = input_end_type::INPUT_END_BEL;
 
     0
 }
 
 /// DCS string started.
-unsafe fn input_enter_dcs(ictx: *mut input_ctx) {
-    unsafe {
-        log_debug!("input_enter_dcs");
+fn input_enter_dcs(ictx: &mut input_ctx) {
+    log_debug!("input_enter_dcs");
 
-        input_clear(ictx);
-        input_start_ground_timer(ictx);
-        (*ictx).flags &= !input_flags::INPUT_LAST;
-    }
+    input_clear(ictx);
+    input_start_ground_timer(ictx);
+    ictx.flags &= !input_flags::INPUT_LAST;
 }
 
 /// Handle DECRQSS query.
-unsafe fn input_handle_decrqss(ictx: *mut input_ctx) -> i32 {
-    unsafe {
-        let wp = (*ictx).wp;
-        let sctx = &raw mut (*ictx).ctx;
-        let buf = (*ictx).input_buf;
-        let len = (*ictx).input_len;
-        let s = (*sctx).s;
+fn input_handle_decrqss(ictx: &mut input_ctx, sctx: &screen_write_ctx<'_>, data: &[u8]) -> i32 {
+    let s = sctx.screen();
 
-        if len < 3 || *buf.add(1) != b' ' || *buf.add(2) != b'q' {
-            // Unrecognized DECRQSS: send DCS 0 $ r Pt ST.
-            input_reply!(ictx, "\x1bP0$r\x1b\\");
-            return 0;
-        }
-
-        // Cursor style query: DCS $ q SP q
-        // Reply: DCS 1 $ r SP q <Ps> SP q ST
-        let ps = if matches!(
-            (*s).cstyle,
-            screen_cursor_style::SCREEN_CURSOR_BLOCK
-                | screen_cursor_style::SCREEN_CURSOR_UNDERLINE
-                | screen_cursor_style::SCREEN_CURSOR_BAR
-        ) {
-            let blinking = (*s).mode.intersects(mode_flag::MODE_CURSOR_BLINKING);
-            match (*s).cstyle {
-                screen_cursor_style::SCREEN_CURSOR_BLOCK => {
-                    if blinking {
-                        1
-                    } else {
-                        2
-                    }
-                }
-                screen_cursor_style::SCREEN_CURSOR_UNDERLINE => {
-                    if blinking {
-                        3
-                    } else {
-                        4
-                    }
-                }
-                _ => {
-                    if blinking {
-                        5
-                    } else {
-                        6
-                    }
-                }
-            }
-        } else {
-            // No explicit runtime style: fall back to the configured cursor-style option (integer
-            // Ps 0..6). Pane options inherit.
-            let oo = if !wp.is_null() {
-                (*wp).options
-            } else {
-                GLOBAL_W_OPTIONS
-            };
-            let opt_ps = options_get_number_(oo, "cursor-style");
-
-            // Sanity clamp: valid Ps are 0..6 per DECSCUSR.
-            if !(0..=6).contains(&opt_ps) {
-                0
-            } else {
-                opt_ps
-            }
-        };
-
-        log_debug!(
-            "input_handle_decrqss: DECRQSS cursor -> Ps={} (cstyle={} mode={:#x})",
-            ps,
-            (*s).cstyle as i32,
-            (*s).mode.bits()
-        );
-
-        input_reply!(ictx, "\x1bP1$r q{} q\x1b\\", ps);
-        0
+    if data.len() < 3 || data[1] != b' ' || data[2] != b'q' {
+        // Unrecognized DECRQSS: send DCS 0 $ r Pt ST.
+        input_reply!(ictx, "\x1bP0$r\x1b\\");
+        return 0;
     }
+
+    // Cursor style query: DCS $ q SP q
+    // Reply: DCS 1 $ r SP q <Ps> SP q ST
+    let ps = if matches!(
+        s.cstyle,
+        screen_cursor_style::SCREEN_CURSOR_BLOCK
+            | screen_cursor_style::SCREEN_CURSOR_UNDERLINE
+            | screen_cursor_style::SCREEN_CURSOR_BAR
+    ) {
+        let blinking = s.mode.intersects(mode_flag::MODE_CURSOR_BLINKING);
+        match s.cstyle {
+            screen_cursor_style::SCREEN_CURSOR_BLOCK => {
+                if blinking {
+                    1
+                } else {
+                    2
+                }
+            }
+            screen_cursor_style::SCREEN_CURSOR_UNDERLINE => {
+                if blinking {
+                    3
+                } else {
+                    4
+                }
+            }
+            _ => {
+                if blinking {
+                    5
+                } else {
+                    6
+                }
+            }
+        }
+    } else {
+        // No explicit runtime style: fall back to the configured cursor-style option (integer
+        // Ps 0..6). Pane options inherit.
+        let opt_ps = input_pane_number(ictx, "cursor-style");
+
+        // Sanity clamp: valid Ps are 0..6 per DECSCUSR.
+        if !(0..=6).contains(&opt_ps) {
+            0
+        } else {
+            opt_ps
+        }
+    };
+
+    log_debug!(
+        "input_handle_decrqss: DECRQSS cursor -> Ps={} (cstyle={} mode={:#x})",
+        ps,
+        s.cstyle as i32,
+        s.mode.bits()
+    );
+
+    input_reply!(ictx, "\x1bP1$r q{} q\x1b\\", ps);
+    0
 }
 
-/// DCS terminator (ST) received.
-unsafe fn input_dcs_dispatch(ictx: *mut input_ctx) -> i32 {
-    unsafe {
-        let func = "input_dcs_dispatch";
+/// DCS terminator (ST) received. The handler reads the string that was collected as bytes, so the
+/// string leaves the parser for the call.
+fn input_dcs_dispatch(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
+    let buf = std::mem::take(&mut ictx.input_buf);
+    let rc = input_dcs_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s));
+    ictx.input_buf = buf;
+    rc
+}
 
-        let wp = (*ictx).wp;
-        let sctx = &raw mut (*ictx).ctx;
-        let buf = (*ictx).input_buf;
-        let len = (*ictx).input_len;
+/// DCS terminator (ST) received, with the string that was collected.
+fn input_dcs_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: &[u8]) -> i32 {
+    let func = "input_dcs_dispatch";
 
-        let prefix = c"tmux;";
-        let prefixlen: u32 = 5;
+    let len = data.len();
 
-        let oo = if wp.is_null() {
-            GLOBAL_W_OPTIONS
-        } else {
-            (*wp).options
-        };
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        log_debug!("{}: {} bytes (discard)", func, len);
+        return 0;
+    }
 
-        if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
-            log_debug!("{}: {} bytes (discard)", func, len);
-            return 0;
-        }
+    // DCS sequences with intermediate byte '$' (includes DECRQSS). DCS '$' is currently only
+    // used by DECRQSS: DCS $ q Pt ST.
+    if ictx.interm_len == 1 && ictx.interm_buf[0] == b'$' && data.first() == Some(&b'q') {
+        return input_handle_decrqss(ictx, sctx, data);
+    }
 
-        // DCS sequences with intermediate byte '$' (includes DECRQSS). DCS '$' is currently only
-        // used by DECRQSS: DCS $ q Pt ST.
-        if (*ictx).interm_len == 1 && (*ictx).interm_buf[0] == b'$' && len >= 1 && *buf == b'q' {
-            return input_handle_decrqss(ictx);
-        }
+    #[cfg(feature = "sixel")]
+    {
+        use crate::image_sixel::sixel_parse;
 
-        #[cfg(feature = "sixel")]
+        if let Some(pane) = ictx.pane()
+            && data.first() == Some(&b'q')
+            && ictx.interm_len == 0
         {
-            use crate::image_sixel::sixel_parse;
-            use crate::screen_write::screen_write_sixelimage;
-
-            if !wp.is_null() && *buf == b'q' && (*ictx).interm_len == 0 {
-                let w = (*wp).window;
-                if input_split(ictx) != 0 {
-                    return 0;
-                }
-                let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
-                if let Some(si) = NonNull::new(sixel_parse(buf, len, p2, (*w).xpixel, (*w).ypixel))
-                {
-                    screen_write_sixelimage(sctx, si.as_ptr(), (*ictx).cell.cell.bg as _);
-                }
+            let pixels = pane_window_id(pane).and_then(window_size_id);
+            if input_split(&mut *ictx).is_err() {
+                return 0;
+            }
+            let p2 = input_get(ictx, 1, 0, 0).max(0) as u32;
+            if let Some((_, _, xpixel, ypixel)) = pixels
+                && let Some(si) = sixel_parse(data, p2, xpixel, ypixel)
+            {
+                sctx.sixelimage(si, ictx.cell.cell.bg as _);
             }
         }
-
-        let allow_passthrough = options_get_number_(oo, "allow-passthrough");
-        if allow_passthrough == 0 {
-            return 0;
-        }
-        log_debug!("{}: \"{}\"", func, _s(buf.cast::<u8>()));
-
-        if len >= prefixlen as usize
-            && libc::strncmp(buf.cast(), prefix.as_ptr().cast(), prefixlen as usize) == 0
-        {
-            screen_write_rawstring(
-                sctx,
-                buf.add(prefixlen as usize),
-                len as u32 - prefixlen,
-                (allow_passthrough == 2) as i32,
-            );
-        }
-
-        0
     }
+
+    let allow_passthrough = input_pane_number(ictx, "allow-passthrough");
+    if allow_passthrough == 0 {
+        return 0;
+    }
+    log_debug!("{}: \"{}\"", func, _b(data));
+
+    if let Some(rest) = data.strip_prefix(b"tmux;") {
+        sctx.rawstring(rest, allow_passthrough == 2);
+    }
+
+    0
 }
 
 /// OSC string started.
-unsafe fn input_enter_osc(ictx: *mut input_ctx) {
-    unsafe {
-        log_debug!("input_enter_osc");
+fn input_enter_osc(ictx: &mut input_ctx) {
+    log_debug!("input_enter_osc");
 
-        input_clear(ictx);
-        input_start_ground_timer(ictx);
-        (*ictx).flags &= !input_flags::INPUT_LAST;
-    }
+    input_clear(ictx);
+    input_start_ground_timer(ictx);
+    ictx.flags &= !input_flags::INPUT_LAST;
 }
 
 /// Fire the event for a new title of a pane, with the title that was set.
-pub(crate) unsafe fn input_fire_pane_title_changed(wp: *mut window_pane, title: *const u8) {
-    unsafe {
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
-
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        event_payload_set_pane(&mut ep, "pane", wp);
-        event_payload_set_window(&mut ep, "window", (*wp).window);
-        event_payload_set_string(
-            &mut ep,
-            "new_title",
-            CStr::from_ptr(title.cast()).to_bytes(),
-        );
-        events_fire("pane-title-changed", ep);
-    }
+pub(crate) fn input_fire_pane_title_changed(wp: PaneId, title: &[u8]) {
+    let mut ep = events_pane_payload(wp);
+    event_payload_set_string(&mut ep, "new_title", title);
+    events_fire("pane-title-changed", ep);
 }
 
 /// OSC terminator (ST) received.
-unsafe fn input_exit_osc(ictx: *mut input_ctx) {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let wp = (*ictx).wp;
-        let mut p = (*ictx).input_buf;
+fn input_exit_osc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        return;
+    }
+    // The handlers read the string that was collected as bytes, so the string leaves the parser
+    // for the call.
+    let buf = std::mem::take(&mut ictx.input_buf);
+    input_osc_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s));
+    ictx.input_buf = buf;
+}
 
-        if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
-            return;
-        }
-        if (*ictx).input_len < 1 || *p < b'0' || *p > b'9' {
-            return;
-        }
+/// OSC terminator (ST) received, with the string that was collected: the number of the sequence,
+/// then (after a semicolon, or nothing) the argument.
+fn input_osc_bytes(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, data: &[u8]) {
+    if !data.first().is_some_and(u8::is_ascii_digit) {
+        return;
+    }
 
-        log_debug!(
-            "{}: \"{}\" (end {})",
-            "input_exit_osc",
-            _s(p.cast::<u8>()),
-            if (*ictx).input_end == input_end_type::INPUT_END_ST {
-                "ST"
-            } else {
-                "BEL"
+    log_debug!(
+        "{}: \"{}\" (end {})",
+        "input_exit_osc",
+        _b(data),
+        if ictx.input_end == input_end_type::INPUT_END_ST {
+            "ST"
+        } else {
+            "BEL"
+        }
+    );
+
+    let digits = data.iter().take_while(|b| b.is_ascii_digit()).count();
+    let option = data[..digits].iter().fold(0u32, |option, b| {
+        option.saturating_mul(10).saturating_add((b - b'0') as u32)
+    });
+    let p = match data.get(digits) {
+        Some(b';') => &data[digits + 1..],
+        None => &[][..],
+        Some(_) => return,
+    };
+
+    match option {
+        0 | 2 => input_set_title(ictx, sctx, p),
+        4 => input_osc_4(ictx, sctx, p),
+        7 => {
+            if let Some(pane) = ictx.pane()
+                && screen_set_path(sctx.screen_mut(), p, true)
+            {
+                input_redraw_pane_window(pane);
             }
-        );
+        }
+        8 => input_osc_8(ictx, sctx, p),
+        9 => input_osc_9(ictx, sctx, p),
+        10 => input_osc_10(ictx, sctx, p),
+        11 => input_osc_11(ictx, sctx, p),
+        12 => input_osc_12(ictx, sctx, p),
+        52 => input_osc_52(ictx, p),
+        104 => input_osc_104(ictx, sctx, p),
+        110 => input_osc_110(ictx, sctx, p),
+        111 => input_osc_111(ictx, sctx, p),
+        112 => input_osc_112(sctx, p),
+        133 => input_osc_133(ictx, sctx, p),
+        7501 => input_osc_7501(ictx, p),
+        _ => log_debug!("{}: unknown '{}'", "input_exit_osc", option),
+    }
+}
 
-        let mut option: u32 = 0;
-        while *p >= b'0' && *p <= b'9' {
-            option = option.saturating_mul(10).saturating_add((*p - b'0') as u32);
-            p = p.add(1);
-        }
-        if *p != b';' && *p != b'\0' {
-            return;
-        }
-        if *p == b';' {
-            p = p.add(1);
-        }
+/// Redraw the borders and the status lines of the window of a pane.
+fn input_redraw_pane_window(pane: PaneId) {
+    if let Some(w) = pane_window_id(pane) {
+        server_redraw_window_borders_id(w);
+        server_status_window_id(w);
+    }
+}
 
-        match option {
-            0 | 2 => {
-                if !wp.is_null()
-                    && options_get_number_((*wp).options, "allow-set-title") != 0
-                    && screen_set_title((*sctx).s, p.cast(), true) != 0
-                {
-                    input_fire_pane_title_changed(wp, p.cast());
-                    server_redraw_window_borders((*wp).window);
-                    server_status_window((*wp).window);
-                }
-            }
-            4 => input_osc_4(ictx, p.cast()),
-            7 => {
-                if !wp.is_null() && screen_set_path((*sctx).s, p.cast(), true) != 0 {
-                    server_redraw_window_borders((*wp).window);
-                    server_status_window((*wp).window);
-                }
-            }
-            8 => input_osc_8(ictx, p.cast()),
-            9 => input_osc_9(ictx, p.cast()),
-            10 => input_osc_10(ictx, p.cast()),
-            11 => input_osc_11(ictx, p.cast()),
-            12 => input_osc_12(ictx, p.cast()),
-            52 => input_osc_52(ictx, p.cast()),
-            104 => input_osc_104(ictx, p.cast()),
-            110 => input_osc_110(ictx, p.cast()),
-            111 => input_osc_111(ictx, p.cast()),
-            112 => input_osc_112(ictx, p.cast()),
-            133 => input_osc_133(ictx, p.cast()),
-            7501 => input_osc_7501(ictx, p.cast()),
-            _ => log_debug!("{}: unknown '{}'", "input_exit_osc", option),
-        }
+/// Set the title of the screen, if the pane of the parser allows it (OSC 0, OSC 2 and APC): fire
+/// the event and redraw the borders and the status lines if the title changed.
+fn input_set_title(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
+    if let Some(pane) = ictx.pane()
+        && input_pane_number(ictx, "allow-set-title") != 0
+        && screen_set_title(sctx.screen_mut(), title, true)
+    {
+        input_fire_pane_title_changed(pane, title);
+        input_redraw_pane_window(pane);
     }
 }
 
 /// APC string started.
-unsafe fn input_enter_apc(ictx: *mut input_ctx) {
-    unsafe {
-        log_debug!("input_enter_apc");
+fn input_enter_apc(ictx: &mut input_ctx) {
+    log_debug!("input_enter_apc");
 
-        input_clear(ictx);
-        input_start_ground_timer(ictx);
-        (*ictx).flags &= !input_flags::INPUT_LAST;
-    }
+    input_clear(ictx);
+    input_start_ground_timer(ictx);
+    ictx.flags &= !input_flags::INPUT_LAST;
 }
 
 /// APC terminator (ST) received.
-unsafe fn input_exit_apc(ictx: *mut input_ctx) {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let wp = (*ictx).wp;
-
-        if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
-            return;
-        }
-        log_debug!("input_exit_apc: \"{}\"", _s((*ictx).input_buf.cast::<u8>()));
-
-        if !wp.is_null()
-            && options_get_number_((*wp).options, "allow-set-title") != 0
-            && screen_set_title((*sctx).s, (*ictx).input_buf.cast(), true) != 0
-        {
-            input_fire_pane_title_changed(wp, (*ictx).input_buf.cast());
-            server_redraw_window_borders((*wp).window);
-            server_status_window((*wp).window);
-        }
+fn input_exit_apc(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) {
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        return;
     }
+    let buf = std::mem::take(&mut ictx.input_buf);
+    input_apc_bytes(ictx, sctx, buf.split_last().map_or(&[][..], |(_, s)| s));
+    ictx.input_buf = buf;
+}
+
+/// APC terminator (ST) received, with the string that was collected: it is the title.
+fn input_apc_bytes(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, title: &[u8]) {
+    log_debug!("input_exit_apc: \"{}\"", _b(title));
+
+    input_set_title(ictx, sctx, title);
 }
 
 /// Rename string started.
-unsafe fn input_enter_rename(ictx: *mut input_ctx) {
-    unsafe {
-        log_debug!("input_enter_rename");
+fn input_enter_rename(ictx: &mut input_ctx) {
+    log_debug!("input_enter_rename");
 
-        input_clear(ictx);
-        input_start_ground_timer(ictx);
-        (*ictx).flags &= !input_flags::INPUT_LAST;
-    }
+    input_clear(ictx);
+    input_start_ground_timer(ictx);
+    ictx.flags &= !input_flags::INPUT_LAST;
 }
 
 /// Rename terminator (ST) received.
-unsafe fn input_exit_rename(ictx: *mut input_ctx) {
-    unsafe {
-        let wp = (*ictx).wp;
-
-        if wp.is_null() {
-            return;
-        }
-        if (*ictx).flags.intersects(input_flags::INPUT_DISCARD) {
-            return;
-        }
-        if options_get_number_((*(*ictx).wp).options, "allow-rename") == 0 {
-            return;
-        }
-        log_debug!(
-            "{}: \"{}\"",
-            "input_exit_rename",
-            _s((*ictx).input_buf.cast::<u8>())
-        );
-
-        if !utf8_isvalid((*ictx).input_buf.cast()) {
-            return;
-        }
-        let w = (*wp).window;
-
-        if (*ictx).input_len == 0 {
-            if let Some(o) = NonNull::new(options_get_only((*w).options, "automatic-rename")) {
-                _ = options_remove_or_default(o.as_ptr(), None);
-            }
-            if options_get_number_((*w).options, "automatic-rename") == 0 {
-                window_set_name(w, c!(""), true);
-            }
-        } else {
-            options_set_number((*w).options, "automatic-rename", 0);
-            window_set_name(w, (*ictx).input_buf.cast(), true);
-        }
-        server_redraw_window_borders(w);
-        server_status_window(w);
+fn input_exit_rename(ictx: &input_ctx) {
+    let Some(pane) = ictx.pane() else {
+        return;
+    };
+    if ictx.flags.intersects(input_flags::INPUT_DISCARD) {
+        return;
     }
+    let allowed = options_read(&[OptionsOwner::Pane(pane)], |sets| {
+        sets[0].number("allow-rename")
+    });
+    if allowed.unwrap_or(0) == 0 {
+        return;
+    }
+    let name = until_nul(&ictx.input_buf);
+    log_debug!("{}: \"{}\"", "input_exit_rename", _b(name));
+
+    if !utf8_isvalid(name) {
+        return;
+    }
+    let Some(w) = pane_window_id(pane) else {
+        return;
+    };
+
+    if ictx.input_len() == 0 {
+        options_write(OptionsOwner::Window(w), |oo| {
+            _ = options_remove_or_default_name(oo, "automatic-rename", None);
+        });
+        let automatic = options_read(&[OptionsOwner::Window(w)], |sets| {
+            sets[0].number("automatic-rename")
+        });
+        if automatic.unwrap_or(0) == 0 {
+            window_set_name_id(w, b"", true);
+        }
+    } else {
+        options_write(OptionsOwner::Window(w), |oo| {
+            oo.set_number("automatic-rename", 0);
+        });
+        window_set_name_id(w, name, true);
+    }
+    server_redraw_window_borders_id(w);
+    server_status_window_id(w);
 }
 
 /// Open UTF-8 character.
-unsafe fn input_top_bit_set(ictx: *mut input_ctx) -> i32 {
-    unsafe {
-        let sctx = &raw mut (*ictx).ctx;
-        let ud = &raw mut (*ictx).utf8data;
+fn input_top_bit_set(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>) -> i32 {
+    ictx.flags &= !input_flags::INPUT_LAST;
 
-        (*ictx).flags &= !input_flags::INPUT_LAST;
+    if ictx.utf8started == 0 {
+        ictx.utf8started = 1;
+        if utf8_open(&mut ictx.utf8data, ictx.ch as u8) != utf8_state::UTF8_MORE {
+            input_stop_utf8(ictx, sctx);
+        }
+        return 0;
+    }
 
-        if (*ictx).utf8started == 0 {
-            (*ictx).utf8started = 1;
-            if utf8_open(ud, (*ictx).ch as u8) != utf8_state::UTF8_MORE {
-                input_stop_utf8(ictx);
-            }
+    match utf8_append(&mut ictx.utf8data, ictx.ch as u8) {
+        utf8_state::UTF8_MORE => return 0,
+        utf8_state::UTF8_ERROR => {
+            input_stop_utf8(ictx, sctx);
             return 0;
         }
-
-        match utf8_append(ud, (*ictx).ch as u8) {
-            utf8_state::UTF8_MORE => return 0,
-            utf8_state::UTF8_ERROR => {
-                input_stop_utf8(ictx);
-                return 0;
-            }
-            utf8_state::UTF8_DONE => (),
-        }
-        (*ictx).utf8started = 0;
-
-        // log_debug!("input_top_bit_set {} '%*s' (width {})", (*ud).size, (int)(*ud).size, (*ud).data, (*ud).width);
-
-        utf8_copy(&raw mut (*ictx).cell.cell.data, ud);
-        screen_write_collect_add(sctx, &raw mut (*ictx).cell.cell);
-
-        utf8_copy(&raw mut (*ictx).last, &raw mut (*ictx).cell.cell.data);
-        (*ictx).flags |= input_flags::INPUT_LAST;
-
-        0
+        utf8_state::UTF8_DONE => (),
     }
+    ictx.utf8started = 0;
+
+    // log_debug!("input_top_bit_set {} '%*s' (width {})", (*ud).size, (int)(*ud).size, (*ud).data, (*ud).width);
+
+    utf8_copy(&mut ictx.cell.cell.data, &ictx.utf8data);
+    sctx.collect_add(&ictx.cell.cell);
+
+    utf8_copy(&mut ictx.last, &ictx.cell.cell.data);
+    ictx.flags |= input_flags::INPUT_LAST;
+
+    0
 }
 
 /// Reply to a colour request.
-unsafe fn input_osc_colour_reply(
-    ictx: *mut input_ctx,
+fn input_osc_colour_reply(
+    ictx: &mut input_ctx,
     add: bool,
     n: u32,
     idx: i32,
     mut c: i32,
     end_type: input_end_type,
 ) {
-    unsafe {
-        if c != -1 {
-            c = colour_force_rgb(c);
-        }
-        if c == -1 {
-            return;
-        }
-        let (r, g, b) = colour_split_rgb(c);
+    if c != -1 {
+        c = colour_force_rgb(c);
+    }
+    if c == -1 {
+        return;
+    }
+    let (r, g, b) = colour_split_rgb(c);
 
-        let end = if end_type == input_end_type::INPUT_END_BEL {
-            c!("\x07")
-        } else {
-            c!("\x1b\\")
-        };
+    let end: &[u8] = if end_type == input_end_type::INPUT_END_BEL {
+        b"\x07"
+    } else {
+        b"\x1b\\"
+    };
 
-        if n == 4 {
-            input_reply_(
-                ictx,
-                add,
-                format_args!(
-                    "\x1b]{};{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                    n,
-                    idx,
-                    r,
-                    r,
-                    g,
-                    g,
-                    b,
-                    b,
-                    _s(end),
-                ),
-            );
-        } else {
-            input_reply_(
-                ictx,
-                add,
-                format_args!(
-                    "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
-                    n,
-                    r,
-                    r,
-                    g,
-                    g,
-                    b,
-                    b,
-                    _s(end),
-                ),
-            );
-        }
+    if n == 4 {
+        input_reply_(
+            ictx,
+            add,
+            format_args!(
+                "\x1b]{};{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
+                n,
+                idx,
+                r,
+                r,
+                g,
+                g,
+                b,
+                b,
+                _b(end),
+            ),
+        );
+    } else {
+        input_reply_(
+            ictx,
+            add,
+            format_args!(
+                "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
+                n,
+                r,
+                r,
+                g,
+                g,
+                b,
+                b,
+                _b(end),
+            ),
+        );
     }
 }
 
 /// Handle the OSC 4 sequence for setting (multiple) palette entries.
-unsafe fn input_osc_4(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        // char *copy, *s, *next = NULL;
-        // long idx;
-        // int c, bad = 0, redraw = 0;
-        let mut c;
-        let mut next = null_mut();
-        let mut bad = false;
-        let mut redraw = false;
+fn input_osc_4(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let mut c;
+    let mut bad = false;
+    let mut redraw = false;
 
-        let mut s: *mut u8 = xstrdup(p).as_ptr();
-        let copy = s;
-        while !s.is_null() && *s != b'\0' {
-            let idx = strtol(s, &raw mut next, 10);
+    let mut rest = Some(p);
+    while let Some(s) = rest.filter(|s| !s.is_empty()) {
+        let (idx, used) = input_strtol(s);
 
-            let tmp = *next;
-            next = next.add(1);
-            if tmp != b';' {
-                bad = true;
-                break;
-            }
-            if !(0..256).contains(&idx) {
-                bad = true;
-                break;
-            }
+        let after = &s[used..];
+        if after.first() != Some(&b';') {
+            bad = true;
+            break;
+        }
+        if !(0..256).contains(&idx) {
+            bad = true;
+            break;
+        }
 
-            s = strsep(&raw mut next, c!(";"));
-            if streq_(s, "?") {
-                c = colour_palette_get(ptr_to_ref((*ictx).palette), idx as i32 | COLOUR_FLAG_256);
-                if c != -1 {
-                    input_osc_colour_reply(ictx, true, 4, idx as i32, c, (*ictx).input_end);
-                    s = next;
-                    continue;
-                }
-                input_add_request(ictx, input_request_type::INPUT_REQUEST_PALETTE, idx as i32);
-                s = next;
+        // The colour is up to the next semicolon, and the next entry follows it.
+        let after = &after[1..];
+        let (token, next) = match after.iter().position(|&b| b == b';') {
+            Some(i) => (&after[..i], Some(&after[i + 1..])),
+            None => (after, None),
+        };
+        rest = next;
+        if token == b"?" {
+            c = input_with_palette(ictx, |palette| {
+                colour_palette_get(palette.as_deref(), idx as i32 | COLOUR_FLAG_256)
+            });
+            if c != -1 {
+                input_osc_colour_reply(ictx, true, 4, idx as i32, c, ictx.input_end);
                 continue;
             }
-            c = colour_parse_x11(s);
-            if c == -1 {
-                s = next;
-                continue;
-            }
-            if colour_palette_set(ptr_to_mut_ref((*ictx).palette), idx as i32, c) != 0 {
-                redraw = true;
-            }
-            s = next;
+            input_add_request(ictx, input_request_type::INPUT_REQUEST_PALETTE, idx as i32);
+            continue;
         }
-        if bad {
-            log_debug!("bad OSC 4: {}", _s(p));
+        c = colour_parse_x11(token);
+        if c == -1 {
+            continue;
         }
-        if redraw {
-            screen_write_fullredraw(&raw mut (*ictx).ctx);
+        if input_with_palette(ictx, |palette| colour_palette_set(palette, idx as i32, c)) != 0 {
+            redraw = true;
         }
-        free_(copy);
     }
+    if bad {
+        log_debug!("bad OSC 4: {}", _b(p));
+    }
+    if redraw {
+        sctx.fullredraw();
+    }
+}
+
+/// Read a decimal number from the start of `s` as C `strtol` with base 10 does: it skips the white
+/// space before it, takes a sign, saturates at the ends of the range, and gives the number of bytes
+/// that it used (none if there are no digits).
+fn input_strtol(s: &[u8]) -> (i64, usize) {
+    let mut i = s
+        .iter()
+        .take_while(|b| b.is_ascii_whitespace() || **b == 0x0b)
+        .count();
+    let negative = match s.get(i) {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let digits = s[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return (0, 0);
+    }
+    let mut n: i64 = 0;
+    for &d in &s[i..i + digits] {
+        let d = i64::from(d - b'0');
+        n = if negative {
+            n.saturating_mul(10).saturating_sub(d)
+        } else {
+            n.saturating_mul(10).saturating_add(d)
+        };
+    }
+    (n, i + digits)
 }
 
 /// Handle the OSC 8 sequence for embedding hyperlinks.
-unsafe fn input_osc_8(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        let hl: *mut hyperlinks = (*(*ictx).ctx.s).hyperlinks;
-        let gc = &raw mut (*ictx).cell.cell;
+fn input_osc_8(ictx: &mut input_ctx, sctx: &screen_write_ctx<'_>, p: &[u8]) {
+    let hl: Option<HyperlinksId> = sctx.screen().hyperlinks;
+    let gc = &mut ictx.cell.cell;
 
-        let mut id: *mut u8 = null_mut();
+    let mut id: Option<&[u8]> = None;
 
-        'bad: {
-            let mut start = p;
-            let mut end: *mut u8;
-            while {
-                end = strpbrk(start, c!(":;"));
-                !end.is_null()
-            } {
-                if end.offset_from_unsigned(start) >= 4 && libc::strncmp(start, c!("id="), 3) == 0 {
-                    if !id.is_null() {
-                        break 'bad;
-                    }
-                    id = xstrndup(start.add(3), end.offset_from_unsigned(start) - 3).as_ptr();
+    'bad: {
+        let mut start = p;
+        let mut uri = None;
+        while let Some(end) = start.iter().position(|&b| b == b':' || b == b';') {
+            if end >= 4 && start.starts_with(b"id=") {
+                if id.is_some() {
+                    break 'bad;
                 }
+                id = Some(&start[3..end]);
+            }
 
-                // The first ; is the end of parameters and start of the URI.
-                if *end == b';' {
-                    break;
-                }
-                start = end.add(1);
+            // The first ; is the end of parameters and start of the URI.
+            if start[end] == b';' {
+                uri = Some(&start[end + 1..]);
+                break;
             }
-            if end.is_null() || *end != b';' {
-                break 'bad;
-            }
-            let uri = end.add(1);
-            if *uri == b'\0' {
-                (*gc).link = 0;
-                free_(id);
-                return;
-            }
-            (*gc).link = hyperlinks_put(hl, uri, id);
-            if id.is_null() {
-                log_debug!("hyperlink (anonymous) {} = {}", _s(uri), (*gc).link);
-            } else {
-                log_debug!("hyperlink (id={}) {} = {}", _s(id), _s(uri), (*gc).link);
-            }
-            free_(id);
+            start = &start[end + 1..];
+        }
+        let Some(uri) = uri else {
+            break 'bad;
+        };
+        if uri.is_empty() {
+            gc.link = 0;
             return;
         }
-        // bad:
-        log_debug!("bad OSC 8 {}", _s(p.cast::<u8>()));
-        free_(id);
+        gc.link = hl.map_or(0, |hl| hyperlinks_put(hl, uri, id));
+        match id {
+            None => log_debug!("hyperlink (anonymous) {} = {}", _b(uri), gc.link),
+            Some(id) => log_debug!("hyperlink (id={}) {} = {}", _b(id), _b(uri), gc.link),
+        }
+        return;
     }
+    // bad:
+    log_debug!("bad OSC 8 {}", _b(p));
 }
 
 /// Set the progress bar of the screen and redraw the borders and the status line.
-unsafe fn input_set_progress_bar(ictx: *mut input_ctx, state: progress_bar_state, p: i32) {
-    unsafe {
-        screen_set_progress_bar((*ictx).ctx.s, state, p);
-        if !(*ictx).wp.is_null() {
-            server_redraw_window_borders((*(*ictx).wp).window);
-            server_status_window((*(*ictx).wp).window);
-        }
+fn input_set_progress_bar(
+    ictx: &input_ctx,
+    sctx: &mut screen_write_ctx<'_>,
+    state: progress_bar_state,
+    p: i32,
+) {
+    screen_set_progress_bar(sctx.screen_mut(), state, p);
+    if let Some(pane) = ictx.pane() {
+        input_redraw_pane_window(pane);
     }
 }
 
@@ -3180,207 +3203,204 @@ fn input_osc_9_parse(p: &[u8]) -> Option<(progress_bar_state, i32)> {
 }
 
 /// Handle the OSC 9;4 sequence for progress bars.
-unsafe fn input_osc_9(ictx: *mut input_ctx, p: *const u8) {
-    // SAFETY: p is a NUL terminated string in the input buffer.
-    let arg = unsafe { std::slice::from_raw_parts(p, strlen(p)) };
+fn input_osc_9(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, arg: &[u8]) {
     match input_osc_9_parse(arg) {
-        Some((state, progress)) => unsafe { input_set_progress_bar(ictx, state, progress) },
+        Some((state, progress)) => input_set_progress_bar(ictx, sctx, state, progress),
         None => log_debug!("bad OSC 9;4 {}", String::from_utf8_lossy(arg)),
     }
 }
 
 /// Handle the OSC 10 sequence for setting and querying foreground colour.
-unsafe fn input_osc_10(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        let wp = (*ictx).wp;
-        let mut defaults: grid_cell = zeroed();
-        let mut c;
+fn input_osc_10(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let mut c;
 
-        if streq_(p, "?") {
-            if wp.is_null() {
-                return;
-            }
-            c = window_pane_get_fg_control_client(wp);
-            if c == -1 {
-                tty_default_colours(&raw mut defaults, wp, null_mut());
-                if COLOUR_DEFAULT(defaults.fg) {
-                    c = window_pane_get_fg(wp);
-                } else {
-                    c = defaults.fg;
-                }
-            }
-            input_osc_colour_reply(ictx, true, 10, 0, c, (*ictx).input_end);
+    if p == b"?" {
+        let Some(pane) = ictx.pane() else {
             return;
-        }
-
-        c = colour_parse_x11(p);
+        };
+        c = window_pane_get_fg_control_client_id(pane);
         if c == -1 {
-            log_debug!("bad OSC 10: {}", _s(p));
-            return;
-        }
-        if !(*ictx).palette.is_null() {
-            (*(*ictx).palette).fg = c;
-            if !wp.is_null() {
-                (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
+            // A pane that is gone gives no colour, and the reply is not sent.
+            let defaults = window_pane_default_colours_id(pane).map_or(-1, |gc| gc.fg);
+            if COLOUR_DEFAULT(defaults) {
+                c = window_pane_get_fg_id(pane);
+            } else {
+                c = defaults;
             }
-            screen_write_fullredraw(&raw mut (*ictx).ctx);
         }
+        input_osc_colour_reply(ictx, true, 10, 0, c, ictx.input_end);
+        return;
     }
+
+    c = colour_parse_x11(p);
+    if c == -1 {
+        log_debug!("bad OSC 10: {}", _b(p));
+        return;
+    }
+    input_set_palette_colour(ictx, sctx, |palette| palette.fg = c, false);
+}
+
+/// Set a colour of the palette of the parser with `set`, if the parser has a palette. The pane
+/// then has a new style (and a new theme if `theme` is true), and the screen is drawn again.
+fn input_set_palette_colour(
+    ictx: &mut input_ctx,
+    sctx: &mut screen_write_ctx<'_>,
+    set: impl FnOnce(&mut colour_palette),
+    theme: bool,
+) {
+    if input_with_palette(ictx, |palette| palette.map(set)).is_none() {
+        return;
+    }
+    if let Some(pane) = ictx.pane() {
+        let mut flags = window_pane_flags::PANE_STYLECHANGED;
+        if theme {
+            flags |= window_pane_flags::PANE_THEMECHANGED;
+        }
+        window_pane_set_flags_id(pane, flags);
+    }
+    sctx.fullredraw();
 }
 
 /// Handle the OSC 110 sequence for resetting foreground colour.
-unsafe fn input_osc_110(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        let wp = (*ictx).wp;
-
-        if *p != b'\0' {
-            return;
-        }
-
-        if !(*ictx).palette.is_null() {
-            (*(*ictx).palette).fg = 8;
-            if !wp.is_null() {
-                (*wp).flags |= window_pane_flags::PANE_STYLECHANGED;
-            }
-            screen_write_fullredraw(&raw mut (*ictx).ctx);
-        }
+fn input_osc_110(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if !p.is_empty() {
+        return;
     }
+
+    input_set_palette_colour(ictx, sctx, |palette| palette.fg = 8, false);
 }
 
 /// Handle the OSC 11 sequence for setting and querying background colour.
-unsafe fn input_osc_11(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        let wp = (*ictx).wp;
-
-        if streq_(p, "?") {
-            if wp.is_null() {
-                return;
-            }
-            input_osc_colour_reply(ictx, true, 11, 0, window_pane_get_bg(wp), (*ictx).input_end);
+fn input_osc_11(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if p == b"?" {
+        let Some(pane) = ictx.pane() else {
             return;
-        }
-
-        let c = colour_parse_x11(p);
-        if c == -1 {
-            log_debug!("bad OSC 11: {}", _s(p));
-            return;
-        }
-        if !(*ictx).palette.is_null() {
-            (*(*ictx).palette).bg = c;
-            if !wp.is_null() {
-                (*wp).flags |=
-                    window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
-            }
-            screen_write_fullredraw(&raw mut (*ictx).ctx);
-        }
+        };
+        input_osc_colour_reply(
+            ictx,
+            true,
+            11,
+            0,
+            window_pane_get_bg_id(pane),
+            ictx.input_end,
+        );
+        return;
     }
+
+    let c = colour_parse_x11(p);
+    if c == -1 {
+        log_debug!("bad OSC 11: {}", _b(p));
+        return;
+    }
+    input_set_palette_colour(ictx, sctx, |palette| palette.bg = c, true);
 }
 
 /// Handle the OSC 111 sequence for resetting background colour.
-unsafe fn input_osc_111(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        let wp = (*ictx).wp;
-
-        if *p != b'\0' {
-            return;
-        }
-        if !(*ictx).palette.is_null() {
-            (*(*ictx).palette).bg = 8;
-            if !wp.is_null() {
-                (*wp).flags |=
-                    window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
-            }
-            screen_write_fullredraw(&raw mut (*ictx).ctx);
-        }
+fn input_osc_111(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if !p.is_empty() {
+        return;
     }
+    input_set_palette_colour(ictx, sctx, |palette| palette.bg = 8, true);
 }
 
 /// Handle the OSC 12 sequence for setting and querying cursor colour.
-unsafe fn input_osc_12(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        let wp = (*ictx).wp;
-        let mut c;
+fn input_osc_12(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let mut c;
 
-        if streq_(p, "?") {
-            if !wp.is_null() {
-                c = (*(*ictx).ctx.s).ccolour;
-                if c == -1 {
-                    c = (*(*ictx).ctx.s).default_ccolour;
-                }
-                input_osc_colour_reply(ictx, true, 12, 0, c, (*ictx).input_end);
+    if p == b"?" {
+        if ictx.pane().is_some() {
+            c = sctx.screen().ccolour;
+            if c == -1 {
+                c = sctx.screen().default_ccolour;
             }
-            return;
+            input_osc_colour_reply(ictx, true, 12, 0, c, ictx.input_end);
         }
-
-        c = colour_parse_x11(p);
-        if c == -1 {
-            log_debug!("bad OSC 12: {}", _s(p));
-            return;
-        }
-        screen_set_cursor_colour((*ictx).ctx.s, c);
+        return;
     }
+
+    c = colour_parse_x11(p);
+    if c == -1 {
+        log_debug!("bad OSC 12: {}", _b(p));
+        return;
+    }
+    screen_set_cursor_colour(sctx.screen_mut(), c);
 }
 
 /// Handle the OSC 112 sequence for resetting cursor colour.
-unsafe fn input_osc_112(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        if *p == b'\0' {
-            // no arguments allowed
-            screen_set_cursor_colour((*ictx).ctx.s, -1);
-        }
+fn input_osc_112(sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    if p.is_empty() {
+        // no arguments allowed
+        screen_set_cursor_colour(sctx.screen_mut(), -1);
     }
 }
 
 /// Fire an OSC 133 command event, with the status, the times and the duration of the command.
-unsafe fn input_fire_command_event(wp: *mut window_pane, name: &str) {
-    unsafe {
-        let tstart = (*wp).cmd_start_time;
-        let tend = (*wp).cmd_end_time;
-        let mut ep = event_payload_create();
-        let mut fs: cmd_find_state = zeroed();
+fn input_fire_command_event(pane: PaneId, name: &str) {
+    let Some((tstart, tend, status, running)) = with_state(|st| {
+        st.panes.with_any(pane, |wp| {
+            (
+                wp.cmd_start_time,
+                wp.cmd_end_time,
+                wp.cmd_status,
+                wp.flags.intersects(window_pane_flags::PANE_CMDRUNNING),
+            )
+        })
+    }) else {
+        return;
+    };
+    let mut ep = event_payload_create();
+    let flags = cmd_find_flags::empty();
+    let fs =
+        cmd_find_state::from_pane(pane, flags).unwrap_or_else(|| cmd_find_state::cleared(flags));
 
-        cmd_find_from_pane(&raw mut fs, wp, cmd_find_flags::empty());
-        event_payload_set_target(&mut ep, &raw const fs);
-        if !fs.s.is_null() {
-            event_payload_set_session(&mut ep, "session", fs.s);
-        }
-        if !fs.wl.is_null() {
-            event_payload_set_int(&mut ep, "window_index", (*fs.wl).idx);
-        }
-        event_payload_set_window(&mut ep, "window", (*wp).window);
-        event_payload_set_pane(&mut ep, "pane", wp);
-
-        if (*wp).cmd_status != -1 {
-            event_payload_set_int(&mut ep, "command_status", (*wp).cmd_status);
-        }
-        if tstart != 0 {
-            event_payload_set_time(&mut ep, "command_start_time", tstart);
-        }
-        if tend != 0 {
-            event_payload_set_time(&mut ep, "command_end_time", tend);
-        }
-
-        if tstart != 0 {
-            let mut end = if (*wp).flags.intersects(window_pane_flags::PANE_CMDRUNNING) {
-                libc::time(null_mut())
-            } else {
-                tend
-            };
-            if end < tstart {
-                end = tstart;
-            }
-            // C converts the time_t to an unsigned int, which wraps.
-            event_payload_set_uint(&mut ep, "command_duration", (end - tstart) as u32);
-        }
-
-        events_fire(name, ep);
+    event_payload_set_target(&mut ep, &fs);
+    // An object of the state that is not in its table is left out (as its pointer was null).
+    let (s, wl) = with_state(|st| {
+        (
+            fs.s.filter(|&s| st.sessions.contains_any(s)),
+            fs.wl.filter(|&wl| st.winlinks.contains(wl)),
+        )
+    });
+    if let Some(s) = s {
+        event_payload_set_session_id(&mut ep, "session", s);
     }
+    if let Some(idx) = wl.and_then(winlink_idx) {
+        event_payload_set_int(&mut ep, "window_index", idx);
+    }
+    events_set_window_of_pane(&mut ep, "window", pane);
+    event_payload_set_pane_id(&mut ep, "pane", pane);
+
+    if status != -1 {
+        event_payload_set_int(&mut ep, "command_status", status);
+    }
+    if tstart != 0 {
+        event_payload_set_time(&mut ep, "command_start_time", tstart);
+    }
+    if tend != 0 {
+        event_payload_set_time(&mut ep, "command_end_time", tend);
+    }
+
+    if tstart != 0 {
+        let mut end = if running { input_time() } else { tend };
+        if end < tstart {
+            end = tstart;
+        }
+        // C converts the time_t to an unsigned int, which wraps.
+        event_payload_set_uint(&mut ep, "command_duration", (end - tstart) as u32);
+    }
+
+    events_fire(name, ep);
+}
+
+/// The time in seconds since the epoch (the clock that `time` reads).
+fn input_time() -> time_t {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as time_t)
 }
 
 /// Parse the OSC 133 D exit status.
-unsafe fn input_osc_133_exit_status(p: *const u8) -> i32 {
-    // SAFETY: p is the NUL terminated string of the sequence.
-    let s = unsafe { std::slice::from_raw_parts(p, strlen(p)) };
+fn input_osc_133_exit_status(s: &[u8]) -> i32 {
     if s.get(1) != Some(&b';') || s.len() < 3 {
         return 0;
     }
@@ -3396,301 +3416,268 @@ unsafe fn input_osc_133_exit_status(p: *const u8) -> i32 {
 }
 
 /// Handle the OSC 133 sequence.
-unsafe fn input_osc_133(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        let wp = (*ictx).wp;
-        let s = (*ictx).ctx.s;
-        let gd = (*s).grid;
-        let line = (*s).cy + (*gd).hsize;
-        let mut gl = null_mut();
-
-        if line < (*gd).hsize + (*gd).sy {
-            gl = grid_get_line(gd, line);
+fn input_osc_133(ictx: &input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let pane = ictx.pane();
+    // The line of the cursor (none if the cursor is below the grid), with the column of the cursor.
+    // The reference lasts for `f` only: the pane events run after it, and the line is taken
+    // again when it is needed after one.
+    let on_line = |sctx: &mut screen_write_ctx<'_>, f: &mut dyn FnMut(&mut grid_line, u16)| {
+        let s = sctx.screen_mut();
+        let cx = s.cx as u16;
+        let line = s.cy + s.grid().hsize;
+        let gd = s.grid_mut();
+        if line < gd.hsize + gd.sy {
+            f(grid_get_line(gd, line), cx);
         }
+    };
 
-        match *p {
-            b'A' | b'N' => {
-                if !gl.is_null() {
-                    (*gl).osc133_data = osc133_data::default();
-                    (*gl).osc133_data.prompt_col = (*s).cx as u16;
-                    (*gl).flags |= grid_line_flag::START_PROMPT;
-                }
-                if !wp.is_null() {
-                    (*wp).last_prompt_time = libc::time(null_mut());
-                    events_fire_pane("pane-shell-prompt", wp);
-                }
+    match p.first().copied().unwrap_or(0) {
+        b'A' | b'N' => {
+            on_line(sctx, &mut |gl, cx| {
+                gl.osc133_data = osc133_data::default();
+                gl.osc133_data.prompt_col = cx;
+                gl.flags |= grid_line_flag::START_PROMPT;
+            });
+            if let Some(pane) = pane {
+                let now = input_time();
+                with_state(|st| st.panes.with_mut_any(pane, |wp| wp.last_prompt_time = now));
+                events_fire_pane("pane-shell-prompt", pane);
             }
-            b'P' => {
-                if !gl.is_null() {
-                    let arg = CStr::from_ptr(p.cast()).to_bytes();
-                    match arg.windows(4).position(|w| w == b";k=s") {
-                        Some(i) if matches!(arg.get(i + 4), None | Some(b';')) => {
-                            (*gl).flags |= grid_line_flag::SECOND_PROMPT;
-                        }
-                        _ => (*gl).flags |= grid_line_flag::START_PROMPT,
-                    }
-                    (*gl).osc133_data.prompt_col = (*s).cx as u16;
-                }
-            }
-            b'B' | b'I' => {
-                if !gl.is_null() {
-                    (*gl).flags |= grid_line_flag::START_COMMAND;
-                    (*gl).osc133_data.cmd_col = (*s).cx as u16;
-                }
-            }
-            b'C' => {
-                if !gl.is_null() {
-                    (*gl).flags |= grid_line_flag::START_OUTPUT;
-                    (*gl).osc133_data.out_start_col = (*s).cx as u16;
-                }
-                if !wp.is_null() {
-                    (*wp).cmd_start_time = libc::time(null_mut());
-                    (*wp).cmd_end_time = 0;
-                    (*wp).flags |= window_pane_flags::PANE_CMDRUNNING;
-                    (*wp).cmd_status = -1;
-                    input_fire_command_event(wp, "pane-command-started");
-                }
-            }
-            b'D' => {
-                let status = input_osc_133_exit_status(p);
-                if !wp.is_null() {
-                    (*wp).cmd_end_time = libc::time(null_mut());
-                    (*wp).flags &= !window_pane_flags::PANE_CMDRUNNING;
-                    (*wp).cmd_status = status;
-                    input_fire_command_event(wp, "pane-command-finished");
-                }
-                if !gl.is_null() {
-                    (*gl).flags |= grid_line_flag::END_OUTPUT;
-                    (*gl).osc133_data.out_end_col = (*s).cx as u16;
-                    (*gl).osc133_data.exit_status = status as u8;
-                }
-            }
-            _ => (),
         }
+        b'P' => on_line(sctx, &mut |gl, cx| {
+            match p.windows(4).position(|w| w == b";k=s") {
+                Some(i) if matches!(p.get(i + 4), None | Some(b';')) => {
+                    gl.flags |= grid_line_flag::SECOND_PROMPT;
+                }
+                _ => gl.flags |= grid_line_flag::START_PROMPT,
+            }
+            gl.osc133_data.prompt_col = cx;
+        }),
+        b'B' | b'I' => on_line(sctx, &mut |gl, cx| {
+            gl.flags |= grid_line_flag::START_COMMAND;
+            gl.osc133_data.cmd_col = cx;
+        }),
+        b'C' => {
+            on_line(sctx, &mut |gl, cx| {
+                gl.flags |= grid_line_flag::START_OUTPUT;
+                gl.osc133_data.out_start_col = cx;
+            });
+            if let Some(pane) = pane {
+                let now = input_time();
+                with_state(|st| {
+                    st.panes.with_mut_any(pane, |wp| {
+                        wp.cmd_start_time = now;
+                        wp.cmd_end_time = 0;
+                        wp.flags |= window_pane_flags::PANE_CMDRUNNING;
+                        wp.cmd_status = -1;
+                    })
+                });
+                input_fire_command_event(pane, "pane-command-started");
+            }
+        }
+        b'D' => {
+            let status = input_osc_133_exit_status(p);
+            if let Some(pane) = pane {
+                let now = input_time();
+                with_state(|st| {
+                    st.panes.with_mut_any(pane, |wp| {
+                        wp.cmd_end_time = now;
+                        wp.flags &= !window_pane_flags::PANE_CMDRUNNING;
+                        wp.cmd_status = status;
+                    })
+                });
+                input_fire_command_event(pane, "pane-command-finished");
+            }
+            on_line(sctx, &mut |gl, cx| {
+                gl.flags |= grid_line_flag::END_OUTPUT;
+                gl.osc133_data.out_end_col = cx;
+                gl.osc133_data.exit_status = status as u8;
+            });
+        }
+        _ => (),
     }
 }
 
 /// Handle the OSC 7501 sequence (Program Status, retmux only): "?" asks if the terminal knows the
 /// protocol, and the reply is the same query with the terminator of the query (all five states
 /// and all three kinds). Else the program reports its state to the agents of the pane.
-unsafe fn input_osc_7501(ictx: *mut input_ctx, p: *const u8) {
-    // SAFETY: p is the NUL terminated string of the sequence. The pane is null or valid.
-    unsafe {
-        let payload = std::slice::from_raw_parts(p, strlen(p));
-        if payload == b"?" {
-            let end = if (*ictx).input_end == input_end_type::INPUT_END_BEL {
-                c!("\x07")
-            } else {
-                c!("\x1b\\")
-            };
-            input_reply_(ictx, true, format_args!("\x1b]7501;?{}", _s(end)));
-        } else if !(*ictx).wp.is_null() {
-            agents_program_status((*ictx).wp, payload);
-        }
+fn input_osc_7501(ictx: &mut input_ctx, payload: &[u8]) {
+    if payload == b"?" {
+        let end: &[u8] = if ictx.input_end == input_end_type::INPUT_END_BEL {
+            b"\x07"
+        } else {
+            b"\x1b\\"
+        };
+        input_reply_(ictx, true, format_args!("\x1b]7501;?{}", _b(end)));
+    } else if let Some(pane) = ictx.pane() {
+        agents_program_status(pane, payload);
     }
 }
 
 /// Handle OSC 52 reply.
-unsafe fn input_osc_52_reply(ictx: *mut input_ctx, clip: u8) {
-    unsafe {
-        let state = options_get_number_(GLOBAL_OPTIONS, "get-clipboard");
-        if state == 0 {
-            return;
-        }
-        if state == 1 {
-            let pb = paste_get_top(null_mut());
-            if pb.is_null() {
-                return;
-            }
-            let mut len: usize = 0;
-            let buf = paste_buffer_data(pb, &raw mut len);
-            if (*ictx).input_end == input_end_type::INPUT_END_BEL {
-                input_reply_clipboard((*ictx).event, buf, len, c!("\x07"), clip);
-            } else {
-                input_reply_clipboard((*ictx).event, buf, len, c!("\x1b\\"), clip);
-            }
-            return;
-        }
-        input_add_request(
-            ictx,
-            input_request_type::INPUT_REQUEST_CLIPBOARD,
-            (*ictx).input_end as i32,
-        );
+fn input_osc_52_reply(ictx: &mut input_ctx, clip: u8) {
+    let state = options_global_number("get-clipboard");
+    if state == 0 {
+        return;
     }
+    if state == 1 {
+        let Some(buf) = paste_top_data() else {
+            return;
+        };
+        if ictx.input_end == input_end_type::INPUT_END_BEL {
+            input_reply_clipboard(ictx.owner, &buf, b"\x07", clip);
+        } else {
+            input_reply_clipboard(ictx.owner, &buf, b"\x1b\\", clip);
+        }
+        return;
+    }
+    input_add_request(
+        ictx,
+        input_request_type::INPUT_REQUEST_CLIPBOARD,
+        ictx.input_end as i32,
+    );
 }
 
 /// Parse and decode OSC 52 clipboard data. Returns None on failure or if handled as a query. On
-/// success, returns the decoded data and its length (the caller owns the allocation) and fills
-/// clip.
-unsafe fn input_osc_52_parse(
-    ictx: *mut input_ctx,
-    p: *const u8,
-    clip: &mut [u8; 13],
-) -> Option<(*mut u8, i32)> {
+/// success, returns the decoded data and fills clip.
+fn input_osc_52_parse(ictx: &mut input_ctx, p: &[u8], clip: &mut [u8; 13]) -> Option<Vec<u8>> {
     let __func__ = "input_osc_52_parse";
 
-    unsafe {
-        let allow: *const u8 = c!("cpqs01234567");
-        let mut j = 0;
+    let allow = b"cpqs01234567";
+    let mut j = 0;
 
-        if options_get_number_(GLOBAL_OPTIONS, "set-clipboard") != 2 {
-            return None;
-        }
-
-        let mut end = strchr(p, b';' as i32);
-        if end.is_null() {
-            return None;
-        }
-        end = end.add(1);
-        if *end == b'\0' {
-            return None;
-        }
-        log_debug!("{}: {}", __func__, _s(end));
-
-        let mut i = 0;
-        while p.add(i) != end {
-            if !strchr(allow, *p.add(i) as i32).is_null()
-                && strchr(clip.as_ptr(), *p.add(i) as i32).is_null()
-            {
-                clip[j] = *p.add(i);
-                j += 1;
-            }
-            i += 1;
-        }
-        // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, clip);
-
-        if streq_(end, "?") {
-            input_osc_52_reply(ictx, clip[0]);
-            return None;
-        }
-
-        let len: usize = strlen(end).div_ceil(4) * 3;
-        if len == 0 {
-            return None;
-        }
-
-        let out: *mut u8 = xmalloc(len).as_ptr().cast();
-        let outlen = b64_pton(end, out, len);
-        if outlen == -1 {
-            free_(out);
-            return None;
-        }
-
-        Some((out, outlen))
+    if options_global_number("set-clipboard") != 2 {
+        return None;
     }
+
+    // The clipboards are before the first semicolon, and the data is after it.
+    let semi = p.iter().position(|&b| b == b';')?;
+    let end = &p[semi + 1..];
+    if end.is_empty() {
+        return None;
+    }
+    log_debug!("{}: {}", __func__, _b(end));
+
+    for &b in &p[..=semi] {
+        if allow.contains(&b) && !clip[..j].contains(&b) {
+            clip[j] = b;
+            j += 1;
+        }
+    }
+    // log_debug("%s: %.*s %s", __func__, (int)(end - p - 1), p, clip);
+
+    if end == b"?" {
+        input_osc_52_reply(ictx, clip[0]);
+        return None;
+    }
+
+    b64_pton(end)
 }
 
 /// Handle the OSC 52 sequence for setting the clipboard.
-unsafe fn input_osc_52(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        let wp = (*ictx).wp;
-        let mut ctx: screen_write_ctx = zeroed();
-        let mut clip: [u8; 13] = [0; 13];
+fn input_osc_52(ictx: &mut input_ctx, p: &[u8]) {
+    let mut clip: [u8; 13] = [0; 13];
 
-        let Some((out, outlen)) = input_osc_52_parse(ictx, p, &mut clip) else {
+    let Some(out) = input_osc_52_parse(ictx, p, &mut clip) else {
+        return;
+    };
+
+    if let Some(pane) = ictx.pane() {
+        // Normal window.
+        screen_write_pane_setselection_clip(pane, &clip, &out);
+        events_fire_pane("pane-set-clipboard", pane);
+        paste_add_bytes(b"buffer", &out);
+    } else {
+        // Popup window.
+        if !input_client_selection(ictx, until_nul(&clip), &out) {
             return;
-        };
-
-        if wp.is_null() {
-            // Popup window.
-            if (*ictx).c.is_null() {
-                free_(out);
-                return;
-            }
-            tty_set_selection(
-                &raw mut (*(*ictx).c).tty,
-                clip.as_ptr(),
-                out,
-                outlen as usize,
-            );
-            paste_add(null(), out, outlen as usize);
-        } else {
-            // Normal window.
-            screen_write_start_pane(&raw mut ctx, wp, null_mut());
-            screen_write_setselection(&raw mut ctx, clip.as_ptr(), out, outlen as u32);
-            screen_write_stop(&raw mut ctx);
-            events_fire_pane("pane-set-clipboard", wp);
-            paste_add(null(), out, outlen as usize);
         }
+        paste_add_bytes(b"buffer", &out);
     }
+}
+
+/// Send the clipboard to the terminal of the client of the parser (the client of a popup). False
+/// if the parser has no client.
+fn input_client_selection(ictx: &input_ctx, clip: &[u8], data: &[u8]) -> bool {
+    let InputOwner::Popup(id) = ictx.owner else {
+        return false;
+    };
+    let Some(client) = with_state(|st| st.popups.with(id, |pd| pd.c.id())) else {
+        return false;
+    };
+    with_client_tty(client, |tty| tty_set_selection_(tty, Some(clip), data)).is_some()
 }
 
 /// Handle the OSC 104 sequence for unsetting (multiple) palette entries.
-unsafe fn input_osc_104(ictx: *mut input_ctx, p: *const u8) {
-    unsafe {
-        let mut bad = false;
-        let mut redraw = false;
+fn input_osc_104(ictx: &mut input_ctx, sctx: &mut screen_write_ctx<'_>, p: &[u8]) {
+    let mut bad = false;
+    let mut redraw = false;
 
-        if *p == b'\0' {
-            colour_palette_clear(NonNull::new((*ictx).palette).map(|e| &mut *e.as_ptr()));
-            screen_write_fullredraw(&raw mut (*ictx).ctx);
-            return;
-        }
+    if p.is_empty() {
+        input_with_palette(ictx, colour_palette_clear);
+        sctx.fullredraw();
+        return;
+    }
 
-        let copy: *mut u8 = xstrdup(p).as_ptr();
-        let mut s: *mut u8 = copy;
-        while *s != b'\0' {
-            let idx = strtol(s, &raw mut s, 10);
-            if *s != b'\0' && *s != b';' {
-                bad = true;
-                break;
-            }
-            if !(0..256).contains(&idx) {
-                bad = true;
-                break;
-            }
-            if colour_palette_set(ptr_to_mut_ref((*ictx).palette), idx as i32, -1) != 0 {
-                redraw = true;
-            }
-            if *s == b';' {
-                s = s.add(1);
-            }
+    let mut s = p;
+    while !s.is_empty() {
+        let (idx, used) = input_strtol(s);
+        s = &s[used..];
+        if !s.is_empty() && s[0] != b';' {
+            bad = true;
+            break;
         }
-        if bad {
-            log_debug!("bad OSC 104: {}", _s(p));
+        if !(0..256).contains(&idx) {
+            bad = true;
+            break;
         }
-        if redraw {
-            screen_write_fullredraw(&raw mut (*ictx).ctx);
+        if input_with_palette(ictx, |palette| colour_palette_set(palette, idx as i32, -1)) != 0 {
+            redraw = true;
         }
-        free_(copy);
+        if let Some(rest) = s.strip_prefix(b";") {
+            s = rest;
+        }
+    }
+    if bad {
+        log_debug!("bad OSC 104: {}", _b(p));
+    }
+    if redraw {
+        sctx.fullredraw();
     }
 }
 
-pub unsafe fn input_reply_clipboard(
-    bev: *mut bufferevent,
-    buf: *const u8,
-    len: usize,
-    end: *const u8,
-    clip: u8,
-) {
-    unsafe {
-        let mut out: *mut u8 = null_mut();
-        let mut outlen: i32 = 0;
+/// Reply to a clipboard query: the clipboard `buf` as OSC 52 data, with the end that the query had.
+pub fn input_reply_clipboard(owner: InputOwner, buf: &[u8], end: &[u8], clip: u8) {
+    let mut reply = b"\x1b]52;".to_vec();
 
-        if !buf.is_null() && len != 0 {
-            if len >= (i32::MAX as usize * 3 / 4) - 1 {
-                return;
+    let mut encoded = Vec::new();
+    if !buf.is_empty() {
+        if buf.len() >= (i32::MAX as usize * 3 / 4) - 1 {
+            return;
+        }
+        encoded = b64_ntop(buf);
+    }
+
+    if clip != 0 {
+        reply.push(clip);
+    }
+    reply.push(b';');
+    reply.extend_from_slice(&encoded);
+    reply.extend_from_slice(end);
+    input_write(owner, &reply);
+}
+
+/// Write a reply to what the owner of the parser reads from: the pty of a pane or the job of a
+/// popup. A view mode has no program to write to, and an owner that is gone gets nothing.
+fn input_write(owner: InputOwner, reply: &[u8]) {
+    match owner {
+        InputOwner::Pane(id) => window_pane_write_id(id, reply),
+        InputOwner::Popup(id) => {
+            if let Some(Some(job)) = with_state(|st| st.popups.with(id, |pd| pd.job)) {
+                job_write_id(job, reply);
             }
-            outlen = 4 * ((len as i32 + 2) / 3) + 1;
-            out = xmalloc(outlen as usize).as_ptr().cast();
-
-            outlen = b64_ntop(buf.cast(), len, out, outlen as usize);
-            if outlen == -1 {
-                free_(out);
-                return;
-            }
         }
-
-        bufferevent_write(bev, c!("\x1b]52;").cast(), 5);
-        if clip != 0 {
-            bufferevent_write(bev, (&raw const clip).cast(), 1);
-        }
-        bufferevent_write(bev, c!(";").cast(), 1);
-        if outlen != 0 {
-            bufferevent_write(bev, out.cast(), outlen as usize);
-        }
-        bufferevent_write(bev, end.cast(), strlen(end));
-        free_(out);
+        InputOwner::Copy(_) => (),
     }
 }
 
@@ -3704,272 +3691,333 @@ pub fn input_set_buffer_size(buffer_size: usize) {
     INPUT_BUFFER_SIZE.store(buffer_size, Ordering::Relaxed);
 }
 
-/// Request timer. Remove any requests that are too old.
-unsafe extern "C-unwind" fn input_request_timer_callback(
-    _fd: i32,
-    _events: i16,
-    ictx: NonNull<input_ctx>,
-) {
-    unsafe {
-        let ictx = ictx.as_ptr();
-        let t = get_timer();
+/// The request timer of a pane fired: remove the requests that are too old.
+extern "C-unwind" fn input_request_timer_pane(_fd: c_int, _events: c_short, arg: *mut c_void) {
+    input_with_owner(
+        InputOwner::Pane(id_from_bits(arg)),
+        input_request_timer_callback,
+    );
+}
 
-        for ir in tailq_foreach::<_, discr_entry>(&raw mut (*ictx).requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            if (*ir).t >= t.saturating_sub(INPUT_REQUEST_TIMEOUT) {
-                continue;
-            }
-            if (*ir).type_ == input_request_type::INPUT_REQUEST_QUEUE {
-                input_send_reply((*ir).ictx, (*ir).data);
-            }
-            input_free_request(ir);
+/// Request timer. Remove any requests that are too old.
+fn input_request_timer_callback(ictx: &mut input_ctx) {
+    let t = monotonic_ms();
+
+    for id in ictx.requests.clone() {
+        let Some(ir) = input_request_fields(id) else {
+            continue;
+        };
+        if ir.t >= t.saturating_sub(INPUT_REQUEST_TIMEOUT) {
+            continue;
         }
-        if (*ictx).request_count != 0 {
-            input_start_request_timer(ictx);
+        if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
+            input_send_queued_reply(ictx, id);
         }
+        input_free_request_in(ictx, id);
+    }
+    if !ictx.requests.is_empty() {
+        input_start_request_timer(ictx);
+    }
+}
+
+/// The fields of a request that a reader needs (a copy: the request is not borrowed).
+#[derive(Clone, Copy)]
+struct InputRequestFields {
+    type_: input_request_type,
+    idx: i32,
+    t: u64,
+    end: input_end_type,
+    owner: InputOwner,
+}
+
+fn input_request_fields(id: RequestId) -> Option<InputRequestFields> {
+    with_state(|st| {
+        st.requests.with(id, |ir| InputRequestFields {
+            type_: ir.type_,
+            idx: ir.idx,
+            t: ir.t,
+            end: ir.end,
+            owner: ir.owner,
+        })
+    })
+}
+
+/// Send the reply that the request `id` holds (type `INPUT_REQUEST_QUEUE`).
+fn input_send_queued_reply(ictx: &input_ctx, id: RequestId) {
+    let data = with_state(|st| st.requests.with_mut(id, |ir| ir.data.take())).flatten();
+    if let Some(data) = data {
+        input_send_reply(ictx, &data);
     }
 }
 
 /// Start the request timer.
-unsafe fn input_start_request_timer(ictx: *mut input_ctx) {
-    unsafe {
-        let tv = timeval {
-            tv_sec: 0,
-            tv_usec: 100000,
-        };
+fn input_start_request_timer(ictx: &input_ctx) {
+    let tv = timeval {
+        tv_sec: 0,
+        tv_usec: 100000,
+    };
 
-        event_del(&raw mut (*ictx).request_timer);
-        event_add(&raw mut (*ictx).request_timer, &raw const tv);
-    }
+    ictx.request_timer.del();
+    ictx.request_timer.add(Some(&tv));
 }
 
 /// Create a request.
-unsafe fn input_make_request(
-    ictx: *mut input_ctx,
-    type_: input_request_type,
-) -> *mut input_request {
-    unsafe {
-        let ir: *mut input_request = xcalloc_::<input_request>(1).as_ptr();
-        (*ir).type_ = type_;
-        (*ir).ictx = ictx;
-        (*ir).t = get_timer();
+fn input_make_request(ictx: &mut input_ctx, type_: input_request_type) -> RequestId {
+    let id = take_next_request_id();
+    let ir = Box::new(input_request {
+        c: None,
+        owner: ictx.owner,
+        type_,
+        idx: 0,
+        t: monotonic_ms(),
+        end: input_end_type::INPUT_END_ST,
+        data: None,
+    });
+    with_state(|st| st.requests.insert(id, ir, 0));
 
-        (*ictx).request_count += 1;
-        if (*ictx).request_count == 1 {
-            input_start_request_timer(ictx);
-        }
-        tailq_insert_tail::<_, discr_entry>(&raw mut (*ictx).requests, ir);
-
-        ir
+    ictx.requests.push(id);
+    if ictx.requests.len() == 1 {
+        input_start_request_timer(ictx);
     }
+
+    id
 }
 
-/// Free a request.
-unsafe fn input_free_request(ir: *mut input_request) {
-    unsafe {
-        let ictx = (*ir).ictx;
+/// Take a request out of the table and out of the list of its client (not out of the list of its
+/// parser).
+fn input_remove_request(id: RequestId) -> Option<Removed<input_request>> {
+    with_state(|st| st.requests.remove(id))
+}
 
-        if !(*ir).c.is_null() {
-            tailq_remove::<_, discr_centry>(&raw mut (*(*ir).c).input_requests, ir);
+/// The requests that wait for a reply of a client, the oldest first (the IDs only grow, so their
+/// order is the order in which the requests were made).
+fn input_client_requests(cid: ClientId) -> Vec<RequestId> {
+    let mut list = Vec::new();
+    with_state(|st| {
+        let mut after = None;
+        while let Some(id) = st.requests.next_live(after) {
+            if st.requests.with(id, |ir| ir.c == Some(cid)) == Some(true) {
+                list.push(id);
+            }
+            after = Some(id);
         }
+    });
+    list
+}
 
-        (*ictx).request_count -= 1;
-        tailq_remove::<_, discr_entry>(&raw mut (*ictx).requests, ir);
+/// True if a request waits for a reply of the client.
+pub fn input_client_has_requests(cid: ClientId) -> bool {
+    !input_client_requests(cid).is_empty()
+}
 
-        free_((*ir).data);
-        free_(ir);
+/// Free a request. The caller has no reference to the parser (the callers that have one use
+/// `input_free_request_in`).
+fn input_free_request(id: RequestId) {
+    let Some(ir) = input_remove_request(id) else {
+        return;
+    };
+    let owner = ir.borrow().owner;
+    input_with_owner(owner, |ictx| ictx.requests.retain(|r| *r != id));
+}
+
+/// The client that a request of a pane in the window `w` goes to: of the clients that are attached,
+/// show the window and have a started terminal, the one with the latest activity (the first of
+/// equals).
+fn input_request_client(w: Option<WindowId>) -> Option<ClientId> {
+    let mut best: Option<(ClientId, (::libc::time_t, ::libc::suseconds_t))> = None;
+    for cid in all_client_ids() {
+        let Some((session, started, activity)) = with_client(cid, |c| {
+            (
+                (!c.flags.intersects(CLIENT_UNATTACHEDFLAGS))
+                    .then(|| client_session_id(c))
+                    .flatten(),
+                c.tty.flags.intersects(tty_flags::TTY_STARTED),
+                (c.activity_time.tv_sec, c.activity_time.tv_usec),
+            )
+        }) else {
+            continue;
+        };
+        let Some(session) = session else {
+            continue;
+        };
+        if !w.is_some_and(|w| session_has_window(session, w)) || !started {
+            continue;
+        }
+        if best.is_none_or(|(_, best_activity)| activity > best_activity) {
+            best = Some((cid, activity));
+        }
+    }
+    best.map(|(cid, _)| cid)
+}
+
+/// Free a request of the parser that the caller holds.
+fn input_free_request_in(ictx: &mut input_ctx, id: RequestId) {
+    if input_remove_request(id).is_some() {
+        ictx.requests.retain(|r| *r != id);
     }
 }
 
 /// Add a request.
-unsafe fn input_add_request(ictx: *mut input_ctx, type_: input_request_type, idx: i32) -> i32 {
-    unsafe {
-        let wp = (*ictx).wp;
-        let mut c: *mut client = null_mut();
+fn input_add_request(ictx: &mut input_ctx, type_: input_request_type, idx: i32) -> i32 {
+    let Some(pane) = ictx.pane() else {
+        return -1;
+    };
+    let Some(client_id) = input_request_client(pane_window_id(pane)) else {
+        return -1;
+    };
 
-        if wp.is_null() {
-            return -1;
+    let id = input_make_request(ictx, type_);
+    let end = ictx.input_end;
+    with_state(|st| {
+        st.requests.with_mut(id, |ir| {
+            ir.c = Some(client_id);
+            ir.idx = idx;
+            ir.end = end;
+        })
+    });
+
+    with_client_tty(client_id, |tty| match type_ {
+        input_request_type::INPUT_REQUEST_PALETTE => {
+            let s = format!("\x1b]4;{idx};?\x1b\\");
+            tty_puts_(tty, s.as_bytes());
         }
-        let w = (*wp).window;
-
-        for loop_ in all_clients().map(NonNull::as_ptr) {
-            if (*loop_).flags.intersects(CLIENT_UNATTACHEDFLAGS) {
-                continue;
-            }
-            if (*loop_).session.is_null() || !session_has((*loop_).session, w) {
-                continue;
-            }
-            if !(*loop_).tty.flags.intersects(tty_flags::TTY_STARTED) {
-                continue;
-            }
-            if c.is_null()
-                || timer::new(&raw const (*loop_).activity_time)
-                    > timer::new(&raw const (*c).activity_time)
-            {
-                c = loop_;
-            }
+        input_request_type::INPUT_REQUEST_CLIPBOARD => {
+            tty_putcode_ss(tty, tty_code_code::TTYC_MS, b"", b"?");
         }
-        if c.is_null() {
-            return -1;
-        }
+        input_request_type::INPUT_REQUEST_QUEUE => (),
+    });
 
-        let ir = input_make_request(ictx, type_);
-        (*ir).c = c;
-        (*ir).idx = idx;
-        (*ir).end = (*ictx).input_end;
-        tailq_insert_tail::<_, discr_centry>(&raw mut (*c).input_requests, ir);
-
-        match type_ {
-            input_request_type::INPUT_REQUEST_PALETTE => {
-                let s = format_nul!("\x1b]4;{};?\x1b\\", idx);
-                tty_puts(&raw mut (*c).tty, s);
-                free_(s);
-            }
-            input_request_type::INPUT_REQUEST_CLIPBOARD => {
-                tty_putcode_ss(&raw mut (*c).tty, tty_code_code::TTYC_MS, c!(""), c!("?"));
-            }
-            input_request_type::INPUT_REQUEST_QUEUE => (),
-        }
-
-        0
-    }
+    0
 }
 
 /// Handle a palette reply.
-unsafe fn input_request_palette_reply(ir: *mut input_request, data: *mut c_void) {
-    unsafe {
-        let pd = data as *mut input_request_palette_data;
-
-        input_osc_colour_reply((*ir).ictx, false, 4, (*pd).idx, (*pd).c, (*ir).end);
-    }
+fn input_request_palette_reply(ictx: &mut input_ctx, ir: InputRequestFields, idx: i32, c: i32) {
+    input_osc_colour_reply(ictx, false, 4, idx, c, ir.end);
 }
 
 /// Handle a clipboard reply.
-unsafe fn input_request_clipboard_reply(ir: *mut input_request, data: *mut c_void) {
-    unsafe {
-        let ictx = (*ir).ictx;
-        let cd = data as *mut input_request_clipboard_data;
-
-        let state = options_get_number_(GLOBAL_OPTIONS, "get-clipboard");
-        if state == 0 || state == 1 {
-            return;
-        }
-        if state == 3 {
-            let copy: *mut u8 = xmalloc((*cd).len).as_ptr().cast();
-            libc::memcpy(copy.cast(), (*cd).buf.cast(), (*cd).len);
-            paste_add(null(), copy, (*cd).len);
-        }
-
-        if (*ir).idx == input_end_type::INPUT_END_BEL as i32 {
-            input_reply_clipboard((*ictx).event, (*cd).buf, (*cd).len, c!("\x07"), (*cd).clip);
-        } else {
-            input_reply_clipboard(
-                (*ictx).event,
-                (*cd).buf,
-                (*cd).len,
-                c!("\x1b\\"),
-                (*cd).clip,
-            );
-        }
+fn input_request_clipboard_reply(ir: InputRequestFields, buf: &[u8], clip: u8) {
+    let state = options_global_number("get-clipboard");
+    if state == 0 || state == 1 {
+        return;
     }
+    if state == 3 {
+        paste_add_bytes(b"buffer", buf);
+    }
+
+    if ir.idx == input_end_type::INPUT_END_BEL as i32 {
+        input_reply_clipboard(ir.owner, buf, b"\x07", clip);
+    } else {
+        input_reply_clipboard(ir.owner, buf, b"\x1b\\", clip);
+    }
+}
+
+/// The reply of a client to a request that a pane made.
+pub enum InputReply<'a> {
+    /// The colour `c` of the palette entry `idx`.
+    Palette { idx: i32, c: i32 },
+    /// The clipboard `buf`, for the clipboard letter `clip`.
+    Clipboard { buf: &'a [u8], clip: u8 },
 }
 
 /// Handle a reply to a request.
-pub unsafe fn input_request_reply(c: *mut client, type_: input_request_type, data: *mut c_void) {
-    unsafe {
-        let pd = data as *mut input_request_palette_data;
-        let mut found: *mut input_request = null_mut();
+pub fn input_request_reply(c: ClientId, reply: InputReply<'_>) {
+    let type_ = match reply {
+        InputReply::Palette { .. } => input_request_type::INPUT_REQUEST_PALETTE,
+        InputReply::Clipboard { .. } => input_request_type::INPUT_REQUEST_CLIPBOARD,
+    };
+    let mut found: Option<(RequestId, InputRequestFields)> = None;
 
-        // Requests of the client before the one that is answered are dropped.
-        for ir in tailq_foreach::<_, discr_centry>(&raw mut (*c).input_requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            if (*ir).type_ != type_ {
-                input_free_request(ir);
+    // Requests of the client before the one that is answered are dropped.
+    for id in input_client_requests(c) {
+        let Some(ir) = input_request_fields(id) else {
+            continue;
+        };
+        if ir.type_ != type_ {
+            input_free_request(id);
+            continue;
+        }
+        if let InputReply::Palette { idx, .. } = reply {
+            if idx != ir.idx {
+                input_free_request(id);
                 continue;
             }
-            if type_ == input_request_type::INPUT_REQUEST_PALETTE {
-                if (*pd).idx != (*ir).idx {
-                    input_free_request(ir);
-                    continue;
-                }
-                found = ir;
-                break;
-            }
-            if type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
-                found = ir;
-                break;
-            }
+            found = Some((id, ir));
+            break;
         }
-        if found.is_null() {
-            return;
-        }
-
+        found = Some((id, ir));
+        break;
+    }
+    let Some((found, found_fields)) = found else {
+        return;
+    };
+    // The parser that holds a request is alive: it frees its requests when it goes. The caller runs
+    // no code of a parser, and a table is not open.
+    input_with_owner(found_fields.owner, |ictx| {
         // Send the queued replies before it, then its own reply and the queued
         // replies that follow it.
         let mut complete = false;
-        for ir in tailq_foreach::<_, discr_entry>(&raw mut (*(*found).ictx).requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            if complete && (*ir).type_ != input_request_type::INPUT_REQUEST_QUEUE {
+        for id in ictx.requests.clone() {
+            let Some(ir) = input_request_fields(id) else {
+                continue;
+            };
+            if complete && ir.type_ != input_request_type::INPUT_REQUEST_QUEUE {
                 break;
             }
-            if (*ir).type_ == input_request_type::INPUT_REQUEST_QUEUE {
-                input_send_reply((*ir).ictx, (*ir).data);
-            } else if ir == found {
-                if (*ir).type_ == input_request_type::INPUT_REQUEST_PALETTE {
-                    input_request_palette_reply(ir, data);
-                } else if (*ir).type_ == input_request_type::INPUT_REQUEST_CLIPBOARD {
-                    input_request_clipboard_reply(ir, data);
+            if ir.type_ == input_request_type::INPUT_REQUEST_QUEUE {
+                input_send_queued_reply(ictx, id);
+            } else if id == found {
+                match reply {
+                    InputReply::Palette { idx, c } => input_request_palette_reply(ictx, ir, idx, c),
+                    InputReply::Clipboard { buf, clip } => {
+                        input_request_clipboard_reply(ir, buf, clip);
+                    }
                 }
                 complete = true;
             }
-            input_free_request(ir);
+            input_free_request_in(ictx, id);
         }
-    }
+    });
 }
 
 /// Cancel pending requests for client.
-pub unsafe fn input_cancel_requests(c: *mut client) {
-    unsafe {
-        for ir in tailq_foreach::<_, discr_centry>(&raw mut (*c).input_requests)
-            .map(NonNull::as_ptr)
-            .collect::<Vec<_>>()
-        {
-            input_free_request(ir);
-        }
+pub fn input_cancel_requests(c: ClientId) {
+    for id in input_client_requests(c) {
+        input_free_request(id);
     }
 }
 
 /// Reply to CSI ? 996 n with the current theme of the pane, if there is one.
-unsafe fn input_report_current_theme(ictx: *mut input_ctx) {
-    unsafe {
-        let wp = (*ictx).wp;
-
-        if wp.is_null() {
-            return;
+fn input_report_current_theme(ictx: &mut input_ctx) {
+    let Some(pane) = ictx.pane() else {
+        return;
+    };
+    match input_update_last_theme(pane) {
+        client_theme::THEME_DARK => {
+            log_debug!("input_report_current_theme: %{} dark theme", pane.0);
+            input_reply_(ictx, false, format_args!("\x1b[?997;1n"));
         }
-        (*wp).last_theme = window_pane_get_theme(wp);
-        (*wp).flags &= !window_pane_flags::PANE_THEMECHANGED;
-
-        match (*wp).last_theme {
-            client_theme::THEME_DARK => {
-                log_debug!("input_report_current_theme: %{} dark theme", (*wp).id);
-                input_reply_(ictx, false, format_args!("\x1b[?997;1n"));
-            }
-            client_theme::THEME_LIGHT => {
-                log_debug!("input_report_current_theme: %{} light theme", (*wp).id);
-                input_reply_(ictx, false, format_args!("\x1b[?997;2n"));
-            }
-            client_theme::THEME_UNKNOWN => {
-                log_debug!("input_report_current_theme: %{} unknown theme", (*wp).id);
-            }
+        client_theme::THEME_LIGHT => {
+            log_debug!("input_report_current_theme: %{} light theme", pane.0);
+            input_reply_(ictx, false, format_args!("\x1b[?997;2n"));
+        }
+        client_theme::THEME_UNKNOWN => {
+            log_debug!("input_report_current_theme: %{} unknown theme", pane.0);
         }
     }
+}
+
+/// Set the last theme of a pane to its current theme, and clear the flag of a change of theme.
+/// Gives the theme.
+fn input_update_last_theme(pane: PaneId) -> client_theme {
+    let theme = window_pane_get_theme_id(pane);
+    with_state(|st| {
+        st.panes.with_mut_any(pane, |wp| {
+            wp.last_theme = theme;
+            wp.flags &= !window_pane_flags::PANE_THEMECHANGED;
+        })
+    });
+    theme
 }
 
 #[cfg(test)]
@@ -3997,14 +4045,7 @@ mod tests {
             (b"D;\xff", 255),
             (b"Dx7", 0),
         ] {
-            let mut z = seq.to_vec();
-            z.push(0);
-            // SAFETY: z is NUL terminated.
-            assert_eq!(
-                unsafe { input_osc_133_exit_status(z.as_ptr()) },
-                want,
-                "{seq:?}"
-            );
+            assert_eq!(input_osc_133_exit_status(seq), want, "{seq:?}");
         }
     }
 
@@ -4059,6 +4100,460 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(bad)
             );
+        }
+    }
+
+    /// A parser with no pane, client or screen: only the parameter and string code runs on it. Its
+    /// owner is a mode that is not in the table, so a timer of it would find nothing.
+    fn parser() -> Box<input_ctx> {
+        input_new(InputOwner::Copy(ModeId(0)))
+    }
+
+    #[test]
+    fn the_palette_of_a_parser_is_its_own_or_none() {
+        let get = |ictx: &mut input_ctx| {
+            input_with_palette(ictx, |palette| {
+                colour_palette_get(palette.as_deref(), 5 | COLOUR_FLAG_256)
+            })
+        };
+        // The parser of a view mode has no palette: no colour is set, and none is read.
+        let mut ictx = parser();
+        assert!(input_with_palette(&mut ictx, |p| p.is_none()));
+        assert_eq!(
+            input_with_palette(&mut ictx, |p| colour_palette_set(p, 5, 7)),
+            0
+        );
+        assert_eq!(get(&mut ictx), -1);
+        // A parser with a palette of its own sets and reads it.
+        ictx.own_palette = Some(colour_palette_init());
+        assert_eq!(
+            input_with_palette(&mut ictx, |p| colour_palette_set(p, 5, 7)),
+            1
+        );
+        assert_eq!(get(&mut ictx), 7);
+        assert_eq!(input_with_palette(&mut ictx, |p| p.map(|p| p.fg)), Some(8));
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Param {
+        Missing,
+        Number(i32),
+        Text(Vec<u8>),
+    }
+    use Param::*;
+
+    /// Split `text` as the parameters of a sequence. Gives the result of the split (0 or -1) and
+    /// the parameters that the parser holds after it.
+    fn split(ictx: &mut input_ctx, text: &[u8]) -> (i32, Vec<Param>) {
+        ictx.param_buf[..text.len()].copy_from_slice(text);
+        ictx.param_buf[text.len()] = 0;
+        ictx.param_len = text.len();
+        let rc = if input_split(ictx).is_ok() { 0 } else { -1 };
+        let list = ictx.param_list[..ictx.param_list_len as usize]
+            .iter()
+            .map(|ip| match ip {
+                InputParam::Missing => Missing,
+                InputParam::Number(n) => Number(*n),
+                InputParam::String(s) => Text(s.clone()),
+            })
+            .collect();
+        (rc, list)
+    }
+
+    #[test]
+    fn split_numbers_and_missing() {
+        let mut ictx = parser();
+        assert_eq!(split(&mut ictx, b""), (0, vec![]));
+        assert_eq!(
+            split(&mut ictx, b"1;22;333"),
+            (0, vec![Number(1), Number(22), Number(333)])
+        );
+        assert_eq!(split(&mut ictx, b";"), (0, vec![Missing, Missing]));
+        assert_eq!(split(&mut ictx, b"1;"), (0, vec![Number(1), Missing]));
+        assert_eq!(split(&mut ictx, b";5"), (0, vec![Missing, Number(5)]));
+        assert_eq!(split(&mut ictx, b"007"), (0, vec![Number(7)]));
+        assert_eq!(split(&mut ictx, b"2147483647"), (0, vec![Number(i32::MAX)]));
+    }
+
+    #[test]
+    fn split_strings() {
+        let mut ictx = parser();
+        assert_eq!(split(&mut ictx, b"4:3"), (0, vec![Text(b"4:3".to_vec())]));
+        assert_eq!(
+            split(&mut ictx, b"38:2::1:2:3;1"),
+            (0, vec![Text(b"38:2::1:2:3".to_vec()), Number(1)])
+        );
+        assert_eq!(
+            split(&mut ictx, b"1;4:3;"),
+            (0, vec![Number(1), Text(b"4:3".to_vec()), Missing])
+        );
+        // A new split drops the strings of the one before.
+        assert_eq!(split(&mut ictx, b""), (0, vec![]));
+    }
+
+    #[test]
+    fn split_errors() {
+        let mut ictx = parser();
+        // A number that is too large stops the split: the parameters before it stay.
+        assert_eq!(split(&mut ictx, b"2147483648"), (-1, vec![]));
+        assert_eq!(split(&mut ictx, b"1;99999999999"), (-1, vec![Number(1)]));
+
+        // 23 parameters fit. The 24th is stored, and then the split stops with an error.
+        let ones = |n: usize| vec!["1"; n].join(";").into_bytes();
+        let (rc, list) = split(&mut ictx, &ones(23));
+        assert_eq!((rc, list.len()), (0, 23));
+        let (rc, list) = split(&mut ictx, &ones(24));
+        assert_eq!((rc, list.len()), (-1, 24));
+        assert!(list.iter().all(|p| *p == Number(1)));
+    }
+
+    #[test]
+    fn get_values() {
+        let mut ictx = parser();
+        assert_eq!(split(&mut ictx, b"5;;4:3;0").0, 0);
+        let get = |i, min, def| input_get(&ictx, i, min, def);
+        assert_eq!(get(0, 1, 9), 5);
+        assert_eq!(get(0, 7, 9), 7);
+        assert_eq!(get(1, 0, 9), 9);
+        assert_eq!(get(2, 0, 9), -1);
+        assert_eq!(get(3, 0, 9), 0);
+        assert_eq!(get(3, 1, 9), 1);
+        assert_eq!(get(4, 0, 9), 9);
+    }
+
+    /// The fields of the cell that SGR `text` makes from the default cell, with the attributes as
+    /// bits.
+    fn sgr(text: &[u8]) -> (u16, i32, i32, i32) {
+        let mut parsed = parser();
+        assert_eq!(split(&mut parsed, text).0, 0);
+        let ictx: &mut input_ctx = &mut parsed;
+        input_csi_dispatch_sgr(ictx);
+        let gc = &ictx.cell.cell;
+        (gc.attr.bits(), gc.fg, gc.bg, gc.us)
+    }
+
+    #[test]
+    fn sgr_with_colons() {
+        let none = sgr(b"");
+        assert_eq!(none, (0, 8, 8, 8));
+        let attr = |a: grid_attr| (a.bits(), 8, 8, 8);
+        assert_eq!(sgr(b"4:0"), none);
+        assert_eq!(sgr(b"4:1"), attr(grid_attr::GRID_ATTR_UNDERSCORE));
+        assert_eq!(sgr(b"4:2"), attr(grid_attr::GRID_ATTR_UNDERSCORE_2));
+        assert_eq!(sgr(b"4:3"), attr(grid_attr::GRID_ATTR_UNDERSCORE_3));
+        assert_eq!(sgr(b"4:4"), attr(grid_attr::GRID_ATTR_UNDERSCORE_4));
+        assert_eq!(sgr(b"4:5"), attr(grid_attr::GRID_ATTR_UNDERSCORE_5));
+        assert_eq!(sgr(b"4:9"), none);
+        assert_eq!(sgr(b"4:1:2"), none);
+
+        let rgb = colour_join_rgb(10, 20, 30);
+        assert_eq!(sgr(b"38:2::10:20:30"), (0, rgb, 8, 8));
+        assert_eq!(sgr(b"38:2:10:20:30"), (0, rgb, 8, 8));
+        assert_eq!(sgr(b"48:2::10:20:30"), (0, 8, rgb, 8));
+        assert_eq!(sgr(b"58:2::10:20:30"), (0, 8, 8, rgb));
+        assert_eq!(sgr(b"38:5:200"), (0, 200 | COLOUR_FLAG_256, 8, 8));
+        assert_eq!(sgr(b"48:5:200"), (0, 8, 200 | COLOUR_FLAG_256, 8));
+        assert_eq!(sgr(b"58:5:200"), (0, 8, 8, 200 | COLOUR_FLAG_256));
+        assert_eq!(sgr(b"38:5:300"), none);
+        assert_eq!(sgr(b"38:5"), none);
+        assert_eq!(sgr(b"38:2:1:2"), none);
+        assert_eq!(sgr(b"38:2:300:2:3"), none);
+        // Eight fields or more, a field that is not a number: nothing changes.
+        assert_eq!(sgr(b"38:2::1:2:3:4:5"), none);
+        assert_eq!(sgr(b"1:2:3:4:5:6:7:8:9"), none);
+        assert_eq!(sgr(b"4:x"), none);
+        assert_eq!(sgr(b"4:-1"), none);
+        // Colons and plain parameters mix.
+        assert_eq!(
+            sgr(b"1;4:3;31"),
+            (
+                (grid_attr::GRID_ATTR_BRIGHT | grid_attr::GRID_ATTR_UNDERSCORE_3).bits(),
+                1,
+                8,
+                8
+            )
+        );
+        assert_eq!(sgr(b"38;2;10;20;30"), (0, rgb, 8, 8));
+        assert_eq!(sgr(b"48;5;7"), (0, 8, 7 | COLOUR_FLAG_256, 8));
+    }
+
+    #[test]
+    fn strtol_reads_a_number_like_c() {
+        assert_eq!(input_strtol(b"12;3"), (12, 2));
+        assert_eq!(input_strtol(b"  +7x"), (7, 4));
+        assert_eq!(input_strtol(b"-5"), (-5, 2));
+        assert_eq!(input_strtol(b"x1"), (0, 0));
+        assert_eq!(input_strtol(b""), (0, 0));
+        assert_eq!(input_strtol(b"-"), (0, 0));
+        assert_eq!(input_strtol(b";"), (0, 0));
+        assert_eq!(input_strtol(b"99999999999999999999;"), (i64::MAX, 20));
+        assert_eq!(input_strtol(b"-99999999999999999999"), (i64::MIN, 21));
+    }
+
+    /// The bytes that the string collector of the parser holds, and the byte after them.
+    fn collected(ictx: &input_ctx) -> (Vec<u8>, u8) {
+        let len = ictx.input_len();
+        (ictx.input_buf[..len].to_vec(), ictx.input_buf[len])
+    }
+
+    #[test]
+    fn collected_string_ends_with_nul_and_ground_shrinks() {
+        let mut ictx = parser();
+        assert_eq!(collected(&ictx), (vec![], 0));
+        for b in b"abc" {
+            ictx.ch = *b as i32;
+            assert_eq!(input_input(&mut ictx), 0);
+        }
+        assert_eq!(collected(&ictx), (b"abc".to_vec(), 0));
+
+        input_clear(&mut ictx);
+        assert_eq!(collected(&ictx), (vec![], 0));
+        assert_eq!(ictx.input_space, INPUT_BUF_START);
+
+        // The buffer doubles for 40 bytes, and the ground state makes it small again.
+        for _ in 0..40 {
+            ictx.ch = b'x' as i32;
+            assert_eq!(input_input(&mut ictx), 0);
+        }
+        assert_eq!(collected(&ictx), (vec![b'x'; 40], 0));
+        assert_eq!(ictx.input_space, 64);
+        input_ground(&mut ictx);
+        assert_eq!(ictx.input_space, INPUT_BUF_START);
+    }
+}
+
+/// A parse of generated bytes does not panic, and does not stop the process. The parser has no pane
+/// and no client (as the parser of a view mode has), on screens of small and odd sizes.
+///
+/// The parse needs the global options and the base of libevent, which other tests set too. So each
+/// test runs its own binary again as a child process that has them to itself.
+#[cfg(test)]
+mod no_panic_tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::options_::options_make_global_defaults;
+
+    /// The variable that makes a run the child. Its value is the number of byte streams.
+    const STREAMS: &str = "RETMUX_INPUT_NO_PANIC_STREAMS";
+
+    /// A fixed generator (splitmix64), so that a failure comes again with the same bytes.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn pick<T: Copy>(&mut self, list: &[T]) -> T {
+            list[self.below(list.len())]
+        }
+    }
+
+    /// Text of a string sequence: a word that a handler knows, or printable bytes.
+    fn payload(rng: &mut Rng, out: &mut Vec<u8>) {
+        const WORDS: [&[u8]; 18] = [
+            b"?",
+            b"rgb:10/20/30",
+            b"#aabbcc",
+            b"1;2;3;?",
+            b"200;?;201;rgb:1/2/3",
+            b"c;?",
+            b"c;Y2xpcA==",
+            b"pc;!!!",
+            b"id=a:b;http://x",
+            b";",
+            b"4;1;50",
+            b"D;7",
+            b"A",
+            b"tmux;\x1b\x1b[1m",
+            b"m",
+            b" q",
+            b"$q",
+            b"q#0;2;0;0;0#0~~@@~~",
+        ];
+        for _ in 0..rng.below(3) {
+            if rng.below(3) == 0 {
+                for _ in 0..rng.below(20) {
+                    out.push(0x20 + rng.below(0x5f) as u8);
+                }
+            } else {
+                out.extend_from_slice(rng.pick(&WORDS));
+            }
+        }
+    }
+
+    /// The end of a string sequence: BEL or ST.
+    fn terminator(rng: &mut Rng, out: &mut Vec<u8>) {
+        out.extend_from_slice(if rng.below(2) == 0 {
+            b"\x07"
+        } else {
+            b"\x1b\\"
+        });
+    }
+
+    /// Some bytes of at least `len`: random bytes, and sequences of all the kinds with random
+    /// parts, so that the parser reaches all its states.
+    fn stream(rng: &mut Rng, len: usize) -> Vec<u8> {
+        const NUMBERS: [&str; 17] = [
+            "0",
+            "2",
+            "4",
+            "7",
+            "8",
+            "9",
+            "10",
+            "11",
+            "12",
+            "52",
+            "104",
+            "110",
+            "111",
+            "112",
+            "133",
+            "7501",
+            "99999999999999999999",
+        ];
+        let mut out = Vec::new();
+        while out.len() < len {
+            match rng.below(10) {
+                0..=2 => out.push(rng.next() as u8),
+                3 => {
+                    out.extend_from_slice(b"\x1b[");
+                    if rng.below(3) == 0 {
+                        out.push(rng.pick(b"?>=<"));
+                    }
+                    for _ in 0..rng.below(12) {
+                        out.push(rng.pick(b"0123456789;:"));
+                    }
+                    if rng.below(4) == 0 {
+                        out.push(0x20 + rng.below(0x10) as u8);
+                    }
+                    out.push(0x40 + rng.below(0x3f) as u8);
+                }
+                4 => {
+                    out.extend_from_slice(b"\x1b]");
+                    out.extend_from_slice(rng.pick(&NUMBERS).as_bytes());
+                    out.push(b';');
+                    payload(rng, &mut out);
+                    terminator(rng, &mut out);
+                }
+                5 => {
+                    out.extend_from_slice(b"\x1bP");
+                    out.extend_from_slice(rng.pick(&[&b""[..], b"q", b"$q", b"tmux;", b"1;2;3q"]));
+                    payload(rng, &mut out);
+                    out.extend_from_slice(b"\x1b\\");
+                }
+                6 => {
+                    out.extend_from_slice(if rng.below(2) == 0 {
+                        b"\x1b_"
+                    } else {
+                        b"\x1bk"
+                    });
+                    payload(rng, &mut out);
+                    out.extend_from_slice(b"\x1b\\");
+                }
+                7 => out.extend_from_slice(&[0x1b, rng.next() as u8]),
+                8 => {
+                    if rng.below(2) == 0 {
+                        for _ in 0..rng.below(8) {
+                            out.push(0x20 + rng.below(0x5f) as u8);
+                        }
+                    } else {
+                        // A lead byte with continuation bytes: it may be a bad sequence.
+                        out.push(0xc2 + rng.below(0x33) as u8);
+                        for _ in 0..rng.below(4) {
+                            out.push(0x80 + rng.below(0x40) as u8);
+                        }
+                    }
+                }
+                _ => out.push(rng.below(0x20) as u8),
+            }
+        }
+        out
+    }
+
+    /// Parse `streams` byte streams, each in pieces, on a new parser and a new screen.
+    fn parse_streams(streams: usize) {
+        // This is the child process: nothing else sets the globals or uses libevent.
+        let _base = EventBase::new().expect("event base");
+        options_make_global_defaults();
+
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..streams {
+            let len = 1 + rng.below(600);
+            let data = stream(&mut rng, len);
+            let (sx, sy, limit) = (
+                1 + rng.below(30) as u32,
+                1 + rng.below(10) as u32,
+                rng.below(50) as u32,
+            );
+            let with_palette = rng.below(2) == 0;
+            // The parser has no pane and no client, so the parse reads only its screen, its
+            // palette (which it holds) and the globals above. Each piece of bytes is a started and
+            // stopped screen write.
+            let mut s = screen_new(sx, sy, limit);
+            let mut ictx = input_new(InputOwner::Copy(ModeId(0)));
+            if with_palette {
+                ictx.own_palette = Some(colour_palette_init());
+            }
+            let mut rest = &data[..];
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at((1 + rng.below(64)).min(rest.len()));
+                let mut sctx = screen_write_start_screen(&mut s, WriteTarget::None);
+                input_parse(&mut ictx, &mut sctx, piece);
+                sctx.stop();
+                rest = after;
+            }
+            drop(ictx);
+            screen_free(&mut s);
+        }
+    }
+
+    /// Run the test `name` again as a child that parses `streams` streams, and check that it ends
+    /// well.
+    fn in_child(name: &str, streams: usize, ignored: bool) {
+        let name = format!(
+            "{}::{name}",
+            module_path!().split_once("::").map_or("", |(_, rest)| rest)
+        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+            .env(STREAMS, streams.to_string());
+        if ignored {
+            command.arg("--ignored");
+        }
+        let out = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        // A wrong name would run no test and still end well.
+        assert!(stdout.contains(" 1 passed;"), "{stdout}{stderr}");
+    }
+
+    #[test]
+    fn generated_bytes_do_not_panic() {
+        match std::env::var(STREAMS) {
+            Ok(streams) => parse_streams(streams.parse().unwrap()),
+            Err(_) => in_child("generated_bytes_do_not_panic", 300, false),
+        }
+    }
+
+    #[test]
+    #[ignore = "takes long: run it with --ignored after a change of the parser"]
+    fn many_generated_bytes_do_not_panic() {
+        match std::env::var(STREAMS) {
+            Ok(streams) => parse_streams(streams.parse().unwrap()),
+            Err(_) => in_child("many_generated_bytes_do_not_panic", 20_000, true),
         }
     }
 }

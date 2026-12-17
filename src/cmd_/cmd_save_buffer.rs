@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::libc::{O_APPEND, O_TRUNC};
 use crate::*;
 
@@ -22,7 +24,7 @@ pub static CMD_SAVE_BUFFER_ENTRY: cmd_entry = cmd_entry {
     usage: "[-a] [-b buffer-name] path",
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_save_buffer_exec,
+    exec: CmdExec::Safe(cmd_save_buffer_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
@@ -35,90 +37,67 @@ pub static CMD_SHOW_BUFFER_ENTRY: cmd_entry = cmd_entry {
     usage: "[-b buffer-name]",
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_save_buffer_exec,
+    exec: CmdExec::Safe(cmd_save_buffer_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_save_buffer_done(
-    _c: *mut client,
-    path: *mut u8,
-    error: i32,
-    closed: i32,
-    _buffer: *mut evbuffer,
-    data: *mut c_void,
-) {
-    let item = data as *mut cmdq_item;
+fn cmd_save_buffer_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let c = cmdq_get_client_id(item);
 
-    if closed == 0 {
-        return;
-    }
-
-    unsafe {
-        if error != 0 {
-            cmdq_error!(item, "{}: {}", strerror(error), _s(path));
+    let bufname = args.flag_values(b'b').last().and_then(args_value::as_bytes);
+    let name = match bufname {
+        Some(name) => {
+            let Some(found) = paste_find_name(name) else {
+                cmdq_error_bytes_id(item, &[b"no buffer ", name].concat());
+                return cmd_retval::CMD_RETURN_ERROR;
+            };
+            found
         }
-        cmdq_continue(item);
-    }
-}
-
-unsafe fn cmd_save_buffer_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let c = cmdq_get_client(item);
-        let bufname = cstr_to_str_(args_get_(args, 'b'));
-        let evb;
-
-        let pb = if let Some(bufname) = bufname {
-            let Some(pb) = NonNull::new(paste_get_name(Some(&bufname))) else {
-                cmdq_error!(item, "no buffer {}", bufname);
+        None => {
+            let Some(top) = paste_top_name() else {
+                cmdq_error_id!(item, "no buffers");
                 return cmd_retval::CMD_RETURN_ERROR;
             };
-            pb
-        } else {
-            let Some(pb) = NonNull::new(paste_get_top(null_mut())) else {
-                cmdq_error!(item, "no buffers");
-                return cmd_retval::CMD_RETURN_ERROR;
-            };
-            pb
-        };
-        let mut bufsize: usize = 0;
-        let bufdata = paste_buffer_data_(pb, &mut bufsize);
+            top
+        }
+    };
+    let data = paste_data_by_name(&name).unwrap_or_default();
 
-        let path = if std::ptr::eq(cmd_get_entry(self_), &CMD_SHOW_BUFFER_ENTRY) {
-            if c.is_null() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            if !(*c).session.is_null() || (*c).flags.intersects(client_flag::CONTROL) {
-                evb = evbuffer_new();
-                if evb.is_null() {
-                    fatalx("out of memory");
-                }
-                evbuffer_add(evb, bufdata as _, bufsize);
-                cmdq_print_data(item, evb);
-                evbuffer_free(evb);
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            xstrdup_(c"-").as_ptr()
-        } else {
-            format_single_from_target(item, args_string(args, 0))
+    let path = if std::ptr::eq(self_.entry, &raw const CMD_SHOW_BUFFER_ENTRY) {
+        let Some(c) = c else {
+            return cmd_retval::CMD_RETURN_NORMAL;
         };
-        let flags = if args_has(args, 'a') {
-            O_APPEND
-        } else {
-            O_TRUNC
-        };
-        file_write(
-            cmdq_get_client(item),
-            path,
-            flags,
-            bufdata as _,
-            bufsize,
-            Some(cmd_save_buffer_done),
-            item as _,
-        );
-        free_(path);
+        let to_client = with_state(|st| {
+            st.clients.with_any(c, |c| {
+                c.session.is_some() || c.flags.intersects(client_flag::CONTROL)
+            })
+        });
+        if to_client == Some(true) {
+            cmdq_print_bytes_id(item, &data);
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+        b"-".to_vec()
+    } else {
+        let template = args.string(0).map_or(&[][..], CStr::to_bytes);
+        until_nul(&FormatTree::from_target(item).expand(template)).to_vec()
+    };
+    let flags = if args.has(b'a') { O_APPEND } else { O_TRUNC };
 
-        cmd_retval::CMD_RETURN_WAIT
-    }
+    let done: FileHandler = Box::new(move |event| {
+        let FileEvent::Done(call) = event else {
+            return;
+        };
+        if call.error != 0 {
+            cmdq_error_bytes_id(
+                item,
+                &[strerror_text(call.error).as_bytes(), b": ", call.path].concat(),
+            );
+        }
+        cmdq_continue_id(item);
+    });
+    file_write_path(c, &path, flags, &data, Some(done));
+
+    cmd_retval::CMD_RETURN_WAIT
 }

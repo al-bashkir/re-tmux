@@ -12,9 +12,12 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::borrow::Cow;
+#![forbid(unsafe_code)]
 
-use crate::options_::{options, options_array_first, options_array_get_index, options_get};
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use crate::options_::options;
 use crate::*;
 
 const COLOUR_FLAG_256: i32 = 0x01000000;
@@ -259,28 +262,29 @@ fn colour_to_sgr(mut colour: i32, bg: bool, flags: term_flags) -> Option<String>
 /// Convert colour to an SGR escape sequence for the terminal of a client (a theme colour is the
 /// one that the client has for it). With no client or no open terminal, the terminal has 256 and
 /// RGB colours.
-pub unsafe fn colour_toescape(c: *mut client, mut colour: i32, bg: bool) -> Option<String> {
-    unsafe {
-        let mut flags = term_flags::TERM_256COLOURS | term_flags::TERM_RGBCOLOURS;
+pub fn colour_toescape(c: Option<ClientId>, mut colour: i32, bg: bool) -> Option<String> {
+    let mut flags = term_flags::TERM_256COLOURS | term_flags::TERM_RGBCOLOURS;
 
-        if !c.is_null()
-            && (*c).tty.flags.intersects(tty_flags::TTY_OPENED)
-            && !(*c).tty.term.is_null()
-        {
-            flags = (*(*c).tty.term).flags;
-        }
-
-        if colour & COLOUR_FLAG_THEME != 0 {
-            let n = (colour & 0xff) as u32;
-            colour = if !c.is_null() && (n as usize) < COLOUR_THEME_COUNT {
-                (*c).theme_colours[n as usize]
-            } else {
-                colour_theme_terminal_colour(n)
-            };
-        }
-
-        colour_to_sgr(colour, bg, flags)
+    // The terminal flags and the theme colours of the client, if it is in its table.
+    let client = c.and_then(|c| {
+        with_client(c, |c| {
+            let open = c.tty.flags.intersects(tty_flags::TTY_OPENED) && c.tty.term.is_some();
+            (open.then(|| c.tty.term().flags), c.tty.theme_colours)
+        })
+    });
+    if let Some((Some(term), _)) = client {
+        flags = term;
     }
+
+    if colour & COLOUR_FLAG_THEME != 0 {
+        let n = (colour & 0xff) as u32;
+        colour = match client {
+            Some((_, theme)) if (n as usize) < COLOUR_THEME_COUNT => theme[n as usize],
+            _ => colour_theme_terminal_colour(n),
+        };
+    }
+
+    colour_to_sgr(colour, bg, flags)
 }
 
 /// Convert colour to a string.
@@ -360,13 +364,11 @@ pub fn colour_totheme(c: i32) -> client_theme {
 
 /// Convert colour from string.
 pub fn colour_fromstring(s: &str) -> i32 {
-    if s.chars().next().is_some_and(|c| c == '#') && s.len() == 7 {
-        let cp = s.trim_start_matches(|c: char| c.is_ascii_hexdigit());
-        if cp.is_empty() {
-            return -1;
-        }
-
-        if s.len() < 7 {
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'#') && bytes.len() == 7 {
+        // As C: the six bytes after '#' are all hexadecimal digits (ASCII), so
+        // the slices below start and end on characters.
+        if !bytes[1..].iter().all(u8::is_ascii_hexdigit) {
             return -1;
         }
         if let (Ok(r), Ok(g), Ok(b)) = (
@@ -380,14 +382,16 @@ pub fn colour_fromstring(s: &str) -> i32 {
         }
     }
 
-    if s.len() > 6 && s[..6].eq_ignore_ascii_case("colour") {
+    // Compare bytes: the prefix is ASCII when it matches, so s[6..] and s[5..]
+    // start on a character.
+    if bytes.len() > 6 && bytes[..6].eq_ignore_ascii_case(b"colour") {
         let Ok(n) = strtonum_(&s[6..], 0i32, 255) else {
             return -1;
         };
         return n | COLOUR_FLAG_256;
     }
 
-    if s.len() > 5 && s[..5].eq_ignore_ascii_case("color") {
+    if bytes.len() > 5 && bytes[..5].eq_ignore_ascii_case(b"color") {
         let Ok(n) = strtonum_(&s[5..], 0i32, 255) else {
             return -1;
         };
@@ -1116,15 +1120,16 @@ pub fn colour_byname(name: &str) -> i32 {
     -1
 }
 
-// Replacement palette.
-#[repr(C)]
+/// Replacement palette. The two tables of colours are shared (a copy of the palette, as the context
+/// of a write to a terminal keeps, shares them), and a change of a table makes its own copy first
+/// (`Rc::make_mut`).
 #[derive(Clone)]
 pub(crate) struct colour_palette {
     pub(crate) fg: i32,
     pub(crate) bg: i32,
 
-    pub(crate) palette: Option<Box<[i32]>>,
-    pub(crate) default_palette: Option<Box<[i32]>>,
+    pub(crate) palette: Option<Rc<[i32]>>,
+    pub(crate) default_palette: Option<Rc<[i32]>>,
 }
 
 pub fn colour_palette_init() -> colour_palette {
@@ -1194,145 +1199,92 @@ pub fn colour_palette_set(p: Option<&mut colour_palette>, n: i32, c: i32) -> i32
         return 0;
     }
 
-    if p.palette.is_none() {
-        p.palette = Some(vec![-1; 256].into_boxed_slice());
-    }
-    (p.palette.as_mut().unwrap())[n as usize] = c;
+    let palette = p.palette.get_or_insert_with(|| Rc::from(vec![-1; 256]));
+    Rc::make_mut(palette)[n as usize] = c;
 
     1
 }
 
-pub unsafe fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: *mut options) {
-    unsafe {
-        let Some(p) = p else {
-            return;
-        };
+/// Set the default palette of a palette from the option pane-colours of the options: none if the
+/// option has no item, else the colours of its items (an item has the number of its colour as its
+/// key, and a colour with no item is -1).
+pub fn colour_palette_from_option(p: Option<&mut colour_palette>, oo: &options) {
+    let Some(p) = p else {
+        return;
+    };
 
-        let o = options_get(&mut *oo, "pane-colours");
-
-        if options_array_first(o).is_null() {
-            p.default_palette.take();
-            return;
+    let has_items = oo.find_with("pane-colours", |o| {
+        if o.array_keys().is_empty() {
+            return false;
         }
-
-        match &mut p.default_palette {
-            None => p.default_palette = Some(vec![-1; 256].into_boxed_slice()),
-            Some(palette) => palette.fill(-1),
-        }
-
-        let palette = p.default_palette.as_mut().unwrap();
+        let palette = p
+            .default_palette
+            .get_or_insert_with(|| Rc::from(vec![-1; 256]));
+        let palette = Rc::make_mut(palette);
+        palette.fill(-1);
         for (n, colour) in palette.iter_mut().enumerate() {
-            let ov = options_array_get_index(o, n as u32);
-            if !ov.is_null() {
-                *colour = (*ov).number as i32;
+            if let Some(ov) = o.array_item(n as u32) {
+                *colour = ov.number() as i32;
             }
         }
+        true
+    });
+    if has_items != Some(true) {
+        p.default_palette.take();
     }
 }
 
-// below has the auto generated code I haven't bothered to translate yet
-pub unsafe fn colour_parse_x11(mut p: *const u8) -> i32 {
-    unsafe {
-        let mut c: f64 = 0.0;
-        let mut m: f64 = 0.0;
-        let mut y: f64 = 0.0;
-        let mut k: f64 = 0.0;
+/// The colour of an X11 colour text: `rgb:ff/ff/ff`, `#ffffff`, `r,g,b`, the 16 bit forms,
+/// `cmyk:` or `cmy:` with numbers from 0 to 1, or a colour name with spaces at its ends. -1 if
+/// it is none of these. As a C string, the text ends at the first NUL.
+pub fn colour_parse_x11(p: &[u8]) -> i32 {
+    let p = until_nul(p);
+    let len = p.len();
+    let Ok(text) = std::ffi::CString::new(p) else {
+        // Not reached: p has no NUL.
+        return -1;
+    };
+    let mut shown = p;
+    // The scan of a format, when the length of the text is right for it.
+    let scan = |format, length_fits: bool| length_fits.then(|| sscanf_rgb(&text, format)).flatten();
 
-        let mut r: u32 = 0;
-        let mut g: u32 = 0;
-        let mut b: u32 = 0;
-
-        let mut len = strlen(p);
-        let colour: i32;
-        let copy: *mut u8;
-        if len == 12
-            && sscanf(
-                p.cast(),
-                c"rgb:%02x/%02x/%02x".as_ptr(),
-                &raw mut r,
-                &raw mut g,
-                &raw mut b,
-            ) == 3
-            || len == 7
-                && sscanf(
-                    p.cast(),
-                    c"#%02x%02x%02x".as_ptr(),
-                    &raw mut r,
-                    &raw mut g,
-                    &raw mut b,
-                ) == 3
-            || sscanf(
-                p.cast(),
-                c"%d,%d,%d".as_ptr(),
-                &raw mut r,
-                &raw mut g,
-                &raw mut b,
-            ) == 3
-        {
-            colour = colour_join_rgb(r as u8, g as u8, b as u8);
-        } else if len == 18
-            && sscanf(
-                p.cast(),
-                c"rgb:%04x/%04x/%04x".as_ptr(),
-                &raw mut r,
-                &raw mut g,
-                &raw mut b,
-            ) == 3
-            || len == 13
-                && sscanf(
-                    p.cast(),
-                    c"#%04x%04x%04x".as_ptr(),
-                    &raw mut r,
-                    &raw mut g,
-                    &raw mut b,
-                ) == 3
-        {
-            colour = colour_join_rgb((r >> 8) as u8, (g >> 8) as u8, (b >> 8) as u8);
-        } else if (sscanf(
-            p.cast(),
-            c"cmyk:%lf/%lf/%lf/%lf".as_ptr(),
-            &raw mut c,
-            &raw mut m,
-            &raw mut y,
-            &raw mut k,
-        ) == 4
-            || sscanf(
-                p.cast(),
-                c"cmy:%lf/%lf/%lf".as_ptr(),
-                &raw mut c,
-                &raw mut m,
-                &raw mut y,
-            ) == 3)
-            && (0.0..=1.0).contains(&c)
-            && (0.0..=1.0).contains(&m)
-            && (0.0..=1.0).contains(&y)
-            && (0.0..=1.0).contains(&k)
-        {
-            colour = colour_join_rgb(
-                ((1f64 - c) * (1f64 - k) * 255f64) as u8,
-                ((1f64 - m) * (1f64 - k) * 255f64) as u8,
-                ((1f64 - y) * (1f64 - k) * 255f64) as u8,
-            );
-        } else {
-            while len != 0 && *p == b' ' {
-                p = p.add(1);
-                len = len.wrapping_sub(1);
-            }
-            while len != 0 && *p.add(len - 1) == b' ' {
-                len = len.wrapping_sub(1);
-            }
-            copy = xstrndup(p, len).cast().as_ptr();
-            colour = colour_byname(&cstr_to_str(copy));
-            free(copy as _);
-        }
-        log_debug!(
-            "{}: {} = {}",
-            "colour_parseX11",
-            _s(p),
-            colour_tostring(colour)
+    let colour;
+    if let Some([r, g, b]) = scan(ScanRgb::RgbHex2, len == 12)
+        .or_else(|| scan(ScanRgb::HashHex2, len == 7))
+        .or_else(|| scan(ScanRgb::Decimal, true))
+    {
+        colour = colour_join_rgb(r as u8, g as u8, b as u8);
+    } else if let Some([r, g, b]) =
+        scan(ScanRgb::RgbHex4, len == 18).or_else(|| scan(ScanRgb::HashHex4, len == 13))
+    {
+        colour = colour_join_rgb((r >> 8) as u8, (g >> 8) as u8, (b >> 8) as u8);
+    } else if let Some([c, m, y, k]) = sscanf_cmyk(&text)
+        .or_else(|| sscanf_cmy(&text).map(|[c, m, y]| [c, m, y, 0.0]))
+        .filter(|v| v.iter().all(|x| (0.0..=1.0).contains(x)))
+    {
+        colour = colour_join_rgb(
+            ((1f64 - c) * (1f64 - k) * 255f64) as u8,
+            ((1f64 - m) * (1f64 - k) * 255f64) as u8,
+            ((1f64 - y) * (1f64 - k) * 255f64) as u8,
         );
-        colour
+    } else {
+        let mut name = p;
+        while let [b' ', rest @ ..] = name {
+            name = rest;
+        }
+        shown = name;
+        while let [rest @ .., b' '] = name {
+            name = rest;
+        }
+        colour = colour_byname(&String::from_utf8_lossy(name));
     }
+    log_debug!(
+        "{}: {} = {}",
+        "colour_parseX11",
+        _b(shown),
+        colour_tostring(colour)
+    );
+    colour
 }
 
 #[cfg(test)]
@@ -1391,10 +1343,7 @@ mod tests {
 
     #[test]
     fn theme_colour_with_no_client_is_its_terminal_colour() {
-        // SAFETY: a null client is allowed.
-        let sgr = unsafe {
-            colour_toescape(std::ptr::null_mut(), colour_fromstring("themegreen"), false)
-        };
+        let sgr = colour_toescape(None, colour_fromstring("themegreen"), false);
         assert_eq!(sgr.as_deref(), Some("\x1b[32m"));
     }
 
@@ -1523,9 +1472,218 @@ mod tests {
     }
 
     #[test]
+    fn palette_copy_is_not_changed_by_the_palette() {
+        let mut p = colour_palette_init();
+        assert_eq!(colour_palette_set(Some(&mut p), 7, 3), 1);
+        let copy = p.clone();
+        // A change of an entry, and a reset of an entry, make a table of their own for `p`.
+        assert_eq!(colour_palette_set(Some(&mut p), 7, 4), 1);
+        assert_eq!(colour_palette_set(Some(&mut p), 8, 9), 1);
+        assert_eq!(colour_palette_get(Some(&copy), 7 | COLOUR_FLAG_256), 3);
+        assert_eq!(colour_palette_get(Some(&copy), 8 | COLOUR_FLAG_256), -1);
+        assert_eq!(colour_palette_get(Some(&p), 7 | COLOUR_FLAG_256), 4);
+        assert_eq!(colour_palette_get(Some(&p), 8 | COLOUR_FLAG_256), 9);
+        let copy = p.clone();
+        assert_eq!(colour_palette_set(Some(&mut p), 7, -1), 1);
+        assert_eq!(colour_palette_get(Some(&copy), 7 | COLOUR_FLAG_256), 4);
+        assert_eq!(colour_palette_get(Some(&p), 7 | COLOUR_FLAG_256), -1);
+        // A clear of the palette leaves the copy.
+        colour_palette_clear(Some(&mut p));
+        assert_eq!(colour_palette_get(Some(&copy), 8 | COLOUR_FLAG_256), 9);
+        assert_eq!(colour_palette_get(Some(&p), 8 | COLOUR_FLAG_256), -1);
+    }
+
+    #[test]
     fn totheme_256_colours() {
         assert!(colour_totheme(16 | COLOUR_FLAG_256) == client_theme::THEME_DARK);
         assert!(colour_totheme(231 | COLOUR_FLAG_256) == client_theme::THEME_LIGHT);
         assert!(colour_totheme(255 | COLOUR_FLAG_256) == client_theme::THEME_LIGHT);
+    }
+
+    use colour_parse_x11 as x11;
+
+    // As a C string, the text ends at the first NUL.
+    #[test]
+    fn x11_text_ends_at_a_nul() {
+        assert_eq!(x11(b"#ff8000\0junk"), colour_join_rgb(255, 128, 0));
+        assert_eq!(x11(b"red\0blue"), x11(b"red"));
+        assert_eq!(x11(b"#ff80\0"), -1);
+        assert_eq!(x11(b"\0#ff8000"), -1);
+    }
+
+    // The text comes from a terminal or a pane: no input makes it panic.
+    #[test]
+    fn x11_random_text_does_not_panic() {
+        const PARTS: [&[u8]; 24] = [
+            b"rgb:",
+            b"#",
+            b"cmyk:",
+            b"cmy:",
+            b"/",
+            b",",
+            b".",
+            b" ",
+            b"-",
+            b"+",
+            b"0x",
+            b"inf",
+            b"nan",
+            b"e",
+            b"f",
+            b"9",
+            b"0",
+            b"1",
+            b"red",
+            b"gray",
+            b"\0",
+            b"\xff",
+            b"\xe4\xb8",
+            b"99999999999",
+        ];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20000 {
+            let mut text = Vec::new();
+            for _ in 0..next() % 12 {
+                text.extend_from_slice(PARTS[(next() % PARTS.len() as u64) as usize]);
+            }
+            let c = x11(&text);
+            assert!(c == -1 || c & COLOUR_FLAG_RGB != 0);
+        }
+    }
+
+    // The formats are chosen by the length of the text, and sscanf (glibc) reads each number.
+    #[test]
+    fn x11_hex_forms_depend_on_the_length() {
+        let orange = colour_join_rgb(255, 128, 0);
+        assert_eq!(x11(b"rgb:ff/80/00"), orange);
+        assert_eq!(x11(b"rgb:FF/80/00"), orange);
+        assert_eq!(x11(b"#ff8000"), orange);
+        assert_eq!(x11(b"rgb:ffff/8000/0000"), orange);
+        assert_eq!(x11(b"#ffff80000000"), orange);
+        // The four digit forms keep the high byte of each number.
+        assert_eq!(
+            x11(b"rgb:12ab/34cd/56ef"),
+            colour_join_rgb(0x12, 0x34, 0x56)
+        );
+        // A text of another length is not a hex colour: it is a name, and there is none.
+        assert_eq!(x11(b"rgb:ff/80/000"), -1);
+        assert_eq!(x11(b"#ff80000"), -1);
+        assert_eq!(x11(b"rgb:ffff/8000/00000"), -1);
+        assert_eq!(x11(b"#ffff8000000"), -1);
+        // A number reads two digits at most and the rest of the text is not read.
+        assert_eq!(x11(b"rgb:f/8/0000"), colour_join_rgb(15, 8, 0));
+    }
+
+    #[test]
+    fn x11_numbers_take_spaces_signs_and_prefixes() {
+        // %x skips white space and takes a sign.
+        assert_eq!(x11(b"rgb: f/ 8/ 0"), colour_join_rgb(15, 8, 0));
+        assert_eq!(x11(b"rgb:+f/+8/+0"), colour_join_rgb(15, 8, 0));
+        assert_eq!(x11(b"rgb:-1/-1/-1"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"#-1-1-1"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"#-1-1-1-"), -1);
+        assert_eq!(x11(b"#+f+f+f"), colour_join_rgb(15, 15, 15));
+        assert_eq!(x11(b"#f f f "), colour_join_rgb(15, 15, 15));
+        // A 0x prefix is not a number of two digits.
+        assert_eq!(x11(b"rgb:0x/0x/0x"), -1);
+        assert_eq!(x11(b"#0x1f20"), -1);
+        // A letter that is not a digit stops the match.
+        assert_eq!(x11(b"rgb:zz/80/00"), -1);
+        assert_eq!(x11(b"#ff80zz"), -1);
+    }
+
+    #[test]
+    fn x11_decimal_form() {
+        assert_eq!(x11(b"1,2,3"), colour_join_rgb(1, 2, 3));
+        assert_eq!(x11(b" 1, 2, 3"), colour_join_rgb(1, 2, 3));
+        assert_eq!(x11(b"+1,+2,+3"), colour_join_rgb(1, 2, 3));
+        // The text after the third number is not read.
+        assert_eq!(x11(b"1,2,3junk"), colour_join_rgb(1, 2, 3));
+        // The numbers keep the low byte, as the C cast does.
+        assert_eq!(x11(b"256,257,-1"), colour_join_rgb(0, 1, 255));
+        assert_eq!(x11(b"-1,-1,-1"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"4294967297,0,0"), colour_join_rgb(1, 0, 0));
+        assert_eq!(x11(b"1,2"), -1);
+        assert_eq!(x11(b"1 2 3"), -1);
+        assert_eq!(x11(b"0x10,010,1"), -1);
+    }
+
+    #[test]
+    fn x11_cmyk_and_cmy() {
+        assert_eq!(x11(b"cmyk:0/0/0/0"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"cmyk:1/0/0/0"), colour_join_rgb(0, 255, 255));
+        assert_eq!(x11(b"cmyk:0/0/0/1"), colour_join_rgb(0, 0, 0));
+        assert_eq!(x11(b"cmyk:.5/.5/.5/0"), colour_join_rgb(127, 127, 127));
+        assert_eq!(x11(b"cmy:0.5/0/0"), colour_join_rgb(127, 255, 255));
+        // A hex float is a number for %lf.
+        assert_eq!(x11(b"cmy:0x1/0/0"), colour_join_rgb(0, 255, 255));
+        // Four numbers for cmy: the fourth is not read, and k stays 0.
+        assert_eq!(x11(b"cmy:0/0/0/9"), colour_join_rgb(255, 255, 255));
+        // Out of range, not a number, infinite: not a colour.
+        assert_eq!(x11(b"cmyk:1.5/0/0/0"), -1);
+        assert_eq!(x11(b"cmyk:-0.5/0/0/0"), -1);
+        assert_eq!(x11(b"cmyk:inf/0/0/0"), -1);
+        assert_eq!(x11(b"cmyk:nan/0/0/0"), -1);
+        assert_eq!(x11(b"cmy:0/0/inf"), -1);
+        assert_eq!(x11(b"cmyk:0/0/0"), -1);
+        assert_eq!(x11(b"cmy:0/0"), -1);
+        // %lf skips white space before a number, and -0 is in range.
+        assert_eq!(x11(b"cmyk: 0/0/0/0"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"cmyk:0/ 0/0/0"), colour_join_rgb(255, 255, 255));
+        assert_eq!(x11(b"cmyk:-0/0/0/0"), colour_join_rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn x11_names_ignore_spaces_at_the_ends() {
+        let red = colour_byname("red");
+        assert_ne!(red, -1);
+        assert_eq!(x11(b"red"), red);
+        assert_eq!(x11(b"  red  "), red);
+        assert_eq!(x11(b" ReD"), red);
+        assert_eq!(x11(b" grey50 "), colour_join_rgb(127, 127, 127));
+        assert_eq!(x11(b"gray"), colour_join_rgb(0xbe, 0xbe, 0xbe));
+        assert_eq!(x11(b""), -1);
+        assert_eq!(x11(b"    "), -1);
+        assert_eq!(x11(b"no such colour"), -1);
+        // A name has no tab and no inner space trimmed.
+        assert_eq!(x11(b"\tred"), -1);
+        assert_eq!(x11(b"re d"), -1);
+        // Bytes that are not UTF-8 are not a name.
+        assert_eq!(x11(b"\xff"), -1);
+        assert_eq!(x11(b" \xffed "), -1);
+    }
+
+    #[test]
+    fn a_colour_with_a_byte_that_is_not_ascii_is_invalid() {
+        for s in [
+            "colouéx",
+            "coloé",
+            "colorée",
+            "colou\u{fffd}1",
+            "#aé123",
+            "#é1234",
+            "#12345é",
+        ] {
+            assert_eq!(colour_fromstring(s), -1, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_colour_with_a_hash_has_six_hexadecimal_digits() {
+        assert_eq!(colour_fromstring("#+1+2+3"), -1);
+        assert_eq!(colour_fromstring("#12345g"), -1);
+        assert_eq!(colour_fromstring("#1234567"), -1);
+        assert_eq!(
+            colour_fromstring("#A0b1C2"),
+            colour_join_rgb(0xa0, 0xb1, 0xc2)
+        );
+        assert_eq!(colour_fromstring("COLOUR7"), 7 | COLOUR_FLAG_256);
+        assert_eq!(colour_fromstring("color200"), 200 | COLOUR_FLAG_256);
     }
 }

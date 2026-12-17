@@ -11,6 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
 use crate::*;
 
 pub static CMD_RESPAWN_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -28,61 +30,49 @@ pub static CMD_RESPAWN_WINDOW_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::empty(),
-    exec: cmd_respawn_window_exec,
+    exec: CmdExec::Safe(cmd_respawn_window_exec),
 };
 
-unsafe fn cmd_respawn_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let mut sc: spawn_context = zeroed();
-        let tc = cmdq_get_target_client(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let mut cause: *mut u8 = null_mut();
+fn cmd_respawn_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let tc = cmdq_get_target_client_id(item);
+    let (Some(s), Some(wl)) = (target.s, target.wl) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        sc.item = item;
-        sc.s = s;
-        sc.wl = wl;
-        sc.tc = tc;
-
-        args_to_vector(args, &raw mut sc.argc, &raw mut sc.argv);
-        sc.environ = environ_create().as_ptr();
-
-        let mut av = args_first_value(args, b'e');
-        while !av.is_null() {
-            environ_put(sc.environ, (*av).union_.string, environ_flags::empty());
-            av = args_next_value(av);
-        }
-
-        sc.idx = -1;
-        sc.cwd = args_get(args, b'c');
-
-        sc.flags = SPAWN_RESPAWN;
-        if args_has(args, 'E') {
-            sc.flags |= SPAWN_EMPTY;
-        }
-        if args_has(args, 'k') {
-            sc.flags |= SPAWN_KILL;
-        }
-
-        if spawn_window(&raw mut sc, &raw mut cause).is_null() {
-            cmdq_error!(item, "respawn window failed: {}", _s(cause));
-            free_(cause);
-            if !sc.argv.is_null() {
-                cmd_free_argv(sc.argc, sc.argv);
-            }
-            environ_free(sc.environ);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        server_redraw_window((*wl).window);
-
-        if !sc.argv.is_null() {
-            cmd_free_argv(sc.argc, sc.argv);
-        }
-        environ_free(sc.environ);
-
-        cmd_retval::CMD_RETURN_NORMAL
+    let mut env = Environ::new();
+    for av in args.flag_values(b'e') {
+        env.put(av.as_string().to_bytes(), environ_flags::empty());
     }
+
+    let mut flags = SPAWN_RESPAWN;
+    if args.has(b'E') {
+        flags |= SPAWN_EMPTY;
+    }
+    if args.has(b'k') {
+        flags |= SPAWN_KILL;
+    }
+
+    let spec = WindowSpec {
+        item: Some(item),
+        s,
+        wl: Some(wl),
+        tc,
+        name: None,
+        argv: args.to_vector(),
+        environ: env,
+        idx: -1,
+        cwd: args.flag_values(b'c').last().map(args_value::as_string),
+        flags,
+    };
+    if let Err(cause) = spawn_window_spec(&spec) {
+        cmdq_error_id!(item, "respawn window failed: {}", cause);
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    if let Some(w) = winlink_window(wl) {
+        server_redraw_window_id(w);
+    }
+    cmd_retval::CMD_RETURN_NORMAL
 }

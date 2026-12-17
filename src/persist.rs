@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The server side of the saved state (no C file): while `@persist` is on, the server writes its
 //! sessions, windows and panes to `$XDG_STATE_HOME/retmux/KEY/state.json`, and the screen text of
 //! the panes to `text/N.txt` beside it, after a change. The state model and the file format are in
@@ -42,8 +43,8 @@ use std::{
 };
 
 use crate::options_::{
-    options_create, options_get_number___, options_get_only, options_get_user,
-    options_remove_or_default,
+    OptionsOwner, options_create_session, options_read, options_remove_or_default_name,
+    options_write,
 };
 use crate::persist_state::{
     PersistState, SETTLE_MS, SavedAgent, SavedPane, SavedSession, SavedWindow, TEXT_MS,
@@ -159,8 +160,7 @@ thread_local! {
 }
 
 fn now_ms() -> u64 {
-    // SAFETY: get_timer has no requirements.
-    unsafe { get_timer() }
+    monotonic_ms()
 }
 
 /// Mark a structural change: the state is written when this is `SETTLE_MS` old.
@@ -186,23 +186,23 @@ pub fn persist_stopping() -> bool {
 }
 
 /// Mark a change if the event is one that changes what is saved.
-pub fn persist_event(name: &str) {
-    if name == "session-created" {
+pub fn persist_event(name: &[u8]) {
+    if name == b"session-created" {
         HAD_SESSION.store(true, Ordering::Relaxed);
     }
     if matches!(
         name,
-        "session-created"
-            | "session-closed"
-            | "session-renamed"
-            | "client-session-changed"
-            | "window-linked"
-            | "window-unlinked"
-            | "window-renamed"
-            | "window-layout-changed"
-            | "window-pane-changed"
-            | "session-window-changed"
-            | "pane-created"
+        b"session-created"
+            | b"session-closed"
+            | b"session-renamed"
+            | b"client-session-changed"
+            | b"window-linked"
+            | b"window-unlinked"
+            | b"window-renamed"
+            | b"window-layout-changed"
+            | b"window-pane-changed"
+            | b"session-window-changed"
+            | b"pane-created"
     ) {
         persist_dirty();
     }
@@ -228,10 +228,8 @@ pub(crate) fn state_dir(
 /// The directory of the state of this server, or None when there is no place for it.
 pub fn persist_dir() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_STATE_HOME");
-    // SAFETY: SOCKET_PATH is set before the server starts and never changes; find_home gives a
-    // string that lives for the whole run.
-    let (socket, home) = unsafe { (cstr_bytes(SOCKET_PATH)?, find_home()) };
-    state_dir(xdg.as_deref(), home.map(CStr::to_bytes), socket)
+    let socket = socket_path_bytes()?;
+    state_dir(xdg.as_deref(), find_home().map(CStr::to_bytes), &socket)
 }
 
 /// The words of a command line (NUL between them) if the program is in `list`.
@@ -259,38 +257,34 @@ fn trim_text(mut text: Vec<u8>) -> Vec<u8> {
 
 /// The text of the main screen of a pane with its history and its colours. A pane in the
 /// alternate screen has the main screen in `saved_grid` (its visible lines only).
-unsafe fn pane_text(wp: *mut window_pane) -> Vec<u8> {
-    // SAFETY: the caller gives a valid pane. The grid and the screen are its own, and every line
-    // that grid_string_cells gives is a new C string that is freed here.
-    unsafe {
-        let s = &raw mut (*wp).base;
-        let gd = if (*s).saved_grid.is_null() {
-            (*s).grid
-        } else {
-            (*s).saved_grid
-        };
-        let sx = screen_size_x(s);
-        let mut gc: *mut grid_cell = null_mut();
-        let mut text = Vec::new();
-        for y in 0..(*gd).hsize + (*gd).sy {
-            let line = grid_string_cells(
-                gd,
-                0,
-                y,
-                sx,
-                &raw mut gc,
-                grid_string_flags::GRID_STRING_WITH_SEQUENCES,
-                s,
-            );
-            text.extend_from_slice(cstr_bytes(line).unwrap_or_default());
-            free_(line);
-            let gl = grid_peek_line(gd, y);
-            if gl.is_null() || !(*gl).flags.intersects(grid_line_flag::WRAPPED) {
-                text.push(b'\n');
-            }
+fn pane_text(id: PaneId) -> Vec<u8> {
+    with_state(|st| st.panes.with(id, |p| screen_text(&p.base))).unwrap_or_default()
+}
+
+/// The text of a screen (see `pane_text`).
+fn screen_text(s: &screen) -> Vec<u8> {
+    let gd = s.saved_grid.as_deref().unwrap_or_else(|| s.grid());
+    let sx = s.grid().sx;
+    let mut gc = None;
+    let mut text = Vec::new();
+    for y in 0..gd.hsize + gd.sy {
+        let line = grid_string_cells(
+            gd,
+            0,
+            y,
+            sx,
+            &mut gc,
+            grid_string_flags::GRID_STRING_WITH_SEQUENCES,
+            s.hyperlinks,
+        );
+        // The line is a C string: it ends at its first NUL byte.
+        let end = line.iter().position(|&b| b == 0).unwrap_or(line.len());
+        text.extend_from_slice(&line[..end]);
+        if grid_peek_line(gd, y).is_none_or(|gl| !gl.flags.intersects(grid_line_flag::WRAPPED)) {
+            text.push(b'\n');
         }
-        trim_text(text)
     }
+    trim_text(text)
 }
 
 /// The live server as a state, and the panes of it in the same order (sessions in creation
@@ -304,81 +298,101 @@ fn snapshot_with_ids() -> (PersistState, Vec<PaneId>) {
             .map(|(id, p)| (*id, p.stable.clone()))
             .collect()
     });
-    // SAFETY: the global session options live for the whole run.
-    let oo = unsafe { &*GLOBAL_S_OPTIONS };
-    let agents_on = flag_option(oo, "@persist-agents", true);
+    let agents_on = flag_option(OptionsOwner::GlobalSession, "@persist-agents", true);
     let mut ids = Vec::new();
     let mut state = PersistState::default();
     let mut last_attached = (0, 0);
-    // SAFETY: the sessions, the winlinks, the windows and the panes are valid while they are found
-    // in the tables, and nothing here changes them.
-    unsafe {
-        let mut found: Vec<_> = all_sessions().map(NonNull::as_ptr).collect();
-        found.sort_by_key(|&s| (*s).id);
-        for s in found {
-            let attached = (
-                (*s).last_attached_time.tv_sec,
-                (*s).last_attached_time.tv_usec,
-            );
-            if attached.0 != 0 && attached > last_attached {
-                last_attached = attached;
-                state.last_session = (*s).name.as_bytes().to_vec();
-            }
-            let last = tailq_first(&raw mut (*s).lastw);
-            let mut session = SavedSession {
-                name: (*s).name.as_bytes().to_vec(),
-                active: if (*s).curw.is_null() {
-                    0
-                } else {
-                    (*(*s).curw).idx as u32
-                },
-                last: (!last.is_null()).then(|| (*last).idx as u32),
-                windows: Vec::new(),
-            };
-            for wl in rb_foreach(&raw mut (*s).windows).map(NonNull::as_ptr) {
-                let w = (*wl).window;
-                let lcroot = if (*w).saved_layout_root.is_null() {
-                    (*w).layout_root
-                } else {
-                    (*w).saved_layout_root
-                };
-                let mut window = SavedWindow {
-                    index: (*wl).idx as u32,
-                    name: cstr_bytes((*w).name).unwrap_or_default().to_vec(),
-                    auto_rename: options_get_number___::<i64>(&*(*w).options, "automatic-rename")
-                        != 0,
-                    layout: layout_dump(w, lcroot, 0).unwrap_or_default().into_bytes(),
-                    zoomed: (*w).flags.intersects(window_flag::ZOOMED),
-                    ..SavedWindow::default()
-                };
-                for (index, wp) in tailq_foreach::<_, discr_entry>(&raw mut (*w).panes)
-                    .map(NonNull::as_ptr)
-                    .enumerate()
-                {
-                    let id = PaneId((*wp).id);
-                    if wp == (*w).active {
-                        window.active_pane = index as u32;
-                    }
-                    window.panes.push(SavedPane {
-                        index: index as u32,
-                        cwd: cstr_bytes(osdep_get_cwd((*wp).fd))
-                            .filter(|dir| !dir.is_empty())
-                            .or_else(|| cstr_bytes((*wp).cwd))
-                            .unwrap_or_default()
-                            .to_vec(),
-                        program: stable.get(&id).cloned().flatten(),
-                        agent: agents_on
-                            .then(|| agent_session(id))
-                            .flatten()
-                            .map(|(name, id)| SavedAgent { name, id }),
-                        text: None,
-                    });
-                    ids.push(id);
-                }
-                session.windows.push(window);
-            }
-            state.sessions.push(session);
+    let mut found: Vec<SessionId> = all_session_ids().collect();
+    found.sort();
+    for s in found {
+        let Some((attached, name, last, curw)) = with_state(|st| {
+            st.sessions.with_any(s, |s| {
+                (
+                    (s.last_attached_time.tv_sec, s.last_attached_time.tv_usec),
+                    s.name.as_bytes().to_vec(),
+                    s.lastw.first().copied(),
+                    s.curw_id,
+                )
+            })
+        }) else {
+            continue;
+        };
+        if attached.0 != 0 && attached > last_attached {
+            last_attached = attached;
+            state.last_session.clone_from(&name);
         }
+        let last =
+            last.and_then(|wl| with_state(|st| st.winlinks.with_any(wl, |wl| wl.idx as u32)));
+        let mut session = SavedSession {
+            name,
+            active: curw.and_then(winlink_idx).map_or(0, |idx| idx as u32),
+            last,
+            windows: Vec::new(),
+        };
+        for wl in session_winlink_ids(s) {
+            let Some((index, Some(w))) =
+                with_state(|st| st.winlinks.with(wl, |wl| (wl.idx as u32, wl.window_id)))
+            else {
+                continue;
+            };
+            let Some((name, zoomed)) = with_state(|st| {
+                st.windows.with_any(w, |win| {
+                    (
+                        win.name.to_bytes().to_vec(),
+                        win.flags.intersects(window_flag::ZOOMED),
+                    )
+                })
+            }) else {
+                continue;
+            };
+            let auto_rename = options_read(&[OptionsOwner::Window(w)], |sets| {
+                sets[0].number("automatic-rename")
+            });
+            let mut window = SavedWindow {
+                index,
+                name,
+                auto_rename: auto_rename.is_some_and(|number| number != 0),
+                layout: layout_dump(w, false, 0).unwrap_or_default().into_bytes(),
+                zoomed,
+                ..SavedWindow::default()
+            };
+            let active = window_active_id(w);
+            for (index, id) in window_pane_ids_of(w, PaneList::Panes)
+                .into_iter()
+                .enumerate()
+            {
+                if Some(id) == active {
+                    window.active_pane = index as u32;
+                }
+                // The directory of the process is read of the system while the pane is borrowed:
+                // it calls no server code.
+                let (running, saved) = with_state(|st| {
+                    st.panes.with_any(id, |p| {
+                        (
+                            p.pty().and_then(process_cwd),
+                            p.cwd.as_ref().map(|cwd| cwd.to_bytes().to_vec()),
+                        )
+                    })
+                })
+                .unwrap_or((None, None));
+                window.panes.push(SavedPane {
+                    index: index as u32,
+                    cwd: running
+                        .filter(|dir| !dir.is_empty())
+                        .or(saved)
+                        .unwrap_or_default(),
+                    program: stable.get(&id).cloned().flatten(),
+                    agent: agents_on
+                        .then(|| agent_session(id))
+                        .flatten()
+                        .map(|(name, id)| SavedAgent { name, id }),
+                    text: None,
+                });
+                ids.push(id);
+            }
+            session.windows.push(window);
+        }
+        state.sessions.push(session);
     }
     (state, ids)
 }
@@ -665,17 +679,15 @@ fn start_worker() -> Option<Worker> {
     // LOG_FILE; if the server forks a pane while this thread holds it, the child runs log_close,
     // takes the same lock, and no thread of the child can unlock it: the pane never starts. The
     // result goes to the server thread instead (drain_done), which logs it.
-    std::thread::Builder::new()
-        .name("persist".to_string())
-        .spawn(move || {
-            for job in rx {
-                if tx.send(run_job(&job)).is_err() {
-                    break;
-                }
+    crate::sys::spawn_thread(Some("persist"), move || {
+        for job in rx {
+            if tx.send(run_job(&job)).is_err() {
+                break;
             }
-        })
-        .map_err(|e| log_debug!("persist: no thread: {e}"))
-        .ok()?;
+        }
+    })
+    .map_err(|e| log_debug!("persist: no thread: {e}"))
+    .ok()?;
     Some(Worker {
         jobs,
         done,
@@ -775,19 +787,16 @@ fn save(now: u64, text_on: bool) {
         if !text_on {
             continue;
         }
-        // SAFETY: find gives a live pane, and nothing here frees it.
-        let Some(wp) = with_state(|st| st.panes.find(id)).map(NonNull::as_ptr) else {
+        // The pane is live.
+        let Some(generation) = with_state(|st| st.panes.with(id, |p| p.output_generation)) else {
             continue;
         };
-        // SAFETY: as above.
-        let generation = unsafe { (*wp).output_generation };
         // A window linked into two sessions has its panes twice: the first one is the capture.
         let mut track = tracks.get(&id).or_else(|| old.get(&id)).copied();
         if track
             .is_none_or(|t| t.generation != generation && now.saturating_sub(t.at) >= times().text)
         {
-            // SAFETY: as above.
-            let text = unsafe { pane_text(wp) };
+            let text = pane_text(id);
             track = Some(TextTrack {
                 generation,
                 at: now,
@@ -830,13 +839,16 @@ fn save(now: u64, text_on: bool) {
 /// Look at the program of each pane. The panes that are gone are forgotten.
 fn check_programs(now: u64, list: &[u8]) {
     let mut seen = BTreeMap::new();
-    for wp in all_panes().map(NonNull::as_ptr) {
-        // SAFETY: the pane is valid while it is in the table, and nothing here changes it.
-        let (id, fd) = unsafe { (PaneId((*wp).id), (*wp).fd) };
-        seen.insert(
-            id,
-            foreground_cmdline(fd).and_then(|c| program_of(&c, list)),
-        );
+    for id in all_pane_ids() {
+        // The command line is read of the system while the pane is borrowed: it calls no server
+        // code.
+        let Some(line) = with_state(|st| {
+            st.panes
+                .with_any(id, |p| p.pty().and_then(foreground_cmdline))
+        }) else {
+            continue;
+        };
+        seen.insert(id, line.and_then(|c| program_of(&c, list)));
     }
     SAVER.with_borrow_mut(|saver| {
         saver.programs.retain(|id, _| seen.contains_key(id));
@@ -856,18 +868,16 @@ fn check_programs(now: u64, list: &[u8]) {
 /// Does a pane have screen text that is not saved?
 fn text_changed() -> bool {
     let old = SAVER.with_borrow(|saver| saver.texts.clone());
-    all_panes().any(|wp| {
-        // SAFETY: the pane is valid while it is in the table.
-        let (id, generation) =
-            unsafe { (PaneId((*wp.as_ptr()).id), (*wp.as_ptr()).output_generation) };
-        old.get(&id).is_none_or(|t| t.generation != generation)
+    all_pane_ids().any(|id| {
+        with_state(|st| st.panes.with_any(id, |p| p.output_generation))
+            .is_some_and(|generation| old.get(&id).is_none_or(|t| t.generation != generation))
     })
 }
 
 fn persist_tick() {
     // A failed write is found here, whether @persist is on or not.
     let failed = drain_done();
-    if all_sessions().next().is_some() {
+    if all_session_ids().next().is_some() {
         HAD_SESSION.store(true, Ordering::Relaxed);
     }
     // After SIGTERM or SIGINT the panes fall back to their shells: that is not to be saved.
@@ -876,8 +886,7 @@ fn persist_tick() {
     }
     let now = now_ms();
     let t = times();
-    // SAFETY: the global session options live for the whole run.
-    let oo = unsafe { &*GLOBAL_S_OPTIONS };
+    let oo = OptionsOwner::GlobalSession;
     if !flag_option(oo, "@persist", false) {
         SAVER.with_borrow_mut(|saver| {
             saver.on = false;
@@ -929,12 +938,10 @@ fn persist_tick() {
 /// for it (for `EXIT_WAIT_MS` at most, so a disk that hangs cannot stop the exit for ever). The
 /// thread never logs: the result is logged here.
 pub fn persist_exit_empty() {
-    // SAFETY: the global session options live for the whole run.
-    let oo = unsafe { &*GLOBAL_S_OPTIONS };
     if persist_stopping()
         || !HAD_SESSION.load(Ordering::Relaxed)
-        || all_sessions().next().is_some()
-        || !flag_option(oo, "@persist", false)
+        || all_session_ids().next().is_some()
+        || !flag_option(OptionsOwner::GlobalSession, "@persist", false)
     {
         return;
     }
@@ -957,8 +964,10 @@ pub fn persist_exit_empty() {
     );
 }
 
-// libevent needs the event at a fixed address. The timer is global: it needs no object.
-static mut PERSIST_TIMER: event = unsafe { zeroed() };
+thread_local! {
+    /// The timer of the tick. It is global: it needs no object.
+    static PERSIST_TIMER: RefCell<Timer> = const { RefCell::new(Timer::new()) };
+}
 
 fn persist_arm() {
     let ms = times().tick;
@@ -966,19 +975,17 @@ fn persist_arm() {
         tv_sec: (ms / 1000) as _,
         tv_usec: ((ms % 1000) * 1000) as _,
     };
-    // SAFETY: the timer was set by persist_init; the server is one thread.
-    unsafe { evtimer_add(&raw mut PERSIST_TIMER, &raw const tv) };
+    PERSIST_TIMER.with_borrow(|timer| timer.add(Some(&tv)));
 }
 
-unsafe extern "C-unwind" fn persist_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
+extern "C-unwind" fn persist_timer_cb(_fd: i32, _events: i16, _arg: *mut c_void) {
     persist_tick();
     persist_arm();
 }
 
 /// Set the timer: once, when the server starts.
 pub fn persist_init() {
-    // SAFETY: the timer is set once, before the loop runs.
-    unsafe { evtimer_set_no_args(&raw mut PERSIST_TIMER, persist_timer_cb) };
+    PERSIST_TIMER.with_borrow_mut(|timer| timer.set(persist_timer_cb, null_mut()));
     persist_arm();
 }
 
@@ -1089,8 +1096,8 @@ fn restore_line(
 }
 
 /// What the restore reads once, before it makes a pane.
-struct Restore<'a> {
-    oo: &'a options,
+struct Restore {
+    oo: OptionsOwner,
     programs: Vec<u8>,
     agents_on: bool,
     /// The text files that the state names (the new panes get the IDs that later saves write
@@ -1102,13 +1109,13 @@ struct Restore<'a> {
 
 /// A pane that the restore made, and what goes into it.
 struct Made<'a> {
-    wp: *mut window_pane,
+    wp: PaneId,
     saved: &'a SavedPane,
     cwd: Vec<u8>,
     note: Option<Vec<u8>>,
 }
 
-impl Restore<'_> {
+impl Restore {
     fn start_dir(&self, saved: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
         start_dir(saved, &self.home, |dir| {
             Path::new(OsStr::from_bytes(dir)).is_dir()
@@ -1118,9 +1125,9 @@ impl Restore<'_> {
     /// The value of `@persist-NAME-command` (None if it is not set or empty).
     fn command_option(&self, name: &[u8]) -> Option<Vec<u8>> {
         let name = std::str::from_utf8(name).ok()?;
-        options_get_user(self.oo, &format!("@persist-{name}-command"))
+        self.oo
+            .user_value(&format!("@persist-{name}-command"))
             .filter(|v| !v.is_empty())
-            .map(<[u8]>::to_vec)
     }
 
     /// The line that starts the program or the agent of a pane again.
@@ -1149,231 +1156,263 @@ fn c_string(bytes: &[u8], fallback: &'static CStr) -> CString {
 }
 
 /// Type `line` and Enter into a pane, as `send-keys -l` and `send-keys Enter` do.
-unsafe fn type_line(wp: *mut window_pane, line: &[u8]) {
-    // SAFETY: the caller gives a valid pane with its event.
-    unsafe {
-        if (*wp).fd == -1 || (*wp).flags.intersects(window_pane_flags::PANE_INPUTOFF) {
-            return;
-        }
+fn type_line(id: PaneId, line: &[u8]) {
+    let open = with_state(|st| {
+        st.panes.with_any(id, |p| {
+            p.has_pty() && !p.flags.intersects(window_pane_flags::PANE_INPUTOFF)
+        })
+    });
+    if open == Some(true) {
         let mut bytes = line.to_vec();
         bytes.push(b'\r');
-        bufferevent_write((*wp).event, bytes.as_ptr().cast(), bytes.len());
+        window_pane_write_id(id, &bytes);
     }
 }
 
 /// Put the saved text into the new panes as their output, set the window as it was saved, and
-/// start the programs again.
-unsafe fn restore_panes(r: &Restore, w: *mut window, sw: &SavedWindow, made: &[Made]) {
-    // SAFETY: the window and its panes are valid, and the server runs this in one callback: no
-    // output of a pane is read before it returns.
-    unsafe {
-        let mut cause: *mut u8 = null_mut();
-        let layout = c_string(&sw.layout, c"");
-        let applied = made.len() == sw.panes.len()
-            && !sw.layout.is_empty()
-            && layout_parse(w, layout.as_ptr().cast(), &raw mut cause) == 0;
-        if !applied {
-            let why = if made.len() != sw.panes.len() {
-                "not every pane was made".to_string()
-            } else if cause.is_null() {
-                "no layout".to_string()
-            } else {
-                _s(cause).to_string()
-            };
-            log_debug!(
-                "persist: window {} layout not applied ({why}), tiled",
-                _s((*w).name)
-            );
-            let tiled = layout_set_lookup(c!("tiled"));
-            layout_set_select(w, tiled.max(0) as u32);
-        }
-        free_(cause);
+/// start the programs again. The server runs this in one callback: no output of a pane is read
+/// before it returns.
+fn restore_panes(r: &Restore, w: WindowId, sw: &SavedWindow, made: &[Made]) {
+    // The layout is a C string: a name with a NUL byte is empty.
+    let layout: &[u8] = if sw.layout.contains(&0) {
+        b""
+    } else {
+        &sw.layout
+    };
+    let mut cause = None;
+    let applied = made.len() == sw.panes.len() && !sw.layout.is_empty() && {
+        cause = layout_parse(w, layout).err();
+        cause.is_none()
+    };
+    if !applied {
+        let why = if made.len() != sw.panes.len() {
+            "not every pane was made".to_string()
+        } else {
+            cause.unwrap_or_else(|| "no layout".to_string())
+        };
+        let name = with_state(|st| {
+            st.windows
+                .with_any(w, |win| win.name.to_string_lossy().into_owned())
+        });
+        log_debug!(
+            "persist: window {} layout not applied ({why}), tiled",
+            name.unwrap_or_default()
+        );
+        let tiled = layout_set_lookup(b"tiled");
+        layout_set_select(w, tiled.max(0) as u32);
+    }
 
-        if let Some(m) = made.get(sw.active_pane as usize) {
-            window_set_active_pane(w, m.wp, 0);
+    if let Some(m) = made.get(sw.active_pane as usize) {
+        window_set_active_pane_id(w, m.wp, false);
+    }
+    for m in made {
+        let text = m
+            .saved
+            .text
+            .as_ref()
+            .and_then(|name| r.texts.get(name))
+            .map_or(&[][..], Vec::as_slice);
+        let bytes = replay_text(m.note.as_deref(), text);
+        input_parse_buffer(m.wp, &bytes);
+        if let Some(line) = r.line(m.saved, &m.cwd) {
+            type_line(m.wp, &line);
         }
-        for m in made {
-            let text = m
-                .saved
-                .text
-                .as_ref()
-                .and_then(|name| r.texts.get(name))
-                .map_or(&[][..], Vec::as_slice);
-            let bytes = replay_text(m.note.as_deref(), text);
-            input_parse_buffer(m.wp, bytes.as_ptr(), bytes.len());
-            if let Some(line) = r.line(m.saved, &m.cwd) {
-                type_line(m.wp, &line);
-            }
-        }
-        if sw.zoomed && !(*w).active.is_null() {
-            window_zoom((*w).active);
-        }
+    }
+    if sw.zoomed
+        && let Some(active) = window_active_id(w)
+    {
+        window_zoom_id(active);
     }
 }
 
-/// Make the window and the panes of `sw` in session `s`. False if the window was not made.
-unsafe fn restore_window(r: &Restore, s: *mut session, sw: &SavedWindow) -> bool {
-    // SAFETY: `s` is a valid session. The contexts and the C strings that they point to live
-    // until the calls return, and the new window and panes are valid after them.
-    unsafe {
-        let Some(first) = sw.panes.first() else {
-            return false;
-        };
-        let Ok(idx) = i32::try_from(sw.index) else {
-            return false;
-        };
-        let (cwd, note) = r.start_dir(&first.cwd);
-        let cwd_c = c_string(&cwd, c"/");
-        let name = CString::new(sw.name.as_slice())
-            .ok()
-            .filter(|n| !n.is_empty());
-        let mut cause: *mut u8 = null_mut();
+/// The name of a session, for the log.
+fn session_name(s: SessionId) -> String {
+    with_state(|st| st.sessions.with_any(s, |s| s.name.to_string())).unwrap_or_default()
+}
 
-        let mut sc: spawn_context = zeroed();
-        sc.s = s;
-        sc.idx = idx;
-        sc.cwd = cwd_c.as_ptr().cast();
-        sc.name = name.as_ref().map_or(null(), |n| n.as_ptr().cast());
-        sc.flags = spawn_flags::SPAWN_DETACHED;
-        let wl = spawn_window(&raw mut sc, &raw mut cause);
-        if wl.is_null() {
+/// Make the window and the panes of `sw` in session `s`. False if the window was not made.
+fn restore_window(r: &Restore, s: SessionId, sw: &SavedWindow) -> bool {
+    let Some(first) = sw.panes.first() else {
+        return false;
+    };
+    let Ok(idx) = i32::try_from(sw.index) else {
+        return false;
+    };
+    let (cwd, note) = r.start_dir(&first.cwd);
+    let cwd_c = c_string(&cwd, c"/");
+    let name = CString::new(sw.name.as_slice())
+        .ok()
+        .filter(|n| !n.is_empty());
+
+    let spec = WindowSpec {
+        item: None,
+        s,
+        wl: None,
+        tc: None,
+        name: name.as_deref().map(CStr::to_bytes),
+        argv: Vec::new(),
+        environ: Environ::new(),
+        idx,
+        cwd: Some(cwd_c.as_c_str()),
+        flags: spawn_flags::SPAWN_DETACHED,
+    };
+    let wl = match spawn_window_spec(&spec) {
+        Ok(wl) => wl,
+        Err(cause) => {
             log_debug!(
                 "persist: window {} of {} not made: {}",
                 sw.index,
-                (*s).name,
-                _s(cause)
+                session_name(s),
+                cause
             );
-            free_(cause);
             return false;
         }
-        let w = (*wl).window;
-        // A name given to the window turned automatic-rename off for it: only a window that the
-        // user named stays so.
-        if name.is_some() && sw.auto_rename {
-            let o = options_get_only((*w).options, "automatic-rename");
-            if !o.is_null() {
-                let _ = options_remove_or_default(o, None);
-            }
-        }
-        if let Ok(root) = layout_json_parse(&sw.layout) {
-            resize_window(w, root.sx, root.sy, -1, -1);
-        }
+    };
+    let Some(w) = winlink_window(wl) else {
+        return false;
+    };
+    // A name given to the window turned automatic-rename off for it: only a window that the
+    // user named stays so.
+    if name.is_some() && sw.auto_rename {
+        let _ = options_write(OptionsOwner::Window(w), |oo| {
+            options_remove_or_default_name(oo, "automatic-rename", None)
+        });
+    }
+    if let Ok(root) = layout_json_parse(&sw.layout) {
+        resize_window(w, root.sx, root.sy, -1, -1);
+    }
 
-        let mut made = vec![Made {
-            wp: tailq_first(&raw mut (*w).panes),
-            saved: first,
-            cwd,
-            note,
-        }];
-        for saved in &sw.panes[1..] {
-            // Split the last pane, the longer way: the saved layout is set on the panes later.
-            let last = tailq_last(&raw mut (*w).panes);
-            let flags = spawn_flags::SPAWN_DETACHED | spawn_flags::SPAWN_NONOTIFY;
-            let type_ = if (*last).sx > 2 * (*last).sy {
-                layout_type::LAYOUT_LEFTRIGHT
-            } else {
-                layout_type::LAYOUT_TOPBOTTOM
-            };
-            let lc = layout_split_pane(last, type_, -1, flags);
-            if lc.is_null() {
-                log_debug!(
-                    "persist: no space for pane {} of window {}",
-                    saved.index,
-                    sw.index
-                );
-                break;
-            }
-            let (cwd, note) = r.start_dir(&saved.cwd);
-            let cwd_c = c_string(&cwd, c"/");
-            let mut sc: spawn_context = zeroed();
-            sc.s = s;
-            sc.wl = wl;
-            sc.wp0 = last;
-            sc.lc = lc;
-            sc.idx = -1;
-            sc.cwd = cwd_c.as_ptr().cast();
-            sc.flags = flags;
-            let wp = spawn_pane(&raw mut sc, &raw mut cause);
-            if wp.is_null() {
-                // spawn_pane has torn the half-made pane down.
-                log_debug!(
-                    "persist: pane {} of window {} not made: {}",
-                    saved.index,
-                    sw.index,
-                    _s(cause)
-                );
-                free_(cause);
-                break;
-            }
-            made.push(Made {
+    let Some(first_pane) = window_pane_ids_of(w, PaneList::Panes).first().copied() else {
+        return false;
+    };
+    let mut made = vec![Made {
+        wp: first_pane,
+        saved: first,
+        cwd,
+        note,
+    }];
+    for saved in sw.panes.iter().skip(1) {
+        // Split the last pane, the longer way: the saved layout is set on the panes later.
+        let Some(last) = window_pane_ids_of(w, PaneList::Panes).last().copied() else {
+            break;
+        };
+        let flags = spawn_flags::SPAWN_DETACHED | spawn_flags::SPAWN_NONOTIFY;
+        let (sx, sy) =
+            with_state(|st| st.panes.with_any(last, |p| (p.sx, p.sy))).unwrap_or_default();
+        let type_ = if sx > 2 * sy {
+            layout_type::LAYOUT_LEFTRIGHT
+        } else {
+            layout_type::LAYOUT_TOPBOTTOM
+        };
+        let Some(lc) = layout_split_pane(last, type_, -1, flags) else {
+            log_debug!(
+                "persist: no space for pane {} of window {}",
+                saved.index,
+                sw.index
+            );
+            break;
+        };
+        let (cwd, note) = r.start_dir(&saved.cwd);
+        let cwd_c = c_string(&cwd, c"/");
+        let spec = PaneSpec {
+            item: None,
+            s,
+            wl,
+            tc: None,
+            wp0: Some(last),
+            cell: Some(lc),
+            argv: Vec::new(),
+            environ: Environ::new(),
+            cwd: Some(cwd_c.as_c_str()),
+            flags,
+        };
+        match spawn_pane_spec(&spec) {
+            Ok(wp) => made.push(Made {
                 wp,
                 saved,
                 cwd,
                 note,
-            });
+            }),
+            Err(cause) => {
+                // spawn_pane_spec has torn the half-made pane down.
+                log_debug!(
+                    "persist: pane {} of window {} not made: {}",
+                    saved.index,
+                    sw.index,
+                    cause
+                );
+                break;
+            }
         }
-        restore_panes(r, w, sw, &made);
-        true
     }
+    restore_panes(r, w, sw, &made);
+    true
 }
 
 /// Make session `ss`. None if its name is not usable, it exists already or no window was made.
-unsafe fn restore_session(r: &Restore, ss: &SavedSession) -> Option<SessionId> {
-    // SAFETY: the session is made here and valid until session_destroy; the winlinks are found in
-    // its own tree.
-    unsafe {
-        let name = std::str::from_utf8(&ss.name).ok().filter(|n| !n.is_empty());
-        let Some(name) = name else {
-            log_debug!("persist: a session has no usable name, not restored");
-            return None;
-        };
-        if !session_find(name).is_null() {
-            log_debug!("persist: session {name} exists already, not restored");
-            return None;
-        }
-        let first_dir = ss
-            .windows
-            .first()
-            .and_then(|w| w.panes.first())
-            .map_or_else(|| r.home.clone(), |p| r.start_dir(&p.cwd).0);
-        let cwd = c_string(&first_dir, c"/");
-        let oo = options_create(GLOBAL_S_OPTIONS);
-        let env = environ_create().as_ptr();
-        let s = session_create(null(), Some(name), cwd.as_ptr().cast(), env, oo, null_mut());
-
-        let made = ss
-            .windows
-            .iter()
-            .filter(|sw| restore_window(r, s, sw))
-            .count();
-        if made == 0 {
-            log_debug!("persist: session {name} has no window that can be made, not restored");
-            // session_destroy does nothing for a session that has no current window, and the
-            // session would stay in the table: remove it here.
-            close_session(SessionId((*s).id), &(*s).name);
-            free_((*s).cwd);
-            session_remove_ref(s, c!("persist_restore"));
-            return None;
-        }
-
-        if let Ok(active) = i32::try_from(ss.active) {
-            session_select(s, active);
-        }
-        // The stack of last windows has the saved last window and nothing else (the selects
-        // above have put the windows that were current while the session was made on it).
-        while let Some(wl) = NonNull::new(tailq_first(&raw mut (*s).lastw)) {
-            winlink_stack_remove(&raw mut (*s).lastw, wl.as_ptr());
-        }
-        if let Some(last) = ss.last.and_then(|l| i32::try_from(l).ok()) {
-            let wl = winlink_find_by_index(&raw mut (*s).windows, last);
-            if wl != (*s).curw {
-                winlink_stack_push(&raw mut (*s).lastw, wl);
-            }
-        }
-        events_fire_session("session-created", s);
-        HAD_SESSION.store(true, Ordering::Relaxed);
-        Some(SessionId((*s).id))
+fn restore_session(r: &Restore, ss: &SavedSession) -> Option<SessionId> {
+    let name = std::str::from_utf8(&ss.name).ok().filter(|n| !n.is_empty());
+    let Some(name) = name else {
+        log_debug!("persist: a session has no usable name, not restored");
+        return None;
+    };
+    if find_session_id_by_name(name).is_some() {
+        log_debug!("persist: session {name} exists already, not restored");
+        return None;
     }
+    let first_dir = ss
+        .windows
+        .first()
+        .and_then(|w| w.panes.first())
+        .map_or_else(|| r.home.clone(), |p| r.start_dir(&p.cwd).0);
+    let cwd = c_string(&first_dir, c"/");
+    let sid = session_create_id(
+        None,
+        Some(name),
+        &cwd,
+        Environ::new(),
+        Some(options_create_session()),
+        None,
+    );
+
+    let made = ss
+        .windows
+        .iter()
+        .filter(|sw| restore_window(r, sid, sw))
+        .count();
+    if made == 0 {
+        log_debug!("persist: session {name} has no window that can be made, not restored");
+        // session_destroy does nothing for a session that has no current window, and the
+        // session would stay in the table: remove it here.
+        close_session(sid, name);
+        drop(with_state(|st| {
+            st.sessions.with_mut_any(sid, |s| s.cwd.take())
+        }));
+        session_remove_ref_id(sid, "persist_restore");
+        return None;
+    }
+
+    if let Ok(active) = i32::try_from(ss.active) {
+        session_select_id(sid, active);
+    }
+    // The stack of last windows has the saved last window and nothing else (the selects
+    // above have put the windows that were current while the session was made on it).
+    while let Some(wl) =
+        with_state(|st| st.sessions.with_any(sid, |s| s.lastw.first().copied())).flatten()
+    {
+        winlink_stack_remove_id(sid, wl);
+    }
+    if let Some(last) = ss.last.and_then(|l| i32::try_from(l).ok()) {
+        let wl = session_winlink_at(sid, last);
+        if let Some(wl) = wl
+            && Some(wl) != session_curw(sid)
+        {
+            winlink_stack_push_id(sid, wl);
+        }
+    }
+    events_fire_session("session-created", sid);
+    HAD_SESSION.store(true, Ordering::Relaxed);
+    Some(sid)
 }
 
 /// The sessions that the restore made, in saved order, and the name of the saved last one.
@@ -1397,8 +1436,7 @@ pub fn persist_restore() {
     if DONE.swap(true, Ordering::Relaxed) {
         return;
     }
-    // SAFETY: the global session options live for the whole run.
-    let oo = unsafe { &*GLOBAL_S_OPTIONS };
+    let oo = OptionsOwner::GlobalSession;
     if !flag_option(oo, "@persist", false) {
         return;
     }
@@ -1452,8 +1490,7 @@ pub fn persist_restore() {
     let sessions: Vec<_> = state
         .sessions
         .iter()
-        // SAFETY: the server runs one thread, and no session code runs while this does.
-        .filter_map(|ss| Some((ss.name.clone(), unsafe { restore_session(&r, ss) }?)))
+        .filter_map(|ss| Some((ss.name.clone(), restore_session(&r, ss)?)))
         .collect();
     log_debug!(
         "persist: restored {} of {} sessions",
@@ -1470,7 +1507,7 @@ pub fn persist_restore() {
 /// that was used most recently (the first of them when none was used). None if the restore made
 /// no session that still exists.
 fn persist_restored_last() -> Option<SessionId> {
-    let alive = |id: &SessionId| with_state(|st| st.sessions.get(*id)).is_some();
+    let alive = |id: &SessionId| session_exists_any(*id);
     RESTORED.with_borrow(|restored| {
         let live: Vec<_> = restored
             .sessions
@@ -1481,15 +1518,12 @@ fn persist_restored_last() -> Option<SessionId> {
             .find(|(name, _)| *name == restored.last_name)
             .or_else(|| {
                 live.iter().min_by_key(|(_, id)| {
-                    // SAFETY: the session is in the table (it is alive).
-                    let s = with_state(|st| st.sessions.get(*id));
-                    let used = s.map_or((0, 0), |s| unsafe {
-                        (
-                            (*s.as_ptr()).last_attached_time.tv_sec,
-                            (*s.as_ptr()).last_attached_time.tv_usec,
-                        )
+                    let used = with_state(|st| {
+                        st.sessions.with_any(*id, |s| {
+                            (s.last_attached_time.tv_sec, s.last_attached_time.tv_usec)
+                        })
                     });
-                    std::cmp::Reverse(used)
+                    std::cmp::Reverse(used.unwrap_or((0, 0)))
                 })
             })
             .map(|(_, id)| *id)

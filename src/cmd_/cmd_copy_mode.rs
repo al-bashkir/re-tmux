@@ -12,6 +12,8 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+#![forbid(unsafe_code)]
+
 use super::*;
 
 pub static CMD_COPY_MODE_ENTRY: cmd_entry = cmd_entry {
@@ -25,7 +27,7 @@ pub static CMD_COPY_MODE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK.union(cmd_flag::CMD_READONLY),
-    exec: cmd_copy_mode_exec,
+    exec: CmdExec::Safe(cmd_copy_mode_exec),
 };
 
 pub static CMD_CLOCK_MODE_ENTRY: cmd_entry = cmd_entry {
@@ -39,88 +41,70 @@ pub static CMD_CLOCK_MODE_ENTRY: cmd_entry = cmd_entry {
     source: cmd_entry_flag::zeroed(),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_copy_mode_exec,
+    exec: CmdExec::Safe(cmd_copy_mode_exec),
 };
 
-unsafe fn cmd_copy_mode_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let event = cmdq_get_event(item);
-        let source = cmdq_get_source(item);
-        let target = cmdq_get_target(item);
-        let c = cmdq_get_client(item);
-        let mut s = null_mut();
-        let wp = (*target).wp;
+fn cmd_copy_mode_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let event = cmdq_get_event_id(item);
+    let source = cmdq_get_source_id(item);
+    let target = cmdq_get_target_id(item);
+    let c = cmdq_get_client_id(item);
+    let Some(wp) = target.wp else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let m = event
+        .as_ref()
+        .map_or_else(mouse_event::default, |event| event.m);
 
-        if args_has(args, 'q') {
-            window_pane_reset_mode_all(wp);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if args_has(args, 'M') {
-            let wp = cmd_mouse_pane(&raw mut (*event).m, &raw mut s, null_mut());
-            if wp.is_none() {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            if c.is_null() || (*c).session != s {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-        }
-
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_CLOCK_MODE_ENTRY) {
-            window_pane_set_mode(
-                wp,
-                null_mut(),
-                &raw const WINDOW_CLOCK_MODE,
-                item,
-                null_mut(),
-                null_mut(),
-            );
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let swp = if args_has(args, 's') {
-            (*source).wp
-        } else {
-            wp
-        };
-        let line_numbers = event.is_null() || !KEYC_IS_MOUSE((*event).key);
-        if window_pane_set_mode(wp, swp, &raw const WINDOW_COPY_MODE, item, null_mut(), args) == 0 {
-            window_copy_set_line_numbers(wp, line_numbers);
-            if args_has(args, 'M') {
-                window_copy_start_drag(c, &raw mut (*event).m);
-            }
-        } else {
-            window_copy_set_line_numbers(wp, line_numbers);
-        }
-        if args_has(args, 'u') {
-            window_copy_pageup(wp, 0);
-        }
-        if args_has(args, 'd') {
-            window_copy_pagedown(wp, 0, args_has(args, 'e'));
-        }
-        if args_has(args, 'S') {
-            // Without a client there is no slider position to follow.
-            if !c.is_null() {
-                let (mut tty_ox, mut tty_oy, mut tty_sx, mut tty_sy) = (0, 0, 0, 0);
-                tty_window_offset(
-                    &raw mut (*c).tty,
-                    &mut tty_ox,
-                    &mut tty_oy,
-                    &mut tty_sx,
-                    &mut tty_sy,
-                );
-                window_copy_scroll(
-                    wp,
-                    (*c).tty.mouse_slider_mpos,
-                    (*event).m.y,
-                    tty_oy,
-                    args_has(args, 'e'),
-                );
-            }
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        cmd_retval::CMD_RETURN_NORMAL
+    if args.has(b'q') {
+        window_pane_reset_mode_all_id(wp);
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    if args.has(b'M') {
+        // The event must point to a live pane (as `mouse_pane`).
+        let mouse_pane = mouse_window(&m).and_then(|(s, wl)| {
+            let wp = mouse_pane_in(wl?, &m)??;
+            pane_exists(wp).then_some(s)
+        });
+        let Some(s) = mouse_pane else {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        };
+        // The client must have the session of the mouse.
+        let session = c
+            .and_then(client_flags_and_session)
+            .and_then(|(_, session)| session);
+        if c.is_none() || session != Some(s) {
+            return cmd_retval::CMD_RETURN_NORMAL;
+        }
+    }
+
+    if std::ptr::eq(self_.entry, &raw const CMD_CLOCK_MODE_ENTRY) {
+        window_pane_set_mode_id(wp, None, &WINDOW_CLOCK_MODE, Some(item), None, None);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    let swp = if args.has(b's') { source.wp } else { Some(wp) };
+    let line_numbers = event.is_none_or(|event| !KEYC_IS_MOUSE(event.key));
+    // The mode reads the arguments in its `init` and keeps none of them.
+    let set = window_pane_set_mode_id(wp, swp, &WINDOW_COPY_MODE, Some(item), None, Some(args));
+    window_copy_set_line_numbers(wp, line_numbers);
+    if set == 0 && args.has(b'M') {
+        window_copy_start_drag(c, &m);
+    }
+    if args.has(b'u') {
+        window_copy_pageup(wp, false);
+    }
+    if args.has(b'd') {
+        window_copy_pagedown(wp, false, args.has(b'e'));
+    }
+    if args.has(b'S') {
+        // Without a client there is no slider position to follow.
+        if let Some(c) = c {
+            window_copy_scroll(wp, c, m.y, args.has(b'e'));
+        }
+    }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

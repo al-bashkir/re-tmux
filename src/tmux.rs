@@ -11,365 +11,370 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use std::borrow::Cow;
+//! The start of the program: the globals of the process (options, environment, socket path, pty
+//! master, shell command), the checks of a shell, and `tmux_main`. The global sets of options are
+//! read and changed with `options_read` and `options_write`. The calls of the system are in
+//! `sys.rs` and `libc.rs`.
+#![forbid(unsafe_code)]
+
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::compat::getopt::{OPTARG, OPTIND, getopt};
-use crate::compat::{S_ISDIR, fdforkpty::getptmfd, getprogname::getprogname};
-use crate::libc::{
-    CLOCK_MONOTONIC, CLOCK_REALTIME, CODESET, EEXIST, F_GETFL, F_SETFL, LC_CTYPE, LC_TIME,
-    O_NONBLOCK, S_IRWXU, X_OK, access, clock_gettime, fcntl, getpwuid, getuid, lstat, mkdir,
-    nl_langinfo, setlocale, stat, strchr, strcspn, strerror, strncmp, strrchr, timespec,
-};
-use crate::options_::{
-    options, options_create, options_default, options_set_number, options_set_string,
-};
+use crate::compat::getopt::{GetOpt, Opt};
+use crate::libc::{EEXIST, LC_CTYPE, LC_TIME, strerror_text, user_home, user_shell};
+use crate::options_::{OptionsOwner, options, options_make_global_defaults, options_write};
 use crate::*;
 
-pub static mut GLOBAL_OPTIONS: *mut options = null_mut();
-pub static mut GLOBAL_S_OPTIONS: *mut options = null_mut();
-pub static mut GLOBAL_W_OPTIONS: *mut options = null_mut();
-pub static mut GLOBAL_ENVIRON: *mut environ = null_mut();
+thread_local! {
+    /// The path of the socket (none before `tmux_main` sets it). It has no NUL byte.
+    static SOCKET_PATH: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    /// The command of the `-c` flag (none if it is not given). It has no NUL byte.
+    static SHELL_COMMAND: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    /// When the server started (zero in a client).
+    static START_TIME: Cell<timeval> = const { Cell::new(timeval { tv_sec: 0, tv_usec: 0 }) };
+}
 
-pub static mut START_TIME: timeval = timeval {
-    tv_sec: 0,
-    tv_usec: 0,
-};
+/// Make the server state own the global server options.
+pub fn set_global_options(oo: Box<options>) {
+    with_state(|st| {
+        st.global_sets
+            .table(GlobalSet::Server)
+            .insert(GlobalSet::Server, oo, 0);
+    });
+}
 
-pub static mut SOCKET_PATH: *const u8 = null_mut();
+/// Make the server state own the global session options.
+pub fn set_global_s_options(oo: Box<options>) {
+    with_state(|st| {
+        st.global_sets
+            .table(GlobalSet::Session)
+            .insert(GlobalSet::Session, oo, 0);
+    });
+}
 
-pub static mut PTM_FD: c_int = -1;
+/// Make the server state own the global window options.
+pub fn set_global_w_options(oo: Box<options>) {
+    with_state(|st| {
+        st.global_sets
+            .table(GlobalSet::Window)
+            .insert(GlobalSet::Window, oo, 0);
+    });
+}
 
-pub static mut SHELL_COMMAND: *mut u8 = null_mut();
+/// Free the global sets of options (`client_main` does it after the options are not needed any
+/// more): each set goes where this function drops it, and its entries go in the order of their
+/// names.
+pub fn free_global_options() {
+    for kind in [GlobalSet::Server, GlobalSet::Session, GlobalSet::Window] {
+        drop(with_state(|st| st.global_sets.table(kind).remove(kind)));
+    }
+}
 
+/// The path of the socket of the server, or none if it is not set.
+pub fn socket_path_bytes() -> Option<Vec<u8>> {
+    SOCKET_PATH.with_borrow(Clone::clone)
+}
+
+/// Set the path of the socket. It ends at its first NUL byte, as a C string does.
+pub fn set_socket_path(path: &[u8]) {
+    SOCKET_PATH.set(Some(until_nul(path).to_vec()));
+}
+
+/// The command of the `-c` flag, or none if it is not given.
+pub fn shell_command_bytes() -> Option<Vec<u8>> {
+    SHELL_COMMAND.with_borrow(Clone::clone)
+}
+
+/// Set the command of the `-c` flag. It ends at its first NUL byte, as a C string does.
+pub fn set_shell_command(command: &[u8]) {
+    SHELL_COMMAND.set(Some(until_nul(command).to_vec()));
+}
+
+/// When the server started (zero in a client).
+pub fn start_time() -> timeval {
+    START_TIME.get()
+}
+
+pub fn set_start_time(tv: timeval) {
+    START_TIME.set(tv);
+}
+
+/// Write the usage text, with the short name of `argv[0]` as the name of the program, to the
+/// standard error (to the standard output with status 0) and exit.
 pub fn usage(status: i32) -> ! {
-    let text = "usage: retmux [-2CDhlNuVv] [-c shell-command] [-f file] [-L socket-name]\n               [-S socket-path] [-T features] [command [flags]]";
+    let text = [
+        b"usage: ".as_slice(),
+        &getprogname_argv0(),
+        b" [-2CDhlNuVv] [-c shell-command] [-f file] [-L socket-name]\n",
+        b"            [-S socket-path] [-T features] [command [flags]]\n",
+    ]
+    .concat();
+    // A write error is not reported, as in C (fprintf, then exit).
     if status != 0 {
-        c_eprintln!("{text}");
+        _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
     } else {
-        c_println!("{text}");
+        let mut stdout = std::io::stdout();
+        _ = std::io::Write::write_all(&mut stdout, &text);
+        _ = std::io::Write::flush(&mut stdout);
     }
     std::process::exit(status)
 }
 
-unsafe fn getshell() -> Cow<'static, CStr> {
-    unsafe {
-        if let Ok(shell) = std::env::var("SHELL")
-            && let shell = CString::new(shell).unwrap()
-            && checkshell(Some(&shell))
-        {
-            return Cow::Owned(shell);
-        }
-
-        if let Some(pw) = NonNull::new(getpwuid(getuid()))
-            && !(*pw.as_ptr()).pw_shell.is_null()
-            && checkshell(Some(CStr::from_ptr((*pw.as_ptr()).pw_shell)))
-        {
-            return Cow::Owned(CStr::from_ptr((*pw.as_ptr()).pw_shell).to_owned());
-        }
-
-        Cow::Borrowed(CStr::from_ptr(_PATH_BSHELL.cast()))
+/// The default shell: `SHELL` or the one of the password entry, if it is one that `checkshell`
+/// takes, else `_PATH_BSHELL`.
+fn getshell() -> Vec<u8> {
+    // The bytes of SHELL are kept, also when they are not valid UTF-8.
+    if let Some(shell) = std::env::var_os("SHELL")
+        && checkshell_bytes(shell.as_encoded_bytes())
+    {
+        return shell.into_encoded_bytes();
     }
+
+    if let Some(shell) = user_shell()
+        && checkshell_bytes(&shell)
+    {
+        return shell;
+    }
+
+    _PATH_BSHELL_STR.as_bytes().to_vec()
 }
 
-pub unsafe fn checkshell(shell: Option<&CStr>) -> bool {
-    unsafe {
-        let Some(shell) = shell else {
-            return false;
+/// Is this path a shell that tmux may run? It has to be an absolute path of a file that the user
+/// can execute, and not the program itself. The path ends at its first NUL, as a C string does.
+pub fn checkshell_bytes(shell: &[u8]) -> bool {
+    // The bytes end before the first NUL, so there is no NUL inside.
+    let Ok(shell) = CString::new(until_nul(shell)) else {
+        return false;
+    };
+    if shell.to_bytes().first() != Some(&b'/') {
+        return false;
+    }
+    if areshell(shell.to_bytes()) {
+        return false;
+    }
+    crate::sys::can_execute(&shell)
+}
+
+/// The name of the program: `argv[0]` after the last "/" (`getprogname` of glibc). The macOS build
+/// has always used the fixed name "tmux".
+fn getprogname() -> Vec<u8> {
+    if cfg!(target_os = "macos") {
+        return b"tmux".to_vec();
+    }
+    getprogname_argv0()
+}
+
+/// `argv[0]` after the last "/", on every system.
+fn getprogname_argv0() -> Vec<u8> {
+    let argv0 = std::env::args_os().next().unwrap_or_default().into_vec();
+    argv0
+        .rsplit(|&b| b == b'/')
+        .next()
+        .unwrap_or_default()
+        .to_vec()
+}
+
+/// Is the name of this shell the name of the program itself? (A "-" in front of the name of the
+/// program, as a login shell has it, is not part of the name.)
+fn areshell(shell: &[u8]) -> bool {
+    let name = shell.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    let progname = getprogname();
+    name == progname.strip_prefix(b"-").unwrap_or(&progname)
+}
+
+/// Expand the start of a path of a list of paths (the home directory for "~/", the value of a
+/// variable of the global environment for "$NAME", which ends at the first "/"). `None` if there
+/// is no home directory or no such variable.
+fn expand_path(path: &[u8], home: Option<&[u8]>) -> Option<Vec<u8>> {
+    if path.starts_with(b"~/") {
+        return Some([home?, &path[1..]].concat());
+    }
+
+    if let Some(rest) = path.strip_prefix(b"$") {
+        let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+        let (name, tail) = rest.split_at(end);
+        // A removed variable has no value, which C prints as "(null)".
+        let value = with_global_environ(|env| {
+            env.find(name)
+                .map(|value| value.value().unwrap_or(b"(null)").to_vec())
+        })??;
+        return Some([value.as_slice(), tail].concat());
+    }
+
+    Some(path.to_vec())
+}
+
+/// The paths of a list that ends each path at ":". Each path is expanded, made absolute with
+/// `realpath` (not with `no_realpath`) and kept once, in the order of the list. A path that fails
+/// is left out.
+fn expand_paths(s: &str, paths: &mut Vec<CString>, no_realpath: bool) {
+    let home = find_home().map(CStr::to_bytes);
+    let func = "expand_paths";
+
+    paths.clear();
+
+    for next in s.as_bytes().split(|&b| b == b':') {
+        let Some(expanded) = expand_path(next, home) else {
+            log_debug!("{func}: invalid path: {}", _b(next));
+            continue;
         };
-        if shell.to_bytes()[0] != b'/' {
-            return false;
-        }
-        if areshell(shell) {
-            return false;
-        }
-        if access(shell.as_ptr().cast(), X_OK) != 0 {
-            return false;
-        }
-    }
-    true
-}
 
-pub unsafe fn checkshell_(shell: *const u8) -> bool {
-    unsafe {
-        if shell.is_null() {
-            return false;
-        }
-        if *shell != b'/' {
-            return false;
-        }
-        if areshell(CStr::from_ptr(shell.cast())) {
-            return false;
-        }
-        if access(shell.cast(), X_OK) != 0 {
-            return false;
-        }
-    }
-    true
-}
-
-unsafe fn areshell(shell: &CStr) -> bool {
-    unsafe {
-        let ptr = strrchr(shell.as_ptr().cast(), b'/' as c_int);
-        let ptr = if !ptr.is_null() {
-            ptr.wrapping_add(1)
+        let path = if no_realpath {
+            expanded
         } else {
-            shell.as_ptr().cast()
-        };
-        let mut progname = getprogname();
-        if *progname == b'-' {
-            progname = progname.wrapping_add(1);
-        }
-        libc::strcmp(ptr, progname) == 0
-    }
-}
-
-unsafe fn expand_path(path: *const u8, home: Option<&CStr>) -> Option<CString> {
-    unsafe {
-        if strncmp(path, c!("~/"), 2) == 0 {
-            return Some(
-                CString::new(
-                    [
-                        home?.to_bytes(),
-                        CStr::from_ptr(path.add(1).cast()).to_bytes(),
-                    ]
-                    .concat(),
-                )
-                .unwrap(),
-            );
-        }
-
-        if *path == b'$' {
-            let mut end: *const u8 = strchr(path, b'/' as i32).cast();
-            let name = if end.is_null() {
-                xstrdup(path.add(1)).cast().as_ptr()
-            } else {
-                xstrndup(path.add(1), end.addr() - path.addr() - 1)
-                    .cast()
-                    .as_ptr()
-            };
-            let value = environ_find(GLOBAL_ENVIRON, name);
-            free_(name);
-            if value.is_null() {
-                return None;
-            }
-            if end.is_null() {
-                end = c!("");
-            }
-            return Some(
-                CString::new(format!("{}{}", _s(transmute_ptr((*value).value)), _s(end))).unwrap(),
-            );
-        }
-
-        Some(CStr::from_ptr(path.cast()).to_owned())
-    }
-}
-
-unsafe fn expand_paths(s: &str, paths: &mut Vec<CString>, no_realpath: bool) {
-    unsafe {
-        let home = find_home();
-        let mut path: CString;
-
-        let func = "expand_paths";
-
-        paths.clear();
-
-        let mut next: *const u8;
-        let mut tmp: *mut u8 = xstrdup__(s);
-        let copy = tmp;
-        while {
-            next = strsep(&raw mut tmp as _, c!(":").cast());
-            !next.is_null()
-        } {
-            let Some(expanded) = expand_path(next, home) else {
-                log_debug!("{func}: invalid path: {}", _s(next));
-                continue;
-            };
-
-            if no_realpath {
-                path = expanded;
-            } else {
-                match PathBuf::from(cstr_to_os(expanded.as_ptr().cast())).canonicalize() {
-                    Ok(resolved) => {
-                        path = CString::new(std::os::unix::ffi::OsStringExt::into_vec(
-                            resolved.into_os_string(),
-                        ))
-                        .unwrap();
-                        // free_(expanded);
-                    }
-                    Err(_) => {
-                        log_debug!(
-                            "{func}: realpath(\"{}\") failed: {}",
-                            expanded.to_string_lossy(),
-                            strerror(errno!()),
-                        );
-                        continue;
-                    }
+            match std::fs::canonicalize(OsStr::from_bytes(&expanded)) {
+                Ok(resolved) => resolved.into_os_string().into_vec(),
+                Err(error) => {
+                    log_debug!(
+                        "{func}: realpath(\"{}\") failed: {}",
+                        _b(&expanded),
+                        strerror_text(error.raw_os_error().unwrap_or(0)),
+                    );
+                    continue;
                 }
             }
-
-            if paths.contains(&path) {
-                log_debug!("{func}: duplicate path: {}", path.to_string_lossy());
-                // free_(path);
-                continue;
-            }
-
-            paths.push(path);
-        }
-        free_(copy);
-    }
-}
-
-unsafe fn make_label(mut label: *const u8, cause: *mut *mut u8) -> *const u8 {
-    let mut paths: Vec<CString> = Vec::new();
-    let base: *mut u8;
-    let mut sb: stat = unsafe { zeroed() }; // TODO use uninit
-
-    unsafe {
-        'fail: {
-            *cause = null_mut();
-            if label.is_null() {
-                label = c!("default");
-            }
-            let uid = getuid();
-
-            expand_paths(TMUX_SOCK, &mut paths, false);
-            if paths.is_empty() {
-                *cause = format_nul!("no suitable socket path");
-                return null_mut();
-            }
-
-            paths.truncate(1);
-            let mut path = paths.pop().unwrap(); // can only have one socket!
-
-            base = format_nul!("{}/retmux-{}", path.to_string_lossy(), uid);
-            if mkdir(base.cast(), S_IRWXU) != 0 && errno!() != EEXIST {
-                *cause = format_nul!(
-                    "couldn't create directory {} ({})",
-                    _s(base),
-                    strerror(errno!())
-                );
-                break 'fail;
-            }
-            if lstat(base.cast(), &raw mut sb) != 0 {
-                *cause = format_nul!(
-                    "couldn't read directory {} ({})",
-                    _s(base),
-                    strerror(errno!()),
-                );
-                break 'fail;
-            }
-            if !S_ISDIR(sb.st_mode) {
-                *cause = format_nul!("{} is not a directory", _s(base));
-                break 'fail;
-            }
-            if sb.st_uid != uid || (sb.st_mode & TMUX_SOCK_PERM) != 0 {
-                *cause = format_nul!("directory {} has unsafe permissions", _s(base));
-                break 'fail;
-            }
-            path = CString::new(format!("{}/{}", _s(base), _s(label))).unwrap();
-            free_(base);
-            return path.into_raw().cast();
-        }
-
-        // fail:
-        free_(base);
-        null_mut()
-    }
-}
-
-pub unsafe fn shell_argv0(shell: *const u8, is_login: c_int) -> *mut u8 {
-    unsafe {
-        let slash = strrchr(shell, b'/' as _);
-        let name = if !slash.is_null() && *slash.add(1) != b'\0' {
-            slash.add(1)
-        } else {
-            shell
+        };
+        // The text of a list and a variable of the environment have no NUL byte.
+        let Ok(path) = CString::new(path) else {
+            continue;
         };
 
-        if is_login != 0 {
-            format_nul!("-{}", _s(name))
-        } else {
-            format_nul!("{}", _s(name))
+        if paths.contains(&path) {
+            log_debug!("{func}: duplicate path: {}", _b(path.to_bytes()));
+            continue;
         }
+
+        paths.push(path);
     }
 }
 
-pub unsafe fn setblocking(fd: c_int, state: c_int) {
-    unsafe {
-        let mut mode = fcntl(fd, F_GETFL);
+/// The text of an error of a system call on the directory of the socket, with its `strerror` text.
+fn directory_error(what: &[u8], dir: &[u8], error: &std::io::Error) -> Vec<u8> {
+    let reason = strerror_text(error.raw_os_error().unwrap_or(0));
+    [what, dir, b" (", reason.as_bytes(), b")"].concat()
+}
 
-        if mode != -1 {
-            if state == 0 {
-                mode |= O_NONBLOCK;
-            } else {
-                mode &= !O_NONBLOCK;
-            }
-            fcntl(fd, F_SETFL, mode);
+/// The path of the socket of a label (the label "default" if there is none), in the directory of
+/// the user: `TMUX_TMPDIR` (or the next path of the list of directories) and `retmux-UID`, which
+/// is made here with the mode 0700. The error is the text for the user: the directory could not be
+/// made or read, it is not a directory, or it has another owner or a mode that others can use.
+/// The bytes of the paths are kept, also when they are not valid UTF-8.
+fn make_label(label: Option<&[u8]>) -> Result<Vec<u8>, Vec<u8>> {
+    let label = label.unwrap_or(b"default");
+    let uid = crate::sys::getuid();
+
+    let mut paths: Vec<CString> = Vec::new();
+    expand_paths(TMUX_SOCK, &mut paths, false);
+    // There can be only one socket: the first path.
+    let Some(path) = paths.first() else {
+        return Err(b"no suitable socket path".to_vec());
+    };
+
+    let base = [path.to_bytes(), format!("/retmux-{uid}").as_bytes()].concat();
+    let dir = OsStr::from_bytes(&base);
+    if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(dir)
+        && error.raw_os_error() != Some(EEXIST)
+    {
+        return Err(directory_error(
+            b"couldn't create directory ",
+            &base,
+            &error,
+        ));
+    }
+    // The directory itself, not what a link points to.
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Err(directory_error(b"couldn't read directory ", &base, &error));
         }
+    };
+    if !meta.is_dir() {
+        return Err([base.as_slice(), b" is not a directory"].concat());
+    }
+    if meta.uid() != uid || (meta.mode() & TMUX_SOCK_PERM) != 0 {
+        return Err([b"directory ".as_slice(), &base, b" has unsafe permissions"].concat());
+    }
+    Ok([base.as_slice(), b"/", label].concat())
+}
+
+/// The name that a shell gets as `argv[0]`: the part of the path after the last "/" (the whole path
+/// when nothing is after it), with "-" before it for a login shell. The bytes are kept, also when
+/// they are not valid UTF-8. The path ends at its first NUL byte.
+pub fn shell_argv0_bytes(shell: &[u8], is_login: bool) -> Vec<u8> {
+    let shell = until_nul(shell);
+    let name = match shell.iter().rposition(|&b| b == b'/') {
+        Some(slash) if slash + 1 < shell.len() => &shell[slash + 1..],
+        _ => shell,
+    };
+    if is_login {
+        [b"-".as_slice(), name].concat()
+    } else {
+        name.to_vec()
     }
 }
 
-pub unsafe fn get_timer() -> u64 {
-    unsafe {
-        let mut ts: timespec = zeroed();
-        // We want a timestamp in milliseconds suitable for time measurement,
-        // so prefer the monotonic clock.
-        if clock_gettime(CLOCK_MONOTONIC, &raw mut ts) != 0 {
-            clock_gettime(CLOCK_REALTIME, &raw mut ts);
-        }
-        (ts.tv_sec as u64 * 1000) + (ts.tv_nsec as u64 / 1000000)
-    }
+/// The time in milliseconds, from the monotonic clock (the real-time clock if that one fails). Old
+/// name of `monotonic_ms`.
+pub fn get_timer() -> u64 {
+    monotonic_ms()
+}
+
+/// The time in milliseconds, from the monotonic clock (the real-time clock if that one fails).
+pub fn monotonic_ms() -> u64 {
+    // We want a timestamp in milliseconds suitable for time measurement,
+    // so prefer the monotonic clock.
+    crate::sys::monotonic_ms()
 }
 
 /// Clean a name or title: None if it is not valid UTF-8, otherwise the non-printable characters
 /// are escaped (so no C0 characters get through). A name from a program (`untrusted`) has every
 /// `#(` changed to `_(`: it runs a command; `#[` is a style and is useful. An empty name is a name.
-pub unsafe fn clean_name(name: *const u8, untrusted: bool) -> Option<String> {
-    unsafe {
-        if !utf8_isvalid(name) {
-            return None;
-        }
-        let mut copy = std::slice::from_raw_parts(name, strlen(name)).to_vec();
-        if untrusted {
-            for i in 0..copy.len() {
-                if copy[i] == b'#' && copy.get(i + 1) == Some(&b'(') {
-                    copy[i] = b'_';
-                }
+/// The name ends at its first NUL.
+pub fn clean_name_bytes(name: &[u8], untrusted: bool) -> Option<String> {
+    let name = until_nul(name);
+    if !utf8_isvalid(name) {
+        return None;
+    }
+    let mut copy = name.to_vec();
+    if untrusted {
+        for i in 0..copy.len() {
+            if copy[i] == b'#' && copy.get(i + 1) == Some(&b'(') {
+                copy[i] = b'_';
             }
         }
-        copy.push(b'\0');
-        let new_name = utf8_stravis_(
-            copy.as_ptr(),
-            vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
-        );
-        Some(String::from_utf8_lossy(&new_name).into_owned())
     }
+    let new_name = utf8_stravis(
+        &copy,
+        vis_flags::VIS_OCTAL | vis_flags::VIS_CSTYLE | vis_flags::VIS_TAB | vis_flags::VIS_NL,
+    );
+    Some(String::from_utf8_lossy(&new_name).into_owned())
 }
 
 /// Check a name given by a command: reject it if it is not valid UTF-8 (an empty name is
 /// allowed). Other characters that `clean_name` would change (for example with `utf8_stravis`)
-/// are allowed and fixed silently.
-pub unsafe fn check_name(name: *const u8) -> bool {
-    unsafe { utf8_isvalid(name) }
+/// are allowed and fixed silently. The name ends at its first NUL.
+pub fn check_name_bytes(name: &[u8]) -> bool {
+    utf8_isvalid(until_nul(name))
 }
 
-/// Report "invalid WHAT name: NAME" for a name that `check_name` refused. NAME has its bytes as
-/// they are, which are not valid UTF-8.
-pub unsafe fn invalid_name_error(item: *mut cmdq_item, what: &str, name: *const u8) {
-    unsafe {
-        let mut msg = format!("invalid {what} name: ").into_bytes();
-        msg.extend_from_slice(CStr::from_ptr(name.cast()).to_bytes());
-        cmdq_error_bytes(item, &msg);
-    }
+/// Report "invalid WHAT name: NAME" for a name that `check_name_bytes` refused, for an item by ID.
+/// NAME has its bytes as they are, which are not valid UTF-8 (the name ends at the first NUL).
+pub fn invalid_name_error_id(item: CmdqItemId, what: &str, name: &[u8]) {
+    let mut msg = format!("invalid {what} name: ").into_bytes();
+    msg.extend_from_slice(until_nul(name));
+    cmdq_error_bytes_id(item, &msg);
 }
 
 pub fn find_cwd() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
 
-    let pwd = match std::env::var("PWD") {
-        Ok(val) if !val.is_empty() => PathBuf::from(val),
+    // The bytes of PWD are kept, also when they are not valid UTF-8.
+    let pwd = match std::env::var_os("PWD") {
+        Some(val) if !val.is_empty() => PathBuf::from(val),
         _ => return Some(cwd),
     };
 
@@ -384,7 +389,7 @@ pub fn find_cwd() -> Option<PathBuf> {
         return Some(cwd);
     };
 
-    if resolved1 == resolved2 {
+    if resolved1 != resolved2 {
         return Some(cwd);
     }
 
@@ -398,11 +403,7 @@ pub fn find_home() -> Option<&'static CStr> {
     HOME.get_or_init(|| match std::env::var_os("HOME") {
         // An environment value has no NUL byte, so CString::new does not fail.
         Some(home) if !home.is_empty() => CString::new(home.into_encoded_bytes()).ok(),
-        // SAFETY: getpwuid gives NULL or a valid entry; pw_dir is a NUL-terminated C string.
-        _ => unsafe {
-            NonNull::new(getpwuid(getuid()))
-                .map(|pw| CStr::from_ptr((*pw.as_ptr()).pw_dir).to_owned())
-        },
+        _ => user_home(b"").and_then(|dir| CString::new(dir).ok()),
     })
     .as_deref()
 }
@@ -411,13 +412,17 @@ pub fn getversion() -> &'static str {
     crate::TMUX_VERSION
 }
 
-/// Entrypoint for tmux binary
+/// Entrypoint for tmux binary. `args` are the words of the command line, the program name first.
 ///
-/// # Safety
-///
-/// This code is work in progress. There is no guarantee that the code is safe.
-/// This function should only be called by the tmux binary crate to start tmux.
-pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u8) {
+/// It runs the client and ends the process. It is for the binary, once, before it makes a thread:
+/// a second call panics.
+pub fn tmux_main(args: Vec<CString>) -> ! {
+    static STARTED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+    assert!(
+        !STARTED.swap(true, atomic::Ordering::SeqCst),
+        "tmux_main is called once"
+    );
+
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         // Keep the "panicked at" message on stderr, or client panics are silent.
@@ -426,234 +431,216 @@ pub unsafe fn tmux_main(mut argc: i32, mut argv: *mut *mut u8, _env: *mut *mut u
         _ = std::fs::write("client-panic.txt", format!("{panic_info}\n{backtrace:#?}"));
     }));
 
-    unsafe {
-        // setproctitle_init(argc, argv.cast(), env.cast());
-        let mut cause: *mut u8 = null_mut();
-        let mut path: *const u8 = null_mut();
-        let mut label: *mut u8 = null_mut();
-        let mut feat: i32 = 0;
-        let mut fflag: i32 = 0;
-        let mut flags: client_flag = client_flag::empty();
+    let mut path: Option<Vec<u8>> = None;
+    let mut label: Option<Vec<u8>> = None;
+    let mut feat: i32 = 0;
+    let mut fflag: i32 = 0;
+    let mut flags: client_flag = client_flag::empty();
 
-        if setlocale(LC_CTYPE, c!("en_US.UTF-8")).is_null()
-            && setlocale(LC_CTYPE, c!("C.UTF-8")).is_null()
-        {
-            if setlocale(LC_CTYPE, c!("")).is_null() {
-                c_eprintln!("invalid LC_ALL, LC_CTYPE or LANG");
-                std::process::exit(1);
-            }
-            let s: *mut u8 = nl_langinfo(CODESET).cast();
-            if !strcaseeq_(s, "UTF-8") && !strcaseeq_(s, "UTF8") {
-                c_eprintln!("need UTF-8 locale (LC_CTYPE) but have {}", _s(s));
-                std::process::exit(1);
-            }
-        }
-
-        setlocale(LC_TIME, c!(""));
-        tzset();
-
-        if **argv == b'-' {
-            flags = client_flag::LOGIN;
-        }
-
-        GLOBAL_ENVIRON = environ_create().as_ptr();
-
-        let mut var = environ;
-        while !(*var).is_null() {
-            environ_put(GLOBAL_ENVIRON, *var, environ_flags::empty());
-            var = var.add(1);
-        }
-
-        if let Some(cwd) = find_cwd() {
-            environ_set!(
-                GLOBAL_ENVIRON,
-                c!("PWD"),
-                environ_flags::empty(),
-                "{}",
-                cwd.to_string_lossy()
-            );
-        }
-        expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), true);
-        expand_paths(RETMUX_CONF, &mut RETMUX_CFG_FILES.lock().unwrap(), true);
-
-        while let Some(opt) = getopt(argc, argv.cast(), c!("2c:CDdf:hlL:NqS:T:uUvV")) {
-            match opt {
-                b'2' => tty_parse_features("256", c!(":,"), &raw mut feat, null_mut()),
-                b'c' => SHELL_COMMAND = OPTARG.cast(),
-                b'D' => flags |= client_flag::NOFORK,
-                b'C' => {
-                    if flags.intersects(client_flag::CONTROL) {
-                        flags |= client_flag::CONTROLCONTROL;
-                    } else {
-                        flags |= client_flag::CONTROL;
-                    }
-                }
-                b'f' => {
-                    if fflag == 0 {
-                        fflag = 1;
-                        CFG_FILES.lock().unwrap().clear();
-                        RETMUX_CFG_FILES.lock().unwrap().clear();
-                    }
-                    CFG_FILES
-                        .lock()
-                        .unwrap()
-                        .push(CStr::from_ptr(OPTARG.cast()).to_owned());
-                    CFG_QUIET.store(false, atomic::Ordering::Relaxed);
-                }
-                b'h' => usage(0),
-                b'V' => {
-                    c_println!("tmux {}", getversion());
-                    std::process::exit(0);
-                }
-                b'l' => flags |= client_flag::LOGIN,
-                b'L' => {
-                    free(label as _);
-                    label = xstrdup(OPTARG.cast()).cast().as_ptr();
-                }
-                b'N' => flags |= client_flag::NOSTARTSERVER,
-                b'q' => (),
-                b'S' => {
-                    free(path as _);
-                    path = xstrdup(OPTARG.cast()).cast().as_ptr();
-                }
-                b'T' => tty_parse_features(
-                    &cstr_to_str(OPTARG.cast()),
-                    c!(":,"),
-                    &raw mut feat,
-                    null_mut(),
-                ),
-                b'u' => flags |= client_flag::UTF8,
-                b'v' => log_add_level(),
-                _ => usage(1),
-            }
-        }
-        argc -= OPTIND;
-        argv = argv.add(OPTIND as usize);
-
-        if !SHELL_COMMAND.is_null() && argc != 0 {
-            usage(1);
-        }
-        if flags.intersects(client_flag::NOFORK) && argc != 0 {
-            usage(1);
-        }
-
-        PTM_FD = getptmfd();
-        if PTM_FD == -1 {
-            c_eprintln!("getptmfd failed!");
+    // The calls that change or read the state of the whole process stop with a panic if a thread
+    // was started: this function runs before any thread starts.
+    if !crate::sys::set_locale(LC_CTYPE, c"en_US.UTF-8")
+        && !crate::sys::set_locale(LC_CTYPE, c"C.UTF-8")
+    {
+        if !crate::sys::set_locale(LC_CTYPE, c"") {
+            c_eprintln!("invalid LC_ALL, LC_CTYPE or LANG");
             std::process::exit(1);
         }
-
-        /*
-        // TODO no pledge on linux
-            if pledge("stdio rpath wpath cpath flock fattr unix getpw sendfd recvfd proc exec tty ps", null_mut()) != 0 {
-                err(1, "pledge");
+        let codeset = crate::sys::codeset();
+        if !codeset.eq_ignore_ascii_case(b"UTF-8") && !codeset.eq_ignore_ascii_case(b"UTF8") {
+            c_eprintln!(
+                "need UTF-8 locale (LC_CTYPE) but have {}",
+                _b(until_nul(&codeset))
+            );
+            std::process::exit(1);
         }
-        */
-
-        // tmux is a UTF-8 terminal, so if TMUX is set, assume UTF-8.
-        // Otherwise, if the user has set LC_ALL, LC_CTYPE or LANG to contain
-        // UTF-8, it is a safe assumption that either they are using a UTF-8
-        // terminal, or if not they know that output from UTF-8-capable
-        // programs may be wrong.
-        if std::env::var("TMUX").is_ok() {
-            flags |= client_flag::UTF8;
-        } else {
-            let s = std::env::var("LC_ALL")
-                .or_else(|_| std::env::var("LC_CTYPE"))
-                .or_else(|_| std::env::var("LANG"))
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-
-            if s.contains("utf-8") || s.contains("utf8") {
-                flags |= client_flag::UTF8;
-            }
-        }
-
-        GLOBAL_OPTIONS = options_create(null_mut());
-        GLOBAL_S_OPTIONS = options_create(null_mut());
-        GLOBAL_W_OPTIONS = options_create(null_mut());
-
-        for oe in &OPTIONS_TABLE {
-            if oe.scope & OPTIONS_TABLE_SERVER != 0 {
-                options_default(GLOBAL_OPTIONS, oe);
-            }
-            if oe.scope & OPTIONS_TABLE_SESSION != 0 {
-                options_default(GLOBAL_S_OPTIONS, oe);
-            }
-            if oe.scope & OPTIONS_TABLE_WINDOW != 0 {
-                options_default(GLOBAL_W_OPTIONS, oe);
-            }
-        }
-
-        // The default shell comes from SHELL or from the user's passwd entry if available.
-        options_set_string!(
-            GLOBAL_S_OPTIONS,
-            "default-shell",
-            false,
-            "{}",
-            getshell().to_string_lossy(),
-        );
-
-        // Override keys to vi if VISUAL or EDITOR are set.
-        if let Ok(s) = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")) {
-            options_set_string!(GLOBAL_OPTIONS, "editor", false, "{s}");
-
-            let s = if let Some(slash_end) = s.rfind('/') {
-                &s[slash_end + 1..]
-            } else {
-                &s
-            };
-
-            let keys = if s.contains("vi") {
-                modekey::MODEKEY_VI
-            } else {
-                modekey::MODEKEY_EMACS
-            };
-            options_set_number(GLOBAL_S_OPTIONS, "status-keys", keys as _);
-            options_set_number(GLOBAL_W_OPTIONS, "mode-keys", keys as _);
-        }
-
-        // If socket is specified on the command-line with -S or -L, it is
-        // used. Otherwise, $TMUX is checked and if that fails "default" is
-        // used.
-        if path.is_null()
-            && label.is_null()
-            && let Ok(s) = std::env::var("TMUX")
-            && !s.is_empty()
-            && s.as_bytes()[0] != b','
-        {
-            let tmp: *mut u8 = xstrdup__(&s);
-            *tmp.add(strcspn(tmp, c!(","))) = b'\0';
-            path = tmp;
-        }
-        if path.is_null() {
-            path = make_label(label.cast(), &raw mut cause);
-            if path.is_null() {
-                if !cause.is_null() {
-                    c_eprintln!("{}", _s(cause));
-                    free(cause as _);
-                }
-                std::process::exit(1);
-            }
-            flags |= client_flag::DEFAULTSOCKET;
-        }
-        SOCKET_PATH = path;
-        free_(label);
-
-        // The retmux commands that run here and need no server (src/persist_saves.rs).
-        // SAFETY: argv has argc C strings; path is the NUL terminated socket path set above.
-        let args: Vec<Vec<u8>> = (0..usize::try_from(argc).unwrap_or(0))
-            .filter_map(|i| cstr_bytes(*argv.add(i)).map(<[u8]>::to_vec))
-            .collect();
-        if let Some(socket) = cstr_bytes(path)
-            && let Some(status) = crate::persist_saves::client_command(&args, socket)
-        {
-            std::process::exit(status);
-        }
-
-        // Pass control to the client.
-        std::process::exit(client_main(osdep_event_init(), argc, argv, flags, feat))
     }
+
+    crate::sys::set_locale(LC_TIME, c"");
+    crate::sys::tzset();
+
+    if args.first().and_then(|name| name.to_bytes().first()) == Some(&b'-') {
+        flags = client_flag::LOGIN;
+    }
+
+    set_global_environ(Environ::new());
+
+    let entries = crate::sys::environ_entries();
+    with_global_environ(|env| {
+        for var in &entries {
+            env.put(var, environ_flags::empty());
+        }
+    });
+
+    // The bytes of the directory are kept, also when they are not valid UTF-8. A path has no NUL
+    // byte, so CString::new does not fail.
+    if let Some(cwd) = find_cwd()
+        && let Ok(cwd) = CString::new(cwd.into_os_string().into_encoded_bytes())
+    {
+        with_global_environ(|env| env.set(b"PWD", environ_flags::empty(), cwd.to_bytes()));
+    }
+    expand_paths(TMUX_CONF, &mut CFG_FILES.lock().unwrap(), true);
+    expand_paths(RETMUX_CONF, &mut RETMUX_CFG_FILES.lock().unwrap(), true);
+
+    let words: Vec<Vec<u8>> = args.iter().map(|word| word.to_bytes().to_vec()).collect();
+    let mut options = GetOpt::new(words, b"2c:CDdf:hlL:NqS:T:uUvV");
+    for opt in options.by_ref() {
+        match opt {
+            Opt::Flag(b'2') => tty_parse_features(b"256", b":,", &mut feat, None),
+            Opt::Arg(b'c', value) => set_shell_command(&value),
+            Opt::Flag(b'D') => flags |= client_flag::NOFORK,
+            Opt::Flag(b'C') => {
+                if flags.intersects(client_flag::CONTROL) {
+                    flags |= client_flag::CONTROLCONTROL;
+                } else {
+                    flags |= client_flag::CONTROL;
+                }
+            }
+            Opt::Arg(b'f', value) => {
+                if fflag == 0 {
+                    fflag = 1;
+                    CFG_FILES.lock().unwrap().clear();
+                    RETMUX_CFG_FILES.lock().unwrap().clear();
+                }
+                // An argument of a command line has no NUL byte.
+                if let Ok(file) = CString::new(value) {
+                    CFG_FILES.lock().unwrap().push(file);
+                }
+                CFG_QUIET.store(false, atomic::Ordering::Relaxed);
+            }
+            Opt::Flag(b'h') => usage(0),
+            Opt::Flag(b'V') => {
+                c_println!("tmux {}", getversion());
+                std::process::exit(0);
+            }
+            Opt::Flag(b'l') => flags |= client_flag::LOGIN,
+            Opt::Arg(b'L', value) => label = Some(until_nul(&value).to_vec()),
+            Opt::Flag(b'N') => flags |= client_flag::NOSTARTSERVER,
+            Opt::Flag(b'q') => (),
+            Opt::Arg(b'S', value) => path = Some(until_nul(&value).to_vec()),
+            Opt::Arg(b'T', value) => tty_parse_features(&value, b":,", &mut feat, None),
+            Opt::Flag(b'u') => flags |= client_flag::UTF8,
+            Opt::Flag(b'v') => log_add_level(),
+            Opt::Unknown(_) | Opt::Missing(_) => {
+                if let Some(text) = opt.error_text(&getprogname_argv0()) {
+                    _ = std::io::Write::write_all(&mut std::io::stderr(), &text);
+                }
+                usage(1)
+            }
+            _ => usage(1),
+        }
+    }
+    // The words that the scan did not use up are the command.
+    let command = args.get(options.optind()..).unwrap_or_default();
+
+    if shell_command_bytes().is_some() && !command.is_empty() {
+        usage(1);
+    }
+    if flags.intersects(client_flag::NOFORK) && !command.is_empty() {
+        usage(1);
+    }
+
+    /*
+    // TODO no pledge on linux
+        if pledge("stdio rpath wpath cpath flock fattr unix getpw sendfd recvfd proc exec tty ps", null_mut()) != 0 {
+            err(1, "pledge");
+    }
+    */
+
+    // tmux is a UTF-8 terminal, so if TMUX is set, assume UTF-8.
+    // Otherwise, if the user has set LC_ALL, LC_CTYPE or LANG to contain
+    // UTF-8, it is a safe assumption that either they are using a UTF-8
+    // terminal, or if not they know that output from UTF-8-capable
+    // programs may be wrong.
+    // The values are bytes: they are kept, also when they are not valid UTF-8. The first of the
+    // three that is set and not empty is the locale.
+    if std::env::var_os("TMUX").is_some() {
+        flags |= client_flag::UTF8;
+    } else {
+        let s = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+            .into_encoded_bytes()
+            .to_ascii_lowercase();
+
+        if s.windows(5).any(|w| w == b"utf-8") || s.windows(4).any(|w| w == b"utf8") {
+            flags |= client_flag::UTF8;
+        }
+    }
+
+    options_make_global_defaults();
+
+    // The default shell comes from SHELL or from the user's passwd entry if available.
+    _ = options_write(OptionsOwner::GlobalSession, |oo| {
+        oo.set_string("default-shell", false, &getshell());
+    });
+
+    // Override keys to vi if VISUAL or EDITOR are set. The bytes are kept, also when they are
+    // not valid UTF-8.
+    if let Some(s) = std::env::var_os("VISUAL").or_else(|| std::env::var_os("EDITOR")) {
+        let s = s.as_encoded_bytes();
+        _ = options_write(OptionsOwner::Server, |oo| oo.set_string("editor", false, s));
+
+        let s = s
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(s, |i| &s[i + 1..]);
+
+        let keys = if s.windows(2).any(|w| w == b"vi") {
+            modekey::MODEKEY_VI
+        } else {
+            modekey::MODEKEY_EMACS
+        };
+        options_write(OptionsOwner::GlobalSession, |oo| {
+            oo.set_number("status-keys", keys as _);
+        });
+        options_write(OptionsOwner::GlobalWindow, |oo| {
+            oo.set_number("mode-keys", keys as _);
+        });
+    }
+
+    // If socket is specified on the command-line with -S or -L, it is
+    // used. Otherwise, $TMUX is checked and if that fails "default" is
+    // used.
+    if path.is_none()
+        && label.is_none()
+        && let Some(s) = std::env::var_os("TMUX")
+        && let s = s.as_encoded_bytes()
+        && s.first().is_some_and(|&first| first != b',')
+    {
+        let end = s.iter().position(|&b| b == b',').unwrap_or(s.len());
+        path = Some(until_nul(&s[..end]).to_vec());
+    }
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let made = match make_label(label.as_deref()) {
+                Ok(made) => made,
+                Err(cause) => {
+                    let line = [cause.as_slice(), b"\n"].concat();
+                    _ = std::io::Write::write_all(&mut std::io::stderr(), &line);
+                    std::process::exit(1);
+                }
+            };
+            flags |= client_flag::DEFAULTSOCKET;
+            made
+        }
+    };
+    set_socket_path(&path);
+
+    // The retmux commands that run here and need no server (src/persist_saves.rs).
+    let words: Vec<Vec<u8>> = command
+        .iter()
+        .map(|word| word.to_bytes().to_vec())
+        .collect();
+    if let Some(status) = crate::persist_saves::client_command(&words, until_nul(&path)) {
+        std::process::exit(status);
+    }
+
+    // Pass control to the client: its argv is the command.
+    std::process::exit(client_main(command, flags, feat))
 }
 
 #[cfg(test)]
@@ -661,10 +648,22 @@ mod tests {
     use super::*;
 
     fn clean(name: &[u8], untrusted: bool) -> Option<String> {
-        let mut name = name.to_vec();
-        name.push(b'\0');
-        // SAFETY: name is a NUL terminated string.
-        unsafe { clean_name(name.as_ptr(), untrusted) }
+        clean_name_bytes(name, untrusted)
+    }
+
+    #[test]
+    fn shell_argv0_is_the_name_after_the_last_slash() {
+        assert_eq!(shell_argv0_bytes(b"/bin/sh", false), b"sh");
+        assert_eq!(shell_argv0_bytes(b"/bin/sh", true), b"-sh");
+        assert_eq!(shell_argv0_bytes(b"sh", false), b"sh");
+        assert_eq!(shell_argv0_bytes(b"sh", true), b"-sh");
+        // A path that ends with a slash, and a slash alone, give the whole path.
+        assert_eq!(shell_argv0_bytes(b"/bin/", false), b"/bin/");
+        assert_eq!(shell_argv0_bytes(b"/", true), b"-/");
+        assert_eq!(shell_argv0_bytes(b"", false), b"");
+        // The bytes are kept, and the path ends at a NUL byte.
+        assert_eq!(shell_argv0_bytes(b"/a\xe9/b\x80", false), b"b\x80");
+        assert_eq!(shell_argv0_bytes(b"/bin/sh\0/x", false), b"sh");
     }
 
     // : and . are allowed in every name; # is kept unless it starts #( in an untrusted name.
@@ -707,10 +706,7 @@ mod tests {
     }
 
     fn check(name: &[u8]) -> bool {
-        let mut name = name.to_vec();
-        name.push(b'\0');
-        // SAFETY: name is a NUL terminated string.
-        unsafe { check_name(name.as_ptr()) }
+        check_name_bytes(name)
     }
 
     #[test]
@@ -726,5 +722,34 @@ mod tests {
     #[test]
     fn clean_name_of_nothing_is_nothing() {
         assert_eq!(clean(b"", true), Some(String::new()));
+    }
+
+    fn shell_ok(path: &[u8]) -> bool {
+        checkshell_bytes(path)
+    }
+
+    #[test]
+    fn checkshell_takes_an_absolute_path_of_an_executable_file() {
+        assert!(shell_ok(b"/bin/sh"));
+        // A relative path, an empty path, a file that is not executable, and a path that is not
+        // there.
+        assert!(!shell_ok(b"bin/sh"));
+        assert!(!shell_ok(b""));
+        assert!(!shell_ok(b"/etc/passwd"));
+        assert!(!shell_ok(b"/nonexistent/sh"));
+    }
+
+    #[test]
+    fn checkshell_refuses_the_program_itself() {
+        let exe = std::env::current_exe().unwrap();
+        let path = std::os::unix::ffi::OsStrExt::as_bytes(exe.as_os_str()).to_vec();
+        assert!(!shell_ok(&path));
+    }
+
+    #[test]
+    fn checkshell_ends_at_the_first_nul() {
+        // The path is "/bin/sh" up to the NUL, so the bytes after it do not count.
+        assert!(shell_ok(b"/bin/sh\0/nonexistent"));
+        assert!(!shell_ok(b"/nonexistent\0/bin/sh"));
     }
 }

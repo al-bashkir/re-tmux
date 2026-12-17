@@ -14,29 +14,44 @@
 
 // a custom version of setproctitle which just supports our usage:
 // setproctitle( c!("%s (%s)"), name, socket_path);
+#![expect(unsafe_code, reason = "FFI: calls libc (snprintf and prctl)")]
+
+/// Set the name of the process to `tmux: NAME (SOCKET)`, cut to the 15 bytes that the kernel keeps.
+///
+/// # Safety
+///
+/// `name` and `socket_path` must point to NUL-terminated strings that live for the call.
 #[cfg(target_os = "linux")]
 pub unsafe fn setproctitle_(_fmt: *const u8, name: *const u8, socket_path: *const u8) {
     use crate::libc;
 
+    // SAFETY: the caller gives C strings for `name` and `socket_path`. snprintf writes at most
+    // `title.len()` bytes (with the NUL) to `title`, and the cut after it stays inside `title`.
     unsafe {
         let mut title: [u8; 16] = [0; 16];
 
         let used = libc::snprintf(
-            &raw mut title as _,
+            (&raw mut title).cast(),
             title.len(),
             c"tmux: %s (%s)".as_ptr(),
             name,
             socket_path,
         );
         if used >= title.len() as i32 {
-            let cp = libc::strrchr(&raw const title as *const u8, b' ' as i32);
+            let cp = libc::strrchr((&raw const title).cast(), b' ' as i32);
             if !cp.is_null() {
                 *cp = b'\0';
             }
         }
-        libc::prctl(libc::PR_SET_NAME, &raw const title as *const u8);
+        libc::prctl(libc::PR_SET_NAME, (&raw const title).cast::<u8>());
     }
 }
 
+/// Do nothing: macOS keeps the name of the process.
+///
+/// # Safety
+///
+/// There is no condition: the function reads none of its arguments. It is `unsafe` only to have
+/// the same signature as the Linux function, which reads two C strings.
 #[cfg(target_os = "macos")]
 pub unsafe fn setproctitle_(_: *const u8, _: *const u8, _: *const u8) {}

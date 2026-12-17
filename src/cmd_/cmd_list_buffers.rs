@@ -11,6 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
 
 use crate::*;
 
@@ -22,51 +23,40 @@ pub static CMD_LIST_BUFFERS_ENTRY: cmd_entry = cmd_entry {
     usage: "[-F format] [-f filter] [-O order]",
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_list_buffers_exec,
+    exec: CmdExec::Safe(cmd_list_buffers_exec),
     source: cmd_entry_flag::zeroed(),
     target: cmd_entry_flag::zeroed(),
 };
 
-unsafe fn cmd_list_buffers_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
+const LIST_BUFFERS_TEMPLATE: &[u8] = b"#{buffer_name}: #{buffer_size} bytes: \"#{buffer_sample}\"";
 
-        let mut template: *const u8 = args_get(args, b'F');
-        if template.is_null() {
-            template = c!("#{buffer_name}: #{buffer_size} bytes: \"#{buffer_sample}\"");
+fn cmd_list_buffers_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+
+    let template = args
+        .flag_values(b'F')
+        .last()
+        .and_then(args_value::as_bytes)
+        .unwrap_or(LIST_BUFFERS_TEMPLATE);
+    let filter = args.flag_values(b'f').last().and_then(args_value::as_bytes);
+
+    let Some(sort_crit) = sort_criteria_of_args_checked(args, item) else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+
+    for name in sort_get_buffer_names(&sort_crit) {
+        let mut ft = FormatTree::new(
+            cmdq_get_client_id(item),
+            Some(item),
+            FORMAT_NONE,
+            format_flags::empty(),
+        );
+        ft.defaults_paste_buffer(&name);
+
+        if filter.is_none_or(|filter| format_true_bytes(&ft.expand(filter))) {
+            cmdq_print_bytes_id(item, &ft.expand(template));
         }
-        let filter = args_get(args, b'f');
-
-        let Some(sort_crit) = sort_criteria_from_args_checked(args, item) else {
-            return cmd_retval::CMD_RETURN_ERROR;
-        };
-
-        for pb in sort_get_buffers(&sort_crit) {
-            let ft = format_create(
-                cmdq_get_client(item),
-                item,
-                FORMAT_NONE,
-                format_flags::empty(),
-            );
-            format_defaults_paste_buffer(ft, pb);
-
-            let flag;
-            if !filter.is_null() {
-                let expanded = format_expand(ft, filter);
-                flag = format_true(expanded);
-                free_(expanded);
-            } else {
-                flag = true;
-            }
-            if flag {
-                let line = format_expand(ft, template);
-                cmdq_print_bytes(item, CStr::from_ptr(line.cast()).to_bytes());
-                free_(line);
-            }
-
-            format_free(ft);
-        }
-
-        cmd_retval::CMD_RETURN_NORMAL
     }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

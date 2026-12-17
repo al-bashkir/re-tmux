@@ -11,9 +11,9 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::compat::queue::tailq_first;
-use crate::libc::strtol;
-use crate::options_::*;
+#![forbid(unsafe_code)]
+
+use crate::libc::strtol_prefix;
 use crate::*;
 
 pub static CMD_SEND_KEYS_ENTRY: cmd_entry = cmd_entry {
@@ -29,7 +29,7 @@ pub static CMD_SEND_KEYS_ENTRY: cmd_entry = cmd_entry {
         .union(cmd_flag::CMD_CLIENT_CFLAG)
         .union(cmd_flag::CMD_CLIENT_CANFAIL)
         .union(cmd_flag::CMD_READONLY),
-    exec: cmd_send_keys_exec,
+    exec: CmdExec::Safe(cmd_send_keys_exec),
 
     source: cmd_entry_flag::zeroed(),
 };
@@ -44,232 +44,253 @@ pub static CMD_SEND_PREFIX_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_send_keys_exec,
+    exec: CmdExec::Safe(cmd_send_keys_exec),
     source: cmd_entry_flag::zeroed(),
 };
 
-pub unsafe fn cmd_send_keys_inject_key(
-    item: *mut cmdq_item,
-    mut after: *mut cmdq_item,
-    args: *mut args,
+/// Send a key to a pane, with the session and the winlink of the target.
+fn pane_key(wp: PaneId, tc: Option<ClientId>, target: &cmd_find_state, key: key_code) -> i32 {
+    window_pane_key_ids(wp, tc, target.s, target.wl, key, None)
+}
+
+/// The number option `name` of a session.
+fn session_number(s: Option<SessionId>, name: &str) -> Option<i64> {
+    with_state(|st| {
+        st.sessions
+            .with_any(s?, |s| s.options.as_deref().map(|oo| oo.number(name)))
+    })
+    .flatten()
+}
+
+/// Send the key to the pane of the target, or run the binding of the key in the key table of the
+/// mode of the pane, or make the client handle it (-K). It gives back the item that the next key
+/// goes after.
+pub fn cmd_send_keys_inject_key(
+    item: CmdqItemId,
+    mut after: Option<CmdqItemId>,
+    args: &args,
     key: key_code,
-) -> *mut cmdq_item {
-    unsafe {
-        let target = cmdq_get_target(item);
-        let tc = cmdq_get_target_client(item);
-        let s = (*target).s;
-        let wl = (*target).wl;
-        let wp = (*target).wp;
+) -> Option<CmdqItemId> {
+    let target = cmdq_get_target_id(item);
+    let tc = cmdq_get_target_client_id(item);
+    let wp = target.wp?;
 
-        if args_has(args, 'K') {
-            if tc.is_null() {
-                return item;
-            }
-            let event = Box::leak(Box::new(key_event {
-                client: null_mut(),
-                key: key | KEYC_SENT,
-                m: zeroed(),
-                buf: null_mut(),
-                len: 0,
-            })) as *mut key_event;
-            let mut new_after = after;
-            if after.is_null() {
-                if server_client_handle_key(tc, event) != 0 {
-                    return item;
+    if args.has(b'K') {
+        let Some(tc) = tc else {
+            return Some(item);
+        };
+        // The client code owns the event if it queues it (the callback of the queue frees it) and
+        // gives it back if it does not. `after` is an item that is in a queue.
+        let event = Box::new(key_event {
+            client: None,
+            key: key | KEYC_SENT,
+            m: mouse_event::default(),
+            buf: None,
+        });
+        match after {
+            None => {
+                if server_client_handle_key(tc, event).is_ok() {
+                    return Some(item);
                 }
-            } else if server_client_handle_key_after(tc, event, after, &raw mut new_after) != 0 {
-                return new_after;
             }
-            free_((*event).buf);
-            free_(event);
-            return item;
-        }
-
-        let wme = tailq_first(&raw mut (*wp).modes);
-        if wme.is_null() || (*(*wme).mode).key_table.is_none() {
-            if window_pane_key(wp, tc, s, wl, key, null_mut()) != 0 {
-                return null_mut();
+            Some(after) => {
+                let (result, last) = server_client_handle_key_after(tc, event, after);
+                if result.is_ok() {
+                    return last;
+                }
             }
-            return item;
         }
-
-        let table = key_bindings_get_table((*(*wme).mode).key_table.unwrap()(wme), true);
-
-        let bd = key_bindings_get(NonNull::new(table).unwrap(), key & !KEYC_MASK_FLAGS);
-        if !bd.is_null() {
-            (*table).references += 1;
-            after = key_bindings_dispatch(bd, after, tc, null_mut(), target);
-            key_bindings_unref_table(table);
-        }
-        after
+        return Some(item);
     }
+
+    let Some(mode) = window_pane_mode_first_id(wp) else {
+        if pane_key(wp, tc, &target, key) != 0 {
+            return None;
+        }
+        return Some(item);
+    };
+    let Some(table_name) = window_mode_key_table_id(mode) else {
+        if pane_key(wp, tc, &target, key) != 0 {
+            return None;
+        }
+        return Some(item);
+    };
+
+    // The table is made if it is not there (as the mode needs it).
+    if let Some(table) = key_tables_get(table_name.to_bytes(), true) {
+        // The binding is a copy (it shares its commands), so the dispatch needs no borrow of the
+        // table. The reference keeps the table while the binding runs, and it is given back after.
+        if let Some(bd) = key_bindings_get_copy(table, key & !KEYC_MASK_FLAGS) {
+            key_tables_ref(table);
+            after = key_bindings_dispatch(&bd, after, tc, None, Some(&target));
+            key_tables_unref(table);
+        }
+    }
+    after
 }
 
-pub unsafe fn cmd_send_keys_inject_string(
-    item: *mut cmdq_item,
-    mut after: *mut cmdq_item,
-    args: *mut args,
-    i: i32,
-) -> *mut cmdq_item {
-    unsafe {
-        let s = args_string(args, i as u32);
-        let ud: *mut utf8_data;
-        let mut loop_: *mut utf8_data;
-        let mut uc: utf8_char = 0;
-        let mut key: key_code;
-        let mut endptr: *mut u8 = null_mut();
+/// Send the keys of a string: the key that it names, or else its characters (-l), or the byte of
+/// a hexadecimal number (-H).
+pub fn cmd_send_keys_inject_string(
+    item: CmdqItemId,
+    mut after: Option<CmdqItemId>,
+    args: &args,
+    i: u32,
+) -> Option<CmdqItemId> {
+    let s = args.string(i).unwrap_or_default();
 
-        if args_has(args, 'H') {
-            let n = strtol(s, &raw mut endptr, 16);
-            if *s == b'\0' || !(0..=0xff).contains(&n) || *endptr != b'\0' {
-                return item;
-            }
-            return cmd_send_keys_inject_key(item, after, args, KEYC_LITERAL | n as u64);
+    if args.has(b'H') {
+        let (n, taken) = strtol_prefix(s.to_bytes(), 16);
+        if s.is_empty() || !(0..=0xff).contains(&n) || taken != s.to_bytes().len() {
+            return Some(item);
         }
-
-        let mut literal = args_has(args, 'l');
-        if !literal {
-            key = key_string_lookup_string(s);
-            if key != KEYC_NONE && key != KEYC_UNKNOWN {
-                after = cmd_send_keys_inject_key(item, after, args, key);
-                if !after.is_null() {
-                    return after;
-                }
-            }
-            literal = true;
-        }
-        if literal {
-            ud = utf8_fromcstr(s);
-            loop_ = ud;
-            while (*loop_).size != 0 {
-                if (*loop_).size == 1 && (*loop_).data[0] <= 0x7f {
-                    key = (*loop_).data[0] as _;
-                } else {
-                    if utf8_from_data(loop_, &raw mut uc) != utf8_state::UTF8_DONE {
-                        loop_ = loop_.add(1);
-                        continue;
-                    }
-                    key = uc as _;
-                }
-                after = cmd_send_keys_inject_key(item, after, args, key);
-                loop_ = loop_.add(1);
-            }
-            free_(ud);
-        }
-        after
+        return cmd_send_keys_inject_key(item, after, args, KEYC_LITERAL | n as u64);
     }
+
+    let mut literal = args.has(b'l');
+    if !literal {
+        let key = key_string_lookup_string(s.to_bytes());
+        if key != KEYC_NONE && key != KEYC_UNKNOWN {
+            after = cmd_send_keys_inject_key(item, after, args, key);
+            if after.is_some() {
+                return after;
+            }
+        }
+        literal = true;
+    }
+    if literal {
+        for ud in utf8_from_bytes(s.to_bytes()) {
+            let key: key_code = if ud.size == 1 && ud.data[0] <= 0x7f {
+                ud.data[0] as _
+            } else {
+                let (state, uc) = utf8_from_data(&ud);
+                if state != utf8_state::UTF8_DONE {
+                    continue;
+                }
+                uc as _
+            };
+            after = cmd_send_keys_inject_key(item, after, args, key);
+        }
+    }
+    after
 }
 
-pub unsafe fn cmd_send_keys_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let target = cmdq_get_target(item);
-        let tc = cmdq_get_target_client(item);
-        let mut s = (*target).s;
-        let wl = (*target).wl;
-        let mut wp = (*target).wp;
-        let event = cmdq_get_event(item);
-        let mut m = &raw mut (*event).m;
-        let wme = tailq_first(&raw mut (*wp).modes);
-        let mut after: *mut cmdq_item = item;
-        let mut np: u32 = 1;
-        let count = args_count(args);
-        let mut cause: *mut u8 = null_mut();
+fn cmd_send_keys_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let tc = cmdq_get_target_client_id(item);
+    let Some(wp) = target.wp else {
+        return cmd_retval::CMD_RETURN_ERROR;
+    };
+    let Some(event) = cmdq_get_event_id(item) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let m = event.m;
+    let mode = window_pane_mode_first_id(wp);
+    let mut after = Some(item);
+    let mut np: u32 = 1;
+    let count = args.count();
 
-        // A read-only client must not send keys: check the client that runs the command as well
-        // as the target client (with -c or the best client they are not the same).
-        let issuer = cmdq_get_client(item);
-        let issuer_readonly =
-            !issuer.is_null() && (*issuer).flags.intersects(client_flag::READONLY);
-        if (issuer_readonly || (!tc.is_null() && (*tc).flags.intersects(client_flag::READONLY)))
-            && !args_has(args, 'X')
+    // A read-only client must not send keys: check the client that runs the command as well
+    // as the target client (with -c or the best client they are not the same).
+    let readonly = |c: Option<ClientId>| {
+        c.and_then(client_flags_and_session)
+            .is_some_and(|(flags, _)| flags.intersects(client_flag::READONLY))
+    };
+    let issuer = cmdq_get_client_id(item);
+    let issuer_readonly = readonly(issuer);
+    if (issuer_readonly || readonly(tc)) && !args.has(b'X') {
+        cmdq_error_id!(item, "client is read-only");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    if args.has(b'N') {
+        match args.strtonum_expand(item, b'N', 1, i64::from(u32::MAX)) {
+            Ok(n) => np = n as u32,
+            Err(cause) => {
+                cmdq_error_id!(item, "repeat count {}", cause.to_string_lossy());
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        }
+        if let Some(mode) = mode
+            && (args.has(b'X') || count == 0)
         {
-            cmdq_error!(item, "client is read-only");
+            if !window_mode_has_command_id(mode) {
+                cmdq_error_id!(item, "not in a mode");
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+            window_mode_set_prefix(mode, np);
+        }
+    }
+
+    if args.has(b'X') {
+        let Some(mode) = mode.filter(|&mode| window_mode_has_command_id(mode)) else {
+            cmdq_error_id!(item, "not in a mode");
             return cmd_retval::CMD_RETURN_ERROR;
-        }
+        };
+        // The mode refuses the copy commands for a read-only client: give it the issuer then.
+        let c = if issuer_readonly { issuer } else { tc };
+        // The mouse event is the local copy, which the mode reads for this call only.
+        window_mode_command_id(mode, c, target.s, target.wl, args, m.valid.then_some(&m));
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
 
-        if args_has(args, 'N') {
-            np = args_strtonum_and_expand(args, b'N', 1, u32::MAX as i64, item, &raw mut cause)
-                as u32;
-            if !cause.is_null() {
-                cmdq_error!(item, "repeat count {}", _s(cause));
-                free_(cause);
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            if !wme.is_null() && (args_has(args, 'X') || count == 0) {
-                if (*(*wme).mode).command.is_none() {
-                    cmdq_error!(item, "not in a mode");
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-                (*wme).prefix = np;
-            }
-        }
+    if args.has(b'M') {
+        let Some(MousePane {
+            session,
+            pane: Some(mouse_wp),
+            ..
+        }) = mouse_pane(&m)
+        else {
+            cmdq_error_id!(item, "no mouse target");
+            return cmd_retval::CMD_RETURN_ERROR;
+        };
+        // The session is the one of the mouse; the winlink is the one of the target, as in tmux.
+        window_pane_key_ids(mouse_wp, tc, Some(session), target.wl, m.key, Some(&m));
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
 
-        if args_has(args, 'X') {
-            if wme.is_null() || (*(*wme).mode).command.is_none() {
-                cmdq_error!(item, "not in a mode");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            if !(*m).valid {
-                m = null_mut();
-            }
-            // The mode refuses the copy commands for a read-only client: give it the issuer then.
-            let c = if issuer_readonly { issuer } else { tc };
-            (*(*wme).mode).command.unwrap()(NonNull::new_unchecked(wme), c, s, wl, args, m);
+    if std::ptr::eq(self_.entry, &raw const CMD_SEND_PREFIX_ENTRY) {
+        let name = if args.has(b'2') { "prefix2" } else { "prefix" };
+        let key =
+            u64::try_from(session_number(target.s, name).unwrap_or_default()).unwrap_or_default();
+        cmd_send_keys_inject_key(item, Some(item), args, key);
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    if args.has(b'R') {
+        with_state(|st| {
+            st.panes
+                .with_mut(wp, |p| colour_palette_clear(Some(&mut p.palette)))
+        });
+        input_reset_pane(wp, 1);
+        with_state(|st| {
+            st.panes.with_mut(wp, |p| {
+                p.flags |= window_pane_flags::PANE_STYLECHANGED
+                    | window_pane_flags::PANE_THEMECHANGED
+                    | window_pane_flags::PANE_REDRAW;
+            })
+        });
+    }
+
+    if count == 0 {
+        if args.has(b'N') || args.has(b'R') {
             return cmd_retval::CMD_RETURN_NORMAL;
         }
-
-        if args_has(args, 'M') {
-            wp = transmute_ptr(cmd_mouse_pane(m, &raw mut s, null_mut()));
-            if wp.is_null() {
-                cmdq_error!(item, "no mouse target");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            window_pane_key(wp, tc, s, wl, (*m).key, m);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_SEND_PREFIX_ENTRY) {
-            let key = if args_has(args, '2') {
-                options_get_number___::<u64>(&*(*s).options, "prefix2")
-            } else {
-                options_get_number___::<u64>(&*(*s).options, "prefix")
-            };
-            cmd_send_keys_inject_key(item, item, args, key);
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        if args_has(args, 'R') {
-            colour_palette_clear(Some(&mut (*wp).palette));
-            input_reset((*wp).ictx, 1);
-            (*wp).flags |= window_pane_flags::PANE_STYLECHANGED
-                | window_pane_flags::PANE_THEMECHANGED
-                | window_pane_flags::PANE_REDRAW;
-        }
-
-        if count == 0 {
-            if args_has(args, 'N') || args_has(args, 'R') {
-                return cmd_retval::CMD_RETURN_NORMAL;
-            }
-            after = if args_has(args, 'K') {
-                item
-            } else {
-                null_mut()
-            };
-            while np != 0 {
-                after = cmd_send_keys_inject_key(item, after, args, (*event).key);
-                np -= 1;
-            }
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
+        after = args.has(b'K').then_some(item);
         while np != 0 {
-            for i in 0..count {
-                after = cmd_send_keys_inject_string(item, after, args, i as i32);
-            }
+            after = cmd_send_keys_inject_key(item, after, args, event.key);
             np -= 1;
         }
-
-        cmd_retval::CMD_RETURN_NORMAL
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+
+    while np != 0 {
+        for i in 0..count {
+            after = cmd_send_keys_inject_string(item, after, args, i);
+        }
+        np -= 1;
+    }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

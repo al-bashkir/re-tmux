@@ -2,6 +2,8 @@
 //! build the sessions, windows and panes again, and the pure rules around it. Every name, path and
 //! text is bytes: nothing here turns them into `String`.
 
+#![forbid(unsafe_code)]
+
 use crate::bar_plugin::sh_quote;
 
 /// The version of the file format that `encode` writes and `decode` reads.

@@ -24,12 +24,11 @@
     non_camel_case_types,
     reason = "this lint is here instead of in Cargo.toml because of a bug in rust analyzer"
 )]
+#![deny(unsafe_code)]
 
 mod libc;
-pub(crate) use crate::libc::errno;
 pub(crate) use crate::libc::*;
 pub(crate) use crate::libc::{c_eprintln, c_println};
-pub(crate) use crate::libc::{free_, memcpy_, memcpy__, streq_};
 
 // libevent2
 mod event_;
@@ -71,6 +70,7 @@ cfg_pub_mods! {
     mod compat;
     mod control;
     mod control_notify;
+    mod control_state;
     mod environ_;
     mod events;
     mod events_payload;
@@ -93,8 +93,12 @@ cfg_pub_mods! {
     mod layout;
     mod layout_custom;
     mod layout_json;
+    mod layout_ops;
     mod layout_set;
+    mod layout_size;
+    mod layout_tree;
     mod menu_;
+    mod mode_editor;
     mod mode_tree;
     mod monitor;
     mod names;
@@ -109,6 +113,7 @@ cfg_pub_mods! {
     mod proc;
     mod prompt_;
     mod prompt_history;
+    mod rb_index;
     mod regsub;
     mod resize;
     mod screen_;
@@ -124,6 +129,7 @@ cfg_pub_mods! {
     mod spawn;
     mod status;
     mod style_;
+    mod sys;
     mod tmux;
     mod tmux_protocol;
     mod tty_;
@@ -145,22 +151,20 @@ cfg_pub_mods! {
     mod window_switch;
     mod window_tree;
     mod window_visible;
-    mod xmalloc;
 }
 
 #[macro_use] // log_debug
 mod log;
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp,
-    collections::LinkedList,
+    collections::VecDeque,
     ffi::{
         CStr, CString, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulonglong, c_void,
     },
-    mem::{MaybeUninit, size_of, zeroed},
-    ptr::{NonNull, addr_of, addr_of_mut, null, null_mut},
-    rc::Rc,
+    mem::size_of,
+    ptr::{NonNull, null_mut},
     sync::{
         Mutex,
         atomic::{self, AtomicBool, AtomicU32, AtomicU64},
@@ -185,18 +189,17 @@ use crate::{
     cfg_::*,
     client_::*,
     cmd_::{
-        cmd_attach_session::cmd_attach_session,
         cmd_find::*,
-        cmd_log_argv,
         cmd_queue::*,
         cmd_wait_for::{cmd_wait_for_client_lost, cmd_wait_for_flush},
         *,
     },
     cmd_parse::*,
     colour::*,
-    compat::{imsg::imsg, queue::*, strtonum, tree::*, *}, /* strtonum need to disambiguate from libc on macos */
-    control::{control_notify_write, control_write, *},
+    compat::*,
+    control::*,
     control_notify::*,
+    control_state::*,
     environ_::*,
     events::*,
     events_payload::*,
@@ -205,7 +208,6 @@ use crate::{
     format_draw_::*,
     fuzzy::*,
     grid_::*,
-    grid_reader_::*,
     grid_view::*,
     hooks::*,
     hyperlinks_::*,
@@ -220,11 +222,14 @@ use crate::{
     layout_custom::*,
     layout_json::*,
     layout_set::*,
+    layout_size::*,
+    layout_tree::*,
     menu_::*,
+    mode_editor::ModeEditor,
     mode_tree::*,
     monitor::*,
     names::*,
-    options_::{options, options_array_item},
+    options_::options,
     options_table::*,
     osdep::*,
     paste::*,
@@ -233,6 +238,7 @@ use crate::{
     proc::*,
     prompt_::*,
     prompt_history::*,
+    rb_index::RbIndex,
     regsub::regsub,
     resize::*,
     screen_::*,
@@ -260,22 +266,23 @@ use crate::{
     utf8_combined::*,
     window_::*,
     window_border::*,
-    window_buffer::WINDOW_BUFFER_MODE,
-    window_client::WINDOW_CLIENT_MODE,
-    window_clock::{WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
-    window_copy::{window_copy_add, *},
-    window_customize::WINDOW_CUSTOMIZE_MODE,
-    window_panes_::WINDOW_PANES_MODE,
-    window_switch::{WINDOW_SWITCH_MODE, window_switch_zoom},
-    window_tree::WINDOW_TREE_MODE,
+    window_buffer::{BufferMode, WINDOW_BUFFER_MODE},
+    window_client::{ClientMode, WINDOW_CLIENT_MODE, window_client_how_many},
+    window_clock::{ClockMode, WINDOW_CLOCK_MODE, WINDOW_CLOCK_TABLE},
+    window_copy::*,
+    window_customize::{CustomizeMode, WINDOW_CUSTOMIZE_MODE},
+    window_panes_::{PanesMode, WINDOW_PANES_MODE},
+    window_switch::{SwitchMode, WINDOW_SWITCH_MODE, window_switch_zoom},
+    window_tree::{TreeMode, WINDOW_TREE_MODE},
     window_visible::*,
-    xmalloc::*,
 };
 
 #[cfg(feature = "sixel")]
 mod image_;
 #[cfg(feature = "sixel")]
 mod image_sixel;
+#[cfg(feature = "sixel")]
+use image_::{ImageId, ImageList};
 #[cfg(feature = "sixel")]
 use image_sixel::sixel_image;
 
@@ -302,9 +309,12 @@ const RETMUX_CONF: &str = env_or!(
     "/etc/retmux.conf:~/.retmux.conf:$XDG_CONFIG_HOME/retmux/retmux.conf:~/.config/retmux/retmux.conf"
 );
 const TMUX_SOCK: &str = env_or!("TMUX_SOCK", "$TMUX_TMPDIR:/tmp/");
-/// Mode bits that must not be set on the socket directory (default o+rwx).
-const TMUX_SOCK_PERM: ::libc::mode_t = 7;
-const TMUX_TERM: &str = env_or!("TMUX_TERM", "screen");
+/// Mode bits that must not be set on the socket directory (default o+rwx). The type is the one of
+/// `Metadata::mode`: `mode_t` is 16 bits on macOS.
+const TMUX_SOCK_PERM: u32 = 7;
+/// The default of `default-terminal`: `tmux-256color`, as tmux 3.8 picks on a host with that
+/// terminfo entry. A build for a host without it sets `TMUX_TERM` (C: `configure --with-TERM`).
+const TMUX_TERM: &str = env_or!("TMUX_TERM", "tmux-256color");
 /// Whether the mouse option is on by default (tmux builds with `TMUX_MOUSE=1`).
 const TMUX_MOUSE: i64 = 1;
 const TMUX_LOCK_CMD: &str = env_or!("TMUX_LOCK_CMD", "lock -np");
@@ -313,49 +323,10 @@ const TMUX_LOCK_CMD: &str = env_or!("TMUX_LOCK_CMD", "lock -np");
 const _PATH_TTY: *const u8 = c!("/dev/tty");
 const _PATH_BSHELL: *const u8 = c!("/bin/sh");
 const _PATH_BSHELL_STR: &str = "/bin/sh";
-const _PATH_DEFPATH: *const u8 = c!("/usr/bin:/bin");
-const _PATH_DEV: *const u8 = c!("/dev/");
+const _PATH_DEFPATH_STR: &str = "/usr/bin:/bin";
 const _PATH_DEVNULL: *const u8 = c!("/dev/null");
 const _PATH_VI: &str = "/usr/bin/vi";
-const SIZEOF_PATH_DEV: usize = 6;
 const TTY_NAME_MAX: usize = 32;
-
-#[inline]
-const fn transmute_ptr<T>(value: Option<NonNull<T>>) -> *mut T {
-    match value {
-        Some(ptr) => ptr.as_ptr(),
-        None => null_mut(),
-    }
-}
-
-#[inline]
-const unsafe fn ptr_to_ref<'a, T>(value: *const T) -> Option<&'a T> {
-    unsafe { if value.is_null() { None } else { Some(&*value) } }
-}
-
-#[inline]
-const unsafe fn ptr_to_mut_ref<'a, T>(value: *mut T) -> Option<&'a mut T> {
-    unsafe {
-        if value.is_null() {
-            None
-        } else {
-            Some(&mut *value)
-        }
-    }
-}
-
-// discriminant structs
-struct discr_all_entry;
-struct discr_centry;
-struct discr_by_uri_entry;
-struct discr_by_inner_entry;
-struct discr_entry;
-struct discr_name_entry;
-struct discr_pending_entry;
-struct discr_sentry;
-struct discr_time_entry;
-struct discr_wentry;
-struct discr_zentry;
 
 /// Minimum and maximum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
@@ -659,7 +630,7 @@ enum tty_code_code {
     TTYC_XT,
 }
 
-const WHITESPACE: *const u8 = c!("\t ");
+const WHITESPACE: &[u8] = b"\t ";
 
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq, num_enum::TryFromPrimitive)]
@@ -869,6 +840,17 @@ struct grid_cell {
 }
 
 impl grid_cell {
+    /// All zero: no character, no attributes, colour 0 (not the default colour, which is 8).
+    const ZERO: Self = Self::new(
+        utf8_data::new(*b"", 0, 0, 0),
+        grid_attr::empty(),
+        grid_flag::empty(),
+        0,
+        0,
+        0,
+        0,
+    );
+
     const fn new(
         data: utf8_data,
         attr: grid_attr,
@@ -891,6 +873,7 @@ impl grid_cell {
 }
 
 /// Grid extended cell entry.
+#[derive(Copy, Clone, Default)]
 #[repr(C, packed)]
 struct grid_extd_entry {
     data: utf8_char,
@@ -902,25 +885,65 @@ struct grid_extd_entry {
     link: u32,
 }
 
+/// A cell in a line. The 4 bytes are the attribute, the foreground colour, the background colour
+/// and the byte of the character; for an extended cell they are the offset of its entry in the
+/// extended data of the line, as a `u32` in the byte order of the machine (as the union of C).
 #[derive(Copy, Clone)]
 #[repr(C)]
-struct grid_cell_entry_data {
-    attr: u8,
-    fg: u8,
-    bg: u8,
-    data: u8,
-}
-
-#[repr(C)]
-union grid_cell_entry_union {
-    offset: u32,
-    data: grid_cell_entry_data,
-}
-
-#[repr(C, packed)]
 struct grid_cell_entry {
-    union_: grid_cell_entry_union,
+    bytes: [u8; 4],
     flags: grid_flag,
+}
+
+impl grid_cell_entry {
+    const fn new(attr: u8, fg: u8, bg: u8, data: u8, flags: grid_flag) -> Self {
+        Self {
+            bytes: [attr, fg, bg, data],
+            flags,
+        }
+    }
+
+    /// The offset of the extended entry (for a cell with the flag `EXTENDED`).
+    fn offset(self) -> u32 {
+        u32::from_ne_bytes(self.bytes)
+    }
+
+    fn set_offset(&mut self, offset: u32) {
+        self.bytes = offset.to_ne_bytes();
+    }
+
+    fn attr(self) -> u8 {
+        self.bytes[0]
+    }
+
+    fn fg(self) -> u8 {
+        self.bytes[1]
+    }
+
+    fn bg(self) -> u8 {
+        self.bytes[2]
+    }
+
+    /// The byte of the character.
+    fn data(self) -> u8 {
+        self.bytes[3]
+    }
+
+    fn set_attr(&mut self, attr: u8) {
+        self.bytes[0] = attr;
+    }
+
+    fn set_fg(&mut self, fg: u8) {
+        self.bytes[1] = fg;
+    }
+
+    fn set_bg(&mut self, bg: u8) {
+        self.bytes[2] = bg;
+    }
+
+    fn set_data(&mut self, data: u8) {
+        self.bytes[3] = data;
+    }
 }
 
 /// OSC 133 data for a grid line.
@@ -932,22 +955,6 @@ struct osc133_data {
     out_start_col: u16,
     out_end_col: u16,
     exit_status: u8,
-}
-
-/// Grid line.
-#[repr(C)]
-struct grid_line {
-    celldata: *mut grid_cell_entry,
-    extddata: *mut grid_extd_entry,
-
-    cellused: u16,
-    cellsize: u16,
-    extdsize: u32,
-
-    /// Seconds since the server start plus one; 0 is no time (see `grid_line_time`).
-    time: u32,
-    osc133_data: osc133_data,
-    flags: grid_line_flag,
 }
 
 const GRID_HISTORY: i32 = 0x1; // scroll lines into history
@@ -971,13 +978,13 @@ struct grid {
     scroll_collected: u32,
     scroll_generation: u32,
 
-    linedata: *mut grid_line,
+    /// The lines: the history, then the screen. The length is always `hsize + sy`.
+    linedata: VecDeque<grid_line>,
 }
 
 /// Virtual cursor in a grid.
-#[repr(C)]
-struct grid_reader {
-    gd: *mut grid,
+struct grid_reader<'a> {
+    gd: &'a grid,
     cx: u32,
     cy: u32,
 }
@@ -1018,9 +1025,7 @@ enum style_range_type {
     STYLE_RANGE_CONTROL,
 }
 
-impl_tailq_entry!(style_range, entry, tailq_entry<style_range>);
-// #[derive(crate::compat::TailQEntry)]
-#[repr(C)]
+#[derive(Copy, Clone)]
 struct style_range {
     type_: style_range_type,
     argument: u32,
@@ -1028,16 +1033,16 @@ struct style_range {
     start: u32,
     /// not included
     end: u32,
-
-    // #[entry]
-    entry: tailq_entry<style_range>,
 }
-type style_ranges = tailq_head<style_range>;
+/// The ranges of a line, in the order of the text. All zero bytes is the empty list: the memory
+/// of a client is zeroed, and a `Vec` of zero bytes is not valid.
+type style_ranges = Option<Box<[style_range]>>;
 
 /// Ranges connected with a status line.
 #[repr(C)]
 struct style_line_entry {
-    expanded: *mut u8,
+    /// The text that the line was last drawn from. All zero bytes is none (it is a `Box`).
+    expanded: Option<CString>,
     ranges: style_ranges,
 }
 
@@ -1081,39 +1086,25 @@ struct style {
     link: u32,
 }
 
-#[cfg(feature = "sixel")]
-impl crate::compat::queue::Entry<image, discr_all_entry> for image {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<image> {
-        unsafe { &raw mut (*this).all_entry }
-    }
+impl style {
+    /// All zero: the first value of each enum, no range and no size.
+    const ZERO: Self = Self {
+        gc: grid_cell::ZERO,
+        ignore: 0,
+        dim: 0,
+        fill: 0,
+        align: style_align::STYLE_ALIGN_DEFAULT,
+        list: style_list::STYLE_LIST_OFF,
+        range_type: style_range_type::STYLE_RANGE_NONE,
+        range_argument: 0,
+        range_string: [0; 16],
+        width: 0,
+        width_percentage: 0,
+        pad: 0,
+        default_type: style_default_type::STYLE_DEFAULT_BASE,
+        link: 0,
+    };
 }
-#[cfg(feature = "sixel")]
-impl crate::compat::queue::Entry<image, discr_entry> for image {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<image> {
-        unsafe { &raw mut (*this).entry }
-    }
-}
-#[cfg(feature = "sixel")]
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct image {
-    s: *mut screen,
-    data: *mut sixel_image,
-    fallback: *mut u8,
-    px: u32,
-    py: u32,
-    sx: u32,
-    sy: u32,
-
-    /// The list of the screen (`images` or `saved_images`) that holds the image.
-    list: *mut images,
-    entry: tailq_entry<image>,
-
-    all_entry: tailq_entry<image>,
-}
-
-#[cfg(feature = "sixel")]
-type images = tailq_head<image>;
 
 /// Cursor style.
 #[repr(i32)]
@@ -1143,17 +1134,22 @@ struct progress_bar {
     progress: i32,
 }
 
-/// Virtual screen.
+/// Virtual screen. Some code makes a screen from zero bytes (`screen::default` is that value), so
+/// all zero bytes must be a valid screen (the owned fields are `Option<Box<..>>`). A screen is not `Clone`: a copy would copy the
+/// grids (`std::mem::take` moves a screen out).
 #[repr(C)]
-#[derive(Clone)]
 struct screen {
-    title: *mut u8,
-    path: *mut u8,
-    titles: *mut screen_titles,
-    ntitles: u32,
+    /// the title (none until `screen_new`; read it with `title`)
+    title: Option<Box<CString>>,
+    /// the path (none until a program sets it)
+    path: Option<Box<CString>>,
+    /// the pushed titles, the newest last (none until the first push). The Box makes the field
+    /// one pointer, null for none: Rust promises that all zero bytes are `None` only for that.
+    #[expect(clippy::box_collection)]
+    titles: Option<Box<Vec<CString>>>,
 
-    /// grid data
-    grid: *mut grid,
+    /// grid data (none until `screen_new`)
+    grid: Option<Box<grid>>,
 
     /// cursor x
     cx: u32,
@@ -1178,21 +1174,30 @@ struct screen {
 
     saved_cx: u32,
     saved_cy: u32,
-    saved_grid: *mut grid,
+    /// the grid saved by the alternate screen (none when the screen is not in it)
+    saved_grid: Option<Box<grid>>,
     saved_cell: grid_cell,
     saved_flags: i32,
 
-    tabs: Option<Rc<RefCell<BitStr>>>,
-    sel: *mut screen_sel,
+    /// the tab stops (none until `screen_reset_tabs`)
+    tabs: Option<Box<BitStr>>,
+    /// the selection (none for no selection)
+    sel: Option<Box<screen_sel>>,
 
+    /// The images on the screen, the oldest first (none until there is one). The store has the
+    /// images; an ID that the store does not know any more is dropped when a list is walked.
     #[cfg(feature = "sixel")]
-    images: images,
+    images: ImageList,
+    /// The images saved by the alternate screen.
     #[cfg(feature = "sixel")]
-    saved_images: images,
+    saved_images: ImageList,
 
-    write_list: *mut screen_write_cline,
+    /// The lines that a screen write context collects (none until the first context; one line
+    /// for each row). The Box makes the field one pointer, null for none (see `titles`).
+    #[expect(clippy::box_collection)]
+    write_list: Option<Box<Vec<screen_write_cline>>>,
 
-    hyperlinks: *mut hyperlinks,
+    hyperlinks: Option<HyperlinksId>,
     progress_bar: progress_bar,
 }
 
@@ -1201,22 +1206,116 @@ const SCREEN_WRITE_SYNC: i32 = 0x1;
 const SCREEN_WRITE_OBSCURED: i32 = 0x2;
 const SCREEN_WRITE_CHECKED_IF_OBSCURED: i32 = 0x4;
 
-// Screen write context.
-type screen_write_init_ctx_cb = Option<unsafe fn(*mut screen_write_ctx, *mut tty_ctx)>;
-#[repr(C)]
-struct screen_write_ctx {
-    wp: *mut window_pane,
+/// What a screen write context writes to besides its screen: it sets up the `tty_ctx` of each
+/// write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WriteTarget {
+    /// No terminal: the context writes to the screen only (the context has no pane).
+    #[default]
+    None,
+    /// The terminals that show the pane of the context.
+    Pane,
+    /// The terminals that show a popup (the screen is the screen of the popup).
+    Popup(PopupId),
+    /// The backing screen of a view mode: the writes do not reach a terminal.
+    Copy,
+}
+
+/// The place and the size of the pane of a write context, and of its window: what the writes read
+/// to find the visible cells of a line (`screen_write_ctx::visible_ranges`).
+///
+/// The struct is 32 bytes with the alignment of 16, and has no bool: a copy of it is two vector
+/// moves (a copy by smaller parts at odd offsets made the loads wait for the stores).
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(16))]
+struct WriteGeometry {
+    /// The offset of the pane in the window.
+    xoff: i32,
+    yoff: i32,
+    /// The size of the pane.
+    sx: u32,
+    sy: u32,
+    /// The size of the window.
+    wsx: u32,
+    wsy: u32,
+    /// 1 if the pane is the first one in the z order of the window: no pane is in front of it.
+    top: u32,
+    /// 1 once the geometry is read (`screen_write_ctx::geometry`).
+    known: u32,
+}
+
+/// What the walk over the clients (`screen_write_set_client`) reads of a pane, and that does not
+/// depend on the client. The walk uses it only while the tables of panes and of windows have the
+/// generation of the read (`generation`), and reads the pane again after a change.
+#[derive(Clone, Copy)]
+struct PaneFacts {
+    /// The generations of the tables of panes and of windows when the facts were read (see
+    /// `Table::generation`): the facts are old if a table has another one now. Every change of a
+    /// pane or a window is in a scope with a mutable reference of its table, so they cannot miss
+    /// one.
+    generation: (u32, u32),
+    /// The window of the pane.
+    window: Option<WindowId>,
+    /// Is the pane in the layout?
+    has_layout: bool,
+    /// The flags of the pane.
+    flags: window_pane_flags,
+    /// The offset of the pane in the window.
+    xoff: i32,
+    yoff: i32,
+}
+
+/// What a write to the terminals reads of the pane of a write context, in one read of the tables
+/// (`screen_write_ctx::pane_view`).
+#[derive(Clone)]
+struct PaneView {
+    /// What the walk over the clients reads of the pane (and the generations of the read: the view
+    /// is old if a table has another generation now).
+    facts: PaneFacts,
+    /// Is the pane the active pane of its window?
+    active: bool,
+    /// Does the pane show its base screen (no mode)?
+    shown_base: bool,
+    /// The cached colours and dim percentage of the pane style.
+    colours: (i32, i32, u32),
+    /// A copy of the palette of the pane.
+    palette: colour_palette,
+}
+
+/// Screen write context: it writes to one screen, which it borrows for `'a`. A context that is made
+/// for a pane (`screen_write_start_pane_id` and the functions like it) has the lifetime `'static`:
+/// the screen is in the pane (or in its mode), and the pane is not freed while the context writes.
+struct screen_write_ctx<'a> {
+    /// The pane that the writes belong to: the terminals that show it get the writes. None: the
+    /// context writes to the screen only.
+    pane: Option<PaneId>,
+    /// The window of `pane`, looked up once when the context starts (None if the context has no
+    /// pane). The writes run for each line of output, and a pane does not change its window while
+    /// a context writes.
+    window: Option<WindowId>,
     s: *mut screen,
+
+    /// The geometry of the pane, read at the first use. Panes do not move while a context is in
+    /// use, but for the switch to the alternate screen, which clears it.
+    geometry: Cell<WriteGeometry>,
+    /// Has the context armed the timer of the offsets of the window? The timer is pending from then
+    /// on: it runs from the event loop only, and a context writes within one call of the loop.
+    offset_timer_armed: Cell<bool>,
+    /// The view of the pane that the context has read last. A write is made of many small steps
+    /// (a cell that is not ASCII flushes, makes the tty context and checks the flags), and each
+    /// reads the pane: it is read again only when a table moved (`PaneView::generation`).
+    view_memo: RefCell<Option<PaneView>>,
 
     flags: i32,
 
-    init_ctx_cb: screen_write_init_ctx_cb,
+    target: WriteTarget,
 
-    arg: *mut c_void,
-
-    item: *mut screen_write_citem,
+    /// The item that the cells written next are collected in (the default item when it is empty).
+    item: screen_write_citem,
     scrolled: u32,
     bg: u32,
+
+    screen: std::marker::PhantomData<&'a mut screen>,
 }
 
 /// Box border lines option.
@@ -1262,50 +1361,36 @@ const WINDOW_PANE_NO_MODE: i32 = 0;
 const WINDOW_PANE_COPY_MODE: i32 = 1;
 const WINDOW_PANE_VIEW_MODE: i32 = 2;
 
-unsafe fn screen_size_x(s: *const screen) -> u32 {
-    unsafe { (*(*s).grid).sx }
-}
-unsafe fn screen_size_y(s: *const screen) -> u32 {
-    unsafe { (*(*s).grid).sy }
-}
-
-/// True if screen in alternate screen.
-#[expect(non_snake_case)]
-unsafe fn SCREEN_IS_ALTERNATE(s: *const screen) -> bool {
-    unsafe { !(*s).saved_grid.is_null() }
-}
-unsafe fn screen_hsize(s: *const screen) -> u32 {
-    unsafe { (*(*s).grid).hsize }
-}
-unsafe fn screen_hlimit(s: *const screen) -> u32 {
-    unsafe { (*(*s).grid).hlimit }
-}
-
-/// Menu.
-#[repr(C)]
+/// An item that code gives to a menu, for the modes that have a static list of items with a name
+/// and a key, and no command: the menu expands it into a `MenuEntry`.
 #[derive(Default)]
 struct menu_item {
     name: Cow<'static, str>,
     key: key_code,
-    command: SyncCharPtr,
 }
 impl menu_item {
-    const fn new(name: &'static str, key: key_code, command: *const u8) -> Self {
+    const fn new(name: &'static str, key: key_code) -> Self {
         Self {
             name: Cow::Borrowed(name),
             key,
-            command: SyncCharPtr(command),
         }
     }
 }
 
-#[repr(C)]
+/// An item of a menu, with its name and command expanded. A line (no name) has no key and no
+/// command.
+#[derive(Default)]
+struct MenuEntry {
+    name: Vec<u8>,
+    key: key_code,
+    command: Option<Vec<u8>>,
+}
+
 struct menu {
-    title: String,
-    items: Vec<menu_item>,
+    title: Vec<u8>,
+    items: Vec<MenuEntry>,
     width: u32,
 }
-type menu_choice_cb = Option<unsafe fn(*mut menu, u32, key_code, *mut c_void)>;
 
 /// Window mode flag: the pane status line is hidden while the pane is zoomed.
 const WINDOW_MODE_HIDE_PANE_STATUS: i32 = 0x1;
@@ -1316,7 +1401,6 @@ const WINDOW_MODE_FILL_WINDOW: i32 = 0x4;
 /// Window mode flag: the scrollbars are hidden while the window is zoomed with this mode active.
 const WINDOW_MODE_HIDE_SCROLLBARS: i32 = 0x8;
 
-#[expect(clippy::type_complexity)]
 /// Window mode. Windows can be in several modes and this is used to call the
 /// right function to handle input and output.
 #[repr(C)]
@@ -1327,59 +1411,102 @@ struct window_mode {
     /// `WINDOW_MODE_*`.
     flags: i32,
 
-    init: unsafe fn(
-        NonNull<window_mode_entry>,
-        *mut cmdq_item,
-        *mut cmd_find_state,
-        *mut args,
-    ) -> *mut screen,
-    free: unsafe fn(NonNull<window_mode_entry>),
-    resize: unsafe fn(NonNull<window_mode_entry>, u32, u32),
-    update: Option<unsafe fn(NonNull<window_mode_entry>)>,
-    style_changed: Option<unsafe fn(NonNull<window_mode_entry>)>,
-    key: Option<
-        unsafe fn(
-            NonNull<window_mode_entry>,
-            *mut client,
-            *mut session,
-            *mut winlink,
-            key_code,
-            *mut mouse_event,
-        ),
-    >,
-
-    key_table: Option<unsafe fn(*mut window_mode_entry) -> *const u8>,
-    command: Option<
-        unsafe fn(
-            NonNull<window_mode_entry>,
-            *mut client,
-            *mut session,
-            *mut winlink,
-            *mut args,
-            *mut mouse_event,
-        ),
-    >,
-    formats: Option<unsafe fn(*mut window_mode_entry, *mut format_tree)>,
-    get_screen: Option<unsafe fn(*mut window_mode_entry) -> *mut screen>,
+    /// The functions of the mode. Call them through the functions of `window_.rs` (for example
+    /// `window_pane_mode_key`), not directly.
+    ops: ModeOps,
 }
 
-// Active window mode.
-impl_tailq_entry!(window_mode_entry, entry, tailq_entry<window_mode_entry>);
+/// The functions of a mode. Each one gets the ID of the mode (and IDs and values), finds the data
+/// of the mode in a short scope and calls no server code inside it.
+#[expect(clippy::type_complexity)]
+struct ModeOps {
+    /// Start the mode. The result is false if the mode cannot start. A mode that starts has the
+    /// screen that the pane shows while the mode is the first one (`with_screen`).
+    init: fn(ModeId, Option<CmdqItemId>, Option<cmd_find_state>, Option<&args>) -> bool,
+    free: fn(ModeId),
+    resize: fn(ModeId, u32, u32),
+    update: Option<fn(ModeId)>,
+    style_changed: Option<fn(ModeId)>,
+    key: Option<
+        fn(
+            ModeId,
+            Option<ClientId>,
+            Option<SessionId>,
+            Option<WinlinkId>,
+            key_code,
+            Option<&mouse_event>,
+        ),
+    >,
+    key_table: Option<fn(ModeId) -> &'static CStr>,
+    command: Option<
+        fn(
+            ModeId,
+            Option<ClientId>,
+            Option<SessionId>,
+            Option<WinlinkId>,
+            &args,
+            Option<&mouse_event>,
+        ),
+    >,
+    formats: Option<fn(ModeId, &mut format_tree)>,
+    /// Run the function on the backing screen of the mode (the screen with its lines, for a mode
+    /// that has one). No call if the mode is gone, or has no such screen.
+    get_screen: Option<fn(ModeId, &mut dyn FnMut(&mut screen))>,
+    /// Run the function on the screen that the pane shows while the mode is the first one (it is
+    /// not the backing screen of `get_screen`). No call if the mode is gone, or has no screen.
+    with_screen: fn(ModeId, &mut dyn FnMut(&mut screen)),
+}
+
+/// The screen that a pane shows: its base screen, or the screen of its first mode (the mode owns
+/// that screen, and the mode code gives it out in a closure: `window_pane_with_shown_screen`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShownScreen {
+    Base,
+    Mode(ModeId),
+}
+
+/// Active window mode. The table `modes` of the server state owns it (see `ModeId`): the entry
+/// stays at one address from `window_pane_set_mode` until the mode leaves the pane.
 #[repr(C)]
 struct window_mode_entry {
-    wp: *mut window_pane,
-    swp: *mut window_pane,
+    id: ModeId,
+    /// The pane of the mode.
+    pane: PaneId,
+    /// The pane that the mode shows, when it is not the pane of the mode (`copy-mode -s`). It can
+    /// be gone while the mode lives.
+    swp: Option<PaneId>,
 
-    mode: *const window_mode,
-    data: *mut c_void,
+    mode: &'static window_mode,
+    /// The data of the mode: the functions of the mode get it by the ID of the mode, in a short
+    /// scope of the table.
+    mode_data: ModeData,
 
-    screen: *mut screen,
     prefix: u32,
 
     kill: bool,
+}
 
-    // #[entry]
-    entry: tailq_entry<window_mode_entry>,
+impl window_mode_entry {
+    /// Does the mode show another pane than its own (`copy-mode -s`)?
+    fn shows_other_pane(&self) -> bool {
+        self.swp != Some(self.pane)
+    }
+}
+
+/// The data of a mode, owned by the entry of the mode in the table `modes`.
+enum ModeData {
+    /// The entry has no data yet (the mode makes it in `init`), or the mode took it out to free it.
+    None,
+    Buffer(Box<BufferMode>),
+    Client(Box<ClientMode>),
+    Tree(Box<TreeMode>),
+    Customize(Box<CustomizeMode>),
+    Clock(Box<ClockMode>),
+    /// The data of the copy mode and the view mode. The functions of these modes get it by the ID
+    /// of the mode (`window_copy_with`).
+    Copy(Box<window_copy_mode_data>),
+    Switch(Box<SwitchMode>),
+    Panes(Box<PanesMode>),
 }
 
 /// Offsets into pane buffer.
@@ -1389,19 +1516,15 @@ struct window_pane_offset {
     used: usize,
 }
 
-impl_tailq_entry!(window_pane_resize, entry, tailq_entry<window_pane_resize>);
 /// Queued pane resize.
-#[repr(C)]
+#[derive(Copy, Clone)]
 struct window_pane_resize {
     sx: u32,
     sy: u32,
 
     osx: u32,
     osy: u32,
-
-    entry: tailq_entry<window_pane_resize>,
 }
-type window_pane_resizes = tailq_head<window_pane_resize>;
 
 bitflags::bitflags! {
     #[repr(transparent)]
@@ -1437,14 +1560,19 @@ bitflags::bitflags! {
 #[repr(C)]
 struct window_pane {
     id: u32,
-    references: i32,
     active_point: u32,
 
-    window: *mut window,
-    options: *mut options,
+    /// The window of the pane. Write it with `window_pane_link_window_id`.
+    window_id: Option<WindowId>,
+    /// Taken at the free of the pane (`window_pane_free`), so the order of the free stays as it
+    /// is. The parent of the set is the options of the window.
+    options: Option<Box<options>>,
 
-    layout_cell: *mut layout_cell,
-    saved_layout_cell: *mut layout_cell,
+    /// The cell of the pane in the layout tree of its window (none while the window is zoomed,
+    /// or for a pane that is not in the layout).
+    layout_cell: Option<LayoutCellId>,
+    /// The cell that the pane had when the window was zoomed.
+    saved_layout_cell: Option<LayoutCellId>,
 
     sx: u32,
     sy: u32,
@@ -1457,23 +1585,27 @@ struct window_pane {
     sb_slider_y: u32,
     sb_slider_h: u32,
     sb_auto_visible: bool,
-    sb_auto_timer: event,
+    /// The timer that hides an auto-hide scrollbar.
+    sb_auto_timer: Timer,
 
     scrollbar_style: style,
 
-    argc: i32,
-    argv: *mut *mut u8,
-    shell: *mut u8,
-    cwd: *mut u8,
+    /// The command and its arguments as the pane runs them (empty: a login shell). Each word ends
+    /// at its first NUL byte, as a C string does.
+    argv: Vec<CString>,
+    /// The shell of the pane, as a path.
+    shell: Option<CString>,
+    /// The working directory that the pane started in.
+    cwd: Option<CString>,
 
     pid: pid_t,
     tty: [u8; TTY_NAME_MAX],
     status: i32,
     dead_time: timeval,
     /// new-pane -W: the command queue item that waits for the pane to exit.
-    wait_item: *mut cmdq_item,
+    wait_item: Option<CmdqItemId>,
     /// The editor that runs in this pane (see `spawn_editor`).
-    editor: *mut spawn_editor_state,
+    editor: Option<Box<spawn_editor_state>>,
 
     output_generation: u64,
     /// Time in ms of the last agent name check of the pane (src/agents.rs), 0 for never.
@@ -1484,20 +1616,27 @@ struct window_pane {
     cmd_end_time: time_t,
     cmd_status: i32,
 
-    fd: i32,
-    event: *mut bufferevent,
+    /// The event of the pty, set with `fd` and cleared with it: none if the pty is closed. It is
+    /// before `fd`, so that a drop of the pane frees the event before the descriptor closes.
+    event: Option<BufferEvent>,
+    /// The pty of the pane (the master side), or none: a pane that runs no process, or that is
+    /// closed. The code that closes it drops the event first.
+    fd: Option<std::os::fd::OwnedFd>,
 
     offset: window_pane_offset,
     base_offset: usize,
 
-    resize_queue: window_pane_resizes,
-    resize_timer: event,
-    sync_timer: event,
-    /// The lines (one byte each, 1 for dirty) that were changed while the pane was in sync mode.
-    sync_dirty: *mut u8,
-    sync_dirty_size: u32,
+    /// The resizes of the pane that the program in it has not been told yet, the oldest first.
+    resize_queue: VecDeque<window_pane_resize>,
+    resize_timer: Timer,
+    sync_timer: Timer,
+    /// The lines (one byte each, 1 for dirty) that were changed while the pane was in sync mode:
+    /// empty if none changed, else one byte for each line of the screen at the first change.
+    sync_dirty: Vec<u8>,
 
-    ictx: *mut input_ctx,
+    /// The input parser of the pty of the pane. The pane drops it in `window_pane_destroy`, before
+    /// the pane itself goes (its drop writes to the pane).
+    ictx: Option<Box<input_ctx>>,
 
     cached_gc: grid_cell,
     cached_active_gc: grid_cell,
@@ -1507,22 +1646,28 @@ struct window_pane {
     last_theme: client_theme,
     border_status_line: style_line_entry,
 
-    pipe_fd: i32,
+    /// The event of the pipe, and its end of the socket pair. They are set and cleared together;
+    /// the event is first so that a drop of the pane frees it before the descriptor closes.
+    pipe_event: Option<BufferEvent>,
+    pipe_fd: Option<std::os::fd::OwnedFd>,
     pipe_pid: pid_t,
-    pipe_event: *mut bufferevent,
     pipe_offset: window_pane_offset,
 
-    screen: *mut screen,
+    screen: ShownScreen,
     base: screen,
 
     status_screen: screen,
 
-    modes: tailq_head<window_mode_entry>,
+    /// The modes of the pane, newest first (the first is the one that shows). The entries are in
+    /// the table `modes` of the server state.
+    modes: Vec<ModeId>,
 
-    searchstr: *mut u8,
+    /// The text of the last search in a mode of the pane. Write it with `set_searchstr`.
+    searchstr: Option<CString>,
     searchregex: i32,
 
-    prompt: *mut prompt,
+    /// The open prompt of the pane, or none. Write it with `window_pane_store_prompt`.
+    prompt_id: Option<PromptId>,
     prompt_cx: u32,
 
     border_gc_set: i32,
@@ -1532,29 +1677,31 @@ struct window_pane {
 
     control_bg: i32,
     control_fg: i32,
+}
 
-    /// link in list of all panes
-    entry: tailq_entry<window_pane>,
-    /// link in list of last visited
-    sentry: tailq_entry<window_pane>,
-    /// z-index link in list of all panes
-    zentry: tailq_entry<window_pane>,
-}
-type window_panes = tailq_head<window_pane>;
+impl window_pane {
+    /// Is the pane the active pane of its window? It looks the window up once.
+    fn is_active(&self) -> bool {
+        self.window_id.is_some_and(|w| {
+            with_state(|st| {
+                st.windows
+                    .with_any(w, |w| w.active_id == Some(PaneId(self.id)))
+            }) == Some(true)
+        })
+    }
 
-impl Entry<window_pane, discr_entry> for window_pane {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
-        unsafe { &raw mut (*this).entry }
+    /// Set the text of the last search. It ends at its first NUL byte, as a C string does.
+    fn set_searchstr(&mut self, s: &[u8]) {
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        self.searchstr = CString::new(&s[..end]).ok();
     }
-}
-impl Entry<window_pane, discr_sentry> for window_pane {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
-        unsafe { &raw mut (*this).sentry }
-    }
-}
-impl Entry<window_pane, discr_zentry> for window_pane {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<window_pane> {
-        unsafe { &raw mut (*this).zentry }
+
+    /// The options of the pane. A pane has them from its creation until `window_pane_free`, so
+    /// this stops the process if they are gone.
+    fn options_ref(&self) -> &options {
+        self.options
+            .as_deref()
+            .unwrap_or_else(|| fatalx("the pane has no options"))
     }
 }
 
@@ -1578,34 +1725,49 @@ const WINDOW_ALERTFLAGS: window_flag = window_flag::BELL
 #[repr(C)]
 struct window {
     id: u32,
-    latest: *mut c_void,
+    /// The client that used the window last (the size of the window follows it with the option
+    /// `window-size latest`). It is none for a client that was gone when it was set.
+    latest: Option<ClientId>,
 
-    name: *mut u8,
-    name_event: event,
+    /// The name of the window. Read it with `name_bytes`; write it with
+    /// `set_name_bytes` or `window_set_name_id`.
+    name: CString,
+    /// The timer that ends the wait before the next automatic rename.
+    name_event: Timer,
     name_time: timeval,
 
-    alerts_timer: event,
-    offset_timer: event,
+    /// The timer of the option `monitor-silence`, and the timer that delays the update of the
+    /// offset of a client after a cursor move.
+    alerts_timer: Timer,
+    offset_timer: Timer,
 
     activity_time: timeval,
     creation_time: timeval,
 
-    active: *mut window_pane,
-    /// The modal pane (a floating pane that takes the keys and the mouse), or null.
-    modal: *mut window_pane,
+    /// The active pane. Write it with `window_link_active_id`. Read it as a pointer with
+    /// `active_ptr`.
+    active_id: Option<PaneId>,
+    /// The modal pane (a floating pane that takes the keys and the mouse), or none. Write it with
+    /// `window_link_modal_id`. Read it as a pointer with `modal_ptr`.
+    modal_id: Option<PaneId>,
     /// The pane that was active when the modal pane was made.
-    modal_last: *mut window_pane,
-    /// The pane that was zoomed before `window_push_zoom`, or null.
-    was_zoomed: *mut window_pane,
-    last_panes: window_panes,
+    modal_last: Option<PaneId>,
+    /// The pane that was zoomed before `window_push_zoom`, if any.
+    was_zoomed: Option<PaneId>,
+    /// The stack of the last used panes, the last used pane first. A pane in it has
+    /// `PANE_VISITED`. Change it with `pane_list_insert` and the other `pane_list_*` functions.
+    last_panes: Vec<PaneItem>,
     /// the panes in z-index order, floating panes first
-    z_index: window_panes,
-    panes: window_panes,
+    z_index: Vec<PaneItem>,
+    /// The panes in list order.
+    panes: Vec<PaneItem>,
 
     lastlayout: i32,
-    layout_root: *mut layout_cell,
-    saved_layout_root: *mut layout_cell,
-    old_layout: *mut u8,
+    /// The layout cells, the root of the layout that is drawn, and the root that is saved while
+    /// the window is zoomed.
+    layout: LayoutTree,
+    /// The layout string that the window had before the last select-layout.
+    old_layout: Option<CString>,
 
     sx: u32,
     sy: u32,
@@ -1622,8 +1784,8 @@ struct window {
     /// Increased when the layout changes, so the redraw scenes cached by clients are rebuilt.
     redraw_scene_generation: u64,
 
-    /// The menu shown on the window, or null.
-    menu: *mut menu_data,
+    /// The menu shown on the window.
+    menu: Option<MenuId>,
     menu_last_px: u32,
     menu_last_py: u32,
 
@@ -1641,10 +1803,33 @@ struct window {
 
     alerts_queued: i32,
 
-    options: *mut options,
+    /// Taken at the free of the window (`window_destroy`), so the order of the free stays as it is.
+    options: Option<Box<options>>,
 
-    references: u32,
-    winlinks: tailq_head<winlink>,
+    /// The winlinks that show the window, in the order of the links.
+    winlinks: Vec<WinlinkId>,
+}
+
+impl window {
+    /// The name of the window.
+    fn name_bytes(&self) -> &[u8] {
+        self.name.to_bytes()
+    }
+
+    /// Set the name of the window, without an event. The name ends at its first NUL byte, as a C
+    /// string does.
+    fn set_name_bytes(&mut self, name: &[u8]) {
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        self.name = CString::new(&name[..end]).unwrap_or_default();
+    }
+
+    /// The options of the window. A window has them from its creation until `window_destroy`, so
+    /// this stops the process if they are gone.
+    fn options_ref(&self) -> &options {
+        self.options
+            .as_deref()
+            .unwrap_or_else(|| fatalx("the window has no options"))
+    }
 }
 
 bitflags::bitflags! {
@@ -1661,37 +1846,30 @@ const WINLINK_ALERTFLAGS: winlink_flags = winlink_flags::WINLINK_BELL
     .union(winlink_flags::WINLINK_ACTIVITY)
     .union(winlink_flags::WINLINK_SILENCE);
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// A window in a session. The table of winlinks owns it as a `Box`, so a pointer to it stays valid
+/// until `session_winlink_remove`, as the pointer of a C winlink does until it is freed.
 struct winlink {
     idx: i32,
-    session: *mut session,
-    window: *mut window,
+    /// The session of the winlink, or none until `winlink_set_session_id` runs.
+    session_id: Option<SessionId>,
+    /// The window that `window_ref` holds, and it stays when the reference goes (as the pointer
+    /// of C does) until the winlink is freed: the code that sees a winlink while its window is
+    /// destroyed reads the same window. Only `winlink_set_window_id` and
+    /// `winlink_swap_windows_id` write it.
+    window_id: Option<WindowId>,
+    /// The reference to the window. `session_winlink_remove` takes it out before the winlink leaves the
+    /// index of its session, as C removes the reference there: the last reference destroys the
+    /// window.
+    window_ref: Option<Held<WindowId>>,
 
     flags: winlink_flags,
-
-    entry: rb_entry<winlink>,
-
-    wentry: tailq_entry<winlink>,
-    sentry: tailq_entry<winlink>,
 }
 
-impl crate::compat::queue::Entry<winlink, discr_wentry> for winlink {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<winlink> {
-        unsafe { &raw mut (*this).wentry }
-    }
-}
-
-impl crate::compat::queue::Entry<winlink, discr_sentry> for winlink {
-    unsafe fn entry(this: *mut Self) -> *mut tailq_entry<winlink> {
-        unsafe { &raw mut (*this).sentry }
-    }
-}
-
-type winlinks = rb_head<winlink>;
-// crate::compat::impl_rb_tree_protos!(winlinks, winlink);
-type winlink_stack = tailq_head<winlink>;
-// crate::compat::impl_rb_tree_protos!(winlink_stack, winlink);
+/// The winlinks of a session by window index (the IDs in the table of winlinks).
+type winlinks = RbIndex<i32, WinlinkId>;
+/// The stack of the last windows of a session: the first ID is the top. A winlink in it has the
+/// flag `WINLINK_VISITED`.
+type winlink_stack = Vec<WinlinkId>;
 
 /// Window size option.
 #[repr(i32)]
@@ -1754,28 +1932,23 @@ struct layout_geometry {
     yoff: i32,
 }
 
-/// Layout cells queue.
-type layout_cells = tailq_head<layout_cell>;
-
-impl_tailq_entry!(layout_cell, entry, tailq_entry<layout_cell>);
-/// Layout cell.
-#[repr(C)]
+/// Layout cell. A `LayoutTree` owns it (see `layout_tree.rs`).
 struct layout_cell {
+    id: LayoutCellId,
     type_: layout_type,
 
     /// `LAYOUT_CELL_FLOATING`.
     flags: i32,
 
-    parent: *mut layout_cell,
+    parent: Option<LayoutCellId>,
 
     g: layout_geometry,
     /// Size and position the cell had as a floating cell (`u32::MAX` / `i32::MAX`: none).
     fg: layout_geometry,
 
-    wp: *mut window_pane,
-    cells: layout_cells,
-
-    entry: tailq_entry<layout_cell>,
+    wp: Option<PaneId>,
+    /// The cells of a node, in order.
+    cells: Vec<LayoutItem>,
 }
 
 bitflags::bitflags! {
@@ -1787,21 +1960,26 @@ bitflags::bitflags! {
 }
 const ENVIRON_HIDDEN: environ_flags = environ_flags::ENVIRON_HIDDEN;
 
-/// Environment variable.
-#[repr(C)]
-struct environ_entry {
-    name: Option<NonNull<u8>>,
-    value: Option<NonNull<u8>>,
-
-    flags: environ_flags,
-    entry: rb_entry<environ_entry>,
-}
-
-/// Client session.
-#[repr(C)]
+/// A group of sessions that share their windows. The sessions are in the order that they joined
+/// (the order of every list and format of the group). The name never changes.
 struct session_group {
     name: Cow<'static, str>,
-    sessions: tailq_head<session>,
+    sessions: Vec<SessionId>,
+}
+
+impl session_group {
+    /// The number of sessions in the group.
+    fn count(&self) -> u32 {
+        self.sessions.len() as u32
+    }
+
+    /// The number of clients that are attached to the sessions of the group.
+    fn attached_count(&self) -> u32 {
+        self.sessions
+            .iter()
+            .map(|&s| with_state(|st| st.sessions.with_any(s, |s| s.attached)).unwrap_or(0))
+            .sum()
+    }
 }
 
 const SESSION_ALERTED: i32 = 0x1;
@@ -1810,37 +1988,38 @@ const SESSION_ALERTED: i32 = 0x1;
 struct session {
     id: u32,
     name: Cow<'static, str>,
-    cwd: *mut u8,
+    /// The working directory, owned. None after `session_destroy` (the C code freed it there).
+    cwd: Option<std::ffi::CString>,
 
     creation_time: timeval,
     last_attached_time: timeval,
     activity_time: timeval,
     last_activity_time: timeval,
 
-    lock_timer: event,
+    lock_timer: Timer,
 
-    curw: *mut winlink,
+    /// The current winlink. Only `session_set_curw_id` writes it. Read it as a pointer with
+    /// `curw_ptr`.
+    curw_id: Option<WinlinkId>,
     lastw: winlink_stack,
     windows: winlinks,
 
     statusat: i32,
     statuslines: u32,
 
-    options: *mut options,
+    /// Taken at the free of the session (`session_free`), so the order of the free stays as it is.
+    options: Option<Box<options>>,
 
     flags: i32,
 
     attached: u32,
 
-    tio: *mut termios,
+    tio: Option<Box<termios>>,
 
-    environ: *mut environ,
-
-    references: i32,
-
-    gentry: tailq_entry<session>,
+    /// The environment of the session. Taken at the free of the session (`session_free`), so the
+    /// order of the free stays as it is.
+    environ: Option<Environ>,
 }
-impl_tailq_entry!(session, gentry, tailq_entry<session>);
 
 const MOUSE_MASK_BUTTONS: u32 = 195;
 const MOUSE_MASK_SHIFT: u32 = 4;
@@ -1888,7 +2067,7 @@ fn MOUSE_RELEASE(b: u32) -> bool {
 
 /// Mouse input.
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct mouse_event {
     valid: bool,
     ignore: i32,
@@ -1919,19 +2098,18 @@ struct mouse_event {
     sgr_b: u32,
 }
 
-/// Key event.
-#[repr(C)]
+/// Key event. A copy does not own the client reference, and it shares the bytes.
+#[derive(Clone)]
 struct key_event {
     /// The client that handles the key, if it is not the client of the command queue item that
     /// runs the key (send-keys -K): holds a reference.
-    client: *mut client,
+    client: Option<ClientId>,
 
     key: key_code,
     m: mouse_event,
 
-    /// The bytes the key was parsed from (malloc'd), or null.
-    buf: *mut u8,
-    len: usize,
+    /// The bytes the key was parsed from, or none.
+    buf: Option<std::rc::Rc<[u8]>>,
 }
 
 bitflags::bitflags! {
@@ -1953,23 +2131,19 @@ bitflags::bitflags! {
 /// Terminal definition.
 #[repr(C)]
 struct tty_term {
-    name: *mut u8,
-    tty: *mut tty,
+    /// The number of the terminal in the order of creation (`next_term_seq`): `show-messages -T`
+    /// lists the newest first.
+    seq: u64,
+    name: Vec<u8>,
     applied_features: i32,
 
     acs: [[u8; 2]; c_uchar::MAX as usize + 1],
 
-    codes: *mut tty_code,
-    expand_context: ExpandContext,
+    codes: Vec<TtyCode>,
+    /// The variables of the expansion of the capabilities. A `RefCell` so that the readers take
+    /// `&tty_term`.
+    expand_context: std::cell::RefCell<ExpandContext>,
     flags: term_flags,
-
-    entry: list_entry<tty_term>,
-}
-type tty_terms = list_head<tty_term>;
-impl ListEntry<tty_term, discr_entry> for tty_term {
-    unsafe fn field(this: *mut Self) -> *mut list_entry<tty_term> {
-        unsafe { &raw mut (*this).entry }
-    }
 }
 
 bitflags::bitflags! {
@@ -2001,22 +2175,42 @@ const TTY_ALL_REQUEST_FLAGS: tty_flags = tty_flags::TTY_HAVEDA
     .union(tty_flags::TTY_HAVESYNC);
 
 /// Terminal style context: the default cell, the palette and the hyperlinks that apply to what is
-/// drawn. A null palette or hyperlinks means none.
-#[derive(Copy, Clone)]
-#[repr(C)]
+/// drawn. No palette or no hyperlinks means none. The context holds a copy of the default cell and
+/// of the palette (the tables of colours of the palette are shared), as they were when it was made.
+#[derive(Clone)]
 struct tty_style_ctx {
-    defaults: *const grid_cell,
-    palette: *const colour_palette,
+    defaults: grid_cell,
+    palette: Option<colour_palette>,
     dim: u32,
-    hyperlinks: *mut hyperlinks,
+    hyperlinks: Option<HyperlinksId>,
 }
 
 /// Client terminal.
 #[repr(C)]
 struct tty {
-    client: *mut client,
-    start_timer: event,
-    clipboard_timer: event,
+    /// The name of the client, as it was when the tty was set up (the client gets its name before
+    /// that, and keeps it), or none: the tty writes it in the log. Zero bytes are none.
+    name: Option<Box<[u8]>>,
+    /// Does the client show UTF-8? The copy of the flag of the client: it is set when the tty opens
+    /// and when the features of the terminal turn it on, and nothing else sets the flag after the
+    /// client is identified.
+    utf8: bool,
+    /// The overlay that the client shows: what it does and the ID of its popup. Zero bytes are
+    /// none.
+    overlay: Option<(&'static overlay_ops, PopupId)>,
+    /// True while the overlay hides cells: the tty asks it which cells it may draw. The popup
+    /// turns it off while it draws its own cells, and while it parses the output of its job.
+    overlay_clip: bool,
+    /// The theme that the terminal of the client reported.
+    theme: client_theme,
+    /// The terminal colour for each theme colour, 8 (default) if none.
+    theme_colours: [i32; COLOUR_THEME_COUNT],
+    /// The number of bytes that the client lost because it did not keep up (`client_discarded`).
+    /// `discarded` is the count of the block that is running now.
+    total_discarded: usize,
+    /// The timers carry the ID of the client in their callbacks.
+    start_timer: Timer,
+    clipboard_timer: Timer,
     last_requests: time_t,
 
     sx: u32,
@@ -2046,12 +2240,17 @@ struct tty {
     rleft: u32,
     rright: u32,
 
-    event_in: event,
-    in_: *mut evbuffer,
-    event_out: event,
-    out: *mut evbuffer,
-    timer: event,
+    /// The read event, the bytes read and not used yet, the write event and the bytes to write.
+    /// They are made when the tty opens (`tty_open`) and dropped when it closes (`tty_close`).
+    /// Their callbacks carry the ID of the client.
+    event_in: Option<Event>,
+    in_: Option<EvBuffer>,
+    event_out: Option<Event>,
+    out: Option<EvBuffer>,
+    timer: Timer,
     discarded: usize,
+    /// The number of bytes that were added to the output (`client_written`).
+    written: usize,
 
     tio: termios,
     /// The ranges of `tty_check_overlay_range` when there is no overlay, made when first used.
@@ -2063,7 +2262,9 @@ struct tty {
 
     flags: tty_flags,
 
-    term: *mut tty_term,
+    /// The terminal description: made by `tty_open` and dropped by `tty_close`. None for a tty that
+    /// is not open.
+    term: Option<Box<tty_term>>,
 
     mouse_last_x: u32,
     mouse_last_y: u32,
@@ -2075,15 +2276,30 @@ struct tty {
     mouse_scrolling_flag: i32,
     mouse_slider_mpos: i32,
     mouse_last_pane: i32,
-    mouse_drag_update: Option<unsafe fn(*mut client, *mut mouse_event)>,
-    mouse_drag_release: Option<unsafe fn(*mut client, *mut mouse_event)>,
+    mouse_drag_update: MouseDragUpdate,
+    mouse_drag_release: MouseDragRelease,
 
-    key_timer: event,
-    key_tree: *mut tty_key,
+    key_timer: Timer,
+    key_tree: Option<Box<tty_key>>,
 }
 
-type tty_ctx_redraw_cb = Option<unsafe fn(*const tty_ctx)>;
-type tty_ctx_set_client_cb = Option<unsafe fn(*mut tty_ctx, *mut client) -> i32>;
+/// The object that a `tty_ctx` draws for. `tty_write` asks it which clients get a command (and
+/// how the context fits each client), and a command that has to redraw everything asks it to
+/// mark itself for a redraw. It names the object by ID: the object can be gone when the command
+/// runs.
+#[derive(Copy, Clone)]
+#[repr(u32)]
+enum TtyTarget {
+    /// No object: no client gets the command.
+    None,
+    /// A pane, drawn by the screen writer.
+    Pane(PaneId),
+    /// A pane, for the image commands: they have no redraw.
+    #[cfg(feature = "sixel")]
+    PaneImage(PaneId),
+    /// A popup.
+    Popup(PopupId),
+}
 
 bitflags::bitflags! {
     /// Special values of a `tty_ctx`.
@@ -2106,46 +2322,50 @@ bitflags::bitflags! {
     }
 }
 
-/// The data a command of a `tty_ctx` works on (a union in C). `None` (all zero bits, as in a
-/// zeroed `tty_ctx`) is what C sees as a count of 0.
+/// The data a command of a `tty_ctx` works on (a union in C). `None` is what C sees as a count of 0.
 #[derive(Copy, Clone)]
 #[repr(u32)]
 enum tty_ctx_data {
-    #[expect(dead_code, reason = "only made by zeroing the tty_ctx")]
     None,
     /// A count: characters, lines, columns.
     N(u32),
-    /// Cells or raw bytes.
-    Data { data: *const u8, size: usize },
-    /// A selection: clipboard flags, data.
-    Sel {
-        clip: *const u8,
-        data: *const u8,
-        size: usize,
-    },
     #[cfg(feature = "sixel")]
-    Image(*mut image),
+    Image(ImageId),
 }
 
 impl tty_ctx_data {
     /// The count, 0 if there is none.
-    fn n(&self) -> u32 {
-        match *self {
+    fn n(self) -> u32 {
+        match self {
             tty_ctx_data::N(n) => n,
             _ => 0,
         }
     }
 }
 
+/// What a command of a `tty_ctx` reads that is not a number or a flag: the screen, a cell, and
+/// bytes (the cells of a line, a raw string, the data of a selection). The code that writes to the
+/// terminals (`tty_send`) makes it from what it borrows, so the commands only read it for the
+/// time of the write.
+struct tty_src<'a> {
+    /// The screen of the write. An image drawn alone (`tty_draw_images`) has none.
+    s: Option<&'a screen>,
+    /// The cell of a cell command, or of the attributes of a line of cells.
+    cell: Option<&'a grid_cell>,
+    /// The cells (as bytes) of a line, a raw string, or the data of a selection.
+    bytes: &'a [u8],
+    /// The clipboards of a selection (the flags, up to their NUL).
+    clip: Option<&'a [u8]>,
+}
+
 #[repr(C)]
 struct tty_ctx {
-    s: *mut screen,
+    target: TtyTarget,
 
-    redraw_cb: tty_ctx_redraw_cb,
-    set_client_cb: tty_ctx_set_client_cb,
-    arg: *mut c_void,
+    /// What the walk over the clients reads of the pane of the target, when the screen writer has
+    /// it (see `PaneFacts`: it is used only while it is not old, and read again if it is none).
+    pane: Option<PaneFacts>,
 
-    cell: *const grid_cell,
     flags: tty_ctx_flags,
 
     data: tty_ctx_data,
@@ -2170,9 +2390,7 @@ struct tty_ctx {
     // The background colour used for clearing (erasing).
     bg: u32,
 
-    // The default colours and palette. style_ctx.defaults points at defaults (see
-    // screen_write_initctx), so a tty_ctx must not be moved after it is set up.
-    defaults: grid_cell,
+    // The default colours and palette.
     style_ctx: tty_style_ctx,
 
     // Containing region (usually window) offset and size.
@@ -2182,49 +2400,19 @@ struct tty_ctx {
     wsy: u32,
 }
 
-// Saved message entry.
-impl_tailq_entry!(message_entry, entry, tailq_entry<message_entry>);
-#[repr(C)]
+/// A saved message of the log: the text up to its first NUL byte, the number and the time.
+#[derive(Clone)]
 struct message_entry {
-    msg: *mut u8,
+    msg: Vec<u8>,
     msg_num: u32,
     msg_time: timeval,
-
-    entry: tailq_entry<message_entry>,
 }
-type message_list = tailq_head<message_entry>;
-
-/// Argument type.
-#[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum args_type {
-    ARGS_NONE,
-    ARGS_STRING,
-    ARGS_COMMANDS,
-}
-
-#[repr(C)]
-union args_value_union {
-    string: *mut u8,
-    cmdlist: *mut cmd_list,
-}
-
-impl_tailq_entry!(args_value, entry, tailq_entry<args_value>);
-/// Argument value.
-#[repr(C)]
-struct args_value {
-    type_: args_type,
-    union_: args_value_union,
-    cached: *mut u8,
-    // #[entry]
-    entry: tailq_entry<args_value>,
-}
-type args_tree = rb_head<args_entry>;
 
 /// Arguments parsing type.
 #[repr(C)]
 #[derive(Eq, PartialEq)]
 enum args_parse_type {
+    #[expect(dead_code, reason = "no callback refuses an argument now")]
     ARGS_PARSE_INVALID,
     ARGS_PARSE_STRING,
     ARGS_PARSE_COMMANDS_OR_STRING,
@@ -2232,7 +2420,7 @@ enum args_parse_type {
     ARGS_PARSE_COMMANDS,
 }
 
-type args_parse_cb = Option<unsafe fn(*mut args, u32, *mut *mut u8) -> args_parse_type>;
+type args_parse_cb = Option<fn(&args, u32) -> args_parse_type>;
 #[repr(C)]
 struct args_parse {
     template: &'static str,
@@ -2262,17 +2450,46 @@ enum cmd_find_type {
     CMD_FIND_SESSION,
 }
 
-#[repr(C)]
+/// The target of a command: a session, a winlink, a window and a pane, by ID. A state is a plain
+/// value. It has no reference to the objects, so an object can go away while a state names it: use
+/// `is_valid` before you trust a state that lived for some time. An ID never repeats,
+/// so a stale state is never valid by accident.
 #[derive(Copy, Clone, Default)]
 struct cmd_find_state {
     flags: cmd_find_flags,
-    current: *mut cmd_find_state,
 
-    s: *mut session,
-    wl: *mut winlink,
-    w: *mut window,
-    wp: *mut window_pane,
+    s: Option<SessionId>,
+    wl: Option<WinlinkId>,
+    w: Option<WindowId>,
+    wp: Option<PaneId>,
     idx: i32,
+}
+
+impl cmd_find_state {
+    /// The state of no target (idx 0 and no flags: what a zeroed state was).
+    const EMPTY: Self = Self {
+        flags: cmd_find_flags::empty(),
+        s: None,
+        wl: None,
+        w: None,
+        wp: None,
+        idx: 0,
+    };
+
+    /// The session of the state, or none if it has none or the session is gone.
+    fn live_s(&self) -> Option<SessionId> {
+        self.s.filter(|&s| session_exists_any(s))
+    }
+
+    /// The window of the state, or none if it has none or the window is gone.
+    fn live_w(&self) -> Option<WindowId> {
+        self.w.filter(|&w| window_exists_any(w))
+    }
+
+    /// The pane of the state, or none if it has none or the pane is gone.
+    fn live_wp(&self) -> Option<PaneId> {
+        self.wp.filter(|&wp| pane_exists_any(wp))
+    }
 }
 
 bitflags::bitflags! {
@@ -2290,14 +2507,6 @@ bitflags::bitflags! {
     }
 }
 
-/// List of commands.
-#[repr(C)]
-struct cmd_list {
-    references: i32,
-    group: u32,
-    list: *mut cmds,
-}
-
 // Command return values.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -2308,20 +2517,9 @@ enum cmd_retval {
     CMD_RETURN_STOP,
 }
 
-// Command parse result.
-#[repr(i32)]
-#[derive(Copy, Clone, Default, Eq, PartialEq)]
-enum cmd_parse_status {
-    #[default]
-    CMD_PARSE_ERROR,
-    CMD_PARSE_SUCCESS,
-}
-
-type cmd_parse_result = Result<*mut cmd_list /* cmdlist */, *mut u8 /* error */>;
-
 bitflags::bitflags! {
     #[repr(transparent)]
-    #[derive(Copy, Clone, Eq, PartialEq)]
+    #[derive(Copy, Clone, Default, Eq, PartialEq)]
     struct cmd_parse_input_flags: i32 {
         const CMD_PARSE_QUIET = 0x1;
         const CMD_PARSE_PARSEONLY = 0x2;
@@ -2331,49 +2529,40 @@ bitflags::bitflags! {
     }
 }
 
-#[repr(transparent)]
-#[derive(Default)]
-struct AtomicCmdParseInputFlags(std::sync::atomic::AtomicI32);
-impl From<cmd_parse_input_flags> for AtomicCmdParseInputFlags {
-    fn from(value: cmd_parse_input_flags) -> Self {
-        Self(std::sync::atomic::AtomicI32::new(value.bits()))
-    }
-}
-impl AtomicCmdParseInputFlags {
-    fn load(&self) -> cmd_parse_input_flags {
-        cmd_parse_input_flags::from_bits_retain(self.0.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    fn intersects(&self, rhs: cmd_parse_input_flags) -> bool {
-        cmd_parse_input_flags::from_bits(self.0.load(std::sync::atomic::Ordering::SeqCst))
-            .unwrap()
-            .intersects(rhs)
-    }
-}
-impl std::ops::BitOrAssign<cmd_parse_input_flags> for &AtomicCmdParseInputFlags {
-    fn bitor_assign(&mut self, rhs: cmd_parse_input_flags) {
-        self.0
-            .fetch_or(rhs.bits(), std::sync::atomic::Ordering::SeqCst);
-    }
-}
-impl std::ops::BitAndAssign<cmd_parse_input_flags> for &AtomicCmdParseInputFlags {
-    fn bitand_assign(&mut self, rhs: cmd_parse_input_flags) {
-        self.0
-            .fetch_and(rhs.bits(), std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-#[repr(C)]
+/// Where a command string comes from. The parser changes the flags and the line while it runs
+/// (as C does), so they are cells.
 #[derive(Default)]
 struct cmd_parse_input<'a> {
-    flags: AtomicCmdParseInputFlags,
+    flags: std::cell::Cell<cmd_parse_input_flags>,
 
-    file: Option<&'a str>,
-    line: AtomicU32, // work around borrow checker
+    file: Option<&'a [u8]>,
+    line: std::cell::Cell<u32>,
 
-    item: *mut cmdq_item,
-    c: *mut client,
+    item: Option<CmdqItemId>,
+    c: Option<ClientId>,
     fs: cmd_find_state,
+}
+
+impl cmd_parse_input<'_> {
+    /// Set the flags in `add`.
+    fn add_flags(&self, add: cmd_parse_input_flags) {
+        self.flags.set(self.flags.get() | add);
+    }
+
+    /// Clear the flags in `remove`.
+    fn remove_flags(&self, remove: cmd_parse_input_flags) {
+        self.flags.set(self.flags.get() - remove);
+    }
+
+    /// True if one of the flags is set.
+    fn has_flags(&self, flags: cmd_parse_input_flags) -> bool {
+        self.flags.get().intersects(flags)
+    }
+
+    /// Go on to the next line (the number wraps as a C `u_int` does).
+    fn next_line(&self) {
+        self.line.set(self.line.get().wrapping_add(1));
+    }
 }
 
 bitflags::bitflags! {
@@ -2386,9 +2575,6 @@ bitflags::bitflags! {
         const CMDQ_STATE_NOHOOKS = 0x4;
     }
 }
-
-// Command queue callback.
-type cmdq_cb = Option<unsafe fn(*mut cmdq_item, *mut c_void) -> cmd_retval>;
 
 // Command definition flag.
 #[repr(C)]
@@ -2440,23 +2626,43 @@ struct cmd_entry {
 
     flags: cmd_flag,
 
-    exec: unsafe fn(*mut cmd, *mut cmdq_item) -> cmd_retval,
+    exec: CmdExec,
+}
+
+/// What a command runs. Every command has the one form, a function that gets the command and the
+/// ID of its queue item. It is an enum so that the entries of the commands keep their text.
+#[derive(Copy, Clone)]
+enum CmdExec {
+    /// A function of a command: it gets the command and the ID of its queue item.
+    Safe(fn(&cmd, CmdqItemId) -> cmd_retval),
 }
 
 // Status line.
 const STATUS_LINES_LIMIT: usize = 5;
 #[repr(C)]
 struct status_line {
-    timer: event,
+    /// The timer that redraws the status line (`status-interval`). Its callback gets the ID of the
+    /// client in the bits. All zero bytes are a timer that was not set.
+    timer: Timer,
 
     screen: screen,
-    active: *mut screen,
+    /// The screen that a message or a prompt is drawn on while one is shown (`status_push_screen`
+    /// makes it, and the last `status_pop_screen` frees it). With none, the own screen is the
+    /// active one.
+    pushed: Option<Box<screen>>,
     references: c_int,
 
     prompt_cx: u32,
 
     style: grid_cell,
     entries: [style_line_entry; STATUS_LINES_LIMIT],
+}
+
+impl status_line {
+    /// The active screen: the pushed screen, or the own screen.
+    fn active(&self) -> &screen {
+        self.pushed.as_deref().unwrap_or(&self.screen)
+    }
 }
 
 /// Prompt type.
@@ -2469,33 +2675,6 @@ enum prompt_type {
     PROMPT_TYPE_SEARCH,
     PROMPT_TYPE_INVALID = 0xff,
 }
-
-// File in client.
-type client_file_cb = Option<unsafe fn(*mut client, *mut u8, i32, i32, *mut evbuffer, *mut c_void)>;
-#[repr(C)]
-struct client_file {
-    c: *mut client,
-    peer: *mut tmuxpeer,
-    tree: *mut client_files,
-
-    references: i32,
-    stream: i32,
-
-    path: *mut u8,
-    buffer: *mut evbuffer,
-    event: *mut bufferevent,
-
-    fd: i32,
-    error: i32,
-    closed: i32,
-
-    cb: client_file_cb,
-    data: *mut c_void,
-
-    entry: rb_entry<client_file>,
-}
-type client_files = rb_head<client_file>;
-RB_GENERATE!(client_files, client_file, entry, discr_entry, file_cmp);
 
 /// Visible range array element.
 #[derive(Copy, Clone)]
@@ -2543,19 +2722,6 @@ enum prompt_key_result {
     /// A movement key in an incremental prompt.
     PROMPT_KEY_MOVE,
 }
-
-type prompt_input_cb =
-    Option<unsafe fn(*mut client, NonNull<c_void>, *const u8, prompt_key_result) -> prompt_result>;
-type prompt_free_cb = Option<unsafe fn(NonNull<c_void>)>;
-
-type overlay_check_cb =
-    Option<unsafe fn(*mut client, *mut c_void, u32, u32, u32) -> *mut visible_ranges>;
-type overlay_mode_cb =
-    Option<unsafe fn(*mut client, *mut c_void, *mut u32, *mut u32) -> *mut screen>;
-type overlay_draw_cb = Option<unsafe fn(*mut client, *mut c_void)>;
-type overlay_key_cb = Option<unsafe fn(*mut client, *mut c_void, *mut key_event) -> i32>;
-type overlay_free_cb = Option<unsafe fn(*mut client, *mut c_void)>;
-type overlay_resize_cb = Option<unsafe fn(*mut client, *mut c_void)>;
 
 bitflags::bitflags! {
     #[repr(transparent)]
@@ -2644,102 +2810,115 @@ bitflags::bitflags! {
 
 #[repr(C)]
 struct client {
-    name: *const u8,
-    peer: *mut tmuxpeer,
-    user: *const u8,
-    queue: *mut cmdq_list,
+    /// The name of the client (its terminal, or `client-PID`), or none until the identify
+    /// messages end (the bytes before the NUL of a C string, none is the null pointer of C). All
+    /// zero bytes are none. Read it with `client_name_of`.
+    name: Option<Box<[u8]>>,
+    /// The peer of the client in the peers table: none before the client has one and after it is
+    /// lost. All zero bytes are none.
+    peer: Option<PeerId>,
+    /// The name of the user of the peer, made by the first format that asks for it. The strings of
+    /// a client (this one, `title`, `path`, `cwd`, `term_name`, `ttyname`, `exit_session` and
+    /// `exit_message`) are the bytes before the NUL of the C string, and none is the null pointer
+    /// of C. They are boxed slices: all zero bytes are none, as the client is made from zero
+    /// bytes.
+    user: Option<Box<[u8]>>,
 
-    control_state: *mut control_state,
+    control_state: Option<Box<ControlState>>,
     pause_age: c_uint,
 
     pid: pid_t,
-    fd: c_int,
-    out_fd: c_int,
-    event: event,
+    /// The input descriptor of the client (its stdin, from the identify messages), or none. The
+    /// client owns it: it closes when the field is dropped or taken. The fields are boxed because
+    /// all zero bytes are none, as the client is made from zero bytes (a bare `Option<OwnedFd>` is
+    /// none at -1, and at zero it would own descriptor 0).
+    fd: Option<Box<std::os::fd::OwnedFd>>,
+    /// The output descriptor of the client (its stdout), or none: see `fd`.
+    out_fd: Option<Box<std::os::fd::OwnedFd>>,
     retval: c_int,
 
     creation_time: timeval,
     activity_time: timeval,
     last_activity_time: timeval,
 
-    environ: *mut environ,
-    jobs: *mut format_job_tree,
+    /// The environment that the client sent. The client owns it. All zero bytes are none.
+    environ: Option<Box<Environ>>,
 
-    title: *mut u8,
-    path: *mut u8,
-    cwd: *const u8,
+    title: Option<Box<[u8]>>,
+    path: Option<Box<[u8]>>,
+    cwd: Option<Box<[u8]>>,
     progress_bar: progress_bar,
 
-    term_name: *mut u8,
+    term_name: Option<Box<[u8]>>,
     term_features: c_int,
     term_nofeatures: c_int,
-    term_type: *mut u8,
-    term_caps: *mut *mut u8,
-    term_ncaps: c_uint,
+    /// The XTVERSION reply of the terminal (the bytes before the NUL of a C string), or none. All
+    /// zero bytes are none.
+    term_type: Option<Box<[u8]>>,
+    /// The capabilities that the terminal sent, in the order they came (each is the bytes before
+    /// the NUL of the C string). None for no capability: all zero bytes are none.
+    term_caps: Option<Box<[Box<[u8]>]>>,
 
-    ttyname: *mut u8,
+    ttyname: Option<Box<[u8]>>,
     tty: tty,
 
-    written: usize,
-    discarded: usize,
     redraw: usize,
 
     /// The cached scene of the window the client draws (see `screen_redraw.rs`).
     redraw_scene: Option<Box<redraw_scene>>,
 
-    repeat_timer: event,
+    repeat_timer: Timer,
 
-    click_timer: event,
+    click_timer: Timer,
     click_loc: c_int,
     click_wp: c_int,
 
-    exit_timer: event,
+    exit_timer: Timer,
     click_button: c_uint,
     click_event: mouse_event,
 
     status: status_line,
-    cycle_timer: event,
-    theme: client_theme,
-    /// The terminal colour for each theme colour, 8 (default) if none.
-    theme_colours: [i32; COLOUR_THEME_COUNT],
-
-    input_requests: tailq_head<input_request>,
+    /// The timer that redraws the status line for an animation of a format (see `cycle_start_timer` in `format.rs`).
+    cycle_timer: Timer,
 
     flags: client_flag,
 
     exit_type: exit_type,
     exit_msgtype: msgtype,
-    exit_session: *mut u8,
-    exit_message: *mut u8,
+    exit_session: Option<Box<[u8]>>,
+    exit_message: Option<Box<[u8]>>,
 
-    keytable: *mut key_table,
+    /// The key table of the client, or none until the client is made. The client holds a reference
+    /// to the table. All zero bytes are none.
+    keytable: Option<KeyTableId>,
     last_key: key_code,
     paste_time: time_t,
 
     message_ignore_keys: c_int,
     message_ignore_styles: c_int,
-    message_string: *mut u8,
-    message_timer: event,
+    /// The text of the message of the status line (no NUL), or none. All zero bytes are none.
+    message_string: Option<Box<[u8]>>,
+    /// The timer that clears the message (`display-time`). Its callback gets the ID of the client
+    /// in the bits.
+    message_timer: Timer,
 
-    prompt: *mut prompt,
+    /// The open prompt of the status line, or none. Write it with `status_store_prompt`.
+    prompt_id: Option<PromptId>,
 
-    session: *mut session,
-    last_session: *mut session,
+    /// The session of the client, or none. Set only by `client_store_session`. All zero bytes are
+    /// none, as the client is made from zero bytes.
+    session: Option<SessionId>,
+    /// The session that the client had before. The session can be freed: C leaves the pointer as
+    /// it is, so this ID says which session it was. Set only by `client_save_last_session_id` and
+    /// `client_clear_last_session_id`. All zero bytes are none.
+    last_session: Option<SessionId>,
 
     references: c_int,
 
-    pan_window: *mut c_void,
+    /// The window that `pan_ox` and `pan_oy` are for, or none. All zero bytes are none.
+    pan_window: Option<WindowId>,
     pan_ox: c_uint,
     pan_oy: c_uint,
-
-    overlay_check: overlay_check_cb,
-    overlay_mode: overlay_mode_cb,
-    overlay_draw: overlay_draw_cb,
-    overlay_key: overlay_key_cb,
-    overlay_free: overlay_free_cb,
-    overlay_resize: overlay_resize_cb,
-    overlay_data: *mut c_void,
-    overlay_timer: event,
 
     files: client_files,
     source_file_depth: c_uint,
@@ -2749,6 +2928,89 @@ struct client {
 
     /// The agents sidebar (`src/agent_sidebar.rs`). All zero means hidden.
     agent_sidebar: AgentSidebar,
+}
+
+/// A field of a client that holds a C string (see `client::text`).
+#[derive(Clone, Copy)]
+enum ClientText {
+    Name,
+    User,
+    TermName,
+    TermType,
+    TtyName,
+    /// The name of the key table of the client.
+    KeyTable,
+}
+
+/// The name of a client (`client::name`), or "(null)" for a client with none, as `%s` of C prints a
+/// null pointer. It takes the field, not the client: the callers of the tty code hold a reference
+/// to another field of the client while they log.
+fn client_name_of(name: &Option<Box<[u8]>>) -> &[u8] {
+    name.as_deref().unwrap_or(b"(null)")
+}
+
+impl client {
+    /// The text of a field: none if the field is null (the client has not sent it yet). The bytes
+    /// are those of the C string, up to its NUL.
+    fn text(&self, which: ClientText) -> Option<Vec<u8>> {
+        match which {
+            ClientText::Name => self.name.as_deref().map(<[u8]>::to_vec),
+            ClientText::User => self.user.as_deref().map(<[u8]>::to_vec),
+            ClientText::TermName => self.term_name.as_deref().map(<[u8]>::to_vec),
+            ClientText::TermType => self.term_type.as_deref().map(<[u8]>::to_vec),
+            ClientText::TtyName => self.ttyname.as_deref().map(<[u8]>::to_vec),
+            // The client holds a reference to its key table, so the table is there while the client
+            // is, also when it left the index.
+            ClientText::KeyTable => self.keytable.and_then(key_table_name_any),
+        }
+    }
+
+    /// The number of colours of the terminal: none if it is not started or has no terminal
+    /// description.
+    fn tty_colours(&self) -> Option<u32> {
+        let term = self.tty.term.as_deref()?;
+        if !self.tty.flags.intersects(tty_flags::TTY_STARTED) {
+            return None;
+        }
+        Some(if term.flags.intersects(term_flags::TERM_RGBCOLOURS) {
+            16777216
+        } else if term.flags.intersects(term_flags::TERM_256COLOURS) {
+            256
+        } else {
+            match term.number(tty_code_code::TTYC_COLORS) as u32 {
+                0..8 => 2,
+                8..16 => 8,
+                _ => 16,
+            }
+        })
+    }
+
+    /// Does the terminal lack the `Ms` capability in a valid form (`TERM_INVALIDMS`)? It is false
+    /// if the client has no terminal description.
+    fn has_invalid_ms(&self) -> bool {
+        self.tty
+            .term
+            .as_deref()
+            .is_some_and(|term| term.flags.intersects(term_flags::TERM_INVALIDMS))
+    }
+
+    /// Is the client attached to a session and able to show a mode (`choose-client` lists these)?
+    fn is_attached(&self) -> bool {
+        self.session.is_some() && !self.flags.intersects(CLIENT_UNATTACHEDFLAGS)
+    }
+
+    /// The environment of the client, or none if it has none.
+    fn environ_ref(&self) -> Option<&Environ> {
+        self.environ.as_deref()
+    }
+
+    /// The number of the input descriptor, or -1 if there is none (for the readers that take a
+    /// number, as in C). The client still owns the descriptor.
+    fn fd_raw(&self) -> c_int {
+        self.fd
+            .as_deref()
+            .map_or(-1, std::os::fd::AsRawFd::as_raw_fd)
+    }
 }
 
 /// Monitor.
@@ -2765,61 +3027,34 @@ enum monitor_type {
 const MONITOR_NOTIFY_INITIAL: u32 = 0x1;
 /// Report only a value that is true.
 const MONITOR_NOTIFY_TRUE: u32 = 0x2;
-#[repr(C)]
-struct monitor_change {
-    name: *const u8,
-    value: *const u8,
-    last: *const u8,
-
-    c: *mut client,
-    s: *mut session,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-}
-type monitor_cb = unsafe fn(*mut monitor_change, *mut c_void);
 
 const KEY_BINDING_REPEAT: i32 = 0x1;
 
-/// Key binding and key table.
-#[repr(C)]
+/// A key binding. It is in a table of bindings as a `Box`, so the pointer that old code keeps
+/// stays valid until the binding is removed from the table (see `key_bindings_.rs`). A binding
+/// holds one reference of its command list. The note has no NUL.
 struct key_binding {
     key: key_code,
-    cmdlist: *mut cmd_list,
-    note: *mut u8,
-    /// The name of the table which has the binding (the table owns it).
-    tablename: *const u8,
+    cmdlist: std::rc::Rc<cmd_list>,
+    note: Option<Vec<u8>>,
 
     flags: i32,
-
-    entry: rb_entry<key_binding>,
 }
-type key_bindings = rb_head<key_binding>;
 
-#[repr(C)]
+/// The bindings of a key table by key, in key order.
+type key_bindings = std::collections::BTreeMap<key_code, Box<key_binding>>;
+
+/// A key table. It is in `ServerState::key_tables` (the box keeps its address while old code uses
+/// a pointer), and its name is in the index of the names. The references to it are in its entry.
 struct key_table {
-    name: *mut u8,
+    /// The name, which the bindings of the table point to (`key_binding::tablename`).
+    name: CString,
     activity_time: timeval,
     key_bindings: key_bindings,
     default_key_bindings: key_bindings,
-
-    references: u32,
-
-    entry: rb_entry<key_table>,
 }
-type key_tables = rb_head<key_table>;
 
 // Option data.
-type options_array = rb_head<options_array_item>;
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-union options_value {
-    string: *mut u8,
-    number: c_longlong,
-    style: style,
-    array: options_array,
-    cmdlist: *mut cmd_list,
-}
 
 // Option table entries.
 #[repr(i32)]
@@ -2834,7 +3069,6 @@ enum options_table_type {
     OPTIONS_TABLE_COMMAND,
 }
 
-const OPTIONS_TABLE_NONE: i32 = 0;
 const OPTIONS_TABLE_SERVER: i32 = 0x1;
 const OPTIONS_TABLE_SESSION: i32 = 0x2;
 const OPTIONS_TABLE_WINDOW: i32 = 0x4;
@@ -2845,12 +3079,9 @@ const OPTIONS_TABLE_IS_HOOK: i32 = 0x2;
 const OPTIONS_TABLE_IS_STYLE: i32 = 0x4;
 const OPTIONS_TABLE_IS_COLOUR: i32 = 0x8;
 
-unsafe impl Sync for options_table_entry {}
-
 #[repr(C)]
 struct options_table_entry {
     name: &'static str,
-    alternative_name: *mut u8,
     type_: options_table_type,
     scope: i32,
     flags: i32,
@@ -2861,20 +3092,20 @@ struct options_table_entry {
 
     default_str: Option<&'static str>,
     default_num: c_longlong,
-    default_arr: *const *const u8,
+    /// The items of an array option; empty for an option that uses `default_str`.
+    default_arr: &'static [&'static str],
 
-    separator: *const u8,
-    pattern: *const u8,
+    separator: Option<&'static str>,
+    pattern: Option<&'static CStr>,
 
-    text: *const u8,
-    unit: *const u8,
+    text: Option<&'static str>,
+    unit: Option<&'static str>,
 }
 
 impl options_table_entry {
     pub const fn const_default() -> Self {
         Self {
             name: "",
-            alternative_name: null_mut(),
             type_: options_table_type::OPTIONS_TABLE_STRING,
             scope: 0,
             flags: 0,
@@ -2883,23 +3114,12 @@ impl options_table_entry {
             choices: &[],
             default_str: None,
             default_num: 0,
-            default_arr: null(),
-            separator: null(),
-            pattern: null(),
-            text: null(),
-            unit: null(),
+            default_arr: &[],
+            separator: None,
+            pattern: None,
+            text: None,
+            unit: None,
         }
-    }
-}
-
-#[repr(C)]
-struct options_name_map_str {
-    from: &'static str,
-    to: &'static str,
-}
-impl options_name_map_str {
-    const fn new(from: &'static str, to: &'static str) -> Self {
-        Self { from, to }
     }
 }
 
@@ -2944,35 +3164,11 @@ const SPAWN_FULLSIZE: spawn_flags = spawn_flags::SPAWN_FULLSIZE;
 const SPAWN_EMPTY: spawn_flags = spawn_flags::SPAWN_EMPTY;
 const SPAWN_ZOOM: spawn_flags = spawn_flags::SPAWN_ZOOM;
 
-/// Spawn common context.
-#[repr(C)]
-struct spawn_context {
-    item: *mut cmdq_item,
-
-    s: *mut session,
-    wl: *mut winlink,
-    tc: *mut client,
-
-    wp0: *mut window_pane,
-    lc: *mut layout_cell,
-
-    name: *const u8,
-    argv: *mut *mut u8,
-    argc: i32,
-    environ: *mut environ,
-
-    idx: i32,
-    cwd: *const u8,
-
-    flags: spawn_flags,
-}
-
 const WINDOW_MINIMUM: u32 = PANE_MINIMUM;
 const WINDOW_MAXIMUM: u32 = 10_000;
 
 #[repr(i32)]
 enum exit_type {
-    #[expect(dead_code)]
     CLIENT_EXIT_RETURN,
     CLIENT_EXIT_SHUTDOWN,
     CLIENT_EXIT_DETACH,
@@ -2990,84 +3186,30 @@ bitflags::bitflags! {
     }
 }
 
-// unsafe fn args_get(_: *mut args, _: c_uchar) -> *const c_char;
-unsafe fn args_get_(args: *mut args, flag: char) -> *const u8 {
-    debug_assert!(flag.is_ascii());
-    unsafe { args_get(args, flag as u8) }
-}
-
-unsafe impl Sync for SyncCharPtr {}
-#[repr(transparent)]
-#[derive(Copy, Clone, Default)]
-struct SyncCharPtr(*const u8);
+/// A static C string that a table of a `static` can hold, and that old code reads as a pointer.
+#[derive(Copy, Clone)]
+struct SyncCharPtr(&'static CStr);
 impl SyncCharPtr {
     const fn new(value: &'static CStr) -> Self {
-        Self(value.as_ptr().cast())
-    }
-    const fn from_ptr(value: *const u8) -> Self {
         Self(value)
     }
-    const fn null() -> Self {
-        Self(null())
-    }
-    const fn as_ptr(&self) -> *const u8 {
-        self.0
-    }
 }
 
-unsafe fn _s(ptr: impl ToU8Ptr) -> DisplayCStrPtr {
-    DisplayCStrPtr(ptr.to_u8_ptr())
+/// Display wrapper for bytes, as the `%s` of C prints a string: it stops at the first NUL, a
+/// precision or a width is the most bytes it prints, and bytes that are not valid UTF-8 print as
+/// `%s-invalid-utf8`.
+fn _b(bytes: &[u8]) -> DisplayBytes<'_> {
+    DisplayBytes(bytes)
 }
-trait ToU8Ptr {
-    fn to_u8_ptr(self) -> *const u8;
-}
-impl ToU8Ptr for *mut u8 {
-    fn to_u8_ptr(self) -> *const u8 {
-        self.cast()
-    }
-}
-impl ToU8Ptr for *const u8 {
-    fn to_u8_ptr(self) -> *const u8 {
-        self
-    }
-}
-impl ToU8Ptr for *mut i8 {
-    fn to_u8_ptr(self) -> *const u8 {
-        self.cast()
-    }
-}
-impl ToU8Ptr for *const i8 {
-    fn to_u8_ptr(self) -> *const u8 {
-        self.cast()
-    }
-}
-impl ToU8Ptr for SyncCharPtr {
-    fn to_u8_ptr(self) -> *const u8 {
-        self.as_ptr()
-    }
-}
-// TODO struct should have some sort of lifetime
-/// Display wrapper for a *`c_char` pointer
-#[repr(transparent)]
-struct DisplayCStrPtr(*const u8);
-impl std::fmt::Display for DisplayCStrPtr {
+struct DisplayBytes<'a>(&'a [u8]);
+impl std::fmt::Display for DisplayBytes<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0.is_null() {
-            return f.write_str("(null)");
-        }
-
-        // TODO alignment
-
-        let len = if let Some(width) = f.precision() {
-            unsafe { libc::strnlen(self.0, width) }
-        } else if let Some(width) = f.width() {
-            unsafe { libc::strnlen(self.0, width) }
-        } else {
-            unsafe { libc::strlen(self.0) }
-        };
-
-        let s: &[u8] = unsafe { std::slice::from_raw_parts(self.0, len) };
-        let s = std::str::from_utf8(s).unwrap_or("%s-invalid-utf8");
+        let len = self.0.iter().position(|&b| b == 0).unwrap_or(self.0.len());
+        let len = f
+            .precision()
+            .or(f.width())
+            .map_or(len, |most| most.min(len));
+        let s = std::str::from_utf8(self.0.split_at(len).0).unwrap_or("%s-invalid-utf8");
         f.write_str(s)
     }
 }
@@ -3091,112 +3233,47 @@ macro_rules! function_name {
 }
 pub(crate) use function_name;
 
+/// The items of `a1`, then the items of `a2` (for a table of a `static`: the lengths are checked
+/// when the table is built). The two arrays have at least one item between them: the new array is
+/// filled with the first item before the copy.
 const fn concat_array<const N: usize, const M: usize, const O: usize, T: Copy>(
     a1: [T; N],
     a2: [T; M],
 ) -> [T; O] {
-    let mut out: [MaybeUninit<T>; O] = [MaybeUninit::uninit(); O];
+    assert!(N + M == O);
+    assert!(N + M > 0);
+
+    let mut out = [if N > 0 { a1[0] } else { a2[0] }; O];
 
     let mut i: usize = 0;
-    while i < a1.len() {
-        out[i].write(a1[i]);
+    while i < N {
+        out[i] = a1[i];
         i += 1;
     }
-    while i < a1.len() + a2.len() {
-        out[i].write(a2[i - a1.len()]);
+    while i < N + M {
+        out[i] = a2[i - N];
         i += 1;
     }
 
-    assert!(a1.len() + a2.len() == out.len());
-    assert!(i == out.len());
-
-    unsafe { std::mem::transmute_copy(&out) }
-    // TODO once stabilized switch to:
-    // unsafe { MaybeUninit::array_assume_init(out) }
+    out
 }
 
-pub(crate) fn i32_to_ordering(value: i32) -> std::cmp::Ordering {
-    match value {
-        ..0 => std::cmp::Ordering::Less,
-        0 => std::cmp::Ordering::Equal,
-        1.. => std::cmp::Ordering::Greater,
-    }
-}
-
-pub(crate) unsafe fn cstr_to_str<'a>(ptr: *const u8) -> Cow<'a, str> {
-    unsafe { cstr_to_str_(ptr).unwrap() }
-}
-
-/// C strings hold bytes, not always UTF-8 (argv, shell output, pane
-/// titles). Borrow valid UTF-8; copy anything else with U+FFFD for each
-/// bad sequence, so bad bytes never panic the server.
-pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
-    unsafe {
-        if ptr.is_null() {
-            return None;
-        }
-        let len = libc::strlen(ptr);
-
-        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
-
-        Some(String::from_utf8_lossy(bytes))
-    }
-}
-
-/// The bytes of a C string, none for a null pointer.
-///
-/// # Safety
-/// `p` is null or a NUL-terminated string which lives as long as `'a`.
-pub(crate) unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
-    // SAFETY: as the caller says.
-    (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_bytes())
-}
-
-/// The raw bytes as an `OsStr`, for paths and environment values, which must
-/// not change (`cstr_to_str` would replace bytes that are not UTF-8).
-pub(crate) unsafe fn cstr_to_os<'a>(ptr: *const u8) -> &'a std::ffi::OsStr {
-    use std::os::unix::ffi::OsStrExt as _;
-    unsafe { std::ffi::OsStr::from_bytes(CStr::from_ptr(ptr.cast()).to_bytes()) }
+/// The bytes of `s` before its first NUL: the text a C function reads from it.
+pub(crate) fn until_nul(s: &[u8]) -> &[u8] {
+    s.split_at(s.iter().position(|&b| b == 0).unwrap_or(s.len()))
+        .0
 }
 
 // ideally we could just use c string literal until we transition to &str everywhere
 // unfortunately, some platforms people use have
 macro_rules! c {
     ($s:literal) => {{
-        const S: &str = concat!($s, "\0");
-        #[allow(clippy::allow_attributes)]
-        #[allow(
-            unused_unsafe,
-            reason = "this macro should work in safe and unsafe blocks"
-        )]
-        unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(S.as_bytes()) }
-            .as_ptr()
-            .cast::<u8>()
+        // Checked at compile time: a literal with a NUL inside does not build.
+        const S: &::core::ffi::CStr = $crate::cstring_concat!($s);
+        S.as_ptr().cast::<u8>()
     }};
 }
 pub(crate) use c;
-
-macro_rules! impl_ord {
-    ($ty:ty as $func:ident) => {
-        impl Ord for $ty {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                $func(&self, &other)
-            }
-        }
-        impl PartialEq for $ty {
-            fn eq(&self, other: &Self) -> bool {
-                self.cmp(other).is_eq()
-            }
-        }
-        impl Eq for $ty {}
-        impl PartialOrd for $ty {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-    };
-}
-pub(crate) use impl_ord;
 
 macro_rules! const_unwrap_result {
     ($e:expr) => {
@@ -3210,7 +3287,7 @@ pub(crate) use const_unwrap_result;
 
 macro_rules! cstring_concat {
     ($($e:expr),* $(,)?) => {
-        const_unwrap_result!(::core::ffi::CStr::from_bytes_with_nul(concat!($($e),*, "\0").as_bytes()))
+        $crate::const_unwrap_result!(::core::ffi::CStr::from_bytes_with_nul(concat!($($e),*, "\0").as_bytes()))
     };
 }
 pub(crate) use cstring_concat;
@@ -3221,5 +3298,107 @@ trait Reverseable {
 impl Reverseable for cmp::Ordering {
     fn maybe_reverse(self, reversed: bool) -> Self {
         if reversed { self.reverse() } else { self }
+    }
+}
+
+#[cfg(test)]
+mod static_table_tests {
+    use super::*;
+
+    /// A table built when the program is compiled, as the tables of the input parser are.
+    static JOINED: [u8; 5] = concat_array([1, 2], [3, 4, 5]);
+    static JOINED_WITH_EMPTY: [u8; 3] = concat_array([], [7, 8, 9]);
+
+    #[test]
+    fn concat_array_keeps_the_items_in_order() {
+        assert_eq!(JOINED, [1, 2, 3, 4, 5]);
+        assert_eq!(JOINED_WITH_EMPTY, [7, 8, 9]);
+        let tail: [u8; 2] = concat_array([6, 5], []);
+        assert_eq!(tail, [6, 5]);
+    }
+}
+
+#[cfg(test)]
+mod display_string_tests {
+    use super::*;
+
+    /// How a test formats the string.
+    #[derive(Clone, Copy)]
+    enum Spec {
+        Plain,
+        /// `{:.N}`
+        Precision(usize),
+        /// `{:N}`
+        Width(usize),
+        /// `{:W.P}`
+        WidthPrecision(usize, usize),
+    }
+
+    /// Format `bytes` (they have no NUL terminator) with the Display wrapper of bytes.
+    fn render_b(bytes: &[u8], spec: Spec) -> String {
+        match spec {
+            Spec::Plain => format!("{}", _b(bytes)),
+            Spec::Precision(p) => format!("{:.*}", p, _b(bytes)),
+            Spec::Width(w) => format!("{:w$}", _b(bytes)),
+            Spec::WidthPrecision(w, p) => format!("{:w$.p$}", _b(bytes)),
+        }
+    }
+
+    /// The result of `_b`, also where it looks wrong: a width cuts the string like a precision
+    /// does and never pads, and bytes that are not valid UTF-8 (after the cut) give a fixed text.
+    #[test]
+    fn display_rules() {
+        use Spec::*;
+        const BAD: &str = "%s-invalid-utf8";
+        let cases: &[(&str, &[u8], Spec, &str)] = &[
+            ("empty", b"", Plain, ""),
+            ("plain", b"hello", Plain, "hello"),
+            ("stop at NUL", b"ab\0cd", Plain, "ab"),
+            ("NUL first", b"\0abc", Plain, ""),
+            ("precision cuts", b"hello", Precision(3), "hel"),
+            ("precision 0", b"hello", Precision(0), ""),
+            ("precision no pad", b"hello", Precision(10), "hello"),
+            ("precision after NUL", b"ab\0cd", Precision(4), "ab"),
+            ("width cuts", b"hello", Width(3), "hel"),
+            ("width 0", b"hello", Width(0), ""),
+            ("width no pad", b"hello", Width(10), "hello"),
+            ("width after NUL", b"ab\0cd", Width(4), "ab"),
+            (
+                "precision wins over width",
+                b"hello",
+                WidthPrecision(4, 2),
+                "he",
+            ),
+            (
+                "precision 0 wins over width",
+                b"hello",
+                WidthPrecision(4, 0),
+                "",
+            ),
+            ("utf-8", "h\u{e9}llo".as_bytes(), Plain, "h\u{e9}llo"),
+            (
+                "cut inside a character",
+                "\u{e9}".as_bytes(),
+                Precision(1),
+                BAD,
+            ),
+            (
+                "cut after a character",
+                "\u{e9}x".as_bytes(),
+                Precision(2),
+                "\u{e9}",
+            ),
+            ("invalid byte", b"f\xffo", Plain, BAD),
+            ("invalid byte cut before", b"f\xffo", Precision(1), "f"),
+            ("invalid byte cut after", b"f\xffo", Precision(2), BAD),
+            ("invalid byte after NUL", b"ab\0\xff", Plain, "ab"),
+            ("invalid byte, width", b"f\xffo", Width(3), BAD),
+            ("lone lead byte", b"\xc3", Plain, BAD),
+            ("overlong", b"\xc0\x80", Plain, BAD),
+            ("surrogate", b"\xed\xa0\x80", Plain, BAD),
+        ];
+        for (case, bytes, spec, want) in cases {
+            assert_eq!(render_b(bytes, *spec), *want, "_b: {case}");
+        }
     }
 }

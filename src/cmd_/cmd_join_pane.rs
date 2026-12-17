@@ -1,4 +1,3 @@
-// Copyright (c) 2011 George Nachman <tmux@georgester.com>
 // Copyright (c) 2009 Nicholas Marriott <nicholas.marriott@gmail.com>
 //
 // Permission to use, copy, modify, and distribute this software for any
@@ -12,9 +11,11 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-use crate::cmd_resize_pane::cmd_resize_pane_mouse_position;
-use crate::compat::queue::{tailq_insert_after, tailq_insert_before, tailq_remove};
-use crate::options_::options_set_parent;
+#![forbid(unsafe_code)]
+
+use crate::cmd_resize_pane::{
+    cmd_resize_pane_item_mouse, cmd_resize_pane_mouse_position, cmd_resize_pane_set_drag,
+};
 use crate::*;
 
 pub static CMD_JOIN_PANE_ENTRY: cmd_entry = cmd_entry {
@@ -32,7 +33,7 @@ pub static CMD_JOIN_PANE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::empty(),
-    exec: cmd_join_pane_exec,
+    exec: CmdExec::Safe(cmd_join_pane_exec),
 };
 
 pub static CMD_MOVE_PANE_ENTRY: cmd_entry = cmd_entry {
@@ -50,514 +51,504 @@ pub static CMD_MOVE_PANE_ENTRY: cmd_entry = cmd_entry {
     target: cmd_entry_flag::new(b't', cmd_find_type::CMD_FIND_PANE, cmd_find_flags::empty()),
 
     flags: cmd_flag::empty(),
-    exec: cmd_join_pane_exec,
+    exec: CmdExec::Safe(cmd_join_pane_exec),
 };
 
-/// The first pane in the Z order that is not floating (a hidden floating pane is floating), or null.
-unsafe fn cmd_join_pane_first_tiled(w: *mut window) -> *mut window_pane {
-    unsafe {
-        tailq_foreach::<_, discr_zentry>(&raw mut (*w).z_index)
-            .map(NonNull::as_ptr)
-            .find(|&owp| !window_pane_is_floating_with_hidden(owp))
-            .unwrap_or(null_mut())
-    }
+/// Is the pane floating, also when it is hidden (it has no cell and its floating cell is saved)?
+fn cmd_join_pane_is_floating_with_hidden(wp: PaneId) -> bool {
+    let flags_of = |(w, lc): (WindowId, LayoutCellId)| layout_cell_flags(w, lc);
+    layout_pane_cell(wp)
+        .and_then(flags_of)
+        .or_else(|| layout_pane_saved_cell(wp).and_then(flags_of))
+        .is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0)
 }
 
-/// The pane before `wp` in the Z order that is not hidden (it has a cell), or null.
-unsafe fn cmd_join_pane_prev_visible(wp: *mut window_pane) -> *mut window_pane {
-    unsafe {
-        let mut owp = tailq_prev::<_, _, discr_zentry>(wp);
-        while !owp.is_null() && (*owp).layout_cell.is_null() {
-            owp = tailq_prev::<_, _, discr_zentry>(owp);
-        }
-        owp
-    }
+/// Does the pane have a cell (it is not hidden)?
+fn cmd_join_pane_has_cell(wp: PaneId) -> bool {
+    with_state(|st| st.panes.with_any(wp, |p| p.layout_cell.is_some())) == Some(true)
 }
 
-/// The pane after `wp` in the Z order that is not hidden (it has a cell), or null.
-unsafe fn cmd_join_pane_next_visible(wp: *mut window_pane) -> *mut window_pane {
-    unsafe {
-        let mut owp = tailq_next::<_, _, discr_zentry>(wp);
-        while !owp.is_null() && (*owp).layout_cell.is_null() {
-            owp = tailq_next::<_, _, discr_zentry>(owp);
-        }
-        owp
-    }
+/// The first pane in the Z order that is not floating (a hidden floating pane is floating).
+fn cmd_join_pane_first_tiled(w: WindowId) -> Option<PaneId> {
+    window_pane_ids_of(w, PaneList::ZIndex)
+        .into_iter()
+        .find(|&owp| !cmd_join_pane_is_floating_with_hidden(owp))
 }
 
-/// Put `wp`, which is not in the Z order, before `owp`, or last if `owp` is null.
-unsafe fn cmd_join_pane_z_before(w: *mut window, wp: *mut window_pane, owp: *mut window_pane) {
-    unsafe {
-        if owp.is_null() {
-            tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-        } else {
-            tailq_insert_before::<_, discr_zentry>(owp, wp);
+/// The pane before (`forward` is false) or after `wp` in the Z order that is not hidden (it has a
+/// cell).
+fn cmd_join_pane_visible(w: WindowId, wp: PaneId, forward: bool) -> Option<PaneId> {
+    let mut owp = pane_list_neighbour(w, PaneList::ZIndex, wp, forward).map(|i| i.id);
+    while let Some(o) = owp {
+        if cmd_join_pane_has_cell(o) {
+            break;
         }
+        owp = pane_list_neighbour(w, PaneList::ZIndex, o, forward).map(|i| i.id);
     }
+    owp
+}
+
+/// Put `wp`, which is not in the Z order, before `owp`, or last if there is none.
+fn cmd_join_pane_z_before(w: WindowId, wp: PaneId, owp: Option<PaneId>) {
+    let pos = owp.map_or(PaneListPos::Tail, PaneListPos::Before);
+    pane_list_insert(w, PaneList::ZIndex, pos, wp);
 }
 
 /// Move a floating pane to a place in the window or in the Z order (move-pane -P).
-unsafe fn cmd_join_pane_place(
-    item: *mut cmdq_item,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-    position: &str,
-) -> cmd_retval {
-    unsafe {
-        let w = (*wl).window;
-        let lc = (*wp).layout_cell;
-        let (wx, wy) = ((*w).sx as i32, (*w).sy as i32);
-        let (px, py) = ((*lc).g.sx as i32, (*lc).g.sy as i32);
-        let mut xoff = (*lc).g.xoff;
-        let mut yoff = (*lc).g.yoff;
-        // The cells of a pane with a border start one cell in.
-        let border = i32::from(window_pane_get_pane_lines(wp) != pane_lines::PANE_LINES_NONE);
+fn cmd_join_pane_place(item: CmdqItemId, w: WindowId, wp: PaneId, position: &[u8]) -> cmd_retval {
+    // The caller made sure that the pane is floating, so it has a cell.
+    let Some(lcg) = layout_pane_geometry(wp) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some((wsx, wsy, _, _)) = window_size_id(w) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let (wx, wy) = (wsx as i32, wsy as i32);
+    let (px, py) = (lcg.sx as i32, lcg.sy as i32);
+    let mut xoff = lcg.xoff;
+    let mut yoff = lcg.yoff;
+    // The cells of a pane with a border start one cell in.
+    let border = i32::from(window_pane_get_pane_lines_id(wp) != pane_lines::PANE_LINES_NONE);
 
-        match position {
-            "top-left" => (xoff, yoff) = (border, border),
-            "top-centre" | "top-center" => (xoff, yoff) = ((wx - px) / 2, border),
-            "top-right" => (xoff, yoff) = (wx - px - border, border),
-            "centre-left" | "center-left" => (xoff, yoff) = (border, (wy - py) / 2),
-            "centre" | "center" => (xoff, yoff) = ((wx - px) / 2, (wy - py) / 2),
-            "centre-right" | "center-right" => (xoff, yoff) = (wx - px - border, (wy - py) / 2),
-            "bottom-left" => (xoff, yoff) = (border, wy - py - border),
-            "bottom-centre" | "bottom-center" => (xoff, yoff) = ((wx - px) / 2, wy - py - border),
-            "bottom-right" => (xoff, yoff) = (wx - px - border, wy - py - border),
-            "top-left-centre" | "top-left-center" => {
-                (xoff, yoff) = (wx / 4 - px / 2, wy / 4 - py / 2);
-            }
-            "top-right-centre" | "top-right-center" => {
-                (xoff, yoff) = ((3 * wx) / 4 - px / 2, wy / 4 - py / 2);
-            }
-            "bottom-left-centre" | "bottom-left-center" => {
-                (xoff, yoff) = (wx / 4 - px / 2, (3 * wy) / 4 - py / 2);
-            }
-            "bottom-right-centre" | "bottom-right-center" => {
-                (xoff, yoff) = ((3 * wx) / 4 - px / 2, (3 * wy) / 4 - py / 2);
-            }
-            "front" => {
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-            }
-            "back" => {
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w));
-            }
-            "forward" => {
-                let owp = cmd_join_pane_prev_visible(wp);
-                if !owp.is_null() {
-                    tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                    tailq_insert_before::<_, discr_zentry>(owp, wp);
-                }
-            }
-            "backward" => {
-                let owp = cmd_join_pane_next_visible(wp);
-                if !owp.is_null() && window_pane_is_floating(owp) {
-                    tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                    tailq_insert_after::<_, discr_zentry>(&raw mut (*w).z_index, owp, wp);
-                }
-            }
-            "forward-loop" => {
-                let owp = cmd_join_pane_prev_visible(wp);
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                if owp.is_null() {
-                    cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w));
-                } else {
-                    tailq_insert_before::<_, discr_zentry>(owp, wp);
-                }
-            }
-            "backward-loop" => {
-                let owp = cmd_join_pane_next_visible(wp);
-                tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                if !owp.is_null() && window_pane_is_floating(owp) {
-                    tailq_insert_after::<_, discr_zentry>(&raw mut (*w).z_index, owp, wp);
-                } else {
-                    tailq_insert_head::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-                }
-            }
-            _ => {
-                cmdq_error!(item, "unknown position: {}", position);
-                return cmd_retval::CMD_RETURN_ERROR;
+    match position {
+        b"top-left" => (xoff, yoff) = (border, border),
+        b"top-centre" | b"top-center" => (xoff, yoff) = ((wx - px) / 2, border),
+        b"top-right" => (xoff, yoff) = (wx - px - border, border),
+        b"centre-left" | b"center-left" => (xoff, yoff) = (border, (wy - py) / 2),
+        b"centre" | b"center" => (xoff, yoff) = ((wx - px) / 2, (wy - py) / 2),
+        b"centre-right" | b"center-right" => (xoff, yoff) = (wx - px - border, (wy - py) / 2),
+        b"bottom-left" => (xoff, yoff) = (border, wy - py - border),
+        b"bottom-centre" | b"bottom-center" => (xoff, yoff) = ((wx - px) / 2, wy - py - border),
+        b"bottom-right" => (xoff, yoff) = (wx - px - border, wy - py - border),
+        b"top-left-centre" | b"top-left-center" => {
+            (xoff, yoff) = (wx / 4 - px / 2, wy / 4 - py / 2);
+        }
+        b"top-right-centre" | b"top-right-center" => {
+            (xoff, yoff) = ((3 * wx) / 4 - px / 2, wy / 4 - py / 2);
+        }
+        b"bottom-left-centre" | b"bottom-left-center" => {
+            (xoff, yoff) = (wx / 4 - px / 2, (3 * wy) / 4 - py / 2);
+        }
+        b"bottom-right-centre" | b"bottom-right-center" => {
+            (xoff, yoff) = ((3 * wx) / 4 - px / 2, (3 * wy) / 4 - py / 2);
+        }
+        b"front" => {
+            pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp);
+        }
+        b"back" => {
+            pane_list_remove(w, PaneList::ZIndex, wp);
+            cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w));
+        }
+        b"forward" => {
+            if let Some(owp) = cmd_join_pane_visible(w, wp, false) {
+                pane_list_remove(w, PaneList::ZIndex, wp);
+                pane_list_insert(w, PaneList::ZIndex, PaneListPos::Before(owp), wp);
             }
         }
-
-        if xoff != (*lc).g.xoff || yoff != (*lc).g.yoff {
-            (*lc).g.xoff = xoff;
-            (*lc).g.yoff = yoff;
-            layout_fix_panes(w, null_mut());
+        b"backward" => {
+            if let Some(owp) = cmd_join_pane_visible(w, wp, true)
+                && layout_pane_is_floating(owp)
+            {
+                pane_list_remove(w, PaneList::ZIndex, wp);
+                pane_list_insert(w, PaneList::ZIndex, PaneListPos::After(owp), wp);
+            }
         }
-        redraw_invalidate_scene(w);
-        events_fire_window("window-layout-changed", w);
-        server_redraw_window(w);
-
-        cmd_retval::CMD_RETURN_NORMAL
+        b"forward-loop" => {
+            let owp = cmd_join_pane_visible(w, wp, false);
+            pane_list_remove(w, PaneList::ZIndex, wp);
+            match owp {
+                None => cmd_join_pane_z_before(w, wp, cmd_join_pane_first_tiled(w)),
+                Some(owp) => pane_list_insert(w, PaneList::ZIndex, PaneListPos::Before(owp), wp),
+            }
+        }
+        b"backward-loop" => {
+            let owp = cmd_join_pane_visible(w, wp, true);
+            pane_list_remove(w, PaneList::ZIndex, wp);
+            match owp {
+                Some(owp) if layout_pane_is_floating(owp) => {
+                    pane_list_insert(w, PaneList::ZIndex, PaneListPos::After(owp), wp);
+                }
+                _ => pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, wp),
+            }
+        }
+        _ => {
+            cmdq_error_bytes_id(item, &[b"unknown position: ", position].concat());
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
     }
+
+    if xoff != lcg.xoff || yoff != lcg.yoff {
+        layout_set_pane_offsets(wp, xoff, yoff);
+        layout_fix_panes(w, None);
+    }
+    redraw_invalidate_scene_id(w);
+    events_fire_window("window-layout-changed", w);
+    server_redraw_window_id(w);
+
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Move a floating pane by a number of cells or to a position (move-pane -X -Y -U -D -L -R).
-unsafe fn cmd_join_pane_move(
-    item: *mut cmdq_item,
-    args: *mut args,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-) -> cmd_retval {
-    unsafe {
-        let w = (*wl).window;
-        let lc = (*wp).layout_cell;
-        let mut xoff = (*lc).g.xoff;
-        let mut yoff = (*lc).g.yoff;
-        let mut cause: *mut u8 = null_mut();
-        let lines = window_pane_get_pane_lines(wp);
+fn cmd_join_pane_move(item: CmdqItemId, args: &args, w: WindowId, wp: PaneId) -> cmd_retval {
+    // The caller made sure that the pane is floating, so it has a cell.
+    let Some(lcg) = layout_pane_geometry(wp) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some((wsx, wsy, _, _)) = window_size_id(w) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let mut xoff = lcg.xoff;
+    let mut yoff = lcg.yoff;
+    let lines = window_pane_get_pane_lines_id(wp);
 
-        // The position given is the position of the border, the cell is 1 more.
-        if args_has(args, 'X') {
-            xoff = args_percentage_and_expand(
-                args,
-                b'X',
-                -((*w).sx as i64),
-                (*w).sx as i64,
-                (*w).sx as i64,
-                item,
-                &raw mut cause,
-            ) as i32;
-            if !cause.is_null() {
-                cmdq_error!(item, "position {}", _s(cause));
-                free_(cause);
+    // The position given is the position of the border, the cell is 1 more.
+    if args.has(b'X') {
+        xoff = match args.percentage_expand(item, b'X', -(wsx as i64), wsx as i64, wsx as i64) {
+            Ok(x) => x as i32,
+            Err(cause) => {
+                cmdq_error_id!(item, "position {}", cause.to_string_lossy());
                 return cmd_retval::CMD_RETURN_ERROR;
             }
-            if lines != pane_lines::PANE_LINES_NONE {
-                xoff += 1;
-            }
+        };
+        if lines != pane_lines::PANE_LINES_NONE {
+            xoff += 1;
         }
-        if args_has(args, 'Y') {
-            yoff = args_percentage_and_expand(
-                args,
-                b'Y',
-                -((*w).sy as i64),
-                (*w).sy as i64,
-                (*w).sy as i64,
-                item,
-                &raw mut cause,
-            ) as i32;
-            if !cause.is_null() {
-                cmdq_error!(item, "position {}", _s(cause));
-                free_(cause);
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            if lines != pane_lines::PANE_LINES_NONE {
-                yoff += 1;
-            }
-        }
-
-        for &flag in b"UDLR" {
-            if !args_has(args, flag as char) {
-                continue;
-            }
-
-            let mut argval = args_get(args, flag);
-            if argval.is_null() {
-                argval = c!("1");
-            }
-            let adjust = match strtonum(argval, i32::MIN, i32::MAX) {
-                Ok(n) => n,
-                Err(errstr) => {
-                    cmdq_error!(item, "offset {}", _s(errstr.as_ptr()));
-                    return cmd_retval::CMD_RETURN_ERROR;
-                }
-            };
-
-            // C adds ints and relies on the wrap.
-            match flag {
-                b'U' => yoff = yoff.wrapping_sub(adjust),
-                b'D' => yoff = yoff.wrapping_add(adjust),
-                b'L' => xoff = xoff.wrapping_sub(adjust),
-                _ => xoff = xoff.wrapping_add(adjust),
-            }
-        }
-
-        if xoff != (*lc).g.xoff || yoff != (*lc).g.yoff {
-            (*lc).g.xoff = xoff;
-            (*lc).g.yoff = yoff;
-            layout_fix_panes(w, null_mut());
-            events_fire_window("window-layout-changed", w);
-            server_redraw_window(w);
-        }
-
-        cmd_retval::CMD_RETURN_NORMAL
     }
+    if args.has(b'Y') {
+        yoff = match args.percentage_expand(item, b'Y', -(wsy as i64), wsy as i64, wsy as i64) {
+            Ok(y) => y as i32,
+            Err(cause) => {
+                cmdq_error_id!(item, "position {}", cause.to_string_lossy());
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        };
+        if lines != pane_lines::PANE_LINES_NONE {
+            yoff += 1;
+        }
+    }
+
+    for &flag in b"UDLR" {
+        if !args.has(flag) {
+            continue;
+        }
+
+        let text = args
+            .flag_values(flag)
+            .last()
+            .and_then(args_value::as_bytes)
+            .unwrap_or(b"1");
+        let adjust = match std::str::from_utf8(text)
+            .map_err(|_| c"invalid")
+            .and_then(|text| strtonum_(text, i32::MIN, i32::MAX))
+        {
+            Ok(n) => n,
+            Err(errstr) => {
+                cmdq_error_id!(item, "offset {}", errstr.to_string_lossy());
+                return cmd_retval::CMD_RETURN_ERROR;
+            }
+        };
+
+        // C adds ints and relies on the wrap.
+        match flag {
+            b'U' => yoff = yoff.wrapping_sub(adjust),
+            b'D' => yoff = yoff.wrapping_add(adjust),
+            b'L' => xoff = xoff.wrapping_sub(adjust),
+            _ => xoff = xoff.wrapping_add(adjust),
+        }
+    }
+
+    if xoff != lcg.xoff || yoff != lcg.yoff {
+        layout_set_pane_offsets(wp, xoff, yoff);
+        layout_fix_panes(w, None);
+        events_fire_window("window-layout-changed", w);
+        server_redraw_window_id(w);
+    }
+
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Start moving a floating pane with the mouse (move-pane -M).
-unsafe fn cmd_join_pane_mouse_update(item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let target = cmdq_get_target(item);
-        let event = cmdq_get_event(item);
-        let c = cmdq_get_client(item);
-        let mut s = (*target).s;
-        let mut wl: *mut winlink = null_mut();
+fn cmd_join_pane_mouse_update(item: CmdqItemId) -> cmd_retval {
+    let Some(m) = cmd_resize_pane_item_mouse(item) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let c = cmdq_get_client_id(item);
 
-        if !(*event).m.valid {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        let Some(wp) = cmd_mouse_pane(&raw mut (*event).m, &raw mut s, &raw mut wl) else {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        };
-        let wp = wp.as_ptr();
-        if c.is_null() || (*c).session != s {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-        if !window_pane_is_floating(wp) {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let w = (*wl).window;
-        window_redraw_active_switch(w, wp);
-        window_set_active_pane(w, wp, 1);
-
-        (*c).tty.mouse_drag_update = Some(cmd_join_pane_mouse_move);
-        cmd_join_pane_mouse_move(c, &raw mut (*event).m);
-        cmd_retval::CMD_RETURN_NORMAL
+    if !m.valid {
+        return cmd_retval::CMD_RETURN_NORMAL;
     }
+    let Some((s, Some(wl))) = mouse_window(&m) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(Some(wp)) = mouse_pane_in(wl, &m) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(c) = c else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let c_session = with_state(|st| st.clients.with_any(c, client_session_id)).flatten();
+    if c_session != Some(s) {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+    if !layout_pane_is_floating(wp) {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    let Some(w) = winlink_window(wl) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    window_redraw_active_switch_id(w, wp);
+    window_set_active_pane_id(w, wp, true);
+
+    cmd_resize_pane_set_drag(c, MouseDragUpdate::MovePane);
+    cmd_join_pane_mouse_move(c, &m);
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Move the pane of a mouse drag by the distance the mouse moved. The offsets stay in the window:
 /// a client can send any position, and the tty code adds the pane offsets as unsigned numbers.
-unsafe fn cmd_join_pane_mouse_move(c: *mut client, m: *mut mouse_event) {
-    unsafe {
-        let mut wl: *mut winlink = null_mut();
-        let Some(wp) = cmd_mouse_pane(m, null_mut(), &raw mut wl) else {
-            (*c).tty.mouse_drag_update = None;
-            return;
-        };
-        let w = (*wl).window;
-        let lc = (*wp.as_ptr()).layout_cell;
-        if lc.is_null() {
-            return;
-        }
+/// This is the update of `MouseDragUpdate::MovePane`.
+pub fn cmd_join_pane_mouse_move(c: ClientId, m: &mouse_event) {
+    let Some((wl, wp)) = mouse_window(m)
+        .and_then(|(_, wl)| wl)
+        .and_then(|wl| mouse_pane_in(wl, m).flatten().map(|wp| (wl, wp)))
+    else {
+        cmd_resize_pane_set_drag(c, MouseDragUpdate::Off);
+        return;
+    };
+    let Some(w) = winlink_window(wl) else {
+        return;
+    };
+    let Some((wsx, wsy, _, _)) = window_size_id(w) else {
+        return;
+    };
+    let Some(lcg) = layout_pane_geometry(wp) else {
+        return;
+    };
 
-        let (x, y) = cmd_resize_pane_mouse_position(&*m, (*m).x, (*m).y);
-        let (lx, ly) = cmd_resize_pane_mouse_position(&*m, (*m).lx, (*m).ly);
+    let (x, y) = cmd_resize_pane_mouse_position(m, m.x, m.y);
+    let (lx, ly) = cmd_resize_pane_mouse_position(m, m.lx, m.ly);
 
-        if x != lx || y != ly {
-            (*lc).g.xoff = (i64::from((*lc).g.xoff) + (x - lx)).clamp(0, i64::from((*w).sx)) as i32;
-            (*lc).g.yoff = (i64::from((*lc).g.yoff) + (y - ly)).clamp(0, i64::from((*w).sy)) as i32;
-            layout_fix_panes(w, null_mut());
-            server_redraw_window(w);
-            server_redraw_window_borders(w);
-        }
+    if x != lx || y != ly {
+        let xoff = (i64::from(lcg.xoff) + (x - lx)).clamp(0, i64::from(wsx)) as i32;
+        let yoff = (i64::from(lcg.yoff) + (y - ly)).clamp(0, i64::from(wsy)) as i32;
+        layout_set_pane_offsets(wp, xoff, yoff);
+        layout_fix_panes(w, None);
+        server_redraw_window_id(w);
+        server_redraw_window_borders_id(w);
     }
 }
 
 /// Move a floating pane to a place in the Z order (move-pane -z).
-unsafe fn cmd_join_pane_zindex(
-    item: *mut cmdq_item,
-    wl: *mut winlink,
-    wp: *mut window_pane,
-    s: *const u8,
-) -> cmd_retval {
-    unsafe {
-        let w = (*wl).window;
+fn cmd_join_pane_zindex(item: CmdqItemId, args: &args, w: WindowId, wp: PaneId) -> cmd_retval {
+    let z = match args.strtonum(b'z', 0, i64::from(u32::MAX)) {
+        Ok(n) => n as u32,
+        Err(errstr) => {
+            cmdq_error_id!(item, "z-index {}", errstr.to_string_lossy());
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    };
+    pane_list_remove(w, PaneList::ZIndex, wp);
 
-        let z = match strtonum(s, 0, u32::MAX) {
-            Ok(n) => n,
-            Err(errstr) => {
-                cmdq_error!(item, "z-index {}", _s(errstr.as_ptr()));
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-        };
-        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-
-        // The first pane that is tiled, or the one at the index (the hidden panes are not
-        // counted): the pane goes before it.
-        let mut n = 0u32;
-        let mut owp = tailq_first(&raw mut (*w).z_index);
-        while !owp.is_null() {
-            if !window_pane_is_floating_with_hidden(owp) {
+    // The first pane that is tiled, or the one at the index (the hidden panes are not counted):
+    // the pane goes before it.
+    let mut n = 0u32;
+    let mut before = None;
+    for owp in window_pane_ids_of(w, PaneList::ZIndex) {
+        if !cmd_join_pane_is_floating_with_hidden(owp) {
+            before = Some(owp);
+            break;
+        }
+        if cmd_join_pane_has_cell(owp) {
+            if n >= z {
+                before = Some(owp);
                 break;
             }
-            if !(*owp).layout_cell.is_null() {
-                if n >= z {
-                    break;
-                }
-                n += 1;
-            }
-            owp = tailq_next::<_, _, discr_zentry>(owp);
+            n += 1;
         }
-        cmd_join_pane_z_before(w, wp, owp);
-
-        redraw_invalidate_scene(w);
-        events_fire_window("window-layout-changed", w);
-        server_redraw_window(w);
-
-        cmd_retval::CMD_RETURN_NORMAL
     }
+    cmd_join_pane_z_before(w, wp, before);
+
+    redraw_invalidate_scene_id(w);
+    events_fire_window("window-layout-changed", w);
+    server_redraw_window_id(w);
+
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
 /// Put a floating pane in the tiled layout again (join-pane with the same source and target).
-unsafe fn cmd_join_pane_tile(
-    item: *mut cmdq_item,
-    args: *mut args,
-    w: *mut window,
-    wp: *mut window_pane,
-) -> cmd_retval {
-    unsafe {
-        let lc = (*wp).layout_cell;
-
-        if !window_pane_is_floating(wp) {
-            cmdq_error!(item, "pane is not floating");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-        if (*w).flags.intersects(window_flag::ZOOMED) {
-            cmdq_error!(item, "can't tile a pane while window is zoomed");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        (*lc).fg = (*lc).g;
-
-        if layout_insert_tile(w, lc) != 0 {
-            cmdq_error!(item, "no space for a new pane");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-        (*lc).flags &= !LAYOUT_CELL_FLOATING;
-
-        tailq_remove::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-        tailq_insert_tail::<_, discr_zentry>(&raw mut (*w).z_index, wp);
-
-        if !args_has(args, 'd') {
-            window_set_active_pane(w, wp, 1);
-        }
-        layout_fix_offsets(w);
-        layout_fix_panes(w, null_mut());
-        redraw_invalidate_scene(w);
-        events_fire_window("window-layout-changed", w);
-        server_redraw_window(w);
-
-        cmd_retval::CMD_RETURN_NORMAL
+fn cmd_join_pane_tile(item: CmdqItemId, args: &args, w: WindowId, wp: PaneId) -> cmd_retval {
+    if !layout_pane_is_floating(wp) {
+        cmdq_error_id!(item, "pane is not floating");
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+    if window_is_zoomed_id(w) {
+        cmdq_error_id!(item, "can't tile a pane while window is zoomed");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    // A floating pane has a cell.
+    let Some((_, lc)) = layout_pane_cell(wp) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+
+    if let Some(g) = layout_cell_geometry(w, lc) {
+        layout_set_cell_floating_geometry(w, lc, g);
+    }
+
+    if !layout_insert_tile(w, Some(lc)) {
+        cmdq_error_id!(item, "no space for a new pane");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+    layout_set_cell_floating(w, lc, false);
+
+    pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, wp);
+
+    if !args.has(b'd') {
+        window_set_active_pane_id(w, wp, true);
+    }
+    layout_fix_offsets(w);
+    layout_fix_panes(w, None);
+    redraw_invalidate_scene_id(w);
+    events_fire_window("window-layout-changed", w);
+    server_redraw_window_id(w);
+
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
-unsafe fn cmd_join_pane_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let current = cmdq_get_current(item);
-        let target = cmdq_get_target(item);
-        let source = cmdq_get_source(item);
-        let mut cause = null_mut();
+fn cmd_join_pane_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let args = &self_.args;
+    let target = cmdq_get_target_id(item);
+    let source = cmdq_get_source_id(item);
 
-        let dst_s = (*target).s;
-        let dst_wl = (*target).wl;
-        let dst_wp = (*target).wp;
-        let dst_w = (*dst_wl).window;
-        let dst_idx = (*dst_wl).idx;
+    let (Some(dst_s), Some(dst_wl), Some(dst_wp)) = (target.s, target.wl, target.wp) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let (Some(dst_w), Some(dst_idx)) = (winlink_window(dst_wl), winlink_idx(dst_wl)) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_MOVE_PANE_ENTRY) && args_has(args, 'M') {
-            return cmd_join_pane_mouse_update(item);
-        }
-        if std::ptr::eq(cmd_get_entry(self_), &CMD_MOVE_PANE_ENTRY)
-            && ['P', 'z', 'X', 'Y', 'U', 'D', 'L', 'R']
-                .into_iter()
-                .any(|flag| args_has(args, flag))
-        {
-            if !window_pane_is_floating(dst_wp) {
-                cmdq_error!(item, "pane is not floating");
-                return cmd_retval::CMD_RETURN_ERROR;
-            }
-            let s = args_get(args, b'P');
-            if !s.is_null() {
-                return cmd_join_pane_place(item, dst_wl, dst_wp, &cstr_to_str(s));
-            }
-            let s = args_get(args, b'z');
-            if !s.is_null() {
-                return cmd_join_pane_zindex(item, dst_wl, dst_wp, s);
-            }
-            return cmd_join_pane_move(item, args, dst_wl, dst_wp);
-        }
-
-        let src_wl = (*source).wl;
-        let src_wp = (*source).wp;
-        let src_w = (*src_wl).window;
-
-        if src_wp == (*src_w).modal || dst_wp == (*dst_w).modal {
-            cmdq_error!(item, "pane is modal");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        server_unzoom_window(dst_w);
-        server_unzoom_window(src_w);
-
-        if src_wp == dst_wp {
-            if window_pane_is_floating(src_wp) {
-                return cmd_join_pane_tile(item, args, src_w, src_wp);
-            }
-            cmdq_error!(item, "source and target panes must be different");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        let mut flags: spawn_flags = spawn_flags::empty();
-        if args_has(args, 'h') {
-            flags |= spawn_flags::SPAWN_HORIZONTAL;
-        }
-        if args_has(args, 'b') {
-            flags |= SPAWN_BEFORE;
-        }
-        if args_has(args, 'f') {
-            flags |= SPAWN_FULLSIZE;
-        }
-
-        let lc: *mut layout_cell =
-            layout_get_tiled_cell(item, args, dst_w, dst_wp, flags, &raw mut cause);
-        if lc.is_null() {
-            cmdq_error!(item, "size or position {}", _s(cause));
-            free_(cause);
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        layout_close_pane(src_wp);
-
-        server_client_remove_pane(src_wp);
-        if src_w != dst_w {
-            window_lost_pane(src_w, src_wp);
-        }
-        tailq_remove::<_, discr_entry>(&raw mut (*src_w).panes, src_wp);
-        tailq_remove::<_, discr_zentry>(&raw mut (*src_w).z_index, src_wp);
-
-        (*src_wp).window = dst_w;
-        options_set_parent(&mut *(*src_wp).options, (*dst_w).options);
-        (*src_wp).flags |=
-            window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED;
-        if flags.intersects(SPAWN_BEFORE) {
-            tailq_insert_before::<_, discr_entry>(dst_wp, src_wp);
-            tailq_insert_before::<_, discr_zentry>(dst_wp, src_wp);
-        } else {
-            tailq_insert_after::<_, discr_entry>(&raw mut (*dst_w).panes, dst_wp, src_wp);
-            tailq_insert_after::<_, discr_zentry>(&raw mut (*dst_w).z_index, dst_wp, src_wp);
-        }
-        layout_assign_pane(lc, src_wp, 0);
-        redraw_invalidate_scene(dst_w);
-        colour_palette_from_option(Some(&mut (*src_wp).palette), (*src_wp).options);
-
-        recalculate_sizes();
-
-        server_redraw_window(src_w);
-        server_redraw_window(dst_w);
-
-        if !args_has(args, 'd') {
-            window_set_active_pane(dst_w, src_wp, 1);
-            session_select(dst_s, dst_idx);
-            cmd_find_from_session(current, dst_s, cmd_find_flags::empty());
-            server_redraw_session(dst_s);
-        } else {
-            server_status_session(dst_s);
-        }
-
-        window_fire_pane_moved(src_wp, src_w, (*src_wl).idx, dst_w, dst_idx);
-        if window_count_panes(src_w, true) == 0 {
-            server_kill_window(src_w, 1);
-        } else {
-            events_fire_window("window-layout-changed", src_w);
-        }
-        events_fire_window("window-layout-changed", dst_w);
-
-        cmd_retval::CMD_RETURN_NORMAL
+    let is_move = std::ptr::eq(self_.entry, &raw const CMD_MOVE_PANE_ENTRY);
+    if is_move && args.has(b'M') {
+        return cmd_join_pane_mouse_update(item);
     }
+    if is_move && b"PzXYUDLR".iter().any(|&flag| args.has(flag)) {
+        if !layout_pane_is_floating(dst_wp) {
+            cmdq_error_id!(item, "pane is not floating");
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+        if let Some(position) = args.flag_values(b'P').last().and_then(args_value::as_bytes) {
+            return cmd_join_pane_place(item, dst_w, dst_wp, position);
+        }
+        if args
+            .flag_values(b'z')
+            .last()
+            .and_then(args_value::as_bytes)
+            .is_some()
+        {
+            return cmd_join_pane_zindex(item, args, dst_w, dst_wp);
+        }
+        return cmd_join_pane_move(item, args, dst_w, dst_wp);
+    }
+
+    let (Some(src_wl), Some(src_wp)) = (source.wl, source.wp) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+    let Some(src_w) = winlink_window(src_wl) else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
+
+    if window_modal_id(src_w) == Some(src_wp) || window_modal_id(dst_w) == Some(dst_wp) {
+        cmdq_error_id!(item, "pane is modal");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    server_unzoom_window_id(dst_w);
+    server_unzoom_window_id(src_w);
+
+    if src_wp == dst_wp {
+        if layout_pane_is_floating(src_wp) {
+            return cmd_join_pane_tile(item, args, src_w, src_wp);
+        }
+        cmdq_error_id!(item, "source and target panes must be different");
+        return cmd_retval::CMD_RETURN_ERROR;
+    }
+
+    let mut flags: spawn_flags = spawn_flags::empty();
+    if args.has(b'h') {
+        flags |= spawn_flags::SPAWN_HORIZONTAL;
+    }
+    if args.has(b'b') {
+        flags |= SPAWN_BEFORE;
+    }
+    if args.has(b'f') {
+        flags |= SPAWN_FULLSIZE;
+    }
+
+    let mut item_args = ItemArgs::new(item, args);
+    let lc = match layout_get_tiled_cell_args(&mut item_args, dst_w, dst_wp, flags) {
+        Ok(lc) => lc,
+        Err(cause) => {
+            cmdq_error_id!(item, "size or position {}", cause);
+            return cmd_retval::CMD_RETURN_ERROR;
+        }
+    };
+
+    layout_close_pane(src_wp);
+
+    server_client_remove_pane_id(src_wp);
+    if src_w != dst_w {
+        window_lost_pane_id(src_w, src_wp);
+    }
+    pane_list_remove(src_w, PaneList::Panes, src_wp);
+    pane_list_remove(src_w, PaneList::ZIndex, src_wp);
+
+    window_pane_link_window_id(src_wp, Some(dst_w));
+    window_pane_set_options_parent_id(src_wp, dst_w);
+    window_pane_set_flags_id(
+        src_wp,
+        window_pane_flags::PANE_STYLECHANGED | window_pane_flags::PANE_THEMECHANGED,
+    );
+    let pos = if flags.intersects(SPAWN_BEFORE) {
+        PaneListPos::Before(dst_wp)
+    } else {
+        PaneListPos::After(dst_wp)
+    };
+    pane_list_insert(dst_w, PaneList::Panes, pos, src_wp);
+    pane_list_insert(dst_w, PaneList::ZIndex, pos, src_wp);
+    layout_assign_pane(lc, src_wp, false);
+    redraw_invalidate_scene_id(dst_w);
+    window_pane_palette_from_options_id(src_wp);
+
+    recalculate_sizes();
+
+    server_redraw_window_id(src_w);
+    server_redraw_window_id(dst_w);
+
+    if !args.has(b'd') {
+        window_set_active_pane_id(dst_w, src_wp, true);
+        session_select_id(dst_s, dst_idx);
+        cmdq_set_current_id(
+            item,
+            cmd_find_state::from_session(dst_s, cmd_find_flags::empty()),
+        );
+        server_redraw_session_id(dst_s);
+    } else {
+        server_status_session_id(dst_s);
+    }
+
+    window_fire_pane_moved_id(
+        src_wp,
+        src_w,
+        winlink_idx(src_wl).unwrap_or(-1),
+        dst_w,
+        dst_idx,
+    );
+    if window_count_panes_id(src_w, true) == 0 {
+        server_kill_window_id(src_w, true);
+    } else {
+        events_fire_window("window-layout-changed", src_w);
+    }
+    events_fire_window("window-layout-changed", dst_w);
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

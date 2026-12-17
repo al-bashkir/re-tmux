@@ -106,6 +106,15 @@ touches it (see "How to change code").
    rewrite cannot keep a C result (for example a C walk over the stale links
    of a removed node), the commit body says so and the report lists the
    difference.
+
+   A change whose only aim is to remove `unsafe` is also a touch: it rewrites
+   the functions it names in `refactor` commits, with the same rules, also
+   when no other change edits them. Such a change keeps every result of
+   tmux 3.8; if it cannot, it stops and asks the maintainer. In a series of
+   such commits, each commit runs the regress scripts that reach its code and
+   names them in `Proof:`, and the whole suite runs at the end of the series
+   (at most about 10 commits); the last commit gives the suite result before
+   and after the series.
 5. Sessions, windows, panes and clients are in the tables of `ServerState`
    (`src/server_state.rs`). Rewritten code refers to them by ID and gets an
    object for a short scope (`with`, `with_mut`). Inside a scope, call no
@@ -124,7 +133,9 @@ touches it (see "How to change code").
    changes the table.
 6. New code is safe Rust. New `unsafe` is only for FFI (libc, libevent,
    terminfo) and for adapters and accessors between old and rewritten code.
-   Each `unsafe` block gets a `// SAFETY:` comment.
+   Each `unsafe` block gets a `// SAFETY:` comment. A file that has no
+   `unsafe` left starts with `#![forbid(unsafe_code)]`, added in the commit
+   that removes its last `unsafe`, so that `unsafe` cannot come back.
 7. Bytes that are not valid UTF-8 are data: keep them (`&[u8]`, `CStr`), do not
    convert a C string to `String` on the way to storage or output.
 8. A change in `grid_.rs`, `grid_view.rs`, `input.rs`, `screen_write.rs`,

@@ -11,36 +11,450 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
+
+use std::rc::Rc;
+
+use crate::options_::OptionsOwner;
 use crate::*;
 
-pub type mode_tree_build_cb =
-    Option<unsafe fn(_: NonNull<c_void>, _: *mut sort_criteria, _: *mut u64, _: *const u8)>;
-pub type mode_tree_draw_cb = Option<
-    unsafe fn(
-        _: *mut c_void,
-        _: Option<NonNull<c_void>>,
-        _: *mut screen_write_ctx,
-        _: c_uint,
-        _: c_uint,
-    ),
->;
-/// Search an item for a string, ignoring the case if the last argument is true.
-pub type mode_tree_search_cb =
-    Option<unsafe fn(_: *mut c_void, _: NonNull<c_void>, _: *const u8, _: bool) -> bool>;
-pub type mode_tree_menu_cb = Option<unsafe fn(_: NonNull<c_void>, _: *mut client, _: key_code)>;
-pub type mode_tree_height_cb = Option<unsafe fn(_: *mut c_void, _: c_uint) -> c_uint>;
-pub type mode_tree_key_cb =
-    Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: c_uint) -> key_code>;
-/// Swap two items of the tree, the sort order is passed because windows keep no sort state.
-pub type mode_tree_swap_cb =
-    Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut sort_criteria) -> bool>;
-/// Set the list of sort orders of a mode, and the order if there is none.
-pub type mode_tree_sort_cb = Option<fn(_: &mut sort_criteria)>;
-/// The help of a mode: the width it needs (0 for the default), the name of an item (for %1 in the
-/// lines) and the lines.
-pub type mode_tree_help_cb = Option<fn() -> (u32, &'static str, &'static [&'static str])>;
-pub type mode_tree_each_cb =
-    Option<unsafe fn(_: NonNull<c_void>, _: NonNull<c_void>, _: *mut client, _: key_code)>;
+/// The data that a mode keeps for an item of its tree: a place in a list or an ID. The tree only
+/// keeps it and gives it back to the mode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ItemData(u64);
+
+impl ItemData {
+    /// The data of an item that a mode finds by a number (its place in a list, or an ID).
+    pub fn new(number: u64) -> Self {
+        Self(number)
+    }
+
+    /// The number of data that `new` made.
+    pub fn number(self) -> u64 {
+        self.0
+    }
+}
+
+/// The context that the tree draws in: it writes to the screen of the tree, and a mode draws the
+/// preview of an item in a part of it. It writes through a `ScreenWriter`, so it has no pane and no
+/// callback, and it never reaches a terminal or another object. It holds the screen for its whole
+/// life (the borrow) and stops when it is dropped.
+pub struct TreeCtx<'a> {
+    w: ScreenWriter<'a>,
+}
+
+/// The text that the screen draws of the bytes of a C string, as a string: the bytes of a UTF-8
+/// character stay, a byte that is not part of one is dropped (with the bytes that its sequence
+/// takes), and a character that the end of the text cuts ends the text. The other bytes stay.
+fn mode_tree_drawn_text(bytes: &[u8]) -> String {
+    let bytes = until_nul(bytes);
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&ch) = bytes.get(i) {
+        let mut ud = utf8_data::default();
+        if ch > 0x7f && utf8_open(&mut ud, ch) == utf8_state::UTF8_MORE {
+            let start = i;
+            i += 1;
+            if bytes.len() - i < usize::from(ud.size) - 1 {
+                break;
+            }
+            let mut more;
+            while {
+                more = utf8_append(&mut ud, bytes[i]);
+                more == utf8_state::UTF8_MORE
+            } {
+                i += 1;
+            }
+            i += 1;
+            if more == utf8_state::UTF8_DONE {
+                kept.extend_from_slice(&bytes[start..i]);
+            }
+            continue;
+        }
+        if ch <= 0x7f {
+            kept.push(ch);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+/// A C string from bytes: it ends at the first NUL byte.
+fn mode_tree_cstring(bytes: &[u8]) -> CString {
+    CString::new(until_nul(bytes)).unwrap_or_default()
+}
+
+impl<'a> TreeCtx<'a> {
+    /// Start writing to the screen of a tree. This panics if the screen has no grid: the screen of
+    /// a live tree comes from `screen_new`.
+    fn start(s: &'a mut screen) -> Self {
+        Self {
+            w: ScreenWriter::start(s),
+        }
+    }
+
+    /// The screen that the context writes to.
+    fn screen(&self) -> &screen {
+        self.w.screen()
+    }
+
+    /// The width and the height of the screen.
+    fn size(&self) -> (u32, u32) {
+        (self.screen().grid().sx, self.screen().grid().sy)
+    }
+
+    /// The column and the line of the cursor of the screen.
+    pub fn cursor(&self) -> (u32, u32) {
+        (self.screen().cx, self.screen().cy)
+    }
+
+    /// Move the cursor to a column and a line of the screen.
+    pub fn cursor_move(&mut self, x: i32, y: i32) {
+        self.w.cursormove(x, y);
+    }
+
+    /// Clear the screen with a background colour.
+    fn clear_screen(&mut self, bg: u32) {
+        self.w.clearscreen(bg);
+    }
+
+    /// Clear from the cursor to the end of the line.
+    fn clear_end_of_line(&mut self, bg: u32) {
+        self.w.clearendofline(bg);
+    }
+
+    /// Clear `nx` cells from the cursor.
+    pub fn clear_characters(&mut self, nx: u32, bg: u32) {
+        self.w.clearcharacter(nx, bg);
+    }
+
+    /// Draw a box of `nx` by `ny` cells with the cursor at its corner.
+    pub fn draw_box(&mut self, nx: u32, ny: u32, gc: &grid_cell) {
+        self.w.draw_box(nx, ny, box_lines::BOX_LINES_DEFAULT, gc);
+    }
+
+    /// Write text at the cursor with a cell.
+    pub fn puts(&mut self, gc: &grid_cell, text: &str) {
+        self.w.puts(gc, text);
+    }
+
+    /// Write bytes at the cursor with a cell, as `screen_write_puts` writes a C string: a byte
+    /// that is not part of a UTF-8 character is dropped, and a character that the bytes cut is the
+    /// end of the text (the screen does not draw U+FFFD for them).
+    pub fn puts_bytes(&mut self, gc: &grid_cell, text: &[u8]) {
+        self.puts(gc, &mode_tree_drawn_text(text));
+    }
+
+    /// Write text that wraps over lines, `width` cells wide from the column `cx`, for at most
+    /// `lines` lines, as `screen_write_text` writes a C string. The text ends at the first NUL
+    /// byte, and a byte that is not part of a UTF-8 character is a cell of its own (it reaches the
+    /// terminal as it is). The result is false if the text did not fit.
+    pub fn text(
+        &mut self,
+        cx: u32,
+        width: u32,
+        lines: u32,
+        more: bool,
+        gc: &grid_cell,
+        text: &[u8],
+    ) -> bool {
+        let chars = utf8_from_bytes(until_nul(text));
+        let is = |i: usize, ch: u8| chars.get(i).is_some_and(|t| t.size == 1 && t.data[0] == ch);
+        let mut cell = *gc;
+        let cy = self.screen().cy;
+        let mut idx = 0;
+
+        let mut left = (cx + width) - self.screen().cx;
+        loop {
+            // Find the end of what can fit on the line.
+            let mut at = 0;
+            let mut end = idx;
+            while let Some(t) = chars.get(end) {
+                if is(end, b'\n') {
+                    break;
+                }
+                if at + t.width as u32 > left {
+                    break;
+                }
+                at += t.width as u32;
+                end += 1;
+            }
+
+            // If we're on a space, that's the end. If not, walk back to try and find one.
+            let next = if end >= chars.len() {
+                end
+            } else if is(end, b'\n') || is(end, b' ') {
+                end + 1
+            } else {
+                let mut i = end;
+                while i > idx {
+                    if is(i, b' ') {
+                        break;
+                    }
+                    i -= 1;
+                }
+                if i != idx {
+                    end = i;
+                    i + 1
+                } else {
+                    end
+                }
+            };
+
+            // Print the line.
+            for t in chars.get(idx..end).unwrap_or_default() {
+                utf8_copy(&mut cell.data, t);
+                self.w.cell(&cell);
+            }
+
+            // If at the bottom, stop.
+            idx = next;
+            if self.screen().cy == cy + lines - 1 || idx >= chars.len() {
+                break;
+            }
+
+            self.cursor_move(cx as i32, self.screen().cy as i32 + 1);
+            left = width;
+        }
+
+        // Fail if on the last line and there is more to come or at the end, or if the text was
+        // not entirely consumed.
+        if (self.screen().cy == cy + lines - 1 && (!more || self.screen().cx == cx + width))
+            || idx < chars.len()
+        {
+            return false;
+        }
+
+        // If no more to come, move to the next line. Otherwise, leave on the same line (except if
+        // at the end).
+        if !more || self.screen().cx == cx + width {
+            self.cursor_move(cx as i32, self.screen().cy as i32 + 1);
+        }
+        true
+    }
+
+    /// Write one byte at the cursor with a cell.
+    pub fn putc(&mut self, gc: &grid_cell, ch: u8) {
+        self.w.putc(gc, ch);
+    }
+
+    /// Draw a format that is expanded already, `available` cells wide, at the cursor, with a cell
+    /// as the base.
+    pub fn draw_format(
+        &mut self,
+        base: &grid_cell,
+        available: u32,
+        text: &[u8],
+        default_colours: i32,
+    ) {
+        self.w.draw_format(base, available, text, default_colours);
+    }
+
+    /// Write text at the cursor with the default cell, and stop after `max` cells.
+    pub fn put(&mut self, max: isize, text: &[u8]) {
+        self.w.nputs(max, &GRID_DEFAULT_CELL, text);
+    }
+
+    /// Draw a format that is expanded already, `sx` cells wide, at the cursor.
+    pub fn format_line(&mut self, sx: u32, text: &[u8]) {
+        self.draw_format(&GRID_DEFAULT_CELL, sx, text, 0);
+    }
+
+    /// Draw a preview of a pane, `nx` by `ny` cells, at the cursor.
+    pub fn preview(&mut self, pane: PaneId, nx: u32, ny: u32) {
+        // `screen_write_preview` reads the pane screen and writes to the context: it calls no
+        // server code, so the scope of the pane is safe.
+        with_state(|st| {
+            st.panes
+                .with_mut_any(pane, |wp| self.w.preview(&wp.base, nx, ny))
+        });
+    }
+
+    /// Draw a line of `nx` cells to the right of the cursor, in the border style of a window.
+    pub fn hline(&mut self, nx: u32, window: WindowId) {
+        self.hline_cell(nx, &tree_border_cell(window));
+    }
+
+    /// Draw a line of `nx` cells to the right of the cursor with a cell.
+    pub fn hline_cell(&mut self, nx: u32, gc: &grid_cell) {
+        self.w.hline(nx, 0, 0, box_lines::BOX_LINES_DEFAULT, gc);
+    }
+
+    /// Draw a line of `ny` cells below the cursor, in the border style of a window.
+    pub fn vline(&mut self, ny: u32, window: WindowId) {
+        self.vline_cell(ny, &tree_border_cell(window));
+    }
+
+    /// Draw a line of `ny` cells below the cursor with a cell.
+    pub fn vline_cell(&mut self, ny: u32, gc: &grid_cell) {
+        self.w.vline(ny, 0, 0, gc);
+    }
+
+    /// Copy `ny` lines of the status line of a client to the cursor, `nx` cells wide.
+    pub fn copy_status(&mut self, client: ClientId, nx: u32, ny: u32) {
+        // `screen_write_fast_copy` reads the status screen and writes to the context: it calls no
+        // server code, so the scope of the client is safe.
+        with_state(|st| {
+            st.clients.with_mut_any(client, |c| {
+                self.w.fast_copy(&c.status.screen, 0, 0, nx, ny);
+            })
+        });
+    }
+}
+
+/// The cell with a style option of a window (the default cell if the window is gone).
+fn tree_style_cell(window: Option<WindowId>, name: &CStr) -> grid_cell {
+    let mut gc = GRID_DEFAULT_CELL;
+    if let Some(w) = window {
+        // The style has no tree of its own to expand with: it gets a new one, as `style_add` made.
+        let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::FORMAT_NOJOBS);
+        OptionsSource::Window(w).style_apply(&mut gc, name, &mut ft);
+    }
+    gc
+}
+
+/// The cell with the style `tree-mode-border-style` of a window.
+fn tree_border_cell(window: WindowId) -> grid_cell {
+    tree_style_cell(Some(window), c"tree-mode-border-style")
+}
+
+/// The object whose options give a style or a format to a preview.
+#[derive(Clone, Copy)]
+pub enum StyleOwner {
+    Window(WindowId),
+    Pane(PaneId),
+}
+
+/// The cell with a style option of a window or of a pane (the default cell if the object is gone).
+/// `ft` expands the formats in the style; with none, the style gets a new tree of its own.
+pub fn tree_style_cell_of(owner: StyleOwner, name: &str, ft: Option<&mut FormatTree>) -> grid_cell {
+    let mut gc = GRID_DEFAULT_CELL;
+    let Ok(name) = CString::new(name) else {
+        return gc;
+    };
+    let source = match owner {
+        StyleOwner::Window(w) => OptionsSource::Window(w),
+        StyleOwner::Pane(wp) => OptionsSource::Pane(wp),
+    };
+    match ft {
+        Some(ft) => source.style_apply(&mut gc, &name, ft),
+        None => source.style_apply(
+            &mut gc,
+            &name,
+            &mut FormatTree::new(None, None, FORMAT_NONE, format_flags::FORMAT_NOJOBS),
+        ),
+    };
+    gc
+}
+
+/// The cell with a style (or colour) option of the options of an owner (the default cell if the
+/// owner is gone). `ft` expands the formats in the style.
+pub fn options_style_cell(owner: OptionsOwner, name: &[u8], ft: &mut FormatTree) -> grid_cell {
+    let mut gc = GRID_DEFAULT_CELL;
+    let Ok(name) = CString::new(name) else {
+        return gc;
+    };
+    let source = match owner {
+        OptionsOwner::Server => OptionsSource::Global,
+        OptionsOwner::GlobalSession => OptionsSource::GlobalSession,
+        OptionsOwner::GlobalWindow => OptionsSource::GlobalWindow,
+        OptionsOwner::Session(s) => OptionsSource::Session(s),
+        OptionsOwner::Window(w) => OptionsSource::Window(w),
+        OptionsOwner::Pane(wp) => OptionsSource::Pane(wp),
+    };
+    source.style_apply(&mut gc, &name, ft);
+    gc
+}
+
+/// The value of a flag as bytes (the last one if it is given more than once), or the default.
+pub fn mode_tree_flag_or_default(args: Option<&args>, flag: u8, default: &str) -> Vec<u8> {
+    args.filter(|args| args.has(flag))
+        .and_then(|args| args.flag_values(flag).last())
+        .map_or_else(
+            || default.as_bytes().to_vec(),
+            |value| value.as_string().to_bytes().to_vec(),
+        )
+}
+
+/// Set the name of the view of the tree of a mode, shown in the title of the box.
+pub fn mode_tree_view_name_id(mode: ModeId, name: &'static str) {
+    mode_tree_with_mut(mode, |t| t.view_name = Some(name));
+}
+
+/// Ask for a redraw of a pane.
+pub fn mode_tree_redraw_pane(pane: PaneId) {
+    with_state(|st| {
+        st.panes
+            .with_mut(pane, |wp| wp.flags |= window_pane_flags::PANE_REDRAW)
+    });
+}
+
+/// What a mode gives to its tree: the items, the preview and the answers that the keys need. A
+/// function that a mode does not need keeps its default. Each one gets the ID of the mode and
+/// finds the data of the mode in a short scope; the tree calls none of them inside a scope.
+pub trait ModeTreeOps {
+    /// Add the items of the tree (with `mode_tree_add_id`). `tag` is the tag of the item that stays
+    /// current if it is still there; the mode can change it.
+    fn build(&self, mode: ModeId, crit: &mut sort_criteria, tag: &mut u64, filter: Option<&[u8]>);
+
+    /// Does the mode draw a preview of an item?
+    fn has_draw(&self) -> bool {
+        false
+    }
+
+    /// Draw the preview of an item, `sx` by `sy` cells at the cursor of the context.
+    fn draw(&self, mode: ModeId, item: ItemData, ctx: &mut TreeCtx<'_>, sx: u32, sy: u32) {
+        _ = (mode, item, ctx, sx, sy);
+    }
+
+    /// Does the item match the text? None: the mode has no test, and the tree compares the name.
+    fn search(&self, mode: ModeId, item: ItemData, text: &[u8], icase: bool) -> Option<bool> {
+        _ = (mode, item, text, icase);
+        None
+    }
+
+    /// A key of the menu of the tree.
+    fn menu(&self, mode: ModeId, client: Option<ClientId>, key: key_code) {
+        _ = (mode, client, key);
+    }
+
+    /// The height of the preview of the tree, if the mode has a fixed one.
+    fn height(&self, mode: ModeId, sy: u32) -> Option<u32> {
+        _ = (mode, sy);
+        None
+    }
+
+    /// The key of the item on a line. None: the mode has no keys, and the tree numbers the first
+    /// lines.
+    fn key(&self, mode: ModeId, item: ItemData, line: u32) -> Option<key_code> {
+        _ = (mode, item, line);
+        None
+    }
+
+    /// Swap two items that are next to each other (the sort order is passed because windows keep
+    /// no sort state). None: the mode does not swap items.
+    fn swap(
+        &self,
+        mode: ModeId,
+        a: ItemData,
+        b: ItemData,
+        crit: &mut sort_criteria,
+    ) -> Option<bool> {
+        _ = (mode, a, b, crit);
+        None
+    }
+
+    /// Set the list of sort orders of the mode, and the order if there is none.
+    fn sort(&self, crit: &mut sort_criteria) {
+        _ = crit;
+    }
+
+    /// The help of the mode: the width it needs (0 for the default), the name of an item (for %1
+    /// in the lines) and the lines.
+    fn help(&self) -> Option<(u32, &'static str, &'static [&'static str])> {
+        None
+    }
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -57,32 +471,137 @@ enum mode_tree_preview {
     MODE_TREE_PREVIEW_BIG,
 }
 
-pub type mode_tree_list = tailq_head<mode_tree_item>;
+/// The place of an item in the items of a tree (the handle that the mode code keeps for the
+/// parent of the items that it adds). It is valid until the item is removed, or until the next
+/// build of the tree.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct mode_tree_item_id(u32);
+
+/// The items of a tree: a table with the items in the order of their adding, and the roots in the
+/// order of the tree. An item keeps its children in order. A removed item leaves an empty place.
+#[derive(Default)]
+pub struct mode_tree_list {
+    items: Vec<Option<mode_tree_item>>,
+    roots: Vec<mode_tree_item_id>,
+}
+
+impl mode_tree_list {
+    fn get(&self, id: mode_tree_item_id) -> &mode_tree_item {
+        self.items[id.0 as usize]
+            .as_ref()
+            .expect("the item is in the tree")
+    }
+
+    fn try_get(&self, id: mode_tree_item_id) -> Option<&mode_tree_item> {
+        self.items.get(id.0 as usize)?.as_ref()
+    }
+
+    fn get_mut(&mut self, id: mode_tree_item_id) -> &mut mode_tree_item {
+        self.items[id.0 as usize]
+            .as_mut()
+            .expect("the item is in the tree")
+    }
+
+    /// The siblings of an item, and the item itself (the children of its parent, or the roots).
+    fn siblings(&self, id: mode_tree_item_id) -> &[mode_tree_item_id] {
+        match self.get(id).parent {
+            Some(parent) => &self.get(parent).children,
+            None => &self.roots,
+        }
+    }
+
+    /// The first item with a tag (the parent before its children, in tree order).
+    fn find(&self, tag: u64) -> Option<mode_tree_item_id> {
+        self.find_in(&self.roots, tag)
+    }
+
+    fn find_in(&self, list: &[mode_tree_item_id], tag: u64) -> Option<mode_tree_item_id> {
+        list.iter().copied().find_map(|id| {
+            let item = self.get(id);
+            if item.tag == tag {
+                return Some(id);
+            }
+            self.find_in(&item.children, tag)
+        })
+    }
+
+    /// Add an item at the end of the children of `parent`, or of the roots.
+    fn add(
+        &mut self,
+        parent: Option<mode_tree_item_id>,
+        item: mode_tree_item,
+    ) -> mode_tree_item_id {
+        let id = mode_tree_item_id(self.items.len() as u32);
+        self.items.push(Some(item));
+        match parent {
+            Some(parent) => self.get_mut(parent).children.push(id),
+            None => self.roots.push(id),
+        }
+        id
+    }
+
+    /// Take an item and its children out of the tree.
+    fn remove(&mut self, id: mode_tree_item_id) {
+        let siblings = match self.get(id).parent {
+            Some(parent) => &mut self.get_mut(parent).children,
+            None => &mut self.roots,
+        };
+        siblings.retain(|&sibling| sibling != id);
+        self.free(id);
+    }
+
+    fn free(&mut self, id: mode_tree_item_id) {
+        if let Some(item) = self.items[id.0 as usize].take() {
+            for child in item.children {
+                self.free(child);
+            }
+        }
+    }
+
+    /// The item after this one in its siblings.
+    fn next(&self, id: mode_tree_item_id) -> Option<mode_tree_item_id> {
+        let siblings = self.siblings(id);
+        let at = siblings.iter().position(|&sibling| sibling == id)?;
+        siblings.get(at + 1).copied()
+    }
+
+    /// The item before this one in its siblings.
+    fn prev(&self, id: mode_tree_item_id) -> Option<mode_tree_item_id> {
+        let siblings = self.siblings(id);
+        let at = siblings.iter().position(|&sibling| sibling == id)?;
+        at.checked_sub(1).map(|at| siblings[at])
+    }
+
+    /// The last item of the subtree of the last of `list` (the last line that a fully expanded
+    /// tree shows), or none if `list` is empty.
+    fn last_leaf(&self, list: &[mode_tree_item_id]) -> Option<mode_tree_item_id> {
+        let mut last = *list.last()?;
+        while let Some(&child) = self.get(last).children.last() {
+            last = child;
+        }
+        Some(last)
+    }
+}
 
 #[repr(C)]
 pub struct mode_tree_data {
-    dead: i32,
-    references: u32,
+    /// The ID of the mode that owns the tree: the key of the tree in the table `mode_trees`. The
+    /// tree is live until the mode frees it, and it stays in the table while a reference to it
+    /// remains.
+    id: ModeId,
     zoomed: i32,
 
-    wp: *mut window_pane,
-    modedata: *mut c_void,
+    /// The pane of the tree.
+    pane: PaneId,
     menu: &'static [menu_item],
+    /// What the mode gives to the tree. A call clones it out of the tree first, so the tree is not
+    /// borrowed while the mode runs.
+    ops: Rc<dyn ModeTreeOps>,
 
     sort_crit: sort_criteria,
     /// The name of the view, shown in the title of the box (a client mode has a preview and an info
     /// view).
     view_name: Option<&'static str>,
-
-    buildcb: mode_tree_build_cb,
-    drawcb: mode_tree_draw_cb,
-    searchcb: mode_tree_search_cb,
-    menucb: mode_tree_menu_cb,
-    heightcb: mode_tree_height_cb,
-    keycb: mode_tree_key_cb,
-    swapcb: mode_tree_swap_cb,
-    sortcb: mode_tree_sort_cb,
-    helpcb: mode_tree_help_cb,
 
     children: mode_tree_list,
     saved: mode_tree_list,
@@ -98,36 +617,296 @@ pub struct mode_tree_data {
     offset: u32,
     current: u32,
 
-    screen: screen,
+    /// The screen of the tree, which the pane of the mode shows. The draw has it open while the mode
+    /// draws a preview, with no scope of the table open.
+    screen: Rc<std::cell::RefCell<screen>>,
     /// The prompt of the mode, drawn over its last line (the first one when the status line is
     /// at the top). The mode holds a reference while there is a prompt: `mode_tree_clear_prompt`
     /// is the only place that frees it.
-    prompt: *mut prompt,
+    prompt: Option<PromptId>,
     prompt_cx: u32,
     prompt_top: bool,
 
     preview: mode_tree_preview,
-    search: *mut u8,
-    filter: *mut u8,
+    /// The text of the last search (none: no search). It never has a NUL byte.
+    search: Option<Vec<u8>>,
+    /// The filter of the items (none: no filter). It never has a NUL byte.
+    filter: Option<Vec<u8>>,
     no_matches: i32,
     search_dir: mode_tree_search_dir,
     search_icase: bool,
     help: bool,
 }
 
-#[repr(C)]
+impl mode_tree_data {
+    /// The item of a line.
+    fn line_item(&self, line: usize) -> &mode_tree_item {
+        self.children.get(self.line_list[line].item)
+    }
+
+    /// The line of the first item with a tag.
+    fn line_of_tag(&self, tag: u64) -> Option<usize> {
+        self.line_list
+            .iter()
+            .position(|line| self.children.get(line.item).tag == tag)
+    }
+
+    /// Move the offset so that the current line is on the screen, and so that the list leaves no
+    /// empty lines at the bottom.
+    fn check_selected(&mut self) {
+        let line_size = self.line_list.len() as u32;
+
+        if self.height == 0 {
+            return;
+        }
+
+        // If the list has shrunk, do not leave empty lines at the bottom.
+        if line_size <= self.height {
+            self.offset = 0;
+        } else if self.offset > line_size - self.height {
+            self.offset = line_size - self.height;
+        }
+
+        // If the current line would now be off screen move the offset so it is
+        // visible.
+        if self.current < self.offset {
+            self.offset = self.current;
+        } else if self.current > self.offset + self.height - 1 {
+            self.offset = self.current - self.height + 1;
+        }
+    }
+
+    /// Move the current line up. At the first line it goes to the last one if `wrap`.
+    fn up(&mut self, wrap: bool) {
+        if self.line_list.is_empty() {
+            return;
+        }
+        if self.current == 0 {
+            if wrap {
+                self.current = self.line_list.len() as u32 - 1;
+                if self.line_list.len() as u32 >= self.height {
+                    self.offset = self.line_list.len() as u32 - self.height;
+                }
+            }
+        } else {
+            self.current -= 1;
+            if self.current < self.offset {
+                self.offset -= 1;
+            }
+        }
+    }
+
+    /// Move the current line down. At the last line it goes to the first one if `wrap`, and if not
+    /// the result is false.
+    fn down(&mut self, wrap: bool) -> bool {
+        if self.line_list.is_empty() {
+            return false;
+        }
+        if self.current == self.line_list.len() as u32 - 1 {
+            if wrap {
+                self.current = 0;
+                self.offset = 0;
+            } else {
+                return false;
+            }
+        } else {
+            self.current += 1;
+            if self.current > (self.offset + self.height).wrapping_sub(1) {
+                self.offset += 1;
+            }
+        }
+
+        true
+    }
+
+    /// Make the line of the item with a tag the current one. The result is false if no line has
+    /// the tag (the current line stays, but it is moved to the last line if it is past it).
+    fn set_current(&mut self, tag: u64) -> bool {
+        if let Some(found) = self.line_of_tag(tag) {
+            self.current = found as u32;
+            self.check_selected();
+            return true;
+        }
+        let line_size = self.line_list.len() as u32;
+        if self.current >= line_size {
+            if line_size == 0 {
+                return false;
+            }
+            self.current = line_size - 1;
+            self.check_selected();
+        }
+        false
+    }
+
+    /// Open the item on a line, if it is closed. The result is true if it was.
+    fn expand_line(&mut self, line: usize) -> bool {
+        match self.line_list.get(line) {
+            Some(line) if !self.children.get(line.item).expanded => {
+                let id = line.item;
+                self.children.get_mut(id).expanded = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The number of tagged items on the lines.
+    fn count_tagged(&self) -> u32 {
+        self.line_list
+            .iter()
+            .filter(|line| self.children.get(line.item).tagged != 0)
+            .count() as u32
+    }
+
+    /// The name of the item on the current line (none if there are no lines).
+    fn current_name(&self) -> Option<Vec<u8>> {
+        let line = self.line_list.get(self.current as usize)?;
+        Some(self.children.get(line.item).name.to_bytes().to_vec())
+    }
+
+    /// The width and the height of the screen of the tree.
+    fn screen_size(&self) -> (u32, u32) {
+        let screen = self.screen.borrow();
+        (screen.grid().sx, screen.grid().sy)
+    }
+
+    /// Make the lines of the items `ids` (and of the children of those that are open), at a depth.
+    /// `keyed` gets the items in the order in which their keys are asked for: the key of an item
+    /// is asked for after the lines of its children, with the data of the item and its line.
+    fn build_lines(
+        &mut self,
+        ids: &[mode_tree_item_id],
+        depth: u32,
+        keyed: &mut Vec<(mode_tree_item_id, ItemData, u32)>,
+    ) {
+        let mut flat = 1;
+
+        self.depth = depth;
+        if depth > self.maxdepth {
+            self.maxdepth = depth;
+        }
+        for &id in ids {
+            self.line_list.push(mode_tree_line {
+                item: id,
+                depth,
+                last: (Some(&id) == ids.last()) as i32,
+                flat: 0,
+            });
+
+            let line = self.line_list.len() as u32 - 1;
+            let item = self.children.get_mut(id);
+            item.line = line;
+            if !item.children.is_empty() {
+                flat = 0;
+            }
+            if item.expanded {
+                let children = item.children.clone();
+                self.build_lines(&children, depth + 1, keyed);
+            }
+
+            keyed.push((id, self.children.get(id).itemdata, line));
+        }
+        for &id in ids {
+            for line in &mut self.line_list {
+                if line.item == id {
+                    line.flat = flat;
+                }
+            }
+        }
+    }
+
+    /// Set the height of the list: `fixed` is the height of the preview if the mode has one.
+    fn set_height(&mut self, fixed: Option<u32>) {
+        let sy = self.screen_size().1;
+
+        if let Some(height) = fixed {
+            if height < sy {
+                self.height = sy - height;
+            }
+        } else if self.preview == mode_tree_preview::MODE_TREE_PREVIEW_NORMAL {
+            self.height = (sy / 3) * 2;
+            if self.height > self.line_list.len() as u32 {
+                self.height = sy / 2;
+            }
+            if self.height < 10 {
+                self.height = sy;
+            }
+        } else if self.preview == mode_tree_preview::MODE_TREE_PREVIEW_BIG {
+            self.height = sy / 4;
+            if self.height > self.line_list.len() as u32 {
+                self.height = self.line_list.len() as u32;
+            }
+            if self.height < 2 {
+                self.height = 2;
+            }
+        } else {
+            self.height = sy;
+        }
+        if sy - self.height < 2 {
+            self.height = sy;
+        }
+    }
+
+    /// Add an item at the end of the children of `parent` (or of the roots), with data and text
+    /// that are already made. The item keeps the expanded state and the tag mark that the item with
+    /// the same tag had before the build.
+    fn add(
+        &mut self,
+        parent: Option<mode_tree_item_id>,
+        itemdata: ItemData,
+        tag: u64,
+        name: &[u8],
+        text: Option<CString>,
+        expanded: Option<bool>,
+    ) -> mode_tree_item_id {
+        // log_debug("%s: %llu, %s %s", __func__, (unsigned long long)tag, name, (text == NULL ? "" : text));
+
+        // A name that has a NUL byte ends there, as the C string of the item did.
+        let name = CString::new(until_nul(name)).unwrap_or_default();
+
+        let mut item = mode_tree_item {
+            parent,
+            itemdata,
+            line: 0,
+            key: KEYC_NONE,
+            keystr: None,
+            tag,
+            name,
+            text,
+            expanded: false,
+            tagged: 0,
+            draw_as_parent: 0,
+            no_tag: 0,
+            align: 0,
+            children: Vec::new(),
+        };
+
+        if let Some(saved) = self.saved.find(tag) {
+            let saved = self.saved.get(saved);
+            if parent.is_none_or(|parent| self.children.get(parent).expanded) {
+                item.tagged = saved.tagged;
+            }
+            item.expanded = saved.expanded;
+        } else {
+            item.expanded = expanded.unwrap_or(true);
+        }
+
+        self.children.add(parent, item)
+    }
+}
+
 pub struct mode_tree_item {
-    parent: *mut mode_tree_item,
-    itemdata: *mut c_void,
+    parent: Option<mode_tree_item_id>,
+    itemdata: ItemData,
     line: u32,
 
     key: key_code,
-    keystr: *mut u8,
-    keylen: usize,
+    /// The name of the key, if there is a key.
+    keystr: Option<CString>,
 
     tag: u64,
-    name: *mut u8,
-    text: *mut u8,
+    name: CString,
+    text: Option<CString>,
 
     expanded: bool,
     tagged: i32,
@@ -136,23 +915,37 @@ pub struct mode_tree_item {
     no_tag: i32,
     align: i32,
 
-    children: mode_tree_list,
-    entry: tailq_entry<mode_tree_item>,
+    children: Vec<mode_tree_item_id>,
 }
-impl_tailq_entry!(mode_tree_item, entry, tailq_entry<mode_tree_item>);
 
-#[repr(C)]
 struct mode_tree_line {
-    item: *mut mode_tree_item,
+    item: mode_tree_item_id,
     depth: u32,
     last: i32,
     flat: i32,
 }
 
-#[repr(C)]
-struct mode_tree_menu {
-    data: *mut mode_tree_data,
-    c: *mut client,
+/// A reference to the tree of a mode: the tree stays in the table (also when its mode has freed it)
+/// until the reference is dropped.
+#[derive(Copy, Clone)]
+struct TreeRef(ModeId);
+
+impl Counted for TreeRef {
+    fn add_ref(self, _from: &'static str) {
+        mode_tree_add_ref(self.0);
+    }
+
+    fn remove_ref(self, _from: &'static str) {
+        mode_tree_remove_ref_id(self.0);
+    }
+}
+
+/// What the menu of a tree keeps while it is shown, and gives to its function when a key is chosen
+/// (the function owns it). The fields drop in this order: the client, then the tree.
+struct TreeMenu {
+    client: Held<ClientId>,
+    tree: Held<TreeRef>,
+    /// The line of the tree that the menu is for.
     line: u32,
 }
 
@@ -191,916 +984,616 @@ const MODE_TREE_PREFIX_FORMAT: &str = concat!(
 );
 
 /// Expand the prefix of a line from the values of the line in the format tree.
-unsafe fn mode_tree_prefix(ft: *mut format_tree) -> String {
-    unsafe {
-        let expanded = format_expand(ft, MODE_TREE_PREFIX_FORMAT.as_bytes().as_ptr());
-        let prefix = cstr_to_str(expanded).into_owned();
-        free_(expanded);
-        prefix
-    }
+fn mode_tree_prefix(ft: &FormatTree) -> String {
+    String::from_utf8_lossy(&ft.expand(MODE_TREE_PREFIX_FORMAT.as_bytes())).into_owned()
 }
 
 static MODE_TREE_MENU_ITEMS: [menu_item; 4] = [
-    menu_item::new("Scroll Left", '<' as u64, null_mut()),
-    menu_item::new("Scroll Right", '>' as u64, null_mut()),
-    menu_item::new("", KEYC_NONE, null_mut()),
-    menu_item::new("Cancel", 'q' as u64, null_mut()),
+    menu_item::new("Scroll Left", '<' as u64),
+    menu_item::new("Scroll Right", '>' as u64),
+    menu_item::new("", KEYC_NONE),
+    menu_item::new("Cancel", 'q' as u64),
 ];
 
-unsafe fn mode_tree_find_item(mtl: *mut mode_tree_list, tag: u64) -> *mut mode_tree_item {
-    unsafe {
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
-            if (*mti).tag == tag {
-                return mti;
-            }
-
-            if let Some(child) = NonNull::new(mode_tree_find_item(&raw mut (*mti).children, tag)) {
-                return child.as_ptr();
-            }
-        }
-        null_mut()
+/// The key of the item on a line: the one that the mode gives, or the number of the line (the
+/// digits, then the letters with Meta), or none.
+fn mode_tree_line_key(
+    ops: &dyn ModeTreeOps,
+    mode: ModeId,
+    itemdata: ItemData,
+    line: u32,
+) -> key_code {
+    if let Some(key) = ops.key(mode, itemdata, line) {
+        if key == KEYC_UNKNOWN { KEYC_NONE } else { key }
+    } else if line < 10 {
+        (b'0' as u32 + line) as u64
+    } else if line < 36 {
+        KEYC_META | (b'a' as u32 + line - 10) as u64
+    } else {
+        KEYC_NONE
     }
 }
 
-unsafe fn mode_tree_free_item(mti: *mut mode_tree_item) {
-    unsafe {
-        mode_tree_free_items(&raw mut (*mti).children);
+/// Build the tree of a mode again.
+pub fn mode_tree_build_id(mode: ModeId) {
+    // The mode adds the items (and gives the key of each line) with no scope open: it looks the tree
+    // up again for each item. The sort criteria and the tag are copies that it changes, and the tree
+    // gets the criteria back.
+    let Some((ops, mut crit, filter, mut tag)) = mode_tree_with_mut(mode, |t| {
+        let tag = t
+            .line_list
+            .get(t.current as usize)
+            .map_or(u64::MAX, |line| t.children.get(line.item).tag);
+        t.saved = std::mem::take(&mut t.children);
+        (t.ops.clone(), t.sort_crit, t.filter.clone(), tag)
+    }) else {
+        return;
+    };
 
-        free_((*mti).name);
-        free_((*mti).text);
-        free_((*mti).keystr);
-
-        free_(mti);
+    ops.sort(&mut crit);
+    ops.build(mode, &mut crit, &mut tag, filter.as_deref());
+    let Some(no_matches) = mode_tree_with_mut(mode, |t| {
+        t.no_matches = t.children.roots.is_empty() as i32;
+        t.no_matches != 0
+    }) else {
+        return;
+    };
+    if no_matches {
+        ops.build(mode, &mut crit, &mut tag, None);
     }
-}
 
-unsafe fn mode_tree_free_items(mtl: *mut mode_tree_list) {
-    unsafe {
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
-            tailq_remove(mtl, mti);
-            mode_tree_free_item(mti);
+    let Some(keyed) = mode_tree_with_mut(mode, |t| {
+        t.sort_crit = crit;
+        t.saved = mode_tree_list::default();
+
+        t.line_list = Vec::new();
+        t.maxdepth = 0;
+        let roots = t.children.roots.clone();
+        let mut keyed = Vec::new();
+        t.build_lines(&roots, 0, &mut keyed);
+        keyed
+    }) else {
+        return;
+    };
+    let keys: Vec<_> = keyed
+        .into_iter()
+        .map(|(id, itemdata, line)| (id, mode_tree_line_key(&*ops, mode, itemdata, line)))
+        .collect();
+
+    let Some((preview, sy)) = mode_tree_with_mut(mode, |t| {
+        for (id, key) in keys {
+            let item = t.children.get_mut(id);
+            item.key = key;
+            item.keystr = (key != KEYC_NONE)
+                .then(|| CString::new(key_string_lookup_key(key, 0)).unwrap_or_default());
         }
-    }
-}
 
-unsafe fn mode_tree_check_selected(mtd: *mut mode_tree_data) {
-    unsafe {
-        let line_size = (*mtd).line_list.len() as u32;
-
-        if (*mtd).height == 0 {
-            return;
+        if tag == u64::MAX
+            && let Some(line) = t.line_list.get(t.current as usize)
+        {
+            tag = t.children.get(line.item).tag;
         }
 
-        // If the list has shrunk, do not leave empty lines at the bottom.
-        if line_size <= (*mtd).height {
-            (*mtd).offset = 0;
-        } else if (*mtd).offset > line_size - (*mtd).height {
-            (*mtd).offset = line_size - (*mtd).height;
-        }
-
-        // If the current line would now be off screen move the offset so it is
-        // visible.
-        if (*mtd).current < (*mtd).offset {
-            (*mtd).offset = (*mtd).current;
-        } else if (*mtd).current > (*mtd).offset + (*mtd).height - 1 {
-            (*mtd).offset = (*mtd).current - (*mtd).height + 1;
-        }
-    }
-}
-
-unsafe fn mode_tree_clear_lines(mtd: *mut mode_tree_data) {
-    unsafe {
-        (*mtd).line_list = Vec::new();
-    }
-}
-
-unsafe fn mode_tree_build_lines(mtd: *mut mode_tree_data, mtl: *mut mode_tree_list, depth: u32) {
-    unsafe {
-        let mut flat = 1;
-
-        (*mtd).depth = depth;
-        if depth > (*mtd).maxdepth {
-            (*mtd).maxdepth = depth;
-        }
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
-            (*mtd).line_list.push(mode_tree_line {
-                item: mti,
-                depth,
-                last: (mti == tailq_last(mtl)) as i32,
-                flat: 0,
-            });
-
-            (*mti).line = (*mtd).line_list.len() as u32 - 1;
-            if !tailq_empty(&raw const (*mti).children) {
-                flat = 0;
-            }
-            if (*mti).expanded {
-                mode_tree_build_lines(mtd, &raw mut (*mti).children, depth + 1);
-            }
-
-            if let Some(keycb) = (*mtd).keycb {
-                (*mti).key = keycb(
-                    NonNull::new((*mtd).modedata).unwrap(),
-                    NonNull::new((*mti).itemdata).unwrap(),
-                    (*mti).line,
-                );
-                if (*mti).key == KEYC_UNKNOWN {
-                    (*mti).key = KEYC_NONE;
-                }
-            } else if (*mti).line < 10 {
-                (*mti).key = (b'0' as u32 + (*mti).line) as u64;
-            } else if (*mti).line < 36 {
-                (*mti).key = KEYC_META | (b'a' as u32 + (*mti).line - 10) as u64;
-            } else {
-                (*mti).key = KEYC_NONE;
-            }
-            if (*mti).key != KEYC_NONE {
-                (*mti).keystr = xstrdup(key_string_lookup_key((*mti).key, 0)).as_ptr();
-                (*mti).keylen = strlen((*mti).keystr);
-            } else {
-                (*mti).keystr = null_mut();
-                (*mti).keylen = 0;
-            }
-        }
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
-            for line in &mut (*mtd).line_list {
-                if line.item == mti {
-                    line.flat = flat;
-                }
-            }
-        }
-    }
-}
-
-unsafe fn mode_tree_clear_tagged(mtl: *mut mode_tree_list) {
-    unsafe {
-        for mti in tailq_foreach(mtl).map(NonNull::as_ptr) {
-            (*mti).tagged = 0;
-            mode_tree_clear_tagged(&raw mut (*mti).children);
-        }
-    }
-}
-
-pub unsafe fn mode_tree_up(mtd: *mut mode_tree_data, wrap: i32) {
-    unsafe {
-        if (*mtd).line_list.is_empty() {
-            return;
-        }
-        if (*mtd).current == 0 {
-            if wrap != 0 {
-                (*mtd).current = (*mtd).line_list.len() as u32 - 1;
-                if (*mtd).line_list.len() as u32 >= (*mtd).height {
-                    (*mtd).offset = (*mtd).line_list.len() as u32 - (*mtd).height;
-                }
-            }
+        let (sx, sy) = t.screen_size();
+        t.width = sx;
+        (t.preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF, sy)
+    }) else {
+        return;
+    };
+    let fixed = if preview { ops.height(mode, sy) } else { None };
+    mode_tree_with_mut(mode, |t| {
+        if preview {
+            t.set_height(fixed);
         } else {
-            (*mtd).current -= 1;
-            if (*mtd).current < (*mtd).offset {
-                (*mtd).offset -= 1;
-            }
+            t.height = sy;
         }
-    }
+        t.set_current(tag);
+        t.check_selected();
+    });
 }
 
-pub unsafe fn mode_tree_down(mtd: *mut mode_tree_data, wrap: i32) -> bool {
-    unsafe {
-        if (*mtd).line_list.is_empty() {
-            return false;
-        }
-        if (*mtd).current == (*mtd).line_list.len() as u32 - 1 {
-            if wrap != 0 {
-                (*mtd).current = 0;
-                (*mtd).offset = 0;
-            } else {
-                return false;
-            }
-        } else {
-            (*mtd).current += 1;
-            if (*mtd).current > ((*mtd).offset + (*mtd).height).wrapping_sub(1) {
-                (*mtd).offset += 1;
-            }
-        }
-
-        true
+fn mode_tree_clear_tagged(list: &mut mode_tree_list, ids: &[mode_tree_item_id]) {
+    for &id in ids {
+        let item = list.get_mut(id);
+        item.tagged = 0;
+        let children = item.children.clone();
+        mode_tree_clear_tagged(list, &children);
     }
 }
 
 /// Swap the current item with the next one (`direction` 1) or previous one (-1) at the same depth
 /// and with the same parent, if the mode allows it.
-unsafe fn mode_tree_swap(mtd: *mut mode_tree_data, direction: isize) {
-    unsafe {
-        let Some(swapcb) = (*mtd).swapcb else {
-            return;
-        };
-        let line_list = &(*mtd).line_list;
-        let Some(current) = line_list.get((*mtd).current as usize) else {
-            return;
-        };
-        let current_depth = current.depth;
+fn mode_tree_swap(mode: ModeId, direction: isize) {
+    // The mode swaps the items with no scope open, so it gets a copy of the sort criteria and the
+    // tree gets them back.
+    let Some(Some((ops, cur_itemdata, other_itemdata, swap_with, mut crit))) =
+        mode_tree_with_ref(mode, |t| {
+            let line_list = &t.line_list;
+            let current = line_list.get(t.current as usize)?;
+            let current_depth = current.depth;
 
-        // Find the next line at the same depth with the same parent.
-        let mut swap_with = (*mtd).current as usize;
-        let swap_with_depth = loop {
-            match swap_with.checked_add_signed(direction) {
-                Some(next) if next < line_list.len() => swap_with = next,
-                _ => return,
+            // Find the next line at the same depth with the same parent.
+            let mut swap_with = t.current as usize;
+            let swap_with_depth = loop {
+                match swap_with.checked_add_signed(direction) {
+                    Some(next) if next < line_list.len() => swap_with = next,
+                    _ => return None,
+                }
+                let depth = line_list[swap_with].depth;
+                if depth <= current_depth {
+                    break depth;
+                }
+            };
+            if swap_with_depth != current_depth {
+                return None;
             }
-            let depth = line_list[swap_with].depth;
-            if depth <= current_depth {
-                break depth;
-            }
-        };
-        if swap_with_depth != current_depth {
-            return;
+
+            Some((
+                t.ops.clone(),
+                t.children.get(current.item).itemdata,
+                t.children.get(line_list[swap_with].item).itemdata,
+                swap_with,
+                t.sort_crit,
+            ))
+        })
+    else {
+        return;
+    };
+
+    let swapped = ops.swap(mode, cur_itemdata, other_itemdata, &mut crit) == Some(true);
+    mode_tree_with_mut(mode, |t| {
+        t.sort_crit = crit;
+        if swapped {
+            t.current = swap_with as u32;
         }
-
-        let cur_itemdata = (*current.item).itemdata;
-        let other_itemdata = (*line_list[swap_with].item).itemdata;
-        let (Some(cur_itemdata), Some(other_itemdata)) =
-            (NonNull::new(cur_itemdata), NonNull::new(other_itemdata))
-        else {
-            return;
-        };
-        if swapcb(cur_itemdata, other_itemdata, &raw mut (*mtd).sort_crit) {
-            (*mtd).current = swap_with as u32;
-            mode_tree_build(mtd);
-        }
+    });
+    if swapped {
+        mode_tree_build_id(mode);
     }
 }
 
-// As C: NULL for customize-mode top-level lines (and, as master, for no lines).
-pub unsafe fn mode_tree_get_current_ptr(mtd: *mut mode_tree_data) -> *mut c_void {
-    unsafe {
-        let line_list = &(*mtd).line_list;
-        line_list
-            .get((*mtd).current as usize)
-            .map_or(null_mut(), |l| (*l.item).itemdata)
-    }
-}
-
-pub unsafe fn mode_tree_get_current(mtd: *mut mode_tree_data) -> NonNull<c_void> {
-    NonNull::new(unsafe { mode_tree_get_current_ptr(mtd) }).unwrap()
-}
-
-/// The name of the current line; null if there are no lines (C reads it through a null pointer).
-pub unsafe fn mode_tree_get_current_name(mtd: *mut mode_tree_data) -> *const u8 {
-    unsafe {
-        let line_list = &(*mtd).line_list;
-        line_list
-            .get((*mtd).current as usize)
-            .map_or(null(), |line| (*line.item).name)
-    }
-}
-
-pub unsafe fn mode_tree_expand_current(mtd: *mut mode_tree_data) {
-    unsafe {
-        if !(*(&(*mtd).line_list)[(*mtd).current as usize].item).expanded {
-            (*(&mut (*mtd).line_list)[(*mtd).current as usize].item).expanded = true;
-            mode_tree_build(mtd);
-        }
-    }
-}
-
-#[expect(dead_code, reason = "no mode collapses the current item any more")]
-pub unsafe fn mode_tree_collapse_current(mtd: *mut mode_tree_data) {
-    unsafe {
-        if (*(&(*mtd).line_list)[(*mtd).current as usize].item).expanded {
-            (*(&mut (*mtd).line_list)[(*mtd).current as usize].item).expanded = false;
-            mode_tree_build(mtd);
-        }
-    }
-}
-
-pub unsafe fn mode_tree_get_tag(mtd: &mode_tree_data, tag: u64) -> Option<usize> {
-    unsafe {
-        mtd.line_list
-            .iter()
-            .position(|line| (*line.item).tag == tag)
-    }
-}
-
-pub unsafe fn mode_tree_expand(mtd: *mut mode_tree_data, tag: u64) {
-    unsafe {
-        let Some(found) = mode_tree_get_tag(&*mtd, tag) else {
-            return;
-        };
-        if !(*(&(*mtd).line_list)[found].item).expanded {
-            (*(&mut (*mtd).line_list)[found].item).expanded = true;
-            mode_tree_build(mtd);
-        }
-    }
-}
-
-pub unsafe fn mode_tree_set_current(mtd: *mut mode_tree_data, tag: u64) -> bool {
-    unsafe {
-        if let Some(found) = mode_tree_get_tag(&*mtd, tag) {
-            (*mtd).current = found as u32;
-            mode_tree_check_selected(mtd);
-            return true;
-        }
-        let line_size = (*mtd).line_list.len() as u32;
-        if (*mtd).current >= line_size {
-            if line_size == 0 {
-                return false;
-            }
-            (*mtd).current = line_size - 1;
-            mode_tree_check_selected(mtd);
-        }
-        false
-    }
-}
-
-pub unsafe fn mode_tree_count_tagged(mtd: *mut mode_tree_data) -> u32 {
-    unsafe {
-        (*mtd)
-            .line_list
-            .iter()
-            .filter(|line| (*line.item).tagged != 0)
-            .count() as u32
-    }
-}
-
-pub unsafe fn mode_tree_each_tagged(
-    mtd: *mut mode_tree_data,
-    cb: mode_tree_each_cb,
-    c: *mut client,
-    key: key_code,
-    current: i32,
-) {
-    unsafe {
-        let mut fired = false;
-        // A callback can kill the window of the mode itself: mode_tree_free then
-        // frees the items and the line list. Hold a reference so that the data
-        // stays readable, and stop when it is dead.
-        (*mtd).references += 1;
-        let mut i = 0;
-        while (*mtd).dead == 0 && i < (*mtd).line_list.len() {
-            let mti = (&(*mtd).line_list)[i].item;
-            i += 1;
-            if (*mti).tagged != 0 {
-                fired = true;
-                cb.unwrap()(
-                    NonNull::new((*mtd).modedata).unwrap(),
-                    NonNull::new((*mti).itemdata).unwrap(),
-                    c,
-                    key,
-                );
-            }
-        }
-        if (*mtd).dead == 0 && !fired && current != 0 {
-            let mti = (&(*mtd).line_list)[(*mtd).current as usize].item;
-            cb.unwrap()(
-                NonNull::new((*mtd).modedata).unwrap(),
-                NonNull::new((*mti).itemdata).unwrap(),
-                c,
-                key,
-            );
-        }
-        mode_tree_remove_ref(mtd);
-    }
-}
-
-pub unsafe fn mode_tree_start(
-    wp: *mut window_pane,
-    args: *mut args,
-    buildcb: mode_tree_build_cb,
-    drawcb: mode_tree_draw_cb,
-    searchcb: mode_tree_search_cb,
-    menucb: mode_tree_menu_cb,
-    heightcb: mode_tree_height_cb,
-    keycb: mode_tree_key_cb,
-    swapcb: mode_tree_swap_cb,
-    sortcb: mode_tree_sort_cb,
-    helpcb: mode_tree_help_cb,
-    modedata: *mut c_void,
+/// Make a tree and put it in the table, with one reference. The result is the screen of the tree,
+/// which the mode gives to its pane (none if the pane is gone).
+fn mode_tree_make(
+    mode: ModeId,
+    pane: PaneId,
+    args: &args,
+    ops: Rc<dyn ModeTreeOps>,
     menu: &'static [menu_item],
-    s: *mut *mut screen,
-) -> *mut mode_tree_data {
-    unsafe {
-        let mut mtd = Box::new(mode_tree_data {
-            references: 1,
-            wp,
-            modedata,
-            menu,
-            preview: match args_has_count(args, b'N') {
-                _ if drawcb.is_none() => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
-                0 => mode_tree_preview::MODE_TREE_PREVIEW_NORMAL,
-                1 => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
-                _ => mode_tree_preview::MODE_TREE_PREVIEW_BIG,
-            },
+) -> Option<Rc<std::cell::RefCell<screen>>> {
+    let (sx, sy) = with_state(|st| {
+        st.panes
+            .with_any(pane, |wp| (wp.base.grid().sx, wp.base.grid().sy))
+    })?;
+    let mut screen = screen_new(sx, sy, 0);
+    screen.mode &= !mode_flag::MODE_CURSOR;
+    let screen = Rc::new(std::cell::RefCell::new(screen));
 
-            buildcb,
-            drawcb,
-            searchcb,
-            menucb,
-            heightcb,
-            keycb,
-            swapcb,
-            sortcb,
-            helpcb,
-            dead: 0,
-            zoomed: 0,
-            sort_crit: sort_criteria_from_args(args),
-            view_name: None,
-            children: zeroed(),
-            saved: zeroed(),
-            line_list: Vec::default(),
-            depth: Default::default(),
-            maxdepth: Default::default(),
-            width: Default::default(),
-            height: Default::default(),
-            offset: Default::default(),
-            current: Default::default(),
-            screen: zeroed(),
-            prompt: null_mut(),
-            prompt_cx: 0,
-            prompt_top: false,
-            search: Default::default(),
-            filter: if args_has(args, 'f') {
-                xstrdup(args_get_(args, 'f')).as_ptr()
-            } else {
-                null_mut()
-            },
-            no_matches: Default::default(),
-            search_dir: zeroed(),
-            search_icase: false,
-            help: false,
-        });
+    let mtd = Box::new(mode_tree_data {
+        id: mode,
+        pane,
+        menu,
+        preview: match args.has_count(b'N') {
+            _ if !ops.has_draw() => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
+            0 => mode_tree_preview::MODE_TREE_PREVIEW_NORMAL,
+            1 => mode_tree_preview::MODE_TREE_PREVIEW_OFF,
+            _ => mode_tree_preview::MODE_TREE_PREVIEW_BIG,
+        },
+        ops,
+        zoomed: 0,
+        sort_crit: sort_criteria_of_args(args),
+        view_name: None,
+        children: mode_tree_list::default(),
+        saved: mode_tree_list::default(),
+        line_list: Vec::default(),
+        depth: Default::default(),
+        maxdepth: Default::default(),
+        width: Default::default(),
+        height: Default::default(),
+        offset: Default::default(),
+        current: Default::default(),
+        screen: Rc::clone(&screen),
+        prompt: None,
+        prompt_cx: 0,
+        prompt_top: false,
+        search: None,
+        filter: args
+            .flag_values(b'f')
+            .last()
+            .and_then(args_value::as_bytes)
+            .map(<[u8]>::to_vec),
+        no_matches: Default::default(),
+        search_dir: mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD,
+        search_icase: false,
+        help: false,
+    });
 
-        tailq_init(&mut mtd.children);
-
-        *s = &raw mut mtd.screen;
-        screen_init(
-            *s,
-            screen_size_x(&raw mut (*wp).base),
-            screen_size_y(&raw mut (*wp).base),
-            0,
-        );
-        (*(*s)).mode &= !mode_flag::MODE_CURSOR;
-
-        Box::leak(mtd)
-    }
+    // The table owns the tree.
+    with_state(|st| st.mode_trees.insert(mode, mtd, 1));
+    Some(screen)
 }
 
-pub unsafe fn mode_tree_zoom(mtd: *mut mode_tree_data, args: *mut args) {
-    unsafe {
-        let wp: *mut window_pane = (*mtd).wp;
+/// Zoom the pane of the tree of a mode if the arguments have `-Z`, and keep what the zoom was.
+pub fn mode_tree_zoom_id(mode: ModeId, args: Option<&args>) {
+    let zoom = args.is_some_and(|args| args.has(b'Z'));
+    let Some(pane) = mode_tree_with_ref(mode, |t| t.pane) else {
+        return;
+    };
 
-        if args_has(args, 'Z') {
-            (*mtd).zoomed = ((*(*wp).window).flags & window_flag::ZOOMED).bits();
-            if (*mtd).zoomed == 0 && window_zoom(wp) == 0 {
-                server_redraw_window((*wp).window);
+    if zoom {
+        let window = pane_window_id(pane);
+        let zoomed = window
+            .and_then(|w| with_state(|st| st.windows.with_any(w, |w| w.flags)))
+            .map_or(0, |flags| (flags & window_flag::ZOOMED).bits());
+        mode_tree_with_mut(mode, |t| t.zoomed = zoomed);
+        if zoomed == 0 && window_zoom_id(pane) == 0 {
+            // The pane has a window if the zoom worked.
+            if let Some(window) = window {
+                server_redraw_window_id(window);
             }
-        } else {
-            (*mtd).zoomed = -1;
         }
+    } else {
+        mode_tree_with_mut(mode, |t| t.zoomed = -1);
     }
 }
 
-pub unsafe fn mode_tree_set_height(mtd: *mut mode_tree_data) {
-    unsafe {
-        let s: *mut screen = &raw mut (*mtd).screen;
+/// Is the tree in the table, and not freed by its mode?
+fn mode_tree_is_live(mode: ModeId) -> bool {
+    mode_tree_with_ref(mode, |_| ()).is_some()
+}
 
-        if let Some(heightcb) = (*mtd).heightcb {
-            let height = heightcb(mtd.cast(), screen_size_y(s));
-            if height < screen_size_y(s) {
-                (*mtd).height = screen_size_y(s) - height;
+/// Add a reference to the tree of a mode (live or freed).
+fn mode_tree_add_ref(mode: ModeId) {
+    with_state(|st| st.mode_trees.add_ref(mode));
+}
+
+/// Remove a reference from the tree of a mode. The tree ends with the last one.
+fn mode_tree_remove_ref_id(mode: ModeId) {
+    if with_state(|st| st.mode_trees.remove_ref(mode)) == Some(0) {
+        // The tree drops here, outside the table.
+        drop(with_state(|st| st.mode_trees.remove(mode)));
+    }
+}
+
+/// Free the tree of a mode: it stays in the table while a reference to it remains.
+pub fn mode_tree_free_id(mode: ModeId) {
+    let Some((pane, zoomed)) = mode_tree_with_ref(mode, |t| (t.pane, t.zoomed)) else {
+        return;
+    };
+
+    if zoomed == 0
+        && let Some(window) = pane_window_id(pane)
+    {
+        server_unzoom_window_id(window);
+    }
+
+    mode_tree_clear_prompt(mode);
+    mode_tree_with_mut(mode, |t| {
+        t.children = mode_tree_list::default();
+        t.line_list = Vec::new();
+        screen_free(&mut t.screen.borrow_mut());
+
+        t.search = None;
+        t.filter = None;
+    });
+
+    with_state(|st| st.mode_trees.close(mode));
+    mode_tree_remove_ref_id(mode);
+}
+
+/// Give the tree of a mode a new size.
+pub fn mode_tree_resize_id(mode: ModeId, sx: u32, sy: u32) {
+    let Some(pane) = mode_tree_with_mut(mode, |t| {
+        screen_resize(&mut t.screen.borrow_mut(), sx, sy, false);
+        t.pane
+    }) else {
+        return;
+    };
+
+    mode_tree_build_id(mode);
+    mode_tree_draw_id(mode);
+
+    mode_tree_redraw_pane(pane);
+}
+
+/// A line of the tree that the draw shows, copied from the tree.
+struct DrawRow {
+    /// The number of the line.
+    line: usize,
+    depth: u32,
+    last: i32,
+    flat: i32,
+    /// The name of the key (none: the item has no key).
+    key: Option<String>,
+    /// The line of the parent of the item is the last of its siblings.
+    parent_last: bool,
+    has_children: bool,
+    expanded: bool,
+    tagged: bool,
+    align: i32,
+    /// The cells that put the name in line with the others of its depth.
+    name_pad: usize,
+    name: Vec<u8>,
+    text: Option<Vec<u8>>,
+}
+
+/// What the draw of a tree needs, copied from the tree. The mode draws a preview with no scope of
+/// the table open, so the draw keeps nothing of the tree borrowed.
+struct TreeDraw {
+    mode: ModeId,
+    pane: PaneId,
+    screen: Rc<std::cell::RefCell<screen>>,
+    ops: Rc<dyn ModeTreeOps>,
+    width: u32,
+    height: u32,
+    offset: u32,
+    current: u32,
+    /// The width of the column of the keys.
+    keylen: i32,
+    /// The lines from the offset on that fit in the height.
+    rows: Vec<DrawRow>,
+    /// The name and the data of the item that the preview shows (the item of the current line, or
+    /// its parent), if the tree has a preview.
+    preview: Option<(Vec<u8>, ItemData)>,
+    sort_crit: sort_criteria,
+    view_name: Option<&'static str>,
+    has_filter: bool,
+    no_matches: bool,
+    help: bool,
+    prompt: Option<PromptId>,
+    prompt_top: bool,
+    prompt_cx: u32,
+}
+
+impl mode_tree_data {
+    /// Copy what the draw needs. The result is none if nothing is drawn: the tree has no lines or no
+    /// room.
+    fn draw_data(&self) -> Option<TreeDraw> {
+        if self.line_list.is_empty() {
+            return None;
+        }
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let items = &self.children;
+
+        let mut keylen: i32 = 0;
+        for line in &self.line_list {
+            let mti = items.get(line.item);
+            if mti.key == KEYC_NONE {
+                continue;
             }
-        } else if (*mtd).preview == mode_tree_preview::MODE_TREE_PREVIEW_NORMAL {
-            (*mtd).height = (screen_size_y(s) / 3) * 2;
-            if (*mtd).height > (*mtd).line_list.len() as u32 {
-                (*mtd).height = screen_size_y(s) / 2;
+            let len = mti.keystr.as_ref().map_or(0, |key| key.as_bytes().len());
+            if len as i32 + 3 > keylen {
+                keylen = len as i32 + 3;
             }
-            if (*mtd).height < 10 {
-                (*mtd).height = screen_size_y(s);
+        }
+
+        // Width in bytes (like strlen) of the longest aligned name at each depth.
+        let mut alignlen = vec![0usize; self.maxdepth as usize + 1];
+        for line in &self.line_list {
+            let len = items.get(line.item).name.as_bytes().len();
+            if items.get(line.item).align != 0
+                && let Some(max) = alignlen.get_mut(line.depth as usize)
+                && len > *max
+            {
+                *max = len;
             }
-        } else if (*mtd).preview == mode_tree_preview::MODE_TREE_PREVIEW_BIG {
-            (*mtd).height = screen_size_y(s) / 4;
-            if (*mtd).height > (*mtd).line_list.len() as u32 {
-                (*mtd).height = (*mtd).line_list.len() as u32;
+        }
+
+        let mut rows = Vec::new();
+        for (i, line) in self.line_list.iter().enumerate() {
+            if (i as u32) < self.offset {
+                continue;
             }
-            if (*mtd).height < 2 {
-                (*mtd).height = 2;
+            if i as u32 > (self.offset + self.height).wrapping_sub(1) {
+                break;
             }
-        } else {
-            (*mtd).height = screen_size_y(s);
-        }
-        if screen_size_y(s) - (*mtd).height < 2 {
-            (*mtd).height = screen_size_y(s);
-        }
-    }
-}
-
-pub unsafe fn mode_tree_build(mtd: *mut mode_tree_data) {
-    unsafe {
-        let s = &raw mut (*mtd).screen;
-
-        let mut tag = if !(*mtd).line_list.is_empty() {
-            (*(&(*mtd).line_list)[(*mtd).current as usize].item).tag
-        } else {
-            u64::MAX
-        };
-
-        tailq_concat(&raw mut (*mtd).saved, &raw mut (*mtd).children);
-        tailq_init(&raw mut (*mtd).children);
-
-        if let Some(sortcb) = (*mtd).sortcb {
-            sortcb(&mut (*mtd).sort_crit);
-        }
-        (*mtd).buildcb.unwrap()(
-            NonNull::new((*mtd).modedata).unwrap(),
-            &raw mut (*mtd).sort_crit,
-            &raw mut tag,
-            (*mtd).filter,
-        );
-        (*mtd).no_matches = tailq_empty(&raw mut (*mtd).children) as i32;
-        if (*mtd).no_matches != 0 {
-            (*mtd).buildcb.unwrap()(
-                NonNull::new((*mtd).modedata).unwrap(),
-                &raw mut (*mtd).sort_crit,
-                &raw mut tag,
-                null_mut(),
-            );
-        }
-
-        mode_tree_free_items(&raw mut (*mtd).saved);
-        tailq_init(&raw mut (*mtd).saved);
-
-        mode_tree_clear_lines(mtd);
-        (*mtd).maxdepth = 0;
-        mode_tree_build_lines(mtd, &raw mut (*mtd).children, 0);
-
-        if !(*mtd).line_list.is_empty() && tag == u64::MAX {
-            tag = (*(&(*mtd).line_list)[(*mtd).current as usize].item).tag;
-        }
-
-        (*mtd).width = screen_size_x(s);
-        if (*mtd).preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
-            mode_tree_set_height(mtd);
-        } else {
-            (*mtd).height = screen_size_y(s);
-        }
-        mode_tree_set_current(mtd, tag);
-        mode_tree_check_selected(mtd);
-    }
-}
-
-pub unsafe fn mode_tree_remove_ref(mtd: *mut mode_tree_data) {
-    unsafe {
-        (*mtd).references -= 1;
-        if (*mtd).references == 0 {
-            free_(mtd);
-        }
-    }
-}
-
-pub unsafe fn mode_tree_free(mtd: *mut mode_tree_data) {
-    unsafe {
-        let wp = (*mtd).wp;
-
-        if (*mtd).zoomed == 0 {
-            server_unzoom_window((*wp).window);
-        }
-
-        mode_tree_clear_prompt(mtd);
-        mode_tree_free_items(&raw mut (*mtd).children);
-        mode_tree_clear_lines(mtd);
-        screen_free(&raw mut (*mtd).screen);
-
-        free_((*mtd).search);
-        free_((*mtd).filter);
-
-        (*mtd).dead = 1;
-        mode_tree_remove_ref(mtd);
-    }
-}
-
-pub unsafe fn mode_tree_resize(mtd: *mut mode_tree_data, sx: u32, sy: u32) {
-    unsafe {
-        let s: *mut screen = &raw mut (*mtd).screen;
-
-        screen_resize(s, sx, sy, 0);
-
-        mode_tree_build(mtd);
-        mode_tree_draw(&mut *mtd);
-
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
-    }
-}
-
-/// Set the name of the view that is shown in the title of the box.
-pub unsafe fn mode_tree_view_name(mtd: *mut mode_tree_data, name: &'static str) {
-    unsafe {
-        (*mtd).view_name = Some(name);
-    }
-}
-
-pub unsafe fn mode_tree_add(
-    mtd: *mut mode_tree_data,
-    parent: *mut mode_tree_item,
-    itemdata: *mut c_void,
-    tag: u64,
-    name: &str,
-    text: *const u8,
-    expanded: Option<bool>,
-) -> *mut mode_tree_item {
-    unsafe {
-        // log_debug("%s: %llu, %s %s", __func__, (unsigned long long)tag, name, (text == NULL ? "" : text));
-
-        let mti: *mut mode_tree_item = xcalloc1::<mode_tree_item>() as *mut mode_tree_item;
-        (*mti).parent = parent;
-        (*mti).itemdata = itemdata;
-
-        (*mti).tag = tag;
-        (*mti).name = xstrdup__(name);
-        if !text.is_null() {
-            (*mti).text = xstrdup(text).as_ptr();
-        }
-
-        let saved = mode_tree_find_item(&raw mut (*mtd).saved, tag);
-        if !saved.is_null() {
-            if parent.is_null() || (*parent).expanded {
-                (*mti).tagged = (*saved).tagged;
-            }
-            (*mti).expanded = (*saved).expanded;
-        } else {
-            (*mti).expanded = expanded.unwrap_or(true);
-        }
-
-        tailq_init(&raw mut (*mti).children);
-
-        if !parent.is_null() {
-            tailq_insert_tail(&raw mut (*parent).children, mti);
-        } else {
-            tailq_insert_tail(&raw mut (*mtd).children, mti);
-        }
-
-        mti
-    }
-}
-
-pub unsafe fn mode_tree_draw_as_parent(mti: *mut mode_tree_item) {
-    unsafe {
-        (*mti).draw_as_parent = 1;
-    }
-}
-
-pub unsafe fn mode_tree_no_tag(mti: *mut mode_tree_item) {
-    unsafe {
-        (*mti).no_tag = 1;
-    }
-}
-
-/// Set the alignment of the name of an item: -1 to align left, 0 (default) to not align, or 1 to
-/// align right.
-pub unsafe fn mode_tree_align(mti: *mut mode_tree_item, align: i32) {
-    unsafe {
-        (*mti).align = align;
-    }
-}
-
-pub unsafe fn mode_tree_remove(mtd: *mut mode_tree_data, mti: *mut mode_tree_item) {
-    unsafe {
-        let parent: *mut mode_tree_item = (*mti).parent;
-
-        if !parent.is_null() {
-            tailq_remove(&raw mut (*parent).children, mti);
-        } else {
-            tailq_remove(&raw mut (*mtd).children, mti);
-        }
-        mode_tree_free_item(mti);
-    }
-}
-
-pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
-    unsafe {
-        let wp = mtd.wp;
-        let s = &raw mut mtd.screen;
-        let oo = (*(*wp).window).options;
-        let mut ctx: screen_write_ctx = zeroed();
-
-        let mut gc0: grid_cell = zeroed();
-        let mut gc: grid_cell = zeroed();
-        let mut box_gc: grid_cell = zeroed();
-
-        'done: {
-            if mtd.line_list.is_empty() {
-                return;
-            }
-
-            let w = mtd.width;
-            let h = mtd.height;
-            if w == 0 || h == 0 {
-                return;
-            }
-
-            memcpy__(&raw mut gc0, &raw const GRID_DEFAULT_CELL);
-            memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(&raw mut gc, oo, c!("tree-mode-selection-style"), null_mut());
-            memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
-            style_apply(
-                &raw mut box_gc,
-                oo,
-                c!("tree-mode-border-style"),
-                null_mut(),
-            );
-
-            let dfg = gc.fg;
-            let dfg0 = gc0.fg;
-
-            screen_write_start(&raw mut ctx, s);
-            screen_write_clearscreen(&raw mut ctx, 8);
-            let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), wp);
-
-            let mut keylen: i32 = 0;
-            for line in &mtd.line_list {
-                let mti = line.item;
-                if (*mti).key == KEYC_NONE {
-                    continue;
-                }
-                if (*mti).keylen as i32 + 3 > keylen {
-                    keylen = (*mti).keylen as i32 + 3;
-                }
-            }
-
-            // Width in bytes (like strlen) of the longest aligned name at each depth.
-            let mut alignlen = vec![0usize; mtd.maxdepth as usize + 1];
-            for line in &mtd.line_list {
-                let len = strlen((*line.item).name);
-                if (*line.item).align != 0
-                    && let Some(max) = alignlen.get_mut(line.depth as usize)
-                    && len > *max
-                {
-                    *max = len;
-                }
-            }
-
-            for i in 0..mtd.line_list.len() {
-                // line = &mtd.line_list[i] // but we don't want to borrow
-                if (i as u32) < mtd.offset {
-                    continue;
-                }
-                if i as u32 > (mtd.offset + h).wrapping_sub(1) {
-                    break;
-                }
-                let mti = mtd.line_list[i].item;
-
-                screen_write_cursormove(&raw mut ctx, 0, i as i32 - mtd.offset as i32, 0);
-
-                // The prefix (the key, the lines of the tree and the + or -) is a format with the
-                // values of the line; only the text of the program is expanded.
-                if (*mti).key != KEYC_NONE {
-                    format_add!(ft, "mode_tree_key", "{}", _s((*mti).keystr));
-                } else {
-                    format_add!(ft, "mode_tree_key", "");
-                }
-                format_add!(ft, "mode_tree_key_width", "{}", keylen);
-                format_add!(
-                    ft,
-                    "mode_tree_selected",
-                    "{}",
-                    (i as u32 == mtd.current) as i32
-                );
-                let depth = mtd.line_list[i].depth;
-                if depth == 0 {
-                    format_add!(ft, "mode_tree_repeat", "{}", 0);
-                    format_add!(ft, "mode_tree_branch", "0");
-                    format_add!(ft, "mode_tree_parent_last", "0");
-                } else {
-                    format_add!(ft, "mode_tree_repeat", "{}", depth - 1);
-                    format_add!(ft, "mode_tree_branch", "1");
-                    if !(*mti).parent.is_null()
-                        && mtd.line_list[(*(*mti).parent).line as usize].last != 0
-                    {
-                        format_add!(ft, "mode_tree_parent_last", "1");
-                    } else {
-                        format_add!(ft, "mode_tree_parent_last", "0");
-                    }
-                }
-                if tailq_empty(&raw const (*mti).children) {
-                    format_add!(ft, "mode_tree_has_children", "0");
-                } else {
-                    format_add!(ft, "mode_tree_has_children", "1");
-                }
-                format_add!(ft, "mode_tree_last", "{}", mtd.line_list[i].last);
-                format_add!(ft, "mode_tree_expanded", "{}", (*mti).expanded as i32);
-                format_add!(ft, "mode_tree_flat", "{}", mtd.line_list[i].flat);
-                let prefix = mode_tree_prefix(ft);
-                let prefix_width = format_width(&prefix).min(w);
-
-                let tag = if (*mti).tagged != 0 { "*" } else { "" };
-                // Like "%*s": padded on the left for a positive align, on the right for a
-                // negative one.
-                let name_pad = match (*mti).align {
+            let mti = items.get(line.item);
+            rows.push(DrawRow {
+                line: i,
+                depth: line.depth,
+                last: line.last,
+                flat: line.flat,
+                key: mti
+                    .keystr
+                    .as_ref()
+                    .map(|key| key.to_string_lossy().into_owned()),
+                parent_last: mti.parent.is_some_and(|parent| {
+                    self.line_list[items.get(parent).line as usize].last != 0
+                }),
+                has_children: !mti.children.is_empty(),
+                expanded: mti.expanded,
+                tagged: mti.tagged != 0,
+                align: mti.align,
+                name_pad: match mti.align {
                     0 => 0,
                     _ => alignlen
-                        .get(mtd.line_list[i].depth as usize)
-                        .map_or(0, |len| len.saturating_sub(strlen((*mti).name))),
-                };
-                let (pad_left, pad_right) = if (*mti).align < 0 {
-                    (0, name_pad)
-                } else {
-                    (name_pad, 0)
-                };
-                let separator = if (*mti).text.is_null() {
-                    ""
-                } else {
-                    "#[fg=themelightgrey]: #[default]"
-                };
-                let text = format!(
-                    "{}{}{}{tag}{separator}",
-                    " ".repeat(pad_left),
-                    cstr_to_str((*mti).name),
-                    " ".repeat(pad_right),
-                );
-                let left = w.saturating_sub(prefix_width);
-                let text_width = format_width(&text).min(left);
-                let width = prefix_width + text_width;
+                        .get(line.depth as usize)
+                        .map_or(0, |len| len.saturating_sub(mti.name.as_bytes().len())),
+                },
+                name: mti.name.to_bytes().to_vec(),
+                text: mti.text.as_ref().map(|text| text.to_bytes().to_vec()),
+            });
+        }
 
-                if (*mti).tagged != 0 {
-                    gc.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
-                    gc0.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
+        let preview = (self.preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF)
+            .then(|| {
+                let mut mti = items.get(self.line_list.get(self.current as usize)?.item);
+                if mti.draw_as_parent != 0 {
+                    // C reads the parent of a root through a null pointer; a root draws itself.
+                    mti = mti.parent.map_or(mti, |parent| items.get(parent));
                 }
+                Some((mti.name.to_bytes().to_vec(), mti.itemdata))
+            })
+            .flatten();
 
-                let row = i as i32 - mtd.offset as i32;
-                // The prefix is drawn with the default cell: its own styles reset to it. The
-                // selected line is drawn with the style of the mode and the default colours of
-                // that style, so that every style in the line gives way to it.
-                let (line_gc, prefix_gc, bg, default_colours) = if i as u32 != mtd.current {
-                    (&raw mut gc0, &raw const GRID_DEFAULT_CELL, 8, 0)
+        Some(TreeDraw {
+            mode: self.id,
+            pane: self.pane,
+            screen: Rc::clone(&self.screen),
+            ops: self.ops.clone(),
+            width: self.width,
+            height: self.height,
+            offset: self.offset,
+            current: self.current,
+            keylen,
+            rows,
+            preview,
+            sort_crit: self.sort_crit,
+            view_name: self.view_name,
+            has_filter: self.filter.is_some(),
+            no_matches: self.no_matches != 0,
+            help: self.help,
+            prompt: self.prompt,
+            prompt_top: self.prompt_top,
+            prompt_cx: self.prompt_cx,
+        })
+    }
+}
+
+/// Draw the tree of a mode.
+pub fn mode_tree_draw_id(mode: ModeId) {
+    let Some(Some(mut mtd)) = mode_tree_with_ref(mode, mode_tree_data::draw_data) else {
+        return;
+    };
+    let w = mtd.width;
+    let h = mtd.height;
+
+    let window = pane_window_id(mtd.pane);
+    let mut gc0 = GRID_DEFAULT_CELL;
+    let mut gc = tree_style_cell(window, c"tree-mode-selection-style");
+    let box_gc = tree_style_cell(window, c"tree-mode-border-style");
+
+    let dfg = gc.fg;
+    let dfg0 = gc0.fg;
+
+    let screen = Rc::clone(&mtd.screen);
+    let mut screen = screen.borrow_mut();
+    let mut ctx = TreeCtx::start(&mut screen);
+    ctx.clear_screen(8);
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, None, None, Some(mtd.pane));
+
+    'done: {
+        let keylen = mtd.keylen;
+        for row in &mtd.rows {
+            let i = row.line;
+
+            ctx.cursor_move(0, i as i32 - mtd.offset as i32);
+
+            // The prefix (the key, the lines of the tree and the + or -) is a format with the
+            // values of the line; only the text of the program is expanded.
+            if let Some(key) = &row.key {
+                ft.add("mode_tree_key", key);
+            } else {
+                ft.add("mode_tree_key", "");
+            }
+            ft.add("mode_tree_key_width", keylen);
+            ft.add("mode_tree_selected", (i as u32 == mtd.current) as i32);
+            let depth = row.depth;
+            if depth == 0 {
+                ft.add("mode_tree_repeat", 0);
+                ft.add("mode_tree_branch", "0");
+                ft.add("mode_tree_parent_last", "0");
+            } else {
+                ft.add("mode_tree_repeat", depth - 1);
+                ft.add("mode_tree_branch", "1");
+                if row.parent_last {
+                    ft.add("mode_tree_parent_last", "1");
                 } else {
-                    (&raw mut gc, &raw const gc, gc.bg as u32, 1)
-                };
-                screen_write_clearendofline(&raw mut ctx, bg);
-                format_draw(
-                    &raw mut ctx,
-                    prefix_gc,
-                    prefix_width,
-                    &prefix,
-                    null_mut(),
-                    default_colours,
-                );
-                if left != 0 {
-                    screen_write_cursormove(&raw mut ctx, prefix_width as i32, row, 0);
-                    format_draw(
-                        &raw mut ctx,
-                        line_gc,
-                        left,
-                        &text,
-                        null_mut(),
-                        default_colours,
-                    );
-                    if let Some(item_text) = cstr_to_str_((*mti).text)
-                        && width < w
-                    {
-                        screen_write_cursormove(&raw mut ctx, width as i32, row, 0);
-                        format_draw(
-                            &raw mut ctx,
-                            line_gc,
-                            w - width,
-                            &item_text,
-                            null_mut(),
-                            default_colours,
-                        );
-                    }
-                }
-
-                if (*mti).tagged != 0 {
-                    gc.fg = dfg;
-                    gc0.fg = dfg0;
+                    ft.add("mode_tree_parent_last", "0");
                 }
             }
-            format_free(ft);
+            if row.has_children {
+                ft.add("mode_tree_has_children", "1");
+            } else {
+                ft.add("mode_tree_has_children", "0");
+            }
+            ft.add("mode_tree_last", row.last);
+            ft.add("mode_tree_expanded", row.expanded as i32);
+            ft.add("mode_tree_flat", row.flat);
+            let prefix = mode_tree_prefix(&ft);
+            let prefix_width = format_width(prefix.as_bytes()).min(w);
 
-            if mtd.preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
-                break 'done;
+            let tag = if row.tagged { "*" } else { "" };
+            // Like "%*s": padded on the left for a positive align, on the right for a
+            // negative one.
+            let name_pad = row.name_pad;
+            let (pad_left, pad_right) = if row.align < 0 {
+                (0, name_pad)
+            } else {
+                (name_pad, 0)
+            };
+            let separator = if row.text.is_none() {
+                ""
+            } else {
+                "#[fg=themelightgrey]: #[default]"
+            };
+            // The name keeps its bytes: the screen drops those that are not UTF-8, as in tmux.
+            let text = [
+                " ".repeat(pad_left).as_bytes(),
+                row.name.as_slice(),
+                " ".repeat(pad_right).as_bytes(),
+                tag.as_bytes(),
+                separator.as_bytes(),
+            ]
+            .concat();
+            let left = w.saturating_sub(prefix_width);
+            let text_width = format_width(&text).min(left);
+            let width = prefix_width + text_width;
+
+            if row.tagged {
+                gc.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
+                gc0.fg = COLOUR_THEME_CYAN | COLOUR_FLAG_THEME;
             }
 
-            let sy = screen_size_y(s);
-            if sy <= 4 || h < 2 || sy - h <= 4 || w <= 4 {
-                break 'done;
+            let y = i as i32 - mtd.offset as i32;
+            // The prefix is drawn with the default cell: its own styles reset to it. The
+            // selected line is drawn with the style of the mode and the default colours of
+            // that style, so that every style in the line gives way to it.
+            let (line_gc, prefix_gc, bg, default_colours) = if i as u32 != mtd.current {
+                (&gc0, &GRID_DEFAULT_CELL, 8, 0)
+            } else {
+                (&gc, &gc, gc.bg as u32, 1)
+            };
+            ctx.clear_end_of_line(bg);
+            ctx.draw_format(prefix_gc, prefix_width, prefix.as_bytes(), default_colours);
+            if left != 0 {
+                ctx.cursor_move(prefix_width as i32, y);
+                ctx.draw_format(line_gc, left, &text, default_colours);
+                if let Some(item_text) = &row.text
+                    && width < w
+                {
+                    ctx.cursor_move(width as i32, y);
+                    ctx.draw_format(line_gc, w - width, item_text, default_colours);
+                }
             }
 
-            let line = &mtd.line_list[mtd.current as usize];
-            let mut mti = line.item;
-            if (*mti).draw_as_parent != 0 {
-                mti = (*mti).parent;
+            if row.tagged {
+                gc.fg = dfg;
+                gc0.fg = dfg0;
             }
+        }
 
-            screen_write_cursormove(&raw mut ctx, 0, h as i32, 0);
-            screen_write_box(
-                &raw mut ctx,
-                w,
-                sy - h,
-                box_lines::BOX_LINES_DEFAULT,
-                &raw const box_gc,
-                None,
-            );
+        let Some((name, itemdata)) = &mtd.preview else {
+            break 'done;
+        };
 
-            let text = if mtd.sort_crit.order_seq.is_some() {
-                format_nul!(
-                    " {} (sort: {}{}){}",
-                    _s((*mti).name),
+        let sy = ctx.size().1;
+        if sy <= 4 || h < 2 || sy - h <= 4 || w <= 4 {
+            break 'done;
+        }
+
+        ctx.cursor_move(0, h as i32);
+        ctx.draw_box(w, sy - h, &box_gc);
+
+        // The name is bytes: the text is the bytes of C, and the screen drops those that are not UTF-8.
+        let mut text = [b" ", name.as_slice()].concat();
+        if mtd.sort_crit.order_seq.is_some() {
+            text.extend_from_slice(
+                format!(
+                    " (sort: {}{}){}",
                     sort_order_to_string(mtd.sort_crit.order).unwrap_or_default(),
                     if mtd.sort_crit.reversed {
                         ", reversed"
@@ -1110,203 +1603,195 @@ pub unsafe fn mode_tree_draw(mtd: &mut mode_tree_data) {
                     mtd.view_name
                         .map_or_else(String::new, |name| format!(" (view: {name})")),
                 )
+                .as_bytes(),
+            );
+        }
+        if w - 2 >= text.len() as u32 {
+            ctx.cursor_move(1, h as i32);
+            ctx.puts_bytes(&box_gc, &text);
+
+            let n = if mtd.no_matches {
+                "no matches".len()
             } else {
-                format_nul!(" {}", _s((*mti).name))
+                "active".len()
             };
-            if w - 2 >= strlen(text) as u32 {
-                screen_write_cursormove(&raw mut ctx, 1, h as i32, 0);
-                screen_write_puts!(&raw mut ctx, &raw mut box_gc, "{}", _s(text));
 
-                let n = if mtd.no_matches != 0 {
-                    "no matches".len()
+            if mtd.has_filter && w as usize - 2 >= text.len() + 10 + n + 2 {
+                ctx.puts(&box_gc, " (filter: ");
+                if mtd.no_matches {
+                    ctx.puts(&box_gc, "no matches");
                 } else {
-                    "active".len()
-                };
-
-                if !mtd.filter.is_null() && w as usize - 2 >= strlen(text) + 10 + n + 2 {
-                    screen_write_puts!(&raw mut ctx, &raw mut box_gc, " (filter: ");
-                    if mtd.no_matches != 0 {
-                        screen_write_puts!(&raw mut ctx, &raw mut box_gc, "no matches");
-                    } else {
-                        screen_write_puts!(&raw mut ctx, &raw mut box_gc, "active");
-                    }
-                    screen_write_puts!(&raw mut ctx, &raw mut box_gc, ") ");
-                } else {
-                    screen_write_puts!(&raw mut ctx, &raw mut box_gc, " ");
+                    ctx.puts(&box_gc, "active");
                 }
-            }
-            free_(text);
-
-            let box_x = w - 4;
-            let box_y = sy - h - 2;
-
-            // The v key can turn the preview on for a mode that has no draw callback.
-            if box_x != 0
-                && box_y != 0
-                && let Some(drawcb) = mtd.drawcb
-            {
-                screen_write_cursormove(&raw mut ctx, 2, h as i32 + 1, 0);
-                drawcb(
-                    mtd.modedata,
-                    NonNull::new((*mti).itemdata),
-                    &raw mut ctx,
-                    box_x,
-                    box_y,
-                );
+                ctx.puts(&box_gc, ") ");
+            } else {
+                ctx.puts(&box_gc, " ");
             }
         }
-        // done:
-        if mtd.help {
-            mode_tree_draw_help(mtd, &raw mut ctx);
+
+        let box_x = w - 4;
+        let box_y = sy - h - 2;
+
+        // The v key can turn the preview on for a mode that has no draw callback.
+        if box_x != 0 && box_y != 0 && mtd.ops.has_draw() {
+            ctx.cursor_move(2, h as i32 + 1);
+            mtd.ops.draw(mtd.mode, *itemdata, &mut ctx, box_x, box_y);
         }
-        if !mtd.prompt.is_null() {
-            mode_tree_draw_prompt(mtd, &raw mut ctx);
-        } else {
-            (*s).mode &= !mode_flag::MODE_CURSOR;
-            screen_write_cursormove(&raw mut ctx, 0, mtd.current as i32 - mtd.offset as i32, 0);
-        }
-        screen_write_stop(&raw mut ctx);
+    }
+    // done:
+    if mtd.help {
+        mode_tree_draw_help(&mtd.ops, mtd.pane, &mut ctx);
+    }
+    if let Some(prompt) = mtd.prompt {
+        mode_tree_draw_prompt(prompt, mtd.prompt_top, &mut mtd.prompt_cx, &mut ctx);
+        // The prompt gives the cursor back to the tree. The mode can have ended the tree while it
+        // drew the preview.
+        let prompt_cx = mtd.prompt_cx;
+        drop(ctx);
+        drop(screen);
+        mode_tree_with_mut(mode, |t| t.prompt_cx = prompt_cx);
+    } else {
+        *ctx.w.mode_mut() &= !mode_flag::MODE_CURSOR;
+        ctx.cursor_move(0, mtd.current as i32 - mtd.offset as i32);
     }
 }
 
 /// Draw the prompt over the last line of the mode (the first one when the status line is at the
 /// top).
-unsafe fn mode_tree_draw_prompt(mtd: &mut mode_tree_data, ctx: *mut screen_write_ctx) {
-    unsafe {
-        let s: *mut screen = &raw mut mtd.screen;
-        let (sx, sy) = (screen_size_x(s), screen_size_y(s));
+fn mode_tree_draw_prompt(prompt: PromptId, top: bool, cursor_x: &mut u32, ctx: &mut TreeCtx<'_>) {
+    let (sx, sy) = ctx.size();
 
-        if sx == 0 || sy == 0 {
-            return;
-        }
-        let py = if mtd.prompt_top { 0 } else { sy - 1 };
-
-        let mut pdd = prompt_draw_data {
-            ctx,
-            cursor_x: &raw mut mtd.prompt_cx,
-            area_x: 0,
-            area_width: sx,
-            prompt_line: py,
-        };
-
-        (*s).mode |= mode_flag::MODE_CURSOR;
-        prompt_draw(mtd.prompt, &mut pdd);
-        screen_write_cursormove(ctx, mtd.prompt_cx as i32, py as i32, 0);
+    if sx == 0 || sy == 0 {
+        return;
     }
+    let py = if top { 0 } else { sy - 1 };
+
+    *ctx.w.mode_mut() |= mode_flag::MODE_CURSOR;
+    ctx.w.prompt(prompt, cursor_x, 0, sx, py);
+    ctx.cursor_move(*cursor_x as i32, py as i32);
 }
 
 /// A mouse event for the prompt of the mode: only a click of the first button on the line of the
 /// prompt is for it.
-unsafe fn mode_tree_prompt_mouse(
-    mtd: *mut mode_tree_data,
-    m: *mut mouse_event,
+fn mode_tree_prompt_mouse(
+    mode: ModeId,
+    m: Option<&mouse_event>,
     redraw: &mut bool,
 ) -> prompt_key_result {
-    unsafe {
-        let (mut x, mut y) = (0, 0);
-
-        if m.is_null()
-            || MOUSE_BUTTONS((*m).b) != MOUSE_BUTTON_1
-            || MOUSE_DRAG((*m).b)
-            || MOUSE_RELEASE((*m).b)
-            || cmd_mouse_at((*mtd).wp, m, &raw mut x, &raw mut y, 0) != 0
-        {
-            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        }
-        let sx = screen_size_x(&raw mut (*mtd).screen);
-        let py = if (*mtd).prompt_top {
-            Some(0)
-        } else {
-            screen_size_y(&raw mut (*mtd).screen).checked_sub(1)
-        };
-        if py != Some(y) {
-            return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
-        }
-        prompt_mouse((*mtd).prompt, x, 0, sx, redraw)
+    let Some(m) = m else {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    };
+    if MOUSE_BUTTONS(m.b) != MOUSE_BUTTON_1 || MOUSE_DRAG(m.b) || MOUSE_RELEASE(m.b) {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    }
+    let Some((pane, (sx, sy), top, prompt)) =
+        mode_tree_with_ref(mode, |t| (t.pane, t.screen_size(), t.prompt_top, t.prompt))
+    else {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    };
+    let Some((x, y)) = mouse_at(pane, m, false) else {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    };
+    let py = if top { Some(0) } else { sy.checked_sub(1) };
+    if py != Some(y) {
+        return prompt_key_result::PROMPT_KEY_NOT_HANDLED;
+    }
+    match prompt {
+        Some(id) => prompt_mouse(id, x, 0, sx, redraw),
+        None => prompt_key_result::PROMPT_KEY_NOT_HANDLED,
     }
 }
 
 /// Close the prompt of the mode and let go of the reference that it holds.
-pub unsafe fn mode_tree_clear_prompt(mtd: *mut mode_tree_data) {
-    unsafe {
-        let prompt = (*mtd).prompt;
-
-        if !prompt.is_null() {
-            (*mtd).prompt = null_mut();
-            prompt_free(prompt);
-            // The reference is the last thing: it can be the last one.
-            (*mtd).screen.mode &= !mode_flag::MODE_CURSOR;
-            mode_tree_remove_ref(mtd);
-        }
+fn mode_tree_clear_prompt(mode: ModeId) {
+    let prompt = with_state(|st| st.mode_trees.with_mut_any(mode, |t| t.prompt.take())).flatten();
+    if let Some(prompt) = prompt {
+        // The free function of the prompt can call any code: no scope is open here.
+        prompt_free(prompt);
+        with_state(|st| {
+            st.mode_trees.with_mut_any(mode, |t| {
+                t.screen.borrow_mut().mode &= !mode_flag::MODE_CURSOR;
+            })
+        });
+        // The reference is the last thing: it can be the last one.
+        mode_tree_remove_ref_id(mode);
     }
 }
 
 /// Accept the prompt as if the key y was typed (a single key prompt with ACCEPT), from the queue
-/// so that the client that runs the command is known. Releases the reference of the item.
-unsafe fn mode_tree_prompt_accept(item: *mut cmdq_item, data: *mut c_void) -> cmd_retval {
-    unsafe {
-        let mtd: *mut mode_tree_data = data.cast();
-        let c = cmdq_get_client(item);
-        let mut key: key_code = 'y' as key_code;
+/// so that the client that runs the command is known. Releases the reference of the tree.
+fn mode_tree_prompt_accept(mode: ModeId, item: CmdqItemId) -> cmd_retval {
+    let client = cmdq_get_client_id(item);
+    let mut key: key_code = 'y' as key_code;
 
-        if (*mtd).dead == 0 && !(*mtd).prompt.is_null() && !c.is_null() {
-            mode_tree_key(mtd, c, &raw mut key, null_mut(), null_mut(), null_mut());
-        }
-
-        mode_tree_remove_ref(mtd);
-        cmd_retval::CMD_RETURN_NORMAL
+    if client.is_some() && mode_tree_with_ref(mode, |t| t.prompt.is_some()) == Some(true) {
+        mode_tree_key_id(mode, client, &mut key, None, None);
     }
+
+    mode_tree_remove_ref_id(mode);
+    cmd_retval::CMD_RETURN_NORMAL
 }
 
-/// Open a prompt for the mode: the callbacks get `c`, the client that types. `freecb` is called
-/// when the prompt goes (None for no call).
-pub unsafe fn mode_tree_set_prompt<T>(
-    mtd: *mut mode_tree_data,
-    c: *mut client,
-    prompt: *const u8,
-    input: *const u8,
+/// Open a prompt for the mode: the handler gets the input and the client that types. The drop of
+/// the handler is the free function of the prompt.
+pub fn mode_tree_set_prompt_id(
+    mode: ModeId,
+    c: Option<ClientId>,
+    prompt: &[u8],
+    input: &[u8],
     type_: prompt_type,
     flags: prompt_flags,
-    inputcb: unsafe fn(*mut client, NonNull<T>, *const u8, prompt_key_result) -> prompt_result,
-    freecb: Option<unsafe fn(NonNull<T>)>,
-    data: *mut T,
+    handler: Rc<dyn PromptHandler>,
 ) {
-    unsafe fn no_free<T>(_: NonNull<T>) {}
+    let s = c.and_then(|c| with_state(|st| st.clients.with_any(c, client_session_id)).flatten());
 
-    unsafe {
-        let (s, oo) = if !c.is_null() && !(*c).session.is_null() {
-            ((*c).session, (*(*c).session).options)
-        } else {
-            (null_mut(), GLOBAL_S_OPTIONS)
-        };
+    mode_tree_clear_prompt(mode);
 
-        mode_tree_clear_prompt(mtd);
+    mode_tree_add_ref(mode);
+    // The option of the session, or the global one if there is no session.
+    let prompt_top = s
+        .and_then(|s| {
+            with_state(|st| {
+                st.sessions.with_any(s, |s| {
+                    s.options.as_deref().map(|oo| oo.number("status-position"))
+                })
+            })
+        })
+        .flatten()
+        .unwrap_or_else(|| crate::options_::options_global_s_number("status-position"))
+        == 0;
+    with_state(|st| {
+        st.mode_trees
+            .with_mut_any(mode, |t| t.prompt_top = prompt_top)
+    });
 
-        (*mtd).references += 1;
-        (*mtd).prompt_top = crate::options_::options_get_number_(oo, "status-position") == 0;
+    let mut pd = prompt_create_data::new();
+    prompt_set_options_id(&mut pd, s);
+    pd.prompt = prompt.to_vec();
+    pd.input = input.to_vec();
+    pd.type_ = type_;
+    pd.flags = flags | prompt_flags::PROMPT_ISMODE;
+    pd.handler = Some(handler);
+    let prompt = prompt_create(&pd);
+    with_state(|st| {
+        st.mode_trees
+            .with_mut_any(mode, |t| t.prompt = Some(prompt))
+    });
 
-        let mut pd = prompt_create_data::new();
-        prompt_set_options(&mut pd, s);
-        pd.prompt = prompt;
-        pd.input = input;
-        pd.type_ = type_;
-        pd.flags = flags | prompt_flags::PROMPT_ISMODE;
-        pd.set_callbacks(inputcb, freecb.unwrap_or(no_free::<T>), data);
-        (*mtd).prompt = prompt_create(&pd);
+    if let Some(pane) = with_state(|st| st.mode_trees.with_any(mode, |t| t.pane)) {
+        mode_tree_draw_id(mode);
+        mode_tree_redraw_pane(pane);
+    }
 
-        mode_tree_draw(&mut *mtd);
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
-
-        if flags.intersects(prompt_flags::PROMPT_SINGLE)
-            && flags.intersects(prompt_flags::PROMPT_ACCEPT)
-            && !c.is_null()
-        {
-            (*mtd).references += 1;
-            cmdq_append(
-                c,
-                cmdq_get_callback!(mode_tree_prompt_accept, mtd.cast()).as_ptr(),
-            );
-        }
+    if flags.intersects(prompt_flags::PROMPT_SINGLE)
+        && flags.intersects(prompt_flags::PROMPT_ACCEPT)
+        && let Some(c) = c.filter(|&c| with_state(|st| st.clients.with_any(c, |_| ())).is_some())
+    {
+        mode_tree_add_ref(mode);
+        let item = cmdq_new_callback("mode_tree_prompt_accept", move |item| {
+            mode_tree_prompt_accept(mode, item)
+        });
+        cmdq_append_id(Some(c), item);
     }
 }
 
@@ -1327,165 +1812,138 @@ pub fn mode_tree_find(haystack: &[u8], needle: &[u8], icase: bool) -> bool {
     }
 }
 
-pub unsafe fn mode_tree_search_backward(mtd: *mut mode_tree_data) -> *mut mode_tree_item {
-    unsafe {
-        if (*mtd).search.is_null() {
-            return null_mut();
-        }
-        let icase = (*mtd).search_icase;
-
-        let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
-        let mut mti = last;
-
-        loop {
-            let mut prev = tailq_prev(mti);
-            if !prev.is_null() {
-                // Point to the last child in the previous subtree.
-                while !tailq_empty(&raw mut (*prev).children) {
-                    prev = tailq_last(&raw mut (*prev).children);
+impl mode_tree_data {
+    /// The item after `mti` in a search forward: its first child, else the next item, else the
+    /// next item of the nearest parent that has one, else the first root. The result is none if
+    /// the tree has no roots.
+    fn search_forward_step(&self, mti: mode_tree_item_id) -> Option<mode_tree_item_id> {
+        let list = &self.children;
+        let next = if let Some(&child) = list.get(mti).children.first() {
+            Some(child)
+        } else if let Some(next) = list.next(mti) {
+            Some(next)
+        } else {
+            let mut up = list.get(mti).parent;
+            let mut next = None;
+            while let Some(parent) = up {
+                next = list.next(parent);
+                if next.is_some() {
+                    break;
                 }
-                mti = prev;
-            } else {
-                // If prev is NULL, jump to the parent.
-                mti = (*mti).parent;
+                up = list.get(parent).parent;
             }
-
-            if mti.is_null() {
-                // Point to the last child in the last root subtree.
-                prev = tailq_last(&raw mut (*mtd).children);
-                while !tailq_empty(&raw mut (*prev).children) {
-                    prev = tailq_last(&raw mut (*prev).children);
-                }
-                mti = prev;
-            }
-            if mti == last {
-                break;
-            }
-
-            let Some(searchcb) = (*mtd).searchcb else {
-                if mode_tree_find(
-                    CStr::from_ptr((*mti).name.cast()).to_bytes(),
-                    CStr::from_ptr((*mtd).search.cast()).to_bytes(),
-                    icase,
-                ) {
-                    return mti;
-                }
-                continue;
-            };
-            if searchcb(
-                (*mtd).modedata,
-                NonNull::new((*mti).itemdata).unwrap(),
-                (*mtd).search,
-                icase,
-            ) {
-                return mti;
-            }
-        }
-        null_mut()
-    }
-}
-
-pub unsafe fn mode_tree_search_forward(mtd: *mut mode_tree_data) -> *mut mode_tree_item {
-    unsafe {
-        if (*mtd).search.is_null() {
-            return null_mut();
-        }
-        let icase = (*mtd).search_icase;
-
-        let last = (&(*mtd).line_list)[(*mtd).current as usize].item;
-        let mut mti = last;
-        loop {
-            if !tailq_empty(&raw mut (*mti).children) {
-                mti = tailq_first(&raw mut (*mti).children);
-            } else if let Some(next) = NonNull::new(tailq_next(mti)) {
-                mti = next.as_ptr();
-            } else {
-                loop {
-                    mti = (*mti).parent;
-                    if mti.is_null() {
-                        break;
-                    }
-
-                    if let Some(next) = NonNull::new(tailq_next(mti)) {
-                        mti = next.as_ptr();
-                        break;
-                    }
-                }
-            }
-            if mti.is_null() {
-                mti = tailq_first(&raw mut (*mtd).children);
-            }
-            if mti == last {
-                break;
-            }
-
-            let Some(searchcb) = (*mtd).searchcb else {
-                if mode_tree_find(
-                    CStr::from_ptr((*mti).name.cast()).to_bytes(),
-                    CStr::from_ptr((*mtd).search.cast()).to_bytes(),
-                    icase,
-                ) {
-                    return mti;
-                }
-                continue;
-            };
-            if searchcb(
-                (*mtd).modedata,
-                NonNull::new((*mti).itemdata).unwrap(),
-                (*mtd).search,
-                icase,
-            ) {
-                return mti;
-            }
-        }
-        null_mut()
-    }
-}
-
-pub unsafe fn mode_tree_search_set(mtd: *mut mode_tree_data) {
-    unsafe {
-        let mti = match (*mtd).search_dir {
-            mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD => mode_tree_search_forward(mtd),
-            mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD => mode_tree_search_backward(mtd),
+            next
         };
-        if mti.is_null() {
-            return;
-        }
-        let tag = (*mti).tag;
+        next.or_else(|| list.roots.first().copied())
+    }
 
-        let mut loop_ = (*mti).parent;
-        while !loop_.is_null() {
-            (*loop_).expanded = true;
-            loop_ = (*loop_).parent;
+    /// The item before `mti` in a search backward.
+    fn search_backward_step(&self, mti: mode_tree_item_id) -> Option<mode_tree_item_id> {
+        let list = &self.children;
+        match list.prev(mti) {
+            // Point to the last child in the previous subtree.
+            Some(prev) => list.last_leaf(&[prev]),
+            // If there is no previous item, jump to the parent, or to the last child in the last
+            // root subtree.
+            None => match list.get(mti).parent {
+                Some(parent) => Some(parent),
+                None => list.last_leaf(&list.roots),
+            },
         }
-
-        mode_tree_build(mtd);
-        mode_tree_set_current(mtd, tag);
-        mode_tree_draw(&mut *mtd);
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
     }
 }
 
-pub unsafe fn mode_tree_search_callback(
-    _c: *mut client,
-    mtd: NonNull<mode_tree_data>,
-    s: *const u8,
-    key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let mtd: *mut mode_tree_data = mtd.as_ptr();
+/// Find the next item in the direction of the search that matches the search string of the tree.
+/// The result is none if there is no search string, or if no other item matches. The mode can have
+/// its own test: it runs with no scope open, so each step reads the tree again.
+fn mode_tree_search(mode: ModeId, backward: bool) -> Option<mode_tree_item_id> {
+    let (ops, search, icase, last) = mode_tree_with_ref(mode, |t| {
+        let search = t.search.clone()?;
+        let last = t.line_list.get(t.current as usize)?.item;
+        Some((t.ops.clone(), search, t.search_icase, last))
+    })??;
 
-        if (*mtd).dead != 0 {
-            return prompt_result::PROMPT_CLOSE;
+    let mut mti = last;
+    loop {
+        let (next, itemdata, name) = mode_tree_with_ref(mode, |t| {
+            let next = if backward {
+                t.search_backward_step(mti)
+            } else {
+                t.search_forward_step(mti)
+            }?;
+            let item = t.children.get(next);
+            Some((next, item.itemdata, item.name.to_bytes().to_vec()))
+        })??;
+        mti = next;
+        if mti == last {
+            return None;
         }
+        let found = match ops.search(mode, itemdata, &search, icase) {
+            None => mode_tree_find(&name, &search, icase),
+            Some(found) => found,
+        };
+        if found {
+            return Some(mti);
+        }
+    }
+}
 
-        free_((*mtd).search);
-        if s.is_null() || *s == b'\0' {
-            (*mtd).search = null_mut();
-        } else {
-            (*mtd).search = xstrdup(s).as_ptr();
-            (*mtd).search_icase = mode_tree_is_lowercase(CStr::from_ptr(s.cast()).to_bytes());
-            mode_tree_search_set(mtd);
+/// Go to the next item that matches the search, in the direction of the last search, and open the
+/// items above it.
+fn mode_tree_search_set(mode: ModeId) {
+    let Some(backward) = mode_tree_with_ref(mode, |t| {
+        t.search_dir == mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD
+    }) else {
+        return;
+    };
+    let Some(mti) = mode_tree_search(mode, backward) else {
+        return;
+    };
+    let Some((tag, pane)) = mode_tree_with_mut(mode, |t| {
+        let tag = t.children.get(mti).tag;
+
+        let mut up = t.children.get(mti).parent;
+        while let Some(parent) = up {
+            let item = t.children.get_mut(parent);
+            item.expanded = true;
+            up = item.parent;
+        }
+        (tag, t.pane)
+    }) else {
+        return;
+    };
+
+    mode_tree_build_id(mode);
+    mode_tree_with_mut(mode, |t| t.set_current(tag));
+    mode_tree_draw_id(mode);
+    mode_tree_redraw_pane(pane);
+}
+
+/// The prompt of a search: it gets the text typed and looks for it in the tree of its mode.
+struct SearchPrompt {
+    mode: ModeId,
+}
+
+impl PromptHandler for SearchPrompt {
+    fn input(
+        &self,
+        _client: Option<ClientId>,
+        text: Option<&[u8]>,
+        key: prompt_key_result,
+    ) -> prompt_result {
+        // The text is empty or none when the search ends without text.
+        let search = text.filter(|text| !text.is_empty()).map(<[u8]>::to_vec);
+        let Some(searching) = mode_tree_with_mut(self.mode, |t| {
+            t.search = search;
+            if let Some(search) = &t.search {
+                t.search_icase = mode_tree_is_lowercase(search);
+            }
+            t.search.is_some()
+        }) else {
+            return prompt_result::PROMPT_CLOSE;
+        };
+        if searching {
+            mode_tree_search_set(self.mode);
         }
 
         if key == prompt_key_result::PROMPT_KEY_HANDLED {
@@ -1495,31 +1953,23 @@ pub unsafe fn mode_tree_search_callback(
     }
 }
 
-pub unsafe fn mode_tree_filter_callback(
-    _c: *mut client,
-    data: NonNull<mode_tree_data>,
-    s: *const u8,
-    key: prompt_key_result,
-) -> prompt_result {
-    unsafe {
-        let mtd: *mut mode_tree_data = data.as_ptr();
+/// The prompt of a filter: it gets the text typed and builds the tree of its mode with it.
+struct FilterPrompt {
+    mode: ModeId,
+}
 
-        if (*mtd).dead != 0 {
+impl PromptHandler for FilterPrompt {
+    fn input(
+        &self,
+        _client: Option<ClientId>,
+        text: Option<&[u8]>,
+        key: prompt_key_result,
+    ) -> prompt_result {
+        let filter = text.filter(|text| !text.is_empty()).map(<[u8]>::to_vec);
+        if mode_tree_with_mut(self.mode, |t| t.filter = filter).is_none() {
             return prompt_result::PROMPT_CLOSE;
         }
-
-        if !(*mtd).filter.is_null() {
-            free_((*mtd).filter);
-        }
-        if s.is_null() || *s == b'\0' {
-            (*mtd).filter = null_mut();
-        } else {
-            (*mtd).filter = xstrdup(s).as_ptr();
-        }
-
-        mode_tree_build(mtd);
-        mode_tree_draw(&mut *mtd);
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+        mode_tree_rebuild(self.mode);
 
         if key == prompt_key_result::PROMPT_KEY_HANDLED {
             return prompt_result::PROMPT_CONTINUE;
@@ -1528,45 +1978,50 @@ pub unsafe fn mode_tree_filter_callback(
     }
 }
 
-unsafe fn mode_tree_clear_filter(mtd: *mut mode_tree_data) {
-    unsafe {
-        free_((*mtd).filter);
-        (*mtd).filter = null_mut();
-
-        mode_tree_build(mtd);
-        mode_tree_draw(&mut *mtd);
-        (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
+/// Build the tree of a mode again and draw it, and ask for a redraw of its pane.
+fn mode_tree_rebuild(mode: ModeId) {
+    mode_tree_build_id(mode);
+    mode_tree_draw_id(mode);
+    if let Some(pane) = mode_tree_with_ref(mode, |t| t.pane) {
+        mode_tree_redraw_pane(pane);
     }
 }
 
-pub unsafe fn mode_tree_menu_callback(
-    _menu: *mut menu,
-    _idx: u32,
-    key: key_code,
-    data: *mut c_void,
-) {
-    unsafe {
-        let mtm: *mut mode_tree_menu = data.cast();
-        let mtd: *mut mode_tree_data = (*mtm).data.cast();
+fn mode_tree_clear_filter(mode: ModeId) {
+    mode_tree_with_mut(mode, |t| t.filter = None);
+    mode_tree_rebuild(mode);
+}
 
-        'out: {
-            if (*mtd).dead != 0
-                || (*(*mtm).c).flags.intersects(client_flag::DEAD)
-                || key == KEYC_NONE
-            {
-                break 'out;
-            }
+/// The function of the menu of a tree: a key was chosen (`KEYC_NONE` if the menu ended without
+/// one). It sets the current line to the one of the menu and gives the key to the mode. The menu
+/// calls it once, and `tm` drops at its end: the client reference goes first, then the one of the
+/// tree.
+fn mode_tree_menu_callback(tm: TreeMenu, key: key_code) {
+    let mode = tm.tree.id().0;
+    let client = tm.client.id();
+    let client_dead = with_state(|st| {
+        st.clients
+            .with_any(client, |c| c.flags.intersects(client_flag::DEAD))
+    })
+    .unwrap_or(true);
 
-            if (*mtm).line >= (*mtd).line_list.len() as u32 {
-                break 'out;
+    if client_dead || key == KEYC_NONE {
+        return;
+    }
+
+    // The tree is not live if its mode freed it: the menu does nothing then.
+    let ops = with_state(|st| {
+        st.mode_trees.with_mut(mode, |t| {
+            if tm.line >= t.line_list.len() as u32 {
+                return None;
             }
-            (*mtd).current = (*mtm).line;
-            (*mtd).menucb.unwrap()(NonNull::new((*mtd).modedata).unwrap(), (*mtm).c, key);
-        }
-        // out:
-        server_client_unref((*mtm).c);
-        mode_tree_remove_ref(mtd);
-        free_(mtm);
+            t.current = tm.line;
+            Some(t.ops.clone())
+        })
+    })
+    .flatten();
+    if let Some(ops) = ops {
+        ops.menu(mode, Some(client), key);
     }
 }
 
@@ -1597,282 +2052,352 @@ const MODE_TREE_HELP_END: [&str; 1] =
 const MODE_TREE_HELP_DEFAULT_WIDTH: u32 = 39;
 
 /// Draw one line of the help.
-unsafe fn mode_tree_draw_help_line(
-    ctx: *mut screen_write_ctx,
-    gc: *const grid_cell,
-    ft: *mut format_tree,
+fn mode_tree_draw_help_line(
+    ctx: &mut TreeCtx<'_>,
+    gc: &grid_cell,
+    ft: &FormatTree,
     line: &str,
     item: &str,
     x: u32,
     y: u32,
     w: u32,
 ) {
-    unsafe {
-        // The lines are text of the program and the item is a name of the program: only the
-        // option tree-mode-border-style (set by the user) is expanded.
-        let replaced = CString::new(line.replace("%1", item)).unwrap_or_default();
-        let expanded = format_expand(ft, replaced.as_ptr().cast());
-        screen_write_cursormove(ctx, x as i32, y as i32, 0);
-        screen_write_clearcharacter(ctx, w, (*gc).bg as u32);
-        screen_write_cursormove(ctx, x as i32, y as i32, 0);
-        format_draw(ctx, gc, w, &cstr_to_str(expanded), null_mut(), 0);
-        free_(expanded);
-    }
+    // The lines are text of the program and the item is a name of the program: only the
+    // option tree-mode-border-style (set by the user) is expanded.
+    let expanded = ft.expand(line.replace("%1", item).as_bytes());
+    ctx.cursor_move(x as i32, y as i32);
+    ctx.clear_characters(w, gc.bg as u32);
+    ctx.cursor_move(x as i32, y as i32);
+    ctx.draw_format(gc, w, &expanded, 0);
 }
 
 /// Draw the help of the mode in a box in the middle of the screen of the mode.
-unsafe fn mode_tree_draw_help(mtd: &mut mode_tree_data, ctx: *mut screen_write_ctx) {
-    unsafe {
-        let s = &raw mut mtd.screen;
-        let (mut w, item, lines) = match mtd.helpcb {
-            None => (MODE_TREE_HELP_DEFAULT_WIDTH, "item", &[][..]),
-            Some(helpcb) => helpcb(),
-        };
-        w = w.max(MODE_TREE_HELP_DEFAULT_WIDTH);
-        let sx = screen_size_x(s);
-        let sy = screen_size_y(s);
-        let h = (MODE_TREE_HELP_START.len() + lines.len() + MODE_TREE_HELP_END.len()) as u32;
+fn mode_tree_draw_help(ops: &Rc<dyn ModeTreeOps>, pane: PaneId, ctx: &mut TreeCtx<'_>) {
+    let (mut w, item, lines) = match ops.help() {
+        None => (MODE_TREE_HELP_DEFAULT_WIDTH, "item", &[][..]),
+        Some(help) => help,
+    };
+    w = w.max(MODE_TREE_HELP_DEFAULT_WIDTH);
+    let (sx, sy) = ctx.size();
+    let h = (MODE_TREE_HELP_START.len() + lines.len() + MODE_TREE_HELP_END.len()) as u32;
 
-        let box_w = w + 2;
-        let box_h = h + 2;
-        if sx < box_w || sy < box_h {
-            return;
-        }
-        let mut x = (sx - box_w) / 2;
-        let mut y = (sy - box_h) / 2;
+    let box_w = w + 2;
+    let box_h = h + 2;
+    if sx < box_w || sy < box_h {
+        return;
+    }
+    let mut x = (sx - box_w) / 2;
+    let mut y = (sy - box_h) / 2;
 
-        let mut box_gc: grid_cell = zeroed();
-        memcpy__(&raw mut box_gc, &raw const GRID_DEFAULT_CELL);
-        style_apply(
-            &raw mut box_gc,
-            (*(*mtd.wp).window).options,
-            c!("tree-mode-border-style"),
-            null_mut(),
-        );
-        let mut gc: grid_cell = zeroed();
-        memcpy__(&raw mut gc, &raw const GRID_DEFAULT_CELL);
-        let ft = format_create_defaults(null_mut(), null_mut(), null_mut(), null_mut(), mtd.wp);
-        screen_write_cursormove(ctx, x as i32, y as i32, 0);
-        screen_write_box(
-            ctx,
-            box_w,
-            box_h,
-            box_lines::BOX_LINES_DEFAULT,
-            &box_gc,
-            None,
-        );
+    let box_gc = tree_style_cell(pane_window_id(pane), c"tree-mode-border-style");
+    let gc = GRID_DEFAULT_CELL;
+    let mut ft = FormatTree::new(None, None, FORMAT_NONE, format_flags::empty());
+    ft.defaults(None, None, None, Some(pane));
+    ctx.cursor_move(x as i32, y as i32);
+    ctx.draw_box(box_w, box_h, &box_gc);
 
+    y += 1;
+    x += 1;
+    for line in MODE_TREE_HELP_START
+        .iter()
+        .chain(lines)
+        .chain(&MODE_TREE_HELP_END)
+    {
+        mode_tree_draw_help_line(ctx, &gc, &ft, line, item, x, y, w);
         y += 1;
-        x += 1;
-        for line in MODE_TREE_HELP_START
-            .iter()
-            .chain(lines)
-            .chain(&MODE_TREE_HELP_END)
-        {
-            mode_tree_draw_help_line(ctx, &gc, ft, line, item, x, y, w);
-            y += 1;
-        }
-        format_free(ft);
     }
 }
 
 /// Show the help of the mode; the next key closes it.
-unsafe fn mode_tree_display_help(mtd: *mut mode_tree_data) {
-    unsafe {
-        (*mtd).help = true;
-        mode_tree_draw(&mut *mtd);
-    }
+fn mode_tree_display_help(mode: ModeId) {
+    mode_tree_with_mut(mode, |t| t.help = true);
+    mode_tree_draw_id(mode);
 }
 
-pub unsafe fn mode_tree_display_menu(
-    mtd: *mut mode_tree_data,
-    c: *mut client,
-    mut x: u32,
-    y: u32,
-    outside: i32,
-) {
-    unsafe {
-        let line = if (*mtd).offset + y > (*mtd).line_list.len() as u32 - 1 {
-            (*mtd).current
+/// Show a menu to a client at the place (`x`, `y`) of the pane of a tree: the menu of the line at
+/// that row, or the menu for a place outside the lines if `outside` is not 0.
+fn mode_tree_display_menu(mode: ModeId, client: ClientId, mut x: u32, y: u32, outside: i32) {
+    if !client_exists_any(client) {
+        return;
+    }
+    let Some((line, items, title, pane)) = mode_tree_with_ref(mode, |t| {
+        let line = if t.offset + y > t.line_list.len() as u32 - 1 {
+            t.current
         } else {
-            (*mtd).offset + y
+            t.offset + y
         };
-        let mti = (&(*mtd).line_list)[line as usize].item;
+        let mti = t.line_item(line as usize);
 
         let (items, title) = if outside == 0 {
-            ((*mtd).menu, format!("#[align=centre]{}", _s((*mti).name)))
+            (
+                t.menu,
+                [b"#[align=centre]".as_slice(), mti.name.to_bytes()].concat(),
+            )
         } else {
-            (MODE_TREE_MENU_ITEMS.as_slice(), String::new())
+            (MODE_TREE_MENU_ITEMS.as_slice(), Vec::new())
         };
-        let menu = Box::leak(menu_create(&title));
-        menu_add_items(menu, items, null_mut(), c, null_mut());
+        (line, items, title, t.pane)
+    }) else {
+        return;
+    };
+    let (xoff, yoff) = with_state(|st| {
+        st.panes
+            .with_any(pane, |wp| (wp.xoff as u32, wp.yoff as u32))
+    })
+    .unwrap_or_default();
+    let mut menu = menu_new(&title);
+    menu_add_items(&mut menu, items, None, client, None);
 
-        let mtm = Box::leak(Box::new(mode_tree_menu { data: mtd, c, line })) as *mut mode_tree_menu;
-        (*c).references += 1;
-        (*mtd).references += 1;
+    let tm = TreeMenu {
+        client: Held::new(client, "mode_tree_display_menu"),
+        tree: Held::new(TreeRef(mode), "mode_tree_display_menu"),
+        line,
+    };
 
-        #[expect(
-            clippy::manual_midpoint,
-            reason = "not really being used as midpoint calculation"
-        )]
-        if x >= (menu.width + 4) / 2 {
-            x -= (menu.width + 4) / 2;
-        } else {
-            x = 0;
-        }
-        // The menu is in window positions: the position is relative to the pane.
-        x = x.wrapping_add((*(*mtd).wp).xoff as u32);
-        let y = y.wrapping_add((*(*mtd).wp).yoff as u32);
-        if menu_display(
-            menu,
-            menu_flags::empty(),
-            0,
-            null_mut(),
-            x,
-            y,
-            c,
-            box_lines::BOX_LINES_DEFAULT,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            Some(mode_tree_menu_callback),
-            mtm.cast(),
-        ) != 0
-        {
-            server_client_unref(c);
-            mode_tree_remove_ref(mtd);
-            free_(mtm);
-            menu_free(menu);
-        }
+    #[expect(
+        clippy::manual_midpoint,
+        reason = "not really being used as midpoint calculation"
+    )]
+    if x >= (menu.width + 4) / 2 {
+        x -= (menu.width + 4) / 2;
+    } else {
+        x = 0;
     }
+    // The menu is in window positions: the position is relative to the pane.
+    x = x.wrapping_add(xoff);
+    let y = y.wrapping_add(yoff);
+    menu_open(
+        menu,
+        menu_flags::empty(),
+        0,
+        None,
+        x,
+        y,
+        client,
+        box_lines::BOX_LINES_DEFAULT,
+        None,
+        None,
+        None,
+        None,
+        Some(Box::new(move |_menu, _choice, key| {
+            mode_tree_menu_callback(tm, key);
+        })),
+    );
 }
 
-pub unsafe fn mode_tree_key(
-    mtd: *mut mode_tree_data,
-    c: *mut client,
-    key: *mut key_code,
-    m: *mut mouse_event,
-    xp: *mut u32,
-    yp: *mut u32,
-) -> i32 {
-    unsafe {
-        let mut x: u32 = 0;
-        let mut y: u32 = 0;
+/// What the tree has still to do after it has changed itself for a key. It does this with no scope
+/// open, as the mode can be called from it.
+enum TreeKey {
+    /// The key is used, and the mode goes on.
+    Done,
+    /// The key chooses the current line: the mode must act on it.
+    Choice,
+    /// The mode must end.
+    Quit,
+    Help,
+    /// Swap the current item with the next (1) or the previous (-1) one.
+    Swap(isize),
+    /// Build the tree again.
+    Build,
+    /// Build the tree again, and keep the current line in view if there is a preview.
+    BuildCheck,
+    SearchPrompt,
+    SearchSet,
+    /// Ask for a filter, with this text at the start.
+    FilterPrompt(Vec<u8>),
+    ClearFilter,
+}
 
-        if (*mtd).line_list.is_empty() {
+/// Give a key (or a mouse event) to the tree of a mode. The key becomes `KEYC_NONE` if the tree
+/// used it, or `\r` for a choice that the mode must act on. The result is true if the mode must
+/// end. For a mouse event in the pane `position` gets the column and the line of the pane (and
+/// keeps its value for the other keys). The tree is read again after each call of the mode, a
+/// prompt or a menu, as each can end the mode.
+fn mode_tree_key_run(
+    mode: ModeId,
+    client: Option<ClientId>,
+    key: &mut key_code,
+    mouse: Option<&mouse_event>,
+    position: Option<&mut (u32, u32)>,
+) -> bool {
+    let Some((empty, prompt)) = mode_tree_with_ref(mode, |t| (t.line_list.is_empty(), t.prompt))
+    else {
+        *key = KEYC_NONE;
+        return false;
+    };
+    if empty {
+        *key = KEYC_NONE;
+        return true;
+    }
+
+    if let Some(prompt) = prompt {
+        // A callback can end the mode and free it (the kill of its own window): hold a
+        // reference, and leave when it is dead.
+        mode_tree_add_ref(mode);
+        let mut redraw = false;
+        let result = if KEYC_IS_MOUSE(*key) {
+            mode_tree_prompt_mouse(mode, mouse, &mut redraw)
+        } else {
+            prompt_key(prompt, client, *key, &mut redraw)
+        };
+
+        // Only an explicit close or the prompt marking itself closed ends it; cursor
+        // movement and editing keep it open.
+        let alive = prompt_is_open(prompt);
+        if alive && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt)) {
+            mode_tree_clear_prompt(mode);
+        }
+        let dead = !mode_tree_is_live(mode);
+        if !dead && (redraw || !alive) {
+            mode_tree_draw_id(mode);
+            if let Some(pane) = mode_tree_with_ref(mode, |t| t.pane) {
+                mode_tree_redraw_pane(pane);
+            }
+        }
+        mode_tree_remove_ref_id(mode);
+        if dead || result != prompt_key_result::PROMPT_KEY_NOT_HANDLED {
             *key = KEYC_NONE;
-            return 1;
+            return false;
         }
+    }
 
-        if !(*mtd).prompt.is_null() {
-            // A callback can end the mode and free it (the kill of its own window): hold a
-            // reference, and leave when it is dead.
-            (*mtd).references += 1;
-            let prompt = (*mtd).prompt;
-            let alive = prompt_alive(prompt);
-            let mut redraw = false;
-            let result = if KEYC_IS_MOUSE(*key) {
-                mode_tree_prompt_mouse(mtd, m, &mut redraw)
-            } else {
-                prompt_key(prompt, c, *key, &mut redraw)
-            };
-
-            // Only an explicit close or the prompt marking itself closed ends it; cursor
-            // movement and editing keep it open.
-            if alive.get()
-                && (result == prompt_key_result::PROMPT_KEY_CLOSE || prompt_closed(prompt))
-            {
-                mode_tree_clear_prompt(mtd);
-            }
-            let dead = (*mtd).dead != 0;
-            if !dead && (redraw || !alive.get()) {
-                mode_tree_draw(&mut *mtd);
-                (*(*mtd).wp).flags |= window_pane_flags::PANE_REDRAW;
-            }
-            mode_tree_remove_ref(mtd);
-            if dead || result != prompt_key_result::PROMPT_KEY_NOT_HANDLED {
-                *key = KEYC_NONE;
-                return 0;
-            }
-        }
-
-        // A key closes the help and is not used for anything else; the mouse is ignored.
-        if (*mtd).help {
-            if KEYC_IS_MOUSE(*key)
-                || *key == keyc::KEYC_FOCUS_IN as u64
-                || *key == keyc::KEYC_FOCUS_OUT as u64
-            {
-                *key = KEYC_NONE;
-                return 0;
-            }
-            (*mtd).help = false;
-            mode_tree_draw(&mut *mtd);
+    // A key closes the help and is not used for anything else; the mouse is ignored.
+    if mode_tree_with_ref(mode, |t| t.help) == Some(true) {
+        if KEYC_IS_MOUSE(*key)
+            || *key == keyc::KEYC_FOCUS_IN as u64
+            || *key == keyc::KEYC_FOCUS_OUT as u64
+        {
             *key = KEYC_NONE;
-            return 0;
+            return false;
         }
+        mode_tree_with_mut(mode, |t| t.help = false);
+        mode_tree_draw_id(mode);
+        *key = KEYC_NONE;
+        return false;
+    }
 
-        if KEYC_IS_MOUSE(*key) && !m.is_null() {
-            if cmd_mouse_at((*mtd).wp, m, &raw mut x, &raw mut y, 0) != 0 {
+    if let (true, Some(mouse)) = (KEYC_IS_MOUSE(*key), mouse) {
+        let Some(pane) = mode_tree_with_ref(mode, |t| t.pane) else {
+            *key = KEYC_NONE;
+            return false;
+        };
+        let Some(at) = mouse_at(pane, mouse, false) else {
+            *key = KEYC_NONE;
+            return false;
+        };
+        let (x, y) = at;
+        if let Some(position) = position {
+            *position = at;
+        }
+        let Some((width, height, preview, offset, lines)) = mode_tree_with_ref(mode, |t| {
+            (
+                t.width,
+                t.height,
+                t.preview,
+                t.offset,
+                t.line_list.len() as u32,
+            )
+        }) else {
+            *key = KEYC_NONE;
+            return false;
+        };
+        let menu = *key == KEYC_MOUSEDOWN3_PANE;
+        if x > width || y > height {
+            // The menu can end the mode: the tree has been read already.
+            if let (true, Some(client)) = (menu, client) {
+                mode_tree_display_menu(mode, client, x, y, 1);
+            }
+            if preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
                 *key = KEYC_NONE;
-                return 0;
             }
-            if !xp.is_null() {
-                *xp = x;
+            return false;
+        }
+        if offset + y < lines {
+            if *key == KEYC_MOUSEDOWN1_PANE
+                || *key == KEYC_MOUSEDOWN3_PANE
+                || *key == KEYC_DOUBLECLICK1_PANE
+            {
+                mode_tree_with_mut(mode, |t| t.current = t.offset + y);
             }
-            if !yp.is_null() {
-                *yp = y;
-            }
-            if x > (*mtd).width || y > (*mtd).height {
-                // The menu can end the mode and free mtd: read what is needed first.
-                let preview = (*mtd).preview;
-                if *key == KEYC_MOUSEDOWN3_PANE {
-                    mode_tree_display_menu(mtd, c, x, y, 1);
-                }
-                if preview == mode_tree_preview::MODE_TREE_PREVIEW_OFF {
-                    *key = KEYC_NONE;
-                }
-                return 0;
-            }
-            if (*mtd).offset + y < (*mtd).line_list.len() as u32 {
-                if *key == KEYC_MOUSEDOWN1_PANE
-                    || *key == KEYC_MOUSEDOWN3_PANE
-                    || *key == KEYC_DOUBLECLICK1_PANE
-                {
-                    (*mtd).current = (*mtd).offset + y;
-                }
-                if *key == KEYC_DOUBLECLICK1_PANE {
-                    *key = b'\r' as u64;
-                } else {
-                    if *key == KEYC_MOUSEDOWN3_PANE {
-                        mode_tree_display_menu(mtd, c, x, y, 0);
-                    }
-                    *key = KEYC_NONE;
-                }
+            if *key == KEYC_DOUBLECLICK1_PANE {
+                *key = b'\r' as u64;
             } else {
-                if *key == KEYC_MOUSEDOWN3_PANE {
-                    mode_tree_display_menu(mtd, c, x, y, 0);
+                if let (true, Some(client)) = (menu, client) {
+                    mode_tree_display_menu(mode, client, x, y, 0);
                 }
                 *key = KEYC_NONE;
             }
-            return 0;
+        } else {
+            if let (true, Some(client)) = (menu, client) {
+                mode_tree_display_menu(mode, client, x, y, 0);
+            }
+            *key = KEYC_NONE;
         }
+        return false;
+    }
 
-        let line = &((&(*mtd).line_list)[(*mtd).current as usize]);
-        let mut current = line.item;
+    let Some(action) = mode_tree_with_mut(mode, |t| t.key_action(*key, mouse.is_some())) else {
+        *key = KEYC_NONE;
+        return false;
+    };
+    match action {
+        TreeKey::Done => (),
+        TreeKey::Choice => *key = b'\r' as u64,
+        TreeKey::Quit => return true,
+        TreeKey::Help => mode_tree_display_help(mode),
+        TreeKey::Swap(direction) => mode_tree_swap(mode, direction),
+        TreeKey::Build => mode_tree_build_id(mode),
+        TreeKey::BuildCheck => {
+            mode_tree_build_id(mode);
+            mode_tree_with_mut(mode, |t| {
+                if t.preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
+                    t.check_selected();
+                }
+            });
+        }
+        TreeKey::SearchPrompt => mode_tree_set_prompt_id(
+            mode,
+            client,
+            b"(search) ",
+            b"",
+            prompt_type::PROMPT_TYPE_SEARCH,
+            prompt_flags::PROMPT_NOFORMAT,
+            Rc::new(SearchPrompt { mode }),
+        ),
+        TreeKey::SearchSet => mode_tree_search_set(mode),
+        TreeKey::FilterPrompt(filter) => mode_tree_set_prompt_id(
+            mode,
+            client,
+            b"(filter) ",
+            &filter,
+            prompt_type::PROMPT_TYPE_SEARCH,
+            prompt_flags::PROMPT_NOFORMAT,
+            Rc::new(FilterPrompt { mode }),
+        ),
+        TreeKey::ClearFilter => {
+            mode_tree_clear_prompt(mode);
+            mode_tree_clear_filter(mode);
+        }
+    }
+    false
+}
 
-        if let Some(choice) = (*mtd)
+impl mode_tree_data {
+    /// Change the tree for a key, and say what it has still to do. `mouse` is true if the key came
+    /// with a mouse event (for the key that tags). The tree has at least one line.
+    fn key_action(&mut self, key: key_code, mouse: bool) -> TreeKey {
+        let Some(line) = self.line_list.get(self.current as usize) else {
+            return TreeKey::Done;
+        };
+        let (flat, mut current) = (line.flat, Some(line.item));
+
+        if let Some(choice) = self
             .line_list
             .iter()
-            .position(|line| *key == (*line.item).key)
+            .position(|line| key == self.children.get(line.item).key)
         {
-            if (choice as u32) > (*mtd).line_list.len() as u32 - 1 {
-                *key = KEYC_NONE;
-                return 0;
-            }
-            (*mtd).current = choice as u32;
-            *key = b'\r' as u64;
-            return 0;
+            self.current = choice as u32;
+            return TreeKey::Choice;
         }
 
         mod code {
@@ -1943,168 +2468,148 @@ pub unsafe fn mode_tree_key(
             pub const KEYC_RIGHT: u64 = keyc::KEYC_RIGHT as u64;
         }
 
-        match *key {
-            code::Q | code::ESC | code::BRACKET_CTRL | code::G_CTRL => return 1,
+        match key {
+            code::Q | code::ESC | code::BRACKET_CTRL | code::G_CTRL => return TreeKey::Quit,
 
-            code::KEYC_F1 | code::H_CTRL => mode_tree_display_help(mtd),
+            code::KEYC_F1 | code::H_CTRL => return TreeKey::Help,
 
             code::KEYC_UP | code::K | code::KEYC_WHEELUP_PANE | code::P_CTRL => {
-                mode_tree_up(mtd, 1);
+                self.up(true);
             }
 
             code::KEYC_DOWN | code::J | code::KEYC_WHEELDOWN_PANE | code::N_CTRL => {
-                mode_tree_down(mtd, 1);
+                self.down(true);
             }
 
-            code::KEYC_UP_SHIFT | code::K_UPPER => mode_tree_swap(mtd, -1),
+            code::KEYC_UP_SHIFT | code::K_UPPER => return TreeKey::Swap(-1),
 
-            code::KEYC_DOWN_SHIFT | code::J_UPPER => mode_tree_swap(mtd, 1),
+            code::KEYC_DOWN_SHIFT | code::J_UPPER => return TreeKey::Swap(1),
 
             code::KEYC_PPAGE | code::B_CTRL => {
-                for _ in 0..(*mtd).height {
-                    if (*mtd).current == 0 {
+                for _ in 0..self.height {
+                    if self.current == 0 {
                         break;
                     }
-                    mode_tree_up(mtd, 1);
+                    self.up(true);
                 }
             }
             code::KEYC_NPAGE | code::F_CTRL => {
-                for _ in 0..(*mtd).height {
-                    if (*mtd).current == (*mtd).line_list.len() as u32 - 1 {
+                for _ in 0..self.height {
+                    if self.current == self.line_list.len() as u32 - 1 {
                         break;
                     }
-                    mode_tree_down(mtd, 1);
+                    self.down(true);
                 }
             }
             code::G | code::KEYC_HOME => {
-                (*mtd).current = 0;
-                (*mtd).offset = 0;
+                self.current = 0;
+                self.offset = 0;
             }
             code::G_UPPER | code::KEYC_END => {
-                (*mtd).current = (*mtd).line_list.len() as u32 - 1;
-                if (*mtd).current > (*mtd).height.wrapping_sub(1) {
-                    (*mtd).offset = (*mtd).current - (*mtd).height + 1;
+                self.current = self.line_list.len() as u32 - 1;
+                if self.current > self.height.wrapping_sub(1) {
+                    self.offset = self.current - self.height + 1;
                 } else {
-                    (*mtd).offset = 0;
+                    self.offset = 0;
                 }
             }
             code::T => {
                 // Do not allow parents and children to both be tagged: untag
                 // all parents and children of current.
-                if (*current).no_tag == 0 {
-                    if (*current).tagged == 0 {
-                        let mut parent = (*current).parent;
-                        while !parent.is_null() {
-                            (*parent).tagged = 0;
-                            parent = (*parent).parent;
+                let current = current.unwrap();
+                let list = &mut self.children;
+                if list.get(current).no_tag == 0 {
+                    if list.get(current).tagged == 0 {
+                        let mut parent = list.get(current).parent;
+                        while let Some(id) = parent {
+                            list.get_mut(id).tagged = 0;
+                            parent = list.get(id).parent;
                         }
-                        mode_tree_clear_tagged(&raw mut (*current).children);
-                        (*current).tagged = 1;
+                        let children = list.get(current).children.clone();
+                        mode_tree_clear_tagged(list, &children);
+                        list.get_mut(current).tagged = 1;
                     } else {
-                        (*current).tagged = 0;
+                        list.get_mut(current).tagged = 0;
                     }
-                    if !m.is_null() {
-                        mode_tree_down(mtd, 0);
+                    if mouse {
+                        self.down(false);
                     }
                 }
             }
             code::T_UPPER => {
-                for line in &mut (*mtd).line_list {
-                    (*line.item).tagged = 0;
+                for line in &self.line_list {
+                    self.children.get_mut(line.item).tagged = 0;
                 }
             }
             code::T_CTRL => {
-                for line in &mut (*mtd).line_list {
-                    if ((*line.item).parent.is_null() && (*line.item).no_tag == 0)
-                        || (!(*line.item).parent.is_null() && (*(*line.item).parent).no_tag != 0)
-                    {
-                        (*line.item).tagged = 1;
-                    } else {
-                        (*line.item).tagged = 0;
-                    }
+                for line in &self.line_list {
+                    let list = &mut self.children;
+                    let item = list.get(line.item);
+                    let tagged = match item.parent {
+                        None => item.no_tag == 0,
+                        Some(parent) => list.get(parent).no_tag != 0,
+                    };
+                    list.get_mut(line.item).tagged = tagged as i32;
                 }
             }
             code::O_UPPER => {
-                sort_next_order(&mut (*mtd).sort_crit);
-                mode_tree_build(mtd);
+                sort_next_order(&mut self.sort_crit);
+                return TreeKey::Build;
             }
             code::R => {
-                (*mtd).sort_crit.reversed = !(*mtd).sort_crit.reversed;
-                mode_tree_build(mtd);
+                self.sort_crit.reversed = !self.sort_crit.reversed;
+                return TreeKey::Build;
             }
             code::KEYC_LEFT | code::H | code::MINUS => {
-                if line.flat != 0 || !(*current).expanded {
-                    current = (*current).parent;
+                let list = &mut self.children;
+                if flat != 0 || !list.get(current.unwrap()).expanded {
+                    current = list.get(current.unwrap()).parent;
                 }
-                if current.is_null() {
-                    mode_tree_up(mtd, 0);
-                } else {
-                    (*current).expanded = false;
-                    (*mtd).current = (*current).line;
-                    mode_tree_build(mtd);
+                if let Some(current) = current {
+                    let item = list.get_mut(current);
+                    item.expanded = false;
+                    self.current = item.line;
+                    return TreeKey::Build;
                 }
+                self.up(false);
             }
             code::KEYC_RIGHT | code::L | code::PLUS => {
-                if line.flat != 0 || (*current).expanded {
-                    mode_tree_down(mtd, 0);
-                } else if line.flat == 0 {
-                    (*current).expanded = true;
-                    mode_tree_build(mtd);
+                let current = current.unwrap();
+                if flat != 0 || self.children.get(current).expanded {
+                    self.down(false);
+                } else if flat == 0 {
+                    self.children.get_mut(current).expanded = true;
+                    return TreeKey::Build;
                 }
             }
             code::MINUS_META => {
-                for mti in tailq_foreach(&raw mut (*mtd).children).map(NonNull::as_ptr) {
-                    (*mti).expanded = false;
+                for id in self.children.roots.clone() {
+                    self.children.get_mut(id).expanded = false;
                 }
-                mode_tree_build(mtd);
+                return TreeKey::Build;
             }
             code::PLUS_META => {
-                for mti in tailq_foreach(&raw mut (*mtd).children).map(NonNull::as_ptr) {
-                    (*mti).expanded = true;
+                for id in self.children.roots.clone() {
+                    self.children.get_mut(id).expanded = true;
                 }
-                mode_tree_build(mtd);
+                return TreeKey::Build;
             }
             code::QUESTION_MARK | code::SLASH | code::S_CTRL => {
-                (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
-                mode_tree_set_prompt(
-                    mtd,
-                    c,
-                    c!("(search) "),
-                    c!(""),
-                    prompt_type::PROMPT_TYPE_SEARCH,
-                    prompt_flags::PROMPT_NOFORMAT,
-                    mode_tree_search_callback,
-                    None,
-                    mtd,
-                );
+                self.search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
+                return TreeKey::SearchPrompt;
             }
             code::N => {
-                (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
-                mode_tree_search_set(mtd);
+                self.search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_FORWARD;
+                return TreeKey::SearchSet;
             }
             code::N_UPPER => {
-                (*mtd).search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD;
-                mode_tree_search_set(mtd);
+                self.search_dir = mode_tree_search_dir::MODE_TREE_SEARCH_BACKWARD;
+                return TreeKey::SearchSet;
             }
-            code::F => {
-                mode_tree_set_prompt(
-                    mtd,
-                    c,
-                    c!("(filter) "),
-                    (*mtd).filter,
-                    prompt_type::PROMPT_TYPE_SEARCH,
-                    prompt_flags::PROMPT_NOFORMAT,
-                    mode_tree_filter_callback,
-                    None,
-                    mtd,
-                );
-            }
-            code::C => {
-                mode_tree_clear_prompt(mtd);
-                mode_tree_clear_filter(mtd);
-            }
+            code::F => return TreeKey::FilterPrompt(self.filter.clone().unwrap_or_default()),
+            code::C => return TreeKey::ClearFilter,
             code::V => {
-                (*mtd).preview = match (*mtd).preview {
+                self.preview = match self.preview {
                     mode_tree_preview::MODE_TREE_PREVIEW_OFF => {
                         mode_tree_preview::MODE_TREE_PREVIEW_BIG
                     }
@@ -2115,47 +2620,258 @@ pub unsafe fn mode_tree_key(
                         mode_tree_preview::MODE_TREE_PREVIEW_NORMAL
                     }
                 };
-                mode_tree_build(mtd);
-                if (*mtd).preview != mode_tree_preview::MODE_TREE_PREVIEW_OFF {
-                    mode_tree_check_selected(mtd);
-                }
+                return TreeKey::BuildCheck;
             }
             _ => (),
         }
-        0
+        TreeKey::Done
     }
 }
 
-pub unsafe fn mode_tree_run_command(
-    c: *mut client,
-    fs: *mut cmd_find_state,
-    template: *const u8,
-    name: Option<&str>,
-) {
-    unsafe {
-        let mut error: *mut u8 = null_mut();
+/// Make the tree of a mode that has a set of functions (`ModeTreeOps`) in place of raw pointers.
+/// The tree keeps the screen that the mode gives to its pane (`mode_tree_with_screen`). A pane that
+/// is gone has no tree: the result is false.
+pub fn mode_tree_start_ops(
+    mode: ModeId,
+    pane: PaneId,
+    args: Option<&args>,
+    ops: Rc<dyn ModeTreeOps>,
+    menu: &'static [menu_item],
+) -> bool {
+    // A mode that has no arguments gets the defaults of none.
+    let none = args::default();
+    mode_tree_make(mode, pane, args.unwrap_or(&none), ops, menu).is_some()
+}
 
-        let command = cmd_template_replace(template, name, 1);
-        if !command.is_null() && *command != b'\0' {
-            let state = cmdq_new_state(fs, null_mut(), cmdq_state_flags::empty());
-            let status =
-                cmd_parse_and_append(&cstr_to_str(command), None, c, state, &raw mut error);
-            if status == cmd_parse_status::CMD_PARSE_ERROR {
-                if !c.is_null() {
-                    *error = (*error).to_ascii_uppercase();
-                    status_message_set!(c, -1, 1, false, false, "{}", _s(error));
-                }
-                free_(error);
-            }
-            cmdq_free_state(state);
+/// Run `f` on the screen of the tree of a mode (the screen that its pane shows). It gets no call if
+/// the tree is gone. `f` calls no server code.
+pub fn mode_tree_with_screen(mode: ModeId, f: &mut dyn FnMut(&mut screen)) {
+    mode_tree_with_ref(mode, |t| f(&mut t.screen.borrow_mut()));
+}
+
+/// Run a function on the live tree of a mode, in a scope of the table: it is not run if the tree is
+/// gone. The function calls no other server code, and no function of the mode.
+fn mode_tree_with_mut<R>(mode: ModeId, f: impl FnOnce(&mut mode_tree_data) -> R) -> Option<R> {
+    with_state(|st| st.mode_trees.with_mut(mode, f))
+}
+
+/// Like `mode_tree_with_mut`, to read.
+fn mode_tree_with_ref<R>(mode: ModeId, f: impl FnOnce(&mode_tree_data) -> R) -> Option<R> {
+    with_state(|st| st.mode_trees.with(mode, f))
+}
+
+/// Add an item at the end of the children of `parent` (or of the roots) of the tree of a mode. The
+/// item keeps the expanded state and the tag mark that the item with the same tag had before the
+/// build. The result is none if the tree is gone.
+pub fn mode_tree_add_id(
+    mode: ModeId,
+    parent: Option<mode_tree_item_id>,
+    itemdata: ItemData,
+    tag: u64,
+    name: &[u8],
+    text: Option<&[u8]>,
+    expanded: Option<bool>,
+) -> Option<mode_tree_item_id> {
+    // The text ends at its first NUL byte, as a C string.
+    let text = text.map(mode_tree_cstring);
+    mode_tree_with_mut(mode, |t| t.add(parent, itemdata, tag, name, text, expanded))
+}
+
+/// Set the alignment of the name of an item of the tree of a mode: -1 to align left, 0 (default) to
+/// not align, or 1 to align right. The item is one that `mode_tree_add_id` gave for the build that
+/// runs.
+pub fn mode_tree_align_id(mode: ModeId, mti: mode_tree_item_id, align: i32) {
+    mode_tree_with_mut(mode, |t| t.children.get_mut(mti).align = align);
+}
+
+/// Make an item of the tree of a mode one that cannot be tagged. The item is one that
+/// `mode_tree_add_id` gave for the build that runs.
+pub fn mode_tree_no_tag_id(mode: ModeId, mti: mode_tree_item_id) {
+    mode_tree_with_mut(mode, |t| t.children.get_mut(mti).no_tag = 1);
+}
+
+/// Make an item of the tree of a mode draw as its parent. The item is one that `mode_tree_add_id`
+/// gave for the build that runs.
+pub fn mode_tree_draw_as_parent_id(mode: ModeId, mti: mode_tree_item_id) {
+    mode_tree_with_mut(mode, |t| t.children.get_mut(mti).draw_as_parent = 1);
+}
+
+/// Take an item out of the tree of a mode. The item is one that `mode_tree_add_id` gave for the
+/// build that runs.
+pub fn mode_tree_remove_id(mode: ModeId, mti: mode_tree_item_id) {
+    mode_tree_with_mut(mode, |t| t.children.remove(mti));
+}
+
+/// Expand the item with a tag, if the tree shows it, and build the tree again if the item was
+/// closed.
+pub fn mode_tree_expand_id(mode: ModeId, tag: u64) {
+    let opened = mode_tree_with_mut(mode, |t| {
+        t.line_of_tag(tag).is_some_and(|line| t.expand_line(line))
+    });
+    if opened == Some(true) {
+        mode_tree_build_id(mode);
+    }
+}
+
+/// Expand the item on the current line, and build the tree again if it was closed. A tree with no
+/// lines has no item to expand: nothing happens.
+pub fn mode_tree_expand_current_id(mode: ModeId) {
+    let opened = mode_tree_with_mut(mode, |t| t.expand_line(t.current as usize));
+    if opened == Some(true) {
+        mode_tree_build_id(mode);
+    }
+}
+
+/// Make the item with a tag the current one. The result is true if the tree shows the item.
+pub fn mode_tree_set_current_id(mode: ModeId, tag: u64) -> bool {
+    mode_tree_with_mut(mode, |t| t.set_current(tag)).unwrap_or(false)
+}
+
+/// The number of tagged items.
+pub fn mode_tree_count_tagged_id(mode: ModeId) -> u32 {
+    mode_tree_with_ref(mode, mode_tree_data::count_tagged).unwrap_or(0)
+}
+
+/// The data of the item on the current line of the tree of a mode (none if the tree has no lines).
+pub fn mode_tree_current_item(mode: ModeId) -> Option<ItemData> {
+    mode_tree_with_ref(mode, |t| {
+        let line = t.line_list.get(t.current as usize)?;
+        Some(t.children.get(line.item).itemdata)
+    })
+    .flatten()
+}
+
+/// The name of the current line of the tree of a mode (none if the tree has no lines).
+pub fn mode_tree_current_name_id(mode: ModeId) -> Option<Vec<u8>> {
+    mode_tree_with_ref(mode, mode_tree_data::current_name).flatten()
+}
+
+/// Show a message in the status line of a client, for a prompt of a mode (in the log if there is
+/// no client).
+pub fn mode_tree_message(client: Option<ClientId>, text: &[u8]) {
+    // A client that is gone has no status line: the message goes to the log.
+    let client = client.filter(|&c| with_state(|st| st.clients.with_any(c, |_| ())).is_some());
+    status_message_set_id(client, -1, 1, false, false, text);
+}
+
+/// Move the current line down. The result is false if the tree has no next line and `wrap` is
+/// false.
+pub fn mode_tree_down_id(mode: ModeId, wrap: bool) -> bool {
+    mode_tree_with_mut(mode, |t| t.down(wrap)).unwrap_or(false)
+}
+
+/// Move the current line up.
+pub fn mode_tree_up_id(mode: ModeId, wrap: bool) {
+    mode_tree_with_mut(mode, |t| t.up(wrap));
+}
+
+/// Call a function with the data of each tagged item of the tree of a mode, or with the data of
+/// the current item if no item is tagged and `current` is true. The function can end the mode: the
+/// walk stops when the tree is freed, and it can build the tree again: the walk goes on with the
+/// lines of the new tree. The function runs with no scope of the table open.
+pub fn mode_tree_each_tagged_id(mode: ModeId, current: bool, mut f: impl FnMut(ItemData)) {
+    if !mode_tree_is_live(mode) {
+        return;
+    }
+    // A callback can kill the window of the mode itself: the tree is then freed (its items and its
+    // line list go). Hold a reference so that the entry stays, and stop when it is dead.
+    mode_tree_add_ref(mode);
+    let mut fired = false;
+    let mut i = 0;
+    // The line `i` is read again at each step: a callback can build the tree again, and an item
+    // that is gone has no data.
+    while let Some(step) = mode_tree_with_ref(mode, |t| {
+        let line = t.line_list.get(i)?;
+        Some(
+            t.children
+                .try_get(line.item)
+                .filter(|item| item.tagged != 0)
+                .map(|item| item.itemdata),
+        )
+    })
+    .flatten()
+    {
+        i += 1;
+        if let Some(data) = step {
+            fired = true;
+            f(data);
         }
-        free_(command);
+    }
+    if !fired
+        && current
+        && let Some(data) = mode_tree_current_item(mode)
+    {
+        f(data);
+    }
+    mode_tree_remove_ref_id(mode);
+}
+
+/// Give a key (or a mouse event) to the tree of a mode. The key becomes `KEYC_NONE` if the tree
+/// used it, or `\r` for a choice that the mode must act on. The result is true if the mode must
+/// end. For a mouse event in the pane `position` gets the column and the line of the pane (and
+/// keeps its value for the other keys). A mode that calls has its tree in the table: for a tree
+/// that is gone the key is used and the mode does not end.
+pub fn mode_tree_key_id(
+    mode: ModeId,
+    client: Option<ClientId>,
+    key: &mut key_code,
+    mouse: Option<&mouse_event>,
+    position: Option<&mut (u32, u32)>,
+) -> bool {
+    mode_tree_key_run(mode, client, key, mouse, position)
+}
+
+/// Run a command from a template: `%1` in it is the name (if there is one). The command keeps its
+/// bytes: they are not text. The client gets the error of a command that does not parse, in its
+/// status line, and the server gets the error if there is no client. `fs` is the target that the
+/// command starts with.
+pub fn mode_tree_run_command_bytes(
+    client: Option<ClientId>,
+    fs: Option<&cmd_find_state>,
+    template: &[u8],
+    name: Option<&[u8]>,
+) {
+    let command = template_replace(template, name, 1);
+    let command = until_nul(&command);
+    if command.is_empty() {
+        return;
+    }
+    // A client that has no entry is no client.
+    let client = client.filter(|&c| client_exists_any(c));
+
+    match cmd_parse_bytes(command, None) {
+        Err(mut error) => {
+            // The text of the error is a C string: it ends at its first NUL byte.
+            error.truncate(until_nul(&error).len());
+            if let Some(c) = client {
+                if let Some(first) = error.first_mut() {
+                    *first = first.to_ascii_uppercase();
+                }
+                status_message_set_id(Some(c), -1, 1, false, false, &error);
+            }
+        }
+        Ok(cmdlist) => {
+            let state = Rc::new(cmdq_state::new(fs, None, cmdq_state_flags::empty()));
+            cmdq_append_list(client, &cmdlist, &state);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawn_text_drops_the_bytes_that_are_not_utf8() {
+        assert_eq!(mode_tree_drawn_text(b"xay"), "xay");
+        // A byte that starts no character is dropped, and the text goes on.
+        assert_eq!(mode_tree_drawn_text(b"x\x80y"), "xy");
+        // A start byte takes the bytes of its sequence with it; a cut sequence ends the text.
+        assert_eq!(mode_tree_drawn_text(b"x\xe9yzw"), "xw");
+        assert_eq!(mode_tree_drawn_text(b"x\xe9y"), "x");
+        // The text ends at a NUL byte.
+        assert_eq!(mode_tree_drawn_text(b"ab\0cd"), "ab");
+    }
 
     #[test]
     fn lowercase_search_ignores_case() {

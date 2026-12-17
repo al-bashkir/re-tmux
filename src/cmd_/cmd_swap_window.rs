@@ -11,8 +11,8 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+#![forbid(unsafe_code)]
 
-use crate::compat::queue::{tailq_insert_tail, tailq_remove};
 use crate::*;
 
 pub static CMD_SWAP_WINDOW_ENTRY: cmd_entry = cmd_entry {
@@ -34,59 +34,56 @@ pub static CMD_SWAP_WINDOW_ENTRY: cmd_entry = cmd_entry {
     ),
 
     flags: cmd_flag::CMD_AFTERHOOK,
-    exec: cmd_swap_window_exec,
+    exec: CmdExec::Safe(cmd_swap_window_exec),
 };
 
-unsafe fn cmd_swap_window_exec(self_: *mut cmd, item: *mut cmdq_item) -> cmd_retval {
-    unsafe {
-        let args = cmd_get_args(self_);
-        let source = cmdq_get_source(item);
-        let target = cmdq_get_target(item);
-        let src = (*source).s;
-        let dst = (*target).s;
-        let wl_src = (*source).wl;
-        let wl_dst = (*target).wl;
+fn cmd_swap_window_exec(self_: &cmd, item: CmdqItemId) -> cmd_retval {
+    let source = cmdq_get_source_id(item);
+    let target = cmdq_get_target_id(item);
+    let (Some(src), Some(dst), Some(wl_src), Some(wl_dst)) =
+        (source.s, target.s, source.wl, target.wl)
+    else {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    };
 
-        let sg_src = session_group_contains(src);
-        let sg_dst = session_group_contains(dst);
+    let sg_src = session_group_of(src);
+    let sg_dst = session_group_of(dst);
 
-        if src != dst && !sg_src.is_null() && !sg_dst.is_null() && sg_src == sg_dst {
-            cmdq_error!(item, "can't move window, sessions are grouped");
-            return cmd_retval::CMD_RETURN_ERROR;
-        }
-
-        if (*wl_dst).window == (*wl_src).window {
-            return cmd_retval::CMD_RETURN_NORMAL;
-        }
-
-        let w_dst = (*wl_dst).window;
-        tailq_remove::<_, discr_wentry>(&raw mut (*w_dst).winlinks, wl_dst);
-        let w_src = (*wl_src).window;
-        tailq_remove::<_, discr_wentry>(&raw mut (*w_src).winlinks, wl_src);
-
-        (*wl_dst).window = w_src;
-        tailq_insert_tail::<_, discr_wentry>(&raw mut (*w_src).winlinks, wl_dst);
-        (*wl_src).window = w_dst;
-        tailq_insert_tail::<_, discr_wentry>(&raw mut (*w_dst).winlinks, wl_src);
-
-        if MARKED_PANE.wl == wl_src {
-            MARKED_PANE.wl = wl_dst;
-        }
-        if args_has(args, 'd') {
-            session_select(dst, (*wl_dst).idx);
-            if src != dst {
-                session_select(src, (*wl_src).idx);
-            }
-        }
-        session_group_synchronize_from(src);
-        server_redraw_session_group(src);
-        if src != dst {
-            session_group_synchronize_from(dst);
-            server_redraw_session_group(dst);
-        }
-        recalculate_sizes();
-        persist_dirty();
-
-        cmd_retval::CMD_RETURN_NORMAL
+    if src != dst && sg_src.is_some() && sg_dst.is_some() && sg_src == sg_dst {
+        cmdq_error_id!(item, "can't move window, sessions are grouped");
+        return cmd_retval::CMD_RETURN_ERROR;
     }
+
+    if winlink_window(wl_dst) == winlink_window(wl_src) {
+        return cmd_retval::CMD_RETURN_NORMAL;
+    }
+
+    winlink_swap_windows_id(wl_dst, wl_src);
+
+    // The mark goes with the window: it names the winlink that has the window now.
+    let mut marked = marked_state();
+    if marked.wl == Some(wl_src) {
+        marked.wl = Some(wl_dst);
+        set_marked_state(marked);
+    }
+    if self_.args.has(b'd') {
+        if let Some(idx) = winlink_idx(wl_dst) {
+            session_select_id(dst, idx);
+        }
+        if src != dst
+            && let Some(idx) = winlink_idx(wl_src)
+        {
+            session_select_id(src, idx);
+        }
+    }
+    session_group_synchronize_from(src);
+    server_redraw_session_group_id(src);
+    if src != dst {
+        session_group_synchronize_from(dst);
+        server_redraw_session_group_id(dst);
+    }
+    recalculate_sizes();
+    persist_dirty();
+
+    cmd_retval::CMD_RETURN_NORMAL
 }

@@ -9,6 +9,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
+. ./regress-common.inc
 TMUX="$TEST_TMUX -f/dev/null -Ltest$$"
 $TMUX kill-server 2>/dev/null
 
@@ -26,8 +27,7 @@ expect() {
 
 # fresh: a new server with a window of 80x24 and no status line.
 fresh() {
-	$TMUX kill-server 2>/dev/null
-	sleep 1
+	stop_server $TMUX
 	$TMUX new -d -x80 -y24 'sleep 100' || exit 1
 	$TMUX set -g status off || fail 'set status failed'
 }
