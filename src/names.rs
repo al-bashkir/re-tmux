@@ -230,7 +230,10 @@ mod tests {
     use super::*;
 
     fn tv(tv_sec: i64, tv_usec: i64) -> timeval {
-        timeval { tv_sec, tv_usec }
+        timeval {
+            tv_sec,
+            tv_usec: tv_usec as ::libc::suseconds_t,
+        }
     }
 
     #[test]

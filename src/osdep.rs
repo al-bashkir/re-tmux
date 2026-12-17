@@ -136,7 +136,7 @@ pub unsafe fn osdep_get_name(fd: i32, _tty: *const u8) -> *mut u8 {
     unsafe {
         use libc::proc_pidinfo;
 
-        let mut bsdinfo: proc_bsdshortinfo = zeroed();
+        let mut bsdinfo: proc_bsdshortinfo = std::mem::zeroed();
         let pgrp: pid_t = libc::tcgetpgrp(fd);
         if pgrp == -1 {
             return null_mut();
@@ -159,7 +159,7 @@ pub unsafe fn osdep_get_name(fd: i32, _tty: *const u8) -> *mut u8 {
             size_of::<proc_bsdshortinfo>() as _,
         );
         if ret == size_of::<proc_bsdshortinfo>() as _ && bsdinfo.pbsi_comm[0] != b'\0' {
-            return libc::strdup((&raw const bsdinfo.pbsi_comm).cast());
+            return libc::strdup((&raw const bsdinfo.pbsi_comm).cast()).cast();
         }
         null_mut()
     }
@@ -182,7 +182,7 @@ pub unsafe fn osdep_get_cwd(fd: i32) -> *const u8 {
     // holds it, up to the first NUL byte and at most `PATH_MAX - 1` of them (as `strlcpy` into a
     // buffer of `PATH_MAX` bytes did), so no read goes past the array.
     unsafe {
-        let mut pathinfo: libc::proc_vnodepathinfo = zeroed();
+        let mut pathinfo: libc::proc_vnodepathinfo = std::mem::zeroed();
 
         let pgrp: pid_t = libc::tcgetpgrp(fd);
         if pgrp == -1 {

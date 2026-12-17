@@ -3824,7 +3824,7 @@ fn input_free_request(id: RequestId) {
 /// show the window and have a started terminal, the one with the latest activity (the first of
 /// equals).
 fn input_request_client(w: Option<WindowId>) -> Option<ClientId> {
-    let mut best: Option<(ClientId, (i64, i64))> = None;
+    let mut best: Option<(ClientId, (::libc::time_t, ::libc::suseconds_t))> = None;
     for cid in all_client_ids() {
         let Some((session, started, activity)) = with_client(cid, |c| {
             (

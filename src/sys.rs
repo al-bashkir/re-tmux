@@ -220,7 +220,7 @@ pub(crate) fn host_cpu_ticks() -> Option<[u32; libc::CPU_STATE_MAX as usize]> {
             libc::mach_host_self(),
             libc::HOST_CPU_LOAD_INFO,
             (&raw mut info).cast(),
-            &mut count,
+            &raw mut count,
         )
     };
     (rc == 0).then_some(info.cpu_ticks)
@@ -249,7 +249,7 @@ pub(crate) fn host_vm_pages() -> Option<VmPages> {
             libc::mach_host_self(),
             libc::HOST_VM_INFO64,
             (&raw mut info).cast(),
-            &mut count,
+            &raw mut count,
         )
     };
     (rc == 0).then_some(VmPages {
@@ -270,7 +270,7 @@ pub(crate) fn hw_memsize() -> Option<u64> {
         libc::sysctlbyname(
             c"hw.memsize".as_ptr(),
             (&raw mut total).cast(),
-            &mut len,
+            &raw mut len,
             std::ptr::null_mut(),
             0,
         )
@@ -291,12 +291,12 @@ pub(crate) fn boot_time_secs() -> Option<i64> {
         libc::sysctlbyname(
             c"kern.boottime".as_ptr(),
             (&raw mut boot).cast(),
-            &mut len,
+            &raw mut len,
             std::ptr::null_mut(),
             0,
         )
     };
-    (rc == 0).then_some(i64::from(boot.tv_sec))
+    (rc == 0).then_some(boot.tv_sec)
 }
 
 /// The session of the terminal of a file descriptor (`ioctl` `TIOCGSID`).
@@ -2041,8 +2041,8 @@ mod tests {
                 &raw mut master,
                 &raw mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         assert_eq!(rc, 0);

@@ -78,6 +78,7 @@ pub unsafe fn setlocale(category: i32, locale: *const u8) -> *mut u8 {
 /// # Safety
 ///
 /// `cs` must point to a NUL-terminated string. The result is valid only as long as `cs` is.
+#[cfg(target_os = "linux")]
 pub unsafe fn strrchr(cs: *const u8, c: c_int) -> *mut u8 {
     // SAFETY: the caller guarantees that `cs` is a NUL-terminated string.
     unsafe { ::libc::strrchr(cs.cast(), c).cast() }

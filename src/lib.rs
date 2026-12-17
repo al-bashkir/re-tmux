@@ -309,8 +309,9 @@ const RETMUX_CONF: &str = env_or!(
     "/etc/retmux.conf:~/.retmux.conf:$XDG_CONFIG_HOME/retmux/retmux.conf:~/.config/retmux/retmux.conf"
 );
 const TMUX_SOCK: &str = env_or!("TMUX_SOCK", "$TMUX_TMPDIR:/tmp/");
-/// Mode bits that must not be set on the socket directory (default o+rwx).
-const TMUX_SOCK_PERM: ::libc::mode_t = 7;
+/// Mode bits that must not be set on the socket directory (default o+rwx). The type is the one of
+/// `Metadata::mode`: `mode_t` is 16 bits on macOS.
+const TMUX_SOCK_PERM: u32 = 7;
 /// The default of `default-terminal`: `tmux-256color`, as tmux 3.8 picks on a host with that
 /// terminfo entry. A build for a host without it sets `TMUX_TERM` (C: `configure --with-TERM`).
 const TMUX_TERM: &str = env_or!("TMUX_TERM", "tmux-256color");

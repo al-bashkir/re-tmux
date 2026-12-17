@@ -174,7 +174,7 @@ fn window_clock_start_timer(mode: ModeId) {
     let delay = 1_000_000 - usec;
 
     let tv = timeval {
-        tv_sec: delay / 1_000_000,
+        tv_sec: (delay / 1_000_000) as libc::time_t,
         tv_usec: (delay % 1_000_000) as libc::suseconds_t,
     };
     with_data(mode, |data| data.timer.add(Some(&tv)));
