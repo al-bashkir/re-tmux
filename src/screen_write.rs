@@ -1053,14 +1053,12 @@ impl screen_write_ctx<'_> {
             return false;
         };
         ttyctx.target = TtyTarget::Pane(id);
-        let Some((needs_sync, active, style_changed, cached, palette)) = self.view_with(|v| {
-            (
-                v.needs_sync(),
-                v.active,
-                v.style_changed(),
-                v.colours,
-                v.palette.clone(),
-            )
+        // The palette is copied into the context inside the read: a copy that goes out of the
+        // closure as a value is moved with wide loads that wait for the narrow stores that made it.
+        let Some((needs_sync, active, style_changed, cached)) = self.view_with(|v| {
+            // The context is new, so the old value is none: the drop is only for the other case.
+            ttyctx.style_ctx.palette = Some(v.palette.clone());
+            (v.needs_sync(), v.active, v.style_changed(), v.colours)
         }) else {
             return false;
         };
@@ -1075,10 +1073,6 @@ impl screen_write_ctx<'_> {
             ttyctx.style_ctx.defaults.fg = fg;
             ttyctx.style_ctx.defaults.bg = bg;
             ttyctx.style_ctx.dim = dim;
-        }
-        // The context is new, so the old value is none: the drop is only for the other case.
-        if let Some(old) = ttyctx.style_ctx.palette.replace(palette) {
-            drop(old);
         }
         needs_sync
     }
