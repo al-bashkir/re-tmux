@@ -488,14 +488,18 @@ fn window_switch_init(
     _item: Option<CmdqItemId>,
     fs: Option<cmd_find_state>,
     args: Option<&args>,
-) -> Option<NonNull<screen>> {
-    let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
-    let (sx, sy) = with_state(|st| {
+) -> bool {
+    let Some(pane) = with_state(|st| st.modes.with_any(mode, |wme| wme.pane)) else {
+        return false;
+    };
+    let Some((sx, sy)) = with_state(|st| {
         st.panes.with_any(pane, |wp| {
             let grid = wp.base.grid();
             (grid.sx, grid.sy)
         })
-    })?;
+    }) else {
+        return false;
+    };
     let (type_, format, command) = window_switch_arguments(args);
 
     // The screen is needed before the zoom, which resizes the pane and so the mode.
@@ -511,15 +515,13 @@ fn window_switch_init(
         prompt_cx: 0,
         list: window_switch_list::default(),
     };
-    let s = with_state(|st| {
-        st.modes.with_mut_any(mode, |wme| {
-            let mut data = Box::new(data);
-            let s = data.screen.as_mut().map(|s| NonNull::from(&mut **s));
-            wme.mode_data = ModeData::Switch(data);
-            s
-        })
-    })
-    .flatten()?;
+    let kept = with_state(|st| {
+        st.modes
+            .with_mut_any(mode, |wme| wme.mode_data = ModeData::Switch(Box::new(data)))
+    });
+    if kept.is_none() {
+        return false;
+    }
 
     let mut pd = prompt_create_data::new();
     prompt_set_options_id(&mut pd, fs.as_ref().and_then(|fs| fs.s));
@@ -545,7 +547,7 @@ fn window_switch_init(
     prompt_incremental_start(prompt, None);
     window_switch_draw_screen(mode);
 
-    Some(s)
+    true
 }
 
 fn window_switch_free(mode: ModeId) {

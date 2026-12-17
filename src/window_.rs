@@ -2376,8 +2376,7 @@ fn window_mode_entry_remove(mode: ModeId) {
     drop(with_state(|st| st.modes.remove(mode)));
 }
 
-/// Start the mode of an entry. The result is false if the mode cannot start. A mode that starts has
-/// a screen (`window_mode_with_screen`).
+/// Start the mode of an entry. The result is false if the mode cannot start.
 ///
 /// # Safety
 /// `wme` is an entry of the table. `fs` and `args` are null or valid for the `init` function of the
@@ -2392,7 +2391,7 @@ unsafe fn window_mode_init(
     let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
     // SAFETY: the caller gives a valid state and valid arguments if they are not null.
     let (fs, args) = unsafe { (fs.as_ref().copied(), args.as_ref()) };
-    (mode.ops.init)(id, item, fs, args).is_some()
+    (mode.ops.init)(id, item, fs, args)
 }
 
 /// Run `f` on the screen of a mode (the screen that its pane shows while the mode is the first
@@ -3001,20 +3000,21 @@ pub fn window_pane_with_screen_id<R>(
                     Some(f(&p.base, saved, sx))
                 }
                 PaneScreen::Mode => {
-                    // SAFETY: the first entry of `modes` is in the table, so it is valid. The
-                    // screen of a mode is a part of the data of the mode, which the entry holds
-                    // while the pane is in the table and nothing changes the modes (`f` calls no
-                    // server code).
-                    let mode_screen = unsafe {
-                        p.modes
-                            .first()
-                            .and_then(|&m| st.modes.find(m))
-                            .and_then(|wme| window_mode_get_screen(wme))
-                            .and_then(|s| s.as_ptr().as_ref())
-                    };
-                    match mode_screen {
-                        Some(s) => Some(f(s, s.grid(), sx)),
-                        None => Some(f(&p.base, p.base.grid(), sx)),
+                    // `f` runs in a scope of the table of the modes inside the scope of the
+                    // pane: it calls no server code, so nothing changes the modes.
+                    let mut f = Some(f);
+                    let mut out = None;
+                    if let Some(&mode) = p.modes.first() {
+                        window_mode_with_backing_screen(mode, &mut |s| {
+                            if let Some(f) = f.take() {
+                                out = Some(f(s, s.grid(), sx));
+                            }
+                        });
+                    }
+                    match (out, f) {
+                        (Some(out), _) => Some(out),
+                        (None, Some(f)) => Some(f(&p.base, p.base.grid(), sx)),
+                        (None, None) => None,
                     }
                 }
             }
@@ -5055,15 +5055,16 @@ pub unsafe fn window_pane_mode_has_command(wme: NonNull<window_mode_entry>) -> b
     window_mode_has_command_id(unsafe { (*wme.as_ptr()).id })
 }
 
-/// The screen of the mode of an entry, if the mode has one that differs from the screen of the
-/// pane (the mode has `get_screen` and it gives one).
-///
-/// # Safety
-/// `wme` is an entry of the table.
-unsafe fn window_mode_get_screen(wme: NonNull<window_mode_entry>) -> Option<NonNull<screen>> {
-    // SAFETY: the caller gives a valid entry, and its mode is a mode static.
-    let (mode, id) = unsafe { ((*wme.as_ptr()).mode, (*wme.as_ptr()).id) };
-    (mode.ops.get_screen?)(id)
+/// Run `f` on the backing screen of a mode, if the mode has one that differs from the screen of the
+/// pane (the mode has `get_screen` and it gives one). `f` calls no server code.
+fn window_mode_with_backing_screen(mode: ModeId, f: &mut dyn FnMut(&mut screen)) {
+    let Some((mode, id)) = with_state(|st| st.modes.with_any(mode, |wme| (wme.mode, wme.id)))
+    else {
+        return;
+    };
+    if let Some(get_screen) = mode.ops.get_screen {
+        get_screen(id, f);
+    }
 }
 
 /// Run a command of the mode of an entry. Do nothing if the mode takes no commands.

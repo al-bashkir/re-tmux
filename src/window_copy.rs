@@ -385,8 +385,8 @@ pub struct window_copy_mode_data {
     screen: screen,
 
     /// The screen with the lines of the mode. It stays at one place (the box) until the mode
-    /// takes a new copy of the pane. `window_copy_mode_get_screen` gives its address to the
-    /// readers of the mode.
+    /// takes a new copy of the pane. `window_copy_mode_get_screen` runs a function of a reader
+    /// on it.
     backing: Box<screen>,
     backing_written: i32, // backing display started
     ictx: Option<Box<input_ctx>>,
@@ -1404,7 +1404,12 @@ fn window_copy_mode_init(
     _item: Option<CmdqItemId>,
     _fs: Option<cmd_find_state>,
     args: Option<&args>,
-) -> Option<NonNull<screen>> {
+) -> bool {
+    window_copy_start(id, args).is_some()
+}
+
+/// Start copy mode. None if the mode cannot start.
+fn window_copy_start(id: ModeId, args: Option<&args>) -> Option<()> {
     let mut cursor = (0, 0);
 
     if !window_copy_common_init(id) {
@@ -1461,7 +1466,6 @@ fn window_copy_mode_init(
     window_copy_with_data(id, |data| {
         data.recentre_state = recentre_state::RECENTRE_MIDDLE;
         data.recentre_line = 0;
-        NonNull::from(&mut data.screen)
     })
 }
 
@@ -1471,7 +1475,12 @@ fn window_copy_view_mode_init(
     _item: Option<CmdqItemId>,
     _fs: Option<cmd_find_state>,
     _args: Option<&args>,
-) -> Option<NonNull<screen>> {
+) -> bool {
+    window_copy_view_start(id).is_some()
+}
+
+/// Start view mode. None if the mode cannot start.
+fn window_copy_view_start(id: ModeId) -> Option<()> {
     let pane = window_copy_pane_id(id)?;
     let (sx, sy) = with_state(|st| {
         st.panes
@@ -1492,7 +1501,6 @@ fn window_copy_view_mode_init(
         data.mx = data.cx;
         data.my = data.backing.hsize() + data.cy - data.oy;
         data.showmark = 0;
-        NonNull::from(&mut data.screen)
     })
 }
 
@@ -2076,9 +2084,9 @@ pub fn window_copy_search_match_cb(ft: &format_tree) -> format_table_type {
         .map_or_default(Into::into)
 }
 
-/// The screen with the lines of the mode (the backing screen).
-fn window_copy_mode_get_screen(id: ModeId) -> Option<NonNull<screen>> {
-    window_copy_with_data(id, |data| NonNull::from(&mut *data.backing))
+/// Run `f` on the screen with the lines of the mode (the backing screen). `f` calls no server code.
+fn window_copy_mode_get_screen(id: ModeId, f: &mut dyn FnMut(&mut screen)) {
+    window_copy_with_data(id, |data| f(&mut data.backing));
 }
 
 /// Run `f` on the screen that the pane shows while the mode is the first one (the screen of the

@@ -1408,14 +1408,9 @@ struct window_mode {
 /// of the mode in a short scope and calls no server code inside it.
 #[expect(clippy::type_complexity)]
 struct ModeOps {
-    /// Start the mode. The screen is the one that the pane shows while the mode is the first one;
-    /// none if the mode cannot start.
-    init: fn(
-        ModeId,
-        Option<CmdqItemId>,
-        Option<cmd_find_state>,
-        Option<&args>,
-    ) -> Option<NonNull<screen>>,
+    /// Start the mode. The result is false if the mode cannot start. A mode that starts has the
+    /// screen that the pane shows while the mode is the first one (`with_screen`).
+    init: fn(ModeId, Option<CmdqItemId>, Option<cmd_find_state>, Option<&args>) -> bool,
     free: fn(ModeId),
     resize: fn(ModeId, u32, u32),
     update: Option<fn(ModeId)>,
@@ -1442,7 +1437,9 @@ struct ModeOps {
         ),
     >,
     formats: Option<fn(ModeId, &mut format_tree)>,
-    get_screen: Option<fn(ModeId) -> Option<NonNull<screen>>>,
+    /// Run the function on the backing screen of the mode (the screen with its lines, for a mode
+    /// that has one). No call if the mode is gone, or has no such screen.
+    get_screen: Option<fn(ModeId, &mut dyn FnMut(&mut screen))>,
     /// Run the function on the screen that the pane shows while the mode is the first one (it is
     /// not the backing screen of `get_screen`). No call if the mode is gone, or has no screen.
     with_screen: fn(ModeId, &mut dyn FnMut(&mut screen)),

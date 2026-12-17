@@ -1629,8 +1629,10 @@ fn window_customize_init(
     _item: Option<CmdqItemId>,
     fs: Option<cmd_find_state>,
     args: Option<&args>,
-) -> Option<NonNull<screen>> {
-    let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
+) -> bool {
+    let Some(pane) = with_state(|st| st.modes.with_any(mode, |wme| wme.pane)) else {
+        return false;
+    };
 
     let data = CustomizeMode {
         pane,
@@ -1653,19 +1655,21 @@ fn window_customize_init(
         })
     });
 
-    let s = mode_tree_start_ops(
+    if !mode_tree_start_ops(
         mode,
         pane,
         args,
         Rc::new(CustomizeOps),
         WINDOW_CUSTOMIZE_MENU_ITEMS.as_slice(),
-    )?;
+    ) {
+        return false;
+    }
     mode_tree_zoom_id(mode, args);
 
     mode_tree_build_id(mode);
     mode_tree_draw_id(mode);
 
-    Some(s)
+    true
 }
 
 fn window_customize_free(mode: ModeId) {

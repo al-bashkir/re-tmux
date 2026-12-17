@@ -439,8 +439,10 @@ fn window_client_init(
     _item: Option<CmdqItemId>,
     _fs: Option<cmd_find_state>,
     args: Option<&args>,
-) -> Option<NonNull<screen>> {
-    let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
+) -> bool {
+    let Some(pane) = with_state(|st| st.modes.with_any(mode, |wme| wme.pane)) else {
+        return false;
+    };
 
     let command = args
         .filter(|args| args.count() != 0)
@@ -465,13 +467,15 @@ fn window_client_init(
         })
     });
 
-    let s = mode_tree_start_ops(
+    if !mode_tree_start_ops(
         mode,
         pane,
         args,
         Rc::new(ClientTree),
         WINDOW_CLIENT_MENU_ITEMS.as_slice(),
-    )?;
+    ) {
+        return false;
+    }
     mode_tree_zoom_id(mode, args);
 
     mode_tree_view_name_id(mode, window_client_view_name(preview_is_info));
@@ -479,7 +483,7 @@ fn window_client_init(
     mode_tree_build_id(mode);
     mode_tree_draw_id(mode);
 
-    Some(s)
+    true
 }
 
 fn window_client_free(mode: ModeId) {

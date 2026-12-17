@@ -1158,8 +1158,10 @@ fn window_tree_init(
     _item: Option<CmdqItemId>,
     fs: Option<cmd_find_state>,
     args: Option<&args>,
-) -> Option<NonNull<screen>> {
-    let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
+) -> bool {
+    let Some(pane) = with_state(|st| st.modes.with_any(mode, |wme| wme.pane)) else {
+        return false;
+    };
 
     let has = |flag: u8| args.is_some_and(|args| args.has(flag));
     let type_ = if has(b's') {
@@ -1205,13 +1207,15 @@ fn window_tree_init(
         })
     });
 
-    let s = mode_tree_start_ops(
+    if !mode_tree_start_ops(
         mode,
         pane,
         args,
         Rc::new(TreeOps),
         WINDOW_TREE_MENU_ITEMS.as_slice(),
-    )?;
+    ) {
+        return false;
+    }
     mode_tree_zoom_id(mode, args);
     mode_tree_view_name_id(mode, "preview");
 
@@ -1220,7 +1224,7 @@ fn window_tree_init(
 
     with_data(mode, |data| data.type_ = TreeType::None);
 
-    Some(s)
+    true
 }
 
 fn window_tree_free(mode: ModeId) {

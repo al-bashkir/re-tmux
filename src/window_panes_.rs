@@ -1179,7 +1179,13 @@ fn window_panes_init(
     item: Option<CmdqItemId>,
     _fs: Option<cmd_find_state>,
     args: Option<&args>,
-) -> Option<NonNull<screen>> {
+) -> bool {
+    window_panes_start(mode, item, args).is_some()
+}
+
+/// Start the mode. None if the mode cannot start (a pane or an argument is missing, or the mode is
+/// gone).
+fn window_panes_start(mode: ModeId, item: Option<CmdqItemId>, args: Option<&args>) -> Option<()> {
     let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
     let w = pane_window_id(pane)?;
     let (sx, sy) = with_state(|st| {
@@ -1230,7 +1236,6 @@ fn window_panes_init(
     // The screen is needed before the zoom, which resizes the pane and so the mode.
     let mut s = Box::new(screen_new(sx, sy, 0));
     s.mode &= !mode_flag::MODE_CURSOR;
-    let screen_ptr = NonNull::from(&mut *s);
     let mut timer = Timer::new();
     timer.set(window_panes_timer_callback, id_bits(mode));
     let data = PanesMode {
@@ -1282,7 +1287,7 @@ fn window_panes_init(
     }
 
     window_panes_draw_screen(mode);
-    Some(screen_ptr)
+    Some(())
 }
 
 fn window_panes_free(mode: ModeId) {

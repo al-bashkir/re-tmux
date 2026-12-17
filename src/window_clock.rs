@@ -212,14 +212,18 @@ fn window_clock_init(
     _item: Option<CmdqItemId>,
     _fs: Option<cmd_find_state>,
     _args: Option<&args>,
-) -> Option<NonNull<screen>> {
-    let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
-    let (sx, sy) = with_state(|st| {
+) -> bool {
+    let Some(pane) = with_state(|st| st.modes.with_any(mode, |wme| wme.pane)) else {
+        return false;
+    };
+    let Some((sx, sy)) = with_state(|st| {
         st.panes.with_any(pane, |wp| {
             let grid = wp.base.grid();
             (grid.sx, grid.sy)
         })
-    })?;
+    }) else {
+        return false;
+    };
 
     let mut timer = Timer::new();
     timer.set(window_clock_timer_callback, id_bits(mode));
@@ -231,21 +235,18 @@ fn window_clock_init(
         tim: crate::libc::time(null_mut()),
         timer,
     };
-    // The pointer is taken after the data is in the table: the screen stays at its place in its
-    // box until the mode is freed.
-    let s = with_state(|st| {
-        st.modes.with_mut_any(mode, |wme| {
-            let mut data = Box::new(data);
-            let s = NonNull::from(&mut *data.screen);
-            wme.mode_data = ModeData::Clock(data);
-            s
-        })
-    })?;
+    let kept = with_state(|st| {
+        st.modes
+            .with_mut_any(mode, |wme| wme.mode_data = ModeData::Clock(Box::new(data)))
+    });
+    if kept.is_none() {
+        return false;
+    }
 
     window_clock_start_timer(mode);
     window_clock_draw_screen(mode);
 
-    Some(s)
+    true
 }
 
 fn window_clock_free(mode: ModeId) {

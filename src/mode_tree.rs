@@ -2629,20 +2629,18 @@ impl mode_tree_data {
 }
 
 /// Make the tree of a mode that has a set of functions (`ModeTreeOps`) in place of raw pointers.
-/// The result is the screen of the tree, which the mode gives to its pane. A pane that is gone
-/// has no tree: the result is none.
+/// The tree keeps the screen that the mode gives to its pane (`mode_tree_with_screen`). A pane that
+/// is gone has no tree: the result is false.
 pub fn mode_tree_start_ops(
     mode: ModeId,
     pane: PaneId,
     args: Option<&args>,
     ops: Rc<dyn ModeTreeOps>,
     menu: &'static [menu_item],
-) -> Option<NonNull<screen>> {
+) -> bool {
     // A mode that has no arguments gets the defaults of none.
     let none = args::default();
-    let screen = mode_tree_make(mode, pane, args.unwrap_or(&none), ops, menu)?;
-    // The tree keeps the screen as long as the pane shows it.
-    NonNull::new(screen.as_ptr())
+    mode_tree_make(mode, pane, args.unwrap_or(&none), ops, menu).is_some()
 }
 
 /// Run `f` on the screen of the tree of a mode (the screen that its pane shows). It gets no call if

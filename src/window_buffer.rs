@@ -281,8 +281,10 @@ fn window_buffer_init(
     _item: Option<CmdqItemId>,
     fs: Option<cmd_find_state>,
     args: Option<&args>,
-) -> Option<NonNull<screen>> {
-    let pane = with_state(|st| st.modes.with_any(mode, |wme| wme.pane))?;
+) -> bool {
+    let Some(pane) = with_state(|st| st.modes.with_any(mode, |wme| wme.pane)) else {
+        return false;
+    };
     let mut state = cmd_find_state::default();
     if let Some(fs) = &fs {
         state.copy_from(fs);
@@ -310,19 +312,21 @@ fn window_buffer_init(
         })
     });
 
-    let s = mode_tree_start_ops(
+    if !mode_tree_start_ops(
         mode,
         pane,
         args,
         Rc::new(BufferTree),
         WINDOW_BUFFER_MENU_ITEMS.as_slice(),
-    )?;
+    ) {
+        return false;
+    }
     mode_tree_zoom_id(mode, args);
 
     mode_tree_build_id(mode);
     mode_tree_draw_id(mode);
 
-    Some(s)
+    true
 }
 
 fn window_buffer_free(mode: ModeId) {
