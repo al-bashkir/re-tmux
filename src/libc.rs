@@ -1,4 +1,3 @@
-#![allow(clippy::disallowed_types)]
 #![expect(unsafe_code, reason = "FFI: calls libc")]
 
 // reexport everything in libc from this module, then override things we want to change the interface for
@@ -481,24 +480,6 @@ pub fn starts_with_nocase(s: &std::ffi::CStr, prefix: &std::ffi::CStr) -> bool {
     unsafe { ::libc::strncasecmp(s.as_ptr(), prefix.as_ptr(), prefix.to_bytes().len()) == 0 }
 }
 
-/// Find the paths that match a pattern (`glob`).
-///
-/// # Safety
-///
-/// `pattern` must point to a NUL-terminated string that lives for the call. `pglob` must be valid
-/// for a write of a `glob_t`. If the call fills `pglob`, the caller must free it with `globfree`.
-/// `errfunc` is None or a function that is sound to call with a path and an errno.
-pub unsafe fn glob(
-    pattern: *const u8,
-    flags: i32,
-    errfunc: Option<extern "C" fn(epath: *const c_char, errno: c_int) -> c_int>,
-    pglob: *mut glob_t,
-) -> i32 {
-    // SAFETY: the caller guarantees that `pattern` is a NUL-terminated string and `pglob` is
-    // writable.
-    unsafe { ::libc::glob(pattern.cast(), flags, errfunc, pglob) }
-}
-
 /// The paths that match a glob pattern, in the order that `glob` gives them. The pattern ends at
 /// its first NUL byte (C reads a string). The error is the result of `glob`.
 pub fn glob_paths(pattern: &[u8]) -> Result<Vec<Vec<u8>>, c_int> {
@@ -510,7 +491,7 @@ pub fn glob_paths(pattern: &[u8]) -> Result<Vec<Vec<u8>>, c_int> {
     // are NUL-terminated strings that are valid until then, and `gl_pathc` of them are in
     // `gl_pathv`.
     unsafe {
-        let result = glob(pattern.as_ptr().cast(), 0, None, g.as_mut_ptr());
+        let result = ::libc::glob(pattern.as_ptr(), 0, None, g.as_mut_ptr());
         if result != 0 {
             globfree(g.as_mut_ptr());
             return Err(result);
@@ -735,11 +716,11 @@ pub fn ctime_bytes(t: time_t) -> Option<Vec<u8>> {
 pub fn strtod_prefix(text: &[u8]) -> (f64, usize) {
     let mut c_text = crate::until_nul(text).to_vec();
     c_text.push(0);
-    let mut end: *mut ::libc::c_char = std::ptr::null_mut();
+    let mut end: *mut u8 = std::ptr::null_mut();
     // SAFETY: the text ends with a NUL byte, and `end` is valid for a write.
-    let value = unsafe { ::libc::strtod(c_text.as_ptr().cast(), &raw mut end) };
+    let value = unsafe { ::libc::strtod(c_text.as_ptr().cast(), (&raw mut end).cast()) };
     // SAFETY: strtod sets `end` to a position in the text, or to its start.
-    let taken = unsafe { end.cast_const().offset_from(c_text.as_ptr().cast()) };
+    let taken = unsafe { end.cast_const().offset_from(c_text.as_ptr()) };
     (value, usize::try_from(taken).unwrap_or_default())
 }
 
@@ -748,11 +729,11 @@ pub fn strtod_prefix(text: &[u8]) -> (f64, usize) {
 pub fn strtol_prefix(text: &[u8], base: c_int) -> (i64, usize) {
     let mut c_text = crate::until_nul(text).to_vec();
     c_text.push(0);
-    let mut end: *mut ::libc::c_char = std::ptr::null_mut();
+    let mut end: *mut u8 = std::ptr::null_mut();
     // SAFETY: the text ends with a NUL byte, and `end` is valid for a write.
-    let value = unsafe { ::libc::strtol(c_text.as_ptr().cast(), &raw mut end, base) };
+    let value = unsafe { ::libc::strtol(c_text.as_ptr().cast(), (&raw mut end).cast(), base) };
     // SAFETY: strtol sets `end` to a position in the text, or to its start.
-    let taken = unsafe { end.cast_const().offset_from(c_text.as_ptr().cast()) };
+    let taken = unsafe { end.cast_const().offset_from(c_text.as_ptr()) };
     (value, usize::try_from(taken).unwrap_or_default())
 }
 

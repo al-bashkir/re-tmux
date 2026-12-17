@@ -1,6 +1,3 @@
-#![allow(clippy::transmute_ptr_to_ptr)]
-#![allow(non_upper_case_globals)]
-#![allow(unused)]
 #![expect(unsafe_code, reason = "FFI: calls libevent")]
 
 use std::{
@@ -24,15 +21,13 @@ pub unsafe fn evbuffer_add_vprintf(buf: *mut evbuffer, args: std::fmt::Arguments
     unsafe { evbuffer_add(buf, s.as_ptr().cast(), s.len()) }
 }
 
-pub const EVLOOP_NO_EXIT_ON_EMPTY: i32 = 0x04;
-pub const EVLOOP_NONBLOCK: i32 = 0x02;
 pub const EVLOOP_ONCE: i32 = 0x01;
+/// For the tests: run the events that are ready, and do not wait.
+#[cfg(test)]
+pub const EVLOOP_NONBLOCK: i32 = 0x02;
 
 /// What a bufferevent error callback gets for an error (`BEV_EVENT_ERROR`).
 pub const EVBUFFER_ERROR: i16 = 0x20;
-pub const EV_CLOSED: i16 = 0x80;
-pub const EV_ET: i16 = 0x20;
-pub const EV_FINALIZE: i16 = 0x40;
 pub const EV_PERSIST: i16 = 0x10;
 pub const EV_READ: i16 = 0x02;
 pub const EV_SIGNAL: i16 = 0x08;
@@ -64,58 +59,6 @@ impl EventBase {
         // thread was started (the check above), so nothing else uses the base.
         unsafe { event_reinit(self.0.as_ptr()) == 0 }
     }
-}
-
-// /usr/include/event2/event.h
-
-/// Set up a timer event that has no argument (`evtimer_set` with a null argument).
-///
-/// # Safety
-///
-/// `ev` must be valid for a write of an `event`, and it must not be pending in an event base. It
-/// must not move or be freed until the event is deleted. `cb` must be sound to call from the
-/// event loop of the process.
-pub unsafe fn evtimer_set_no_args(
-    ev: *mut event,
-    cb: unsafe extern "C-unwind" fn(_: c_int, _: c_short, _: *mut c_void),
-) {
-    // SAFETY: the caller guarantees that `ev` is writable and not pending, and that `cb` is sound
-    // to call. The argument is null.
-    unsafe { event_set(ev, -1, 0, Some(cb), std::ptr::null_mut()) }
-}
-
-// #define evtimer_add(ev, tv)		event_add((ev), (tv))
-/// Start a timer event (`evtimer_add`).
-///
-/// # Safety
-///
-/// `ev` must point to an `event` that was set up and that stays valid and in place while it is
-/// pending. `tv` must be null or valid for a read of a `timeval`.
-pub unsafe fn evtimer_add(ev: *mut event, tv: *const timeval) -> c_int {
-    // SAFETY: the caller guarantees that `ev` is a set up event and `tv` is null or readable.
-    unsafe { event_add(ev, tv) }
-}
-
-/// Was the event set up (`evtimer_initialized`)?
-///
-/// # Safety
-///
-/// `ev` must be valid for a read of an `event`.
-pub unsafe fn evtimer_initialized(ev: *mut event) -> bool {
-    // SAFETY: the caller guarantees that `ev` is readable.
-    unsafe { event_initialized(ev) != 0 }
-}
-
-// #define evtimer_pending(ev, tv)		event_pending((ev), EV_TIMEOUT, (tv))
-/// Is the timer event pending (`evtimer_pending`)?
-///
-/// # Safety
-///
-/// `ev` must point to an `event` that was set up. `tv` must be null or valid for a write of a
-/// `timeval`.
-pub unsafe fn evtimer_pending(ev: *const event, tv: *mut libc::timeval) -> c_int {
-    // SAFETY: the caller guarantees that `ev` is a set up event and `tv` is null or writable.
-    unsafe { event_pending(ev, EV_TIMEOUT, tv) }
 }
 
 /// The callback of a libevent timer or one-shot event of an object. It gets an ID in the bits of
@@ -366,11 +309,6 @@ impl EvBuffer {
         // SAFETY: the buffer is valid, and the descriptor is open while it is borrowed.
         unsafe { evbuffer_write(self.0.as_ptr(), std::os::fd::AsRawFd::as_raw_fd(&fd)) }
     }
-
-    /// The raw evbuffer, for the libevent calls and callbacks that take one.
-    pub fn as_ptr(&self) -> *mut evbuffer {
-        self.0.as_ptr()
-    }
 }
 
 impl Default for EvBuffer {
@@ -566,11 +504,6 @@ impl EvBufferRef<'_> {
             Some(bytes)
         }
     }
-
-    /// The raw evbuffer, for the libevent calls that take one.
-    pub fn as_ptr(&self) -> *mut evbuffer {
-        self.evb.as_ptr()
-    }
 }
 
 /// Run `cb` once, at the next loop pass, with an ID in the bits of the argument (`event_once` with
@@ -675,30 +608,6 @@ pub unsafe fn EVBUFFER_DATA(x: *mut evbuffer) -> *mut u8 {
     unsafe { evbuffer_pullup(x, -1) }
 }
 
-/// The input buffer of a `bufferevent`. The result lives as long as `x`.
-///
-/// # Safety
-///
-/// `x` must point to a live `bufferevent`.
-#[expect(non_snake_case)]
-#[inline]
-pub unsafe fn EVBUFFER_INPUT(x: *mut bufferevent) -> *mut evbuffer {
-    // SAFETY: the caller guarantees that `x` is a live bufferevent.
-    unsafe { bufferevent_get_input(x) }
-}
-
-/// The output buffer of a `bufferevent`. The result lives as long as `x`.
-///
-/// # Safety
-///
-/// `x` must point to a live `bufferevent`.
-#[expect(non_snake_case)]
-#[inline]
-pub unsafe fn EVBUFFER_OUTPUT(x: *mut bufferevent) -> *mut evbuffer {
-    // SAFETY: the caller guarantees that `x` is a live bufferevent.
-    unsafe { bufferevent_get_output(x) }
-}
-
 #[repr(C)]
 pub struct __BindgenUnionField<T>(::core::marker::PhantomData<T>);
 impl<T> __BindgenUnionField<T> {
@@ -738,15 +647,6 @@ impl<T> ::core::cmp::Eq for __BindgenUnionField<T> {}
 #[derive(Debug, Copy, Clone)]
 pub struct evbuffer {
     _unused: [u8; 0],
-}
-
-#[repr(u32)]
-pub(crate) enum evbuffer_eol_style {
-    EVBUFFER_EOL_ANY = 0,
-    EVBUFFER_EOL_CRLF = 1,
-    EVBUFFER_EOL_CRLF_STRICT = 2,
-    EVBUFFER_EOL_LF = 3,
-    EVBUFFER_EOL_NUL = 4,
 }
 
 #[repr(C)]
@@ -898,11 +798,6 @@ unsafe extern "C" {
     pub fn evbuffer_write(buffer: *mut evbuffer, fd: i32) -> i32;
     pub fn evbuffer_read(buffer: *mut evbuffer, fd: i32, howmuch: i32) -> i32;
     pub fn evbuffer_readline(buffer: *mut evbuffer) -> *mut u8;
-    pub fn evbuffer_readln(
-        buffer: *mut evbuffer,
-        n_read_out: *mut usize,
-        eol_style: evbuffer_eol_style,
-    ) -> *mut u8;
     pub fn evbuffer_drain(buf: *mut evbuffer, len: usize) -> c_int;
     pub fn evbuffer_pullup(buf: *mut evbuffer, size: isize) -> *mut u8;
     pub fn bufferevent_free(bufev: *mut bufferevent);
