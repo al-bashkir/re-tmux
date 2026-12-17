@@ -1009,7 +1009,7 @@ fn window_panes_set_preview(mode: ModeId) {
 
 /// Copy `sx` by `sy` cells of the screen of a pane to the cursor: the cells as they are if the
 /// preview is not smaller than the window, else a part of them.
-fn window_panes_copy(w: &mut ScreenWriter, src: &mut screen, whole: bool, sx: u32, sy: u32) {
+fn window_panes_copy(w: &mut ScreenWriter, src: &screen, whole: bool, sx: u32, sy: u32) {
     if whole {
         let hsize = src.grid().hsize;
         w.fast_copy(src, 0, hsize, sx, sy);
@@ -1057,7 +1057,7 @@ fn window_panes_draw_pane(p: &mut PanesPaint, wp: PaneId) {
             // the scope.
             with_state(|st| {
                 st.panes.with_mut_any(wp, |wp| {
-                    window_panes_copy(&mut p.w, &mut wp.base, whole, sx, sy);
+                    window_panes_copy(&mut p.w, &wp.base, whole, sx, sy);
                 })
             });
         }

@@ -661,7 +661,7 @@ fn status_draw_over(
 
     let mut sd = ScreenWriter::start(active);
     let mut w = sd.draw();
-    w.fast_copy(&mut sl.screen, 0, 0, sx, lines);
+    w.fast_copy(&sl.screen, 0, 0, sx, lines);
     w.cursormove(ax as i32, line as i32);
     format_draw_to(&mut w, gc, aw, text, None, false);
     drop(sd);
@@ -876,7 +876,7 @@ fn status_redraw_begin(cl: &mut client, lines: u32) -> Option<(Box<screen>, scre
     let old = status_screen_replace(&mut active, sx, lines);
 
     let mut sd = ScreenWriter::start(&mut active);
-    sd.fast_copy(&mut sl.screen, 0, 0, sx, lines);
+    sd.fast_copy(&sl.screen, 0, 0, sx, lines);
     drop(sd);
     Some((active, old))
 }

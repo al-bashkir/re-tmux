@@ -34,8 +34,9 @@
 //! The writes are safe methods of the context (`screen_write_ctx`), and the safe `ScreenWriter`
 //! holds one. The unsafe code that is left is in items that carry `#[expect(unsafe_code)]` and the
 //! reason: the start and stop functions (they make and end a context from pointers), the reads of
-//! the pane and of the tty, the two copy functions (their source may be the screen of the
-//! context), and the timers and hooks that get a pane or a pointer from a caller.
+//! the pane and of the tty, and the timers and hooks that get a pane or a pointer from a caller.
+//! The copy functions are safe methods: their source is a reference, never the screen of the
+//! context.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -2188,7 +2189,7 @@ impl<'a> ScreenWriter<'a> {
 
     /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.
     #[inline]
-    pub fn fast_copy(&mut self, src: &mut screen, px: u32, py: u32, nx: u32, ny: u32) {
+    pub fn fast_copy(&mut self, src: &screen, px: u32, py: u32, nx: u32, ny: u32) {
         self.ctx.fast_copy(src, px, py, nx, ny);
     }
 
@@ -2200,14 +2201,8 @@ impl<'a> ScreenWriter<'a> {
     /// Copy a preview of `src`, `nx` by `ny` cells, to the cursor (the area around the cursor of
     /// `src` if it shows one, else the top left). `src` is only read.
     #[inline]
-    #[expect(
-        unsafe_code,
-        reason = "the preview takes the source as a pointer: it may be the screen of the context"
-    )]
-    pub fn preview(&mut self, src: &mut screen, nx: u32, ny: u32) {
-        src.grid();
-        // SAFETY: as for `fast_copy`.
-        unsafe { screen_write_preview(&raw mut self.ctx, src, nx, ny) };
+    pub fn preview(&mut self, src: &screen, nx: u32, ny: u32) {
+        self.ctx.preview(src, nx, ny);
     }
 }
 
@@ -2526,86 +2521,61 @@ macro_rules! screen_write_vnputs {
 }
 pub(crate) use screen_write_vnputs;
 
-/// Copy from another screen but without the selection stuff. Assumes the target
-/// region is already big enough.
-#[expect(
-    unsafe_code,
-    reason = "the source is a pointer: it may be the screen of the context, so a reference to both would alias"
-)]
-pub unsafe fn screen_write_fast_copy(
-    ctx: *mut screen_write_ctx,
-    src: *mut screen,
-    px: u32,
-    py: u32,
-    nx: u32,
-    ny: u32,
-) {
-    // SAFETY: the contract of the module. `src` is a screen with a grid. A reference to its grid
-    // lives for one expression, so it is no matter if `src` is the screen of the context.
-    unsafe {
-        let s = (*ctx).s;
+impl screen_write_ctx<'_> {
+    /// Copy from another screen but without the selection stuff: `nx` by `ny` cells from `src` at
+    /// (`px`, `py`) to the cursor. Assumes the target region is already big enough. `src` is only
+    /// read. It is never the screen of the context: the callers write to a screen of their own
+    /// (the context borrows it, or the pane that owns it is not in a scope), and read another one.
+    /// This stops the process if it is (the copy would read what it writes).
+    pub fn fast_copy(&mut self, src: &screen, px: u32, py: u32, nx: u32, ny: u32) {
+        assert!(
+            !std::ptr::eq(src, self.s),
+            "screen_write_fast_copy: the source is the screen of the context"
+        );
         let mut ttyctx = screen_write_new_ttyctx();
-        let gd = screen_grid(src);
-        let mut gc: grid_cell;
-        let cx = (*s).cx;
-        let cy = (*s).cy;
+        let gd = src.grid();
+        let (cx, cy) = self.cursor();
 
         if nx == 0 || ny == 0 {
             return;
         }
 
         for yy in py..(py + ny) {
-            if yy >= (*gd).hsize + (*gd).sy {
+            if yy >= gd.hsize + gd.sy {
                 break;
             }
-            (*s).cx = cx;
-            (*ctx).initctx(&mut ttyctx, 0, 0);
+            self.screen_mut().cx = cx;
+            self.initctx(&mut ttyctx, 0, 0);
             // The cells are copied to the cx column on, and only the visible ones are written. C
             // takes the ranges from the source column and stops the line at the first cell that
             // is not visible, which leaves the rest of the line out of the screen.
-            let visible = (*ctx).visible_ranges(cx, (*s).cy, nx);
+            let visible = self.visible_ranges(cx, self.screen().cy, nx);
             for xx in px..(px + nx) {
-                if xx >= grid_get_line(&mut *gd, yy).cellsize as u32
-                    && (*s).cx >= grid_get_line(&mut *screen_grid(s), (*s).cy).cellsize as u32
+                let (scx, scy) = self.cursor();
+                if xx >= gd.linedata[yy as usize].cellsize as u32
+                    && scx >= grid_get_line(self.screen_mut().grid_mut(), scy).cellsize as u32
                 {
                     break;
                 }
-                gc = grid_get_cell(&*gd, xx, yy);
+                let gc = grid_get_cell(gd, xx, yy);
                 if xx + gc.data.width as u32 > px + nx {
                     break;
                 }
-                grid_view_set_cell(&mut *screen_grid(s), (*s).cx, (*s).cy, &gc);
-                if visible
-                    .iter()
-                    .any(|&(c, n)| (*s).cx >= c && (*s).cx - c < n)
-                {
+                grid_view_set_cell(self.screen_mut().grid_mut(), scx, scy, &gc);
+                if visible.iter().any(|&(c, n)| scx >= c && scx - c < n) {
                     ttyctx.flags &=
                         tty_ctx_flags::TTY_CTX_OVERLAY_SYNC | tty_ctx_flags::TTY_CTX_SYNC;
-                    (*ctx).tty_send_cell(tty_cmd_cell, &mut ttyctx, &gc);
+                    self.tty_send_cell(tty_cmd_cell, &mut ttyctx, &gc);
                 }
                 ttyctx.ocx += 1;
-                (*s).cx += 1;
+                self.screen_mut().cx += 1;
             }
-            (*s).cy += 1;
+            self.screen_mut().cy += 1;
         }
 
-        (*s).cx = cx;
-        (*s).cy = cy;
-    }
-}
-
-impl screen_write_ctx<'_> {
-    /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor, without the selection.
-    /// `src` is only read, and it is not the screen of the context (the context borrows that one).
-    #[expect(
-        unsafe_code,
-        reason = "the copy takes the source as a pointer: it may be the screen of the context"
-    )]
-    pub fn fast_copy(&mut self, src: &mut screen, px: u32, py: u32, nx: u32, ny: u32) {
-        src.grid();
-        // SAFETY: the context is valid for the whole life of `self` (the contract of the start
-        // functions), `src` has a grid (checked above), and it is not the screen of the context.
-        unsafe { screen_write_fast_copy(self, src, px, py, nx, ny) };
+        let s = self.screen_mut();
+        s.cx = cx;
+        s.cy = cy;
     }
 }
 
@@ -2640,49 +2610,44 @@ fn screen_write_box_border_set(lines: box_lines, cell_type: cell_type, gc: &mut 
     }
 }
 
-/// Write a preview version of a window. Assumes target area is big enough and already cleared.
-#[expect(
-    unsafe_code,
-    reason = "the source is a pointer: it may be the screen of the context, so a reference to both would alias"
-)]
-pub unsafe fn screen_write_preview(ctx: *mut screen_write_ctx, src: *mut screen, nx: u32, ny: u32) {
-    // SAFETY: the contract of the module. `src` is a screen with a grid (a pane screen is read
-    // here, so only a pointer is kept: its grid is not borrowed across the copy).
-    unsafe {
-        let s = (*ctx).s;
-
-        let cx = (*s).cx;
-        let cy = (*s).cy;
+impl screen_write_ctx<'_> {
+    /// Write a preview version of a window: `nx` by `ny` cells of `src` to the cursor (the area
+    /// around the cursor of `src` if it shows one, else the top left). Assumes target area is big
+    /// enough and already cleared. `src` is only read (see `fast_copy`).
+    pub fn preview(&mut self, src: &screen, nx: u32, ny: u32) {
+        // A screen with no grid stops the process here, as it does in `fast_copy`.
+        let hsize = src.grid().hsize;
+        let (cx, cy) = self.cursor();
 
         // If the cursor is on, pick the area around the cursor, otherwise use
         // the top left.
         let mut px: u32;
         let mut py: u32;
-        if (*src).mode.intersects(mode_flag::MODE_CURSOR) {
-            px = (*src).cx;
+        if src.mode.intersects(mode_flag::MODE_CURSOR) {
+            px = src.cx;
             if px < nx / 3 {
                 px = 0;
             } else {
                 px -= nx / 3;
             }
-            if px + nx > (*src).size_x() {
-                if nx > (*src).size_x() {
+            if px + nx > src.size_x() {
+                if nx > src.size_x() {
                     px = 0;
                 } else {
-                    px = (*src).size_x() - nx;
+                    px = src.size_x() - nx;
                 }
             }
-            py = (*src).cy;
+            py = src.cy;
             if py < ny / 3 {
                 py = 0;
             } else {
                 py -= ny / 3;
             }
-            if py + ny > (*src).size_y() {
-                if ny > (*src).size_y() {
+            if py + ny > src.size_y() {
+                if ny > src.size_y() {
                     py = 0;
                 } else {
-                    py = (*src).size_y() - ny;
+                    py = src.size_y() - ny;
                 }
             }
         } else {
@@ -2690,16 +2655,16 @@ pub unsafe fn screen_write_preview(ctx: *mut screen_write_ctx, src: *mut screen,
             py = 0;
         }
 
-        screen_write_fast_copy(ctx, src, px, (*screen_grid(src)).hsize + py, nx, ny);
+        self.fast_copy(src, px, hsize + py, nx, ny);
 
-        if (*src).mode.intersects(mode_flag::MODE_CURSOR) {
-            let mut gc = grid_view_get_cell(&*screen_grid(src), (*src).cx, (*src).cy);
+        if src.mode.intersects(mode_flag::MODE_CURSOR) {
+            let mut gc = grid_view_get_cell(src.grid(), src.cx, src.cy);
             gc.attr |= grid_attr::GRID_ATTR_REVERSE;
-            (*ctx).set_cursor(
-                cx as i32 + ((*src).cx - px) as i32,
-                cy as i32 + ((*src).cy - py) as i32,
+            self.set_cursor(
+                cx as i32 + (src.cx - px) as i32,
+                cy as i32 + (src.cy - py) as i32,
             );
-            (*ctx).cell(&gc);
+            self.cell(&gc);
         }
     }
 }
@@ -3926,17 +3891,12 @@ mod tests {
 
     /// Copy `nx` cells of a line with `src` to a line with `dst`: what the target holds.
     fn fast_copy(src: &[u8], dst: &[u8], nx: u32) -> Vec<u8> {
-        // SAFETY: the screens and their grids live until the end of the call; the
-        // context has no pane, so nothing is written to a terminal.
-        unsafe {
-            let mut s = line_screen(8, src);
-            let mut d = line_screen(8, dst);
-            let mut ctx = screen_write_start(&raw mut d);
-            screen_write_fast_copy(&raw mut ctx, &raw mut s, 0, 0, nx, 1);
-            screen_write_stop(&raw mut ctx);
-            // The grids of `s` and `d` are dropped with them.
-            line_text(&d, 8)
-        }
+        let s = line_screen(8, src);
+        let mut d = line_screen(8, dst);
+        let mut ctx = screen_write_start_screen(&mut d, WriteTarget::None);
+        ctx.fast_copy(&s, 0, 0, nx, 1);
+        ctx.stop();
+        line_text(&d, 8)
     }
 
     #[test]
@@ -3952,6 +3912,24 @@ mod tests {
         assert_eq!(fast_copy(b"abc", b"XY", 6), b"abc     ");
     }
 
+    #[test]
+    fn a_preview_shows_the_top_left_or_the_area_around_the_cursor() {
+        let mut src = line_screen(8, b"abcdefgh");
+        let mut dst = line_screen(8, b"");
+        screen_write_start_screen(&mut dst, WriteTarget::None).preview(&src, 4, 1);
+        assert_eq!(line_text(&dst, 4), b"abcd");
+
+        // The area starts a third of its width before the cursor.
+        src.mode |= mode_flag::MODE_CURSOR;
+        src.cx = 5;
+        let mut dst = line_screen(8, b"");
+        screen_write_start_screen(&mut dst, WriteTarget::None).preview(&src, 3, 1);
+        assert_eq!(line_text(&dst, 3), b"efg");
+        // The cell under the cursor is written again with the reverse attribute.
+        let attr = grid_get_cell(dst.grid(), 1, 0).attr;
+        assert!(attr.intersects(grid_attr::GRID_ATTR_REVERSE));
+    }
+
     /// A cell with the byte `ch` as its text.
     fn byte_cell(ch: u8) -> grid_cell {
         let mut gc = GRID_DEFAULT_CELL;
@@ -3962,13 +3940,13 @@ mod tests {
     #[test]
     fn a_writer_writes_cells_and_copies_from_a_screen() {
         let mut s = line_screen(8, b"");
-        let mut src = line_screen(8, b"xyz");
+        let src = line_screen(8, b"xyz");
         {
             let mut w = ScreenWriter::start(&mut s);
             w.cell(&byte_cell(b'a'));
             w.cell(&byte_cell(b'b'));
             assert_eq!(w.screen().cx, 2);
-            w.fast_copy(&mut src, 0, 0, 3, 1);
+            w.fast_copy(&src, 0, 0, 3, 1);
             assert_eq!(w.screen().cx, 2);
         }
         assert_eq!(line_text(&s, 6), b"abxyz ");

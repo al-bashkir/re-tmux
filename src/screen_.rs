@@ -11,8 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use crate::options_::*;
 use crate::*;
@@ -37,24 +36,6 @@ pub struct screen_sel {
 
 /// The most titles that the stack keeps.
 const TITLES_MAX: usize = 10;
-
-/// The grid of a screen (adapter for code that holds a raw pointer to a screen: the grid is
-/// reached through this function, so that the way the screen holds it can change in one place).
-/// The pointer is null for a screen that has no grid. The grid is in a Box, so it does not move
-/// until the screen is freed or initialised again.
-///
-/// # Safety
-/// `s` points to a screen that is valid.
-#[expect(
-    unsafe_code,
-    reason = "callers hold a raw screen pointer, and the grid is read as a pointer, not as a reference"
-)]
-pub unsafe fn screen_grid(s: *const screen) -> *mut grid {
-    // SAFETY: an `Option<Box<grid>>` is a pointer that is null for `None`. The value is read as a
-    // pointer, so no reference to the grid is made (a write through the result is not a write
-    // through a shared reference).
-    unsafe { (&raw const (*s).grid).cast::<*mut grid>().read() }
-}
 
 impl screen {
     /// The grid of the screen. This panics if the screen has no grid (it is not initialised).
@@ -97,23 +78,6 @@ impl screen {
     /// The path, without the NUL (none until a program sets it).
     pub fn path(&self) -> Option<&[u8]> {
         self.path.as_deref().map(|p| p.to_bytes())
-    }
-
-    /// The title as a C string. It is valid until the title changes or the screen is freed; it is
-    /// "" for a screen that is not initialised. Only a test reads it: the code reads `title`.
-    #[cfg(test)]
-    pub fn title_ptr(&self) -> *const u8 {
-        self.title
-            .as_deref()
-            .map_or(c"".as_ptr(), |t| t.as_ptr())
-            .cast()
-    }
-
-    /// The path as a C string, null if there is none. It is valid until the path changes or the
-    /// screen is freed. Only a test reads it: the code reads `path`.
-    #[cfg(test)]
-    pub fn path_ptr(&self) -> *const u8 {
-        self.path.as_deref().map_or(null(), |p| p.as_ptr().cast())
     }
 }
 
@@ -977,10 +941,6 @@ pub fn screen_mode_to_string(mode: mode_flag) -> String {
 }
 
 #[cfg(test)]
-#[expect(
-    unsafe_code,
-    reason = "a test makes a zeroed screen, and the tests read the C strings of a screen and a global option set"
-)]
 mod tests {
     use super::*;
 
@@ -1194,18 +1154,6 @@ mod tests {
         assert!(!screen_select_cell(&s, &mut dst, &src));
     }
 
-    // Some code makes a `screen` from zeroed memory, so all zero bytes must be a screen with no
-    // hyperlinks.
-    #[test]
-    fn a_zeroed_screen_has_no_hyperlinks() {
-        assert_eq!(size_of::<Option<HyperlinksId>>(), size_of::<u64>());
-        // SAFETY: the only type in screen with a rule on its bytes is Option<HyperlinksId>,
-        // for which all zero bytes are None; the test reads that field only.
-        let s: screen = unsafe { std::mem::zeroed() };
-        assert!(s.hyperlinks.is_none());
-        std::mem::forget(s);
-    }
-
     // The title and the path stop at the first NUL, a name that is not valid UTF-8 is refused (the
     // old one stays), and a program cannot start a command with #(.
     #[test]
@@ -1214,10 +1162,7 @@ mod tests {
         let mut s = screen::default();
         assert_eq!(s.title(), b"");
         assert_eq!(s.path(), None);
-        assert!(s.path_ptr().is_null());
-        // SAFETY: the pointer is a C string that `title_ptr` gives.
-        let title = unsafe { CStr::from_ptr(s.title_ptr().cast()) }.to_bytes();
-        assert_eq!(title, b"");
+        assert_eq!(s.title(), b"");
 
         assert!(screen_set_title(&mut s, b"a#(b)\0c", true));
         assert_eq!(s.title(), b"a_(b)");
@@ -1230,9 +1175,7 @@ mod tests {
         assert_eq!(s.path(), Some(&b"/tmp/a\\\\b"[..]));
         assert!(!screen_set_path(&mut s, b"\xff", false));
         assert_eq!(s.path(), Some(&b"/tmp/a\\\\b"[..]));
-        // SAFETY: the pointer is a C string that `path_ptr` gives.
-        let path = unsafe { CStr::from_ptr(s.path_ptr().cast()) }.to_bytes();
-        assert_eq!(path, b"/tmp/a\\\\b");
+        assert_eq!(s.path().unwrap_or_default(), b"/tmp/a\\\\b");
     }
 
     // The stack gives the titles back newest first, keeps ten, and a pop on an empty stack does

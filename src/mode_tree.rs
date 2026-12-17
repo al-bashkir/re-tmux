@@ -266,7 +266,7 @@ impl<'a> TreeCtx<'a> {
         // server code, so the scope of the pane is safe.
         with_state(|st| {
             st.panes
-                .with_mut_any(pane, |wp| self.w.preview(&mut wp.base, nx, ny))
+                .with_mut_any(pane, |wp| self.w.preview(&wp.base, nx, ny))
         });
     }
 
@@ -296,7 +296,7 @@ impl<'a> TreeCtx<'a> {
         // server code, so the scope of the client is safe.
         with_state(|st| {
             st.clients.with_mut_any(client, |c| {
-                self.w.fast_copy(&mut c.status.screen, 0, 0, nx, ny);
+                self.w.fast_copy(&c.status.screen, 0, 0, nx, ny);
             })
         });
     }

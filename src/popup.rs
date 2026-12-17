@@ -262,7 +262,7 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
 
             if pd.border_lines == box_lines::BOX_LINES_NONE {
                 out.cursormove(0, 0);
-                out.fast_copy(&mut pd.s, 0, 0, pd.sx, pd.sy);
+                out.fast_copy(&pd.s, 0, 0, pd.sx, pd.sy);
             } else if pd.sx > 2 && pd.sy > 2 {
                 out.box_(
                     pd.sx,
@@ -272,7 +272,7 @@ fn popup_draw_cb(c: ClientId, id: PopupId) {
                     pd.title.as_deref(),
                 );
                 out.cursormove(1, 1);
-                out.fast_copy(&mut pd.s, 0, 0, pd.sx - 2, pd.sy - 2);
+                out.fast_copy(&pd.s, 0, 0, pd.sx - 2, pd.sy - 2);
             }
         }
 

@@ -45,7 +45,7 @@ impl<'a, 'b> DrawCtx<'a, 'b> {
     }
 
     /// Copy `nx` by `ny` cells from `src` at (`px`, `py`) to the cursor. `src` is only read.
-    pub fn fast_copy(&mut self, src: &mut screen, px: u32, py: u32, nx: u32, ny: u32) {
+    pub fn fast_copy(&mut self, src: &screen, px: u32, py: u32, nx: u32, ny: u32) {
         self.ctx.fast_copy(src, px, py, nx, ny);
     }
 
@@ -247,7 +247,7 @@ impl FormatLayout<'_, '_, '_> {
         self.out
             .cursormove(self.ocx.wrapping_add(offset) as c_int, self.ocy as c_int);
         self.out
-            .fast_copy(&mut self.s[part as usize], start, 0, width, 1);
+            .fast_copy(&self.s[part as usize], start, 0, width, 1);
         format_update_ranges(self.frs, part, offset, start, width);
     }
 
@@ -274,7 +274,7 @@ impl FormatLayout<'_, '_, '_> {
             self.out
                 .cursormove((self.ocx + offset) as c_int, self.ocy as c_int);
             self.out
-                .fast_copy(&mut self.s[Part::ListLeft as usize], 0, 0, left_cx, 1);
+                .fast_copy(&self.s[Part::ListLeft as usize], 0, 0, left_cx, 1);
             offset += left_cx;
             start += left_cx;
             width -= left_cx;
@@ -286,7 +286,7 @@ impl FormatLayout<'_, '_, '_> {
                 self.ocy as c_int,
             );
             self.out
-                .fast_copy(&mut self.s[Part::ListRight as usize], 0, 0, right_cx, 1);
+                .fast_copy(&self.s[Part::ListRight as usize], 0, 0, right_cx, 1);
             width -= right_cx;
         }
 
