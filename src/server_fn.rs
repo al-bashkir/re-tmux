@@ -11,8 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![forbid(unsafe_code)]
 
 use crate::compat::imsg::{IMSG_HEADER_SIZE, MAX_IMSGSIZE};
 use crate::libc::{WEXITSTATUS, WIFEXITED, WIFSIGNALED, WTERMSIG};
@@ -372,16 +371,10 @@ pub fn tty_update_client_offset_id(c: ClientId) {
     tty_update_client_offset(c);
 }
 
-/// Run `f` on the terminal of a client. A client that is gone gives none. `f` writes to the terminal
-/// only: it frees no client and runs no code that does.
+/// Run `f` on the terminal of a client. A client that is gone gives none. `f` runs in a scope of the
+/// table of clients: it writes to the terminal only, and calls no server code.
 pub fn with_client_tty<R>(c: ClientId, f: impl FnOnce(&mut tty) -> R) -> Option<R> {
-    let c = client_ptr_any(c);
-    if c.is_null() {
-        return None;
-    }
-    // SAFETY: the table gave the pointer of a client just now, so its terminal is valid. Nothing
-    // else holds a reference of the terminal while `f` runs (see above).
-    Some(f(unsafe { &mut (*c).tty }))
+    with_state(|st| st.clients.with_mut_any(c, |client| f(&mut client.tty)))
 }
 
 /// Ask the terminal of a client for its clipboard (adapter for the commands that have a client ID).
@@ -658,7 +651,7 @@ fn server_close_pane_files(wp: PaneId) {
 /// Draw the text of the format at the bottom line of the pane, below the output. Nothing happens if
 /// the pane is gone.
 fn server_draw_exit_format(id: PaneId, format: &str, sx: u32, sy: u32) {
-    if with_state(|st| st.panes.find(id)).is_none() {
+    if !with_state(|st| st.panes.contains(id)) {
         return;
     }
     let gc = GRID_DEFAULT_CELL;
@@ -979,5 +972,32 @@ mod tests {
         assert_eq!(flag(b"pause-after="), None);
         assert_eq!(flag(b"read-only"), None);
         assert_eq!(flag(b""), None);
+    }
+
+    #[test]
+    fn the_terminal_of_a_client_is_changed_in_a_scope_of_the_client_table() {
+        let id = ClientId(9100);
+        with_state(|st| st.clients.insert(id, client::new(9100), 0));
+        assert_eq!(
+            with_client_tty(id, |tty| {
+                tty.sx = 7;
+                tty.sx
+            }),
+            Some(7)
+        );
+        tty_set_size_id(id, 80, 24, 0, 0);
+        assert_eq!(with_client(id, |c| (c.tty.sx, c.tty.sy)), Some((80, 24)));
+        // A client that is closed but not freed has a terminal, a client that is gone has none.
+        with_state(|st| st.clients.close(id));
+        assert!(with_client_tty(id, |_| ()).is_some());
+        assert!(with_client_tty(ClientId(9101), |_| ()).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "with: table borrowed by with_mut")]
+    fn a_read_of_the_client_table_inside_the_terminal_scope_panics() {
+        let id = ClientId(9102);
+        with_state(|st| st.clients.insert(id, client::new(9102), 0));
+        with_client_tty(id, |_| with_client(id, |_| ()));
     }
 }
