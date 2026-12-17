@@ -4,8 +4,7 @@
 //! It has a safe signature: a file descriptor comes in as `BorrowedFd`, data as a slice, and an
 //! error comes out as `Errno`. A function does not retry: the caller handles `EINTR` and
 //! `EAGAIN`, as the C code does. Each `unsafe` block has one call and a `// SAFETY:` comment.
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![expect(unsafe_code, reason = "FFI: calls libc")]
 
 use std::fmt;
 use std::io::IoSlice;

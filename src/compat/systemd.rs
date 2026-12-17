@@ -1,5 +1,4 @@
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![expect(unsafe_code, reason = "FFI: calls the C code of systemd")]
 
 use std::os::fd::{FromRawFd, OwnedFd};
 

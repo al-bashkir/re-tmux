@@ -1,5 +1,4 @@
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![expect(unsafe_code, reason = "FFI: calls libutempter")]
 
 use core::ffi::{CStr, c_char, c_int};
 use std::os::fd::{AsRawFd, BorrowedFd};

@@ -90,6 +90,7 @@ allow_attributes                    = "warn"
 # allow_attributes_without_reason     = "warn"
 # as_conversions                      = "warn"
 shadow_same                         = "warn"
+undocumented_unsafe_blocks          = "deny" # every unsafe block has a SAFETY comment
 unused_result_ok                    = "warn"
 
 # Disabled by Default (pedantic): enabled

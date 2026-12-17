@@ -14,8 +14,7 @@
 
 // a custom version of setproctitle which just supports our usage:
 // setproctitle( c!("%s (%s)"), name, socket_path);
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![expect(unsafe_code, reason = "FFI: calls libc (snprintf and prctl)")]
 
 /// Set the name of the process to `tmux: NAME (SOCKET)`, cut to the 15 bytes that the kernel keeps.
 ///

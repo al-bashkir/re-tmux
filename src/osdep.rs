@@ -13,7 +13,7 @@
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 // Only the code for macOS uses `unsafe`: a Linux build has none left.
-#![cfg_attr(target_os = "macos", expect(unsafe_code, reason = "not converted yet"))]
+#![cfg_attr(target_os = "macos", expect(unsafe_code, reason = "FFI: calls libc"))]
 #[cfg(target_os = "macos")]
 use crate::libc;
 use crate::*;

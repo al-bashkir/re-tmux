@@ -1,7 +1,7 @@
 #![allow(clippy::transmute_ptr_to_ptr)]
 #![allow(non_upper_case_globals)]
 #![allow(unused)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![expect(unsafe_code, reason = "FFI: calls libevent")]
 
 use std::{
     ffi::{c_int, c_short, c_void},

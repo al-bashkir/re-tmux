@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_types)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![expect(unsafe_code, reason = "FFI: calls libc")]
 
 // reexport everything in libc from this module, then override things we want to change the interface for
 pub use ::libc::*;

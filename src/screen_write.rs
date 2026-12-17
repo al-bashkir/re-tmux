@@ -34,7 +34,6 @@
 //!
 //! The copy functions take their source as a reference, and it is never the screen of the context.
 #![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::marker::PhantomData;
 
