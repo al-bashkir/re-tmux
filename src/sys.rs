@@ -531,6 +531,16 @@ pub(crate) enum Fork {
 /// The child of a pane (`spawn_process` in spawn.rs) runs these steps, in the order of tmux 3.8
 /// (`spawn_pane` of spawn.c), and no other:
 ///
+/// 0. Only in a build with the features `systemd` and `cgroups`: the child moves itself into a new
+///    scope of the user manager of systemd (`CgroupRequest::run` in compat/systemd.rs). It talks to
+///    the bus, reads `/dev/urandom` and allocates: this is the one exception to the rule above. It
+///    is safe because: the allocator of glibc is safe to use in the child of a fork (it has
+///    handlers for the fork); the step reads no environment, because the request was made before
+///    the fork (`CgroupRequest::prepare`, with the values that tmux 3.8 reads in the child: the
+///    parent of the child is the server, and its environment is the one of the server); it takes no
+///    lock of std or of retmux, except the one of the log, which it takes with `try_lock`
+///    (`log_debug_child`: the line is left out if the lock is held); and the sockets and the files
+///    of std have no lock that spans the process.
 /// 1. `PWD` goes into the environment. 3.8 does it in the child, on the environment object that
 ///    the child owns, so no later step can see a difference: here it goes into the object before
 ///    the fork, and the array of the child is made from it.

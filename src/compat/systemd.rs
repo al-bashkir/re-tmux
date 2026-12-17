@@ -1,12 +1,19 @@
 #![forbid(unsafe_code)]
 //! What tmux 3.8 does with systemd (`compat/systemd.c`), without libsystemd: the socket that
-//! systemd made (socket activation, `sd_listen_fds` of libsystemd v259). The code of libsystemd
-//! that this needs is written here in safe Rust.
+//! systemd made (socket activation, `sd_listen_fds` of libsystemd v259), and the move of a pane
+//! into a new scope of the user manager (with the feature `cgroups`; see `systemd_bus.rs` and
+//! `systemd_cgroup.rs`). The code of libsystemd that this needs is written in safe Rust.
 
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
+#[cfg(feature = "cgroups")]
+use std::time::{Duration, Instant};
 
+#[cfg(feature = "cgroups")]
+use super::systemd_bus::{Bus, Call, CallError, Message, Writer};
+#[cfg(feature = "cgroups")]
+use super::systemd_cgroup as cgroup;
 use crate::client_flag;
 use crate::server::server_create_socket;
 use crate::set_socket_path;
@@ -194,6 +201,205 @@ fn parse_pid(s: &[u8]) -> Result<u32, Errno> {
     }
 }
 
+/// The match rule for the signal that tells that a job of the manager has ended.
+#[cfg(feature = "cgroups")]
+const JOB_REMOVED_MATCH: &str = "type='signal',sender='org.freedesktop.systemd1',\
+    path='/org/freedesktop/systemd1',interface='org.freedesktop.systemd1.Manager',\
+    member='JobRemoved'";
+
+/// What the move of a pane into a new scope needs from the server: the address of the bus and the
+/// slice and the unit of the server. They are made before the fork (`prepare`), where it is safe to
+/// read the environment and to allocate, and the child that `run`s the move has the same values as
+/// the child of tmux 3.8, which reads them after the fork: its parent is the server, and its
+/// environment is the one of the server.
+#[cfg(feature = "cgroups")]
+pub struct CgroupRequest {
+    address: Option<Vec<u8>>,
+    runtime_dir: Option<Vec<u8>>,
+    /// The slice of the server (`sd_pid_get_user_slice`), if it has one.
+    user_slice: Option<Vec<u8>>,
+    /// The unit of the server (`sd_pid_get_user_unit`, or else `sd_pid_get_unit`), if it has one.
+    unit: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "cgroups")]
+impl CgroupRequest {
+    /// Read the values of this process (the future parent of the child).
+    pub fn prepare() -> CgroupRequest {
+        use std::os::unix::ffi::OsStringExt;
+        let var = |name: &str| std::env::var_os(name).map(OsStringExt::into_vec);
+        let path = cgroup::pid_path_shifted(std::process::id()).ok();
+        let path = path.as_deref();
+        CgroupRequest {
+            address: var("DBUS_SESSION_BUS_ADDRESS"),
+            runtime_dir: var("XDG_RUNTIME_DIR"),
+            user_slice: path.and_then(|p| cgroup::user_slice(p).ok()),
+            unit: path.and_then(|p| cgroup::user_unit(p).or_else(|_| cgroup::unit(p)).ok()),
+        }
+    }
+
+    /// Move the calling process (the child of a pane, before it runs its program) into a new
+    /// scope of the user manager of systemd, for systemd-oomd (`systemd_move_to_new_cgroup`). The
+    /// error is the text for the log.
+    pub fn run(&self) -> Result<(), Vec<u8>> {
+        let start = Instant::now();
+        let fail = |what: &str, e: Errno| format!("{what}: {e}").into_bytes();
+
+        let mut bus = Bus::connect(self.address.as_deref(), self.runtime_dir.as_deref())
+            .map_err(|e| fail("failed to connect to session bus", e))?;
+        // Start watching for JobRemoved events. The steps of the connection that sd-bus makes
+        // when it is asked for the match (the authentication and `Hello`) fail here as well.
+        bus.hello()
+            .and_then(|()| bus.add_match(JOB_REMOVED_MATCH))
+            .map_err(|e| fail("failed to create match signal", e))?;
+
+        let uuid = random_uuid().map_err(|e| fail("failed to generate uuid", e))?;
+        let (pid, parent_pid) = (std::process::id(), std::os::unix::process::parent_id());
+        let body = transient_unit_body(
+            &scope_name(&uuid),
+            &format!("tmux child pane {pid} launched by process {parent_pid}"),
+            self.user_slice.as_deref().unwrap_or(b"app-tmux.slice"),
+            pid,
+            self.unit.as_deref(),
+        );
+        let reply = bus
+            .call(
+                &Call {
+                    destination: "org.freedesktop.systemd1",
+                    path: "/org/freedesktop/systemd1",
+                    interface: "org.freedesktop.systemd1.Manager",
+                    member: "StartTransientUnit",
+                    signature: "ssa(sv)a(sa(sv))",
+                    body,
+                },
+                Duration::from_secs(1),
+            )
+            .map_err(|e| match e {
+                CallError::Remote(Some(text)) => {
+                    [&b"StartTransientUnit call failed: "[..], &text].concat()
+                }
+                CallError::Remote(None) => {
+                    fail("StartTransientUnit call failed", Errno(::libc::EIO))
+                }
+                CallError::Errno(e) => fail("StartTransientUnit call failed", e),
+            })?;
+
+        // The job (an object path) of the reply.
+        let parse_error = |e| fail("failed to parse method reply", e);
+        if reply.signature != b"o" {
+            return Err(parse_error(Errno(::libc::EBADMSG)));
+        }
+        let job = reply.reader().string().map_err(parse_error)?.to_vec();
+
+        // Wait until the job has ended, at most 1 second after the start. The messages that came
+        // before the reply are handled first.
+        let deadline = start + Duration::from_secs(1);
+        loop {
+            let message = bus
+                .next_message(deadline)
+                .map_err(|e| fail("failed waiting for cgroup allocation", e))?;
+            match message {
+                Some(message) if is_job_removed(&message, &job) => return Ok(()),
+                Some(_) => {}
+                // 3.8 sets the cause "timeout waiting for cgroup allocation" here, but it returns 0
+                // for this case, so spawn logs nothing: the same here.
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+/// Is a message the signal `JobRemoved` for a job (`job_removed_handler` of compat/systemd.c)? The
+/// body of the signal is the id, the path of the job, the unit and the result.
+#[cfg(feature = "cgroups")]
+fn is_job_removed(message: &Message, job: &[u8]) -> bool {
+    if !message.is_signal()
+        || message.path != b"/org/freedesktop/systemd1"
+        || message.interface != b"org.freedesktop.systemd1.Manager"
+        || message.member != b"JobRemoved"
+    {
+        return false;
+    }
+    let mut body = message.reader();
+    body.u32().is_ok() && body.string().is_ok_and(|path| path == job)
+}
+
+/// 16 random bytes that are a UUID of version 4 (`sd_id128_randomize`).
+#[cfg(feature = "cgroups")]
+fn random_uuid() -> Result<[u8; 16], Errno> {
+    use std::io::Read;
+    let mut id = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut id))
+        .map_err(|e| Errno(e.raw_os_error().unwrap_or(::libc::EIO)))?;
+    Ok(v4_uuid(id))
+}
+
+/// `id128_make_v4_uuid`: the version and the variant of a UUID.
+#[cfg(feature = "cgroups")]
+fn v4_uuid(mut id: [u8; 16]) -> [u8; 16] {
+    id[6] = (id[6] & 0x0F) | 0x40;
+    id[8] = (id[8] & 0x3F) | 0x80;
+    id
+}
+
+/// The name of the scope: `tmux-spawn-` and the UUID in the form `8-4-4-4-12`, in lower case.
+#[cfg(feature = "cgroups")]
+fn scope_name(id: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    let mut name = String::from("tmux-spawn-");
+    for (i, byte) in id.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            name.push('-');
+        }
+        let _ = write!(name, "{byte:02x}");
+    }
+    name + ".scope"
+}
+
+/// The body of `StartTransientUnit`, in the order of tmux 3.8: the name, the mode, the properties
+/// (`Description`, `SendSIGHUP`, `Slice`, `PIDs`, `CollectMode`, and `Before` and `PartOf` if the
+/// server has a unit) and the aux units, which are none.
+#[cfg(feature = "cgroups")]
+fn transient_unit_body(
+    name: &str,
+    description: &str,
+    slice: &[u8],
+    pid: u32,
+    unit: Option<&[u8]>,
+) -> Vec<u8> {
+    // One property: the name, and the value as a variant (its type, then the value).
+    fn property(w: &mut Writer, name: &str, kind: &str, value: impl FnOnce(&mut Writer)) {
+        w.begin_struct();
+        w.string(name.as_bytes());
+        w.signature(kind);
+        value(w);
+    }
+    let mut w = Writer::new();
+    w.string(name.as_bytes());
+    // Mode: fail if there is a queued unit with the same name.
+    w.string(b"fail");
+    w.array(8, |w| {
+        property(w, "Description", "s", |w| w.string(description.as_bytes()));
+        // The shells of the pane end with SIGHUP: bash and others ignore SIGTERM.
+        property(w, "SendSIGHUP", "b", |w| w.bool(true));
+        property(w, "Slice", "s", |w| w.string(slice));
+        property(w, "PIDs", "au", |w| w.array(4, |w| w.u32(pid)));
+        // Clean up the scope even if it fails.
+        property(w, "CollectMode", "s", |w| w.string(b"inactive-or-failed"));
+        // The scope is part of the unit of the server, and starts before it, so that systemd does
+        // not stop it first.
+        if let Some(unit) = unit {
+            for key in ["Before", "PartOf"] {
+                property(w, key, "as", |w| w.array(4, |w| w.string(unit)));
+            }
+        }
+    });
+    // The aux units are not used, and are an empty array.
+    w.array(8, |_| {});
+    w.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +516,75 @@ mod tests {
             (Ok(a), Ok(b)) => assert_eq!(a, b),
             (Err(Errno(::libc::EOPNOTSUPP | ::libc::ENOSYS)), _) => {}
             (a, b) => panic!("{a:?} {b:?}"),
+        }
+    }
+
+    #[cfg(feature = "cgroups")]
+    #[test]
+    fn the_name_of_a_scope_is_a_uuid_of_version_4() {
+        let id = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            scope_name(&v4_uuid(id)),
+            "tmux-spawn-00010203-0405-4607-8809-0a0b0c0d0e0f.scope"
+        );
+        assert_eq!(
+            scope_name(&v4_uuid([0xff; 16])),
+            "tmux-spawn-ffffffff-ffff-4fff-bfff-ffffffffffff.scope"
+        );
+        assert_eq!(
+            scope_name(&v4_uuid([0; 16])),
+            "tmux-spawn-00000000-0000-4000-8000-000000000000.scope"
+        );
+        let random = scope_name(&random_uuid().unwrap());
+        assert_eq!(random.len(), "tmux-spawn-".len() + 36 + ".scope".len());
+        assert_eq!(&random[11 + 14..11 + 15], "4");
+    }
+
+    #[cfg(feature = "cgroups")]
+    #[test]
+    fn the_call_that_makes_a_scope_has_the_properties_in_the_order_of_tmux() {
+        use super::super::systemd_bus::Reader;
+        for unit in [Some(&b"u.service"[..]), None] {
+            let body = transient_unit_body("n.scope", "d", b"app.slice", 77, unit);
+            let mut r = Reader::new(&body);
+            assert_eq!(r.string().unwrap(), b"n.scope");
+            assert_eq!(r.string().unwrap(), b"fail");
+            let length = r.u32().unwrap() as usize;
+            r.align(8).unwrap();
+            let start = r.position();
+            let mut keys: Vec<(&[u8], &[u8])> = vec![
+                (b"Description", b"s"),
+                (b"SendSIGHUP", b"b"),
+                (b"Slice", b"s"),
+                (b"PIDs", b"au"),
+                (b"CollectMode", b"s"),
+            ];
+            if unit.is_some() {
+                keys.extend([(&b"Before"[..], &b"as"[..]), (b"PartOf", b"as")]);
+            }
+            for (key, kind) in keys {
+                r.align(8).unwrap();
+                assert_eq!(r.string().unwrap(), key);
+                assert_eq!(r.signature().unwrap(), kind);
+                match (key, kind) {
+                    (b"Description", _) => assert_eq!(r.string().unwrap(), b"d"),
+                    (b"SendSIGHUP", _) => assert_eq!(r.u32().unwrap(), 1),
+                    (b"Slice", _) => assert_eq!(r.string().unwrap(), b"app.slice"),
+                    (b"PIDs", _) => {
+                        assert_eq!((r.u32().unwrap(), r.u32().unwrap()), (4, 77));
+                    }
+                    (b"CollectMode", _) => assert_eq!(r.string().unwrap(), b"inactive-or-failed"),
+                    _ => {
+                        assert_eq!(r.u32().unwrap(), 4 + 9 + 1);
+                        assert_eq!(r.string().unwrap(), b"u.service");
+                    }
+                }
+            }
+            // The array of the properties ends where its length says, and the aux array is empty.
+            assert_eq!(r.position() - start, length);
+            assert_eq!(r.u32().unwrap(), 0);
+            r.align(8).unwrap();
+            assert_eq!(r.position(), body.len());
         }
     }
 

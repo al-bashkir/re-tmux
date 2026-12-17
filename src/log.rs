@@ -146,21 +146,41 @@ fn log_vwrite_rs(args: std::fmt::Arguments, prefix: &str) {
 /// Write a line of the log: `out` is the text of the message, with its bytes encoded.
 #[track_caller]
 fn log_write(out: Vec<u8>, prefix: &str) {
+    if let Some(f) = LOG_FILE.lock().unwrap().as_mut() {
+        write_line(f, &out, prefix, std::panic::Location::caller());
+    }
+}
+
+/// Write a line to the log file, with the time and the place of the call.
+fn write_line(f: &mut LineWriter<File>, out: &[u8], prefix: &str, location: &std::panic::Location) {
     let duration = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = duration.as_secs();
     let micros = duration.subsec_micros();
+    let str_out = String::from_utf8_lossy(out);
+    let file = location.file();
+    let line = location.line();
+    // The location goes last, so the fields before it are the same as in tmux.
+    let _ = f.write_fmt(format_args!(
+        "{secs}.{micros:06} {prefix}{str_out} [{file}:{line}]\n"
+    ));
+}
 
-    let str_out = String::from_utf8_lossy(&out);
-    if let Some(f) = LOG_FILE.lock().unwrap().as_mut() {
-        let location = std::panic::Location::caller();
-        let file = location.file();
-        let line = location.line();
-        // The location goes last, so the fields before it are the same as in tmux.
-        let _ = f.write_fmt(format_args!(
-            "{secs}.{micros:06} {prefix}{str_out} [{file}:{line}]\n"
-        ));
+/// Like `log_debug_rs`, for the child of a fork. Another thread of the parent can hold the lock
+/// of the log file when the fork happens, and the child would wait for it for ever: the line is
+/// not written then.
+#[cfg(all(feature = "systemd", feature = "cgroups"))]
+#[track_caller]
+pub fn log_debug_child(args: std::fmt::Arguments) {
+    if !LOG_OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(mut file) = LOG_FILE.try_lock() else {
+        return;
+    };
+    if let Some(f) = file.as_mut() {
+        write_line(f, &log_text(args), "", std::panic::Location::caller());
     }
 }
 

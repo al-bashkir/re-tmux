@@ -796,6 +796,10 @@ fn spawn_process(
         }
         let exec = spawn_child_exec(&child, shell.as_deref(), &argv);
         let tp = server_proc();
+        // The values that the move to a new scope reads from the server (the environment, and the
+        // unit and the slice of the server) are read here: the child has the same ones.
+        #[cfg(all(feature = "systemd", feature = "cgroups"))]
+        let cgroup = crate::compat::systemd::CgroupRequest::prepare();
 
         // Fork the new process. The name of the terminal comes in `tty`: the child keeps its copy
         // of the tables, so only the parent writes it into the pane.
@@ -841,7 +845,18 @@ fn spawn_process(
         };
 
         // Child process. It takes no lock and makes no allocation: all that it needs was made
-        // before the fork (see `sys::fork` for why, and for the order of the steps).
+        // before the fork (see `sys::fork` for why, and for the order of the steps). The one
+        // exception is the move to a new scope, which is the first step.
+        #[cfg(all(feature = "systemd", feature = "cgroups"))]
+        {
+            // Move the child process into a new cgroup for systemd-oomd isolation.
+            if let Err(cause) = cgroup.run() {
+                crate::log::log_debug_child(format_args!(
+                    "spawn_pane: moving pane to new cgroup failed: {}",
+                    _b(&cause)
+                ));
+            }
+        }
         // The PWD variable is in the environment that `exec` holds.
         // Update terminal escape characters from the session if available and
         // force VERASE to tmux's backspace.
