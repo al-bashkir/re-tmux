@@ -16,7 +16,6 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::libc::{
@@ -299,6 +298,54 @@ impl From<Vec<u8>> for FormatKey {
     }
 }
 
+/// The entries of a format tree, in the order of their keys. A tree has a few tens of entries at
+/// most and the code adds most keys in the order of the keys, so a sorted vector is cheaper than a
+/// search tree: it costs no allocation for each node, and the add of a key that is greater than the
+/// last one costs one compare.
+#[derive(Default)]
+pub struct FormatMap(Vec<(FormatKey, format_entry)>);
+
+impl FormatMap {
+    /// The place of a key: `Ok` for the entry that has it, `Err` for the place where it goes.
+    fn search(&self, key: &[u8]) -> Result<usize, usize> {
+        match self.0.last() {
+            Some((last, _)) if last.as_bytes() < key => Err(self.0.len()),
+            _ => self.0.binary_search_by(|(k, _)| k.as_bytes().cmp(key)),
+        }
+    }
+
+    /// Put an entry. An entry of the same key is replaced.
+    fn insert(&mut self, key: FormatKey, fe: format_entry) {
+        match self.search(&key) {
+            Ok(i) => {
+                if let Some(slot) = self.0.get_mut(i) {
+                    slot.1 = fe;
+                }
+            }
+            Err(i) => self.0.insert(i, (key, fe)),
+        }
+    }
+
+    /// The entry of a key.
+    fn get(&self, key: &[u8]) -> Option<&format_entry> {
+        let i = self.search(key).ok()?;
+        self.0.get(i).map(|(_, fe)| fe)
+    }
+
+    /// The first entry with a key after `after` (the first entry for none).
+    fn next_after(&self, after: Option<&[u8]>) -> Option<(&FormatKey, &format_entry)> {
+        let start = after.map_or(0, |after| {
+            self.0.partition_point(|(k, _)| k.as_bytes() <= after)
+        });
+        self.0.get(start).map(|(k, fe)| (k, fe))
+    }
+
+    /// The entries in the order of their keys.
+    fn iter(&self) -> impl Iterator<Item = (&FormatKey, &format_entry)> {
+        self.0.iter().map(|(k, fe)| (k, fe))
+    }
+}
+
 /// The objects of a tree are IDs, so a tree that outlives an object finds that the object is gone
 /// (C reads freed memory then). `client` is the reference that `format_create` holds on a client
 /// until the tree is dropped: the drop gives it back, so a tree must not drop inside a scope of
@@ -322,7 +369,7 @@ pub struct format_tree {
     pub m: mouse_event,
 
     /// The entries by key. The order of the keys is the order of `strcmp` (`format_each`).
-    pub tree: BTreeMap<FormatKey, format_entry>,
+    tree: FormatMap,
 }
 
 impl format_tree {
@@ -3282,7 +3329,8 @@ impl format_tree {
     /// Add the keys of another tree (`format_merge`). Only the keys that have a value now are
     /// added: not a time, and not a function that has not run.
     pub fn merge(&mut self, from: &format_tree) {
-        for (key, fe) in &from.tree {
+        self.tree.0.reserve(from.tree.0.len());
+        for (key, fe) in from.tree.iter() {
             if let Some(value) = fe.value.get() {
                 self.tree
                     .insert(key.clone(), format_entry::from_vec(value.clone()));
@@ -3326,7 +3374,7 @@ pub fn format_create_ids(
         flags,
         tag: tag as u32,
         m: mouse_event::default(),
-        tree: BTreeMap::new(),
+        tree: FormatMap::default(),
     });
 
     if let Some(item) = item {
@@ -3354,15 +3402,7 @@ impl format_tree {
         // Each step looks for the key after the last one, so a function or a callback that adds
         // keys cannot leave the walk on an entry that is gone (C: RB_FOREACH).
         let mut after: Option<FormatKey> = None;
-        loop {
-            let from = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
-            let Some((key, fe)) = self
-                .tree
-                .range::<[u8], _>((from, Bound::<&[u8]>::Unbounded))
-                .next()
-            else {
-                break;
-            };
+        while let Some((key, fe)) = self.tree.next_after(after.as_deref()) {
             let key = key.clone();
             let (time, fe_cb, value) = (fe.time, fe.cb, fe.value.get().cloned());
             if time != 0 {
@@ -7001,10 +7041,30 @@ mod format_tree_tests {
         ft.add(String::from("a"), 2);
         ft.add("c", 3);
         ft.add(b"b".as_slice(), 4);
-        let keys: Vec<Vec<u8>> = ft.tree().tree.keys().map(|k| k.to_vec()).collect();
+        let keys: Vec<Vec<u8>> = ft.tree().tree.iter().map(|(k, _)| k.to_vec()).collect();
         assert_eq!(keys, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
         let b = ft.tree().tree.get(b"b".as_slice()).unwrap();
         assert_eq!(b.value.get().unwrap(), b"4");
+    }
+
+    /// The entries stay in the order of the keys whatever the order of the adds, an add of a key
+    /// that is there replaces it, and the walk after a key finds the next key.
+    #[test]
+    fn entries_stay_in_key_order() {
+        let mut map = FormatMap::default();
+        for key in ["m", "z", "a", "mm", "b", "m", "zz", "", "y"] {
+            map.insert(key.into(), format_entry::from_vec(key.as_bytes().to_vec()));
+        }
+        map.insert("a".into(), format_entry::from_vec(b"new".to_vec()));
+        let keys: Vec<&[u8]> = map.iter().map(|(k, _)| &**k).collect();
+        let want: [&[u8]; 8] = [b"", b"a", b"b", b"m", b"mm", b"y", b"z", b"zz"];
+        assert_eq!(keys, want);
+        assert_eq!(map.get(b"a").unwrap().value.get().unwrap(), b"new");
+        assert!(map.get(b"c").is_none());
+        assert_eq!(&**map.next_after(None).unwrap().0, b"");
+        assert_eq!(&**map.next_after(Some(b"b")).unwrap().0, b"m");
+        assert_eq!(&**map.next_after(Some(b"c")).unwrap().0, b"m");
+        assert!(map.next_after(Some(b"zz")).is_none());
     }
 
     /// An object that is gone adds no keys, and a state with no object adds none either.
