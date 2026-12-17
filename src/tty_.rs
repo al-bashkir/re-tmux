@@ -1915,6 +1915,11 @@ pub fn tty_check_codeset<'a>(
 
 /// Check if a single character is covered by the overlay.
 pub fn tty_check_overlay(tty: &mut tty, px: u32, py: u32) -> bool {
+    // No overlay clips the client: the range is the character itself, and nothing reads the
+    // ranges of the tty after this call without making them again. This runs for each cell.
+    if tty.client_overlay().is_none() {
+        return true;
+    }
     // With a single character, if there is anything visible (that is, the range is not
     // empty), it must be that character.
     tty_check_overlay_range(tty, px, py, 1);
@@ -3914,6 +3919,15 @@ mod tests {
         assert_eq!(tty_term_unvis(b"").as_deref(), Some(&b""[..]));
         assert_eq!(tty_term_unvis(b"a\x80b").as_deref(), Some(&b"a\x80b"[..]));
         assert_eq!(tty_term_unvis(b"x\\^Zy").as_deref(), Some(&b"x\x1ay"[..]));
+    }
+
+    #[test]
+    fn a_client_with_no_overlay_sees_every_cell() {
+        let mut t = tty::new();
+        assert!(tty_check_overlay(&mut t, 3, 4));
+        assert_eq!(tty_check_overlay_range(&mut t, 3, 4, 5), 1);
+        assert_eq!(t.ranges().len(), 1);
+        assert_eq!((t.ranges()[0].px, t.ranges()[0].nx), (3, 5));
     }
 
     /// Colour of `tty_check_fg` for a 256-colour `fg` on `bg`, on a terminal with `colours` colours.
