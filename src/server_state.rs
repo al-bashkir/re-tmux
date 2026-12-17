@@ -239,6 +239,10 @@ pub struct Table<K, T> {
     entries: RefCell<Vec<Entry<K, T>>>,
     /// -1 while a `with_mut` is active, else the number of active `with`.
     borrows: Cell<isize>,
+    /// The count of the scopes with a mutable reference (`with_mut`, `with_mut_any`) that have
+    /// run. A reader that keeps a copy of a value of an object knows it is old if the count moved
+    /// (`generation`). The changes through a raw pointer are not counted.
+    generation: Cell<u32>,
 }
 
 /// An object that left its table (see `Table::remove`): the caller drops it where C frees it. It is
@@ -327,7 +331,13 @@ impl<K: Ord + Copy, T> Table<K, T> {
         Self {
             entries: RefCell::new(Vec::new()),
             borrows: Cell::new(0),
+            generation: Cell::new(0),
         }
+    }
+
+    /// The count of the scopes with a mutable reference that have run (see the field).
+    pub fn generation(&self) -> u32 {
+        self.generation.get()
     }
 
     /// Panic if a `with_mut` is active (`with`) or any scope is (`with_mut`).
@@ -436,6 +446,7 @@ impl<K: Ord + Copy, T> Table<K, T> {
     pub fn with_mut<R>(&self, id: K, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         // The guard comes first: a nested call panics whatever the data is.
         let _guard = self.borrow_guard(true);
+        self.generation.set(self.generation.get().wrapping_add(1));
         let v = self.entries.borrow();
         let e = entry(&v, &id).filter(|e| e.life == Life::Live)?;
         Some(f(&mut e.obj.borrow_mut()))
@@ -455,6 +466,7 @@ impl<K: Ord + Copy, T> Table<K, T> {
     pub fn with_mut_any<R>(&self, id: K, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         // The guard comes first: a nested call panics whatever the data is.
         let _guard = self.borrow_guard(true);
+        self.generation.set(self.generation.get().wrapping_add(1));
         let v = self.entries.borrow();
         let e = entry(&v, &id)?;
         Some(f(&mut e.obj.borrow_mut()))
@@ -1363,6 +1375,7 @@ pub unsafe fn session_id_of(s: *const session) -> SessionId {
 ///
 /// # Safety
 /// `w` points to a live or closed window.
+#[cfg(test)]
 #[expect(
     unsafe_code,
     reason = "reads the ID through a raw pointer for old code that holds one"
@@ -2127,6 +2140,23 @@ mod tests {
         put(&a, WindowId(1), 7);
         a.with_mut(WindowId(1), |_| put(&b, WindowId(1), 8));
         assert_eq!(b.with(WindowId(1), |x| *x), Some(8));
+    }
+
+    /// The generation of a table moves with each scope that has a mutable reference, and with no
+    /// other scope.
+    #[test]
+    fn the_generation_moves_with_a_scope_that_changes_an_object() {
+        let t = Table::<WindowId, u32>::new();
+        put(&t, WindowId(1), 7);
+        let g = t.generation();
+        assert_eq!(t.with(WindowId(1), |x| *x), Some(7));
+        assert_eq!(t.with_any(WindowId(1), |x| *x), Some(7));
+        assert!(t.find(WindowId(1)).is_some());
+        assert_eq!(t.generation(), g);
+        t.with_mut(WindowId(1), |x| *x += 1);
+        assert_eq!(t.generation(), g.wrapping_add(1));
+        t.with_mut_any(WindowId(1), |x| *x += 1);
+        assert_eq!(t.generation(), g.wrapping_add(2));
     }
 
     #[test]

@@ -173,16 +173,6 @@ pub fn server_redraw_window_borders_id(w: WindowId) {
     );
 }
 
-/// Redraw the pane borders of the clients that show a window (adapter for the old callers that
-/// have a pointer).
-///
-/// # Safety
-/// `w` points to a live or closed window.
-pub unsafe fn server_redraw_window_borders(w: *mut window) {
-    // SAFETY: the caller gives a valid window.
-    server_redraw_window_borders_id(unsafe { window_id_of(w) });
-}
-
 /// Redraw the status line of the clients that have a window in their session. This is slightly
 /// different: any client that has the window, not only where it is the current window.
 pub fn server_status_window_id(w: WindowId) {
@@ -674,31 +664,29 @@ fn server_close_pane_files(wp: PaneId) {
     drop(pipe);
 }
 
-/// Draw the text of the format at the bottom line of the pane, below the output (adapter for the
-/// screen write and format code, which take the pointer of the pane).
+/// Draw the text of the format at the bottom line of the pane, below the output. Nothing happens if
+/// the pane is gone.
 fn server_draw_exit_format(id: PaneId, format: &str, sx: u32, sy: u32) {
-    let wp = pane_ptr(id);
-    if wp.is_null() {
+    if with_state(|st| st.panes.find(id)).is_none() {
         return;
     }
     let gc = GRID_DEFAULT_CELL;
 
-    // SAFETY: the table gave the pointer of a live pane just now. Nothing in this block removes a
-    // pane: the screen write code only draws, and the format code reads.
-    unsafe {
-        let mut started = screen_write_start_pane(wp, &raw mut (*wp).base);
-        let ctx = &raw mut started;
-        (*ctx).scrollregion(0, sy - 1);
-        (*ctx).cursormove(0, sy as i32 - 1, 0);
-        (*ctx).linefeed(true, 8);
+    // Nothing in this function removes a pane: the screen write code only draws, and the format
+    // code reads.
+    let Some(mut ctx) = screen_write_start_base_id(id) else {
+        return;
+    };
+    ctx.scrollregion(0, sy - 1);
+    ctx.cursormove(0, sy as i32 - 1, 0);
+    ctx.linefeed(true, 8);
 
-        // The text ends at its first NUL byte, and a byte that is not UTF-8 is drawn as U+FFFD.
-        let expanded = FormatTree::single(None, format.as_bytes(), None, None, None, Some(id));
-        let expanded = String::from_utf8_lossy(until_nul(&expanded));
-        format_draw(&mut *ctx, &gc, sx, expanded.as_bytes(), None, false);
+    // The text ends at its first NUL byte, and a byte that is not UTF-8 is drawn as U+FFFD.
+    let expanded = FormatTree::single(None, format.as_bytes(), None, None, None, Some(id));
+    let expanded = String::from_utf8_lossy(until_nul(&expanded));
+    format_draw(&mut ctx, &gc, sx, expanded.as_bytes(), None, false);
 
-        screen_write_stop(ctx);
-    }
+    ctx.stop();
 }
 
 /// A pane that has exited or died: close its files, then keep it with the text of

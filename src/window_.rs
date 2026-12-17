@@ -1046,16 +1046,6 @@ pub fn window_pane_send_resize_id(wp: PaneId, sx: u32, sy: u32) {
     }
 }
 
-/// Tell the program in a pane that the pane has a new size (adapter for the old callers, which
-/// have a pointer).
-///
-/// # Safety
-/// `wp` is a valid pane.
-pub unsafe fn window_pane_send_resize(wp: *mut window_pane, sx: u32, sy: u32) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_send_resize_id(unsafe { pane_id_of(wp) }, sx, sy);
-}
-
 /// Has the window a floating pane?
 pub fn window_has_floating_panes_id(w: WindowId) -> bool {
     with_pane_list(w, PaneList::Panes, |v| {
@@ -1314,19 +1304,6 @@ pub fn window_pane_floating_overlaps_id(fwp: PaneId, wp: PaneId) -> bool {
         return false;
     };
     f.floating && pane_geometry(wp).is_some_and(|o| f.overlaps(&o))
-}
-
-/// Does a floating pane overlap another pane (adapter for the old callers that have pointers)?
-/// The first check needs no lookup: it is the common answer.
-///
-/// # Safety
-/// `fwp` and `wp` are live or closed panes.
-pub unsafe fn window_pane_floating_overlaps(fwp: *mut window_pane, wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives valid panes.
-    unsafe {
-        window_pane_is_floating(fwp)
-            && window_pane_floating_overlaps_id(pane_id_of(fwp), pane_id_of(wp))
-    }
 }
 
 /// The pane at the cell x,y of a window: the modal pane if there is one, else the first pane in
@@ -4420,6 +4397,7 @@ pub unsafe fn window_pane_first(w: *mut window) -> *mut window_pane {
 ///
 /// # Safety
 /// `w` points to a live or closed window and `wp` to a live or closed pane.
+#[cfg(test)]
 pub unsafe fn window_pane_z_prev(w: *mut window, wp: *mut window_pane) -> *mut window_pane {
     if wp.is_null() {
         return null_mut();
@@ -4862,16 +4840,6 @@ pub fn window_pane_scrollbar_overlay_visible_id(id: PaneId) -> bool {
     scrollbar_facts(id).is_some_and(|f| f.shows(id) && f.auto_hide() && f.auto_visible)
 }
 
-/// Is an overlay scrollbar drawn over the pane now? (adapter for the old callers that have a
-/// pointer)
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_scrollbar_overlay_visible(wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_scrollbar_overlay_visible_id(unsafe { pane_id_of(wp) })
-}
-
 /// The timer of an auto-hide scrollbar ended: hide it (`arg` has the ID of the pane in the bits,
 /// see `id_bits`). A pane that is gone does nothing.
 extern "C-unwind" fn window_pane_scrollbar_timer(_fd: i32, _events: i16, arg: *mut c_void) {
@@ -4975,16 +4943,6 @@ pub fn window_pane_scrollbar_redraw_id(id: PaneId) {
         window_pane_flags::PANE_REDRAWSCROLLBAR
     };
     with_state(|st| st.panes.with_mut_any(id, |p| p.flags |= flag));
-}
-
-/// Ask for a redraw of the scrollbar of a pane, if it has one (adapter for the old callers that
-/// have a pointer).
-///
-/// # Safety
-/// `wp` is a live or closed pane.
-pub unsafe fn window_pane_scrollbar_redraw(wp: *mut window_pane) {
-    // SAFETY: the caller gives a valid pane.
-    window_pane_scrollbar_redraw_id(unsafe { pane_id_of(wp) });
 }
 
 /// The mode of the pane for the old code: `WINDOW_PANE_NO_MODE`, or `WINDOW_PANE_COPY_MODE` or

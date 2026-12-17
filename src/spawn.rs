@@ -11,10 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: `spawn_editor_draw_waiting` uses `unsafe`, with its own `expect` (the screen write
-// takes the pointer of a screen).
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
@@ -949,10 +946,6 @@ pub fn spawn_cancel_editor(editor: PaneId) {
 
 /// While an editor is open, say so in the middle of the screen of the mode of the pane `pane`. The
 /// editor runs in the pane `editor`. Nothing is drawn if the pane has no editor (it has ended).
-#[expect(
-    unsafe_code,
-    reason = "the screen of the pane is written through a pointer: the write context takes one"
-)]
 pub fn spawn_editor_draw_waiting(pane: PaneId, editor: PaneId) {
     let Some(pid) = with_state(|st| {
         st.panes
@@ -961,46 +954,47 @@ pub fn spawn_editor_draw_waiting(pane: PaneId, editor: PaneId) {
     .flatten() else {
         return;
     };
-    let wp = pane_ptr_any(pane);
-    if wp.is_null() {
+    let Some((sx, sy)) = with_state(|st| {
+        st.panes.with_any(pane, |wp| {
+            window_pane_with_shown_screen(wp, |s| (s.size_x(), s.size_y()))
+        })
+    })
+    .flatten() else {
+        return;
+    };
+    if sx == 0 || sy == 0 {
         return;
     }
-    // SAFETY: `wp` is the pointer of a pane that the table holds, and so is its screen. The context
-    // starts and stops in this block, and nothing else writes the screen here.
-    unsafe {
-        let s = window_pane_screen_ptr(wp);
-        let sx = (*s).size_x();
-        let sy = (*s).size_y();
-        if sx == 0 || sy == 0 {
-            return;
-        }
 
-        let text = if pid == -1 {
-            "WAITING FOR EDITOR".to_string()
-        } else {
-            format!("WAITING FOR EDITOR (PID {pid})")
-        };
+    let text = if pid == -1 {
+        "WAITING FOR EDITOR".to_string()
+    } else {
+        format!("WAITING FOR EDITOR (PID {pid})")
+    };
 
-        let textlen = text.len() as u32;
-        let box_w = textlen + 4;
-        let box_h = 3;
-        if sx < box_w || sy < box_h {
-            return;
-        }
-        let x = (sx - box_w) / 2;
-        let y = (sy - box_h) / 2;
-        let text_x = x + (box_w - textlen) / 2;
-
-        let gc = GRID_DEFAULT_CELL;
-        let mut ctx = screen_write_start(s);
-        ctx.cursormove(x as i32, y as i32, 0);
-        ctx.draw_box(box_w, box_h, box_lines::BOX_LINES_DEFAULT, Some(&gc));
-        ctx.cursormove(x as i32 + 1, y as i32 + 1, 0);
-        ctx.clearcharacter(box_w - 2, gc.bg as u32);
-        ctx.cursormove(text_x as i32, y as i32 + 1, 0);
-        screen_write_nputs!(ctx, (box_w - 2) as isize, &gc, "{}", text);
-        ctx.stop();
+    let textlen = text.len() as u32;
+    let box_w = textlen + 4;
+    let box_h = 3;
+    if sx < box_w || sy < box_h {
+        return;
     }
+    let x = (sx - box_w) / 2;
+    let y = (sy - box_h) / 2;
+    let text_x = x + (box_w - textlen) / 2;
+
+    let gc = GRID_DEFAULT_CELL;
+    // The context has the screen that the pane shows and no pane: the write goes to the screen
+    // only.
+    let Some(mut ctx) = screen_write_start_shown_id(pane) else {
+        return;
+    };
+    ctx.cursormove(x as i32, y as i32, 0);
+    ctx.draw_box(box_w, box_h, box_lines::BOX_LINES_DEFAULT, Some(&gc));
+    ctx.cursormove(x as i32 + 1, y as i32 + 1, 0);
+    ctx.clearcharacter(box_w - 2, gc.bg as u32);
+    ctx.cursormove(text_x as i32, y as i32 + 1, 0);
+    screen_write_nputs!(ctx, (box_w - 2) as isize, &gc, "{}", text);
+    ctx.stop();
 }
 
 /// The pane of an editor has exited: read the file and call the closure. Nothing happens if the

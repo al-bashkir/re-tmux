@@ -158,6 +158,7 @@ cfg_pub_mods! {
 mod log;
 use std::{
     borrow::Cow,
+    cell::{Cell, RefCell},
     cmp,
     collections::VecDeque,
     ffi::{
@@ -1226,16 +1227,72 @@ enum WriteTarget {
     Copy,
 }
 
+/// The place and the size of the pane of a write context, and of its window: what the writes read
+/// to find the visible cells of a line (`screen_write_ctx::visible_ranges`).
+///
+/// The struct is 32 bytes with the alignment of 16, and has no bool: a copy of it is two vector
+/// moves (a copy by smaller parts at odd offsets made the loads wait for the stores).
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(16))]
+struct WriteGeometry {
+    /// The offset of the pane in the window.
+    xoff: i32,
+    yoff: i32,
+    /// The size of the pane.
+    sx: u32,
+    sy: u32,
+    /// The size of the window.
+    wsx: u32,
+    wsy: u32,
+    /// 1 if the pane is the first one in the z order of the window: no pane is in front of it.
+    top: u32,
+    /// 1 once the geometry is read (`screen_write_ctx::geometry`).
+    known: u32,
+}
+
+/// What a write to the terminals reads of the pane of a write context, in one read of the tables
+/// (`screen_write_ctx::pane_view`).
+#[derive(Clone)]
+struct PaneView {
+    /// The generations of the tables of panes and of windows when the view was read (see
+    /// `Table::generation`): the view is old if a table has another one now.
+    generation: (u32, u32),
+    /// The flags of the pane.
+    flags: window_pane_flags,
+    /// Is the pane the active pane of its window?
+    active: bool,
+    /// Does the pane show its base screen (no mode)?
+    shown_base: bool,
+    /// The cached colours and dim percentage of the pane style.
+    colours: (i32, i32, u32),
+    /// A copy of the palette of the pane.
+    palette: colour_palette,
+}
+
 /// Screen write context: it writes to one screen, which it borrows for `'a`. A context that is made
-/// from a raw pointer (`screen_write_start` and the functions like it) has the lifetime that its
-/// caller gives it, and the caller keeps the screen valid and unused by others for that time.
+/// for a pane (`screen_write_start_pane_id` and the functions like it) has the lifetime `'static`:
+/// the screen is in the pane (or in its mode), and the pane is not freed while the context writes.
 struct screen_write_ctx<'a> {
-    wp: *mut window_pane,
-    /// The window of `wp`, looked up once when the context starts (null if the context has no
+    /// The pane that the writes belong to: the terminals that show it get the writes. None: the
+    /// context writes to the screen only.
+    pane: Option<PaneId>,
+    /// The window of `pane`, looked up once when the context starts (None if the context has no
     /// pane). The writes run for each line of output, and a pane does not change its window while
     /// a context writes.
-    window: *mut window,
+    window: Option<WindowId>,
     s: *mut screen,
+
+    /// The geometry of the pane, read at the first use. Panes do not move while a context is in
+    /// use, but for the switch to the alternate screen, which clears it.
+    geometry: Cell<WriteGeometry>,
+    /// Has the context armed the timer of the offsets of the window? The timer is pending from then
+    /// on: it runs from the event loop only, and a context writes within one call of the loop.
+    offset_timer_armed: Cell<bool>,
+    /// The view of the pane that the context has read last. A write is made of many small steps
+    /// (a cell that is not ASCII flushes, makes the tty context and checks the flags), and each
+    /// reads the pane: it is read again only when a table moved (`PaneView::generation`) or the
+    /// context ran code that changes the pane through a raw pointer (`view_drop`).
+    view_memo: RefCell<Option<PaneView>>,
 
     flags: i32,
 

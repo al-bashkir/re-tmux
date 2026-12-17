@@ -16,27 +16,23 @@
 //!
 //! # Safety
 //!
-//! One contract is for every `unsafe fn` here that takes a context `ctx` or a pane `wp`. The
-//! unsafe blocks of these functions say "the contract of the module" for it.
-//!
-//! - `ctx` points to a context that `screen_write_start*` made.
-//! - `ctx.s` points to a screen with a grid, and `ctx.wp` is null or points to a pane. None of
-//!   them is freed during the call.
-//! - The caller holds no reference to the context, the screen, its grid or the pane across the
-//!   call: the call changes them, and `tty_write` and the callbacks reach the pane by a pointer.
-//! - The other pointer arguments (a cell, a screen to copy from, a menu, a string) are valid for
-//!   reads.
-//!
-//! Inside this file a reference to a screen, a grid or the write list lives for one statement or
-//! one call. None is live across `tty_write`, a callback, or a call that can reach `wp.base` by a
-//! pointer.
-//!
 //! The writes are safe methods of the context (`screen_write_ctx`), and the safe `ScreenWriter`
-//! holds one. The unsafe code that is left is in items that carry `#[expect(unsafe_code)]` and the
-//! reason: the start and stop functions (they make and end a context from pointers), the reads of
-//! the pane and of the tty, and the timers and hooks that get a pane or a pointer from a caller.
-//! The copy functions are safe methods: their source is a reference, never the screen of the
-//! context.
+//! holds one. The context names its pane and its window by ID (`pane`, `window`) and looks them up
+//! in the tables of the server state when it needs them: no pane or window pointer is kept. A scope
+//! of a table never holds a call of other server code (see `AGENTS.md`), so a write must not start
+//! inside a scope of the pane table, and the context must not be used inside one.
+//!
+//! The one pointer that is left is the screen of the context, `ctx.s`. Other code reads the screen
+//! of a pane during a write (the tty code reads the cursor of the screen of the active pane for
+//! each client, and the hooks that a write fires read the pane), so the screen cannot be taken out
+//! of the pane or be borrowed for the whole write. The start functions make `s` from a borrow
+//! (`screen_write_start_screen`), or from a screen that a table object owns (a pane or a mode); the
+//! object is not freed while the context writes (the callers write and stop at once). `screen` and
+//! `screen_mut` are the only places that make a reference of it, and a reference there lives for
+//! one statement or one call: none is live across `tty_write`, a callback, or a call that can
+//! reach the screen of the pane by another way.
+//!
+//! The copy functions take their source as a reference, and it is never the screen of the context.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -200,38 +196,40 @@ impl screen_write_cline {
 
 /// A `tty_ctx` with all fields zero: no target, no flag, no data (a count of 0), no palette, no
 /// hyperlinks, and a default cell of zero bytes (colour 0, not the default colour).
-pub fn screen_write_new_ttyctx() -> tty_ctx {
-    tty_ctx {
-        target: TtyTarget::None,
-        flags: tty_ctx_flags::empty(),
-        data: tty_ctx_data::None,
-        ocx: 0,
-        ocy: 0,
-        orupper: 0,
-        orlower: 0,
-        xoff: 0,
-        yoff: 0,
-        rxoff: 0,
-        ryoff: 0,
-        sx: 0,
-        sy: 0,
-        bg: 0,
-        style_ctx: tty_style_ctx {
-            defaults: grid_cell::ZERO,
-            palette: None,
-            dim: 0,
-            hyperlinks: None,
-        },
-        wox: 0,
-        woy: 0,
-        wsx: 0,
-        wsy: 0,
+impl Default for tty_ctx {
+    fn default() -> Self {
+        Self {
+            target: TtyTarget::None,
+            flags: tty_ctx_flags::empty(),
+            data: tty_ctx_data::None,
+            ocx: 0,
+            ocy: 0,
+            orupper: 0,
+            orlower: 0,
+            xoff: 0,
+            yoff: 0,
+            rxoff: 0,
+            ryoff: 0,
+            sx: 0,
+            sy: 0,
+            bg: 0,
+            style_ctx: tty_style_ctx {
+                defaults: grid_cell::ZERO,
+                palette: None,
+                dim: 0,
+                hyperlinks: None,
+            },
+            wox: 0,
+            woy: 0,
+            wsx: 0,
+            wsy: 0,
+        }
     }
 }
 
 impl tty_ctx {
-    /// Set all fields as `screen_write_new_ttyctx` has them, in place (a new value that is moved
-    /// into the old one costs a copy through the stack on each command).
+    /// Set all fields as `tty_ctx::default` has them, in place (a new value that is moved into the
+    /// old one costs a copy through the stack on each command).
     #[inline]
     fn reset(&mut self) {
         self.target = TtyTarget::None;
@@ -371,10 +369,6 @@ fn screen_write_cell_is_single(gc: &grid_cell) -> bool {
 
 /// Redraw the lines that changed while the pane was in sync mode. Nothing happens if no line
 /// changed, or if the pane is gone.
-#[expect(
-    unsafe_code,
-    reason = "the context is started with the pane pointer and the pointer of its base screen"
-)]
 fn screen_write_flush_dirty(id: PaneId) {
     // The list goes out of the pane, so no scope of the table is open while the lines are drawn.
     // The draw does not read the list: the pane is not in sync mode (the callers cleared it).
@@ -386,15 +380,15 @@ fn screen_write_flush_dirty(id: PaneId) {
     if dirty.is_empty() {
         return;
     }
-    let wp = pane_ptr_any(id);
+    // The list was not empty, so the pane was there. It stays while the context lives: the draw
+    // frees no pane.
+    let Some(mut ctx) = screen_write_start_base_id(id) else {
+        return;
+    };
 
-    let mut ttyctx = screen_write_new_ttyctx();
+    let mut ttyctx = tty_ctx::default();
     let mut lines = 0;
 
-    // SAFETY: the table gave the pointer of a live or closed pane (the list was not empty, so the
-    // pane was there), and its base screen has a grid. The pane stays while the context lives:
-    // the draw frees no pane.
-    let mut ctx = unsafe { screen_write_start_pane(wp, &raw mut (*wp).base) };
     ctx.initctx(&mut ttyctx, 1, 1);
 
     let (_, sy) = ctx.size();
@@ -510,14 +504,20 @@ impl screen_write_ctx<'_> {
         ttyctx.style_ctx.defaults = GRID_DEFAULT_CELL;
         ttyctx.style_ctx.hyperlinks = hyperlinks;
 
-        match self.target {
+        // The pane is read once for the whole set-up: this runs for each line of output and for
+        // each cell that is not plain ASCII.
+        let needs_sync = match self.target {
             WriteTarget::Popup(id) => {
                 Self::popup_init(id, ttyctx);
                 Self::palette_defaults(ttyctx);
+                false
             }
-            WriteTarget::Copy => Self::palette_defaults(ttyctx),
+            WriteTarget::Copy => {
+                Self::palette_defaults(ttyctx);
+                false
+            }
             WriteTarget::None | WriteTarget::Pane => self.pane_tty_setup(ttyctx),
-        }
+        };
 
         if self.flags & SCREEN_WRITE_SYNC == 0 {
             // For the active pane showing its base screen or for an
@@ -525,7 +525,7 @@ impl screen_write_ctx<'_> {
             // requested (commands that move the cursor); for other panes
             // or a pane in a mode, always use it, since the cursor will
             // have to move.
-            if self.pane_needs_sync() {
+            if needs_sync {
                 ttyctx.flags |= tty_ctx_flags::TTY_CTX_SYNC;
             } else {
                 if !self.has_pane() {
@@ -549,60 +549,64 @@ pub fn screen_write_make_list(s: &mut screen) {
     s.write_list = Some(Box::new(lines));
 }
 
-/// Set up for writing: a context with no pane and no target.
-///
-/// # Safety
-/// `s` points to a screen with a grid. The screen stays valid, and nothing else uses it, while the
-/// context (which has the lifetime that the caller gives it) writes.
-#[expect(
-    unsafe_code,
-    reason = "a context is made from a screen pointer: it keeps it for the writes"
-)]
-unsafe fn screen_write_init<'a>(s: *mut screen) -> screen_write_ctx<'a> {
-    // SAFETY: `s` points to a screen with a grid (the callers' contract). No other reference to
-    // `s` is live.
-    unsafe {
-        if (*s).write_list.is_none() {
-            screen_write_make_list(&mut *s);
-        }
+/// A screen of a mode, for a write context: the pointer of a screen that a mode keeps in its data
+/// (see `screen_write_start_mode`). The mode code makes it inside the scope of the table of modes,
+/// where it has the screen, and starts the context after the scope.
+#[derive(Clone, Copy)]
+pub struct ModeScreen(NonNull<screen>);
+
+impl ModeScreen {
+    /// The screen of a mode, which the mode keeps at one place (in a box) until it is freed.
+    pub fn new(s: &mut screen) -> Self {
+        Self(NonNull::from(s))
     }
-    screen_write_ctx {
-        wp: null_mut(),
-        window: null_mut(),
+}
+
+/// Set up for writing: a context for the screen at `s` (a screen with a grid), with no pane and no
+/// target. The caller is in this file: it gets the screen from a borrow, from a pane or from a mode,
+/// and the screen stays valid, and nothing else changes it but the context and the code that reads
+/// it (see `screen`), while the context (which has the lifetime that the caller gives it) writes.
+fn screen_write_init<'a>(s: *mut screen) -> screen_write_ctx<'a> {
+    let mut ctx = screen_write_ctx {
+        pane: None,
+        window: None,
         s,
+        geometry: Cell::new(WriteGeometry::default()),
+        offset_timer_armed: Cell::new(false),
+        view_memo: RefCell::new(None),
         flags: 0,
         target: WriteTarget::None,
         item: screen_write_citem::default(),
         scrolled: 0,
         bg: 8,
         screen: PhantomData,
+    };
+    if ctx.screen().write_list.is_none() {
+        screen_write_make_list(ctx.screen_mut());
     }
+    ctx
 }
 
-/// Initialize writing with a pane.
-///
-/// # Safety
-/// `wp` is a valid pane, and `s` is null (then the screen of the pane is used) or a screen with a
-/// grid. For the rest, see `screen_write_init`.
-#[expect(
-    unsafe_code,
-    reason = "a context is made from a pane pointer and a screen pointer: it keeps them for the writes"
-)]
-pub unsafe fn screen_write_start_pane<'a>(
-    wp: *mut window_pane,
-    mut s: *mut screen,
-) -> screen_write_ctx<'a> {
-    // SAFETY: as the caller says.
-    unsafe {
-        if s.is_null() {
-            s = window_pane_screen_ptr(wp);
-        }
-        let mut ctx = screen_write_init(s);
-        ctx.wp = wp;
-        ctx.window = (*wp).window_ptr();
-        ctx.target = WriteTarget::Pane;
-        ctx
+/// Initialize writing with a pane, to the screen at `s` (the base screen of the pane or the screen
+/// that it shows). A pane that is gone gives none.
+fn screen_write_init_pane(id: PaneId, shown: bool) -> Option<screen_write_ctx<'static>> {
+    let (window, base) = with_state(|st| {
+        st.panes
+            .with_any(id, |p| (p.window_id, (&raw const p.base).cast_mut()))
+    })?;
+    let s = if shown {
+        window_pane_screen_ptr_id(id)
+    } else {
+        base
+    };
+    if s.is_null() {
+        return None;
     }
+    let mut ctx = screen_write_init(s);
+    ctx.pane = Some(id);
+    ctx.window = window;
+    ctx.target = WriteTarget::Pane;
+    Some(ctx)
 }
 
 /// Initialize writing with the base screen of a pane, for the parser of the pane. A pane in a mode
@@ -611,67 +615,48 @@ pub unsafe fn screen_write_start_pane<'a>(
 ///
 /// The pane stays in the table while the context lives: the callers (the parser of the pane, and
 /// the reset of it) free no pane while they write, and they stop the context before they return.
-#[expect(
-    unsafe_code,
-    reason = "a context is made from the pointers of the pane and of its screen: it keeps them for the writes"
-)]
 pub fn screen_write_start_input_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
-    let wp = pane_ptr_any(id);
-    if wp.is_null() {
+    if window_pane_mode_first_id(id).is_none() {
+        return screen_write_init_pane(id, false);
+    }
+    let s = with_state(|st| st.panes.with_any(id, |p| (&raw const p.base).cast_mut()))?;
+    Some(screen_write_init(s))
+}
+
+/// Initialize writing with the base screen of a pane, so a write goes to the terminals that show
+/// the pane. None if the pane is gone. The pane stays in the table while the context lives.
+pub fn screen_write_start_base_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
+    screen_write_init_pane(id, false)
+}
+
+/// Initialize writing with the screen that a pane shows, and no pane: a write goes to the screen
+/// only. None if the pane is gone. The pane stays in the table while the context lives.
+pub fn screen_write_start_shown_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
+    let s = window_pane_screen_ptr_id(id);
+    if s.is_null() {
         return None;
     }
-    // SAFETY: the table gave the pointer of a live or closed pane, and its base screen has a grid.
-    // The pane stays where it is (see above).
-    unsafe {
-        Some(if window_pane_mode_first_id(id).is_none() {
-            screen_write_start_pane(wp, &raw mut (*wp).base)
-        } else {
-            screen_write_start(&raw mut (*wp).base)
-        })
-    }
+    Some(screen_write_init(s))
+}
+
+/// Initialize writing with a screen of a mode: a write goes to the screen only. The mode stays
+/// while the context lives (the callers write and stop at once).
+pub fn screen_write_start_mode(s: ModeScreen) -> screen_write_ctx<'static> {
+    screen_write_init(s.0.as_ptr())
 }
 
 /// Initialize writing to a screen with a target that has no pane. The context holds the borrow of
 /// the screen for its whole life, so nothing else changes or frees the screen while it writes. This
 /// panics if the screen has no grid (it is not initialised).
-#[expect(
-    unsafe_code,
-    reason = "the init function takes a screen pointer: the context keeps the screen borrowed"
-)]
 pub fn screen_write_start_screen<'a>(
     s: &'a mut screen,
     target: WriteTarget,
 ) -> screen_write_ctx<'a> {
     // The panic is the one of `screen::grid`.
     s.grid();
-    // SAFETY: `s` is a screen with a grid (checked above), and it stays borrowed for `'a`, the
-    // life of the context.
-    let mut ctx = unsafe { screen_write_init(s) };
+    let mut ctx = screen_write_init(s);
     ctx.target = target;
     ctx
-}
-
-/// Initialize writing.
-///
-/// # Safety
-/// `s` is a screen with a grid. For the rest, see `screen_write_init`.
-#[expect(
-    unsafe_code,
-    reason = "a context is made from a screen pointer: it keeps it for the writes"
-)]
-pub unsafe fn screen_write_start<'a>(s: *mut screen) -> screen_write_ctx<'a> {
-    // SAFETY: as the caller says.
-    unsafe { screen_write_init(s) }
-}
-
-/// Finish writing.
-#[expect(
-    unsafe_code,
-    reason = "the callers hold the context behind a pointer (the input parser, the popup and mode code)"
-)]
-pub unsafe fn screen_write_stop(ctx: *mut screen_write_ctx) {
-    // SAFETY: the contract of the module.
-    unsafe { (*ctx).stop() };
 }
 
 impl screen_write_ctx<'_> {
@@ -689,19 +674,10 @@ impl screen_write_ctx<'_> {
 /// a write: the tty code reads the cursor of the screen of the active pane for each client, and
 /// the events that a write fires run hooks and other sinks that read the pane). The context keeps
 /// a pointer to the screen, and the accessors `screen` and `screen_mut` are the only places that
-/// make a reference of it.
-#[expect(
-    unsafe_code,
-    reason = "the pane pointer of the table goes to the start function"
-)]
+/// make a reference of it. The pane stays in the table for the writes of the caller (the callers
+/// write once and stop at once).
 pub fn screen_write_start_pane_id(id: PaneId) -> Option<screen_write_ctx<'static>> {
-    let wp = pane_ptr_any(id);
-    if wp.is_null() {
-        return None;
-    }
-    // SAFETY: `wp` is a pane of the table, so it is valid and so is its screen. The pane stays in
-    // the table for the writes of the caller (the callers write once and stop at once).
-    Some(unsafe { screen_write_start_pane(wp, null_mut()) })
+    screen_write_init_pane(id, true)
 }
 
 /// Set the external clipboard of the terminals that show a pane with `buf` (nothing happens if the
@@ -741,8 +717,9 @@ impl screen_write_ctx<'_> {
     /// The screen that the context writes to.
     pub(crate) fn screen(&self) -> &screen {
         // SAFETY: `s` is the screen that the context was made for: it has a grid, and it is valid
-        // for the whole life of the context (the contract of the start functions). `&self` means
-        // that the context makes no other reference of it now.
+        // for the whole life of the context (the start functions make it from a borrow that lives
+        // as long, or from a screen of a pane or a mode that stays while the context writes).
+        // `&self` means that the context makes no other reference of it now.
         unsafe { &*self.s }
     }
 
@@ -760,7 +737,7 @@ impl screen_write_ctx<'_> {
 impl screen_write_ctx<'_> {
     /// Does the context have a pane?
     fn has_pane(&self) -> bool {
-        !self.wp.is_null()
+        self.pane.is_some()
     }
 
     /// The width and the height of the screen.
@@ -955,102 +932,164 @@ impl screen_write_ctx<'_> {
     }
 }
 
-/// What the writes ask of the pane, the collected cells and the terminals of a context. These are
-/// thin: they call the functions of this file that take the context as a pointer, and the tty
-/// code, so the methods that use them have no unsafe block.
-#[expect(
-    unsafe_code,
-    reason = "these call the functions of this file that take the context as a pointer, and the tty code"
-)]
-impl screen_write_ctx<'_> {
-    /// Ask for a redraw of the pane (nothing happens if the context has no pane).
-    fn pane_redraw(&self) {
-        if !self.wp.is_null() {
-            // SAFETY: `wp` is a valid pane (the start functions say so).
-            unsafe { (*self.wp).flags |= window_pane_flags::PANE_REDRAW };
-        }
-    }
-
-    /// Arm the timer that updates the offsets of the clients of the window of the pane, if it is
-    /// not pending (nothing happens if the context has no pane).
-    fn pane_arm_offset_timer(&self, tv: &timeval) {
-        let wp = self.wp;
-        if wp.is_null() {
-            return;
-        }
-        // SAFETY: `wp` is a valid pane (the start functions say so), and it has a window: `window`
-        // is the window of the pane, which the start function looked up.
-        unsafe {
-            let w = self.window;
-
-            if !(*w).offset_timer.initialized() {
-                (*w).offset_timer
-                    .set(screen_write_offset_timer, id_bits(WindowId((*w).id)));
-            }
-            if !(*w).offset_timer.pending() {
-                (*w).offset_timer.add(Some(tv));
-            }
-        }
-    }
-
-    /// Is the base screen of the pane of the context in sync mode? False if there is no pane.
-    fn pane_in_sync(&self) -> bool {
-        // SAFETY: `wp` is null or a valid pane (the start functions say so).
-        !self.wp.is_null() && unsafe { (*self.wp).base.mode.intersects(mode_flag::MODE_SYNC) }
-    }
-
-    /// Stop the sync mode of the pane of the context.
-    fn pane_stop_sync(&self) {
-        // SAFETY: `wp` is a valid pane (the start functions say so): callers check `has_pane`.
-        screen_write_stop_sync_id(unsafe { pane_id_of(self.wp) });
-    }
-
-    /// The colours, the palette and the target of the pane of the context go in `ttyctx` (nothing
-    /// happens if the context has no pane).
-    fn pane_tty_setup(&self, ttyctx: &mut tty_ctx) {
-        let wp = self.wp;
-        if wp.is_null() {
-            return;
-        }
-        // SAFETY: `wp` is a valid pane (the start functions say so). `ttyctx` is a `tty_ctx` that
-        // `initctx` is setting up (it has the default cell: only the colours change), and it keeps
-        // a copy of the palette of the pane.
-        unsafe {
-            // This runs for each line of output, and the style of a pane is nearly always cached, so
-            // that case reads the pane and has no lookup.
-            let colours = if (*wp).flags.intersects(window_pane_flags::PANE_STYLECHANGED) {
-                tty_default_colours_for(PaneId((*wp).id), self.pane_is_active())
-            } else {
-                Some(tty_cached_colours(&*wp, self.pane_is_active()))
-            };
-            if let Some((fg, bg, dim)) = colours {
-                ttyctx.style_ctx.defaults.fg = fg;
-                ttyctx.style_ctx.defaults.bg = bg;
-                ttyctx.style_ctx.dim = dim;
-            }
-            // The context is new, so the old value is none: the drop is only for the other case.
-            if let Some(old) = ttyctx.style_ctx.palette.replace((*wp).palette.clone()) {
-                drop(old);
-            }
-            ttyctx.target = TtyTarget::Pane(pane_id_of(wp));
-        }
-    }
-
-    /// Is the pane of the context the active pane of its window? The window is the one that the
-    /// start function looked up. A context with no pane has no active pane.
-    fn pane_is_active(&self) -> bool {
-        let wp = self.wp;
-        // SAFETY: `wp` is null or a valid pane, and `window` is its window (the start functions say
-        // so).
-        !wp.is_null() && unsafe { (*self.window).active_id == Some(PaneId((*wp).id)) }
+impl PaneView {
+    /// Has the style of the pane changed (the colours are not cached)?
+    fn style_changed(&self) -> bool {
+        self.flags.intersects(window_pane_flags::PANE_STYLECHANGED)
     }
 
     /// Must a write to the pane use synchronized updates? Yes for a pane that is not the active
     /// pane of its window, or that shows a mode: the cursor has to move for it.
-    fn pane_needs_sync(&self) -> bool {
-        let wp = self.wp;
-        // SAFETY: `wp` is null or a valid pane (the start functions say so).
-        !wp.is_null() && (!self.pane_is_active() || unsafe { (*wp).screen != ShownScreen::Base })
+    fn needs_sync(&self) -> bool {
+        !self.active || !self.shown_base
+    }
+}
+
+/// What the writes ask of the pane, the collected cells and the terminals of a context. The pane
+/// is found in the table by its ID. A scope of the table never holds a call of another part of the
+/// server: the values go out of the scope first.
+impl screen_write_ctx<'_> {
+    /// Ask for a redraw of the pane (nothing happens if the context has no pane).
+    fn pane_redraw(&self) {
+        if let Some(id) = self.pane {
+            with_state(|st| {
+                st.panes
+                    .with_mut_any(id, |wp| wp.flags |= window_pane_flags::PANE_REDRAW);
+            });
+        }
+    }
+
+    /// Arm the timer that updates the offsets of the clients of the window of the pane, if it is
+    /// not pending (nothing happens if the context has no pane). The context does this once: the
+    /// timer is pending from then on (see `offset_timer_armed`).
+    fn pane_arm_offset_timer(&self, tv: &timeval) {
+        let Some(w) = self.window.filter(|_| self.pane.is_some()) else {
+            return;
+        };
+        if self.offset_timer_armed.get() {
+            return;
+        }
+        with_state(|st| {
+            st.windows.with_mut_any(w, |win| {
+                if !win.offset_timer.initialized() {
+                    win.offset_timer
+                        .set(screen_write_offset_timer, id_bits(WindowId(win.id)));
+                }
+                if !win.offset_timer.pending() {
+                    win.offset_timer.add(Some(tv));
+                }
+            });
+        });
+        self.offset_timer_armed.set(true);
+    }
+
+    /// Is the base screen of the pane of the context in sync mode? False if there is no pane.
+    fn pane_in_sync(&self) -> bool {
+        self.pane.is_some_and(|id| {
+            with_state(|st| {
+                st.panes
+                    .with_any(id, |wp| wp.base.mode.intersects(mode_flag::MODE_SYNC))
+            }) == Some(true)
+        })
+    }
+
+    /// Stop the sync mode of the pane of the context (nothing happens if the context has no pane).
+    fn pane_stop_sync(&self) {
+        if let Some(id) = self.pane {
+            screen_write_stop_sync_id(id);
+        }
+    }
+
+    /// Read the view of the pane of the context: what a write to the terminals reads of it, in one
+    /// read of the tables. None if the context has no pane, or the pane is gone.
+    fn read_pane_view(&self) -> Option<PaneView> {
+        let (id, window) = (self.pane?, self.window);
+        with_state(|st| {
+            let generation = (st.panes.generation(), st.windows.generation());
+            // The window is the one that the start function looked up.
+            let active = window
+                .and_then(|w| st.windows.with_any(w, |w| w.active_id == Some(id)))
+                .unwrap_or(false);
+            st.panes.with_any(id, |wp| PaneView {
+                generation,
+                flags: wp.flags,
+                active,
+                shown_base: wp.screen == ShownScreen::Base,
+                colours: tty_cached_colours(wp, active),
+                palette: wp.palette.clone(),
+            })
+        })
+    }
+
+    /// Run `f` on the view of the pane (None if the context has no pane, or the pane is gone).
+    /// `f` runs no other code and does not touch the memo.
+    ///
+    /// The view is read once and kept: the next calls use it while the tables of panes and of
+    /// windows have the generation that they had at the read (`Table::generation`). A write is
+    /// made of many small steps (a cell that is not ASCII flushes, makes the tty context and
+    /// checks the flags), and a lookup for each one is too slow. Every change of a pane or a
+    /// window through the table moves the generation, so the view is read again after it. The
+    /// code that changes a pane through a raw pointer (`layout_fix_panes`, the redraw of the
+    /// scrollbar) does not: the context drops the view after it (`view_drop`).
+    fn view_with<R>(&self, f: impl FnOnce(&PaneView) -> R) -> Option<R> {
+        self.pane?;
+        let generation = with_state(|st| (st.panes.generation(), st.windows.generation()));
+        if let Some(view) = self.view_memo.borrow().as_ref()
+            && view.generation == generation
+        {
+            return Some(f(view));
+        }
+        let view = self.read_pane_view()?;
+        let mut memo = self.view_memo.borrow_mut();
+        Some(f(memo.insert(view)))
+    }
+
+    /// Forget the view of the pane: other code ran (a change of the layout, or of the scrollbar),
+    /// and it can have changed the pane through a raw pointer.
+    fn view_drop(&self) {
+        *self.view_memo.borrow_mut() = None;
+    }
+
+    /// The colours, the palette and the target of the pane of the context go in `ttyctx` (nothing
+    /// happens if the context has no pane). `ttyctx` is a `tty_ctx` that `initctx` is setting up
+    /// (it has the default cell: only the colours change), and it keeps a copy of the palette of
+    /// the pane. The result is whether a write to the pane must use synchronized updates (a pane
+    /// that is not the active pane of its window, or that shows a mode: the cursor has to move
+    /// for it).
+    fn pane_tty_setup(&self, ttyctx: &mut tty_ctx) -> bool {
+        let Some(id) = self.pane else {
+            return false;
+        };
+        ttyctx.target = TtyTarget::Pane(id);
+        let Some((needs_sync, active, style_changed, cached, palette)) = self.view_with(|v| {
+            (
+                v.needs_sync(),
+                v.active,
+                v.style_changed(),
+                v.colours,
+                v.palette.clone(),
+            )
+        }) else {
+            return false;
+        };
+        // The style of a pane is nearly always cached: that case has no other read.
+        let colours = if style_changed {
+            // The style is computed again, and the pane keeps the colours: the view is old.
+            self.view_drop();
+            tty_default_colours_for(id, active)
+        } else {
+            Some(cached)
+        };
+        if let Some((fg, bg, dim)) = colours {
+            ttyctx.style_ctx.defaults.fg = fg;
+            ttyctx.style_ctx.defaults.bg = bg;
+            ttyctx.style_ctx.dim = dim;
+        }
+        // The context is new, so the old value is none: the drop is only for the other case.
+        if let Some(old) = ttyctx.style_ctx.palette.replace(palette) {
+            drop(old);
+        }
+        needs_sync
     }
 
     /// Take the default colours of the palette of the target of the `ttyctx`, where the defaults
@@ -1075,68 +1114,93 @@ impl screen_write_ctx<'_> {
     /// Is there a floating window pane in front of this pane that overlaps it? The answer is kept
     /// in the context: panes do not move while a context is in use.
     fn pane_is_obscured(&mut self) -> bool {
-        let base = self.wp;
-        if base.is_null() {
+        let Some(base) = self.pane else {
             return false;
-        }
+        };
 
         if self.flags & SCREEN_WRITE_CHECKED_IF_OBSCURED != 0 {
             return self.flags & SCREEN_WRITE_OBSCURED != 0;
         }
         self.flags |= SCREEN_WRITE_CHECKED_IF_OBSCURED;
 
-        // SAFETY: `base` is a valid pane (the start functions say so). A pane has a window, and the
-        // panes of its window are in the list of the window.
-        unsafe {
-            let (bxoff, byoff) = ((*base).xoff as i64, (*base).yoff as i64);
-            let (bsx, bsy) = ((*base).sx as i64, (*base).sy as i64);
+        // A pane has a window, and the panes of its window are in the list of the window.
+        let (Some(g), Some(w)) = (self.geometry(), self.window) else {
+            return false;
+        };
 
-            // A pane that is not inside the window is cut off by the window.
-            let w = self.window;
-            if bxoff < 0
-                || byoff < 0
-                || bxoff + bsx > (*w).sx as i64
-                || byoff + bsy > (*w).sy as i64
-            {
+        // A pane that is not inside the window is cut off by the window.
+        let (xoff, yoff) = (g.xoff as i64, g.yoff as i64);
+        if xoff < 0
+            || yoff < 0
+            || xoff + g.sx as i64 > g.wsx as i64
+            || yoff + g.sy as i64 > g.wsy as i64
+        {
+            self.flags |= SCREEN_WRITE_OBSCURED;
+            return true;
+        }
+
+        let mut wp = base;
+        while let Some(front) = window_pane_z_prev_id(w, wp) {
+            if window_pane_floating_overlaps_id(front, base) {
                 self.flags |= SCREEN_WRITE_OBSCURED;
                 return true;
             }
-
-            let mut wp = base;
-            loop {
-                wp = window_pane_z_prev(w, wp);
-                if wp.is_null() {
-                    return false;
-                }
-
-                if window_pane_floating_overlaps(wp, base) {
-                    self.flags |= SCREEN_WRITE_OBSCURED;
-                    return true;
-                }
-            }
+            wp = front;
         }
+        false
+    }
+
+    /// The geometry of the pane of the context, read at the first use and kept (see `geometry`).
+    /// None if the context has no pane or the pane is gone.
+    fn geometry(&self) -> Option<WriteGeometry> {
+        let g = self.geometry.get();
+        if g.known != 0 {
+            return Some(g);
+        }
+        let (id, w) = (self.pane?, self.window?);
+        let g = with_state(|st| {
+            let (xoff, yoff, sx, sy) = st.panes.with_any(id, |p| (p.xoff, p.yoff, p.sx, p.sy))?;
+            let (wsx, wsy, top) = st.windows.with_any(w, |win| {
+                (
+                    win.sx,
+                    win.sy,
+                    win.z_index.first().is_some_and(|item| item.id == id),
+                )
+            })?;
+            Some(WriteGeometry {
+                xoff,
+                yoff,
+                sx,
+                sy,
+                wsx,
+                wsy,
+                top: u32::from(top),
+                known: 1,
+            })
+        })?;
+        self.geometry.set(g);
+        Some(g)
     }
 
     /// Does the pane of the context have one of the flags `flags`? False if the context has no
     /// pane.
     fn pane_has_flags(&self, flags: window_pane_flags) -> bool {
-        // SAFETY: `wp` is null or a valid pane (the start functions say so).
-        !self.wp.is_null() && unsafe { (*self.wp).flags.intersects(flags) }
+        self.view_with(|v| v.flags.intersects(flags)) == Some(true)
     }
 
     /// Ask for the scrollbar of the pane to be redrawn (nothing happens if the context has no
     /// pane).
     fn pane_scrollbar_redraw(&self) {
-        if !self.wp.is_null() {
-            // SAFETY: `wp` is a valid pane (the start functions say so).
-            unsafe { window_pane_scrollbar_redraw(self.wp) };
+        if let Some(id) = self.pane {
+            window_pane_scrollbar_redraw_id(id);
+            self.view_drop();
         }
     }
 
     /// Is the scrollbar of the pane drawn over the text? False if the context has no pane.
     fn pane_scrollbar_overlay_visible(&self) -> bool {
-        // SAFETY: `wp` is null or a valid pane (the start functions say so).
-        !self.wp.is_null() && unsafe { window_pane_scrollbar_overlay_visible(self.wp) }
+        self.pane
+            .is_some_and(window_pane_scrollbar_overlay_visible_id)
     }
 
     /// The value of the number option `name` of the global options.
@@ -1144,46 +1208,56 @@ impl screen_write_ctx<'_> {
         options_global_number(name)
     }
 
+    /// The value of the number option `name` of the pane of the context. None if the context has
+    /// no pane, or the pane is gone. The read is in the scope of the table of panes: it runs no
+    /// server code.
+    fn pane_number(&self, name: &str) -> Option<i64> {
+        let id = self.pane?;
+        with_state(|st| st.panes.with_any(id, |wp| wp.options_ref().number(name)))
+    }
+
     /// Does the option `alternate-screen` of the pane allow the alternate screen? Yes if the
     /// context has no pane.
     fn alternate_screen_allowed(&self) -> bool {
-        // SAFETY: `wp` is null or a valid pane (the start functions say so).
-        self.wp.is_null() || unsafe { (*self.wp).options_ref().number("alternate-screen") } != 0
+        !self.has_pane() || self.pane_number("alternate-screen") != Some(0)
     }
 
     /// The pane has switched to the alternate screen: its pending resizes are sent again, and the
     /// layout and the borders are updated (nothing happens if the context has no pane).
     fn pane_alternate_on(&self) {
-        let wp = self.wp;
-        if wp.is_null() {
+        let (Some(id), Some(w)) = (self.pane, self.window) else {
             return;
-        }
-        // SAFETY: `wp` is a valid pane (the start functions say so).
-        unsafe {
-            let pending = !(*wp).resize_queue.is_empty();
-            window_pane_clear_resizes_id(PaneId((*wp).id), false);
-            (*wp).resize_timer.del();
-            layout_fix_panes(window_id_of((*wp).window_ptr()), None);
-            if pending || !(*wp).resize_queue.is_empty() {
-                window_pane_send_resize(wp, (*wp).sx, (*wp).sy);
-                window_pane_clear_resizes_id(PaneId((*wp).id), false);
+        };
+        let queued = || {
+            with_state(|st| st.panes.with_any(id, |wp| !wp.resize_queue.is_empty())) == Some(true)
+        };
+        let pending = queued();
+        window_pane_clear_resizes_id(id, false);
+        with_state(|st| st.panes.with_any(id, |wp| wp.resize_timer.del()));
+        layout_fix_panes(w, None);
+        if pending || queued() {
+            if let Some((sx, sy)) = with_state(|st| st.panes.with_any(id, |wp| (wp.sx, wp.sy))) {
+                window_pane_send_resize_id(id, sx, sy);
             }
-            server_redraw_window_borders((*wp).window_ptr());
+            window_pane_clear_resizes_id(id, false);
         }
+        server_redraw_window_borders_id(w);
+        // The layout can have moved the pane, and marked it for a redraw.
+        self.geometry.set(WriteGeometry::default());
+        self.view_drop();
     }
 
     /// The pane has switched back from the alternate screen: the layout and the borders are
     /// updated (nothing happens if the context has no pane).
     fn pane_alternate_off(&self) {
-        let wp = self.wp;
-        if wp.is_null() {
+        let Some(w) = self.window.filter(|_| self.pane.is_some()) else {
             return;
-        }
-        // SAFETY: `wp` is a valid pane (the start functions say so).
-        unsafe {
-            layout_fix_panes(window_id_of((*wp).window_ptr()), None);
-            server_redraw_window_borders((*wp).window_ptr());
-        }
+        };
+        layout_fix_panes(w, None);
+        server_redraw_window_borders_id(w);
+        // The layout can have moved the pane, and marked it for a redraw.
+        self.geometry.set(WriteGeometry::default());
+        self.view_drop();
     }
 
     /// Should the line `y` be drawn to the terminals? (See `should_draw_lines`.)
@@ -1196,54 +1270,51 @@ impl screen_write_ctx<'_> {
     /// C computes this with window positions in the callers; the sums are done here in 64 bits so
     /// a pane partly outside the window cannot overflow.
     fn visible_ranges(&self, cx: u32, yy: u32, nx: u32) -> Vec<(u32, u32)> {
-        let wp = self.wp;
-        if wp.is_null() {
+        let Some(id) = self.pane else {
             return vec![(cx, nx)];
-        }
+        };
+        // A pane that is gone shows nothing.
+        let Some(g) = self.geometry() else {
+            return Vec::new();
+        };
 
-        // SAFETY: `wp` is a valid pane (the start functions say so), and a pane has a window.
-        unsafe {
-            // Cells left of the window, above it or below it cannot be seen.
-            let (xoff, wx, wy) = (
-                (*wp).xoff as i64,
-                (*wp).xoff as i64 + cx as i64,
-                (*wp).yoff as i64 + yy as i64,
-            );
-            let start = wx.max(0);
-            if wy >= (*self.window).sy as i64 {
-                return Vec::new();
-            }
-            let (Ok(px), Ok(py), Ok(width)) = (
-                u32::try_from(start),
-                u32::try_from(wy),
-                u32::try_from(wx + nx as i64 - start),
-            ) else {
-                return Vec::new();
-            };
-
-            // This runs for each line of output of a pane, so the common case has no lookup: a pane
-            // that is the top pane of its window has no pane in front of it.
-            let id = PaneId((*wp).id);
-            let w = self.window;
-            let ranges = if (*w).z_index.first().is_some_and(|item| item.id == id) {
-                window_visible_start(((*w).sx, (*w).sy), px, py, width, None)
-            } else {
-                window_visible_ranges_id(id, px, py, width, None)
-            };
-            ranges
-                .ranges
-                .iter()
-                .filter(|ri| ri.nx != 0)
-                .map(|ri| ((ri.px as i64 - xoff) as u32, ri.nx))
-                .collect()
+        // Cells left of the window, above it or below it cannot be seen.
+        let (xoff, wx, wy) = (
+            g.xoff as i64,
+            g.xoff as i64 + cx as i64,
+            g.yoff as i64 + yy as i64,
+        );
+        let start = wx.max(0);
+        if wy >= g.wsy as i64 {
+            return Vec::new();
         }
+        let (Ok(px), Ok(py), Ok(width)) = (
+            u32::try_from(start),
+            u32::try_from(wy),
+            u32::try_from(wx + nx as i64 - start),
+        ) else {
+            return Vec::new();
+        };
+
+        // This runs for each line of output of a pane, so the common case has no lookup: a pane
+        // that is the top pane of its window has no pane in front of it.
+        let ranges = if g.top != 0 {
+            window_visible_start((g.wsx, g.wsy), px, py, width, None)
+        } else {
+            window_visible_ranges_id(id, px, py, width, None)
+        };
+        ranges
+            .ranges
+            .iter()
+            .filter(|ri| ri.nx != 0)
+            .map(|ri| ((ri.px as i64 - xoff) as u32, ri.nx))
+            .collect()
     }
 
     /// Does the option `scroll-on-clear` of the pane say that a clear goes to the history? False
     /// if the context has no pane.
     fn scroll_on_clear(&self) -> bool {
-        // SAFETY: `wp` is null or a valid pane (the start functions say so).
-        !self.wp.is_null() && unsafe { (*self.wp).options_ref().number("scroll-on-clear") } != 0
+        self.pane_number("scroll-on-clear").is_some_and(|v| v != 0)
     }
 
     /// Redraw the terminals that the write context `ttyctx` is for, in full.
@@ -1256,17 +1327,17 @@ impl screen_write_ctx<'_> {
     /// is in sync mode either, but then the lines are marked dirty so that they are drawn when it
     /// stops.
     fn should_draw_lines(&self, y: u32, ny: u32) -> bool {
-        let wp = self.wp;
         let (_, sy) = self.size();
 
         if self.pane_has_flags(window_pane_flags::PANE_REDRAW | window_pane_flags::PANE_DROP) {
             return false;
         }
         if self.screen().mode.intersects(mode_flag::MODE_SYNC) {
-            if !wp.is_null() && y < sy && ny != 0 {
-                // SAFETY: `wp` is a valid pane (the start functions say so). No server code runs in
-                // the scope.
-                let id = unsafe { pane_id_of(wp) };
+            if let Some(id) = self.pane
+                && y < sy
+                && ny != 0
+            {
+                // No server code runs in the scope.
                 with_state(|st| {
                     st.panes.with_mut_any(id, |p| {
                         screen_write_mark_dirty(&mut p.sync_dirty, sy, y, ny);
@@ -1350,7 +1421,7 @@ impl screen_write_ctx<'_> {
 impl screen_write_ctx<'_> {
     /// Insert nx characters.
     pub fn insertcharacter(&mut self, mut nx: u32, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         if nx == 0 {
             nx = 1;
@@ -1394,7 +1465,7 @@ impl screen_write_ctx<'_> {
 
     /// Delete nx characters.
     pub fn deletecharacter(&mut self, mut nx: u32, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         if nx == 0 {
             nx = 1;
@@ -1438,7 +1509,7 @@ impl screen_write_ctx<'_> {
 
     /// Clear nx characters.
     pub fn clearcharacter(&mut self, mut nx: u32, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         if nx == 0 {
             nx = 1;
@@ -1482,7 +1553,7 @@ impl screen_write_ctx<'_> {
 
     /// Insert ny lines.
     pub fn insertline(&mut self, mut ny: u32, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         if ny == 0 {
             ny = 1;
@@ -1543,7 +1614,7 @@ impl screen_write_ctx<'_> {
 
     /// Delete ny lines.
     pub fn deleteline(&mut self, mut ny: u32, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
         let (_, sy) = self.size();
 
         if ny == 0 {
@@ -1724,7 +1795,7 @@ impl screen_write_ctx<'_> {
 impl screen_write_ctx<'_> {
     /// VT100 alignment test.
     pub fn alignmenttest(&mut self) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
         let mut gc = GRID_DEFAULT_CELL;
         utf8_set(&mut gc.data, b'E');
 
@@ -1756,7 +1827,7 @@ impl screen_write_ctx<'_> {
 
     /// Reverse index (up with scroll).
     pub fn reverseindex(&mut self, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
         let s = self.screen();
         let (cy, rupper, rlower) = (s.cy, s.rupper, s.rlower);
 
@@ -1860,7 +1931,7 @@ impl screen_write_ctx<'_> {
 
     /// Scroll down.
     pub fn scrolldown(&mut self, mut lines: u32, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         self.initctx(&mut ttyctx, 1, 1);
         ttyctx.bg = bg;
@@ -1890,7 +1961,7 @@ impl screen_write_ctx<'_> {
 
     /// Clear to end of screen from cursor.
     pub fn clearendofscreen(&mut self, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
         let (sx, sy) = self.size();
         let (cx, cy) = self.cursor();
 
@@ -1944,7 +2015,7 @@ impl screen_write_ctx<'_> {
 
     /// Clear to start of screen.
     pub fn clearstartofscreen(&mut self, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
         let (sx, _) = self.size();
         let (cx, cy) = self.cursor();
 
@@ -1992,7 +2063,7 @@ impl screen_write_ctx<'_> {
 
     /// Clear entire screen.
     pub fn clearscreen(&mut self, bg: u32) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
         let (sx, sy) = self.size();
 
         #[cfg(feature = "sixel")]
@@ -2040,7 +2111,7 @@ impl screen_write_ctx<'_> {
 
     /// Force a full redraw.
     pub fn fullredraw(&mut self) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         self.collect_flush(0, "screen_write_fullredraw");
 
@@ -2067,18 +2138,12 @@ pub struct ScreenWriter<'a> {
 
 impl<'a> ScreenWriter<'a> {
     /// Start writing to a screen. This panics if the screen has no grid (it is not initialised).
-    #[expect(
-        unsafe_code,
-        reason = "the start function takes a screen pointer: the writer keeps the screen borrowed"
-    )]
     pub fn start(s: &'a mut screen) -> Self {
         // The panic is the one of `screen::grid`: every screen of the callers comes from
         // `screen_new`.
-        s.grid();
-        // SAFETY: `s` is a screen with a grid (checked above) that the writer keeps borrowed until
-        // it is dropped, so nothing else changes or frees it.
-        let ctx = unsafe { screen_write_start(s) };
-        Self { ctx }
+        Self {
+            ctx: screen_write_start_screen(s, WriteTarget::None),
+        }
     }
 
     /// The screen that the writer writes to.
@@ -2532,7 +2597,7 @@ impl screen_write_ctx<'_> {
             !std::ptr::eq(src, self.s),
             "screen_write_fast_copy: the source is the screen of the context"
         );
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
         let gd = src.grid();
         let (cx, cy) = self.cursor();
 
@@ -2890,7 +2955,7 @@ impl screen_write_ctx<'_> {
 
     /// Flush collected scrolling. Returns false if the pane was redrawn instead (it is obscured).
     fn collect_flush_scrolled(&mut self) -> bool {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         self.initctx(&mut ttyctx, 1, 1);
         if ttyctx
@@ -2948,7 +3013,7 @@ impl screen_write_ctx<'_> {
             }
             _ => return 0,
         };
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
         let (sx, _) = self.size();
         let ranges = self.visible_ranges(0, y, sx);
         for ci in &collected {
@@ -3289,7 +3354,7 @@ impl screen_write_ctx<'_> {
 impl screen_write_ctx<'_> {
     /// Write cell data.
     pub fn cell(&mut self, gc: &grid_cell) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         let (sx, sy) = self.size();
 
@@ -3475,7 +3540,7 @@ impl screen_write_ctx<'_> {
         let ud = &gc.data;
         let (mut cx, cy) = self.cursor();
 
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         let mut force_wide = false;
         let mut zero_width = false;
@@ -3661,7 +3726,7 @@ impl screen_write_ctx<'_> {
     /// Set external clipboard: `clip` is the flags of the clipboards (a few bytes) and `data` is
     /// what to set.
     pub fn setselection(&mut self, clip: &[u8], data: &[u8]) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         // The terminal code reads the flags as a C string, so they are a copy that ends in a NUL
         // (the last byte of the copy stays 0).
@@ -3682,7 +3747,7 @@ impl screen_write_ctx<'_> {
 
     /// Write unmodified string.
     pub fn rawstring(&mut self, data: &[u8], allow_invisible_panes: bool) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         self.initctx(&mut ttyctx, 0, 0);
         if allow_invisible_panes {
@@ -3698,7 +3763,7 @@ impl screen_write_ctx<'_> {
         use crate::image_::{image_scroll_up, image_store};
         use crate::image_sixel::{sixel_scale, sixel_size_in_cells};
 
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         let sx: u32;
         let mut sy: u32;
@@ -3767,7 +3832,7 @@ impl screen_write_ctx<'_> {
 
     /// Turn alternate screen on.
     pub fn alternateon(&mut self, gc: &grid_cell, cursor: bool) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         if !self.alternate_screen_allowed() {
             return;
@@ -3785,7 +3850,7 @@ impl screen_write_ctx<'_> {
 
     /// Turn alternate screen off.
     pub fn alternateoff(&mut self, gc: Option<&mut grid_cell>, cursor: bool) {
-        let mut ttyctx = screen_write_new_ttyctx();
+        let mut ttyctx = tty_ctx::default();
 
         if !self.alternate_screen_allowed() {
             return;
@@ -3803,13 +3868,119 @@ impl screen_write_ctx<'_> {
 }
 
 #[cfg(test)]
-#[expect(
-    unsafe_code,
-    reason = "the tests of the copy functions, which take screen pointers"
-)]
 mod tests {
     use super::*;
     use crate::options_::{OptionsOwner, options_read, options_set_default};
+
+    /// A pane of 4 by 2 cells at (3, 1) in a window of 10 by 5 cells, both in the tables. The pane
+    /// is the active pane of the window if `active` is set. The tables are per thread, and each
+    /// test runs in its own thread.
+    fn table_pane(id: u32, active: bool) -> PaneId {
+        let wid = WindowId(id);
+        let mut w = window::new(id, 10, 5, 0, 0, Some(options::new_root()));
+        if active {
+            w.active_id = Some(PaneId(id));
+        }
+        with_state(|st| st.windows.insert(wid, Box::new(w), 1));
+        let mut p = window_pane::new(id, Some(wid), Some(options::new_root()), 4, 2);
+        p.xoff = 3;
+        p.yoff = 1;
+        p.base = screen {
+            grid: Some(grid_create(4, 2, 0)),
+            ..Default::default()
+        };
+        with_state(|st| st.panes.insert(PaneId(id), Box::new(p), 1));
+        PaneId(id)
+    }
+
+    #[test]
+    fn a_context_for_a_pane_that_is_gone_is_none() {
+        let id = PaneId(4400);
+        assert!(screen_write_start_pane_id(id).is_none());
+        assert!(screen_write_start_base_id(id).is_none());
+        assert!(screen_write_start_input_id(id).is_none());
+        assert!(screen_write_start_shown_id(id).is_none());
+    }
+
+    #[test]
+    fn a_context_for_a_pane_reads_the_pane_by_its_id() {
+        let id = table_pane(1, true);
+        let mut ctx = screen_write_start_base_id(id).expect("the pane is in the table");
+        let view = ctx.view_with(|v| (v.active, v.shown_base, v.needs_sync()));
+        assert_eq!(view, Some((true, true, false)));
+
+        let g = ctx.geometry().expect("the pane has a window");
+        assert_eq!(
+            (g.xoff, g.yoff, g.sx, g.sy, g.wsx, g.wsy, g.top),
+            (3, 1, 4, 2, 10, 5, 0)
+        );
+
+        assert!(!ctx.pane_has_flags(window_pane_flags::PANE_REDRAW));
+        ctx.pane_redraw();
+        assert!(ctx.pane_has_flags(window_pane_flags::PANE_REDRAW));
+        // The redraw is queued: a write is not collected for the terminals.
+        assert!(!ctx.should_draw_lines(0, 1));
+        ctx.stop();
+    }
+
+    #[test]
+    fn the_view_of_a_pane_is_read_again_after_a_change_of_the_pane_through_the_table() {
+        let id = table_pane(5, true);
+        let ctx = screen_write_start_base_id(id).expect("the pane is in the table");
+        // The first read is kept.
+        assert!(!ctx.pane_has_flags(window_pane_flags::PANE_REDRAW));
+        assert!(ctx.view_memo.borrow().is_some());
+        // A change that the context did not make (the redraw of a client, a command): the next
+        // read sees it.
+        with_state(|st| {
+            st.panes
+                .with_mut_any(id, |p| p.flags |= window_pane_flags::PANE_REDRAW)
+        });
+        assert!(ctx.pane_has_flags(window_pane_flags::PANE_REDRAW));
+        // The active pane of the window changes the same way.
+        assert_eq!(ctx.view_with(|v| v.active), Some(true));
+        with_state(|st| st.windows.with_mut_any(WindowId(5), |w| w.active_id = None));
+        assert_eq!(ctx.view_with(|v| v.active), Some(false));
+        // A view that is dropped is read again.
+        ctx.view_drop();
+        assert!(ctx.view_memo.borrow().is_none());
+        assert_eq!(ctx.view_with(PaneView::needs_sync), Some(true));
+    }
+
+    #[test]
+    fn a_pane_that_is_not_active_needs_synchronized_updates() {
+        let id = table_pane(2, false);
+        let ctx = screen_write_start_base_id(id).expect("the pane is in the table");
+        assert_eq!(ctx.view_with(PaneView::needs_sync), Some(true));
+        // A context for the screen only has no pane and no view.
+        let mut s = screen {
+            grid: Some(grid_create(4, 2, 0)),
+            ..Default::default()
+        };
+        let ctx = screen_write_start_screen(&mut s, WriteTarget::None);
+        assert!(ctx.view_with(|_| ()).is_none() && !ctx.has_pane());
+    }
+
+    #[test]
+    fn the_end_of_the_sync_mode_draws_the_lines_that_changed_with_no_scope_open() {
+        let id = table_pane(3, true);
+        with_state(|st| {
+            st.panes
+                .with_mut_any(id, |p| p.base.mode |= mode_flag::MODE_SYNC)
+        });
+        let ctx = screen_write_start_base_id(id).expect("the pane is in the table");
+        assert!(ctx.pane_in_sync());
+        // The line is not drawn: it is marked.
+        assert!(!ctx.should_draw_lines(1, 1));
+        let dirty = || with_state(|st| st.panes.with_any(id, |p| p.sync_dirty.clone()));
+        assert_eq!(dirty(), Some(vec![0, 1]));
+
+        // The stop takes the list out of the pane, and starts a context to draw the line: a scope
+        // of the table that is still open would make that panic.
+        screen_write_stop_sync_id(id);
+        assert!(!ctx.pane_in_sync());
+        assert_eq!(dirty(), Some(Vec::new()));
+    }
 
     #[test]
     fn the_dirty_list_marks_the_lines_that_changed() {
@@ -3834,7 +4005,7 @@ mod tests {
 
     #[test]
     fn tty_ctx_data_zeroed_is_no_count() {
-        let ttyctx = screen_write_new_ttyctx();
+        let ttyctx = tty_ctx::default();
         assert_eq!(ttyctx.data.n(), 0);
         assert!(matches!(ttyctx.target, TtyTarget::None));
         assert_eq!(tty_ctx_data::N(7).n(), 7);
@@ -3843,17 +4014,26 @@ mod tests {
 
     #[test]
     fn tty_ctx_reset_is_a_new_tty_ctx() {
-        let mut ttyctx = screen_write_new_ttyctx();
-        ttyctx.target = TtyTarget::Popup(PopupId(77));
-        ttyctx.flags = tty_ctx_flags::TTY_CTX_PANE_OBSCURED;
-        ttyctx.data = tty_ctx_data::N(5);
-        (ttyctx.ocx, ttyctx.xoff, ttyctx.sy, ttyctx.bg, ttyctx.wsy) = (1, 2, 3, 4, 5);
-        ttyctx.style_ctx.defaults = GRID_DEFAULT_CELL;
-        ttyctx.style_ctx.palette = Some(colour_palette_init());
-        ttyctx.style_ctx.dim = 1;
+        let mut ttyctx = tty_ctx {
+            target: TtyTarget::Popup(PopupId(77)),
+            flags: tty_ctx_flags::TTY_CTX_PANE_OBSCURED,
+            data: tty_ctx_data::N(5),
+            ocx: 1,
+            xoff: 2,
+            sy: 3,
+            bg: 4,
+            wsy: 5,
+            style_ctx: tty_style_ctx {
+                defaults: GRID_DEFAULT_CELL,
+                palette: Some(colour_palette_init()),
+                dim: 1,
+                hyperlinks: None,
+            },
+            ..tty_ctx::default()
+        };
         ttyctx.reset();
 
-        let new = screen_write_new_ttyctx();
+        let new = tty_ctx::default();
         assert!(matches!(ttyctx.target, TtyTarget::None));
         assert!(ttyctx.flags.is_empty() && new.flags.is_empty());
         assert_eq!(ttyctx.data.n(), 0);
@@ -4233,13 +4413,10 @@ mod tests {
             }
         }
         let mut s = line_screen(sx, b"");
-        // SAFETY: the context has no pane, so nothing is written to a terminal. `s` outlives the
-        // context.
-        unsafe {
-            let mut ctx = screen_write_start(&raw mut s);
-            format_draw(&mut ctx, &GRID_DEFAULT_CELL, available, text, None, false);
-            ctx.stop();
-        }
+        // The context has no pane, so nothing is written to a terminal.
+        let mut ctx = screen_write_start_screen(&mut s, WriteTarget::None);
+        format_draw(&mut ctx, &GRID_DEFAULT_CELL, available, text, None, false);
+        ctx.stop();
         line_text(&s, sx)
     }
 

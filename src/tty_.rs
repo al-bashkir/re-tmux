@@ -2013,23 +2013,24 @@ pub fn tty_draw_images(cid: ClientId, pid: PaneId) {
         let Some((px, py)) = with_images(|st| st.get(id).map(|im| (im.px, im.py))) else {
             continue;
         };
-        let mut ttyctx = screen_write_new_ttyctx();
-
         // Set the client independent properties.
-        ttyctx.ocx = px;
-        ttyctx.ocy = py;
+        let mut ttyctx = tty_ctx {
+            ocx: px,
+            ocy: py,
 
-        ttyctx.orlower = rlower;
-        ttyctx.orupper = rupper;
+            orlower: rlower,
+            orupper: rupper,
 
-        ttyctx.xoff = xoff as u32;
-        ttyctx.rxoff = xoff as u32;
-        ttyctx.sx = sx;
-        ttyctx.sy = sy;
+            xoff: xoff as u32,
+            rxoff: xoff as u32,
+            sx,
+            sy,
 
-        ttyctx.data = tty_ctx_data::Image(id);
-        ttyctx.target = TtyTarget::PaneImage(pid);
-        ttyctx.flags |= tty_ctx_flags::TTY_CTX_INVISIBLE_PANES;
+            data: tty_ctx_data::Image(id),
+            target: TtyTarget::PaneImage(pid),
+            flags: tty_ctx_flags::TTY_CTX_INVISIBLE_PANES,
+            ..tty_ctx::default()
+        };
         let src = tty_src {
             s: None,
             cell: None,
@@ -4205,11 +4206,12 @@ mod tests {
         clip: None,
     };
 
-    /// A context for `target`, as `screen_write_new_ttyctx` makes it (a count of 0, no flags).
+    /// A context for `target`, as `tty_ctx::default` makes it (a count of 0, no flags).
     fn ctx_for(target: TtyTarget) -> tty_ctx {
-        let mut ctx = screen_write_new_ttyctx();
-        ctx.target = target;
-        ctx
+        tty_ctx {
+            target,
+            ..tty_ctx::default()
+        }
     }
 
     fn wrote() -> Vec<u64> {

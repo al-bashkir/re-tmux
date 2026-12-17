@@ -14,9 +14,8 @@
 
 //! The copy mode and the view mode. The data of a mode is in the table of the modes and is used by
 //! the mode ID, in scopes of the table. The unsafe code that is left is in items that carry
-//! `#[expect(unsafe_code)]` and the reason: the grid beside the data, the write contexts (they take
-//! screen pointers), and the adapter for a caller that has a pane pointer. The parse into the
-//! backing screen takes the screen out of the data and puts it back.
+//! `#[expect(unsafe_code)]` and the reason: the grid beside the data (`window_copy_with`). The
+//! parse into the backing screen takes the screen out of the data and puts it back.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -149,22 +148,21 @@ enum ModeCtx {
 /// mode has no data. The caller stops the context before it returns, and starts no other context
 /// for the screen while this one is live (but for the parse of `window_copy_parse_backing`, which
 /// takes the backing screen out of its box while it writes, and does not move the box).
-#[expect(unsafe_code, reason = "a write context starts from a screen pointer")]
 fn window_copy_start_ctx(id: ModeId, to: ModeCtx) -> Option<screen_write_ctx<'static>> {
+    // The screens of the data are in boxes that stay at their place until the mode is freed, and
+    // each has a grid (the mode makes them with `screen_new`). The callers write and stop at once,
+    // and the mode is not freed meanwhile.
     let screen = with_state(|st| {
         st.modes.with_mut_any(id, |wme| match &mut wme.mode_data {
-            ModeData::Copy(data) => Some(match to {
-                ModeCtx::Backing => NonNull::from(&mut *data.backing),
-                ModeCtx::Screen => NonNull::from(&mut data.screen),
-            }),
+            ModeData::Copy(data) => Some(ModeScreen::new(match to {
+                ModeCtx::Backing => &mut data.backing,
+                ModeCtx::Screen => &mut data.screen,
+            })),
             _ => None,
         })
     })
     .flatten()?;
-    // SAFETY: the screens of the data are in boxes that stay at their place until the mode is
-    // freed, and each has a grid (the mode makes them with `screen_new`). The callers write and
-    // stop at once, and the mode is not freed meanwhile.
-    Some(unsafe { screen_write_start(screen.as_ptr()) })
+    Some(screen_write_start_mode(screen))
 }
 
 /// Run `f` on the base screen of the source pane of the copy mode or view mode `id`, and on whether
