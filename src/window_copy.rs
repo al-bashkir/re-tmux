@@ -13,11 +13,10 @@
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 //! The copy mode and the view mode. The data of a mode is in the table of the modes and is used by
-//! the mode ID, in scopes of the table. The unsafe code that is left is in items that carry
-//! `#[expect(unsafe_code)]` and the reason: the grid beside the data (`window_copy_with`). The
-//! parse into the backing screen takes the screen out of the data and puts it back.
-#![deny(unsafe_code)]
-#![deny(clippy::undocumented_unsafe_blocks)]
+//! the mode ID, in scopes of the table. The parse into the backing screen takes the screen out of
+//! the data and puts it back, and `window_copy_with` does the same with the grid of the backing
+//! screen.
+#![forbid(unsafe_code)]
 
 use std::rc::Rc;
 
@@ -86,20 +85,15 @@ pub fn window_copy_input_put(id: ModeId, ictx: Box<input_ctx>) -> Option<Box<inp
     ictx
 }
 
-/// Run `f` on the data of the copy mode or view mode `id` and on the grid that it copies from (the
-/// grid of the base screen of the pane, or the grid of its own screen). It gives none if the mode
-/// has no data or no grid yet, or is gone.
+/// Run `f` on the data of the copy mode or view mode `id` and on the grid of its backing screen. It
+/// gives none if the mode has no data or no grid yet, or is gone.
 ///
 /// `f` runs in a scope of the table of the modes (see `Table::with_mut_any`): it must call no other
-/// server code (no pane write, no redraw, no format, no other table), and it must not write the
-/// grid or the data through a raw pointer. Copy out what it needs, leave the scope, and then call
-/// on. The grid is in the base screen of a pane (or in a screen that the data owns), not in the
-/// data, so the two references do not overlap; no scope of another table is open, and nothing
-/// can change the grid while `f` runs, because `f` calls no code that does.
-#[expect(
-    unsafe_code,
-    reason = "the grid and the data are two references into the same entry, which one borrow cannot give"
-)]
+/// server code (no pane write, no redraw, no format, no other table). Copy out what it needs, leave
+/// the scope, and then call on. The grid is out of the backing screen while `f` runs, so the data
+/// and the grid are two separate borrows: `f` must not read the backing screen of the data (it
+/// reads the grid that it gets), or it panics, as for a screen with no grid. The grid goes back to
+/// the screen when `f` ends, unless `f` put a new one there.
 fn window_copy_with<R>(
     id: ModeId,
     f: impl FnOnce(&mut window_copy_mode_data, &grid) -> R,
@@ -109,11 +103,10 @@ fn window_copy_with<R>(
             let ModeData::Copy(data) = &mut wme.mode_data else {
                 return None;
             };
-            let gd: *const grid = data.backing.grid.as_deref()?;
-            // SAFETY: the grid is in the box of the backing screen, which the data owns: it stays
-            // at its place while the scope is open, and `f` does not replace it (see above). The
-            // scope rejects a second reference to the data, and `f` writes no grid.
-            Some(f(data, unsafe { &*gd }))
+            let gd = data.backing.grid.take()?;
+            let result = f(data, &gd);
+            data.backing.grid.get_or_insert(gd);
+            Some(result)
         })
     })
     .flatten()
@@ -8844,5 +8837,76 @@ mod tests {
         assert!(!d.refresh_allowed(true));
         d.viewmode = 1;
         assert!(!d.refresh_allowed(false));
+    }
+
+    /// Put the data of a copy mode in the table of the modes, with a backing screen of `sx` by `sy`.
+    fn insert_copy_mode(id: ModeId, sx: u32, sy: u32) {
+        let gd = text_grid(sx, &[]);
+        let mut data = copy_data(&gd);
+        data.backing.grid = Some(grid_create(sx, sy, 0));
+        let wme = window_mode_entry {
+            id,
+            pane: PaneId(0),
+            swp: None,
+            mode: &WINDOW_COPY_MODE,
+            mode_data: ModeData::Copy(Box::new(data)),
+            prefix: 1,
+            kill: false,
+        };
+        with_state(|st| st.modes.insert(id, Box::new(wme), 0));
+    }
+
+    #[test]
+    fn the_grid_is_out_of_the_backing_screen_in_the_scope_and_back_after_it() {
+        let id = ModeId(1);
+        insert_copy_mode(id, 20, 5);
+        // The scope gives the data and the grid as two borrows: it writes the data and reads the
+        // grid, and the backing screen has no grid in it while the scope runs.
+        let seen = window_copy_with(id, |data, gd| {
+            data.cx = gd.sx;
+            (gd.sx, gd.sy, data.backing.grid.is_none())
+        });
+        assert_eq!(seen, Some((20, 5, true)));
+        // The grid is back, and the write to the data is kept.
+        let after = window_copy_with_data(id, |data| {
+            (data.cx, data.backing.size_x(), data.backing.size_y())
+        });
+        assert_eq!(after, Some((20, 20, 5)));
+        // The scope can be run again, and it runs in a scope of the table of modes only.
+        assert_eq!(window_copy_with(id, |_, gd| gd.hsize), Some(0));
+    }
+
+    #[test]
+    fn the_backing_screen_of_a_mode_is_read_in_the_scope_of_its_pane() {
+        let id = ModeId(3);
+        insert_copy_mode(id, 20, 5);
+        // A pane with a base screen of another size, whose first mode is the copy mode. The scope
+        // of the table of modes runs inside the scope of the table of panes.
+        let mut wp = window_pane::new(0, None, None, 10, 2);
+        wp.base = screen {
+            grid: Some(grid_create(10, 2, 0)),
+            ..Default::default()
+        };
+        wp.modes = vec![id];
+        with_state(|st| st.panes.insert(PaneId(0), Box::new(wp), 1));
+        let seen = window_pane_with_screen_id(PaneId(0), PaneScreen::Mode, |s, gd, sx| {
+            (s.size_x(), gd.sy, sx)
+        });
+        assert_eq!(seen, Some((20, 5, 10)));
+        // The base screen is read when the pane has no mode.
+        with_state(|st| st.panes.with_mut_any(PaneId(0), |p| p.modes.clear()));
+        let seen = window_pane_with_screen_id(PaneId(0), PaneScreen::Mode, |s, gd, sx| {
+            (s.size_x(), gd.sy, sx)
+        });
+        assert_eq!(seen, Some((10, 2, 10)));
+    }
+
+    #[test]
+    fn a_mode_that_is_gone_or_has_no_grid_gives_no_scope() {
+        let id = ModeId(2);
+        assert_eq!(window_copy_with(id, |_, gd| gd.sx), None);
+        insert_copy_mode(id, 10, 3);
+        window_copy_with_data(id, |data| data.backing.grid = None);
+        assert_eq!(window_copy_with(id, |_, gd| gd.sx), None);
     }
 }
