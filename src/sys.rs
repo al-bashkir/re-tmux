@@ -172,17 +172,21 @@ pub(crate) fn getloadavg() -> Option<[f64; 3]> {
 
 /// The IPv4 address of each interface that has one (`getifaddrs`), with the name of the interface.
 pub(crate) fn ipv4_addresses() -> Vec<(Vec<u8>, std::net::Ipv4Addr)> {
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `list` is the place where the call puts the head of its list; it is freed below.
-    if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
-        return Vec::new();
-    }
+    let mut head = std::mem::MaybeUninit::<*mut libc::ifaddrs>::uninit();
+    // SAFETY: `head` is the place where the call puts the head of its list (it is freed below),
+    // and it is read only when the call gave 0, so it was written (null for an empty list).
+    let list = unsafe {
+        if libc::getifaddrs(head.as_mut_ptr()) != 0 {
+            return Vec::new();
+        }
+        head.assume_init()
+    };
     let mut out = Vec::new();
-    let mut node = list;
-    while !node.is_null() {
-        // SAFETY: `node` is an entry of the list of getifaddrs, which lives until freeifaddrs.
-        let entry = unsafe { &*node };
-        node = entry.ifa_next;
+    let mut node = std::ptr::NonNull::new(list);
+    while let Some(next) = node {
+        // SAFETY: `next` is an entry of the list of getifaddrs, which lives until freeifaddrs.
+        let entry = unsafe { next.as_ref() };
+        node = std::ptr::NonNull::new(entry.ifa_next);
         if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
             continue;
         }
@@ -1744,6 +1748,16 @@ mod tests {
     #[test]
     fn every_address_of_an_interface_has_a_name() {
         assert!(ipv4_addresses().iter().all(|(name, _)| !name.is_empty()));
+    }
+
+    #[test]
+    fn the_loopback_address_is_in_the_list() {
+        let loopback = std::net::Ipv4Addr::LOCALHOST;
+        assert!(
+            ipv4_addresses()
+                .iter()
+                .any(|(_, address)| *address == loopback)
+        );
     }
 
     #[test]
