@@ -170,7 +170,7 @@ fn write_line(f: &mut LineWriter<File>, out: &[u8], prefix: &str, location: &std
 /// Like `log_debug_rs`, for the child of a fork. Another thread of the parent can hold the lock
 /// of the log file when the fork happens, and the child would wait for it for ever: the line is
 /// not written then.
-#[cfg(all(feature = "systemd", feature = "cgroups"))]
+#[cfg(cgroups)]
 #[track_caller]
 pub fn log_debug_child(args: std::fmt::Arguments) {
     if !LOG_OPEN.load(Ordering::Relaxed) {

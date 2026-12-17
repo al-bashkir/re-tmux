@@ -190,7 +190,7 @@ impl Environ {
             env.set(b"COLORTERM", none, b"truecolor");
         }
 
-        #[cfg(feature = "systemd")]
+        #[cfg(systemd)]
         {
             env.clear(b"LISTEN_PID");
             env.clear(b"LISTEN_FDS");

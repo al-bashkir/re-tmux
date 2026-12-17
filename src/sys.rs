@@ -371,7 +371,7 @@ pub(crate) fn getpeereid(sock: BorrowedFd<'_>) -> Result<(libc::uid_t, libc::gid
 
 /// Make a descriptor that is given by its number close on `exec` (`fcntl` `F_GETFD` and
 /// `F_SETFD`). The descriptor is not borrowed or owned: a number that is not open gives `EBADF`.
-#[cfg(feature = "systemd")]
+#[cfg(systemd)]
 pub(crate) fn set_cloexec_raw(fd: libc::c_int) -> Result<(), Errno> {
     // SAFETY: F_GETFD takes no pointer, and reads only a flag of the descriptor table.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -390,7 +390,7 @@ pub(crate) fn set_cloexec_raw(fd: libc::c_int) -> Result<(), Errno> {
 
 /// An int option of a socket that is given by its number (`getsockopt` at `SOL_SOCKET`). `EINVAL`
 /// if the option is not the size of an int.
-#[cfg(feature = "systemd")]
+#[cfg(systemd)]
 fn socket_option_int(fd: libc::c_int, option: libc::c_int) -> Result<libc::c_int, Errno> {
     let mut value: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
@@ -420,7 +420,7 @@ fn socket_option_int(fd: libc::c_int, option: libc::c_int) -> Result<libc::c_int
 /// failed (`EBADF` for a descriptor that is not open). A descriptor that is not a socket makes
 /// `getsockopt` fail with `ENOTSOCK`, where libsystemd looks at the type with `fstat`: the result
 /// is the same.
-#[cfg(feature = "systemd")]
+#[cfg(systemd)]
 pub(crate) fn is_listening_unix_stream(fd: libc::c_int) -> Result<bool, Errno> {
     if fd < 0 {
         return Err(Errno(libc::EBADF));
@@ -452,7 +452,7 @@ pub(crate) fn is_listening_unix_stream(fd: libc::c_int) -> Result<bool, Errno> {
 }
 
 /// Take the descriptor that systemd passed to the process as its own.
-#[cfg(feature = "systemd")]
+#[cfg(systemd)]
 pub(crate) fn take_listen_fd(fd: libc::c_int) -> OwnedFd {
     // SAFETY: the caller has seen that the process was started by systemd with this descriptor
     // (`LISTEN_PID` is the pid of the process and `LISTEN_FDS` is 1, so the descriptor is 3), and
@@ -465,7 +465,7 @@ pub(crate) fn take_listen_fd(fd: libc::c_int) -> OwnedFd {
 /// The id of the pidfd of this process (the inode of the pidfd, `pidfd_get_inode_id_self_cached` of
 /// libsystemd, without its cache): `EOPNOTSUPP` if the kernel has no pidfs (before Linux 6.9) or
 /// the inode has 32 bits.
-#[cfg(feature = "systemd")]
+#[cfg(systemd)]
 pub(crate) fn pidfd_inode_id_self() -> Result<u64, Errno> {
     use std::os::unix::fs::MetadataExt;
     const PID_FS_MAGIC: i64 = 0x5049_4446;
@@ -531,9 +531,10 @@ pub(crate) enum Fork {
 /// The child of a pane (`spawn_process` in spawn.rs) runs these steps, in the order of tmux 3.8
 /// (`spawn_pane` of spawn.c), and no other:
 ///
-/// 0. Only in a build with the features `systemd` and `cgroups`: the child moves itself into a new
-///    scope of the user manager of systemd (`CgroupRequest::run` in compat/systemd.rs). It talks to
-///    the bus, reads `/dev/urandom` and allocates: this is the one exception to the rule above. It
+/// 0. Only on Linux, in a build with the features `systemd` and `cgroups`: the child moves itself
+///    into a new scope of the user manager of systemd (`CgroupRequest::run` in compat/systemd.rs).
+///    It talks to the bus, reads `/dev/urandom` and allocates: this is the one exception to the
+///    rule above. It
 ///    is safe because: the allocator of glibc is safe to use in the child of a fork (it has
 ///    handlers for the fork); the step reads no environment, because the request was made before
 ///    the fork (`CgroupRequest::prepare`, with the values that tmux 3.8 reads in the child: the
@@ -1029,7 +1030,7 @@ pub(crate) fn malloc_trim() {
 /// This is for the server that systemd starts: tmux 3.8 passes 0 as the lock file to `server_start`,
 /// which closes it. It is not a safe `OwnedFd`, because the descriptor of the standard input is
 /// not owned by the program.
-#[cfg(feature = "systemd")]
+#[cfg(systemd)]
 pub(crate) fn close_stdin() {
     // SAFETY: `close` takes no pointer. The standard input is not used after the call: the server
     // process does not read it, and a descriptor that is opened later can get the number 0, as in C.

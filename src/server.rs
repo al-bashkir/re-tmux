@@ -241,7 +241,7 @@ pub enum ServerLock {
     /// Descriptor 0. The client that systemd starts has no lock file, and tmux 3.8 passes 0 in its
     /// place (`server_start (..., 0, NULL)`), so the server closes descriptor 0 where it would
     /// close the lock file (`if (lockfd >= 0) { unlink (lockfile); free (lockfile); close (lockfd); }`).
-    #[cfg(feature = "systemd")]
+    #[cfg(systemd)]
     Stdin,
 }
 
@@ -348,9 +348,9 @@ pub fn server_start(
     // The text of the error for the client, if the socket could not be made. A C string ends at
     // its first NUL byte.
     let mut cause: Option<Vec<u8>> = None;
-    #[cfg(feature = "systemd")]
+    #[cfg(systemd)]
     let made = crate::compat::systemd::systemd_create_socket(flags);
-    #[cfg(not(feature = "systemd"))]
+    #[cfg(not(systemd))]
     let made = server_create_socket(flags);
     let socket = match made {
         Ok(fd) => Some(fd),
@@ -376,7 +376,7 @@ pub fn server_start(
             let _ = sys::unlink(&lockfile);
             drop(lockfd);
         }
-        #[cfg(feature = "systemd")]
+        #[cfg(systemd)]
         Some(ServerLock::Stdin) => sys::close_stdin(),
         None => {}
     }

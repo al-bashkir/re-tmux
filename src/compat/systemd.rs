@@ -7,12 +7,12 @@
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 use super::systemd_bus::{Bus, Call, CallError, Message, Writer};
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 use super::systemd_cgroup as cgroup;
 use crate::client_flag;
 use crate::server::server_create_socket;
@@ -202,7 +202,7 @@ fn parse_pid(s: &[u8]) -> Result<u32, Errno> {
 }
 
 /// The match rule for the signal that tells that a job of the manager has ended.
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 const JOB_REMOVED_MATCH: &str = "type='signal',sender='org.freedesktop.systemd1',\
     path='/org/freedesktop/systemd1',interface='org.freedesktop.systemd1.Manager',\
     member='JobRemoved'";
@@ -212,7 +212,7 @@ const JOB_REMOVED_MATCH: &str = "type='signal',sender='org.freedesktop.systemd1'
 /// read the environment and to allocate, and the child that `run`s the move has the same values as
 /// the child of tmux 3.8, which reads them after the fork: its parent is the server, and its
 /// environment is the one of the server.
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 pub struct CgroupRequest {
     address: Option<Vec<u8>>,
     runtime_dir: Option<Vec<u8>>,
@@ -222,7 +222,7 @@ pub struct CgroupRequest {
     unit: Option<Vec<u8>>,
 }
 
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 impl CgroupRequest {
     /// Read the values of this process (the future parent of the child).
     pub fn prepare() -> CgroupRequest {
@@ -311,7 +311,7 @@ impl CgroupRequest {
 
 /// Is a message the signal `JobRemoved` for a job (`job_removed_handler` of compat/systemd.c)? The
 /// body of the signal is the id, the path of the job, the unit and the result.
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 fn is_job_removed(message: &Message, job: &[u8]) -> bool {
     if !message.is_signal()
         || message.path != b"/org/freedesktop/systemd1"
@@ -325,7 +325,7 @@ fn is_job_removed(message: &Message, job: &[u8]) -> bool {
 }
 
 /// 16 random bytes that are a UUID of version 4 (`sd_id128_randomize`).
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 fn random_uuid() -> Result<[u8; 16], Errno> {
     use std::io::Read;
     let mut id = [0u8; 16];
@@ -336,7 +336,7 @@ fn random_uuid() -> Result<[u8; 16], Errno> {
 }
 
 /// `id128_make_v4_uuid`: the version and the variant of a UUID.
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 fn v4_uuid(mut id: [u8; 16]) -> [u8; 16] {
     id[6] = (id[6] & 0x0F) | 0x40;
     id[8] = (id[8] & 0x3F) | 0x80;
@@ -344,7 +344,7 @@ fn v4_uuid(mut id: [u8; 16]) -> [u8; 16] {
 }
 
 /// The name of the scope: `tmux-spawn-` and the UUID in the form `8-4-4-4-12`, in lower case.
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 fn scope_name(id: &[u8; 16]) -> String {
     use std::fmt::Write;
     let mut name = String::from("tmux-spawn-");
@@ -360,7 +360,7 @@ fn scope_name(id: &[u8; 16]) -> String {
 /// The body of `StartTransientUnit`, in the order of tmux 3.8: the name, the mode, the properties
 /// (`Description`, `SendSIGHUP`, `Slice`, `PIDs`, `CollectMode`, and `Before` and `PartOf` if the
 /// server has a unit) and the aux units, which are none.
-#[cfg(feature = "cgroups")]
+#[cfg(cgroups)]
 fn transient_unit_body(
     name: &str,
     description: &str,
@@ -519,7 +519,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "cgroups")]
+    #[cfg(cgroups)]
     #[test]
     fn the_name_of_a_scope_is_a_uuid_of_version_4() {
         let id = std::array::from_fn(|i| i as u8);
@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(&random[11 + 14..11 + 15], "4");
     }
 
-    #[cfg(feature = "cgroups")]
+    #[cfg(cgroups)]
     #[test]
     fn the_call_that_makes_a_scope_has_the_properties_in_the_order_of_tmux() {
         use super::super::systemd_bus::Reader;

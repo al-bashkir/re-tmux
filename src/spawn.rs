@@ -798,7 +798,7 @@ fn spawn_process(
         let tp = server_proc();
         // The values that the move to a new scope reads from the server (the environment, and the
         // unit and the slice of the server) are read here: the child has the same ones.
-        #[cfg(all(feature = "systemd", feature = "cgroups"))]
+        #[cfg(cgroups)]
         let cgroup = crate::compat::systemd::CgroupRequest::prepare();
 
         // Fork the new process. The name of the terminal comes in `tty`: the child keeps its copy
@@ -847,7 +847,7 @@ fn spawn_process(
         // Child process. It takes no lock and makes no allocation: all that it needs was made
         // before the fork (see `sys::fork` for why, and for the order of the steps). The one
         // exception is the move to a new scope, which is the first step.
-        #[cfg(all(feature = "systemd", feature = "cgroups"))]
+        #[cfg(cgroups)]
         {
             // Move the child process into a new cgroup for systemd-oomd isolation.
             if let Err(cause) = cgroup.run() {
