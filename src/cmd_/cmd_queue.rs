@@ -11,13 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-// No forbid: the raw C name of a client (`c.name`, read with `_s` and `cstr_bytes`), the raw
-// command of an item (`item.cmd()`), `getuid` and `getpwuid` (the user of the log line),
-// `control_write_guard` and `control_write_bytes` (the control client), and `evbuffer_new`,
-// `evbuffer_add`, `evbuffer_free` and `server_client_print` (a message to a client takes a raw
-// buffer).
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -26,8 +20,6 @@ use std::rc::Rc;
 
 use crate::cfg_::cfg_add_cause_bytes;
 use crate::*;
-
-use crate::libc::{getpwuid, getuid};
 
 // Command queue flags.
 pub const CMDQ_FIRED: i32 = 0x1;
@@ -111,13 +103,11 @@ impl cmdq_item {
         }
     }
 
-    /// The command of the item, or null for a callback. The pointer is valid while the item is.
-    fn cmd(&self) -> *mut cmd {
-        let cmd = self
-            .cmdlist
+    /// The command of the item, or none for a callback.
+    fn cmd(&self) -> Option<&cmd> {
+        self.cmdlist
             .as_ref()
-            .and_then(|list| list.cmds.get(self.index));
-        cmd.map_or(null_mut(), |cmd| std::ptr::from_ref(cmd).cast_mut())
+            .and_then(|list| list.cmds.get(self.index))
     }
 
     /// The name of the item for the log, as `[NAME/ADDRESS]`.
@@ -380,8 +370,7 @@ impl cmdq_state {
 /// An item that is gone adds nothing.
 pub fn cmdq_merge_formats(item: CmdqItemId, ft: &mut format_tree) {
     with_item(item, |item| {
-        // SAFETY: the command of the item is valid while the item is.
-        if let Some(cmd) = unsafe { item.cmd().as_ref() } {
+        if let Some(cmd) = item.cmd() {
             ft.add_value("command", cmd.entry.name.to_string().into_bytes());
         }
 
@@ -678,19 +667,14 @@ fn cmdq_add_message(item: CmdqItemId, cmd: &cmd) {
 
     // The user of the peer, if it is not the user of the server.
     let mut user = String::new();
-    if let Some(uid) = peer.and_then(proc_peer_uid) {
-        // SAFETY: `getuid` has no precondition.
-        if uid != uid_t::MAX && uid != unsafe { getuid() } {
-            // SAFETY: `getpwuid` gives null or an entry with a C string for the name.
-            let pw = unsafe { getpwuid(uid) };
-            user = if pw.is_null() {
-                "[unknown]".to_string()
-            } else {
-                // SAFETY: as above.
-                let pw_name = unsafe { cstr_bytes((*pw).pw_name.cast()) }.unwrap_or(b"(null)");
-                format!("[{}]", _b(pw_name))
-            };
-        }
+    if let Some(uid) = peer.and_then(proc_peer_uid)
+        && uid != uid_t::MAX
+        && uid != crate::sys::getuid()
+    {
+        user = match crate::libc::user_name(uid) {
+            Some(name) => format!("[{}]", _b(&name)),
+            None => "[unknown]".to_string(),
+        };
     }
 
     if has_session && key != KEYC_NONE {

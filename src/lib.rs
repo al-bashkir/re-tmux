@@ -3330,16 +3330,6 @@ pub(crate) unsafe fn cstr_to_str_<'a>(ptr: *const u8) -> Option<Cow<'a, str>> {
     }
 }
 
-/// The bytes of a C string, none for a null pointer.
-///
-/// # Safety
-/// `p` is null or a NUL-terminated string which lives as long as `'a`.
-#[expect(unsafe_code, reason = "not converted yet")]
-pub(crate) unsafe fn cstr_bytes<'a>(p: *const u8) -> Option<&'a [u8]> {
-    // SAFETY: as the caller says.
-    (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_bytes())
-}
-
 /// The bytes of `s` before its first NUL: the text a C function reads from it.
 pub(crate) fn until_nul(s: &[u8]) -> &[u8] {
     s.split_at(s.iter().position(|&b| b == 0).unwrap_or(s.len()))
@@ -3384,7 +3374,6 @@ impl Reverseable for cmp::Ordering {
 }
 
 #[cfg(test)]
-#[expect(unsafe_code, reason = "not converted yet")]
 mod static_table_tests {
     use super::*;
 
@@ -3398,16 +3387,6 @@ mod static_table_tests {
         assert_eq!(JOINED_WITH_EMPTY, [7, 8, 9]);
         let tail: [u8; 2] = concat_array([6, 5], []);
         assert_eq!(tail, [6, 5]);
-    }
-
-    #[test]
-    fn cstr_bytes_of_null_and_a_string() {
-        // SAFETY: a null pointer and a NUL-terminated string.
-        unsafe {
-            assert_eq!(cstr_bytes(std::ptr::null()), None);
-            assert_eq!(cstr_bytes(c"ab".as_ptr().cast()), Some(&b"ab"[..]));
-            assert_eq!(cstr_bytes(c"".as_ptr().cast()), Some(&b""[..]));
-        }
     }
 }
 
