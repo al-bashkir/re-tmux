@@ -1028,9 +1028,8 @@ impl screen_write_ctx<'_> {
     /// windows have the generation that they had at the read (`Table::generation`). A write is
     /// made of many small steps (a cell that is not ASCII flushes, makes the tty context and
     /// checks the flags), and a lookup for each one is too slow. Every change of a pane or a
-    /// window through the table moves the generation, so the view is read again after it. The
-    /// code that changes a pane through a raw pointer (`layout_fix_panes`, the redraw of the
-    /// scrollbar) does not: the context drops the view after it (`view_drop`).
+    /// window is made in a scope of its table with a mutable reference, and that moves the
+    /// generation, so the view is read again after it.
     fn view_with<R>(&self, f: impl FnOnce(&PaneView) -> R) -> Option<R> {
         self.pane?;
         let generation = with_state(|st| (st.panes.generation(), st.windows.generation()));
@@ -1042,12 +1041,6 @@ impl screen_write_ctx<'_> {
         let view = self.read_pane_view()?;
         let mut memo = self.view_memo.borrow_mut();
         Some(f(memo.insert(view)))
-    }
-
-    /// Forget the view of the pane: other code ran (a change of the layout, or of the scrollbar),
-    /// and it can have changed the pane through a raw pointer.
-    fn view_drop(&self) {
-        *self.view_memo.borrow_mut() = None;
     }
 
     /// The colours, the palette and the target of the pane of the context go in `ttyctx` (nothing
@@ -1075,7 +1068,6 @@ impl screen_write_ctx<'_> {
         // The style of a pane is nearly always cached: that case has no other read.
         let colours = if style_changed {
             // The style is computed again, and the pane keeps the colours: the view is old.
-            self.view_drop();
             tty_default_colours_for(id, active)
         } else {
             Some(cached)
@@ -1193,7 +1185,6 @@ impl screen_write_ctx<'_> {
     fn pane_scrollbar_redraw(&self) {
         if let Some(id) = self.pane {
             window_pane_scrollbar_redraw_id(id);
-            self.view_drop();
         }
     }
 
@@ -1242,9 +1233,8 @@ impl screen_write_ctx<'_> {
             window_pane_clear_resizes_id(id, false);
         }
         server_redraw_window_borders_id(w);
-        // The layout can have moved the pane, and marked it for a redraw.
+        // The layout can have moved the pane.
         self.geometry.set(WriteGeometry::default());
-        self.view_drop();
     }
 
     /// The pane has switched back from the alternate screen: the layout and the borders are
@@ -1255,9 +1245,8 @@ impl screen_write_ctx<'_> {
         };
         layout_fix_panes(w, None);
         server_redraw_window_borders_id(w);
-        // The layout can have moved the pane, and marked it for a redraw.
+        // The layout can have moved the pane.
         self.geometry.set(WriteGeometry::default());
-        self.view_drop();
     }
 
     /// Should the line `y` be drawn to the terminals? (See `should_draw_lines`.)
@@ -3941,9 +3930,6 @@ mod tests {
         assert_eq!(ctx.view_with(|v| v.active), Some(true));
         with_state(|st| st.windows.with_mut_any(WindowId(5), |w| w.active_id = None));
         assert_eq!(ctx.view_with(|v| v.active), Some(false));
-        // A view that is dropped is read again.
-        ctx.view_drop();
-        assert!(ctx.view_memo.borrow().is_none());
         assert_eq!(ctx.view_with(PaneView::needs_sync), Some(true));
     }
 

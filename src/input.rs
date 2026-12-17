@@ -1156,12 +1156,6 @@ pub fn input_new(owner: InputOwner) -> Box<input_ctx> {
     ictx
 }
 
-/// Make an input parser for a pane (adapter for `window_pane_set_event_id`, which still gives the
-/// palette of the pane): the palette is not used, because the parser finds it by the ID of the pane.
-pub fn input_init(_palette: *mut colour_palette, owner: InputOwner) -> Box<input_ctx> {
-    input_new(owner)
-}
-
 /// Destroy input parser: its requests, its timers and its buffers go, and a sync mode of its pane
 /// stops.
 impl Drop for input_ctx {

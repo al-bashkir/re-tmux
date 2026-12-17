@@ -120,11 +120,6 @@ pub fn set_marked_state(fs: cmd_find_state) {
     with_state(|st| st.marked.set(fs));
 }
 
-/// The winlink of the marked pane, or null (adapter for old code that reads a pointer).
-pub fn marked_wl() -> *mut winlink {
-    marked_state().wl_ptr()
-}
-
 /// The ID of the winlink of the marked pane, or none. The winlink can be gone.
 pub fn marked_winlink() -> Option<WinlinkId> {
     marked_state().wl

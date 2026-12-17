@@ -11,8 +11,7 @@
 // WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
 // IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 // OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-#![deny(clippy::undocumented_unsafe_blocks)]
-#![expect(unsafe_code, reason = "not converted yet")]
+#![forbid(unsafe_code)]
 
 use std::rc::Rc;
 
@@ -37,12 +36,6 @@ impl winlink {
             window_ref: None,
             flags: winlink_flags::empty(),
         }
-    }
-
-    /// The pointer of the window that the winlink shows, or null if it has none (adapter for the
-    /// old code that reads it through a raw pointer). It dereferences nothing.
-    pub fn window_ptr(&self) -> *mut window {
-        self.window_id.map_or(null_mut(), window_ptr_any)
     }
 }
 
@@ -458,7 +451,7 @@ pub fn session_lastw_ids(s: SessionId) -> impl Iterator<Item = WinlinkId> {
 /// The live window with this number, as an ID (none if there is no such window).
 pub fn window_find_id(id: u32) -> Option<WindowId> {
     let id = WindowId(id);
-    with_state(|s| s.windows.find(id)).map(|_| id)
+    with_state(|s| s.windows.contains(id)).then_some(id)
 }
 
 /// Set a number option of a window. A window that is gone, or has no options, changes nothing.
@@ -586,7 +579,7 @@ pub fn window_store_name_id(id: WindowId, name: &[u8]) {
 /// Set the client that used a window last (the size of the window follows it with the option
 /// `window-size latest`). A client that is gone from its table is kept as none.
 pub fn window_set_latest_id(id: WindowId, c: ClientId) {
-    let latest = (!client_ptr_any(c).is_null()).then_some(c);
+    let latest = with_state(|st| st.clients.contains_any(c)).then_some(c);
     with_state(|st| st.windows.with_mut_any(id, |win| win.latest = latest));
 }
 
@@ -721,7 +714,7 @@ pub fn window_remove_ref_id(id: WindowId, from: impl std::fmt::Display) {
     };
     log_debug!("{}: @{} {}, now {}", "window_remove_ref", id.0, from, refs);
 
-    if refs == 0 && with_state(|s| s.windows.get(id)).is_some() {
+    if refs == 0 && with_state(|s| s.windows.contains_any(id)) {
         window_destroy(id);
     }
 }
@@ -770,9 +763,7 @@ pub fn window_pane_remove_ref_id(id: PaneId, from: impl std::fmt::Display) {
     );
 
     if refs == 0 {
-        // SAFETY: the pane stores strings and an argument vector that it owns, and the pane code
-        // alone sets them.
-        unsafe { window_pane_free_id(id) };
+        window_pane_free_id(id);
     }
 }
 
@@ -1022,9 +1013,7 @@ pub fn window_pane_send_resize_id(wp: PaneId, sx: u32, sy: u32) {
 /// Has the window a floating pane?
 pub fn window_has_floating_panes_id(w: WindowId) -> bool {
     with_pane_list(w, PaneList::Panes, |v| {
-        v.iter()
-            // SAFETY: the pointer of an item is the table pointer of a live pane.
-            .any(|i| unsafe { window_pane_is_floating(i.ptr.as_ptr()) })
+        v.iter().any(|i| pane_is_floating_id(i.id))
     }) == Some(true)
 }
 
@@ -1041,7 +1030,7 @@ pub fn window_pane_link_window_id(wp: PaneId, w: Option<WindowId>) {
 /// Make the options of a window the parent of the options of a pane. Nothing happens if the pane
 /// has no options or the window is gone.
 pub fn window_pane_set_options_parent_id(wp: PaneId, w: WindowId) {
-    if window_ptr_any(w).is_null() {
+    if !with_state(|st| st.windows.contains_any(w)) {
         return;
     }
     with_state(|st| {
@@ -1082,65 +1071,89 @@ pub fn window_pane_contains_id(wp: PaneId, x: u32, y: u32) -> bool {
 
 pub fn window_update_focus_id(w: WindowId) {
     log_debug!("{}: @{}", "window_update_focus", w.0);
-    let active = window_links(w).and_then(|l| l.0);
-    // SAFETY: the table gives a pointer to a live pane, or null.
-    unsafe { window_pane_update_focus(active.map_or(null_mut(), pane_ptr_any)) };
+    if let Some(active) = window_links(w).and_then(|l| l.0) {
+        window_pane_update_focus_id(active);
+    }
 }
 
-pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
-    // SAFETY: the caller gives a live pane `wp`, or null (the block checks for it). The pointers
-    // it follows are `window_ptr()` of the pane, `active_ptr()` of the window, and for each client
-    // `session` and its `curw_ptr()`. The accessors look the ID up, so each is null or the
-    // pointer of an object in its table (`menu` is an owned field). As in C,
-    // a session with an attached client has a current winlink. `event` is the buffer event of the
-    // pty of the pane: a pane whose base screen has `MODE_FOCUSON` read its output from the pty.
-    // `events_fire_pane` runs with no reference held.
-    unsafe {
-        let mut focused = false;
+/// Is the pane `wp` the active pane of its window `w`, and does a client that has focus show that
+/// window with no overlay and no menu over it? The client has an attached session, and the window
+/// is the current window of the session.
+fn window_pane_has_focus_id(wp: PaneId, w: WindowId) -> bool {
+    let active = with_state(|st| {
+        st.windows
+            .with_any(w, |win| win.active_id == Some(wp) && win.menu.is_none())
+    });
+    if active != Some(true) {
+        return false;
+    }
+    all_client_ids().any(|c| {
+        let shown = with_state(|st| {
+            st.clients.with(c, |c| {
+                (
+                    c.session,
+                    c.flags.intersects(client_flag::FOCUSED),
+                    c.tty.overlay.is_none(),
+                )
+            })
+        });
+        let Some((Some(s), true, true)) = shown else {
+            return false;
+        };
+        with_state(|st| st.sessions.with_any(s, |s| s.attached != 0)) == Some(true)
+            && session_curw(s).and_then(winlink_window) == Some(w)
+    })
+}
 
-        if !wp.is_null() && !(*wp).flags.intersects(window_pane_flags::PANE_EXITED) {
-            if wp != (*(*wp).window_ptr()).active_ptr() {
-                focused = false;
-            } else {
-                for c in all_clients().map(NonNull::as_ptr) {
-                    if (*c).session.is_some()
-                        && (*(*c).session_ptr()).attached != 0
-                        && (*c).flags.intersects(client_flag::FOCUSED)
-                        && (*(*(*c).session_ptr()).curw_ptr()).window_ptr() == (*wp).window_ptr()
-                        && (*c).tty.overlay.is_none()
-                        && (*(*wp).window_ptr()).menu.is_none()
-                    {
-                        focused = true;
-                        break;
+/// Send the focus in or the focus out to a pane, and fire its event, when the focus of the pane
+/// changed. A pane that is gone, or has exited, does nothing.
+pub fn window_pane_update_focus_id(wp: PaneId) {
+    let Some((flags, focus_on, window)) = with_state(|st| {
+        st.panes.with_any(wp, |p| {
+            (
+                p.flags,
+                p.base.mode.intersects(mode_flag::MODE_FOCUSON),
+                p.window_id,
+            )
+        })
+    }) else {
+        return;
+    };
+    if flags.intersects(window_pane_flags::PANE_EXITED) {
+        return;
+    }
+
+    let focused = window.is_some_and(|w| window_pane_has_focus_id(wp, w));
+    // A pane that has the mode `MODE_FOCUSON` reads the focus from its pty.
+    let write = |bytes: &[u8]| {
+        if focus_on {
+            with_state(|st| {
+                st.panes.with_any(wp, |p| {
+                    if let Some(event) = p.event.as_ref() {
+                        event.write(bytes);
                     }
-                }
-            }
-            if !focused && (*wp).flags.intersects(window_pane_flags::PANE_FOCUSED) {
-                log_debug!("{}: %%{} focus out", "window_pane_update_focus", (*wp).id);
-                if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON)
-                    && let Some(event) = (*wp).event.as_ref()
-                {
-                    event.write(b"\x1b[O");
-                }
-                events_fire_pane("pane-focus-out", pane_id_of(wp));
-                (*wp).flags &= !window_pane_flags::PANE_FOCUSED;
-            } else if focused && !(*wp).flags.intersects(window_pane_flags::PANE_FOCUSED) {
-                log_debug!("{}: %%{} focus in", "window_pane_update_focus", (*wp).id);
-                if (*wp).base.mode.intersects(mode_flag::MODE_FOCUSON)
-                    && let Some(event) = (*wp).event.as_ref()
-                {
-                    event.write(b"\x1b[I");
-                }
-                events_fire_pane("pane-focus-in", pane_id_of(wp));
-                (*wp).flags |= window_pane_flags::PANE_FOCUSED;
-            } else {
-                log_debug!(
-                    "{}: %%{} focus unchanged",
-                    "window_pane_update_focus",
-                    (*wp).id,
-                );
-            }
+                })
+            });
         }
+    };
+    if !focused && flags.intersects(window_pane_flags::PANE_FOCUSED) {
+        log_debug!("{}: %%{} focus out", "window_pane_update_focus", wp.0);
+        write(b"\x1b[O");
+        events_fire_pane("pane-focus-out", wp);
+        with_state(|st| {
+            st.panes
+                .with_mut_any(wp, |p| p.flags &= !window_pane_flags::PANE_FOCUSED)
+        });
+    } else if focused && !flags.intersects(window_pane_flags::PANE_FOCUSED) {
+        log_debug!("{}: %%{} focus in", "window_pane_update_focus", wp.0);
+        write(b"\x1b[I");
+        events_fire_pane("pane-focus-in", wp);
+        with_state(|st| {
+            st.panes
+                .with_mut_any(wp, |p| p.flags |= window_pane_flags::PANE_FOCUSED)
+        });
+    } else {
+        log_debug!("{}: %%{} focus unchanged", "window_pane_update_focus", wp.0);
     }
 }
 
@@ -1149,11 +1162,10 @@ pub unsafe fn window_pane_update_focus(wp: *mut window_pane) {
 pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool {
     log_debug!("{}: pane %%{}", "window_set_active_pane", wp.0);
 
-    let wpptr = pane_ptr_any(wp);
     let Some((active, modal)) = window_links(w) else {
         return false;
     };
-    if wpptr.is_null() || active == Some(wp) {
+    if !window_pane_exists_any(wp) || active == Some(wp) {
         return false;
     }
     if modal.is_some() && modal != Some(wp) {
@@ -1183,17 +1195,15 @@ pub fn window_set_active_pane_id(w: WindowId, wp: PaneId, notify: bool) -> bool 
         })
     });
 
-    let lastptr = lastwp.map_or(null_mut(), pane_ptr_any);
-    // SAFETY: the table gives pointers to live panes (`lastptr` can be null).
-    unsafe {
-        if options_global_number("focus-events") != 0 {
-            window_pane_update_focus(lastptr);
-            window_pane_update_focus(wpptr);
+    if options_global_number("focus-events") != 0 {
+        if let Some(last) = lastwp {
+            window_pane_update_focus_id(last);
         }
-
-        tty_update_window_offset(w);
-        server_redraw_window_id(w);
+        window_pane_update_focus_id(wp);
     }
+
+    tty_update_window_offset(w);
+    server_redraw_window_id(w);
     if notify {
         window_fire_pane_changed(w, wp, lastwp);
     }
@@ -1222,31 +1232,23 @@ pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
     }
     let mut cur = wp;
     loop {
-        let wp = pane_ptr_any(cur);
-        if wp.is_null() {
-            return;
-        }
-        // SAFETY: the table gives a pointer to a live or closed pane.
-        unsafe {
-            // If the active and inactive styles or palettes are different,
-            // need to redraw the panes.
-            let gc1 = &raw mut (*wp).cached_gc;
-            let gc2 = &raw mut (*wp).cached_active_gc;
-            if !grid_cells_look_equal(&*gc1, &*gc2) || (*wp).cached_dim != (*wp).cached_active_dim {
-                (*wp).flags |= window_pane_flags::PANE_REDRAW;
-            } else {
-                let mut c1 = window_pane_get_palette(ptr_to_ref(wp), (*gc1).fg);
-                let mut c2 = window_pane_get_palette(ptr_to_ref(wp), (*gc2).fg);
-                if c1 != c2 {
-                    (*wp).flags |= window_pane_flags::PANE_REDRAW;
-                } else {
-                    c1 = window_pane_get_palette(ptr_to_ref(wp), (*gc1).bg);
-                    c2 = window_pane_get_palette(ptr_to_ref(wp), (*gc2).bg);
-                    if c1 != c2 {
-                        (*wp).flags |= window_pane_flags::PANE_REDRAW;
-                    }
+        // If the active and inactive styles or palettes are different,
+        // need to redraw the panes.
+        let found = with_state(|st| {
+            st.panes.with_mut_any(cur, |p| {
+                let (gc1, gc2) = (&p.cached_gc, &p.cached_active_gc);
+                let palette = |c| window_pane_get_palette(Some(&*p), c);
+                let differs = !grid_cells_look_equal(gc1, gc2)
+                    || p.cached_dim != p.cached_active_dim
+                    || palette(gc1.fg) != palette(gc2.fg)
+                    || palette(gc1.bg) != palette(gc2.bg);
+                if differs {
+                    p.flags |= window_pane_flags::PANE_REDRAW;
                 }
-            }
+            })
+        });
+        if found.is_none() {
+            return;
         }
         let active = window_links(w).and_then(|l| l.0);
         if active == Some(cur) {
@@ -1254,13 +1256,13 @@ pub fn window_redraw_active_switch_id(w: WindowId, wp: PaneId) {
         }
 
         // If the pane is floating, move to the front.
-        // SAFETY: the table gives pointers to a live or closed pane and a live window.
-        unsafe {
-            if window_pane_is_floating(wp) {
-                pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, cur);
-                (*wp).flags |= window_pane_flags::PANE_REDRAW;
-                redraw_invalidate_scene_id(w);
-            }
+        if pane_is_floating_id(cur) {
+            pane_list_insert(w, PaneList::ZIndex, PaneListPos::Head, cur);
+            with_state(|st| {
+                st.panes
+                    .with_mut_any(cur, |p| p.flags |= window_pane_flags::PANE_REDRAW)
+            });
+            redraw_invalidate_scene_id(w);
         }
 
         match active {
@@ -1445,7 +1447,7 @@ fn pane_cell_flags_id(wp: PaneId, id: Option<LayoutCellId>) -> Option<i32> {
 /// Unzoom a window. -1 if the window is gone or not zoomed.
 pub fn window_unzoom_id(w: WindowId, notify: bool) -> i32 {
     // A window that is not live has no zoom.
-    if with_state(|st| st.windows.find(w)).is_none() || !window_is_zoomed_id(w) {
+    if !with_state(|st| st.windows.contains(w)) || !window_is_zoomed_id(w) {
         return -1;
     }
 
@@ -1574,7 +1576,7 @@ pub fn window_active_pane_is_over_zoom_id(w: WindowId) -> bool {
 /// False if the window is gone.
 pub fn window_push_zoom_id(w: WindowId, always: bool, flag: bool) -> bool {
     // A window that is not live has no zoom.
-    if with_state(|st| st.windows.find(w)).is_none() {
+    if !with_state(|st| st.windows.contains(w)) {
         return false;
     }
     let wp = window_zoomed_pane_id(w);
@@ -1874,12 +1876,12 @@ pub fn window_remove_pane_id(w: WindowId, wp: PaneId) {
 
 /// The `pane-base-index` of a window (0 if the window is gone).
 fn pane_base_index(w: WindowId) -> u32 {
-    let wptr = window_ptr_any(w);
-    if wptr.is_null() {
-        return 0;
-    }
-    // SAFETY: the table gives a pointer to a live or closed window.
-    unsafe { options_get_number___::<u32>((*wptr).options_ref(), "pane-base-index") }
+    with_state(|st| {
+        st.windows.with_any(w, |win| {
+            options_get_number___::<u32>(win.options_ref(), "pane-base-index")
+        })
+    })
+    .unwrap_or(0)
 }
 
 /// The ID of the window of a pane.
@@ -1941,27 +1943,6 @@ fn pane_list_index(w: WindowId, list: PaneList, wp: PaneId) -> (u32, bool) {
     .unwrap_or((0, false))
 }
 
-/// The flags of the cell of a pane with this ID, if the cell is in the layout of the window of
-/// the pane.
-///
-/// # Safety
-/// `wp` is a valid pane, and its window is null or valid.
-unsafe fn pane_cell_flags(wp: *mut window_pane, id: Option<LayoutCellId>) -> Option<i32> {
-    // SAFETY: the caller gives a valid pane with a window that is null or valid.
-    unsafe {
-        if (*wp).window_ptr().is_null() {
-            return None;
-        }
-        (*(*wp).window_ptr()).layout.get(id?).map(|lc| lc.flags)
-    }
-}
-
-/// Whether a pane is floating: the flag is in its layout cell.
-pub unsafe fn window_pane_is_floating(wp: *mut window_pane) -> bool {
-    // SAFETY: the caller gives a valid pane.
-    unsafe { pane_cell_flags(wp, (*wp).layout_cell).is_some_and(|f| f & LAYOUT_CELL_FLOATING != 0) }
-}
-
 /// The place of a pane in the stacking order: the number of floating panes in front of it, and one
 /// more for a tiled pane (which is behind all of them). -1 if the pane is not in the window.
 pub fn window_pane_zindex_id(wp: PaneId) -> (u32, bool) {
@@ -1971,8 +1952,7 @@ pub fn window_pane_zindex_id(wp: PaneId) -> (u32, bool) {
     with_pane_list(w, PaneList::ZIndex, |v| {
         let mut i = 0;
         for item in v {
-            // SAFETY: the pointer of an item is the table pointer of a live pane.
-            let floating = unsafe { window_pane_is_floating(item.ptr.as_ptr()) };
+            let floating = pane_is_floating_id(item.id);
             if item.id == wp {
                 return (i + u32::from(!floating), true);
             }
@@ -1996,8 +1976,7 @@ pub fn window_pane_last_index_id(wp: PaneId) -> (u32, bool) {
 pub fn window_count_panes_id(w: WindowId, with_floating: bool) -> u32 {
     with_pane_list(w, PaneList::Panes, |v| {
         v.iter()
-            // SAFETY: the pointer of an item is the table pointer of a live pane.
-            .filter(|i| with_floating || !unsafe { window_pane_is_floating(i.ptr.as_ptr()) })
+            .filter(|i| with_floating || !pane_is_floating_id(i.id))
             .count() as u32
     })
     .unwrap_or(0)
@@ -2057,7 +2036,7 @@ pub fn window_printable_flags_id(wl: WinlinkId, escape: bool) -> Option<String> 
     if lastw == Some(wl) {
         flags.push('-');
     }
-    if server_check_marked() && marked_wl() == winlink_ptr(wl) {
+    if server_check_marked() && marked_winlink() == Some(wl) {
         flags.push('M');
     }
     if modal.is_some() {
@@ -2124,13 +2103,13 @@ pub fn pane_is_floating_id(id: PaneId) -> bool {
 /// The live pane that a text names: `%` and the number of the pane.
 pub fn window_pane_find_by_id_str(s: &str) -> Option<PaneId> {
     let id = PaneId(strtonum_(s.strip_prefix('%')?, 0, u32::MAX).ok()?);
-    with_state(|st| st.panes.find(id)).map(|_| id)
+    with_state(|st| st.panes.contains(id)).then_some(id)
 }
 
 /// The live pane with this number, as an ID (none if there is no such pane).
 pub fn window_pane_find_id(id: u32) -> Option<PaneId> {
     let id = PaneId(id);
-    with_state(|s| s.panes.find(id)).map(|_| id)
+    with_state(|s| s.panes.contains(id)).then_some(id)
 }
 
 impl window_pane {
@@ -2353,7 +2332,7 @@ fn window_pane_mode_take_first(id: PaneId) -> Option<ModeId> {
             .panes
             .with_mut_any(id, |p| (!p.modes.is_empty()).then(|| p.modes.remove(0)))
             .flatten()?;
-        st.modes.get(mode).map(|_| mode)
+        st.modes.contains_any(mode).then_some(mode)
     })
 }
 
@@ -2406,36 +2385,40 @@ pub fn window_pane_with_shown_screen<R>(
     }
 }
 
-/// The pointer of the screen that a pane shows, or null if the pane is gone (for the code that
-/// holds screen pointers: it dereferences nothing). The pointer is valid until the mode, or the
-/// pane, is freed.
-pub fn window_pane_screen_ptr_id(id: PaneId) -> *mut screen {
-    let wp = pane_ptr_any(id);
-    if wp.is_null() {
-        return null_mut();
+/// Run `f` on the screen that a pane shows, to change it: its base screen, or the screen of its
+/// first mode. A pane whose mode is gone shows its base screen. `f` calls no server code.
+fn window_pane_with_shown_screen_mut<R>(
+    wp: &mut window_pane,
+    f: impl FnOnce(&mut screen) -> R,
+) -> R {
+    let mut f = Some(f);
+    let mut out = None;
+    if let ShownScreen::Mode(mode) = wp.screen {
+        window_mode_with_screen(mode, &mut |s| {
+            if let Some(f) = f.take() {
+                out = Some(f(s));
+            }
+        });
     }
-    // SAFETY: the table gave the pointer of a live or closed pane just now.
-    unsafe { window_pane_screen_ptr(wp) }
+    match (out, f) {
+        (Some(out), _) => out,
+        (None, Some(f)) => f(&mut wp.base),
+        // `f` ran, so `out` has its result.
+        (None, None) => fatalx("the screen of a pane ran no function"),
+    }
 }
 
-/// The pointer of the screen that a pane shows (adapter for the code that holds screen pointers).
-/// A pane whose mode is gone shows its base screen. The pointer is valid until the mode, or the
-/// pane, is freed.
-///
-/// # Safety
-/// `wp` points to a pane.
-pub unsafe fn window_pane_screen_ptr(wp: *mut window_pane) -> *mut screen {
-    // SAFETY: as the caller says.
-    let shown = unsafe { (*wp).screen };
-    if let ShownScreen::Mode(mode) = shown {
-        let mut found = null_mut();
-        window_mode_with_screen(mode, &mut |s| found = std::ptr::from_mut(s));
-        if !found.is_null() {
-            return found;
-        }
-    }
-    // SAFETY: as the caller says.
-    unsafe { &raw mut (*wp).base }
+/// The pointer of the screen that a pane shows, or null if the pane is gone (for the screen writer,
+/// which keeps the pointer: it dereferences nothing here). A pane whose mode is gone shows its base
+/// screen. The pointer is valid until the mode, or the pane, is freed.
+pub fn window_pane_screen_ptr_id(id: PaneId) -> *mut screen {
+    with_state(|st| {
+        st.panes.with_any(id, |p| {
+            window_pane_with_shown_screen(p, |s| std::ptr::from_ref(s).cast_mut())
+                .unwrap_or_else(|| (&raw const p.base).cast_mut())
+        })
+    })
+    .unwrap_or(null_mut())
 }
 
 /// Run the `free` function of a mode that has left the list of its pane. A mode that is gone does
@@ -2510,11 +2493,7 @@ fn window_pane_destroy_id(id: PaneId) {
 
 /// Free a pane when the last reference is gone: its screens, options, strings and palette, and
 /// the pane itself.
-///
-/// # Safety
-/// The expanded pane border that the pane stores is null or made by the allocator of the crate,
-/// and the pane owns it.
-unsafe fn window_pane_free_id(id: PaneId) {
+fn window_pane_free_id(id: PaneId) {
     log_debug!(
         "pane %{} freed ({} references)",
         id.0,
@@ -2625,10 +2604,9 @@ extern "C-unwind" fn window_pane_error_callback(
 
 /// Make the buffer event and the input parser of the pty of a pane, and start to read it.
 pub fn window_pane_set_event_id(id: PaneId) {
-    let Some(wp) = with_state(|s| s.panes.find(id)) else {
+    if !with_state(|s| s.panes.contains(id)) {
         return;
-    };
-    let wp = wp.as_ptr();
+    }
     // A pane that runs no command (`SPAWN_EMPTY`) has no pty: its event has no descriptor. The pane
     // closes the pty after it drops the event.
     let event = with_state(|s| {
@@ -2657,9 +2635,7 @@ pub fn window_pane_set_event_id(id: PaneId) {
     // An old event (if any) drops outside the scope.
     let old = with_state(|s| s.panes.with_mut(id, |p| p.event.replace(event))).flatten();
     drop(old);
-    // SAFETY: the table gave the pointer of a live pane, and nothing has removed it. The parser
-    // keeps a pointer to the palette of the pane, which lives as long as the pane does.
-    let ictx = unsafe { input_init(&raw mut (*wp).palette, InputOwner::Pane(id)) };
+    let ictx = input_new(InputOwner::Pane(id));
     let old = with_state(|s| s.panes.with_mut(id, |p| p.ictx.replace(ictx))).flatten();
     // The old parser (if any) drops outside the scope: its drop calls server code.
     drop(old);
@@ -2989,7 +2965,7 @@ pub fn window_pane_set_prompt(
     flags: prompt_flags,
     prompt_type: prompt_type,
 ) {
-    if pane_ptr_any(wp).is_null() {
+    if !window_pane_exists_any(wp) {
         return;
     }
     window_pane_clear_prompt(wp);
@@ -3884,13 +3860,10 @@ pub enum PaneListPos {
     After(PaneId),
 }
 
-/// A pane in a list of panes of a window. The ID is the truth. `ptr` is a mirror of the table
-/// pointer of the ID: only the `pane_list_*` functions write it, `graph_check` checks it, and
-/// the walks and `window_has_pane` read it, so they need no table lookup.
+/// A pane in a list of panes of a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaneItem {
     pub id: PaneId,
-    pub ptr: NonNull<window_pane>,
 }
 
 impl window {
@@ -3923,9 +3896,9 @@ pub fn pane_list_insert(w: WindowId, list: PaneList, pos: PaneListPos, wp: PaneI
     pane_lists_changed();
     with_state(|st| {
         // A pane that is not in the table cannot be in a list.
-        let Some(ptr) = st.panes.get(wp) else {
+        if !st.panes.contains_any(wp) {
             return;
-        };
+        }
         st.windows.with_mut_any(w, |w| {
             let v = w.pane_list_mut(list);
             v.retain(|i| i.id != wp);
@@ -3940,7 +3913,7 @@ pub fn pane_list_insert(w: WindowId, list: PaneList, pos: PaneListPos, wp: PaneI
                     .position(|i| i.id == other)
                     .map_or(v.len(), |p| p + 1),
             };
-            v.insert(at, PaneItem { id: wp, ptr });
+            v.insert(at, PaneItem { id: wp });
         });
     });
 }
@@ -3965,13 +3938,13 @@ pub fn pane_list_remove(w: WindowId, list: PaneList, wp: PaneId) -> bool {
 pub fn pane_list_replace(w: WindowId, list: PaneList, old: PaneId, new: PaneId) {
     pane_lists_changed();
     with_state(|st| {
-        let Some(ptr) = st.panes.get(new) else {
+        if !st.panes.contains_any(new) {
             return;
-        };
+        }
         st.windows.with_mut_any(w, |w| {
             let v = w.pane_list_mut(list);
             if let Some(pos) = v.iter().position(|i| i.id == old) {
-                v[pos] = PaneItem { id: new, ptr };
+                v[pos] = PaneItem { id: new };
                 // `new` is in the list once.
                 let mut seen = false;
                 v.retain(|i| i.id != new || !std::mem::replace(&mut seen, true));
@@ -4100,7 +4073,7 @@ fn pane_lists_changed() {
     PANE_LIST_CHANGES.set(PANE_LIST_CHANGES.get().wrapping_add(1));
 }
 
-/// A copy of a list of panes (with their pointers) that a walk made at its first step.
+/// A copy of a list of panes (their IDs) that a walk made at its first step.
 struct WalkCopy {
     changes: u64,
     len: usize,
@@ -4131,10 +4104,7 @@ impl PaneWalk {
                 len: 0,
                 at: 0,
                 done: false,
-                items: [PaneItem {
-                    id: PaneId(0),
-                    ptr: NonNull::dangling(),
-                }; WALK_COPY],
+                items: [PaneItem { id: PaneId(0) }; WALK_COPY],
             },
             ask: None,
         }
@@ -4166,16 +4136,8 @@ impl PaneWalk {
     }
 }
 
-impl Iterator for PaneWalk {
-    type Item = NonNull<window_pane>;
-
-    fn next(&mut self) -> Option<NonNull<window_pane>> {
-        self.next_item().map(|i| i.ptr)
-    }
-}
-
 impl PaneWalk {
-    /// The next pane of the walk, with its pointer.
+    /// The next pane of the walk.
     fn next_item(&mut self) -> Option<PaneItem> {
         if self.mode == WalkMode::Fresh {
             self.first_step();
@@ -4289,7 +4251,9 @@ pub fn window_pane_stack_remove_id(w: WindowId, wp: PaneId) {
 /// is gone or has none (then nothing else happens).
 pub fn window_respawn_first_pane_id(w: WindowId) -> Option<PaneId> {
     // A window that is not live has no respawn.
-    with_state(|st| st.windows.find(w))?;
+    if !with_state(|st| st.windows.contains(w)) {
+        return None;
+    }
     let wp0 = pane_list_first(w, PaneList::Panes)?.id;
     pane_list_remove(w, PaneList::Panes, wp0);
 
@@ -4407,7 +4371,7 @@ pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, 
             FileEvent::Done(call) => (call, true),
             FileEvent::Check => return,
         };
-        let alive = with_state(|st| st.panes.find(wp).is_some());
+        let alive = with_state(|st| st.panes.contains(wp));
         let dead = client_flags_and_session(c)
             .is_none_or(|(flags, _)| flags.intersects(client_flag::DEAD));
         if let Some(id) = handler_file.get()
@@ -4436,14 +4400,25 @@ pub fn window_pane_start_input_id(wp: PaneId, item: CmdqItemId) -> Result<bool, 
     Ok(true)
 }
 
+thread_local! {
+    /// The buffer that `window_pane_with_new_data` copies the new data to.
+    static NEW_DATA: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The most that `NEW_DATA` keeps between two reads of a pane.
+const NEW_DATA_KEEP: usize = 1 << 20;
+
 /// Give `f` the new data of a live pane (what the offset of the pane has not used), and then mark
 /// it as used. The time of the last output is set if there is data. A pane that is gone, or that
-/// has no event, has no data. `f` does not change the input of the event of the pane: the replies
-/// of a parser go to the output.
+/// has no event, has no data.
 pub fn window_pane_with_new_data(id: PaneId, f: impl FnOnce(&[u8])) {
-    // The pointer and the size of the data are taken in a scope and `f` runs outside it: the
-    // parser reads and writes the table.
-    let Some((new_data, new_size)) = with_state(|s| {
+    // The data is copied in a scope and `f` runs outside it: the parser reads and writes the
+    // table, and the pane can go while it runs. The buffer is the one of the last call: a read
+    // allocates only when it is longer than the reads before. A call that runs inside `f` finds
+    // the buffer empty and makes its own.
+    let mut data = NEW_DATA.take();
+    data.clear();
+    let found = with_state(|s| {
         s.panes.with_mut(id, |p| {
             let input = p.event.as_ref()?.input();
             let new_data = input
@@ -4455,21 +4430,21 @@ pub fn window_pane_with_new_data(id: PaneId, f: impl FnOnce(&[u8])) {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs() as time_t);
             }
-            Some((new_data.as_ptr(), new_data.len()))
+            data.extend_from_slice(new_data);
+            Some(())
         })
     })
-    .flatten() else {
+    .flatten();
+    if found.is_none() {
+        NEW_DATA.set(data);
         return;
-    };
-    let data: &[u8] = if new_size == 0 {
-        &[]
-    } else {
-        // SAFETY: the data is in the input of the event of the pane, and it stays where it is
-        // until the input changes. `f` does not change the input: the replies of a parser go to
-        // the output.
-        unsafe { std::slice::from_raw_parts(new_data, new_size) }
-    };
-    f(data);
+    }
+    let new_size = data.len();
+    f(&data);
+    // A buffer that a large read made is not kept.
+    if data.capacity() <= NEW_DATA_KEEP {
+        NEW_DATA.set(data);
+    }
     // The pane can be gone after `f`: then there is nothing to mark.
     with_state(|s| {
         s.panes.with_mut(id, |p| {
@@ -4483,35 +4458,25 @@ pub fn window_pane_with_new_data(id: PaneId, f: impl FnOnce(&[u8])) {
 /// Give `f` the new data of a pane for an offset (what the offset has not used), and give back
 /// what `f` gives. None if the pane is gone. A pane that has no event (its pty is closed) has no
 /// data: `f` gets an empty slice. The caller keeps the offset (`PaneBuffer::advance` gives the next
-/// one). `f` does not change the input of the event of the pane.
+/// one). `f` runs in a scope of the table of panes: it calls no server code.
 pub fn window_pane_get_new_data_id<R>(
     id: PaneId,
     wpo: window_pane_offset,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
-    // The pointer and the size of the data are taken in a scope and `f` runs outside it, as in
-    // `window_pane_with_new_data`.
-    let (data, size) = with_state(|s| {
+    with_state(|s| {
         s.panes.with_any(id, |p| {
             let Some(event) = p.event.as_ref() else {
-                return (std::ptr::null(), 0);
+                return f(&[]);
             };
             let input = event.input();
             let new_data = input
                 .data()
                 .get(wpo.used - p.base_offset..)
                 .unwrap_or_default();
-            (new_data.as_ptr(), new_data.len())
+            f(new_data)
         })
-    })?;
-    let data: &[u8] = if size == 0 {
-        &[]
-    } else {
-        // SAFETY: the data is in the input of the event of the pane, and it stays where it is
-        // until the input changes. `f` does not change the input (see above).
-        unsafe { std::slice::from_raw_parts(data, size) }
-    };
-    Some(f(data))
+    })
 }
 
 /// What the code of a control client needs of the buffer of a pane, read in one scope: the offset
@@ -4561,14 +4526,11 @@ pub fn window_pane_default_cursor_id(id: PaneId) {
     let Some(cursor) = screen_default_cursor(OptionsOwner::Pane(id)) else {
         return;
     };
-    let s = window_pane_screen_ptr_id(id);
-    if s.is_null() {
-        return;
-    }
-    // SAFETY: the screen is the one that the pane shows: its base screen, or the screen of its
-    // first mode, valid while the mode is in the list (the mode code owns it), and nothing changes
-    // the modes during the call.
-    unsafe { screen_apply_default_cursor(&mut *s, cursor) };
+    with_state(|st| {
+        st.panes.with_mut_any(id, |p| {
+            window_pane_with_shown_screen_mut(p, |s| screen_apply_default_cursor(s, cursor));
+        })
+    });
 }
 
 /// What the scrollbar functions need of a pane and of its window, read in one scope by
@@ -6196,29 +6158,6 @@ mod tests {
     }
 
     #[test]
-    fn the_pointer_of_a_list_item_is_the_table_pointer_of_its_id() {
-        let w = window_with_panes(915, 2);
-        pane_list_insert(w, PaneList::Panes, PaneListPos::Tail, PaneId(0));
-        pane_list_insert(w, PaneList::ZIndex, PaneListPos::Tail, PaneId(0));
-        window_pane_stack_push_id(w, PaneId(1));
-        assert_eq!(
-            with_pane_list(w, PaneList::Panes, |v| v[0].ptr.as_ptr()),
-            Some(pane_ptr_any(PaneId(0)))
-        );
-        #[cfg(debug_assertions)]
-        {
-            graph_check();
-            // The mirror of an item that is not the table pointer.
-            with_state(|st| {
-                st.windows.with_mut_any(w, |w| {
-                    w.panes[0].ptr = NonNull::dangling();
-                })
-            });
-            assert!(std::panic::catch_unwind(graph_check).is_err());
-        }
-    }
-
-    #[test]
     fn the_list_functions_on_ids_count_walk_round_and_find_places() {
         window_with_panes(917, 3);
         let (w, ids) = (WindowId(917), [PaneId(0), PaneId(1), PaneId(2)]);
@@ -6314,6 +6253,47 @@ mod tests {
             pane_list_first(a, PaneList::LastPanes).map(|i| i.id),
             Some(p)
         );
+    }
+
+    thread_local! {
+        static FOCUS_SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Says the name of the event and whether the pane in `data` has the flag `PANE_FOCUSED` while
+    /// the sink runs. The read of the pane panics if a scope of the table of panes is active.
+    fn cb_focus(name: &str, _ep: &event_payload, data: *mut c_void) {
+        let focused =
+            pane_flags(PaneId(id_from_data(data))).intersects(window_pane_flags::PANE_FOCUSED);
+        FOCUS_SEEN.with_borrow_mut(|seen| seen.push(format!("{name} focused={focused}")));
+    }
+
+    /// A pane with the focus flag that no client shows loses it, after the event runs with no
+    /// scope of a table active. A pane that has exited, or is gone, is left as it is.
+    #[test]
+    fn the_focus_out_fires_its_event_outside_a_scope_and_then_clears_the_flag() {
+        let w = window_with_panes(950, 2);
+        window_pane_link_window_id(PaneId(0), Some(w));
+        window_link_active_id(w, Some(PaneId(0)));
+        with_state(|st| {
+            st.panes.with_mut_any(PaneId(0), |p| {
+                p.flags |= window_pane_flags::PANE_FOCUSED;
+            });
+            st.panes.with_mut_any(PaneId(1), |p| {
+                p.flags |= window_pane_flags::PANE_FOCUSED | window_pane_flags::PANE_EXITED;
+            });
+        });
+        let sink = add_sink("pane-focus-out", cb_focus, null_mut());
+        window_pane_update_focus_id(PaneId(1));
+        window_pane_update_focus_id(PaneId(9));
+        assert!(FOCUS_SEEN.with_borrow(std::vec::Vec::is_empty));
+        assert!(pane_flags(PaneId(1)).intersects(window_pane_flags::PANE_FOCUSED));
+        window_pane_update_focus_id(PaneId(0));
+        events_remove_sink(sink);
+        assert_eq!(
+            FOCUS_SEEN.with_borrow_mut(std::mem::take),
+            ["pane-focus-out focused=true"]
+        );
+        assert!(!pane_flags(PaneId(0)).intersects(window_pane_flags::PANE_FOCUSED));
     }
 
     thread_local! {

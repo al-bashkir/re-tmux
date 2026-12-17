@@ -241,7 +241,8 @@ pub struct Table<K, T> {
     borrows: Cell<isize>,
     /// The count of the scopes with a mutable reference (`with_mut`, `with_mut_any`) that have
     /// run. A reader that keeps a copy of a value of an object knows it is old if the count moved
-    /// (`generation`). The changes through a raw pointer are not counted.
+    /// (`generation`). That is sound for the tables of panes and of windows, which no code reaches
+    /// by a raw pointer: every change of their objects is in one of these scopes.
     generation: Cell<u32>,
 }
 
@@ -1137,6 +1138,7 @@ pub fn next_term_seq() -> u64 {
 
 /// The live entries of one table in key order. A cursor, not a copy: each step asks the table
 /// again, so the body of a loop can close or remove the current entry or the next one.
+#[cfg(test)]
 fn live_cursor<K: Ord + Copy, T>(
     table: impl Fn(&ServerState) -> &Table<K, T>,
 ) -> impl Iterator<Item = NonNull<T>> {
@@ -1181,7 +1183,8 @@ pub fn all_client_ids() -> impl Iterator<Item = ClientId> {
     live_id_cursor(|s| &s.clients)
 }
 
-/// All live clients in arrival order (a cursor).
+/// All live clients in arrival order (a cursor; for the tests of the cursor).
+#[cfg(test)]
 pub fn all_clients() -> impl Iterator<Item = NonNull<client>> {
     live_cursor(|s| &s.clients)
 }
@@ -1401,6 +1404,7 @@ pub unsafe fn window_id_of(w: *const window) -> WindowId {
 ///
 /// # Safety
 /// `wp` points to a live or closed pane.
+#[cfg(test)]
 #[expect(
     unsafe_code,
     reason = "reads the ID through a raw pointer for old code that holds one"
@@ -1602,15 +1606,15 @@ fn graph_check_window(id: WindowId) {
             [&w.panes, &w.z_index, &w.last_panes]
                 .into_iter()
                 .flatten()
-                .map(|item| (item.id, item.ptr))
+                .map(|item| item.id)
                 .collect::<Vec<_>>()
         })
     })
     .unwrap_or_default();
-    for (pane_id, ptr) in items {
+    for pane_id in items {
         assert!(
-            std::ptr::eq(pane_ptr_any(pane_id), ptr.as_ptr()),
-            "window @{}: pane list item %{} is not the table pointer of its ID",
+            with_state(|st| st.panes.contains_any(pane_id)),
+            "window @{}: pane list item %{} is not in the table",
             id.0,
             pane_id.0
         );

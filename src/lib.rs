@@ -328,12 +328,6 @@ const _PATH_DEVNULL: *const u8 = c!("/dev/null");
 const _PATH_VI: &str = "/usr/bin/vi";
 const TTY_NAME_MAX: usize = 32;
 
-#[inline]
-#[expect(unsafe_code, reason = "not converted yet")]
-const unsafe fn ptr_to_ref<'a, T>(value: *const T) -> Option<&'a T> {
-    unsafe { if value.is_null() { None } else { Some(&*value) } }
-}
-
 /// Minimum and maximum layout cell size, NOT including border lines.
 const PANE_MINIMUM: u32 = 1;
 const PANE_MAXIMUM: u32 = 10_000;
@@ -1255,7 +1249,9 @@ struct WriteGeometry {
 #[derive(Clone)]
 struct PaneView {
     /// The generations of the tables of panes and of windows when the view was read (see
-    /// `Table::generation`): the view is old if a table has another one now.
+    /// `Table::generation`): the view is old if a table has another one now. Every change of a
+    /// pane or a window is in a scope with a mutable reference of its table, so the view cannot
+    /// miss one.
     generation: (u32, u32),
     /// The flags of the pane.
     flags: window_pane_flags,
@@ -1290,8 +1286,7 @@ struct screen_write_ctx<'a> {
     offset_timer_armed: Cell<bool>,
     /// The view of the pane that the context has read last. A write is made of many small steps
     /// (a cell that is not ASCII flushes, makes the tty context and checks the flags), and each
-    /// reads the pane: it is read again only when a table moved (`PaneView::generation`) or the
-    /// context ran code that changes the pane through a raw pointer (`view_drop`).
+    /// reads the pane: it is read again only when a table moved (`PaneView::generation`).
     view_memo: RefCell<Option<PaneView>>,
 
     flags: i32,
@@ -1669,12 +1664,6 @@ struct window_pane {
 }
 
 impl window_pane {
-    /// The pointer of the window of the pane, or null if it has none (adapter for the old code
-    /// that reads it through a raw pointer). It dereferences nothing.
-    fn window_ptr(&self) -> *mut window {
-        self.window_id.map_or(null_mut(), window_ptr_any)
-    }
-
     /// Is the pane the active pane of its window? It looks the window up once.
     fn is_active(&self) -> bool {
         self.window_id.is_some_and(|w| {
@@ -1806,12 +1795,6 @@ struct window {
 }
 
 impl window {
-    /// The pointer of the active pane, or null if there is none (adapter for the old code that
-    /// reads it through a raw pointer). It dereferences nothing.
-    fn active_ptr(&self) -> *mut window_pane {
-        self.active_id.map_or(null_mut(), pane_ptr_any)
-    }
-
     /// The name of the window.
     fn name_bytes(&self) -> &[u8] {
         self.name.to_bytes()
@@ -2020,14 +2003,6 @@ struct session {
     /// The environment of the session. Taken at the free of the session (`session_free`), so the
     /// order of the free stays as it is.
     environ: Option<Environ>,
-}
-
-impl session {
-    /// The pointer of the current winlink, or null if there is none (adapter for the old code that
-    /// reads it through a raw pointer). It dereferences nothing.
-    fn curw_ptr(&self) -> *mut winlink {
-        self.curw_id.map_or(null_mut(), winlink_ptr)
-    }
 }
 
 const MOUSE_MASK_BUTTONS: u32 = 195;
@@ -2480,12 +2455,6 @@ impl cmd_find_state {
         wp: None,
         idx: 0,
     };
-
-    /// The pointer of the winlink of the state, or null if it has none or the winlink is gone
-    /// (adapter for old code that reads a pointer).
-    fn wl_ptr(&self) -> *mut winlink {
-        self.wl.map_or(null_mut(), winlink_ptr)
-    }
 
     /// The session of the state, or none if it has none or the session is gone.
     fn live_s(&self) -> Option<SessionId> {
@@ -2964,11 +2933,6 @@ fn client_name_of(name: &Option<Box<[u8]>>) -> &[u8] {
 }
 
 impl client {
-    /// The session of the client as a pointer, or null if it has none (adapter for old code).
-    fn session_ptr(&self) -> *mut session {
-        self.session.map_or(null_mut(), session_ptr_any)
-    }
-
     /// The text of a field: none if the field is null (the client has not sent it yet). The bytes
     /// are those of the C string, up to its NUL.
     fn text(&self, which: ClientText) -> Option<Vec<u8>> {
