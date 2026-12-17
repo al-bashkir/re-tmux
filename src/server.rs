@@ -348,23 +348,15 @@ pub fn server_start(
     // The text of the error for the client, if the socket could not be made. A C string ends at
     // its first NUL byte.
     let mut cause: Option<Vec<u8>> = None;
-    let socket = if cfg!(feature = "systemd") {
-        // TODO we could be truncating important bits
-        match crate::compat::systemd::systemd_create_socket(flags.bits() as i32) {
-            Ok(fd) => Some(fd),
-            Err(text) => {
-                // The client shows nothing if the C function gave no text.
-                cause = text;
-                None
-            }
-        }
-    } else {
-        match server_create_socket(flags) {
-            Ok(fd) => Some(fd),
-            Err(text) => {
-                cause = Some(text);
-                None
-            }
+    #[cfg(feature = "systemd")]
+    let made = crate::compat::systemd::systemd_create_socket(flags);
+    #[cfg(not(feature = "systemd"))]
+    let made = server_create_socket(flags);
+    let socket = match made {
+        Ok(fd) => Some(fd),
+        Err(text) => {
+            cause = Some(text);
+            None
         }
     };
     if let Some(socket) = socket {

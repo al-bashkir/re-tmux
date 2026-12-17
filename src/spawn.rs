@@ -837,18 +837,6 @@ fn spawn_process(
         // working directory back.
         let Some(proc_child) = proc_child else {
             restore_cwd();
-            #[cfg(all(feature = "systemd", feature = "cgroups"))]
-            {
-                // Move the child process into a new cgroup for systemd-oomd
-                // isolation.
-                let pid = with_state(|st| st.panes.with_any(wp, |p| p.pid)).unwrap_or(-1);
-                if let Err(cause) = crate::compat::systemd::systemd_move_pid_to_new_cgroup(pid) {
-                    log_debug!(
-                        "spawn_process: moving pane to new cgroup failed: {}",
-                        _b(&cause.unwrap_or_default())
-                    );
-                }
-            }
             break 'complete;
         };
 

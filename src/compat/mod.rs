@@ -2,6 +2,7 @@ pub mod b64;
 pub mod getopt;
 pub mod imsg;
 pub mod imsg_buffer;
+#[cfg(feature = "systemd")]
 pub mod systemd;
 
 mod setproctitle;

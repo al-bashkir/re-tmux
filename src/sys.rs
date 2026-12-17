@@ -369,6 +369,138 @@ pub(crate) fn getpeereid(sock: BorrowedFd<'_>) -> Result<(libc::uid_t, libc::gid
     }
 }
 
+/// Make a descriptor that is given by its number close on `exec` (`fcntl` `F_GETFD` and
+/// `F_SETFD`). The descriptor is not borrowed or owned: a number that is not open gives `EBADF`.
+#[cfg(feature = "systemd")]
+pub(crate) fn set_cloexec_raw(fd: libc::c_int) -> Result<(), Errno> {
+    // SAFETY: F_GETFD takes no pointer, and reads only a flag of the descriptor table.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(Errno::last());
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: F_SETFD takes an int and no pointer, and changes only a flag of the descriptor table.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+        return Err(Errno::last());
+    }
+    Ok(())
+}
+
+/// An int option of a socket that is given by its number (`getsockopt` at `SOL_SOCKET`). `EINVAL`
+/// if the option is not the size of an int.
+#[cfg(feature = "systemd")]
+fn socket_option_int(fd: libc::c_int, option: libc::c_int) -> Result<libc::c_int, Errno> {
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` and `len` live for the call, and `len` is the size of `value`; the call
+    // reads no descriptor memory.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            option,
+            (&raw mut value).cast(),
+            &raw mut len,
+        )
+    };
+    if rc == -1 {
+        return Err(Errno::last());
+    }
+    if len as usize != size_of::<libc::c_int>() {
+        return Err(Errno(libc::EINVAL));
+    }
+    Ok(value)
+}
+
+/// Is the descriptor a listening Unix stream socket? This is `sd_is_socket_unix(fd, SOCK_STREAM,
+/// 1, NULL, 0)` of libsystemd, with the same results: false for a descriptor that is not a
+/// socket, not a stream socket, not listening or not a Unix socket; the error of the call that
+/// failed (`EBADF` for a descriptor that is not open). A descriptor that is not a socket makes
+/// `getsockopt` fail with `ENOTSOCK`, where libsystemd looks at the type with `fstat`: the result
+/// is the same.
+#[cfg(feature = "systemd")]
+pub(crate) fn is_listening_unix_stream(fd: libc::c_int) -> Result<bool, Errno> {
+    if fd < 0 {
+        return Err(Errno(libc::EBADF));
+    }
+    match socket_option_int(fd, libc::SO_TYPE) {
+        Err(Errno(libc::ENOTSOCK)) => return Ok(false),
+        Err(e) => return Err(e),
+        Ok(libc::SOCK_STREAM) => {}
+        Ok(_) => return Ok(false),
+    }
+    if socket_option_int(fd, libc::SO_ACCEPTCONN)? == 0 {
+        return Ok(false);
+    }
+    let mut addr = libc::sockaddr_un {
+        sun_family: 0,
+        sun_path: [0; 108],
+    };
+    let mut len = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: `addr` and `len` live for the call, and `len` is the size of `addr`; the call
+    // writes at most `len` bytes.
+    let rc = unsafe { libc::getsockname(fd, (&raw mut addr).cast(), &raw mut len) };
+    if rc == -1 {
+        return Err(Errno::last());
+    }
+    if (len as usize) < size_of::<libc::sa_family_t>() {
+        return Err(Errno(libc::EINVAL));
+    }
+    Ok(i32::from(addr.sun_family) == libc::AF_UNIX)
+}
+
+/// Take the descriptor that systemd passed to the process as its own.
+#[cfg(feature = "systemd")]
+pub(crate) fn take_listen_fd(fd: libc::c_int) -> OwnedFd {
+    // SAFETY: the caller has seen that the process was started by systemd with this descriptor
+    // (`LISTEN_PID` is the pid of the process and `LISTEN_FDS` is 1, so the descriptor is 3), and
+    // that it is open (`set_cloexec_raw` succeeded on it) and is not a socket that the process
+    // made itself (the check gave no `false`; the server makes no listening socket before this
+    // call). So nothing else in the process owns the number, and the caller takes it once.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+/// The id of the pidfd of this process (the inode of the pidfd, `pidfd_get_inode_id_self_cached` of
+/// libsystemd, without its cache): `EOPNOTSUPP` if the kernel has no pidfs (before Linux 6.9) or
+/// the inode has 32 bits.
+#[cfg(feature = "systemd")]
+pub(crate) fn pidfd_inode_id_self() -> Result<u64, Errno> {
+    use std::os::unix::fs::MetadataExt;
+    const PID_FS_MAGIC: i64 = 0x5049_4446;
+    if size_of::<libc::ino_t>() != size_of::<u64>() {
+        return Err(Errno(libc::EOPNOTSUPP));
+    }
+    // SAFETY: pidfd_open takes two integers (as `long`, as the variadic call needs) and no pointer.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_open,
+            // A pid fits a `long` on every target (`From<u32>` exists only where it has 64 bits).
+            std::process::id() as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
+    if fd == -1 {
+        return Err(Errno::last());
+    }
+    // SAFETY: pidfd_open made the descriptor (it fits an int), and nothing else owns it.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    // SAFETY: statfs is a plain C struct of integers, so all zero bits are a valid value.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fs` lives for the call and is valid for a write; the descriptor is open.
+    if unsafe { libc::fstatfs(pidfd.as_raw_fd(), &raw mut fs) } == -1 {
+        return Err(Errno::last());
+    }
+    if fs.f_type as i64 != PID_FS_MAGIC {
+        return Err(Errno(libc::EOPNOTSUPP));
+    }
+    let meta = std::fs::File::from(pidfd)
+        .metadata()
+        .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    Ok(meta.ino())
+}
+
 /// The proof that the code runs in the child of a `fork`, where one thread exists (a fork copies
 /// only the calling thread): the child can change its environment, and it runs normal code until
 /// it runs a program. Only `fork`, `forkpty` and `daemon` make one.
